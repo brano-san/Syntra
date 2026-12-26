@@ -64,7 +64,7 @@ fn four_panes_two_providers_two_hosts() {
     s.key(Key::Escape, Mods::NONE);
     println!("{}", describe(&s.tree()));
     s.close();
-    let left = linux(&distro, "for i in $(seq 50); do n=$(pgrep -fc '\\.local/bin/(claude|codex)|melro-hostd'); [ \"$n\" -le 1 ] && break; sleep 0.1; done; ps -eo pid,args | grep -E 'melro-host|\\.local/bin/(claude|codex)' | grep -v -E 'grep|bash'");
+    let left = linux(&distro, "for i in $(seq 50); do n=$(pgrep -fc '^[^ ]*(\\.local/bin/(claude|codex)|melro-hostd[^ /]*)( |$)'); [ \"$n\" -eq 0 ] && break; sleep 0.1; done; pgrep -fa '^[^ ]*(\\.local/bin/(claude|codex)|melro-hostd[^ /]*)( |$)'");
     linux(&distro, "rm -r \"$HOME/melro-matrix\"");
     assert_eq!(left, "", "processes left in WSL");
 }
