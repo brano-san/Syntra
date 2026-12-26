@@ -420,13 +420,25 @@ impl App {
     }
     pub(super) fn run(&mut self, a: Action, r: Rect, cx: &mut dyn WindowCx) {
         use Action as A;
+        if let A::SelectPrompt(key, ref name) = a {
+            self.select_prompt(key, name);
+            return;
+        }
+        if let A::RunUtility(token) = a {
+            self.run_utility(token);
+            return;
+        }
+        if let A::RunRemote(token) = a {
+            self.run_remote(token);
+            return;
+        }
         if let A::RunClaude(token) = a {
             self.execute_claude_slash(token);
             return;
         }
         let old = self.active();
         let l = self.lang();
-        if matches!(a, A::CopyCommand(_) | A::Transcript(..) | A::Resend(..)) && !self.popup.as_ref().is_some_and(|p| self.entries(p).iter().any(|i| i.action == a)) {
+        if matches!(a, A::ApplySandbox(..) | A::CopyCommand(_) | A::Transcript(..) | A::Resend(..) | A::CodexExtra(..)) && !self.popup.as_ref().is_some_and(|p| self.entries(p).iter().any(|i| i.action == a)) {
             return;
         }
         if matches!(a, A::New(_) | A::NewIn(..) | A::Split(_)) && self.settings.preferred_provider().is_none() {
@@ -479,7 +491,9 @@ impl App {
             self.popup = None
         }
         match a {
+            A::ApplySandbox(session, connection, enforce) => self.effects.push(Effect::SandboxClaude { session, connection, enforce }),
             A::RunCodex(id, key) => self.run_codex(id, key),
+            A::CodexExtra(id, name, args) => self.apply_codex_extra(id, name, &args, cx, false),
             A::Prefill(id, name) => {
                 self.focus_field(Field::Composer(id));
                 if let Some(c) = self.chats.get_mut(&id).filter(|c| c.editor.draft.text.is_empty() && c.scope == Scope::Foreground) {
@@ -702,7 +716,7 @@ impl App {
                     c.outbox.scroll(down);
                 }
             }
-            A::Recover(..) | A::Include(..) | A::RunClaude(_) => {}
+            A::Recover(..) | A::Include(..) | A::SelectPrompt(..) | A::RunUtility(_) | A::RunClaude(_) | A::RunRemote(_) => {}
             A::OpenImport(project) => self.open_import(project),
             A::Import(choice) => self.choose_import(choice),
             A::Reconnect(session) => {

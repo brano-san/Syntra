@@ -105,6 +105,12 @@ pub struct Capabilities {
     pub message_worker: bool,
     pub quota_read: bool,
     pub images: bool,
+    #[serde(default)]
+    pub sandbox_enabled: Option<bool>,
+    #[serde(default)]
+    pub remote_control_available: Option<bool>,
+    #[serde(default)]
+    pub remote_control_auto_enable: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

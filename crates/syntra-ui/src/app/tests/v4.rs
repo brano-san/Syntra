@@ -133,6 +133,9 @@ fn unsupported_commands_keep_the_draft_without_a_turn_or_interrupt() {
         let mut cx = Window::default();
         a.chats.get_mut(&id).unwrap().workers = Workers::default();
         for name in ["/stop", "/clean", "/modle", "/unknown.ext", "/review --publish", "/compact", "/logout", "/heapdump", "/debug-m-drop", "/side.invalid"] {
+            if name == "/stop" && provider == ProviderKind::Claude {
+                continue;
+            }
             let c = a.chats.get_mut(&id).unwrap();
             c.meta.provider = provider;
             c.editor.select_all();

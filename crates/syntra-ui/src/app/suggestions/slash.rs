@@ -111,6 +111,7 @@ pub(super) fn choices(chat: &Chat, pane: PaneId, l: Lang, query: &str) -> Vec<Co
         }
     }
     super::native::extend(chat, pane, l, query, &mut list);
+    super::external::extend(chat, l, query, &mut list);
     if let Some(conn) = chat.status.connection.filter(|_| codex && chat.status.link == Link::Ready && "compact".starts_with(query)) {
         list.push(Command::Provider(conn, "compact".into()));
     }
@@ -121,7 +122,6 @@ pub(super) fn choices(chat: &Chat, pane: PaneId, l: Lang, query: &str) -> Vec<Co
             }
         }
     }
-    super::external::extend(chat, l, query, &mut list);
     list.sort_by_key(|cmd| (cmd.name() != query, !cmd.name().starts_with(query)));
     list
 }

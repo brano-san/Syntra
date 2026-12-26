@@ -178,6 +178,9 @@ impl Session {
                 self.message(msg)?;
             } else if Some(index) == command {
                 match op.recv(&commands) {
+                    Ok(Action::Frame(ToHost::Request { id, request: Request::Utility { .. } })) if transport.version.load(Ordering::Acquire) < 3 => {
+                        self.message(FromHost::Reply { id, result: Err(HostError::new(HostErrorKind::Unsupported, "Commands require host protocol 3")) })?;
+                    }
                     Ok(Action::Frame(ToHost::Request { id, request: Request::GitChanges { .. } })) if transport.version.load(Ordering::Acquire) < 2 => {
                         self.message(FromHost::Reply { id, result: Err(HostError::new(HostErrorKind::Unsupported, "Git counters require host protocol 2")) })?;
                     }

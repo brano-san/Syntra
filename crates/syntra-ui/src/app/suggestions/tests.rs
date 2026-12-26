@@ -61,7 +61,13 @@ fn registry_covers_published_actions_and_rejects_inventory_drift() {
                 }
             }
             for (name, route) in &listed {
-                if matches!(*route, "syntra-ui" | "AgentCommand::Compact" | "SideAsk" | "thread/sample" | "handoff" | "codex-rpc" if *name != "setup-default-sandbox" || cfg!(windows)) {
+                assert_ne!(*route, "handoff");
+                if *route == "syntra-command" {
+                    let commands = slash::choices(c, a.layout.focused(), lang, name);
+                    assert!(super::super::utility::label(provider, name).is_some(), "{label} {name}");
+                    assert!(commands.iter().any(|cmd| matches!(cmd,slash::Command::Local(n,l,_) if n==name && *l!=L::ExternalCommand && *l!=L::SlashDenied)), "{label} {name}");
+                }
+                if matches!(*route, "syntra-ui" | "AgentCommand::Compact" | "SideAsk" | "thread/sample" | "syntra-command" | "codex-rpc" if *name != "setup-default-sandbox" || cfg!(windows)) {
                     assert!(exposed.contains(*name), "{label} {name}");
                 }
             }

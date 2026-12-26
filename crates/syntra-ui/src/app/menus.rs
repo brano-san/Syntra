@@ -117,7 +117,10 @@ impl App {
         let row = |k, a| Item::new(t(k), a);
         let mut rows = vec![];
         match p.kind.clone() {
+            Panel::Utility(d) => return self.utility_rows(&d, p),
             Panel::ClaudeSlash(review) => return review.rows(l, p.field),
+            Panel::ClaudeExtra(id, view) => return self.claude_entries(id, view, p.field),
+            Panel::CodexExtra(id, kind) => return self.codex_extra_items(id, kind),
             Panel::Commands(id, kind) => return self.command_entries(id, kind),
             Panel::Import => return self.import_rows(),
             Panel::Resend(id, block, queue) => {
@@ -514,10 +517,13 @@ impl App {
         }
         let editable = pop.editable();
         let (title, width, center) = match pop.kind {
+            Panel::CodexExtra(_, kind) => (kind, 540., true),
+            Panel::Utility(ref d) => (d.title, 560., true),
             Panel::Import => (L::Import, 680., true),
             Panel::Recover(_) => (L::Recover, 560., true),
             Panel::Context(_) => (L::RecoverySummary, 620., true),
             Panel::Setup(_) => (L::Setup, 540., true),
+            Panel::ClaudeExtra(_, view) => (view.label(), 560., true),
             Panel::Commands(_, kind) => (
                 match kind {
                     suggestions::Listing::External(_) => L::ExternalCommand,

@@ -6,6 +6,7 @@ mod login;
 mod usage;
 mod side;
 mod providers;
+mod fork;
 mod history;
 use syntra_core::ids::{ApprovalId, WorkspaceId};
 use syntra_core::transcript::{Body, Delivery, Block};
@@ -148,7 +149,7 @@ impl Adapter for Fake {
             Open::New { wanted } if self.provider == ProviderKind::Claude => wanted,
             _ => format!("thread-{}", id.0).into(),
         };
-        out.emit(id, Scope::Foreground, AgentEvent::Ready(SessionReady { external_id, settings: spec.settings, cwd: "/".into(), executable: None, provider_version: None, capabilities: Capabilities { steer: true, interrupt: true, ..Default::default() } }));
+        out.emit(id, Scope::Foreground, AgentEvent::Ready(SessionReady { external_id, settings: spec.settings, cwd: "/".into(), executable: None, provider_version: None, capabilities: Capabilities { steer: true, interrupt: true, fork: true, ..Default::default() } }));
     }
     fn detach(&mut self, _: SessionId, _: &mut Outbox) {}
     fn command(&mut self, _: i64, id: SessionId, cmd: AgentCommand, out: &mut Outbox) {

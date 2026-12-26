@@ -60,6 +60,7 @@ impl ClaudeAdapter {
 
     fn initialize(&mut self, data: &Value, out: &mut Outbox) {
         self.initialized = true;
+        self.remote_available = data["remote_control_available"] == true;
         self.account_tag = init_account_tag(data);
         let account = &data["account"];
         self.account = [&data["stored_login_organization_uuid"], &account["organizationUuid"], &account["organization_uuid"], &account["organization"]["uuid"], &account["accountId"], &account["account_id"], &account["id"], &data["account_id"]]
@@ -119,7 +120,19 @@ impl ClaudeAdapter {
                 cwd: self.spec.cwd.path.to_string(),
                 executable: None,
                 provider_version: data["claude_code_version"].as_str().map(str::to_owned),
-                capabilities: Capabilities { interrupt: true, resume: true, fork: true, approvals: true, stop_worker: true, quota_read: self.quota_read, images: true, ..Capabilities::default() },
+                capabilities: Capabilities {
+                    interrupt: true,
+                    resume: true,
+                    fork: true,
+                    approvals: true,
+                    stop_worker: true,
+                    quota_read: self.quota_read,
+                    images: true,
+                    sandbox_enabled: data["sandbox_enabled"].as_bool(),
+                    remote_control_available: data["remote_control_available"].as_bool(),
+                    remote_control_auto_enable: data["remote_control_auto_enable"].as_bool(),
+                    ..Capabilities::default()
+                },
             }),
         );
         if data["slash_commands"].is_array() || data["commands"].is_array() {
@@ -132,7 +145,13 @@ impl ClaudeAdapter {
         let mut names: Vec<String> = items(listed)
             .iter()
             .filter(|command| command["userInvocable"] != false && command["user_invocable"] != false && command["enabled"] != false && command["hidden"] != true)
-            .filter_map(|command| command.as_str().or_else(|| command["name"].as_str()))
+            .filter_map(|command| {
+                let name = command.as_str().or_else(|| command["name"].as_str())?;
+                if matches!(name, "ship" | "schedule" | "routines" | "auto-mode-setup") && command["builtin"] == false {
+                    return None;
+                }
+                Some(name)
+            })
             .filter(|name| claude_slash_allowed(name))
             .take(256)
             .map(String::from)
@@ -168,6 +187,7 @@ impl ClaudeAdapter {
                 self.disconnect(out, error, DisconnectReason::ProtocolError, reason.into());
             }
             Control::Usage(asked) => self.usage(asked, success, data, error, out),
+            Control::Remote(request) => self.emit(out, AgentEvent::CommandResult { request, rows: success.then(Vec::new) }),
             Control::Model(_) | Control::Effort(_) | Control::Mode(_) if !success => {
                 if !consistent {
                     if let Some(model) = data["model"].as_str() {

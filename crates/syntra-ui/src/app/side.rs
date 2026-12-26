@@ -128,7 +128,7 @@ impl Thread {
     }
 }
 
-fn sensitive(text: &str) -> bool {
+pub(super) fn sensitive(text: &str) -> bool {
     text.lines().any(|line| {
         let lower = line.to_lowercase();
         ["authorization:", "api_key", "api-key", "sk-", "password", "secret", "token=", "token:", "private key", "ghp_", "bearer ", "пароль", "cookie:"].iter().any(|key| lower.contains(key))

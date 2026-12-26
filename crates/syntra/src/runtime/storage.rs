@@ -61,6 +61,7 @@ struct SettingsWrite {
 }
 
 enum Receipt {
+    Fork { parent: SessionId, connection: Option<ConnectionId>, revision: u64, background: bool, session: Box<syntra_ui::effect::StoredSession> },
     Settings(SessionId, ProviderSettings),
     Data { items: Vec<(SessionId, u64, usize)>, submit: Option<SubmitReceipt> },
     Bind(SessionId, NativeId, TargetFacts),
@@ -201,6 +202,7 @@ impl Engine {
         }
         let record = |b: &Batch| (b.session, b.through, b.weight());
         let receipt = match &write {
+            Write::Fork { parent, connection, revision, background, session } => Receipt::Fork { parent: *parent, connection: *connection, revision: *revision, background: *background, session: session.clone() },
             Write::Import { request, session, warnings, .. } => Receipt::Import(*request, session.clone(), *warnings),
             Write::History { meta, boundary, .. } => Receipt::History(meta.clone(), boundary.iter().cloned().collect()),
             Write::Commit(batches) => Receipt::Data { items: batches.iter().map(record).collect(), submit: None },
@@ -301,6 +303,7 @@ impl Engine {
                 self.storage.broken |= matches!(receipt, Receipt::History(..) | Receipt::Data { .. } | Receipt::Bind(..) | Receipt::Create(_) | Receipt::Draft(_) | Receipt::Delete(_));
                 let session = match &receipt {
                     Receipt::History(meta, _) => Some(meta.id),
+                    Receipt::Fork { parent, .. } => Some(*parent),
                     Receipt::Data { items, .. } if items.len() == 1 => Some(items[0].0),
                     Receipt::Queue(id, _) | Receipt::Create(id) | Receipt::Bind(id, ..) | Receipt::Draft(id) | Receipt::Delete(id) => Some(*id),
                     _ => None,
@@ -356,6 +359,7 @@ impl Engine {
                 }
                 self.credit();
             }
+            Receipt::Fork { parent, connection, revision, background, session } => self.finish_fork(parent, connection, revision, background, success.then_some(session)),
             Receipt::Import(request, session, warnings) => {
                 if success {
                     self.saved.insert(session.meta.id, (session.meta.clone(), Resume { through: session.revision, next_block: session.blocks, ..Default::default() }));

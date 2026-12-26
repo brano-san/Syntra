@@ -1493,3 +1493,32 @@ fn skills_are_bounded_and_do_not_cross_session_cwd_or_account() {
     assert!(a.sessions.values().all(|session| session.skills.is_none()));
     assert!(skills::Catalog::confirmed(&a.target, "/requested", "/different").is_none());
 }
+
+#[test]
+fn daybreak_preferences_validate_arguments_and_thread_identity() {
+    for (args, expected) in [("", None), ("on", Some(true)), ("off", Some(false)), ("other", None)] {
+        let (mut a, mut out) = ready();
+        a.command(1, SID, AgentCommand::Codex { request: 203, op: CodexOperation::Daybreak, args: args.into() }, &mut out);
+        if args == "other" {
+            assert!(out.lines.is_empty());
+            assert!(matches!(out.events[0].event, AgentEvent::CommandResult { request: 203, rows: None }));
+            continue;
+        }
+        let call = parse(&out.lines[0]);
+        assert_eq!(call["params"]["threadId"], "main");
+        if let Some(enabled) = expected {
+            assert_eq!(call["method"], "thread/metadata/update");
+            assert_eq!(call["params"]["daybreakEnabled"], enabled);
+        } else {
+            assert_eq!(call["method"], "thread/read");
+            assert_eq!(call["params"]["includeTurns"], false);
+        }
+        feed(&mut a, &mut out, json!({"id":call["id"],"result":{"thread":{"id":"main","daybreakEnabled":expected}}}));
+        assert!(matches!(&out.events[0].event,AgentEvent::CommandResult{request:203,rows:Some(data)} if !data.is_empty()));
+    }
+    let (mut a, mut out) = ready();
+    a.command(1, SID, AgentCommand::Codex { request: 204, op: CodexOperation::Daybreak, args: String::new() }, &mut out);
+    let id = parse(&out.lines[0])["id"].clone();
+    feed(&mut a, &mut out, json!({"id":id,"result":{"thread":{"id":"other","daybreakEnabled":true}}}));
+    assert!(matches!(out.events[0].event, AgentEvent::CommandResult { request: 204, rows: None }));
+}

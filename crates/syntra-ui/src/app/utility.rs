@@ -1,0 +1,338 @@
+use super::*;
+mod prompts;
+
+pub(super) fn label(provider: ProviderKind, name: &str) -> Option<L> {
+    let claude = provider == ProviderKind::Claude;
+    Some(match name {
+        "exit" | "quit" => L::UtilityExit,
+        "feedback" => L::UtilityReport,
+        "logout" => L::UtilityLogout,
+        "fork" => L::ForkChat,
+        "share" | "bug" if claude => L::UtilityReport,
+        "bg" | "background" if claude => L::BackgroundChat,
+        "branch" if claude => L::BranchChat,
+        "restart" | "update" if claude => L::RestartChat,
+        "stop" if claude => L::Stop,
+        "access" | "passes" | "rate-limit-options" | "rc" | "remote-control" | "sandbox" | "schedule" | "routines" | "ship" | "auto-mode-setup" | "upgrade" | "usage-credits" if claude => claude_extra::label(name),
+        _ if claude => return None,
+        "worktree" => L::UtilityTree,
+        "prompts:<name>" => L::UtilityPrompt,
+        "cloud" => L::UtilityCloud,
+        "cloud-environment" => L::UtilityEnvironment,
+        "daemon" => L::UtilityDaemon,
+        "pet" | "pets" | "statusline" | "title" | "tui" | "vim" | "voice" | "ide" | "ide-context" | "presets" | "persistent" | "dot" | "approve" | "app" | "chat" | "init" => codex_extra::label(name),
+        _ => return None,
+    })
+}
+
+#[derive(Default)]
+pub(super) struct State {
+    pending: HashMap<u64, Arc<Dialog>>,
+    environments: HashMap<SessionId, (TargetPath, QuotaProfile, String)>,
+    results: VecDeque<Arc<Dialog>>,
+}
+
+#[derive(Clone, PartialEq)]
+pub(super) struct Dialog {
+    pub(super) title: L,
+    pub(super) input: bool,
+    id: SessionId,
+    provider: ProviderKind,
+    profile: QuotaProfile,
+    root: TargetPath,
+    revision: u64,
+    operation: Utility,
+    args: String,
+    output: Option<Arc<str>>,
+}
+
+impl std::fmt::Debug for Dialog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Dialog").field("title", &self.title).finish_non_exhaustive()
+    }
+}
+
+fn profile(app: &App, c: &Chat) -> QuotaProfile {
+    app.quota.profile(&QuotaScope { provider: c.meta.provider, target: c.meta.root.target.clone() })
+}
+
+impl Dialog {
+    fn same_source(&self, app: &App) -> bool {
+        app.chats.get(&self.id).is_some_and(|c| c.meta.provider == self.provider && self.root == c.meta.root && (!self.operation.account_bound() || self.profile == profile(app, c)) && app.settings.enabled(self.provider))
+    }
+    fn unchanged(&self, app: &App) -> bool {
+        self.same_source(app) && app.chats.get(&self.id).is_some_and(|c| c.scope == Scope::Foreground && c.editor.draft.revision == self.revision && c.attaching == 0 && c.editor.draft.attachments.is_empty() && c.editor.preedit.text.is_empty())
+    }
+}
+
+fn lines(rows: &mut Vec<Item>, text: &str) {
+    for part in text.lines() {
+        let mut tail = part;
+        while !tail.is_empty() && rows.len() < 160 {
+            let end = tail.char_indices().nth(52).map_or(tail.len(), |(i, _)| i);
+            let stop = if end < tail.len() { tail[..end].rfind(' ').filter(|i| *i > end / 2).unwrap_or(end) } else { end };
+            rows.push(Item::new(&tail[..stop], Action::Disabled).help(part.chars().take(400).collect::<String>()));
+            tail = tail[stop..].trim_start();
+        }
+        if rows.len() >= 160 {
+            break;
+        }
+    }
+}
+impl App {
+    pub(super) fn select_prompt(&mut self, key: u64, name: &str) {
+        let Some(p) = self.popup.as_ref().filter(|p| p.field == key) else { return };
+        let Panel::Utility(d) = &p.kind else { return };
+        if !matches!(&d.operation,Utility::Prompt(n) if n.is_empty()) || !d.unchanged(self) || self.current() != Some(d.id) || !d.output.as_ref().is_some_and(|s| s.lines().any(|l| l == name)) {
+            return;
+        }
+        let id = d.id;
+        self.popup = None;
+        self.set_utility_draft(id, &format!("/prompts:{name} "));
+        self.focus_field(Field::Composer(id));
+    }
+    fn set_utility_draft(&mut self, id: SessionId, text: &str) {
+        if let Some(c) = self.chats.get_mut(&id) {
+            c.editor.select_all();
+            c.editor.insert(text, false)
+        }
+    }
+    pub(super) fn dispatch_extra(&mut self, id: SessionId, name: &str, word: &str, args: &str, cx: &mut dyn WindowCx) {
+        self.suggestions = None;
+        let l = self.lang();
+        let Some(c) = self.chats.get(&id) else { return };
+        let provider = c.meta.provider;
+        let Some(title) = label(provider, name) else { return };
+        if self.closing || self.current() != Some(id) || c.attaching > 0 || !c.editor.draft.attachments.is_empty() || !c.editor.preedit.text.is_empty() || args.contains(['\0', '\u{1e}', '\u{1f}']) {
+            self.error(l.t(L::SlashDenied));
+            return;
+        }
+        let args = args.trim();
+        match name {
+            "exit" | "quit" => {
+                if !args.is_empty() {
+                    self.error(l.t(L::SlashDenied));
+                    return;
+                }
+                if let Some(tab) = self.active() {
+                    self.set_utility_draft(id, "");
+                    self.run(Action::Close(tab), Rect::default(), cx)
+                }
+                return;
+            }
+            "fork" | "branch" | "bg" | "background" | "stop" | "restart" | "update" => return self.run_fork_command(id, if name == "update" { "restart" } else { name }, args),
+            _ => {}
+        }
+        let profile = profile(self, c);
+        let root = c.meta.root.clone();
+        let environment = self.utilities.environments.get(&id).filter(|(r, p, _)| r == &root && p == &profile).map(|(_, _, s)| s.clone()).unwrap_or_default();
+        if name == "cloud" && environment.is_empty() && self.utilities.environments.contains_key(&id) {
+            self.error(if l.0 { "Профиль или проект изменился. Выберите среду заново через /cloud-environment." } else { "Profile or project changed. Select the environment again with /cloud-environment." });
+            return;
+        }
+        let input = args.is_empty() && matches!(name, "cloud" | "cloud-environment" | "bug" | "feedback" | "share");
+        let operation = match name {
+            "daemon" => Utility::Daemon(if args.is_empty() { "version".to_owned() } else { args.to_owned() }),
+            "cloud" | "cloud-environment" => Utility::Cloud { environment, prompt: args.to_owned() },
+            "logout" if args.is_empty() => Utility::Logout(provider),
+            "logout" => {
+                self.error(l.t(L::SlashDenied));
+                return;
+            }
+            "worktree" => Utility::Worktree(if args.is_empty() { format!("syntra-{}", SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis()) } else { args.to_owned() }),
+            "feedback" | "share" | "bug" => Utility::Report { provider, description: args.into() },
+            "prompts:<name>" => Utility::Prompt(word.split_once(':').map_or("", |(_, n)| if n == "<name>" { "" } else { n }).to_owned()),
+            _ if provider == ProviderKind::Claude => return self.run_claude_extra(id, name, args, cx),
+            _ => return self.run_codex_extra(id, name, args, cx),
+        };
+        if let Some(index) = self.utilities.results.iter().position(|d| d.id == id && d.title == title && d.same_source(self)) {
+            if let Some(d) = self.utilities.results.remove(index) {
+                self.show(Panel::Utility(d), Rect::default());
+                return;
+            }
+        }
+        let dialog = Arc::new(Dialog { title, id, root, profile, provider, operation, input, revision: c.editor.draft.revision, args: args.into(), output: None });
+        if matches!(dialog.operation, Utility::Prompt(_)) || matches!(&dialog.operation,Utility::Daemon(a) if a=="version") {
+            self.start_utility(dialog)
+        } else {
+            self.show(Panel::Utility(dialog), Rect::default())
+        }
+    }
+
+    pub(super) fn utility_rows(&self, d: &Dialog, p: &Popup) -> Vec<Item> {
+        let l = self.lang();
+        let say = |en: &'static str, ru: &'static str| if l.0 { ru } else { en };
+        let mut rows = vec![Item::new(format!("{} · {}", d.provider.label(), l.target(&d.root.target)), Action::Disabled)];
+        if let Some(text) = &d.output {
+            if !d.same_source(self) && !matches!(d.operation, Utility::Logout(_)) {
+                return vec![Item::new(l.t(L::SlashExpired), Action::Dismiss)];
+            }
+            if matches!(d.operation, Utility::Prompt(_)) {
+                if text.is_empty() {
+                    rows.push(Item::new(l.t(L::Empty), Action::Disabled))
+                }
+                for name in text.lines().take(128) {
+                    rows.push(Item::new(format!("/prompts:{name}"), Action::SelectPrompt(p.field, name.into())))
+                }
+                rows.push(Item::new(l.t(L::Cancel), Action::Dismiss));
+                return rows;
+            }
+            rows.push(Item::new(say("Done", "Готово"), Action::Dismiss));
+            if !text.is_empty() {
+                rows.push(Item::new(l.t(L::Copy), Action::CopyCommand(text.to_string())));
+                lines(&mut rows, text);
+            }
+            return rows;
+        }
+        let (detail, action) = match &d.operation {
+            Utility::Logout(_) => (say("Sign out for all chats of this provider on this host. Idle sessions will disconnect.", "Выйти из аккаунта во всех чатах провайдера в этой среде. Свободные подключения закроются."), say("Sign out", "Выйти из аккаунта")),
+            Utility::Report { .. } => (
+                say("Save a Markdown report in your home folder. Only the description, version, OS and provider are included. Nothing is uploaded.", "Сохранить Markdown в домашнюю папку. Только описание, версия, ОС и провайдер. Отправки по сети нет."),
+                say("Save report", "Сохранить отчёт"),
+            ),
+            Utility::Cloud { environment, .. } => {
+                rows.push(Item::new(format!("{} · {}", say("Environment", "Среда"), if environment.is_empty() { "default" } else { environment }), Action::Disabled));
+                if d.title == L::UtilityEnvironment {
+                    (say("Saved environment ID for this tab, or default to reset.", "ID сохранённой среды для этой вкладки или default для сброса."), say("Set environment", "Выбрать среду"))
+                } else {
+                    (
+                        say("Send this task to Codex Cloud in a separate session. Cloud permissions apply. It can change files and consume quota.", "Отправить задачу в отдельный сеанс Codex Cloud с правами облачной среды. Возможны изменения файлов и расход лимита."),
+                        say("Run in cloud", "Запустить в облаке"),
+                    )
+                }
+            }
+            Utility::Daemon(_) => (say("Change the local Codex daemon. Stopping or restarting it can interrupt other clients.", "Изменить состояние службы Codex. Остановка и перезапуск могут прервать работу других клиентов."), say("Apply", "Применить")),
+            Utility::Worktree(name) => {
+                rows.push(Item::new(d.root.path.as_ref(), Action::Disabled));
+                rows.push(Item::new(format!("…-{name}"), Action::Disabled));
+                (
+                    say("Create a sibling Git worktree at HEAD (detached) and register it in this project. Checkout can run repository hooks.", "Создать соседнюю рабочую папку Git на HEAD без ветки и добавить в проект. Возможен запуск хуков Git."),
+                    say("Create worktree", "Создать рабочее дерево"),
+                )
+            }
+            Utility::Prompt(_) => return rows,
+        };
+        lines(&mut rows, detail);
+        if !d.input && !d.args.is_empty() {
+            rows.push(Item::new(d.args.chars().take(200).collect::<String>(), Action::Disabled).help(d.args.chars().take(1024).collect::<String>()));
+        }
+        rows.push(Item::new(l.t(L::Cancel), Action::Dismiss));
+        rows.push(Item::new(action, Action::RunUtility(p.field)));
+        rows
+    }
+
+    pub(super) fn run_utility(&mut self, key: u64) {
+        let Some(p) = self.popup.as_ref().filter(|p| p.field == key) else { return };
+        let Panel::Utility(d) = &p.kind else { return };
+        if d.output.is_some() {
+            return;
+        }
+        let mut d = d.clone();
+        if d.input {
+            let value = p.editor.draft.text.trim();
+            if value.is_empty() {
+                self.error(self.lang().t(L::SlashDenied));
+                return;
+            }
+            let edit = Arc::make_mut(&mut d);
+            edit.args = value.into();
+            match &mut edit.operation {
+                Utility::Report { description, .. } => *description = value.into(),
+                Utility::Cloud { prompt, .. } => *prompt = value.into(),
+                _ => return,
+            }
+        }
+        self.start_utility(d);
+    }
+    fn start_utility(&mut self, d: Arc<Dialog>) {
+        let l = self.lang();
+        if self.current() != Some(d.id) || !d.unchanged(self) {
+            self.error(l.t(L::SlashExpired));
+            return;
+        }
+        if self.utilities.pending.len() >= 8 || self.utilities.pending.values().any(|q| q.id == d.id || q.provider == d.provider && q.root.target == d.root.target && (matches!(q.operation, Utility::Logout(_)) || matches!(d.operation, Utility::Logout(_)))) {
+            self.error(if l.0 { "Дождитесь завершения команды." } else { "Wait for the running command." });
+            return;
+        }
+        let valid = |s: &str| !s.is_empty() && s.len() <= 128 && !s.starts_with(['.', '-']) && !s.ends_with('.') && s.chars().all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_'));
+        let allowed = match &d.operation {
+            Utility::Daemon(a) => matches!(a.as_str(), "version" | "start" | "stop" | "restart"),
+            Utility::Report { description, .. } => !description.is_empty() && description.len() <= 8192,
+            Utility::Cloud { prompt, .. } if d.title == L::UtilityEnvironment => valid(prompt),
+            Utility::Cloud { prompt, .. } => !prompt.is_empty() && prompt.len() <= 16384,
+            Utility::Logout(_) => !self.chats.values().any(|c| c.meta.provider == d.provider && c.meta.root.target == d.root.target && (c.status.turn.is_some() || c.pending.is_some() || !c.outbox.state.items.is_empty() || c.workers.active() != Default::default())),
+            Utility::Worktree(name) => !d.root.path.is_empty() && valid(name) && self.folders.len() < 64,
+            Utility::Prompt(name) => name.is_empty() || valid(name),
+        };
+        if !allowed {
+            self.error(if l.0 { "Проверьте аргументы команды, папку проекта и активные задачи." } else { "Check command arguments, project folder and running tasks." });
+            return;
+        }
+        self.popup = None;
+        if d.title == L::UtilityEnvironment {
+            self.utilities.environments.retain(|id, _| self.chats.contains_key(id));
+            if d.args == "default" {
+                self.utilities.environments.remove(&d.id);
+            } else {
+                self.utilities.environments.insert(d.id, (d.root.clone(), d.profile, d.args.clone()));
+            }
+            self.set_utility_draft(d.id, "");
+            self.error(format!("Codex Cloud · {}", d.args));
+            return;
+        }
+        let request = token();
+        self.effects.push(Effect::Utility { request, root: d.root.clone(), provider: d.provider, profile: d.profile, operation: d.operation.clone() });
+        self.utilities.pending.insert(request, d);
+        self.error(if l.0 { "Команда выполняется…" } else { "Running command…" });
+    }
+    pub(super) fn utility_result(&mut self, request: u64, result: Option<Arc<str>>) {
+        let Some(mut d) = self.utilities.pending.remove(&request) else { return };
+        let l = self.lang();
+        let Some(text) = result else {
+            self.error(if l.0 { "Нет подтверждения выполнения. Проверьте состояние перед повтором." } else { "Completion not confirmed. Check the result before retrying." });
+            return;
+        };
+        let logout = matches!(d.operation, Utility::Logout(_));
+        if !logout && !d.same_source(self) {
+            self.error(l.t(L::SlashExpired));
+            return;
+        }
+        if matches!(&d.operation,Utility::Prompt(n) if !n.is_empty()) {
+            let Some(prompt) = prompts::expand(&text, &d.args).filter(|_| d.unchanged(self)) else {
+                self.error(if l.0 { "Проверьте параметры шаблона и исходный черновик." } else { "Check template arguments and the original draft." });
+                return;
+            };
+            self.set_utility_draft(d.id, &prompt);
+            self.toast = None;
+            return;
+        }
+        if !matches!(d.operation, Utility::Prompt(_)) && d.unchanged(self) {
+            self.set_utility_draft(d.id, "")
+        }
+        if matches!(d.operation, Utility::Worktree(_)) && !text.is_empty() {
+            if let Some(c) = self.chats.get(&d.id) {
+                let project = Some(c.meta.project);
+                let root = TargetPath { target: d.root.target.clone(), path: text.to_string().into() };
+                self.effects.push(Effect::AddWorkspace { project, target: root.target.clone(), path: root.path.to_string() });
+                self.folders.push_back(PendingFolder { project, session: None, root, deadline: Instant::now() + Duration::from_secs(30) });
+            }
+        }
+        if text.is_empty() && !matches!(d.operation, Utility::Prompt(_)) {
+            self.error(if l.0 { "Команда выполнена" } else { "Command completed" });
+            return;
+        }
+        let edit = Arc::make_mut(&mut d);
+        edit.output = Some(text);
+        edit.input = false;
+        self.toast = None;
+        if self.current() == Some(d.id) && self.popup.is_none() {
+            self.show(Panel::Utility(d), Rect::default())
+        } else {
+            if self.utilities.results.len() >= 16 {
+                self.utilities.results.pop_front();
+            }
+            self.utilities.results.push_back(d);
+            self.error(if l.0 { "Результат готов. Повторно откройте команду для просмотра." } else { "Result ready. Reopen the command to view it." });
+        }
+    }
+}

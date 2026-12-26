@@ -26,6 +26,7 @@ fn commands_are_typed_and_mutations_are_confirmed() {
         ("/goal pause", "paused"),
         ("/goal resume", "active"),
         ("/goal clear", "Goal cleared"),
+        ("/feedback --send fixture only", "Feedback sent"),
         ("/review", "Review started"),
     ] {
         s.say(0, command);
@@ -46,14 +47,10 @@ fn commands_are_typed_and_mutations_are_confirmed() {
     }
     s.answer("Review complete");
     assert_eq!(count(&s.tree(), Role::Text, "Review complete"), 1);
-    for command in ["/prompts:builder \"два слова\"", "/fork"] {
-        s.say(0, command);
-        s.node(Role::MenuItem, "Copy command");
-        s.shot("codex-handoff");
-        s.key(Key::Escape, Mods::NONE);
-        assert_eq!(s.node(Role::Edit, "Write").value.as_deref(), Some(command));
-        s.ctrl('a');
-        s.key(Key::Backspace, Mods::NONE);
-    }
+    s.say(0, "/fork");
+    s.wait("forked Codex conversation", |t| nodes(t, Role::Tab).len() == 2 && count(t, Role::Text, "Review complete") == 1);
+    s.say(0, "text forked answer");
+    s.answer("forked answer");
+    s.shot("codex-fork");
     s.close();
 }

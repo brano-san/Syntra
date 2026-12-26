@@ -141,7 +141,9 @@ impl App {
         }
         let l = self.lang();
         let lower = word.to_lowercase();
-        let command = slash::choices(chat, self.layout.focused(), l, &lower).into_iter().find(|c| c.name().eq_ignore_ascii_case(word) || matches!(c,slash::Command::Local(_,_,Action::Open(Panel::Commands(_,Listing::External(e)))) if e.matches(word)));
+        let command = slash::choices(chat, self.layout.focused(), l, &lower)
+            .into_iter()
+            .find(|c| c.name().eq_ignore_ascii_case(word) || (c.name() == "prompts:<name>" && word.starts_with("prompts:")) || matches!(c,slash::Command::Local(_,_,Action::Open(Panel::Commands(_,Listing::External(e)))) if e.matches(word)));
         if !self.settings.enabled(chat.meta.provider) {
             self.manage_providers();
             return true;
@@ -161,16 +163,22 @@ impl App {
                 return true;
             }
         }
-        let Some(slash::Command::Local(_, _, action)) = command else {
+        let Some(slash::Command::Local(registered, _, action)) = command else {
             self.error(l.t(L::SlashDenied));
             return true;
         };
         if let Action::Open(Panel::Commands(_, Listing::External(_))) = action {
-            if lower == "stop" && chat.status.turn.is_some() {
-                self.error(l.t(L::SlashDenied));
-                return true;
-            }
             self.run(action, Rect::default(), cx);
+            return true;
+        }
+        if chat.meta.provider == ProviderKind::Codex && registered == "feedback" && args.trim_start().starts_with("--send") {
+            let args = args.to_owned();
+            self.open_codex(id, registered, &args);
+            return true;
+        }
+        if super::utility::label(chat.meta.provider, registered).is_some() {
+            let (word, args) = (word.to_owned(), args.to_owned());
+            self.dispatch_extra(id, registered, &word, &args, cx);
             return true;
         }
         if let Action::Side(_, _) = action {
@@ -373,7 +381,11 @@ impl App {
                     let Some(cmd) = p.commands.get(p.selected) else { return true };
                     if !repeat {
                         if let Some(c) = self.chats.get_mut(&p.session) {
-                            c.editor.complete(0, &format!("{} ", cmd.trigger()));
+                            if cmd.name() == "prompts:<name>" {
+                                c.editor.complete(0, "/prompts:")
+                            } else {
+                                c.editor.complete(0, &format!("{} ", cmd.trigger()))
+                            }
                         }
                     }
                     self.suggestions = None;
@@ -420,7 +432,11 @@ impl App {
                 self.error(l.t(L::SlashExpired));
                 return;
             }
-            if command.name().starts_with('$') {
+            if command.name() == "prompts:<name>" && p.query.starts_with("prompts:") && p.query.len() > 8 {
+                self.dispatch_slash(p.session, cx);
+            } else if command.name() == "prompts:<name>" {
+                chat.editor.complete(0, "/prompts:");
+            } else if command.name().starts_with('$') {
                 chat.editor.complete(0, &format!("{} ", command.trigger()));
             } else {
                 chat.editor.complete(0, &command.trigger());

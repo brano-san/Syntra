@@ -88,6 +88,7 @@ enum Control {
     Effort(Option<String>),
     Mode(PermissionMode),
     Usage(i64),
+    Remote(u64),
     Interrupt(NativeId),
     Stop(WorkerRun),
 }
@@ -121,6 +122,7 @@ pub struct ClaudeAdapter {
     account_tag: Option<u64>,
     plan: Option<String>,
     quota_read: bool,
+    remote_available: bool,
     requests: HashMap<String, Control>,
     serial: u64,
     pending: Option<Pending>,
@@ -183,6 +185,7 @@ impl ClaudeAdapter {
             account_tag: None,
             plan: None,
             quota_read: false,
+            remote_available: false,
             requests: HashMap::new(),
             serial: 0,
             pending: None,
@@ -467,6 +470,13 @@ impl Adapter for ClaudeAdapter {
                     self.control(out, Control::Interrupt(turn), json!({"subtype":"interrupt"}))
                 }
             }
+            AgentCommand::ClaudeRemote { request, enabled, .. } => {
+                if !self.initialized || self.asks_only || self.signed_out || !self.remote_available || self.requests.values().any(|r| matches!(r, Control::Remote(_))) || enabled && (self.busy() || !self.approvals.is_empty()) {
+                    self.emit(out, AgentEvent::CommandResult { request, rows: None });
+                } else {
+                    self.control(out, Control::Remote(request), json!({"subtype":"remote_control","enabled":enabled}));
+                }
+            }
             AgentCommand::Codex { .. } => self.reject(out, None, RejectReason::Unsupported, None),
             AgentCommand::Compact => {
                 if !self.supports_slash("compact") {
@@ -488,7 +498,7 @@ impl Adapter for ClaudeAdapter {
         if self.closed || !self.initialized || self.signed_out || self.requests.values().any(|r| matches!(r, Control::Usage(_))) {
             return;
         }
-        self.control(out, Control::Usage(now), json!({"subtype":"get_usage"}))
+        self.control(out, Control::Usage(now), json!({"subtype":"get_usage","skip_behaviors":true}))
     }
 
     fn line(&mut self, now: i64, line: &[u8], out: &mut Outbox) {

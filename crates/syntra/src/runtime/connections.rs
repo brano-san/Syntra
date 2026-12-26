@@ -77,6 +77,8 @@ impl Engine {
         }
         if let Some(external) = &meta.external_id {
             open = Open::Resume(external.clone());
+        } else if let Some(source) = &meta.history.forked_from {
+            open = Open::Fork { source: source.clone() };
         }
         let scope = QuotaScope { provider: meta.provider, target: meta.root.target.clone() };
         let key = match &open {
@@ -271,6 +273,9 @@ impl Engine {
         let Some(p) = self.processes.get_mut(&conn) else { return };
         p.launched = true;
         let mut launch = p.adapter.launch();
+        if p.scope.provider == ProviderKind::Claude && p.probe_until.is_none() && p.members.iter().any(|id| self.sessions.get(id).is_some_and(|s| s.enforce_sandbox)) {
+            launch.args.extend(["--settings".into(), r#"{"sandbox":{"enabled":true,"autoAllowBashIfSandboxed":false,"allowUnsandboxedCommands":false,"failIfUnavailable":true}}"#.into()]);
+        }
         if p.probe_until.is_some() {
             launch.cwd.clear();
             if p.scope.provider == ProviderKind::Claude {

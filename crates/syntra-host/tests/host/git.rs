@@ -37,6 +37,21 @@ impl Probe {
 }
 
 #[test]
+fn worktree_is_an_independent_checkout_and_rejects_reuse() {
+    let sandbox = Temp::new("worktree");
+    let root = sandbox.0.join("work space");
+    fs::create_dir_all(&root).unwrap();
+    git(&root, &["init", "--quiet"]);
+    git(&root, &["commit", "--allow-empty", "-m", "fixture"]);
+    let (host, rx) = start(false);
+    let add = |name: &str| reply(&rx, host.request(Request::Utility { cwd: root.to_str().unwrap().into(), operation: syntra_core::command::Utility::Worktree(name.into()) }));
+    let Reply::Text { text, .. } = add("test").unwrap() else { panic!() };
+    assert!(Path::new(text.as_ref()).join(".git").is_file());
+    assert!(add("test").is_err());
+    assert!(add("../test").is_err());
+}
+
+#[test]
 fn git_counts_follow_worktree_and_do_not_mutate_index() {
     let sandbox = Temp::new("watch");
     let root = &sandbox.0;

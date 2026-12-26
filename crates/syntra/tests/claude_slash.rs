@@ -4,12 +4,37 @@ use stage::*;
 use syntra_gfx::a11y::Role;
 use syntra_gfx::input::{Key, Mods};
 
+fn panel_shot(s: &mut Stage, name: &str) {
+    if std::env::var_os("SYNTRA_SHOTS").is_some() {
+        let start = std::time::Instant::now();
+        s.wait("panel animation", |_| start.elapsed() >= std::time::Duration::from_millis(220));
+        s.shot(name);
+    }
+}
+
 #[test]
 fn confirmed_claude_commands_follow_the_live_catalogue() {
     let shop = Workshop::new();
     let mut s = shop.start(false, 1280, 720, 1.);
     s.say(0, "text ready");
     s.answer("ready");
+    s.say(0, "/rc");
+    s.node(Role::MenuItem, "Enable for this session");
+    panel_shot(&mut s, "claude-remote");
+    s.click(Role::MenuItem, "Enable for this session");
+    s.node(Role::Dialog, "Change Remote Control?");
+    s.shot("claude-remote-confirm");
+    s.click(Role::Button, "Enable");
+    s.wait_text("Claude confirmed enabling");
+    s.click(Role::MenuItem, "Disable for this session");
+    s.click(Role::Button, "Disable");
+    s.wait_text("Claude confirmed disabling");
+    s.key(Key::Escape, Mods::NONE);
+    s.say(0, "/rate-limit-options");
+    s.wait_text("After a reset");
+    panel_shot(&mut s, "claude-limits");
+    s.key(Key::Escape, Mods::NONE);
+    assert!(s.desk.urls.is_empty() && s.desk.clipboard.is_none());
     s.text("/orchard:");
     s.node(Role::ListItem, "/orchard:check");
     s.key(Key::Tab, Mods::NONE);

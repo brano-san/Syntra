@@ -94,6 +94,8 @@ impl Claude {
     fn initialize(&self, request: &Value) -> io::Result<()> {
         let mut init = self.templates["init"].clone();
         init["current_permission_mode"] = json!(self.mode);
+        init["remote_control_available"] = json!(true);
+        init["remote_control_auto_enable"] = json!(false);
         init["pid"] = json!(std::process::id());
         init["models"] = json!([{"value":self.model,"resolvedModel":self.model,"displayName":self.model,"description":"Lab","supportsEffort":true,"supportedEffortLevels":["low","medium","high"],"supportsAdaptiveThinking":true,"supportsFastMode":false,"supportsAutoMode":true,"supportsThinkingOff":true}]);
         send(json!({"type":"control_response","response":{"subtype":"success","request_id":request,"response":init,"pending_permission_requests":[],"pending_user_dialog_requests":[]}}))
@@ -477,6 +479,7 @@ impl Claude {
         let response = match p["subtype"].as_str().unwrap_or_default() {
             "initialize" => return self.initialize(request),
             "get_usage" => self.usage(),
+            "remote_control" if p["enabled"].is_boolean() => json!({}),
             "set_model" => {
                 self.model = p["model"].as_str().unwrap_or("default").into();
                 json!({"model":self.model})

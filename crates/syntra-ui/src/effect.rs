@@ -16,6 +16,10 @@ use crate::model::{Draft, HostStatus, Leaf, Project, ProviderSetup, SessionEdit,
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
+    Utility { request: u64, root: TargetPath, provider: ProviderKind, profile: syntra_core::quota::QuotaProfile, operation: syntra_core::command::Utility },
+    ForkSession(Box<ForkRequest>),
+    SandboxClaude { session: SessionId, connection: ConnectionId, enforce: bool },
+    RestartClaude { session: SessionId, connection: ConnectionId },
     SideAsk { codex: Option<NativeId>, session: SessionId, parent: ConnectionId, request: u64, prompt: Arc<str>, profile: syntra_core::quota::QuotaProfile },
     SideCancel { session: SessionId, request: u64 },
     BrowseImport { request: u64, provider: ProviderKind, target: Target },
@@ -67,6 +71,18 @@ pub enum Effect {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct ForkRequest {
+    pub parent: SessionId,
+    pub source: NativeId,
+    pub connection: Option<ConnectionId>,
+    pub revision: u64,
+    pub settings: ProviderSettings,
+    pub name: String,
+    pub prompt: String,
+    pub background: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct Submission {
     pub session: SessionId,
     pub message: NativeId,
@@ -88,6 +104,8 @@ pub enum OpenAction {
 
 #[derive(Clone, Debug)]
 pub enum Update {
+    Utility { request: u64, result: Option<Arc<str>>, logout: Option<syntra_core::quota::QuotaScope> },
+    Forked { parent: SessionId, revision: u64, created: Option<Box<StoredSession>>, background: bool, prompt: Option<Box<Submission>> },
     SideReply { session: SessionId, request: u64, text: String, done: bool, failed: bool },
     ImportListing { request: u64, listing: syntra_core::history::Listing },
     ImportFailed { request: u64, message: String },

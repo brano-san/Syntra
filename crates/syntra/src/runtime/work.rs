@@ -32,6 +32,7 @@ enum Key {
     Copy,
     History,
     Import(u64, ProviderKind),
+    Utility(u64),
     FileSuggestions(u64),
     Find(SessionId),
     Icon(ProjectId),
@@ -52,6 +53,7 @@ impl Key {
             Effect::SearchHistory { .. } => Key::History,
             Effect::BrowseImport { request, provider, .. } => Key::Import(*request, *provider),
             Effect::ImportOne { request, entry, .. } => Key::Import(*request, entry.provider),
+            Effect::Utility { request, .. } => Key::Utility(*request),
             Effect::FileSuggestions { request, .. } => Key::FileSuggestions(*request),
             Effect::FindInSession { session, .. } => Key::Find(*session),
             Effect::GalleryIndex { request, .. } => Key::GalleryIndex(*request),
@@ -208,6 +210,10 @@ impl Engine {
                 self.emit(Update::ImportFailed { request, message: message.into() });
                 return;
             }
+            Key::Utility(request) => {
+                self.emit(Update::Utility { request, result: None, logout: None });
+                return;
+            }
             Key::FileSuggestions(request) => {
                 self.emit(Update::FileSuggestions { request, paths: None, truncated: false });
                 return;
@@ -229,6 +235,14 @@ impl Engine {
         let key = Key::of(&effect);
         if self.closing.is_some() {
             return;
+        }
+        if let Effect::Utility { root, provider, profile, operation, .. } = &effect {
+            let scope = QuotaScope { provider: *provider, target: root.target.clone() };
+            let logout = matches!(operation, syntra_core::command::Utility::Logout(_));
+            if !self.settings.enabled(*provider) || operation.account_bound() && *profile != self.quota.profile(&scope) || logout && self.sessions.values().any(|s| s.meta.provider == *provider && s.meta.root.target == root.target && s.state.status().turn.is_some()) {
+                self.work_failed(key, Error::Busy);
+                return;
+            }
         }
         if matches!(effect, Effect::FileSuggestions { refresh: true, .. }) {
             self.pool.deferred.retain(|(_, waiting, _)| !matches!(waiting, Effect::FileSuggestions { .. }));
@@ -259,7 +273,7 @@ impl Engine {
             Effect::CheckAttachments { target, .. } => Some(target),
             Effect::BrowseImport { target, .. } => Some(target),
             Effect::ImportOne { entry, .. } => Some(&entry.file.target),
-            Effect::FileSuggestions { root, .. } => Some(&root.target),
+            Effect::Utility { root, .. } | Effect::FileSuggestions { root, .. } => Some(&root.target),
             Effect::StorePastedImage { .. } | Effect::AttachFiles { .. } => root.as_ref().map(|root| &root.target),
             Effect::OpenResource { target, .. } | Effect::ResolveLink { target, .. } => Some(target),
             Effect::DecodeImage { target, source: ImageSource::Path(_), .. } => Some(target),
@@ -323,13 +337,21 @@ impl Engine {
                     self.write(Write::Icon { project, original });
                 }
                 if let Some(update) = update {
+                    if let Update::Utility { logout: Some(scope), .. } = &update {
+                        let ids = self.processes.iter().filter_map(|(id, p)| (&p.scope == scope).then_some(*id)).collect::<Vec<_>>();
+                        for id in ids {
+                            self.sign_out(id);
+                            self.stop(id, DisconnectReason::SignedOut, String::new())
+                        }
+                        self.setup(scope.target.clone());
+                    }
                     if matches!(&update,Update::Attached{session,..} if !self.sessions.contains_key(session)&&!self.saved.contains_key(session)) {
                         return;
                     }
                     self.emit(update);
                 }
             }
-            Err(Error::Cancelled) if !matches!(key, Key::FileSuggestions(_)) => {}
+            Err(Error::Cancelled) if !matches!(key, Key::FileSuggestions(_) | Key::Utility(_)) => {}
             Err(e) => self.work_failed(key, e),
         }
     }
@@ -584,6 +606,14 @@ impl Job {
                 Update::Copied { request, text: text.into() }
             }
             Effect::ResolveLink { request, target, base, link } => Update::Link { request, link: resolve(port, &target, base, link, c)? },
+            Effect::Utility { request, root, operation, .. } => {
+                let logout = if let syntra_core::command::Utility::Logout(provider) = &operation { Some(QuotaScope { provider: *provider, target: root.target.clone() }) } else { None };
+                let Reply::Text { text, truncated: false } = port.request(&root.target, Request::Utility { cwd: root.path.to_string(), operation }, c)? else { return Err(Error::InvalidData) };
+                if text.len() > 65536 {
+                    return Err(Error::TooLarge);
+                }
+                Update::Utility { request, result: Some(text), logout }
+            }
             Effect::FileSuggestions { request, root, query, refresh } => files::suggest(request, root, query, refresh, |target, search| port.request(target, search, c))?,
             Effect::OpenUrl { url: link } => {
                 if !url(&link) {

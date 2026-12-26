@@ -9,19 +9,21 @@ pub(super) struct Query {
     op: Op,
     epoch: u64,
     cleared: bool,
+    daybreak: Option<bool>,
 }
 
 impl CodexAdapter {
     pub(super) fn slash(&mut self, session: SessionId, thread: NativeId, input: (u64, Op, String), busy: bool, out: &mut Outbox) {
         let (request, op, args) = input;
-        let q = Query { session, thread: thread.clone(), request, op, epoch: self.owner_epoch, cleared: op == Op::Goal && args == "clear" };
-        if self.account.signed_out
+        let q = Query { session, thread: thread.clone(), request, op, epoch: self.owner_epoch, cleared: op == Op::Goal && args == "clear", daybreak: (op == Op::Daybreak && !args.is_empty()).then_some(args == "on") };
+        if op == Op::Feedback && !args.strip_prefix("--send ").is_some_and(|s| !s.trim().is_empty())
+            || self.account.signed_out
             || self.account.stale
             || args.len() > 4096
             || crate::credential(&args)
             || self.pending.values().any(|p| matches!(p,Pending::Slash(old) if old.session==session))
             || (busy && (op == Op::Review || !args.is_empty()))
-            || (!args.is_empty() && !matches!(op, Op::Review | Op::Goal))
+            || (!args.is_empty() && !matches!(op, Op::Review | Op::Goal | Op::Feedback) && !(op == Op::Daybreak && matches!(args.as_str(), "on" | "off")))
         {
             q.finish(self, &Value::Null, out);
             return;
@@ -29,6 +31,9 @@ impl CodexAdapter {
         let cwd = self.sessions.get(&session).map(|s| s.spec.cwd.path.to_string());
         let target = json!({"threadId":thread});
         let (method, params) = match op {
+            Op::Feedback => ("feedback/upload", json!({"classification":"other","reason":args.trim_start_matches("--send ").trim(),"includeLogs":false})),
+            Op::Daybreak if args.is_empty() => ("thread/read", json!({"threadId": thread,"includeTurns":false})),
+            Op::Daybreak => ("thread/metadata/update", json!({"threadId":thread,"daybreakEnabled":q.daybreak})),
             Op::Goal if args.is_empty() => ("thread/goal/get", target),
             Op::Goal if q.cleared => ("thread/goal/clear", json!({"threadId":thread,"origin":"user"})),
             Op::Goal => {
@@ -84,6 +89,26 @@ impl Query {
             }
         };
         match self.op {
+            Op::Feedback => {
+                if string(v, "threadId")?.is_empty() {
+                    return None;
+                }
+                push(phrase!("Feedback sent", "Отзыв отправлен"));
+            }
+            Op::Daybreak => {
+                let t = &v["thread"];
+                if t["id"] != self.thread.as_str() || self.daybreak.is_some_and(|expected| t["daybreakEnabled"] != expected) {
+                    return None;
+                }
+                push(match t.get("daybreakEnabled")? {
+                    Value::Bool(true) => phrase!("Daybreak preference · on", "Настройка Daybreak · включена"),
+                    Value::Bool(false) => phrase!("Daybreak preference · off", "Настройка Daybreak · выключена"),
+                    Value::Null => phrase!("Daybreak preference · default", "Настройка Daybreak · по умолчанию"),
+                    _ => return None,
+                });
+                push("/daybreak on · /daybreak off");
+                push(phrase!("This preference does not grant access or change the turn policy.", "Настройка не меняет права или режим запроса."));
+            }
             Op::Goal if self.cleared => {
                 if v["cleared"] != true {
                     return None;

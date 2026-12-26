@@ -173,6 +173,7 @@ impl Writer {
             Write::Submit { batch, draft_revision } => (Some(self.store.submit(batch, draft_revision)?), After::Nothing),
             Write::BindExternal { session, external, facts } => (Some(self.store.bind_external(session, external, facts)?), After::Nothing),
             Write::Facts { target, facts } => (Some(self.store.contact(target, facts)?), After::Nothing),
+            Write::Fork { parent, session, .. } => (Some(self.store.fork_session(parent, session.meta, session.blocks, session.draft)?), After::Nothing),
             Write::Create(meta) => (Some(self.store.create_session(meta)?), After::Nothing),
             Write::Save(effect) => self.save(effect)?,
             Write::Icon { project, original } => self.icon(project, original)?,

@@ -96,6 +96,25 @@ fn metadata(db: &Connection, id: SessionId) -> Result<SessionMeta> {
     revision(db, id)?;
     from_record(&db.prepare_cached("SELECT meta FROM sessions WHERE id=?")?.query_row([id.0], |r| r.get::<_, Vec<u8>>(0))?)
 }
+pub fn fork(db: &Connection, parent: SessionId, child: SessionMeta) -> Result<()> {
+    let source = metadata(db, parent)?;
+    if source.external_id.is_none()
+        || source.external_id != child.history.forked_from
+        || child.external_id.is_some()
+        || source.root != child.root
+        || source.project != child.project
+        || source.workspace != child.workspace
+        || source.provider != child.provider
+        || source.history.account != child.history.account
+        || source.history.issue.is_some()
+        || source.facts != child.facts
+        || source.settings != child.settings
+        || source.archived
+    {
+        return Err(Error::InvalidPatch);
+    }
+    create(db, child)
+}
 pub fn bind(db: &Connection, id: SessionId, external: NativeId, facts: Option<TargetFacts>) -> Result<()> {
     let mut m = metadata(db, id)?;
     if m.external_id.as_ref().is_some_and(|key| key != &external) {
@@ -238,7 +257,7 @@ pub fn snapshot(db: &Connection) -> Result<Snapshot> {
 
 pub fn history(db: &Connection, meta: SessionMeta, expected: Option<NativeId>) -> Result<()> {
     let mut m = metadata(db, meta.id)?;
-    if m.external_id != expected || m.provider != meta.provider || meta.root != m.root || m.history.source != meta.history.source {
+    if m.external_id != expected || m.provider != meta.provider || meta.root != m.root || m.history.forked_from != meta.history.forked_from || m.history.source != meta.history.source {
         return Err(Error::AlreadyBound);
     }
     if let Some(facts) = meta.facts {

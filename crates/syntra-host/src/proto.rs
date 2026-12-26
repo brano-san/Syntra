@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 pub const MAGIC: [u8; 4] = *b"SYNT";
 pub const OLDEST_VERSION: u16 = 1;
-pub const NEWEST_VERSION: u16 = 2;
+pub const NEWEST_VERSION: u16 = 3;
 pub const MAX_FRAME: usize = 1 << 20;
 pub const MAX_CHUNK: usize = 64 << 10;
 pub const STDOUT_WINDOW: u32 = 960 << 10;
@@ -95,6 +95,7 @@ pub enum Request {
     GitDiff { path: String, file: Option<String>, limit: u32 },
     FileSuggestions { root: String, query: String, refresh: bool },
     GitChanges { paths: Vec<(String, Option<u64>)>, include_untracked: bool },
+    Utility { cwd: String, operation: syntra_core::command::Utility },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

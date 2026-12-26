@@ -130,7 +130,11 @@ fn replay(fixture: &str, size: usize, repeat: usize) -> Replay {
                         _ => panic!(),
                     }
                     if let Some(line) = out.lines.first() {
-                        assert_eq!(parsed(line)["request"], *request);
+                        let mut expected = request.clone();
+                        if expected["subtype"] == "get_usage" {
+                            expected["skip_behaviors"] = json!(true);
+                        }
+                        assert_eq!(parsed(line)["request"], expected);
                         assert_eq!(line.urgent, matches!(string(request, "subtype"), "stop_task" | "interrupt"));
                         requests.insert(string(&v, "request_id").into(), string(&parsed(line), "request_id").into());
                     } else {

@@ -266,8 +266,8 @@ impl Hosts {
         }
     }
 
-    fn wait(handle: &HostHandle, id: RequestId, reply: &Receiver<Outcome>, cancel: &Cancellation) -> Result<Reply> {
-        let deadline = Instant::now() + REPLY_WAIT;
+    fn wait(handle: &HostHandle, id: RequestId, reply: &Receiver<Outcome>, cancel: &Cancellation, timeout: Duration) -> Result<Reply> {
+        let deadline = Instant::now() + timeout;
         loop {
             match reply.recv_timeout(POLL) {
                 Ok(outcome) => return outcome.map_err(Error::Host),
@@ -293,15 +293,16 @@ impl Hosts {
     pub fn request(&self, target: &Target, request: Request, cancel: &Cancellation) -> Result<Reply> {
         cancel.check()?;
         let (handle, requests) = self.reach(target)?;
+        let timeout = if matches!(request, Request::Utility { operation: syntra_core::command::Utility::Cloud { .. }, .. }) { Duration::from_secs(610) } else { REPLY_WAIT };
         let id = handle.request(request);
-        Self::wait(&handle, id, &requests.expect(id), cancel)
+        Self::wait(&handle, id, &requests.expect(id), cancel, timeout)
     }
 
     pub fn upload(&self, target: &Target, path: String, bytes: Vec<u8>, create_new: bool, cancel: &Cancellation) -> Result<Reply> {
         cancel.check()?;
         let (handle, requests) = self.reach(target)?;
         let id = handle.upload(path, bytes, create_new);
-        Self::wait(&handle, id, &requests.expect(id), cancel)
+        Self::wait(&handle, id, &requests.expect(id), cancel, REPLY_WAIT)
     }
 }
 

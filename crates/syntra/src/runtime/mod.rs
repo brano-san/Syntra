@@ -2,6 +2,7 @@ pub mod ports;
 pub mod metrics;
 mod storage;
 mod recovery;
+mod fork;
 mod import;
 mod queue;
 mod side;
@@ -169,6 +170,7 @@ struct Pending {
 }
 
 struct Session {
+    enforce_sandbox: bool,
     meta: SessionMeta,
     open: Open,
     state: SessionState,
@@ -192,6 +194,7 @@ impl Session {
         let through = resume.through;
         let bound = meta.external_id.is_some() && meta.facts.is_some();
         Self {
+            enforce_sandbox: false,
             messages: VecDeque::new(),
             streams: resume.streams.iter().cloned().collect(),
             state: SessionState::new(meta.id, resume),
@@ -472,6 +475,9 @@ impl Engine {
             Effect::OpenSession { ref meta, .. } if self.storage.deleting(meta.id) => {}
             Effect::DeleteSession { session } | Effect::Queue { session, .. } | Effect::EditSession { session, .. } | Effect::SaveDraft { session, .. } | Effect::SavePendingDraft { session, .. } if self.storage.deleting(session) => {}
             Effect::OpenSession { meta, open } => self.open(meta, open),
+            Effect::ForkSession(request) => self.fork_session(*request),
+            Effect::SandboxClaude { session, connection, enforce } => self.restart_claude(session, connection, Some(enforce)),
+            Effect::RestartClaude { session, connection } => self.restart_claude(session, connection, None),
             Effect::Reconnect { session } => self.reconnect(session),
             Effect::Recover { session, restart } => self.recover(session, restart),
             Effect::ReleaseSession { session } => self.release(session),
@@ -488,7 +494,7 @@ impl Engine {
             Effect::Queue { session, message, action } => self.queue_action(session, message, action),
             Effect::EditSession { session, edit: SessionEdit::Queue(_) } => self.failure(Some(session), Error::InvalidData),
             Effect::Agent(cmd) => self.command(cmd),
-            Effect::CheckAttachments { .. } | Effect::FileSuggestions { .. } => self.job(effect),
+            Effect::Utility { .. } | Effect::CheckAttachments { .. } | Effect::FileSuggestions { .. } => self.job(effect),
             Effect::CancelGallery { key, close } => {
                 self.pool.cancel_gallery(key, close);
                 self.storage.cancel_gallery(close);

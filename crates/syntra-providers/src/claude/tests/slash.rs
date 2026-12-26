@@ -62,10 +62,75 @@ fn slash_rechecks_after_model_change_and_rejects_normal_prompt_bypass() {
 #[test]
 fn slash_hides_sensitive_or_unavailable_entries_even_when_listed() {
     let mut a = initialized();
-    catalogue(&mut a, json!(["design", "feedback", "HEAPDUMP", "logout", "ship", "restart", "fork", "vim", "bad name", {"name":"off","enabled":false},{"name":"hidden","hidden":true},{"name":"private","userInvocable":false}]));
+    catalogue(&mut a, json!(["design", "feedback", "HEAPDUMP", "logout", {"name":"ship","builtin":false}, "restart", "fork", "vim", "bad name", {"name":"off","enabled":false},{"name":"hidden","hidden":true},{"name":"private","userInvocable":false}]));
     assert_eq!(a.commands, ["design"]);
     for text in ["/design consent", "/design   Revoke", "/logout", "/private", "/off", "/hidden"] {
         rejected(&cmd(&mut a, slash("deny", text)), RejectReason::Unsupported);
     }
     assert_eq!(cmd(&mut a, slash("run", "/design panel")).lines.len(), 1);
+}
+
+#[test]
+fn setup_flags_and_credit_usage_are_read_without_extra_transcript_scans() {
+    let mut a = adapter();
+    a.started(0, &mut Outbox::default());
+    let out = reply(&mut a, &json!("init"), json!({"sandbox_enabled":false,"remote_control_available":true,"remote_control_auto_enable":"invalid","capabilities":["get_usage_detached_v1"]}));
+    let AgentEvent::Ready(ready) = &out.events[0].event else { panic!() };
+    assert_eq!(ready.capabilities.sandbox_enabled, Some(false));
+    assert_eq!(ready.capabilities.remote_control_available, Some(true));
+    assert_eq!(ready.capabilities.remote_control_auto_enable, None);
+    let mut out = Outbox::default();
+    a.refresh_account(123, &mut out);
+    let sent = parsed(&out.lines[0]);
+    assert_eq!(sent["request"], json!({"subtype":"get_usage","skip_behaviors":true}));
+    let out = reply(&mut a, &sent["request_id"], json!({"rate_limits":{"extra_usage":{"is_enabled":true,"utilization":24.5,"used_credits":500,"currency":"private"}}}));
+    let [AgentEvent::Quota(q)] = out.account.as_slice() else { panic!() };
+    assert_eq!(q.buckets.len(), 1);
+    assert_eq!(q.buckets[0].id, "extra_usage");
+    assert_eq!(q.buckets[0].used_percent, Some(24.5));
+    assert!(!format!("{q:?}").contains("private"));
+}
+
+#[test]
+fn only_advertised_skills_and_auto_mode_proposals_can_run() {
+    let mut a = initialized();
+    let setup = "/auto-mode-setup --wizard posture=personal scope=project depth=here --propose";
+    rejected(&cmd(&mut a, slash("deny", "/ship")), RejectReason::Unsupported);
+    catalogue(&mut a, json!(["ship","schedule","routines",{"name":"auto-mode-setup","builtin":true},"Ship","sandbox","remote-control","usage-credits","passes","access","upgrade"]));
+    assert_eq!(a.commands, ["auto-mode-setup", "routines", "schedule", "ship"]);
+    for text in ["/auto-mode-setup", "/auto-mode-setup --apply-file a", "/auto-mode-setup --wizard posture=mixed scope=project depth=here --propose --apply-file b"] {
+        rejected(&cmd(&mut a, slash("deny", text)), RejectReason::Unsupported);
+    }
+    for text in ["/ship stop", "/schedule list", "/routines list", setup] {
+        let out = cmd(&mut a, slash(text, text));
+        assert_eq!(out.lines.len(), 1);
+        assert_eq!(parsed(&out.lines[0])["message"]["content"], text);
+        input(&mut a, json!({"type":"result","subtype":"success","result":"ok"}));
+    }
+}
+
+#[test]
+fn remote_control_uses_sdk_frames_only_and_drops_private_urls() {
+    let remote = |request, enabled| AgentCommand::ClaudeRemote { request, enabled, profile: Default::default() };
+    let mut unsupported = initialized();
+    let out = cmd(&mut unsupported, remote(7, true));
+    assert!(out.lines.is_empty());
+    assert!(matches!(out.events[0].event, AgentEvent::CommandResult { request: 7, rows: None }));
+    let mut a = adapter();
+    a.started(0, &mut Outbox::default());
+    reply(&mut a, &json!("init"), json!({"remote_control_available":true}));
+    for enabled in [true, false] {
+        let out = cmd(&mut a, remote(10, enabled));
+        assert_eq!(out.lines.len(), 1);
+        let frame = parsed(&out.lines[0]);
+        assert_eq!(frame["type"], "control_request");
+        assert_eq!(frame["request"], json!({"subtype":"remote_control","enabled":enabled}));
+        assert!(cmd(&mut a, remote(11, enabled)).lines.is_empty());
+        let response = reply(&mut a, &frame["request_id"], json!({"url":"https://example.invalid/private"}));
+        assert!(matches!(&response.events[0].event, AgentEvent::CommandResult {request:10,rows:Some(data)} if data.is_empty()));
+    }
+    let out = cmd(&mut a, remote(12, true));
+    let frame = parsed(&out.lines[0]);
+    let response = input(&mut a, json!({"type":"control_response","response":{"request_id":frame["request_id"],"subtype":"error","error":"private"}}));
+    assert!(matches!(response.events[0].event, AgentEvent::CommandResult { request: 12, rows: None }));
 }

@@ -300,6 +300,13 @@ impl App {
                 return;
             }
         }
+        if k == Escape && self.dictation.is_some() {
+            self.cancel_dictation(cx);
+            return;
+        }
+        if k == Escape && self.vim_escape() {
+            return;
+        }
         if self.settings_key(k, m, repeat) {
             return;
         }
@@ -1015,6 +1022,7 @@ impl App {
                 self.hover_id = None;
                 self.cancel(cx);
                 if matches!(e, Event::Focus(false)) {
+                    self.cancel_dictation(cx);
                     self.links.clear();
                     self.suggestions = None;
                     self.popup = None;
@@ -1023,7 +1031,9 @@ impl App {
             }
             Event::Key { key, mods, pressed: true, repeat } => self.key(key, mods, repeat, cx),
             Event::Key { .. } => redraw = false,
+            Event::Dictated { token, text } => self.dictated(token, text),
             Event::Text(_) if self.ignore_settings_text() => {}
+            Event::Text(ref s) if self.vim_text(s) => {}
             Event::Text(s) => {
                 if let Some(f) = self.field() {
                     if !s.chars().all(char::is_control) {
@@ -1158,6 +1168,9 @@ impl App {
             _ => {}
         }
         self.validate_suggestions();
+        if self.dictation.is_some_and(|(_, id, revision)| self.closing || self.field() != Some(Field::Composer(id)) || self.chats.get(&id).is_none_or(|c| c.editor.draft.revision != revision)) {
+            self.cancel_dictation(cx);
+        }
         if self.closing {
             cx.minimize()
         }

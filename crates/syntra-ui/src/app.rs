@@ -30,13 +30,17 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 mod queue;
 mod resend;
 mod recovery;
+mod fork;
 mod import;
 mod state;
 mod attention;
 mod actions;
 mod input;
 mod suggestions;
+mod utility;
 mod claude_slash;
+mod claude_extra;
+mod codex_extra;
 mod side;
 mod paint;
 mod composer;
@@ -113,8 +117,11 @@ enum Choice {
 }
 #[derive(Clone, Debug, PartialEq)]
 enum Panel {
+    Utility(Arc<utility::Dialog>),
     ClaudeSlash(Arc<claude_slash::Review>),
+    ClaudeExtra(SessionId, claude_extra::View),
     Commands(SessionId, suggestions::Listing),
+    CodexExtra(SessionId, L),
     Palette,
     Shortcuts,
     Setup(SessionId),
@@ -147,7 +154,11 @@ enum Panel {
 }
 #[derive(Clone, Debug, PartialEq)]
 enum Action {
+    ApplySandbox(SessionId, ConnectionId, bool),
+    RunUtility(u64),
+    SelectPrompt(u64, String),
     RunClaude(u64),
+    RunRemote(u64),
     Window(HitArea),
     Sidebar,
     Back(bool),
@@ -189,6 +200,7 @@ enum Action {
     Connect(Target),
     Check(Target),
     RunCodex(SessionId, u64),
+    CodexExtra(SessionId, &'static str, String),
     CopyCommand(String),
     Refresh(ProviderKind, Target),
     RefreshGroup(Option<ProviderKind>),
@@ -289,7 +301,7 @@ struct Popup {
 }
 impl Popup {
     fn editable(&self) -> bool {
-        matches!(self.kind, Panel::Import | Panel::Context(_) | Panel::Settings | Panel::Palette | Panel::Find(_) | Panel::Rename(_) | Panel::RenameProject(_))
+        matches!(&self.kind,Panel::Utility(d) if d.input) || matches!(self.kind, Panel::Import | Panel::Context(_) | Panel::Settings | Panel::Palette | Panel::Find(_) | Panel::Rename(_) | Panel::RenameProject(_))
     }
 }
 enum Request {
@@ -375,6 +387,9 @@ struct Chat {
     status: SessionStatus,
     notice: attention::Notice,
     command_result: Option<suggestions::CodexResult>,
+    remote_command: Option<claude_extra::RemoteResult>,
+    vim_normal: bool,
+    effort_before_persistent: Option<(String, String)>,
     commands: Option<(ConnectionId, Vec<String>)>,
     workers: Workers,
     editor: Editor,
@@ -386,6 +401,7 @@ struct Chat {
     weight: usize,
     answered: HashSet<ApprovalId>,
     interrupt: Option<(ConnectionId, NativeId)>,
+    fork_revision: Option<u64>,
     pending: Option<Submission>,
     outbox: queue::PanelState,
     attaching: usize,
@@ -424,6 +440,7 @@ struct PendingDeletion {
 }
 pub struct App {
     russian_system: bool,
+    dictation: Option<(u64, SessionId, u64)>,
     dark: bool,
     motion: bool,
     transitions: motion::Transitions,
@@ -478,6 +495,7 @@ pub struct App {
     focus_node: Option<u64>,
     popup: Option<Popup>,
     parked: HashMap<(SessionId, Scope), side::Thread>,
+    utilities: utility::State,
     sides: HashMap<SessionId, side::Thread>,
     suggestions: Option<suggestions::Suggestions>,
     pointer: Option<(f32, f32)>,
@@ -512,6 +530,7 @@ impl App {
         debug_assert!(crate::strings::ALL.iter().all(|&key| !Lang(russian_system).t(key).is_empty()));
         let mut app = Self {
             russian_system,
+            dictation: None,
             dark: true,
             motion: true,
             transitions: Default::default(),
@@ -566,6 +585,7 @@ impl App {
             focus_node: None,
             popup: None,
             parked: HashMap::new(),
+            utilities: utility::State::default(),
             sides: HashMap::new(),
             suggestions: None,
             pointer: None,

@@ -1,0 +1,106 @@
+use super::*;
+
+fn invoke(a: &mut App, command: &str) -> Vec<Effect> {
+    let id = a.current().unwrap();
+    let c = a.chats.get_mut(&id).unwrap();
+    c.editor.select_all();
+    c.editor.insert(command, false);
+    assert!(a.dispatch_slash(id, &mut Window::default()));
+    a.take_effects()
+}
+
+fn idle(provider: ProviderKind) -> App {
+    let mut a = scene(1);
+    let id = a.current().unwrap();
+    let c = a.chats.get_mut(&id).unwrap();
+    c.meta.provider = provider;
+    c.meta.external_id = Some("test".into());
+    c.status.turn = None;
+    c.status.ready.as_mut().unwrap().capabilities.fork = true;
+    c.workers = Workers::default();
+    a.take_effects();
+    a
+}
+
+#[test]
+fn fork_commands_wait_for_storage_and_only_background_preserves_focus() {
+    for (provider, command, name, prompt, background) in [
+        (ProviderKind::Codex, "/fork", "", "", false),
+        (ProviderKind::Claude, "/fork explain", "", "explain", false),
+        (ProviderKind::Claude, "/branch Моя ветка", "Моя ветка", "", false),
+        (ProviderKind::Claude, "/background review", "", "review", true),
+        (ProviderKind::Claude, "/bg", "", "", true),
+    ] {
+        let mut a = idle(provider);
+        let parent = a.current().unwrap();
+        let effects = invoke(&mut a, command);
+        let [Effect::ForkSession(request)] = &effects[..] else { panic!("{effects:?}") };
+        assert_eq!(request.parent, parent);
+        assert_eq!(request.source.as_str(), "test");
+        assert_eq!(request.connection, a.chats[&parent].status.connection);
+        assert_eq!((request.name.as_str(), request.prompt.as_str(), request.background), (name, prompt, background));
+        assert_eq!(a.current(), Some(parent));
+        assert_eq!(a.chats[&parent].editor.draft.text, command);
+        let id = SessionId::fresh();
+        let meta = SessionMeta { id, external_id: None, pinned: false, ..a.chats[&parent].meta.clone() };
+        let session = StoredSession { meta, revision: 0, blocks: 1, workers: Default::default(), draft: Default::default(), view: Default::default() };
+        a.forked(parent, request.revision, Some(Box::new(session)), background, None);
+        assert!(a.chats[&parent].editor.draft.text.is_empty());
+        assert_eq!(a.current(), Some(if background { parent } else { id }));
+        assert!(a.layout.session_tab(id).is_some());
+        assert!(a.chats[&id].opened && a.chats[&id].started);
+        assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Submit(_) | Effect::Agent(_))));
+    }
+}
+
+#[test]
+fn fork_rejects_bad_arguments_and_preserves_input_on_failure() {
+    for (provider, command) in [(ProviderKind::Codex, "/fork hello"), (ProviderKind::Claude, "/branch a\nb"), (ProviderKind::Claude, "/bg /logout"), (ProviderKind::Claude, "/restart all")] {
+        let mut a = idle(provider);
+        assert!(invoke(&mut a, command).is_empty());
+        assert_eq!(a.chats[&a.current().unwrap()].editor.draft.text, command);
+    }
+    let mut a = idle(ProviderKind::Claude);
+    let id = a.current().unwrap();
+    let _ = invoke(&mut a, "/branch demo");
+    let revision = a.chats[&id].fork_revision.unwrap();
+    a.forked(id, revision, None, false, None);
+    assert_eq!(a.chats[&id].editor.draft.text, "/branch demo");
+    assert!(a.chats[&id].fork_revision.is_none());
+}
+
+#[test]
+fn fork_completion_does_not_replace_a_new_draft_or_steal_focus() {
+    let mut a = idle(ProviderKind::Claude);
+    let parent = a.current().unwrap();
+    let effects = invoke(&mut a, "/branch Alternative");
+    let [Effect::ForkSession(request)] = &effects[..] else { panic!("{effects:?}") };
+    assert!(a.dispatch_slash(parent, &mut Window::default()));
+    assert!(a.take_effects().is_empty());
+    let c = a.chats.get_mut(&parent).unwrap();
+    c.editor.select_all();
+    c.editor.insert("next draft", false);
+    let id = SessionId::fresh();
+    let meta = SessionMeta { id, external_id: None, pinned: false, ..c.meta.clone() };
+    let session = StoredSession { meta, revision: 0, blocks: 1, workers: Default::default(), draft: Default::default(), view: Default::default() };
+    a.forked(parent, request.revision, Some(Box::new(session)), false, None);
+    assert_eq!(a.current(), Some(parent));
+    assert_eq!(a.chats[&parent].editor.draft.text, "next draft");
+    assert!(a.chats.contains_key(&id));
+}
+
+#[test]
+fn claude_stop_carries_the_exact_turn_and_restart_requires_an_idle_session() {
+    let mut a = scene(1);
+    let id = a.current().unwrap();
+    a.chats.get_mut(&id).unwrap().meta.provider = ProviderKind::Claude;
+    let (connection, turn) = a.chats[&id].live().unwrap();
+    a.take_effects();
+    assert!(invoke(&mut a, "/restart").is_empty());
+    assert_eq!(invoke(&mut a, "/stop"), [Effect::Agent(CommandEnvelope { session: id, connection, command: AgentCommand::Interrupt { turn } })]);
+    assert!(invoke(&mut a, "/stop").is_empty());
+    let mut a = idle(ProviderKind::Claude);
+    let id = a.current().unwrap();
+    let connection = a.chats[&id].status.connection.unwrap();
+    assert_eq!(invoke(&mut a, "/restart"), [Effect::RestartClaude { session: id, connection }]);
+}

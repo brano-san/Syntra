@@ -6,6 +6,28 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Utility {
+    Worktree(String),
+    Prompt(String),
+    Report { provider: crate::event::ProviderKind, description: String },
+    Logout(crate::event::ProviderKind),
+    Daemon(String),
+    Cloud { environment: String, prompt: String },
+}
+
+impl Utility {
+    pub fn account_bound(&self) -> bool {
+        matches!(self, Self::Cloud { .. } | Self::Logout(_)) || matches!(self,Self::Daemon(name) if name!="version")
+    }
+}
+
+impl fmt::Debug for Utility {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Utility")
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct CommandEnvelope {
     pub session: SessionId,
@@ -23,12 +45,15 @@ pub enum AgentCommand {
     StopWorkers { kind: WorkerKind, confirmed: Vec<WorkerRun> },
     MessageWorker { worker: WorkerRun, text: String },
     ReadWorker { worker: WorkerRun },
+    ClaudeRemote { request: u64, profile: crate::quota::QuotaProfile, enabled: bool },
     Codex { request: u64, op: CodexOperation, args: String },
     Compact,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CodexOperation {
+    Feedback,
+    Daybreak,
     Goal,
     Memories,
     Hooks,
@@ -52,52 +77,28 @@ pub fn valid_claude_name(name: &str) -> bool {
 
 pub fn claude_slash_allowed(name: &str) -> bool {
     valid_claude_name(name)
-        && !matches!(
-            name.to_ascii_lowercase().as_str(),
-            "cd" | "project"
-                | "export"
-                | "advisor"
-                | "design-login"
-                | "heapdump"
-                | "pr-comments"
-                | "ultraplan"
-                | "vim"
-                | "stop"
-                | "clean"
-                | "btw"
-                | "side"
-                | "exit"
-                | "quit"
-                | "login"
-                | "logout"
-                | "share"
-                | "feedback"
-                | "bug"
-                | "ship"
-                | "restart"
-                | "update"
-                | "upgrade"
-                | "remote-control"
-                | "rc"
-                | "schedule"
-                | "routines"
-                | "permissions"
-                | "allowed-tools"
-                | "sandbox"
-                | "auto-mode-setup"
-                | "background"
-                | "bg"
-                | "fork"
-                | "branch"
-                | "access"
-                | "passes"
-                | "rate-limit-options"
-                | "usage-credits"
-        )
+        && match name.to_ascii_lowercase().as_str() {
+            canonical @ ("ship" | "schedule" | "routines" | "auto-mode-setup") => name == canonical,
+            "cd" | "project" | "export" | "advisor" | "design-login" | "heapdump" | "pr-comments" | "ultraplan" | "vim" | "stop" | "clean" | "btw" | "side" | "exit" | "quit" | "login" | "logout" | "share" | "feedback" | "bug" | "restart" | "update" | "upgrade"
+            | "remote-control" | "rc" | "permissions" | "allowed-tools" | "sandbox" | "background" | "bg" | "fork" | "branch" | "access" | "passes" | "rate-limit-options" | "usage-credits" => false,
+            _ => true,
+        }
 }
 
 pub fn claude_slash_invocation(text: &str) -> Option<&str> {
     let name = claude_slash_name(text)?;
+    if name == "auto-mode-setup" {
+        let mut words = text.split_whitespace().skip(1);
+        if words.next() != Some("--wizard")
+            || !matches!(words.next(), Some("posture=personal" | "posture=open-source" | "posture=enterprise" | "posture=mixed"))
+            || !matches!(words.next(), Some("scope=project" | "scope=all"))
+            || !matches!(words.next(), Some("depth=here" | "depth=repos" | "depth=shell" | "depth=both"))
+            || words.next() != Some("--propose")
+            || words.next().is_some()
+        {
+            return None;
+        }
+    }
     let retired = name.eq_ignore_ascii_case("design") && text.split_whitespace().nth(1).is_some_and(|arg| arg.eq_ignore_ascii_case("consent") || arg.eq_ignore_ascii_case("revoke"));
     (claude_slash_allowed(name) && !retired && !text.contains(['\0', '\u{1e}', '\u{1f}'])).then_some(name)
 }

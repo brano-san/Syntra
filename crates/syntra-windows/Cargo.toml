@@ -12,6 +12,7 @@ png.workspace = true
 windows-core.workspace = true
 unicode-bidi.workspace = true
 windows = { workspace = true, features = [
+    "Media_SpeechRecognition",
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Graphics_Direct3D",

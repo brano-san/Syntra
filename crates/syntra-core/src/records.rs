@@ -153,6 +153,7 @@ pub struct Settings {
     pub text_scale: f32,
     pub claude: bool,
     pub codex: bool,
+    pub codex_ui: CodexUi,
     pub preferred: ProviderKind,
     pub provider_defaults: std::collections::BTreeMap<ProviderKind, ProviderDefaults>,
     pub default_access: DefaultAccess,
@@ -174,6 +175,16 @@ pub struct Settings {
     pub shortcuts: std::collections::BTreeMap<String, String>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CodexUi {
+    pub pet: String,
+    pub statusline: String,
+    pub title: String,
+    pub vim: bool,
+    pub presets: std::collections::BTreeMap<String, String>,
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -185,6 +196,7 @@ impl Default for Settings {
             text_scale: 1.0,
             claude: true,
             codex: true,
+            codex_ui: CodexUi::default(),
             preferred: ProviderKind::Claude,
             provider_defaults: Default::default(),
             default_access: DefaultAccess::Ask,
@@ -281,6 +293,7 @@ pub enum Language {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SessionHistory {
+    pub forked_from: Option<NativeId>,
     pub account: Option<u64>,
     pub issue: Option<crate::event::DisconnectReason>,
     pub previous: Vec<(NativeId, Option<u64>)>,

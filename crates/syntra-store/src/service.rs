@@ -245,6 +245,14 @@ impl Store {
     pub fn create_session(&self, m: SessionMeta) -> Result<Ticket<()>> {
         self.action(move |db| catalog::create(db, m))
     }
+    pub fn fork_session(&self, parent: SessionId, meta: SessionMeta, blocks: u32, draft: Draft) -> Result<Ticket<()>> {
+        self.transaction(true, move |db| {
+            let id = meta.id;
+            catalog::fork(db, parent, meta)?;
+            blocks::fork(db, parent, id, blocks)?;
+            catalog::draft(db, id, draft, false)
+        })
+    }
     pub fn import_session(&self, meta: SessionMeta, batches: Vec<Batch>) -> Result<Ticket<()>> {
         self.transaction(true, move |db| {
             let mut through = 0;

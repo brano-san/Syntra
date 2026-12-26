@@ -191,7 +191,7 @@ impl CodexAdapter {
                 cwd: string(result, "cwd").or_else(|| string(thread, "cwd")).unwrap_or(&state.spec.cwd.path).into(),
                 executable: None,
                 provider_version: field(thread, "cliVersion"),
-                capabilities: Capabilities { steer: true, interrupt: true, resume: true, fork: true, approvals: true, stop_worker: true, message_worker: false, quota_read: true, images: true },
+                capabilities: Capabilities { steer: true, interrupt: true, resume: true, fork: true, approvals: true, stop_worker: true, message_worker: false, quota_read: true, images: true, ..Capabilities::default() },
             }),
         );
         state.skills = string(result, "cwd").or_else(|| string(thread, "cwd")).and_then(|cwd| skills::Catalog::confirmed(&self.target, &state.spec.cwd.path, cwd));
@@ -263,7 +263,7 @@ impl CodexAdapter {
             AgentCommand::ResolveApproval { id, option, answers, .. } => self.approvals.answer(session, id, &option, answers, out),
             AgentCommand::StopWorkers { kind, confirmed } => self.stop_workers(session, kind, confirmed, out),
             AgentCommand::ReadWorker { worker } => self.read_worker(session, worker, out),
-            AgentCommand::MessageWorker { .. } => reject(out, session, None, RejectReason::Unsupported, None),
+            AgentCommand::MessageWorker { .. } | AgentCommand::ClaudeRemote { .. } => reject(out, session, None, RejectReason::Unsupported, None),
             AgentCommand::Codex { request, op, args } => self.slash(session, thread, (request, op, args), busy, out),
             AgentCommand::Compact if busy => reject(out, session, None, RejectReason::Busy, None),
             AgentCommand::Compact => {

@@ -17,8 +17,11 @@ impl App {
         let chip = if c.editor.draft.attachments.is_empty() { 0. } else { 42. * k };
         let project = self.projects.iter().find(|p| p.id == c.meta.project).map_or(l.t(L::Project), |p| &p.name);
         let toolbar = footer::Footer::new(ui, self, c, project, column);
+        let status = self.codex_status(c, l);
+        let pet = c.meta.provider == ProviderKind::Codex && c.scope == Scope::Foreground && matches!(self.settings.codex_ui.pet.as_str(), "cat" | "dog" | "owl");
+        let status_height = if status.is_empty() && !pet { 0. } else { ui.line_height(Style::Caption).max(24. * k) };
         let Some(c) = self.chats.get_mut(&id) else { return };
-        let footer = toolbar.height(k);
+        let footer = toolbar.height(k) + status_height;
         if c.scope != Scope::Foreground {
             let input = Rect::new(x, r.bottom() - footer - 36. * k, w, 36. * k);
             workers::read_history(c, self.settings.enabled(c.meta.provider), &mut self.effects);
@@ -220,6 +223,20 @@ impl App {
             }
         }
         toolbar.draw(ui, &mut self.surface, self.popup.as_ref(), input);
+        if status_height > 0. {
+            let mut row = Rect::new(x, input.bottom() + footer - status_height, w, status_height);
+            if pet {
+                let icon = Rect::new(row.x, row.y, (28. * k).min(row.w), row.h);
+                codex_extra::draw_pet(ui, icon, &self.settings.codex_ui.pet, c.status.turn.is_some());
+                self.surface.put(icon, Action::Open(Panel::CodexExtra(id, L::CodexPet)), Role::Button, l.t(L::CodexPet));
+                row.x += icon.w;
+                row.w -= icon.w;
+            }
+            ui.label(row, &status, Style::Caption, p.secondary);
+            if !status.is_empty() {
+                self.surface.put(row, Action::Open(Panel::CodexExtra(id, L::CodexStatusline)), Role::Status, &status);
+            }
+        }
         let mut y = queue::draw(ui, &mut self.surface, c, self.settings.enabled(c.meta.provider), Rect::new(x, r.y, w, top - r.y));
         if new {
             return;

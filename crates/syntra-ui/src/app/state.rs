@@ -16,6 +16,9 @@ impl Chat {
             status: SessionStatus::default(),
             notice: attention::Notice::default(),
             command_result: None,
+            remote_command: None,
+            vim_normal: false,
+            effort_before_persistent: None,
             commands: None,
             workers: s.workers,
             editor: Editor::from_draft(s.draft),
@@ -27,6 +30,7 @@ impl Chat {
             weight: 0,
             answered: HashSet::new(),
             interrupt: None,
+            fork_revision: None,
             pending: None,
             outbox: queue::PanelState::default(),
             attaching: 0,
@@ -210,6 +214,7 @@ impl App {
             !matches!(&u, Update::Git { .. } | Update::Quota(_) | Update::QuotaPolling { .. } | Update::QuotaCooldown { .. } | Update::QuotaChecked { .. } | Update::Setup { .. } | Update::Host { .. } | Update::SessionHits { .. } | Update::HistoryHits { .. });
         match u {
             Update::Git { root, stats } => self.navigation.update(root, stats),
+            Update::Utility { request, result, .. } => self.utility_result(request, result),
             Update::FileSuggestions { request, paths, truncated } => self.file_results(request, paths, truncated),
             Update::SideReply { session, request, text, done, failed } => self.side_reply(session, request, text, done, failed),
             Update::Loaded(s) => {
@@ -226,6 +231,7 @@ impl App {
                 self.ensure_tabs();
                 self.sidebar_dirty = true;
             }
+            Update::Forked { parent, revision, created, background, prompt } => self.forked(parent, revision, created, background, prompt),
             Update::DeleteResult { session, deleted } => self.deletion_result(session, deleted),
             Update::Queue { session, state } => {
                 if let Some(c) = self.chat_for_update(session) {
@@ -296,7 +302,13 @@ impl App {
                     }
                 }
             }
-            Update::CommandResult { session, connection, request, rows } => self.codex_result(session, connection, request, rows),
+            Update::CommandResult { session, connection, request, rows } => {
+                if self.chats.get(&session).is_some_and(|c| c.meta.provider == ProviderKind::Claude) {
+                    self.remote_result(session, connection, request, rows.is_some());
+                } else {
+                    self.codex_result(session, connection, request, rows);
+                }
+            }
             Update::ProviderCommands { session, connection, names } => {
                 if let Some(chat) = self.chats.get_mut(&session) {
                     chat.commands = Some((connection, names));
@@ -663,6 +675,7 @@ impl App {
 }
 fn weight(u: &Update) -> usize {
     match u {
+        Update::Forked { created, prompt, .. } => created.as_ref().map_or(0, |s| s.draft.text.capacity()) + prompt.as_ref().map_or(0, |s| s.text.len()),
         Update::SideReply { text, .. } => text.capacity(),
         Update::Git { stats: Some(stats), .. } => stats.files.iter().map(|file| file.path.capacity() + 96).sum::<usize>() + stats.worktree.capacity() + stats.branch.capacity() + 128,
         Update::FileSuggestions { paths: Some(paths), .. } => paths.iter().map(|p| p.capacity() + 24).sum(),

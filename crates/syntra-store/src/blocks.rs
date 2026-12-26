@@ -277,6 +277,59 @@ fn part(db: &Connection, owner: i64, leaf: i64, generation: u32, at: u64, data: 
     Ok(())
 }
 
+pub fn fork(db: &Connection, parent: SessionId, child: SessionId, count: u32) -> Result<()> {
+    let stream = encode(&Scope::Foreground)?;
+    let next: u32 = db.query_row("SELECT next FROM streams WHERE session=? AND stream=?", (parent.0, &stream), |r| r.get(0)).optional()?.unwrap_or_default();
+    if next != count {
+        return Err(Error::InvalidPatch);
+    }
+    if count == 0 {
+        return Ok(());
+    }
+    db.execute("INSERT INTO streams VALUES(?,?,?)", (child.0, &stream, count))?;
+    let copied = db.execute(
+        "INSERT INTO blocks(session,stream,block,revision,kind,bytes,lines,words,in_word,at_ms,body,pending)
+        SELECT ?,stream,block,revision,kind,bytes,lines,words,in_word,at_ms,body,pending FROM blocks WHERE session=? AND stream=? AND pending=0 ORDER BY block",
+        (child.0, parent.0, &stream),
+    )?;
+    if copied != count as usize {
+        return Err(Error::InvalidPatch);
+    }
+    let mut blocks = db.prepare_cached(
+        "SELECT src.id,dst.id,src.body FROM blocks src JOIN blocks dst ON dst.stream=src.stream AND dst.block=src.block
+        WHERE src.session=? AND src.stream=? AND dst.session=? ORDER BY src.block",
+    )?;
+    let mut rows = blocks.query((parent.0, &stream, child.0))?;
+    let mut parts = db.prepare_cached("SELECT leaf,generation,pos,data FROM parts WHERE owner=? ORDER BY leaf,generation,pos")?;
+    while let Some(row) = rows.next()? {
+        let owner = row.get(1)?;
+        let content = body(&row.get::<_, Vec<u8>>(2)?)?;
+        if let Body::User { attachments, .. } = &content {
+            trash::remember(db, child, attachments)?;
+        }
+        let mut pieces = parts.query([row.get::<_, i64>(0)?])?;
+        let mut carry = String::new();
+        while let Some(piece) = pieces.next()? {
+            let leaf = piece.get(0)?;
+            if leaf == BASE {
+                let text = search::plain(&content);
+                part(db, owner, BASE, 0, 0, None, &text)?;
+                carry = tail(&text).to_owned();
+            } else {
+                let at = piece.get(2)?;
+                if at == 0 {
+                    carry.clear();
+                }
+                let data: String = piece.get(3)?;
+                carry.push_str(&data);
+                part(db, owner, leaf, piece.get(1)?, at, Some(&data), &carry)?;
+                carry = tail(&carry).to_owned();
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn index(db: &Connection, s: SessionId, scope: &Scope) -> Result<Index> {
     let through = revision(db, s)?;
     let stream = encode(scope)?;

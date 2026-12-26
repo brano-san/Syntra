@@ -57,6 +57,10 @@ pub trait WindowCx {
     fn toggle_maximize(&mut self);
     fn placement(&self) -> Option<Placement>;
     fn drag_threshold(&self) -> f32;
+    fn start_dictation(&mut self, _token: u64) -> bool {
+        false
+    }
+    fn stop_dictation(&mut self) {}
     fn request_clipboard(&mut self, token: u64);
     fn set_clipboard_text(&mut self, text: &str) -> bool;
     fn set_clipboard_png(&mut self, png: &[u8]) -> bool;

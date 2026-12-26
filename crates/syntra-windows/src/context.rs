@@ -107,7 +107,7 @@ fn reveal_file(path: &Path) -> bool {
     }
 }
 
-struct Apartment;
+pub(crate) struct Apartment;
 impl Drop for Apartment {
     fn drop(&mut self) {
         // SAFETY: Only created after a successful initialization on this thread.
@@ -209,6 +209,12 @@ impl WindowCx for Context<'_> {
     fn drag_threshold(&self) -> f32 {
         // SAFETY: Both metric indices are defined by the platform.
         unsafe { GetSystemMetrics(SM_CXDRAG).max(GetSystemMetrics(SM_CYDRAG)) as f32 }
+    }
+    fn start_dictation(&mut self, token: u64) -> bool {
+        self.0.start_dictation(token)
+    }
+    fn stop_dictation(&mut self) {
+        self.0.stop_dictation()
     }
     fn request_clipboard(&mut self, token: u64) {
         self.0.clipboard(token);

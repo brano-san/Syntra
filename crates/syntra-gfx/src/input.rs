@@ -89,6 +89,7 @@ pub enum Event {
     A11yFocus(u64),
     A11ySetValue { id: u64, value: String },
     A11yReveal(u64),
+    Dictated { token: u64, text: Option<String> },
     Clipboard { token: u64, content: ClipboardContent },
     Picked { token: u64, paths: Vec<PathBuf> },
     DeviceLost,

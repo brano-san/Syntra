@@ -63,10 +63,7 @@ fn commands_follow_the_connection_and_literal_slashes_survive() {
     shots(&mut s, "commands");
     s.text("stop");
     s.key(Key::Enter, Mods::NONE);
-    assert_eq!(s.node(Role::Edit, "Write").value.as_deref(), Some("/stop"));
-    s.ctrl('a');
-    s.key(Key::Backspace, Mods::NONE);
-    s.click(Role::Button, "Stop");
+    assert!(s.node(Role::Edit, "Write").value.as_deref().is_none_or(str::is_empty));
     s.wait("stopped", |t| !has(t, Role::Button, "Stop"));
     s.say(0, "crash");
     s.wait("disconnected", |t| has(t, Role::Button, "Reconnect"));

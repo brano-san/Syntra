@@ -25,6 +25,22 @@ pub fn executable(provider: Provider) -> io::Result<()> {
 }
 
 pub fn run(provider: Provider, args: &[&str]) -> io::Result<()> {
+    if matches!(provider, Provider::Codex) {
+        match args {
+            ["app-server", "daemon", "version"] => return writeln!(io::stdout().lock(), "{}", json!({"daemonVersion":"fixture-1"})),
+            ["exec", "--cloud", "--json", "--env", "test-env", "-"] => {
+                let mut input = String::new();
+                io::stdin().lock().take(16385).read_to_string(&mut input)?;
+                if input != "Check fixture" {
+                    return Err(io::Error::other("unexpected cloud input"));
+                }
+                let mut out = io::stdout().lock();
+                writeln!(out, "{}", json!({"type":"item.completed","item":{"type":"agent_message","text":"Cloud fixture answer"}}))?;
+                return writeln!(out, "{}", json!({"type":"turn.completed"}));
+            }
+            _ => {}
+        }
+    }
     if args.contains(&"--version") {
         return writeln!(
             io::stdout().lock(),

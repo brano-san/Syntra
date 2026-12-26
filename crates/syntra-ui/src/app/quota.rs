@@ -72,6 +72,9 @@ pub(super) fn duration(l: Lang, m: u32) -> String {
     s
 }
 fn window(l: Lang, m: &Measured) -> String {
+    if m.bucket.id == "extra_usage" {
+        return if l.0 { "Кредиты" } else { "Credits" }.into();
+    }
     let name = m.bucket.name.as_deref().filter(|name| public_label(name));
     match (m.bucket.window_minutes, name) {
         (Some(v), Some(label)) => format!("{} · {}", duration(l, v), l.pick(label)),
@@ -501,11 +504,15 @@ impl App {
     }
 
     pub(super) fn quotas(&self) -> Vec<Item> {
+        self.quota_rows(None)
+    }
+
+    pub(super) fn quota_rows(&self, only: Option<&QuotaScope>) -> Vec<Item> {
         let mut rows = vec![];
         let l = self.lang();
         let now = now_ms();
-        let targets = self.usage_targets();
-        for provider in self.settings.enabled_providers() {
+        let targets = only.map_or_else(|| self.usage_targets(), |scope| vec![scope.target.clone()]);
+        for provider in self.settings.enabled_providers().filter(|p| only.is_none_or(|scope| scope.provider == *p)) {
             let eligible = targets.iter().filter(|t| self.can_check_usage(&QuotaScope { provider, target: (*t).clone() })).count();
             if eligible > 1 {
                 let name = format!("{} {}", l.t(L::Refresh), provider.label());

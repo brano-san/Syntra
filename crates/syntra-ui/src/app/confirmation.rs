@@ -3,7 +3,8 @@ use super::paint::{center, wrap_line};
 
 impl Popup {
     pub(super) fn confirmation(&self) -> bool {
-        self.entries.last().is_some_and(|entry| matches!(entry.action, Action::RunCodex(..))) || matches!(self.kind, Panel::FullDefault | Panel::FullAccess(_) | Panel::Delete(_) | Panel::DeleteProject(_) | Panel::ClaudeSlash(_))
+        self.entries.last().is_some_and(|entry| matches!(entry.action, Action::RunCodex(..) | Action::RunRemote(_) | Action::CodexExtra(_, "voice", _)))
+            || matches!(self.kind, Panel::FullDefault | Panel::FullAccess(_) | Panel::Delete(_) | Panel::DeleteProject(_) | Panel::ClaudeSlash(_))
     }
 }
 
@@ -12,6 +13,8 @@ impl App {
         let (k, p, l) = (ui.scale, ui.palette, self.lang());
         let title = match pop.kind {
             Panel::Commands(_, suggestions::Listing::Codex(_)) => ui.say("Run Codex command?", "Выполнить команду Codex?"),
+            Panel::ClaudeExtra(_, claude_extra::View::ConfirmRemote(_)) => ui.say("Change Remote Control?", "Изменить удалённое управление?"),
+            Panel::CodexExtra(_, L::CodexVoice) => ui.say("Start voice dictation?", "Начать диктовку?"),
             Panel::ClaudeSlash(_) => ui.say("Run Claude command?", "Выполнить команду Claude?"),
             Panel::Delete(_) => ui.say("Delete chat", "Удалить чат"),
             Panel::DeleteProject(_) => l.t(L::RemoveProject),

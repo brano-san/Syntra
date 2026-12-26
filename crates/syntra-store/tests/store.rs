@@ -148,6 +148,43 @@ fn operation(field: OperationField) -> Leaf {
 }
 
 #[test]
+fn fork_is_atomic_searchable_and_independent_of_the_original() {
+    let tmp = Temp::new();
+    let db = tmp.setup();
+    run(db.bind_external(S, "source".into(), None));
+    let mut s = state();
+    let child = SessionId(12);
+    let mut m = SessionMeta { id: child, ..meta() };
+    Arc::make_mut(&mut m.history).forked_from = Some("source".into());
+    let draft = Draft { text: "prompt".into(), cursor: 6, revision: 1, ..Default::default() };
+    text(&mut s, "open", "pending");
+    commit(&db, &mut s);
+    assert!(matches!(db.fork_session(S, m.clone(), 1, draft.clone()).unwrap().wait(), Err(Error::InvalidPatch)));
+    assert!(matches!(db.load(child).unwrap().wait(), Err(Error::Missing)));
+    event(&mut s, MAIN, AgentEvent::TextFinished { key: "open".into(), text: "Original text".into() });
+    let large = format!("{}клубника", "a ".repeat(CHUNK_SIZE - 2));
+    event(&mut s, MAIN, AgentEvent::TextFinished { key: "second".into(), text: large.clone().into() });
+    commit(&db, &mut s);
+    let mut wrong = m.clone();
+    Arc::make_mut(&mut wrong.history).forked_from = Some("other".into());
+    assert!(matches!(db.fork_session(S, wrong, 2, draft.clone()).unwrap().wait(), Err(Error::InvalidPatch)));
+    run(db.fork_session(S, m, 2, draft.clone()));
+    assert_eq!(run(db.index(child, MAIN)).metas, run(db.index(S, MAIN)).metas);
+    assert_eq!(run(db.blocks(child, MAIN, 0..2)).blocks, run(db.blocks(S, MAIN, 0..2)).blocks);
+    run(db.bind_external(child, "independent".into(), None));
+    run(db.delete_session(S, 1000));
+    drop(db);
+    let db = tmp.open();
+    let saved = run(db.load(child));
+    assert_eq!(saved.meta.history.forked_from, Some("source".into()));
+    assert_eq!(saved.meta.external_id, Some("independent".into()));
+    assert_eq!(saved.draft, draft);
+    assert_eq!(run(db.find(child, MAIN, "original")), vec![BlockId(0)]);
+    assert_eq!(run(db.find(child, MAIN, "клубника")), vec![BlockId(1)]);
+    assert_eq!(run(db.read_leaf(child, MAIN, BlockId(1), Leaf::Text, 0, large.len() as u32)).text.as_ref(), large);
+}
+
+#[test]
 fn ordering_coalescing_and_unicode() {
     let tmp = Temp::new();
     let db = tmp.setup();

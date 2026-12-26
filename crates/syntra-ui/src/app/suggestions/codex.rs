@@ -2,6 +2,8 @@ use super::*;
 use syntra_core::command::CodexOperation as Op;
 
 pub(super) const COMMANDS: &[(&str, L, Op)] = &[
+    ("feedback", L::CodexFeedback, Op::Feedback),
+    ("daybreak", L::CodexDaybreak, Op::Daybreak),
     ("goal", L::CodexGoal, Op::Goal),
     ("memories", L::CodexMemory, Op::Memories),
     ("hooks", L::CodexHooks, Op::Hooks),
@@ -53,7 +55,11 @@ pub(super) fn entries(app: &App, c: &Chat, key: u64) -> Vec<Item> {
             rows.push(Item::new(format!("{} · {}", l.target(&c.meta.root.target), l.permission(c.meta.settings.permissions)), Action::Disabled));
             rows.push(Item::new(c.meta.root.path.as_ref(), Action::Disabled));
             rows.push(Item::new(c.editor.draft.text.replace(['\n', '\r', '\t'], " "), Action::Disabled));
-            let hint = if q.op == Op::Review {
+            let hint = if q.op == Op::Feedback {
+                say("Send this text and technical metadata to OpenAI without logs or chat history.", "Передать этот текст и технические данные OpenAI без журналов и истории чата.")
+            } else if q.op == Op::Daybreak {
+                say("Saves the thread preference only. Access stays unchanged.", "Сохранится только выбор для чата. Права не изменятся.")
+            } else if q.op == Op::Review {
                 say("Starts a review in this chat. May use tools and quota.", "Запустит проверку в чате. Возможен расход лимита и вызов инструментов.")
             } else {
                 say("Changes this chat’s goal. Codex may continue working and use quota.", "Изменит цель чата. Codex может продолжить работу и расходовать лимит.")
@@ -80,11 +86,20 @@ impl App {
     pub(super) fn open_codex(&mut self, id: SessionId, name: &str, args: &str) {
         let Some(op) = lookup(name) else { return };
         let args = args.trim();
+        if op == Op::Feedback && !args.strip_prefix("--send ").is_some_and(|s| !s.trim().is_empty()) {
+            self.error(self.lang().t(L::SlashDenied));
+            return;
+        }
         let confirm = op == Op::Review || !args.is_empty();
         let Some(c) = self.chats.get(&id) else { return };
-        let Some(connection) =
-            c.status.connection.filter(|_| c.status.link == Link::Ready && c.editor.draft.attachments.is_empty() && c.pending.is_none() && (!confirm || c.status.turn.is_none()) && (args.is_empty() || matches!(op, Op::Review | Op::Goal)) && args.len() <= 4096)
-        else {
+        let Some(connection) = c.status.connection.filter(|_| {
+            c.status.link == Link::Ready
+                && c.editor.draft.attachments.is_empty()
+                && c.pending.is_none()
+                && (!confirm || c.status.turn.is_none())
+                && (args.is_empty() || matches!(op, Op::Review | Op::Goal | Op::Feedback) || op == Op::Daybreak && matches!(args, "on" | "off"))
+                && args.len() <= 4096
+        }) else {
             self.error(self.lang().t(L::SlashDenied));
             return;
         };

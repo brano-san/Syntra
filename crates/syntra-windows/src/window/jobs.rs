@@ -108,17 +108,21 @@ pub(super) struct Jobs {
     reads: RefCell<VecDeque<u64>>,
     snapshot: RefCell<Snapshot>,
     converting: Cell<bool>,
+    dictation: RefCell<Option<windows::Media::SpeechRecognition::SpeechRecognizer>>,
 }
 
 impl Jobs {
     pub fn new() -> Result<Self> {
         let (sender, results) = sync_channel(2);
         let replies = Replies { sender, signal: Wake::new()? };
-        Ok(Self { replies, results, dialogs: RefCell::default(), picking: Cell::default(), reads: RefCell::default(), snapshot: RefCell::default(), converting: Cell::default() })
+        Ok(Self { replies, results, dialogs: RefCell::default(), picking: Cell::default(), reads: RefCell::default(), snapshot: RefCell::default(), converting: Cell::default(), dictation: RefCell::default() })
     }
 
     pub fn close(&self) {
         self.dialogs.take();
+        if let Some(speech) = self.dictation.take() {
+            let _ = speech.Close();
+        }
     }
     pub fn handle(&self) -> HANDLE {
         *self.replies.signal.0
@@ -127,6 +131,11 @@ impl Jobs {
     pub fn receive(&self, state: &Shared) {
         while let Ok(event) = self.results.try_recv() {
             match event {
+                Event::Dictated { .. } => {
+                    if let Some(speech) = self.dictation.take() {
+                        let _ = speech.Close();
+                    }
+                }
                 Event::Picked { .. } => self.picking.set(false),
                 Event::Clipboard { .. } => self.converting.set(false),
                 _ => {}
@@ -166,6 +175,46 @@ impl Jobs {
 }
 
 impl Shared {
+    pub(crate) fn start_dictation(&self, token: u64) -> bool {
+        use windows::Media::SpeechRecognition::{SpeechRecognizer, SpeechRecognitionResultStatus};
+        if self.jobs.dictation.borrow().is_some() {
+            return false;
+        }
+        let Ok(speech) = SpeechRecognizer::new() else { return false };
+        let Ok(compile) = speech.CompileConstraintsAsync() else { return false };
+        let replies = self.jobs.replies.clone();
+        let recorder = speech.clone();
+        let start = Builder::new().name("syntra-dictation".into()).spawn(move || {
+            let recognize = || -> Option<String> {
+                // SAFETY: This worker owns a fresh COM apartment for the lifetime of the recognition operation.
+                unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED).ok().ok()? };
+                let _apartment = context::Apartment;
+                if compile.join().ok()?.Status().ok()? != SpeechRecognitionResultStatus::Success {
+                    return None;
+                }
+                let result = recorder.RecognizeAsync().ok()?.join().ok()?;
+                if result.Status().ok()? != SpeechRecognitionResultStatus::Success {
+                    return None;
+                }
+                let text = String::from_utf16_lossy(&result.Text().ok()?);
+                (!text.trim().is_empty() && text.len() <= 65536).then_some(text)
+            };
+            replies.send(Event::Dictated { token, text: recognize() });
+        });
+        if start.is_err() {
+            let _ = speech.Close();
+            return false;
+        }
+        self.jobs.dictation.replace(Some(speech));
+        true
+    }
+
+    pub(crate) fn stop_dictation(&self) {
+        if let Some(speech) = self.jobs.dictation.borrow().as_ref() {
+            let _ = speech.Close();
+        }
+    }
+
     pub(crate) fn clipboard(&self, token: u64) {
         let mut reads = self.jobs.reads.borrow_mut();
         if reads.len() < 16 {

@@ -204,6 +204,14 @@ impl Engine {
         let reason = match &command {
             _ if !self.settings.allows_command(s.meta.provider, &command) => Some(RejectReason::Refused),
             AgentCommand::Send { .. } | AgentCommand::Steer { .. } | AgentCommand::ClaudeSlash { .. } => Some(RejectReason::Refused),
+            AgentCommand::ClaudeRemote { request, profile, enabled }
+                if s.meta.provider != ProviderKind::Claude
+                    || self.quota.profile(&s.scope()) != *profile
+                    || *enabled && (s.meta.archived || s.state.status().turn.is_some() || !s.state.status().approvals.is_empty() || s.pending.is_some() || s.waiting.is_some() || self.queues.contains_key(&id)) =>
+            {
+                self.emit(Update::CommandResult { session: id, connection, request: *request, rows: None });
+                return;
+            }
             AgentCommand::Codex { request, op, args }
                 if s.meta.provider != ProviderKind::Codex
                     || s.meta.archived
@@ -363,7 +371,8 @@ impl Engine {
             self.replace_history(conn, id, ready);
             return;
         }
-        if self.duplicate(&scope, id, &external) || slot.meta.external_id.as_ref().or(slot.binding.as_ref()).is_some_and(|k| k != &external) || matches!(&slot.open,Open::Resume(key) if *key!=external) {
+        if matches!(&slot.open, Open::Fork { source } if *source == external) || self.duplicate(&scope, id, &external) || slot.meta.external_id.as_ref().or(slot.binding.as_ref()).is_some_and(|k| k != &external) || matches!(&slot.open,Open::Resume(key) if *key!=external)
+        {
             self.disconnect(id, DisconnectReason::ProtocolError, self.local(syntra_core::phrase!("External session conflict", "Конфликт внешней сессии")));
             return;
         }
@@ -469,7 +478,7 @@ impl Engine {
         }
     }
 
-    fn sign_out(&mut self, conn: ConnectionId) {
+    pub(super) fn sign_out(&mut self, conn: ConnectionId) {
         self.account(conn, AgentEvent::Quota(QuotaObservation { account: None, plan: None, availability: QuotaAvailability::SignedOut, buckets: Vec::new(), coverage: QuotaCoverage::Patch, blocked: None }));
     }
 

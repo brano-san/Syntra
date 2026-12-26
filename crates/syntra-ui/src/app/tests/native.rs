@@ -172,6 +172,9 @@ fn stop_and_clean_only_confirm_current_codex_terminals() {
         chat.status.link = link;
         chat.status.ready.as_mut().unwrap().capabilities.stop_worker = can_stop;
         for command in ["/stop", "/clean"] {
+            if provider == ProviderKind::Claude && command == "/stop" {
+                continue;
+            }
             invoke(&mut a, command);
             assert!(a.popup.is_none());
             assert_eq!(a.chats[&id].editor.draft.text, command);
@@ -181,9 +184,7 @@ fn stop_and_clean_only_confirm_current_codex_terminals() {
     chat.meta.provider = ProviderKind::Claude;
     chat.status.turn = None;
     invoke(&mut a, "/stop");
-    let popup = a.popup.as_ref().unwrap();
-    assert!(matches!(popup.kind, Panel::Commands(_, suggestions::Listing::External(_))));
-    assert!(popup.entries.iter().all(|i| matches!(i.action, Action::Disabled | Action::Dismiss | Action::CopyCommand(_))));
+    assert!(a.popup.is_none());
     assert_eq!(a.chats[&id].editor.draft.text, "/stop");
 }
 

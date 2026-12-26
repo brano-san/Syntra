@@ -33,6 +33,20 @@ impl Review {
             Item::new(warning, Action::Disabled),
         ];
         let args = self.text[self.name.len() + 1..].trim_start();
+        let extra = match (self.name.as_str(), l.0) {
+            ("ship", true) if args.trim() != "stop" => Some("Может создать коммит, отправить код, открыть пул-реквест и публиковать исправления в ходе наблюдения."),
+            ("ship", false) if args.trim() != "stop" => Some("May commit and push code, open a pull request and keep publishing fixes while monitoring it."),
+            ("schedule" | "routines", true) => Some("Команда может создать или запустить облачную задачу, которая расходует лимит даже при закрытой Syntra."),
+            ("schedule" | "routines", false) => Some("This may create or start a cloud task that uses quota even when Syntra is closed."),
+            ("auto-mode-setup", true) if !args.contains("scope=project depth=here") => Some("Проверьте область анализа. Она может включать историю команд, другие проекты и недавние чаты. Claude предложит правила и не применит их автоматически."),
+            ("auto-mode-setup", false) if !args.contains("scope=project depth=here") => Some("Check the analysis scope. It may include shell history, other projects and recent chats. Claude will propose rules without applying them."),
+            ("auto-mode-setup", true) => Some("Claude проанализирует проект и предложит правила авторежима. Настройки автоматически не применяются."),
+            ("auto-mode-setup", false) => Some("Claude will analyze the project and propose auto mode rules. Settings are not applied automatically."),
+            _ => None,
+        };
+        if let Some(message) = extra {
+            rows.push(Item::new(message, Action::Disabled));
+        }
         if !args.is_empty() {
             let end = args.floor_char_boundary(1024.min(args.len()));
             let mut preview = args[..end].replace('\n', " ↵ ").replace(['\r', '\t'], " ");
@@ -51,6 +65,12 @@ impl App {
     fn claude_review(&self, id: SessionId, connection: ConnectionId, name: &str) -> Option<Review> {
         let c = self.chats.get(&id)?;
         let draft = &c.editor.draft;
+        let invoked = claude_slash_invocation(&draft.text)?;
+        let text: Arc<str> = match (invoked, name) {
+            ("routines", "schedule") => draft.text.replacen("/routines", "/schedule", 1).into(),
+            _ if invoked == name => draft.text.as_str().into(),
+            _ => return None,
+        };
         if self.closing
             || self.current() != Some(id)
             || !self.settings.enabled(ProviderKind::Claude)
@@ -74,7 +94,6 @@ impl App {
             || !draft.attachments.is_empty()
             || !c.editor.preedit.text.is_empty()
             || matches!(self.setup.get(&(c.meta.provider, c.meta.root.target.clone())), Some(ProviderSetup::SignedOut { .. } | ProviderSetup::Missing { .. } | ProviderSetup::Foreign { .. }))
-            || claude_slash_invocation(&draft.text) != Some(name)
             || !c.commands.as_ref().is_some_and(|(conn, names)| *conn == connection && names.iter().any(|n| n == name))
         {
             return None;
@@ -82,7 +101,7 @@ impl App {
         let settings = c.next_settings(models::catalogue(&self.setup, &c.meta));
         let profile = self.quota.profile(&QuotaScope { provider: c.meta.provider, target: c.meta.root.target.clone() });
         let (model, _) = self.model_names(c);
-        Some(Review { id, connection, root: c.meta.root.clone(), settings, model, profile, revision: draft.revision, name: name.into(), text: draft.text.as_str().into() })
+        Some(Review { id, connection, root: c.meta.root.clone(), settings, model, profile, revision: draft.revision, name: name.into(), text })
     }
 
     pub(super) fn confirm_claude_slash(&mut self, id: SessionId, connection: ConnectionId, name: &str, cx: &mut dyn WindowCx) {

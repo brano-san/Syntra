@@ -96,6 +96,10 @@ fn windows(limits: &Value) -> Vec<QuotaBucket> {
             }
         }
     }
+    let credits = &limits["extra_usage"];
+    if credits["is_enabled"] == true {
+        result.push(bucket("extra_usage", Some("Credits".into()), credits, false));
+    }
     result
 }
 

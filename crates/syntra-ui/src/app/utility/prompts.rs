@@ -1,0 +1,62 @@
+fn arguments(raw: &str) -> Option<Vec<String>> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut quote = None;
+    let mut active = false;
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' && quote != Some('\'') && chars.peek().is_some_and(|v| matches!(v, '\'' | '"' | '\\' | ' ')) {
+            current.push(chars.next()?);
+        } else if quote == Some(c) {
+            quote = None;
+        } else if quote.is_none() && matches!(c, '\'' | '"') {
+            quote = Some(c);
+        } else if quote.is_none() && c.is_whitespace() {
+            if active {
+                args.push(std::mem::take(&mut current));
+                active = false
+            }
+            continue;
+        } else {
+            current.push(c)
+        }
+        active = true;
+    }
+    if active {
+        args.push(current)
+    }
+    (quote.is_none() && args.len() <= 128).then_some(args)
+}
+
+pub(super) fn expand(body: &str, raw: &str) -> Option<String> {
+    let body = body.trim_start_matches('\u{feff}').replace("\r\n", "\n");
+    let mut input = if let Some(stripped) = body.strip_prefix("---\n") { stripped.split_once("\n---\n")?.1 } else { &body };
+    let args = arguments(raw)?;
+    let mut output = String::new();
+    while let Some((before, rest)) = input.split_once('$') {
+        output.push_str(before);
+        input = rest;
+        let n = rest.bytes().take_while(|c| c.is_ascii_alphanumeric() || *c == b'_').count();
+        let key = &rest[..n];
+        if let Some(after) = rest.strip_prefix('$') {
+            output.push('$');
+            input = after;
+        } else if key == "ARGUMENTS" {
+            output.push_str(raw);
+            input = &rest[n..];
+        } else if key.len() == 1 && key.as_bytes()[0].is_ascii_digit() && key != "0" {
+            output.push_str(args.get(key.parse::<usize>().ok()?.checked_sub(1)?)?);
+            input = &rest[n..];
+        } else if !key.is_empty() && key.bytes().all(|c| c.is_ascii_uppercase() || c == b'_' || c.is_ascii_digit()) {
+            output.push_str(args.iter().filter_map(|s| s.split_once('=')).find_map(|(name, value)| (name == key).then_some(value))?);
+            input = &rest[n..];
+        } else {
+            output.push('$')
+        }
+        if output.len() > 65536 {
+            return None;
+        }
+    }
+    output.push_str(input);
+    (!output.trim().is_empty() && output.len() <= 65536 && !output.contains(['\0', '\u{1e}', '\u{1f}'])).then_some(output)
+}

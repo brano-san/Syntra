@@ -11,6 +11,8 @@ use std::sync::{
 };
 use std::time::{Duration, UNIX_EPOCH};
 
+mod utility;
+
 const RESPONSE: usize = MAX_FRAME - 4096;
 const MAX_ENTRIES: usize = 8192;
 
@@ -143,6 +145,7 @@ fn run(request: Request, stop: &AtomicBool, chunks: Receiver<(u64, Payload)>, fi
         Request::List { path, after, limit } => list(&path, after, limit, stop)?,
         Request::Search { root, query, limit } => search(&root, &query, limit, stop)?,
         Request::FileSuggestions { root, query, refresh } => files.search(root, query, refresh, stop)?,
+        Request::Utility { cwd, operation } => utility::execute(&cwd, operation, stop)?,
         Request::GitStatus { path, limit } => git_status(path, limit, stop)?,
         Request::GitChanges { paths, include_untracked } => changes.poll(paths, include_untracked, stop)?,
         Request::GitDiff { path, file, limit } => {

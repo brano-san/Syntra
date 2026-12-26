@@ -781,7 +781,7 @@ impl App {
             }
             let content = ui.gfx.dl.instances.len();
             let chat = self.session(t.id).and_then(|id| self.chats.get(&id));
-            let title = chat.map_or(l.t(L::New).into(), |c| c.title(l));
+            let title = chat.map_or(l.t(L::New).into(), |c| self.codex_tab_title(c, l));
             let mut x = tab.x + 10. * k;
             if let Some(c) = chat.filter(|c| c.meta.project.0 != 0) {
                 if self.settings.project_icons && tab.w >= 80. * k {
@@ -838,7 +838,7 @@ impl App {
         let title = if d.unavailable {
             Some(ui.say("Cannot split here", "Разделение недоступно").into())
         } else if let Action::Tab(t) = d.origin {
-            self.session(t).and_then(|id| self.chats.get(&id)).map(|c| c.title(self.lang()))
+            self.session(t).and_then(|id| self.chats.get(&id)).map(|c| self.codex_tab_title(c, self.lang()))
         } else {
             None
         }
