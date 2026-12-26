@@ -4,6 +4,8 @@ use melro_core::transcript::Delivery;
 use melro_gfx::input::Key;
 use unicode_segmentation::UnicodeSegmentation;
 
+const MEASURED_MESSAGE: usize = 1024;
+
 #[derive(Default)]
 pub(super) struct Questions {
     chosen: HashMap<(BlockId, usize), Vec<usize>>,
@@ -216,7 +218,18 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
         match body {
             Body::User { text, attachments, delivery, .. } => {
                 let max = self.w * 0.85;
-                let width = if text.len() < 120 && attachments.is_empty() { (self.ui.measure(text, TextRole::Prose) + 2. * gap + 1.).max(self.px(40.)).min(max) } else { max };
+                let width = if text.len() <= MEASURED_MESSAGE && attachments.is_empty() {
+                    let mut widest = 0f32;
+                    for line in text.lines() {
+                        widest = widest.max(self.ui.measure(line, TextRole::Prose));
+                        if widest >= max {
+                            break;
+                        }
+                    }
+                    (widest + 2. * gap + 1.).max(self.px(40.)).min(max)
+                } else {
+                    max
+                };
                 let x = self.w - width;
                 self.item(Rect::new(x, 0., width, 0.), Draw::Fill(p.input, self.px(12.)), None);
                 self.y = gap;

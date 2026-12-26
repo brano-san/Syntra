@@ -247,6 +247,9 @@ impl TranscriptView {
             self.count.saturating_sub(self.state.read_until.map_or(0, |b| b.0 as usize + 1))
         }
     }
+    pub fn takes_text(&self) -> bool {
+        self.interact.questions.editing().is_some()
+    }
     pub fn jump_to_latest(&mut self) {
         self.motion = 0.;
         self.idle = None;

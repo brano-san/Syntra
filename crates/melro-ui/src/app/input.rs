@@ -721,7 +721,14 @@ impl App {
                     }
                 } else if self.focus == Region::Document {
                     if let Some(id) = self.current() {
-                        self.doc_event(id, &Event::Text(s), cx);
+                        let answering = self.chats.get_mut(&id).and_then(Chat::current_mut).is_some_and(|stream| stream.view.takes_text());
+                        if answering {
+                            self.doc_event(id, &Event::Text(s), cx);
+                        } else if !s.chars().all(|c| c.is_control() || c.is_whitespace()) {
+                            let field = Field::Composer(id);
+                            self.focus_field(field);
+                            self.insert(field, &s, true)
+                        }
                     }
                 }
             }
