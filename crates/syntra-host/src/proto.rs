@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::sync::Arc;
 
-pub const MAGIC: [u8; 4] = *b"MLRO";
+pub const MAGIC: [u8; 4] = *b"SYNT";
 pub const OLDEST_VERSION: u16 = 1;
 pub const NEWEST_VERSION: u16 = 1;
 pub const MAX_FRAME: usize = 1 << 20;

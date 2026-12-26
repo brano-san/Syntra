@@ -46,11 +46,11 @@ fn bad_frames_are_fatal() {
 #[test]
 fn mismatch_refused_before_codec() {
     let mut response = Vec::new();
-    assert!(matches!(handshake_server(&b"MLRO\x02\0\x06\0"[..], &mut response), Err(FrameError::Version)));
-    assert_eq!(response, b"MLRO\0\0");
+    assert!(matches!(handshake_server(&b"SYNT\x02\0\x06\0"[..], &mut response), Err(FrameError::Version)));
+    assert_eq!(response, b"SYNT\0\0");
     let mut hello = Vec::new();
     assert!(matches!(handshake_client(&response[..], &mut hello), Err(FrameError::Version)));
-    assert_eq!(hello, b"MLRO\x01\0\x01\0");
+    assert_eq!(hello, b"SYNT\x01\0\x01\0");
 }
 
 #[test]
@@ -108,14 +108,14 @@ fn bad_prefix_or_suffix_stops_at_the_first_invalid_frame() {
         assert!(matches!(decoder.finish(), Err(FrameError::Poisoned)));
     }
     for end in 0..8 {
-        assert!(matches!(handshake_server(&b"MLRO\x01\0\x01\0"[..end], Vec::new()), Err(FrameError::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof));
+        assert!(matches!(handshake_server(&b"SYNT\x01\0\x01\0"[..end], Vec::new()), Err(FrameError::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof));
     }
     assert!(matches!(handshake_server(&b"nope\x01\0\x01\0"[..], Vec::new()), Err(FrameError::Magic)));
 }
 
 #[test]
 fn server_reports_interrupted_input_before_and_during_goodbye() {
-    let mut bytes = b"MLRO\x01\0\x01\0".to_vec();
+    let mut bytes = b"SYNT\x01\0\x01\0".to_vec();
     write_frame(&mut bytes, &ToHost::Ping { nonce: 42 }, &mut Vec::new()).unwrap();
     write_frame(&mut bytes, &ToHost::Goodbye { grace_ms: 0 }, &mut Vec::new()).unwrap();
     for end in 0..bytes.len() {
