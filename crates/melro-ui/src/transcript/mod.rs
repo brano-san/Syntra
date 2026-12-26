@@ -1,0 +1,293 @@
+pub mod copy;
+mod heights;
+mod cache;
+mod scene;
+mod code;
+mod frame;
+mod input;
+mod work;
+mod cards;
+
+use crate::effect::{Effect, OpenAction};
+use crate::markdown::{Markdown, Rich, Kind};
+use crate::model::{Expanded, Leaf, OperationField, Scroll, TextPosition, ViewState};
+use crate::ui::{Ui, TextRole};
+use melro_core::document::{Applied, Document};
+use melro_core::event::*;
+use melro_core::ids::{ApprovalId, SessionId};
+use melro_core::session::SessionStatus;
+use melro_core::target::TargetPath;
+use melro_core::transcript::{Block, BlockId, Body};
+use melro_gfx::a11y::{Node, Role};
+use melro_gfx::input::{CursorIcon, Event};
+use melro_gfx::render::{Color, Rect};
+use melro_gfx::text::TextBackend;
+use std::cell::Cell;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Range;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+use copy::{first, last, operation, pos, selected};
+use scene::{Scene, Action, Item, Draw, Hit, TextHit, Builder};
+
+pub struct LayoutBudget {
+    used: Cell<Duration>,
+    frame: Cell<Option<Instant>>,
+}
+
+impl Default for LayoutBudget {
+    fn default() -> Self {
+        Self { used: Cell::new(Duration::ZERO), frame: Cell::new(None) }
+    }
+}
+
+impl LayoutBudget {
+    fn begin(&self, now: Instant) {
+        if self.frame.replace(Some(now)) != Some(now) {
+            self.used.set(Duration::ZERO)
+        }
+    }
+    fn available(&self) -> bool {
+        self.used.get() < Duration::from_micros(1580)
+    }
+    fn charge(&self, start: Instant) {
+        self.used.set(self.used.get() + start.elapsed())
+    }
+    pub fn elapsed(&self) -> Duration {
+        self.used.get()
+    }
+}
+
+pub struct DocContext<'a> {
+    pub root: &'a TargetPath,
+    pub status: &'a SessionStatus,
+    pub find: &'a str,
+    pub budget: &'a LayoutBudget,
+    pub leaves: &'a [LeafPage],
+    pub images: &'a [ImageInfo],
+}
+
+impl DocContext<'_> {
+    fn page(&self, block: BlockId, leaf: Leaf, revision: u32, from: u64) -> Option<&LeafPage> {
+        self.leaves.iter().rev().find(|p| p.block == block && p.leaf == leaf && p.revision == revision && p.from.wrapping_sub(from) <= 3)
+    }
+}
+
+pub struct LeafPage {
+    pub block: BlockId,
+    pub leaf: Leaf,
+    pub revision: u32,
+    pub from: u64,
+    pub text: Arc<str>,
+    pub total: u64,
+}
+
+pub struct ImageInfo {
+    pub key: u64,
+    pub width: u32,
+    pub height: u32,
+    pub error: Option<String>,
+}
+
+#[derive(Default, Debug)]
+pub struct FrameStats {
+    pub visible: Range<u32>,
+    pub keep: Range<u32>,
+    pub measured: usize,
+    pub code_lines: usize,
+    pub layout_bytes: usize,
+    pub pending: bool,
+    pub cursor: CursorIcon,
+}
+
+#[derive(Default, Debug, PartialEq)]
+pub struct Response {
+    pub handled: bool,
+    pub redraw: bool,
+    pub capture: bool,
+    pub cursor: CursorIcon,
+    pub clipboard: Option<String>,
+    pub pending: Option<u64>,
+    pub retry: Option<BlockId>,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum CopyResult {
+    Empty,
+    Ready(String),
+    Pending(u64),
+}
+
+fn next() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+type Region = (BlockId, Leaf, usize);
+
+#[derive(Default)]
+struct Interactions {
+    hits: Vec<Hit>,
+    missing: Vec<(Rect, BlockId)>,
+    texts: Vec<TextHit>,
+    nodes: Vec<Node>,
+    bars: Vec<scene::Bar>,
+    drag: Option<input::Drag>,
+    pressed: Option<(Action, f32, f32)>,
+    hover: Option<u64>,
+    zoom: Option<scene::Picture>,
+    pan: HashMap<Region, (f32, f32)>,
+    more: HashSet<(BlockId, u32)>,
+    pages: HashMap<(BlockId, Leaf), u64>,
+    questions: cards::Questions,
+    images: HashSet<u64>,
+    loading: HashSet<(BlockId, Leaf, u64, u32)>,
+}
+
+pub struct TranscriptView {
+    session: SessionId,
+    id: u64,
+    state: ViewState,
+    heights: heights::Heights,
+    metrics: [f32; 3],
+    count: usize,
+    top: f64,
+    max: f64,
+    motion: f64,
+    last_tick: Option<Instant>,
+    requests: HashSet<u32>,
+    queued: Option<Effect>,
+    interact: Interactions,
+}
+
+impl TranscriptView {
+    pub fn new(session: SessionId, view: ViewState) -> Self {
+        Self { session, id: next(), state: view, heights: heights::Heights::default(), metrics: [0.; 3], count: 0, top: 0., max: 0., motion: 0., last_tick: None, requests: HashSet::new(), queued: None, interact: Interactions::default() }
+    }
+
+    fn scope(&self) -> Scope {
+        self.state.stream.clone().map_or(Scope::Foreground, Scope::Worker)
+    }
+
+    pub fn sync(&mut self, applied: Applied, document: &Document) {
+        self.count = document.len();
+        match applied {
+            Applied::Missing(id) | Applied::Appended(id) | Applied::Changed(id) => {
+                self.heights.invalidate(id.0 as usize, document.metas());
+                self.requests.remove(&id.0);
+                cache::discard(self.id, id);
+                self.interact.loading.retain(|(b, ..)| *b != id);
+                self.interact.pages.retain(|(b, _), _| *b != id);
+                if let Some(b) = document.block(id) {
+                    if matches!(b.body, Body::Approval { resolution: Some(_), .. }) {
+                        self.interact.questions.clear(id)
+                    }
+                }
+            }
+            Applied::Grown { block, from } => {
+                self.heights.invalidate(block.0 as usize, document.metas());
+                cache::grow(self.id, block, from);
+            }
+            Applied::Output { block, .. } => cache::discard(self.id, block),
+            Applied::Nothing => {}
+        }
+    }
+
+    pub fn loaded(&mut self, requested: Range<u32>) {
+        self.requests.retain(|id| !requested.contains(id));
+    }
+
+    pub fn state(&self) -> ViewState {
+        self.state.clone()
+    }
+    pub fn following(&self) -> bool {
+        matches!(self.state.scroll, Scroll::Follow)
+    }
+    pub fn unread_below(&self) -> usize {
+        if self.following() {
+            0
+        } else {
+            self.count.saturating_sub(self.state.read_until.map_or(0, |b| b.0 as usize + 1))
+        }
+    }
+    pub fn jump_to_latest(&mut self) {
+        self.motion = 0.;
+        self.state.scroll = Scroll::Follow;
+        self.top = self.max;
+        self.state.read_until = self.count.checked_sub(1).map(|i| BlockId(i as u32));
+    }
+    pub fn reveal(&mut self, block: BlockId) {
+        self.motion = 0.;
+        self.state.scroll = Scroll::Reading { at: first(block), offset: 0. };
+    }
+
+    pub fn release_layout(&mut self) {
+        cache::release(self.id);
+        self.heights = heights::Heights::default();
+        self.metrics = [0.; 3];
+        self.requests = HashSet::new();
+        self.motion = 0.;
+        let questions = std::mem::take(&mut self.interact.questions);
+        self.interact = Interactions { questions, ..Interactions::default() };
+    }
+
+    pub fn heap_bytes(&self) -> usize {
+        self.heights.bytes() + cache::bytes(self.id) + self.interact.bytes() + self.state.expanded.capacity() * size_of::<Expanded>() + self.requests.capacity() * 8
+    }
+
+    pub fn accessibility(&self, parent: u64, out: &mut Vec<Node>) {
+        out.extend(self.interact.nodes.iter().cloned().map(|mut n| {
+            n.parent.get_or_insert(parent);
+            n
+        }));
+    }
+
+    pub fn copy(&mut self, document: &mut Document) -> CopyResult {
+        self.queued = None;
+        let Some((a, b)) = self.state.selection else { return CopyResult::Empty };
+        self.copy_range(document, a.min(b), a.max(b))
+    }
+
+    fn copy_range(&mut self, document: &Document, from: TextPosition, to: TextPosition) -> CopyResult {
+        if from == to {
+            return CopyResult::Empty;
+        }
+        let mut blocks = Vec::new();
+        let mut bytes = 0;
+        for i in from.block.0..=to.block.0 {
+            let Some(b) = document.block(BlockId(i)) else { break };
+            bytes += b.weight();
+            if bytes > 64 << 10 || blocks.len() >= 128 {
+                break;
+            }
+            if let Body::Work(g) = &b.body {
+                if g.operations.iter().enumerate().any(|(i, r)| {
+                    let span = selected(b.id, operation(i as u32, OperationField::Output, 0), (from, to));
+                    !span.is_empty() && span.start < r.output.dropped
+                }) {
+                    break;
+                }
+            }
+            blocks.push(b.clone());
+        }
+        if blocks.last().is_some_and(|b| b.id == to.block) {
+            let mut out = String::new();
+            copy::copy_text(&blocks, from, to, &mut out);
+            return CopyResult::Ready(out);
+        }
+        let request = next();
+        self.queued = Some(Effect::CopyRange { request, session: self.session, stream: self.scope(), from, to });
+        CopyResult::Pending(request)
+    }
+}
+
+impl Drop for TranscriptView {
+    fn drop(&mut self) {
+        cache::release(self.id)
+    }
+}
+
+#[cfg(test)]
+mod tests;

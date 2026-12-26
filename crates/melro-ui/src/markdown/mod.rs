@@ -1,0 +1,513 @@
+pub(crate) mod syntax;
+
+use pulldown_cmark::{BrokenLink, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
+use std::ops::Range;
+use std::sync::Arc;
+
+#[derive(Default, Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct Style {
+    pub tone: Option<syntax::Tone>,
+    pub strong: bool,
+    pub emphasis: bool,
+    pub strike: bool,
+    pub code: bool,
+    pub link: Option<Arc<str>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct Run {
+    pub source: Range<usize>,
+    pub shown: Range<usize>,
+    pub style: Style,
+}
+
+#[derive(Default, Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct Rich {
+    pub text: String,
+    pub runs: Vec<Run>,
+}
+
+impl Rich {
+    pub fn plain(text: &str, start: usize) -> Self {
+        let mut rich = Self::default();
+        rich.push(text, start..start + text.len(), &Style::default());
+        rich
+    }
+
+    pub fn push(&mut self, text: &str, source: Range<usize>, style: &Style) {
+        if text.is_empty() {
+            return;
+        }
+        let at = self.text.len();
+        self.text.push_str(text);
+        if let Some(last) = self.runs.last_mut().filter(|r| r.source.end == source.start && r.source.len() == r.shown.len() && source.len() == text.len() && &r.style == style) {
+            last.source.end = source.end;
+            last.shown.end = self.text.len();
+        } else {
+            self.runs.push(Run { source, shown: at..self.text.len(), style: style.clone() });
+        }
+    }
+
+    pub fn source(&self, byte: usize, after: bool) -> usize {
+        let i = self.runs.partition_point(|r| r.shown.end < byte || !after && r.shown.end == byte);
+        self.runs.get(i).map_or_else(
+            || self.runs.last().map_or(0, |r| r.source.end),
+            |r| {
+                if byte >= r.shown.end {
+                    r.source.end
+                } else {
+                    r.source.start + (byte - r.shown.start).min(r.source.len())
+                }
+            },
+        )
+    }
+
+    pub fn visible(&self, source: usize) -> usize {
+        let i = self.runs.partition_point(|r| r.source.end <= source);
+        self.runs.get(i).map_or(self.text.len(), |r| self.text.floor_char_boundary(r.shown.start + source.saturating_sub(r.source.start).min(r.shown.len())))
+    }
+
+    pub fn heap(&self) -> usize {
+        self.text.capacity() + self.runs.capacity() * size_of::<Run>() + self.runs.iter().filter_map(|r| r.style.link.as_ref()).map(|x| x.len() + 16).sum::<usize>()
+    }
+
+    pub(crate) fn inline(&mut self, text: &str, range: Range<usize>, style: &Style) {
+        if style.link.is_some() || range.len() != text.len() {
+            self.push(text, range, style);
+            return;
+        }
+        let mut first = 0;
+        let mut offset = 0;
+        for token in text.split_inclusive(char::is_whitespace) {
+            let t = token.trim_end().trim_start_matches(['(', '<', '"', '\'']);
+            let link = t.trim_end_matches(['.', ',', ';', ':', '!', ')', '>', '"', '\'', '?']);
+            if is_link(link) {
+                let i = offset + token.trim_end().len() - t.len();
+                self.push(&text[first..i], range.start + first..range.start + i, style);
+                first = i + link.len();
+                self.push(link, range.start + i..range.start + first, &Style { link: Some(link.into()), ..style.clone() });
+            }
+            offset += token.len();
+        }
+        self.push(&text[first..], range.start + first..range.end, style);
+    }
+}
+
+fn is_link(link: &str) -> bool {
+    if link.starts_with("https://") || link.starts_with("http://") {
+        return true;
+    }
+    let path = link.rsplitn(3, ':').find(|s| s.parse::<u32>().is_err()).unwrap_or_default();
+    let file = path.rsplit(['/', '\\']).next().unwrap_or_default();
+    let extension = file.rsplit_once('.').is_some_and(|(stem, ext)| !stem.is_empty() && (1..=12).contains(&ext.len()) && ext.chars().all(|c| c.is_ascii_alphanumeric()) && ext.chars().any(|c| c.is_ascii_alphabetic()));
+    link.len() <= 4096 && !link.contains("://") && (extension || ["./", "../", "/"].iter().any(|p| path.starts_with(p)) || link.contains('\\') || path.contains('/') && path != link)
+}
+
+#[derive(Default, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
+    #[default]
+    Prose,
+    Heading(u8),
+    Cell {
+        row: usize,
+        column: usize,
+        table: usize,
+    },
+    Code {
+        language: String,
+        content: Range<usize>,
+    },
+    Image(Arc<str>),
+    Rule,
+}
+
+#[derive(Default, Debug, PartialEq, Eq)]
+pub(crate) struct Part {
+    pub kind: Kind,
+    pub quote: u8,
+    pub depth: u8,
+    pub rich: Rich,
+}
+
+impl Part {
+    pub fn marker_display(&self) -> Option<Rich> {
+        if self.depth == 0 {
+            return None;
+        }
+        let (prefix, len) = if self.rich.text.starts_with("- [x] ") {
+            ("✓", 5)
+        } else if self.rich.text.starts_with("- [ ] ") {
+            ("□", 5)
+        } else if self.rich.text.starts_with("- ") {
+            ("•", 1)
+        } else {
+            return None;
+        };
+        let mut rich = Rich::default();
+        let marker = self.rich.source(0, false)..self.rich.source(len, true);
+        rich.push(prefix, marker, &Style { tone: Some(if prefix == "✓" { syntax::Tone::Added } else { syntax::Tone::Comment }), ..Style::default() });
+        for r in &self.rich.runs {
+            if r.shown.end <= len {
+                continue;
+            }
+            let start = len.max(r.shown.start);
+            rich.push(&self.rich.text[start..r.shown.end], self.rich.source(start, false)..r.source.end, &r.style);
+        }
+        Some(rich)
+    }
+}
+
+struct Fence {
+    marker: u8,
+    width: usize,
+    line: usize,
+    indent: usize,
+    seen: usize,
+    trailing: bool,
+    possible: bool,
+}
+
+impl Fence {
+    fn new(marker: u8, width: usize, line: usize) -> Self {
+        Self { marker, width, line, indent: 0, seen: 0, trailing: false, possible: true }
+    }
+
+    fn closed(&self) -> bool {
+        self.possible && self.seen >= self.width
+    }
+
+    fn advance(&mut self, src: &str, from: usize) -> Option<usize> {
+        for (i, c) in src.as_bytes()[from..].iter().copied().enumerate() {
+            if c == b'\n' {
+                if self.closed() {
+                    return Some(from + i + 1);
+                }
+                *self = Self::new(self.marker, self.width, from + i + 1);
+            } else if self.possible {
+                if c == self.marker && !self.trailing {
+                    self.seen += 1
+                } else if c == b' ' && self.seen == 0 && self.indent < 3 {
+                    self.indent += 1
+                } else if matches!(c, b' ' | b'\t' | b'\r') && self.seen >= self.width {
+                    self.trailing = true
+                } else {
+                    self.possible = false
+                }
+            }
+        }
+        None
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Markdown {
+    pub parts: Vec<Part>,
+    committed: usize,
+    tail: usize,
+    unresolved: Vec<String>,
+    length: usize,
+    fence: Option<Fence>,
+    definitions: std::collections::HashMap<String, (usize, String)>,
+}
+
+impl Markdown {
+    pub fn parse(src: &str) -> Self {
+        let mut doc = Self::default();
+        doc.append(src);
+        doc
+    }
+
+    pub fn heap(&self) -> usize {
+        self.parts.capacity() * size_of::<Part>()
+            + self
+                .parts
+                .iter()
+                .map(|p| {
+                    p.rich.heap()
+                        + match &p.kind {
+                            Kind::Image(url) => url.len(),
+                            Kind::Code { language, .. } => language.capacity(),
+                            _ => 0,
+                        }
+                })
+                .sum::<usize>()
+            + self.definitions.iter().map(|(k, (_, v))| k.capacity() + v.capacity() + 64).sum::<usize>()
+            + self.unresolved.capacity() * size_of::<String>()
+            + self.unresolved.iter().map(String::capacity).sum::<usize>()
+    }
+
+    pub fn fragment(src: &str, base: usize) -> Self {
+        let mut doc = Self::parse(src);
+        for p in &mut doc.parts {
+            for run in &mut p.rich.runs {
+                run.source.start += base;
+                run.source.end += base;
+            }
+            if let Kind::Code { content, .. } = &mut p.kind {
+                content.start += base;
+                content.end += base;
+            }
+        }
+        doc
+    }
+
+    pub fn flatten(self, src: &str) -> Rich {
+        let mut out = Rich::default();
+        for part in self.parts {
+            let end = out.source(out.text.len(), true);
+            let start = match &part.kind {
+                Kind::Code { content, .. } => content.start,
+                _ => part.rich.source(0, false),
+            };
+            if !out.text.is_empty() && start > end && !out.text.ends_with('\n') {
+                out.push(if matches!(part.kind,Kind::Cell{column,..} if column>0) { "\t" } else { "\n" }, end..start, &Style::default())
+            }
+            if part.rich.text.is_empty() {
+                if let Kind::Code { content, .. } = part.kind {
+                    out.push(&src[content.clone()], content, &Style { code: true, ..Style::default() })
+                }
+            } else {
+                for mut r in part.rich.runs {
+                    r.style.strong |= matches!(part.kind, Kind::Heading(_));
+                    r.style.code |= matches!(part.kind, Kind::Code { .. });
+                    out.push(&part.rich.text[r.shown], r.source, &r.style);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn append(&mut self, src: &str) {
+        if self.length > src.len() {
+            *self = Self::default()
+        }
+        if let Some(mut fence) = self.fence.take() {
+            if !src[self.length..].contains('\r') {
+                let closed = fence.advance(src, self.length);
+                if let Some(Part { kind: Kind::Code { content, .. }, .. }) = self.parts.last_mut() {
+                    content.end = if closed.is_some() || fence.closed() { fence.line } else { src.len() };
+                    if let Some(end) = closed {
+                        self.tail = end;
+                        self.committed = self.parts.len();
+                    } else {
+                        self.fence = Some(fence);
+                        self.length = src.len();
+                        return;
+                    }
+                }
+            }
+        }
+        let mut start = self.tail;
+        let options = Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_GFM;
+        if self.definitions.values().any(|(at, _)| *at >= start) || (!self.unresolved.is_empty() && src[start..].contains("]:")) {
+            self.committed = 0;
+            self.tail = 0;
+            start = 0;
+        }
+        if start == 0 {
+            self.unresolved.clear();
+            self.definitions.clear()
+        }
+        self.parts.truncate(self.committed);
+        let mut missing = Vec::new();
+        let parser = Parser::new_with_broken_link_callback(
+            &src[start..],
+            options,
+            Some(|link: BrokenLink<'_>| {
+                let key = link.reference.to_lowercase();
+                if let Some((_, url)) = self.definitions.get(&key) {
+                    return Some((url.clone().into(), "".into()));
+                }
+                missing.push(key);
+                None
+            }),
+        );
+        let definitions = parser.reference_definitions().iter().map(|(key, value)| (key.to_lowercase(), (start + value.span.start, value.dest.to_string()))).collect::<Vec<_>>();
+        let mut builder = Builder::default();
+        let mut depth = 0usize;
+        let mut open = None;
+        for (event, span) in parser.into_offset_iter() {
+            let range = start + span.start..start + span.end;
+            if depth == 0 && (range.start == 0 || src[..range.start].ends_with("\n\n")) {
+                self.committed = self.parts.len();
+                self.tail = range.start;
+                open = None;
+            }
+            match &event {
+                Event::Start(tag) => {
+                    if depth == 0 && matches!(tag, Tag::CodeBlock(CodeBlockKind::Fenced(_))) && range.end == src.len() {
+                        let raw = &src[range.clone()];
+                        if let Some((head, body)) = raw.split_once('\n') {
+                            let marker = head.as_bytes()[0];
+                            let count = head.bytes().take_while(|b| *b == marker).count();
+                            if count >= 3 && !body.contains('\r') && (range.start == 0 || src.as_bytes()[range.start - 1] == b'\n') {
+                                let at = src.len() - body.rsplit_once('\n').map_or(body.len(), |(_, s)| s.len());
+                                let mut fence = Fence::new(marker, count, at);
+                                fence.advance(src, at);
+                                open = Some(fence);
+                            }
+                        }
+                    }
+                    depth += 1;
+                }
+                Event::End(_) => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            builder.event(event, range, src, &mut self.parts);
+        }
+        builder.finish(&mut self.parts);
+        self.fence = open.filter(|_| self.parts.last().is_some_and(|p| p.rich.text.is_empty() && matches!(p.kind, Kind::Code { .. })));
+        self.length = src.len();
+        self.definitions.extend(definitions);
+        self.unresolved.extend(missing);
+        self.unresolved.sort_unstable();
+        self.unresolved.dedup();
+    }
+}
+
+#[derive(Default)]
+struct Builder {
+    part: Part,
+    style: Style,
+    lists: Vec<Option<u64>>,
+    marker: Option<(String, Range<usize>)>,
+    quotes: usize,
+    table: usize,
+    row: usize,
+    col: usize,
+}
+
+impl Builder {
+    fn finish(&mut self, parts: &mut Vec<Part>) {
+        if self.part.rich.text.is_empty() && matches!(self.part.kind, Kind::Prose | Kind::Heading(_)) {
+            self.part = Part::default();
+            return;
+        }
+        self.part.quote = self.quotes.min(6) as u8;
+        self.part.depth = self.lists.len().min(6) as u8;
+        parts.push(std::mem::take(&mut self.part));
+    }
+
+    fn marker(&mut self) {
+        if let Some((text, range)) = self.marker.take() {
+            self.part.rich.push(&text, range, &Style::default())
+        }
+    }
+
+    fn event(&mut self, event: Event<'_>, range: Range<usize>, src: &str, parts: &mut Vec<Part>) {
+        use Event::*;
+        match event {
+            Start(Tag::Heading { level, .. }) => self.part.kind = Kind::Heading(level as u8),
+            Start(Tag::BlockQuote(_)) => {
+                self.finish(parts);
+                self.quotes += 1
+            }
+            End(TagEnd::BlockQuote(_)) => {
+                self.finish(parts);
+                self.quotes -= 1
+            }
+            Start(Tag::List(start)) => {
+                self.marker();
+                self.finish(parts);
+                self.lists.push(start)
+            }
+            End(TagEnd::List(_)) => {
+                self.finish(parts);
+                self.lists.pop();
+            }
+            Start(Tag::Item) => {
+                let text = match self.lists.last_mut() {
+                    Some(Some(n)) => {
+                        let label = format!("{n}. ");
+                        *n += 1;
+                        label
+                    }
+                    _ => "- ".into(),
+                };
+                let end = src[range.clone()].find(char::is_whitespace).map_or(range.start + 1, |i| range.start + i + 1);
+                self.marker = Some((text, range.start..end));
+            }
+            TaskListMarker(done) => {
+                let start = self.marker.take().map_or(range.start, |(_, r)| r.start);
+                self.marker = Some((if done { "- [x] " } else { "- [ ] " }.into(), start..(range.end + 1).min(src.len())));
+            }
+            End(TagEnd::Paragraph | TagEnd::Heading(_) | TagEnd::Item | TagEnd::HtmlBlock) => {
+                self.marker();
+                self.finish(parts)
+            }
+            Start(Tag::Strong) => self.style.strong = true,
+            End(TagEnd::Strong) => self.style.strong = false,
+            Start(Tag::Emphasis) => self.style.emphasis = true,
+            End(TagEnd::Emphasis) => self.style.emphasis = false,
+            Start(Tag::Strikethrough) => self.style.strike = true,
+            End(TagEnd::Strikethrough) => self.style.strike = false,
+            Start(Tag::Link { dest_url, .. }) => self.style.link = Some(dest_url.as_ref().into()),
+            End(TagEnd::Link) => self.style.link = None,
+            Start(Tag::Image { dest_url, .. }) => {
+                self.finish(parts);
+                self.part.kind = Kind::Image(dest_url.as_ref().into())
+            }
+            End(TagEnd::Image) => self.finish(parts),
+            Start(Tag::Table(_)) => {
+                self.finish(parts);
+                self.table = range.start;
+                self.row = 0;
+                self.col = 0
+            }
+            Start(Tag::TableCell) => self.part.kind = Kind::Cell { row: self.row, column: self.col, table: self.table },
+            End(TagEnd::TableCell) => {
+                self.finish(parts);
+                self.col += 1
+            }
+            End(TagEnd::TableRow | TagEnd::TableHead) => {
+                self.row += 1;
+                self.col = 0
+            }
+            Start(Tag::CodeBlock(kind)) => {
+                self.marker();
+                self.finish(parts);
+                let (language, at) = match kind {
+                    CodeBlockKind::Fenced(info) => (info.split_whitespace().next().unwrap_or_default().to_owned(), src[range.clone()].find('\n').map_or(range.end, |i| range.start + i + 1)),
+                    CodeBlockKind::Indented => (String::new(), range.start),
+                };
+                self.part.kind = Kind::Code { language, content: at..at };
+            }
+            End(TagEnd::CodeBlock) => self.finish(parts),
+            Rule => {
+                self.finish(parts);
+                self.part.kind = Kind::Rule;
+                self.finish(parts)
+            }
+            Text(t) if matches!(self.part.kind, Kind::Code { .. }) => {
+                if let Kind::Code { content, .. } = &mut self.part.kind {
+                    if content.start == content.end {
+                        content.start = range.start;
+                        content.end = range.start
+                    }
+                    if content.end != range.start || t.as_ref() != &src[range.clone()] || !self.part.rich.text.is_empty() {
+                        if self.part.rich.text.is_empty() {
+                            self.part.rich.push(&src[content.clone()], content.clone(), &Style::default())
+                        }
+                        self.part.rich.push(&t, range.clone(), &Style::default());
+                    }
+                    content.end = range.end;
+                }
+            }
+            Text(t) | Html(t) | InlineHtml(t) => {
+                self.marker();
+                self.part.rich.inline(&t, range, &self.style)
+            }
+            Code(t) => {
+                self.marker();
+                let start = range.start + src[range.clone()].find(t.as_ref()).unwrap_or(1);
+                let style = Style { code: true, ..self.style.clone() };
+                self.part.rich.inline(&t, start..(start + t.len()).min(range.end), &style);
+            }
+            SoftBreak | HardBreak => self.part.rich.push(if matches!(event, SoftBreak) { " " } else { "\n" }, range, &self.style),
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

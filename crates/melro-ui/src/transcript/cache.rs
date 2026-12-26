@@ -1,0 +1,206 @@
+use super::*;
+use melro_gfx::paragraph::{TextLayout, Span};
+use std::cell::RefCell;
+use std::hash::{Hash, Hasher, DefaultHasher};
+
+const LIMIT: usize = 24 << 20;
+
+#[derive(Default)]
+struct Store {
+    bytes: usize,
+    clock: u64,
+    order: BTreeMap<u64, (u64, BlockId)>,
+    entries: HashMap<(u64, BlockId), (u64, usize, Cache)>,
+}
+
+thread_local! {static STORE:RefCell<Store>=RefCell::new(Store::default())}
+
+impl Store {
+    fn take(&mut self, key: (u64, BlockId)) -> Option<Cache> {
+        let (stamp, bytes, entry) = self.entries.remove(&key)?;
+        self.order.remove(&stamp);
+        self.bytes -= bytes;
+        Some(entry)
+    }
+}
+
+pub(super) fn take(id: u64, block: &Block) -> Cache {
+    let mut cache = STORE.with_borrow_mut(|s| s.take((id, block.id))).unwrap_or_default();
+    if cache.revision != block.revision && !cache.growing {
+        cache = Cache::default()
+    }
+    cache.revision = block.revision;
+    if let Body::Assistant { text, .. } = &block.body {
+        if text.len() > 65536 {
+            cache.length = text.len();
+            cache.md = None;
+        }
+    }
+    cache.tick += 1;
+    cache
+}
+pub(super) fn put(id: u64, block: BlockId, mut cache: Cache) {
+    cache.growing = false;
+    cache.text.retain(|_, (stamp, _)| *stamp == cache.tick);
+    if cache.text.capacity() > cache.text.len() * 4 + 128 {
+        cache.text.shrink_to_fit()
+    }
+    let weight = cache.weight();
+    if weight > LIMIT {
+        return;
+    }
+    STORE.with_borrow_mut(|s| {
+        while s.bytes + weight > LIMIT {
+            let Some((_, key)) = s.order.pop_first() else { break };
+            s.take(key);
+        }
+        let stamp = s.clock;
+        s.clock += 1;
+        s.bytes += weight;
+        s.order.insert(stamp, (id, block));
+        s.entries.insert((id, block), (stamp, weight, cache));
+    })
+}
+pub(super) fn release(id: u64) {
+    let _ = STORE.try_with(|store| {
+        let mut s = store.borrow_mut();
+        let keys = s.entries.keys().filter(|(k, _)| *k == id).copied().collect::<Vec<_>>();
+        for key in keys {
+            s.take(key);
+        }
+        if s.entries.is_empty() {
+            *s = Store::default()
+        }
+    });
+}
+pub(super) fn discard(id: u64, block: BlockId) {
+    STORE.with_borrow_mut(|s| {
+        s.take((id, block));
+    })
+}
+pub(super) fn grow(id: u64, block: BlockId, from: u64) {
+    STORE.with_borrow_mut(|s| {
+        if let Some((_, _, cache)) = s.entries.get_mut(&(id, block)) {
+            cache.growing = cache.growing || cache.length as u64 == from;
+        }
+    })
+}
+pub(super) fn bytes(id: u64) -> usize {
+    STORE.with_borrow(|s| s.entries.iter().filter(|((k, _), _)| *k == id).map(|(_, (_, w, _))| w).sum())
+}
+pub(super) fn hash(value: impl Hash) -> u64 {
+    let mut h = DefaultHasher::new();
+    value.hash(&mut h);
+    h.finish()
+}
+
+#[derive(Default)]
+pub(super) struct Cache {
+    tick: u64,
+    revision: u32,
+    growing: bool,
+    length: usize,
+    pub md: Option<Rc<Markdown>>,
+    text: HashMap<u64, (u64, Rc<Laid>)>,
+    pub lines: HashMap<(Leaf, usize), code::Index>,
+    pub pages: BTreeMap<usize, f32>,
+    windows: HashMap<usize, (usize, Rc<Rich>)>,
+}
+
+pub(super) struct Laid {
+    pub rich: Rich,
+    pub layout: TextLayout,
+    pub spans: Vec<Span>,
+}
+
+impl Cache {
+    pub fn markdown(&mut self, src: &str) -> Rc<Markdown> {
+        let md = self.md.get_or_insert_with(|| Rc::new(Markdown::default()));
+        if self.length != src.len() {
+            if let Some(doc) = Rc::get_mut(md) {
+                doc.append(src)
+            } else {
+                *md = Rc::new(Markdown::parse(src))
+            }
+            self.length = src.len();
+        }
+        md.clone()
+    }
+    pub fn fragment(&mut self, text: &str, range: Range<usize>) -> Rc<Rich> {
+        if let Some((end, rich)) = self.windows.get(&range.start) {
+            if *end == range.end {
+                return rich.clone();
+            }
+        }
+        if self.windows.len() >= 32 {
+            self.windows.clear()
+        }
+        let s = &text[range.clone()];
+        let rich = Rc::new(if s.contains(['*', '_', '[', '`', '~', '<', '&', '\n', ':', '/', '.']) { Markdown::fragment(s, range.start).flatten(text) } else { Rich::plain(s, range.start) });
+        self.windows.insert(range.start, (range.end, rich.clone()));
+        rich
+    }
+    fn weight(&self) -> usize {
+        size_of::<Self>()
+            + 160
+            + self.windows.values().map(|(_, r)| r.heap() + 128).sum::<usize>()
+            + self.md.as_ref().map_or(0, |m| m.heap())
+            + self.text.capacity() * 32
+            + self.text.values().map(|(_, l)| l.layout.heap_bytes() + l.rich.heap() + l.spans.capacity() * size_of::<Span>() + size_of::<Laid>() + 16).sum::<usize>()
+            + self.lines.values().map(code::Index::weight).sum::<usize>()
+            + self.lines.capacity() * (size_of::<code::Index>() + 48)
+            + self.pages.len() * 48
+    }
+
+    pub fn layout<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, rich: &Rich, format: Format, budget: Option<&LayoutBudget>, stats: &mut FrameStats) -> Rc<Laid> {
+        let Format { role, width, color, wrap } = format;
+        let key = hash((rich, width.to_bits(), color.0, ui.style(role), ui.line_height(role).to_bits(), ui.palette.dark, wrap));
+        let (tick, cached) = self.text.entry(key).or_insert_with(|| {
+            let spans = rich
+                .runs
+                .iter()
+                .map(|r| {
+                    let mut font = ui.style(if r.style.code { TextRole::Code } else { role });
+                    font.bold |= r.style.strong;
+                    font.italic = r.style.emphasis;
+                    let mut span = Span::new(r.shown.clone(), font, if r.style.link.is_some() { ui.palette.blue } else { code::tone(ui.palette, r.style.tone, color) });
+                    span.underline = r.style.link.is_some();
+                    span.strike = r.style.strike;
+                    span.background = r.style.code.then_some(ui.palette.input);
+                    span
+                })
+                .collect();
+            let layout = TextLayout::new(width, ui.line_height(role), ui.style(TextRole::Code).px() * 2.4, wrap);
+            (self.tick, Rc::new(Laid { rich: rich.clone(), layout, spans }))
+        });
+        *tick = self.tick;
+        if !cached.layout.is_complete() {
+            if let Some(laid) = Rc::get_mut(cached) {
+                let before = laid.layout.processed_bytes();
+                while budget.is_none_or(LayoutBudget::available) {
+                    let start = Instant::now();
+                    let done = laid.layout.step(ui.gfx, &laid.rich.text, &laid.spans, if budget.is_some() { 128 } else { 4096 });
+                    if let Some(b) = budget {
+                        b.charge(start)
+                    }
+                    if done {
+                        break;
+                    }
+                }
+                stats.layout_bytes += laid.layout.processed_bytes() - before;
+            }
+            if !cached.layout.is_complete() {
+                stats.pending = true
+            }
+        }
+        cached.clone()
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Format {
+    pub width: f32,
+    pub color: Color,
+    pub role: TextRole,
+    pub wrap: bool,
+}

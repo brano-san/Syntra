@@ -1,0 +1,139 @@
+use crate::markdown::{Markdown, Kind};
+use crate::model::{Leaf, OperationField, TextPosition};
+use melro_core::event::ApprovalSubject;
+use melro_core::transcript::{Block, BlockId, Body};
+use std::sync::Arc;
+use std::ops::Range;
+
+pub(super) fn pos(block: BlockId, leaf: Leaf, byte: u64) -> TextPosition {
+    TextPosition { block, leaf, byte, after: false }
+}
+pub(super) fn first(block: BlockId) -> TextPosition {
+    pos(block, Leaf::Text, 0)
+}
+pub(super) fn last(block: BlockId) -> TextPosition {
+    pos(block, operation(u32::MAX, OperationField::Error, u16::MAX), u64::MAX)
+}
+pub(super) fn operation(index: u32, field: OperationField, part: u16) -> Leaf {
+    Leaf::Operation { index, field, part }
+}
+
+pub(super) fn selected(block: BlockId, leaf: Leaf, range: (TextPosition, TextPosition)) -> Range<u64> {
+    let (a, b) = range;
+    let key = (block, leaf);
+    if key < (a.block, a.leaf) || key > (b.block, b.leaf) {
+        return 0..0;
+    }
+    let start = if key == (a.block, a.leaf) { a.byte } else { 0 };
+    let end = if key == (b.block, b.leaf) { b.byte } else { u64::MAX };
+    start..end
+}
+
+fn cut<'a>(text: &'a str, offset: u64, range: &Range<u64>) -> &'a str {
+    let start = text.ceil_char_boundary((range.start.saturating_sub(offset) as usize).min(text.len()));
+    let end = text.floor_char_boundary((range.end.saturating_sub(offset) as usize).min(text.len()));
+    text.get(start..end).unwrap_or_default()
+}
+
+fn write(out: &mut String, text: &str, join: &str) {
+    if text.is_empty() {
+        return;
+    }
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push_str(join)
+    }
+    out.push_str(text);
+}
+
+pub(crate) fn markdown_text(doc: &Markdown, src: &str, range: Range<u64>, out: &mut String) {
+    for part in &doc.parts {
+        let r = &part.rich;
+        let a = r.visible(range.start as usize);
+        let b = r.visible(range.end as usize);
+        let text = r.text.get(a..b).unwrap_or_default();
+        match &part.kind {
+            Kind::Code { content, .. } if r.text.is_empty() => write(out, cut(&src[content.clone()], content.start as u64, &range), "\n"),
+            Kind::Cell { column, .. } if *column > 0 => write(out, text, "\t"),
+            Kind::Rule => {}
+            _ if !text.is_empty() => {
+                if !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n')
+                }
+                if a == 0 {
+                    for _ in 0..part.quote {
+                        out.push_str("> ")
+                    }
+                    for _ in 1..part.depth {
+                        out.push_str("  ")
+                    }
+                }
+                out.push_str(text)
+            }
+            _ => {}
+        }
+    }
+}
+
+pub(super) fn approval_text(subject: &ApprovalSubject) -> String {
+    match subject {
+        ApprovalSubject::Command { command, cwd, extra, .. } => std::iter::once(command).chain(cwd).chain(extra).map(String::as_str).collect::<Vec<_>>().join("\n"),
+        ApprovalSubject::Tool { name, input } => format!("{name}\n{input}"),
+        ApprovalSubject::Edit { changes } => changes.iter().map(|c| c.path.as_str()).collect::<Vec<_>>().join("\n"),
+        ApprovalSubject::Questions(items) => items.iter().map(|q| q.text.as_str()).collect::<Vec<_>>().join("\n"),
+    }
+}
+
+pub fn copy_text(blocks: &[Arc<Block>], from: TextPosition, to: TextPosition, out: &mut String) {
+    let range = (from.min(to), from.max(to));
+    for block in blocks.iter().filter(|b| b.id >= range.0.block && b.id <= range.1.block) {
+        let selection = |leaf| selected(block.id, leaf, range);
+        let text_range = selection(Leaf::Text);
+        let plain = |out: &mut String, s: &str| write(out, cut(s, 0, &text_range), "\n");
+        match &block.body {
+            Body::User { text, .. } => plain(out, text),
+            Body::Assistant { text, .. } => markdown_text(&Markdown::parse(text), text, text_range, out),
+            Body::Notice { text, detail, .. } => {
+                plain(out, text);
+                if let Some(detail) = detail {
+                    write(out, cut(detail, text.len() as u64 + 1, &text_range), "\n")
+                }
+            }
+            Body::Image { alt, .. } => plain(out, alt),
+            Body::Approval { request, .. } => plain(out, &approval_text(&request.subject)),
+            Body::Boundary { .. } => plain(out, "---"),
+            Body::Plan { steps, proposal, .. } => {
+                let mut offset = 0;
+                for step in steps {
+                    write(out, cut(&step.text, offset, &text_range), "\n");
+                    offset += step.text.len() as u64 + 1;
+                }
+                if let Some(proposal) = proposal {
+                    write(out, cut(proposal, offset, &text_range), "\n")
+                }
+            }
+            Body::Work(group) => {
+                let mut offset = 0;
+                for note in &group.reasoning {
+                    write(out, cut(note, offset, &text_range), "\n");
+                    offset += note.len() as u64 + 1;
+                }
+                for (i, record) in group.operations.iter().enumerate() {
+                    let mut field = |kind, part, base, s: &str| write(out, cut(s, base, &selection(operation(i as u32, kind, part))), "\n");
+                    field(OperationField::Title, 0, 0, &record.operation.title);
+                    if let Some(input) = &record.operation.input {
+                        field(OperationField::Input, 0, 0, input)
+                    }
+                    field(OperationField::Output, 0, record.output.dropped, &record.output.text);
+                    for (n, change) in record.result.changes.iter().enumerate() {
+                        if let Some(diff) = &change.diff {
+                            field(OperationField::Diff, n as u16, 0, diff)
+                        }
+                    }
+                    if let Some(error) = &record.result.error {
+                        field(OperationField::Error, 0, 0, error)
+                    }
+                }
+            }
+        }
+    }
+}
