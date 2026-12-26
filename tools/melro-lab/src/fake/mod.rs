@@ -148,27 +148,44 @@ struct Slow {
     end: Instant,
     text: String,
     interval: Option<Duration>,
+    replay: Option<(usize, usize)>,
 }
 impl Slow {
     fn new(arg: &str) -> Self {
         let now = Instant::now();
         let seconds = arg.trim().parse::<f64>().ok().filter(|s| s.is_finite()).unwrap_or(5.).clamp(0., 86400.);
-        Self { next: now, end: now + Duration::from_secs_f64(seconds), text: String::new(), interval: None }
+        Self { next: now, end: now + Duration::from_secs_f64(seconds), text: String::new(), interval: None, replay: None }
     }
     fn paced(op: &str, arg: &str) -> Self {
         if op == "slow" {
             return Self::new(arg);
         }
         let now = Instant::now();
+        if op == "replay" {
+            let mut args = arg.split_whitespace().filter_map(|s| s.parse::<u64>().ok());
+            if let (Some(rate @ (500 | 5000)), Some(lane @ 0..24), Some(epoch)) = (args.next(), args.next(), args.next()) {
+                let origin = now + Duration::from_millis(epoch.saturating_sub(millis()).min(30000));
+                let step = Duration::from_micros(1_000_000 / rate);
+                let next = origin + step * lane as u32;
+                let end = origin + Duration::from_secs(if rate == 500 { 20 } else { 3 });
+                return Self { next, end, interval: Some(step * 24), text: String::new(), replay: Some((lane as usize, 0)) };
+            }
+        }
         let interval = Duration::from_micros(if op == "burst" { 800 } else { 2000 });
-        Self { next: now, end: now + Duration::from_secs(3), text: String::new(), interval: Some(interval) }
+        Self { next: now, end: now + Duration::from_secs(3), text: String::new(), interval: Some(interval), replay: None }
     }
     fn finished(&self, now: Instant) -> bool {
         self.end <= now && (self.interval.is_none() || self.next >= self.end)
     }
-    fn advance(&mut self) -> &'static str {
+    fn advance(&mut self) -> std::borrow::Cow<'static, str> {
         if let Some(interval) = self.interval {
             self.next += interval;
+            if let Some((lane, n)) = &mut self.replay {
+                let piece = format!("{}c{lane:02}w{n:04}", if *n == 0 { "" } else { " " });
+                *n += 1;
+                self.text.push_str(&piece);
+                return piece.into();
+            }
             let chunk = if self.text.is_empty() {
                 "start"
             } else if self.next >= self.end {
@@ -177,12 +194,12 @@ impl Slow {
                 " word"
             };
             self.text.push_str(chunk);
-            return chunk;
+            return chunk.into();
         }
         self.next = (Instant::now() + Duration::from_millis(200)).min(self.end);
         let chunk = "streaming… ";
         self.text.push_str(chunk);
-        chunk
+        chunk.into()
     }
 }
 

@@ -1135,3 +1135,59 @@ fn review_cancelled_interrupt_no_longer_owns_an_rpc() {
     e.call(conn, |a, out| a.line(5, br#"{"id":6,"error":{"message":"stale"}}"#, out));
     assert_eq!(e.sessions[&A].state.revision(), before);
 }
+
+#[test]
+fn scrolling_coalesces_views_after_content_without_postponing_flush() {
+    let (mut e, log) = engine();
+    start(&mut e, &log, A, ProviderKind::Claude);
+    e.tick();
+    for (revision, block) in [(2, 1), (2, 2), (1, 3)] {
+        let view = melro_ui::model::ViewState { read_until: Some(melro_core::transcript::BlockId(block)), ..Default::default() };
+        e.effect(Effect::SaveView { session: A, at_revision: revision, view });
+        advance(&mut e, 80);
+    }
+    let views = || {
+        log.store
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(_, w)| match w {
+                Write::Save(Effect::SaveView { at_revision, view, .. }) => Some((*at_revision, view.read_until.unwrap().0)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert!(views().is_empty());
+    advance(&mut e, 10);
+    assert_eq!(views(), [(2, 2)]);
+    let writes = log.store.lock().unwrap();
+    assert!(matches!(writes.last().unwrap().1, Write::Save(Effect::SaveView { .. })));
+    assert!(writes.iter().any(|(_, w)| matches!(w, Write::Commit(_))));
+    drop(writes);
+    e.effect(Effect::SaveView { session: A, at_revision: 3, view: Default::default() });
+    e.shutdown();
+    assert!(matches!(log.store.lock().unwrap().last().unwrap().1, Write::Save(Effect::SaveView { at_revision: 3, .. })));
+}
+
+#[test]
+fn hidden_text_batches_flush_on_visibility_or_control_events() {
+    let (mut e, log) = engine();
+    start(&mut e, &log, A, ProviderKind::Claude);
+    event(&mut e, A, AgentEvent::TurnStarted { turn: "one".into(), origin: TurnOrigin::Unknown });
+    e.tick();
+    let delta = || AgentEvent::TextDelta { key: "answer".into(), text: "x".into() };
+    event(&mut e, A, delta());
+    advance(&mut e, 63);
+    assert!(e.sessions[&A].state.has_changes());
+    advance(&mut e, 1);
+    assert!(!e.sessions[&A].state.has_changes());
+    event(&mut e, A, delta());
+    e.visible.insert(A);
+    advance(&mut e, 8);
+    assert!(!e.sessions[&A].state.has_changes());
+    e.visible.clear();
+    event(&mut e, A, delta());
+    event(&mut e, A, AgentEvent::TurnEnded { turn: "one".into(), outcome: TurnOutcome::Completed });
+    advance(&mut e, 8);
+    assert!(!e.sessions[&A].state.has_changes());
+}

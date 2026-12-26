@@ -86,6 +86,9 @@ pub(super) struct Pool {
 }
 
 impl Pool {
+    pub(super) fn depths(&self) -> [usize; 4] {
+        [self.jobs.len(), self.deferred.len(), self.pending.values().map(|(_, _, b)| b).sum(), self.deferred.iter().map(|(_, _, b)| b).sum()]
+    }
     pub fn new(port: Arc<dyn WorkPort>) -> std::io::Result<Self> {
         let (jobs, rx) = bounded::<Job>(64);
         let (tx, results) = bounded(8);

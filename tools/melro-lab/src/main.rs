@@ -16,7 +16,7 @@ fn main() -> io::Result<()> {
         #[cfg(windows)]
         ["launch", exe, folder] => launch::run(exe.as_ref(), folder.as_ref()),
         ["seed", folder, rest @ ..] => {
-            let mut seed = Seed { words: 0, sessions: 0, large: 1 };
+            let mut seed = Seed { words: 0, sessions: 0, large: 4 };
             for pair in rest.chunks(2) {
                 match pair {
                     ["--words", n] => seed.words = n.parse().map_err(|_| invalid("invalid word count"))?,
@@ -25,8 +25,20 @@ fn main() -> io::Result<()> {
                     _ => return Err(invalid("expected --words N --sessions M [--large K]")),
                 }
             }
+            let start = std::time::Instant::now();
             seed.create(folder.as_ref()).map_err(io::Error::other)?;
-            println!("{}", serde_json::to_string(&seed)?);
+            let elapsed = start.elapsed();
+            let size = |name: &str| std::fs::metadata(std::path::Path::new(folder).join(name)).map(|m| m.len());
+            let wal = match size("melro.db-wal") {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
+                other => other?,
+            };
+            let mut stats = serde_json::to_value(&seed)?;
+            stats["import_ms"] = (elapsed.as_secs_f64() * 1000.).into();
+            stats["bytes"] = size("melro.db")?.into();
+            stats["wal_bytes"] = wal.into();
+            stats["transactions"] = melro_store::write_stats().0.into();
+            println!("{stats}");
             Ok(())
         }
         ["fake-claude", rest @ ..] => fake::run(fake::Provider::Claude, rest),

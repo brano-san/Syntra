@@ -7,6 +7,7 @@ const CREDIT_LIMIT: usize = 32 << 20;
 pub(super) struct Storage {
     pub due: Option<Instant>,
     batches: Vec<Batch>,
+    views: HashMap<SessionId, (u64, melro_ui::model::ViewState)>,
     buffered: usize,
     published: HashMap<SessionId, u64>,
     outstanding: usize,
@@ -19,6 +20,12 @@ pub(super) struct Storage {
     broken: bool,
 }
 
+impl Storage {
+    pub(super) fn depths(&self) -> [usize; 6] {
+        [self.buffered, self.batches.len(), self.outstanding, self.tickets.len(), self.views.len(), self.reads.len()]
+    }
+}
+
 enum Receipt {
     Data { items: Vec<(SessionId, u64, usize)>, submit: bool },
     Bind(SessionId, NativeId, TargetFacts),
@@ -29,7 +36,7 @@ enum Receipt {
 
 impl Engine {
     pub(super) fn publish(&mut self, force: bool) {
-        let mut dirty: Vec<_> = self.sessions.iter().filter(|(_, s)| s.state.has_changes() && (force || self.now >= s.next_frame || s.state.spooled_bytes() >= 256 << 10)).map(|(&id, _)| id).collect();
+        let mut dirty: Vec<_> = self.sessions.iter().filter(|(id, s)| s.state.has_changes() && (force || self.now >= self.frame_deadline(**id, s) || s.state.spooled_bytes() >= 256 << 10)).map(|(&id, _)| id).collect();
         dirty.sort_unstable_by_key(|s| !self.visible.contains(s));
         for id in dirty {
             self.publish_one(id);
@@ -46,6 +53,7 @@ impl Engine {
             }
         }
         slot.published = batch.through;
+        slot.text_only = false;
         slot.next_frame = self.now + FRAME;
         let draft = slot.pending.as_mut().filter(|p| !p.submitted).map(|p| {
             p.submitted = true;
@@ -71,14 +79,27 @@ impl Engine {
         }
     }
 
-    pub(super) fn commit(&mut self) {
-        if self.storage.batches.is_empty() {
+    pub(super) fn save_view(&mut self, session: SessionId, at_revision: u64, view: melro_ui::model::ViewState) {
+        if self.storage.views.get(&session).is_some_and(|(revision, _)| *revision > at_revision) {
             return;
         }
+        self.storage.views.insert(session, (at_revision, view));
+        self.storage.due.get_or_insert(self.now + FLUSH);
+        if self.storage.views.len() >= 64 {
+            self.commit()
+        }
+    }
+
+    pub(super) fn commit(&mut self) {
         self.storage.due = None;
-        self.storage.buffered = 0;
-        let batches = std::mem::take(&mut self.storage.batches);
-        self.write(Write::Commit(batches));
+        if !self.storage.batches.is_empty() {
+            self.storage.buffered = 0;
+            let batches = std::mem::take(&mut self.storage.batches);
+            self.write(Write::Commit(batches));
+        }
+        for (session, (at_revision, view)) in std::mem::take(&mut self.storage.views) {
+            self.write(Write::Save(Effect::SaveView { session, at_revision, view }));
+        }
     }
 
     fn credit(&mut self) {

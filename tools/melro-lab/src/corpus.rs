@@ -4,6 +4,7 @@ use std::{collections::VecDeque, str::FromStr, sync::Arc};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Style {
     Mixed,
+    Stress,
     Prose,
     Code,
     GiantBlock,
@@ -16,12 +17,13 @@ impl FromStr for Style {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
             "mixed" => Ok(Self::Mixed),
+            "stress" => Ok(Self::Stress),
             "prose" => Ok(Self::Prose),
             "code" => Ok(Self::Code),
             "giant-block" => Ok(Self::GiantBlock),
             "giant-paragraph" => Ok(Self::GiantParagraph),
             "tools" => Ok(Self::Tools),
-            _ => Err("expected mixed, prose, code, giant-block, giant-paragraph or tools"),
+            _ => Err("expected mixed, stress, prose, code, giant-block, giant-paragraph or tools"),
         }
     }
 }
@@ -44,6 +46,7 @@ const CODE: &[(&str, &str)] = &[
 const TABLE: &str = "| Stage | Время | Rows |\n|:---|---:|---:|\n| Parse | 4 ms | 121 |\n| Layout | 9 ms | 87 |\n| Paint | 2 ms | 24 |";
 
 struct Generator {
+    large_diff: bool,
     state: u64,
     left: usize,
     style: Style,
@@ -53,7 +56,7 @@ struct Generator {
 }
 
 pub fn corpus(words: usize, style: Style, seed: u64) -> impl Iterator<Item = AgentEvent> {
-    Generator { state: seed, left: words, style, index: 0, pending: VecDeque::new(), text: None }
+    Generator { large_diff: style == Style::Stress && seed == 42, state: seed, left: words, style, index: 0, pending: VecDeque::new(), text: None }
 }
 
 impl Generator {
@@ -79,7 +82,7 @@ impl Generator {
                 Style::GiantBlock => format!("let sample_{part} = {random};"),
                 Style::Code => format!("```{language}\n{source}\n```"),
                 Style::Tools => format!("Checked **{}** files. {prose}", random % 350),
-                Style::Mixed => match (self.index + part) % 8 {
+                Style::Mixed | Style::Stress => match (self.index + part) % 8 {
                     0 => format!("## Проверка {}\n\n{prose}", self.index),
                     1 => TABLE.into(),
                     2 | 6 => format!("```{language}\n{source}\n```"),
@@ -131,7 +134,14 @@ impl Generator {
             _ => (OperationKind::List, "List sources", "ls src", "layout.rs\nview.rs\n"),
         };
         let operation = Operation { kind, title: title.into(), input: Some(input.into()), cwd: Some("/work".into()), paths: vec![path.clone()], background: false };
-        let changes = if kind == OperationKind::Edit { vec![FileChange { path, moved_to: None, kind: ChangeKind::Modify, added: 1, removed: 1, diff: Some("@@ -1 +1 @@\n-pub fn width() -> u32 { 80 }\n+pub fn width() -> u32 { 96 }\n".into()) }] } else { vec![] };
+        let changes = if kind == OperationKind::Edit && std::mem::take(&mut self.large_diff) {
+            let diff = format!("@@ -1,10000 +1,10000 @@\n{}{}", "-old line\n".repeat(10000), "+new line\n".repeat(10000));
+            vec![FileChange { path, moved_to: None, kind: ChangeKind::Modify, added: 10000, removed: 10000, diff: Some(diff.into()) }]
+        } else if kind == OperationKind::Edit {
+            vec![FileChange { path, moved_to: None, kind: ChangeKind::Modify, added: 1, removed: 1, diff: Some("@@ -1 +1 @@\n-pub fn width() -> u32 { 80 }\n+pub fn width() -> u32 { 96 }\n".into()) }]
+        } else {
+            vec![]
+        };
         let result = OperationResult { status: OperationStatus::Succeeded, exit_code: Some(0), duration_ms: Some((self.random() % 500) as u64), output: None, changes, error: None };
         self.pending.extend([AgentEvent::OperationStarted { key: key.clone(), operation }, AgentEvent::OperationOutput { key: key.clone(), chunk: output.into() }, AgentEvent::OperationFinished { key, result }]);
     }
@@ -146,8 +156,15 @@ impl Iterator for Generator {
                 Style::Tools => 20 + self.random() % 30,
                 _ => 100 + self.random() % 180,
             });
-            let body = self.section(n);
-            self.left -= n;
+            let stress = self.style == Style::Stress;
+            let body = if stress && self.index == 10 && self.left > 26_000 {
+                format!("```rust\n{}```", "check();\n".repeat(26_000))
+            } else if stress && self.left < 280 {
+                PROSE[0].split_whitespace().cycle().take(self.left).collect::<Vec<_>>().join(" ")
+            } else {
+                self.section(n)
+            };
+            self.left -= if stress { body.split_whitespace().filter(|word| word.chars().any(char::is_alphabetic)).count() } else { n };
             let turn: NativeId = format!("turn-{}", self.index).into();
             let user: NativeId = format!("user-{}", self.index).into();
             let prompt = if self.index.is_multiple_of(2) { "Проверь изменения и покажи результат." } else { "Summarize the latest run." };
@@ -155,11 +172,18 @@ impl Iterator for Generator {
             self.pending.push_back(AgentEvent::TurnStarted { turn, origin: TurnOrigin::User { message: user } });
             let count = match self.style {
                 Style::Tools => 4 + self.random() % 5,
-                Style::Mixed => 1 + self.random() % 4,
+                Style::Mixed | Style::Stress => 1 + self.random() % 4,
                 _ => 0,
             };
             for j in 0..count {
                 self.tool(j);
+            }
+            if stress && self.index % 256 == 7 {
+                let bytes = [
+                    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 4, 0, 0, 0, 181, 28, 12, 2, 0, 0, 0, 11, 73, 68, 65, 84, 120, 218, 99, 100, 248, 15, 0, 1, 5, 1, 1, 39, 24, 227, 102, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96,
+                    130,
+                ];
+                self.pending.push_back(AgentEvent::Image { key: format!("image-{}", self.index).into(), image: ImageSource::Encoded { media_type: "image/png".into(), bytes: bytes.into() }, alt: "Lab pixel".into() });
             }
             self.text = Some((format!("answer-{}", self.index).into(), body.into(), 0));
             self.index += 1;
@@ -169,7 +193,13 @@ impl Iterator for Generator {
         }
         let (key, text, at) = self.text.as_mut()?;
         if *at < text.len() {
-            let size = if text.len() > 16384 { 4096 } else { 73 };
+            let size = if self.style == Style::Stress && *at == 0 && text.starts_with("```") {
+                2
+            } else if text.len() > 16384 {
+                4096
+            } else {
+                73
+            };
             let end = text.floor_char_boundary((*at + size).min(text.len()));
             let chunk = text[*at..end].into();
             *at = end;

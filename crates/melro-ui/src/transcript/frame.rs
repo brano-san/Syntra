@@ -460,6 +460,9 @@ impl TranscriptView {
     }
 
     pub fn frame<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, area: Rect, doc: &mut Document, context: &DocContext, out: &mut Vec<Effect>) -> FrameStats {
+        if let Some(observer) = FRAME_OBSERVER.get() {
+            observer(self.session)
+        }
         if let Some(e) = self.queued.take() {
             out.push(e)
         }

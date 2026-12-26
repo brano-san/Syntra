@@ -33,6 +33,14 @@ use std::time::{Duration, Instant};
 use copy::{first, last, operation, pos, selected};
 use scene::{Scene, Action, Item, Draw, Hit, TextHit, Builder};
 
+thread_local! {
+    static FRAME_OBSERVER: Cell<Option<fn(SessionId)>> = const {Cell::new(None)};
+}
+
+pub fn observe_frames(observer: Option<fn(SessionId)>) {
+    FRAME_OBSERVER.set(observer);
+}
+
 pub struct LayoutBudget {
     used: Cell<Duration>,
     frame: Cell<Option<Instant>>,

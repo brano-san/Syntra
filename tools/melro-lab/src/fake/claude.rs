@@ -548,7 +548,7 @@ impl Claude {
                 }
                 self.answer("started")
             }
-            "slow" | "stream" | "burst" => {
+            "slow" | "stream" | "burst" | "replay" => {
                 self.start(json!({"type":"text","text":""}))?;
                 self.slow = Some(Slow::paced(op, arg));
                 Ok(())

@@ -7,7 +7,7 @@ mod service;
 
 pub use melro_core::records::*;
 pub use model::*;
-pub use service::{Store, Ticket, Reads};
+pub use service::{Store, Ticket, Reads, write_stats};
 pub use schema::SCHEMA_VERSION;
 use melro_core::{ids::SessionId, target::TargetMismatch};
 use rusqlite::{Connection, OptionalExtension};
