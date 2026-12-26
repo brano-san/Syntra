@@ -272,6 +272,11 @@ impl Workshop {
         let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let folder = std::env::temp_dir().join(format!("syntra-stage-{}-{unique}", std::process::id()));
         std::fs::create_dir(&folder).unwrap();
+        #[cfg(windows)]
+        let folder = {
+            let path = folder.canonicalize().unwrap().into_os_string().into_string().unwrap();
+            PathBuf::from(path.strip_prefix(r"\\?\").filter(|p| p.as_bytes().get(1) == Some(&b':')).unwrap_or(&path))
+        };
         let shop = Self(folder);
         let bin = shop.0.join(".local/bin");
         fake_providers(&bin);

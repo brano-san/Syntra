@@ -125,6 +125,7 @@ impl Driver for Codex {
             let agent = &parent.agents[index].chat;
             return match method {
                 "thread/read" => reply(rpc, json!({"thread":agent.thread()})),
+                "thread/backgroundTerminals/list" => reply(rpc, json!({"data":[],"nextCursor":null})),
                 "turn/interrupt" if agent.turn == p["turnId"] || p["turnId"] == "" => {
                     parent.finish_agent(index, true)?;
                     reply(rpc, json!({}))
@@ -136,6 +137,7 @@ impl Driver for Codex {
             return match method {
                 "thread/read" => reply(rpc, json!({"thread":thread})),
                 "thread/turns/list" => reply(rpc, json!({"data":thread["turns"],"nextCursor":null})),
+                "thread/backgroundTerminals/list" => reply(rpc, json!({"data":[],"nextCursor":null})),
                 _ => error(rpc, "finished thread"),
             };
         }
