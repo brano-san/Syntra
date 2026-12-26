@@ -60,6 +60,9 @@ fn old_settings_keep_preferences_and_new_controls_survive_reopening() {
     assert_eq!(s.sidebar_width, 317.);
     assert_eq!(s.theme, syntra_core::records::ThemeChoice::Light);
     assert!(s.git_stats && s.project_icons && s.shortcuts.is_empty() && !s.appearance.transparent);
+    assert!(s.notifications.replies && s.notifications.approvals && !s.notifications.tasks);
+    s.notifications.tasks = true;
+    s.notifications.replies = false;
     s.appearance.transparent = true;
     s.appearance.sidebar = 73;
     s.appearance.reading_font = 2;

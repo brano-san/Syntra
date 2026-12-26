@@ -75,17 +75,40 @@ fn new_questions_take_priority_and_withdrawal_preserves_the_unseen_result() {
     };
     let before = SessionStatus { approvals: vec![question(1)], ..Default::default() };
     let mut notice = Notice::default();
-    assert!(notice.status(&SessionStatus::default(), &before));
+    let prefs = Notifications::default();
+    assert!(notice.status(&SessionStatus::default(), &before, prefs));
     assert_eq!(notice.mark(), Some(Mark::Answer));
     let mut notice = Notice::default();
-    assert!(!notice.status(&before, &before));
+    assert!(!notice.status(&before, &before, prefs));
     assert_eq!(notice.mark(), None);
     let after = SessionStatus { approvals: vec![question(1), question(2)], finished_turns: 1, last_outcome: Some(TurnOutcome::Completed), ..Default::default() };
-    assert!(notice.status(&before, &after));
+    assert!(notice.status(&before, &after, prefs));
     assert_eq!(notice.answer, Some(BlockId(2)));
     let withdrawn = SessionStatus { approvals: vec![question(1)], ..after.clone() };
-    assert!(!notice.status(&after, &withdrawn));
+    assert!(!notice.status(&after, &withdrawn, prefs));
     assert_eq!(notice.mark(), Some(Mark::Finished));
+    let mut muted = Notice::default();
+    assert!(!muted.status(&SessionStatus::default(), &after, Notifications { approvals: false, replies: false, ..prefs }));
+    assert_eq!(muted.mark(), Some(Mark::Answer));
+    assert!(Notice::default().status(&SessionStatus::default(), &after, Notifications { approvals: false, ..prefs }));
+}
+
+#[test]
+fn muting_a_result_keeps_its_indicator_and_other_window_events() {
+    let mut app = App::new(false);
+    let mut window = Counter::default();
+    let id = app.current().unwrap();
+    app.settings.notifications.replies = false;
+    app.event(Event::Focus(false), &mut window);
+    outcome(&mut app, id, 1, TurnOutcome::Completed);
+    app.drain_background();
+    app.flush_window(&mut window);
+    assert_eq!(window.requests, 0);
+    assert_eq!(app.chats[&id].notice.mark(), Some(Mark::Finished));
+    outcome(&mut app, id, 2, TurnOutcome::Failed { message: "failed".into() });
+    app.drain_background();
+    app.flush_window(&mut window);
+    assert_eq!(window.requests, 1);
 }
 
 #[test]

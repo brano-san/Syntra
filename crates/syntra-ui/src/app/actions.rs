@@ -213,7 +213,7 @@ impl App {
                         }
                         if let Some(q) = c.status.approvals.iter_mut().find(|q| q.request.id == *id) {
                             q.answered = true;
-                            c.notice.status(&c.status, &c.status);
+                            c.notice.status(&c.status, &c.status, self.settings.notifications);
                             self.sidebar_dirty = true;
                         }
                     }

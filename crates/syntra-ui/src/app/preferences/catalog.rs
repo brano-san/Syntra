@@ -51,7 +51,7 @@ impl App {
             Page::General => vec![
                 menu(t(L::Language), say("Menus, actions and status messages", "Меню, команды и сообщения о состоянии"), Select::Language),
                 switch(say("Restore workspace", "Восстанавливать рабочее пространство"), say("Reopen tabs and splits on startup", "При запуске открывать вкладки и панели прошлого сеанса"), v.restore_workspace, Setting::Restore),
-                switch(t(L::WindowAttention), say("Completions, errors and requests for permission", "Завершение работы, ошибки и запросы разрешений"), v.window_attention, Setting::WindowAttention),
+                switch(t(L::WindowAttention), say("Choose events under Notifications", "Выберите события в разделе «Уведомления»"), v.window_attention, Setting::WindowAttention),
                 Item::new(Page::Shortcuts.label(l), A::Setting(Setting::Page(Page::Shortcuts))).value(say("Customize", "Настроить")).help(say("Change key bindings or restore the defaults", "Изменить сочетания или вернуть исходные")),
             ],
             Page::Appearance => {
@@ -78,11 +78,7 @@ impl App {
                 rows
             }
             Page::Chat => vec![
-                Item::new(t(L::Enter), A::Setting(Setting::Enter)).value(if v.enter_sends { "Enter" } else { "Shift + Enter" }).help(if v.enter_sends {
-                    say("Shift + Enter inserts a line break", "Shift + Enter переносит строку")
-                } else {
-                    say("Enter inserts a line break", "Enter переносит строку")
-                }),
+                menu(t(L::Enter), if v.enter_sends { say("Shift + Enter inserts a line break", "Shift + Enter переносит строку") } else { say("Enter inserts a line break", "Enter переносит строку") }, Select::Send),
                 menu(say("Reading font", "Шрифт сообщений"), say("Text in the conversation", "Основной текст переписки"), Select::Font),
                 menu(say("Line height", "Высота строки"), say("At 100% text size", "При размере текста 100%"), Select::Line),
             ],
@@ -116,6 +112,14 @@ impl App {
             Page::Git => vec![
                 switch(say("Project changes", "Изменения проектов"), say("Lines added and removed since HEAD in the active worktree", "Добавленные и удалённые строки относительно HEAD в текущем рабочем дереве"), v.git_stats, Setting::Stats),
                 switch(say("Include untracked files", "Учитывать неотслеживаемые файлы"), say("Count new files unless Git ignores them", "Учитывать новые файлы за исключением игнорируемых Git"), v.git_untracked, Setting::Untracked),
+            ],
+            Page::Alerts => vec![
+                switch(t(L::WindowAttention), say("Only when Syntra is in the background. Chat indicators stay visible.", "Только когда Syntra в фоне. Метки в чатах остаются видны."), v.window_attention, Setting::WindowAttention),
+                switch(say("Reply finished", "Ответ готов"), say("The main conversation has finished a turn", "Завершён ход в основном чате"), v.notifications.replies, Setting::NotifyReplies),
+                switch(say("Errors", "Ошибки"), say("Failed replies, delivery issues and lost connections", "Сбой ответа, отправки или соединения"), v.notifications.errors, Setting::NotifyErrors),
+                switch(say("Approval required", "Нужно разрешение"), say("A new action needs your decision", "Новое действие требует вашего решения"), v.notifications.approvals, Setting::NotifyApprovals),
+                switch(say("Subagent finished", "Подагент завершил работу"), say("When the provider confirms completion", "Когда провайдер подтвердит завершение"), v.notifications.agents, Setting::NotifyWorker(WorkerKind::Agent)),
+                switch(say("Background task finished", "Фоновая задача завершена"), say("When a running task completes successfully", "При успешном завершении запущенной задачи"), v.notifications.tasks, Setting::NotifyWorker(WorkerKind::Task)),
             ],
             Page::Shortcuts => self.shortcut_items(),
             Page::About => vec![
@@ -169,7 +173,9 @@ impl App {
                 }
                 match self.setup.get(&(provider, target.clone())) {
                     Some(ProviderSetup::SignedOut { executable, command }) => {
-                        more.push(self.login_item(target, provider, executable, command));
+                        if open {
+                            more.push(self.login_item(target, provider, executable, command));
+                        }
                         check = L::CheckLogin;
                     }
                     Some(ProviderSetup::Missing { .. } | ProviderSetup::Foreign { .. }) if open => {
@@ -186,6 +192,8 @@ impl App {
             rows.push(Item::new(&name, A::Setting(Setting::Details(i))).help(detail).value(match (open, l.0) {
                 (true, true) => "Скрыть",
                 (true, false) => "Hide details",
+                (false, true) if check == L::CheckLogin => "Как войти",
+                (false, false) if check == L::CheckLogin => "How to sign in",
                 (false, true) => "Подробности",
                 (false, false) => "Details",
             }));

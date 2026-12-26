@@ -28,12 +28,12 @@ impl Notice {
         self.answer.map(|_| Mark::Answer).or(self.result)
     }
 
-    pub(super) fn status(&mut self, before: &SessionStatus, after: &SessionStatus) -> bool {
+    pub(super) fn status(&mut self, before: &SessionStatus, after: &SessionStatus, prefs: Notifications) -> bool {
         let mut new = false;
         let mut answer = None;
         for a in after.approvals.iter().filter(|a| !a.answered) {
             let added = !before.approvals.iter().any(|b| !b.answered && b.request.id == a.request.id);
-            new |= added;
+            new |= added && prefs.approvals;
             if answer.is_none() && (added || self.answer.is_some_and(|first| a.block >= first)) {
                 answer = Some(a.block);
             }
@@ -43,18 +43,18 @@ impl Notice {
             match after.last_outcome {
                 Some(TurnOutcome::Completed) => {
                     self.result = Some(Mark::Finished);
-                    new = true;
+                    new |= prefs.replies;
                 }
                 Some(TurnOutcome::Failed { .. } | TurnOutcome::Unknown) => {
                     self.fail();
-                    new = true;
+                    new |= prefs.errors;
                 }
                 _ => {}
             }
         }
         if matches!(after.link, Link::Lost { .. }) && before.link != after.link {
             self.fail();
-            new = true;
+            new |= prefs.errors;
         }
         new
     }
@@ -62,6 +62,19 @@ impl Notice {
     pub(super) fn fail(&mut self) {
         self.result = Some(Mark::Failed);
     }
+}
+
+pub(super) fn worker_completed(before: &Workers, after: &Workers, prefs: Notifications) -> bool {
+    if !prefs.agents && !prefs.tasks {
+        return false;
+    }
+    before.all().iter().any(|old| {
+        let enabled = match old.kind {
+            WorkerKind::Agent => prefs.agents,
+            WorkerKind::Task => prefs.tasks,
+        };
+        enabled && old.status == WorkerStatus::Running && after.get(&old.id).is_some_and(|new| new.kind == old.kind && new.run == old.run && new.status == WorkerStatus::Completed)
+    })
 }
 
 #[derive(Default)]

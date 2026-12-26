@@ -51,7 +51,7 @@ impl App {
         let h = (728. * k).min(self.size.h - 32. * k).max(1.);
         let r = Rect::new(((self.size.w - w) * 0.5).round(), ((self.size.h - h) * 0.5).round(), w, h);
         let large = ui.text_scale.max(1.);
-        let narrow = w < 705. * k * large || h < (110. + 350. * large) * k;
+        let narrow = w < 705. * k * large || h < (110. + 35. * Page::ALL.len() as f32 * large) * k;
         let nav = if narrow { 0. } else { 216. * k * large };
         let pad = if narrow { 14. } else { 24. } * k;
         let x = r.x + nav + pad;

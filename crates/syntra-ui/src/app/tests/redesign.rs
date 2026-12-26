@@ -103,6 +103,21 @@ fn shimmer_changes_glyphs_only_and_sleeps_when_hidden_or_reduced() {
 }
 
 #[test]
+fn notify_only_for_a_confirmed_completion_of_the_same_run() {
+    let task = worker("bench", "cargo bench", WorkerKind::Task, None);
+    let before = Workers::restore(vec![task.clone()]);
+    let mut done = task;
+    done.status = WorkerStatus::Completed;
+    let after = Workers::restore(vec![done.clone()]);
+    let prefs = Notifications { tasks: true, ..Default::default() };
+    assert!(!attention::worker_completed(&before, &after, Notifications::default()));
+    assert!(attention::worker_completed(&before, &after, prefs));
+    assert!(!attention::worker_completed(&after, &after, prefs));
+    done.run += 1;
+    assert!(!attention::worker_completed(&before, &Workers::restore(vec![done]), prefs));
+}
+
+#[test]
 fn background_work_keeps_a_chat_active_and_approval_takes_priority() {
     let mut a = scene(1);
     let id = a.current().unwrap();

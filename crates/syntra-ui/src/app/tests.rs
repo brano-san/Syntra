@@ -599,8 +599,11 @@ fn palette_and_settings_use_current_query_and_target() {
     let chat = a.surface.actions.iter().find(|(_, action, _)| *action == Action::Setting(Setting::Page(preferences::Page::Chat))).unwrap().0;
     a.event(Event::A11yInvoke(chat), &mut c);
     frame(&mut a, 1280.);
-    let toggle = a.surface.actions.iter().find(|(_, action, _)| *action == Action::Setting(Setting::Enter)).unwrap().0;
+    let toggle = a.surface.actions.iter().find(|(_, action, _)| *action == Action::Setting(Setting::Menu(preferences::Select::Send))).unwrap().0;
     a.event(Event::A11yInvoke(toggle), &mut c);
+    assert!(a.settings.enter_sends);
+    key(&mut a, &mut c, Key::Down, Mods::NONE);
+    key(&mut a, &mut c, Key::Enter, Mods::NONE);
     assert!(!a.settings.enter_sends);
     key(&mut a, &mut c, Key::Escape, Mods::NONE);
     a.choose(id, Choice::Permission(PermissionMode::ReadOnly));

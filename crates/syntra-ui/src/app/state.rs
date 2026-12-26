@@ -54,7 +54,7 @@ impl Chat {
             s.view.release_layout()
         }
         while let Some(b) = self.waiting.pop_front() {
-            self.publish(b);
+            self.publish(b, Notifications::default());
         }
         self.weight = 0;
     }
@@ -73,7 +73,7 @@ impl Chat {
             }
         }
     }
-    fn publish(&mut self, b: Batch) -> bool {
+    fn publish(&mut self, b: Batch, prefs: Notifications) -> bool {
         if b.through <= self.revision {
             return false;
         }
@@ -89,7 +89,7 @@ impl Chat {
                             if let Body::User { key, delivery, text, attachments, .. } = &block.body {
                                 if matches!(delivery, Delivery::Rejected | Delivery::Unconfirmed) {
                                     self.notice.fail();
-                                    notify = true;
+                                    notify |= prefs.errors;
                                 }
                                 if self.queued.as_ref().is_some_and(|(k, _)| k == key) && !matches!(delivery, Delivery::Queued | Delivery::Sent) {
                                     let d = &mut self.editor.draft;
@@ -113,9 +113,12 @@ impl Chat {
                         s.view.sync(applied, &s.document);
                     }
                 }
-                Change::Workers(w) => self.workers.clone_from(w),
+                Change::Workers(w) => {
+                    notify |= attention::worker_completed(&self.workers, w, prefs);
+                    self.workers.clone_from(w);
+                }
                 Change::Status(st) => {
-                    notify |= self.notice.status(&self.status, st);
+                    notify |= self.notice.status(&self.status, st, prefs);
                     if self.status.applied != st.applied {
                         self.chosen = models::Chosen::default();
                     }
@@ -214,7 +217,9 @@ impl App {
                     if !stored && !hidden {
                         c.notice.fail();
                         self.sidebar_dirty = true;
-                        self.attention.notify();
+                        if self.settings.notifications.errors {
+                            self.attention.notify();
+                        }
                     }
                 }
             }
@@ -226,7 +231,7 @@ impl App {
             Update::Session(b) => {
                 let id = b.session;
                 if let Some(pending) = self.deleting.get_mut(&id) {
-                    pending.chat.publish(b);
+                    pending.chat.publish(b, self.settings.notifications);
                     return;
                 }
                 if let Some(p) = self.popup.as_mut().filter(|p| matches!(p.kind,Panel::Workers(s,_) if id==s)) {
@@ -242,9 +247,15 @@ impl App {
                             c.hide(&mut self.effects);
                             c.show(&mut self.effects)
                         }
-                        before != c.notice && c.notice.mark().is_some()
+                        before != c.notice
+                            && match c.notice.mark() {
+                                Some(attention::Mark::Answer) => self.settings.notifications.approvals,
+                                Some(attention::Mark::Failed) => self.settings.notifications.errors,
+                                Some(attention::Mark::Finished) => self.settings.notifications.replies,
+                                None => false,
+                            }
                     } else {
-                        c.publish(b)
+                        c.publish(b, self.settings.notifications)
                     };
                     self.sidebar_dirty |= before.mark() != c.notice.mark() || activity != c.work_activity();
                     if notify {

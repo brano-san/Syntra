@@ -16,11 +16,12 @@ pub(super) enum Page {
     Hosts,
     Usage,
     Git,
+    Alerts,
     Shortcuts,
     About,
 }
 impl Page {
-    const ALL: [Self; 10] = [Self::General, Self::Appearance, Self::Chat, Self::Workspace, Self::Providers, Self::Hosts, Self::Usage, Self::Git, Self::Shortcuts, Self::About];
+    const ALL: [Self; 11] = [Self::General, Self::Appearance, Self::Chat, Self::Workspace, Self::Providers, Self::Hosts, Self::Usage, Self::Git, Self::Alerts, Self::Shortcuts, Self::About];
     fn label(self, l: Lang) -> &'static str {
         let (en, ru) = match self {
             Self::General => ("General", "Общие"),
@@ -31,6 +32,7 @@ impl Page {
             Self::Hosts => ("Local and WSL", "Локально и WSL"),
             Self::Usage => ("Usage and limits", "Лимиты"),
             Self::Git => ("Git", "Git"),
+            Self::Alerts => ("Notifications", "Уведомления"),
             Self::Shortcuts => ("Keyboard shortcuts", "Горячие клавиши"),
             Self::About => ("About Syntra", "О Syntra"),
         };
@@ -43,6 +45,7 @@ impl Page {
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Select {
+    Send,
     Theme,
     Language,
     Font,
@@ -54,6 +57,7 @@ impl Select {
     fn options(self, l: Lang) -> Vec<&'static str> {
         let t = |key| l.t(key);
         match self {
+            Self::Send => vec!["Enter", "Shift + Enter"],
             Self::Theme => vec![t(L::System), t(L::Dark), t(L::Light)],
             Self::Language => vec![t(L::System), t(L::English), t(L::Russian)],
             Self::Font => {
@@ -76,6 +80,7 @@ impl Select {
     }
     fn index(self, s: &Settings, page: Page) -> usize {
         match self {
+            Self::Send => usize::from(!s.enter_sends),
             Self::Theme => s.theme as usize,
             Self::Language => s.language as usize,
             Self::Font => s.appearance.reading_font.min(2) as usize,
@@ -134,7 +139,10 @@ pub(super) enum Setting {
     Close,
     Slider(RangeKind),
     Step(RangeKind, i8),
-    Enter,
+    NotifyReplies,
+    NotifyErrors,
+    NotifyApprovals,
+    NotifyWorker(WorkerKind),
     Restore,
     Motion,
     WindowAttention,
@@ -215,7 +223,12 @@ impl App {
             Pick(Select::Accent, n) => v.appearance.accent = n.min(3) as u8,
             Slider(k) => return self.setting(Step(k, 1)),
             Step(k, d) => k.change(v, k.read(v) as f32 + d as f32 * k.limits().2 as f32),
-            Enter => v.enter_sends = !v.enter_sends,
+            Pick(Select::Send, i) => v.enter_sends = i == 0,
+            NotifyReplies => v.notifications.replies = !v.notifications.replies,
+            NotifyErrors => v.notifications.errors = !v.notifications.errors,
+            NotifyApprovals => v.notifications.approvals = !v.notifications.approvals,
+            NotifyWorker(WorkerKind::Agent) => v.notifications.agents = !v.notifications.agents,
+            NotifyWorker(WorkerKind::Task) => v.notifications.tasks = !v.notifications.tasks,
             Restore => v.restore_workspace = !v.restore_workspace,
             Motion => v.reduce_motion = !v.reduce_motion,
             WindowAttention => v.window_attention = !v.window_attention,

@@ -33,6 +33,10 @@ fn wsl_sign_in_copies_only_the_selected_provider_command_and_keeps_the_draft() {
         a.show(panel, Rect::default());
         if a.popup.as_ref().unwrap().kind == Panel::Settings {
             a.setting(Setting::Page(preferences::Page::Hosts));
+            frame(&mut a, 1280.);
+            assert!(!a.surface.tree.nodes.iter().any(|n| n.name == cmd || n.help.as_deref().is_some_and(|s| s.contains("/home/dev/"))));
+            let details = a.surface.tree.nodes.iter().find(|n| n.value.as_deref() == Some("Как войти")).unwrap().id;
+            a.event(Event::A11yInvoke(details), &mut cx);
         }
         let mut gfx = Gfx::new(TestText, 1024);
         a.frame(&mut gfx, info(1280., 1080.));
@@ -102,6 +106,8 @@ fn wsl_sign_in_rejects_stale_destinations_and_unsafe_powershell_fragments() {
         app.drain();
         app.show(Panel::Settings, Rect::default());
         app.setting(Setting::Page(preferences::Page::Hosts));
+        app.setting(Setting::Details(app.targets.iter().position(|t| t == target).unwrap()));
+        app.refresh_choices();
         app.popup.as_ref().unwrap().entries.iter().find(|i| matches!(i.action, Action::CopyCommand(_))).map(|i| i.action.clone())
     };
     assert!(show(&mut a, &target, "/bin/claude").is_none());

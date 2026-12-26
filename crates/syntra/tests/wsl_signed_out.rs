@@ -36,6 +36,9 @@ fn real_programs_without_an_account_explain_the_next_step() {
     let check = |tree: &Tree| tree.nodes.iter().find(|n| n.role == Role::MenuItem && n.name == "Check installation" && shows(n, &distro)).map(|n| n.bounds);
     let initial = settings(&mut s, |tree| check(tree).is_some());
     s.hit(check(&initial).unwrap());
+    let details = |tree: &Tree| tree.nodes.iter().find(|n| n.role == Role::MenuItem && n.name.contains(&distro) && n.value.as_deref() == Some("How to sign in")).map(|n| n.bounds);
+    let collapsed = settings(&mut s, |tree| details(tree).is_some());
+    s.hit(details(&collapsed).unwrap());
     let commands = ["claude auth login", "codex login"];
     let signed_out = |tree: &Tree| commands.iter().all(|command| tree.nodes.iter().any(|n| n.role == Role::MenuItem && n.name == *command && n.value.as_deref() == Some("Copy for PowerShell")));
     settings(&mut s, signed_out);

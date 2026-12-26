@@ -150,6 +150,7 @@ pub struct Settings {
     pub codex: bool,
     pub reduce_motion: bool,
     pub window_attention: bool,
+    pub notifications: Notifications,
     pub appearance: Appearance,
     pub git_stats: bool,
     pub git_untracked: bool,
@@ -176,6 +177,7 @@ impl Default for Settings {
             codex: true,
             reduce_motion: false,
             window_attention: true,
+            notifications: Notifications::default(),
             appearance: Appearance::default(),
             git_stats: true,
             git_untracked: true,
@@ -188,6 +190,22 @@ impl Default for Settings {
             restore_workspace: true,
             shortcuts: Default::default(),
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Notifications {
+    pub replies: bool,
+    pub errors: bool,
+    pub approvals: bool,
+    pub agents: bool,
+    pub tasks: bool,
+}
+
+impl Default for Notifications {
+    fn default() -> Self {
+        Self { replies: true, errors: true, approvals: true, agents: false, tasks: false }
     }
 }
 
