@@ -462,7 +462,7 @@ unsafe fn message_loop<A: Application>(host: &Host<A>, gfx: &mut Gfx<DWriteText>
             break;
         }
         let active = !IsIconic(hwnd).as_bool();
-        if active && shown && prepared.is_none() {
+        if active && shown && !retry_atlas && prepared.is_none() {
             if matches!(acceleration, Acceleration::Idle) && (interacted || host.app.borrow().prefers_hardware()) {
                 acceleration.start(waker.clone());
             }

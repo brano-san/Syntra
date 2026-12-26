@@ -1,6 +1,142 @@
 use super::*;
 use syntra_gfx::a11y::Tree;
 
+#[test]
+fn hardware_activation_ignores_passive_events_and_accepts_input() {
+    let key = |pressed| Event::Key { key: Key::Enter, mods: Mods::NONE, pressed, repeat: false };
+    for event in [Event::Wake, Event::Timer, Event::Visible(true), Event::Focus(true), Event::MouseMove { x: 1., y: 1., mods: Mods::NONE }, Event::A11yFocus(1), key(false)] {
+        assert!(!interactive(&event), "{event:?}");
+    }
+    for event in [
+        Event::MouseDown { x: 1., y: 1., button: MouseButton::Left, clicks: 1, mods: Mods::NONE },
+        Event::Wheel { x: 1., y: 1., dx: 0., dy: -1., precise: false, mods: Mods::NONE },
+        Event::Text("Я".into()),
+        Event::Files { x: 1., y: 1., phase: DropPhase::Drop, paths: vec![] },
+        Event::A11yInvoke(1),
+        Event::A11ySetValue { id: 1, value: "A".into() },
+        key(true),
+    ] {
+        assert!(interactive(&event), "{event:?}");
+    }
+}
+
+#[test]
+fn acceleration_waits_without_blocking_and_consumes_failure_once() {
+    for disconnected in [true, false] {
+        let (sender, receiver) = sync_channel(1);
+        let mut acceleration = Acceleration::Starting(receiver);
+        assert!(acceleration.take_device().is_none());
+        assert!(matches!(acceleration, Acceleration::Starting(_)));
+        if !disconnected {
+            assert!(sender.send(Err(E_INVALIDARG.into())).is_ok());
+        }
+        drop(sender);
+        let error = acceleration.take_device().unwrap().err().unwrap();
+        assert_eq!(error.code(), if disconnected { E_FAIL } else { E_INVALIDARG });
+        assert!(matches!(acceleration, Acceleration::Done));
+        assert!(acceleration.take_device().is_none());
+    }
+}
+
+fn transfer_scene(gfx: &mut Gfx<DWriteText>) {
+    use syntra_gfx::{
+        render::Rect,
+        text::{FontFamily, FontStyle},
+    };
+    gfx.begin(Color::rgb(0x102030));
+    gfx.text(4., 32., "Текст 🙂", FontStyle::new(FontFamily::Ui, 24., false), Color::rgb(0xffffff), 210.);
+    assert!(gfx.image(1, Rect::new(8., 48., 3., 2.)));
+    assert!(gfx.image(2, Rect::new(20., 48., 30., 25.)));
+    assert!(!gfx.atlas_full());
+}
+
+fn assert_frame_preserved(before: &crate::Rgba, after: crate::Rgba, size: (u32, u32)) {
+    assert_eq!((after.width, after.height), size);
+    assert!(after.width >= before.width && after.height >= before.height);
+    for (y, (row, expected)) in after.rgba.chunks_exact(after.width as usize * 4).zip(before.rgba.chunks_exact(before.width as usize * 4)).enumerate() {
+        let max_delta = row.iter().zip(expected).map(|(&a, &b)| a.abs_diff(b)).max().unwrap();
+        assert!(max_delta <= 2, "row {y}: {max_delta}");
+    }
+}
+
+fn exercise_transfer(hwnd: HWND, next: D3dDevice) -> Result<()> {
+    let mut gfx = Gfx::new(DWriteText::new()?, INITIAL_ATLAS);
+    let mut gpu = D3dRenderer::new(&D3dDevice::new(true)?, hwnd, (320, 200), INITIAL_ATLAS)?;
+    let image = [0xff0000ff_u32, 0x00ff00ff, 0x0000ffff, 0x102030ff, 0xffff00ff, 0x00ffffff].into_iter().flat_map(u32::to_be_bytes).collect();
+    gfx.textures.insert(1, 3, 2, image).unwrap();
+    gfx.textures.insert(2, 1, 1, vec![48, 224, 112, 255]).unwrap();
+    transfer_scene(&mut gfx);
+    gpu.draw(&mut gfx)?;
+    gpu.resize(256, 96)?;
+    gfx.resize_atlas(INITIAL_ATLAS * 2);
+    transfer_scene(&mut gfx);
+    assert!(!gfx.uploads.rects.is_empty());
+    gpu.draw(&mut gfx)?;
+    let before = gpu.replay_presented_frame(&mut gfx)?;
+    assert_eq!((before.width, before.height), (256, 96));
+    let pixels = before.rgba.as_chunks::<4>().0;
+    assert_eq!(pixels[0], [16, 32, 48, 255]);
+    assert!(pixels[..256 * 40].iter().filter(|p| p[0] > 160 && p[2] > 160).count() > 80);
+    assert!(pixels[..256 * 40].iter().any(|p| p[0] > 180 && p[2] < 100));
+    assert_eq!(pixels[48 * 256 + 8], [255, 0, 0, 255]);
+    assert_eq!(pixels[49 * 256 + 10], [0, 255, 255, 255]);
+    assert_eq!(pixels[55 * 256 + 35], [48, 224, 112, 255]);
+
+    let old_wait = gpu.waitable().unwrap();
+    let missing_image = gfx.dl.instances.last_mut().unwrap();
+    assert_eq!(missing_image.kind, syntra_gfx::render::kind::TEXTURE);
+    missing_image.border = f32::from_bits(u32::MAX);
+    assert_eq!(gpu.accelerate(D3dDevice::new(true)?, &mut gfx).unwrap_err().code(), E_INVALIDARG);
+    assert_eq!(gpu.waitable(), Some(old_wait));
+    transfer_scene(&mut gfx);
+    assert!(gfx.uploads.rects.is_empty());
+    gpu.draw(&mut gfx)?;
+    assert!(gpu.replay_presented_frame(&mut gfx)?.rgba == before.rgba);
+
+    gpu.accelerate(next, &mut gfx)?;
+    assert_ne!(gpu.waitable().unwrap(), old_wait);
+    assert_frame_preserved(&before, gpu.replay_presented_frame(&mut gfx)?, (256, 96));
+    for (width, height) in [(357, 151), (256, 96)] {
+        gpu.resize(width, height)?;
+        transfer_scene(&mut gfx);
+        assert!(gfx.uploads.rects.is_empty());
+        gpu.draw(&mut gfx)?;
+        assert_frame_preserved(&before, gpu.replay_presented_frame(&mut gfx)?, (width, height));
+    }
+    Ok(())
+}
+
+fn verify_acceleration(next: D3dDevice) -> Result<()> {
+    // SAFETY: This test STA owns the hidden window until both swap chains have been released.
+    unsafe {
+        OleInitialize(None)?;
+        let _apartment = Apartment;
+        let hwnd = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, windows::core::w!("STATIC"), None, WS_OVERLAPPEDWINDOW, 0, 0, 320, 200, None, None, None, None)?;
+        let result = exercise_transfer(hwnd, next);
+        DestroyWindow(hwnd)?;
+        result
+    }
+}
+
+#[test]
+fn warp_handoff_preserves_atlas_images_and_resize_after_failed_switch() -> Result<()> {
+    verify_acceleration(D3dDevice::new(true)?)
+}
+
+#[test]
+#[ignore = "requires a Direct3D 11 hardware adapter"]
+fn hardware_handoff_after_worker_wakeup() -> Result<()> {
+    let mut acceleration = Acceleration::Idle;
+    let waker = Wake::new()?;
+    acceleration.start(waker.clone());
+    // SAFETY: The wake event remains owned by this thread for the entire bounded wait.
+    assert_eq!(unsafe { WaitForSingleObject(*waker.0, 10_000) }, WAIT_OBJECT_0);
+    let device = acceleration.take_device().unwrap()?;
+    assert!(matches!(acceleration, Acceleration::Done));
+    assert!(acceleration.take_device().is_none());
+    verify_acceleration(device)
+}
+
 #[derive(Default)]
 struct InputScene {
     events: Vec<Event>,
