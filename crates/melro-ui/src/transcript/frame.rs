@@ -290,7 +290,11 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
                             ui.gfx.dl.outline(rect.inset(-radius, -radius), bg, 2. * radius, radius);
                         } else {
                             if view.interact.images.insert(pic.key) {
-                                self.out.push(Effect::DecodeImage { key: pic.key, target: self.ctx.root.target.clone(), base: self.ctx.root.path.to_string(), source: src, max_side: 2048 });
+                                let base = match (&src, self.doc.block(id).map(|b| &b.body)) {
+                                    (melro_core::event::ImageSource::Path(path), Some(Body::User { attachments, .. })) if attachments.iter().any(|a| a.image && a.source.target == self.ctx.root.target && a.source.path.as_ref() == path) => path.clone(),
+                                    _ => self.ctx.root.path.to_string(),
+                                };
+                                self.out.push(Effect::DecodeImage { key: pic.key, target: self.ctx.root.target.clone(), base, source: src, max_side: 2048 });
                             }
                             ui.gfx.dl.round_rect(rect, p.code, ui.px(6.));
                             let size = ui.px(4.);

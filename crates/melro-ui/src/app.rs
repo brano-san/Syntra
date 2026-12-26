@@ -166,7 +166,7 @@ enum Action {
     Complete(u64, usize),
     Edit(Field, Key),
     Attach(SessionId),
-    Remove(SessionId, usize),
+    Remove(SessionId, usize, u64),
     Submit(SessionId, Option<(ConnectionId, NativeId)>),
     Stop(SessionId, ConnectionId, NativeId),
     Stream(SessionId, Option<NativeId>),
@@ -178,7 +178,7 @@ enum Action {
     Resource(OpenAction),
     Visit,
     CopyLocation,
-    Inspect(SessionId, usize),
+    Inspect(SessionId, usize, u64),
 }
 #[derive(Clone, Default)]
 enum Decor {

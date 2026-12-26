@@ -50,6 +50,12 @@ impl UiSink for Arc<Log> {
 impl WorkPort for Log {
     fn request(&self, target: &Target, request: Request, _: &Cancellation) -> Result<Reply> {
         match request {
+            Request::Stat { path, .. } if path == "alias.png" => Ok(Reply::Stat(melro_host::proto::FileStat { path: "C:/Work/flower.png".into(), directory: false, size: 12, modified_ms: 0 })),
+            Request::Stat { path, base: None } => Ok(Reply::Stat(melro_host::proto::FileStat { path: if path == "C:/Linked" { "C:/Work".into() } else { path }, directory: true, size: 0, modified_ms: 0 })),
+            Request::Read { path, .. } if path == "C:/Work/flower.png" => {
+                self.reads.fetch_add(1, Ordering::Relaxed);
+                Err(Error::Unsupported)
+            }
             Request::Read { path, .. } if !target.is_local() && path == "/icon.gif" => Ok(Reply::Bytes { bytes: melro_host::proto::Payload(GIF.to_vec()), total: GIF.len() as u64 }),
             _ => Err(Error::Unsupported),
         }
@@ -1190,4 +1196,50 @@ fn hidden_text_batches_flush_on_visibility_or_control_events() {
     event(&mut e, A, AgentEvent::TurnEnded { turn: "one".into(), outcome: TurnOutcome::Completed });
     advance(&mut e, 8);
     assert!(!e.sessions[&A].state.has_changes());
+}
+
+#[cfg(windows)]
+#[test]
+fn auto_preview_respects_resolved_root() {
+    let (mut e, log) = engine();
+    e.job(Effect::DecodeImage { key: 1, target: Target::Local, base: "C:/Other".into(), source: ImageSource::Path("alias.png".into()), max_side: 128 });
+    e.completed(e.pool.results.recv_timeout(GRACE).unwrap());
+    assert_eq!(log.reads.load(Ordering::Relaxed), 0);
+}
+
+#[cfg(windows)]
+#[test]
+fn pictures_of_a_project_opened_through_a_link_are_still_inside_it() {
+    let (mut e, log) = engine();
+    e.job(Effect::DecodeImage { key: 1, target: Target::Local, base: "C:/Linked".into(), source: ImageSource::Path("alias.png".into()), max_side: 128 });
+    e.completed(e.pool.results.recv_timeout(GRACE).unwrap());
+    assert_eq!(log.reads.load(Ordering::Relaxed), 1);
+}
+
+#[cfg(windows)]
+#[test]
+fn case_is_not_proof_of_containment() {
+    let (mut e, log) = engine();
+    e.job(Effect::ResolveLink { request: 1, target: Target::Local, base: "C:/work".into(), link: "alias.png".into() });
+    e.completed(e.pool.results.recv_timeout(GRACE).unwrap());
+    assert!(log.ui.lock().unwrap().iter().any(|u| matches!(u, Update::Link { link: melro_ui::effect::ResolvedLink::File { outside: true, .. }, .. })));
+}
+
+#[test]
+fn same_serial_is_scoped_to_the_chat_and_connection() {
+    let (mut e, log) = engine();
+    let ca = start(&mut e, &log, A, ProviderKind::Claude);
+    let cb = start(&mut e, &log, B, ProviderKind::Claude);
+    assert_ne!(ca, cb);
+    for (chat, conn) in [(A, ca), (B, cb)] {
+        event(&mut e, chat, AgentEvent::ApprovalRequested(question(conn)));
+    }
+    let answer = |session, connection, original| CommandEnvelope { session, connection, command: AgentCommand::ResolveApproval { id: question(original).id, option: "allow".into(), answers: Answers::default(), note: None } };
+    e.command(answer(B, cb, ca));
+    e.command(answer(B, ca, ca));
+    assert!(log.commands.lock().unwrap().is_empty());
+    e.command(answer(B, cb, cb));
+    e.command(answer(B, cb, cb));
+    e.command(answer(A, ca, ca));
+    assert_eq!(log.commands.lock().unwrap().iter().map(|(chat, _)| *chat).collect::<Vec<_>>(), vec![B, A]);
 }

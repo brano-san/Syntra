@@ -2,6 +2,7 @@ use super::*;
 impl App {
     pub(super) fn changed_layout(&mut self, old: Option<TabId>) {
         self.suggestions = None;
+        self.links.clear();
         self.switch_tabs(old.and_then(|tab| self.session(tab)));
         self.past.retain(|t| self.layout.tab(*t).is_ok());
         self.future.retain(|t| self.layout.tab(*t).is_ok());
@@ -135,7 +136,7 @@ impl App {
     }
     fn submit(&mut self, id: SessionId, steer: Option<(ConnectionId, NativeId)>) {
         let Some(c) = self.chats.get(&id) else { return };
-        if c.attaching > 0 {
+        if c.attaching > 0 || self.requests.values().any(|r| matches!(r, Request::Clipboard(Field::Composer(s)) | Request::Files(s) if *s == id)) {
             self.error(self.lang().t(L::Attaching));
             return;
         }
@@ -170,6 +171,9 @@ impl App {
             let open = c.meta.external_id.clone().map_or_else(|| Open::New { wanted: native() }, Open::Resume);
             self.effects.push(Effect::OpenSession { meta: c.meta.clone(), open });
             c.opened = true;
+        }
+        if !matches!(c.status.link, Link::Ready) && c.editor.due.is_some() {
+            self.effects.push(Effect::SaveDraft { session: id, draft: c.editor.draft.clone() });
         }
         let d = std::mem::take(&mut c.editor.draft);
         c.editor = Editor::from_draft(Draft { revision: d.revision, ..Draft::default() });
@@ -218,9 +222,7 @@ impl App {
                 self.effects.push(effect)
             }
             Effect::ResolveLink { request, ref target, .. } => {
-                if self.links.len() >= 64 {
-                    self.links.clear()
-                }
+                self.links.clear();
                 self.links.insert(request, target.clone());
                 self.effects.push(effect)
             }
@@ -452,6 +454,11 @@ impl App {
             }
             A::Pick(id, c) => {
                 self.focus_field(Field::Composer(id));
+                if matches!(c, Choice::Workspace(..)) {
+                    self.waiting_folders.retain(|(_, s, _)| *s != Some(id));
+                    self.folders.retain(|f| f.session != Some(id));
+                    self.requests.retain(|_, r| !matches!(r, Request::Folder(_, Some(s)) if *s == id));
+                }
                 self.choose(id, c);
             }
             A::Provider(id, provider) => self.switch_provider(id, provider),
@@ -486,8 +493,8 @@ impl App {
                     }
                 }
             }
-            A::Remove(id, i) => {
-                if let Some(c) = self.chats.get_mut(&id).filter(|c| i < c.editor.draft.attachments.len()) {
+            A::Remove(id, i, revision) => {
+                if let Some(c) = self.chats.get_mut(&id).filter(|c| c.editor.draft.revision == revision && i < c.editor.draft.attachments.len()) {
                     c.editor.draft.attachments.remove(i);
                     c.editor.changed()
                 }
@@ -503,7 +510,11 @@ impl App {
                 }
             }
             A::Resource(_) | A::Visit | A::CopyLocation => {}
-            A::Inspect(id, index) => self.inspect_attachment(id, index),
+            A::Inspect(id, index, revision) => {
+                if self.chats.get(&id).is_some_and(|c| c.editor.draft.revision == revision) {
+                    self.inspect_attachment(id, index)
+                }
+            }
             A::DocumentItem(id, node) => {
                 self.focus_field(Field::Composer(id));
                 self.focus = Region::Document;

@@ -31,7 +31,11 @@ impl Surface {
                 b.hash(&mut hasher)
             }
             Action::Field(f) => f.hash(&mut hasher),
-            Action::Doc(id) | Action::Attach(id) | Action::Submit(id, _) | Action::Stop(id, ..) => id.hash(&mut hasher),
+            Action::Doc(id) | Action::Attach(id) => id.hash(&mut hasher),
+            Action::Submit(id, steer) => (id, steer).hash(&mut hasher),
+            Action::Stop(id, conn, turn) => (id, conn, turn).hash(&mut hasher),
+            Action::Remove(id, i, revision) | Action::Inspect(id, i, revision) => (id, i, revision).hash(&mut hasher),
+            Action::Answer(id, approval, option) => (id, approval, option).hash(&mut hasher),
             _ => {
                 name.hash(&mut hasher);
                 self.actions.len().hash(&mut hasher)
@@ -702,10 +706,10 @@ impl App {
                 }
                 let remove = Rect::new(r.right() - 26. * k, r.y, 26. * k, r.h);
                 ui.label(Rect::new(left, r.y, (remove.x - left).max(1.), r.h), name, Style::Caption, p.text);
-                if let Some(node) = self.surface.put(Rect::new(r.x, r.y, (r.w - remove.w).max(1.), r.h), Action::Inspect(id, i), Role::Button, &format!("{} · {name}", l.t(L::Preview))) {
+                if let Some(node) = self.surface.put(Rect::new(r.x, r.y, (r.w - remove.w).max(1.), r.h), Action::Inspect(id, i, c.editor.draft.revision), Role::Button, &format!("{} · {name}", l.t(L::Preview))) {
                     node.help = Some(a.source.path.to_string());
                 }
-                self.surface.button(ui, remove, Action::Remove(id, i), &format!("{} · {name}", l.t(L::Remove)), "×");
+                self.surface.button(ui, remove, Action::Remove(id, i, c.editor.draft.revision), &format!("{} · {name}", l.t(L::Remove)), "×");
             }
             if n > visible {
                 let r = chip_rect(visible);

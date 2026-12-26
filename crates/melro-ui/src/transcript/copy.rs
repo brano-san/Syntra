@@ -81,7 +81,30 @@ pub(super) fn approval_text(subject: &ApprovalSubject) -> String {
     match subject {
         ApprovalSubject::Command { command, cwd, extra, .. } => std::iter::once(command).chain(cwd).chain(extra).map(String::as_str).collect::<Vec<_>>().join("\n"),
         ApprovalSubject::Tool { name, input } => format!("{name}\n{input}"),
-        ApprovalSubject::Edit { changes } => changes.iter().map(|c| c.path.as_str()).collect::<Vec<_>>().join("\n"),
+        ApprovalSubject::Edit { changes } => {
+            use melro_core::event::ChangeKind;
+            use std::fmt::Write;
+            let mut text = String::new();
+            for c in changes {
+                let kind = match c.kind {
+                    ChangeKind::Add => "+",
+                    ChangeKind::Modify => "~",
+                    ChangeKind::Delete => "-",
+                };
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                let _ = write!(text, "{kind} {}", c.path);
+                if let Some(to) = &c.moved_to {
+                    let _ = write!(text, " → {to}");
+                }
+                if let Some(diff) = &c.diff {
+                    text.push('\n');
+                    text.push_str(diff);
+                }
+            }
+            text
+        }
         ApprovalSubject::Questions(items) => items.iter().map(|q| q.text.as_str()).collect::<Vec<_>>().join("\n"),
     }
 }

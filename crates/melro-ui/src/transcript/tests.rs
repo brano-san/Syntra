@@ -845,3 +845,10 @@ fn a_plan_is_shown_once_and_a_written_plan_keeps_its_markdown() {
     assert_eq!(shown(plan(&steps, "Read the file, then think")).len(), 3);
     assert_eq!(shown(plan(&[], "# Plan\n\nMove **one** file")), ["Plan", "Move one file"]);
 }
+
+#[test]
+fn edit_card_includes_move_and_diff() {
+    let change = FileChange { path: "old.txt".into(), moved_to: Some("new.txt".into()), kind: ChangeKind::Modify, added: 1, removed: 1, diff: Some("-old\n+new".into()) };
+    let shown = copy::approval_text(&ApprovalSubject::Edit { changes: vec![change] });
+    assert!(shown.contains("new.txt") && shown.contains("-old\n+new"));
+}

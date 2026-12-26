@@ -15,3 +15,11 @@ fn links_keep_spaces_and_reject_network_devices_and_alternate_streams() {
     assert!(!url("file:///C:/something.exe"));
     assert!(!url("https://?bad"));
 }
+
+#[cfg(windows)]
+#[test]
+fn windows_device_components_are_not_documents() {
+    for name in ["NUL", "folder/con.txt", "aux.dat", "COM1.png", "LPT2", "CONOUT$"] {
+        assert!(!valid_path(&Target::Local, name), "{name}");
+    }
+}

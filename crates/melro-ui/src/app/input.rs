@@ -719,6 +719,7 @@ impl App {
             Event::CaptureLost | Event::Focus(false) => {
                 self.cancel(cx);
                 if matches!(e, Event::Focus(false)) {
+                    self.links.clear();
                     self.suggestions = None;
                     self.popup = None;
                     self.save_due(Instant::now(), true);
@@ -819,6 +820,11 @@ impl App {
             Event::ThemeChanged { dark } => self.dark = dark,
             Event::ReducedMotion(value) => self.motion = !value,
             Event::DeviceLost => {
+                if let Some(Panel::Preview(key, source, _)) = self.popup.as_ref().map(|p| &p.kind) {
+                    if self.image_info.iter().any(|i| i.key == *key && i.width > 0) {
+                        self.effects.push(resources::decode(*key, source, 2048));
+                    }
+                }
                 self.image_info.clear();
                 self.thumbnails.clear();
                 for c in self.chats.values_mut() {

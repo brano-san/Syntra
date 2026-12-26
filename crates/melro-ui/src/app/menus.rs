@@ -2,6 +2,7 @@ use super::*;
 use Action as A;
 impl App {
     pub(super) fn show(&mut self, kind: Panel, anchor: Rect) {
+        self.links.clear();
         let anchor = if anchor == Rect::default() { self.surface.hits.iter().find(|h| matches!(&self.surface.actions[h.action].1, A::Open(panel) if *panel == kind)).map_or(anchor, |h| h.area) } else { anchor };
         let text = match kind {
             Panel::Rename(s) => self.chats.get(&s).map(|c| self.lang().pick(&c.meta.title).into_owned()),
@@ -250,8 +251,8 @@ impl App {
                 if let Some(chat) = self.chats.get(&id) {
                     for (i, a) in chat.editor.draft.attachments.iter().enumerate() {
                         let name = resources::filename(&a.source.path);
-                        rows.push(Item::new(name, A::Inspect(id, i)).help(a.source.path.as_ref()));
-                        rows.push(Item::new(format!("{} · {name}", t(L::Remove)), A::Remove(id, i)));
+                        rows.push(Item::new(name, A::Inspect(id, i, chat.editor.draft.revision)).help(a.source.path.as_ref()));
+                        rows.push(Item::new(format!("{} · {name}", t(L::Remove)), A::Remove(id, i, chat.editor.draft.revision)));
                     }
                 }
             }
@@ -296,7 +297,7 @@ impl App {
                     if let Some(reason) = &a.request.reason {
                         rows.push(Item::new(reason, A::Disabled))
                     }
-                    if !matches!(a.request.subject, ApprovalSubject::Questions(_)) {
+                    if !matches!(a.request.subject, ApprovalSubject::Questions(_) | ApprovalSubject::Edit { .. }) {
                         for option in &a.request.options {
                             if option.kind != ApprovalChoice::Answer {
                                 let mut title = l.option(&option.kind);

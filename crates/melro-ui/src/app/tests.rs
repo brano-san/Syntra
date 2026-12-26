@@ -943,3 +943,120 @@ fn outside_file_only_opens_after_a_deliberate_choice() {
         assert_eq!(a.take_effects(), vec![Effect::OpenResource { target, path, line: Some(4), action }]);
     }
 }
+
+#[test]
+fn enter_journals_unsaved_text_before_validation() {
+    let mut a = scene(0);
+    let mut cx = Window::default();
+    let id = a.current().unwrap();
+    a.choose(id, Choice::Workspace(ProjectId(1), WorkspaceId(11)));
+    a.event(Event::Text("last edit".into()), &mut cx);
+    a.run(Action::Submit(id, None), Rect::default(), &mut cx);
+    let effects = a.take_effects();
+    let submit = effects.iter().position(|e| matches!(e, Effect::Submit(_))).unwrap();
+    assert!(effects[..submit].iter().any(|e| matches!(e, Effect::SaveDraft { draft, .. } if draft.text == "last edit")));
+}
+
+#[test]
+fn paste_precedes_send() {
+    let mut a = scene(0);
+    let mut cx = Window::default();
+    a.event(Event::Text("prefix".into()), &mut cx);
+    key(&mut a, &mut cx, Key::Char('v'), Mods::CTRL);
+    assert!(a.requests.contains_key(&cx.token));
+    key(&mut a, &mut cx, Key::Enter, Mods::NONE);
+    assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Submit(_))));
+}
+
+#[test]
+fn newer_explicit_workspace_wins() {
+    let mut a = scene(0);
+    let mut cx = Window::default();
+    let id = a.current().unwrap();
+    a.run(Action::Add(None), Rect::default(), &mut cx);
+    a.event(Event::Picked { token: cx.token, paths: vec!["D:/Projects/Atlas".into()] }, &mut cx);
+    a.run(Action::Pick(id, Choice::Workspace(ProjectId(3), WorkspaceId(13))), Rect::default(), &mut cx);
+    assert_eq!(a.chats[&id].meta.workspace, WorkspaceId(13));
+    a.update(Update::WorkspaceAdded { project: ProjectId(2), workspace: WorkspaceId(2) });
+    a.drain();
+    assert_eq!(a.chats[&id].meta.workspace, WorkspaceId(13));
+}
+
+#[test]
+fn stale_stop_node_cannot_interrupt_the_next_turn() {
+    let mut a = scene(1);
+    let mut cx = Window::default();
+    let id = a.current().unwrap();
+    frame(&mut a, 1280.);
+    let node = a.surface.actions.iter().find(|(_, act, _)| matches!(act, Action::Stop(..))).unwrap().0;
+    a.chats.get_mut(&id).unwrap().status.turn.as_mut().unwrap().id = "turn-2".into();
+    frame(&mut a, 1280.);
+    a.take_effects();
+    a.event(Event::A11yInvoke(node), &mut cx);
+    assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Agent(_))));
+}
+
+#[test]
+fn late_link_does_not_replace_another_dialog() {
+    let mut a = scene(0);
+    let mut cx = Window::default();
+    a.route(Effect::ResolveLink { request: 91, target: Target::Local, base: "D:/Projects".into(), link: "notes.txt".into() });
+    a.event(Event::Focus(false), &mut cx);
+    a.event(Event::Focus(true), &mut cx);
+    a.show(Panel::Palette, Rect::default());
+    a.event(Event::Text("search".into()), &mut cx);
+    a.update(Update::Link { request: 91, link: ResolvedLink::Missing { path: "notes.txt".into() } });
+    a.drain();
+    assert!(a.popup.is_some_and(|p| p.kind == Panel::Palette && p.editor.draft.text == "search"));
+}
+
+#[test]
+fn preview_is_requested_again_after_loss() {
+    let mut a = scene(0);
+    let mut cx = Window::default();
+    let id = a.current().unwrap();
+    let source = TargetPath { target: Target::Local, path: "D:/Projects/flower.png".into() };
+    a.chats.get_mut(&id).unwrap().editor.draft.attachments.push(Attachment { source, image: true, media_type: "image/png".into() });
+    a.inspect_attachment(id, 0);
+    let key = match a.popup.as_ref().unwrap().kind {
+        Panel::Preview(k, ..) => k,
+        _ => panic!(),
+    };
+    a.update(Update::Image { key, image: Ok(DecodedImage { width: 1, height: 1, original: (1, 1), rgba: vec![0; 4] }) });
+    let mut g = frame(&mut a, 1280.);
+    a.take_effects();
+    g.device_lost();
+    a.event(Event::DeviceLost, &mut cx);
+    a.frame(&mut g, info(1280., 720.));
+    assert!(a.take_effects().iter().any(|e| matches!(e, Effect::DecodeImage { key: k, .. } if *k == key)));
+}
+
+#[test]
+fn fast_repeat_must_not_remove_the_next_file() {
+    let mut a = scene(0);
+    let mut cx = Window::default();
+    let id = a.current().unwrap();
+    for path in ["one.txt", "two.txt"] {
+        let source = TargetPath { target: Target::Local, path: path.into() };
+        a.chats.get_mut(&id).unwrap().editor.draft.attachments.push(Attachment { source, image: false, media_type: "text/plain".into() });
+    }
+    frame(&mut a, 1280.);
+    let node = a.surface.actions.iter().find(|(_, act, _)| matches!(act, Action::Remove(..))).unwrap().0;
+    for _ in 0..2 {
+        a.event(Event::A11yInvoke(node), &mut cx);
+    }
+    assert_eq!(a.chats[&id].editor.draft.attachments.len(), 1);
+}
+
+#[test]
+fn edit_requires_review_before_grant() {
+    let mut a = scene(3);
+    let id = *a.chats.iter().find(|(_, c)| !c.status.approvals.is_empty()).unwrap().0;
+    let req = &mut a.chats.get_mut(&id).unwrap().status.approvals[0].request;
+    let approval = req.id;
+    req.subject = ApprovalSubject::Edit { changes: vec![FileChange { path: "old.txt".into(), moved_to: Some("new.txt".into()), kind: ChangeKind::Modify, added: 1, removed: 1, diff: Some("-old\n+new".into()) }] };
+    a.show(Panel::Approval(id, approval), Rect::default());
+    let rows = &a.popup.as_ref().unwrap().entries;
+    assert!(!rows.iter().any(|r| matches!(&r.action, Action::Answer(_, _, o) if o == "allow")));
+    assert!(rows.iter().any(|r| matches!(r.action, Action::Reveal(..))));
+}

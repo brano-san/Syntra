@@ -321,6 +321,31 @@ fn url(link: &str) -> bool {
     (scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http")) && !rest.is_empty() && !rest.starts_with(['/', '?', '#']) && !link.contains(['\\', '"']) && !link.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
+fn device(part: &str) -> bool {
+    let stem = part.split('.').next().unwrap_or_default().trim_end_matches(' ');
+    ["CON", "NUL", "AUX", "PRN", "CONIN$", "CONOUT$"].iter().any(|name| stem.eq_ignore_ascii_case(name))
+        || stem.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("COM") || p.eq_ignore_ascii_case("LPT")) && matches!(&stem[3..], "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")
+}
+
+fn inside(port: &dyn WorkPort, target: &Target, base: &str, path: &str, cancel: &Cancellation) -> Result<bool> {
+    if within(target, base, path) {
+        return Ok(true);
+    }
+    match stat(port, target, base.to_owned(), None, cancel) {
+        Ok(root) => Ok(within(target, &root.path, path)),
+        Err(Error::Cancelled) => Err(Error::Cancelled),
+        Err(_) => Ok(false),
+    }
+}
+
+fn within(target: &Target, root: &str, path: &str) -> bool {
+    if cfg!(windows) && target.is_local() {
+        return Path::new(root).is_absolute() && Path::new(path).starts_with(root);
+    }
+    let base = root.trim_end_matches('/');
+    root.starts_with('/') && (path == base || path.strip_prefix(base).is_some_and(|tail| tail.starts_with('/')))
+}
+
 fn valid_path(target: &Target, path: &str) -> bool {
     if path.is_empty() || path.chars().any(char::is_control) || ["\\\\", "//", "/\\", "\\/"].iter().any(|p| path.starts_with(p)) {
         return false;
@@ -329,7 +354,7 @@ fn valid_path(target: &Target, path: &str) -> bool {
         let bytes = path.as_bytes();
         let drive = bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && matches!(bytes[2], b'/' | b'\\');
         let tail = if drive { &path[3..] } else { path };
-        !tail.contains([':', '"', '*', '?', '<', '>', '|']) && tail.split(['\\', '/']).all(|part| matches!(part, "." | "..") || !part.ends_with(['.', ' ']))
+        !tail.contains([':', '"', '*', '?', '<', '>', '|']) && tail.split(['\\', '/']).all(|part| matches!(part, "." | "..") || !device(part) && !part.ends_with(['.', ' ']))
     } else {
         !path.contains([':', '\\'])
     }
@@ -402,12 +427,7 @@ fn resolve(port: &dyn WorkPort, target: &Target, base: String, link: String, can
             if !valid_path(target, &info.path) {
                 return Ok(ResolvedLink::Blocked { reason: melro_core::phrase!("Invalid path", "Недопустимый путь").into() });
             }
-            let outside = if cfg!(windows) && target.is_local() {
-                !Path::new(&info.path.to_lowercase()).starts_with(base.to_lowercase())
-            } else {
-                let base = base.trim_end_matches('/');
-                !(info.path == base || info.path.strip_prefix(base).is_some_and(|tail| tail.starts_with('/')))
-            };
+            let outside = !inside(port, target, &base, &info.path, cancel)?;
             Ok(ResolvedLink::File { path: info.path, line, column, directory: info.directory, outside })
         }
         Err(Error::Host(e)) if e.kind == HostErrorKind::NotFound => Ok(ResolvedLink::Missing { path: path.into() }),
@@ -504,8 +524,8 @@ impl Job {
                         if !valid_path(&target, &path) || !valid_path(&target, &base) {
                             return Err(Error::InvalidData);
                         }
-                        let info = stat(port, &target, path, Some(base), c)?;
-                        if !valid_path(&target, &info.path) {
+                        let info = stat(port, &target, path, Some(base.clone()), c)?;
+                        if !valid_path(&target, &info.path) || !inside(port, &target, &base, &info.path, c)? {
                             return Err(Error::InvalidData);
                         }
                         let bytes = read(port, &TargetPath { target, path: info.path.into() }, LIMIT, c)?;
