@@ -1,0 +1,366 @@
+use super::*;
+use crate::markdown::{
+    Style,
+    syntax::{self, Tone},
+};
+use crate::theme::Palette;
+use unicode_segmentation::UnicodeSegmentation;
+
+pub(super) fn tone(p: Palette, tone: Option<Tone>, default: Color) -> Color {
+    match tone {
+        Some(Tone::Keyword) => p.blue,
+        Some(Tone::String | Tone::Added) => p.green,
+        Some(Tone::Removed) => p.red,
+        Some(Tone::Comment) => p.secondary,
+        Some(Tone::Number) => p.amber,
+        _ => default,
+    }
+}
+
+pub(super) struct LargeFence {
+    pub language: String,
+    pub content: Range<usize>,
+    pub prefix: usize,
+    pub suffix: usize,
+    pub lines: usize,
+}
+
+pub(super) fn large_fence(text: &str, lines: u32) -> Option<LargeFence> {
+    let sample = &text[..text.floor_char_boundary(4096.min(text.len()))];
+    let mut prefix = 0;
+    for (before, head) in sample.split_inclusive('\n').enumerate() {
+        let marker = *head.as_bytes().first()?;
+        let n = head.bytes().take_while(|b| *b == marker).count();
+        if n < 3 || !matches!(marker, b'`' | b'~') || !head.ends_with('\n') {
+            prefix += head.len();
+            continue;
+        }
+        let mut end = text.len();
+        let mut suffix = end;
+        let mut count = (lines as usize).saturating_sub(before + 1 + usize::from(text.ends_with('\n')));
+        let tail = &text[text.ceil_char_boundary(text.len().saturating_sub(4096))..];
+        for line in tail.split_inclusive('\n').rev() {
+            let start = end - line.len();
+            if text.as_bytes().get(start.wrapping_sub(1)) == Some(&b'\n') && line.trim().len() >= n && line.trim().bytes().all(|b| b == marker) {
+                suffix = end;
+                count = count.saturating_sub(text[start..].lines().count());
+                end = start;
+                break;
+            }
+            end = start;
+        }
+        if suffix == text.len() && end == text.len() - tail.len() {
+            end = text.len()
+        }
+        return Some(LargeFence { prefix, suffix, content: prefix + head.len()..end, language: head[n..].trim().to_owned(), lines: count });
+    }
+    None
+}
+
+#[derive(Default)]
+struct Columns {
+    checkpoints: Vec<(usize, usize)>,
+    length: usize,
+    complete: bool,
+}
+
+impl Columns {
+    fn page(&mut self, raw: &str, column: usize, width: usize, budget: &LayoutBudget) -> Option<(Range<usize>, usize)> {
+        if self.length != raw.len() {
+            *self = Self { length: raw.len(), ..Self::default() }
+        }
+        let start = Instant::now();
+        let k = self.checkpoints.partition_point(|&(_, x)| x <= column);
+        let (mut at, mut x) = self.checkpoints.get(k.wrapping_sub(1)).copied().unwrap_or_default();
+        let mut checkpoint = at;
+        let mut first = (at, x);
+        let mut next = k;
+        for g in raw[at..].graphemes(true) {
+            if x <= column {
+                first = (at, x)
+            }
+            if x >= column + width || at - first.0 >= 4096 {
+                break;
+            }
+            at += g.len();
+            x += if g == "\t" { 4 - x % 4 } else { 1 };
+            if at - checkpoint >= 512 {
+                if next == self.checkpoints.len() {
+                    self.checkpoints.push((at, x))
+                }
+                checkpoint = at;
+                next += 1;
+                if x < column && (!budget.available() || budget.elapsed() + start.elapsed() > Duration::from_micros(1580)) {
+                    budget.charge(start);
+                    return None;
+                }
+            }
+        }
+        if at == raw.len() && !self.complete {
+            self.checkpoints.push((at, x));
+            self.complete = true;
+        }
+        budget.charge(start);
+        Some((first.0..at, first.1))
+    }
+
+    fn extent(&self) -> usize {
+        let (at, x) = self.checkpoints.last().copied().unwrap_or_default();
+        x + self.length.saturating_sub(at)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Index {
+    columns: BTreeMap<usize, Columns>,
+    offsets: Vec<u32>,
+    back: Vec<u32>,
+    states: BTreeMap<usize, Option<u8>>,
+    len: usize,
+    longest: usize,
+}
+
+impl Index {
+    pub fn weight(&self) -> usize {
+        (self.offsets.capacity() + self.back.capacity()) * 4 + self.states.len() * 48 + self.columns.values().map(|c| c.checkpoints.capacity() * 16 + 96).sum::<usize>()
+    }
+    fn update(&mut self, s: &str, count: Option<usize>) -> usize {
+        if self.len != s.len() {
+            self.back.clear();
+            if s.len() < self.len {
+                self.offsets.clear();
+                self.states.clear();
+                self.longest = 0
+            }
+            if self.len > 0 && self.offsets.last() == Some(&(self.len as u32)) && !s[..s.floor_char_boundary(self.len.min(s.len()))].ends_with('\n') {
+                self.offsets.pop();
+            }
+            self.len = s.len();
+            self.states.pop_last();
+        }
+        if self.offsets.is_empty() {
+            self.offsets.push(0)
+        }
+        if let Some(count) = count {
+            return count;
+        }
+        let at = self.offsets.last().copied().unwrap_or_default() as usize;
+        for (i, _) in s[at..].match_indices('\n') {
+            let end = at + i + 1;
+
+            self.offsets.push(end as u32);
+        }
+        self.offsets.len().saturating_sub(usize::from(s.ends_with('\n') || s.is_empty()))
+    }
+
+    fn line(&mut self, s: &str, count: usize, i: usize, budget: &LayoutBudget) -> Option<Range<usize>> {
+        if i >= count {
+            return None;
+        }
+        if count == 1 {
+            return Some(0..s.len());
+        }
+        let before = Instant::now();
+        if self.back.is_empty() {
+            self.back.push(s.len() as u32)
+        }
+        let mut steps = 0;
+        let range = if i.saturating_sub(self.offsets.len()) <= (count - i).saturating_sub(self.back.len()) {
+            while self.offsets.len() <= i + 1 {
+                let start = *self.offsets.last()? as usize;
+                if start >= s.len() {
+                    break;
+                }
+                let Some(end) = s[start..].find('\n').map(|j| start + j + 1) else { break };
+                self.offsets.push(end as u32);
+                steps += 1;
+                if steps % 128 == 0 && before.elapsed() + budget.elapsed() >= Duration::from_millis(2) {
+                    budget.charge(before);
+                    return None;
+                }
+            }
+            *self.offsets.get(i)? as usize..self.offsets.get(i + 1).map_or(s.len(), |v| *v as usize)
+        } else {
+            let k = count - i;
+            while self.back.len() <= k {
+                let end = *self.back.last()? as usize;
+                let start = s[..end].strip_suffix('\n').unwrap_or(&s[..end]).rfind('\n').map_or(0, |j| j + 1);
+                self.back.push(start as u32);
+                steps += 1;
+                if steps % 128 == 0 && before.elapsed() + budget.elapsed() >= Duration::from_millis(2) {
+                    budget.charge(before);
+                    return None;
+                }
+            }
+            self.back[k] as usize..self.back[k - 1] as usize
+        };
+        budget.charge(before);
+
+        Some(range)
+    }
+}
+
+fn strip_newline(line: &str) -> &str {
+    let s = line.strip_suffix('\n').unwrap_or(line);
+    s.strip_suffix('\r').unwrap_or(s)
+}
+
+fn token(c: char) -> u8 {
+    if c.is_whitespace() {
+        0
+    } else if c.is_alphanumeric() || c == '_' {
+        1
+    } else if "+-*/%=!<>&|^~?:".contains(c) {
+        2
+    } else {
+        3
+    }
+}
+
+fn changed(a: &str, b: &str) -> Range<usize> {
+    let visible = |c: &char| !c.is_whitespace();
+    if a.chars().filter(visible).eq(b.chars().filter(visible)) {
+        return 0..a.len();
+    }
+    let mut left = a.chars().zip(b.chars()).take_while(|(a, b)| a == b).map(|(c, _)| c.len_utf8()).sum::<usize>();
+    let right = a[left..].chars().rev().zip(b[left..].chars().rev()).take_while(|(a, b)| a == b).map(|(c, _)| c.len_utf8()).sum::<usize>();
+    let mut end = a.len() - right;
+    if let Some(c) = a[left..].chars().next() {
+        left -= a[..left].chars().rev().take_while(|v| token(*v) == token(c)).map(char::len_utf8).sum::<usize>()
+    }
+    if let Some(c) = a[..end].chars().next_back() {
+        end += a[end..].chars().take_while(|v| token(*v) == token(c)).map(char::len_utf8).sum::<usize>()
+    }
+    left..end
+}
+
+pub(super) struct Listing<'a> {
+    pub text: &'a str,
+    pub base: usize,
+    pub leaf: Leaf,
+    pub language: &'a str,
+    pub lines: Option<usize>,
+    pub max_height: Option<f32>,
+}
+
+impl<B: TextBackend> Builder<'_, '_, '_, B> {
+    pub fn fence(&mut self, text: &str, base: usize, lang: &str, lines: Option<usize>) {
+        let p = self.ui.palette;
+        let header = self.rect(28.);
+        self.item(header, Draw::Fill(p.input, self.px(5.)), None);
+        let copy = self.say("Copy", "Копировать");
+        let w = self.ui.measure(copy, TextRole::Caption) + self.px(16.);
+        self.label(Rect::new(self.px(9.), self.y, (self.w - w - self.px(12.)).max(0.), header.h), lang, TextRole::Caption, p.secondary);
+        let at = |b| pos(self.block.id, Leaf::Text, b as u64);
+        self.button(Rect::new(self.w - w, self.y, w, header.h), copy, Action::Copy(at(base), at(base + text.len())));
+        self.y = header.bottom();
+        self.listing(Listing { text, base, leaf: Leaf::Text, language: lang, lines, max_height: None });
+    }
+
+    pub fn listing(&mut self, list: Listing<'_>) {
+        let Listing { text, base, leaf, language, lines, max_height } = list;
+        let p = self.ui.palette;
+        let region = (self.block.id, leaf, base);
+        let line_h = self.ui.line_height(TextRole::Code);
+        let em = self.ui.measure("0", TextRole::Code).max(1.);
+        let pad = self.px(7.);
+        let index = self.cache.lines.entry((leaf, base)).or_default();
+        let count = index.update(text, lines);
+        let full_h = count as f32 * line_h + pad * 2.;
+        let height = full_h.min(max_height.unwrap_or(f32::MAX));
+        let max_y = full_h - height;
+        let tail = matches!(leaf, Leaf::Operation { field: OperationField::Output, .. }) && !self.interact.pages.contains_key(&(self.block.id, leaf));
+        let (sx, sy) = self.interact.pan.get(&region).copied().unwrap_or((0., if tail { max_y } else { 0. }));
+        let sy = sy.min(max_y);
+        let area = Rect::new(0., self.y, self.w, height);
+        self.item(area, Draw::Fill(p.code, 0.), None);
+        self.y += height;
+        let top = area.y + pad - sy;
+        let clip = Rect::new(pad, area.y, self.w - 2. * pad, height);
+        let mut a = ((self.window.start.max(area.y) - top) / line_h) as usize;
+        let mut b = (((self.window.end.min(area.bottom()) - top) / line_h).ceil() as usize).min(count);
+        if lines.is_some() {
+            let radius = ((self.window.end - self.window.start) / 3. / line_h).ceil() as usize + 1;
+            if self.follow_end {
+                a = count.saturating_sub(radius);
+                b = count
+            } else {
+                let viewport = (self.window.end - self.window.start) / 3.;
+                a = ((self.window.start + viewport - top) / line_h) as usize;
+                b = (((self.window.end - viewport - top) / line_h).ceil() as usize).min(count);
+            }
+        }
+        let syntax = syntax::language(language.split_whitespace().next().unwrap_or_default());
+        let diff = language == "diff";
+        let mut tokens = Vec::new();
+        let mut prev = None;
+        for i in a..b {
+            let idx = self.cache.lines.entry((leaf, base)).or_default();
+            let Some(range) = idx.line(text, count, i, self.context.budget) else {
+                self.stats.pending = true;
+                break;
+            };
+            let raw = strip_newline(&text[range.clone()]);
+            let (span, columns) = if raw.len() > 4096 {
+                if idx.columns.len() >= 64 && !idx.columns.contains_key(&i) {
+                    idx.columns.pop_first();
+                }
+                let page = idx.columns.entry(i).or_default();
+                let result = page.page(raw, ((sx / em) as usize).saturating_sub(8), ((clip.w / em) as usize + 20).clamp(16, 2048), self.context.budget);
+                let Some(result) = result else {
+                    self.stats.pending = true;
+                    break;
+                };
+                result
+            } else {
+                idx.longest = idx.longest.max(raw.chars().count());
+                (0..raw.len(), 0)
+            };
+            let column = span.start;
+            let line = &raw[span];
+            let y = top + i as f32 * line_h;
+            let x = pad + columns as f32 * em - sx;
+            let mut state = idx.states.get(&i).copied().flatten();
+            tokens.clear();
+            if let Some(s) = syntax {
+                syntax::highlight(s, line, &mut state, &mut tokens)
+            }
+            if idx.states.len() > 1024 {
+                idx.states.clear()
+            }
+            idx.states.insert(i + 1, state);
+            let start = base + range.start + column;
+            let mut rich = Rich::default();
+            if tokens.is_empty() {
+                if matches!(leaf, Leaf::Operation { field: OperationField::Output | OperationField::Error, .. }) {
+                    rich.inline(line, start..start + line.len(), &Style::default())
+                } else {
+                    rich = Rich::plain(line, start)
+                }
+            }
+            for &(l, r, tone) in &tokens {
+                let (l, r) = (l as usize, r as usize);
+                rich.push(&line[l..r], start + l..start + r, &Style { tone: Some(tone), ..Style::default() });
+            }
+            if diff && line.starts_with(['+', '-']) {
+                let bg = if line.starts_with('+') { p.added } else { p.removed };
+                self.item(Rect::new(pad, y, clip.w, line_h), Draw::Fill(bg, 0.), None);
+                if let Some(old) = prev.take().filter(|_: &&str| line.starts_with('+')) {
+                    let change = changed(&line[1..], &old[1..]);
+                    self.item(Rect::new(x + (1 + change.start) as f32 * em, y, change.len() as f32 * em, line_h), Draw::Fill(bg.alpha(70), 0.), None);
+                }
+            }
+            prev = line.starts_with('-').then_some(line);
+            let format = cache::Format { role: TextRole::Code, width: clip.w, color: p.text, wrap: false };
+            let laid = self.cache.layout(self.ui, &rich, format, None, self.stats);
+            self.scene.items.push(Item { rect: Rect::new(x, y, (clip.w + sx).max(em), line_h), draw: Draw::Text(leaf, laid), action: None, clip: Some(clip) });
+            self.stats.code_lines += 1;
+        }
+        if let Some(index) = self.cache.lines.get(&(leaf, base)) {
+            let longest = index.columns.values().map(Columns::extent).max().unwrap_or_default().max(index.longest);
+            let max_x = (longest as f32 * em - clip.w).max(0.);
+            self.bar(area, Some(region), true, sx.min(max_x) as f64, max_x as f64);
+        }
+        self.bar(area, Some(region), false, sy as f64, max_y as f64);
+    }
+}
