@@ -61,7 +61,7 @@ fn registry_covers_published_actions_and_rejects_inventory_drift() {
                 }
             }
             for (name, route) in &listed {
-                if matches!(*route, "syntra-ui" | "AgentCommand::Compact" | "SideAsk" | "draft-only") {
+                if matches!(*route, "syntra-ui" | "AgentCommand::Compact" | "SideAsk" | "thread/sample" | "handoff" | "codex-rpc" if *name != "setup-default-sandbox" || cfg!(windows)) {
                     assert!(exposed.contains(*name), "{label} {name}");
                 }
             }

@@ -117,6 +117,7 @@ impl App {
         let row = |k, a| Item::new(t(k), a);
         let mut rows = vec![];
         match p.kind.clone() {
+            Panel::ClaudeSlash(review) => return review.rows(l, p.field),
             Panel::Commands(id, kind) => return self.command_entries(id, kind),
             Panel::Import => return self.import_rows(),
             Panel::Resend(id, block, queue) => {
@@ -519,6 +520,9 @@ impl App {
             Panel::Setup(_) => (L::Setup, 540., true),
             Panel::Commands(_, kind) => (
                 match kind {
+                    suggestions::Listing::External(_) => L::ExternalCommand,
+                    suggestions::Listing::Codex(_) => L::CodexCommand,
+                    suggestions::Listing::Native(report) => report.label(),
                     suggestions::Listing::Path => L::SlashPath,
                     suggestions::Listing::Status => L::SessionInfo,
                     suggestions::Listing::Skills => L::AvailableSkills,

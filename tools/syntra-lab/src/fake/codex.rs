@@ -84,6 +84,10 @@ impl Driver for Codex {
         match method {
             "initialize" => return reply(rpc, json!({"userAgent":"syntra_lab/0.177.4","codexHome":self.cwd,"platformFamily":std::env::consts::FAMILY,"platformOs":std::env::consts::OS})),
             "initialized" => return Ok(()),
+            "plugin/installed" => return reply(rpc, json!({"marketplaces":[{"plugins":[{"name":"Lab plugin","enabled":true}]}]})),
+            "remoteControl/status/read" => return reply(rpc, json!({"status":"disabled"})),
+            "windowsSandbox/readiness" => return reply(rpc, json!({"status":"ready"})),
+            "thread/sample/cancel" => return reply(rpc, json!({})),
             "model/list" => return reply(rpc, json!({"data":[model()],"nextCursor":null})),
             "skills/list" => {
                 let Some(cwd) = p["cwds"][0].as_str() else { return error(rpc, "missing cwd") };
@@ -130,6 +134,50 @@ impl Driver for Codex {
         let Some(chat) = self.chats.get_mut(key) else { return error(rpc, "unknown thread") };
         match method {
             "thread/read" => reply(rpc, json!({"thread":chat.thread()})),
+            "thread/turns/list" if p["limit"] == 1 => {
+                let latest = chat.turn_info(if chat.active { "inProgress" } else { "completed" });
+                reply(rpc, json!({"data":[latest],"nextCursor":null}))
+            }
+            "thread/goal/set" if p["origin"] == "user" => {
+                if let Some(text) = p["objective"].as_str() {
+                    chat.goal = Some(text.to_owned());
+                }
+                reply(rpc, json!({"goal":{"threadId":key,"status":p["status"].as_str().unwrap_or("active"),"objective":chat.goal}}))
+            }
+            "thread/goal/get" => reply(rpc, json!({"goal":chat.goal.as_ref().map(|text|json!({"threadId":key,"status":"active","objective":text}))})),
+            "thread/goal/clear" if p["origin"] == "user" => reply(rpc, json!({"cleared":chat.goal.take().is_some()})),
+            "experimentalFeature/list" => reply(rpc, json!({"data":[{"name":"lab-feature","enabled":false}]})),
+            "thread/memory/read" => reply(rpc, json!({"summary":"Orchard memo"})),
+            "hooks/list" if p.get("cwds").is_none() => reply(rpc, json!({"data":[{"hooks":[{"eventName":"Lab event","enabled":true}]}]})),
+            "app/installed" => reply(rpc, json!({"apps":[{"runtimeName":"Calendar","enabled":true}]})),
+            "mcpServerStatus/list" => reply(rpc, json!({"data":[{"name":"Orchard MCP","authStatus":"unsupported"}]})),
+            "review/start" if p["delivery"] == "inline" && p["target"]["type"] == "uncommittedChanges" && !chat.active => {
+                chat.start(None, &Value::Null)?;
+                reply(rpc, json!({"reviewThreadId":key,"turn":chat.turn_info("inProgress")}))?;
+                chat.answer("Review complete")
+            }
+            "thread/sample" => {
+                let question = p["prompt"].as_str().unwrap_or_default();
+                if p["expectedTurnId"] != chat.turn || p["disableMcp"] != true || p["stream"] != true || chat.active != (p["allowInProgressTurn"] == true) || question.contains("parent-only-315") {
+                    return error(rpc, "invalid sample");
+                }
+                if question.ends_with("hold sample") {
+                    return Ok(());
+                }
+                let answer = if question.ends_with("attempt tool") {
+                    None
+                } else if question.contains("Orchard sample") {
+                    Some("Follow-up sample")
+                } else if chat.active {
+                    Some("Independent sample")
+                } else {
+                    Some("Orchard sample")
+                };
+                if let Some(text) = answer {
+                    notify("thread/sample/textDelta", json!({"requestId":rpc,"delta":text}))?;
+                }
+                reply(rpc, json!({"sourceTurnId":chat.turn, "responseId":id(), "text":answer}))
+            }
             "thread/settings/update" | "turn/settings/update" => {
                 if method == "turn/settings/update" && (!chat.active || p["turnId"] != chat.turn) {
                     return reply(rpc, json!({"status":"targetUnavailable"}));
@@ -233,6 +281,7 @@ struct Task {
     due: Instant,
 }
 struct Chat {
+    goal: Option<String>,
     key: String,
     session: String,
     parent: Option<String>,
@@ -273,6 +322,7 @@ impl Chat {
         let settings = json!({"disabledPluginIds":[],"cwd":cwd,"environments":null,"approvalPolicy":"untrusted","approvalsReviewer":"user","sandboxPolicy":{"type":"readOnly","networkAccess":false},"activePermissionProfile":null,
         "model":MODEL,"modelProvider":"openai","serviceTier":null,"effort":"xhigh","summary":null,"collaborationMode":{"mode":"default","settings":{"model":MODEL,"reasoning_effort":"xhigh","developer_instructions":null}},"multiAgentMode":"explicitRequestOnly","personality":null});
         Self {
+            goal: None,
             session: key.clone(),
             key,
             parent: None,

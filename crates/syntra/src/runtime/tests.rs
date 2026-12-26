@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use super::*;
 mod queue;
+mod claude_slash;
 mod login;
 mod usage;
 mod side;

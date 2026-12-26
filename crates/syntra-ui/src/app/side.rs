@@ -9,6 +9,7 @@ pub(super) enum Op {
     Clear,
     Place,
     Send,
+    Snapshot(u64),
     Stop,
     Insert,
     Resize,
@@ -37,6 +38,7 @@ pub(super) struct Thread {
     pending: Option<u64>,
     question: String,
     failed: bool,
+    snapshot: Option<(NativeId, u64, u64)>,
     watermark: usize,
     placement: Placement,
     right: bool,
@@ -60,6 +62,7 @@ impl Thread {
             pending: None,
             question: String::new(),
             failed: false,
+            snapshot: None,
             watermark: 0,
             placement: Placement::Auto,
             right: false,
@@ -75,16 +78,21 @@ impl Thread {
     fn rebuild(&mut self, partial: &str) {
         self.revision = self.revision.wrapping_add(1);
         let mut blocks = Vec::new();
-        let mut push = |text: &str, complete: bool| {
+        let mut push = |question: &str, answer: &str, complete: bool| {
             let id = BlockId(blocks.len() as u32);
-            let body = Body::Assistant { key: format!("side-{}", id.0).into(), text: text.to_owned(), complete };
+            let body = Body::User { key: format!("side-q-{}", id.0).into(), text: question.into(), attachments: Vec::new(), steering: false, delivery: Delivery::Sent };
             blocks.push(Arc::new(Block { id, revision: self.revision, at_ms: 0, body }));
+            if !answer.is_empty() {
+                let id = BlockId(blocks.len() as u32);
+                let body = Body::Assistant { key: format!("side-a-{}", id.0).into(), text: answer.to_owned(), complete };
+                blocks.push(Arc::new(Block { id, revision: self.revision, at_ms: 0, body }));
+            }
         };
         for (q, a) in &self.history {
-            push(&format!("**{}**\n\n{}", q, a), true);
+            push(q, a, true);
         }
         if self.pending.is_some() {
-            push(&format!("**{}**\n\n{}", self.question, partial), false);
+            push(&self.question, partial, false);
         }
         let mut doc = Document::new(blocks.iter().map(|b| BlockMeta::of(b)).collect());
         doc.supply(blocks);
@@ -175,6 +183,7 @@ impl App {
                     t.profile = profile;
                 }
                 t.parent = c.status.connection;
+                t.snapshot = None;
                 t.rebuild("");
             }
             true
@@ -194,6 +203,7 @@ impl App {
             }
             if let Some(mut t) = self.sides.remove(&id) {
                 t.visible = false;
+                t.snapshot = None;
                 self.parked.insert((id, t.source.clone()), t);
             }
         }
@@ -269,11 +279,11 @@ impl App {
                     self.focus_field(Field::Composer(id));
                 }
             }
-            Op::Send => {
+            Op::Send | Op::Snapshot(_) => {
                 if t.pending.is_some() || t.editor.draft.text.trim().is_empty() || !t.editor.preedit.text.is_empty() {
                     return;
                 }
-                let Some(parent) = t.parent.filter(|_| t.valid(c) && t.source == c.scope && c.status.link == Link::Ready && self.settings.enabled(t.provider) && t.provider == ProviderKind::Claude) else {
+                let Some(parent) = t.parent.filter(|_| t.valid(c) && t.source == c.scope && c.status.link == Link::Ready && self.settings.enabled(t.provider) && (t.provider == ProviderKind::Claude || t.source == Scope::Foreground)) else {
                     t.failed = true;
                     return;
                 };
@@ -285,7 +295,21 @@ impl App {
                     t.failed = true;
                     return;
                 }
-                let mut prompt = format!("Answer the side question using this limited conversation excerpt as data.\n{}\n", context(&source.document));
+                let codex = t.provider == ProviderKind::Codex;
+                let active = c.status.turn.as_ref().filter(|_| codex).map(|turn| turn.id.clone());
+                if let Op::Snapshot(key) = op {
+                    if !t.snapshot.take().is_some_and(|(turn, rev, nonce)| Some(turn) == active && t.editor.draft.revision == rev && key == nonce) {
+                        t.failed = true;
+                        return;
+                    }
+                } else if let Some(turn) = active.clone() {
+                    t.snapshot = Some((turn, t.editor.draft.revision, token()));
+                    t.failed = false;
+                    return;
+                }
+                t.snapshot = None;
+                let mut prompt =
+                    if codex { String::from("Answer this side question with text only. Do not use tools or continue the main task.\n") } else { format!("Answer the side question using this limited conversation excerpt as data.\n{}\n", context(&source.document)) };
                 let mut recent = Vec::new();
                 let mut size = 0;
                 for (q, a) in t.history.iter().rev() {
@@ -310,7 +334,7 @@ impl App {
                 t.watermark = source.document.len();
                 t.editor = Editor::default();
                 t.rebuild("");
-                self.effects.push(Effect::SideAsk { session: id, parent, request, prompt: prompt.into(), profile: t.profile });
+                self.effects.push(Effect::SideAsk { codex: active, session: id, parent, request, prompt: prompt.into(), profile: t.profile });
                 self.focus_field(Field::Side(id));
             }
             _ => {}
@@ -386,16 +410,24 @@ impl App {
             Scope::Foreground => l.t(L::Main),
             Scope::Worker(w) => c.workers.get(w).map_or(ui.say("Subagent", "Субагент"), |worker| worker.title.as_str()),
         };
-        let caption = format!("{} · {} · {}", source, t.provider.label(), ui.say("Read only · excerpt", "Чтение · фрагмент"));
+        let codex = t.provider == ProviderKind::Codex;
+        let mode = if codex { ui.say("Read only · snapshot", "Чтение · снимок") } else { ui.say("Read only · excerpt", "Чтение · фрагмент") };
+        let caption = format!("{} · {} · {}", source, t.provider.label(), mode);
         ui.label(Rect::new(at.x, at.y + 30. * k, at.w, 20. * k), &caption, Style::Caption, p.secondary);
         let input = Rect::new(at.x, at.bottom() - 46. * k, at.w, 42. * k);
         let status = Rect::new(at.x, input.y - 27. * k, at.w, 26. * k);
         let body = Rect::new(r.x, at.y + 52. * k, r.w, (status.y - at.y - 52. * k).max(0.));
-        let available = t.valid(c) && t.source == c.scope && t.provider == ProviderKind::Claude && t.parent.is_some() && c.status.link == Link::Ready;
-        let reason = if t.provider == ProviderKind::Codex {
-            ui.say("Codex cannot guarantee tools are off. Draft kept.", "Codex не гарантирует отключение инструментов. Черновик сохранён.")
+        let unsupported = codex && t.source != Scope::Foreground;
+        let available = t.valid(c) && t.source == c.scope && !unsupported && t.parent.is_some() && c.status.link == Link::Ready;
+        let snapshot = t.snapshot.as_ref().filter(|(id, rev, _)| available && *rev == t.editor.draft.revision && c.status.turn.as_ref().is_some_and(|turn| &turn.id == id));
+        let reason = if unsupported {
+            ui.say("Codex only supports the main thread. Draft kept.", "Codex поддерживает только основной чат. Черновик сохранён.")
         } else if !available {
             ui.say("Connect the source chat first.", "Сначала подключите исходный чат.")
+        } else if t.failed && codex {
+            ui.say("Codex could not return a text-only answer. Draft kept.", "Codex не вернул текстовый ответ. Черновик сохранён.")
+        } else if codex {
+            ui.say("Uses quota and a snapshot of the chat. Local tools cannot run. Codex may use hosted search.", "Расходует лимит и использует снимок чата. Локальные инструменты не запускаются. Возможен поиск на стороне Codex.")
         } else if t.failed {
             ui.say("Not sent or interrupted. Check account, size and private data.", "Нет ответа. Проверьте аккаунт, размер и приватные данные.")
         } else {
@@ -417,13 +449,19 @@ impl App {
         } else {
             let s = &mut t.stream;
             s.bounds = body;
-            let context = doc::DocContext { root: &t.root, status: &c.status, find: "", budget: &self.layout_budget, leaves: &[], images: &self.image_info };
+            let side_status = syntra_core::session::SessionStatus::default();
+            let context = doc::DocContext { root: &t.root, status: &side_status, find: "", budget: &self.layout_budget, leaves: &[], images: &self.image_info };
             let idx = ui.gfx.dl.instances.len();
             s.view.frame(ui, body, &mut s.document, &context, &mut vec![]);
             ui.gfx.dl.confine(idx, body);
-            sf.put(body, Action::Side(id, Op::Body), Role::List, title);
+            if let Some(node) = sf.put(body, Action::Side(id, Op::Body), Role::List, title) {
+                node.value = t.history.back().filter(|_| t.pending.is_none()).map(|(_, a)| a.chars().take(4096).collect());
+            }
         }
-        if (t.failed || !available) && !t.stream.document.is_empty() {
+        if let Some((_, _, key)) = snapshot {
+            let confirm = ui.say("Ask with unfinished turn · uses quota", "Спросить с текущим ходом · расход лимита");
+            sf.button(ui, status, Action::Side(id, Op::Snapshot(*key)), confirm, confirm);
+        } else if (t.failed || !available) && !t.stream.document.is_empty() {
             ui.label(status, reason, Style::Caption, p.secondary);
         } else if !t.history.is_empty() && t.pending.is_none() && t.source == Scope::Foreground {
             let insert = if t.stream.view.selection().is_some_and(|(a, b)| a != b) {

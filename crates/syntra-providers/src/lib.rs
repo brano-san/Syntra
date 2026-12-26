@@ -41,6 +41,7 @@ pub struct Outbox {
     pub events: Vec<Routed>,
     pub account: Vec<AgentEvent>,
     pub lines: Vec<Line>,
+    pub sample: Option<codex::sample::Frame>,
 }
 
 #[derive(Debug)]
@@ -53,6 +54,7 @@ pub struct Routed {
 pub struct Line {
     pub session: Option<SessionId>,
     pub message: Option<NativeId>,
+    pub slash: Option<String>,
     pub only_during: Option<NativeId>,
     pub scope: Scope,
     pub stop: Option<WorkerRun>,
@@ -74,11 +76,15 @@ impl Outbox {
     }
 
     pub fn write(&mut self, session: Option<SessionId>, bytes: Vec<u8>) {
-        self.lines.push(Line { session, message: None, only_during: None, scope: Scope::Foreground, stop: None, urgent: false, rpc: None, bytes });
+        self.lines.push(Line { session, message: None, slash: None, only_during: None, scope: Scope::Foreground, stop: None, urgent: false, rpc: None, bytes });
     }
 
     pub fn write_message(&mut self, session: SessionId, message: NativeId, during: Option<NativeId>, bytes: Vec<u8>) {
-        self.lines.push(Line { session: Some(session), message: Some(message), only_during: during, scope: Scope::Foreground, stop: None, urgent: false, rpc: None, bytes });
+        self.lines.push(Line { session: Some(session), message: Some(message), slash: None, only_during: during, scope: Scope::Foreground, stop: None, urgent: false, rpc: None, bytes });
+    }
+
+    fn write_slash(&mut self, session: SessionId, message: Option<NativeId>, name: &str, bytes: Vec<u8>) {
+        self.lines.push(Line { session: Some(session), message, slash: Some(name.into()), only_during: None, scope: Scope::Foreground, stop: None, urgent: false, rpc: None, bytes });
     }
 
     pub fn write_urgent(&mut self, session: SessionId, during: Option<NativeId>, bytes: Vec<u8>) {
@@ -86,11 +92,11 @@ impl Outbox {
     }
 
     fn write_scoped(&mut self, session: SessionId, scope: Scope, during: Option<NativeId>, bytes: Vec<u8>) {
-        self.lines.push(Line { session: Some(session), message: None, only_during: during, scope, stop: None, urgent: true, rpc: None, bytes });
+        self.lines.push(Line { session: Some(session), message: None, slash: None, only_during: during, scope, stop: None, urgent: true, rpc: None, bytes });
     }
 
     fn write_stop(&mut self, session: SessionId, stop: WorkerRun, bytes: Vec<u8>) {
-        self.lines.push(Line { session: Some(session), message: None, only_during: None, scope: Scope::Foreground, stop: Some(stop), urgent: true, rpc: None, bytes });
+        self.lines.push(Line { session: Some(session), message: None, slash: None, only_during: None, scope: Scope::Foreground, stop: Some(stop), urgent: true, rpc: None, bytes });
     }
 }
 
@@ -109,6 +115,9 @@ pub trait Adapter: Send {
     fn attach(&mut self, session: SessionId, spec: SessionSpec, out: &mut Outbox);
     fn detach(&mut self, session: SessionId, out: &mut Outbox);
     fn discard(&mut self, _line: &Line) {}
+    fn supports_slash(&self, _name: &str) -> bool {
+        false
+    }
     fn command(&mut self, now_ms: i64, session: SessionId, command: AgentCommand, out: &mut Outbox);
     fn refresh_account(&mut self, now_ms: i64, out: &mut Outbox);
     fn line(&mut self, now_ms: i64, line: &[u8], out: &mut Outbox);

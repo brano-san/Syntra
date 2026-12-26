@@ -2,6 +2,7 @@ use super::*;
 
 #[derive(Default)]
 pub(super) struct PanelState {
+    pub awaiting_slash: bool,
     pub state: QueueView,
     pub adding: Option<Arc<QueueItem>>,
     pub taking: Option<(Arc<QueueItem>, u64)>,
@@ -25,6 +26,9 @@ impl Chat {
         let session = self.meta.id;
         let current = &self.editor.draft;
         let save = || Effect::SaveDraft { session, draft: current.clone() };
+        if self.outbox.awaiting_slash {
+            return save();
+        }
         let (operation, stored) = if let Some((item, revision)) = &self.outbox.taking {
             if current.revision < *revision {
                 return save();
@@ -57,6 +61,10 @@ impl Chat {
                 self.editor.recorded(item.draft.revision, &item.draft.text, &item.draft.attachments);
             }
         } else if self.pending.as_ref().is_some_and(|p| p.message == message) {
+            if self.outbox.awaiting_slash && stored {
+                return;
+            }
+            self.outbox.awaiting_slash = false;
             if let Some(p) = self.pending.take().filter(|p| stored && p.draft_revision != 0) {
                 self.queued = Some((message, p.draft_revision));
                 self.editor.recorded(p.draft_revision, &p.text, &p.attachments);

@@ -56,6 +56,10 @@ impl Engine {
     }
 
     pub(super) fn submit(&mut self, sub: Submission) {
+        self.submit_kind(sub, None);
+    }
+
+    pub(super) fn submit_kind(&mut self, sub: Submission, claude_slash: Option<ConnectionId>) {
         let id = sub.session;
         let Some(s) = self.sessions.get(&id) else {
             self.reject(id, None, RejectReason::Refused);
@@ -102,6 +106,11 @@ impl Engine {
         let Some(s) = self.sessions.get_mut(&id).filter(|s| s.connection().is_some()) else { return };
         let target = &s.meta.root.target;
         if (s.meta.facts.is_some() || self.facts.contains_key(target) || !target.is_local()) && !self.hosts.get(target).is_some_and(|h| h.ready) {
+            if claude_slash.is_some() {
+                self.submit_result(id, sub.message, false);
+                self.reject(id, None, RejectReason::StaleConnection);
+                return;
+            }
             if let Some(conn) = s.connection() {
                 self.journal_target(sub, conn);
             }
@@ -112,7 +121,7 @@ impl Engine {
         }
         s.messages.push_back(sub.message.clone());
         let through = s.state.queue_message(self.ms, sub.message.clone(), sub.text.clone(), sub.attachments.clone(), sub.steer.is_some());
-        s.pending = Some(Pending { submission: sub, through, submitted: false, acknowledged: false });
+        s.pending = Some(Pending { submission: sub, claude_slash, through, submitted: false, acknowledged: false });
         self.publish_one(id);
     }
 
@@ -155,7 +164,7 @@ impl Engine {
             }
             return;
         }
-        let Some(Pending { submission: Submission { steer, text, attachments, message, mut settings, .. }, .. }) = s.pending.take() else { return };
+        let Some(Pending { submission: Submission { steer, text, attachments, message, mut settings, .. }, claude_slash, .. }) = s.pending.take() else { return };
         let command = if let Some((expected, turn)) = steer {
             if expected != conn || !s.during(&turn) || s.state.status().turn.as_ref().is_some_and(|t| t.interrupting) {
                 self.reject(id, Some(message), RejectReason::StaleTurn);
@@ -170,7 +179,15 @@ impl Engine {
             if s.meta.provider == ProviderKind::Codex && settings.model.is_none() && s.meta.settings.effort.is_none() {
                 settings.effort = None;
             }
-            AgentCommand::Send { message: message.clone(), text, attachments, settings }
+            if let Some(connection) = claude_slash {
+                if connection != conn || s.meta.provider != ProviderKind::Claude || !self.settings.enabled(ProviderKind::Claude) {
+                    self.reject(id, Some(message), RejectReason::StaleConnection);
+                    return;
+                }
+                AgentCommand::ClaudeSlash { message: message.clone(), connection, text, settings }
+            } else {
+                AgentCommand::Send { message: message.clone(), text, attachments, settings }
+            }
         };
         s.permitted = Some(message.clone());
         s.waiting = Some(message);
@@ -186,7 +203,16 @@ impl Engine {
         };
         let reason = match &command {
             _ if !self.settings.allows_command(s.meta.provider, &command) => Some(RejectReason::Refused),
-            AgentCommand::Send { .. } | AgentCommand::Steer { .. } => Some(RejectReason::Refused),
+            AgentCommand::Send { .. } | AgentCommand::Steer { .. } | AgentCommand::ClaudeSlash { .. } => Some(RejectReason::Refused),
+            AgentCommand::Codex { request, op, args }
+                if s.meta.provider != ProviderKind::Codex
+                    || s.meta.archived
+                    || (matches!(op, syntra_core::command::CodexOperation::Review) || !args.is_empty()) && (s.state.status().turn.is_some() || !s.state.status().approvals.is_empty() || s.pending.is_some() || s.waiting.is_some() || self.queues.contains_key(&id)) =>
+            {
+                self.emit(Update::CommandResult { session: id, connection, request: *request, rows: None });
+                return;
+            }
+            AgentCommand::Compact if s.state.status().turn.is_some() || !s.state.status().approvals.is_empty() || s.pending.is_some() || s.waiting.is_some() || s.meta.archived || self.queues.contains_key(&id) => Some(RejectReason::Busy),
             AgentCommand::Interrupt { turn } if !s.during(turn) => Some(RejectReason::StaleTurn),
             AgentCommand::Interrupt { .. } if s.state.status().turn.as_ref().is_some_and(|t| t.interrupting) => Some(RejectReason::Busy),
             AgentCommand::ResolveApproval { id, option, .. } if id.connection != connection || !s.state.status().approvals.iter().any(|p| p.request.id == *id && !p.answered && p.request.options.iter().any(|o| o.id == *option)) => Some(RejectReason::StaleApproval),
@@ -234,6 +260,9 @@ impl Engine {
         for event in out.account {
             self.account(conn, event);
         }
+        if let Some(frame) = out.sample {
+            self.sample_event(conn, frame);
+        }
         for routed in out.events {
             let id = routed.session;
             if self.sessions.get(&id).and_then(Session::connection) != Some(conn) {
@@ -257,6 +286,10 @@ impl Engine {
                             self.sign_out(conn);
                         }
                         self.provider_disconnected(id, reason, detail, resumable);
+                        continue;
+                    }
+                    AgentEvent::CommandResult { request, rows } => {
+                        self.emit(Update::CommandResult { session: id, connection: conn, request, rows });
                         continue;
                     }
                     AgentEvent::CommandsListed { names } => {
@@ -371,14 +404,21 @@ impl Engine {
             let Some(p) = self.processes.get_mut(&conn).filter(|p| p.writing.is_none() && p.launched && p.executable.is_some()) else { return };
             let Some(line) = p.urgent.pop_front().or_else(|| p.normal.pop_front()) else { return };
             p.bytes -= line.bytes.len();
-            if line.message.is_some() && !self.settings.enabled(p.scope.provider) {
+            if line.slash.as_deref().is_some_and(|name| p.signed_out || !p.adapter.supports_slash(name)) {
+                p.adapter.discard(&line);
+                if let Some(id) = line.session {
+                    self.reject(id, line.message, RejectReason::Unsupported);
+                }
+                continue;
+            }
+            if (line.message.is_some() || line.slash.is_some()) && !self.settings.enabled(p.scope.provider) {
                 p.adapter.discard(&line);
                 if let Some(id) = line.session {
                     self.reject(id, line.message, RejectReason::Refused);
                 }
                 continue;
             }
-            if line.message.is_some() && line.only_during.is_none() {
+            if (line.message.is_some() || line.slash.is_some()) && line.only_during.is_none() {
                 let Some(id) = line.session else {
                     p.adapter.discard(&line);
                     continue;

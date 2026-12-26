@@ -131,6 +131,7 @@ fn unsupported_commands_keep_the_draft_without_a_turn_or_interrupt() {
         let mut a = scene(1);
         let id = a.current().unwrap();
         let mut cx = Window::default();
+        a.chats.get_mut(&id).unwrap().workers = Workers::default();
         for name in ["/stop", "/clean", "/modle", "/unknown.ext", "/review --publish", "/compact", "/logout", "/heapdump", "/debug-m-drop", "/side.invalid"] {
             let c = a.chats.get_mut(&id).unwrap();
             c.meta.provider = provider;

@@ -37,6 +37,10 @@ impl App {
         if !matches!(delivery, Delivery::Rejected | Delivery::Accepted | Delivery::Unconfirmed) {
             return;
         }
+        if chat.meta.provider == ProviderKind::Claude && claude_slash_name(text).is_some() {
+            self.error(if self.lang().0 { "Скопируйте команду в поле ввода и подтвердите запуск." } else { "Copy this command into the composer and confirm it there." });
+            return;
+        }
         let queue = chat.status.turn.is_some() || !chat.outbox.state.items.is_empty();
         if (queue || *delivery == Delivery::Unconfirmed) && confirmed.is_none() {
             self.show(Panel::Resend(id, block, queue), Rect::default());

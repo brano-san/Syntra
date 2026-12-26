@@ -304,7 +304,7 @@ impl App {
                             return;
                         }
                     }
-                    AgentCommand::Send { .. } | AgentCommand::Steer { .. } => return,
+                    AgentCommand::Send { .. } | AgentCommand::Steer { .. } | AgentCommand::ClaudeSlash { .. } => return,
                     _ => {}
                 }
                 self.effects.push(Effect::Agent(CommandEnvelope { session, connection, command }))
@@ -420,6 +420,10 @@ impl App {
     }
     pub(super) fn run(&mut self, a: Action, r: Rect, cx: &mut dyn WindowCx) {
         use Action as A;
+        if let A::RunClaude(token) = a {
+            self.execute_claude_slash(token);
+            return;
+        }
         let old = self.active();
         let l = self.lang();
         if matches!(a, A::CopyCommand(_) | A::Transcript(..) | A::Resend(..)) && !self.popup.as_ref().is_some_and(|p| self.entries(p).iter().any(|i| i.action == a)) {
@@ -471,10 +475,11 @@ impl App {
                 }
             }
         }
-        if !matches!(a, A::Import(_) | A::CopyCommand(_) | A::Provider(..) | A::Setting(_) | A::Connect(_) | A::Check(_) | A::Refresh(..) | A::RefreshGroup(_) | A::Field(_) | A::Save | A::Disabled) {
+        if !matches!(a, A::RunCodex(..) | A::Import(_) | A::CopyCommand(_) | A::Provider(..) | A::Setting(_) | A::Connect(_) | A::Check(_) | A::Refresh(..) | A::RefreshGroup(_) | A::Field(_) | A::Save | A::Disabled) {
             self.popup = None
         }
         match a {
+            A::RunCodex(id, key) => self.run_codex(id, key),
             A::Prefill(id, name) => {
                 self.focus_field(Field::Composer(id));
                 if let Some(c) = self.chats.get_mut(&id).filter(|c| c.editor.draft.text.is_empty() && c.scope == Scope::Foreground) {
@@ -697,7 +702,7 @@ impl App {
                     c.outbox.scroll(down);
                 }
             }
-            A::Recover(..) | A::Include(..) => {}
+            A::Recover(..) | A::Include(..) | A::RunClaude(_) => {}
             A::OpenImport(project) => self.open_import(project),
             A::Import(choice) => self.choose_import(choice),
             A::Reconnect(session) => {

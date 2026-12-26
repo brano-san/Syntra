@@ -2,14 +2,18 @@ use super::*;
 use serde_json::{json, Value};
 use syntra_core::quota::QuotaProfile;
 use syntra_providers::claude::init_account_tag;
+use syntra_providers::codex::sample;
 
 const MAX_BYTES: usize = 65_536;
 const INIT: &str = "side-init";
+const SAMPLE_TIMEOUT: Duration = Duration::from_secs(35);
 
 enum Phase {
     Launch,
     Initialize,
     Answer,
+    Latest { thread: NativeId, finished: u32 },
+    Sample { thread: NativeId, turn: NativeId },
 }
 
 pub(super) struct Call {
@@ -20,7 +24,7 @@ pub(super) struct Call {
     owner: u64,
     pub deadline: Instant,
     phase: Phase,
-    input: Vec<u8>,
+    input: String,
     reply: String,
     last: Instant,
 }
@@ -68,8 +72,9 @@ impl Engine {
         if self.closing.is_some()
             || self.storage.deleting(session)
             || s.meta.archived
-            || s.meta.provider != ProviderKind::Claude
-            || !self.settings.enabled(ProviderKind::Claude)
+            || !self.settings.enabled(s.meta.provider)
+            || p.adapter.provider() != s.meta.provider
+            || !p.members.contains(&session)
             || s.connection() != Some(parent)
             || s.state.status().link != Link::Ready
             || p.signed_out
@@ -83,7 +88,7 @@ impl Engine {
         s.meta.history.account.is_none_or(|tag| tag == owner).then_some(owner)
     }
 
-    pub(super) fn ask_side(&mut self, session: SessionId, parent: ConnectionId, request: u64, prompt: &str, profile: QuotaProfile) {
+    pub(super) fn ask_side(&mut self, session: SessionId, parent: ConnectionId, request: u64, prompt: &str, profile: QuotaProfile, codex: Option<NativeId>) {
         let ready = self.side_owner(session, parent, profile).zip(self.processes.get(&parent)).and_then(|(owner, p)| {
             let host = self.hosts.get(&p.scope.target).filter(|h| h.ready)?;
             Some((owner, p, host.generation))
@@ -92,14 +97,36 @@ impl Engine {
             self.emit(Update::SideReply { session, request, text: String::new(), done: true, failed: true });
             return;
         };
+        let connection = ConnectionId::fresh();
+        let mut call = Call { session, parent, request, profile, owner, deadline: self.now + Duration::from_secs(120), phase: Phase::Launch, input: String::new(), reply: String::new(), last: self.now };
+        if process.scope.provider == ProviderKind::Codex {
+            call.deadline = self.now + SAMPLE_TIMEOUT;
+            let status = self.sessions[&session].state.status();
+            let Some(ready) = status.ready.as_ref().filter(|r| !r.external_id.as_str().trim().is_empty() && status.turn.as_ref().map(|t| &t.id) == codex.as_ref()) else {
+                self.emit(Update::SideReply { session, request, text: String::new(), done: true, failed: true });
+                return;
+            };
+            let thread = ready.external_id.clone();
+            let bytes = if let Some(turn) = codex {
+                let bytes = sample::request(connection, &thread, &turn, true, prompt);
+                call.phase = Phase::Sample { thread, turn };
+                bytes
+            } else {
+                let bytes = sample::latest(connection, &thread);
+                call.phase = Phase::Latest { thread, finished: status.finished_turns };
+                call.input = prompt.to_owned();
+                bytes
+            };
+            self.sides.insert(connection, call);
+            self.write_sample(connection, parent, bytes);
+            return;
+        }
         let mut launch = process.adapter.launch();
         launch.args = options();
         if let Some(model) = &self.sessions[&session].meta.settings.model {
             launch.args.extend(["--model".into(), model.clone()]);
         }
-        let connection = ConnectionId::fresh();
-        let input = json!({"type":"user","message":{"role":"user","content":prompt},"session_id":"","parent_tool_use_id":null}).to_string().into_bytes();
-        let call = Call { session, parent, request, profile, owner, deadline: self.now + Duration::from_secs(120), phase: Phase::Launch, input, reply: String::new(), last: self.now };
+        call.input = json!({"type":"user","message":{"role":"user","content":prompt},"session_id":"","parent_tool_use_id":null}).to_string();
         self.sides.insert(connection, call);
         if self.ports.host.send(HostCommand::Spawn { generation, connection, launch }).is_err() {
             self.finish_side(connection, true)
@@ -108,24 +135,41 @@ impl Engine {
 
     pub(super) fn cancel_side(&mut self, id: SessionId, req: u64) {
         if let Some(conn) = self.sides.iter().find_map(|(&k, v)| (v.session == id && v.request == req).then_some(k)) {
-            self.finish_side(conn, true);
+            self.abort_side(conn);
         }
     }
 
     fn side_active(&self, q: &Call) -> bool {
-        q.deadline > self.now && self.side_owner(q.session, q.parent, q.profile) == Some(q.owner)
+        if q.deadline <= self.now || self.side_owner(q.session, q.parent, q.profile) != Some(q.owner) {
+            return false;
+        }
+        let status = self.sessions[&q.session].state.status();
+        match &q.phase {
+            Phase::Latest { finished, .. } if status.finished_turns != *finished || status.turn.is_some() => false,
+            Phase::Latest { thread, .. } | Phase::Sample { thread, .. } => status.ready.as_ref().is_some_and(|r| &r.external_id == thread),
+            _ => true,
+        }
     }
 
     pub(super) fn expire_sides(&mut self) {
         let expired: Vec<_> = self.sides.iter().filter_map(|(&k, q)| (!self.side_active(q)).then_some(k)).collect();
         for connection in expired {
-            self.finish_side(connection, true)
+            self.abort_side(connection)
         }
+    }
+
+    fn abort_side(&mut self, id: ConnectionId) {
+        if let Some(call) = self.sides.get(&id).filter(|q| matches!(q.phase, Phase::Sample { .. }) && self.processes.contains_key(&q.parent)) {
+            let _ = self.ports.host.send(HostCommand::Write { connection: call.parent, bytes: sample::cancel(id), urgent: false, tag: Some(NativeId::unique()) });
+        }
+        self.finish_side(id, true);
     }
 
     fn finish_side(&mut self, connection: ConnectionId, failed: bool) {
         if let Some(q) = self.sides.remove(&connection) {
-            let _ = self.ports.host.send(HostCommand::Kill { connection, grace: Duration::from_millis(300) });
+            if !matches!(q.phase, Phase::Latest { .. } | Phase::Sample { .. }) {
+                let _ = self.ports.host.send(HostCommand::Kill { connection, grace: Duration::from_millis(300) });
+            }
             self.emit(Update::SideReply { session: q.session, request: q.request, text: if failed { String::new() } else { q.reply }, done: true, failed });
         }
     }
@@ -133,6 +177,52 @@ impl Engine {
     fn write_side(&mut self, connection: ConnectionId, bytes: Vec<u8>) {
         if self.ports.host.send(HostCommand::Write { connection, bytes, urgent: false, tag: None }).is_err() {
             self.finish_side(connection, true)
+        }
+    }
+
+    fn write_sample(&mut self, id: ConnectionId, parent: ConnectionId, bytes: Vec<u8>) {
+        if self.ports.host.send(HostCommand::Write { connection: parent, bytes, urgent: false, tag: Some(NativeId::unique()) }).is_err() {
+            self.finish_side(id, true);
+        }
+    }
+
+    fn side_delta(&mut self, id: ConnectionId, delta: &str) {
+        let Some(q) = self.sides.get_mut(&id) else { return };
+        if q.reply.len() + delta.len() > MAX_BYTES {
+            self.abort_side(id);
+            return;
+        }
+        q.reply.push_str(delta);
+        if self.now.duration_since(q.last) >= Duration::from_millis(80) {
+            q.last = self.now;
+            let update = Update::SideReply { session: q.session, request: q.request, text: q.reply.clone(), done: false, failed: false };
+            self.emit(update);
+        }
+    }
+
+    pub(super) fn sample_event(&mut self, parent: ConnectionId, frame: sample::Frame) {
+        let id = frame.id;
+        let Some(q) = self.sides.get(&id).filter(|q| q.parent == parent && matches!(q.phase, Phase::Latest { .. } | Phase::Sample { .. })) else { return };
+        if !self.side_active(q) {
+            self.abort_side(id);
+            return;
+        }
+        let Some(q) = self.sides.get_mut(&id) else { return };
+        match (&q.phase, frame.event) {
+            (Phase::Latest { thread, .. }, sample::Event::Latest(turn)) => {
+                let bytes = sample::request(id, thread, &turn, false, &q.input);
+                q.input = String::new();
+                q.deadline = self.now + SAMPLE_TIMEOUT;
+                q.phase = Phase::Sample { thread: thread.clone(), turn };
+                self.write_sample(id, parent, bytes);
+            }
+            (Phase::Sample { .. }, sample::Event::Delta(text)) => self.side_delta(id, &text),
+            (Phase::Sample { turn, .. }, sample::Event::Answer { turn: source, text }) if *turn == source => {
+                q.reply = text;
+                self.finish_side(id, false);
+            }
+            (Phase::Sample { .. }, sample::Event::Latest(_)) => {}
+            _ => self.finish_side(id, true),
         }
     }
 
@@ -173,7 +263,7 @@ impl Engine {
                     } else {
                         q.phase = Phase::Answer;
                         let input = std::mem::take(&mut q.input);
-                        self.write_side(connection, input);
+                        self.write_side(connection, input.into_bytes());
                     }
                 } else if !matches!(q.phase, Phase::Answer) {
                     if v["type"] != "system" && v["type"] != "rate_limit_event" {
@@ -191,17 +281,7 @@ impl Engine {
                         self.finish_side(connection, failed);
                     }
                 } else if v["type"] == "stream_event" && v["event"]["delta"]["type"] == "text_delta" {
-                    let delta = v["event"]["delta"]["text"].as_str().unwrap_or_default();
-                    if q.reply.len() + delta.len() > MAX_BYTES {
-                        self.finish_side(connection, true);
-                        return true;
-                    }
-                    q.reply.push_str(delta);
-                    if self.now.duration_since(q.last) >= Duration::from_millis(80) {
-                        q.last = self.now;
-                        let update = Update::SideReply { session: q.session, request: q.request, text: q.reply.clone(), done: false, failed: false };
-                        self.emit(update)
-                    }
+                    self.side_delta(connection, v["event"]["delta"]["text"].as_str().unwrap_or_default());
                 }
             }
             _ => self.finish_side(connection, true),

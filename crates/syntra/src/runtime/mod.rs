@@ -162,6 +162,7 @@ impl Runtime {
 
 struct Pending {
     submission: Submission,
+    claude_slash: Option<ConnectionId>,
     through: u64,
     submitted: bool,
     acknowledged: bool,
@@ -462,7 +463,7 @@ impl Engine {
             return;
         }
         match effect {
-            Effect::SideAsk { session, parent, request, prompt, profile } => self.ask_side(session, parent, request, &prompt, profile),
+            Effect::SideAsk { session, parent, request, prompt, profile, codex } => self.ask_side(session, parent, request, &prompt, profile, codex),
             Effect::SideCancel { session, request } => self.cancel_side(session, request),
             Effect::Shutdown => self.shutdown(),
             Effect::BrowseImport { .. } | Effect::ImportOne { .. } => self.job(effect),
@@ -481,7 +482,8 @@ impl Engine {
             Effect::ConnectTarget { target } => self.connect(target),
             Effect::RefreshSetup { target } => self.setup(target),
             Effect::RefreshQuota { target, provider, profile, request } => self.check_usage(QuotaScope { provider, target }, profile, request),
-            Effect::Submit(sub) => self.direct_submit(sub),
+            Effect::Submit(sub) => self.direct_submit(sub, None),
+            Effect::ClaudeSlash { connection, submission } => self.direct_submit(submission, Some(connection)),
             Effect::Enqueue { session, item, during } => self.enqueue(session, item, during),
             Effect::Queue { session, message, action } => self.queue_action(session, message, action),
             Effect::EditSession { session, edit: SessionEdit::Queue(_) } => self.failure(Some(session), Error::InvalidData),

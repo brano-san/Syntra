@@ -3,7 +3,7 @@ use super::paint::{center, wrap_line};
 
 impl Popup {
     pub(super) fn confirmation(&self) -> bool {
-        matches!(self.kind, Panel::FullDefault | Panel::FullAccess(_) | Panel::Delete(_) | Panel::DeleteProject(_))
+        self.entries.last().is_some_and(|entry| matches!(entry.action, Action::RunCodex(..))) || matches!(self.kind, Panel::FullDefault | Panel::FullAccess(_) | Panel::Delete(_) | Panel::DeleteProject(_) | Panel::ClaudeSlash(_))
     }
 }
 
@@ -11,6 +11,8 @@ impl App {
     pub(super) fn draw_confirmation<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, pop: &mut Popup) {
         let (k, p, l) = (ui.scale, ui.palette, self.lang());
         let title = match pop.kind {
+            Panel::Commands(_, suggestions::Listing::Codex(_)) => ui.say("Run Codex command?", "Выполнить команду Codex?"),
+            Panel::ClaudeSlash(_) => ui.say("Run Claude command?", "Выполнить команду Claude?"),
             Panel::Delete(_) => ui.say("Delete chat", "Удалить чат"),
             Panel::DeleteProject(_) => l.t(L::RemoveProject),
             Panel::FullDefault => ui.say("Full access by default", "Полный доступ по умолчанию"),

@@ -1,247 +1,247 @@
 provider	version	surface	name	canonical	syntax	intent	dispatch	prerequisite	while_busy	confirmation	verification	live
-claude	2.1.347	extension	<namespace>:<skill>	<namespace>:<skill>	/<namespace>:<skill>	Extension / <namespace>:<skill>	discovery	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	access	access	/access	Accounts and diagnostics / access	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	add-dir	add-dir	/add-dir	Context / add-dir	unavailable	no verified executor	deny	no external action	registry	not-run
+claude	2.1.347	extension	<namespace>:<skill>	<namespace>:<skill>	/<namespace>:<skill>	Extension / <namespace>:<skill>	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
+claude	2.1.347	cli	access	access	/access	Accounts and diagnostics / access	handoff	external surface / availability varies	copy only	explicit copy	registry	not-run
+claude	2.1.347	cli	add-dir	add-dir	/add-dir	Context / add-dir	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
 claude	2.1.347	cli	advisor	advisor	/advisor	Model and controls / advisor	retired	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	agents	agents	/agents	Parallel work / agents	unavailable	no verified executor	deny	no external action	registry	not-run
+claude	2.1.347	cli	agents	agents	/agents	Parallel work / agents	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
 claude	2.1.347	cli	allowed-tools	permissions	/allowed-tools	Session access picker	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
-claude	2.1.347	cli	android	mobile	/android	Integrations / android	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	app	desktop	/app	Integrations / app	unavailable	no verified executor	deny	no external action	registry	not-run
+claude	2.1.347	cli	android	mobile	/android	Integrations / android	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
+claude	2.1.347	cli	app	desktop	/app	Integrations / app	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
 claude	2.1.347	syntra	archive	archive	/archive	Archive locally	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
-claude	2.1.347	cli	artifact-capabilities	artifact-capabilities	/artifact-capabilities	Optional catalog / artifact-capabilities	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	artifact-diagramming	artifact-diagramming	/artifact-diagramming	Optional catalog / artifact-diagramming	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	artifacts	artifacts	/artifacts	Optional catalog / artifacts	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	auto-mode-setup	auto-mode-setup	/auto-mode-setup	Access and extensions / auto-mode-setup	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	autocompact	autocompact	/autocompact	Context / autocompact	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	autofix-pr	autofix-pr	/autofix-pr	Development / autofix-pr	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	background	background	/background [prompt]	Session control / background	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	batch	batch	/batch	Parallel work / batch	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	bg	background	/bg	Session control / bg	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	big-bets	big-bets	/big-bets	Optional catalog / big-bets	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	branch	branch	/branch [name]	Session control / branch	unavailable	no verified executor	deny	no external action	registry	not-run
+claude	2.1.347	cli	artifact-capabilities	artifact-capabilities	/artifact-capabilities	Optional catalog / artifact-capabilities	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
+claude	2.1.347	cli	artifact-diagramming	artifact-diagramming	/artifact-diagramming	Optional catalog / artifact-diagramming	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
+claude	2.1.347	cli	artifacts	artifacts	/artifacts	Optional catalog / artifacts	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
+claude	2.1.347	cli	auto-mode-setup	auto-mode-setup	/auto-mode-setup	Access and extensions / auto-mode-setup	handoff	external surface / availability varies	copy only	explicit copy	registry	not-run
+claude	2.1.347	cli	autocompact	autocompact	/autocompact	Context / autocompact	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
+claude	2.1.347	cli	autofix-pr	autofix-pr	/autofix-pr	Development / autofix-pr	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
+claude	2.1.347	cli	background	background	/background [prompt]	Session control / background	handoff	external surface / availability varies	copy only	explicit copy	registry	not-run
+claude	2.1.347	cli	batch	batch	/batch	Parallel work / batch	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
+claude	2.1.347	cli	bg	background	/bg	Session control / bg	handoff	external surface / availability varies	copy only	explicit copy	registry	not-run
+claude	2.1.347	cli	big-bets	big-bets	/big-bets	Optional catalog / big-bets	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
+claude	2.1.347	cli	branch	branch	/branch [name]	Session control / branch	handoff	external surface / availability varies	copy only	explicit copy	registry	not-run
 claude	2.1.347	cli	btw	btw	/btw [question]	Side question	SideAsk	ready / same owner / no tools	local	explicit question	side_questions	not-run
-claude	2.1.347	cli	buddy	buddy	/buddy	Optional catalog / buddy	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	bug	bug	/bug	Accounts and diagnostics / bug	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	cd	cd	/cd	Context / cd	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	changelog	changelog	/changelog	Accounts and diagnostics / changelog	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	checkpoint	rewind	/checkpoint	Session control / checkpoint	unavailable	no verified executor	deny	no external action	registry	not-run
+claude	2.1.347	cli	buddy	buddy	/buddy	Optional catalog / buddy	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
+claude	2.1.347	cli	bug	bug	/bug	Accounts and diagnostics / bug	handoff	external surface / availability varies	copy only	explicit copy	registry	not-run
+claude	2.1.347	cli	cd	cd	/cd [path]	Switch to registered folder before first turn	syntra-ui	applicable chat	local	explicit action	native + registry	not-run
+claude	2.1.347	cli	changelog	changelog	/changelog	Accounts and diagnostics / changelog	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
+claude	2.1.347	cli	checkpoint	rewind	/checkpoint	Session control / checkpoint	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
 claude	2.1.347	cli	checkup	doctor	/checkup	Diagnostics settings	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
-claude	2.1.347	cli	chrome	chrome	/chrome	Integrations / chrome	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	claude-api	claude-api	/claude-api	Development / claude-api	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	claude-approvals	claude-approvals	/claude-approvals	Access and extensions / claude-approvals	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	claude-in-chrome	claude-in-chrome	/claude-in-chrome	Integrations / claude-in-chrome	unavailable	no verified executor	deny	no external action	registry	not-run
+claude	2.1.347	cli	chrome	chrome	/chrome	Integrations / chrome	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
+claude	2.1.347	cli	claude-api	claude-api	/claude-api	Development / claude-api	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
+claude	2.1.347	cli	claude-approvals	claude-approvals	/claude-approvals	Access and extensions / claude-approvals	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
+claude	2.1.347	cli	claude-in-chrome	claude-in-chrome	/claude-in-chrome	Integrations / claude-in-chrome	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
 claude	2.1.347	cli	clear	clear	/clear [name]	New tab retaining previous chat	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
-claude	2.1.347	cli	code-review	code-review	/code-review	Development / code-review	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	color	color	/color	Model and controls / color	unavailable	no verified executor	deny	no external action	registry	not-run
+claude	2.1.347	cli	code-review	code-review	/code-review	Development / code-review	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
+claude	2.1.347	cli	color	color	/color	Model and controls / color	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
 claude	2.1.347	cli	compact	compact	/compact [instructions]	Compact context	AgentCommand::Compact	advertised / ready	deny	explicit command	compose_slash + adapter	not-run
 claude	2.1.347	cli	config	config	/config	Syntra settings	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
-claude	2.1.347	cli	context	context	/context [all]	Context / context	unavailable	no verified executor	deny	no external action	registry	not-run
+claude	2.1.347	cli	context	context	/context [all]	Token and window usage	syntra-ui	applicable chat	local	explicit action	native + registry	not-run
 claude	2.1.347	cli	continue	resume	/continue	History search	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
 claude	2.1.347	cli	copy	copy	/copy [N]	Copy loaded reply	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
 claude	2.1.347	cli	cost	usage	/cost	Quota panel	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
-claude	2.1.347	cli	dataviz	dataviz	/dataviz	Optional catalog / dataviz	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	debug	debug	/debug	Development / debug	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	deep-research	deep-research	/deep-research	Parallel work / deep-research	unavailable	no verified executor	deny	no external action	registry	not-run
+claude	2.1.347	cli	dataviz	dataviz	/dataviz	Optional catalog / dataviz	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
+claude	2.1.347	cli	debug	debug	/debug	Development / debug	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
+claude	2.1.347	cli	deep-research	deep-research	/deep-research	Parallel work / deep-research	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
 claude	2.1.347	cli	design consent	design consent	/design consent	Extension / design consent	retired	no verified executor	deny	no external action	registry	not-run
 claude	2.1.347	cli	design revoke	design revoke	/design revoke	Extension / design revoke	retired	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	design	design	/design	Optional catalog / design	unavailable	no verified executor	deny	no external action	registry	not-run
+claude	2.1.347	cli	design	design	/design	Optional catalog / design	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
 claude	2.1.347	cli	design-login	design-login	/design-login	Optional catalog / design-login	retired	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	design-sync	design-sync	/design-sync	Optional catalog / design-sync	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	desktop	desktop	/desktop	Integrations / desktop	unavailable	no verified executor	deny	no external action	registry	not-run
+claude	2.1.347	cli	design-sync	design-sync	/design-sync	Optional catalog / design-sync	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
+claude	2.1.347	cli	desktop	desktop	/desktop	Integrations / desktop	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
 claude	2.1.347	cli	diff	diff	/diff	Workspace changes	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
 claude	2.1.347	cli	doctor	doctor	/doctor	Diagnostics settings	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
 claude	2.1.347	cli	effort	effort	/effort	Effort slider	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
-claude	2.1.347	cli	eval-builder	eval-builder	/eval-builder	Development / eval-builder	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	exit	exit	/exit	Session control / exit	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	export	export	/export	Context / export	unavailable	no verified executor	deny	no external action	registry	not-run
+claude	2.1.347	cli	eval-builder	eval-builder	/eval-builder	Development / eval-builder	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
+claude	2.1.347	cli	exit	exit	/exit	Session control / exit	handoff	external surface / availability varies	copy only	explicit copy	registry	not-run
+claude	2.1.347	cli	export	export	/export	Copy chat messages as Markdown	syntra-ui	applicable chat	local	explicit action	native + registry	not-run
 claude	2.1.347	cli	fast	fast	/fast	Speed picker	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
-claude	2.1.347	cli	feedback	feedback	/feedback	Accounts and diagnostics / feedback	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	fewer-permission-prompts	fewer-permission-prompts	/fewer-permission-prompts	Access and extensions / fewer-permission-prompts	unavailable	no verified executor	deny	no external action	registry	not-run
+claude	2.1.347	cli	feedback	feedback	/feedback	Accounts and diagnostics / feedback	handoff	external surface / availability varies	copy only	explicit copy	registry	not-run
+claude	2.1.347	cli	fewer-permission-prompts	fewer-permission-prompts	/fewer-permission-prompts	Access and extensions / fewer-permission-prompts	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
 claude	2.1.347	syntra	find	find	/find	Find in chat	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
-claude	2.1.347	cli	focus	focus	/focus	Model and controls / focus	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	fork	fork	/fork [prompt]	Session control / fork	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	goal	goal	/goal	Parallel work / goal	unavailable	no verified executor	deny	no external action	registry	not-run
+claude	2.1.347	cli	focus	focus	/focus	Model and controls / focus	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
+claude	2.1.347	cli	fork	fork	/fork [prompt]	Session control / fork	handoff	external surface / availability varies	copy only	explicit copy	registry	not-run
+claude	2.1.347	cli	goal	goal	/goal	Parallel work / goal	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
 claude	2.1.347	cli	heapdump	heapdump	/heapdump	Accounts and diagnostics / heapdump	private	no verified executor	deny	no external action	registry	not-run
 claude	2.1.347	cli	help	help	/help	Command index	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
-claude	2.1.347	cli	hooks	hooks	/hooks	Access and extensions / hooks	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	ide	ide	/ide	Access and extensions / ide	unavailable	no verified executor	deny	no external action	registry	not-run
+claude	2.1.347	cli	hooks	hooks	/hooks	Access and extensions / hooks	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
+claude	2.1.347	cli	ide	ide	/ide	Access and extensions / ide	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
 claude	2.1.347	cli	import	import	/import	Import conversation	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
-claude	2.1.347	cli	init	init	/init	Context / init	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	insights	insights	/insights	Accounts and diagnostics / insights	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	install-github-app	install-github-app	/install-github-app	Integrations / install-github-app	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	install-slack-app	install-slack-app	/install-slack-app	Integrations / install-slack-app	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	ios	mobile	/ios	Integrations / ios	unavailable	no verified executor	deny	no external action	registry	not-run
+claude	2.1.347	cli	init	init	/init	Context / init	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
+claude	2.1.347	cli	insights	insights	/insights	Accounts and diagnostics / insights	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
+claude	2.1.347	cli	install-github-app	install-github-app	/install-github-app	Integrations / install-github-app	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
+claude	2.1.347	cli	install-slack-app	install-slack-app	/install-slack-app	Integrations / install-slack-app	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
+claude	2.1.347	cli	ios	mobile	/ios	Integrations / ios	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
 claude	2.1.347	cli	keybindings	keybindings	/keybindings	Keyboard shortcuts	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
-claude	2.1.347	cli	list-agents	list-agents	/list-agents	Parallel work / list-agents	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	login	login	/login	Accounts and diagnostics / login	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	logout	logout	/logout	Accounts and diagnostics / logout	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	loop	loop	/loop	Parallel work / loop	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	mcp	mcp	/mcp	Access and extensions / mcp	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	memory	memory	/memory	Context / memory	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	mobile	mobile	/mobile	Integrations / mobile	unavailable	no verified executor	deny	no external action	registry	not-run
+claude	2.1.347	cli	list-agents	list-agents	/list-agents	Parallel work / list-agents	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
+claude	2.1.347	cli	login	login	/login	Provider sign-in instructions	syntra-ui	applicable chat	local	explicit action	native + registry	not-run
+claude	2.1.347	cli	logout	logout	/logout	Accounts and diagnostics / logout	handoff	external surface / availability varies	copy only	explicit copy	registry	not-run
+claude	2.1.347	cli	loop	loop	/loop	Parallel work / loop	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
+claude	2.1.347	cli	mcp	mcp	/mcp	Access and extensions / mcp	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
+claude	2.1.347	cli	memory	memory	/memory	Context / memory	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
+claude	2.1.347	cli	mobile	mobile	/mobile	Integrations / mobile	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
 claude	2.1.347	cli	model	model	/model	Model picker	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
-claude	2.1.347	cli	motion	motion	/motion	Optional catalog / motion	unavailable	no verified executor	deny	no external action	registry	not-run
+claude	2.1.347	cli	motion	motion	/motion	Optional catalog / motion	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
 claude	2.1.347	cli	new	clear	/new	Open new tab	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
 claude	2.1.347	cli	notifications	notifications	/notifications	Notification settings	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
-claude	2.1.347	cli	output-style	output-style	/output-style	Model and controls / output-style	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	passes	passes	/passes	Accounts and diagnostics / passes	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	peers	peers	/peers	Extension / peers	unavailable	no verified executor	deny	no external action	registry	not-run
+claude	2.1.347	cli	output-style	output-style	/output-style	Model and controls / output-style	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
+claude	2.1.347	cli	passes	passes	/passes	Accounts and diagnostics / passes	handoff	external surface / availability varies	copy only	explicit copy	registry	not-run
+claude	2.1.347	cli	peers	peers	/peers	Extension / peers	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
 claude	2.1.347	cli	permissions	permissions	/permissions	Session access picker	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
 claude	2.1.347	cli	plan	plan	/plan	Access picker	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
-claude	2.1.347	cli	plugin	plugin	/plugin	Access and extensions / plugin	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	plugin-authoring	plugin-authoring	/plugin-authoring	Access and extensions / plugin-authoring	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	powerup	powerup	/powerup	Accounts and diagnostics / powerup	unavailable	no verified executor	deny	no external action	registry	not-run
+claude	2.1.347	cli	plugin	plugin	/plugin	Access and extensions / plugin	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
+claude	2.1.347	cli	plugin-authoring	plugin-authoring	/plugin-authoring	Access and extensions / plugin-authoring	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
+claude	2.1.347	cli	powerup	powerup	/powerup	Accounts and diagnostics / powerup	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
 claude	2.1.347	cli	pr-comments	pr-comments	/pr-comments	Optional catalog / pr-comments	retired	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	privacy-settings	privacy-settings	/privacy-settings	Accounts and diagnostics / privacy-settings	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	proactive	loop	/proactive	Parallel work / proactive	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	project	project	/project	Workspace picker	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	quit	exit	/quit	Session control / quit	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	radio	radio	/radio	Optional catalog / radio	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	rate-limit-options	rate-limit-options	/rate-limit-options	Accounts and diagnostics / rate-limit-options	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	rc	remote-control	/rc	Integrations / rc	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	recap	recap	/recap	Context / recap	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	release-notes	changelog	/release-notes	Accounts and diagnostics / release-notes	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	reload-plugins	reload-plugins	/reload-plugins	Access and extensions / reload-plugins	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	reload-skills	reload-skills	/reload-skills	Access and extensions / reload-skills	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	remote-control	remote-control	/remote-control	Integrations / remote-control	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	remote-env	remote-env	/remote-env	Integrations / remote-env	unavailable	no verified executor	deny	no external action	registry	not-run
+claude	2.1.347	cli	privacy-settings	privacy-settings	/privacy-settings	Accounts and diagnostics / privacy-settings	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
+claude	2.1.347	cli	proactive	loop	/proactive	Parallel work / proactive	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
+claude	2.1.347	cli	project	project	/project	Workspace selection	syntra-ui	applicable chat	local	explicit action	native + registry	not-run
+claude	2.1.347	cli	quit	exit	/quit	Session control / quit	handoff	external surface / availability varies	copy only	explicit copy	registry	not-run
+claude	2.1.347	cli	radio	radio	/radio	Optional catalog / radio	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
+claude	2.1.347	cli	rate-limit-options	rate-limit-options	/rate-limit-options	Accounts and diagnostics / rate-limit-options	handoff	external surface / availability varies	copy only	explicit copy	registry	not-run
+claude	2.1.347	cli	rc	remote-control	/rc	Integrations / rc	handoff	external surface / availability varies	copy only	explicit copy	registry	not-run
+claude	2.1.347	cli	recap	recap	/recap	Last visible exchange	syntra-ui	applicable chat	local	explicit action	native + registry	not-run
+claude	2.1.347	cli	release-notes	changelog	/release-notes	Accounts and diagnostics / release-notes	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
+claude	2.1.347	cli	reload-plugins	reload-plugins	/reload-plugins	Access and extensions / reload-plugins	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
+claude	2.1.347	cli	reload-skills	reload-skills	/reload-skills	Access and extensions / reload-skills	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
+claude	2.1.347	cli	remote-control	remote-control	/remote-control	Integrations / remote-control	handoff	external surface / availability varies	copy only	explicit copy	registry	not-run
+claude	2.1.347	cli	remote-env	remote-env	/remote-env	Integrations / remote-env	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
 claude	2.1.347	cli	rename	rename	/rename [name]	Rename dialog	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
 claude	2.1.347	cli	reset	clear	/reset	New tab retaining previous chat	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
-claude	2.1.347	cli	restart	restart	/restart	Session control / restart	unavailable	no verified executor	deny	no external action	registry	not-run
+claude	2.1.347	cli	restart	restart	/restart	Session control / restart	handoff	external surface / availability varies	copy only	explicit copy	registry	not-run
 claude	2.1.347	cli	resume	resume	/resume [session]	History search	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
-claude	2.1.347	cli	review	code-review	/review	Development / review	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	rewind	rewind	/rewind	Session control / rewind	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	routines	schedule	/routines	Parallel work / routines	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	run	run	/run	Development / run	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	run-skill-generator	run-skill-generator	/run-skill-generator	Development / run-skill-generator	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	sandbox	sandbox	/sandbox	Access and extensions / sandbox	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	schedule	schedule	/schedule	Parallel work / schedule	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	scroll-speed	scroll-speed	/scroll-speed	Model and controls / scroll-speed	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	security-review	security-review	/security-review	Development / security-review	unavailable	no verified executor	deny	no external action	registry	not-run
+claude	2.1.347	cli	review	code-review	/review	Development / review	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
+claude	2.1.347	cli	rewind	rewind	/rewind	Session control / rewind	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
+claude	2.1.347	cli	routines	schedule	/routines	Parallel work / routines	handoff	external surface / availability varies	copy only	explicit copy	registry	not-run
+claude	2.1.347	cli	run	run	/run	Development / run	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
+claude	2.1.347	cli	run-skill-generator	run-skill-generator	/run-skill-generator	Development / run-skill-generator	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
+claude	2.1.347	cli	sandbox	sandbox	/sandbox	Access and extensions / sandbox	handoff	external surface / availability varies	copy only	explicit copy	registry	not-run
+claude	2.1.347	cli	schedule	schedule	/schedule	Parallel work / schedule	handoff	external surface / availability varies	copy only	explicit copy	registry	not-run
+claude	2.1.347	cli	scroll-speed	scroll-speed	/scroll-speed	Model and controls / scroll-speed	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
+claude	2.1.347	cli	security-review	security-review	/security-review	Development / security-review	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
 claude	2.1.347	cli	settings	config	/settings	Syntra settings	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
-claude	2.1.347	cli	setup-bedrock	setup-bedrock	/setup-bedrock	Integrations / setup-bedrock	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	setup-vertex	setup-vertex	/setup-vertex	Integrations / setup-vertex	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	share	share	/share	Accounts and diagnostics / share	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	ship	ship	/ship	Development / ship	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	ship:review	code-review	/ship:review	Development / ship:review	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	simplify	simplify	/simplify	Development / simplify	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	skill-doctor	skill-doctor	/skill-doctor	Access and extensions / skill-doctor	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	skills	skills	/skills	Provider skills	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	slides	slides	/slides	Optional catalog / slides	unavailable	no verified executor	deny	no external action	registry	not-run
+claude	2.1.347	cli	setup-bedrock	setup-bedrock	/setup-bedrock	Integrations / setup-bedrock	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
+claude	2.1.347	cli	setup-vertex	setup-vertex	/setup-vertex	Integrations / setup-vertex	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
+claude	2.1.347	cli	share	share	/share	Accounts and diagnostics / share	handoff	external surface / availability varies	copy only	explicit copy	registry	not-run
+claude	2.1.347	cli	ship	ship	/ship	Development / ship	handoff	external surface / availability varies	copy only	explicit copy	registry	not-run
+claude	2.1.347	cli	ship:review	code-review	/ship:review	Development / ship:review	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
+claude	2.1.347	cli	simplify	simplify	/simplify	Development / simplify	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
+claude	2.1.347	cli	skill-doctor	skill-doctor	/skill-doctor	Access and extensions / skill-doctor	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
+claude	2.1.347	cli	skills	skills	/skills	Provider skills	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
+claude	2.1.347	cli	slides	slides	/slides	Optional catalog / slides	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
 claude	2.1.347	cli	stats	usage	/stats	Quota panel	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
 claude	2.1.347	cli	status	status	/status	Session details	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
-claude	2.1.347	cli	statusline	statusline	/statusline	Model and controls / statusline	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	steward	steward	/steward	Development / steward	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	stickers	stickers	/stickers	Optional catalog / stickers	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	stop	stop	/stop	Session control / stop	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	subtask	subtask	/subtask	Parallel work / subtask	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	tags	tags	/tags	Accounts and diagnostics / tags	unavailable	no verified executor	deny	no external action	registry	not-run
+claude	2.1.347	cli	statusline	statusline	/statusline	Model and controls / statusline	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
+claude	2.1.347	cli	steward	steward	/steward	Development / steward	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
+claude	2.1.347	cli	stickers	stickers	/stickers	Optional catalog / stickers	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
+claude	2.1.347	cli	stop	stop	/stop	Session control / stop	handoff	external surface / availability varies	copy only	explicit copy	registry	not-run
+claude	2.1.347	cli	subtask	subtask	/subtask	Parallel work / subtask	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
+claude	2.1.347	cli	tags	tags	/tags	Accounts and diagnostics / tags	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
 claude	2.1.347	cli	tasks	tasks	/tasks	Background activity	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
-claude	2.1.347	cli	team-onboarding	team-onboarding	/team-onboarding	Optional catalog / team-onboarding	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	teleport	teleport	/teleport	Integrations / teleport	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	terminal-setup	terminal-setup	/terminal-setup	Model and controls / terminal-setup	unavailable	no verified executor	deny	no external action	registry	not-run
+claude	2.1.347	cli	team-onboarding	team-onboarding	/team-onboarding	Optional catalog / team-onboarding	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
+claude	2.1.347	cli	teleport	teleport	/teleport	Integrations / teleport	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
+claude	2.1.347	cli	terminal-setup	terminal-setup	/terminal-setup	Model and controls / terminal-setup	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
 claude	2.1.347	cli	theme	theme	/theme	Appearance settings	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
-claude	2.1.347	cli	tui	tui	/tui	Model and controls / tui	unavailable	no verified executor	deny	no external action	registry	not-run
+claude	2.1.347	cli	tui	tui	/tui	Model and controls / tui	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
 claude	2.1.347	cli	ultraplan	ultraplan	/ultraplan	Optional catalog / ultraplan	retired	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	ultrareview	ultrareview	/ultrareview	Development / ultrareview	unavailable	no verified executor	deny	no external action	registry	not-run
+claude	2.1.347	cli	ultrareview	ultrareview	/ultrareview	Development / ultrareview	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
 claude	2.1.347	syntra	unarchive	unarchive	/unarchive	Restore locally	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
-claude	2.1.347	cli	undo	rewind	/undo	Session control / undo	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	update	restart	/update	Session control / update	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	update-config	update-config	/update-config	Development / update-config	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	upgrade	upgrade	/upgrade	Accounts and diagnostics / upgrade	unavailable	no verified executor	deny	no external action	registry	not-run
+claude	2.1.347	cli	undo	rewind	/undo	Session control / undo	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
+claude	2.1.347	cli	update	restart	/update	Session control / update	handoff	external surface / availability varies	copy only	explicit copy	registry	not-run
+claude	2.1.347	cli	update-config	update-config	/update-config	Development / update-config	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
+claude	2.1.347	cli	upgrade	upgrade	/upgrade	Accounts and diagnostics / upgrade	handoff	external surface / availability varies	copy only	explicit copy	registry	not-run
 claude	2.1.347	cli	usage	usage	/usage	Quota panel	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
-claude	2.1.347	cli	usage-credits	usage-credits	/usage-credits	Accounts and diagnostics / usage-credits	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	verify	verify	/verify	Development / verify	unavailable	no verified executor	deny	no external action	registry	not-run
+claude	2.1.347	cli	usage-credits	usage-credits	/usage-credits	Accounts and diagnostics / usage-credits	handoff	external surface / availability varies	copy only	explicit copy	registry	not-run
+claude	2.1.347	cli	verify	verify	/verify	Development / verify	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
 claude	2.1.347	cli	vim	vim	/vim	Optional catalog / vim	retired	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	voice	voice	/voice	Model and controls / voice	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	web-setup	web-setup	/web-setup	Integrations / web-setup	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	whiteboard	whiteboard	/whiteboard	Optional catalog / whiteboard	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	workflow-authoring	workflow-authoring	/workflow-authoring	Parallel work / workflow-authoring	unavailable	no verified executor	deny	no external action	registry	not-run
-claude	2.1.347	cli	workflows	workflows	/workflows	Parallel work / workflows	unavailable	no verified executor	deny	no external action	registry	not-run
-codex	0.177.4	extension	$<skill>	$<skill>	$<skill>	Extension / $<skill>	SkillUserInput	ready / discovered path	turn/steer	no external action	registry	not-run
-codex	0.177.4	tui	agents	agents	/agents	Agent activity / agents	unavailable	no verified executor	deny	no external action	registry	not-run
-codex	0.177.4	tui	app	app	/app	Conversations / app	unavailable	no verified executor	deny	no external action	registry	not-run
-codex	0.177.4	desktop+tui	approve	approve	/approve	Model and execution / approve	unavailable	no verified executor	deny	no external action	registry	not-run
-codex	0.177.4	tui	apps	apps	/apps	Development / apps	unavailable	no verified executor	deny	no external action	registry	not-run
+claude	2.1.347	cli	voice	voice	/voice	Model and controls / voice	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
+claude	2.1.347	cli	web-setup	web-setup	/web-setup	Integrations / web-setup	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
+claude	2.1.347	cli	whiteboard	whiteboard	/whiteboard	Optional catalog / whiteboard	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
+claude	2.1.347	cli	workflow-authoring	workflow-authoring	/workflow-authoring	Parallel work / workflow-authoring	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
+claude	2.1.347	cli	workflows	workflows	/workflows	Parallel work / workflows	claude-sdk	advertised name only / else handoff	deny	modal	claude_slash + registry	not-run
+codex	0.177.4	extension	$<skill>	$<skill>	$<skill>	Extension / $<skill>	SkillUserInput	ready / discovered path	turn/steer	explicit turn	registry	not-run
+codex	0.177.4	tui	agents	agents	/agents	Agent inspector	syntra-ui	applicable chat	local	explicit action	native + registry	not-run
+codex	0.177.4	tui	app	app	/app	Conversations / app	handoff	external surface / availability varies	copy only	explicit copy	registry	not-run
+codex	0.177.4	desktop+tui	approve	approve	/approve	Model and execution / approve	handoff	external surface / availability varies	copy only	explicit copy	registry	not-run
+codex	0.177.4	tui	apps	apps	/apps	Installed apps	codex-rpc	app/installed / ready	review and changes deny	review and goal mutation modal	codex_commands	not-run
 codex	0.177.4	desktop+tui	archive	archive	/archive	Archive locally	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
-codex	0.177.4	tui	btw	btw	/btw [question]	Side question	draft-only	no tool-free RPC	local	no external action	registry	not-run
-codex	0.177.4	tui	cd	cd	/cd	Conversations / cd	unavailable	no verified executor	deny	no external action	registry	not-run
-codex	0.177.4	desktop	chat	chat	/chat	Conversations / chat	unavailable	no verified executor	deny	no external action	registry	not-run
-codex	0.177.4	tui	clean	stop	/clean	Agent activity / clean	unavailable	no verified executor	deny	no external action	registry	not-run
+codex	0.177.4	tui	btw	btw	/btw [question]	Side question	thread/sample	ready root / latest completed or confirmed active turn	confirm snapshot	question / active turn opt-in	codex_side + runtime	not-run
+codex	0.177.4	tui	cd	cd	/cd [path]	Switch to registered folder before first turn	syntra-ui	applicable chat	local	explicit action	native + registry	not-run
+codex	0.177.4	desktop	chat	chat	/chat	Conversations / chat	handoff	external surface / availability varies	copy only	explicit copy	registry	not-run
+codex	0.177.4	tui	clean	stop	/clean	Confirm stopping running terminals	terminals	ready / stoppable terminals	local	modal	native + registry	not-run
 codex	0.177.4	tui	clear	clear	/clear	New tab retaining previous chat	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
-codex	0.177.4	desktop	cloud	cloud	/cloud	Conversations / cloud	unavailable	no verified executor	deny	no external action	registry	not-run
-codex	0.177.4	desktop	cloud-environment	cloud-environment	/cloud-environment	Conversations / cloud-environment	unavailable	no verified executor	deny	no external action	registry	not-run
+codex	0.177.4	desktop	cloud	cloud	/cloud	Conversations / cloud	handoff	external surface / availability varies	copy only	explicit copy	registry	not-run
+codex	0.177.4	desktop	cloud-environment	cloud-environment	/cloud-environment	Conversations / cloud-environment	handoff	external surface / availability varies	copy only	explicit copy	registry	not-run
 codex	0.177.4	desktop+tui	compact	compact	/compact	Compact context	AgentCommand::Compact	ready thread	deny	explicit command	compose_slash + adapter	not-run
 codex	0.177.4	tui	config	config	/config	Syntra settings	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
 codex	0.177.4	tui	copy	copy	/copy [N]	Copy loaded reply	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
 codex	0.177.4	tui	cwd	pwd	/cwd	Working directory	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
-codex	0.177.4	tui	daemon	daemon	/daemon	Runtime / daemon	unavailable	no verified executor	deny	no external action	registry	not-run
-codex	0.177.4	tui	daybreak	daybreak	/daybreak	Model and execution / daybreak	unavailable	no verified executor	deny	no external action	registry	not-run
-codex	0.177.4	tui	debug-config	debug-config	/debug-config	Runtime / debug-config	unavailable	no verified executor	deny	no external action	registry	not-run
+codex	0.177.4	tui	daemon	daemon	/daemon	Runtime / daemon	handoff	external surface / availability varies	copy only	explicit copy	registry	not-run
+codex	0.177.4	tui	daybreak	daybreak	/daybreak	Model and execution / daybreak	handoff	external surface / availability varies	copy only	explicit copy	registry	not-run
+codex	0.177.4	tui	debug-config	debug-config	/debug-config	Session configuration and defaults	syntra-ui	applicable chat	local	explicit action	native + registry	not-run
 codex	0.177.4	tui	debug-m-drop	debug-m-drop	/debug-m-drop	Runtime / debug-m-drop	private	no verified executor	deny	no external action	registry	not-run
 codex	0.177.4	tui	debug-m-update	debug-m-update	/debug-m-update	Runtime / debug-m-update	private	no verified executor	deny	no external action	registry	not-run
 codex	0.177.4	tui	delete	delete	/delete	Local delete confirmation	syntra-ui	enabled / applicable session	local	modal	registry	not-run
 codex	0.177.4	tui	diff	diff	/diff	Workspace changes	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
-codex	0.177.4	tui	dot	dot	/dot	Agent activity / dot	unavailable	no verified executor	deny	no external action	registry	not-run
+codex	0.177.4	tui	dot	dot	/dot	Agent activity / dot	handoff	external surface / availability varies	copy only	explicit copy	registry	not-run
 codex	0.177.4	syntra	effort	effort	/effort	Effort slider	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
-codex	0.177.4	tui	exit	exit	/exit	Runtime / exit	unavailable	no verified executor	deny	no external action	registry	not-run
-codex	0.177.4	tui	experimental	experimental	/experimental	Model and execution / experimental	unavailable	no verified executor	deny	no external action	registry	not-run
-codex	0.177.4	tui	export	export	/export	Display and configuration / export	unavailable	no verified executor	deny	no external action	registry	not-run
+codex	0.177.4	tui	exit	exit	/exit	Runtime / exit	handoff	external surface / availability varies	copy only	explicit copy	registry	not-run
+codex	0.177.4	tui	experimental	experimental	/experimental	Experimental flags	codex-rpc	experimentalFeature/list / ready	review and changes deny	review and goal mutation modal	codex_commands	not-run
+codex	0.177.4	tui	export	export	/export	Copy chat messages as Markdown	syntra-ui	applicable chat	local	explicit action	native + registry	not-run
 codex	0.177.4	desktop+tui	fast	fast	/fast	Speed picker	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
-codex	0.177.4	desktop+tui	feedback	feedback	/feedback	Runtime / feedback	unavailable	no verified executor	deny	no external action	registry	not-run
+codex	0.177.4	desktop+tui	feedback	feedback	/feedback	Runtime / feedback	handoff	external surface / availability varies	copy only	explicit copy	registry	not-run
 codex	0.177.4	syntra	find	find	/find	Find in chat	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
-codex	0.177.4	desktop+tui	fork	fork	/fork	Conversations / fork	unavailable	no verified executor	deny	no external action	registry	not-run
-codex	0.177.4	desktop+tui	goal	goal	/goal	Model and execution / goal	unavailable	no verified executor	deny	no external action	registry	not-run
+codex	0.177.4	desktop+tui	fork	fork	/fork	Conversations / fork	handoff	external surface / availability varies	copy only	explicit copy	registry	not-run
+codex	0.177.4	desktop+tui	goal	goal	/goal [objective|pause|resume|clear]	Read or update objective	codex-rpc	thread/goal / ready	review and changes deny	review and goal mutation modal	codex_commands	not-run
 codex	0.177.4	tui	help	help	/help	Command index	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
-codex	0.177.4	tui	hooks	hooks	/hooks	Development / hooks	unavailable	no verified executor	deny	no external action	registry	not-run
-codex	0.177.4	tui	ide	ide	/ide	Development / ide	unavailable	no verified executor	deny	no external action	registry	not-run
-codex	0.177.4	desktop	ide-context	ide-context	/ide-context	Development / ide-context	unavailable	no verified executor	deny	no external action	registry	not-run
+codex	0.177.4	tui	hooks	hooks	/hooks	Registered hooks	codex-rpc	hooks/list / ready	review and changes deny	review and goal mutation modal	codex_commands	not-run
+codex	0.177.4	tui	ide	ide	/ide	Development / ide	handoff	external surface / availability varies	copy only	explicit copy	registry	not-run
+codex	0.177.4	desktop	ide-context	ide-context	/ide-context	Development / ide-context	handoff	external surface / availability varies	copy only	explicit copy	registry	not-run
 codex	0.177.4	tui	import	import	/import	Import conversation	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
-codex	0.177.4	desktop+tui	init	init	/init	Development / init	unavailable	no verified executor	deny	no external action	registry	not-run
+codex	0.177.4	desktop+tui	init	init	/init	Development / init	handoff	external surface / availability varies	copy only	explicit copy	registry	not-run
 codex	0.177.4	tui	keymap	keymap	/keymap	Keyboard shortcuts	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
-codex	0.177.4	desktop	local	local	/local	Conversations / local	unavailable	no verified executor	deny	no external action	registry	not-run
-codex	0.177.4	tui	logout	logout	/logout	Runtime / logout	unavailable	no verified executor	deny	no external action	registry	not-run
-codex	0.177.4	desktop+tui	mcp	mcp	/mcp	Development / mcp	unavailable	no verified executor	deny	no external action	registry	not-run
-codex	0.177.4	desktop+tui	memories	memories	/memories	Development / memories	unavailable	no verified executor	deny	no external action	registry	not-run
+codex	0.177.4	desktop	local	local	/local	Choose a local workspace	syntra-ui	applicable chat	local	explicit action	native + registry	not-run
+codex	0.177.4	tui	logout	logout	/logout	Runtime / logout	handoff	external surface / availability varies	copy only	explicit copy	registry	not-run
+codex	0.177.4	desktop+tui	mcp	mcp	/mcp	MCP servers	codex-rpc	mcpServerStatus/list / ready	review and changes deny	review and goal mutation modal	codex_commands	not-run
+codex	0.177.4	desktop+tui	memories	memories	/memories	Memory summary	codex-rpc	thread/memory/read / ready	review and changes deny	review and goal mutation modal	codex_commands	not-run
 codex	0.177.4	tui	mention	mention	/mention	File completion	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
 codex	0.177.4	desktop+tui	model	model	/model	Model picker	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
 codex	0.177.4	desktop+tui	new	new	/new	Open new tab	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
 codex	0.177.4	tui	permissions	permissions	/permissions	Session access picker	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
-codex	0.177.4	desktop	persistent	persistent	/persistent	Model and execution / persistent	unavailable	no verified executor	deny	no external action	registry	not-run
-codex	0.177.4	desktop+tui	pet	pets	/pet	Display and configuration / pet	unavailable	no verified executor	deny	no external action	registry	not-run
-codex	0.177.4	tui	pets	pets	/pets	Display and configuration / pets	unavailable	no verified executor	deny	no external action	registry	not-run
+codex	0.177.4	desktop	persistent	persistent	/persistent	Model and execution / persistent	handoff	external surface / availability varies	copy only	explicit copy	registry	not-run
+codex	0.177.4	desktop+tui	pet	pets	/pet	Display and configuration / pet	handoff	external surface / availability varies	copy only	explicit copy	registry	not-run
+codex	0.177.4	tui	pets	pets	/pets	Display and configuration / pets	handoff	external surface / availability varies	copy only	explicit copy	registry	not-run
 codex	0.177.4	desktop	pin	pin	/pin	Toggle pin	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
 codex	0.177.4	desktop+tui	plan	plan	/plan	Access picker	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
-codex	0.177.4	tui	plugins	plugins	/plugins	Development / plugins	unavailable	no verified executor	deny	no external action	registry	not-run
-codex	0.177.4	tui	presets	presets	/presets	Model and execution / presets	unavailable	no verified executor	deny	no external action	registry	not-run
+codex	0.177.4	tui	plugins	plugins	/plugins	Installed plugins	codex-rpc	plugin/installed / ready	review and changes deny	review and goal mutation modal	codex_commands	not-run
+codex	0.177.4	tui	presets	presets	/presets	Model and execution / presets	handoff	external surface / availability varies	copy only	explicit copy	registry	not-run
 codex	0.177.4	desktop	project	project	/project	Workspace picker	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
-codex	0.177.4	extension	prompts:<name>	prompts:<name>	/prompts:<name>	Development / prompts:<name>	discovery	no verified executor	deny	no external action	registry	not-run
+codex	0.177.4	extension	prompts:<name>	prompts:<name>	/prompts:<name>	Development / prompts:<name>	handoff	external surface / availability varies	copy only	explicit copy	registry	not-run
 codex	0.177.4	tui	ps	ps	/ps	Background activity	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
 codex	0.177.4	tui	pwd	pwd	/pwd	Working directory	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
-codex	0.177.4	tui	quit	quit	/quit	Runtime / quit	unavailable	no verified executor	deny	no external action	registry	not-run
-codex	0.177.4	tui	raw	raw	/raw	Display and configuration / raw	unavailable	no verified executor	deny	no external action	registry	not-run
-codex	0.177.4	tui	rc	rc	/rc	Runtime / rc	unavailable	no verified executor	deny	no external action	registry	not-run
+codex	0.177.4	tui	quit	quit	/quit	Runtime / quit	handoff	external surface / availability varies	copy only	explicit copy	registry	not-run
+codex	0.177.4	tui	raw	raw	/raw	Copy last assistant Markdown	syntra-ui	applicable chat	local	explicit action	native + registry	not-run
+codex	0.177.4	tui	rc	rc	/rc	Remote status	codex-rpc	remoteControl/status/read / ready	review and changes deny	review and goal mutation modal	codex_commands	not-run
 codex	0.177.4	desktop	reasoning	reasoning	/reasoning	Effort slider	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
-codex	0.177.4	tui	recap	recap	/recap	Conversations / recap	unavailable	no verified executor	deny	no external action	registry	not-run
-codex	0.177.4	tui	remote	rc	/remote	Runtime / remote	unavailable	no verified executor	deny	no external action	registry	not-run
+codex	0.177.4	tui	recap	recap	/recap	Last visible exchange	syntra-ui	applicable chat	local	explicit action	native + registry	not-run
+codex	0.177.4	tui	remote	rc	/remote	Remote status	codex-rpc	remoteControl/status/read / ready	review and changes deny	review and goal mutation modal	codex_commands	not-run
 codex	0.177.4	desktop+tui	rename	rename	/rename [name]	Rename dialog	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
 codex	0.177.4	tui	resume	resume	/resume	History search	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
-codex	0.177.4	desktop+tui	review	review	/review	Development / review	unavailable	no verified executor	deny	no external action	registry	not-run
+codex	0.177.4	desktop+tui	review	review	/review [--base branch|--commit SHA|instructions]	Inline review	codex-rpc	review/start / ready	review and changes deny	review and goal mutation modal	codex_commands	not-run
 codex	0.177.4	tui	rollout	rollout	/rollout	Runtime / rollout	private	no verified executor	deny	no external action	registry	not-run
-codex	0.177.4	tui	setup-default-sandbox	setup-default-sandbox	/setup-default-sandbox	Model and execution / setup-default-sandbox	unavailable	no verified executor	deny	no external action	registry	not-run
-codex	0.177.4	desktop+tui	side	side	/side [question]	Side question	draft-only	no tool-free RPC	local	no external action	registry	not-run
+codex	0.177.4	tui	setup-default-sandbox	setup-default-sandbox	/setup-default-sandbox	Windows sandbox status only	codex-rpc	windowsSandbox/readiness / ready	review and changes deny	review and goal mutation modal	codex_commands	not-run
+codex	0.177.4	desktop+tui	side	side	/side [question]	Side question	thread/sample	ready root / latest completed or confirmed active turn	confirm snapshot	question / active turn opt-in	codex_side + runtime	not-run
 codex	0.177.4	tui	skills	skills	/skills	Provider skills	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
 codex	0.177.4	desktop+tui	status	status	/status	Session details	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
-codex	0.177.4	tui	statusline	statusline	/statusline	Display and configuration / statusline	unavailable	no verified executor	deny	no external action	registry	not-run
-codex	0.177.4	tui	stop	stop	/stop	Agent activity / stop	unavailable	no verified executor	deny	no external action	registry	not-run
+codex	0.177.4	tui	statusline	statusline	/statusline	Display and configuration / statusline	handoff	external surface / availability varies	copy only	explicit copy	registry	not-run
+codex	0.177.4	tui	stop	stop	/stop	Confirm stopping running terminals	terminals	ready / stoppable terminals	local	modal	native + registry	not-run
 codex	0.177.4	tui	subagents	subagents	/subagents	Child inspector	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
 codex	0.177.4	tui	test-approval	test-approval	/test-approval	Runtime / test-approval	private	no verified executor	deny	no external action	registry	not-run
 codex	0.177.4	tui	theme	theme	/theme	Appearance settings	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
-codex	0.177.4	tui	title	title	/title	Display and configuration / title	unavailable	no verified executor	deny	no external action	registry	not-run
-codex	0.177.4	tui	tui	tui	/tui	Display and configuration / tui	unavailable	no verified executor	deny	no external action	registry	not-run
+codex	0.177.4	tui	title	title	/title	Display and configuration / title	handoff	external surface / availability varies	copy only	explicit copy	registry	not-run
+codex	0.177.4	tui	tui	tui	/tui	Display and configuration / tui	handoff	external surface / availability varies	copy only	explicit copy	registry	not-run
 codex	0.177.4	syntra	unarchive	unarchive	/unarchive	Restore locally	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
 codex	0.177.4	desktop+tui	usage	usage	/usage	Quota panel	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
-codex	0.177.4	tui	vim	vim	/vim	Display and configuration / vim	unavailable	no verified executor	deny	no external action	registry	not-run
-codex	0.177.4	tui	voice	voice	/voice	Model and execution / voice	unavailable	no verified executor	deny	no external action	registry	not-run
-codex	0.177.4	tui	warnings	warnings	/warnings	Runtime / warnings	unavailable	no verified executor	deny	no external action	registry	not-run
-codex	0.177.4	desktop+tui	worktree	worktree	/worktree	Conversations / worktree	unavailable	no verified executor	deny	no external action	registry	not-run
+codex	0.177.4	tui	vim	vim	/vim	Display and configuration / vim	handoff	external surface / availability varies	copy only	explicit copy	registry	not-run
+codex	0.177.4	tui	voice	voice	/voice	Model and execution / voice	handoff	external surface / availability varies	copy only	explicit copy	registry	not-run
+codex	0.177.4	tui	warnings	warnings	/warnings	Warnings in current chat	syntra-ui	applicable chat	local	explicit action	native + registry	not-run
+codex	0.177.4	desktop+tui	worktree	worktree	/worktree	Conversations / worktree	handoff	external surface / availability varies	copy only	explicit copy	registry	not-run

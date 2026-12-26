@@ -16,13 +16,90 @@ pub struct CommandEnvelope {
 #[derive(Clone, Debug, PartialEq)]
 pub enum AgentCommand {
     Send { message: NativeId, text: Arc<str>, attachments: Vec<Attachment>, settings: ProviderSettings },
+    ClaudeSlash { connection: ConnectionId, message: NativeId, text: Arc<str>, settings: ProviderSettings },
     Steer { turn: NativeId, message: NativeId, text: Arc<str>, attachments: Vec<Attachment> },
     Interrupt { turn: NativeId },
     ResolveApproval { id: ApprovalId, option: String, answers: Answers, note: Option<String> },
     StopWorkers { kind: WorkerKind, confirmed: Vec<WorkerRun> },
     MessageWorker { worker: WorkerRun, text: String },
     ReadWorker { worker: WorkerRun },
+    Codex { request: u64, op: CodexOperation, args: String },
     Compact,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CodexOperation {
+    Goal,
+    Memories,
+    Hooks,
+    Plugins,
+    Apps,
+    Mcp,
+    Experimental,
+    Remote,
+    Sandbox,
+    Review,
+}
+
+pub fn claude_slash_name(text: &str) -> Option<&str> {
+    let word = text.strip_prefix('/')?.split(char::is_whitespace).next()?;
+    valid_claude_name(word).then_some(word)
+}
+
+pub fn valid_claude_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 96 && name.chars().all(|c| c.is_alphanumeric() || matches!(c, ':' | '_' | '-' | '.'))
+}
+
+pub fn claude_slash_allowed(name: &str) -> bool {
+    valid_claude_name(name)
+        && !matches!(
+            name.to_ascii_lowercase().as_str(),
+            "cd" | "project"
+                | "export"
+                | "advisor"
+                | "design-login"
+                | "heapdump"
+                | "pr-comments"
+                | "ultraplan"
+                | "vim"
+                | "stop"
+                | "clean"
+                | "btw"
+                | "side"
+                | "exit"
+                | "quit"
+                | "login"
+                | "logout"
+                | "share"
+                | "feedback"
+                | "bug"
+                | "ship"
+                | "restart"
+                | "update"
+                | "upgrade"
+                | "remote-control"
+                | "rc"
+                | "schedule"
+                | "routines"
+                | "permissions"
+                | "allowed-tools"
+                | "sandbox"
+                | "auto-mode-setup"
+                | "background"
+                | "bg"
+                | "fork"
+                | "branch"
+                | "access"
+                | "passes"
+                | "rate-limit-options"
+                | "usage-credits"
+        )
+}
+
+pub fn claude_slash_invocation(text: &str) -> Option<&str> {
+    let name = claude_slash_name(text)?;
+    let retired = name.eq_ignore_ascii_case("design") && text.split_whitespace().nth(1).is_some_and(|arg| arg.eq_ignore_ascii_case("consent") || arg.eq_ignore_ascii_case("revoke"));
+    (claude_slash_allowed(name) && !retired && !text.contains(['\0', '\u{1e}', '\u{1f}'])).then_some(name)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]

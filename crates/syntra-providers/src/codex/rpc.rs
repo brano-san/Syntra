@@ -86,6 +86,7 @@ pub(super) enum Pending {
     Account,
     Limits(i64),
     Open(SessionId),
+    Slash(slash::Query),
     Skills(SessionId),
     Detached(SessionId),
     Unsubscribe(SessionId),
@@ -104,6 +105,7 @@ pub(super) enum Pending {
 impl Pending {
     pub(super) fn session(&self) -> Option<SessionId> {
         match self {
+            Self::Slash(q) => Some(q.session),
             Self::Child(read) => Some(read.session),
             Self::Skills(id) => Some(*id),
             Self::ChildStop(id, ..) | Self::Configure(id, _) | Self::Open(id) | Self::Unsubscribe(id) | Self::Latest(id, _) | Self::Start(id, ..) | Self::Steer(id, ..) | Self::Interrupt(id, _) | Self::Compact(id) | Self::List(id, _) | Self::Stop(id, ..) => Some(*id),
@@ -189,6 +191,11 @@ impl CodexAdapter {
             return;
         };
         if method.is_empty() {
+            if let Some(RpcId::Str(key)) = &id {
+                if sample::reply(key, result.as_ref().filter(|_| error.is_none()), out) {
+                    return;
+                }
+            }
             let Some(RpcId::Int(id)) = id else {
                 self.malformed(out);
                 return;
@@ -218,6 +225,12 @@ impl CodexAdapter {
         }
         if let Some(id) = id {
             self.request(now, id, &method, params.value(), line.len(), out);
+            return;
+        }
+        if method == "thread/sample/textDelta" {
+            if let Some(key) = params.other.get("requestId").and_then(Value::as_str) {
+                sample::delta(key, params.delta.as_ref().map(|d| d.0.as_ref()), out);
+            }
             return;
         }
         if let (Some(Text(thread)), Some(Text(turn)), Some(Text(item)), Some(Text(delta))) = (&params.thread_id, &params.turn_id, &params.item_id, &params.delta) {
@@ -264,6 +277,7 @@ impl CodexAdapter {
             Pending::Models(models, page) => self.models(models, page, &result, out),
             Pending::Account => self.account_read(now, &result, out),
             Pending::Limits(asked) => self.limits(asked, &result, out),
+            Pending::Slash(q) => q.finish(self, &result, out),
             Pending::Skills(session) => self.skills_reply(session, &result, out),
             Pending::Open(id) => self.opened(now, id, &result, out),
             Pending::Detached(id) => {
@@ -334,6 +348,7 @@ impl CodexAdapter {
         let detail = field(error, "message").filter(|text| !self.approvals.secret_sent && !crate::credential(text)).unwrap_or_else(|| phrase!("Codex RPC error", "Ошибка RPC Codex").into());
         match p {
             Pending::Initialize => self.close(DisconnectReason::ProtocolError, detail, out),
+            Pending::Slash(q) => q.finish(self, &Value::Null, out),
             Pending::Skills(session) => self.skills_reply(session, &Value::Null, out),
             Pending::Open(s) => {
                 let reason = match self.sessions.get(&s).map(|s| &s.spec.open) {

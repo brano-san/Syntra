@@ -612,6 +612,13 @@ impl Claude {
                 self.system(json!({"subtype":"compact_boundary","compact_metadata":{"trigger":"manual","pre_tokens":1234}}))?;
                 self.answer("compacted")
             }
+            "/orchard:check" | "/orchard:updated" | "/mcp__orchard__summary" | "/verify" => self.answer(&format!("Command received {op} {arg}")),
+            "/reload-skills" => {
+                self.templates["system"]["slash_commands"] = json!(["compact", "orchard:updated"]);
+                self.templates["system"]["skills"] = json!(["orchard:updated"]);
+                self.system(json!({"subtype":"commands_changed","commands":[{"name":"compact"},{"name":"orchard:updated"}]}))?;
+                self.answer("Catalog updated")
+            }
             _ => self.answer(content(input)),
         }
     }

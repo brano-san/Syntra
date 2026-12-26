@@ -54,6 +54,7 @@ pub enum AgentEvent {
     SettingsApplied(ProviderSettings),
     Context(ContextUsage),
     ModelsListed { models: Vec<ModelInfo> },
+    CommandResult { request: u64, rows: Option<Vec<String>> },
     CommandsListed { names: Vec<String> },
     Quota(QuotaObservation),
     Notice { severity: Severity, text: String, detail: Option<String> },

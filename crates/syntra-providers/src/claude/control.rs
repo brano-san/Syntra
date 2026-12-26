@@ -18,6 +18,15 @@ impl ClaudeAdapter {
             return;
         }
         let Some(mut pending) = self.pending.take() else { return };
+        let slash = if pending.slash {
+            let Some(name) = claude_slash_invocation(&pending.text).filter(|name| self.supports_slash(name)) else {
+                self.reject(out, Some(pending.key), RejectReason::Unsupported, Some(SLASH_EXPIRED));
+                return;
+            };
+            Some(name)
+        } else {
+            None
+        };
         if self.turn(&Scope::Foreground).is_some() {
             self.reject(out, Some(pending.key), RejectReason::Busy, None);
             return;
@@ -33,7 +42,16 @@ impl ClaudeAdapter {
         } else if self.mode_unconfirmed || desired.permissions != self.applied.permissions {
             self.control(out, Control::Mode(desired.permissions), json!({"subtype":"set_permission_mode","mode":mode(desired.permissions)}));
         } else {
-            out.write_message(self.session, pending.key.clone(), None, user_line(&pending.text));
+            if let Some(name) = slash {
+                if self.slash_messages.len() >= 256 {
+                    self.slash_messages.pop_front();
+                }
+                self.slash_messages.push_back(pending.key.clone());
+                self.slash_result = true;
+                out.write_slash(self.session, Some(pending.key.clone()), name, user_line(&pending.text));
+            } else {
+                out.write_message(self.session, pending.key.clone(), None, user_line(&pending.text));
+            }
             self.sent = Some(pending.key);
             return;
         }
@@ -104,21 +122,24 @@ impl ClaudeAdapter {
                 capabilities: Capabilities { interrupt: true, resume: true, fork: true, approvals: true, stop_worker: true, quota_read: self.quota_read, images: true, ..Capabilities::default() },
             }),
         );
-        self.commands(&data["commands"], out);
+        if data["slash_commands"].is_array() || data["commands"].is_array() {
+            self.commands(if data["slash_commands"].is_array() { &data["slash_commands"] } else { &data["commands"] }, out);
+        }
         self.advance(out);
     }
 
     pub(super) fn commands(&mut self, listed: &Value, out: &mut Outbox) {
-        let Some(listed) = listed.as_array() else { return };
-        let mut names: Vec<String> = listed
+        let mut names: Vec<String> = items(listed)
             .iter()
+            .filter(|command| command["userInvocable"] != false && command["user_invocable"] != false && command["enabled"] != false && command["hidden"] != true)
             .filter_map(|command| command.as_str().or_else(|| command["name"].as_str()))
-            .filter(|name| !name.is_empty() && name.len() <= 96 && name.chars().all(|c| c.is_alphanumeric() || matches!(c, ':' | '_' | '-' | '.')))
+            .filter(|name| claude_slash_allowed(name))
             .take(256)
             .map(String::from)
             .collect();
         names.sort_unstable();
         names.dedup();
+        self.commands.clone_from(&names);
         self.emit(out, AgentEvent::CommandsListed { names });
     }
 

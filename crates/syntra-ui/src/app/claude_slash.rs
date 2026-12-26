@@ -1,0 +1,119 @@
+use super::*;
+
+#[derive(PartialEq)]
+pub(super) struct Review {
+    id: SessionId,
+    connection: ConnectionId,
+    root: TargetPath,
+    settings: ProviderSettings,
+    model: String,
+    profile: QuotaProfile,
+    revision: u64,
+    name: String,
+    text: Arc<str>,
+}
+
+impl std::fmt::Debug for Review {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Review").field("id", &self.id).field("connection", &self.connection).field("revision", &self.revision).finish_non_exhaustive()
+    }
+}
+
+impl Review {
+    pub(super) fn rows(&self, l: Lang, token: u64) -> Vec<Item> {
+        let warning = if l.0 {
+            "Claude получит команду и аргументы в этом чате. Возможны расходы, изменения файлов и обращения к внешним сервисам с текущими правами."
+        } else {
+            "Claude will receive the command and arguments in this chat. It may incur charges, edit files and contact external services with the current permissions."
+        };
+        let mut rows = vec![
+            Item::new(format!("/{}", self.name), Action::Disabled),
+            Item::new(format!("{} · {} · {}", l.target(&self.root.target), self.model, l.permission(self.settings.permissions)), Action::Disabled),
+            Item::new(self.root.path.as_ref(), Action::Disabled),
+            Item::new(warning, Action::Disabled),
+        ];
+        let args = self.text[self.name.len() + 1..].trim_start();
+        if !args.is_empty() {
+            let end = args.floor_char_boundary(1024.min(args.len()));
+            let mut preview = args[..end].replace('\n', " ↵ ").replace(['\r', '\t'], " ");
+            if end < args.len() {
+                preview.push_str(if l.0 { "… (полный текст в поле ввода)" } else { "… (full text in composer)" });
+            }
+            rows.push(Item::new(preview, Action::Disabled));
+        }
+        rows.push(Item::new(l.t(L::Cancel), Action::Dismiss));
+        rows.push(Item::new(if l.0 { "Выполнить один раз" } else { "Run once" }, Action::RunClaude(token)));
+        rows
+    }
+}
+
+impl App {
+    fn claude_review(&self, id: SessionId, connection: ConnectionId, name: &str) -> Option<Review> {
+        let c = self.chats.get(&id)?;
+        let draft = &c.editor.draft;
+        if self.closing
+            || self.current() != Some(id)
+            || !self.settings.enabled(ProviderKind::Claude)
+            || c.meta.provider != ProviderKind::Claude
+            || c.scope != Scope::Foreground
+            || c.meta.archived
+            || c.meta.history.issue.is_some()
+            || c.meta.root.path.is_empty()
+            || self.folder_status(id).is_some()
+            || c.status.connection != Some(connection)
+            || c.status.link != Link::Ready
+            || c.status.turn.is_some()
+            || !c.status.approvals.is_empty()
+            || c.pending.is_some()
+            || c.outbox.adding.is_some()
+            || c.outbox.taking.is_some()
+            || c.outbox.state.busy
+            || !c.outbox.state.items.is_empty()
+            || c.attaching > 0
+            || self.requests.values().any(|r| matches!(r, Request::Clipboard(Field::Composer(s)) | Request::Files(s) if *s == id))
+            || !draft.attachments.is_empty()
+            || !c.editor.preedit.text.is_empty()
+            || matches!(self.setup.get(&(c.meta.provider, c.meta.root.target.clone())), Some(ProviderSetup::SignedOut { .. } | ProviderSetup::Missing { .. } | ProviderSetup::Foreign { .. }))
+            || claude_slash_invocation(&draft.text) != Some(name)
+            || !c.commands.as_ref().is_some_and(|(conn, names)| *conn == connection && names.iter().any(|n| n == name))
+        {
+            return None;
+        }
+        let settings = c.next_settings(models::catalogue(&self.setup, &c.meta));
+        let profile = self.quota.profile(&QuotaScope { provider: c.meta.provider, target: c.meta.root.target.clone() });
+        let (model, _) = self.model_names(c);
+        Some(Review { id, connection, root: c.meta.root.clone(), settings, model, profile, revision: draft.revision, name: name.into(), text: draft.text.as_str().into() })
+    }
+
+    pub(super) fn confirm_claude_slash(&mut self, id: SessionId, connection: ConnectionId, name: &str, cx: &mut dyn WindowCx) {
+        let Some(review) = self.claude_review(id, connection, name) else {
+            self.error(if self.lang().0 { "Команда недоступна. Нужен свободный чат Claude без очереди и вложений." } else { "Command unavailable. Use an idle Claude chat with no queued messages or attachments." });
+            return;
+        };
+        if self.model_available(id) {
+            self.suggestions = None;
+            self.show(Panel::ClaudeSlash(Arc::new(review)), Rect::default());
+            cx.announce(if self.lang().0 { "Подтвердите выполнение команды Claude" } else { "Confirm Claude command" }, false);
+        }
+    }
+
+    pub(super) fn execute_claude_slash(&mut self, token: u64) {
+        let Some(p) = self.popup.as_ref().filter(|p| p.field == token) else { return };
+        let Panel::ClaudeSlash(review) = &p.kind else { return };
+        let review = review.clone();
+        self.popup = None;
+        let (id, connection) = (review.id, review.connection);
+        if self.claude_review(id, connection, &review.name).as_ref() != Some(&review) {
+            self.error(self.lang().t(L::SlashExpired));
+            return;
+        }
+        if !self.model_available(id) {
+            return;
+        }
+        let Some(c) = self.chats.get_mut(&id) else { return };
+        let submission = Submission { session: id, message: NativeId::unique(), draft_revision: review.revision, text: review.text.clone(), attachments: Vec::new(), settings: review.settings.clone(), steer: None };
+        c.outbox.awaiting_slash = true;
+        c.pending = Some(submission.clone());
+        self.effects.push(Effect::ClaudeSlash { connection, submission });
+    }
+}

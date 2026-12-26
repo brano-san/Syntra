@@ -63,7 +63,11 @@
     "model": "",
     "permissionMode": "default",
     "slash_commands": [
-      "compact"
+      "compact",
+      "orchard:check",
+      "mcp__orchard__summary",
+      "verify",
+      "reload-skills"
     ],
     "terminal_slash_commands": [],
     "apiKeySource": "none",
@@ -72,7 +76,7 @@
     "agents": [
       "general-purpose"
     ],
-    "skills": [],
+    "skills": ["orchard:check", "verify"],
     "plugins": [],
     "capabilities": [
       "interrupt_receipt_v1",

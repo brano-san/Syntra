@@ -3,6 +3,8 @@ mod child;
 mod approvals;
 mod items;
 mod rpc;
+pub mod sample;
+mod slash;
 mod shell;
 mod skills;
 mod threads;
@@ -99,7 +101,7 @@ fn reject(out: &mut Outbox, session: SessionId, message: Option<NativeId>, reaso
 
 fn message_key(command: &AgentCommand) -> Option<NativeId> {
     match command {
-        AgentCommand::Send { message, .. } | AgentCommand::Steer { message, .. } => Some(message.clone()),
+        AgentCommand::Send { message, .. } | AgentCommand::Steer { message, .. } | AgentCommand::ClaudeSlash { message, .. } => Some(message.clone()),
         _ => None,
     }
 }

@@ -21,7 +21,7 @@ fn parent(e: &mut Engine, log: &Log, id: SessionId) -> ConnectionId {
 
 fn ask(e: &mut Engine, session: SessionId, parent: ConnectionId, request: u64, prompt: &str) {
     let profile = e.quota.profile(&e.sessions[&session].scope());
-    e.effect(Effect::SideAsk { session, parent, request, prompt: prompt.into(), profile });
+    e.effect(Effect::SideAsk { session, parent, request, prompt: prompt.into(), profile, codex: None });
 }
 
 fn frame(e: &mut Engine, connection: ConnectionId, value: Value) {
@@ -134,7 +134,7 @@ fn profile_change_before_or_during_initialization_prevents_dispatch() {
     let profile = e.quota.profile(&scope);
     e.quota.observe(scope, e.ms + 1, QuotaObservation { account: Some("replacement".into()), plan: None, availability: QuotaAvailability::Reported, buckets: Vec::new(), coverage: QuotaCoverage::Patch, blocked: None });
     frame(&mut e, child, initialized("side-init", "one"));
-    e.effect(Effect::SideAsk { session: A, parent: conn, request: 2, prompt: "stale".into(), profile });
+    e.effect(Effect::SideAsk { session: A, parent: conn, request: 2, prompt: "stale".into(), profile, codex: None });
     assert!(e.sides.is_empty());
     assert_eq!(log.lines().len(), 1);
 }
@@ -198,4 +198,161 @@ fn active_main_turn_remains_intact_while_child_streams() {
     let updates = log.ui.lock().unwrap();
     assert!(updates.iter().any(|u| matches!(u,Update::SideReply{text,done:false,failed:false,..} if text=="ответ")));
     assert!(updates.iter().any(|u| matches!(u,Update::SideReply{text,done:true,failed:false,..} if text=="ответ!")));
+}
+
+fn codex() -> (Engine, Arc<Log>, ConnectionId) {
+    let (mut e, log) = engine();
+    let conn = start(&mut e, &log, A, ProviderKind::Codex);
+    assert_eq!(start(&mut e, &log, B, ProviderKind::Codex), conn);
+    let mut adapter = syntra_providers::codex::CodexAdapter::new(conn, Target::Local);
+    let mut out = Outbox::default();
+    for session in [A, B] {
+        adapter.attach(session, e.sessions[&session].spec(), &mut out);
+    }
+    adapter.started(0, &mut out);
+    adapter.line(1, br#"{"id":1,"result":{}}"#, &mut out);
+    for line in std::mem::take(&mut out.lines) {
+        let rpc: Value = serde_json::from_slice(&line.bytes).unwrap();
+        let result = match rpc["method"].as_str().unwrap() {
+            "thread/start" | "thread/resume" => json!({"thread":{"id":format!("thread-{}",line.session.unwrap().0)}}),
+            "account/read" => json!({"account":{"email":"sample@example.invalid"}}),
+            "account/rateLimits/read" => json!({}),
+            "model/list" => json!({"data":[]}),
+            _ => continue,
+        };
+        adapter.line(2, json!({"id":rpc["id"],"result":result}).to_string().as_bytes(), &mut out);
+    }
+    assert!(adapter.account_tag().is_some());
+    assert_eq!(out.events.iter().filter(|e| matches!(e.event, AgentEvent::Ready(_))).count(), 2);
+    e.processes.get_mut(&conn).unwrap().adapter = Box::new(adapter);
+    (e, log, conn)
+}
+
+fn ask_snapshot(e: &mut Engine, session: SessionId, parent: ConnectionId, request: u64, turn: &str) {
+    let profile = e.quota.profile(&e.sessions[&session].scope());
+    e.effect(Effect::SideAsk { session, parent, request, prompt: format!("side-{request}").into(), codex: Some(turn.into()), profile });
+}
+
+fn rpc(log: &Log, index: usize) -> Value {
+    serde_json::from_slice(&log.lines()[index].1).unwrap()
+}
+
+#[test]
+fn codex_busy_and_idle_samples_are_independent_and_require_exact_sources() {
+    let (mut e, log, conn) = codex();
+    frame(&mut e, conn, json!({"method":"turn/started","params":{"threadId":"thread-1","turn":{"id":"active","status":"inProgress"}}}));
+    let before = e.sessions[&A].state.status().clone();
+    let blocks = e.sessions[&A].state.transcript().len();
+    ask(&mut e, A, conn, 1, "no consent");
+    ask_snapshot(&mut e, A, conn, 2, "wrong");
+    ask_snapshot(&mut e, B, conn, 3, "active");
+    assert!(log.lines().is_empty());
+    ask_snapshot(&mut e, A, conn, 4, "active");
+    ask(&mut e, B, conn, 5, "idle");
+    let active = rpc(&log, 0);
+    let latest = rpc(&log, 1);
+    assert_eq!(active["method"], "thread/sample");
+    assert_eq!(active["params"], json!({"threadId":"thread-1","expectedTurnId":"active","allowInProgressTurn":true,"prompt":"side-4","stream":true,"disableMcp":true,"interruptOnCancel":true}));
+    assert_eq!(latest["method"], "thread/turns/list");
+    assert_eq!(latest["params"], json!({"threadId":"thread-2","limit":1,"sortDirection":"desc","itemsView":"notLoaded"}));
+    frame(&mut e, conn, json!({"id":latest["id"],"result":{"data":[{"id":"finished","status":"completed"}]}}));
+    let idle = rpc(&log, 2);
+    assert_ne!(idle["id"], active["id"]);
+    assert_eq!(idle["method"], "thread/sample");
+    assert_eq!(idle["params"], json!({"threadId":"thread-2","expectedTurnId":"finished","allowInProgressTurn":false,"prompt":"idle","stream":true,"disableMcp":true,"interruptOnCancel":true}));
+    advance(&mut e, 100);
+    for (req, delta) in [(&idle, "ответ"), (&active, "زاوية")] {
+        frame(&mut e, conn, json!({"method":"thread/sample/textDelta","params":{"requestId":req["id"],"delta":delta}}));
+    }
+    e.effect(Effect::SideCancel { session: A, request: 5 });
+    assert_eq!(e.sides.len(), 2);
+    e.effect(Effect::SideCancel { session: A, request: 4 });
+    let cancel = rpc(&log, 3);
+    assert_eq!(cancel["method"], "thread/sample/cancel");
+    assert_eq!(cancel["params"]["requestId"], active["id"]);
+    frame(&mut e, conn, json!({"id":cancel["id"],"result":{}}));
+    frame(&mut e, conn, json!({"id":active["id"],"result":{"responseId":"late","sourceTurnId":"active","text":"late"}}));
+    frame(&mut e, conn, json!({"id":idle["id"],"result":{"responseId":"ok","sourceTurnId":"finished","text":"ответ!"}}));
+    assert!(e.sides.is_empty());
+    assert_eq!(e.sessions[&A].state.status(), &before);
+    assert_eq!(e.sessions[&A].state.transcript().len(), blocks);
+    assert!(e.sessions[&A].state.workers().all().is_empty());
+    assert!(e.sessions[&B].state.workers().all().is_empty());
+    assert!(e.queues.is_empty());
+    assert_eq!(log.lines().len(), 4);
+    let updates = log.ui.lock().unwrap();
+    assert!(updates.iter().any(|u| matches!(u,Update::SideReply{session:A,request:4,text,done:false,failed:false} if text=="زاوية")));
+    assert!(updates.iter().any(|u| matches!(u,Update::SideReply{session:B,request:5,text,done:false,failed:false} if text=="ответ")));
+    assert!(updates.iter().any(|u| matches!(u,Update::SideReply{session:B,request:5,text,done:true,failed:false} if text=="ответ!")));
+    assert_eq!(updates.iter().filter(|u| matches!(u, Update::SideReply { done: true, failed: false, .. })).count(), 1);
+}
+
+#[test]
+fn codex_tool_attempts_unavailable_rpc_and_wrong_turn_discard_provisional_text_without_retry() {
+    for invalid in [
+        json!({"result":{"sourceTurnId":"active","responseId":"attempt","text":null}}),
+        json!({"result":{"sourceTurnId":"wrong","responseId":"id","text":"other"}}),
+        json!({"result":{"sourceTurnId":"active","responseId":"id","text":" "}}),
+        json!({"result":{"sourceTurnId":"active","responseId":"id","text":"x".repeat(65_537)}}),
+        json!({"error":{"code":-32601,"message":"unsupported"}}),
+    ] {
+        let (mut e, log, conn) = codex();
+        event(&mut e, A, AgentEvent::TurnStarted { turn: "active".into(), origin: TurnOrigin::Unknown });
+        ask_snapshot(&mut e, A, conn, 1, "active");
+        let id = rpc(&log, 0)["id"].clone();
+        advance(&mut e, 100);
+        frame(&mut e, conn, json!({"method":"thread/sample/textDelta","params":{"requestId":id,"delta":"preview"}}));
+        let mut reply = invalid;
+        reply["id"] = id;
+        frame(&mut e, conn, reply);
+        assert!(e.sides.is_empty());
+        assert_eq!(log.lines().len(), 1);
+        assert!(e.sessions[&A].during(&"active".into()));
+        assert!(log.ui.lock().unwrap().iter().any(|u| matches!(u,Update::SideReply{session:A,request:1,text,done:true,failed:true} if text.is_empty())));
+    }
+}
+
+#[test]
+fn codex_idle_preflight_never_sends_prompt_after_source_or_owner_change() {
+    for case in 0..7 {
+        let (mut e, log, conn) = codex();
+        ask(&mut e, A, conn, 7, "question");
+        let id = rpc(&log, 0)["id"].clone();
+        let mut status = "completed";
+        match case {
+            0 => status = "inProgress",
+            1 => status = "interrupted",
+            2 => event(&mut e, A, AgentEvent::TurnStarted { turn: "new".into(), origin: TurnOrigin::Unknown }),
+            3 => frame(&mut e, conn, json!({"method":"account/updated","params":{"authMode":null}})),
+            4 => e.effect(Effect::DeleteSession { session: A }),
+            5 => e.effect(Effect::SaveSettings(Settings { codex: false, ..e.settings.clone() })),
+            _ => exit(&mut e, conn),
+        }
+        e.expire_sides();
+        frame(&mut e, conn, json!({"id":id,"result":{"data":[{"status":status,"id":"turn"}]}}));
+        assert!(e.sides.is_empty());
+        assert!(!log.lines().iter().any(|(_, bytes)| serde_json::from_slice::<Value>(bytes).unwrap()["method"] == "thread/sample"));
+        assert!(log.ui.lock().unwrap().iter().any(|u| matches!(u, Update::SideReply { session: A, request: 7, done: true, failed: true, .. })));
+    }
+}
+
+#[test]
+fn codex_timeout_cancels_only_sample_and_preserves_pending_parent_approval() {
+    let (mut e, log, conn) = codex();
+    frame(&mut e, conn, json!({"method":"turn/started","params":{"threadId":"thread-1","turn":{"id":"active","status":"inProgress"}}}));
+    frame(&mut e, conn, json!({"id":"approval","method":"item/commandExecution/requestApproval","params":{"threadId":"thread-1","turnId":"active","itemId":"command","command":"date"}}));
+    let before = e.sessions[&A].state.status().clone();
+    assert_eq!(before.approvals.len(), 1);
+    ask_snapshot(&mut e, A, conn, 1, "active");
+    let sample = rpc(&log, 0);
+    assert_eq!(sample["method"], "thread/sample");
+    advance(&mut e, 35_001);
+    e.expire_sides();
+    assert!(e.sides.is_empty());
+    assert_eq!(log.lines().len(), 2);
+    let cancel = rpc(&log, 1);
+    assert_eq!(cancel["method"], "thread/sample/cancel");
+    assert_eq!(cancel["params"]["requestId"], sample["id"]);
+    assert_eq!(e.sessions[&A].state.status(), &before);
+    assert!(!log.host.lock().unwrap().iter().any(|c| matches!(c, HostCommand::Kill { .. })));
 }

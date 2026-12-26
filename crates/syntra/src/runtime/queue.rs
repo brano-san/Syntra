@@ -75,7 +75,7 @@ impl Engine {
         self.emit(Update::SubmissionResult { session: id, message, stored });
     }
 
-    pub(super) fn direct_submit(&mut self, sub: Submission) {
+    pub(super) fn direct_submit(&mut self, mut sub: Submission, claude_slash: Option<ConnectionId>) {
         let id = sub.session;
         if self
             .sessions
@@ -89,6 +89,20 @@ impl Engine {
         if self.sessions.get(&id).is_some_and(|s| s.resuming.is_some() || s.replacing || s.meta.history.issue.is_some()) {
             self.submit_result(id, sub.message, false);
             return;
+        }
+        if let Some(conn) = claude_slash {
+            let reason = if !self.sessions.get(&id).is_some_and(|s| s.connection() == Some(conn) && s.state.status().link == Link::Ready && s.meta.provider == ProviderKind::Claude) {
+                Some(RejectReason::StaleConnection)
+            } else if sub.steer.is_some() || !sub.attachments.is_empty() || !syntra_core::command::claude_slash_invocation(&sub.text).is_some_and(|name| self.processes.get(&conn).is_some_and(|p| !p.signed_out && p.adapter.supports_slash(name))) {
+                Some(RejectReason::Unsupported)
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                self.submit_result(id, sub.message, false);
+                self.reject(id, None, reason);
+                return;
+            }
         }
         let resume = self.sessions.get(&id).is_some_and(|s| s.meta.external_id.is_some() && s.state.status().link != Link::Ready && sub.steer.is_none());
         if sub.draft_revision != 0 && (resume || self.sessions.get(&id).is_some_and(|s| s.state.status().link == Link::Ready)) {
@@ -107,7 +121,10 @@ impl Engine {
             return;
         }
         let message = sub.message.clone();
-        self.submit(sub);
+        if claude_slash.is_some() {
+            sub.draft_revision = 0;
+        }
+        self.submit_kind(sub, claude_slash);
         if self.sessions.get(&id).is_some_and(|s| s.connection().is_none()) {
             self.submit_result(id, message, false);
         }

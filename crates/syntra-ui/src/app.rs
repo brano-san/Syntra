@@ -36,6 +36,7 @@ mod attention;
 mod actions;
 mod input;
 mod suggestions;
+mod claude_slash;
 mod side;
 mod paint;
 mod composer;
@@ -112,6 +113,7 @@ enum Choice {
 }
 #[derive(Clone, Debug, PartialEq)]
 enum Panel {
+    ClaudeSlash(Arc<claude_slash::Review>),
     Commands(SessionId, suggestions::Listing),
     Palette,
     Shortcuts,
@@ -145,6 +147,7 @@ enum Panel {
 }
 #[derive(Clone, Debug, PartialEq)]
 enum Action {
+    RunClaude(u64),
     Window(HitArea),
     Sidebar,
     Back(bool),
@@ -185,6 +188,7 @@ enum Action {
     ConfirmDefaultAccess,
     Connect(Target),
     Check(Target),
+    RunCodex(SessionId, u64),
     CopyCommand(String),
     Refresh(ProviderKind, Target),
     RefreshGroup(Option<ProviderKind>),
@@ -370,6 +374,7 @@ struct Chat {
     blocks: u32,
     status: SessionStatus,
     notice: attention::Notice,
+    command_result: Option<suggestions::CodexResult>,
     commands: Option<(ConnectionId, Vec<String>)>,
     workers: Workers,
     editor: Editor,

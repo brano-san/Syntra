@@ -65,7 +65,9 @@ pub(super) fn choices(chat: &Chat, pane: PaneId, l: Lang, query: &str) -> Vec<Co
         add("mention", L::MentionFiles, Action::Prefill(session, "@".into()));
         add("side", L::SideQuestion, Action::Side(session, side::Op::Open));
         add("reasoning", L::Effort, Action::Open(Panel::Select(session, Selector::Effort)));
-        add("project", L::Project, Action::Open(Panel::Select(session, Selector::Project)));
+        if !chat.started {
+            add("project", L::Project, Action::Open(Panel::Select(session, Selector::Project)));
+        }
         add("keymap", L::Shortcuts, Action::Open(Panel::Shortcuts));
         add("subagents", L::Agents, Action::Open(Panel::Workers(session, None)));
         add("ps", L::Background, Action::Open(Panel::Workers(session, None)));
@@ -101,16 +103,25 @@ pub(super) fn choices(chat: &Chat, pane: PaneId, l: Lang, query: &str) -> Vec<Co
             add("unarchive", L::Unarchive, Action::ArchiveChat(session, false));
         }
     }
+    if codex {
+        for &(name, label, _) in super::codex::COMMANDS {
+            if name != "setup-default-sandbox" || (cfg!(windows) && chat.meta.root.target.is_local()) {
+                add(name, label, Action::Disabled);
+            }
+        }
+    }
+    super::native::extend(chat, pane, l, query, &mut list);
     if let Some(conn) = chat.status.connection.filter(|_| codex && chat.status.link == Link::Ready && "compact".starts_with(query)) {
         list.push(Command::Provider(conn, "compact".into()));
     }
     if let Some((conn, names)) = chat.commands.as_ref().filter(|(conn, _)| chat.status.connection == Some(*conn) && chat.status.link == Link::Ready) {
         for name in names.iter().filter(|name| name.to_lowercase().starts_with(query)) {
-            if !list.iter().any(|cmd| cmd.name() == name) && !matches!(name.as_str(), "stop" | "clean" | "btw" | "side" | "exit" | "quit" | "login" | "logout" | "share" | "heapdump" | "feedback" | "bug" | "ship") {
+            if !list.iter().any(|cmd| cmd.name() == name) && (if codex { name.starts_with('$') } else { syntra_core::command::claude_slash_allowed(name) }) {
                 list.push(Command::Provider(*conn, name.clone()));
             }
         }
     }
+    super::external::extend(chat, l, query, &mut list);
     list.sort_by_key(|cmd| (cmd.name() != query, !cmd.name().starts_with(query)));
     list
 }

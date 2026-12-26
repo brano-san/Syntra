@@ -216,6 +216,7 @@ impl CodexAdapter {
         let Some(stream) = self.streams.get(&thread.0) else { return };
         let busy = stream.busy() || self.pending.values().any(|p| matches!(p,Pending::Compact(s)|Pending::Configure(s,_) if *s==session));
         match command {
+            AgentCommand::ClaudeSlash { message, .. } => reject(out, session, Some(message), RejectReason::Unsupported, None),
             AgentCommand::Send { message, .. } if busy => reject(out, session, Some(message), RejectReason::Busy, None),
             AgentCommand::Interrupt { ref turn } | AgentCommand::Steer { ref turn, .. } if stream.active.as_ref() != Some(turn) => reject(out, session, message_key(&command), RejectReason::StaleTurn, None),
             AgentCommand::Send { message, text, attachments, mut settings } => {
@@ -263,6 +264,7 @@ impl CodexAdapter {
             AgentCommand::StopWorkers { kind, confirmed } => self.stop_workers(session, kind, confirmed, out),
             AgentCommand::ReadWorker { worker } => self.read_worker(session, worker, out),
             AgentCommand::MessageWorker { .. } => reject(out, session, None, RejectReason::Unsupported, None),
+            AgentCommand::Codex { request, op, args } => self.slash(session, thread, (request, op, args), busy, out),
             AgentCommand::Compact if busy => reject(out, session, None, RejectReason::Busy, None),
             AgentCommand::Compact => {
                 if let Some(stream) = self.streams.get_mut(&thread.0) {

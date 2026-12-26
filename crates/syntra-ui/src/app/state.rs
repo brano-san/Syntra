@@ -15,6 +15,7 @@ impl Chat {
             blocks: s.blocks,
             status: SessionStatus::default(),
             notice: attention::Notice::default(),
+            command_result: None,
             commands: None,
             workers: s.workers,
             editor: Editor::from_draft(s.draft),
@@ -99,6 +100,15 @@ impl Chat {
                         if let Patch::Put { block, .. } = patch {
                             self.meta.active_ms = self.meta.active_ms.max(block.at_ms);
                             if let Body::User { key, delivery, text, attachments, .. } = &block.body {
+                                if self.outbox.awaiting_slash && *delivery != Delivery::Queued && self.pending.as_ref().is_some_and(|p| p.message == *key) {
+                                    self.outbox.awaiting_slash = false;
+                                    let sent = matches!(delivery, Delivery::Sent | Delivery::Accepted);
+                                    self.submission_result(key.clone(), sent);
+                                    if sent {
+                                        self.editor.changed();
+                                        self.editor.due = Some(Instant::now());
+                                    }
+                                }
                                 if matches!(delivery, Delivery::Rejected | Delivery::Unconfirmed) {
                                     self.notice.fail();
                                     notify |= prefs.errors;
@@ -286,6 +296,7 @@ impl App {
                     }
                 }
             }
+            Update::CommandResult { session, connection, request, rows } => self.codex_result(session, connection, request, rows),
             Update::ProviderCommands { session, connection, names } => {
                 if let Some(chat) = self.chats.get_mut(&session) {
                     chat.commands = Some((connection, names));
@@ -658,6 +669,7 @@ fn weight(u: &Update) -> usize {
         Update::Queue { state, .. } => state.items.iter().map(|i| i.draft.text.len()).sum(),
         Update::Taken { draft, .. } => draft.text.len(),
         Update::Session(b) => b.weight(),
+        Update::CommandResult { rows, .. } => rows.iter().flatten().map(|s| s.capacity() + 24).sum(),
         Update::ProviderCommands { names, .. } => names.iter().map(|name| name.capacity() + 24).sum(),
         Update::Blocks { blocks, .. } => blocks.iter().map(|b| b.weight()).sum(),
         Update::GalleryIndex { entries: Some(entries), .. } => entries.capacity() * size_of::<ImageLocation>(),

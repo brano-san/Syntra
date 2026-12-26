@@ -223,7 +223,7 @@ impl Shell {
                         self.app.update(Update::QuotaChecked { request: *request, success: false });
                         None
                     }
-                    Effect::Submit(sub) => {
+                    Effect::Submit(sub) | Effect::ClaudeSlash { submission: sub, .. } => {
                         self.app.update(Update::SubmissionResult { session: sub.session, message: sub.message.clone(), stored: false });
                         Some(sub.session)
                     }

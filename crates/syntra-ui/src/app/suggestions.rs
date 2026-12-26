@@ -1,10 +1,17 @@
 use super::*;
 mod slash;
+mod external;
+mod native;
+mod codex;
+pub(super) use codex::CodexResult;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Listing {
     Help,
     Skills,
+    Native(native::Report),
+    Codex(u64),
+    External(external::External),
     Path,
     Status,
 }
@@ -13,6 +20,15 @@ impl App {
     pub(super) fn command_entries(&self, id: SessionId, kind: Listing) -> Vec<Item> {
         let Some(c) = self.chats.get(&id) else { return vec![] };
         let l = self.lang();
+        if let Listing::Native(report) = kind {
+            return native::entries(self, c, l, report);
+        }
+        if let Listing::External(entry) = kind {
+            return entry.entries(c, l);
+        }
+        if let Listing::Codex(key) = kind {
+            return codex::entries(self, c, key);
+        }
         let mut rows = vec![];
         if matches!(kind, Listing::Path | Listing::Status) {
             rows.push(Item::new(l.target(&c.meta.root.target), Action::Disabled).value(c.meta.provider.label()));
@@ -21,6 +37,7 @@ impl App {
                 rows.push(Item::new(&path, Action::CopyCommand(path.clone())).value(l.t(L::CopyPath)).decor(Decor::Command));
             }
             if kind == Listing::Status {
+                rows.push(native::context_row(c, l));
                 let settings = &c.meta.settings;
                 let model = settings.model.as_deref().unwrap_or(c.meta.provider.label());
                 rows.push(Item::new(model, Action::Open(Panel::Select(id, Selector::Effort))).value(settings.effort.as_deref().unwrap_or(l.t(L::Effort))));
@@ -34,7 +51,7 @@ impl App {
                     continue;
                 }
                 let name = cmd.trigger();
-                let enabled = matches!(cmd, slash::Command::Local(..)) || skill || cmd.name() == "compact";
+                let enabled = matches!(cmd, slash::Command::Local(..)) || skill || cmd.name() == "compact" || c.meta.provider == ProviderKind::Claude;
                 let action = if enabled { Action::Prefill(id, name.clone()) } else { Action::Disabled };
                 let detail = if enabled {
                     cmd.detail(l, c.meta.provider)
@@ -124,7 +141,7 @@ impl App {
         }
         let l = self.lang();
         let lower = word.to_lowercase();
-        let command = slash::choices(chat, self.layout.focused(), l, &lower).into_iter().find(|c| c.name().eq_ignore_ascii_case(word));
+        let command = slash::choices(chat, self.layout.focused(), l, &lower).into_iter().find(|c| c.name().eq_ignore_ascii_case(word) || matches!(c,slash::Command::Local(_,_,Action::Open(Panel::Commands(_,Listing::External(e)))) if e.matches(word)));
         if !self.settings.enabled(chat.meta.provider) {
             self.manage_providers();
             return true;
@@ -139,11 +156,23 @@ impl App {
                 }
                 return true;
             }
+            if chat.meta.provider == ProviderKind::Claude && name == word && (name != "compact" || !args.trim().is_empty()) {
+                self.confirm_claude_slash(id, *connection, name, cx);
+                return true;
+            }
         }
         let Some(slash::Command::Local(_, _, action)) = command else {
             self.error(l.t(L::SlashDenied));
             return true;
         };
+        if let Action::Open(Panel::Commands(_, Listing::External(_))) = action {
+            if lower == "stop" && chat.status.turn.is_some() {
+                self.error(l.t(L::SlashDenied));
+                return true;
+            }
+            self.run(action, Rect::default(), cx);
+            return true;
+        }
         if let Action::Side(_, _) = action {
             let question = args.to_owned();
             if self.open_side(id, &question) {
@@ -152,6 +181,19 @@ impl App {
                     c.editor.insert("", false);
                 }
             }
+            return true;
+        }
+        let args = args.to_owned();
+        if chat.meta.provider == ProviderKind::Codex && codex::lookup(&lower).is_some() {
+            self.open_codex(id, &lower, &args);
+            return true;
+        }
+        if matches!(lower.as_str(), "export" | "raw") {
+            self.export_chat(id, &lower, &args, cx);
+            return true;
+        }
+        if lower == "cd" && !args.trim().is_empty() {
+            self.change_directory(id, &args, cx);
             return true;
         }
         if lower == "copy" {
@@ -170,11 +212,10 @@ impl App {
                 return true;
             }
             cx.announce(l.t(L::Copied), false);
-        } else if !args.trim().is_empty() && lower != "rename" {
+        } else if !args.trim().is_empty() && lower != "rename" && !(lower == "context" && args.trim() == "all") {
             self.error(l.t(L::SlashDenied));
             return true;
         }
-        let args = args.to_owned();
         if let Some(c) = self.chats.get_mut(&id) {
             c.editor.select_all();
             c.editor.insert("", false);
@@ -232,6 +273,8 @@ impl App {
                         command.trigger(),
                         command.detail(l, chat.meta.provider),
                         match command {
+                            slash::Command::Local(_, L::ExternalCommand, _) => "",
+                            slash::Command::Local(name, ..) if chat.meta.provider == ProviderKind::Codex && codex::lookup(name).is_some() => " · Codex",
                             slash::Command::Local(..) => " · Syntra",
                             slash::Command::Provider(_, name) if name == "compact" =>
                                 if l.0 {
@@ -244,6 +287,12 @@ impl App {
                                     " · Навык"
                                 } else {
                                     " · Skill"
+                                },
+                            _ if chat.meta.provider == ProviderKind::Claude =>
+                                if l.0 {
+                                    " · SDK · с подтверждением"
+                                } else {
+                                    " · SDK · confirm first"
                                 },
                             _ if l.0 => " · недоступно",
                             _ => " · unavailable",
@@ -371,12 +420,11 @@ impl App {
                 self.error(l.t(L::SlashExpired));
                 return;
             }
-            match command {
-                slash::Command::Local(..) => {
-                    chat.editor.complete(0, &command.trigger());
-                    self.dispatch_slash(p.session, cx);
-                }
-                slash::Command::Provider(..) => chat.editor.complete(0, &format!("{} ", command.trigger())),
+            if command.name().starts_with('$') {
+                chat.editor.complete(0, &format!("{} ", command.trigger()));
+            } else {
+                chat.editor.complete(0, &command.trigger());
+                self.dispatch_slash(p.session, cx);
             }
             return;
         }

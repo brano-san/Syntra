@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use super::*;
+mod slash;
 use syntra_core::session::SessionState;
 use syntra_core::target::{Target, TargetPath};
 use syntra_core::transcript::{Body, Delivery, Transcript};
@@ -412,6 +413,7 @@ fn settings_are_confirmed_one_by_one_and_refusal_never_sends() {
 #[test]
 fn stale_turn_interrupt_ack_and_text_after_ack() {
     let mut a = initialized();
+    input(&mut a, json!({"type":"system","subtype":"commands_changed","commands":["compact"]}));
     let line = cmd(&mut a, AgentCommand::Compact);
     assert_eq!(parsed(&line.lines[0])["message"]["content"], "/compact");
     input(&mut a, json!({"type":"system","subtype":"init"}));

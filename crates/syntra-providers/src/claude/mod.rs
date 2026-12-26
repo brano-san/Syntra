@@ -17,6 +17,7 @@ mod quota;
 mod tests;
 
 const LIMIT: usize = 4096;
+const SLASH_EXPIRED: &str = phrase!("Command unavailable in this Claude session", "Команда недоступна в этой сессии Claude");
 const UNEXPECTED_FULL: &str = phrase!("Claude Code enabled full access without approval", "Claude Code включил полный доступ без подтверждения");
 const FIELD_BYTES: usize = 256 << 10;
 const TRUNCATED: &str = concat!("\n[", phrase!("truncated", "обрезано"), "]");
@@ -78,6 +79,7 @@ struct Pending {
     key: NativeId,
     text: Arc<str>,
     settings: ProviderSettings,
+    slash: bool,
 }
 
 enum Control {
@@ -123,6 +125,9 @@ pub struct ClaudeAdapter {
     serial: u64,
     pending: Option<Pending>,
     sent: Option<NativeId>,
+    commands: Vec<String>,
+    slash_result: bool,
+    slash_messages: VecDeque<NativeId>,
     compacting: bool,
     interrupt: Option<NativeId>,
     turn_count: u64,
@@ -182,6 +187,9 @@ impl ClaudeAdapter {
             serial: 0,
             pending: None,
             sent: None,
+            commands: Vec::new(),
+            slash_result: false,
+            slash_messages: VecDeque::new(),
             compacting: false,
             interrupt: None,
             turn_count: 0,
@@ -221,6 +229,21 @@ impl ClaudeAdapter {
 
     fn busy(&self) -> bool {
         self.turn(&Scope::Foreground).is_some() || self.pending.is_some() || self.sent.is_some() || self.compacting || self.requests.values().any(|r| matches!(r, Control::Model(_) | Control::Effort(_) | Control::Mode(_)))
+    }
+
+    fn prepare(&mut self, pending: Pending, out: &mut Outbox) {
+        if pending.slash && !self.initialized {
+            self.reject(out, Some(pending.key), RejectReason::Unsupported, Some(SLASH_EXPIRED));
+        } else if self.busy() || pending.slash && !self.approvals.is_empty() {
+            self.reject(out, Some(pending.key), RejectReason::Busy, None);
+        } else if pending.settings.fast {
+            self.reject(out, Some(pending.key), RejectReason::Unsupported, Some(phrase!("Fast mode is only available for Codex", "Режим Fast доступен только для Codex")));
+        } else if pending.settings.permissions == PermissionMode::ReadOnly {
+            self.reject(out, Some(pending.key), RejectReason::Unsupported, Some(phrase!("Read-only mode unavailable", "Режим только для чтения недоступен")));
+        } else {
+            self.pending = Some(pending);
+            self.advance(out);
+        }
     }
 
     fn invalid_response(&mut self, out: &mut Outbox) {
@@ -378,15 +401,25 @@ impl Adapter for ClaudeAdapter {
     }
 
     fn discard(&mut self, line: &crate::Line) {
+        if line.message.is_some() && self.sent == line.message {
+            self.sent = None;
+            self.slash_result = false;
+        } else if line.slash.is_some() {
+            self.compacting = false;
+        }
         if let Some(run) = &line.stop {
             self.requests.retain(|_, control| !matches!(control, Control::Stop(target) if target == run));
         }
     }
 
+    fn supports_slash(&self, name: &str) -> bool {
+        self.initialized && !self.asks_only && !self.signed_out && !self.closed && self.commands.binary_search_by(|s| s.as_str().cmp(name)).is_ok()
+    }
+
     fn command(&mut self, _: i64, session: SessionId, command: AgentCommand, out: &mut Outbox) {
         if session != self.session || self.closed {
             let message = match command {
-                AgentCommand::Send { message, .. } | AgentCommand::Steer { message, .. } => Some(message),
+                AgentCommand::Send { message, .. } | AgentCommand::Steer { message, .. } | AgentCommand::ClaudeSlash { message, .. } => Some(message),
                 _ => None,
             };
             out.emit(session, Scope::Foreground, AgentEvent::CommandRejected { message, reason: RejectReason::StaleConnection, detail: None });
@@ -394,13 +427,18 @@ impl Adapter for ClaudeAdapter {
         }
         let active = self.turn(&Scope::Foreground);
         match command {
+            AgentCommand::ClaudeSlash { connection, message, text, settings } => {
+                if self.connection != connection {
+                    self.reject(out, Some(message), RejectReason::StaleConnection, None)
+                } else if self.slash_messages.contains(&message) {
+                    self.reject(out, Some(message), RejectReason::Refused, None)
+                } else {
+                    self.prepare(Pending { key: message, text, settings, slash: true }, out);
+                }
+            }
             AgentCommand::Send { message, text, attachments, settings } => {
-                if self.busy() {
-                    self.reject(out, Some(message), RejectReason::Busy, None)
-                } else if settings.fast {
-                    self.reject(out, Some(message), RejectReason::Unsupported, Some(phrase!("Fast mode is only available for Codex", "Режим Fast доступен только для Codex")))
-                } else if settings.permissions == PermissionMode::ReadOnly {
-                    self.reject(out, Some(message), RejectReason::Unsupported, Some(phrase!("Read-only mode unavailable", "Режим только для чтения недоступен")))
+                if claude_slash_name(&text).is_some() {
+                    self.reject(out, Some(message), RejectReason::Refused, Some(phrase!("Confirm the command in the composer", "Подтвердите команду в поле ввода")))
                 } else if attachments.iter().any(|a| a.source.target != self.spec.cwd.target || a.source.path.contains(['\n', '\r', '"'])) {
                     self.reject(out, Some(message), RejectReason::Unsupported, Some(phrase!("Invalid attachment path", "Недопустимый путь вложения")))
                 } else {
@@ -415,8 +453,7 @@ impl Adapter for ClaudeAdapter {
                         }
                         content.into()
                     };
-                    self.pending = Some(Pending { key: message, text, settings });
-                    self.advance(out)
+                    self.prepare(Pending { key: message, text, settings, slash: false }, out)
                 }
             }
             AgentCommand::Steer { turn, message, .. } => self.reject(out, Some(message), if active == Some(&turn) { RejectReason::Unsupported } else { RejectReason::StaleTurn }, None),
@@ -430,12 +467,15 @@ impl Adapter for ClaudeAdapter {
                     self.control(out, Control::Interrupt(turn), json!({"subtype":"interrupt"}))
                 }
             }
+            AgentCommand::Codex { .. } => self.reject(out, None, RejectReason::Unsupported, None),
             AgentCommand::Compact => {
-                if self.busy() || !self.initialized {
+                if !self.supports_slash("compact") {
+                    self.reject(out, None, RejectReason::Unsupported, Some(SLASH_EXPIRED))
+                } else if self.busy() || !self.approvals.is_empty() {
                     self.reject(out, None, RejectReason::Busy, None)
                 } else {
                     self.compacting = true;
-                    out.write(Some(session), user_line("/compact"))
+                    out.write_slash(session, None, "compact", user_line("/compact"))
                 }
             }
             AgentCommand::ReadWorker { .. } | AgentCommand::MessageWorker { .. } => self.reject(out, None, RejectReason::Unsupported, None),

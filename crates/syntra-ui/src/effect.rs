@@ -16,7 +16,7 @@ use crate::model::{Draft, HostStatus, Leaf, Project, ProviderSetup, SessionEdit,
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
-    SideAsk { session: SessionId, parent: ConnectionId, request: u64, prompt: Arc<str>, profile: syntra_core::quota::QuotaProfile },
+    SideAsk { codex: Option<NativeId>, session: SessionId, parent: ConnectionId, request: u64, prompt: Arc<str>, profile: syntra_core::quota::QuotaProfile },
     SideCancel { session: SessionId, request: u64 },
     BrowseImport { request: u64, provider: ProviderKind, target: Target },
     ImportOne { request: u64, entry: Arc<syntra_core::history::Preview>, project: ProjectId, workspace: syntra_core::records::Workspace },
@@ -24,6 +24,7 @@ pub enum Effect {
     WatchGit { roots: Vec<TargetPath>, include_untracked: bool },
     OpenSession { meta: SessionMeta, open: Open },
     Submit(Submission),
+    ClaudeSlash { connection: ConnectionId, submission: Submission },
     CheckAttachments { request: u64, target: Target, files: Vec<TargetPath> },
     Enqueue { session: SessionId, item: Arc<syntra_core::records::QueueItem>, during: Option<(ConnectionId, NativeId)> },
     Queue { session: SessionId, message: NativeId, action: QueueAction },
@@ -99,6 +100,7 @@ pub enum Update {
     Taken { session: SessionId, draft: Draft },
     Loaded(Box<Snapshot>),
     Session(Batch),
+    CommandResult { session: SessionId, connection: ConnectionId, request: u64, rows: Option<Vec<String>> },
     ProviderCommands { session: SessionId, connection: ConnectionId, names: Vec<String> },
     SessionMeta(SessionMeta),
     SettingsSaved { session: SessionId, settled: Option<ProviderSettings>, success: bool },

@@ -134,7 +134,7 @@ impl ClaudeAdapter {
                     if f.subtype == "init" || f.status == "requesting" {
                         self.begin(&scope, out);
                     }
-                    if scope == Scope::Foreground {
+                    if scope == Scope::Foreground && !f.slash_commands.is_null() {
                         self.commands(&f.slash_commands, out);
                     }
                 }
@@ -268,6 +268,9 @@ impl ClaudeAdapter {
                 let key = NativeId::from(format!("c{connection}/{}/{}#{index}", turn.as_str(), id.as_str()));
                 msg.next = msg.next.max(index.saturating_add(1));
                 if b.kind == "text" && !b.text.is_empty() {
+                    if scope == Scope::Foreground {
+                        self.slash_result = false;
+                    }
                     out.emit(self.session, scope, AgentEvent::TextDelta { key: key.clone(), text: b.text.as_ref().into() })
                 }
                 msg.open.insert(index, Block { stopped: false, kind: b.kind.into(), tool: b.id.map(NativeId::from), key });
@@ -277,6 +280,9 @@ impl ClaudeAdapter {
                     let key = msg.open.entry(index).or_insert_with(|| Block { stopped: false, kind: "text".into(), tool: None, key: format!("c{connection}/{}/{}#{index}", turn.as_str(), id.as_str()).into() }).key.clone();
                     msg.next = msg.next.max(index.saturating_add(1));
                     if !e.delta.text.is_empty() {
+                        if scope == Scope::Foreground {
+                            self.slash_result = false;
+                        }
                         out.emit(self.session, scope, AgentEvent::TextDelta { key, text: e.delta.text.as_ref().into() })
                     }
                 }
@@ -323,7 +329,12 @@ impl ClaudeAdapter {
             format!("c{}/{}/{}#{i}", self.connection.0, turn.as_str(), id.as_str()).into()
         };
         let event = match kind {
-            "text" => AgentEvent::TextFinished { key, text: string(b, "text").into() },
+            "text" => {
+                if *scope == Scope::Foreground && !string(b, "text").is_empty() {
+                    self.slash_result = false;
+                }
+                AgentEvent::TextFinished { key, text: string(b, "text").into() }
+            }
             "tool_use" | "server_tool_use" => return self.tool(now, scope, b, out),
             "image" => return self.image(scope, key, b, out),
             "thinking" | "redacted_thinking" => return,
@@ -376,6 +387,11 @@ impl ClaudeAdapter {
         } else {
             TurnOutcome::Unknown
         };
+        if scope == Scope::Foreground && std::mem::take(&mut self.slash_result) && outcome == TurnOutcome::Completed {
+            if let Some(text) = f.result.as_deref().filter(|s| !s.trim().is_empty()) {
+                self.emit(out, AgentEvent::TextFinished { key: self.turn_operation(&scope, "slash-result"), text: capped(text, FIELD_BYTES).into() });
+            }
+        }
         self.settle_agents(now, &scope, outcome == TurnOutcome::Interrupted, out);
         self.end(&scope, outcome, out);
     }

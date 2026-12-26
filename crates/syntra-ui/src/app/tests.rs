@@ -10,6 +10,8 @@ mod composer_controls;
 mod child_inspector;
 mod feedback;
 mod v4;
+mod claude_slash;
+mod native;
 mod gallery;
 mod providers;
 mod history;
