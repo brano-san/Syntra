@@ -10,10 +10,10 @@ fn budget_is_local_even_without_wrapping() {
     let s = "x".repeat(10 << 20);
     let spans = [span(&s)];
     let mut gfx = Gfx::new(TestText, 64);
-    let mut p = Paragraph::new(&s, &spans, 100., 20., 30., false);
-    assert!(!p.layout_step(&mut gfx, 0));
+    let mut p = TextLayout::new(100., 20., 30., false);
+    assert!(!p.step(&mut gfx, &s, &spans, 0));
     for n in 1..=4 {
-        assert!(!p.layout_step(&mut gfx, 2048));
+        assert!(!p.step(&mut gfx, &s, &spans, 2048));
         assert_eq!(p.processed_bytes(), 2048 * n);
     }
     assert!(p.lines().is_empty());
@@ -26,8 +26,8 @@ fn wraps_at_words_and_never_splits_emoji() {
     let spans = [span(s)];
     let mut gfx = Gfx::new(TestText, 128);
     for step in [1, 5, 500] {
-        let mut p = Paragraph::new(s, &spans, 24., 16., 24., true);
-        while !p.layout_step(&mut gfx, step) {}
+        let mut p = TextLayout::new(24., 16., 24., true);
+        while !p.step(&mut gfx, s, &spans, step) {}
         assert_eq!(p.lines().iter().map(|l| &s[l.range.clone()]).collect::<Vec<_>>(), ["one ", "two ", "👩‍👩‍👦", "abcd", "ef", "", ""]);
         assert_eq!(p.height(), 112.);
         for line in p.lines() {
@@ -48,15 +48,16 @@ fn tabs_rtl_selection_and_clipped_decorations() {
     link.background = Some(Color::rgb(0xff0000));
     let spans = [link];
     let mut gfx = Gfx::new(TestText, 128);
-    let mut p = Paragraph::new(s, &spans, 12., 16., 24., false);
-    p.layout(&mut gfx);
-    assert_eq!(p.caret(2).x, 24.);
-    assert_eq!(p.link_at(29., 5.), Some(7));
-    assert_eq!(p.link_at(31., 5.), None);
-    assert_eq!(p.caret(4).x, 18.);
-    assert_eq!(p.hit(0., 20.), s.len());
-    assert_eq!(p.selection_rects(4..8), [Rect::new(6., 16., 12., 16.)]);
-    p.draw(&mut gfx, 0., 0., 1..2, Rect::new(0., 0., 10., 32.));
+    let mut p = TextLayout::new(12., 16., 24., false);
+    assert!(p.step(&mut gfx, s, &spans, 8192));
+    assert_eq!(p.caret(2, false).x, 24.);
+    assert_eq!(p.link_at(&spans, 29., 5.), Some(7));
+    assert_eq!(p.link_at(&spans, 31., 5.), None);
+    assert_eq!(p.caret(4, false).x, 18.);
+    assert_eq!(p.hit(s, 0., 20.).0, s.len());
+    assert_eq!(p.selection(4..8), [Rect::new(6., 16., 12., 16.)]);
+    gfx.dl.set_clip(Some(Rect::new(0., 0., 10., 32.)));
+    p.draw(&mut gfx, s, &spans, 0., 0., 1..2);
     assert_eq!(gfx.dl.instances.len(), 6);
     let mut c = Canvas::new(32, 32);
     c.render(&mut gfx);
@@ -74,9 +75,26 @@ fn mixed_directions_and_styles() {
     b.style.bold = true;
     let spans = [a, b];
     let mut gfx = Gfx::new(TestText, 128);
-    let mut p = Paragraph::new(s, &spans, 80., 16., 24., true);
-    p.layout(&mut gfx);
-    assert_eq!(p.caret(5).x, 24.);
-    assert_eq!(p.hit(24., 0.), 5);
-    assert_eq!(p.selection_rects(0..5), [Rect::new(0., 0., 18., 16.), Rect::new(24., 0., 6., 16.)]);
+    let mut p = TextLayout::new(80., 16., 24., true);
+    assert!(p.step(&mut gfx, s, &spans, 8192));
+    assert_eq!(p.caret(5, false).x, 24.);
+    assert_eq!(p.hit(s, 24., 0.).0, 5);
+    assert_eq!(p.selection(0..5), [Rect::new(0., 0., 18., 16.), Rect::new(24., 0., 6., 16.)]);
+}
+
+#[test]
+fn cached_wrap_keeps_both_caret_positions() {
+    let mut gfx = Gfx::new(TestText, 128);
+    let mut layout = TextLayout::new(12., 16., 24., true);
+    assert_eq!(layout.heap_bytes(), 0);
+    {
+        let s = String::from("abcd");
+        assert!(layout.step(&mut gfx, &s, &[span(&s)], 32));
+    }
+    assert!(layout.heap_bytes() > 0);
+    assert_eq!(layout.row_of(2), 1);
+    for (x, y, after) in [(12., 0., true), (0., 16., false)] {
+        assert_eq!(layout.hit("abcd", x, y), (2, after));
+        assert_eq!(layout.caret(2, after), Rect::new(x, y, 1., 16.));
+    }
 }

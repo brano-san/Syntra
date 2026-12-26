@@ -49,7 +49,20 @@ fn shell_file_drop_reports_all_phases() -> Result<()> {
         OleInitialize(None)?;
         let _apartment = Apartment;
         let hwnd = CreateWindowExW(Default::default(), windows::core::w!("STATIC"), None, WS_CHILD, 0, 0, 100, 100, Some(HWND_MESSAGE), None, None, None)?;
-        let shared = Rc::new(Shared { hwnd, dirty: Cell::default(), quit: Cell::default(), cursor: Cell::default(), queue: RefCell::default(), overflow: Cell::default(), minimum: (1., 1.), surrogate: Cell::default(), access: RefCell::default(), ime: Cell::default() });
+        let shared = Rc::new(Shared {
+            jobs: jobs::Jobs::new()?,
+            preferences: Cell::default(),
+            hwnd,
+            dirty: Cell::default(),
+            quit: Cell::default(),
+            cursor: Cell::default(),
+            queue: RefCell::default(),
+            overflow: Cell::default(),
+            minimum: (1., 1.),
+            surrogate: Cell::default(),
+            access: RefCell::default(),
+            ime: Cell::default(),
+        });
         let target = crate::dragdrop::target(&shared);
         let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(wide(&path.to_string_lossy()).as_ptr()), None)?;
         let data: IDataObject = item.BindToHandler(None, &BHID_DataObject)?;
@@ -102,4 +115,138 @@ fn replaces_composition_and_reuploads_after_loss() -> Result<()> {
         DestroyWindow(hwnd)?;
     }
     Ok(())
+}
+
+#[derive(Default)]
+struct Idle {
+    waker: Option<Arc<dyn Waker>>,
+    frames: usize,
+    wakes: usize,
+    moves: usize,
+    settings: Vec<Event>,
+}
+
+unsafe extern "system" fn finish_idle(hwnd: HWND, _: u32, id: usize, _: u32) {
+    let _ = KillTimer(Some(hwnd), id);
+    let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+}
+
+impl Application for Idle {
+    fn start(&mut self, waker: Arc<dyn Waker>, _: &mut dyn WindowCx) {
+        self.waker = Some(waker);
+    }
+    fn event(&mut self, e: Event, cx: &mut dyn WindowCx) {
+        if self.settings.len() < 3 {
+            self.settings.push(e.clone());
+        }
+        match e {
+            Event::Wake => self.wakes += 1,
+            Event::MouseMove { .. } => self.moves += 1,
+            Event::CloseRequested => cx.quit(),
+            Event::Timer => panic!("unscheduled timer"),
+            _ => {}
+        }
+    }
+    fn hit_area(&self, _: f32, _: f32) -> HitArea {
+        HitArea::Client
+    }
+    fn frame<B: melro_gfx::text::TextBackend>(&mut self, _: &mut Gfx<B>, _: FrameInfo) -> FrameOutcome {
+        self.frames += 1;
+        if self.frames == 1 {
+            assert!(matches!(self.settings.as_slice(), [Event::ThemeChanged { .. }, Event::Contrast(_), Event::ReducedMotion(_)]));
+            // SAFETY: The one-shot timeout and input are sent only to this test's hidden HWND.
+            unsafe {
+                let hwnd = FindWindowW(PCWSTR(wide(&format!("Melro-{}", GetCurrentThreadId())).as_ptr()), None).unwrap();
+                PostMessageW(Some(hwnd), WM_MOUSEMOVE, WPARAM(0), LPARAM(1)).unwrap();
+                assert_ne!(SetTimer(Some(hwnd), 31, 120, Some(finish_idle)), 0);
+            }
+            self.waker.as_ref().unwrap().wake();
+        }
+        FrameOutcome::default()
+    }
+    fn accessibility(&mut self) -> Option<Tree> {
+        None
+    }
+    fn stop(&mut self) {
+        assert_eq!((self.frames, self.wakes, self.moves), (1, 1, 1));
+    }
+}
+
+#[test]
+fn idle_after_one_wake_and_motion_neither_redraws_nor_wakes_again() {
+    assert!(!needs_frame(&Event::Timer));
+    assert!(!needs_frame(&Event::Visible(false)));
+    assert!(needs_frame(&Event::A11yReveal(9)));
+    run(Idle::default(), WindowOptions { title: "Idle".into(), width: 300., height: 120., min_width: 10., min_height: 10., placement: None, visible: false }).unwrap();
+}
+
+struct PickScene {
+    title: String,
+    next: u64,
+    busy_answer: bool,
+    visible_frames: usize,
+    worker: Option<u32>,
+    deadline: Instant,
+}
+
+impl Application for PickScene {
+    fn start(&mut self, _: Arc<dyn Waker>, cx: &mut dyn WindowCx) {
+        cx.pick_files(1, &self.title, false);
+        cx.pick_save(9, &self.title, "sample.txt");
+    }
+    fn hit_area(&self, _: f32, _: f32) -> HitArea {
+        HitArea::Client
+    }
+    fn accessibility(&mut self) -> Option<Tree> {
+        None
+    }
+    fn event(&mut self, e: Event, cx: &mut dyn WindowCx) {
+        if let Event::Picked { token, paths } = e {
+            assert!(paths.is_empty());
+            if token == 9 {
+                assert_eq!(self.next, 1);
+                self.busy_answer = true;
+                return;
+            }
+            assert_eq!(token, self.next);
+            assert!(self.busy_answer && self.visible_frames >= 2);
+            self.visible_frames = 0;
+            self.next += 1;
+            if token == 1 {
+                cx.pick_save(2, &self.title, "sample.txt");
+                cx.request_frame();
+            } else {
+                cx.quit();
+            }
+        }
+    }
+    fn frame<B: melro_gfx::text::TextBackend>(&mut self, _: &mut Gfx<B>, _: FrameInfo) -> FrameOutcome {
+        assert!(Instant::now() < self.deadline, "no cancellable dialog");
+        // SAFETY: Only a visible dialog in this test process with the unique test title is closed.
+        unsafe {
+            if let Ok(dialog) = FindWindowW(windows_core::w!("#32770"), PCWSTR(wide(&self.title).as_ptr())) {
+                let mut pid = 0;
+                let tid = GetWindowThreadProcessId(dialog, Some(&mut pid));
+                if pid == std::process::id() && IsWindowVisible(dialog).as_bool() {
+                    assert_ne!(tid, GetCurrentThreadId());
+                    assert_eq!(*self.worker.get_or_insert(tid), tid);
+                    self.visible_frames += 1;
+                    if self.visible_frames == 2 {
+                        PostMessageW(Some(dialog), WM_CLOSE, WPARAM(0), LPARAM(0)).unwrap();
+                    }
+                }
+            }
+        }
+        FrameOutcome { next: Some(std::time::Duration::from_millis(32)), ime: None }
+    }
+    fn stop(&mut self) {
+        assert_eq!(self.next, 3);
+    }
+}
+
+#[test]
+#[ignore = "Opens and automatically cancels two native shell dialogs on an interactive desktop"]
+fn native_dialogs_on_one_sta_keep_painting_and_reject_second_request() {
+    let scene = PickScene { title: format!("Melro dialog test {}", std::process::id()), next: 1, busy_answer: false, visible_frames: 0, worker: None, deadline: Instant::now() + std::time::Duration::from_secs(10) };
+    run(scene, WindowOptions { title: "Dialog owner".into(), width: 300., height: 120., min_width: 10., min_height: 10., placement: None, visible: false }).unwrap();
 }

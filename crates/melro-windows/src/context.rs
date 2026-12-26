@@ -1,6 +1,7 @@
-use crate::clipboard;
+use crate::{clipboard, window::Pick};
+use std::sync::atomic::{AtomicBool, Ordering};
 use crate::window::Shared;
-use melro_gfx::shell::{WindowCx, Placement, ClipboardImage};
+use melro_gfx::shell::{WindowCx, Placement};
 use melro_gfx::input::CursorIcon;
 use std::path::{Path, PathBuf};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -41,8 +42,8 @@ fn path_of(item: IShellItem) -> Result<PathBuf> {
     }
 }
 
-fn open(hwnd: HWND, title: &str, folders: bool) -> Result<Vec<PathBuf>> {
-    // SAFETY: The dialog runs in the window STA and copies the NUL terminated title.
+pub(crate) fn open(hwnd: HWND, title: &str, folders: bool, closing: &AtomicBool) -> Result<Vec<PathBuf>> {
+    // SAFETY: The dialog runs in the dedicated STA and copies the NUL terminated title.
     unsafe {
         let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
         d.SetTitle(PCWSTR(wide(title).as_ptr()))?;
@@ -51,18 +52,24 @@ fn open(hwnd: HWND, title: &str, folders: bool) -> Result<Vec<PathBuf>> {
             flags |= FOS_PICKFOLDERS;
         }
         d.SetOptions(flags)?;
+        if closing.load(Ordering::Acquire) {
+            return Err(E_ABORT.into());
+        }
         d.Show(Some(hwnd))?;
         let items = d.GetResults()?;
         (0..items.GetCount()?).map(|i| path_of(items.GetItemAt(i)?)).collect()
     }
 }
-fn save(hwnd: HWND, title: &str, name: &str) -> Result<PathBuf> {
+pub(crate) fn save(hwnd: HWND, title: &str, name: &str, closing: &AtomicBool) -> Result<PathBuf> {
     // SAFETY: The STA dialog copies both UTF-16 inputs before returning.
     unsafe {
         let d: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)?;
         d.SetTitle(PCWSTR(wide(title).as_ptr()))?;
         d.SetFileName(PCWSTR(wide(name).as_ptr()))?;
         d.SetOptions(d.GetOptions()? | FOS_FORCEFILESYSTEM | FOS_OVERWRITEPROMPT)?;
+        if closing.load(Ordering::Acquire) {
+            return Err(E_ABORT.into());
+        }
         d.Show(Some(hwnd))?;
         path_of(d.GetResult()?)
     }
@@ -132,11 +139,8 @@ impl WindowCx for Context<'_> {
         // SAFETY: Both metric indices are defined by the platform.
         unsafe { GetSystemMetrics(SM_CXDRAG).max(GetSystemMetrics(SM_CYDRAG)) as f32 }
     }
-    fn clipboard_text(&mut self) -> Option<String> {
-        clipboard::text(self.0.hwnd)
-    }
-    fn clipboard_image(&mut self) -> Option<ClipboardImage> {
-        clipboard::image(self.0.hwnd)
+    fn request_clipboard(&mut self, token: u64) {
+        self.0.clipboard(token);
     }
     fn set_clipboard_text(&mut self, s: &str) -> bool {
         clipboard::set_text(self.0.hwnd, s)
@@ -178,11 +182,11 @@ impl WindowCx for Context<'_> {
             result
         }
     }
-    fn pick_files(&mut self, title: &str, folders: bool) -> Vec<PathBuf> {
-        open(self.0.hwnd, title, folders).unwrap_or_default()
+    fn pick_files(&mut self, token: u64, title: &str, folders: bool) {
+        self.0.pick(token, title, Pick::Open { folders });
     }
-    fn pick_save(&mut self, title: &str, name: &str) -> Option<PathBuf> {
-        save(self.0.hwnd, title, name).ok()
+    fn pick_save(&mut self, token: u64, title: &str, name: &str) {
+        self.0.pick(token, title, Pick::Save { name: name.into() });
     }
     fn announce(&mut self, text: &str, urgent: bool) {
         // SAFETY: The provider and notification strings remain live through the synchronous call.

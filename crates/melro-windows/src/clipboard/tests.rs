@@ -26,3 +26,69 @@ fn padded_top_down_24bit() {
     b.extend([1, 2, 3, 0, 4, 5, 6, 0]);
     assert_eq!(from_dib(&b).unwrap().rgba, [3, 2, 1, 255, 6, 5, 4, 255]);
 }
+
+fn utf16(value: &str) -> Vec<u8> {
+    value.encode_utf16().flat_map(u16::to_le_bytes).collect()
+}
+
+#[test]
+fn snapshot_decodes_all_formats_and_checks_limits() {
+    let text = utf16("Привет 🙂\0ignored");
+    let len = "Привет 🙂".len();
+    assert!(decode_text(&text, len - 1).is_none());
+    assert_eq!(decode_text(&text, len).as_deref(), Some("Привет 🙂"));
+    let mut files = vec![0; 20];
+    files[0] = 20;
+    files[16] = 1;
+    files.extend(utf16("C:\\一.txt\0D:\\🙂.png\0\0"));
+    let mut image = vec![0; 44];
+    image[0] = 40;
+    image[4] = 1;
+    image[8] = 1;
+    image[14] = 24;
+    image[40] = 200;
+    let content = Snapshot { text, files, image, ..Default::default() }.convert();
+    assert_eq!(content.files, [PathBuf::from("C:\\一.txt"), PathBuf::from("D:\\🙂.png")]);
+    let mut png = content.png.unwrap();
+    assert_eq!(from_dib(&dib(&png).unwrap()).unwrap().rgba, [0, 0, 200, 255]);
+    png[16..20].copy_from_slice(&8192u32.to_be_bytes());
+    png[20..24].copy_from_slice(&8192u32.to_be_bytes());
+    assert_eq!(png_dimensions(&png), Some((8192, 8192)));
+    png[23] = 1;
+    assert!(png_dimensions(&png).is_none());
+}
+
+#[test]
+fn malformed_file_list_is_rejected() {
+    let mut bytes = vec![0; 20];
+    bytes[0] = 20;
+    bytes.extend(b"abc");
+    assert!(paths(&bytes).is_none());
+    bytes.extend([0, 0]);
+    assert_eq!(paths(&bytes).unwrap(), [PathBuf::from("abc")]);
+    bytes[0] = 255;
+    assert!(paths(&bytes).is_none());
+}
+
+#[test]
+fn raw_handle_copy_is_chunked_and_checked_before_allocation() {
+    let source = vec![42u8; 16 * CHUNK];
+    let mut bytes = Vec::new();
+    let mut peak = std::time::Duration::ZERO;
+    // SAFETY: The owned global handle remains valid throughout the copy.
+    unsafe {
+        let h = global(&source).unwrap();
+        assert_eq!(copy_chunk(*h, &mut bytes, CHUNK), None);
+        assert_eq!(bytes.capacity(), 0);
+        let len = GlobalSize(*h);
+        for i in 0..len.div_ceil(CHUNK) {
+            let start = std::time::Instant::now();
+            let done = copy_chunk(*h, &mut bytes, len).unwrap();
+            peak = peak.max(start.elapsed());
+            assert_eq!(bytes.len(), len.min(CHUNK * (i + 1)));
+            assert_eq!(done, bytes.len() == len);
+        }
+    }
+    assert_eq!(&bytes[..source.len()], source);
+    eprintln!("Slowest 1 MiB clipboard copy {peak:?}");
+}

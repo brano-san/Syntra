@@ -239,7 +239,7 @@ impl<B: TextBackend> Gfx<B> {
     }
 
     pub fn cache_bytes(&self) -> usize {
-        self.shapes.now.bytes + self.shapes.old.bytes
+        self.shapes.now.bytes + self.shapes.old.bytes + self.shapes.oversized.glyphs.capacity() * size_of::<ShapedGlyph>()
     }
     pub fn set_cache_budget(&mut self, bytes: usize) {
         self.shapes.budget = bytes;
@@ -280,19 +280,29 @@ impl<B: TextBackend> Gfx<B> {
     }
 
     pub fn measure(&mut self, s: &str, style: FontStyle) -> f32 {
-        self.shape(s, style).width
+        let width = self.shape(s, style).width;
+        self.shapes.oversized = ShapedText::default();
+        width
     }
 
     pub fn caret_x(&mut self, s: &str, style: FontStyle, idx: usize) -> f32 {
         let cells = cells(s, self.shape(s, style));
+        self.shapes.oversized = ShapedText::default();
         caret(&cells, idx)
     }
 
     pub fn hit(&mut self, s: &str, style: FontStyle, x: f32) -> usize {
-        hit(&cells(s, self.shape(s, style)), x)
+        let cells = cells(s, self.shape(s, style));
+        self.shapes.oversized = ShapedText::default();
+        hit(&cells, x)
     }
 
     pub fn text(&mut self, x: f32, y: f32, s: &str, style: FontStyle, color: Color, max_w: f32) -> f32 {
+        let width = self.draw_text(x, y, s, style, color, max_w);
+        self.shapes.oversized = ShapedText::default();
+        width
+    }
+    fn draw_text(&mut self, x: f32, y: f32, s: &str, style: FontStyle, color: Color, max_w: f32) -> f32 {
         let (shapes, mut ctx) = self.split();
         let t = shape(shapes, ctx.text, s, style);
         if t.width <= max_w {
@@ -336,6 +346,7 @@ impl<B: TextBackend> Gfx<B> {
 
 fn shape<'a, B: TextBackend>(shapes: &'a mut Shapes, text: &mut B, s: &str, style: FontStyle) -> &'a ShapedText {
     let Shapes { now, old, budget, oversized, hasher } = shapes;
+    *oversized = ShapedText::default();
     let k = hasher.hash_one((s, style));
     let matches = |c: &Cached| c.style == style && &*c.text == s;
     if now.map.get(&k).is_some_and(matches) {
@@ -350,6 +361,8 @@ fn shape<'a, B: TextBackend>(shapes: &'a mut Shapes, text: &mut B, s: &str, styl
         let mut shaped = ShapedText::default();
         text.shape(s, style, &mut shaped);
         if s.len() + size_of::<Cached>() + 24 + shaped.glyphs.capacity() * size_of::<ShapedGlyph>() > *budget {
+            *now = Generation::default();
+            *old = Generation::default();
             *oversized = shaped;
             return oversized;
         }

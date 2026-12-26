@@ -30,6 +30,8 @@ fn providers_navigate_and_post_actions() -> Result<()> {
         SafeArrayDestroy(selected)?;
         let item = list.Navigate(NavigateDirection_FirstChild)?;
         let simple: IRawElementProviderSimple = item.cast()?;
+        simple.GetPatternProvider(UIA_ScrollItemPatternId)?.cast::<IScrollItemProvider>()?.ScrollIntoView()?;
+        assert_eq!(a.next_event(), Some(Event::A11yReveal(8)));
         simple.GetPatternProvider(UIA_SelectionItemPatternId)?.cast::<ISelectionItemProvider>()?.Select()?;
         assert_eq!(a.next_event(), Some(Event::A11yInvoke(8)));
         simple.GetPatternProvider(UIA_ExpandCollapsePatternId)?.cast::<IExpandCollapseProvider>()?.Expand()?;
@@ -43,6 +45,11 @@ fn providers_navigate_and_post_actions() -> Result<()> {
         assert_eq!(String::from_utf16_lossy(&value.Value()?), "abc");
         value.SetValue(w!("новое"))?;
         assert_eq!(a.next_event(), Some(Event::A11ySetValue { id: 15, value: "новое".into() }));
+        assert!(edit.cast::<IRawElementProviderSimple>()?.GetPatternProvider(UIA_ScrollItemPatternId).is_err());
+        tree.nodes[2].role = Role::ListItem;
+        a.update(tree.clone());
+        simple.GetPatternProvider(UIA_ScrollItemPatternId)?.cast::<IScrollItemProvider>()?.ScrollIntoView()?;
+        assert_eq!(a.next_event(), Some(Event::A11yReveal(8)));
         tree.nodes.pop();
         tree.focus = None;
         a.update(tree);
@@ -52,4 +59,36 @@ fn providers_navigate_and_post_actions() -> Result<()> {
         OleUninitialize();
     }
     Ok(())
+}
+
+#[test]
+fn diff_notifies_only_affected_parents_and_all_changed_properties() {
+    let r = Rect::default();
+    let mut tree = Tree { nodes: vec![Node::new(1, None, Role::Window, "Window", r), Node::new(2, Some(1), Role::List, "Chats", r)], focus: None };
+    for id in 3..1003 {
+        let mut item = Node::new(id, Some(2), Role::ListItem, "chat", r);
+        item.selected = Some(true);
+        tree.nodes.push(item);
+    }
+    let old = View::new(tree.clone());
+    changes(&old, &View::new(tree.clone()), |_, _| panic!("unchanged"));
+    tree.nodes.swap(70, 80);
+    let n = &mut tree.nodes[2];
+    n.name = "updated".into();
+    n.selected = Some(false);
+    n.enabled = false;
+    n.bounds.w = 20.;
+    let mut properties = Vec::new();
+    let mut parents = Vec::new();
+    changes(&old, &View::new(tree), |id, change| match change {
+        Change::Structure => parents.push(id),
+        Change::Property(key, _, _) => properties.push((id, key)),
+        Change::Bounds(..) => properties.push((id, UIA_BoundingRectanglePropertyId)),
+        Change::Event(_) => panic!("unexpected automation event"),
+    });
+    assert_eq!(parents, [2]);
+    assert_eq!(properties.len(), 4);
+    for key in [UIA_NamePropertyId, UIA_SelectionItemIsSelectedPropertyId, UIA_IsEnabledPropertyId, UIA_BoundingRectanglePropertyId] {
+        assert!(properties.contains(&(3, key)));
+    }
 }

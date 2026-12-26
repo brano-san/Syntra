@@ -3,29 +3,21 @@ use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND};
 use windows::Win32::System::{
     DataExchange::*,
     Memory::*,
-    Ole::{CF_DIB, CF_DIBV5, CF_UNICODETEXT},
+    Ole::{CF_HDROP, CF_DIB, CF_DIBV5, CF_UNICODETEXT},
 };
-use melro_gfx::shell::ClipboardImage;
+use melro_gfx::input::ClipboardContent;
+use std::{ffi::OsString, os::windows::ffi::OsStringExt, path::PathBuf};
 use crate::Rgba;
 const INFO_HEADER: u32 = 40;
 const BI_RGB: u32 = 0;
 const BI_BITFIELDS: u32 = 3;
-const LIMIT: usize = 128 << 20;
-pub(crate) unsafe fn global_bytes(h: HGLOBAL) -> Option<Vec<u8>> {
-    if GlobalSize(h) > LIMIT {
-        return None;
-    }
-    let p = GlobalLock(h) as *const u8;
-    if p.is_null() {
-        return None;
-    }
-    let bytes = std::slice::from_raw_parts(p, GlobalSize(h)).to_vec();
-    let _ = GlobalUnlock(h);
-    Some(bytes)
-}
+const TEXT_LIMIT: usize = 64 << 20;
+const PIXEL_LIMIT: usize = 64 << 20;
+const IMAGE_LIMIT: usize = PIXEL_LIMIT * 4 + (1 << 20);
+const CHUNK: usize = 1 << 20;
 
-pub(crate) unsafe fn global(bytes: &[u8]) -> Option<Owned<HGLOBAL>> {
-    let h = Owned::new(GlobalAlloc(GMEM_MOVEABLE, bytes.len()).ok()?);
+unsafe fn global(bytes: &[u8]) -> Option<Owned<HGLOBAL>> {
+    let h = Owned::new(GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes.len()).ok()?);
     let p = GlobalLock(*h) as *mut u8;
     if p.is_null() {
         return None;
@@ -40,7 +32,7 @@ unsafe fn put(format: u32, bytes: &[u8]) -> bool {
     put_global(format, h)
 }
 
-pub(crate) unsafe fn put_global(format: u32, h: Owned<HGLOBAL>) -> bool {
+unsafe fn put_global(format: u32, h: Owned<HGLOBAL>) -> bool {
     if SetClipboardData(format, Some(HANDLE(h.0))).is_err() {
         return false;
     }
@@ -63,7 +55,7 @@ pub(crate) fn from_dib(b: &[u8]) -> Option<Rgba> {
     let masks = if compression == BI_BITFIELDS && header == INFO_HEADER as usize { 12 } else { 0 };
     let (w, h) = (width as usize, height.unsigned_abs() as usize);
     let stride = w.checked_mul(bits as usize / 8)?.div_ceil(4).checked_mul(4)?;
-    if w.checked_mul(h)? > LIMIT / 4 {
+    if w.checked_mul(h)? > PIXEL_LIMIT {
         return None;
     }
     let pixels = b.get(header.checked_add(masks)?..)?.get(..stride.checked_mul(h)?)?;
@@ -88,10 +80,41 @@ impl Open {
         }
         Some(Self)
     }
-    fn read(&self, format: u32) -> Option<Vec<u8>> {
-        // SAFETY: The clipboard is held open while copying the returned global memory.
-        unsafe { global_bytes(HGLOBAL(GetClipboardData(format).ok()?.0)) }
+    fn dib_format(&self) -> u32 {
+        let mut format = 0;
+        for _ in 0..256 {
+            // SAFETY: The guard holds the clipboard open throughout enumeration.
+            format = unsafe { EnumClipboardFormats(format) };
+            if format == 0 {
+                break;
+            }
+            if format == CF_DIB.0 as u32 || format == CF_DIBV5.0 as u32 {
+                return format;
+            }
+        }
+        CF_DIB.0 as u32
     }
+
+    fn copy(&self, format: u32, bytes: &mut Vec<u8>, limit: usize) -> Option<bool> {
+        // SAFETY: The requested formats all use HGLOBAL, owned by the clipboard while open.
+        unsafe { copy_chunk(HGLOBAL(GetClipboardData(format).ok()?.0), bytes, limit) }
+    }
+}
+
+unsafe fn copy_chunk(h: HGLOBAL, bytes: &mut Vec<u8>, limit: usize) -> Option<bool> {
+    let len = GlobalSize(h);
+    if len == 0 || len > limit || bytes.len() > len {
+        return None;
+    }
+    bytes.try_reserve_exact(len - bytes.len()).ok()?;
+    let p = GlobalLock(h) as *const u8;
+    if p.is_null() {
+        return None;
+    }
+    let count = (len - bytes.len()).min(CHUNK);
+    bytes.extend_from_slice(std::slice::from_raw_parts(p.add(bytes.len()), count));
+    let _ = GlobalUnlock(h);
+    Some(bytes.len() == len)
 }
 
 impl Drop for Open {
@@ -103,10 +126,120 @@ impl Drop for Open {
     }
 }
 
-pub fn text(hwnd: HWND) -> Option<String> {
-    let bytes = Open::new(hwnd)?.read(CF_UNICODETEXT.0 as u32)?;
+#[derive(Default, Clone, Copy)]
+enum Part {
+    #[default]
+    Text,
+    Files,
+    Png,
+    Dib(u32),
+}
+
+#[derive(Default)]
+pub(crate) struct Snapshot {
+    sequence: Option<u32>,
+    part: Part,
+    text: Vec<u8>,
+    files: Vec<u8>,
+    image: Vec<u8>,
+}
+
+impl Snapshot {
+    pub fn step(&mut self, hwnd: HWND) -> Option<bool> {
+        let guard = Open::new(hwnd)?;
+        // SAFETY: The sequence is queried while holding the clipboard open.
+        let sequence = unsafe { GetClipboardSequenceNumber() };
+        if self.sequence.is_some_and(|s| s != sequence) {
+            return None;
+        }
+        let (format, bytes, limit) = match self.part {
+            Part::Text => (CF_UNICODETEXT.0 as u32, &mut self.text, TEXT_LIMIT * 2 + 16),
+            Part::Files => (CF_HDROP.0 as u32, &mut self.files, (2 << 20) + 64),
+            Part::Png => (png_format(), &mut self.image, IMAGE_LIMIT),
+            Part::Dib(format) => (format, &mut self.image, IMAGE_LIMIT),
+        };
+        let copied = guard.copy(format, bytes, limit);
+        // SAFETY: A delayed renderer may have populated the clipboard in GetClipboardData.
+        self.sequence = Some(unsafe { GetClipboardSequenceNumber() });
+        match copied {
+            Some(false) => return Some(false),
+            None => bytes.clear(),
+            Some(true) => {}
+        }
+        self.part = match self.part {
+            Part::Text => Part::Files,
+            Part::Files => Part::Png,
+            Part::Png if png_dimensions(bytes).is_some() => return Some(true),
+            Part::Png => {
+                self.image = Vec::new();
+                Part::Dib(guard.dib_format())
+            }
+            Part::Dib(_) => return Some(true),
+        };
+        Some(false)
+    }
+
+    pub fn convert(self) -> ClipboardContent {
+        let text = decode_text(&self.text, TEXT_LIMIT);
+        let files = paths(&self.files).unwrap_or_default();
+        let png = if matches!(self.part, Part::Png) { Some(self.image) } else { encode_dib(&self.image) };
+        ClipboardContent { text, files, png }
+    }
+}
+
+fn decode_text(bytes: &[u8], limit: usize) -> Option<String> {
+    if bytes.len() < 2 {
+        return None;
+    }
     let units = bytes.as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b)).take_while(|&v| v != 0);
-    Some(char::decode_utf16(units).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)).collect())
+    let mut out = String::with_capacity((bytes.len() / 2).min(limit));
+    for unit in char::decode_utf16(units) {
+        let ch = unit.unwrap_or(char::REPLACEMENT_CHARACTER);
+        if out.len() + ch.len_utf8() > limit {
+            return None;
+        }
+        out.push(ch);
+    }
+    Some(out)
+}
+
+fn paths(bytes: &[u8]) -> Option<Vec<PathBuf>> {
+    use windows::Win32::Globalization::{MultiByteToWideChar, CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS};
+    let offset = u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?) as usize;
+    if offset < 20 {
+        return None;
+    }
+    let wide = bytes.get(16..20)?.iter().any(|&b| b != 0);
+    let data = bytes.get(offset..)?;
+    let units: Vec<u16> = if wide {
+        data.as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b)).collect()
+    } else {
+        let mut buf = vec![0; data.len()];
+        // SAFETY: The input and destination lengths fit i32 and are supplied by distinct bounded slices.
+        let count = unsafe { MultiByteToWideChar(CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0), data, Some(&mut buf)) };
+        buf.truncate(count as usize);
+        buf
+    };
+    let mut out = Vec::new();
+    for path in units.split(|&v| v == 0) {
+        if path.is_empty() {
+            return Some(out);
+        }
+        if out.len() >= 4096 || path.len() > 32767 {
+            return None;
+        }
+        out.push(OsString::from_wide(path).into());
+    }
+    None
+}
+
+fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR") {
+        return None;
+    }
+    let w = u32::from_be_bytes(bytes.get(16..20)?.try_into().ok()?);
+    let h = u32::from_be_bytes(bytes.get(20..24)?.try_into().ok()?);
+    (w > 0 && h > 0 && w.checked_mul(h)? as usize <= PIXEL_LIMIT).then_some((w, h))
 }
 
 pub fn set_text(hwnd: HWND, s: &str) -> bool {
@@ -123,30 +256,25 @@ fn png_format() -> u32 {
     unsafe { RegisterClipboardFormatW(w!("PNG")) }
 }
 
-pub fn image(hwnd: HWND) -> Option<ClipboardImage> {
-    let guard = Open::new(hwnd)?;
-    let format = png_format();
-    if let Some(png) = guard.read(format).filter(|b| b.starts_with(b"\x89PNG\r\n\x1a\n")) {
-        return Some(ClipboardImage { png });
-    }
-    let im = [CF_DIBV5, CF_DIB].into_iter().find_map(|f| from_dib(&guard.read(f.0 as u32)?))?;
-    drop(guard);
+fn encode_dib(bytes: &[u8]) -> Option<Vec<u8>> {
+    let im = from_dib(bytes)?;
     let mut png = Vec::new();
     let mut encoder = png::Encoder::new(&mut png, im.width, im.height);
     encoder.set_color(png::ColorType::Rgba);
     let mut writer = encoder.write_header().ok()?;
     writer.write_image_data(&im.rgba).ok()?;
     writer.finish().ok()?;
-    Some(ClipboardImage { png })
+    Some(png)
 }
 
 fn dib(bytes: &[u8]) -> Option<Vec<u8>> {
+    png_dimensions(bytes)?;
     let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
     decoder.set_transformations(png::Transformations::normalize_to_color8());
     let mut reader = decoder.read_info().ok()?;
     let (w, h) = (reader.info().width, reader.info().height);
     let n = w.checked_mul(h)?.checked_mul(4)?;
-    if n as usize > LIMIT {
+    if n as usize > PIXEL_LIMIT * 4 {
         return None;
     }
     let mut buf = vec![0; reader.output_buffer_size()?];
