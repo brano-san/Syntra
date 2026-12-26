@@ -165,7 +165,16 @@ impl Store {
     }
     fn write(&self, batches: Vec<Batch>, draft: Option<u64>, ack: Ack) -> Result<Ticket<()>> {
         let bytes = batches.iter().map(|b| b.weight() + size_of::<Batch>()).sum::<usize>();
-        self.bytes.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n == 0 || n.saturating_add(bytes) <= WRITE_BUDGET).then_some(n.saturating_add(bytes))).map_err(|_| Error::Busy)?;
+        let mut held = self.bytes.load(Ordering::Acquire);
+        loop {
+            if held != 0 && held.saturating_add(bytes) > WRITE_BUDGET {
+                return Err(Error::Busy);
+            }
+            match self.bytes.compare_exchange_weak(held, held.saturating_add(bytes), Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => break,
+                Err(actual) => held = actual,
+            }
+        }
         let (done, t) = reply();
         if let Err(e) = self.send(Command::Write(Write { batches, bytes, ack, done, draft, rejected: None })) {
             self.bytes.fetch_sub(bytes, Ordering::AcqRel);

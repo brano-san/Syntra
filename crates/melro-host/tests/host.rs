@@ -11,8 +11,8 @@ use std::fs;
 const WAIT: Duration = Duration::from_secs(10);
 
 fn child_path() -> PathBuf {
-    let dir = std::env::current_exe().unwrap();
-    dir.parent().unwrap().parent().unwrap().join("examples").join(format!("child{}", std::env::consts::EXE_SUFFIX))
+    let helper = PathBuf::from(env!("CARGO_BIN_EXE_melro-hostd"));
+    helper.parent().unwrap().join("examples").join(format!("child{}", std::env::consts::EXE_SUFFIX))
 }
 
 fn launch(args: &[&str]) -> Launch {

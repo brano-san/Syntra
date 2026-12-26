@@ -16,7 +16,10 @@ impl Window {
         Self { remaining: AtomicU32::new(limit), limit, wake, ready }
     }
     fn add(&self, n: u32) {
-        let _ = self.remaining.fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| Some(v.saturating_add(n).min(self.limit)));
+        let mut seen = self.remaining.load(Ordering::Acquire);
+        while let Err(actual) = self.remaining.compare_exchange_weak(seen, seen.saturating_add(n).min(self.limit), Ordering::AcqRel, Ordering::Acquire) {
+            seen = actual;
+        }
         let _ = self.wake.try_send(());
     }
 }

@@ -696,9 +696,13 @@ name = "melro-host"
 version = "0.1.0"
 dependencies = [
  "crossbeam-channel",
+ "libc",
  "melro-core",
+ "memchr",
  "postcard",
  "serde",
+ "serde_json",
+ "windows",
 ]
 
 [[package]]
