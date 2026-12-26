@@ -53,6 +53,10 @@ pub(super) struct Transitions {
     toggle: bool,
     drawer: bool,
     side: Tween,
+    preview: Option<Rect>,
+    previous: Option<(Rect, f32)>,
+    fade: Tween,
+    inset: Tween,
     working: Option<Tween>,
     projects: HashMap<ProjectId, Tween>,
     popup: Option<(u64, Instant)>,
@@ -60,6 +64,50 @@ pub(super) struct Transitions {
 }
 
 impl Transitions {
+    pub(super) fn preview<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, target: Option<Rect>) {
+        if let Some(r) = target {
+            if self.preview != target {
+                self.previous = self.preview.map(|rect| (rect, self.fade.shown));
+                self.inset = Tween::at(0.);
+                self.preview = Some(r);
+            }
+        }
+        let Some(r) = self.preview else { return };
+        self.fade.step(ui, if target.is_some() { 1. } else { 0. }, 130, true);
+        self.inset.step(ui, 1., 130, true);
+        if self.fade.shown == 0. && target.is_none() {
+            self.preview = None;
+            return;
+        }
+        let k = ui.scale;
+        let mut blend = 1.;
+        if let Some((old, alpha)) = self.previous {
+            blend = self.inset.shown;
+            if blend >= 1. {
+                self.previous = None;
+            } else {
+                let first = ui.gfx.dl.instances.len();
+                if old.w <= 3. * k {
+                    ui.gfx.dl.rect(old, ui.palette.accent)
+                } else {
+                    ui.gfx.dl.rect(old, ui.palette.drop);
+                    ui.gfx.dl.outline(old, ui.palette.accent, 0., k);
+                }
+                ui.gfx.dl.fade(first, alpha * (1. - blend));
+            }
+        }
+        let first = ui.gfx.dl.instances.len();
+        if r.w <= 3. * k {
+            ui.gfx.dl.rect(r, ui.palette.accent)
+        } else {
+            let pad = (1. - self.inset.shown.min(self.fade.shown)) * 5. * k;
+            let area = r.inset(pad, pad);
+            ui.gfx.dl.rect(area, ui.palette.drop);
+            ui.gfx.dl.outline(area, ui.palette.accent, 0., k);
+        }
+        ui.gfx.dl.fade(first, self.fade.shown * blend);
+    }
+
     pub(super) fn toggle_sidebar(&mut self) {
         self.toggle = true;
     }
@@ -153,11 +201,37 @@ pub(super) fn document_event(event: &Event, shift: f32) -> Option<Event> {
 
 #[derive(Default)]
 pub(super) struct Feedback {
+    thumbs: Vec<Rect>,
+    scroll: Option<(Rect, Option<u64>, f32)>,
     hovers: Vec<(Rect, Tween, bool)>,
 }
 impl Feedback {
     pub(super) fn begin(&mut self) {
+        self.thumbs.clear();
+        self.scroll = None;
         self.hovers.retain_mut(|(_, tween, seen)| std::mem::take(seen) && (tween.target > 0. || tween.shown > 0.));
+    }
+
+    pub(super) fn crossed(&self, from: (f32, f32), to: (f32, f32)) -> bool {
+        self.thumbs.iter().any(|r| r.contains(from.0, from.1) != r.contains(to.0, to.1))
+    }
+    pub(super) fn grab(&self, x: f32, y: f32, owner: Option<u64>) -> Option<f32> {
+        self.scroll.filter(|(r, id, _)| *id == owner && r.contains(x, y)).map(|(_, _, ratio)| ratio)
+    }
+    pub(super) fn scroll_thumb<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, thumb: Rect, view: f32, max: f32, owner: Option<u64>) {
+        self.thumb(ui, thumb);
+        if view > thumb.h && max > 0. {
+            self.scroll = Some((thumb.inset(-3. * ui.scale, 0.), owner, max / (view - thumb.h)));
+        }
+    }
+    pub(super) fn thumb<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, r: Rect) {
+        let k = ui.scale;
+        let zone = if r.w > r.h { r.inset(0., -3. * k) } else { r.inset(-3. * k, 0.) };
+        self.thumbs.push(zone);
+        let hot = ui.hovered(zone);
+        if let Some(alpha) = self.hover(ui, zone, hot) {
+            ui.gfx.dl.round_rect(r, ui.palette.secondary.alpha((alpha.0 >> 24) as u8), 2. * k);
+        }
     }
 
     pub(super) fn hover<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, r: Rect, hot: bool) -> Option<Color> {

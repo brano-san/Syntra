@@ -73,7 +73,9 @@ impl App {
         ui.gfx.dl.confine(start, view);
         sf.clip(None);
         if total > view.h + 0.5 {
-            ui.gfx.dl.round_rect(Rect::new(view.right() + 5. * k, view.y + view.h * pop.scroll / total, 3. * k, view.h * view.h / total), p.track, 2. * k);
+            let thumb_bounds = Rect::new(view.right() + 5. * k, view.y + view.h * pop.scroll / total, 3. * k, view.h * view.h / total);
+            ui.gfx.dl.round_rect(thumb_bounds, p.track, 2. * k);
+            sf.feedback.thumb(ui, thumb_bounds);
         }
         let y = r.bottom() - footer - 16. * k;
         ui.gfx.dl.rect(Rect::new(left, y - 12. * k, width, k), p.border);

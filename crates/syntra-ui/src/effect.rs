@@ -16,6 +16,8 @@ use crate::model::{Draft, HostStatus, Leaf, Project, ProviderSetup, SessionEdit,
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
+    SideAsk { session: SessionId, parent: ConnectionId, request: u64, prompt: Arc<str>, profile: syntra_core::quota::QuotaProfile },
+    SideCancel { session: SessionId, request: u64 },
     BrowseImport { request: u64, provider: ProviderKind, target: Target },
     ImportOne { request: u64, entry: Arc<syntra_core::history::Preview>, project: ProjectId, workspace: syntra_core::records::Workspace },
     CancelImport { request: u64 },
@@ -31,7 +33,7 @@ pub enum Effect {
     ReleaseSession { session: SessionId },
     ConnectTarget { target: Target },
     RefreshSetup { target: Target },
-    RefreshQuota { provider: ProviderKind, target: Target, request: u64 },
+    RefreshQuota { provider: ProviderKind, target: Target, profile: syntra_core::quota::QuotaProfile, request: u64 },
     LoadIndex { session: SessionId, stream: Scope },
     LoadBlocks { session: SessionId, stream: Scope, blocks: Range<u32> },
     LoadLeaf { session: SessionId, stream: Scope, block: BlockId, leaf: Leaf, from: u64, limit: u32 },
@@ -85,6 +87,7 @@ pub enum OpenAction {
 
 #[derive(Clone, Debug)]
 pub enum Update {
+    SideReply { session: SessionId, request: u64, text: String, done: bool, failed: bool },
     ImportListing { request: u64, listing: syntra_core::history::Listing },
     ImportFailed { request: u64, message: String },
     Imported { request: u64, session: Option<Box<StoredSession>>, warnings: u32 },
@@ -98,6 +101,7 @@ pub enum Update {
     Session(Batch),
     ProviderCommands { session: SessionId, connection: ConnectionId, names: Vec<String> },
     SessionMeta(SessionMeta),
+    SettingsSaved { session: SessionId, settled: Option<ProviderSettings>, success: bool },
     Index { session: SessionId, stream: Scope, through: u64, metas: Vec<BlockMeta> },
     Blocks { session: SessionId, stream: Scope, requested: Range<u32>, blocks: Vec<Arc<Block>> },
     Leaf { session: SessionId, stream: Scope, block: BlockId, leaf: Leaf, revision: u32, from: u64, text: Arc<str>, total: u64 },
@@ -113,6 +117,8 @@ pub enum Update {
     Targets(Vec<Target>),
     Setup { provider: ProviderKind, target: Target, setup: ProviderSetup },
     Quota(QuotaCache),
+    QuotaPolling { scope: syntra_core::quota::QuotaScope, request: u64 },
+    QuotaCooldown { scope: syntra_core::quota::QuotaScope, until: std::time::Instant },
     QuotaChecked { request: u64, success: bool },
     GalleryIndex { request: u64, entries: Option<Vec<ImageLocation>> },
     GalleryPage { request: u64, pictures: Vec<GalleryImage> },

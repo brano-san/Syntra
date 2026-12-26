@@ -30,7 +30,7 @@ fn geometry<'a, B: TextBackend>(ui: &mut Ui<'_, B>, item: &'a Item, width: f32, 
     };
     let stack = width < 420. * k * large && control > 90.;
     let control = (control * k * large).min(width * if stack { 0.94 } else { 0.45 }).round();
-    let w = (width - 32. * k - if !stack && control > 0. { control + 18. * k } else { 0. }).max(40. * k);
+    let w = (width - 32. * k - if item.name == "Syntra" { 52. * k } else { 0. } - if !stack && control > 0. { control + 18. * k } else { 0. }).max(40. * k);
     let name = wrap(ui, if matches!(item.action, A::Connect(_) | A::Check(_)) { item.value.as_deref().unwrap_or_default() } else { &item.name }, w, Style::Control);
     let hint = wrap(ui, &item.detail, w, Style::Caption);
     let content = ui.line_height(Style::Control) * name.len() as f32 + ui.line_height(Style::Caption) * hint.len() as f32;
@@ -145,7 +145,9 @@ impl App {
         if total > view.h {
             let thumb = (view.h * view.h / total).max(20. * k).min(view.h);
             let top = (view.h - thumb) * pop.scroll / (total - view.h);
-            ui.gfx.dl.round_rect(Rect::new(view.right() + 5. * k, view.y + top, 4. * k, thumb), p.outline, 2. * k);
+            let thumb_bounds = Rect::new(view.right() + 5. * k, view.y + top, 4. * k, thumb);
+            ui.gfx.dl.round_rect(thumb_bounds, p.outline, 2. * k);
+            sf.feedback.scroll_thumb(ui, thumb_bounds, view.h, total - view.h, Some(pop.field));
         }
         if let Some((kind, selected)) = self.preferences.menu {
             if let Some(a) = menu_anchor {
@@ -229,7 +231,12 @@ fn draw_card<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface, row: Rect, ca
     }
     let enabled = item.action != A::Disabled;
     let hovered = enabled && ui.hovered(row);
-    let at = row.inset(16. * k, 0.);
+    let mut at = row.inset(16. * k, 0.);
+    let brand = item.name == "Syntra" && !enabled;
+    if brand {
+        at.x += 52. * k;
+        at.w -= 52. * k;
+    }
     let height = 32. * k * ui.text_scale.max(1.);
     let mut button = if card.stack { Rect::new(at.x, row.bottom() - 10. * k - height, at.w, height) } else { Rect::new(at.right() - card.control, row.y + (row.h - height) / 2., card.control, height) };
     let width = if card.stack || card.control == 0. { at.w } else { button.x - at.x - 18. * k };
@@ -243,6 +250,9 @@ fn draw_card<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface, row: Rect, ca
     }
     if active && enabled {
         ui.gfx.dl.outline(row, p.outline, 7. * k, k);
+    }
+    if brand {
+        crate::app::paint::brand(ui, Rect::new(row.x + 16. * k, row.y + (row.h - 40. * k) / 2., 40. * k, 40. * k));
     }
     for label in &card.name {
         ui.label(Rect::new(at.x, y, width, heading), label, Style::Control, p.text);

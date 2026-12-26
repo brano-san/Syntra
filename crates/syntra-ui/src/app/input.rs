@@ -64,7 +64,7 @@ impl App {
             self.error(self.lang().t(status));
             return;
         }
-        if let Some(chat) = self.chats.get_mut(&id) {
+        if let Some(chat) = self.chats.get_mut(&id).filter(|c| c.scope == Scope::Foreground) {
             if chat.attaching >= 64 {
                 self.error(self.lang().t(L::TooMany));
                 return;
@@ -98,20 +98,31 @@ impl App {
             return p.editable().then_some(Field::Dialog(p.field));
         }
         if self.focus == Region::Composer && self.focused.as_ref().is_none_or(|a| matches!(a, Action::Field(_))) {
-            return self.current().map(Field::Composer);
+            if let Some(Action::Field(Field::Side(id))) = self.focused {
+                if self.current() == Some(id) && self.sides.get(&id).is_some_and(|s| s.visible) {
+                    return Some(Field::Side(id));
+                }
+            }
+            return self.current().filter(|id| self.chats[id].scope == Scope::Foreground).map(Field::Composer);
         }
         None
     }
     fn editor(&mut self, f: Field) -> Option<&mut Editor> {
         match f {
-            Field::Composer(id) => self.chats.get_mut(&id).map(|c| &mut c.editor),
+            Field::Side(id) => self.sides.get_mut(&id).filter(|s| s.visible).map(|s| &mut s.editor),
+            Field::Composer(id) => self.chats.get_mut(&id).filter(|c| c.scope == Scope::Foreground).map(|c| &mut c.editor),
             Field::Dialog(id) => self.popup.as_mut().filter(|p| p.field == id).map(|p| &mut p.editor),
         }
     }
     pub(super) fn focus_field(&mut self, f: Field) {
-        if let Field::Composer(id) = f {
+        if let Field::Side(id) = f {
             self.focus_session(id);
             self.focus = Region::Composer;
+            self.focused = Some(Action::Field(f));
+        }
+        if let Field::Composer(id) = f {
+            self.focus_session(id);
+            self.focus = if self.chats.get(&id).is_some_and(|c| c.scope == Scope::Foreground) { Region::Composer } else { Region::Document };
             self.focused = None
         }
     }
@@ -261,6 +272,34 @@ impl App {
             Char(c) => Char(c.to_ascii_lowercase()),
             _ => k,
         };
+        if self.popup.is_none() && self.shortcut_keys(k, m) == Some((Char('b'), Mods::CTRL_SHIFT)) {
+            if let Some(id) = self.current().filter(|_| !repeat) {
+                self.open_side(id, "");
+            }
+            return;
+        }
+        if let Some(Field::Side(id)) = self.field() {
+            if k == Escape {
+                self.side_action(id, side::Op::Close);
+                return;
+            }
+            if k == Enter {
+                if m.shift {
+                    self.insert(Field::Side(id), "\n", false)
+                } else if !repeat {
+                    self.side_action(id, side::Op::Send)
+                }
+                return;
+            }
+            if k != Tab {
+                if m.ctrl && k == Char('c') && self.sides[&id].editor.selection().is_empty() {
+                    self.side_event(id, &Event::Key { key: k, mods: m, pressed: true, repeat }, cx)
+                } else {
+                    self.edit_key(Field::Side(id), k, m, cx)
+                }
+                return;
+            }
+        }
         if self.settings_key(k, m, repeat) {
             return;
         }
@@ -272,6 +311,9 @@ impl App {
             }
             if self.popup.as_ref().is_some_and(|p| p.kind == Panel::Import) {
                 self.close_import();
+            }
+            if self.tuning_back() {
+                return;
             }
             if self.popup.take().is_some() {
                 return;
@@ -297,6 +339,9 @@ impl App {
         }
         if matches!(k, Enter | Up | Down | Tab | PageDown | PageUp) && self.popup.as_ref().is_some_and(Popup::editable) {
             self.refresh_choices()
+        }
+        if self.tuning_key(k) {
+            return;
         }
         if let Some(p) = self.popup.as_mut() {
             if let Panel::Transcript(id, scope, _) = &p.kind {
@@ -336,7 +381,7 @@ impl App {
                 };
                 return;
             }
-            if let Panel::Select(id, Selector::Model | Selector::Effort) = p.kind {
+            if let Panel::Select(id, Selector::Model) = p.kind {
                 if matches!(k, Left | Right) {
                     let choice = if k == Left { self.settings.enabled_providers().next() } else { self.settings.enabled_providers().last() };
                     if let Some(provider) = choice {
@@ -547,6 +592,9 @@ impl App {
         if matches!(self.capture, Some(Capture::Slider(..))) {
             self.save_settings()
         }
+        if let Some(Capture::SideDoc(id)) = self.capture {
+            self.side_event(id, &Event::CaptureLost, cx);
+        }
         if let Some(Capture::Doc(id)) = self.capture.take() {
             self.doc_event(id, &Event::CaptureLost, cx);
         }
@@ -576,6 +624,7 @@ impl App {
             }
         });
         if response.clipboard.is_some() || response.pending.is_some() {
+            self.copy_source = hit.map(|(key, _)| (id, c.scope.clone(), key));
             self.copy_anchor = hit.map(|(_, rect)| rect);
         }
         if response.redraw {
@@ -621,6 +670,13 @@ impl App {
         self.pointer = Some((x, y));
         self.links.clear();
         self.copied = None;
+        let owner = self.popup.as_ref().map(|p| p.field);
+        if let Some(ratio) = self.surface.feedback.grab(x, y, owner).filter(|_| button == MouseButton::Left) {
+            let offset = self.popup.as_ref().map_or(self.side_scroll, |p| p.scroll);
+            self.capture = Some(Capture::Scroll { owner, start: y, offset, ratio });
+            cx.capture_pointer(true);
+            return;
+        }
         if matches!(button, MouseButton::Back | MouseButton::Forward) {
             self.run(Action::Back(button == MouseButton::Back), Rect::default(), cx);
             return;
@@ -647,6 +703,13 @@ impl App {
             }
         }
         if clicks == 2 && button == MouseButton::Left && self.popup.is_none() {
+            if let Action::Divider(i, _) = a {
+                let k = self.scale;
+                if self.solved.dividers.get(i).is_some_and(|d| self.layout.equalize(d, self.space, MinSize { w: MIN.w * k, h: MIN.h * k }, k).is_ok()) {
+                    self.save_layout();
+                }
+                return;
+            }
             if let Action::Focus(id) = a {
                 if self.rails.get(&id).is_some_and(|rail| rect(rail.strip).contains(x, y)) {
                     self.run(Action::New(id), r, cx);
@@ -685,11 +748,20 @@ impl App {
                 tab.press(Point { x, y });
                 self.capture = Some(Capture::Drag(Drag { tab, origin: a, moving: false, dest: None, unavailable: false, last_frame: None }))
             }
+            Action::Pick(id, Choice::Effort(_)) => {
+                self.tuning_action(&a);
+                self.capture = Some(Capture::Effort(id));
+            }
             Action::Setting(Setting::Slider(kind)) => {
                 self.adjust_slider(kind, r, x);
                 self.capture = Some(Capture::Slider(kind, r))
             }
-            Action::Resize => self.capture = Some(Capture::Resize),
+            Action::Side(id, side::Op::Resize) => self.capture = Some(Capture::SideResize(id)),
+            Action::Side(id, side::Op::Body) => {
+                self.focus_field(Field::Side(id));
+                self.side_event(id, e, cx);
+            }
+            Action::Resize => self.capture = Some(Capture::Resize { width: self.transitions.side_width() / self.scale, open: self.settings.sidebar_open }),
             Action::Divider(i, _) => self.capture = self.solved.dividers.get(i).cloned().map(Capture::Divider),
             Action::Field(f) => {
                 if self.popup.as_ref().is_some_and(|p| p.kind == Panel::Settings) {
@@ -741,6 +813,27 @@ impl App {
         let (ox, oy) = self.pointer.replace((x, y)).unwrap_or((x, y));
         let p = Point { x, y };
         match &mut self.capture {
+            Some(Capture::Scroll { owner, start, offset, ratio }) => {
+                let value = (*offset + (y - *start) * *ratio).max(0.);
+                if let Some(field) = owner {
+                    if let Some(p) = self.popup.as_mut().filter(|p| p.field == *field) {
+                        p.scroll = value;
+                        p.reveal = false;
+                        p.follow_check = false;
+                    }
+                } else {
+                    self.side_scroll = value.min(self.side_max)
+                }
+            }
+            Some(Capture::SideResize(id)) => {
+                if let Some(t) = self.sides.get_mut(id) {
+                    t.resize(x, y, self.scale)
+                }
+            }
+            Some(Capture::SideDoc(id)) => {
+                let id = *id;
+                self.side_event(id, e, cx);
+            }
             Some(Capture::Drag(d)) => {
                 d.moving = d.tab.moved(p, cx.drag_threshold());
                 if !d.moving {
@@ -749,11 +842,18 @@ impl App {
                 self.drag_target(p);
                 cx.set_cursor(if matches!(&self.capture,Some(Capture::Drag(d)) if d.unavailable) { CursorIcon::NotAllowed } else { CursorIcon::Grabbing })
             }
+            Some(Capture::Effort(id)) => {
+                let id = *id;
+                self.drag_effort(id, x);
+            }
             Some(Capture::Slider(kind, r)) => {
                 let (kind, r) = (*kind, *r);
                 self.adjust_slider(kind, r, x)
             }
-            Some(Capture::Resize) => self.settings.sidebar_width = (x / self.scale).clamp(220., 420.),
+            Some(Capture::Resize { width, open }) => {
+                *width = (x / self.scale).clamp(0., 420.);
+                *open = *width >= if *open { 112. } else { 164. };
+            }
             Some(Capture::Divider(d)) => {
                 let delta = if d.axis == Axis::Horizontal { x - ox } else { y - oy };
                 let _ = self.layout.resize_divider(&d.path, d.index, delta, self.space, MinSize { w: MIN.w * self.scale, h: MIN.h * self.scale }, self.scale);
@@ -780,7 +880,7 @@ impl App {
                 let doc_changed = if let Some(Action::Doc(id)) = a { self.doc_event(id, e, cx) } else { false };
                 let hover_id = self.surface.hits.at(x, y).map(|h| self.surface.actions[h.action].0);
                 if hover_id == self.hover_id && a == self.hover {
-                    return doc_changed;
+                    return doc_changed || self.surface.feedback.crossed((ox, oy), (x, y));
                 }
                 if let Some(Action::Doc(id)) = self.hover {
                     self.doc_event(id, &Event::MouseLeave, cx);
@@ -797,7 +897,9 @@ impl App {
         if matches!(&self.capture,Some(Capture::Drag(d)) if d.moving) {
             self.drag_target(Point { x, y });
         }
+        self.pointer = self.size.contains(x, y).then_some((x, y));
         match self.capture.take() {
+            Some(Capture::SideDoc(id)) => self.side_event(id, e, cx),
             Some(Capture::Drag(mut d)) => {
                 let old = self.active();
                 if d.moving {
@@ -812,7 +914,17 @@ impl App {
                     self.run(d.origin, Rect::default(), cx)
                 }
             }
-            Some(Capture::Resize | Capture::Slider(..)) => self.save_settings(),
+            Some(Capture::Resize { width, open }) => {
+                self.transitions.toggle_sidebar();
+                if open && (width >= 220. || self.settings.sidebar_open) {
+                    self.settings.sidebar_width = width.max(220.);
+                }
+                self.settings.sidebar_open = open;
+                self.drawer = open;
+                self.save_settings()
+            }
+            Some(Capture::Effort(id)) => self.drag_effort(id, x),
+            Some(Capture::Slider(..)) => self.save_settings(),
             Some(Capture::Divider(_)) => self.save_layout(),
             Some(Capture::Doc(id)) => {
                 self.doc_event(id, e, cx);
@@ -850,7 +962,7 @@ impl App {
                     self.doc_event(id, &Event::MouseLeave, cx);
                 }
                 self.hover_id = None;
-                redraw = self.hover.take().is_some()
+                self.hover = None;
             }
             Event::Wheel { x, y, dx, dy, precise, .. } => {
                 self.copied = None;
@@ -862,7 +974,9 @@ impl App {
                     return;
                 }
                 let by = -(if dy != 0. { dy } else { dx }) * if precise { 1. } else { 34. * self.scale };
-                if self.settings_wheel(by) || self.suggestion_wheel(x, y, by) {
+                if let Some((Action::Side(id, side::Op::Body), ..)) = self.surface.at(x, y) {
+                    self.side_event(id, &e, cx);
+                } else if self.settings_wheel(by) || self.suggestion_wheel(x, y, by) {
                     cx.request_frame();
                 } else if let Some(p) = &mut self.popup {
                     if p.follow_check {
@@ -896,6 +1010,9 @@ impl App {
                 }
             }
             Event::CaptureLost | Event::Focus(false) => {
+                self.pointer = None;
+                self.hover = None;
+                self.hover_id = None;
                 self.cancel(cx);
                 if matches!(e, Event::Focus(false)) {
                     self.links.clear();
@@ -977,6 +1094,14 @@ impl App {
                             }
                         }
                         _ => {
+                            if let Some(pop) = self.popup.as_mut().filter(|p| matches!(p.kind, Panel::Select(_, Selector::Model | Selector::Effort))) {
+                                if let Some(index) = pop.entries.iter().position(|i| i.action == a && a != Action::Disabled) {
+                                    pop.selected = index;
+                                    pop.reveal = true;
+                                    cx.request_frame();
+                                    return;
+                                }
+                            }
                             if let Action::Complete(id, row) = a {
                                 self.select_suggestion(id, row);
                                 cx.request_frame();
@@ -1021,7 +1146,7 @@ impl App {
                 redraw = settings || !self.queue.is_empty() || self.toast.is_some()
             }
             Event::Resized { .. } | Event::ScaleChanged(_) => {
-                if let Some(p) = self.popup.as_mut().filter(|p| p.kind == Panel::Settings || p.confirmation() || matches!(p.kind, Panel::Select(_, Selector::Model | Selector::Effort))) {
+                if let Some(p) = self.popup.as_mut().filter(|p| p.kind == Panel::Settings || p.confirmation() || matches!(p.kind, Panel::Workers(..) | Panel::Select(_, Selector::Model | Selector::Effort))) {
                     p.reveal = true;
                     if matches!(p.kind, Panel::Select(..)) {
                         p.anchor = Rect::default();

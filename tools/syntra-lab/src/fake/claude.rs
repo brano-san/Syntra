@@ -21,6 +21,7 @@ pub struct Claude {
     cwd: String,
     model: String,
     mode: String,
+    isolated: bool,
     allow_full: bool,
     replay: bool,
     index: usize,
@@ -70,6 +71,7 @@ impl Claude {
             cwd: std::env::current_dir()?.display().to_string(),
             model: option("--model").unwrap_or_else(|| "claude-haiku-5-5".into()),
             mode: option("--permission-mode").unwrap_or_else(|| "default".into()),
+            isolated: option("--tools").as_deref() == Some("") && args.contains(&"--strict-mcp-config") && args.contains(&"--disable-slash-commands") && args.contains(&"--no-session-persistence"),
             allow_full: args.contains(&"--allow-dangerously-skip-permissions") || option("--permission-mode").as_deref() == Some("bypassPermissions"),
             replay: args.contains(&"--replay-user-messages"),
             index: 0,
@@ -107,6 +109,10 @@ impl Claude {
 
     fn begin(&self) -> io::Result<()> {
         let mut init = self.templates["system"].clone();
+        if self.isolated {
+            init["tools"] = json!([]);
+            init["mcp_servers"] = json!([]);
+        }
         init["model"] = json!(self.model);
         init["permissionMode"] = json!(self.mode);
         init["cwd"] = json!(self.cwd);
@@ -516,6 +522,16 @@ impl Claude {
             return Ok(());
         }
         self.begin()?;
+        if self.isolated {
+            let prompt = content(input);
+            return self.answer(if !prompt.contains("orchard-431") || prompt.contains("foreign-279") {
+                "Missing or mixed source"
+            } else if prompt.contains("A: Verified orchard") {
+                "Follow-up verified"
+            } else {
+                "Verified orchard"
+            });
+        }
         if let Some(late) = self.late.take() {
             self.bash_output(&late)?;
         }

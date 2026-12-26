@@ -159,8 +159,7 @@ impl App {
         let models = catalogue(&self.setup, &c.meta);
         let settings = &c.meta.settings;
         if settings.awaiting_catalog || !models.is_empty() && !settings.available(models) {
-            let selector = if settings.awaiting_catalog || selection(models, settings.model.as_deref()).is_none() || settings.fast { Selector::Model } else { Selector::Effort };
-            self.show(Panel::Select(id, selector), Rect::default());
+            self.show(Panel::Select(id, Selector::Effort), Rect::default());
             return false;
         }
         true
@@ -182,29 +181,22 @@ impl App {
             rows.push(Item::new(l.t(L::EnableProvider), Action::ManageProviders));
             return rows;
         }
-        if selector == Selector::Model {
-            let current = next.model.as_deref();
-            let first = find(models, None);
-            add(default(first.map(|v| label(l, v)).unwrap_or_default()), Choice::Model(m.provider, None), !next.awaiting_catalog && (current.is_none() || current == Some("default") || find(models, current).is_some_and(is_default)), first.map_or("", |v| &v.description));
-            for model in models.iter().filter(|v| !is_default(v)) {
-                add(label(l, model), Choice::Model(m.provider, Some(model.id.clone())), current == Some(&model.id), &model.description)
-            }
-        } else {
-            let model = selection(models, next.model.as_deref()).filter(|_| !next.awaiting_catalog);
-            let base = model.and_then(recommended);
-            let current = next.effort.as_deref();
-            let recommended = l.t(L::DefaultEffort);
-            let name = base.map_or_else(|| recommended.to_string(), |s| format!("{recommended} · {}", effort(l, s)));
-            add(name, Choice::Effort(None), current.is_none() || current == base || current == Some("default"), "");
-            if let Some(model) = model {
-                for level in model.efforts.iter().filter(|s| !s.eq_ignore_ascii_case("default") && Some(s.as_str()) != base) {
-                    add(effort(l, level), Choice::Effort(Some(level.clone())), current == Some(level), "")
-                }
-            }
+        if selector == Selector::Effort {
+            return self.tuning_choices(c, models, &next);
         }
-        if selector == Selector::Model && !next.awaiting_catalog && supports_fast(models, &next) {
-            let item = Item::new(l.t(L::FastUsage), Action::Pick(m.id, Choice::Fast(!next.fast))).value(l.t(if next.fast { L::On } else { L::Off }));
-            rows.insert(0, item);
+        let current = next.model.as_deref();
+        let first = find(models, None);
+        let description = first.map_or("", |v| v.description.as_str());
+        let description = if !description.is_empty() {
+            description
+        } else if l.0 {
+            "Модель выбирает провайдер"
+        } else {
+            "The provider chooses the model"
+        };
+        add(default(first.map(|v| label(l, v)).unwrap_or_default()), Choice::Model(m.provider, None), !next.awaiting_catalog && (current.is_none() || current == Some("default") || find(models, current).is_some_and(is_default)), description);
+        for model in models.iter().filter(|v| !is_default(v)) {
+            add(label(l, model), Choice::Model(m.provider, Some(model.id.clone())), current == Some(&model.id), &model.description)
         }
         if models.is_empty() {
             let status = match self.setup.get(&(m.provider, m.root.target.clone())) {

@@ -58,6 +58,7 @@ fn window_scene() {
     let links = std::env::var("SYNTRA_LINKS").as_deref() == Ok("1");
     let rich = links || std::env::var("SYNTRA_RICH").as_deref() == Ok("1");
     let english = std::env::var("SYNTRA_EN").as_deref() == Ok("1");
+    let review = std::env::var("SYNTRA_REVIEW_SCENE").as_deref() == Ok("1");
     let gallery = std::env::var("SYNTRA_GALLERY").as_deref() == Ok("1");
     let root_dir = base.join("Garden");
     std::fs::create_dir(&root_dir).unwrap();
@@ -70,7 +71,7 @@ fn window_scene() {
     if icon.is_file() {
         store.set_icon(project, 1, Some(std::fs::read(&icon).unwrap())).unwrap().wait().unwrap();
     }
-    if gallery {
+    if gallery || review {
         std::fs::copy(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/screenshots/syntra_main.png"), root_dir.join("review.png")).unwrap();
         std::fs::copy(&icon, root_dir.join("icon.png")).unwrap();
     }
@@ -104,7 +105,47 @@ fn window_scene() {
             let mut state = SessionState::new(session, Default::default());
             state.connecting(connection);
             let corner_links;
-            let answer = if links {
+            let answer = if review && english {
+                r#"![Preview](review.png)
+
+Figure 1. Two chats in one window.
+
+1. [Overview](https://example.org/overview)
+2. [Keyboard shortcuts](https://example.org/keys)
+3. [Environments](https://example.org/hosts)
+4. [Usage](https://example.org/usage)
+
+- [x] Open a project
+- [ ] Check the results
+
+For $n = 8$, the sum is
+
+$$
+\sum_{k=1}^{n} k = \frac{n(n+1)}{2}
+$$
+
+> Keep the first chat open for comparison."#
+            } else if review {
+                r#"![Обзор](review.png)
+
+Рис. 1. Два чата в одном окне.
+
+1. [Обзор](https://example.org/overview)
+2. [Горячие клавиши](https://example.org/keys)
+3. [Среды выполнения](https://example.org/hosts)
+4. [Лимиты](https://example.org/usage)
+
+- [x] Открыть проект
+- [ ] Проверить результат
+
+Для $n = 8$ сумма равна
+
+$$
+\sum_{k=1}^{n} k = \frac{n(n+1)}{2}
+$$
+
+> Оставьте первый чат открытым для сравнения."#
+            } else if links {
                 corner_links = "[Документация проекта](https://example.org/help) ".repeat(238);
                 &corner_links
             } else if gallery {
@@ -120,7 +161,11 @@ fn window_scene() {
             } else {
                 "Привет! С чего начнём?"
             };
-            let prompt = if gallery {
+            let prompt = if review && english {
+                "Show me the project overview"
+            } else if review {
+                "Покажи обзор проекта"
+            } else if gallery {
                 "Покажи снимки"
             } else if rich {
                 if i == 0 {
@@ -153,6 +198,16 @@ fn window_scene() {
     }
     let layout = Layout::try_from(LayoutState { root: Some(Node::Split(Split { axis: Axis::Horizontal, children, weights: vec![0.5; 2] })), focused: Some(PaneId(20)), ..Default::default() }).unwrap();
     store.save_layout(WindowId(1), layout).unwrap().wait().unwrap();
-    store.save_settings(Settings { sidebar_open: !links, language: if english { Language::English } else { Language::Russian }, theme: if english { ThemeChoice::Light } else { ThemeChoice::Dark }, ..Default::default() }).unwrap().wait().unwrap();
+    store
+        .save_settings(Settings {
+            sidebar_width: if review { 220. } else { Settings::default().sidebar_width },
+            sidebar_open: !links,
+            language: if english { Language::English } else { Language::Russian },
+            theme: if english { ThemeChoice::Light } else { ThemeChoice::Dark },
+            ..Default::default()
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
     store.flush().unwrap();
 }

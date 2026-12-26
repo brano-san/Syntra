@@ -1,67 +1,156 @@
 use super::*;
 use Action as A;
 
-pub(super) fn activity<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Surface, c: &Chat, r: Rect) -> f32 {
+pub(super) fn trace(c: &Chat, stage: &'static str, scope: &Scope, revision: u64) {
+    if let Scope::Worker(child) = scope {
+        syntra_gfx::diagnostics::worker(stage, c.meta.provider.label(), &c.meta.root.target, c.meta.id.0, c.status.turn.as_ref().map(|t| t.id.as_str()), child.as_str(), revision);
+    }
+}
+
+pub(super) fn read_history(c: &mut Chat, enabled: bool, out: &mut Vec<Effect>) {
+    let Scope::Worker(id) = &c.scope else { return };
+    let Some(connection) = c.status.connection.filter(|_| enabled && c.meta.provider == ProviderKind::Codex && c.status.link == Link::Ready) else { return };
+    let Some(w) = c.workers.get(id).filter(|w| w.kind == WorkerKind::Agent) else { return };
+    if history(c, w) == Some(WorkerHistory::Loading) {
+        return;
+    }
+    let Some(s) = c.streams.get_mut(&c.scope) else { return };
+    let key = (connection, w.run, w.status);
+    if s.history_request != Some(key) {
+        s.history_request = Some(key);
+        trace(c, "provider_read", &c.scope, c.revision);
+        let worker = WorkerRun { id: id.clone(), run: w.run };
+        out.push(Effect::Agent(CommandEnvelope { session: c.meta.id, connection, command: AgentCommand::ReadWorker { worker } }));
+    }
+}
+
+fn history(c: &Chat, w: &Worker) -> Option<WorkerHistory> {
+    c.status.worker_history.get(&w.id).filter(|(run, _)| *run == w.run).map(|(_, state)| *state)
+}
+
+fn details<B: TextBackend>(ui: &mut Ui<'_, B>, c: &Chat, w: &Worker, offset: i64) -> String {
+    let l = Lang(ui.russian);
+    let Some(s) = c.current() else { return ui.say("History unavailable", "История недоступна").into() };
+    let doc = &s.document;
+    let last = doc.len().checked_sub(1).and_then(|i| doc.block(BlockId(i as u32)));
+    let output = doc.len() > 1 || doc.metas().first().is_some_and(|meta| meta.kind != syntra_core::transcript::BlockKind::User);
+    let running = w.status == WorkerStatus::Running;
+    let mut parts = vec![status(l, w.status).to_owned()];
+    if let Some((start, end)) = w.started_ms.zip(w.ended_ms.or_else(|| running.then_some(ui.now_ms))).filter(|(start, end)| *start > 0 && start <= end) {
+        let ms = end - start;
+        if running {
+            ui.wake_in(Duration::from_millis((1000 - ms % 1000) as u64));
+        }
+        parts.push(format!("{}:{:02}", ms / 60000, ms / 1000 % 60));
+    }
+    let label = if s.loading {
+        ""
+    } else {
+        match history(c, w) {
+            Some(WorkerHistory::Failed) => ui.say("Could not load history", "Не удалось загрузить историю"),
+            Some(WorkerHistory::Unavailable) if !output => ui.say("Only status is available", "Доступен только статус"),
+            Some(WorkerHistory::Partial) => ui.say("Recent history only", "Только последние события"),
+            Some(WorkerHistory::Loading) if !output => ui.say("Loading history…", "Загружаю историю…"),
+            _ if output || w.summary.is_some() => "",
+            _ if c.status.link == Link::Connecting => ui.say("Connecting…", "Подключение…"),
+            _ if w.status == WorkerStatus::Lost => ui.say("History unavailable", "История недоступна"),
+            _ if !running => ui.say("No text returned", "Нет текстового ответа"),
+            _ if w.kind == WorkerKind::Task && w.operation.is_none() => ui.say("Only status is available", "Доступен только статус"),
+            _ => ui.say("No output yet", "Пока нет вывода"),
+        }
+    };
+    if !label.is_empty() {
+        parts.push(label.to_owned());
+    }
+    if let Some(at) = w.ended_ms.or_else(|| last.map(|b| b.at_ms)).or(w.started_ms).filter(|t| *t > 0) {
+        let minutes = at.saturating_add(offset).div_euclid(60000).rem_euclid(1440);
+        parts.push(format!("{} {:02}:{:02}", ui.say("Last activity", "Активность"), minutes / 60, minutes % 60));
+    }
+    parts.join(" · ")
+}
+
+pub(super) fn inspector<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Surface, c: &Chat, r: Rect, input: Rect, offset: i64) -> f32 {
     let k = ui.scale;
     let p = ui.palette;
     let l = Lang(ui.russian);
-    if c.workers.all().is_empty() && c.scope == Scope::Foreground {
-        return r.bottom();
-    }
     let id = c.meta.id;
-    let active = c.workers.active();
-    let a = l.count(WorkerKind::Agent, active.agents);
-    let t = l.count(WorkerKind::Task, active.tasks);
-    let name = format!("{a} · {t}");
-    let label = match active.indicator() {
-        Some(Indicator::Agents(_)) => &a,
-        Some(Indicator::Tasks(_)) => &t,
-        None => l.t(L::Finished),
-    };
-    let compact = r.h < 100. * k;
-    let h = if compact { 22. } else { 26. } * k;
-    let y = r.bottom() - h - if compact { 2. } else { 4. } * k;
-    let width = (ui.measure(label, Style::Control) + 44. * k).min(r.w * if c.scope == Scope::Foreground { 1. } else { 0.50 });
-    let button = Rect::new(r.x, y, width, h);
-    ui.gfx.dl.round_rect(button, if ui.hovered(button) { p.pressed } else { p.input }, h / 2.);
-    let dot = Rect::new(button.x + 9. * k, y + h / 2. - 4. * k, 8. * k, 8. * k);
-    if active.indicator().is_some() {
-        ui.gfx.dl.circle(dot, p.green)
-    } else {
-        ui.gfx.dl.ring(dot, p.decoration, 1.3 * k)
-    }
-    ui.label(Rect::new(button.x + 22. * k, y, width - 42. * k, h), label, Style::Control, p.text);
-    ui.gfx.dl.chevron((button.right() - 12. * k, y + h / 2.), 7. * k, -90., 1.2 * k, p.secondary);
-    if let Some(node) = surface.put(button, A::Open(Panel::Workers(id, None)), Role::Button, &name) {
-        node.help = Some(name)
-    }
-    let Scope::Worker(worker) = &c.scope else { return y };
+    let Scope::Worker(worker) = &c.scope else { return r.y };
+    let w = c.workers.get(worker);
+    let title = w.map(|w| l.pick(&w.title)).filter(|s| !s.trim().is_empty()).unwrap_or_else(|| l.t(L::Workers).into());
     let back = l.t(L::Main);
-    let bw = (ui.measure(back, Style::Control) + 14. * k).min(r.w - width);
-    let back = Rect::new(r.right() - bw, y, bw, h);
-    surface.button(ui, back, A::Stream(id, None), l.t(L::Main), l.t(L::Main));
-    let Some(w) = c.workers.get(worker) else { return y };
-    let title = l.pick(&w.title);
-    let current = format!("{title} · {}", status(l, w.status));
-    let space = back.x - button.right() - 12. * k;
-    let mut above = y;
-    let area = if space > 100. * k {
-        Rect::new(button.right() + 6. * k, y, space, h)
-    } else {
-        above -= h;
-        Rect::new(r.x, above, r.w, h)
-    };
-    ui.label(area, &current, Style::Control, p.text);
-    surface.put(area, A::Disabled, Role::Heading, &current);
-    if let Some(summary) = w.summary.as_ref().filter(|s| !s.trim().is_empty()) {
-        let line = ui.line_height(Style::Control);
-        let area = Rect::new(r.x, above - line, r.w, line);
-        let summary = l.pick(summary);
-        ui.label(area, &summary, Style::Control, if w.status == WorkerStatus::Failed { p.red } else { p.secondary });
-        surface.put(area, A::Disabled, Role::Text, &summary);
-        above = area.y
+    let label = if r.w < 360. * k { ui.say("Back", "Назад") } else { back };
+    let width = (ui.measure(label, Style::Control) + 32. * k).min(r.w * 0.48);
+    let b = Rect::new(r.x, r.y + 4. * k, width, 30. * k);
+    ui.gfx.dl.chevron((b.x + 8. * k, b.y + b.h / 2.), 7. * k, 180., 1.4 * k, p.secondary);
+    surface.button(ui, b, A::Stream(id, None), back, label);
+    let heading = Rect::new(b.right() + 6. * k, b.y, (r.w - b.w - 6. * k).max(0.), b.h);
+    ui.label(heading, &title, Style::Control, p.text);
+    surface.put(heading, A::Disabled, Role::Heading, &title);
+    let mut y = b.bottom() + 4. * k;
+    let status = w.map(|w| details(ui, c, w, offset)).unwrap_or_else(|| ui.say("History unavailable", "История недоступна").to_owned());
+    let line = ui.line_height(Style::Control);
+    let (first, rest) = paint::wrap_line(ui, &status, r.w, Style::Control);
+    let two = !rest.is_empty() && input.y - y > 110. * k;
+    let rect = Rect::new(r.x, y, r.w, line);
+    ui.label(rect, first, Style::Control, p.secondary);
+    if two {
+        y += line;
+        ui.label(Rect::new(r.x, y, r.w, line), rest, Style::Control, p.secondary);
     }
-    above
+    surface.put(Rect::new(r.x, rect.y, r.w, y + line - rect.y), A::Disabled, Role::Status, &status);
+    y += line + 8. * k;
+    let mut right = input.right();
+    if let Some(w) = w {
+        let current = WorkerRun { id: w.id.clone(), run: w.run };
+        if let Some(connection) = c.status.connection {
+            let stop = w.status == WorkerStatus::Running && w.can_stop && c.status.ready.as_ref().is_some_and(|r| r.capabilities.stop_worker);
+            let retry = matches!(history(c, w), Some(WorkerHistory::Failed));
+            for (show, label, action) in [(stop, l.t(L::Stop), A::StopVisible(id, connection, w.kind, current.clone())), (retry, ui.say("Retry", "Повторить"), A::ReadVisible(id, connection, current))] {
+                if show {
+                    let width = (ui.measure(label, Style::Control) + 16. * k).min(input.w * 0.38);
+                    right -= width;
+                    let button = Rect::new(right, input.y + 3. * k, width, input.h - 6. * k);
+                    surface.button(ui, button, action, &format!("{label} · {title}"), label);
+                    right -= 6. * k;
+                }
+            }
+        }
+        let empty = c.current().is_some_and(|s| !s.loading && s.document.is_empty());
+        let assignment = command(c, w).unwrap_or(&title);
+        let summary = w.summary.as_deref().filter(|text| !text.trim().is_empty());
+        if empty && input.y - y > 60. * k {
+            let prompt = format!("{} · {}", ui.say("Assignment", "Задание"), l.pick(assignment));
+            let area = Rect::new(r.x, y, r.w, ui.line_height(Style::Prose));
+            ui.label(area, &prompt, Style::Prose, p.text);
+            surface.put(area, A::Disabled, Role::Text, &prompt);
+            y = area.bottom() + 6. * k;
+        }
+        let last = c.current().and_then(|s| s.document.block(BlockId(s.document.len().checked_sub(1)? as u32)));
+        let duplicate = |summary: &str| last.is_some_and(|b| matches!(&b.body, Body::Assistant { text, .. } if text.trim() == summary.trim()));
+        if let Some(text) = summary.filter(|s| !duplicate(s) && input.y - y > line * 2.) {
+            let text = l.pick(text);
+            let start = y;
+            let mut rest = text.as_ref();
+            for _ in 0..3 {
+                if rest.is_empty() || input.y - y < line * 2. {
+                    break;
+                }
+                let (line_text, remaining) = paint::wrap_line(ui, rest, r.w, Style::Control);
+                ui.label(Rect::new(r.x, y, r.w, line), line_text, Style::Control, if w.status == WorkerStatus::Failed { p.red } else { p.text });
+                y += line;
+                rest = remaining;
+            }
+            if let Some(node) = surface.put(Rect::new(r.x, start, r.w, y - start), A::Disabled, Role::Text, &text) {
+                node.help = Some(text.into_owned());
+            }
+        }
+    }
+    let readonly = ui.say("Read only", "Только чтение");
+    let area = Rect::new(input.x, input.y, (right - input.x).max(0.), input.h);
+    ui.gfx.dl.round_rect(Rect::new(input.x, input.y, input.w, k), p.track, 0.);
+    ui.label(area, readonly, Style::Control, p.secondary);
+    surface.put(area, A::Disabled, Role::Text, readonly);
+    y
 }
 
 fn status(l: Lang, state: WorkerStatus) -> &'static str {

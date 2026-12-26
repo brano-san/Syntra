@@ -15,9 +15,9 @@ impl App {
             let start = items.len();
             for item in self.options(page) {
                 let text = match item.action {
+                    _ if page == Page::Hosts => format!("{category} local and wsl локально и wsl {}", item.name),
                     A::Setting(Setting::Details(_)) => format!("{category} {}", item.value.as_deref().unwrap_or_default()),
                     A::Setting(Setting::Provider(_)) | A::Connect(_) | A::Check(_) => format!("{category} {}", item.name),
-                    _ if page == Page::Hosts => format!("{category} {}", item.name),
                     _ => format!("{category} {} {} {}", item.name, item.detail, item.value.as_deref().unwrap_or_default()),
                 }
                 .to_lowercase();
@@ -93,6 +93,8 @@ impl App {
             Page::Usage => vec![
                 switch(say("Usage limits", "Лимиты провайдеров"), say("Show available limits for the current environment", "Показывать доступные лимиты текущей среды"), v.show_limits, Setting::Limits),
                 switch(say("Reset time", "Время обновления"), say("Show when the allowance resets", "Показывать, когда обновится лимит"), v.reset_times, Setting::Countdown),
+                switch(say("Automatic refresh", "Автообновление лимитов"), say("Use active connections while the window is visible", "Только при видимом окне и активном подключении"), v.auto_refresh, Setting::AutoRefresh),
+                menu(say("Refresh interval", "Интервал обновления"), say("New readings from the provider postpone the next check", "Новые данные провайдера откладывают следующую проверку"), Select::RefreshInterval),
             ],
             Page::Git => vec![
                 switch(say("Project changes", "Изменения проектов"), say("Lines added and removed since HEAD in the active worktree", "Добавленные и удалённые строки относительно HEAD в текущем рабочем дереве"), v.git_stats, Setting::Stats),
@@ -193,7 +195,7 @@ impl App {
                     _ => {}
                 }
             }
-            let name = l.target(target);
+            let name = if matches!(target, Target::Local) { if l.0 { "Локальный компьютер" } else { "Local computer" }.to_owned() } else { l.target(target) };
             rows.push(Item::new(&name, A::Setting(Setting::Details(i))).help(detail).value(match (open, l.0) {
                 (true, true) => "Скрыть",
                 (true, false) => "Hide details",

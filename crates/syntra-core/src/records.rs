@@ -87,6 +87,8 @@ pub struct Draft {
 #[serde(default)]
 pub struct ViewState {
     pub stream: Option<NativeId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent: Option<Box<ViewState>>,
     pub expanded: Vec<Expanded>,
     pub scroll: Scroll,
     pub selection: Option<(TextPosition, TextPosition)>,
@@ -164,6 +166,8 @@ pub struct Settings {
     pub working_open: bool,
     pub show_limits: bool,
     pub reset_times: bool,
+    pub auto_refresh: bool,
+    pub refresh_minutes: u8,
     pub project_icons: bool,
     pub always_close: bool,
     pub restore_workspace: bool,
@@ -194,6 +198,8 @@ impl Default for Settings {
             working_open: true,
             show_limits: true,
             reset_times: true,
+            auto_refresh: true,
+            refresh_minutes: 15,
             project_icons: true,
             always_close: false,
             restore_workspace: true,
@@ -238,6 +244,16 @@ impl Default for Appearance {
 }
 
 impl Settings {
+    pub const REFRESH_INTERVALS: [u8; 4] = [5, 15, 30, 60];
+
+    pub fn refresh_interval(&self) -> u8 {
+        if Self::REFRESH_INTERVALS.contains(&self.refresh_minutes) {
+            self.refresh_minutes
+        } else {
+            15
+        }
+    }
+
     pub fn enabled(&self, provider: ProviderKind) -> bool {
         match provider {
             ProviderKind::Claude => self.claude,

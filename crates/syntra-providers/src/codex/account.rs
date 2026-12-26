@@ -7,8 +7,8 @@ pub(super) struct Account {
     pub(super) tag: Option<u64>,
     plan: Option<String>,
     published: bool,
-    signed_out: bool,
-    stale: bool,
+    pub(super) signed_out: bool,
+    pub(super) stale: bool,
     refresh_pending: bool,
     deferred: Option<QuotaObservation>,
     patches: VecDeque<QuotaObservation>,
@@ -109,6 +109,8 @@ impl CodexAdapter {
     }
 
     fn signed_out(&mut self, out: &mut Outbox) {
+        self.owner_epoch = self.owner_epoch.wrapping_add(1);
+        self.clear_skills(out);
         self.account = Account { signed_out: true, stale: true, ..Default::default() };
         out.account.push(AgentEvent::Quota(QuotaObservation { availability: QuotaAvailability::SignedOut, ..quota(&Value::Null, QuotaCoverage::Patch) }));
     }
@@ -173,6 +175,8 @@ impl CodexAdapter {
             } else {
                 let same_owner = value["reason"] == "workspaceRoutingReady";
                 if !same_owner {
+                    self.owner_epoch = self.owner_epoch.wrapping_add(1);
+                    self.clear_skills(out);
                     let reset = self.account.published;
                     self.account = Account { stale: true, refresh_pending: true, ..Default::default() };
                     if reset {

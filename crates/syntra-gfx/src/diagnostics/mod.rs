@@ -80,6 +80,15 @@ enum Kind {
         #[serde(flatten)]
         data: Scroll,
     },
+    Worker {
+        stage: &'static str,
+        provider: &'static str,
+        host: u64,
+        session: u64,
+        parent_turn: Option<u64>,
+        child: u64,
+        revision: u64,
+    },
     Warning {
         code: &'static str,
     },
@@ -217,6 +226,14 @@ pub fn display(present: u32, refresh: u32, sync: u32, qpc: i64) {
         record(Kind::Display { present, refresh, sync, qpc })
     }
 }
+pub fn worker(stage: &'static str, provider: &'static str, host: impl std::hash::Hash, session: u64, parent_turn: Option<&str>, child: &str, revision: u64) {
+    if active() {
+        if let Some(log) = LOG.get() {
+            log.emit(Kind::Worker { stage, provider, host: log.hash.hash_one((2u8, host)), session: log.hash.hash_one((1u8, session)), parent_turn: parent_turn.map(|turn| log.hash.hash_one((3u8, turn))), child: log.hash.hash_one((4u8, child)), revision });
+        }
+    }
+}
+
 pub fn scroll(view: u64, session: u64, data: impl FnOnce() -> Scroll) {
     if active() {
         if let Some(log) = LOG.get() {

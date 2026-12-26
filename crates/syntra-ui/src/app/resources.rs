@@ -102,6 +102,7 @@ impl App {
                 self.copy = None;
                 self.clipboard = None;
                 if cx.set_clipboard_text(&path) {
+                    self.copy_source = self.link_source.clone();
                     self.copied = anchor.map(|rect| (rect, Instant::now()));
                     cx.announce(self.lang().t(L::Copied), false)
                 } else {
@@ -151,7 +152,9 @@ impl App {
                 let total = count as f32 * h;
                 let thumb = (body.h * body.h / total).max(24. * k).min(body.h);
                 let y = body.y + *scroll / (total - body.h) * (body.h - thumb);
-                ui.gfx.dl.round_rect(Rect::new(body.right() + 6. * k, y, 3. * k, thumb), p.track, 2. * k);
+                let thumb_bounds = Rect::new(body.right() + 6. * k, y, 3. * k, thumb);
+                ui.gfx.dl.round_rect(thumb_bounds, p.track, 2. * k);
+                sf.feedback.thumb(ui, thumb_bounds);
             }
             let skip = (*scroll / h) as usize;
             let first = ui.gfx.dl.instances.len();

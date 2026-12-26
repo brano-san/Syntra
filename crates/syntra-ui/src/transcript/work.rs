@@ -112,13 +112,18 @@ pub(super) struct Summary {
     background_starts: u32,
     background_finishes: u32,
     background_running: bool,
+    waited: bool,
+}
+
+fn waits_for_agents(op: &Operation) -> bool {
+    op.kind == OperationKind::TaskControl && matches!(op.title.as_str(), "wait" | "wait_agent" | "waitAgent" | phrase!("waiting for agents", "ожидание агентов"))
 }
 
 impl Summary {
     fn new(g: &WorkGroup) -> Self {
         use OperationStatus::*;
         let mut summary = Self { totals: g.summary(), ..Self::default() };
-        if g.operations.iter().all(|r| r.result.status == Succeeded && !r.operation.background) {
+        if g.operations.iter().all(|r| r.result.status == Succeeded && !r.operation.background && !waits_for_agents(&r.operation)) {
             return summary;
         }
         for item in &mut summary.totals.parts {
@@ -136,6 +141,7 @@ impl Summary {
                 continue;
             }
             match r.result.status {
+                Succeeded if waits_for_agents(&r.operation) => summary.waited = true,
                 Succeeded => {
                     if let Some(item) = summary.totals.parts.iter_mut().find(|item| item.kind == r.operation.kind) {
                         let changes = &r.result.changes;
@@ -185,7 +191,9 @@ fn parts(g: &WorkGroup, summary: &Summary, ru: bool, root: &str) -> Vec<String> 
     }
     if let Some(i) = totals.active {
         let op = &g.operations[i].operation;
-        let mut current = if op.kind == OperationKind::Command {
+        let mut current = if waits_for_agents(op) {
+            if ru { "ожидание агентов" } else { "waiting for agents" }.into()
+        } else if op.kind == OperationKind::Command {
             let cmd = input(op, "", ru);
             let name = if cmd.is_empty() { pick(&op.title, ru) } else { cmd };
             format!("{} {}", if ru { "выполняется" } else { "running" }, short(&name, 128)).trim_end().to_string()
@@ -211,6 +219,9 @@ fn parts(g: &WorkGroup, summary: &Summary, ru: bool, root: &str) -> Vec<String> 
         list.push(current);
     } else if running > 0 {
         list.push(if ru { format!("в работе {running}") } else { format!("{running} running") });
+    }
+    if summary.waited && list.is_empty() {
+        list.push(if ru { "ожидание агентов завершено" } else { "finished waiting for agents" }.into());
     }
     if list.is_empty() && totals.failed > 0 {
         if let Some(record) = g.operations.last() {

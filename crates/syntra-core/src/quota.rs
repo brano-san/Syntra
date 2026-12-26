@@ -42,10 +42,21 @@ pub enum Reading {
 
 pub const STALE_AFTER_MS: i64 = 15 * 60_000;
 pub const REFRESH_FLOOR_MS: i64 = 60_000;
-pub const REFRESH_IDLE_MS: i64 = 5 * 60_000;
 const MAX_WINDOWS: usize = 64;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QuotaProfile(Option<(i64, u64)>);
+
 impl QuotaCache {
+    pub fn profile(&self, scope: &QuotaScope) -> QuotaProfile {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        QuotaProfile(self.entry(scope).map(|entry| {
+            let mut identity = DefaultHasher::new();
+            entry.account.hash(&mut identity);
+            (entry.account_since_ms, identity.finish())
+        }))
+    }
+
     pub fn entry(&self, scope: &QuotaScope) -> Option<&QuotaEntry> {
         self.entries.iter().find(|entry| entry.scope == *scope)
     }
@@ -79,6 +90,7 @@ impl QuotaEntry {
         }
         if seen.account.is_some() && seen.account != self.account {
             self.buckets.clear();
+            self.observed_at_ms = i64::MIN;
             self.plan = None;
             self.blocked = None;
             self.state_at_ms = i64::MIN;

@@ -94,6 +94,15 @@ fn both_usage_windows() {
         verify(&rows, start, end);
     }
     s.shot("limits-menu");
+    let codex = nodes(&tree, Role::MenuItem).into_iter().find(|n| n.name == "Refresh" && n.help.as_deref().is_some_and(|s| s.contains("Codex"))).unwrap();
+    let bin = shop.0.join(".local/bin");
+    std::fs::write(bin.join(".syntra-lab-delay-usage"), []).unwrap();
+    s.hit(codex.bounds);
+    let checking = s.wait("only Codex is refreshing", |t| nodes(t, Role::MenuItem).iter().any(|n| n.help.as_deref().is_some_and(|s| s.contains("Checking") && s.contains("Codex"))));
+    assert!(!nodes(&checking, Role::MenuItem).iter().any(|n| n.help.as_deref().is_some_and(|s| s.contains("Checking") && s.contains("Claude"))));
+    s.shot("limits-codex-only");
+    s.wait("same percentage confirmed", |t| nodes(t, Role::MenuItem).iter().any(|n| n.help.as_deref().is_some_and(|s| s.contains("Checked") && s.contains("Codex"))));
+    s.shot("limits-codex-checked");
     s.key(Key::Escape, Mods::NONE);
     s.click_at(button.x + 5., mid);
     assert_eq!(s.node(Role::Menu, "Usage limits").bounds, menu);
@@ -105,6 +114,27 @@ fn both_usage_windows() {
     assert!(menu.y >= narrow.bottom() && menu.bottom() <= 960.);
     assert!((center(menu).0 - center(narrow).0).abs() <= 1.);
     s.shot("limits-narrow");
+    std::fs::write(bin.join(".syntra-lab-fail-usage"), []).unwrap();
+    s.wait("success feedback expired", |t| !nodes(t, Role::MenuItem).iter().any(|n| n.help.as_deref().is_some_and(|s| s.contains("Checked") && s.contains("Codex"))));
+    s.click(Role::MenuItem, "Refresh all");
+    s.wait("partial refresh", |t| has(t, Role::Heading, "2/2") && has(t, Role::Heading, "Failed 1"));
+    s.shot("limits-partial");
     s.key(Key::Escape, Mods::NONE);
+    s.resize(1600, 900, 1.25);
+    if s.find(Role::Button, "Settings").is_none() {
+        s.ctrl('b');
+    }
+    s.wait("settings reachable after reopening the sidebar", |t| nodes(t, Role::Button).iter().any(|n| n.name == "Settings" && n.bounds.w >= 200.));
+    s.click(Role::Button, "Settings");
+    s.click(Role::Tab, "Usage and limits");
+    s.click(Role::MenuItem, "Refresh interval");
+    s.shot("limits-intervals");
+    s.click(Role::MenuItem, "30 min");
+    s.click(Role::MenuItem, "Automatic refresh");
+    s.shot("limits-off");
     s.close();
+    let db = syntra_store::Store::open(shop.0.join("data/syntra.db")).unwrap();
+    let settings = db.snapshot().unwrap().wait().unwrap().settings;
+    assert!(!settings.auto_refresh);
+    assert_eq!(settings.refresh_interval(), 30);
 }

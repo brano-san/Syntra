@@ -13,6 +13,7 @@ fn providers_preferences_popover_and_scope_confirmations() {
     s.event(Event::ThemeChanged { dark: true });
     s.event(Event::ReducedMotion(true));
     s.click(Role::Button, "Model ·");
+    s.click(Role::Button, "Choose model");
     s.wait("Claude catalogue", |t| has(t, Role::MenuItem, "Haiku"));
     s.wait_text("Choose an available");
     let shell = s.node(Role::Menu, "").bounds;
@@ -38,6 +39,7 @@ fn providers_preferences_popover_and_scope_confirmations() {
         std::fs::write(std::path::PathBuf::from(path).join("v3-provider-switches.csv"), trace).unwrap();
     }
     s.click(Role::MenuItem, "Haiku");
+    s.key(Key::Escape, Mods::NONE);
     s.click(Role::Button, "Settings");
     s.click(Role::Tab, "Providers");
     s.shot("v3-providers");

@@ -4,9 +4,11 @@ mod storage;
 mod recovery;
 mod import;
 mod queue;
+mod side;
 mod connections;
 mod files;
 mod routing;
+mod usage;
 mod work;
 mod image;
 #[cfg(test)]
@@ -234,9 +236,10 @@ struct Engine {
     targets: Vec<Target>,
     facts: HashMap<Target, TargetFacts>,
     hosts: HashMap<Target, Host>,
+    sides: HashMap<ConnectionId, side::Call>,
     processes: HashMap<ConnectionId, Process>,
     quota: QuotaCache,
-    refresh: HashMap<QuotaScope, routing::Refresh>,
+    refresh: HashMap<QuotaScope, usage::Refresh>,
     checks: HashMap<QuotaScope, (u64, Instant)>,
     settings: Settings,
     russian_system: bool,
@@ -281,6 +284,7 @@ impl Engine {
             targets: snapshot.targets.clone(),
             facts: startup.facts,
             hosts: HashMap::new(),
+            sides: HashMap::new(),
             processes: HashMap::new(),
             quota: snapshot.quota.clone(),
             refresh: HashMap::new(),
@@ -404,10 +408,11 @@ impl Engine {
             return Some(if self.storage.flushing { end } else { end - FLUSH_RESERVE });
         }
         let frames = self.sessions.iter().filter(|(_, s)| s.state.has_changes()).map(|(&id, s)| self.frame_deadline(id, s));
-        frames.chain(self.storage.due).chain(self.idle_deadline()).chain(self.quota_deadline()).chain(self.git_deadline()).min()
+        frames.chain(self.sides.values().map(|s| s.deadline)).chain(self.storage.due).chain(self.idle_deadline()).chain(self.quota_deadline()).chain(self.git_deadline()).min()
     }
 
     fn tick(&mut self) {
+        self.expire_sides();
         if let Some(end) = self.closing {
             if !self.storage.flushing && (self.hosts.is_empty() || self.now >= end - FLUSH_RESERVE) {
                 if !self.hosts.is_empty() {
@@ -457,6 +462,8 @@ impl Engine {
             return;
         }
         match effect {
+            Effect::SideAsk { session, parent, request, prompt, profile } => self.ask_side(session, parent, request, &prompt, profile),
+            Effect::SideCancel { session, request } => self.cancel_side(session, request),
             Effect::Shutdown => self.shutdown(),
             Effect::BrowseImport { .. } | Effect::ImportOne { .. } => self.job(effect),
             Effect::CancelImport { request } => self.pool.cancel_import(Some(request)),
@@ -473,7 +480,7 @@ impl Engine {
             }
             Effect::ConnectTarget { target } => self.connect(target),
             Effect::RefreshSetup { target } => self.setup(target),
-            Effect::RefreshQuota { target, provider, request } => self.check_usage(QuotaScope { provider, target }, request),
+            Effect::RefreshQuota { target, provider, profile, request } => self.check_usage(QuotaScope { provider, target }, profile, request),
             Effect::Submit(sub) => self.direct_submit(sub),
             Effect::Enqueue { session, item, during } => self.enqueue(session, item, during),
             Effect::Queue { session, message, action } => self.queue_action(session, message, action),
@@ -501,6 +508,7 @@ impl Engine {
                 let disabled = self.settings.enabled_providers().any(|p| !settings.enabled(p));
                 self.settings = settings.clone();
                 if disabled {
+                    self.disable_usage();
                     self.pool.cancel_import(None);
                     self.stop_disabled();
                 }
@@ -523,7 +531,7 @@ impl Engine {
                         SessionEdit::SuggestedTitle(_) | SessionEdit::Queue(_) => {}
                         SessionEdit::Archived(archived) => meta.archived = *archived,
                         SessionEdit::Pinned(pinned) => meta.pinned = *pinned,
-                        SessionEdit::Settings(settings) => meta.settings.clone_from(settings),
+                        SessionEdit::Settings(_) => {}
                     }
                 }
                 self.write(Write::Save(effect));

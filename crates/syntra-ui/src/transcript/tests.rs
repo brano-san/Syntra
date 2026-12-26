@@ -137,6 +137,10 @@ fn grouping() {
     last.result = OperationResult::running();
     last.operation.title = "запускает тесты".into();
     assert_eq!(work::summary(&mut t.ui(), &g, 135.), "Запускает тесты");
+    Arc::make_mut(g.operations.last_mut().unwrap()).operation.title = "wait".into();
+    assert_eq!(work::summary(&mut t.ui(), &g, 500.), "Выполнено 3 команды, ожидание агентов");
+    Arc::make_mut(g.operations.last_mut().unwrap()).result.status = OperationStatus::Succeeded;
+    assert_eq!(work::summary(&mut t.ui(), &g, 500.), "Выполнено 3 команды");
 }
 
 #[test]

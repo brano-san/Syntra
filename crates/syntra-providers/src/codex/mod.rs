@@ -1,8 +1,10 @@
 mod account;
+mod child;
 mod approvals;
 mod items;
 mod rpc;
 mod shell;
+mod skills;
 mod threads;
 mod workers;
 
@@ -45,6 +47,7 @@ struct Session {
     spec: SessionSpec,
     thread: Option<NativeId>,
     queued: Option<Box<AgentCommand>>,
+    skills: Option<skills::Catalog>,
 }
 
 struct ModelDefaults {
@@ -68,6 +71,7 @@ pub struct CodexAdapter {
     buffered_bytes: usize,
     approvals: approvals::Approvals,
     account: account::Account,
+    owner_epoch: u64,
     terminals_unavailable: bool,
     diagnostics: Diagnostics,
     warned_invalid_response: bool,
@@ -116,6 +120,7 @@ impl CodexAdapter {
             buffered_bytes: 0,
             approvals: Default::default(),
             account: Default::default(),
+            owner_epoch: 0,
             terminals_unavailable: false,
             diagnostics: Default::default(),
             warned_invalid_response: false,
@@ -205,7 +210,7 @@ impl Adapter for CodexAdapter {
             out.emit(session, Scope::Foreground, AgentEvent::Disconnected { reason, detail: String::new(), resumable: matches!(spec.open, Open::Resume(_)) });
             return;
         }
-        self.sessions.insert(session, Session { spec, thread: None, queued: None });
+        self.sessions.insert(session, Session { spec, thread: None, queued: None, skills: None });
         if self.phase == Phase::Ready {
             self.open(session, out);
         }

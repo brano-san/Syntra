@@ -1,6 +1,58 @@
 use super::*;
 mod slash;
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Listing {
+    Help,
+    Skills,
+    Path,
+    Status,
+}
+
+impl App {
+    pub(super) fn command_entries(&self, id: SessionId, kind: Listing) -> Vec<Item> {
+        let Some(c) = self.chats.get(&id) else { return vec![] };
+        let l = self.lang();
+        let mut rows = vec![];
+        if matches!(kind, Listing::Path | Listing::Status) {
+            rows.push(Item::new(l.target(&c.meta.root.target), Action::Disabled).value(c.meta.provider.label()));
+            if !c.meta.root.path.is_empty() {
+                let path = c.meta.root.path.to_string();
+                rows.push(Item::new(&path, Action::CopyCommand(path.clone())).value(l.t(L::CopyPath)).decor(Decor::Command));
+            }
+            if kind == Listing::Status {
+                let settings = &c.meta.settings;
+                let model = settings.model.as_deref().unwrap_or(c.meta.provider.label());
+                rows.push(Item::new(model, Action::Open(Panel::Select(id, Selector::Effort))).value(settings.effort.as_deref().unwrap_or(l.t(L::Effort))));
+                rows.push(Item::new(l.t(L::Quota), Action::Open(Panel::Quota)));
+                rows.push(Item::new(l.t(L::Setup), Action::Open(Panel::Setup(id))));
+            }
+        } else {
+            for cmd in slash::choices(c, self.layout.focused(), l, "") {
+                let skill = cmd.name().starts_with('$');
+                if kind == Listing::Skills && !skill {
+                    continue;
+                }
+                let name = cmd.trigger();
+                let enabled = matches!(cmd, slash::Command::Local(..)) || skill || cmd.name() == "compact";
+                let action = if enabled { Action::Prefill(id, name.clone()) } else { Action::Disabled };
+                let detail = if enabled {
+                    cmd.detail(l, c.meta.provider)
+                } else if l.0 {
+                    "Недоступно"
+                } else {
+                    "Unavailable"
+                };
+                rows.push(Item::new(name, action).value(detail));
+            }
+            if rows.is_empty() {
+                rows.push(Item::new(if l.0 { "Провайдер не сообщил о доступных навыках" } else { "No skills reported by provider" }, Action::Disabled));
+            }
+        }
+        rows
+    }
+}
+
 #[cfg(test)]
 mod tests;
 
@@ -60,6 +112,89 @@ impl Suggestions {
 }
 
 impl App {
+    pub(super) fn dispatch_slash(&mut self, id: SessionId, cx: &mut dyn WindowCx) -> bool {
+        let Some(chat) = self.chats.get(&id).filter(|c| c.scope == Scope::Foreground) else { return true };
+        let Some((word, args)) = slash::parse(&chat.editor.draft.text) else { return false };
+        if word.starts_with('/') {
+            if let Some(c) = self.chats.get_mut(&id) {
+                c.editor.select(1, false);
+                c.editor.complete(0, if c.meta.provider == ProviderKind::Claude { "\\" } else { "" });
+            }
+            return false;
+        }
+        let l = self.lang();
+        let lower = word.to_lowercase();
+        let command = slash::choices(chat, self.layout.focused(), l, &lower).into_iter().find(|c| c.name().eq_ignore_ascii_case(word));
+        if !self.settings.enabled(chat.meta.provider) {
+            self.manage_providers();
+            return true;
+        }
+        if let Some(slash::Command::Provider(connection, name)) = &command {
+            if chat.live().is_none() && name == "compact" && args.trim().is_empty() && chat.pending.is_none() && chat.editor.draft.attachments.is_empty() {
+                let connection = *connection;
+                self.route(Effect::Agent(CommandEnvelope { session: id, connection, command: AgentCommand::Compact }));
+                if let Some(c) = self.chats.get_mut(&id) {
+                    c.editor.select_all();
+                    c.editor.insert("", false);
+                }
+                return true;
+            }
+        }
+        let Some(slash::Command::Local(_, _, action)) = command else {
+            self.error(l.t(L::SlashDenied));
+            return true;
+        };
+        if let Action::Side(_, _) = action {
+            let question = args.to_owned();
+            if self.open_side(id, &question) {
+                if let Some(c) = self.chats.get_mut(&id) {
+                    c.editor.select_all();
+                    c.editor.insert("", false);
+                }
+            }
+            return true;
+        }
+        if lower == "copy" {
+            let nth = if args.trim().is_empty() { 1 } else { args.trim().parse::<usize>().unwrap_or_default() };
+            let text = chat.current().and_then(|s| {
+                (s.document.len().saturating_sub(256)..s.document.len())
+                    .rev()
+                    .filter_map(|i| match &s.document.block(BlockId(i as u32))?.body {
+                        Body::Assistant { text, complete: true, .. } => Some(text),
+                        _ => None,
+                    })
+                    .nth(nth.checked_sub(1)?)
+            });
+            if !text.is_some_and(|text| cx.set_clipboard_text(text)) {
+                self.error(l.t(L::Clipboard));
+                return true;
+            }
+            cx.announce(l.t(L::Copied), false);
+        } else if !args.trim().is_empty() && lower != "rename" {
+            self.error(l.t(L::SlashDenied));
+            return true;
+        }
+        let args = args.to_owned();
+        if let Some(c) = self.chats.get_mut(&id) {
+            c.editor.select_all();
+            c.editor.insert("", false);
+        }
+        self.run(action, Rect::default(), cx);
+        match lower.as_str() {
+            "theme" => self.category(preferences::Page::Appearance),
+            "notifications" => self.category(preferences::Page::Alerts),
+            "doctor" | "checkup" => self.category(preferences::Page::Diagnostics),
+            _ => {}
+        }
+        if lower == "rename" && !args.trim().is_empty() {
+            if let Some(p) = self.popup.as_mut().filter(|p| p.kind == Panel::Rename(id)) {
+                p.editor.select_all();
+                p.editor.insert(&args, false);
+            }
+        }
+        true
+    }
+
     pub(super) fn validate_suggestions(&mut self) {
         if let Some(s) = &self.suggestions {
             if self.field() != Some(Field::Composer(s.session)) || !self.chats.get(&s.session).is_some_and(|c| s.valid(c)) {
@@ -81,12 +216,41 @@ impl App {
             return;
         }
         let prefix = &draft.text[..end];
-        if end == draft.text.len() && end <= 97 && prefix.starts_with('/') && !prefix.contains(char::is_whitespace) && (inserted >= end || previous.as_ref().is_some_and(|p| !p.commands.is_empty())) {
+        let skill = prefix.starts_with('$') && chat.meta.provider == ProviderKind::Codex;
+        if end == draft.text.len() && end <= 97 && (skill || prefix.starts_with('/')) && !prefix.contains(char::is_whitespace) && (inserted >= end || previous.as_ref().is_some_and(|p| !p.commands.is_empty())) {
             let mut menu = Suggestions::new(session, chat, 0);
-            menu.query = prefix[1..].to_lowercase();
+            menu.query = prefix[usize::from(!skill)..].to_lowercase();
             let l = self.lang();
             menu.commands = slash::choices(chat, self.layout.focused(), l, &menu.query);
-            menu.rows = menu.commands.iter().map(|command| format!("/{} · {}", command.name(), command.detail(l, chat.meta.provider))).collect();
+            menu.commands.retain(|c| c.name().starts_with('$') == skill);
+            menu.rows = menu
+                .commands
+                .iter()
+                .map(|command| {
+                    format!(
+                        "{} · {}{}",
+                        command.trigger(),
+                        command.detail(l, chat.meta.provider),
+                        match command {
+                            slash::Command::Local(..) => " · Syntra",
+                            slash::Command::Provider(_, name) if name == "compact" =>
+                                if l.0 {
+                                    " · Сжать контекст"
+                                } else {
+                                    " · Compact context"
+                                },
+                            _ if skill =>
+                                if l.0 {
+                                    " · Навык"
+                                } else {
+                                    " · Skill"
+                                },
+                            _ if l.0 => " · недоступно",
+                            _ => " · unavailable",
+                        }
+                    )
+                })
+                .collect();
             if !menu.rows.is_empty() {
                 self.suggestions = Some(menu)
             }
@@ -156,6 +320,16 @@ impl App {
                 }
             }
             Key::Tab | Key::Enter => {
+                if key == Key::Tab && !p.commands.is_empty() {
+                    let Some(cmd) = p.commands.get(p.selected) else { return true };
+                    if !repeat {
+                        if let Some(c) = self.chats.get_mut(&p.session) {
+                            c.editor.complete(0, &format!("{} ", cmd.trigger()));
+                        }
+                    }
+                    self.suggestions = None;
+                    return true;
+                }
                 if key == Key::Enter && !p.navigated && p.commands.get(p.selected).is_some_and(|c| !c.name().eq_ignore_ascii_case(&p.query)) {
                     self.suggestions = None;
                     return false;
@@ -198,11 +372,11 @@ impl App {
                 return;
             }
             match command {
-                slash::Command::Local(_, _, action) => {
-                    chat.editor.complete(0, "");
-                    self.run(action.clone(), Rect::default(), cx)
+                slash::Command::Local(..) => {
+                    chat.editor.complete(0, &command.trigger());
+                    self.dispatch_slash(p.session, cx);
                 }
-                slash::Command::Provider(_, name) => chat.editor.complete(0, &format!("/{name} ")),
+                slash::Command::Provider(..) => chat.editor.complete(0, &format!("{} ", command.trigger())),
             }
             return;
         }
@@ -255,8 +429,7 @@ impl App {
             let text = r.inset(9. * k, 0.);
             if let Some(command) = s.commands.get(i) {
                 let column = (118. * k * ui.text_scale).min(text.w * 0.48);
-                let name = &path[..1 + command.name().len()];
-                let detail = command.detail(l, self.chats[&session].meta.provider);
+                let (name, detail) = path.split_once(" · ").unwrap_or((command.name(), ""));
                 ui.label(Rect::new(text.x, text.y, column - 6. * k, text.h), name, Style::Control, p.text);
                 ui.label(Rect::new(text.x + column, text.y, text.w - column, text.h), detail, Style::Control, if selected { p.text } else { p.secondary });
             } else if let Some((dir, name)) = path.rsplit_once('/') {

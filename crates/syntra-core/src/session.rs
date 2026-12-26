@@ -19,6 +19,7 @@ pub struct SessionStatus {
     pub approvals: Vec<PendingApproval>,
     pub context: Option<ContextUsage>,
     pub finished_turns: u32,
+    pub worker_history: HashMap<NativeId, (u32, WorkerHistory)>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -197,6 +198,7 @@ impl SessionState {
 
     pub fn connecting(&mut self, connection: ConnectionId) {
         self.status.link = Link::Connecting;
+        self.status.worker_history.clear();
         self.status.connection = Some(connection);
         self.status.applied = None;
         self.closed_approvals.clear();
@@ -259,6 +261,18 @@ impl SessionState {
                 self.mark_answered(id, false);
             }
             AgentEvent::ApprovalReplyFailed { id, .. } => self.close_approval(id, ApprovalResolution::Withdrawn),
+            AgentEvent::WorkerHistory { run, state } => {
+                if let Scope::Worker(id) = scope {
+                    if self.workers.get(&id).is_some_and(|worker| worker.run == run) {
+                        if self.status.worker_history.len() >= 128 && !self.status.worker_history.contains_key(&id) {
+                            if let Some(old) = self.status.worker_history.keys().next().cloned() {
+                                self.status.worker_history.remove(&old);
+                            }
+                        }
+                        self.status_dirty |= self.status.worker_history.insert(id, (run, state)) != Some((run, state));
+                    }
+                }
+            }
             AgentEvent::WorkerUpserted(worker) => self.workers_dirty |= self.workers.upsert(worker),
             AgentEvent::WorkersRunning { kind, workers } => self.workers_dirty |= self.workers.reconcile(kind, workers, at_ms),
             AgentEvent::MessageSent { key } => self.main.transcript.delivered(&key, Delivery::Sent),

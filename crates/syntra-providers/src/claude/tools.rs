@@ -11,6 +11,7 @@ pub(super) struct Call {
     pub ended: bool,
     task: Option<PlanStep>,
     path: Option<String>,
+    pub assignment: Option<Arc<str>>,
 }
 
 pub(super) fn capped_input(input: &Value) -> String {
@@ -91,7 +92,7 @@ impl ClaudeAdapter {
             if self.calls.len() >= 2 * LIMIT {
                 return None;
             }
-            let call = Call { raw: raw.into(), scope: scope.clone(), name: name.into(), started: false, denied: false, ended: false, task: None, path: None };
+            let call = Call { raw: raw.into(), scope: scope.clone(), name: name.into(), started: false, denied: false, ended: false, task: None, path: None, assignment: None };
             self.workers.bind(call.raw.clone(), key.clone());
             self.calls.insert(key.clone(), call);
         }
@@ -135,12 +136,18 @@ impl ClaudeAdapter {
         let input = &b["input"];
         let name = string(b, "name");
         let path = ["file_path", "notebook_path", "path"].into_iter().find_map(|k| input[k].as_str().map(str::to_owned));
-        let mut call = Call { raw: raw.into(), scope: scope.clone(), name: name.into(), started: true, denied, ended: false, task: None, path: path.clone() };
+        let mut call = Call { raw: raw.into(), scope: scope.clone(), name: name.into(), started: true, denied, ended: false, task: None, path: path.clone(), assignment: None };
         self.workers.bind(call.raw.clone(), key.clone());
         if !is_plan(name) {
             let op = operation(name, input, path);
-            if op.kind == OperationKind::SpawnAgent && !op.background {
-                self.foreground_agent(now, scope, raw.into(), op.title.clone(), input["subagent_type"].as_str().map(str::to_owned), out)
+            if op.kind == OperationKind::SpawnAgent {
+                call.assignment = input["prompt"].as_str().filter(|s| !s.trim().is_empty() && !crate::credential(s)).map(|s| capped(s, 8192).into());
+                if !op.background {
+                    self.foreground_agent(now, scope, raw.into(), op.title.clone(), input["subagent_type"].as_str().map(str::to_owned), out);
+                    if let Some(text) = &call.assignment {
+                        out.emit(self.session, Scope::Worker(raw.into()), AgentEvent::UserMessage { key: key.clone(), text: text.clone(), steering: false });
+                    }
+                }
             }
             out.emit(self.session, scope.clone(), AgentEvent::OperationStarted { key: key.clone(), operation: op });
         } else if name == "ExitPlanMode" {
@@ -280,7 +287,7 @@ impl ClaudeAdapter {
         };
         let changes = change(data, call.as_ref().and_then(|c| c.path.as_deref())).into_iter().collect();
         let result = OperationResult { status, exit_code, duration_ms: data["durationMs"].as_u64().or(data["duration_ms"].as_u64()), output, changes, error };
-        self.agent_result(now, &key, status == OperationStatus::Succeeded, out);
+        self.agent_result(now, &key, status == OperationStatus::Succeeded, result.output.as_deref(), out);
         out.emit(self.session, scope.clone(), AgentEvent::OperationFinished { key, result })
     }
 }

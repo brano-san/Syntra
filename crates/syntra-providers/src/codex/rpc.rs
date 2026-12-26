@@ -86,9 +86,12 @@ pub(super) enum Pending {
     Account,
     Limits(i64),
     Open(SessionId),
+    Skills(SessionId),
     Detached(SessionId),
     Unsubscribe(SessionId),
     Latest(SessionId, NativeId),
+    Child(child::Read),
+    ChildStop(SessionId, WorkerRun, NativeId),
     Configure(SessionId, Box<AgentCommand>),
     Start(SessionId, NativeId),
     Steer(SessionId, NativeId, NativeId),
@@ -101,7 +104,9 @@ pub(super) enum Pending {
 impl Pending {
     pub(super) fn session(&self) -> Option<SessionId> {
         match self {
-            Self::Configure(id, _) | Self::Open(id) | Self::Unsubscribe(id) | Self::Latest(id, _) | Self::Start(id, ..) | Self::Steer(id, ..) | Self::Interrupt(id, _) | Self::Compact(id) | Self::List(id, _) | Self::Stop(id, ..) => Some(*id),
+            Self::Child(read) => Some(read.session),
+            Self::Skills(id) => Some(*id),
+            Self::ChildStop(id, ..) | Self::Configure(id, _) | Self::Open(id) | Self::Unsubscribe(id) | Self::Latest(id, _) | Self::Start(id, ..) | Self::Steer(id, ..) | Self::Interrupt(id, _) | Self::Compact(id) | Self::List(id, _) | Self::Stop(id, ..) => Some(*id),
             Self::Initialize | Self::Account | Self::Limits(_) | Self::Models(..) | Self::Detached(_) => None,
         }
     }
@@ -141,6 +146,12 @@ impl CodexAdapter {
             Pending::Start(s, m) => out.write_message(*s, m.clone(), None, bytes),
             Pending::Steer(s, m, t) => out.write_message(*s, m.clone(), Some(t.clone()), bytes),
             Pending::Interrupt(s, t) => out.write_urgent(*s, Some(t.clone()), bytes),
+            Pending::ChildStop(s, worker, turn) => {
+                out.write_scoped(*s, Scope::Worker(worker.id.clone()), Some(turn.clone()), bytes);
+                if let Some(line) = out.lines.last_mut() {
+                    line.stop = Some(worker.clone());
+                }
+            }
             Pending::Stop(s, _, id, run) => out.write_stop(*s, WorkerRun { id: id.clone(), run: *run }, bytes),
             _ => out.write(p.session(), bytes),
         }
@@ -198,6 +209,13 @@ impl CodexAdapter {
             }
             return;
         }
+        if params.thread_id.as_ref().and_then(|thread| self.streams.get(thread.0.as_ref())).is_some_and(|s| s.agent.is_some() && s.child_owner != self.owner_epoch) {
+            self.diagnostics.dropped += 1;
+            if let Some(id) = id {
+                self.approvals.reject(out, None, id, -32000);
+            }
+            return;
+        }
         if let Some(id) = id {
             self.request(now, id, &method, params.value(), line.len(), out);
             return;
@@ -222,7 +240,12 @@ impl CodexAdapter {
         }
         match method.as_ref() {
             "account/updated" | "account/rateLimits/updated" => self.account_update(now, &method, params.value(), out),
-            "skills/changed" | "remoteControl/status/changed" | "mcpServer/startupStatus/updated" | "turn/diff/updated" | "rawResponseItem/completed" | "rawResponse/completed" | "item/reasoning/textDelta" | "item/reasoning/summaryPartAdded" | "item/plan/delta" => {}
+            "skills/changed" => {
+                for session in self.sessions.keys().copied().collect::<Vec<_>>() {
+                    self.list_skills(session, true, out);
+                }
+            }
+            "remoteControl/status/changed" | "mcpServer/startupStatus/updated" | "turn/diff/updated" | "rawResponseItem/completed" | "rawResponse/completed" | "item/reasoning/textDelta" | "item/reasoning/summaryPartAdded" | "item/plan/delta" => {}
             _ => self.notification(now, &method, params.value(), line.len(), out),
         }
     }
@@ -241,12 +264,15 @@ impl CodexAdapter {
             Pending::Models(models, page) => self.models(models, page, &result, out),
             Pending::Account => self.account_read(now, &result, out),
             Pending::Limits(asked) => self.limits(asked, &result, out),
+            Pending::Skills(session) => self.skills_reply(session, &result, out),
             Pending::Open(id) => self.opened(now, id, &result, out),
             Pending::Detached(id) => {
                 if let Some(thread) = string(&result["thread"], "id").filter(|id| !self.streams.contains_key(*id)) {
                     self.unsubscribe(id, thread, out);
                 }
             }
+            Pending::Child(read) => self.child_reply(now, read, &result, out),
+            Pending::ChildStop(..) => {}
             Pending::Latest(_, thread) => {
                 if self.streams.get(&thread.0).is_some_and(|s| s.unknown_turn) {
                     if let Some(turn) = array(&result, "data").first().filter(|v| v["status"] == "inProgress").and_then(|v| string(v, "id")) {
@@ -308,6 +334,7 @@ impl CodexAdapter {
         let detail = field(error, "message").filter(|text| !self.approvals.secret_sent && !crate::credential(text)).unwrap_or_else(|| phrase!("Codex RPC error", "Ошибка RPC Codex").into());
         match p {
             Pending::Initialize => self.close(DisconnectReason::ProtocolError, detail, out),
+            Pending::Skills(session) => self.skills_reply(session, &Value::Null, out),
             Pending::Open(s) => {
                 let reason = match self.sessions.get(&s).map(|s| &s.spec.open) {
                     Some(Open::Resume(expected)) => resume_error(message, expected),
@@ -347,6 +374,8 @@ impl CodexAdapter {
                 }
                 reject(out, s, Some(message), RejectReason::Refused, Some(detail));
             }
+            Pending::Child(read) => read.report(if unavailable { WorkerHistory::Unavailable } else { WorkerHistory::Failed }, out),
+            Pending::ChildStop(s, worker, _) => out.emit(s, Scope::Worker(worker.id), notice(Severity::Warning, phrase!("Could not stop the agent", "Не удалось остановить агента"))),
             Pending::List(s, thread) | Pending::Stop(s, thread, _, _) => {
                 self.terminal_error(&thread, unavailable, out);
                 out.emit(s, Scope::Foreground, notice(Severity::Warning, detail));

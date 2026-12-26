@@ -417,7 +417,9 @@ impl Stage {
     pub fn select(&mut self, index: usize, provider: &str) {
         let model = self.in_pane(index, Role::Button, "Model ·");
         self.hit(model.bounds);
+        self.click(Role::Button, "Choose model");
         self.click(Role::MenuItem, provider);
+        self.key(Key::Escape, Mods::NONE);
         self.settle();
         self.key(Key::Escape, Mods::NONE);
         self.settle();

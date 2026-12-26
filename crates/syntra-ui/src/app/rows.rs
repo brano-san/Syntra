@@ -35,7 +35,7 @@ fn refresh<B: TextBackend>(ui: &mut Ui<'_, B>, r: Rect, check: Option<quota::Che
             ui.animate();
             (elapsed.as_secs_f32() * 8., p.accent)
         }
-        Some(quota::Check::Failed) => (0., p.amber),
+        Some(quota::Check::Failed | quota::Check::Cooldown(_)) => (0., p.amber),
         None => (0., p.secondary),
     };
     let arc: [_; 23] = std::array::from_fn(|i| {
@@ -68,8 +68,8 @@ impl Surface {
                 ui.label(Rect::new(r.x + 26. * k, r.y, r.w - 32. * k, r.h), name, Style::Control, p.secondary);
             }
             Decor::Plain => return false,
-            Decor::Header(title) => {
-                let icon = matches!(item.action, Action::Refresh(..));
+            Decor::Header(title) | Decor::Usage(_, title) => {
+                let icon = matches!(item.decor, Decor::Usage(..));
                 let width = if icon {
                     30. * k
                 } else if name.is_empty() {
@@ -78,8 +78,9 @@ impl Surface {
                     (ui.measure(name, Style::Caption) + 16. * k).min(r.w * 0.56)
                 };
                 let mut title_rect = Rect::new(r.x + 10. * k, r.y, r.w - width - 14. * k, r.h);
-                if let Action::Refresh(provider, _) = item.action {
-                    composer::provider(ui, provider, title_rect.x + 7. * k, r.y + r.h / 2.);
+                if let Decor::Usage(provider, _) = &item.decor {
+                    ui.gfx.dl.rect(Rect::new(title_rect.x, r.y, r.w - 20. * k, k), p.border);
+                    composer::provider(ui, *provider, title_rect.x + 7. * k, r.y + r.h / 2.);
                     title_rect.x += 22. * k;
                     title_rect.w -= 22. * k;
                 }
@@ -92,23 +93,34 @@ impl Surface {
                 r = Rect::new(r.right() - width, r.y, width, r.h);
                 hot(r, ui);
                 if icon {
-                    refresh(ui, r, check)
+                    if enabled {
+                        refresh(ui, r, check)
+                    }
                 } else {
-                    center(ui, r, name, Style::Caption, if enabled { p.red } else { p.secondary })
+                    let color = if !enabled {
+                        p.secondary
+                    } else if matches!(item.action, Action::RefreshGroup(_)) {
+                        p.blue
+                    } else {
+                        p.red
+                    };
+                    center(ui, r, name, Style::Caption, color)
                 }
             }
             Decor::Meter { window, reading, reset } => {
                 let t = r.inset(10. * k, 0.);
                 let reset_w = (ui.measure(&format!("{} 00.00 00:00", l.t(L::Resets)), Style::Caption) + 6. * k).min(t.w * 0.38);
                 let full = t.w > 440. * k * ui.text_scale;
-                let used_w = if full { ui.measure(&format!("◷100% · 100% {}", l.t(L::Left)), Style::Caption) + 14. * k } else { (ui.measure("◷100%", Style::Caption) + 12. * k).min(t.w * 0.25) };
+                let used_w = (ui.measure("◷100%", Style::Caption) + 14. * k).min(t.w * 0.22);
+                let left_w = if full { ui.measure(&format!("100% {}", l.t(L::Left)), Style::Caption) + 10. * k } else { 0. };
                 let window_w = (t.w * 0.22).min(100. * k);
                 let bar_x = t.x + window_w;
-                let bar_w = t.w - window_w - used_w - reset_w;
-                let mut value = quota::percent(l, *reading);
+                let bar_w = (t.w - window_w - used_w - left_w - reset_w).max(0.);
+                let value = quota::percent(l, *reading);
                 if let Reading::Percent { used, .. } = reading {
                     if full {
-                        value.push_str(&format!(" · {:.0}% {}", 100. - used, l.t(L::Left)));
+                        let remaining = format!("{:.0}% {}", 100. - used, l.t(L::Left));
+                        center(ui, Rect::new(t.right() - reset_w - left_w, t.y, left_w, t.h), &remaining, Style::Caption, p.secondary);
                     }
                 }
                 ui.label(Rect::new(t.x, t.y, window_w - 4. * k, t.h), window, Style::Control, p.text);

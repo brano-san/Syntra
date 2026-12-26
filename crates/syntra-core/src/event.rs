@@ -63,6 +63,16 @@ pub enum AgentEvent {
     ApprovalReplyFailed { id: ApprovalId, retryable: bool },
     CommandRejected { message: Option<NativeId>, reason: RejectReason, detail: Option<String> },
     Disconnected { reason: DisconnectReason, detail: String, resumable: bool },
+    WorkerHistory { run: u32, state: WorkerHistory },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WorkerHistory {
+    Loading,
+    Ready,
+    Partial,
+    Unavailable,
+    Failed,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]

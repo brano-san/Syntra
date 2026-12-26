@@ -27,6 +27,7 @@ const SHORTCUTS: &[Shortcut] = &[
     shortcut("close", L::CloseTab, Char('w'), CTRL),
     shortcut("reopen", L::Reopen, Char('t'), CTRL_SHIFT),
     shortcut("sidebar", L::Sidebar, Char('b'), CTRL),
+    shortcut("side_question", L::SideQuestion, Char('b'), CTRL_SHIFT),
     shortcut("search", L::Search, Char('k'), CTRL),
     shortcut("find", L::Find, Char('f'), CTRL),
     shortcut("chat_actions", L::ChatActions, Char('k'), CTRL_SHIFT),

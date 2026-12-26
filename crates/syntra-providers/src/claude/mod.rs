@@ -37,6 +37,18 @@ fn items(v: &Value) -> &[Value] {
     v.as_array().map_or(&[], Vec::as_slice)
 }
 
+pub fn init_account_tag(data: &Value) -> Option<u64> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let account = &data["account"];
+    let identifier = |value: &Value| value.as_str().is_some_and(|s| !s.trim().is_empty() && s.len() <= 512 && !s.contains(char::is_control));
+    let owner = [&account["accountId"], &account["account_id"], &account["id"], &data["account_id"], &account["email"]].into_iter().find(|v| identifier(v))?;
+    let organization = [&data["stored_login_organization_uuid"], &account["organizationUuid"], &account["organization_uuid"], &account["organization"]["uuid"]].into_iter().find(|v| identifier(v));
+    let mut tag = DefaultHasher::new();
+    owner.as_str()?.hash(&mut tag);
+    organization.and_then(Value::as_str).hash(&mut tag);
+    Some(tag.finish())
+}
+
 fn encode(value: Value) -> Vec<u8> {
     let mut bytes = value.to_string().into_bytes();
     bytes.push(b'\n');
@@ -104,6 +116,7 @@ pub struct ClaudeAdapter {
     secret_sent: bool,
     result_index: Option<u64>,
     account: Option<String>,
+    account_tag: Option<u64>,
     plan: Option<String>,
     quota_read: bool,
     requests: HashMap<String, Control>,
@@ -162,6 +175,7 @@ impl ClaudeAdapter {
             secret_sent: false,
             result_index: None,
             account: None,
+            account_tag: None,
             plan: None,
             quota_read: false,
             requests: HashMap::new(),
@@ -285,6 +299,10 @@ fn failure(error: &str) -> &'static str {
 const ACCOUNT_ONLY: [&str; 4] = ["--no-session-persistence", "--strict-mcp-config", "--settings", r#"{"disableAllHooks":true}"#];
 
 impl Adapter for ClaudeAdapter {
+    fn account_tag(&self) -> Option<u64> {
+        self.account_tag.filter(|_| !self.signed_out)
+    }
+
     fn history() -> crate::history::Capability {
         crate::history::Capability::Local { format: crate::history::Format::Claude, resume: crate::history::Resume::NewThread }
     }
@@ -420,7 +438,7 @@ impl Adapter for ClaudeAdapter {
                     out.write(Some(session), user_line("/compact"))
                 }
             }
-            AgentCommand::MessageWorker { .. } => self.reject(out, None, RejectReason::Unsupported, None),
+            AgentCommand::ReadWorker { .. } | AgentCommand::MessageWorker { .. } => self.reject(out, None, RejectReason::Unsupported, None),
             AgentCommand::StopWorkers { kind, confirmed } => self.stop(kind, confirmed, out),
             AgentCommand::ResolveApproval { id, option, answers, note } => self.resolve(id, &option, answers, note, out),
         }

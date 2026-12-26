@@ -384,7 +384,7 @@ impl TranscriptView {
                 ui.animate()
             }
         }
-        let active = self.captured_bar().is_some_and(|d| d.bar.region.is_none()) || ui.hovered(bar.thumb);
+        let active = self.captured_bar().is_some_and(|d| d.bar.region.is_none());
         ui.gfx.dl.round_rect(bar.thumb, if active { ui.palette.secondary } else { ui.palette.track }, ui.px(3.));
         self.interact.bars.push(bar);
     }

@@ -1,4 +1,5 @@
 use super::*;
+use syntra_core::command::ProviderSettings;
 use syntra_core::records::{Draft, QueueEdit};
 use syntra_ui::effect::DraftOperation;
 
@@ -20,6 +21,7 @@ pub(super) struct Storage {
     paused: bool,
     next: u64,
     tickets: HashMap<u64, Receipt>,
+    settings: HashMap<SessionId, SettingsWrite>,
     reads: VecDeque<(SessionId, u64, Effect)>,
     pub flushing: bool,
     pub done: bool,
@@ -51,7 +53,15 @@ struct SubmitReceipt {
     updates: Vec<Batch>,
 }
 
+struct SettingsWrite {
+    pending: usize,
+    committed: ProviderSettings,
+    committed_at: u64,
+    latest: u64,
+}
+
 enum Receipt {
+    Settings(SessionId, ProviderSettings),
     Data { items: Vec<(SessionId, u64, usize)>, submit: Option<SubmitReceipt> },
     Bind(SessionId, NativeId, TargetFacts),
     Import(u64, Box<syntra_ui::effect::StoredSession>, u32),
@@ -203,6 +213,14 @@ impl Engine {
             }
             Write::Save(Effect::SaveDraft { session, .. }) => Receipt::Draft(*session),
             Write::Save(Effect::EditSession { session, edit: SessionEdit::Queue(edit) }) => Receipt::Queue(*session, edit.clone()),
+            Write::Save(Effect::EditSession { session, edit: SessionEdit::Settings(settings) }) => {
+                let meta = self.sessions.get_mut(session).map(|s| &mut s.meta).or_else(|| self.saved.get_mut(session).map(|(m, _)| m));
+                let prior = meta.map(|m| std::mem::replace(&mut m.settings, settings.clone())).unwrap_or_default();
+                let state = self.storage.settings.entry(*session).or_insert(SettingsWrite { pending: 0, committed: prior, committed_at: 0, latest: 0 });
+                state.pending += 1;
+                state.latest = self.storage.next + 1;
+                Receipt::Settings(*session, settings.clone())
+            }
             Write::Flush => Receipt::Flush,
             _ => Receipt::Other,
         };
@@ -358,6 +376,25 @@ impl Engine {
                         }
                     }
                 }
+            }
+            Receipt::Settings(session, settings) => {
+                let Some(state) = self.storage.settings.get_mut(&session) else { return };
+                state.pending -= 1;
+                if success && ack.ticket > state.committed_at {
+                    state.committed_at = ack.ticket;
+                    state.committed = settings;
+                }
+                let success = state.committed_at == state.latest;
+                let settled = (state.pending == 0).then(|| state.committed.clone());
+                if let Some(settings) = &settled {
+                    self.storage.settings.remove(&session);
+                    if !success {
+                        if let Some(meta) = self.sessions.get_mut(&session).map(|s| &mut s.meta).or_else(|| self.saved.get_mut(&session).map(|(m, _)| m)) {
+                            meta.settings.clone_from(settings);
+                        }
+                    }
+                }
+                self.emit(Update::SettingsSaved { session, settled, success });
             }
             Receipt::Queue(id, edit) => self.queue_saved(id, edit, success),
             Receipt::Bind(id, external, facts) => {

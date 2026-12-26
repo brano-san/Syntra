@@ -4,7 +4,23 @@ use super::*;
 pub(super) enum Check {
     Pending(u64, Instant),
     Done(Instant),
+    Cooldown(Instant),
     Failed,
+}
+
+#[derive(Default)]
+pub(super) struct Progress {
+    pending: HashMap<QuotaScope, u64>,
+    total: usize,
+    failed: usize,
+}
+
+impl Progress {
+    fn finish(&mut self, id: u64, success: bool) {
+        let before = self.pending.len();
+        self.pending.retain(|_, request| *request != id);
+        self.failed += usize::from(!success && self.pending.len() != before);
+    }
 }
 
 fn public_label(s: &str) -> bool {
@@ -32,8 +48,11 @@ fn usage_status(app: &App, scope: &QuotaScope, q: Option<&QuotaEntry>, l: Lang) 
     if matches!(availability, Some(QuotaAvailability::Unlimited)) {
         return l.t(L::Unlimited);
     }
-    if q.is_none_or(|q| q.buckets.is_empty()) {
-        return say("Check usage", "Проверить лимиты");
+    if q.is_none() {
+        return say("Never checked", "Ещё не проверяли");
+    }
+    if q.is_some_and(|q| q.buckets.is_empty()) {
+        return l.t(L::NoData);
     }
     ""
 }
@@ -53,7 +72,13 @@ pub(super) fn duration(l: Lang, m: u32) -> String {
     s
 }
 fn window(l: Lang, m: &Measured) -> String {
-    m.bucket.window_minutes.map(|v| duration(l, v)).unwrap_or_else(|| l.pick(m.bucket.name.as_deref().unwrap_or(&m.bucket.id)).into_owned())
+    let name = m.bucket.name.as_deref().filter(|name| public_label(name));
+    match (m.bucket.window_minutes, name) {
+        (Some(v), Some(label)) => format!("{} · {}", duration(l, v), l.pick(label)),
+        (Some(v), None) => duration(l, v),
+        (None, Some(label)) => l.pick(label).into_owned(),
+        _ => l.t(L::Quota).into(),
+    }
 }
 pub(super) fn percent(l: Lang, reading: Reading) -> String {
     match reading {
@@ -230,38 +255,105 @@ impl Group {
 }
 
 impl App {
+    fn can_check_usage(&self, scope: &QuotaScope) -> bool {
+        self.settings.enabled(scope.provider)
+            && !matches!(self.checks.get(scope), Some(Check::Cooldown(_)))
+            && (scope.target.is_local() || matches!(self.hosts.get(&scope.target), Some(HostStatus::Ready(_))))
+            && !matches!(self.setup.get(&(scope.provider, scope.target.clone())), Some(ProviderSetup::SignedOut { .. } | ProviderSetup::Missing { .. } | ProviderSetup::Foreign { .. }))
+            && !self.quota.entry(scope).is_some_and(|q| matches!(q.availability, QuotaAvailability::SignedOut | QuotaAvailability::Unsupported))
+    }
+
+    fn usage_targets(&self) -> Vec<Target> {
+        let active = self.quota_target();
+        let mut targets = vec![active.clone()];
+        for target in self.targets.iter().chain(self.quota.entries().iter().map(|q| &q.scope.target)) {
+            if !targets.contains(target) {
+                targets.push(target.clone());
+            }
+        }
+        targets
+    }
+
+    pub(super) fn refresh_group(&mut self, filter: Option<ProviderKind>) {
+        let mut progress = Progress::default();
+        for target in self.usage_targets() {
+            for provider in ProviderKind::ALL.into_iter().filter(|&p| filter.is_none_or(|f| f == p)) {
+                let scope = QuotaScope { provider, target: target.clone() };
+                if !self.can_check_usage(&scope) {
+                    continue;
+                }
+                self.request_usage(provider, target.clone());
+                progress.total += 1;
+                if let Some(Check::Pending(id, _)) = self.checks.get(&scope) {
+                    progress.pending.insert(scope, *id);
+                }
+            }
+        }
+        self.usage_batch = Some(progress);
+    }
+
+    pub(super) fn replace_quota(&mut self, next: QuotaCache) {
+        self.checks.retain(|scope, check| {
+            if matches!(check, Check::Failed | Check::Cooldown(_))
+                && next.entry(scope).is_some_and(|q| matches!(q.availability, QuotaAvailability::Reported | QuotaAvailability::Unlimited) && self.quota.entry(scope).is_none_or(|old| q.observed_at_ms > old.observed_at_ms))
+            {
+                return false;
+            }
+            let changed = self.quota.entry(scope).is_some_and(|e| e.account.is_some() && self.quota.profile(scope) != next.profile(scope)) || next.entry(scope).is_some_and(|e| e.availability == QuotaAvailability::SignedOut);
+            if let (true, Check::Pending(id, _), Some(progress)) = (changed, check, &mut self.usage_batch) {
+                progress.finish(*id, false);
+            }
+            !changed
+        });
+        self.quota = next;
+    }
+
     pub(super) fn request_usage(&mut self, provider: ProviderKind, target: Target) {
         let now = Instant::now();
         let scope = QuotaScope { provider, target: target.clone() };
-        if !self.settings.enabled(provider)
+        if !self.can_check_usage(&scope)
             || self.checks.get(&scope).is_some_and(|s| match *s {
                 Check::Pending(_, since) => now.saturating_duration_since(since) < Duration::from_secs(16),
                 Check::Done(since) => now.saturating_duration_since(since) < Duration::from_millis(900),
+                Check::Cooldown(_) => true,
                 Check::Failed => false,
             })
         {
             return;
         }
         let request = token();
+        let profile = self.quota.profile(&scope);
         self.checks.insert(scope, Check::Pending(request, now));
-        self.effects.push(Effect::RefreshQuota { provider, target, request })
+        self.effects.push(Effect::RefreshQuota { provider, target, profile, request })
     }
     pub(super) fn usage_checked(&mut self, request: u64, success: bool) {
         if let Some(check) = self.checks.values_mut().find(|s| matches!(s,Check::Pending(id,_) if *id==request)) {
+            if let Some(progress) = &mut self.usage_batch {
+                progress.finish(request, success);
+            }
             *check = if success { Check::Done(Instant::now()) } else { Check::Failed }
         }
     }
     pub(super) fn usage_tick(&mut self, now: Instant) {
+        if self.popup.as_ref().is_none_or(|p| p.kind != Panel::Quota) && self.usage_batch.as_ref().is_some_and(|p| p.pending.is_empty()) {
+            self.usage_batch = None;
+        }
         self.checks.retain(|scope, check| {
+            if let Check::Pending(id, since) = *check {
+                if !self.settings.enabled(scope.provider) || now.saturating_duration_since(since) >= Duration::from_secs(16) {
+                    if let Some(progress) = &mut self.usage_batch {
+                        progress.finish(id, false);
+                    }
+                    *check = Check::Failed;
+                }
+            }
             if !self.settings.enabled(scope.provider) {
                 return false;
             }
-            match *check {
-                Check::Pending(_, since) if now.saturating_duration_since(since) >= Duration::from_secs(16) => *check = Check::Failed,
-                Check::Done(since) if now.saturating_duration_since(since) >= Duration::from_millis(1200) => return false,
-                _ => {}
+            if matches!(*check, Check::Cooldown(until) if now >= until) {
+                *check = Check::Failed;
             }
-            true
+            !matches!(*check, Check::Done(since) if now.saturating_duration_since(since) >= Duration::from_millis(1200))
         });
     }
     fn quota_target(&self) -> &Target {
@@ -271,11 +363,12 @@ impl App {
     pub(super) fn quota_toolbar<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, area: Rect) {
         let k = ui.scale;
         let settings = &self.settings;
-        let title = ui.measure("Syntra", Style::Control);
+        let title = ui.measure("Syntra", Style::Control) + 24. * k;
         if self.held.is_some() || !settings.show_limits || settings.enabled_providers().next().is_none() || area.w < 48. * k {
             if area.w >= title {
-                let x = ((self.size.w - title) * 0.5).clamp(area.x, (area.right() - title).max(area.x));
-                ui.label(Rect::new(x, area.y, title + k, area.h), "Syntra", Style::Control, ui.palette.secondary);
+                let x = area.x + 4. * k;
+                paint::brand(ui, Rect::new(x, area.y + (area.h - 17. * k) / 2., 17. * k, 17. * k));
+                ui.label(Rect::new(x + 24. * k, area.y, title - 23. * k, area.h), "Syntra", Style::Control, ui.palette.secondary);
             }
             return;
         }
@@ -382,7 +475,8 @@ impl App {
         }
         ui.text_scale = old_scale;
         if strip.x - area.x >= title + 20. * k {
-            ui.label(Rect::new(area.x + 10. * k, area.y, title + k, area.h), "Syntra", Style::Control, p.secondary);
+            paint::brand(ui, Rect::new(area.x + 10. * k, area.y + (area.h - 17. * k) / 2., 17. * k, 17. * k));
+            ui.label(Rect::new(area.x + 34. * k, area.y, title - 23. * k, area.h), "Syntra", Style::Control, p.secondary);
         }
         if let Some(n) = self.surface.put(strip, Action::Open(Panel::Quota), Role::Button, l.t(L::Quota)) {
             let help = groups.into_iter().map(|group| group.help).collect::<Vec<_>>().join("\n");
@@ -392,32 +486,44 @@ impl App {
         }
     }
 
+    pub(super) fn usage_header(&self) -> Item {
+        let l = self.lang();
+        let mut title = l.t(L::Quota).to_string();
+        if let Some(progress) = &self.usage_batch {
+            title.push_str(&format!(" · {}/{}", progress.total - progress.pending.len(), progress.total));
+            if progress.failed > 0 {
+                title.push_str(&format!(" · {} {}", if l.0 { "Ошибок" } else { "Failed" }, progress.failed));
+            }
+        }
+        let active = self.usage_targets().into_iter().any(|target| self.settings.enabled_providers().any(|provider| self.can_check_usage(&QuotaScope { provider, target: target.clone() })));
+        let action = if active { Action::RefreshGroup(None) } else { Action::Disabled };
+        Item::new(if l.0 { "Обновить все" } else { "Refresh all" }, action).decor(Decor::Header(title))
+    }
+
     pub(super) fn quotas(&self) -> Vec<Item> {
         let mut rows = vec![];
         let l = self.lang();
         let now = now_ms();
-        let mut targets = self.targets.clone();
-        let active = self.quota_target();
-        targets.retain(|target| target != active);
-        targets.insert(0, active.clone());
-        for e in self.quota.entries() {
-            if !targets.contains(&e.scope.target) {
-                targets.push(e.scope.target.clone())
+        let targets = self.usage_targets();
+        for provider in self.settings.enabled_providers() {
+            let eligible = targets.iter().filter(|t| self.can_check_usage(&QuotaScope { provider, target: (*t).clone() })).count();
+            if eligible > 1 {
+                let name = format!("{} {}", l.t(L::Refresh), provider.label());
+                let title = if l.0 { "Все подключённые профили" } else { "All connected profiles" };
+                rows.push(Item::new(name, Action::RefreshGroup(Some(provider))).decor(Decor::Header(title.into())));
             }
-        }
-        for target in targets {
-            for provider in self.settings.enabled_providers() {
+            for target in &targets {
                 let scope = QuotaScope { provider, target: target.clone() };
                 let q = self.quota.entry(&scope);
-                let mut title = format!("{} · {}", provider.label(), l.target(&target));
+                let mut title = format!("{} · {}", provider.label(), l.target(target));
                 if let Some(e) = q {
-                    if let Some(alias) = e.plan.as_deref().filter(|v| public_label(v)).or_else(|| e.account.as_deref().filter(|v| public_label(v))) {
+                    if let Some(alias) = e.plan.as_deref().filter(|v| public_label(v)) {
                         title.push_str(" · ");
                         title.push_str(alias.trim());
                     }
                 }
                 let check = self.checks.get(&scope).copied();
-                let failed = check == Some(Check::Failed) || matches!(q.map(|e| &e.availability), Some(QuotaAvailability::Failed { .. }));
+                let failed = matches!(check, Some(Check::Failed | Check::Cooldown(_))) || matches!(q.map(|e| &e.availability), Some(QuotaAvailability::Failed { .. }));
                 let status = usage_status(self, &scope, q, l);
                 let label = match check {
                     Some(Check::Pending(..)) => l.t(L::Checking),
@@ -426,6 +532,13 @@ impl App {
                             "Проверено"
                         } else {
                             "Checked"
+                        }
+                    }
+                    Some(Check::Cooldown(_)) => {
+                        if l.0 {
+                            "Повторить позже"
+                        } else {
+                            "Retry later"
                         }
                     }
                     Some(Check::Failed) => {
@@ -437,7 +550,8 @@ impl App {
                     }
                     None => l.t(L::Refresh),
                 };
-                rows.push(Item::new(l.t(L::Refresh), Action::Refresh(provider, target.clone())).help(label).decor(Decor::Header(title)));
+                let action = if self.can_check_usage(&scope) { Action::Refresh(provider, target.clone()) } else { Action::Disabled };
+                rows.push(Item::new(l.t(L::Refresh), action.clone()).help(format!("{label} · {title}")).decor(Decor::Usage(provider, title)));
                 if let Some(e) = q.filter(|q| !q.buckets.is_empty()) {
                     if e.blocked == Some(true) {
                         rows.push(Item::new(l.t(L::Blocked), Action::Disabled))
@@ -453,7 +567,13 @@ impl App {
                     }
                     let mut foot = updated(l, e.observed_at_ms, now);
                     let stale = failed || e.buckets.iter().any(|m| matches!(e.reading(m, now), Reading::Percent { stale: true, .. }));
-                    let prefix = if failed {
+                    let prefix = if matches!(check, Some(Check::Cooldown(_))) {
+                        if l.0 {
+                            "Данные устарели. Повторите позже"
+                        } else {
+                            "Stale data. Retry later"
+                        }
+                    } else if failed {
                         if l.0 {
                             "Данные устарели. Повторите обновление"
                         } else {
@@ -475,7 +595,7 @@ impl App {
                     }
                     rows.push(Item::new(foot, Action::Disabled).decor(Decor::Footnote));
                 } else {
-                    let hint = if matches!(check, Some(Check::Pending(..))) {
+                    let hint = if matches!(check, Some(Check::Pending(..) | Check::Cooldown(_))) {
                         label
                     } else if failed && status.is_empty() {
                         if l.0 {
@@ -486,12 +606,16 @@ impl App {
                     } else {
                         status
                     };
-                    let action = match self.hosts.get(&target) {
+                    let action = match self.hosts.get(target) {
                         Some(HostStatus::Lost { .. } | HostStatus::Idle) | None if matches!(target, Target::Wsl(_)) => Action::Connect(target.clone()),
                         _ if matches!(self.setup.get(&(provider, target.clone())), Some(ProviderSetup::SignedOut { .. } | ProviderSetup::Missing { .. } | ProviderSetup::Foreign { .. })) => Action::ManageProviders,
-                        _ => Action::Refresh(provider, target.clone()),
+                        _ => action,
                     };
-                    rows.push(Item::new(hint, action))
+                    let mut row = Item::new(hint, action);
+                    if matches!(row.action, Action::Connect(_)) {
+                        row = row.value(l.t(L::Connect));
+                    }
+                    rows.push(row)
                 }
             }
         }

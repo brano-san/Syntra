@@ -55,9 +55,9 @@ fn message_and_code_copy_keep_the_original_bytes_and_report_only_successful_writ
             assert_eq!(a.copied.unwrap().0, button.bounds);
         }
         let (_, start) = a.copied.unwrap();
-        for elapsed in [1199, 1200] {
+        for elapsed in [1199, 1220, 1360, 1419, 1420] {
             a.frame(&mut gfx, FrameInfo { now: start + Duration::from_millis(elapsed), ..info(1280., 720.) });
-            assert_eq!(a.copied.is_some(), elapsed < 1200);
+            assert_eq!(a.copied.is_some(), elapsed < 1420);
         }
         a.event(Event::A11yInvoke(source.id), &mut cx);
         assert!(a.copied.is_some());

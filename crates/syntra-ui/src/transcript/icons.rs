@@ -70,8 +70,12 @@ impl Glyph {
                 dl.chevron(point((7.5, 12.5)), 5. * k, 180., stroke, color);
             }
             Self::SendAgain => {
-                dl.polyline(&[(3., 6.), (5., 3.5), (9., 3.), (12., 4.5), (14., 8.), (12.5, 12.), (9., 14.), (5., 13.), (3., 11.)].map(point), stroke, color);
-                dl.polyline(&[(3., 2.), (3., 6.5), (7.5, 6.5)].map(point), stroke, color);
+                let arc: [(f32, f32); 33] = std::array::from_fn(|i| {
+                    let angle = (-156. + i as f32 * 300. / 32.).to_radians();
+                    point((8. + 5.75 * angle.cos(), 8. + 5.75 * angle.sin()))
+                });
+                dl.polyline(&arc, stroke, color);
+                dl.polyline(&[(2.5, 1.5), (2.5, 6.), (7., 6.)].map(point), stroke, color);
             }
             Self::CopyMessage | Self::Copy | Self::CopyDiff => {
                 dl.outline(rect(5., 5., 9., 10.), color, 2. * k, stroke);

@@ -30,7 +30,7 @@ fn review() {
         ("Chat", "chat"),
         ("Tabs and workspace", "workspace"),
         ("Providers", "providers"),
-        ("Local and WSL", "hosts"),
+        ("Execution environments", "hosts"),
         ("Usage and limits", "limits"),
         ("Git", "git"),
         ("Notifications", "notifications"),

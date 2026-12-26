@@ -28,9 +28,9 @@ fn model_details_selection_and_draft_return_together() {
     s.select(0, "Codex");
     s.say(0, "mixed");
     s.wait("answer", |t| nodes(t, Role::Button).iter().any(|n| n.name == "Copy") && count(t, Role::Button, "Stop") == 0);
-    let effort = s.in_pane(0, Role::Button, "Effort ·");
+    let effort = s.in_pane(0, Role::Button, "Model ·");
     s.hit(effort.bounds);
-    s.click(Role::MenuItem, "Low");
+    s.click(Role::ToggleButton, "Effort · Low");
     s.key(Key::Escape, Mods::NONE);
     s.settle();
     s.click(Role::ToggleButton, "Ran 1 command");

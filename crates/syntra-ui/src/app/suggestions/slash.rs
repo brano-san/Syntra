@@ -14,6 +14,14 @@ impl Command {
         }
     }
 
+    pub fn trigger(&self) -> String {
+        let name = self.name();
+        if name.starts_with('$') {
+            name.to_owned()
+        } else {
+            format!("/{name}")
+        }
+    }
     pub fn detail(&self, l: Lang, provider: ProviderKind) -> &'static str {
         match self {
             Self::Local(_, label, _) => l.t(*label),
@@ -26,18 +34,65 @@ pub(super) fn choices(chat: &Chat, pane: PaneId, l: Lang, query: &str) -> Vec<Co
     let session = chat.meta.id;
     let mut list = Vec::new();
     let mut add = |name: &'static str, label: L, action: Action| {
-        if name.starts_with(query) || l.t(label).to_lowercase().starts_with(query) {
+        if name.starts_with(query) || l.t(label).to_lowercase().contains(query) {
             list.push(Command::Local(name, label, action));
         }
     };
+    let codex = chat.meta.provider == ProviderKind::Codex;
     add("new", L::New, Action::New(pane));
-    add("model", L::Model, Action::Open(Panel::Select(session, Selector::Model)));
+    add("model", L::Model, Action::Open(Panel::Select(session, Selector::Effort)));
     add("effort", L::Effort, Action::Open(Panel::Select(session, Selector::Effort)));
     add("permissions", L::Permissions, Action::Open(Panel::Select(session, Selector::Permission)));
-    if let Some((conn, turn)) = chat.live().filter(|_| chat.interrupt.is_none() && chat.status.ready.as_ref().is_some_and(|r| r.capabilities.interrupt) && chat.status.turn.as_ref().is_some_and(|t| !t.interrupting)) {
-        add("stop", L::Stop, Action::Stop(session, conn, turn));
+    add("btw", L::SideQuestion, Action::Side(session, side::Op::Open));
+    add("usage", L::Quota, Action::Open(Panel::Quota));
+    add("config", L::Settings, Action::Open(Panel::Settings));
+    add("fast", L::FastUsage, Action::Open(Panel::Select(session, Selector::Effort)));
+    add("theme", L::Theme, Action::Open(Panel::Settings));
+    if chat.persisted {
+        add("copy", L::Copy, Action::Disabled);
+    }
+    add("help", L::SlashCommands, Action::Open(Panel::Commands(session, Listing::Help)));
+    add("resume", L::Find, Action::Open(Panel::Palette));
+    add("status", L::SessionInfo, Action::Open(Panel::Commands(session, Listing::Status)));
+    add("plan", L::Permissions, Action::Open(Panel::Select(session, Selector::Permission)));
+    add("clear", L::New, Action::New(pane));
+    add("import", L::Import, Action::OpenImport(Some(chat.meta.project)));
+    if !chat.meta.root.path.is_empty() {
+        add("diff", L::GitChanges, Action::Open(Panel::Changes(chat.meta.root.clone())));
+    }
+    if codex {
+        add("skills", L::AvailableSkills, Action::Open(Panel::Commands(session, Listing::Skills)));
+        add("mention", L::MentionFiles, Action::Prefill(session, "@".into()));
+        add("side", L::SideQuestion, Action::Side(session, side::Op::Open));
+        add("reasoning", L::Effort, Action::Open(Panel::Select(session, Selector::Effort)));
+        add("project", L::Project, Action::Open(Panel::Select(session, Selector::Project)));
+        add("keymap", L::Shortcuts, Action::Open(Panel::Shortcuts));
+        add("subagents", L::Agents, Action::Open(Panel::Workers(session, None)));
+        add("ps", L::Background, Action::Open(Panel::Workers(session, None)));
+        if !chat.meta.root.path.is_empty() {
+            for name in ["pwd", "cwd"] {
+                add(name, L::SlashPath, Action::Open(Panel::Commands(session, Listing::Path)));
+            }
+        }
+    } else {
+        add("reset", L::New, Action::New(pane));
+        add("notifications", L::Settings, Action::Open(Panel::Settings));
+        add("doctor", L::Setup, Action::Open(Panel::Settings));
+        add("checkup", L::Setup, Action::Open(Panel::Settings));
+        add("keybindings", L::Shortcuts, Action::Open(Panel::Shortcuts));
+        add("tasks", L::Background, Action::Open(Panel::Workers(session, None)));
+        add("settings", L::Settings, Action::Open(Panel::Settings));
+        add("continue", L::Find, Action::Open(Panel::Palette));
+        add("allowed-tools", L::Permissions, Action::Open(Panel::Select(session, Selector::Permission)));
+        for name in ["cost", "stats"] {
+            add(name, L::Quota, Action::Open(Panel::Quota));
+        }
     }
     if chat.persisted {
+        if codex {
+            add("pin", if chat.meta.pinned { L::Unpin } else { L::Pin }, Action::Pin(session, !chat.meta.pinned));
+            add("delete", L::Delete, Action::Open(Panel::Delete(session)));
+        }
         add("find", L::Find, Action::Open(Panel::Find(session)));
         add("rename", L::Rename, Action::Open(Panel::Rename(session)));
         if !chat.meta.archived {
@@ -46,10 +101,26 @@ pub(super) fn choices(chat: &Chat, pane: PaneId, l: Lang, query: &str) -> Vec<Co
             add("unarchive", L::Unarchive, Action::ArchiveChat(session, false));
         }
     }
+    if let Some(conn) = chat.status.connection.filter(|_| codex && chat.status.link == Link::Ready && "compact".starts_with(query)) {
+        list.push(Command::Provider(conn, "compact".into()));
+    }
     if let Some((conn, names)) = chat.commands.as_ref().filter(|(conn, _)| chat.status.connection == Some(*conn) && chat.status.link == Link::Ready) {
         for name in names.iter().filter(|name| name.to_lowercase().starts_with(query)) {
-            list.push(Command::Provider(*conn, name.clone()));
+            if !list.iter().any(|cmd| cmd.name() == name) && !matches!(name.as_str(), "stop" | "clean" | "btw" | "side" | "exit" | "quit" | "login" | "logout" | "share" | "heapdump" | "feedback" | "bug" | "ship") {
+                list.push(Command::Provider(*conn, name.clone()));
+            }
         }
     }
+    list.sort_by_key(|cmd| (cmd.name() != query, !cmd.name().starts_with(query)));
     list
+}
+
+pub(super) fn parse(text: &str) -> Option<(&str, &str)> {
+    let rest = text.strip_prefix('/')?;
+    let (word, args) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+    let name = word.strip_prefix('/').unwrap_or(word);
+    if name.contains(['/', '\\']) || rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    Some((word, args))
 }

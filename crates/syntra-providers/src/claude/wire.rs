@@ -29,6 +29,7 @@ pub(super) struct Frame<'a> {
     pub task_type: Option<&'a str>,
     pub subagent_type: Option<&'a str>,
     pub description: Option<String>,
+    pub prompt: Value,
     pub summary: Option<String>,
     pub output_file: Option<String>,
     pub patch: Value,

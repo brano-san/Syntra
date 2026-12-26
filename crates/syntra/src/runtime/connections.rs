@@ -144,13 +144,11 @@ impl Engine {
             }
             let scope = QuotaScope { provider, target: target.clone() };
             let process = self.processes.values().find(|p| p.scope == scope && p.reusable());
-            if process.is_none_or(|p| p.signed_out) && self.refresh.get(&scope).is_some_and(|r| r.flight.is_none()) {
-                self.refresh.remove(&scope);
-            }
             if let Some(p) = process {
+                let signed_out = p.signed_out;
                 let setup = p.setup_status();
                 self.emit(Update::Setup { provider, target: target.clone(), setup });
-                self.refresh_scope(scope);
+                self.read_usage(scope, signed_out);
             } else {
                 self.start(scope, None);
             }
@@ -446,6 +444,9 @@ impl Engine {
     }
 
     pub(super) fn host_event(&mut self, event: HostEvent) {
+        if !self.sides.is_empty() && self.side_event(&event) {
+            return;
+        }
         match event {
             HostEvent::Ready { generation, facts } => self.ready(generation, facts),
             HostEvent::Lost { generation, reason } => {

@@ -1316,3 +1316,180 @@ fn missing_rollout_is_scoped_to_resume_and_redacts_identifiers() {
         assert!(!o.lines.iter().any(|line| parse(line)["method"] == "turn/start"));
     }
 }
+
+#[test]
+fn child_history_is_scoped_to_native_parent_and_reconciles_live_items() {
+    let (mut a, mut out) = ready();
+    feed(&mut a, &mut out, turn("main", "parent", "inProgress"));
+    feed(&mut a, &mut out, item("main", "parent", true, json!({"type":"collabAgentToolCall","id":"spawn-tool","tool":"spawnAgent","receiverThreadIds":["kid"],"prompt":"Wait for a minute."})));
+    for id in ["kid", "sibling"] {
+        feed(&mut a, &mut out, item("main", "parent", true, json!({"type":"subAgentActivity","id":id,"kind":"started","agentThreadId":id,"agentPath":"/root/idle_minute"})));
+    }
+    let worker = WorkerRun { id: "kid".into(), run: 1 };
+    for _ in 0..2 {
+        a.command(1, SID, AgentCommand::ReadWorker { worker: worker.clone() }, &mut out);
+    }
+    assert_eq!(out.lines.len(), 1);
+    let read = parse(&out.lines[0]);
+    assert_eq!(read["method"], "thread/read");
+    assert_eq!(read["params"], json!({"threadId":"kid","includeTurns":false}));
+    feed(&mut a, &mut out, json!({"id":read["id"],"result":{"thread":{"id":"kid","parentThreadId":"main"}}}));
+    let list = parse(&out.lines[1]);
+    assert_eq!(list["method"], "thread/turns/list");
+    assert_eq!(list["params"]["threadId"], "kid");
+    assert_eq!(list["params"]["itemsView"], "full");
+    let shell = json!({"type":"commandExecution","id":"sh","command":"echo after","status":"inProgress"});
+    feed(&mut a, &mut out, turn("kid", "work", "inProgress"));
+    feed(&mut a, &mut out, item("kid", "work", false, shell.clone()));
+    feed(&mut a, &mut out, json!({"method":"item/commandExecution/outputDelta","params":{"threadId":"kid","turnId":"work","itemId":"sh","delta":"after"}}));
+    let assignment = json!({"type":"userMessage","id":"ask","content":[{"type":"text","text":"Wait for a minute."}]});
+    feed(&mut a, &mut out, json!({"id":list["id"],"result":{"data":[{"id":"work","status":"inProgress","items":[assignment,shell]}]}}));
+    feed(&mut a, &mut out, item("sibling", "other", true, json!({"id":"answer","type":"agentMessage","text":"sibling only"})));
+    a.command(2, SID, AgentCommand::StopWorkers { kind: WorkerKind::Agent, confirmed: vec![worker.clone()] }, &mut out);
+    let stop = parse(out.lines.last().unwrap());
+    assert_eq!(stop["method"], "turn/interrupt");
+    assert_eq!(stop["params"], json!({"threadId":"kid","turnId":"work"}));
+    assert_eq!(out.lines.last().unwrap().scope, Scope::Worker("kid".into()));
+    assert_eq!(out.lines.last().unwrap().only_during, Some("work".into()));
+    assert_eq!(out.lines.last().unwrap().stop.as_ref(), Some(&worker));
+    feed(&mut a, &mut out, json!({"method":"item/agentMessage/delta","params":{"threadId":"kid","turnId":"work","itemId":"answer","delta":"re"}}));
+    a.command(3, SID, AgentCommand::ReadWorker { worker }, &mut out);
+    let read = parse(out.lines.last().unwrap());
+    feed(&mut a, &mut out, json!({"id":read["id"],"result":{"thread":{"id":"kid","parentThreadId":"main"}}}));
+    let list = parse(out.lines.last().unwrap());
+    let result = json!({"id":"answer","type":"agentMessage","text":"ready"});
+    feed(&mut a, &mut out, json!({"id":list["id"],"result":{"data":[{"id":"work","status":"completed","items":[assignment,{"id":"sh","type":"commandExecution","command":"echo after","status":"completed","aggregatedOutput":"after","exitCode":0},result]}]}}));
+    feed(&mut a, &mut out, item("kid", "work", true, result));
+    let state = apply(out);
+    assert_eq!(state.status().turn.as_ref().unwrap().id.as_str(), "parent");
+    let kid = state.stream(&"kid".into()).unwrap();
+    let blocks: Vec<_> = kid.live().map(|b| &b.body).collect();
+    assert_eq!(blocks.len(), 3);
+    assert!(matches!(blocks[0], Body::User {text,..} if text.as_ref()=="Wait for a minute."));
+    assert!(matches!(blocks[1], Body::Work(g) if g.operations.len()==1 && g.operations[0].output.text=="after"));
+    assert!(matches!(blocks[2], Body::Assistant {text, complete:true,..} if text=="ready"));
+    assert_eq!(state.workers().get(&"kid".into()).unwrap().status, WorkerStatus::Completed);
+    assert_eq!(state.workers().get(&"sibling".into()).unwrap().status, WorkerStatus::Running);
+}
+
+#[test]
+fn child_history_denies_unknown_parent_wrong_scope_and_account_switch() {
+    for case in ["wrong_parent", "unknown", "changed_account", "retry", "missing"] {
+        let (mut a, mut out) = ready();
+        feed(&mut a, &mut out, item("main", "p", true, json!({"id":"i","type":"subAgentActivity","agentThreadId":"kid","kind":"started"})));
+        let id = if case == "unknown" { "guessed" } else { "kid" };
+        a.command(1, SID, AgentCommand::ReadWorker { worker: WorkerRun { id: id.into(), run: 1 } }, &mut out);
+        if case == "unknown" {
+            assert!(out.lines.is_empty());
+            continue;
+        }
+        let request = parse(&out.lines[0]);
+        if case == "changed_account" {
+            feed(&mut a, &mut out, json!({"method":"account/updated","params":{"authMode":null}}));
+            feed(&mut a, &mut out, json!({"method":"item/agentMessage/delta","params":{"threadId":"kid","turnId":"t","itemId":"i","delta":"foreign"}}));
+            assert!(!out.events.iter().any(|e| matches!(e.event, AgentEvent::TextDelta { .. })));
+        }
+        if case == "retry" || case == "missing" {
+            let code = if case == "retry" { -32000 } else { -32601 };
+            feed(&mut a, &mut out, json!({"id":request["id"],"error":{"code":code,"message":"failure"}}));
+        } else {
+            let parent = if case == "wrong_parent" { "other" } else { "main" };
+            feed(&mut a, &mut out, json!({"id":request["id"],"result":{"thread":{"id":"kid","parentThreadId":parent}}}));
+        }
+        assert_eq!(out.lines.len(), 1);
+        let state = apply(out);
+        let expected = if case == "retry" { WorkerHistory::Failed } else { WorkerHistory::Unavailable };
+        assert_eq!(state.status().worker_history[&NativeId::from("kid")], (1, expected));
+    }
+}
+
+fn skills_ready() -> (CodexAdapter, Outbox) {
+    let target = Target::wsl("id", "lab", "user");
+    let mut a = CodexAdapter::new(CONN, target.clone());
+    let mut o = Outbox::default();
+    let mut spec = new_chat();
+    spec.cwd.target = target;
+    a.attach(SID, spec, &mut o);
+    a.started(0, &mut o);
+    feed(&mut a, &mut o, json!({"id":1,"result":{}}));
+    feed(&mut a, &mut o, json!({"id":5,"result":{"thread":{"id":"main"},"cwd":"/project","model":"m","reasoningEffort":"high"}}));
+    assert_eq!(parse(o.lines.last().unwrap()), json!({"id":6,"method":"skills/list","params":{"cwds":["/project"],"forceReload":false}}));
+    (a, Outbox::default())
+}
+
+fn skill_reply(id: i64) -> Value {
+    json!({"id":id,"result":{"data":[{"cwd":"/wrong","skills":[{"name":"other","enabled":true,"path":"/other"}]},{"cwd":"/project","skills":[
+        {"name":"repo:check","path":"/home/user/skills/check/SKILL.md","enabled":true},
+        {"name":"off","path":"/disabled","enabled":false},
+        {"name":"relative","path":"relative/SKILL.md","enabled":true},
+        {"name":"conflict","path":"/a","enabled":true},
+        {"name":"conflict","path":"/b","enabled":true},
+        {"name":"bad name","path":"/c","enabled":true}
+    ]}]}})
+}
+
+#[test]
+fn enabled_skills_are_typed_only_for_exact_leading_mentions_in_the_opened_cwd() {
+    let (mut a, mut o) = skills_ready();
+    feed(&mut a, &mut o, skill_reply(6));
+    assert!(matches!(&o.events[0].event, AgentEvent::CommandsListed { names } if names == &["$repo:check"]));
+    let settings = a.streams["main"].settings.clone();
+    a.command(1, SID, AgentCommand::Send { message: "msg".into(), text: "$repo:check now".into(), settings, attachments: vec![] }, &mut o);
+    let start = parse(o.lines.last().unwrap());
+    assert_eq!(start["method"], "turn/start");
+    assert_eq!(start["params"]["input"][0]["text"], "$repo:check now");
+    let skill = json!({"type":"skill","name":"repo:check","path":"/home/user/skills/check/SKILL.md"});
+    assert_eq!(start["params"]["input"][1], skill);
+    feed(&mut a, &mut o, turn("main", "active", "inProgress"));
+    for text in ["$HOME", "$repo:checkx", "$ repo:check", "use $repo:check", "$repo:check"] {
+        a.command(2, SID, AgentCommand::Steer { message: text.into(), turn: "active".into(), text: text.into(), attachments: vec![] }, &mut o);
+        let steer = parse(o.lines.last().unwrap());
+        assert_eq!(steer["method"], "turn/steer");
+        assert_eq!(steer["params"]["input"][0]["text"], text);
+        assert_eq!(steer["params"]["input"][1], if text == "$repo:check" { skill.clone() } else { Value::Null });
+    }
+}
+
+#[test]
+fn skill_refresh_coalesces_and_rejects_stale_or_detached_replies() {
+    let (mut a, mut o) = skills_ready();
+    let changed = json!({"method":"skills/changed","params":{}});
+    for _ in 0..10 {
+        feed(&mut a, &mut o, changed.clone());
+    }
+    feed(&mut a, &mut o, skill_reply(6));
+    assert_eq!(o.lines.len(), 1);
+    assert_eq!(parse(&o.lines[0])["params"]["forceReload"], true);
+    assert!(o.events.is_empty());
+    feed(&mut a, &mut o, skill_reply(7));
+    feed(&mut a, &mut o, changed);
+    assert!(matches!(&o.events.last().unwrap().event, AgentEvent::CommandsListed { names } if names.is_empty()));
+    a.detach(SID, &mut o);
+    o = Outbox::default();
+    feed(&mut a, &mut o, skill_reply(8));
+    assert!(o.events.is_empty());
+}
+
+#[test]
+fn skills_are_bounded_and_do_not_cross_session_cwd_or_account() {
+    let (mut a, mut o) = skills_ready();
+    let mut second = new_chat();
+    second.cwd.target = a.target.clone();
+    second.cwd.path = "/second".into();
+    a.attach(SessionId(2), second, &mut o);
+    feed(&mut a, &mut o, json!({"id":7,"result":{"thread":{"id":"second","cwd":"/second"}}}));
+    assert_eq!(parse(o.lines.last().unwrap())["params"]["cwds"], json!(["/second"]));
+    feed(&mut a, &mut o, skill_reply(8));
+    let event = o.events.last().unwrap();
+    assert_eq!(event.session, SessionId(2));
+    assert!(matches!(&event.event, AgentEvent::CommandsListed { names } if names.is_empty()));
+    let skills: Vec<_> = (0..300).map(|id| json!({"name":format!("tool-{id}"),"path":"/path/SKILL.md","enabled":true})).collect();
+    feed(&mut a, &mut o, json!({"id":6,"result":{"data":[{"cwd":"/project","skills":skills}]}}));
+    let event = o.events.last().unwrap();
+    assert_eq!(event.session, SID);
+    assert!(matches!(&event.event, AgentEvent::CommandsListed { names } if names.len()==256));
+    feed(&mut a, &mut o, json!({"method":"account/updated","params":{"authMode":null}}));
+    assert!(matches!(&o.events.last().unwrap().event, AgentEvent::CommandsListed { names } if names.is_empty()));
+    assert!(a.sessions.values().all(|session| session.skills.is_none()));
+    assert!(skills::Catalog::confirmed(&a.target, "/requested", "/different").is_none());
+}

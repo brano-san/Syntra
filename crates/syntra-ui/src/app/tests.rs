@@ -5,8 +5,11 @@ mod login;
 mod redesign;
 mod motion;
 mod interactions;
+mod usage;
 mod composer_controls;
+mod child_inspector;
 mod feedback;
+mod v4;
 mod gallery;
 mod providers;
 mod history;
@@ -400,7 +403,13 @@ fn quotas_by_width_and_focus_colors() {
         assert_ne!(before_target, target(&a));
         assert!(summary(&a).contains(&a.lang().target(&target(&a))));
         assert!(!summary(&a).contains(&a.lang().target(&before_target)));
-        assert!(matches!(&a.quotas()[0].action, Action::Refresh(_, t) if t == &target(&a)));
+        let rows = a.quotas();
+        assert!(matches!(&rows[0].decor, Decor::Usage(_, title) if title.contains(&a.lang().target(&target(&a)))));
+        if target(&a).is_local() {
+            assert!(matches!(&rows[0].action, Action::Refresh(_, Target::Local)));
+        } else {
+            assert_eq!(rows[0].action, Action::Disabled);
+        }
         key(&mut a, &mut cx, Key::Left, Mods { alt: true, ..Mods::CTRL });
     }
 }
@@ -771,14 +780,13 @@ fn model_header_survives_scroll_switches_only_enabled_and_locks_at_submit() {
     assert!(a.popup.as_ref().unwrap().entries.iter().all(|i| i.name.contains("GPT")));
     a.show(Panel::Select(id, Selector::Effort), Rect::default());
     let rows = &a.popup.as_ref().unwrap().entries;
-    assert_eq!(rows.len(), 2);
-    assert_eq!(rows[0].name, "Recommended · High");
-    assert_eq!(rows[1].name, "Low");
+    let levels: Vec<_> = rows.iter().filter(|i| matches!(i.action, Action::Pick(_, Choice::Effort(_)))).map(|i| i.name.as_str()).collect();
+    assert_eq!(levels, ["Low", "High"]);
     let chat = a.chats.get_mut(&id).unwrap();
     chat.status.applied = Some(ProviderSettings { effort: Some("xhigh".into()), ..ProviderSettings::default() });
     a.refresh_choices();
     let applied = a.popup.as_ref().unwrap().entries.iter().find(|i| i.checked == Some(true)).unwrap();
-    assert_eq!(applied.name, "Recommended · High");
+    assert_eq!(applied.detail, "Recommended · High");
     assert_eq!(applied.action, Action::Pick(id, Choice::Effort(None)));
     key(&mut a, &mut cx, Key::Escape, Mods::NONE);
     a.event(Event::Text("send".into()), &mut cx);
@@ -789,7 +797,7 @@ fn model_header_survives_scroll_switches_only_enabled_and_locks_at_submit() {
     a.chats.get_mut(&id).unwrap().status.applied = Some(ProviderSettings::default());
     a.choose(id, Choice::Model(ProviderKind::Codex, Some("id3".into())));
     frame(&mut a, 1200.);
-    assert!(a.surface.tree.nodes.iter().any(|n| n.name == "Model · Codex · GPT v3"));
+    assert!(a.surface.tree.nodes.iter().any(|n| n.name == "Model · Codex · GPT v3 · High"));
 }
 
 #[test]

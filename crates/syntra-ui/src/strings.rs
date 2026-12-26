@@ -43,7 +43,12 @@ QueueEmpty:"Clear the composer before editing a queued message","Освобод�
 QueueAdd:"Add to queue","В очередь";
 SlashExpired:"This command is no longer available","Команда больше недоступна";
 SlashCommands:"Chat commands","Команды чата";
-SlashHelp:"Tab  Choose    Esc  Keep as text","Tab  Выбрать    Esc  Оставить текст";
+SlashHelp:"Tab  Complete   Enter  Run   Esc  Close   //  Send as text","Tab  Дополнить   Enter  Запустить   Esc  Закрыть   //  Как текст";
+SideQuestion:"Side question [question]","Вопрос по чату [вопрос]";
+SlashDenied:"Unavailable here. Use // to send a literal slash.","Недоступно здесь. Для отправки как текста начните с //.";
+SlashPath:"Working directory","Рабочая папка";
+AvailableSkills:"Available skills","Доступные навыки";
+SessionInfo:"Session status","Сведения о чате";
 MentionFiles:"Project files","Файлы проекта";
 MentionBusy:"Searching files…","Поиск файлов…";
 MentionFailed:"Cannot read the project folder","Не удалось прочитать папку проекта";

@@ -1409,6 +1409,7 @@ name = "syntra-ui"
 version = "0.1.0"
 dependencies = [
  "hashbrown 0.17.2",
+ "png",
  "pulldown-cmark",
  "serde",
  "serde_json",

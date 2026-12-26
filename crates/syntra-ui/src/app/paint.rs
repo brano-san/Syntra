@@ -40,6 +40,10 @@ impl Surface {
                 b.hash(&mut hasher)
             }
             Action::Field(f) => f.hash(&mut hasher),
+            Action::Pick(session, Choice::Fast(_)) => (session, "fast").hash(&mut hasher),
+            Action::Pick(session, Choice::Effort(level)) => (session, "effort", level).hash(&mut hasher),
+            Action::Pick(session, Choice::ResetModel) => (session, "reset").hash(&mut hasher),
+            Action::Open(Panel::Select(session, Selector::Model)) => (session, "model").hash(&mut hasher),
             Action::Doc(id) | Action::Attach(id) => id.hash(&mut hasher),
             Action::Queue(id, message, action) => (id, message, action).hash(&mut hasher),
             Action::Submit(id, steer) => (id, steer).hash(&mut hasher),
@@ -127,6 +131,7 @@ impl App {
         self.refresh_docs |= gfx.atlas_reset || gfx.cache_bytes() == 0;
         gfx.begin(if alpha { Color::rgba(0) } else { p.background });
         self.refresh_docs |= gfx.atlas_reset;
+        self.sync_sides();
         self.doc_nodes.clear();
         self.gallery.prepare(gfx);
         for (key, image) in std::mem::take(&mut self.images) {
@@ -149,7 +154,13 @@ impl App {
         };
         let mut ime = None;
         let bar = 36. * k;
-        let side = if self.settings.sidebar_open { self.settings.sidebar_width * k } else { 0. };
+        let side = if let Some(Capture::Resize { width, .. }) = self.capture {
+            width * k
+        } else if self.settings.sidebar_open {
+            self.settings.sidebar_width * k
+        } else {
+            0.
+        };
         let min = MinSize { w: MIN.w * k, h: MIN.h * k };
         self.space = Area { x: side, y: bar, w: (w - side).max(0.), h: (h - bar).max(0.) };
         self.layout.solve_into(self.space, min, k, &mut self.solved);
@@ -157,7 +168,7 @@ impl App {
         self.drawer &= self.crowded;
         self.overlay = self.drawer;
         let side_target = if self.crowded && !self.drawer { 0. } else { side.min(w) };
-        let resizing = matches!(self.capture, Some(Capture::Resize | Capture::Divider(_)));
+        let resizing = matches!(self.capture, Some(Capture::Resize { .. } | Capture::Divider(_)));
         let side = self.transitions.sidebar(&mut ui, self.size, side_target, self.drawer, resizing);
         let inset = if self.crowded { 0. } else { side };
         if inset != self.space.x {
@@ -221,8 +232,14 @@ impl App {
             self.tabs(&mut ui, id, r);
             self.surface.parent = id.0;
             if let Some(s) = session {
-                self.body(&mut ui, s, Rect::new(r.x, r.y + 34. * k, r.w, (r.h - 34. * k).max(0.)), focused && id == self.layout.focused(), &mut ime);
-                self.draw_suggestions(&mut ui, s, r)
+                let body = self.split_side(s, Rect::new(r.x, r.y + 34. * k, r.w, (r.h - 34. * k).max(0.)), k * ui.text_scale.max(1.));
+                if body.h > 0. {
+                    self.surface.clip(Some(body));
+                    self.body(&mut ui, s, body, focused && id == self.layout.focused() && self.field() != Some(Field::Side(s)), &mut ime);
+                    self.draw_suggestions(&mut ui, s, body);
+                    self.surface.clip(Some(r));
+                }
+                self.draw_side(&mut ui, s, &mut ime);
             }
             ui.gfx.dl.confine(first, r);
             self.surface.clip(None)
@@ -240,8 +257,13 @@ impl App {
         }
         ui.pointer = pointer.filter(|_| side_target > 0.);
         if side > 0. {
-            let width = (self.settings.sidebar_width * k).min(w);
+            let width = if matches!(self.capture, Some(Capture::Resize { .. })) { side.max(220. * k) } else { self.settings.sidebar_width * k }.min(w);
             self.sidebar(&mut ui, Rect::new(side - width, bar, width, (h - bar).max(0.)), side_target > 0.);
+        }
+        if let Some(Capture::Resize { open: false, .. }) = self.capture {
+            ui.gfx.dl.rect(Rect::new((side - 2. * k).max(0.), bar, 2. * k, h - bar), p.accent);
+        } else if !self.settings.sidebar_open && side == 0. && self.capture.is_none() {
+            self.surface.put(Rect::new(7. * k, bar, 5. * k, h - bar), Action::Resize, Role::Splitter, l.t(L::Resize));
         }
         ui.pointer = pointer;
         self.preview(&mut ui);
@@ -313,34 +335,50 @@ impl App {
     fn copy_notice<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>) {
         let Some((anchor, start)) = self.copied else { return };
         let elapsed = ui.now.saturating_duration_since(start);
-        let duration = Duration::from_millis(1200);
+        let duration = Duration::from_millis(1420);
         if elapsed >= duration {
             self.copied = None;
             return;
         }
         let (p, k) = (ui.palette, ui.scale);
+        let anchor = if let Some((id, scope, key)) = &self.copy_source {
+            let Some(s) = self.chats.get(id).filter(|c| &c.scope == scope).and_then(|c| c.streams.get(scope)) else {
+                self.copied = None;
+                return;
+            };
+            let Some(mut bounds) = s.view.control_bounds(*key) else {
+                self.copied = None;
+                return;
+            };
+            bounds.x += s.shift;
+            self.copied = Some((bounds, start));
+            bounds
+        } else {
+            anchor
+        };
         let label = self.lang().t(L::Copied);
-        let width = (ui.measure(label, Style::Caption) + 40. * k).min(self.size.w);
+        let width = (ui.measure(label, Style::Caption) + 20. * k).min(self.size.w);
         let x = (anchor.x + (anchor.w - width) / 2.).clamp(0., (self.size.w - width).max(0.));
         let y = if anchor.y >= 40. * k { anchor.y - 36. * k } else { anchor.bottom() + 6. * k };
         let r = Rect::new(x, y.min((self.size.h - 30. * k).max(0.)), width, 30. * k);
-        let t = if ui.animate { (elapsed.as_secs_f32() / 0.14).min(1.) } else { 1. };
+        let t = copy_alpha(elapsed, ui.animate);
+        let first = ui.gfx.dl.instances.len();
         ui.gfx.dl.shadow(r, p.shadow, 8. * k, 9. * k);
         ui.gfx.dl.round_rect(r, p.input, 8. * k);
         ui.gfx.dl.outline(r, p.border, 8. * k, k);
-        let size = (8. + 7. * t) * k;
+        center(ui, r, label, Style::Caption, p.text);
         if anchor.w <= 36. * k && anchor.h <= 36. * k && anchor.w.min(anchor.h) >= 16. * k {
-            let cx = anchor.x + anchor.w * 0.5;
-            let cy = anchor.y + anchor.h * 0.5;
             ui.gfx.dl.round_rect(anchor, p.input, 5. * k);
-            ui.gfx.dl.check(Rect::new(cx - size * 0.5, cy - size * 0.5, size, size), p.green);
+            ui.gfx.dl.check(Rect::new(anchor.x + (anchor.w - 15. * k) / 2., anchor.y + (anchor.h - 15. * k) / 2., 15. * k, 15. * k), p.green);
         }
-        ui.gfx.dl.check(Rect::new(r.x + 16. * k - size / 2., r.y + 15. * k - size / 2., size, size), p.green);
-        ui.label(Rect::new(r.x + 29. * k, r.y, width - 32. * k, r.h), label, Style::Caption, p.text);
-        if t < 1. {
+        ui.gfx.dl.fade(first, t);
+        let out = Duration::from_millis(1220);
+        if !ui.animate {
+            ui.wake_in(duration - elapsed)
+        } else if elapsed < Duration::from_millis(120) || elapsed >= out {
             ui.animate()
         } else {
-            ui.wake_in(duration - elapsed)
+            ui.wake_in(out - elapsed)
         }
     }
     fn focus_and_tip<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>) {
@@ -558,8 +596,10 @@ impl App {
         ui.gfx.dl.confine(first, view);
         self.surface.clip(None);
         if self.side_max > 0. {
-            let h = view.h * view.h / (view.h + self.side_max);
-            ui.gfx.dl.round_rect(Rect::new(side.right() - 5. * k, view.y + (view.h - h) * self.side_scroll / self.side_max, 3. * k, h), p.track, 2. * k)
+            let h = (view.h * view.h / (view.h + self.side_max)).max(20. * k).min(view.h);
+            let thumb_bounds = Rect::new(side.right() - 10. * k, view.y + (view.h - h) * self.side_scroll / self.side_max, 3. * k, h);
+            ui.gfx.dl.round_rect(thumb_bounds, p.track, 2. * k);
+            self.surface.feedback.scroll_thumb(ui, thumb_bounds, view.h, self.side_max, None);
         }
         if open && side.x == 0. {
             self.surface.put(Rect::new(side.right() - 4. * k, side.y, 7. * k, side.h), Action::Resize, Role::Splitter, l.t(L::Resize));
@@ -726,7 +766,7 @@ impl App {
         if let Some(tile) = selection.map(|r| r.inset(2. * k, 3. * k)) {
             ui.gfx.dl.round_rect(tile, p.selected, 6. * k);
             if self.layout.focused() == id && self.solved.panes.len() > 1 {
-                ui.gfx.dl.round_rect(Rect::new(tile.x + 10. * k, tile.bottom() - 2. * k, (tile.w - 20. * k).clamp(0., 36. * k), 2. * k), p.accent, k);
+                ui.gfx.dl.round_rect(Rect::new(tile.x + 10. * k, tile.bottom() - 2. * k, (tile.w - 20. * k).max(0.), 2. * k), p.accent, k);
             }
         }
         for (t, tab) in pane.tabs.iter().zip(self.rails[&id].tabs.iter().copied().map(rect)) {
@@ -784,12 +824,13 @@ impl App {
         ui.gfx.dl.rect(Rect::new(r.x, r.y + h - k, r.w, k), p.border)
     }
     fn preview<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>) {
-        let Some((x, y)) = self.pointer else { return };
+        let Some((x, y)) = self.pointer.filter(|_| matches!(&self.capture,Some(Capture::Drag(d)) if d.moving)) else {
+            self.transitions.preview(ui, None);
+            return;
+        };
+        let mut target = None;
         let k = ui.scale;
         let p = ui.palette;
-        if !matches!(&self.capture,Some(Capture::Drag(d)) if d.moving) {
-            return;
-        }
         let speed = self.drag_target(Point { x, y });
         let Some(Capture::Drag(d)) = &mut self.capture else { return };
         let dt = d.last_frame.replace(ui.now).map_or(0., |last| ui.now.saturating_duration_since(last).as_secs_f32().min(0.05));
@@ -808,11 +849,10 @@ impl App {
                     if let Some(rail) = self.rails.get_mut(&pane) {
                         if rail.body.contains(Point { x, y }) {
                             let body = rect(rail.body);
-                            ui.gfx.dl.rect(body, p.drop);
-                            ui.gfx.dl.outline(body, p.accent, 0., k)
+                            target = Some(body)
                         }
                         let pos = rail.tabs.get(index).map(|a| a.x).or_else(|| rail.tabs.last().map(|a| a.x + a.w)).unwrap_or(rail.strip.x);
-                        ui.gfx.dl.rect(Rect::new(pos, rail.strip.y, 2. * k, rail.strip.h), p.accent);
+                        target.get_or_insert(Rect::new(pos, rail.strip.y, 2. * k, rail.strip.h));
                         let before = rail.offset;
                         rail.offset = (rail.offset + speed * k * dt).clamp(0., rail.max);
                         if before != rail.offset || dt == 0. && speed != 0. {
@@ -837,13 +877,13 @@ impl App {
                                 }
                             }
                         }
-                        ui.gfx.dl.rect(r, p.drop);
-                        ui.gfx.dl.outline(r, p.accent, 0., k)
+                        target = Some(r)
                     }
                 }
                 _ => {}
             }
         }
+        self.transitions.preview(ui, target);
         let right = self.space.x + self.space.w - 164. * k;
         let bottom = self.space.y + self.space.h - 34. * k;
         let ghost = Rect::new((x + 10. * k).min(right), (y + 12. * k).min(bottom), 160. * k, 30. * k);
@@ -851,6 +891,38 @@ impl App {
         center(ui, ghost.inset(8. * k, 0.), &title, Style::Control, if d.unavailable { p.red } else { p.text })
     }
 }
+pub(super) fn copy_alpha(elapsed: Duration, animate: bool) -> f32 {
+    let ms = elapsed.as_secs_f32() * 1000.;
+    if ms >= 1420. {
+        0.
+    } else if !animate {
+        1.
+    } else if ms < 120. {
+        1. - (1. - ms / 120.).powi(3)
+    } else {
+        ((1420. - ms) / 200.).min(1.).powi(3)
+    }
+}
+
+pub(super) fn brand<B: TextBackend>(ui: &mut Ui<'_, B>, r: Rect) {
+    const KEY: u64 = 0xf867_bb96_41c5_09a7;
+    if ui.gfx.image(KEY, r) {
+        return;
+    }
+    let data = include_bytes!("../../../../assets/icon/hicolor/96x96/apps/syntra.png");
+    let Ok(mut decoder) = png::Decoder::new(std::io::Cursor::new(data)).read_info() else { return };
+    let mut bytes = vec![0; 96 * 96 * 4];
+    let Ok(info) = decoder.next_frame(&mut bytes) else { return };
+    let pixels = match info.color_type {
+        png::ColorType::Rgb => bytes[..info.buffer_size()].as_chunks::<3>().0.iter().flat_map(|rgb| [rgb[0], rgb[1], rgb[2], 255]).collect(),
+        png::ColorType::Rgba => bytes,
+        _ => return,
+    };
+    if ui.gfx.textures.insert(KEY, info.width, info.height, pixels).is_ok() {
+        ui.gfx.image(KEY, r);
+    }
+}
+
 pub(super) fn wrap_line<'a, B: TextBackend>(ui: &mut Ui<'_, B>, s: &'a str, width: f32, style: Style) -> (&'a str, &'a str) {
     use unicode_segmentation::UnicodeSegmentation;
     let line = s.lines().next().unwrap_or_default();

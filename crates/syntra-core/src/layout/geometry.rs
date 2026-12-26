@@ -259,7 +259,15 @@ impl Layout {
     }
 
     pub fn resize_divider_scaled(&mut self, (path, index): (&[usize], usize), delta: f32, area: Area, minimum: MinSize, divider: f32, scale: f32) -> Result<f32, LayoutError> {
-        if !delta.is_finite() || !scale.is_finite() || scale <= 0.0 || !area.is_valid() || [minimum.w, minimum.h, divider].iter().any(|v| !v.is_finite() || *v < 0.0) {
+        self.adjust_pair((path, index), Some(delta), area, minimum, divider, scale)
+    }
+
+    pub fn equalize(&mut self, split: &Divider, area: Area, minimum: MinSize, divider: f32) -> Result<f32, LayoutError> {
+        self.adjust_pair((&split.path, split.index), None, area, minimum, divider, 1.)
+    }
+
+    fn adjust_pair(&mut self, (path, index): (&[usize], usize), delta: Option<f32>, area: Area, minimum: MinSize, divider: f32, scale: f32) -> Result<f32, LayoutError> {
+        if delta.is_some_and(|d| !d.is_finite()) || !scale.is_finite() || scale <= 0.0 || !area.is_valid() || [minimum.w, minimum.h, divider].iter().any(|v| !v.is_finite() || *v < 0.0) {
             return Err(LayoutError::InvalidGeometry);
         }
         let solved = self.solve_scaled(area, minimum, divider, scale);
@@ -285,6 +293,11 @@ impl Layout {
             sizes.push((m.span, m.minimum[d]));
             child = m.next;
         }
+        let delta = delta.unwrap_or_else(|| {
+            let (left, min_left) = sizes[index];
+            let (right, min_right) = sizes[index + 1];
+            ((right - left) * 0.5).round().clamp(min_left - left, right - min_right) as f32
+        });
         let mut remaining = f64::from(delta.abs()) * f64::from(scale);
         let mut moved = 0.0;
         let shrink = |(size, min): &mut (f64, f64)| {

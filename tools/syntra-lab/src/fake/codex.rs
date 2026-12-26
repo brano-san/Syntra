@@ -85,6 +85,11 @@ impl Driver for Codex {
             "initialize" => return reply(rpc, json!({"userAgent":"syntra_lab/0.177.4","codexHome":self.cwd,"platformFamily":std::env::consts::FAMILY,"platformOs":std::env::consts::OS})),
             "initialized" => return Ok(()),
             "model/list" => return reply(rpc, json!({"data":[model()],"nextCursor":null})),
+            "skills/list" => {
+                let Some(cwd) = p["cwds"][0].as_str() else { return error(rpc, "missing cwd") };
+                let path = std::path::Path::new(cwd).join(".agents/skills/lab-review/SKILL.md");
+                return reply(rpc, json!({"data":[{"cwd":cwd,"errors":[],"skills":[{"name":"lab-review","path":path,"description":"Lab review","enabled":true,"scope":"repo"}]}]}));
+            }
             "account/read" => return reply(rpc, json!({"account":{"type":"chatgpt","email":"lab@example.invalid","planType":"prolite"},"requiresOpenaiAuth":false})),
             "account/rateLimits/read" => {
                 if let Some(dir) = std::env::current_exe()?.parent() {
@@ -491,6 +496,7 @@ impl Chat {
     }
     fn prompt(&mut self, op: &str, arg: &str, input: &str, limits: &Value) -> io::Result<()> {
         match op {
+            "report-settings" => self.answer(&format!("effort {} tier {}", self.settings["effort"].as_str().unwrap_or("unset"), self.settings["serviceTier"].as_str().unwrap_or("unset"))),
             "text" => self.answer(arg),
             "mixed" => {
                 self.text("Checking the project.", "commentary")?;

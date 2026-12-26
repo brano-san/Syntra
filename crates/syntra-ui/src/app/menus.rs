@@ -46,7 +46,11 @@ impl App {
         if kind == Panel::Settings {
             self.preferences = preferences::State::default();
         }
-        let anchor = if anchor == Rect::default() { self.surface.hits.iter().find(|h| matches!(&self.surface.actions[h.action].1, A::Open(panel) if *panel == kind)).map_or(anchor, |h| h.area) } else { anchor };
+        let origin = match kind {
+            Panel::Select(id, Selector::Model) => Panel::Select(id, Selector::Effort),
+            _ => kind.clone(),
+        };
+        let anchor = if anchor == Rect::default() { self.surface.hits.iter().find(|h| matches!(&self.surface.actions[h.action].1, A::Open(panel) if *panel == origin)).map_or(anchor, |h| h.area) } else { anchor };
         let text = match kind {
             Panel::Rename(s) => self.chats.get(&s).map(|c| self.lang().pick(&c.meta.title).into_owned()),
             Panel::RenameProject(id) => self.projects.iter().find(|p| p.id == id).map(|p| p.name.clone()),
@@ -60,6 +64,9 @@ impl App {
         let mut popup = Popup { kind, anchor, field: token(), editor, entries: vec![], selected: 0, scroll: 0., reveal: true, follow_check: false, workers_changed: false, provider_scroll: HashMap::new() };
         popup.entries = self.entries(&popup);
         popup.selected = popup.entries.iter().position(|v| matches!(v.action, A::Stream(..)) || v.checked == Some(true) && v.action != A::Disabled).or_else(|| popup.entries.iter().position(|v| v.action != A::Disabled)).unwrap_or_default();
+        if matches!(popup.kind, Panel::Select(_, Selector::Effort)) && !popup.entries.iter().any(|i| i.checked == Some(true)) {
+            popup.selected = popup.entries.iter().position(|i| matches!(i.action, A::Open(Panel::Select(_, Selector::Model)))).unwrap_or_default();
+        }
         if popup.kind == Panel::Shortcuts {
             popup.selected = 0;
         }
@@ -110,6 +117,7 @@ impl App {
         let row = |k, a| Item::new(t(k), a);
         let mut rows = vec![];
         match p.kind.clone() {
+            Panel::Commands(id, kind) => return self.command_entries(id, kind),
             Panel::Import => return self.import_rows(),
             Panel::Resend(id, block, queue) => {
                 let hint = if queue {
@@ -353,7 +361,7 @@ impl App {
             Panel::Changes(root) => return self.change_items(&root),
             Panel::Working => return self.working_items(),
             Panel::Settings => return self.settings_entries(p),
-            Panel::Quota => return self.quotas(),
+            Panel::Quota => return std::iter::once(self.usage_header()).chain(self.quotas()).collect(),
             Panel::Workers(id, expanded) => return self.workers(id, expanded),
             Panel::Confirm(id, conn, kind, runs) => {
                 if let Some(c) = self.chats.get(&id) {
@@ -461,15 +469,16 @@ impl App {
             self.popup = Some(pop);
             return;
         }
+        let refreshing = matches!(pop.kind, Panel::Select(id, Selector::Effort) if pop.entries.len()>3 && self.chats.get(&id).is_some_and(|c|self.settings.enabled(c.meta.provider)&&matches!(self.setup.get(&(c.meta.provider,c.meta.root.target.clone())),Some(ProviderSetup::Checking))));
         if pop.workers_changed {
             let previous = pop.entries.get(pop.selected).map(|i| &i.action);
             let next = self.entries(&pop);
             pop.selected = next.iter().position(|i| Some(&i.action) == previous).or_else(|| next.iter().position(|i| matches!(i.action, A::Stream(..)))).unwrap_or_default();
             pop.entries = next;
             pop.workers_changed = false;
-        } else if !matches!(pop.kind, Panel::Workers(..)) {
+        } else if !refreshing && !matches!(pop.kind, Panel::Workers(..)) {
             let next = self.entries(&pop);
-            if matches!(pop.kind, Panel::Settings | Panel::Setup(_) | Panel::Select(_, Selector::Model | Selector::Effort)) {
+            if matches!(pop.kind, Panel::Quota | Panel::Settings | Panel::Setup(_) | Panel::Select(_, Selector::Model | Selector::Effort)) {
                 if let Some(previous) = pop.entries.get(pop.selected).map(|i| &i.action).filter(|a| **a != A::Disabled) {
                     let position = next.iter().position(|i| i.action == *previous).or_else(|| {
                         let A::Connect(target) = previous else { return None };
@@ -497,12 +506,27 @@ impl App {
             self.popup = Some(pop);
             return;
         }
+        if let Panel::Select(id, Selector::Effort) = pop.kind {
+            self.draw_tuning(ui, &mut pop, id);
+            self.popup = Some(pop);
+            return;
+        }
         let editable = pop.editable();
         let (title, width, center) = match pop.kind {
             Panel::Import => (L::Import, 680., true),
             Panel::Recover(_) => (L::Recover, 560., true),
             Panel::Context(_) => (L::RecoverySummary, 620., true),
             Panel::Setup(_) => (L::Setup, 540., true),
+            Panel::Commands(_, kind) => (
+                match kind {
+                    suggestions::Listing::Path => L::SlashPath,
+                    suggestions::Listing::Status => L::SessionInfo,
+                    suggestions::Listing::Skills => L::AvailableSkills,
+                    suggestions::Listing::Help => L::SlashCommands,
+                },
+                540.,
+                true,
+            ),
             Panel::Shortcuts => (L::Shortcuts, 620., true),
             Panel::Palette => (L::Search, 580., true),
             Panel::Find(_) => (L::Find, 500., true),
@@ -517,6 +541,7 @@ impl App {
             Panel::Rename(_) | Panel::RenameProject(_) => (L::Rename, 440., true),
             Panel::Link(..) => (L::Open, 296., false),
             Panel::Attachments(..) => (L::Attachments, 470., true),
+            Panel::Select(_, Selector::Model) => (L::Model, 320., false),
             Panel::Select(..) => (L::Settings, 320., false),
             _ => (L::Settings, 240., false),
         };
@@ -541,8 +566,19 @@ impl App {
         } else {
             6. * k
         };
-        let line = 30. * k;
-        let rows_h = pop.entries.iter().filter(|i| !matches!(i.decor, Decor::Stop)).count() as f32 * line;
+        let line = if providers.is_some() { 46. * k } else { 30. * k };
+        let pinned = usize::from(pop.kind == Panel::Quota);
+        let rows_h = pop.entries.iter().skip(pinned).filter(|i| !matches!(i.decor, Decor::Stop)).count() as f32 * line;
+        if let Panel::Workers(session, _) = pop.kind {
+            if let Some(hit) = self.surface.hits.iter().find(|h| self.surface.actions[h.action].1 == A::Open(Panel::Workers(session, None))) {
+                pop.anchor = hit.area;
+            }
+        }
+        if let Panel::Select(session, Selector::Model) = pop.kind {
+            if pop.anchor == Rect::default() {
+                pop.anchor = self.tuning_anchor(session);
+            }
+        }
         if (providers.is_none() || pop.anchor == Rect::default()) && matches!(pop.kind, Panel::Quota | Panel::Select(..)) {
             if let Some(hit) = self.surface.hits.iter().find(|h| matches!(&self.surface.actions[h.action].1, A::Open(panel) if *panel == pop.kind)) {
                 pop.anchor = hit.area;
@@ -561,7 +597,7 @@ impl App {
         };
         let available = ((max - header - 6. * k) / line).floor().max(1.) * line;
         let body = if providers.is_some() { 360. * k } else { rows_h };
-        let h = body.min(available).min(if center { rows_h } else { 360. * k }) + header + 6. * k;
+        let h = body.min(available).min(if center || pop.kind == Panel::Quota { rows_h } else { 360. * k }) + header + 6. * k;
         let (x, y) = if matches!(pop.kind, Panel::Link(..)) && anchor != Rect::default() {
             let gap = 8. * k;
             let x = if anchor.right() + gap + width > self.size.w - 6. * k { anchor.x - width - gap } else { anchor.right() + gap };
@@ -583,12 +619,19 @@ impl App {
         ui.gfx.dl.round_rect(r, p.input, 12. * k);
         ui.gfx.dl.outline(r, p.border, 12. * k, k);
         if let Some(c) = providers {
+            sf.put(r, A::Disabled, Role::Pane, l.t(L::Model));
+            let back = Rect::new(r.x + 6. * k, r.y + 6. * k, 30. * k, 30. * k);
+            if ui.hovered(back) {
+                ui.gfx.dl.round_rect(back, p.hover, 6. * k);
+            }
+            ui.gfx.dl.chevron((back.x + 15. * k, back.y + 15. * k), 9. * k, 180., 1.5 * k, p.text);
+            sf.put(back, A::Open(Panel::Select(c.meta.id, Selector::Effort)), Role::Button, l.t(L::Back));
             let enabled = self.settings.enabled_providers();
             let count = enabled.clone().count().max(1) as f32;
-            let width = (r.w - 12. * k) / count;
+            let width = (r.w - 46. * k) / count;
             for (i, provider) in enabled.enumerate() {
                 let current = provider == c.meta.provider;
-                let b = Rect::new(r.x + 6. * k + i as f32 * width, r.y + 6. * k, width, 30. * k);
+                let b = Rect::new(r.x + 40. * k + i as f32 * width, r.y + 6. * k, width, 30. * k);
                 if current || !c.started && ui.hovered(b) {
                     ui.gfx.dl.round_rect(b, if current { p.pressed } else { p.hover }, 6. * k);
                 }
@@ -618,6 +661,16 @@ impl App {
             if let Some(n) = sf.put(field, A::Field(Field::Dialog(pop.field)), Role::Edit, l.t(title)) {
                 n.value = Some(pop.editor.draft.text.clone())
             }
+        } else if pop.kind == Panel::Quota {
+            for check in self.checks.values() {
+                if let quota::Check::Cooldown(until) = check {
+                    ui.wake_in(until.saturating_duration_since(ui.now));
+                }
+            }
+            if let Some(item) = pop.entries.first() {
+                sf.row(ui, Rect::new(r.x + 6. * k, r.y + 6. * k, r.w - 46. * k, 30. * k), item, pop.selected == 0, None);
+            }
+            sf.button(ui, Rect::new(r.right() - 36. * k, r.y + 6. * k, 30. * k, 30. * k), A::Dismiss, l.t(L::Close), "×")
         } else if header > 10. * k {
             ui.label(Rect::new(r.x + 16. * k, r.y, r.w - 52. * k, header), l.t(title), Style::Strong, p.text);
             sf.button(ui, Rect::new(r.right() - 36. * k, r.y + 6. * k, 30. * k, 30. * k), A::Dismiss, l.t(L::Close), "×")
@@ -632,7 +685,7 @@ impl App {
             }
         }
         if pop.reveal {
-            let at = pop.row_index(pop.selected) as f32 * line;
+            let at = pop.row_index(pop.selected).saturating_sub(pinned) as f32 * line;
             pop.scroll = pop.scroll.min(at).max(at + line - viewport.h);
             pop.reveal = false
         }
@@ -640,7 +693,7 @@ impl App {
         sf.clip(Some(viewport));
         let first = ui.gfx.dl.instances.len();
         let mut y = viewport.y - pop.scroll;
-        for (i, item) in pop.entries.iter().enumerate() {
+        for (i, item) in pop.entries.iter().enumerate().skip(pinned) {
             if matches!(item.decor, Decor::Stop) {
                 y -= line
             }
@@ -703,13 +756,12 @@ impl App {
                     ui.gfx.dl.outline(Rect::new(rr.right() - 27. * k, rr.y + 6. * k, 18. * k, 18. * k), if checked { p.accent } else { p.decoration }, 4. * k, 1.4 * k);
                 }
                 if checked {
-                    ui.gfx.dl.check(Rect::new(rr.right() - 25. * k, rr.y + 8. * k, 14. * k, 14. * k), p.accent)
+                    ui.gfx.dl.check(Rect::new(rr.right() - 25. * k, rr.y + rr.h / 2. - 7. * k, 14. * k, 14. * k), p.accent)
                 }
             }
-            if let A::Pick(_, Choice::Fast(next)) = item.action {
-                paint::toggle(ui, text, !next);
-                text.w = (text.w - 48. * k).max(0.);
-                ui.label(text, &item.name, Style::Control, color);
+            if matches!(item.action, A::Pick(_, Choice::Model(..))) && !item.detail.is_empty() {
+                ui.label(Rect::new(text.x, text.y + 2. * k, text.w, text.h / 2.), &item.name, Style::Control, color);
+                ui.label(Rect::new(text.x, text.y + text.h / 2., text.w, text.h / 2. - 2. * k), &item.detail, Style::Caption, p.secondary);
             } else if let Some(value) = &item.value {
                 let vw = ui.measure(value, Style::Control).min(text.w * 0.48);
                 ui.label(Rect::new(text.x, text.y, text.w - vw - 12. * k, text.h), &item.name, Style::Control, color);
@@ -732,7 +784,9 @@ impl App {
         sf.clip(None);
         if rows_h > viewport.h {
             let h = viewport.h * viewport.h / rows_h;
-            ui.gfx.dl.round_rect(Rect::new(r.right() - 5. * k, viewport.y + pop.scroll * viewport.h / rows_h, 3. * k, h), p.track, 2. * k)
+            let thumb_bounds = Rect::new(r.right() - 5. * k, viewport.y + pop.scroll * viewport.h / rows_h, 3. * k, h);
+            ui.gfx.dl.round_rect(thumb_bounds, p.track, 2. * k);
+            sf.feedback.scroll_thumb(ui, thumb_bounds, viewport.h, rows_h - viewport.h, Some(pop.field));
         }
         self.popup = Some(pop)
     }

@@ -10,8 +10,12 @@ fn refresh_is_scoped_and_expires_without_accepting_late_replies() {
     a.request_usage(codex, Target::Local);
     a.request_usage(codex, Target::Local);
     let Check::Pending(first, start) = a.checks[&scope] else { panic!() };
-    assert_eq!(a.take_effects(), vec![Effect::RefreshQuota { provider: codex, target: Target::Local, request: first }]);
+    assert_eq!(a.take_effects(), vec![Effect::RefreshQuota { provider: codex, target: Target::Local, profile: a.quota.profile(&scope), request: first }]);
     let remote = Target::wsl("guid", "Test", "fixture");
+    a.hosts.insert(
+        remote.clone(),
+        HostStatus::Ready(syntra_core::target::TargetFacts { os: "linux".into(), registration: Some("guid".into()), distro: Some("Test".into()), user: "fixture".into(), uid: Some(1000), home: "/home/fixture".into(), helper_version: "1".into() }),
+    );
     a.request_usage(codex, remote.clone());
     a.usage_tick(start + Duration::from_secs(17));
     assert_eq!(a.checks[&scope], Check::Failed);

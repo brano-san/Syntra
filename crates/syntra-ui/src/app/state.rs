@@ -1,11 +1,13 @@
 use super::*;
 impl Chat {
-    pub(super) fn stored(s: StoredSession) -> Self {
+    pub(super) fn stored(mut s: StoredSession) -> Self {
         let scope = s.view.stream.clone().map_or(Scope::Foreground, Scope::Worker);
         Self {
             persisted: true,
             inherited_access: false,
             inherited_model: false,
+            saving_settings: 0,
+            save_failed: false,
             started: s.blocks > 0 || s.meta.external_id.is_some(),
             opened: false,
             meta: s.meta,
@@ -18,6 +20,7 @@ impl Chat {
             editor: Editor::from_draft(s.draft),
             scope,
             streams: HashMap::new(),
+            parent_view: s.view.parent.take().map(|view| *view).filter(|view| view.stream.is_none() && view.parent.is_none()),
             saved: s.view,
             waiting: VecDeque::new(),
             weight: 0,
@@ -35,14 +38,13 @@ impl Chat {
             return;
         }
         let load = self.scope != Scope::Foreground || self.blocks != 0;
-        let mut state = self.saved.clone();
-        state.stream = match &self.scope {
+        let saved = if self.scope == Scope::Foreground { self.parent_view.take().unwrap_or_else(|| self.saved.clone()) } else { self.saved.clone() };
+        let stream = match &self.scope {
             Scope::Foreground => None,
             Scope::Worker(n) => Some(n.clone()),
         };
-        if state.stream != self.saved.stream {
-            state = ViewState { stream: state.stream, ..ViewState::default() }
-        }
+        let state = if saved.stream == stream { saved } else { ViewState { stream, ..ViewState::default() } };
+        workers::trace(self, "subscribe", &self.scope, self.revision);
         self.streams.insert(self.scope.clone(), Stream::new(id, state, load));
         if load {
             out.push(Effect::LoadIndex { session: id, stream: self.scope.clone() })
@@ -50,10 +52,18 @@ impl Chat {
     }
     pub(super) fn hide(&mut self, out: &mut Vec<Effect>) {
         self.save_view(out);
+        if self.scope != Scope::Foreground {
+            if let Some(parent) = self.streams.get(&Scope::Foreground).filter(|s| !s.loading) {
+                self.parent_view = Some(parent.view.state());
+            }
+        }
         for (_, mut s) in self.streams.drain() {
             s.document.shed(0, 0..0);
             s.view.release_layout()
         }
+        self.flush_held();
+    }
+    pub(super) fn flush_held(&mut self) {
         while let Some(b) = self.waiting.pop_front() {
             self.publish(b, Notifications::default());
         }
@@ -65,7 +75,8 @@ impl Chat {
         if self.scope == Scope::Foreground && s.view.following() {
             state.read_until = self.blocks.checked_sub(1).map(BlockId)
         } else if self.scope != Scope::Foreground {
-            state.read_until = self.saved.read_until
+            state.read_until = self.saved.read_until;
+            state.parent = self.streams.get(&Scope::Foreground).filter(|s| !s.loading).map(|s| s.view.state()).or_else(|| self.parent_view.clone()).map(Box::new);
         }
         if state != self.saved {
             self.saved = state;
@@ -109,7 +120,9 @@ impl Chat {
                             }
                         }
                     }
+                    workers::trace(self, if self.streams.contains_key(stream) { "invalidate" } else { "background" }, stream, b.through);
                     if let Some(s) = self.streams.get_mut(stream).filter(|s| s.through < b.through) {
+                        s.draw.clear();
                         let applied = s.document.apply(patch.clone());
                         s.view.sync(applied, &s.document);
                     }
@@ -183,10 +196,12 @@ impl App {
         }
     }
     fn apply(&mut self, u: Update) {
-        self.refresh_docs |= !matches!(&u, Update::Git { .. } | Update::Quota(_) | Update::Setup { .. } | Update::Host { .. } | Update::SessionHits { .. } | Update::HistoryHits { .. });
+        self.refresh_docs |=
+            !matches!(&u, Update::Git { .. } | Update::Quota(_) | Update::QuotaPolling { .. } | Update::QuotaCooldown { .. } | Update::QuotaChecked { .. } | Update::Setup { .. } | Update::Host { .. } | Update::SessionHits { .. } | Update::HistoryHits { .. });
         match u {
             Update::Git { root, stats } => self.navigation.update(root, stats),
             Update::FileSuggestions { request, paths, truncated } => self.file_results(request, paths, truncated),
+            Update::SideReply { session, request, text, done, failed } => self.side_reply(session, request, text, done, failed),
             Update::Loaded(s) => {
                 self.settings = s.settings;
                 self.settings.sidebar_width = if self.settings.sidebar_width.is_finite() { self.settings.sidebar_width.clamp(220., 420.) } else { Settings::default().sidebar_width };
@@ -276,6 +291,17 @@ impl App {
                     chat.commands = Some((connection, names));
                 }
             }
+            Update::SettingsSaved { session, settled, success } => {
+                if let Some(chat) = self.chat_for_update(session) {
+                    chat.saving_settings = chat.saving_settings.saturating_sub(1);
+                    if let Some(settings) = settled.filter(|_| chat.saving_settings == 0) {
+                        chat.save_failed = !success;
+                        if !success {
+                            chat.meta.settings = settings;
+                        }
+                    }
+                }
+            }
             Update::SessionMeta(meta) => {
                 if let Some(c) = self.chat_for_update(meta.id) {
                     if c.started && (c.meta.root != meta.root || c.meta.provider != meta.provider || c.meta.workspace != meta.workspace || c.meta.project != meta.project) {
@@ -294,6 +320,7 @@ impl App {
             }
             Update::Index { session, stream, through, metas } => {
                 if let Some(c) = self.chats.get_mut(&session) {
+                    workers::trace(c, "index", &stream, through);
                     if let Some(s) = c.streams.get_mut(&stream).filter(|s| s.loading) {
                         if through < c.revision {
                             self.effects.push(Effect::LoadIndex { session, stream });
@@ -385,13 +412,24 @@ impl App {
                 if let ProviderSetup::Ready { models, .. } = &setup {
                     for chat in self.chats.values_mut().filter(|c| !c.started && c.meta.provider == provider && c.meta.root.target == target) {
                         if chat.meta.settings.resolve_model(provider, models) && chat.persisted {
+                            chat.saving_settings += 1;
                             self.effects.push(Effect::EditSession { session: chat.meta.id, edit: SessionEdit::Settings(chat.meta.settings.clone()) });
                         }
                     }
                 }
                 self.setup.insert((provider, target), setup);
             }
-            Update::Quota(q) => self.quota = q,
+            Update::Quota(q) => self.replace_quota(q),
+            Update::QuotaCooldown { scope, until } => {
+                if self.settings.enabled(scope.provider) && matches!(self.checks.get(&scope), Some(quota::Check::Failed)) {
+                    self.checks.insert(scope, quota::Check::Cooldown(until));
+                }
+            }
+            Update::QuotaPolling { scope, request } => {
+                if self.settings.enabled(scope.provider) && !matches!(self.checks.get(&scope), Some(quota::Check::Pending(..))) {
+                    self.checks.insert(scope, quota::Check::Pending(request, Instant::now()));
+                }
+            }
             Update::AttachmentsChecked { request, available } => self.checked_prompt(request, available),
             Update::QuotaChecked { request, success } => self.usage_checked(request, success),
             Update::GalleryIndex { request, entries } => self.gallery.index(request, entries, &mut self.effects),
@@ -614,6 +652,7 @@ impl App {
 }
 fn weight(u: &Update) -> usize {
     match u {
+        Update::SideReply { text, .. } => text.capacity(),
         Update::Git { stats: Some(stats), .. } => stats.files.iter().map(|file| file.path.capacity() + 96).sum::<usize>() + stats.worktree.capacity() + stats.branch.capacity() + 128,
         Update::FileSuggestions { paths: Some(paths), .. } => paths.iter().map(|p| p.capacity() + 24).sum(),
         Update::Queue { state, .. } => state.items.iter().map(|i| i.draft.text.len()).sum(),

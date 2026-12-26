@@ -42,6 +42,7 @@ impl ClaudeAdapter {
 
     fn initialize(&mut self, data: &Value, out: &mut Outbox) {
         self.initialized = true;
+        self.account_tag = init_account_tag(data);
         let account = &data["account"];
         self.account = [&data["stored_login_organization_uuid"], &account["organizationUuid"], &account["organization_uuid"], &account["organization"]["uuid"], &account["accountId"], &account["account_id"], &account["id"], &data["account_id"]]
             .into_iter()

@@ -15,7 +15,7 @@ fn a_lost_wsl_host_leaves_local_work_alone_and_reconnects_by_hand() {
     let shop = Workshop::new();
     let mut s = shop.start(false, 1600, 900, 1.0);
     s.click(Role::Button, "Settings");
-    s.click(Role::Tab, "Local and WSL");
+    s.click(Role::Tab, "Execution environments");
     s.wait("the distribution", |t| t.nodes.iter().any(|n| shows(n, &remote.distro)));
     s.key(Key::Escape, Mods::NONE);
     s.click(Role::Button, "Add project");

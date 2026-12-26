@@ -1,0 +1,131 @@
+use super::*;
+use preferences::Select;
+use quota::Check;
+use syntra_core::target::TargetFacts;
+
+fn click(a: &mut App, cx: &mut Window, action: Action) {
+    let r = button(a, &action);
+    let (x, y) = (r.x + r.w / 2., r.y + r.h / 2.);
+    a.event(Event::MouseDown { x, y, button: MouseButton::Left, clicks: 1, mods: Mods::NONE }, cx);
+    a.event(Event::MouseUp { x, y, button: MouseButton::Left, mods: Mods::NONE }, cx);
+    frame(a, 1280.);
+}
+
+fn calls(a: &mut App) -> Vec<(ProviderKind, Target, u64)> {
+    a.take_effects()
+        .into_iter()
+        .filter_map(|effect| match effect {
+            Effect::RefreshQuota { provider, target, request, .. } => Some((provider, target, request)),
+            Effect::RefreshSetup { .. } | Effect::ConnectTarget { .. } => panic!("a row must not start discovery"),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn usage_clicks_join_only_requested_rows_and_keep_partial_results() {
+    let mut a = scene(0);
+    let mut cx = Window::default();
+    let wsl = Target::wsl("guid", "Ubuntu", "dev");
+    let facts = TargetFacts { os: "linux".into(), registration: Some("guid".into()), distro: Some("Ubuntu".into()), user: "dev".into(), uid: Some(1000), home: "/home/dev".into(), helper_version: "1".into() };
+    a.hosts.insert(wsl.clone(), HostStatus::Ready(facts));
+    a.targets.push(Target::wsl("sleeping", "Debian", "dev"));
+    frame(&mut a, 1280.);
+    a.take_effects();
+    click(&mut a, &mut cx, Action::Open(Panel::Quota));
+    assert!(calls(&mut a).is_empty());
+    click(&mut a, &mut cx, Action::Refresh(ProviderKind::Claude, wsl.clone()));
+    let first = calls(&mut a);
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0], (ProviderKind::Claude, wsl.clone(), first[0].2));
+    click(&mut a, &mut cx, Action::RefreshGroup(Some(ProviderKind::Claude)));
+    let second = calls(&mut a);
+    assert_eq!(second.len(), 1);
+    assert_eq!(second[0], (ProviderKind::Claude, Target::Local, second[0].2));
+    click(&mut a, &mut cx, Action::RefreshGroup(None));
+    let rest = calls(&mut a);
+    assert_eq!(rest.len(), 2);
+    assert!(rest.iter().all(|(p, _, _)| *p == ProviderKind::Codex));
+    assert_eq!(rest.iter().map(|(_, t, _)| t.clone()).collect::<HashSet<_>>(), HashSet::from([Target::Local, wsl.clone()]));
+    assert!(a.surface.tree.nodes.iter().any(|node| node.name.contains("0/4")));
+    for (provider, target, request) in first.into_iter().chain(second).chain(rest) {
+        let success = target.is_local() || provider == ProviderKind::Claude;
+        a.update(Update::QuotaChecked { request, success });
+    }
+    frame(&mut a, 1280.);
+    assert!(a.surface.tree.nodes.iter().any(|node| node.name.contains("4/4") && node.name.contains("Failed 1")));
+    assert_eq!(a.checks.values().filter(|s| matches!(s, Check::Done(_))).count(), 3);
+    assert_eq!(a.checks[&QuotaScope { provider: ProviderKind::Codex, target: wsl }], Check::Failed);
+    assert!(a.surface.tree.nodes.iter().any(|node| node.name.contains("Stale data")));
+    assert!(calls(&mut a).is_empty());
+}
+
+#[test]
+fn usage_refresh_all_skips_disconnected_signed_out_missing_and_disabled() {
+    let mut a = scene(0);
+    a.setup.insert((ProviderKind::Claude, Target::Local), ProviderSetup::SignedOut { executable: "cli".into(), command: "login".into() });
+    a.refresh_group(None);
+    let calls_local = calls(&mut a);
+    assert_eq!(calls_local.len(), 1);
+    assert_eq!(calls_local[0], (ProviderKind::Codex, Target::Local, calls_local[0].2));
+    a.settings.codex = false;
+    a.usage_tick(Instant::now());
+    assert!(a.checks.is_empty());
+    a.setup.insert((ProviderKind::Claude, Target::Local), ProviderSetup::Missing { searched: "cli".into() });
+    a.refresh_group(None);
+    assert!(calls(&mut a).is_empty());
+    assert_eq!(a.usage_header().action, Action::Disabled);
+}
+
+#[test]
+fn usage_backs_off_only_the_failed_row_and_drops_indicators_on_account_change() {
+    let mut a = scene(0);
+    let scope = QuotaScope { provider: ProviderKind::Codex, target: Target::Local };
+    let end = Instant::now() + Duration::from_secs(60);
+    a.update(Update::QuotaPolling { scope: scope.clone(), request: 91 });
+    a.drain();
+    a.request_usage(scope.provider, scope.target.clone());
+    assert!(calls(&mut a).is_empty());
+    a.update(Update::QuotaChecked { request: 91, success: false });
+    a.update(Update::QuotaCooldown { scope: scope.clone(), until: end });
+    a.drain();
+    a.refresh_group(None);
+    let requested = calls(&mut a);
+    assert_eq!(requested.len(), 1);
+    assert_eq!(requested[0].0, ProviderKind::Claude);
+    a.usage_tick(end);
+    a.request_usage(scope.provider, scope.target.clone());
+    let retried = calls(&mut a);
+    assert_eq!(retried.len(), 1);
+    let mut replacement = a.quota.clone();
+    replacement.observe(scope.clone(), now_ms() + 1, QuotaObservation { account: Some("acct_private".into()), plan: None, availability: QuotaAvailability::Reported, buckets: vec![], coverage: QuotaCoverage::Patch, blocked: None });
+    a.update(Update::Quota(replacement));
+    a.update(Update::QuotaChecked { request: retried[0].2, success: true });
+    a.drain();
+    assert!(!a.checks.contains_key(&scope));
+    assert!(!a.quotas().iter().any(|i| matches!(&i.decor, Decor::Usage(_, title) if title.contains("acct_private"))));
+}
+
+#[test]
+fn usage_preferences_restore_interval_after_off_and_restart() {
+    let mut a = scene(0);
+    let legacy: Settings = serde_json::from_str("{}").unwrap();
+    assert!(legacy.auto_refresh);
+    assert_eq!(legacy.refresh_interval(), 15);
+    a.show(Panel::Settings, Rect::default());
+    a.category(preferences::Page::Usage);
+    let mut cx = Window::default();
+    frame(&mut a, 1280.);
+    click(&mut a, &mut cx, Action::Setting(Setting::Menu(Select::RefreshInterval)));
+    key(&mut a, &mut cx, Key::Down, Mods::NONE);
+    key(&mut a, &mut cx, Key::Enter, Mods::NONE);
+    assert_eq!(a.settings.refresh_interval(), 30);
+    a.setting(Setting::Pick(Select::RefreshInterval, 0));
+    let saved = a.take_effects().into_iter().find_map(|e| if let Effect::SaveSettings(s) = e { Some(s) } else { None }).unwrap();
+    assert!(!saved.auto_refresh);
+    a.settings = serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
+    a.setting(Setting::AutoRefresh);
+    assert!(a.settings.auto_refresh);
+    assert_eq!(a.settings.refresh_interval(), 30);
+    assert!(calls(&mut a).is_empty());
+}

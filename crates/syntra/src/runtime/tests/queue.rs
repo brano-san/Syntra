@@ -674,3 +674,23 @@ fn review_failed_submit_never_reappears_after_disconnect_is_published() {
         .any(|u| matches!(u, Update::Session(b) if b.changes.iter().any(|change| matches!(change,syntra_core::session::Change::Block{patch:syntra_core::transcript::Patch::Put{block,..},..} if matches!(&block.body,Body::User{key,..} if key.as_str()=="queued")))));
     assert!(!phantom);
 }
+
+#[test]
+fn earlier_settings_failure_cannot_undo_newer_saved_effort() {
+    let (mut e, log) = engine();
+    open(&mut e, A, ProviderKind::Codex);
+    let edit = |e: &mut Engine, level: &str| {
+        let settings = ProviderSettings { effort: Some(level.into()), ..Default::default() };
+        e.effect(Effect::EditSession { session: A, edit: SessionEdit::Settings(settings) });
+        log.ticket(|w| matches!(w, Write::Save(Effect::EditSession { edit: SessionEdit::Settings(_), .. })))
+    };
+    let old = edit(&mut e, "low");
+    let new = edit(&mut e, "high");
+    ack(&mut e, new);
+    e.ack(Ack { ticket: old, result: Err(Error::Busy) });
+    assert_eq!(e.sessions[&A].meta.settings.effort.as_deref(), Some("high"));
+    let failed = edit(&mut e, "low");
+    e.ack(Ack { ticket: failed, result: Err(Error::Busy) });
+    assert_eq!(e.sessions[&A].meta.settings.effort.as_deref(), Some("high"));
+    assert!(log.ui.lock().unwrap().iter().any(|u| matches!(u,Update::SettingsSaved{session:A,settled:Some(s),success:false} if s.effort.as_deref()==Some("high"))));
+}

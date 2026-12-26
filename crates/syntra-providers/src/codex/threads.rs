@@ -41,6 +41,8 @@ pub(super) struct Stream {
     pub messages: VecDeque<NativeId>,
     pub items: items::Items,
     pub agent: Option<Worker>,
+    pub assignment: Option<Arc<str>>,
+    pub child_owner: u64,
     pub after_replay: Option<(i64, WorkerStatus)>,
     pub terminals: workers::Terminals,
 }
@@ -61,6 +63,8 @@ impl Stream {
             messages: Default::default(),
             items: items::Items::new(connection, thread),
             agent: None,
+            assignment: None,
+            child_owner: 0,
             after_replay: None,
             terminals: Default::default(),
         }
@@ -178,6 +182,7 @@ impl CodexAdapter {
         let mut stream = Stream::new(self.connection, id, Route { session, scope: Scope::Foreground }, settings.clone());
         let active = thread["status"]["type"] == "active";
         stream.unknown_turn = active;
+        stream.child_owner = self.owner_epoch;
         stream.route.emit(
             out,
             AgentEvent::Ready(SessionReady {
@@ -186,9 +191,10 @@ impl CodexAdapter {
                 cwd: string(result, "cwd").or_else(|| string(thread, "cwd")).unwrap_or(&state.spec.cwd.path).into(),
                 executable: None,
                 provider_version: field(thread, "cliVersion"),
-                capabilities: Capabilities { steer: true, interrupt: true, resume: true, fork: true, approvals: true, stop_worker: !self.terminals_unavailable, message_worker: false, quota_read: true, images: true },
+                capabilities: Capabilities { steer: true, interrupt: true, resume: true, fork: true, approvals: true, stop_worker: true, message_worker: false, quota_read: true, images: true },
             }),
         );
+        state.skills = string(result, "cwd").or_else(|| string(thread, "cwd")).and_then(|cwd| skills::Catalog::confirmed(&self.target, &state.spec.cwd.path, cwd));
         let queued = state.queued.take();
         self.detached.retain(|thread| thread != &external_id.0);
         self.streams.insert(external_id.0.clone(), stream);
@@ -200,6 +206,7 @@ impl CodexAdapter {
             }
         }
         self.replay(out);
+        self.list_skills(session, false, out);
         if let Some(command) = queued {
             self.command(now, session, *command, out);
         }
@@ -254,6 +261,7 @@ impl CodexAdapter {
             }
             AgentCommand::ResolveApproval { id, option, answers, .. } => self.approvals.answer(session, id, &option, answers, out),
             AgentCommand::StopWorkers { kind, confirmed } => self.stop_workers(session, kind, confirmed, out),
+            AgentCommand::ReadWorker { worker } => self.read_worker(session, worker, out),
             AgentCommand::MessageWorker { .. } => reject(out, session, None, RejectReason::Unsupported, None),
             AgentCommand::Compact if busy => reject(out, session, None, RejectReason::Busy, None),
             AgentCommand::Compact => {
@@ -284,6 +292,9 @@ impl CodexAdapter {
             return;
         }
         let mut input = vec![json!({"type":"text","text":text,"text_elements":[]})];
+        if let Some(skill) = self.sessions.get(&stream.route.session).and_then(|s| s.skills.as_ref()).and_then(|skills| skills.mention(text)) {
+            input.push(skill);
+        }
         for a in attachments {
             let path = a.source.path;
             input.push(if a.image { json!({"type":"localImage","path":path}) } else { json!({"type":"mention","path":path,"name":path.rsplit(['/','\\']).next()}) });
@@ -321,7 +332,7 @@ impl CodexAdapter {
         stream.route.emit(out, AgentEvent::TurnStarted { turn, origin });
     }
 
-    fn end(&mut self, now: i64, thread: &str, value: &Value, out: &mut Outbox) {
+    pub(super) fn end(&mut self, now: i64, thread: &str, value: &Value, out: &mut Outbox) {
         let Some(id) = string(value, "id").filter(|s| !s.is_empty()) else { return };
         if value["status"] == "inProgress" {
             return;

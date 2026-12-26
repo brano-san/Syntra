@@ -217,8 +217,9 @@ fn run1_transcript_worker_history_and_quota() {
     let agent = &workers[0];
     assert_eq!(agent.kind, WorkerKind::Agent);
     let child = state.stream(&agent.id).unwrap();
-    assert_eq!(rows(child), ["text"]);
-    assert!(matches!(&child.live().next().unwrap().body,Body::Assistant{text,..} if text=="pong"));
+    assert_eq!(rows(child), ["user", "text"]);
+    assert!(matches!(&child.live().next().unwrap().body,Body::User{text,..} if text.as_ref()=="Reply with only the word: pong"));
+    assert!(matches!(&child.live().nth(1).unwrap().body,Body::Assistant{text,..} if text=="pong"));
     assert_eq!(state.status().finished_turns, 4);
     assert_eq!(r.origins, [TurnOrigin::User { message: "m1".into() }, TurnOrigin::User { message: "m2".into() }, TurnOrigin::Worker { id: agent.id.clone() }, TurnOrigin::Worker { id: workers[1].id.clone() }]);
     assert_eq!(r.active.iter().map(|a| (a.agents, a.tasks)).collect::<Vec<_>>(), [(0, 0), (1, 0), (1, 1), (0, 1), (0, 0)]);
@@ -1177,4 +1178,18 @@ fn missing_conversation_does_not_expose_the_resume_key() {
     let mut out = Outbox::default();
     adapter.exited(Some(1), "No conversation found with session ID: gone.", &mut out);
     assert!(out.events.iter().any(|e| matches!(&e.event,AgentEvent::Disconnected { reason:DisconnectReason::MissingHistory,detail,.. } if detail.is_empty())));
+}
+
+#[test]
+fn background_assignment_uses_native_task_not_tool_id() {
+    let mut a = initialized();
+    input(&mut a, assistant("m", json!([tool("parent-call", "Agent", json!({"description":"review","prompt":"Check tests","run_in_background":true}))])));
+    let event = json!({"type":"system","subtype":"task_started","task_id":"native","tool_use_id":"parent-call","run_id":"run","task_type":"local_agent","is_backgrounded":true});
+    let out = input(&mut a, event.clone());
+    assert!(out.events.iter().any(|e| e.scope == Scope::Worker("native".into()) && matches!(&e.event,AgentEvent::UserMessage { text, .. } if text.as_ref() == "Check tests")));
+    assert!(!input(&mut a, event).events.iter().any(|e| matches!(e.event, AgentEvent::UserMessage { .. })));
+    let mut child = assistant("answer", json!([{"type":"text","text":"done"}]));
+    child["parent_tool_use_id"] = "parent-call".into();
+    let out = input(&mut a, child);
+    assert!(out.events.iter().any(|e| e.scope == Scope::Worker("native".into()) && matches!(&e.event, AgentEvent::TextFinished { text, .. } if text.as_ref() == "done")));
 }

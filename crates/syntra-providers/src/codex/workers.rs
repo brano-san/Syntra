@@ -50,6 +50,7 @@ impl Stream {
             return;
         }
         agent.status = status;
+        agent.can_stop = status == WorkerStatus::Running && self.active.is_some();
         agent.ended_ms = (status != WorkerStatus::Running).then_some(now);
         self.route.emit(out, AgentEvent::WorkerUpserted(agent.clone()));
     }
@@ -136,7 +137,7 @@ impl Terminals {
 
 impl CodexAdapter {
     fn child(&mut self, now: i64, parent: &str, id: &str) -> Option<&mut Stream> {
-        let owner = &self.streams.get(parent)?.route;
+        let owner = &self.streams.get(parent).filter(|s| s.child_owner == self.owner_epoch)?.route;
         let session = owner.session;
         if !self.streams.contains_key(id) {
             if self.streams.len() >= MAX_WORKERS + self.sessions.len() || id.is_empty() {
@@ -146,9 +147,15 @@ impl CodexAdapter {
             let key = NativeId::from(id);
             let mut child = Stream::new(self.connection, id, Route { session, scope: Scope::Worker(key.clone()) }, ProviderSettings::default());
             child.agent = Some(worker(key.clone(), WorkerKind::Agent, id.into(), owner, now));
+            child.child_owner = self.owner_epoch;
             self.streams.insert(key.0, child);
         }
-        self.streams.get_mut(id).filter(|s| s.route.session == session && s.agent.is_some())
+        let owner = self.streams.get(parent)?.route.scope.clone();
+        let wanted = match owner {
+            Scope::Foreground => None,
+            Scope::Worker(id) => Some(id),
+        };
+        self.streams.get_mut(id).filter(|s| s.route.session == session && s.child_owner == self.owner_epoch && s.agent.as_ref().is_some_and(|w| w.parent == wanted))
     }
 
     pub(super) fn child_started(&mut self, now: i64, parent: &str, v: &Value, out: &mut Outbox) {
@@ -175,6 +182,13 @@ impl CodexAdapter {
             let buffered_start = self.buffered.iter().any(|event| event.thread == id && event.method == "turn/started");
             let Some(child) = self.child(now, parent, id) else { continue };
             let state = &v["agentsStates"][id];
+            if v["tool"] == "spawnAgent" && child.assignment.is_none() {
+                if let Some(prompt) = string(v, "prompt").filter(|s| !s.trim().is_empty() && !crate::credential(s)) {
+                    let text: Arc<str> = items::capped(prompt, 8192).into();
+                    child.assignment = Some(text.clone());
+                    child.route.emit(out, AgentEvent::UserMessage { key: key.clone(), text, steering: false });
+                }
+            }
             if let Some(agent) = child.agent.as_mut() {
                 if agent.operation.is_none() {
                     agent.operation = Some(key.clone());
@@ -182,8 +196,11 @@ impl CodexAdapter {
                 if let Some(title) = field(v, "agentPath") {
                     agent.title = title.strip_prefix("/root/").map(str::to_owned).unwrap_or(title);
                 }
-                if let Some(summary) = string(state, "message") {
+                if let Some(summary) = string(state, "message").filter(|v| !crate::credential(v)) {
                     agent.summary = Some(items::capped(summary, 4096));
+                    if matches!(agent.status, WorkerStatus::Completed | WorkerStatus::Failed | WorkerStatus::Stopped) {
+                        child.route.emit(out, AgentEvent::WorkerUpserted(agent.clone()));
+                    }
                 }
             }
             let next = string(state, "status").or_else(|| string(v, "kind")).unwrap_or("running");
@@ -301,7 +318,16 @@ impl CodexAdapter {
     pub(super) fn stop_workers(&mut self, session: SessionId, kind: WorkerKind, confirmed: Vec<WorkerRun>, out: &mut Outbox) {
         let mut stopped = false;
         for WorkerRun { id, run } in confirmed {
-            if kind != WorkerKind::Task {
+            if kind == WorkerKind::Agent {
+                let Some(stream) = self.streams.get(&id.0).filter(|s| s.route.session == session && s.child_owner == self.owner_epoch) else { continue };
+                let Some(turn) = stream.active.as_ref() else { continue };
+                let worker = WorkerRun { id, run };
+                if !stream.agent.as_ref().is_some_and(|w| w.run == run && w.can_stop && w.status == WorkerStatus::Running) || self.pending.values().any(|p| matches!(p, Pending::ChildStop(s, w, _) if *s == session && w == &worker)) {
+                    continue;
+                }
+                let params = json!({"threadId":worker.id, "turnId":turn});
+                self.call(Pending::ChildStop(session, worker, turn.clone()), "turn/interrupt", params, out);
+                stopped = true;
                 continue;
             }
             let mut owners = self.streams.iter().filter(|(_, stream)| stream.route.session == session).flat_map(|(thread, stream)| stream.terminals.tasks.iter().map(move |(process, task)| (thread, process, task))).filter(|(_, _, task)| task.id == id);

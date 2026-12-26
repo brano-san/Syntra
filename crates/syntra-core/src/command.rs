@@ -21,6 +21,7 @@ pub enum AgentCommand {
     ResolveApproval { id: ApprovalId, option: String, answers: Answers, note: Option<String> },
     StopWorkers { kind: WorkerKind, confirmed: Vec<WorkerRun> },
     MessageWorker { worker: WorkerRun, text: String },
+    ReadWorker { worker: WorkerRun },
     Compact,
 }
 

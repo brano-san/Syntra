@@ -16,10 +16,18 @@ impl App {
         let new = !c.started;
         let chip = if c.editor.draft.attachments.is_empty() { 0. } else { 42. * k };
         let project = self.projects.iter().find(|p| p.id == c.meta.project).map_or(l.t(L::Project), |p| &p.name);
-        let branch = self.navigation.stats.get(&c.meta.root).filter(|_| self.settings.git_stats).map(|s| s.branch.as_str());
-        let toolbar = footer::Footer::new(ui, self, c, project, branch, column);
+        let toolbar = footer::Footer::new(ui, self, c, project, column);
         let Some(c) = self.chats.get_mut(&id) else { return };
         let footer = toolbar.height(k);
+        if c.scope != Scope::Foreground {
+            let input = Rect::new(x, r.bottom() - footer - 36. * k, w, 36. * k);
+            workers::read_history(c, self.settings.enabled(c.meta.provider), &mut self.effects);
+            let start = workers::inspector(ui, &mut self.surface, c, column, input, self.utc_offset_ms);
+            toolbar.draw(ui, &mut self.surface, self.popup.as_ref(), input);
+            let document = Rect::new(r.x, start, r.w, (input.y - start).max(0.));
+            self.transcript_area(ui, id, document, input.y);
+            return;
+        }
         let suggesting = self.suggestions.as_ref().is_some_and(|s| s.session == id);
         let compact = r.h < 240. * k || self.settings.appearance.compact;
         let line = ui.line_height(Style::Prose);
@@ -28,7 +36,7 @@ impl App {
         let sending = c.pending.is_some() || c.outbox.adding.is_some() || c.outbox.taking.is_some();
         let filled = !sending && c.attaching == 0 && (!c.editor.draft.text.trim().is_empty() || chip > 0.);
         let steer = live.is_some() && c.can_steer() && filled;
-        let padding = if spacious { 54. } else { 22. } * k;
+        let padding = if spacious { 60. } else { 22. } * k;
         let edit_width = (w - if spacious {
             28.
         } else if steer {
@@ -37,7 +45,7 @@ impl App {
             86.
         } * k)
             .max(1.);
-        let minimum = if spacious { 112. * k } else { (line + padding).max(46. * k) };
+        let minimum = if spacious { 80. * k } else { (line + padding).max(46. * k) };
         let max_height = (r.h * 0.40).min(248. * k).min(r.h - footer - chip - 68. * k).max(minimum);
         let content = c.editor.content_height(ui, edit_width, max_height - padding);
         let height = (content + padding).max(minimum) + chip;
@@ -216,7 +224,6 @@ impl App {
         if new {
             return;
         }
-        y = workers::activity(ui, &mut self.surface, c, Rect::new(x, r.y, w, y - r.y));
         let target = &c.meta.root.target;
         let setup = self.setup.get(&(c.meta.provider, target.clone()));
         let login = !target.is_local() && matches!(setup, Some(ProviderSetup::SignedOut { .. }));
@@ -283,17 +290,33 @@ impl App {
             ui.gfx.dl.outline(b, p.track, 6. * k, k);
             self.surface.button(ui, b, action, label, label);
         }
+        self.transcript_area(ui, id, r, y)
+    }
+
+    fn transcript_area<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, id: SessionId, r: Rect, mut y: f32) {
+        let Some(c) = self.chats.get_mut(&id) else { return };
+        let p = ui.palette;
+        let k = ui.scale;
+        let l = Lang(ui.russian);
+        let column = ui.reading_column(r);
+        let (x, w) = (column.x, column.w);
         self.surface.region = Some(Region::Document);
         let Some(s) = c.streams.get_mut(&c.scope) else {
             self.surface.button(ui, Rect::new(x, r.y + 12. * k, w, 32. * k), Action::Reload(id), l.t(L::Reload), l.t(L::Reload));
             return;
         };
-        let viewport = Rect::new(r.x, r.y + 8. * k, r.w, (y - r.y - 10. * k).max(0.));
+        let approval_space = if c.scope != Scope::Foreground && c.status.approvals.iter().any(|a| !a.answered && !c.answered.contains(&a.request.id)) { 30. * k } else { 0. };
+        let viewport = Rect::new(r.x, r.y + 8. * k, r.w, (y - r.y - 10. * k - approval_space).max(0.));
         let (doc, shift) = self.transitions.document(s.bounds, viewport);
         s.shift = shift;
         let reuse = !self.refresh_docs && s.bounds == doc && !s.draw.is_empty();
         s.bounds = doc;
-        let doc_node = self.surface.put(viewport, Action::Doc(id), Role::List, &l.pick(if c.meta.title.is_empty() { l.t(L::Main) } else { &c.meta.title })).map(|n| n.id).unwrap_or(self.surface.parent);
+        let title = match &c.scope {
+            Scope::Foreground if c.meta.title.is_empty() => l.t(L::Main),
+            Scope::Foreground => &c.meta.title,
+            Scope::Worker(worker) => c.workers.get(worker).map_or(l.t(L::Workers), |w| w.title.as_str()),
+        };
+        let doc_node = self.surface.put(viewport, Action::Doc(id), Role::List, &l.pick(title)).map(|n| n.id).unwrap_or(self.surface.parent);
         let mut effects = vec![];
         if s.loading {
             center(ui, viewport, l.t(L::Loading), Style::Control, p.secondary)
@@ -333,6 +356,10 @@ impl App {
             }
             if shift != 0. {
                 ui.gfx.dl.shift(first, shift, 0.);
+            }
+            for mut thumb in s.view.scroll_thumbs() {
+                thumb.x += shift;
+                self.surface.feedback.thumb(ui, thumb);
             }
             let start = self.surface.tree.nodes.len();
             s.view.accessibility(doc_node, &mut self.surface.tree.nodes);

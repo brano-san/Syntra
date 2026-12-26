@@ -24,3 +24,54 @@ fn mention_uses_chat_target_and_rejects_stale_results() {
     assert!(app.suggestions.is_none());
     assert_eq!(app.chats[&session].editor.draft.text, "@ma");
 }
+#[test]
+fn registry_covers_published_actions_and_rejects_inventory_drift() {
+    let table = include_str!("../../../../../docs/providers/slash-commands.tsv");
+    let rows = table
+        .lines()
+        .skip(1)
+        .map(|row| {
+            let fields = row.split('\t').collect::<Vec<_>>();
+            assert_eq!(fields.len(), 13, "{row}");
+            assert!(fields.iter().all(|s| !s.is_empty()));
+            fields
+        })
+        .collect::<Vec<_>>();
+    for (provider, label, n) in [(ProviderKind::Claude, "claude", 159), (ProviderKind::Codex, "codex", 87)] {
+        let mut a = App::new(false);
+        let id = a.current().unwrap();
+        let c = a.chats.get_mut(&id).unwrap();
+        c.persisted = true;
+        c.meta.provider = provider;
+        c.meta.root.path = "/fixture".into();
+        c.status.connection = Some(ConnectionId(391));
+        c.status.link = Link::Ready;
+        c.commands = Some((ConnectionId(391), vec!["compact".into()]));
+        let listed = rows.iter().filter(|r| r[0] == label).map(|r| (r[3], r[7])).collect::<HashMap<_, _>>();
+        assert_eq!(listed.len(), n);
+        for lang in [Lang(true), Lang(false)] {
+            let mut exposed = HashSet::new();
+            for archived in [true, false] {
+                c.meta.archived = archived;
+                for command in slash::choices(c, a.layout.focused(), lang, "") {
+                    assert!(listed.contains_key(command.name()), "{}", command.name());
+                    assert!(!command.detail(lang, provider).is_empty());
+                    assert!(!matches!(listed[command.name()], "retired" | "private" | "unavailable"));
+                    exposed.insert(command.name().to_owned());
+                }
+            }
+            for (name, route) in &listed {
+                if matches!(*route, "syntra-ui" | "AgentCommand::Compact" | "SideAsk" | "draft-only") {
+                    assert!(exposed.contains(*name), "{label} {name}");
+                }
+            }
+        }
+    }
+}
+#[test]
+fn arguments_and_namespaces_round_trip() {
+    assert_eq!(slash::parse("/vendor:build.release \"two words\"\nПроект"), Some(("vendor:build.release", "\"two words\"\nПроект")));
+    for literal in ["/tmp/config.json", "https://example.org/a", "value /model", "/home/a/b", "\x60\x60\x60\n/model"] {
+        assert_eq!(slash::parse(literal), None);
+    }
+}

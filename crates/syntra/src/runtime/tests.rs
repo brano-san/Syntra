@@ -2,6 +2,8 @@
 use super::*;
 mod queue;
 mod login;
+mod usage;
+mod side;
 mod providers;
 mod history;
 use syntra_core::ids::{ApprovalId, WorkspaceId};
@@ -23,6 +25,7 @@ struct Log {
     commands: Mutex<Vec<(SessionId, AgentCommand)>>,
     wakes: AtomicUsize,
     refresh: AtomicUsize,
+    refresh_connections: Mutex<Vec<ConnectionId>>,
     hold_refresh: AtomicBool,
     pages: AtomicUsize,
     reads: AtomicUsize,
@@ -157,6 +160,7 @@ impl Adapter for Fake {
         }
     }
     fn refresh_account(&mut self, now: i64, out: &mut Outbox) {
+        self.log.refresh_connections.lock().unwrap().push(self.id);
         self.log.refresh.fetch_add(1, Ordering::Relaxed);
         if self.log.hold_refresh.load(Ordering::Acquire) {
             return;
@@ -466,11 +470,11 @@ fn idle_deadline_only_when_needed_and_wakes_coalesce() {
     assert_eq!(log.wakes.load(Ordering::Relaxed), 1);
     assert!(e.deadline().is_none());
     assert_eq!(log.refresh.load(Ordering::Relaxed), 1);
-    e.effect(Effect::RefreshQuota { provider: ProviderKind::Codex, target: Target::Local, request: 42 });
+    e.effect(Effect::RefreshQuota { provider: ProviderKind::Codex, target: Target::Local, profile: e.quota.profile(&e.sessions[&A].scope()), request: 42 });
     assert_eq!(log.refresh.load(Ordering::Relaxed), 2);
     assert!(e.checks.is_empty());
     e.window = true;
-    advance(&mut e, 300000);
+    advance(&mut e, 930000);
     assert_eq!(log.refresh.load(Ordering::Relaxed), 3);
     e.window = false;
     assert!(e.deadline().is_none());

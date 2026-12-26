@@ -34,7 +34,7 @@ impl Page {
             Self::Workspace => ("Tabs and workspace", "Вкладки и панели"),
             Self::Providers => ("Providers", "Провайдеры"),
             Self::Permissions => ("Permissions", "Разрешения"),
-            Self::Hosts => ("Local and WSL", "Локально и WSL"),
+            Self::Hosts => ("Execution environments", "Среды выполнения"),
             Self::Usage => ("Usage and limits", "Лимиты"),
             Self::Git => ("Git", "Git"),
             Self::Alerts => ("Notifications", "Уведомления"),
@@ -51,6 +51,7 @@ impl Page {
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Select {
+    RefreshInterval,
     Send,
     Theme,
     Language,
@@ -64,6 +65,8 @@ impl Select {
     fn options(self, l: Lang) -> Vec<&'static str> {
         let t = |key| l.t(key);
         match self {
+            Self::RefreshInterval if l.0 => vec![t(L::Off), "5 мин", "15 мин", "30 мин", "60 мин"],
+            Self::RefreshInterval => vec![t(L::Off), "5 min", "15 min", "30 min", "60 min"],
             Self::Send => vec!["Enter", "Shift + Enter"],
             Self::Theme => vec![t(L::System), t(L::Dark), t(L::Light)],
             Self::Language => vec![t(L::System), t(L::English), t(L::Russian)],
@@ -88,6 +91,8 @@ impl Select {
     }
     fn index(self, s: &Settings, page: Page) -> usize {
         match self {
+            Self::RefreshInterval if !s.auto_refresh => 0,
+            Self::RefreshInterval => Settings::REFRESH_INTERVALS.iter().position(|&n| n == s.refresh_interval()).unwrap_or(1) + 1,
             Self::Send => usize::from(!s.enter_sends),
             Self::Theme => s.theme as usize,
             Self::Language => s.language as usize,
@@ -166,6 +171,7 @@ pub(super) enum Setting {
     Stats,
     Untracked,
     Limits,
+    AutoRefresh,
     Countdown,
     Details(usize),
     Bind(usize),
@@ -273,6 +279,13 @@ impl App {
             Stats => v.git_stats = !v.git_stats,
             Untracked => v.git_untracked = !v.git_untracked,
             Limits => v.show_limits = !v.show_limits,
+            AutoRefresh => v.auto_refresh = !v.auto_refresh,
+            Pick(Select::RefreshInterval, n) => {
+                v.auto_refresh = n != 0;
+                if let Some(minutes) = n.checked_sub(1).and_then(|i| Settings::REFRESH_INTERVALS.get(i)) {
+                    v.refresh_minutes = *minutes;
+                }
+            }
             Countdown => v.reset_times = !v.reset_times,
             Details(i) => {
                 state.detail = (state.detail != Some(i)).then_some(i);

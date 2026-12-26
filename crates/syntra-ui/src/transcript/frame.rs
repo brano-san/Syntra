@@ -539,7 +539,7 @@ impl TranscriptView {
         }
         if let Some(i) = doc.len().checked_sub(1) {
             let last = doc.block(BlockId(i as u32))?;
-            if matches!(last.body, Body::Assistant { complete: false, .. }) {
+            if matches!(last.body, Body::Assistant { complete: false, .. }) || matches!(&last.body, Body::Work(work) if work.operations.iter().rev().any(|op| op.result.status == OperationStatus::Running && !op.operation.background)) {
                 return None;
             }
         }

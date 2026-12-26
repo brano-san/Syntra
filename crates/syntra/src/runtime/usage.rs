@@ -1,0 +1,213 @@
+use super::*;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use syntra_core::quota::{QuotaProfile, REFRESH_FLOOR_MS};
+
+const TIMEOUT: Duration = Duration::from_secs(15);
+const FLOOR: Duration = Duration::from_millis(REFRESH_FLOOR_MS as u64);
+
+pub(super) struct Refresh {
+    last: Instant,
+    failures: u8,
+    automatic: Option<u64>,
+    flight: Option<(ConnectionId, i64, Instant)>,
+    obsolete: Option<(ConnectionId, i64)>,
+}
+
+impl Refresh {
+    fn new(now: Instant) -> Self {
+        Self { last: now, failures: 0, automatic: None, flight: None, obsolete: None }
+    }
+
+    fn cancel(&mut self, now: Instant) {
+        if let Some((id, asked, _)) = self.flight.take() {
+            self.obsolete = Some((id, asked));
+        }
+        self.last = now;
+        self.failures = self.failures.saturating_add(1);
+    }
+
+    fn retry_after(&self) -> Duration {
+        if self.failures == 0 {
+            Duration::ZERO
+        } else {
+            FLOOR * (1 << (self.failures - 1).min(6))
+        }
+    }
+
+    fn due(&self, scope: &QuotaScope, minutes: u8) -> Instant {
+        let mut hash = DefaultHasher::new();
+        scope.hash(&mut hash);
+        self.last.hash(&mut hash);
+        let jitter = Duration::from_millis(hash.finish() % 15_000);
+        self.last + Duration::from_secs(u64::from(minutes) * 60).max(self.retry_after()) + jitter
+    }
+}
+
+impl Engine {
+    fn usage_available(&self, scope: &QuotaScope) -> bool {
+        self.settings.enabled(scope.provider)
+            && self.closing.is_none()
+            && (scope.target.is_local() || self.hosts.get(&scope.target).is_some_and(|host| host.ready))
+            && !self.quota.entry(scope).is_some_and(|q| matches!(q.availability, QuotaAvailability::SignedOut | QuotaAvailability::Unsupported))
+    }
+
+    pub(super) fn check_usage(&mut self, scope: QuotaScope, profile: QuotaProfile, request: u64) {
+        if !self.usage_available(&scope) || profile != self.quota.profile(&scope) || self.checks.contains_key(&scope) || self.refresh.get(&scope).is_some_and(|r| r.flight.is_none() && self.now < r.last + r.retry_after()) {
+            self.emit(Update::QuotaChecked { request, success: false });
+            return;
+        }
+        self.checks.insert(scope.clone(), (request, self.now + TIMEOUT));
+        if self.refresh.get(&scope).is_some_and(|state| state.flight.is_some()) {
+            return;
+        }
+        if self.processes.values().any(|p| p.scope == scope && p.can_refresh() && !p.signed_out) {
+            self.read_usage(scope, true);
+        } else if !self.processes.values().any(|p| p.scope == scope) {
+            self.start(scope, None);
+        }
+    }
+
+    fn usage_done(&mut self, scope: &QuotaScope, success: bool) {
+        if let Some(request) = self.refresh.get_mut(scope).and_then(|state| state.automatic.take()) {
+            self.emit(Update::QuotaChecked { request, success });
+        }
+        if let Some((request, _)) = self.checks.remove(scope) {
+            self.emit(Update::QuotaChecked { request, success });
+        }
+        if !success {
+            if let Some(state) = self.refresh.get(scope).filter(|r| r.failures > 0) {
+                self.emit(Update::QuotaCooldown { scope: scope.clone(), until: state.last + state.retry_after() });
+            }
+        }
+    }
+
+    pub(super) fn disable_usage(&mut self) {
+        for (scope, state) in &mut self.refresh {
+            if !self.settings.enabled(scope.provider) {
+                state.cancel(self.now);
+                state.failures = 0;
+            }
+        }
+        let disabled: HashSet<_> = self.checks.keys().chain(self.refresh.keys()).filter(|s| !self.settings.enabled(s.provider)).cloned().collect();
+        for scope in disabled {
+            self.usage_done(&scope, false);
+        }
+    }
+
+    pub(super) fn refresh_scope(&mut self, scope: QuotaScope) {
+        let probe = self.processes.values().any(|p| p.scope == scope && p.probe_until.is_some());
+        let immediate = probe || self.checks.contains_key(&scope);
+        self.read_usage(scope, immediate);
+    }
+
+    pub(super) fn read_usage(&mut self, scope: QuotaScope, immediate: bool) {
+        if !self.settings.enabled(scope.provider) || self.closing.is_some() || self.refresh.get(&scope).is_some_and(|r| r.flight.is_some() || (!immediate && self.now < r.last + FLOOR.max(r.retry_after()))) {
+            return;
+        }
+        let Some((&conn, _)) = self.processes.iter().filter(|(_, p)| p.scope == scope && p.can_refresh()).min_by_key(|(_, p)| p.signed_out) else { return };
+        let now = self.ms;
+        let state = self.refresh.entry(scope).or_insert_with(|| Refresh::new(self.now));
+        state.flight = Some((conn, now, self.now + TIMEOUT));
+        self.call(conn, |a, out| a.refresh_account(now, out));
+    }
+
+    pub(super) fn forget_refresh(&mut self, conn: ConnectionId, scope: &QuotaScope) {
+        if let Some(state) = self.refresh.get_mut(scope) {
+            if state.flight.is_some_and(|(id, ..)| id == conn) {
+                state.cancel(self.now);
+                self.usage_done(scope, false);
+                return;
+            }
+        }
+        if !self.processes.values().any(|p| &p.scope == scope && p.can_refresh()) {
+            self.usage_done(scope, false);
+        }
+    }
+
+    fn timers(&self) -> impl Iterator<Item = (&QuotaScope, Instant)> {
+        self.refresh.iter().filter_map(|(scope, state)| {
+            if let Some((_, _, deadline)) = state.flight {
+                return Some((scope, deadline));
+            }
+            if !self.window || !self.settings.auto_refresh || !self.usage_available(scope) || !self.processes.values().any(|p| p.scope == *scope && !p.signed_out && p.probe_until.is_none() && p.can_refresh()) {
+                return None;
+            }
+            Some((scope, state.due(scope, self.settings.refresh_interval())))
+        })
+    }
+
+    pub(super) fn quota_deadline(&self) -> Option<Instant> {
+        self.timers().map(|(_, at)| at).chain(self.checks.values().map(|(_, at)| *at)).min()
+    }
+
+    pub(super) fn quotas(&mut self) {
+        let due: Vec<_> = self.timers().filter(|(_, at)| *at <= self.now).map(|(scope, _)| scope.clone()).collect();
+        for scope in due {
+            if let Some(state) = self.refresh.get_mut(&scope).filter(|r| r.flight.is_some()) {
+                state.cancel(self.now);
+                self.usage_done(&scope, false);
+            } else {
+                let request = ids::WindowId::fresh().0;
+                if let Some(state) = self.refresh.get_mut(&scope) {
+                    state.automatic = Some(request);
+                }
+                self.emit(Update::QuotaPolling { scope: scope.clone(), request });
+                self.refresh_scope(scope);
+            }
+        }
+        let expired: Vec<_> = self.checks.iter().filter(|(_, (_, at))| self.now >= *at).map(|(s, _)| s.clone()).collect();
+        for scope in expired {
+            self.refresh.entry(scope.clone()).or_insert_with(|| Refresh::new(self.now)).cancel(self.now);
+            self.usage_done(&scope, false);
+        }
+    }
+
+    pub(super) fn observe_usage(&mut self, conn: ConnectionId, scope: QuotaScope, seen: QuotaObservation) {
+        if !self.settings.enabled(scope.provider) {
+            return;
+        }
+        let full = matches!(seen.coverage, QuotaCoverage::Full { .. });
+        let success = matches!(seen.availability, QuotaAvailability::Reported | QuotaAvailability::Unlimited);
+        let signed_out = seen.availability == QuotaAvailability::SignedOut;
+        let previous = self.quota.entry(&scope);
+        let changed = signed_out || previous.and_then(|q| q.account.as_ref()).zip(seen.account.as_ref()).is_some_and(|(old, new)| old != new);
+        let state = self.refresh.entry(scope.clone()).or_insert_with(|| Refresh::new(self.now));
+        let mut finished = false;
+        if let QuotaCoverage::Full { asked_ms } = seen.coverage {
+            if state.obsolete.is_some_and(|(id, at)| id == conn && asked_ms <= at) || previous.is_some_and(|entry| asked_ms < entry.account_since_ms && (seen.account.is_none() || seen.account != entry.account)) {
+                return;
+            }
+            if let Some((id, at, _)) = state.flight {
+                if conn != id || asked_ms < at {
+                    return;
+                }
+                state.flight = None;
+                finished = true;
+            }
+        }
+        if changed {
+            state.cancel(self.now);
+            state.failures = 0;
+        }
+        if full || !seen.buckets.is_empty() && previous.is_none_or(|q| q.buckets.iter().all(|m| seen.buckets.iter().any(|b| b.id == m.bucket.id && b.window_minutes == m.bucket.window_minutes && b.used_percent.is_some()))) {
+            state.last = self.now;
+            state.failures = if success { 0 } else { state.failures.saturating_add(1) };
+        }
+        self.quota.observe(scope.clone(), self.ms, seen);
+        let Some(p) = self.processes.get_mut(&conn) else { return };
+        let complete = p.probe_until.is_some() && (signed_out || full);
+        if complete || signed_out || p.signed_out && full {
+            p.signed_out = signed_out;
+            let setup = if complete && !signed_out { p.setup.clone() } else { p.setup_status() };
+            self.emit(Update::Setup { provider: scope.provider, target: scope.target.clone(), setup });
+        }
+        self.write(Write::Quota(self.quota.clone()));
+        self.emit(Update::Quota(self.quota.clone()));
+        if finished || complete || changed {
+            self.usage_done(&scope, success && !changed);
+        }
+        if complete {
+            self.stop(conn, DisconnectReason::Requested, String::new());
+        }
+    }
+}

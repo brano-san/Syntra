@@ -1,0 +1,145 @@
+use super::*;
+
+fn manual(e: &mut Engine, scope: &QuotaScope, request: u64) {
+    e.effect(Effect::RefreshQuota { provider: scope.provider, target: scope.target.clone(), profile: e.quota.profile(scope), request });
+}
+
+fn observation(account: &str, coverage: QuotaCoverage, percent: f32) -> AgentEvent {
+    let bucket = QuotaBucket { id: "5h".into(), name: None, window_minutes: Some(300), used_percent: Some(percent), status: BucketStatus::Normal, resets_at_ms: None };
+    AgentEvent::Quota(QuotaObservation { account: Some(account.into()), plan: None, availability: QuotaAvailability::Reported, buckets: vec![bucket], coverage, blocked: None })
+}
+
+#[test]
+fn one_row_calls_exactly_one_adapter_on_the_requested_target() {
+    let (mut e, log) = engine();
+    let local = start(&mut e, &log, A, ProviderKind::Codex);
+    start(&mut e, &log, B, ProviderKind::Claude);
+    let remote = Target::wsl("guid", "Ubuntu", "user");
+    let scope = QuotaScope { provider: ProviderKind::Codex, target: remote.clone() };
+    let before = log.host.lock().unwrap().len();
+    manual(&mut e, &scope, 1);
+    assert_eq!(log.host.lock().unwrap().len(), before);
+    assert!(!e.hosts.contains_key(&remote));
+
+    e.connect(remote.clone());
+    let generation = e.hosts[&remote].generation;
+    e.host_event(HostEvent::Ready { generation, facts: TargetFacts { registration: Some("guid".into()), distro: Some("Ubuntu".into()), ..facts() } });
+    log.refresh_connections.lock().unwrap().clear();
+    manual(&mut e, &scope, 2);
+    manual(&mut e, &scope, 3);
+    let probes: Vec<_> = e.processes.iter().filter(|(_, p)| p.probe_until.is_some()).collect();
+    assert_eq!(probes.len(), 1);
+    assert_eq!(probes[0].1.scope, scope);
+    let connection = *probes[0].0;
+    e.host_event(HostEvent::Spawned { connection, executable: "cli".into() });
+    assert_eq!(*log.refresh_connections.lock().unwrap(), [connection]);
+    assert!(e.checks.is_empty());
+    assert!(log.ui.lock().unwrap().iter().any(|u| matches!(u, Update::QuotaChecked { request: 2, success: true })));
+    let local_scope = e.sessions[&A].scope();
+    manual(&mut e, &local_scope, 4);
+    assert_eq!(*log.refresh_connections.lock().unwrap(), [connection, local]);
+    assert!(log.commands.lock().unwrap().is_empty());
+}
+
+#[test]
+fn timer_prefers_push_and_merges_manual_refresh_on_resume() {
+    let (mut e, log) = engine();
+    let conn = start(&mut e, &log, A, ProviderKind::Codex);
+    start(&mut e, &log, B, ProviderKind::Codex);
+    let scope = e.sessions[&A].scope();
+    e.window = true;
+    assert_eq!(e.settings.refresh_interval(), 15);
+    for minutes in Settings::REFRESH_INTERVALS {
+        e.settings.refresh_minutes = minutes;
+        let delta = e.quota_deadline().unwrap().duration_since(e.now).as_secs();
+        let base = u64::from(minutes) * 60;
+        assert!((base..base + 15).contains(&delta));
+    }
+    e.settings.refresh_minutes = 5;
+    advance(&mut e, 280_000);
+    event(&mut e, A, observation("first", QuotaCoverage::Patch, 52.));
+    advance(&mut e, 40_000);
+    assert_eq!(log.refresh.load(Ordering::Acquire), 1);
+    e.settings.auto_refresh = false;
+    assert_eq!(e.quota_deadline(), None);
+    advance(&mut e, 3_600_000);
+    e.window = false;
+    e.settings.auto_refresh = true;
+    advance(&mut e, 3_600_000);
+    assert_eq!(log.refresh.load(Ordering::Acquire), 1);
+    log.hold_refresh.store(true, Ordering::Release);
+    e.window = true;
+    e.tick();
+    let asked_ms = e.ms;
+    assert!(log.ui.lock().unwrap().iter().any(|u| matches!(u, Update::QuotaPolling { scope: polled, .. } if polled == &scope)));
+    manual(&mut e, &scope, 5);
+    e.tick();
+    assert_eq!(*log.refresh_connections.lock().unwrap(), [conn, conn]);
+    advance(&mut e, 10);
+    event(&mut e, A, observation("first", QuotaCoverage::Full { asked_ms }, 52.));
+    assert!(log.ui.lock().unwrap().iter().any(|u| matches!(u, Update::QuotaChecked { request: 5, success: true })));
+    assert_eq!(e.quota.entry(&scope).unwrap().observed_at_ms, e.ms);
+    assert!(e.checks.is_empty());
+}
+
+#[test]
+fn switched_profile_disabled_provider_and_signed_out_never_accept_old_replies() {
+    let (mut e, log) = engine();
+    start(&mut e, &log, A, ProviderKind::Codex);
+    let scope = e.sessions[&A].scope();
+    event(&mut e, A, observation("first", QuotaCoverage::Patch, 52.));
+    let old = e.quota.profile(&scope);
+    log.hold_refresh.store(true, Ordering::Release);
+    let asked_ms = e.ms;
+    manual(&mut e, &scope, 6);
+    advance(&mut e, 5);
+    event(&mut e, A, observation("second", QuotaCoverage::Patch, 52.));
+    assert_ne!(old, e.quota.profile(&scope));
+    e.check_usage(scope.clone(), old, 7);
+    assert_eq!(log.refresh.load(Ordering::Acquire), 2);
+    event(&mut e, A, observation("first", QuotaCoverage::Full { asked_ms }, 92.));
+    assert_eq!(e.quota.entry(&scope).unwrap().account.as_deref(), Some("second"));
+    let asked_ms = e.ms;
+    manual(&mut e, &scope, 8);
+    let mut settings = e.settings.clone();
+    settings.codex = false;
+    e.effect(Effect::SaveSettings(settings.clone()));
+    event(&mut e, A, observation("second", QuotaCoverage::Patch, 1.));
+    settings.codex = true;
+    e.effect(Effect::SaveSettings(settings));
+    event(&mut e, A, observation("second", QuotaCoverage::Full { asked_ms }, 99.));
+    assert_eq!(e.quota.entry(&scope).unwrap().buckets[0].bucket.used_percent, Some(52.));
+    for id in [6, 7, 8] {
+        assert!(log.ui.lock().unwrap().iter().any(|u| matches!(u, Update::QuotaChecked { request, success: false } if *request == id)));
+    }
+    event(&mut e, A, AgentEvent::Quota(QuotaObservation { account: None, plan: None, availability: QuotaAvailability::SignedOut, buckets: Vec::new(), coverage: QuotaCoverage::Patch, blocked: None }));
+    e.window = true;
+    advance(&mut e, 3_600_000);
+    manual(&mut e, &scope, 9);
+    assert_eq!(log.refresh.load(Ordering::Acquire), 3);
+    assert!(e.quota_deadline().is_none());
+    assert!(e.quota.entry(&scope).unwrap().buckets.is_empty());
+}
+
+#[test]
+fn timeout_enforces_backoff_and_ignores_a_late_result() {
+    let (mut e, log) = engine();
+    start(&mut e, &log, A, ProviderKind::Codex);
+    let scope = e.sessions[&A].scope();
+    let asked_ms = e.ms;
+    log.hold_refresh.store(true, Ordering::Release);
+    manual(&mut e, &scope, 10);
+    advance(&mut e, 16_000);
+    assert!(e.checks.is_empty());
+    assert!(log.ui.lock().unwrap().iter().any(|u| matches!(u, Update::QuotaCooldown { scope: key, until } if key == &scope && *until == e.now + Duration::from_secs(60))));
+    event(&mut e, A, observation("old", QuotaCoverage::Full { asked_ms }, 99.));
+    assert!(e.quota.entry(&scope).unwrap().buckets.is_empty());
+    manual(&mut e, &scope, 11);
+    assert_eq!(log.refresh.load(Ordering::Acquire), 2);
+    advance(&mut e, 60_001);
+    manual(&mut e, &scope, 12);
+    assert_eq!(log.refresh.load(Ordering::Acquire), 3);
+    advance(&mut e, 76_001);
+    manual(&mut e, &scope, 13);
+    assert_eq!(log.refresh.load(Ordering::Acquire), 3);
+}

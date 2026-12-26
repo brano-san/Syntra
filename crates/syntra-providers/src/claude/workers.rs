@@ -165,11 +165,12 @@ impl ClaudeAdapter {
         self.upsert(w, out);
     }
 
-    pub(super) fn agent_result(&mut self, now: i64, key: &NativeId, success: bool, out: &mut Outbox) {
+    pub(super) fn agent_result(&mut self, now: i64, key: &NativeId, success: bool, output: Option<&str>, out: &mut Outbox) {
         let Some(id) = self.workers.foreground.iter().find(|id| self.workers.rows.get(id).is_some_and(|w| w.operation.as_ref() == Some(key))).cloned() else { return };
         self.workers.foreground.remove(&id);
         if let Some(mut w) = self.workers.rows.get(&id).cloned() {
             w.status = if success { WorkerStatus::Completed } else { WorkerStatus::Failed };
+            w.summary = output.filter(|s| !s.trim().is_empty() && !crate::credential(s)).map(|s| capped(s, 4096));
             w.ended_ms = Some(now);
             self.upsert(w, out)
         }
@@ -228,6 +229,12 @@ impl ClaudeAdapter {
         let Some(mut w) = self.workers.row(now, id.clone(), f.run_id, f.task_type) else { return };
         if let Some(raw) = f.tool_use_id {
             let op = self.workers.operation(self.connection, raw);
+            if w.kind == WorkerKind::Agent && w.operation.is_none() {
+                let prompt = f.prompt.as_str().filter(|s| !s.trim().is_empty() && !crate::credential(s)).map(|s| Arc::from(capped(s, 8192)));
+                if let Some(text) = prompt.or_else(|| self.calls.get(&op)?.assignment.clone()) {
+                    out.emit(self.session, Scope::Worker(id.clone()), AgentEvent::UserMessage { key: op.clone(), text, steering: false });
+                }
+            }
             if let Some(call) = self.calls.get(&op) {
                 if let Scope::Worker(worker) = &call.scope {
                     w.parent = Some(worker.clone())

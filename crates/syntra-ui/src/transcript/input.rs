@@ -100,6 +100,12 @@ impl TranscriptView {
         Some((hit.id, hit.rect))
     }
 
+    pub(crate) fn control_bounds(&self, key: u64) -> Option<Rect> {
+        self.interact.hits.iter().find(|h| h.id == key).map(|h| h.rect)
+    }
+    pub(crate) fn scroll_thumbs(&self) -> impl Iterator<Item = Rect> + '_ {
+        self.interact.bars.iter().map(|b| b.thumb)
+    }
     pub(crate) fn still_visible(&self, key: u64) -> bool {
         self.interact.hits.iter().any(|h| h.id == key && h.rect.h > 0. && h.rect.w > 0.)
     }

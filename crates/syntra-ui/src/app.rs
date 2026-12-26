@@ -36,6 +36,7 @@ mod attention;
 mod actions;
 mod input;
 mod suggestions;
+mod side;
 mod paint;
 mod composer;
 mod navigation;
@@ -46,6 +47,7 @@ mod menus;
 mod confirmation;
 mod quota;
 mod models;
+mod tuning;
 mod motion;
 mod rows;
 mod resources;
@@ -88,6 +90,7 @@ enum Region {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Field {
     Composer(SessionId),
+    Side(SessionId),
     Dialog(u64),
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -104,10 +107,12 @@ enum Choice {
     Model(ProviderKind, Option<String>),
     Effort(Option<String>),
     Fast(bool),
+    ResetModel,
     Permission(PermissionMode),
 }
 #[derive(Clone, Debug, PartialEq)]
 enum Panel {
+    Commands(SessionId, suggestions::Listing),
     Palette,
     Shortcuts,
     Setup(SessionId),
@@ -182,6 +187,7 @@ enum Action {
     Check(Target),
     CopyCommand(String),
     Refresh(ProviderKind, Target),
+    RefreshGroup(Option<ProviderKind>),
     Reconnect(SessionId),
     OpenImport(Option<ProjectId>),
     Import(import::Choice),
@@ -192,12 +198,16 @@ enum Action {
     ScrollQueue(SessionId, bool),
     Field(Field),
     Complete(u64, usize),
+    Prefill(SessionId, String),
     Edit(Field, Key),
     Attach(SessionId),
     Remove(SessionId, usize, u64),
+    Side(SessionId, side::Op),
     Submit(SessionId, Option<(ConnectionId, NativeId)>),
     Stop(SessionId, ConnectionId, NativeId),
     Stream(SessionId, Option<NativeId>),
+    StopVisible(SessionId, ConnectionId, WorkerKind, WorkerRun),
+    ReadVisible(SessionId, ConnectionId, WorkerRun),
     StopGroup(SessionId, ConnectionId, WorkerKind, Vec<WorkerRun>),
     Doc(SessionId),
     Transcript(SessionId, Scope, TextCommand),
@@ -215,6 +225,7 @@ enum Decor {
     #[default]
     Plain,
     Header(String),
+    Usage(ProviderKind, String),
     Meter {
         window: String,
         reading: Reading,
@@ -292,9 +303,13 @@ struct Drag {
     last_frame: Option<Instant>,
 }
 enum Capture {
+    Scroll { owner: Option<u64>, start: f32, offset: f32, ratio: f32 },
+    SideResize(SessionId),
+    SideDoc(SessionId),
     Drag(Drag),
     Slider(preferences::RangeKind, Rect),
-    Resize,
+    Effort(SessionId),
+    Resize { width: f32, open: bool },
     Divider(Divider),
     Text(Field),
     Doc(SessionId),
@@ -331,6 +346,7 @@ struct Stream {
     document: Document,
     view: TranscriptView,
     through: u64,
+    history_request: Option<(ConnectionId, u32, WorkerStatus)>,
     visible: Range<u32>,
     bounds: Rect,
     shift: f32,
@@ -338,7 +354,7 @@ struct Stream {
 }
 impl Stream {
     fn new(id: SessionId, state: ViewState, loading: bool) -> Self {
-        Self { draw: Vec::new(), leaves: vec![], view: TranscriptView::new(id, state), document: Document::default(), through: 0, visible: 0..0, bounds: Rect::default(), shift: 0., loading }
+        Self { draw: Vec::new(), leaves: vec![], view: TranscriptView::new(id, state), document: Document::default(), through: 0, history_request: None, visible: 0..0, bounds: Rect::default(), shift: 0., loading }
     }
 }
 struct Chat {
@@ -346,6 +362,8 @@ struct Chat {
     persisted: bool,
     inherited_access: bool,
     inherited_model: bool,
+    saving_settings: usize,
+    save_failed: bool,
     started: bool,
     opened: bool,
     revision: u64,
@@ -358,6 +376,7 @@ struct Chat {
     scope: Scope,
     streams: HashMap<Scope, Stream>,
     saved: ViewState,
+    parent_view: Option<ViewState>,
     waiting: VecDeque<Batch>,
     weight: usize,
     answered: HashSet<ApprovalId>,
@@ -425,6 +444,7 @@ pub struct App {
     setup: HashMap<(ProviderKind, Target), ProviderSetup>,
     quota: QuotaCache,
     checks: HashMap<QuotaScope, quota::Check>,
+    usage_batch: Option<quota::Progress>,
     utc_offset_ms: i64,
     icons: HashMap<ProjectId, u64>,
     layout_budget: doc::LayoutBudget,
@@ -435,6 +455,7 @@ pub struct App {
     images: Vec<(u64, DecodedImage)>,
     links: HashMap<u64, (Target, Rect)>,
     link_source: Option<(SessionId, Scope, u64)>,
+    copy_source: Option<(SessionId, Scope, u64)>,
     copy_anchor: Option<Rect>,
     copied: Option<(Rect, Instant)>,
     resend: resend::State,
@@ -451,6 +472,8 @@ pub struct App {
     focused: Option<Action>,
     focus_node: Option<u64>,
     popup: Option<Popup>,
+    parked: HashMap<(SessionId, Scope), side::Thread>,
+    sides: HashMap<SessionId, side::Thread>,
     suggestions: Option<suggestions::Suggestions>,
     pointer: Option<(f32, f32)>,
     capture: Option<Capture>,
@@ -509,6 +532,7 @@ impl App {
             setup: HashMap::new(),
             quota: QuotaCache::default(),
             checks: HashMap::new(),
+            usage_batch: None,
             utc_offset_ms: 0,
             icons: HashMap::new(),
             layout_budget: doc::LayoutBudget::default(),
@@ -519,6 +543,7 @@ impl App {
             images: vec![],
             links: HashMap::new(),
             link_source: None,
+            copy_source: None,
             copy_anchor: None,
             copied: None,
             resend: resend::State::default(),
@@ -535,6 +560,8 @@ impl App {
             focused: None,
             focus_node: None,
             popup: None,
+            parked: HashMap::new(),
+            sides: HashMap::new(),
             suggestions: None,
             pointer: None,
             capture: None,

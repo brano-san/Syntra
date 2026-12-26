@@ -193,7 +193,7 @@ impl CodexAdapter {
                     }
                 } else {
                     let text = array(v, "content").iter().filter_map(|s| string(s, "text")).collect::<Vec<_>>().join("\n");
-                    if !text.is_empty() {
+                    if !text.is_empty() && !stream.assignment.take().is_some_and(|prompt| prompt.as_ref() == text) {
                         route.emit(out, AgentEvent::UserMessage { key, text: text.into(), steering: false });
                     }
                 }
@@ -339,7 +339,15 @@ fn operation(kind: &str, v: &Value, changes: &[FileChange]) -> Operation {
                 _ => OperationKind::TaskControl,
             };
             input = string(v, "prompt").map(|s| capped(s, MAX_INPUT).into());
-            (kind, tool.into())
+            let title = match tool {
+                "wait" | "waitAgent" | "wait_agent" => phrase!("waiting for agents", "ожидание агентов"),
+                "spawnAgent" | "started" => phrase!("starting an agent", "запуск агента"),
+                "completed" => phrase!("agent finished", "агент завершил работу"),
+                "interrupted" => phrase!("agent stopped", "агент остановлен"),
+                "sendInput" | "sendMessage" | "interacted" => phrase!("messaging an agent", "сообщение агенту"),
+                _ => tool,
+            };
+            (kind, title.into())
         }
         _ => {
             if !v["arguments"].is_null() {

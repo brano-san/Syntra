@@ -61,7 +61,13 @@ impl App {
                     self.save_layout()
                 }
             }
-            SessionEdit::Settings(s) => c.meta.settings.clone_from(s),
+            SessionEdit::Settings(s) => {
+                c.meta.settings.clone_from(s);
+                c.save_failed = false;
+                if c.persisted {
+                    c.saving_settings += 1;
+                }
+            }
         }
         self.sidebar_dirty = true;
         if self.chats[&id].persisted {
@@ -118,6 +124,15 @@ impl App {
                     inherited_model = false;
                 }
             }
+            Choice::ResetModel => {
+                let access = settings.permissions;
+                settings = self.settings.for_new_chat(binding.provider, models);
+                if binding.provider.pin_default() && settings.model.is_none() && !settings.awaiting_catalog {
+                    settings.model = models::default_model(models);
+                }
+                settings.permissions = access;
+                inherited_model = true;
+            }
             Choice::Effort(v) => {
                 if binding.provider.pin_default() && settings.model.is_none() && !settings.awaiting_catalog {
                     settings.model = c.next_settings(models).model;
@@ -129,7 +144,7 @@ impl App {
                 if enabled && (settings.awaiting_catalog || !models::supports_fast(models, &next)) {
                     return;
                 }
-                if enabled {
+                if enabled && binding.provider.pin_default() {
                     settings.model = next.model.or_else(|| models::default_model(models));
                 }
                 settings.fast = enabled;
@@ -194,7 +209,7 @@ impl App {
         }
     }
     fn submit(&mut self, id: SessionId, steer: Option<(ConnectionId, NativeId)>) {
-        let Some(c) = self.chats.get(&id) else { return };
+        let Some(c) = self.chats.get(&id).filter(|c| c.scope == Scope::Foreground) else { return };
         if !self.settings.enabled(c.meta.provider) {
             self.manage_providers();
             return;
@@ -278,7 +293,7 @@ impl App {
                         }
                     }
                     AgentCommand::Interrupt { turn } => {
-                        if !c.status.turn.as_ref().is_some_and(|t| t.id == *turn && !t.interrupting) || c.interrupt.is_some() || !c.status.ready.as_ref().is_some_and(|r| r.capabilities.interrupt) {
+                        if c.scope != Scope::Foreground || !c.status.turn.as_ref().is_some_and(|t| t.id == *turn && !t.interrupting) || c.interrupt.is_some() || !c.status.ready.as_ref().is_some_and(|r| r.capabilities.interrupt) {
                             return;
                         }
                         c.interrupt = Some((connection, turn.clone()))
@@ -307,7 +322,7 @@ impl App {
                 self.effects.push(effect)
             }
             Effect::Submit(mut p) => {
-                if !self.model_available(p.session) {
+                if !self.chats.get(&p.session).is_some_and(|c| c.scope == Scope::Foreground) || !self.model_available(p.session) {
                     return;
                 }
                 if let Some(c) = self.chats.get_mut(&p.session).filter(|c| c.pending.is_none() && c.status.turn.is_none() && self.settings.enabled(c.meta.provider)) {
@@ -331,9 +346,21 @@ impl App {
         if let Some(c) = self.chats.get_mut(&id) {
             let scope = worker.map_or(Scope::Foreground, Scope::Worker);
             if c.scope != scope {
-                c.hide(&mut self.effects);
+                if let Scope::Worker(worker) = &scope {
+                    if c.workers.get(worker).is_none() {
+                        return;
+                    }
+                }
+                c.streams.retain(|key, _| *key == Scope::Foreground);
+                if !c.streams.values().any(|s| s.loading) {
+                    c.flush_held();
+                }
                 c.scope = scope;
-                c.show(&mut self.effects)
+                c.show(&mut self.effects);
+                self.suggestions = None;
+                self.focused = None;
+                self.focus = if c.scope == Scope::Foreground { Region::Composer } else { Region::Document };
+                self.refresh_docs = true;
             }
         }
     }
@@ -428,6 +455,9 @@ impl App {
             self.include_in_summary(id, block);
             return;
         }
+        if self.tuning_action(&a) {
+            return;
+        }
         let anchor = match (&a, self.popup.as_ref()) {
             (A::Open(Panel::Workers(..) | Panel::Confirm(..)), Some(p)) if matches!(p.kind, Panel::Workers(..)) => p.anchor,
             _ => r,
@@ -441,10 +471,17 @@ impl App {
                 }
             }
         }
-        if !matches!(a, A::Import(_) | A::CopyCommand(_) | A::Provider(..) | A::Setting(_) | A::Connect(_) | A::Check(_) | A::Refresh(..) | A::Field(_) | A::Save | A::Disabled) {
+        if !matches!(a, A::Import(_) | A::CopyCommand(_) | A::Provider(..) | A::Setting(_) | A::Connect(_) | A::Check(_) | A::Refresh(..) | A::RefreshGroup(_) | A::Field(_) | A::Save | A::Disabled) {
             self.popup = None
         }
         match a {
+            A::Prefill(id, name) => {
+                self.focus_field(Field::Composer(id));
+                if let Some(c) = self.chats.get_mut(&id).filter(|c| c.editor.draft.text.is_empty() && c.scope == Scope::Foreground) {
+                    c.editor.insert(&name, false);
+                    self.suggest(id, name.len());
+                }
+            }
             A::Complete(id, row) => self.complete(id, row, cx),
             A::Window(HitArea::Minimize) => cx.minimize(),
             A::Window(HitArea::Maximize) => cx.toggle_maximize(),
@@ -648,6 +685,7 @@ impl App {
             }
             A::Check(target) => self.effects.push(Effect::RefreshSetup { target }),
             A::Refresh(provider, target) => self.request_usage(provider, target),
+            A::RefreshGroup(provider) => self.refresh_group(provider),
             A::Reload(id) => {
                 if let Some(c) = self.chats.get_mut(&id) {
                     c.show(&mut self.effects)
@@ -682,11 +720,26 @@ impl App {
                     c.editor.changed()
                 }
             }
-            A::Submit(id, steer) => self.submit(id, steer),
+            A::Side(id, op) => self.side_action(id, op),
+            A::Submit(id, steer) => {
+                if !self.dispatch_slash(id, cx) {
+                    self.submit(id, steer)
+                }
+            }
             A::Stop(session, connection, turn) => self.route(Effect::Agent(CommandEnvelope { session, connection, command: AgentCommand::Interrupt { turn } })),
             A::StopGroup(session, connection, kind, confirmed) => self.route(Effect::Agent(CommandEnvelope { session, connection, command: AgentCommand::StopWorkers { kind, confirmed } })),
             A::Answer(session, id, option) => self.route(Effect::Agent(CommandEnvelope { session, connection: id.connection, command: AgentCommand::ResolveApproval { id, option, answers: Answers::default(), note: None } })),
             A::Stream(id, w) => self.stream(id, w),
+            A::StopVisible(session, connection, kind, worker) => {
+                if self.chats.get(&session).is_some_and(|c| c.scope == Scope::Worker(worker.id.clone())) {
+                    self.route(Effect::Agent(CommandEnvelope { session, connection, command: AgentCommand::StopWorkers { kind, confirmed: vec![worker] } }));
+                }
+            }
+            A::ReadVisible(session, connection, worker) => {
+                if self.chats.get(&session).is_some_and(|c| c.scope == Scope::Worker(worker.id.clone()) && c.workers.get(&worker.id).is_some_and(|w| w.run == worker.run)) {
+                    self.route(Effect::Agent(CommandEnvelope { session, connection, command: AgentCommand::ReadWorker { worker } }));
+                }
+            }
             A::Latest(id) => {
                 if let Some(s) = self.chats.get_mut(&id).and_then(Chat::current_mut) {
                     s.view.jump_to_latest()
@@ -700,6 +753,7 @@ impl App {
             }
             A::Resend(id, block, queue) => self.repeat_prompt(id, block, Some(queue)),
             A::Transcript(id, scope, command) => {
+                self.copy_source = None;
                 self.copy_anchor = Some(r);
                 if let Some(s) = self.chats.get_mut(&id).filter(|c| c.scope == scope).and_then(Chat::current_mut) {
                     let mut effects = vec![];
