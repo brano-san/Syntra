@@ -32,6 +32,8 @@ pub struct WorkerRun {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderSettings {
+    #[serde(default)]
+    pub awaiting_catalog: bool,
     pub model: Option<String>,
     pub effort: Option<String>,
     pub permissions: PermissionMode,

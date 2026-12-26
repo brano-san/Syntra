@@ -86,6 +86,7 @@ impl Seed {
             let provider = if i.is_multiple_of(2) { ProviderKind::Claude } else { ProviderKind::Codex };
             store
                 .create_session(SessionMeta {
+                    history: Default::default(),
                     id: session(i),
                     project,
                     workspace,

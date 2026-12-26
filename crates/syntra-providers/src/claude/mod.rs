@@ -229,6 +229,12 @@ impl ClaudeAdapter {
             reason = DisconnectReason::SignedOut;
             self.sign_out(out)
         }
+        let detail = if matches!(&self.spec.open, Open::Resume(id) if error.lines().any(|line| line.trim().strip_prefix("No conversation found with session ID: ").is_some_and(|s| s.trim_end_matches('.') == id.as_str()))) && reason != DisconnectReason::SignedOut {
+            reason = DisconnectReason::MissingHistory;
+            String::new()
+        } else {
+            detail
+        };
         self.emit(out, AgentEvent::Disconnected { reason, detail, resumable: self.turn_count > 0 || matches!(self.spec.open, Open::Resume(_)) });
         self.approvals = Default::default();
         self.pending = None;
@@ -279,6 +285,9 @@ fn failure(error: &str) -> &'static str {
 const ACCOUNT_ONLY: [&str; 4] = ["--no-session-persistence", "--strict-mcp-config", "--settings", r#"{"disableAllHooks":true}"#];
 
 impl Adapter for ClaudeAdapter {
+    fn history() -> crate::history::Capability {
+        crate::history::Capability::Local { format: crate::history::Format::Claude, resume: crate::history::Resume::NewThread }
+    }
     fn provider(&self) -> ProviderKind {
         ProviderKind::Claude
     }

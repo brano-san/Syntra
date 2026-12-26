@@ -308,7 +308,19 @@ impl CodexAdapter {
         let detail = field(error, "message").filter(|text| !self.approvals.secret_sent && !crate::credential(text)).unwrap_or_else(|| phrase!("Codex RPC error", "Ошибка RPC Codex").into());
         match p {
             Pending::Initialize => self.close(DisconnectReason::ProtocolError, detail, out),
-            Pending::Open(s) => self.disconnect(s, DisconnectReason::ProtocolError, detail, out),
+            Pending::Open(s) => {
+                let reason = match self.sessions.get(&s).map(|s| &s.spec.open) {
+                    Some(Open::Resume(expected)) => resume_error(message, expected),
+                    _ => DisconnectReason::ProtocolError,
+                };
+                let detail = match reason {
+                    DisconnectReason::PermissionDenied => phrase!("Cannot read this session. Check file permissions.", "Нет доступа к истории. Проверьте права на чтение."),
+                    DisconnectReason::ProcessExited => phrase!("Check your connection.", "Проверьте соединение."),
+                    DisconnectReason::ProtocolError => phrase!("Could not open this session.", "Не удалось открыть сессию."),
+                    _ => "",
+                };
+                self.disconnect(s, reason, detail.into(), out);
+            }
             Pending::Account | Pending::Limits(_) => self.account_error(p, error, out),
             Pending::Models(..) => {
                 self.broadcast(notice(Severity::Warning, detail), out);
@@ -342,5 +354,22 @@ impl CodexAdapter {
             Pending::Latest(s, _) | Pending::Interrupt(s, _) => reject(out, s, None, RejectReason::Refused, Some(detail)),
             Pending::Detached(_) | Pending::Unsubscribe(_) => {}
         }
+    }
+}
+
+fn resume_error(message: &str, expected: &NativeId) -> DisconnectReason {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("permission denied") || lower.contains("access is denied") || lower.contains("forbidden") {
+        DisconnectReason::PermissionDenied
+    } else if lower.contains("unauthorized") || lower.contains("not signed in") || lower.contains("authentication required") {
+        DisconnectReason::SignedOut
+    } else if lower.contains("wrong account") || lower.contains("different account") {
+        DisconnectReason::AccountMismatch
+    } else if lower.contains("connection") || lower.contains("network") || lower.contains("timed out") {
+        DisconnectReason::ProcessExited
+    } else if message.trim().strip_prefix("no rollout found for thread id ").is_some_and(|id| id.trim() == expected.as_str()) {
+        DisconnectReason::MissingHistory
+    } else {
+        DisconnectReason::ProtocolError
     }
 }

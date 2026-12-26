@@ -37,6 +37,9 @@ impl Codex {
         let resume = method == "thread/resume";
         let key = if resume {
             let Some(key) = p["threadId"].as_str() else { return error(rpc, "missing threadId") };
+            if p["cwd"].as_str().is_some_and(|cwd| std::path::Path::new(cwd).join(".syntra-lab-missing-rollout").is_file()) {
+                return error(rpc, &format!("no rollout found for thread id {key}"));
+            }
             key.to_owned()
         } else {
             id()
@@ -84,10 +87,18 @@ impl Driver for Codex {
             "model/list" => return reply(rpc, json!({"data":[model()],"nextCursor":null})),
             "account/read" => return reply(rpc, json!({"account":{"type":"chatgpt","email":"lab@example.invalid","planType":"prolite"},"requiresOpenaiAuth":false})),
             "account/rateLimits/read" => {
+                if let Some(dir) = std::env::current_exe()?.parent() {
+                    if dir.join(".syntra-lab-delay-usage").is_file() {
+                        std::thread::sleep(std::time::Duration::from_millis(850));
+                    }
+                    if dir.join(".syntra-lab-fail-usage").is_file() {
+                        return error(rpc, "Usage unavailable");
+                    }
+                }
                 return reply(
                     rpc,
                     json!({"ordinaryUsageAllowed":self.quota["primary"]["usedPercent"]!=100&&self.quota["secondary"]["usedPercent"]!=100,"rateLimits":self.quota,"rateLimitsByLimitId":{"codex":self.quota},"rateLimitResetCredits":null,"accountId":"lab","rateLimitUpsell":null}),
-                )
+                );
             }
             "thread/start" | "thread/resume" | "thread/fork" => return self.open(method, rpc, p),
             "thread/unsubscribe" => return reply(rpc, json!({"status":if self.chats.remove(key).is_some(){"unsubscribed"}else{"notLoaded"}})),

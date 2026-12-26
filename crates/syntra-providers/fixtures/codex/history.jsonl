@@ -1,0 +1,6 @@
+{"timestamp":"2026-01-01T10:00:00.123Z","type":"session_meta","payload":{"id":"12345678-1000-4000-8000-000000000001","cwd":"/sandbox/project","agent_name":"Research"}}
+{"timestamp":"2026-01-01T10:00:01.123Z","type":"event_msg","payload":{"type":"user_message","message":"**Hello**"}}
+{"timestamp":"2026-01-01T10:00:02.123Z","type":"response_item","payload":{"type":"message","id":"u1","role":"user","content":[{"type":"input_text","text":"**Hello**"}]}}
+{"timestamp":"2026-01-01T10:00:03.123Z","type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"t1","arguments":"{}"}}
+{"timestamp":"2026-01-01T10:00:04.123Z","type":"response_item","payload":{"type":"function_call_output","call_id":"t1","output":"Done"}}
+{"timestamp":"2026-01-01T10:00:05.123Z","type":"response_item","payload":{"type":"message","id":"a1","role":"assistant","content":[{"type":"output_text","text":"_Answer_"}]}}

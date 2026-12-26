@@ -42,7 +42,7 @@ fn ready() -> (CodexAdapter, Outbox) {
 }
 
 fn send() -> AgentCommand {
-    AgentCommand::Send { message: "client".into(), text: "hello".into(), attachments: vec![], settings: ProviderSettings { model: Some("m".into()), effort: Some("low".into()), permissions: PermissionMode::AcceptEdits, fast: false } }
+    AgentCommand::Send { message: "client".into(), text: "hello".into(), attachments: vec![], settings: ProviderSettings { awaiting_catalog: false, model: Some("m".into()), effort: Some("low".into()), permissions: PermissionMode::AcceptEdits, fast: false } }
 }
 
 fn turn(thread: &str, id: &str, status: &str) -> Value {
@@ -1299,4 +1299,20 @@ fn shared_item_ids_and_turn_ids_keep_commands_on_the_selected_chat() {
     assert_eq!(parse(line)["params"], json!({"threadId":"other","turnId":"same"}));
     assert!(o.events.iter().any(|r| r.session == SID && matches!(r.event, AgentEvent::CommandRejected { reason: RejectReason::StaleTurn, .. })));
     assert!(o.events.iter().any(|r| r.session == SessionId(99) && matches!(r.event, AgentEvent::CommandRejected { reason: RejectReason::StaleConnection, .. })));
+}
+
+#[test]
+fn missing_rollout_is_scoped_to_resume_and_redacts_identifiers() {
+    for (message, reason) in [
+        ("no rollout found for thread id gone", DisconnectReason::MissingHistory),
+        ("permission denied", DisconnectReason::PermissionDenied),
+        ("authentication required", DisconnectReason::SignedOut),
+        ("connection reset", DisconnectReason::ProcessExited),
+        ("no rollout found for thread id unrelated", DisconnectReason::ProtocolError),
+    ] {
+        let (mut a, mut o) = initialized(spec(Open::Resume("gone".into())));
+        feed(&mut a, &mut o, json!({"id":5,"error":{"code":-32602,"message":message}}));
+        assert!(o.events.iter().any(|e| matches!(&e.event, AgentEvent::Disconnected { reason: r, detail, .. } if *r == reason && !detail.contains("gone"))));
+        assert!(!o.lines.iter().any(|line| parse(line)["method"] == "turn/start"));
+    }
 }

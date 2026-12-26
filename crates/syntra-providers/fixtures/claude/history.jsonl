@@ -1,0 +1,6 @@
+{"sessionId":"12345678-1000-4000-8000-000000000001","cwd":"/sandbox/project","timestamp":"2026-01-01T10:00:00.123Z","type":"user","uuid":"u1","message":{"role":"user","content":"**Hello**"}}
+{"sessionId":"12345678-1000-4000-8000-000000000001","cwd":"/sandbox/project","timestamp":"2026-01-01T10:00:01.123Z","type":"user","uuid":"u1","message":{"role":"user","content":"**Hello**"}}
+{"sessionId":"12345678-1000-4000-8000-000000000001","cwd":"/sandbox/project","timestamp":"2026-01-01T10:00:02.123Z","type":"assistant","uuid":"a1","message":{"role":"assistant","model":"fixture-model","content":[{"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"README.md"}}]}}
+{"sessionId":"12345678-1000-4000-8000-000000000001","cwd":"/sandbox/project","timestamp":"2026-01-01T10:00:03.123Z","type":"user","uuid":"u2","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"OK"}]}}
+{"sessionId":"12345678-1000-4000-8000-000000000001","cwd":"/sandbox/project","timestamp":"2026-01-01T10:00:04.123Z","type":"assistant","uuid":"a2","message":{"role":"assistant","content":"_Answer_"}}
+{"sessionId":"12345678-1000-4000-8000-000000000001","cwd":"/sandbox/project","timestamp":"2026-01-01T10:00:05.123Z","type":"permission_request","name":"do-not-execute"}

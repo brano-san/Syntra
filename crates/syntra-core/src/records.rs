@@ -1,5 +1,6 @@
 use crate::command::{Attachment, ProviderSettings};
 use crate::event::ProviderKind;
+pub use crate::providers::{DefaultAccess, DefaultModel, ProviderDefaults};
 use crate::ids::{NativeId, ProjectId, SessionId, WorkspaceId};
 use crate::target::{TargetFacts, TargetPath};
 use crate::transcript::BlockId;
@@ -26,6 +27,8 @@ pub struct Workspace {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SessionMeta {
+    #[serde(default)]
+    pub history: Arc<SessionHistory>,
     pub id: SessionId,
     pub project: ProjectId,
     pub workspace: WorkspaceId,
@@ -148,6 +151,9 @@ pub struct Settings {
     pub text_scale: f32,
     pub claude: bool,
     pub codex: bool,
+    pub preferred: ProviderKind,
+    pub provider_defaults: std::collections::BTreeMap<ProviderKind, ProviderDefaults>,
+    pub default_access: DefaultAccess,
     pub reduce_motion: bool,
     pub window_attention: bool,
     pub notifications: Notifications,
@@ -175,6 +181,9 @@ impl Default for Settings {
             text_scale: 1.0,
             claude: true,
             codex: true,
+            preferred: ProviderKind::Claude,
+            provider_defaults: Default::default(),
+            default_access: DefaultAccess::Ask,
             reduce_motion: false,
             window_attention: true,
             notifications: Notifications::default(),
@@ -251,4 +260,21 @@ pub enum Language {
     System,
     English,
     Russian,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SessionHistory {
+    pub account: Option<u64>,
+    pub issue: Option<crate::event::DisconnectReason>,
+    pub previous: Vec<(NativeId, Option<u64>)>,
+    pub source: Option<HistorySource>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HistorySource {
+    pub session: NativeId,
+    pub directory: String,
+    pub profile: u64,
+    pub agent: Option<String>,
 }

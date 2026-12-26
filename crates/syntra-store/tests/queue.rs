@@ -52,6 +52,7 @@ fn project() -> Project {
 }
 fn meta() -> SessionMeta {
     SessionMeta {
+        history: Default::default(),
         id: S,
         project: ProjectId(1),
         workspace: WorkspaceId(2),

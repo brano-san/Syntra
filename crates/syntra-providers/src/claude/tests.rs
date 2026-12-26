@@ -379,7 +379,7 @@ fn provider_recommended_effort_is_used_when_listed_and_fast_is_codex_only() {
 #[test]
 fn settings_are_confirmed_one_by_one_and_refusal_never_sends() {
     let mut a = initialized();
-    let mut settings = ProviderSettings { model: Some("opus".into()), permissions: PermissionMode::Plan, effort: None, fast: false };
+    let mut settings = ProviderSettings { awaiting_catalog: false, model: Some("opus".into()), permissions: PermissionMode::Plan, effort: None, fast: false };
     let out = cmd(&mut a, send("m", settings.clone()));
     let model = parsed(&out.lines[0]);
     assert_eq!(model["request"], json!({"subtype":"set_model","model":"opus"}));
@@ -1169,4 +1169,12 @@ fn early_tool_result_and_reuse_after_a_missing_result() {
     let early = input(&mut a, result("another", json!("ok"), Value::Null));
     let start = input(&mut a, assistant("n", json!([tool("another", "Bash", json!({"command":"date"}))])));
     assert!(matches!((&early.events[0].event, &start.events[0].event), (AgentEvent::OperationFinished {key: a, ..},AgentEvent::OperationStarted {key: b,..}) if a == b));
+}
+
+#[test]
+fn missing_conversation_does_not_expose_the_resume_key() {
+    let mut adapter = ClaudeAdapter::new(CONNECTION, SESSION, SessionSpec { open: Open::Resume("gone".into()), ..spec() });
+    let mut out = Outbox::default();
+    adapter.exited(Some(1), "No conversation found with session ID: gone.", &mut out);
+    assert!(out.events.iter().any(|e| matches!(&e.event,AgentEvent::Disconnected { reason:DisconnectReason::MissingHistory,detail,.. } if detail.is_empty())));
 }

@@ -168,6 +168,12 @@ impl CodexAdapter {
 }
 
 impl Adapter for CodexAdapter {
+    fn history() -> crate::history::Capability {
+        crate::history::Capability::Local { format: crate::history::Format::Codex, resume: crate::history::Resume::NewThread }
+    }
+    fn account_tag(&self) -> Option<u64> {
+        self.account.tag
+    }
     fn provider(&self) -> ProviderKind {
         ProviderKind::Codex
     }

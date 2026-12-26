@@ -4,6 +4,7 @@ use syntra_core::phrase;
 #[derive(Default)]
 pub(super) struct Account {
     id: Option<String>,
+    pub(super) tag: Option<u64>,
     plan: Option<String>,
     published: bool,
     signed_out: bool,
@@ -125,6 +126,12 @@ impl CodexAdapter {
             return;
         }
         self.account.signed_out = false;
+        self.account.tag = string(&value["account"], "email").filter(|s| !s.is_empty()).map(|email| {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            email.hash(&mut h);
+            h.finish()
+        });
         self.account.plan = field(&value["account"], "planType");
         if let Some(observation) = self.account.deferred.take() {
             self.publish(observation, out);

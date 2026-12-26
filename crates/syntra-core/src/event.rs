@@ -392,4 +392,8 @@ pub enum DisconnectReason {
     TargetLost,
     TargetMismatch,
     ProtocolError,
+    PermissionDenied,
+    AccountMismatch,
+    MissingHistory,
+    HistoryUnverified,
 }

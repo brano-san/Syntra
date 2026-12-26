@@ -123,7 +123,7 @@ fn applied(value: &Value, wanted: &ProviderSettings) -> Option<ProviderSettings>
     };
     let effort = if value.get("reasoningEffort").is_some() || value.get("effort").is_some() { field(value, "reasoningEffort").or_else(|| field(value, "effort")) } else { wanted.effort.clone() };
     let fast = string(value, "serviceTier").is_some_and(account::fast_tier);
-    Some(ProviderSettings { model: field(value, "model").or_else(|| field(&value["thread"], "model")).or_else(|| wanted.model.clone()), effort, permissions, fast })
+    Some(ProviderSettings { awaiting_catalog: false, model: field(value, "model").or_else(|| field(&value["thread"], "model")).or_else(|| wanted.model.clone()), effort, permissions, fast })
 }
 
 impl CodexAdapter {

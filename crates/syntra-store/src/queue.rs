@@ -41,7 +41,11 @@ pub fn edit(db: &Connection, meta: &SessionMeta, edit: QueueEdit) -> Result<()> 
             }
             db.execute("INSERT INTO message_queue VALUES(?,?,?,?,?)", (id.0, item.message.as_str(), next, d.text.len(), encode(&item)?))?;
             trash::remember(db, id, &d.attachments)?;
-            catalog::draft(db, id, Draft { revision: d.revision, ..Default::default() }, true)
+            if d.revision == 0 {
+                Ok(())
+            } else {
+                catalog::draft(db, id, Draft { revision: d.revision, ..Default::default() }, true)
+            }
         }
         QueueEdit::Remove(message) => remove(&message),
         QueueEdit::Move { message, up } => {

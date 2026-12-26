@@ -107,6 +107,7 @@ fn project() -> Project {
 }
 fn meta() -> SessionMeta {
     SessionMeta {
+        history: Default::default(),
         id: S,
         project: ProjectId(1),
         workspace: WorkspaceId(2),
@@ -871,4 +872,40 @@ fn randomized_session_store_roundtrip() {
             }
         }
     }
+}
+
+#[test]
+fn replacing_a_thread_commits_boundary_and_provenance_together_or_not_at_all() {
+    let tmp = Temp::new();
+    let db = tmp.setup();
+    run(db.bind_external(S, "gone".into(), None));
+    let mut m = run(db.load(S)).meta;
+    Arc::make_mut(&mut m.history).issue = Some(DisconnectReason::MissingHistory);
+    run(db.set_history(m.clone(), Some("gone".into()), None));
+    let mut s = state();
+    s.note(10, "New thread");
+    let boundary = s.take_batch().unwrap();
+    let other = SessionMeta { id: SessionId(5), external_id: Some("collision".into()), ..meta() };
+    run(db.create_session(other));
+    let h = Arc::make_mut(&mut m.history);
+    h.issue = None;
+    h.previous.push(("gone".into(), None));
+    m.external_id = Some("collision".into());
+    assert!(db.set_history(m.clone(), Some("gone".into()), Some(boundary.clone())).unwrap().wait().is_err());
+    drop(db);
+    let db = tmp.open();
+    let previous = run(db.load(S));
+    assert_eq!(previous.meta.external_id, Some("gone".into()));
+    assert_eq!(previous.meta.history.issue, Some(DisconnectReason::MissingHistory));
+    assert_eq!(previous.blocks, 0);
+    m.external_id = Some("replacement".into());
+    run(db.set_history(m.clone(), Some("gone".into()), Some(boundary.clone())));
+    assert!(db.set_history(m, Some("gone".into()), Some(boundary)).unwrap().wait().is_err());
+    drop(db);
+    let db = tmp.open();
+    let next = run(db.load(S));
+    assert_eq!(next.meta.external_id, Some("replacement".into()));
+    assert_eq!(next.meta.history.previous, vec![("gone".into(), None)]);
+    assert!(next.meta.history.issue.is_none());
+    assert_eq!(next.blocks, 1);
 }

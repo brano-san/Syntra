@@ -1,5 +1,6 @@
 pub mod claude;
 pub mod codex;
+pub mod history;
 
 use syntra_core::command::{AgentCommand, SessionSpec, WorkerRun};
 use syntra_core::event::{AgentEvent, ProviderKind, Scope};
@@ -94,6 +95,12 @@ impl Outbox {
 }
 
 pub trait Adapter: Send {
+    fn history() -> history::Capability
+    where
+        Self: Sized;
+    fn account_tag(&self) -> Option<u64> {
+        None
+    }
     fn provider(&self) -> ProviderKind;
     fn sharing(&self) -> Sharing;
     fn connection(&self) -> ConnectionId;

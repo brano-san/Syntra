@@ -356,6 +356,24 @@ impl SessionState {
         self.status_dirty = true;
     }
 
+    pub fn import_record(&mut self, at_ms: i64, record: crate::history::Record) {
+        use crate::history::Record;
+        self.revision += 1;
+        let t = &mut self.main.transcript;
+        match record {
+            Record::User { key, text, attachments } => t.user_message(at_ms, key, text, attachments, false, Delivery::Accepted),
+            Record::Assistant { key, text } => t.text_finished(at_ms, &key, &text),
+            Record::Tool { key, operation } => t.operation_started(at_ms, &key, operation),
+            Record::Result { key, result } => t.operation_finished(at_ms, &key, result),
+            Record::Notice(text) => t.notice(at_ms, Severity::Info, text, None),
+        }
+    }
+
+    pub fn finish_import(&mut self) {
+        self.main.transcript.settle(OperationStatus::Unknown, Some(OperationStatus::Unknown));
+        self.main.transcript.close();
+    }
+
     pub fn note(&mut self, at_ms: i64, text: &str) {
         self.revision += 1;
         self.main.transcript.notice(at_ms, Severity::Info, text.into(), None);

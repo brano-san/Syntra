@@ -245,6 +245,40 @@ impl Store {
     pub fn create_session(&self, m: SessionMeta) -> Result<Ticket<()>> {
         self.action(move |db| catalog::create(db, m))
     }
+    pub fn import_session(&self, meta: SessionMeta, batches: Vec<Batch>) -> Result<Ticket<()>> {
+        self.transaction(true, move |db| {
+            let mut through = 0;
+            for batch in &batches {
+                if batch.session != meta.id || batch.from != through || batch.through <= through {
+                    return Err(Error::InvalidPatch);
+                }
+                if !batch.changes.iter().all(imported_change) {
+                    return Err(Error::InvalidPatch);
+                }
+                through = batch.through;
+            }
+            if through == 0 || meta.history.source.is_none() || meta.external_id.is_some() || meta.settings.permissions != syntra_core::command::PermissionMode::Ask {
+                return Err(Error::InvalidPatch);
+            }
+            catalog::create(db, meta)?;
+            blocks::apply(db, batches.iter())
+        })
+    }
+
+    pub fn set_history(&self, meta: SessionMeta, expected: Option<NativeId>, boundary: Option<Batch>) -> Result<Ticket<()>> {
+        self.transaction(true, move |db| {
+            if let Some(batch) = &boundary {
+                if batch.session != meta.id || meta.external_id.is_none() || meta.external_id == expected || meta.history.previous.last().map(|(key, _)| key) != expected.as_ref() {
+                    return Err(Error::InvalidPatch);
+                }
+                validate(db, std::slice::from_ref(batch), &mut HashMap::new())?;
+                blocks::apply(db, std::iter::once(batch))?;
+            } else if meta.external_id != expected {
+                return Err(Error::InvalidPatch);
+            }
+            catalog::history(db, meta, expected)
+        })
+    }
     pub fn bind_external(&self, s: SessionId, id: NativeId, facts: impl Into<Option<TargetFacts>>) -> Result<Ticket<()>> {
         let facts = facts.into();
         self.action(move |db| catalog::bind(db, s, id, facts))
@@ -283,6 +317,18 @@ impl Store {
             db.execute("UPDATE sessions SET deleted_ms=? WHERE id=?", (now_ms, s.0))?;
             Ok(())
         })
+    }
+}
+
+fn imported_change(change: &syntra_core::session::Change) -> bool {
+    use syntra_core::{
+        session::Change,
+        transcript::{Body, Delivery, Patch},
+    };
+    match change {
+        Change::Block { stream: Scope::Foreground, patch: Patch::Put { block, .. } } => matches!(&block.body, Body::User { delivery: Delivery::Accepted, steering: false, .. } | Body::Assistant { complete: true, .. } | Body::Work(_) | Body::Notice { .. }),
+        Change::Block { stream: Scope::Foreground, patch: Patch::Output { .. } } => true,
+        _ => false,
     }
 }
 

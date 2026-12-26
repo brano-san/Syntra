@@ -64,6 +64,14 @@ pub fn set_icon(db: &Connection, p: ProjectId, revision: u32, bytes: Option<Vec<
     Ok(())
 }
 pub fn create(db: &Connection, m: SessionMeta) -> Result<()> {
+    if let Some(source) = &m.history.source {
+        let duplicate = db
+            .prepare_cached("SELECT 1 FROM sessions WHERE deleted_ms IS NULL AND target=? AND provider=? AND json_extract(CAST(meta AS TEXT),'$.history.source.session')=? AND json_extract(CAST(meta AS TEXT),'$.history.source.profile')=?")?
+            .exists(params![identity(&m.root.target)?, m.provider.label(), source.session.as_str(), source.profile])?;
+        if duplicate {
+            return Err(Error::AlreadyBound);
+        }
+    }
     let root = db.query_row("SELECT root FROM workspaces WHERE id=? AND project=? AND project NOT IN removed_projects", (m.workspace.0, m.project.0), |r| r.get::<_, Vec<u8>>(0)).optional()?.ok_or(Error::Missing)?;
     if decode::<TargetPath>(&root)? != m.root {
         return Err(Error::AlreadyBound);
@@ -226,4 +234,20 @@ pub fn snapshot(db: &Connection) -> Result<Snapshot> {
         out.targets.push((decode(&target)?, decode(&facts)?));
     }
     Ok(out)
+}
+
+pub fn history(db: &Connection, meta: SessionMeta, expected: Option<NativeId>) -> Result<()> {
+    let mut m = metadata(db, meta.id)?;
+    if m.external_id != expected || m.provider != meta.provider || meta.root != m.root || m.history.source != meta.history.source {
+        return Err(Error::AlreadyBound);
+    }
+    if let Some(facts) = meta.facts {
+        m.root.target.accepts(m.facts.as_deref(), &facts).map_err(|_| Error::AlreadyBound)?;
+        contact(db, &m.root.target, &facts)?;
+        m.facts = Some(facts);
+    }
+    m.external_id = meta.external_id;
+    m.history = meta.history;
+    db.execute("UPDATE sessions SET external_id=?,meta=? WHERE id=?", (m.external_id.as_ref().map(NativeId::as_str), to_record(&m)?, m.id.0))?;
+    Ok(())
 }
