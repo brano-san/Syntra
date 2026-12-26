@@ -125,11 +125,11 @@ impl Options {
                     return None;
                 }
                 let command = match shell::script(&command) {
-                    Some(script) => {
+                    Some(script) if !command.contains('\\') => {
                         extra.insert(0, format!("{} {}", phrase!("Shell:", "Оболочка:"), script.shell));
                         script.text
                     }
-                    None => command,
+                    _ => command,
                 };
                 ApprovalSubject::Command { command, cwd, kind, extra }
             }

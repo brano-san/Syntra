@@ -202,12 +202,27 @@ impl Session {
             }
             Action::Frame(frame) => {
                 if let ToHost::Kill { process, .. } = frame {
+                    if let Some(index) = self.pending.iter().position(|msg| matches!(msg, ToHost::Spawn { process: id, .. } if *id == process)) {
+                        self.pending.remove(index);
+                        self.shared.lock().spawning.remove(&process);
+                        self.shared.emit(HostEvent::SpawnFailed { process, error: HostError::cancelled() });
+                        return;
+                    }
                     if let Some(input) = self.inputs.get_mut(&process) {
                         input.killed = true;
+                        self.pending.retain(|msg| !matches!(msg, ToHost::Stdin { process: id, .. } if *id == process));
                     }
                 }
                 if let ToHost::Cancel { id } = frame {
-                    self.remove_upload(id)
+                    self.remove_upload(id);
+                    self.pending.retain(|msg| !matches!(msg, ToHost::Upload { id: pending, .. } if *pending == id));
+                    if let Some(index) = self.pending.iter().position(|msg| matches!(msg, ToHost::Request { id: pending, .. } if *pending == id)) {
+                        self.pending.remove(index);
+                        if self.shared.lock().requests.remove(&id) {
+                            self.shared.emit(HostEvent::Reply { id, result: Err(HostError::cancelled()) });
+                        }
+                        return;
+                    }
                 }
                 self.pending.push_back(frame);
             }
@@ -220,8 +235,8 @@ impl Session {
                     }
                 }
             }
-            Action::Upload { id, path, bytes, create_new } => {
-                self.pending.push_back(ToHost::Request { id, request: Request::Write { path, size: bytes.len() as u64, create_new } });
+            Action::Upload { id, frame, bytes } => {
+                self.pending.push_back(frame);
                 if !bytes.is_empty() {
                     self.uploads.push_back(Upload { id, bytes, offset: 0 });
                 }

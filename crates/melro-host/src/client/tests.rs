@@ -46,6 +46,23 @@ fn generations_reject_late_events() {
 }
 
 #[test]
+fn frame_limit_includes_the_request_envelope() {
+    let (tx, commands) = bounded(4);
+    let (responses, rx) = bounded(4);
+    let host = connect(Transport::channels(tx, rx), Box::new(|_| {}), |_| Ok(())).unwrap();
+    responses.send(FromHost::Welcome { facts: crate::server::facts() }).unwrap();
+    let stat = |id, size| ToHost::Request { id: RequestId(id), request: Request::Stat { path: "x".repeat(size), base: None } };
+    let overhead = postcard::experimental::serialized_size(&stat(1, MAX_FRAME)).unwrap() - MAX_FRAME;
+    let exact = stat(1, MAX_FRAME - overhead);
+    assert_eq!(postcard::experimental::serialized_size(&exact).unwrap(), MAX_FRAME);
+    assert!(host.send(exact));
+    assert!(!host.send(stat(2, MAX_FRAME - overhead + 1)));
+    assert!(host.send(ToHost::Ping { nonce: 8 }));
+    assert!(matches!(commands.recv_timeout(Duration::from_secs(2)), Ok(ToHost::Request { id: RequestId(1), .. })));
+    assert!(matches!(commands.recv_timeout(Duration::from_secs(2)), Ok(ToHost::Ping { nonce: 8 })));
+}
+
+#[test]
 fn pending_requests_are_uncertain_on_eof() {
     let (tx, commands) = bounded(4);
     let (responses, rx) = bounded(4);

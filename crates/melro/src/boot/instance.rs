@@ -5,9 +5,12 @@ use windows::Win32::Foundation::{HANDLE, HWND, LPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+#[cfg(test)]
+mod tests;
+
 fn marker(path: &Path) -> Vec<u16> {
     let mut hash = DefaultHasher::new();
-    path.to_string_lossy().replace('/', "\\").to_lowercase().hash(&mut hash);
+    std::path::absolute(path).unwrap_or_else(|_| path.to_owned()).hash(&mut hash);
     format!("Melro.Database.{:016x}", hash.finish()).encode_utf16().chain([0]).collect()
 }
 
@@ -17,7 +20,9 @@ pub(super) fn current_thread() -> u32 {
 }
 
 pub(super) fn register(thread: u32) -> Option<()> {
-    let name = marker(&super::data_folder()?.join("melro.db"));
+    let path = super::data_folder()?.join("melro.db");
+    let name = marker(&path);
+    let canonical = path.canonicalize().ok().map(|path| marker(&path));
     // SAFETY: The platform creates the top-level window on this thread before Application::start. Both strings are terminated.
     unsafe {
         let class: Vec<_> = format!("Melro-{thread}").encode_utf16().chain([0]).collect();
@@ -26,7 +31,11 @@ pub(super) fn register(thread: u32) -> Option<()> {
         if GetWindowThreadProcessId(hwnd, Some(&mut pid)) != thread || pid != std::process::id() {
             return None;
         }
-        SetPropW(hwnd, PCWSTR(name.as_ptr()), Some(HANDLE(hwnd.0))).ok()
+        SetPropW(hwnd, PCWSTR(name.as_ptr()), Some(HANDLE(hwnd.0))).ok()?;
+        if let Some(key) = canonical.filter(|key| *key != name) {
+            SetPropW(hwnd, PCWSTR(key.as_ptr()), Some(HANDLE(hwnd.0))).ok()?;
+        }
+        Some(())
     }
 }
 

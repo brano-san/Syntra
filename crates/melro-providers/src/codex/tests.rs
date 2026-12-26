@@ -920,6 +920,14 @@ fn review_late_process_end_cannot_stop_new_item() {
 }
 
 #[test]
+fn review_wrapped_windows_command_preserves_literal_path() {
+    let (mut a, mut o) = ready();
+    let command = r"cmd /c dir\notes";
+    feed(&mut a, &mut o, json!({"method":"item/commandExecution/requestApproval","id":13,"params":{"threadId":"main","turnId":"t","itemId":"i","command":command}}));
+    assert!(matches!(&approval(&o).subject, ApprovalSubject::Command{command:shown,..} if shown==command));
+}
+
+#[test]
 fn review_approval_preserves_program_flags_and_argument_boundaries() {
     let (mut a, mut o) = ready();
     let command = r#"'/project/tools/bash' -lc 'echo hello'"#;

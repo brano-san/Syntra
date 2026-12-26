@@ -11,7 +11,7 @@ impl Application for InputScene {
         // SAFETY: Messages are posted to this thread's own hidden test window without borrowed payloads.
         unsafe {
             let hwnd = FindWindowW(PCWSTR(wide(&format!("Melro-{}", GetCurrentThreadId())).as_ptr()), None).unwrap();
-            for (msg, wp, lp) in [(WM_KEYDOWN, VK_LEFT.0 as usize, 1 << 30), (WM_CHAR, 0xd83d, 0), (WM_CHAR, 0xde42, 0), (WM_MOUSEWHEEL, 30 << 16, 0), (WM_LBUTTONDOWN, 1, 5), (WM_LBUTTONUP, 0, 5), (WM_CLOSE, 0, 0)] {
+            for (msg, wp, lp) in [(WM_KEYDOWN, VK_LEFT.0 as usize, 1 << 30), (WM_CHAR, 0xd83d, 0), (WM_CHAR, 0xde42, 0), (WM_MOUSEWHEEL, 30 << 16, 0), (WM_LBUTTONDOWN, 1, 5), (WM_LBUTTONUP, 0, 5), (WM_KILLFOCUS, 0, 0), (WM_CLOSE, 0, 0)] {
                 PostMessageW(Some(hwnd), msg, WPARAM(wp), LPARAM(lp)).unwrap();
             }
         }
@@ -36,6 +36,7 @@ impl Application for InputScene {
         assert!(self.events.contains(&Event::Text("🙂".into())));
         assert!(self.events.iter().any(|e| matches!(e, Event::Wheel { dy: 0.25, precise: true, .. })));
         assert!(self.events.contains(&Event::CaptureLost));
+        assert!(self.events.windows(2).any(|events| events == [Event::Preedit(Preedit::default()), Event::Focus(false)]));
     }
 }
 

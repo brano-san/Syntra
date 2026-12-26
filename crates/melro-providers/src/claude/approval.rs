@@ -43,6 +43,12 @@ fn questions(input: &Value) -> Vec<Question> {
         .collect()
 }
 
+fn valid_questions(input: &Value) -> bool {
+    let rows = items(&input["questions"]);
+    let mut keys = HashSet::new();
+    !rows.is_empty() && rows.iter().all(|row| row["question"].as_str().is_some_and(|key| !key.trim().is_empty() && keys.insert(key)))
+}
+
 fn extra(request: &Value, input: &Value) -> Vec<String> {
     let mut list = Vec::new();
     if input["dangerouslyDisableSandbox"] == true {
@@ -205,7 +211,7 @@ impl ClaudeAdapter {
             || crate::hidden_text(&request)
             || matches!(name, "Bash" | "PowerShell" | "Powershell") && string(input, "command").trim().is_empty()
             || matches!(name, "Edit" | "Write") && (string(input, "file_path").is_empty() || size > FIELD_BYTES / 3)
-            || name == "AskUserQuestion" && (questions(input).is_empty() || questions(input).len() != items(&input["questions"]).len())
+            || name == "AskUserQuestion" && !valid_questions(input)
         {
             self.request_error(rpc, out);
             return;

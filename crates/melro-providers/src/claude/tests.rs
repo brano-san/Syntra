@@ -409,6 +409,15 @@ fn approvals_preserve_rpc_type_exact_suggestion_and_never_reopen() {
 }
 
 #[test]
+fn review_questions_require_distinct_answer_keys() {
+    let mut a = initialized();
+    let req = ask(json!("dupe"), "AskUserQuestion", json!({"questions":[{"header":"First","question":"Which?"},{"header":"Second","question":"Which?"}]}));
+    let out = input(&mut a, req);
+    assert!(!out.events.iter().any(|e| matches!(e.event, AgentEvent::ApprovalRequested(_))));
+    assert_eq!(parsed(&out.lines[0])["response"]["subtype"], "error");
+}
+
+#[test]
 fn cancellation_deny_stop_and_question_answer() {
     let mut a = initialized();
     let req = ask(json!("n"), "ExitPlanMode", json!({"plan":"test"}));

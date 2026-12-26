@@ -190,6 +190,9 @@ unsafe extern "system" fn procedure<A: Application>(hwnd: HWND, msg: u32, wp: WP
         }
         WM_SETFOCUS | WM_KILLFOCUS => {
             s.surrogate.set(None);
+            if msg == WM_KILLFOCUS {
+                s.send(Event::Preedit(Preedit::default()));
+            }
             s.send(Event::Focus(msg == WM_SETFOCUS));
         }
         WM_SETTINGCHANGE | WM_THEMECHANGED | WM_SYSCOLORCHANGE if s.preferences.get().is_some() => {
