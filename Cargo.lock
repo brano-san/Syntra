@@ -746,7 +746,6 @@ dependencies = [
  "harfrust",
  "libc",
  "libloading 0.9.1",
- "melro-core",
  "melro-gfx",
  "raw-window-handle",
  "skrifa",

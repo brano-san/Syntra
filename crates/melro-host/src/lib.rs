@@ -1,3 +1,4 @@
+pub mod program;
 pub mod proto;
 pub mod frame;
 pub mod client;

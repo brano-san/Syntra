@@ -15,7 +15,10 @@ impl Workshop {
         std::fs::write(folder.join("Orchard/src/main.rs"), "fn main() {}\n").unwrap();
         fake_providers(&folder.join("bin"));
         // SAFETY: The single test starts here, before the app spawns its threads.
-        unsafe { std::env::set_var("MELRO_DATA", folder.join("data")) };
+        unsafe {
+            std::env::set_var("MELRO_DATA", folder.join("data"));
+            std::env::set_var("MELRO_HOST", env!("CARGO_BIN_EXE_melro"));
+        }
         Self(folder)
     }
 
@@ -46,11 +49,11 @@ fn a_day_with_both_providers() {
     stage.wait_text("Orchard");
     stage.shot("02-project");
     say(&mut stage, "text Hello from the orchard");
-    stage.wait("the answer", |tree| tree.nodes.iter().filter(|node| stage::shows(node, "Hello from the orchard")).count() >= 2);
+    stage.wait("the answer", |tree| tree.nodes.iter().any(|node| node.role == Role::Text && node.name == "Hello from the orchard"));
     stage.settle();
     stage.shot("03-answer");
     say(&mut stage, "mixed");
-    std::thread::sleep(std::time::Duration::from_secs(3));
+    stage.wait("the table", |tree| tree.nodes.iter().any(|node| node.role == Role::Text && node.name == "Build") && !tree.nodes.iter().any(|node| node.role == Role::Button && node.name == "Stop"));
     stage.settle();
     stage.shot("04-mixed");
     println!("{}", describe(&stage.tree()));

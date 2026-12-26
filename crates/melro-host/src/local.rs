@@ -1,6 +1,9 @@
 use crate::client::{self, HostHandle, Sink};
 use crate::proto::HostError;
 
+#[cfg(unix)]
+const PROGRAM_VARIABLE: &str = "MELRO_HOST";
+
 #[cfg(windows)]
 pub fn start(sink: Sink) -> Result<HostHandle, HostError> {
     let (tx, input) = crossbeam_channel::bounded(32);
@@ -13,6 +16,9 @@ pub fn start(sink: Sink) -> Result<HostHandle, HostError> {
 
 #[cfg(unix)]
 pub fn start(sink: Sink) -> Result<HostHandle, HostError> {
-    let exe = std::env::current_exe()?.with_file_name("melro-hostd");
-    client::spawned(exe, sink)
+    let program = match std::env::var_os(PROGRAM_VARIABLE) {
+        Some(program) => program.into(),
+        None => std::env::current_exe()?,
+    };
+    client::spawned(program, sink)
 }
