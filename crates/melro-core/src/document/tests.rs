@@ -28,7 +28,7 @@ fn the_mirror_equals_the_source_after_any_flush_schedule() {
             let name = key(&format!("{}", step / 12));
             match step % 12 {
                 0 => transcript.operation_started(1, &name, command()),
-                1..=4 => transcript.operation_output(&name, &"строка\n".repeat(20_000)),
+                1..=4 => transcript.operation_output(&name, &"строка\n".repeat(3_000)),
                 5 if step % 24 < 12 => transcript.operation_finished(2, &name, OperationResult { status: OperationStatus::Succeeded, ..OperationResult::running() }),
                 6..=9 => transcript.text_delta(3, &name, "часть\n"),
                 10 => transcript.text_finished(4, &name, "часть\nчасть\nчасть\nчасть\n"),
@@ -88,4 +88,47 @@ fn output_mirrors_keep_the_same_bounded_tail() {
     transcript.operation_output(&key("c"), &"a".repeat(OUTPUT_TAIL_LIMIT * 3));
     transcript.take_patches().into_iter().for_each(|patch| _ = document.apply(patch));
     assert_mirrors(&transcript, &document);
+}
+
+#[test]
+fn a_body_older_than_a_dropped_change_is_refused() {
+    let mut transcript = Transcript::default();
+    let mut document = Document::default();
+    transcript.text_delta(1, &key("m"), "A");
+    apply_all(&mut transcript, &mut document);
+    let stale = document.block(BlockId(0)).unwrap().clone();
+    document.shed(0, 0..0);
+    transcript.text_delta(1, &key("m"), "B\nC");
+    let applied: Vec<Applied> = transcript.take_patches().into_iter().map(|patch| document.apply(patch)).collect();
+    assert_eq!(applied, [Applied::Missing(BlockId(0))]);
+    assert_eq!(document.metas()[0], BlockMeta { kind: BlockKind::Assistant, bytes: 4, lines: 2 });
+    assert!(!document.supply([stale]));
+    assert!(document.block(BlockId(0)).is_none());
+    assert!(document.supply([transcript.block(BlockId(0)).unwrap().clone()]));
+    assert_mirrors(&transcript, &document);
+}
+
+#[test]
+fn a_patch_older_than_the_loaded_body_changes_nothing() {
+    let mut transcript = Transcript::default();
+    transcript.text_delta(1, &key("m"), "A");
+    let first = transcript.take_patches();
+    transcript.text_delta(1, &key("m"), "B");
+    let second = transcript.take_patches();
+    transcript.text_finished(1, &key("m"), "Z");
+    let mut document = Document::new(vec![BlockMeta { kind: BlockKind::Assistant, bytes: 1, lines: 1 }]);
+    document.supply([transcript.block(BlockId(0)).unwrap().clone()]);
+    for patch in first.into_iter().chain(second) {
+        assert_eq!(document.apply(patch), Applied::Nothing);
+    }
+    for patch in transcript.take_patches() {
+        document.apply(patch);
+    }
+    assert_mirrors(&transcript, &document);
+}
+
+fn apply_all(transcript: &mut Transcript, document: &mut Document) {
+    for patch in transcript.take_patches() {
+        document.apply(patch);
+    }
 }

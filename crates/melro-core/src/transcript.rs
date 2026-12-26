@@ -1,4 +1,5 @@
 use crate::command::Attachment;
+use crate::document::BlockMeta;
 use crate::event::*;
 use crate::ids::{ApprovalId, NativeId};
 use hashbrown::HashMap;
@@ -43,6 +44,17 @@ pub enum Delivery {
     Rejected,
 }
 
+impl Delivery {
+    fn follows(self, before: Self) -> bool {
+        match before {
+            Self::Queued => self != Self::Queued,
+            Self::Sent => !matches!(self, Self::Queued | Self::Sent),
+            Self::Unconfirmed => self == Self::Accepted,
+            Self::Accepted | Self::Rejected => false,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct WorkGroup {
     pub operations: Vec<Arc<OperationRecord>>,
@@ -62,41 +74,76 @@ pub struct OperationRecord {
 pub struct OutputTail {
     pub text: String,
     pub dropped: u64,
+    pub generation: u32,
 }
 
-pub const OUTPUT_TAIL_LIMIT: usize = 256 << 10;
+pub const OUTPUT_TAIL_LIMIT: usize = 64 << 10;
+pub const FINISHED_TAIL_LIMIT: usize = 4 << 10;
 
 impl OutputTail {
     pub fn push(&mut self, chunk: &str) {
-        self.text.push_str(chunk);
-        let limit = OUTPUT_TAIL_LIMIT as u64;
-        let start = (self.end() / limit).saturating_sub(1) * limit;
-        if start > self.dropped {
-            let mut cut = (start - self.dropped) as usize;
-            while !self.text.is_char_boundary(cut) {
-                cut += 1;
-            }
-            self.text.drain(..cut);
-            self.dropped += cut as u64;
+        let page = OUTPUT_TAIL_LIMIT as u64;
+        let end = self.end() + chunk.len() as u64;
+        let start = (end / page).saturating_sub(1) * page;
+        if start <= self.dropped {
+            self.text.push_str(chunk);
+            return;
         }
-    }
-
-    pub(crate) fn append_at(&mut self, at: u64, chunk: &str) {
-        if at != self.end() {
-            self.text.clear();
-            self.dropped = at;
-        }
-        self.push(chunk);
+        let cut = (start - self.dropped) as usize;
+        let mut text = String::with_capacity(OUTPUT_TAIL_LIMIT * 2);
+        let (known, fresh) = match cut.checked_sub(self.text.len()) {
+            Some(skipped) => ("", suffix_from(chunk, skipped)),
+            None => (suffix_from(&self.text, cut), chunk),
+        };
+        text.push_str(known);
+        text.push_str(fresh);
+        self.dropped = end - text.len() as u64;
+        self.text = text;
     }
 
     pub fn end(&self) -> u64 {
         self.dropped + self.text.len() as u64
     }
 
-    fn since(&self, from: u64) -> (u64, &str) {
-        let start = from.max(self.dropped);
-        (start, self.text.get((start - self.dropped) as usize..).unwrap_or_default())
+    fn shorten(&mut self, limit: usize) {
+        if self.text.len() > limit {
+            let kept = suffix_from(&self.text, self.text.len() - limit).to_owned();
+            self.dropped = self.end() - kept.len() as u64;
+            self.text = kept;
+        } else {
+            self.text.shrink_to_fit();
+        }
     }
+
+    fn continues_to(&self, full: &str) -> bool {
+        self.end() == full.len() as u64 && full.ends_with(&self.text)
+    }
+
+    pub(crate) fn receive(&mut self, generation: u32, at: u64, chunk: &str) {
+        let end = at + chunk.len() as u64;
+        if generation < self.generation || (generation == self.generation && end <= self.end()) {
+            return;
+        }
+        if generation > self.generation {
+            *self = Self { generation, ..Self::default() };
+        }
+        match self.end().checked_sub(at) {
+            Some(known) => self.push(suffix_from(chunk, known as usize)),
+            None => {
+                self.text.clear();
+                self.dropped = at;
+                self.push(chunk);
+            }
+        }
+    }
+}
+
+fn suffix_from(text: &str, mut start: usize) -> &str {
+    start = start.min(text.len());
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    &text[start..]
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -173,7 +220,7 @@ impl OperationResult {
 
 impl OperationRecord {
     fn weight(&self) -> usize {
-        size_of::<Self>() + self.operation.title.len() + self.operation.input.as_ref().map_or(0, |input| input.len()) + self.output.text.len() + self.result.weight()
+        size_of::<Self>() + self.operation.title.len() + self.operation.input.as_ref().map_or(0, |input| input.len()) + self.output.text.capacity() + self.result.weight()
     }
 }
 
@@ -214,6 +261,10 @@ impl Block {
         }
     }
 
+    fn is_correctable(&self) -> bool {
+        matches!(&self.body, Body::Work(group) if group.operations.iter().any(|record| record.result.status == OperationStatus::Unknown))
+    }
+
     pub fn weight(&self) -> usize {
         size_of::<Self>()
             + match &self.body {
@@ -232,16 +283,27 @@ impl Block {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Patch {
-    Put(Arc<Block>),
-    AppendText { block: BlockId, revision: u32, at: u64, text: Arc<str> },
-    AppendOutput { block: BlockId, revision: u32, operation: u32, at: u64, text: Arc<str> },
+    Put { block: Arc<Block>, meta: BlockMeta },
+    AppendText { block: BlockId, revision: u32, at: u64, text: Arc<str>, lines: u32 },
+    Output { block: BlockId, index: u32, operation: NativeId, generation: u32, at: u64, text: Arc<str> },
 }
 
 impl Patch {
+    fn put(block: &Arc<Block>) -> Self {
+        Self::Put { block: block.clone(), meta: BlockMeta::of(block) }
+    }
+
     pub fn block(&self) -> BlockId {
         match self {
-            Self::Put(block) => block.id,
-            Self::AppendText { block, .. } | Self::AppendOutput { block, .. } => *block,
+            Self::Put { block, .. } => block.id,
+            Self::AppendText { block, .. } | Self::Output { block, .. } => *block,
+        }
+    }
+
+    pub fn weight(&self) -> usize {
+        match self {
+            Self::Put { block, .. } => block.weight(),
+            Self::AppendText { text, .. } | Self::Output { text, .. } => text.len(),
         }
     }
 }
@@ -250,7 +312,28 @@ impl Patch {
 struct Dirty {
     whole: bool,
     text: Option<u64>,
-    outputs: SmallVec<[(u32, u64); 1]>,
+    outputs: SmallVec<[Spooled; 1]>,
+}
+
+#[derive(Debug)]
+struct Spooled {
+    index: u32,
+    operation: NativeId,
+    generation: u32,
+    at: u64,
+    text: String,
+}
+
+impl Dirty {
+    fn spool(&mut self, index: usize, operation: &NativeId, output: (u32, u64), chunk: &str) {
+        let (generation, at) = output;
+        let index = index as u32;
+        match self.outputs.iter_mut().find(|spooled| spooled.index == index) {
+            Some(spooled) if spooled.generation == generation => spooled.text.push_str(chunk),
+            Some(spooled) => *spooled = Spooled { index, operation: operation.clone(), generation, at, text: chunk.to_owned() },
+            None => self.outputs.push(Spooled { index, operation: operation.clone(), generation, at, text: chunk.to_owned() }),
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -264,9 +347,11 @@ pub struct Transcript {
     open_work: Option<BlockId>,
     turn_plan: Option<BlockId>,
     dirty: BTreeMap<u32, Dirty>,
+    spooled: usize,
+    closed: bool,
 }
 
-const EARLY_LIMIT: usize = 1024;
+const EARLY_LIMIT: usize = 64;
 const SETTLED_KEY_LIMIT: usize = 4096;
 
 #[derive(Clone, Copy, Hash)]
@@ -308,37 +393,47 @@ impl Transcript {
         !self.dirty.is_empty()
     }
 
+    pub fn spooled_bytes(&self) -> usize {
+        self.spooled
+    }
+
     pub fn take_patches(&mut self) -> Vec<Patch> {
+        self.spooled = 0;
         let mut patches = Vec::with_capacity(self.dirty.len());
         for (id, dirty) in std::mem::take(&mut self.dirty) {
             let Some(block) = self.live.get(&id) else { continue };
-            if dirty.whole {
-                patches.push(Patch::Put(block.clone()));
-                continue;
-            }
-            match &block.body {
-                Body::Assistant { text, .. } => {
-                    if let Some(from) = dirty.text {
-                        let added = text.get(from as usize..).unwrap_or_default();
-                        patches.push(Patch::AppendText { block: block.id, revision: block.revision, at: from, text: added.into() });
-                    }
+            match (&block.body, dirty.text) {
+                (Body::Assistant { text, .. }, Some(from)) if !dirty.whole => {
+                    let added = text.get(from as usize..).unwrap_or_default();
+                    let lines = added.bytes().filter(|byte| *byte == b'\n').count() as u32;
+                    patches.push(Patch::AppendText { block: block.id, revision: block.revision, at: from, text: added.into(), lines });
                 }
-                Body::Work(group) => {
-                    for (operation, from) in dirty.outputs {
-                        let Some(record) = group.operations.get(operation as usize) else { continue };
-                        let (at, added) = record.output.since(from);
-                        patches.push(Patch::AppendOutput { block: block.id, revision: block.revision, operation, at, text: added.into() });
-                    }
-                }
-                _ => patches.push(Patch::Put(block.clone())),
+                _ if dirty.whole => patches.push(Patch::put(block)),
+                _ => {}
             }
+            let outputs = dirty.outputs.into_iter();
+            patches.extend(outputs.map(|Spooled { index, operation, generation, at, text }| Patch::Output { block: block.id, index, operation, generation, at, text: text.into() }));
         }
         patches
     }
 
-    pub fn evict(&mut self, keep: usize) {
-        let limit = self.next.saturating_sub(keep as u32);
-        let gone: Vec<u32> = self.live.range(..limit).filter(|(id, block)| block.is_settled() && !self.dirty.contains_key(id)).map(|(id, _)| *id).collect();
+    pub fn close(&mut self) {
+        self.closed = true;
+    }
+
+    pub fn evict(&mut self, keep: usize, keep_bytes: usize) {
+        let (mut blocks, mut bytes, mut gone) = (0, 0, Vec::new());
+        for (id, block) in self.live.iter().rev() {
+            let correctable = !self.closed && block.is_correctable();
+            if !block.is_settled() || correctable || self.turn_plan == Some(block.id) || self.dirty.contains_key(id) {
+                continue;
+            }
+            blocks += 1;
+            bytes += block.weight();
+            if blocks > keep || bytes > keep_bytes {
+                gone.push(*id);
+            }
+        }
         for id in gone {
             let Some(block) = self.live.remove(&id) else { continue };
             match &block.body {
@@ -401,7 +496,7 @@ impl Transcript {
     pub fn delivered(&mut self, key: &NativeId, next: Delivery) {
         let Some(id) = self.known(Domain::Message, key) else { return };
         self.change(id, |body| match body {
-            Body::User { delivery, .. } if *delivery != next && !matches!((*delivery, next), (_, Delivery::Queued) | (Delivery::Accepted, Delivery::Sent)) => {
+            Body::User { delivery, .. } if next.follows(*delivery) => {
                 *delivery = next;
                 true
             }
@@ -439,6 +534,18 @@ impl Transcript {
         self.index.insert(at, id);
     }
 
+    pub fn text_closed(&mut self, key: &NativeId) {
+        self.pending_text.remove(&slot(Domain::Message, key));
+        let Some(id) = self.known(Domain::Message, key) else { return };
+        self.change(id, |body| match body {
+            Body::Assistant { complete: complete @ false, .. } => {
+                *complete = true;
+                true
+            }
+            _ => false,
+        });
+    }
+
     pub fn text_finished(&mut self, at_ms: i64, key: &NativeId, full: &str) {
         let at = slot(Domain::Message, key);
         self.pending_text.remove(&at);
@@ -446,7 +553,7 @@ impl Transcript {
             self.change(id, |body| match body {
                 Body::Assistant { text, complete, .. } if !*complete || text != full => {
                     *complete = true;
-                    if !full.is_empty() && text != full {
+                    if text != full {
                         full.clone_into(text);
                     }
                     text.shrink_to_fit();
@@ -504,10 +611,10 @@ impl Transcript {
             return;
         }
         let at = slot(Domain::Operation, key);
-        let result = self.early.remove(&at).unwrap_or_else(OperationResult::running);
+        let early = self.early.remove(&at);
         let id = self.open_group(at_ms);
         self.index.insert(at, id);
-        let record = OperationRecord { key: key.clone(), operation, started_ms: at_ms, result, output: OutputTail::default() };
+        let record = OperationRecord { key: key.clone(), operation, started_ms: at_ms, result: OperationResult::running(), output: OutputTail::default() };
         self.change(id, |body| match body {
             Body::Work(group) => {
                 group.operations.push(Arc::new(record));
@@ -515,6 +622,9 @@ impl Transcript {
             }
             _ => false,
         });
+        if let Some(result) = early {
+            self.operation_finished(at_ms, key, result);
+        }
     }
 
     pub fn operation_output(&mut self, key: &NativeId, chunk: &str) {
@@ -522,39 +632,46 @@ impl Transcript {
         let Some(block) = self.live.get_mut(&id.0) else { return };
         let Body::Work(group) = &block.body else { return };
         let Some(at) = group.operations.iter().rposition(|record| record.key == *key && record.result.status == OperationStatus::Running) else { return };
-        let block = Arc::make_mut(block);
-        block.revision = block.revision.wrapping_add(1);
-        let Body::Work(group) = &mut block.body else { return };
-        let record = Arc::make_mut(&mut group.operations[at]);
-        let from = record.output.end();
-        record.output.push(chunk);
-        let dirty = self.dirty.entry(id.0).or_default();
-        if !dirty.outputs.iter().any(|(operation, _)| *operation as usize == at) {
-            dirty.outputs.push((at as u32, from));
-        }
+        let Body::Work(group) = &mut Arc::make_mut(block).body else { return };
+        let output = &mut Arc::make_mut(&mut group.operations[at]).output;
+        let start = (output.generation, output.end());
+        output.push(chunk);
+        self.dirty.entry(id.0).or_default().spool(at, key, start, chunk);
+        self.spooled += chunk.len();
     }
 
     pub fn operation_finished(&mut self, at_ms: i64, key: &NativeId, mut result: OperationResult) {
-        if self.known(Domain::Operation, key).is_none() {
+        let Some(id) = self.known(Domain::Operation, key) else {
             if self.early.len() < EARLY_LIMIT {
                 self.early.insert(slot(Domain::Operation, key), result);
             }
             return;
-        }
-        self.change_record(key, |record| {
-            if !matches!(record.result.status, OperationStatus::Running | OperationStatus::Unknown) {
+        };
+        let snapshot = result.output.take();
+        let mut replaced = None;
+        let changed = self.change(id, |body| {
+            let Body::Work(group) = body else { return false };
+            let Some(at) = group.operations.iter().rposition(|record| record.key == *key) else { return false };
+            if !matches!(group.operations[at].result.status, OperationStatus::Running | OperationStatus::Unknown) {
                 return false;
             }
+            let record = Arc::make_mut(&mut group.operations[at]);
             if result.duration_ms.is_none() {
                 result.duration_ms = u64::try_from(at_ms - record.started_ms).ok();
             }
-            if let Some(output) = result.output.take() {
-                record.output = OutputTail::default();
-                record.output.push(&output);
+            if let Some(full) = snapshot.as_deref().filter(|full| !record.output.continues_to(full)) {
+                record.output = OutputTail { generation: record.output.generation + 1, ..OutputTail::default() };
+                record.output.push(full);
+                replaced = Some((at, record.output.generation));
             }
+            record.output.shorten(FINISHED_TAIL_LIMIT);
             record.result = result;
             true
         });
+        if let (true, Some((at, generation)), Some(full)) = (changed, replaced, snapshot) {
+            self.dirty.entry(id.0).or_default().spool(at, key, (generation, 0), &full);
+            self.spooled += full.len();
+        }
     }
 
     pub fn plan(&mut self, at_ms: i64, key: NativeId, steps: Vec<PlanStep>) {
@@ -596,13 +713,14 @@ impl Transcript {
         self.index.insert(at, id);
     }
 
-    pub fn approval(&mut self, at_ms: i64, request: ApprovalRequest, worker: Option<NativeId>) {
+    pub fn approval(&mut self, at_ms: i64, request: ApprovalRequest, worker: Option<NativeId>) -> Option<BlockId> {
         if self.known(Domain::Approval, request.id).is_some() {
-            return;
+            return None;
         }
         let at = slot(Domain::Approval, request.id);
         let id = self.append(at_ms, Body::Approval { request, worker, resolution: None });
         self.index.insert(at, id);
+        Some(id)
     }
 
     pub fn approval_resolved(&mut self, approval: ApprovalId, outcome: ApprovalResolution) {

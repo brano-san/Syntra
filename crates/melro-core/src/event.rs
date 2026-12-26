@@ -1,4 +1,4 @@
-use crate::command::RejectReason;
+use crate::command::{ProviderSettings, RejectReason};
 use crate::ids::{ApprovalId, ConnectionId, NativeId, SessionId};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -25,7 +25,6 @@ impl ProviderKind {
 pub struct SessionEvent {
     pub session: SessionId,
     pub connection: ConnectionId,
-    pub sequence: u64,
     pub at_ms: i64,
     pub scope: Scope,
     pub event: AgentEvent,
@@ -39,6 +38,7 @@ pub enum AgentEvent {
     UserMessage { key: NativeId, text: Arc<str>, steering: bool },
     TextDelta { key: NativeId, text: Arc<str> },
     TextFinished { key: NativeId, text: Arc<str> },
+    TextClosed { key: NativeId },
     ReasoningSummary { key: NativeId, text: Arc<str> },
     OperationStarted { key: NativeId, operation: Operation },
     OperationUpdated { key: NativeId, operation: Operation },
@@ -50,13 +50,16 @@ pub enum AgentEvent {
     ApprovalRequested(ApprovalRequest),
     ApprovalResolved { id: ApprovalId, resolution: ApprovalResolution },
     WorkerUpserted(Worker),
-    WorkersRunning { workers: Vec<Worker> },
+    WorkersRunning { kind: Option<WorkerKind>, workers: Vec<Worker> },
+    SettingsApplied(ProviderSettings),
     Context(ContextUsage),
     ModelsListed { models: Vec<ModelInfo> },
     Quota(QuotaObservation),
     Notice { severity: Severity, text: String, detail: Option<String> },
     HistoryBoundary { compacted: bool },
+    MessageSent { key: NativeId },
     MessageAccepted { key: NativeId },
+    ApprovalReplyFailed { id: ApprovalId, retryable: bool },
     CommandRejected { message: Option<NativeId>, reason: RejectReason, detail: Option<String> },
     Disconnected { reason: DisconnectReason, detail: String, resumable: bool },
 }
@@ -72,7 +75,7 @@ pub enum Scope {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SessionReady {
     pub external_id: NativeId,
-    pub model: Option<String>,
+    pub settings: ProviderSettings,
     pub cwd: String,
     pub executable: Option<String>,
     pub provider_version: Option<String>,
@@ -88,8 +91,6 @@ pub struct Capabilities {
     pub approvals: bool,
     pub stop_worker: bool,
     pub message_worker: bool,
-    pub set_model: bool,
-    pub set_effort: bool,
     pub quota_read: bool,
     pub images: bool,
 }
@@ -213,10 +214,18 @@ pub struct ApprovalRequest {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalSubject {
-    Command { command: String, cwd: Option<String> },
+    Command { command: String, cwd: Option<String>, kind: CommandRequest, extra: Vec<String> },
     Edit { changes: Vec<FileChange> },
     Tool { name: String, input: String },
     Questions(Vec<Question>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandRequest {
+    Run,
+    WriteStdin,
+    HumanOnly,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -268,6 +277,7 @@ pub enum ApprovalResolution {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Worker {
     pub id: NativeId,
+    pub run: u32,
     pub kind: WorkerKind,
     pub parent: Option<NativeId>,
     pub operation: Option<NativeId>,

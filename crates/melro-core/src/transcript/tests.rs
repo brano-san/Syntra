@@ -168,10 +168,10 @@ fn eviction_skips_a_long_background_operation_and_ignores_repeats() {
         t.operation_started(n, &key(&format!("op{n}")), operation(OperationKind::Command, "x"));
         t.operation_finished(n, &key(&format!("op{n}")), done(OperationStatus::Succeeded));
     }
-    t.evict(2);
+    t.evict(2, usize::MAX);
     assert_eq!(t.live().count(), 21, "nothing leaves before it was handed over");
     t.take_patches();
-    t.evict(2);
+    t.evict(2, usize::MAX);
     assert_eq!(t.live().map(|b| b.id.0).collect::<Vec<_>>(), [0, 19, 20]);
     t.text_finished(20, &key("m1"), "text");
     t.operation_started(20, &key("op1"), operation(OperationKind::Command, "x"));
@@ -192,7 +192,7 @@ fn many_deltas_become_one_patch_with_the_right_offset() {
         t.operation_output(&key("c"), part);
     }
     let patches = t.take_patches();
-    assert_eq!(patches, [Patch::AppendText { block: BlockId(0), revision: 3, at: 6, text: "вет, мир".into() }, Patch::AppendOutput { block: BlockId(1), revision: 4, operation: 0, at: 0, text: "вет, мир".into() },]);
+    assert_eq!(patches, [Patch::AppendText { block: BlockId(0), revision: 3, at: 6, text: "вет, мир".into(), lines: 0 }, Patch::Output { block: BlockId(1), index: 0, operation: key("c"), generation: 0, at: 0, text: "вет, мир".into() },]);
     assert!(t.take_patches().is_empty());
 }
 
@@ -216,4 +216,69 @@ fn delivery_only_moves_forward() {
     t.delivered(&key("u"), Delivery::Sent);
     t.settle(OperationStatus::Unknown, Some(OperationStatus::Unknown));
     assert!(matches!(t.block(BlockId(0)).unwrap().body, Body::User { delivery: Delivery::Accepted, .. }));
+}
+
+fn outputs(patches: &[Patch]) -> Vec<(u32, u64, usize)> {
+    patches.iter().filter_map(|patch| if let Patch::Output { generation, at, text, .. } = patch { Some((*generation, *at, text.len())) } else { None }).collect()
+}
+
+#[test]
+fn every_output_byte_is_handed_over_before_the_tail_is_cut() {
+    let mut t = Transcript::default();
+    t.operation_started(1, &key("c"), operation(OperationKind::Command, "c"));
+    for _ in 0..16 {
+        t.operation_output(&key("c"), &"a".repeat(64 << 10));
+    }
+    assert_eq!(t.spooled_bytes(), 1 << 20);
+    t.operation_finished(2, &key("c"), done(OperationStatus::Succeeded));
+    assert_eq!(outputs(&t.take_patches()), [(0, 0, 1 << 20)]);
+    assert_eq!(t.spooled_bytes(), 0);
+    let tail = &group(&t, 0).operations[0].output;
+    assert_eq!((tail.end(), tail.text.len()), (1 << 20, FINISHED_TAIL_LIMIT));
+}
+
+#[test]
+fn a_differing_final_output_starts_a_new_generation() {
+    let mut t = Transcript::default();
+    for (name, full, expected) in [("same", "one two", vec![]), ("other", "one", vec![(1, 0, 3)]), ("empty", "", vec![(1, 0, 0)])] {
+        t.operation_started(1, &key(name), operation(OperationKind::Command, name));
+        t.operation_output(&key(name), "one two");
+        t.take_patches();
+        t.operation_finished(2, &key(name), OperationResult { output: Some(full.into()), ..done(OperationStatus::Succeeded) });
+        assert_eq!(outputs(&t.take_patches()), expected, "{name}");
+    }
+}
+
+#[test]
+fn a_result_that_came_first_keeps_its_output() {
+    let mut t = Transcript::default();
+    t.operation_finished(1, &key("c"), OperationResult { output: Some("whole".into()), ..done(OperationStatus::Succeeded) });
+    t.operation_started(2, &key("c"), operation(OperationKind::Command, "c"));
+    assert_eq!(outputs(&t.take_patches()), [(1, 0, 5)]);
+    assert_eq!(group(&t, 0).operations[0].output.text, "whole");
+}
+
+#[test]
+fn an_empty_final_text_replaces_the_draft_and_closing_keeps_it() {
+    let mut t = Transcript::default();
+    t.text_delta(1, &key("a"), "draft");
+    t.text_delta(1, &key("b"), "kept");
+    t.text_finished(2, &key("a"), "");
+    t.text_closed(&key("b"));
+    let texts: Vec<_> = t.live().map(|block| if let Body::Assistant { text, complete: true, .. } = &block.body { text.as_str() } else { panic!() }).collect();
+    assert_eq!(texts, ["", "kept"]);
+}
+
+#[test]
+fn the_plan_of_a_long_turn_stays_one_block() {
+    let mut t = Transcript::default();
+    let step = |status| vec![PlanStep { text: "one".into(), status }];
+    t.plan(1, key("p"), step(PlanStatus::Active));
+    for n in 0..100 {
+        t.text_finished(2, &key(&format!("m{n}")), "text");
+        t.take_patches();
+        t.evict(4, usize::MAX);
+    }
+    t.plan(3, key("p"), step(PlanStatus::Done));
+    assert_eq!(t.len(), 101);
 }

@@ -1,4 +1,4 @@
-use melro_core::command::{Attachment, PermissionMode};
+use melro_core::command::{Attachment, ProviderSettings};
 use melro_core::event::{Capabilities, ModelInfo, ProviderKind};
 use melro_core::ids::{NativeId, ProjectId, SessionId, WorkspaceId};
 use melro_core::target::{Target, TargetFacts, TargetPath};
@@ -35,24 +35,35 @@ pub struct SessionMeta {
     pub external_id: Option<NativeId>,
     pub title: String,
     pub titled_by_user: bool,
-    pub model: Option<String>,
-    pub effort: Option<String>,
-    pub permissions: PermissionMode,
+    pub settings: ProviderSettings,
     pub pinned: bool,
     pub archived: bool,
     pub created_ms: i64,
     pub active_ms: i64,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub enum SessionEdit {
+    Title(String),
+    SuggestedTitle(String),
+    Pinned(bool),
+    Archived(bool),
+    Settings(ProviderSettings),
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Draft {
+    pub revision: u64,
     pub text: String,
     pub attachments: Vec<Attachment>,
     pub cursor: usize,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ViewState {
+    pub stream: Option<NativeId>,
+    pub expanded: Vec<Expanded>,
     pub scroll: Scroll,
     pub selection: Option<(TextPosition, TextPosition)>,
     pub read_until: Option<BlockId>,
@@ -69,32 +80,34 @@ pub enum Scroll {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Expanded {
+    pub block: BlockId,
+    pub operation: Option<u32>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct TextPosition {
     pub block: BlockId,
-    pub leaf: LeafId,
-    pub byte: u32,
+    pub leaf: Leaf,
+    pub byte: u64,
     pub after: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct LeafId(pub u32);
-
-impl LeafId {
-    pub const TEXT: Self = Self(0);
-    const FIELDS: u32 = 8;
-
-    pub fn operation(index: u32, field: OperationField) -> Self {
-        Self(1 + index * Self::FIELDS + field as u32)
-    }
-
-    pub fn as_operation(self) -> Option<(u32, u32)> {
-        self.0.checked_sub(1).map(|raw| (raw / Self::FIELDS, raw % Self::FIELDS))
-    }
+#[serde(rename_all = "snake_case")]
+pub enum Leaf {
+    #[default]
+    Text,
+    Operation {
+        index: u32,
+        field: OperationField,
+        part: u16,
+    },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum OperationField {
     Title,
     Input,

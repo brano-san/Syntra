@@ -45,6 +45,7 @@ fn clamp(value: usize) -> u32 {
 pub struct Document {
     metas: Vec<BlockMeta>,
     loaded: HashMap<u32, Loaded>,
+    required: HashMap<u32, u32>,
     bytes: usize,
     clock: u64,
 }
@@ -58,10 +59,11 @@ struct Loaded {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Applied {
+    Nothing,
     Appended(BlockId),
     Changed(BlockId),
     Grown { block: BlockId, from: u64 },
-    Output { block: BlockId, operation: u32 },
+    Output { block: BlockId, index: u32 },
     Missing(BlockId),
 }
 
@@ -90,31 +92,47 @@ impl Document {
         self.loaded.get(&id.0).map(|loaded| &loaded.block)
     }
 
-    pub fn supply(&mut self, blocks: impl IntoIterator<Item = Arc<Block>>) {
+    pub fn supply(&mut self, blocks: impl IntoIterator<Item = Arc<Block>>) -> bool {
+        let mut current = true;
         for block in blocks {
+            let id = block.id.0;
+            let required = self.required.get(&id).copied().unwrap_or(0);
+            if block.revision < required {
+                current = false;
+                continue;
+            }
             let newer = self.block(block.id).is_some_and(|known| known.revision >= block.revision);
-            if !newer && (block.id.0 as usize) < self.metas.len() {
+            if let Some(meta) = self.metas.get_mut(id as usize).filter(|_| !newer) {
+                *meta = BlockMeta::of(&block);
                 self.insert(block);
             }
         }
+        current
     }
 
     fn insert(&mut self, block: Arc<Block>) {
         let weight = block.weight();
         self.clock += 1;
         let id = block.id.0;
+        self.required.remove(&id);
         if let Some(before) = self.loaded.insert(id, Loaded { block, weight, used: self.clock }) {
             self.bytes -= before.weight;
         }
         self.bytes += weight;
     }
 
+    fn known_revision(&self, id: BlockId) -> Option<u32> {
+        self.block(id).map(|block| block.revision).or_else(|| self.required.get(&id.0).copied())
+    }
+
     pub fn apply(&mut self, patch: Patch) -> Applied {
-        let id = patch.block();
         match patch {
-            Patch::Put(block) => {
+            Patch::Put { block, meta } => {
+                let id = block.id;
                 let at = id.0 as usize;
-                let meta = BlockMeta::of(&block);
+                if self.known_revision(id).is_some_and(|known| known > block.revision) {
+                    return Applied::Nothing;
+                }
                 let grown = at >= self.metas.len();
                 if grown {
                     self.metas.resize(at + 1, meta);
@@ -127,38 +145,51 @@ impl Document {
                     Applied::Changed(id)
                 }
             }
-            Patch::AppendText { revision, at, text, .. } => {
-                let Some(loaded) = self.loaded.get_mut(&id.0) else { return Applied::Missing(id) };
-                let block = Arc::make_mut(&mut loaded.block);
-                let Body::Assistant { text: current, .. } = &mut block.body else { return Applied::Missing(id) };
-                if current.len() as u64 != at {
-                    self.forget(id);
-                    return Applied::Missing(id);
+            Patch::AppendText { block, revision, at, text, lines } => self.append_text(block, revision, at, &text, lines),
+            Patch::Output { block, index, generation, at, text, .. } => {
+                let Some(loaded) = self.loaded.get_mut(&block.0) else { return Applied::Nothing };
+                let Body::Work(group) = &mut Arc::make_mut(&mut loaded.block).body else { return Applied::Nothing };
+                let Some(record) = group.operations.get_mut(index as usize) else { return Applied::Nothing };
+                let output = &record.output;
+                if generation < output.generation || (generation == output.generation && at + text.len() as u64 <= output.end()) {
+                    return Applied::Nothing;
                 }
-                current.push_str(&text);
-                block.revision = revision;
-                loaded.weight += text.len();
-                self.bytes += text.len();
-                if let Some(meta) = self.metas.get_mut(id.0 as usize) {
-                    meta.lines += clamp(text.bytes().filter(|byte| *byte == b'\n').count());
-                    meta.bytes = meta.bytes.saturating_add(clamp(text.len()));
-                }
-                Applied::Grown { block: id, from: at }
-            }
-            Patch::AppendOutput { revision, operation, at, text, .. } => {
-                let Some(loaded) = self.loaded.get_mut(&id.0) else { return Applied::Missing(id) };
-                let block = Arc::make_mut(&mut loaded.block);
-                let Body::Work(group) = &mut block.body else { return Applied::Missing(id) };
-                let Some(record) = group.operations.get_mut(operation as usize) else { return Applied::Missing(id) };
                 let output = &mut Arc::make_mut(record).output;
-                let before = output.text.len();
-                output.append_at(at, &text);
-                block.revision = revision;
-                loaded.weight = loaded.weight + output.text.len() - before.min(loaded.weight);
-                self.bytes = self.bytes + output.text.len() - before.min(self.bytes);
-                Applied::Output { block: id, operation }
+                let before = output.text.capacity();
+                output.receive(generation, at, &text);
+                let after = output.text.capacity();
+                loaded.weight = loaded.weight + after - before;
+                self.bytes = self.bytes + after - before;
+                Applied::Output { block, index }
             }
         }
+    }
+
+    fn append_text(&mut self, id: BlockId, revision: u32, at: u64, added: &str, lines: u32) -> Applied {
+        if self.known_revision(id).is_some_and(|known| known >= revision) {
+            return Applied::Nothing;
+        }
+        if let Some(meta) = self.metas.get_mut(id.0 as usize) {
+            meta.bytes = clamp(at as usize + added.len());
+            meta.lines = meta.lines.max(1) + lines;
+        }
+        if let Some(loaded) = self.loaded.get_mut(&id.0) {
+            let block = Arc::make_mut(&mut loaded.block);
+            if let Body::Assistant { text, .. } = &mut block.body {
+                if text.len() as u64 == at {
+                    let before = text.capacity();
+                    text.push_str(added);
+                    block.revision = revision;
+                    let after = text.capacity();
+                    loaded.weight = loaded.weight + after - before.min(loaded.weight);
+                    self.bytes = self.bytes + after - before.min(self.bytes);
+                    return Applied::Grown { block: id, from: at };
+                }
+            }
+            self.forget(id);
+        }
+        self.required.insert(id.0, revision);
+        Applied::Missing(id)
     }
 
     pub fn missing(&self, range: Range<u32>) -> Option<Range<u32>> {
@@ -186,6 +217,9 @@ impl Document {
         for (_, id) in order {
             if self.bytes <= budget {
                 break;
+            }
+            if let Some(loaded) = self.loaded.get(&id) {
+                self.required.insert(id, loaded.block.revision);
             }
             self.forget(BlockId(id));
         }

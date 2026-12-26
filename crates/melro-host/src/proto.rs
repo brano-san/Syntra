@@ -1,5 +1,6 @@
 use melro_core::target::TargetFacts;
 use serde::{Deserialize, Serialize};
+use std::fmt;
 use std::sync::Arc;
 
 pub const MAGIC: [u8; 4] = *b"MLRO";
@@ -17,6 +18,23 @@ pub struct ProcessId(pub u32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct RequestId(pub u64);
 
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Payload(pub Vec<u8>);
+
+impl fmt::Debug for Payload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Payload({} bytes)", self.0.len())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Cleanup {
+    Complete,
+    Left(u32),
+    Unknown,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Pipe {
     Stdout,
@@ -26,12 +44,12 @@ pub enum Pipe {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ToHost {
     Spawn { process: ProcessId, launch: Launch },
-    Stdin { process: ProcessId, bytes: Vec<u8> },
+    Stdin { process: ProcessId, bytes: Payload },
     CloseStdin { process: ProcessId },
     Credit { process: ProcessId, pipe: Pipe, bytes: u32 },
     Kill { process: ProcessId, grace_ms: u32 },
     Request { id: RequestId, request: Request },
-    Upload { id: RequestId, offset: u64, bytes: Vec<u8> },
+    Upload { id: RequestId, offset: u64, bytes: Payload },
     Cancel { id: RequestId },
     Ping { nonce: u64 },
     Goodbye { grace_ms: u32 },
@@ -42,13 +60,13 @@ pub enum FromHost {
     Welcome { facts: TargetFacts },
     Spawned { process: ProcessId, os_pid: u32, executable: String, cwd: String },
     SpawnFailed { process: ProcessId, error: HostError },
-    Output { process: ProcessId, pipe: Pipe, bytes: Vec<u8> },
+    Output { process: ProcessId, pipe: Pipe, bytes: Payload },
     StdinCredit { process: ProcessId, bytes: u32 },
     StdinClosed { process: ProcessId, written: u64 },
-    Exited { process: ProcessId, code: Option<i32>, signal: Option<i32>, survivors: u32 },
+    Exited { process: ProcessId, code: Option<i32>, signal: Option<i32>, truncated: bool, cleanup: Cleanup },
     Reply { id: RequestId, result: Result<Reply, HostError> },
     Pong { nonce: u64 },
-    Drained { survivors: u32 },
+    Drained { cleanup: Cleanup },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,7 +99,7 @@ pub enum Request {
 pub enum Reply {
     Resolved { executable: String, version: Option<String> },
     Stat(FileStat),
-    Bytes { bytes: Vec<u8>, total: u64 },
+    Bytes { bytes: Payload, total: u64 },
     Written { path: String },
     Entries { entries: Vec<DirEntry>, truncated: bool },
     GitStatus(GitStatus),

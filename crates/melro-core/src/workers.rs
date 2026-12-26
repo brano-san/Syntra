@@ -1,3 +1,4 @@
+use crate::command::WorkerRun;
 use crate::event::{Worker, WorkerKind, WorkerStatus};
 use crate::ids::NativeId;
 use serde::{Deserialize, Serialize};
@@ -95,19 +96,25 @@ impl Workers {
             *known = worker;
             return true;
         }
+        if worker.run < known.run {
+            return false;
+        }
         let before = known.clone();
-        let terminal = matches!(known.status, WorkerStatus::Completed | WorkerStatus::Failed | WorkerStatus::Stopped);
-        let restarted = worker.status == WorkerStatus::Running && worker.started_ms.is_some() && worker.started_ms > known.ended_ms;
-        let status = if terminal && !restarted { known.status } else { worker.status };
-        let ended_ms = if status == WorkerStatus::Running { None } else { known.ended_ms.or(worker.ended_ms) };
+        if worker.run > known.run {
+            *known = Worker { parent: worker.parent.or(before.parent), title: if worker.title.is_empty() { before.title } else { worker.title }, role: worker.role.or(before.role), ..worker };
+            return true;
+        }
+        let ended = matches!(known.status, WorkerStatus::Completed | WorkerStatus::Failed | WorkerStatus::Stopped);
+        let status = if ended { known.status } else { worker.status };
+        let running = status == WorkerStatus::Running;
         *known = Worker {
             status,
-            ended_ms,
+            ended_ms: if running { None } else { known.ended_ms.or(worker.ended_ms) },
             parent: worker.parent.or_else(|| before.parent.clone()),
             operation: worker.operation.or_else(|| before.operation.clone()),
             title: if worker.title.is_empty() { before.title.clone() } else { worker.title },
             role: worker.role.or_else(|| before.role.clone()),
-            started_ms: before.started_ms.filter(|_| !restarted).or(worker.started_ms),
+            started_ms: before.started_ms.or(worker.started_ms),
             summary: worker.summary.or_else(|| before.summary.clone()),
             output_path: worker.output_path.or_else(|| before.output_path.clone()),
             ..worker
@@ -115,23 +122,27 @@ impl Workers {
         *known != before
     }
 
-    pub fn reconcile(&mut self, running: Vec<Worker>, at_ms: i64) -> bool {
+    pub fn reconcile(&mut self, kind: Option<WorkerKind>, running: Vec<Worker>, at_ms: i64) -> bool {
         let ids: Vec<NativeId> = running.iter().map(|worker| worker.id.clone()).collect();
         let mut changed = false;
         for worker in running {
             changed |= self.upsert(worker);
         }
-        changed | self.lose(at_ms, |id| ids.contains(id))
+        changed | self.lose(at_ms, |worker| kind.is_none_or(|kind| kind == worker.kind) && !ids.contains(&worker.id))
     }
 
-    pub fn lose(&mut self, at_ms: i64, still_running: impl Fn(&NativeId) -> bool) -> bool {
+    pub fn lose(&mut self, at_ms: i64, gone: impl Fn(&Worker) -> bool) -> bool {
         let mut changed = false;
-        for worker in self.entries.iter_mut().filter(|worker| worker.status == WorkerStatus::Running && !still_running(&worker.id)) {
+        for worker in self.entries.iter_mut().filter(|worker| worker.status == WorkerStatus::Running && gone(worker)) {
             worker.status = WorkerStatus::Lost;
             worker.ended_ms = Some(at_ms);
             changed = true;
         }
         changed
+    }
+
+    pub fn is_running(&self, wanted: &WorkerRun) -> bool {
+        self.get(&wanted.id).is_some_and(|worker| worker.run == wanted.run && worker.status == WorkerStatus::Running)
     }
 
     fn trim(&mut self) {

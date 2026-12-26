@@ -1,7 +1,7 @@
 use super::*;
 
 fn worker(id: &str, kind: WorkerKind, status: WorkerStatus) -> Worker {
-    Worker { id: id.into(), kind, parent: None, operation: None, title: id.into(), role: None, status, started_ms: Some(1), ended_ms: None, summary: None, output_path: None, can_stop: true, can_message: false }
+    Worker { id: id.into(), run: 1, kind, parent: None, operation: None, title: id.into(), role: None, status, started_ms: Some(1), ended_ms: None, summary: None, output_path: None, can_stop: true, can_message: false }
 }
 
 fn with(agents: usize, tasks: usize) -> Workers {
@@ -29,8 +29,19 @@ fn completion_is_final_and_a_late_start_does_not_revive() {
     workers.upsert(Worker { ended_ms: Some(9), ..worker("a0", WorkerKind::Agent, WorkerStatus::Completed) });
     assert!(!workers.upsert(worker("a0", WorkerKind::Agent, WorkerStatus::Running)));
     assert_eq!(workers.active(), Active::default());
-    workers.upsert(Worker { started_ms: Some(20), ..worker("a0", WorkerKind::Agent, WorkerStatus::Running) });
+    assert!(!workers.upsert(Worker { started_ms: Some(20), ended_ms: None, ..worker("a0", WorkerKind::Agent, WorkerStatus::Running) }));
+    workers.upsert(Worker { run: 2, ..worker("a0", WorkerKind::Agent, WorkerStatus::Running) });
     assert_eq!(workers.active().agents, 1);
+    assert!(!workers.upsert(worker("a0", WorkerKind::Agent, WorkerStatus::Completed)), "the end of the first run does not end the second");
+    assert!(workers.is_running(&WorkerRun { id: "a0".into(), run: 2 }));
+    assert!(!workers.is_running(&WorkerRun { id: "a0".into(), run: 1 }));
+}
+
+#[test]
+fn a_list_of_tasks_says_nothing_about_agents() {
+    let mut workers = with(1, 1);
+    workers.reconcile(Some(WorkerKind::Task), Vec::new(), 7);
+    assert_eq!(workers.active(), Active { agents: 1, tasks: 0 });
 }
 
 #[test]
@@ -45,7 +56,7 @@ fn one_provider_operation_is_never_an_agent_and_a_task() {
 #[test]
 fn missing_from_the_running_list_means_lost() {
     let mut workers = with(1, 1);
-    assert!(workers.reconcile(vec![worker("t0", WorkerKind::Task, WorkerStatus::Running), worker("t9", WorkerKind::Task, WorkerStatus::Running)], 7));
+    assert!(workers.reconcile(None, vec![worker("t0", WorkerKind::Task, WorkerStatus::Running), worker("t9", WorkerKind::Task, WorkerStatus::Running)], 7));
     assert_eq!(workers.get(&"a0".into()).unwrap().status, WorkerStatus::Lost);
     assert_eq!(workers.active(), Active { agents: 0, tasks: 2 });
     workers.upsert(Worker { ended_ms: Some(8), ..worker("a0", WorkerKind::Agent, WorkerStatus::Completed) });

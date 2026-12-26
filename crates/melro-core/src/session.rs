@@ -1,9 +1,9 @@
-use crate::command::Attachment;
+use crate::command::{Attachment, ProviderSettings};
 use crate::event::*;
 use crate::ids::{ApprovalId, ConnectionId, NativeId, SessionId};
 use crate::transcript::{BlockId, Delivery, Patch, Transcript};
 use crate::workers::Workers;
-use hashbrown::HashMap;
+use hashbrown::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -12,10 +12,11 @@ pub struct SessionStatus {
     pub link: Link,
     pub connection: Option<ConnectionId>,
     pub ready: Option<SessionReady>,
+    pub applied: Option<ProviderSettings>,
     pub turn: Option<Turn>,
+    pub last_outcome: Option<TurnOutcome>,
     pub approvals: Vec<PendingApproval>,
     pub context: Option<ContextUsage>,
-    pub queued: u32,
     pub finished_turns: u32,
 }
 
@@ -75,22 +76,62 @@ pub enum Change {
     Status(Box<SessionStatus>),
 }
 
-const LIVE_BLOCKS: usize = 32;
+#[derive(Clone, Debug)]
+pub struct Batch {
+    pub session: SessionId,
+    pub from: u64,
+    pub through: u64,
+    pub changes: Arc<Vec<Change>>,
+}
+
+impl Batch {
+    pub fn weight(&self) -> usize {
+        self.changes.iter().map(|change| if let Change::Block { patch, .. } = change { patch.weight() } else { size_of::<Change>() }).sum()
+    }
+}
+
+const LIVE_BLOCKS: usize = 16;
+const LIVE_BYTES: usize = 512 << 10;
+
+#[derive(Debug, Default)]
+struct Stream {
+    transcript: Transcript,
+    turn: Option<NativeId>,
+}
+
+impl Stream {
+    fn at(next: u32) -> Self {
+        Self { transcript: Transcript::resume(BlockId(next)), turn: None }
+    }
+
+    fn end(&mut self, turn: &NativeId, left_running: OperationStatus) -> bool {
+        if self.turn.as_ref() != Some(turn) {
+            return false;
+        }
+        self.turn = None;
+        self.transcript.settle(left_running, None);
+        self.transcript.begin_turn();
+        true
+    }
+}
 
 #[derive(Debug)]
 pub struct SessionState {
     id: SessionId,
-    main: Transcript,
-    streams: HashMap<NativeId, Transcript>,
+    main: Stream,
+    streams: HashMap<NativeId, Stream>,
     workers: Workers,
     status: SessionStatus,
-    sequence: u64,
+    closed_approvals: HashSet<ApprovalId>,
+    flushed: u64,
+    revision: u64,
     workers_dirty: bool,
     status_dirty: bool,
 }
 
 #[derive(Debug, Default)]
 pub struct Resume {
+    pub through: u64,
     pub next_block: u32,
     pub streams: Vec<(NativeId, u32)>,
     pub workers: Workers,
@@ -100,11 +141,13 @@ impl SessionState {
     pub fn new(id: SessionId, resume: Resume) -> Self {
         Self {
             id,
-            main: Transcript::resume(BlockId(resume.next_block)),
-            streams: resume.streams.into_iter().map(|(worker, next)| (worker, Transcript::resume(BlockId(next)))).collect(),
+            main: Stream::at(resume.next_block),
+            streams: resume.streams.into_iter().map(|(worker, next)| (worker, Stream::at(next))).collect(),
             workers: resume.workers,
             status: SessionStatus::default(),
-            sequence: 0,
+            closed_approvals: HashSet::new(),
+            flushed: resume.through,
+            revision: resume.through,
             workers_dirty: false,
             status_dirty: false,
         }
@@ -123,42 +166,55 @@ impl SessionState {
     }
 
     pub fn transcript(&self) -> &Transcript {
-        &self.main
+        &self.main.transcript
     }
 
-    pub fn through(&self) -> u64 {
-        self.sequence
+    pub fn stream(&self, worker: &NativeId) -> Option<&Transcript> {
+        self.streams.get(worker).map(|stream| &stream.transcript)
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn spooled_bytes(&self) -> usize {
+        self.main.transcript.spooled_bytes() + self.streams.values().map(|stream| stream.transcript.spooled_bytes()).sum::<usize>()
+    }
+
+    fn changed_status(&mut self) {
+        self.revision += 1;
+        self.status_dirty = true;
     }
 
     pub fn connecting(&mut self, connection: ConnectionId) {
         self.status.link = Link::Connecting;
         self.status.connection = Some(connection);
-        self.status_dirty = true;
+        self.status.applied = None;
+        self.closed_approvals.clear();
+        self.changed_status();
     }
 
-    pub fn queue_message(&mut self, at_ms: i64, key: NativeId, text: Arc<str>, attachments: Vec<Attachment>, steering: bool) {
-        self.main.user_message(at_ms, key, text, attachments, steering, Delivery::Queued);
-        self.status.queued += 1;
-        self.status_dirty = true;
+    pub fn queue_message(&mut self, at_ms: i64, key: NativeId, text: Arc<str>, attachments: Vec<Attachment>, steering: bool) -> u64 {
+        self.revision += 1;
+        self.main.transcript.user_message(at_ms, key, text, attachments, steering, Delivery::Queued);
+        self.revision
     }
 
-    pub fn message_sent(&mut self, key: &NativeId) {
-        self.main.delivered(key, Delivery::Sent);
-        self.status.queued = self.status.queued.saturating_sub(1);
-        self.status_dirty = true;
-    }
-
-    pub fn interrupting(&mut self, turn: &NativeId) {
-        if let Some(current) = self.status.turn.as_mut().filter(|current| current.id == *turn) {
-            current.interrupting = true;
-            self.status_dirty = true;
-        }
+    pub fn interrupting(&mut self, turn: &NativeId) -> bool {
+        let Some(current) = self.status.turn.as_mut().filter(|current| current.id == *turn) else { return false };
+        current.interrupting = true;
+        self.changed_status();
+        true
     }
 
     pub fn answered(&mut self, id: ApprovalId) -> bool {
-        let Some(pending) = self.status.approvals.iter_mut().find(|pending| pending.request.id == id && !pending.answered) else { return false };
-        pending.answered = true;
-        self.status_dirty = true;
+        self.mark_answered(id, true)
+    }
+
+    fn mark_answered(&mut self, id: ApprovalId, answered: bool) -> bool {
+        let Some(pending) = self.status.approvals.iter_mut().find(|pending| pending.request.id == id && pending.answered != answered) else { return false };
+        pending.answered = answered;
+        self.changed_status();
         true
     }
 
@@ -166,43 +222,52 @@ impl SessionState {
         if envelope.session != self.id || self.status.connection != Some(envelope.connection) {
             return false;
         }
-        self.sequence += 1;
+        self.revision += 1;
         let SessionEvent { at_ms, scope, event, .. } = envelope;
+        let foreground = scope == Scope::Foreground;
         match event {
-            AgentEvent::Ready(ready) => {
+            AgentEvent::Ready(ready) if foreground => {
                 self.status.link = Link::Ready;
+                self.status.applied = Some(ready.settings.clone());
                 self.status.ready = Some(ready);
                 self.status_dirty = true;
             }
-            AgentEvent::Context(context) if scope == Scope::Foreground => {
+            AgentEvent::SettingsApplied(settings) if foreground => {
+                self.status_dirty |= self.status.applied.as_ref() != Some(&settings);
+                self.status.applied = Some(settings);
+            }
+            AgentEvent::Context(context) if foreground => {
                 self.status_dirty |= self.status.context != Some(context);
                 self.status.context = Some(context);
             }
-            AgentEvent::Context(_) | AgentEvent::ModelsListed { .. } | AgentEvent::Quota(_) => {}
+            AgentEvent::Disconnected { reason, detail, resumable } if foreground => self.disconnected(at_ms, reason, detail, resumable),
+            AgentEvent::Ready(_) | AgentEvent::SettingsApplied(_) | AgentEvent::Context(_) | AgentEvent::Disconnected { .. } | AgentEvent::ModelsListed { .. } | AgentEvent::Quota(_) => {}
             AgentEvent::TurnStarted { turn, origin } => self.turn_started(at_ms, scope, turn, origin),
             AgentEvent::TurnEnded { turn, outcome } => self.turn_ended(at_ms, scope, &turn, outcome),
             AgentEvent::ApprovalRequested(request) => self.approval_requested(at_ms, scope, request),
-            AgentEvent::ApprovalResolved { id, resolution } => {
-                self.main.approval_resolved(id, resolution);
-                self.status.approvals.retain(|pending| pending.request.id != id);
-                self.status_dirty = true;
+            AgentEvent::ApprovalResolved { id, resolution } => self.close_approval(id, resolution),
+            AgentEvent::ApprovalReplyFailed { id, retryable: true } => {
+                self.mark_answered(id, false);
             }
+            AgentEvent::ApprovalReplyFailed { id, .. } => self.close_approval(id, ApprovalResolution::Withdrawn),
             AgentEvent::WorkerUpserted(worker) => self.workers_dirty |= self.workers.upsert(worker),
-            AgentEvent::WorkersRunning { workers } => self.workers_dirty |= self.workers.reconcile(workers, at_ms),
-            AgentEvent::MessageAccepted { key } => self.main.delivered(&key, Delivery::Accepted),
-            AgentEvent::CommandRejected { message: Some(message), .. } => self.main.delivered(&message, Delivery::Rejected),
-            AgentEvent::CommandRejected { message: None, detail, .. } => {
+            AgentEvent::WorkersRunning { kind, workers } => self.workers_dirty |= self.workers.reconcile(kind, workers, at_ms),
+            AgentEvent::MessageSent { key } => self.main.transcript.delivered(&key, Delivery::Sent),
+            AgentEvent::MessageAccepted { key } => self.main.transcript.delivered(&key, Delivery::Accepted),
+            AgentEvent::CommandRejected { message, detail, .. } => {
+                if let Some(message) = message {
+                    self.main.transcript.delivered(&message, Delivery::Rejected);
+                }
                 if let Some(detail) = detail {
-                    self.main.notice(at_ms, Severity::Warning, detail, None);
+                    self.main.transcript.notice(at_ms, Severity::Warning, detail, None);
                 }
             }
-            AgentEvent::Disconnected { reason, detail, resumable } => self.disconnected(at_ms, reason, detail, resumable),
-            event => transcribe(self.stream(scope), at_ms, event),
+            event => transcribe(&mut self.stream_mut(scope).transcript, at_ms, event),
         }
         true
     }
 
-    fn stream(&mut self, scope: Scope) -> &mut Transcript {
+    fn stream_mut(&mut self, scope: Scope) -> &mut Stream {
         match scope {
             Scope::Foreground => &mut self.main,
             Scope::Worker(worker) => self.streams.entry(worker).or_default(),
@@ -210,10 +275,16 @@ impl SessionState {
     }
 
     fn turn_started(&mut self, at_ms: i64, scope: Scope, id: NativeId, origin: TurnOrigin) {
-        self.stream(scope.clone()).begin_turn();
-        if scope == Scope::Foreground {
+        let foreground = scope == Scope::Foreground;
+        let stream = self.stream_mut(scope);
+        if stream.turn.as_ref() == Some(&id) {
+            return;
+        }
+        stream.turn = Some(id.clone());
+        stream.transcript.begin_turn();
+        if foreground {
             if let TurnOrigin::User { message } = &origin {
-                self.main.delivered(message, Delivery::Accepted);
+                self.main.transcript.delivered(message, Delivery::Accepted);
             }
             self.status.turn = Some(Turn { id, origin, started_ms: at_ms, interrupting: false });
             self.status_dirty = true;
@@ -225,61 +296,80 @@ impl SessionState {
             TurnOutcome::Interrupted => OperationStatus::Cancelled,
             _ => OperationStatus::Unknown,
         };
-        let foreground = scope == Scope::Foreground;
-        if foreground && self.status.turn.as_ref().is_some_and(|current| current.id != *turn) {
+        let owner = match &scope {
+            Scope::Foreground => None,
+            Scope::Worker(worker) => Some(worker.clone()),
+        };
+        let stream = self.stream_mut(scope);
+        if !stream.end(turn, left_running) {
             return;
         }
-        let stream = self.stream(scope);
-        stream.settle(left_running, None);
-        if let TurnOutcome::Failed { message } = outcome {
-            stream.notice(at_ms, Severity::Error, message, None);
+        if let TurnOutcome::Failed { message } = &outcome {
+            stream.transcript.notice(at_ms, Severity::Error, message.clone(), None);
         }
-        if foreground {
+        let withdrawn: Vec<ApprovalId> = self.status.approvals.iter().filter(|pending| pending.worker == owner).map(|pending| pending.request.id).collect();
+        for id in withdrawn {
+            self.close_approval(id, ApprovalResolution::Withdrawn);
+        }
+        if owner.is_none() {
             self.status.turn = None;
-            self.status.approvals.retain(|pending| pending.worker.is_some());
+            self.status.last_outcome = Some(outcome);
             self.status.finished_turns += 1;
             self.status_dirty = true;
         }
     }
 
     fn approval_requested(&mut self, at_ms: i64, scope: Scope, request: ApprovalRequest) {
-        if self.status.approvals.iter().any(|pending| pending.request.id == request.id) {
+        if self.closed_approvals.contains(&request.id) {
             return;
         }
         let worker = match scope {
             Scope::Foreground => None,
             Scope::Worker(worker) => Some(worker),
         };
-        let block = BlockId(self.main.len() as u32);
-        self.main.approval(at_ms, request.clone(), worker.clone());
+        let Some(block) = self.main.transcript.approval(at_ms, request.clone(), worker.clone()) else { return };
         self.status.approvals.push(PendingApproval { request, worker, block, answered: false });
+        self.status_dirty = true;
+    }
+
+    fn close_approval(&mut self, id: ApprovalId, resolution: ApprovalResolution) {
+        self.main.transcript.approval_resolved(id, resolution);
+        self.status.approvals.retain(|pending| pending.request.id != id);
+        self.closed_approvals.insert(id);
         self.status_dirty = true;
     }
 
     fn disconnected(&mut self, at_ms: i64, reason: DisconnectReason, detail: String, resumable: bool) {
         for stream in self.streams.values_mut().chain([&mut self.main]) {
-            stream.settle(OperationStatus::Unknown, Some(OperationStatus::Unknown));
+            stream.turn = None;
+            stream.transcript.settle(OperationStatus::Unknown, Some(OperationStatus::Unknown));
+            stream.transcript.begin_turn();
+            stream.transcript.close();
         }
-        self.workers_dirty |= self.workers.lose(at_ms, |_| false);
+        self.workers_dirty |= self.workers.lose(at_ms, |_| true);
         let quiet = reason == DisconnectReason::Requested;
         self.status.link = if quiet { Link::Idle } else { Link::Lost { reason, detail, resumable } };
         self.status.connection = None;
-        self.status.turn = None;
+        if self.status.turn.take().is_some() {
+            self.status.last_outcome = Some(TurnOutcome::Unknown);
+        }
         self.status.approvals.clear();
-        self.status.queued = 0;
         self.status_dirty = true;
     }
 
     pub fn has_changes(&self) -> bool {
-        self.workers_dirty || self.status_dirty || self.main.is_dirty() || self.streams.values().any(Transcript::is_dirty)
+        self.workers_dirty || self.status_dirty || self.main.transcript.is_dirty() || self.streams.values().any(|stream| stream.transcript.is_dirty())
     }
 
-    pub fn take_changes(&mut self) -> Vec<Change> {
+    pub fn take_batch(&mut self) -> Option<Batch> {
+        if !self.has_changes() {
+            return None;
+        }
         let mut changes = Vec::new();
         let streams = self.streams.iter_mut().map(|(worker, stream)| (Scope::Worker(worker.clone()), stream));
         for (scope, stream) in streams.chain([(Scope::Foreground, &mut self.main)]) {
-            changes.extend(stream.take_patches().into_iter().map(|patch| Change::Block { stream: scope.clone(), patch }));
-            stream.evict(LIVE_BLOCKS);
+            changes.extend(stream.transcript.take_patches().into_iter().map(|patch| Change::Block { stream: scope.clone(), patch }));
+            stream.transcript.evict(LIVE_BLOCKS, LIVE_BYTES);
         }
         if std::mem::take(&mut self.workers_dirty) {
             changes.push(Change::Workers(self.workers.clone()));
@@ -287,7 +377,8 @@ impl SessionState {
         if std::mem::take(&mut self.status_dirty) {
             changes.push(Change::Status(Box::new(self.status.clone())));
         }
-        changes
+        let from = std::mem::replace(&mut self.flushed, self.revision);
+        Some(Batch { session: self.id, from, through: self.revision, changes: Arc::new(changes) })
     }
 }
 
@@ -296,6 +387,7 @@ fn transcribe(stream: &mut Transcript, at_ms: i64, event: AgentEvent) {
         AgentEvent::UserMessage { key, text, steering } => stream.user_message(at_ms, key, text, Vec::new(), steering, Delivery::Accepted),
         AgentEvent::TextDelta { key, text } => stream.text_delta(at_ms, &key, &text),
         AgentEvent::TextFinished { key, text } => stream.text_finished(at_ms, &key, &text),
+        AgentEvent::TextClosed { key } => stream.text_closed(&key),
         AgentEvent::ReasoningSummary { key, text } => stream.reasoning(at_ms, &key, text),
         AgentEvent::OperationStarted { key, operation } | AgentEvent::OperationUpdated { key, operation } => stream.operation_started(at_ms, &key, operation),
         AgentEvent::OperationOutput { key, chunk } => stream.operation_output(&key, &chunk),

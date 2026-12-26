@@ -50,10 +50,13 @@ impl Target {
 
     pub fn accepts(&self, bound: Option<&TargetFacts>, reported: &TargetFacts) -> Result<(), TargetMismatch> {
         if let Self::Wsl(wsl) = self {
-            if reported.distro.as_deref() != Some(&*wsl.distro) {
-                return Err(TargetMismatch::Distro);
+            if reported.registration.as_deref() != Some(&*wsl.registration) {
+                return Err(TargetMismatch::Registration);
             }
-            if reported.user != *wsl.user {
+            if reported.os != "linux" {
+                return Err(TargetMismatch::System);
+            }
+            if reported.user != *wsl.user || reported.uid.is_none() {
                 return Err(TargetMismatch::User);
             }
         }
@@ -77,8 +80,8 @@ impl fmt::Display for Target {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TargetMismatch {
+    Registration,
     System,
-    Distro,
     User,
     Home,
 }
@@ -98,6 +101,7 @@ pub struct TargetPath {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TargetFacts {
     pub os: String,
+    pub registration: Option<String>,
     pub distro: Option<String>,
     pub user: String,
     pub uid: Option<u32>,

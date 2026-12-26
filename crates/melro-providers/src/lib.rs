@@ -1,6 +1,7 @@
 use melro_core::command::{AgentCommand, SessionSpec};
 use melro_core::event::{AgentEvent, ProviderKind, Scope};
-use melro_core::ids::{ConnectionId, SessionId};
+use melro_core::ids::{ConnectionId, NativeId, SessionId};
+use std::fmt;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LaunchPlan {
@@ -30,11 +31,19 @@ pub struct Routed {
     pub event: AgentEvent,
 }
 
-#[derive(Debug)]
 pub struct Line {
     pub session: Option<SessionId>,
+    pub message: Option<NativeId>,
+    pub only_during: Option<NativeId>,
     pub urgent: bool,
     pub bytes: Vec<u8>,
+}
+
+impl fmt::Debug for Line {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { session, message, only_during, urgent, bytes } = self;
+        write!(f, "Line({session:?}, {message:?}, {only_during:?}, urgent: {urgent}, {} bytes)", bytes.len())
+    }
 }
 
 impl Outbox {
@@ -42,8 +51,16 @@ impl Outbox {
         self.events.push(Routed { session, scope, event });
     }
 
-    pub fn write(&mut self, session: Option<SessionId>, urgent: bool, bytes: Vec<u8>) {
-        self.lines.push(Line { session, urgent, bytes });
+    pub fn write(&mut self, session: Option<SessionId>, bytes: Vec<u8>) {
+        self.lines.push(Line { session, message: None, only_during: None, urgent: false, bytes });
+    }
+
+    pub fn write_message(&mut self, session: SessionId, message: NativeId, during: Option<NativeId>, bytes: Vec<u8>) {
+        self.lines.push(Line { session: Some(session), message: Some(message), only_during: during, urgent: false, bytes });
+    }
+
+    pub fn write_urgent(&mut self, session: SessionId, during: Option<NativeId>, bytes: Vec<u8>) {
+        self.lines.push(Line { session: Some(session), message: None, only_during: during, urgent: true, bytes });
     }
 }
 

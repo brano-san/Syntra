@@ -94,3 +94,22 @@ fn a_failed_refresh_keeps_the_last_numbers_marked_stale() {
     assert_eq!(entry.reading(&entry.buckets[0], 3), Reading::Percent { used: 10.0, stale: true });
     assert_eq!(entry.observed_at_ms, 1);
 }
+
+#[test]
+fn an_answer_asked_before_an_account_switch_is_dropped() {
+    let mut cache = QuotaCache::default();
+    cache.observe(scope(Target::Local), 1, seen(Some("a"), full(0), vec![bucket(300, Some(90.0), None)]));
+    cache.observe(scope(Target::Local), 3, seen(Some("b"), QuotaCoverage::Patch, vec![bucket(300, Some(4.0), None)]));
+    cache.observe(scope(Target::Local), 4, seen(Some("a"), full(2), vec![bucket(300, Some(91.0), None)]));
+    assert_eq!(used(&cache), [(Some(4.0), None)]);
+    assert_eq!(cache.entry(&scope(Target::Local)).unwrap().account.as_deref(), Some("b"));
+}
+
+#[test]
+fn a_late_full_read_does_not_lift_a_newer_block() {
+    let mut cache = QuotaCache::default();
+    cache.observe(scope(Target::Local), 1, seen(Some("a"), full(0), vec![]));
+    cache.observe(scope(Target::Local), 3, QuotaObservation { blocked: Some(true), ..seen(None, QuotaCoverage::Patch, vec![]) });
+    cache.observe(scope(Target::Local), 4, QuotaObservation { blocked: Some(false), ..seen(Some("a"), full(2), vec![]) });
+    assert_eq!(cache.entry(&scope(Target::Local)).unwrap().blocked, Some(true));
+}

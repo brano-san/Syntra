@@ -9,30 +9,32 @@ use std::sync::Arc;
 #[derive(Clone, Debug, PartialEq)]
 pub struct CommandEnvelope {
     pub session: SessionId,
-    pub connection: Option<ConnectionId>,
+    pub connection: ConnectionId,
     pub command: AgentCommand,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum AgentCommand {
-    Send { message: NativeId, text: Arc<str>, attachments: Vec<Attachment> },
+    Send { message: NativeId, text: Arc<str>, attachments: Vec<Attachment>, settings: ProviderSettings },
     Steer { turn: NativeId, message: NativeId, text: Arc<str>, attachments: Vec<Attachment> },
     Interrupt { turn: NativeId },
     ResolveApproval { id: ApprovalId, option: String, answers: Answers, note: Option<String> },
-    StopWorker { id: NativeId },
-    StopWorkers { kind: WorkerKind, confirmed: Vec<NativeId> },
-    MessageWorker { id: NativeId, text: String },
-    SetModel(String),
-    SetEffort(String),
-    SetPermissions(PermissionMode),
-    RefreshQuota,
+    StopWorkers { kind: WorkerKind, confirmed: Vec<WorkerRun> },
+    MessageWorker { worker: WorkerRun, text: String },
     Compact,
 }
 
-impl AgentCommand {
-    pub fn needs_live_connection(&self) -> bool {
-        !matches!(self, Self::Send { .. } | Self::SetModel(_) | Self::SetEffort(_) | Self::SetPermissions(_) | Self::RefreshQuota)
-    }
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct WorkerRun {
+    pub id: NativeId,
+    pub run: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderSettings {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub permissions: PermissionMode,
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -76,16 +78,14 @@ pub enum PermissionMode {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionSpec {
     pub cwd: TargetPath,
-    pub model: Option<String>,
-    pub effort: Option<String>,
-    pub permissions: PermissionMode,
+    pub settings: ProviderSettings,
     pub open: Open,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Open {
-    New,
+    New { wanted: NativeId },
     Resume(NativeId),
     Fork { source: NativeId },
 }

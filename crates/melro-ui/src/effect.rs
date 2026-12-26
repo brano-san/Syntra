@@ -1,22 +1,23 @@
-use melro_core::command::{Attachment, CommandEnvelope, Open};
+use melro_core::command::{Attachment, CommandEnvelope, Open, ProviderSettings};
 use melro_core::document::BlockMeta;
 use melro_core::event::{ImageSource, ProviderKind, Scope};
-use melro_core::ids::{NativeId, ProjectId, SessionId, WorkspaceId};
+use melro_core::ids::{ConnectionId, NativeId, ProjectId, SessionId, WorkspaceId};
 use melro_core::layout::Layout;
 use melro_core::quota::QuotaCache;
-use melro_core::target::{Target, TargetPath};
-use melro_core::session::Change;
+use melro_core::target::Target;
+use melro_core::session::Batch;
 use melro_core::transcript::{Block, BlockId};
 use melro_core::workers::Workers;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::model::{Draft, HostStatus, Project, ProviderSetup, SessionMeta, Settings, ViewState};
+use crate::model::{Draft, HostStatus, Leaf, Project, ProviderSetup, SessionEdit, SessionMeta, Settings, TextPosition, ViewState};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
     OpenSession { meta: SessionMeta, open: Open },
+    Submit(Submission),
     Agent(CommandEnvelope),
     Reconnect { session: SessionId },
     ReleaseSession { session: SessionId },
@@ -25,18 +26,18 @@ pub enum Effect {
     RefreshQuota { provider: ProviderKind, target: Target },
     LoadIndex { session: SessionId, stream: Scope },
     LoadBlocks { session: SessionId, stream: Scope, blocks: Range<u32> },
-    LoadOutput { session: SessionId, stream: Scope, operation: NativeId, from: u64 },
-    CopyRange { request: u64, session: SessionId, stream: Scope, blocks: Range<u32> },
+    LoadLeaf { session: SessionId, stream: Scope, block: BlockId, leaf: Leaf, from: u64, limit: u32 },
+    CopyRange { request: u64, session: SessionId, stream: Scope, from: TextPosition, to: TextPosition },
     SearchHistory { query: String },
     FindInSession { session: SessionId, query: String },
-    SaveSession(SessionMeta),
+    EditSession { session: SessionId, edit: SessionEdit },
     DeleteSession { session: SessionId },
     SaveProject(Project),
     DeleteProject { project: ProjectId },
     AddWorkspace { project: Option<ProjectId>, target: Target, path: String },
     SetProjectIcon { project: ProjectId, source: Option<PathBuf> },
     SaveDraft { session: SessionId, draft: Draft },
-    SaveView { session: SessionId, view: ViewState },
+    SaveView { session: SessionId, at_revision: u64, view: ViewState },
     SaveLayout(Layout),
     SaveSettings(Settings),
     DecodeImage { key: u64, target: Target, base: String, source: ImageSource, max_side: u32 },
@@ -45,6 +46,18 @@ pub enum Effect {
     OpenUrl { url: String },
     AttachFiles { session: SessionId, paths: Vec<PathBuf> },
     StorePastedImage { session: SessionId, png: Vec<u8> },
+    Shutdown,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Submission {
+    pub session: SessionId,
+    pub message: NativeId,
+    pub draft_revision: u64,
+    pub text: Arc<str>,
+    pub attachments: Vec<Attachment>,
+    pub settings: ProviderSettings,
+    pub steer: Option<(ConnectionId, NativeId)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,12 +71,12 @@ pub enum OpenAction {
 #[derive(Clone, Debug)]
 pub enum Update {
     Loaded(Box<Snapshot>),
-    Session { session: SessionId, changes: Vec<Change> },
-    SessionSaved(SessionMeta),
-    Index { session: SessionId, stream: Scope, metas: Vec<BlockMeta> },
-    Blocks { session: SessionId, stream: Scope, blocks: Vec<Arc<Block>> },
-    Output { session: SessionId, stream: Scope, operation: NativeId, from: u64, text: Arc<str>, total: u64 },
-    CopyBlocks { request: u64, blocks: Vec<Arc<Block>>, last: bool },
+    Session(Batch),
+    SessionMeta(SessionMeta),
+    Index { session: SessionId, stream: Scope, through: u64, metas: Vec<BlockMeta> },
+    Blocks { session: SessionId, stream: Scope, requested: Range<u32>, blocks: Vec<Arc<Block>> },
+    Leaf { session: SessionId, stream: Scope, block: BlockId, leaf: Leaf, revision: u32, from: u64, text: Arc<str>, total: u64 },
+    Copied { request: u64, text: Arc<str> },
     HistoryHits { query: String, hits: Vec<HistoryHit>, complete: bool },
     SessionHits { session: SessionId, query: String, blocks: Vec<BlockId>, complete: bool },
     Project(Project),
@@ -77,6 +90,7 @@ pub enum Update {
     Link { request: u64, link: ResolvedLink },
     Attached { session: SessionId, attachments: Vec<Attachment> },
     Failure { session: Option<SessionId>, message: String },
+    ShutdownComplete { left_running: Option<u32> },
 }
 
 #[derive(Clone, Debug, Default)]
@@ -92,6 +106,7 @@ pub struct Snapshot {
 #[derive(Clone, Debug)]
 pub struct StoredSession {
     pub meta: SessionMeta,
+    pub revision: u64,
     pub blocks: u32,
     pub workers: Workers,
     pub draft: Draft,
