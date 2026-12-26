@@ -228,12 +228,12 @@ fn run1_transcript_worker_history_and_quota() {
     assert!(models[0].efforts.contains(&"xhigh".into()));
     assert_eq!(patch.coverage, QuotaCoverage::Patch);
     assert!(matches!(full.coverage, QuotaCoverage::Full { .. }));
-    assert_eq!(patch.buckets[0].used_percent, Some(11.0));
-    assert_eq!(patch.buckets[1].used_percent, Some(21.0));
-    assert_eq!(full.buckets[0].used_percent, Some(11.3));
-    assert_eq!(full.buckets[1].used_percent, Some(20.7));
+    assert_eq!(patch.buckets[0].used_percent, Some(30.0));
+    assert_eq!(patch.buckets[1].used_percent, Some(40.0));
+    assert_eq!(full.buckets[0].used_percent, Some(30.3));
+    assert_eq!(full.buckets[1].used_percent, Some(40.7));
     assert_eq!(full.buckets[2].name.as_deref(), Some("Fable"));
-    for (i, reset) in [1798291200000, 1798812000000].into_iter().enumerate() {
+    for (i, reset) in [1893474000000, 1894060800000].into_iter().enumerate() {
         assert_eq!(patch.buckets[i].resets_at_ms, Some(reset));
         assert_eq!(full.buckets[i].resets_at_ms, Some(reset));
     }

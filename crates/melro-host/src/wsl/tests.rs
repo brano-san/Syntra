@@ -50,7 +50,7 @@ fn localized_utf16_and_spaces() {
     assert_eq!(rows[1].state, "Running");
     assert!(rows[1].default);
     assert_eq!(rows[2].state, "Not Running");
-    assert_eq!(decode(b"brano\n"), "brano");
+    assert_eq!(decode(b"dev\n"), "dev");
 }
 
 #[test]
