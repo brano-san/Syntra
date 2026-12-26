@@ -30,6 +30,7 @@ pub(super) struct Item {
     pub incomplete_changes: bool,
     started: bool,
     finished: bool,
+    retired: bool,
     output_len: usize,
     summary: String,
 }
@@ -58,6 +59,9 @@ impl Items {
     pub fn lookup(&self, turn: &str, id: &str) -> Option<&Item> {
         self.turns.get(turn)?.get(id)
     }
+    pub fn observed(&self, turn: &str) -> bool {
+        self.turns.contains_key(turn)
+    }
     pub fn running<'a>(&'a mut self, turn: &'a NativeId) -> impl Iterator<Item = &'a mut Item> {
         self.turns.get_mut(&turn.0).into_iter().flat_map(|m| m.values_mut()).filter(|v| v.command.is_some() && !v.finished)
     }
@@ -70,11 +74,23 @@ impl Items {
             let key = self.key(turn, Some(id));
             let turn = NativeId::from(turn);
             self.latest.insert(id.into(), turn.clone());
-            self.turns.entry(turn.0.clone()).or_default().insert(id.into(), Item { key, started: false, finished: false, command: None, process: None, changes: Vec::new(), incomplete_changes: false, output_len: 0, summary: String::new() });
+            self.turns.entry(turn.0.clone()).or_default().insert(id.into(), Item { key, started: false, finished: false, retired: false, command: None, process: None, changes: Vec::new(), incomplete_changes: false, output_len: 0, summary: String::new() });
         }
         self.turns.get_mut(turn)?.get_mut(id)
     }
+    pub(super) fn retire_turn(&mut self, turn: &NativeId) {
+        let Some(items) = self.turns.get(&turn.0) else { return };
+        let ids: Vec<_> = items.iter().filter(|(_, item)| !item.retired && !item.command.as_ref().is_some_and(|op| op.background)).map(|(id, _)| id.clone()).collect();
+        for id in ids {
+            self.finish(&id, turn.as_str());
+        }
+    }
     fn finish(&mut self, id: &str, turn: &str) {
+        let Some(item) = self.turns.get_mut(turn).and_then(|items| items.get_mut(id)) else { return };
+        if item.retired {
+            return;
+        }
+        item.retired = true;
         self.finished.push_back((id.into(), turn.into()));
         if self.finished.len() > 1024 {
             if let Some((old, turn)) = self.finished.pop_front() {
@@ -97,6 +113,12 @@ impl Stream {
     pub(super) fn delta(&mut self, method: &str, turn: &str, id: &str, delta: &str, out: &mut Outbox) {
         if delta.is_empty() || id.is_empty() || turn.is_empty() {
             return;
+        }
+        if self.active.as_ref().is_none_or(|t| t.as_str() != turn) && self.closed.iter().any(|old| old.as_str() == turn) {
+            let background = self.items.lookup(turn, id).and_then(|item| item.command.as_ref()).is_some_and(|op| op.background);
+            if method != "item/commandExecution/outputDelta" || !background {
+                return;
+            }
         }
         let Some(item) = self.items.entry(turn, id) else { return };
         if item.finished {

@@ -285,10 +285,13 @@ impl SessionState {
 
     fn turn_started(&mut self, at_ms: i64, scope: Scope, id: NativeId, origin: TurnOrigin) {
         let foreground = scope == Scope::Foreground;
-        let stream = self.stream_mut(scope);
-        if stream.turn.as_ref() == Some(&id) {
-            return;
+        if let Some(previous) = self.stream_mut(scope.clone()).turn.clone() {
+            if previous == id {
+                return;
+            }
+            self.turn_ended(at_ms, scope.clone(), &previous, TurnOutcome::Unknown);
         }
+        let stream = self.stream_mut(scope);
         stream.turn = Some(id.clone());
         stream.transcript.begin_turn();
         if foreground {
@@ -305,11 +308,13 @@ impl SessionState {
             TurnOutcome::Interrupted => OperationStatus::Cancelled,
             _ => OperationStatus::Unknown,
         };
-        let owner = match &scope {
-            Scope::Foreground => None,
-            Scope::Worker(worker) => Some(worker.clone()),
+        let (owner, stream) = match scope {
+            Scope::Foreground => (None, &mut self.main),
+            Scope::Worker(worker) => {
+                let Some(stream) = self.streams.get_mut(&worker) else { return };
+                (Some(worker), stream)
+            }
         };
-        let stream = self.stream_mut(scope);
         if !stream.end(turn, left_running) {
             return;
         }
@@ -332,7 +337,7 @@ impl SessionState {
     }
 
     fn approval_requested(&mut self, at_ms: i64, scope: Scope, request: ApprovalRequest) {
-        if self.closed_approvals.contains(&request.id) {
+        if Some(request.id.connection) != self.status.connection || self.closed_approvals.contains(&request.id) {
             return;
         }
         let worker = match scope {

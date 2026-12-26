@@ -191,6 +191,11 @@ impl ClaudeAdapter {
         self.streams.get(scope)?.turn.as_ref()
     }
 
+    fn turn_operation(&self, scope: &Scope, raw: &str) -> NativeId {
+        let turn = self.turn(scope).cloned().unwrap_or_else(|| format!("t{}", self.turn_count + 1).into());
+        format!("c{}/{}/op/{raw}", self.connection.0, turn.as_str()).into()
+    }
+
     fn busy(&self) -> bool {
         self.turn(&Scope::Foreground).is_some() || self.pending.is_some() || self.sent.is_some() || self.compacting || self.requests.values().any(|r| matches!(r, Control::Model(_) | Control::Effort(_) | Control::Mode(_)))
     }

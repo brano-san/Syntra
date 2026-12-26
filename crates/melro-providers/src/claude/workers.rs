@@ -5,6 +5,8 @@ use melro_core::workers::Workers;
 #[derive(Default)]
 pub(super) struct Registry {
     rows: Workers,
+    operations: HashMap<Arc<str>, NativeId>,
+    recent: VecDeque<(Arc<str>, NativeId)>,
     current: HashMap<NativeId, String>,
     previous: VecDeque<(NativeId, String)>,
     foreground: HashSet<NativeId>,
@@ -12,13 +14,35 @@ pub(super) struct Registry {
 }
 
 impl Registry {
+    pub fn bound(&self, id: &str) -> Option<&NativeId> {
+        self.operations.get(id)
+    }
+
+    pub fn operation(&self, connection: ConnectionId, id: &str) -> NativeId {
+        self.bound(id).cloned().unwrap_or_else(|| operation_key(connection, id))
+    }
+
+    pub fn bind(&mut self, id: Arc<str>, key: NativeId) {
+        self.operations.insert(id, key);
+    }
+
+    pub fn retire(&mut self, id: Arc<str>, key: NativeId) {
+        self.recent.push_back((id, key));
+        if self.recent.len() > LIMIT {
+            let Some((id, key)) = self.recent.pop_front() else { return };
+            if self.operations.get(&id) == Some(&key) {
+                self.operations.remove(&id);
+            }
+        }
+    }
+
     pub fn active(&self) -> bool {
         self.rows.active().indicator().is_some()
     }
 
     pub fn scope(&self, connection: ConnectionId, parent: Option<&str>, agent: Option<&str>) -> Scope {
         if let Some(parent) = parent {
-            let key = operation_key(connection, parent);
+            let key = self.operation(connection, parent);
             if let Some(w) = self.rows.all().iter().rev().find(|w| w.operation.as_ref() == Some(&key)) {
                 return Scope::Worker(w.id.clone());
             }
@@ -133,7 +157,7 @@ impl ClaudeAdapter {
         if let Scope::Worker(id) = scope {
             w.parent = Some(id.clone());
         }
-        w.operation = Some(operation_key(self.connection, key.as_str()));
+        w.operation = Some(self.workers.operation(self.connection, key.as_str()));
         w.title = title;
         w.role = role;
         w.can_stop = false;
@@ -203,7 +227,7 @@ impl ClaudeAdapter {
         }
         let Some(mut w) = self.workers.row(now, id.clone(), f.run_id, f.task_type) else { return };
         if let Some(raw) = f.tool_use_id {
-            let op = operation_key(self.connection, raw);
+            let op = self.workers.operation(self.connection, raw);
             if let Some(call) = self.calls.get(&op) {
                 if let Scope::Worker(worker) = &call.scope {
                     w.parent = Some(worker.clone())
@@ -300,7 +324,7 @@ impl ClaudeAdapter {
             }
             row.started_ms = t["start_time"].as_i64().or(row.started_ms);
             if let Some(op) = t["tool_use_id"].as_str() {
-                row.operation = Some(operation_key(self.connection, op))
+                row.operation = Some(self.workers.operation(self.connection, op))
             }
             if let Scope::Worker(parent) = self.workers.scope(self.connection, t["parent_tool_use_id"].as_str(), None) {
                 row.parent = Some(parent)

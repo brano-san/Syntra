@@ -3,8 +3,10 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use std::fmt::Write;
 
 pub(super) struct Call {
+    raw: Arc<str>,
     pub scope: Scope,
     name: String,
+    started: bool,
     pub denied: bool,
     pub ended: bool,
     task: Option<PlanStep>,
@@ -83,6 +85,19 @@ fn is_plan(name: &str) -> bool {
 }
 
 impl ClaudeAdapter {
+    pub(super) fn requested_tool(&mut self, scope: &Scope, raw: &str, name: &str) -> Option<NativeId> {
+        let key = self.turn_operation(scope, raw);
+        if !self.calls.contains_key(&key) {
+            if self.calls.len() >= 2 * LIMIT {
+                return None;
+            }
+            let call = Call { raw: raw.into(), scope: scope.clone(), name: name.into(), started: false, denied: false, ended: false, task: None, path: None };
+            self.workers.bind(call.raw.clone(), key.clone());
+            self.calls.insert(key.clone(), call);
+        }
+        Some(key)
+    }
+
     pub(super) fn settle_calls(&mut self, scope: &Scope) {
         for (id, call) in &mut self.calls {
             if &call.scope == scope && !call.ended {
@@ -92,28 +107,36 @@ impl ClaudeAdapter {
         }
         while self.late.len() > LIMIT {
             if let Some(key) = self.late.pop_front() {
-                self.calls.remove(&key);
+                if let Some(call) = self.calls.remove(&key) {
+                    self.workers.retire(call.raw, key);
+                }
             }
         }
     }
 
     pub(super) fn tool(&mut self, now: i64, scope: &Scope, b: &Value, out: &mut Outbox) {
         let Some(raw) = b["id"].as_str() else { return };
-        let key = operation_key(self.connection, raw);
         if raw.is_empty() {
             return;
         }
-        if self.calls.contains_key(&key) {
+        let key = self.turn_operation(scope, raw);
+        if self.workers.bound(raw).is_some_and(|previous| previous != &key && self.calls.get(previous).is_some_and(|call| !call.ended)) {
             return;
         }
-        if self.calls.len() >= 2 * LIMIT {
+        let previous = self.calls.get(&key);
+        if previous.is_some_and(|call| call.started || call.ended) {
+            return;
+        }
+        if previous.is_none() && self.calls.len() >= 2 * LIMIT {
             self.overflow(out);
             return;
         }
+        let denied = previous.is_some_and(|call| call.denied);
         let input = &b["input"];
         let name = string(b, "name");
         let path = ["file_path", "notebook_path", "path"].into_iter().find_map(|k| input[k].as_str().map(str::to_owned));
-        let mut call = Call { scope: scope.clone(), name: name.into(), denied: false, ended: false, task: None, path: path.clone() };
+        let mut call = Call { raw: raw.into(), scope: scope.clone(), name: name.into(), started: true, denied, ended: false, task: None, path: path.clone() };
+        self.workers.bind(call.raw.clone(), key.clone());
         if !is_plan(name) {
             let op = operation(name, input, path);
             if op.kind == OperationKind::SpawnAgent && !op.background {
@@ -174,8 +197,13 @@ impl ClaudeAdapter {
 
     pub(super) fn tool_result(&mut self, now: i64, scope: &Scope, b: &Value, data: &Value, meta: &Value, out: &mut Outbox) {
         let Some(raw) = b["tool_use_id"].as_str() else { return };
-        let key = operation_key(self.connection, raw);
-        let call = self.calls.remove(&key);
+        let (key, call) = if let Some(key) = self.workers.bound(raw).cloned() {
+            let Some(call) = self.calls.remove(&key) else { return };
+            self.workers.retire(call.raw.clone(), key.clone());
+            (key, Some(call))
+        } else {
+            (self.turn_operation(scope, raw), None)
+        };
         let scope = call.as_ref().map_or(scope, |c| &c.scope);
         let failed = b["is_error"] == true;
         if let Some(c) = call.as_ref().filter(|c| is_plan(&c.name)) {
@@ -219,7 +247,7 @@ impl ClaudeAdapter {
         let content = &b["content"];
         for (i, part) in items(content).iter().enumerate() {
             if part["type"] == "image" {
-                self.image(scope, format!("c{}/image/{i}/{raw}", self.connection.0).into(), part, out)
+                self.image(scope, format!("image/{i}/{}", key.as_str()).into(), part, out)
             } else if let Some(s) = part["text"].as_str() {
                 append(text.to_mut(), s)
             }

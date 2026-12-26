@@ -22,11 +22,16 @@ pub(super) struct Deferred {
     pub size: usize,
 }
 
+pub(super) struct Starting {
+    pub message: NativeId,
+    pub completions: HashMap<Arc<str>, TurnOutcome>,
+}
+
 pub(super) struct Stream {
     pub route: Route,
     pub settings: ProviderSettings,
     pub active: Option<NativeId>,
-    pub starting: Option<NativeId>,
+    pub starting: Option<Starting>,
     pub unknown_turn: bool,
     pub compacting: bool,
     last_boundary: Option<NativeId>,
@@ -71,8 +76,11 @@ impl Stream {
     }
 
     fn remember_end(&mut self, turn: NativeId) {
+        self.items.retire_turn(&turn);
         if self.closed.len() >= 256 {
-            self.closed.pop_front();
+            if let (Some(old), Some(start)) = (self.closed.pop_front(), self.starting.as_mut()) {
+                start.completions.remove(&old.0);
+            }
         }
         self.closed.push_back(turn);
     }
@@ -261,7 +269,7 @@ impl CodexAdapter {
         params["input"] = Value::Array(input);
         params["clientUserMessageId"] = json!(message);
         if matches!(p, Pending::Start(..)) {
-            stream.starting = Some(message.clone());
+            stream.starting = Some(Starting { message: message.clone(), completions: HashMap::new() });
         }
         if stream.messages.len() >= 256 {
             stream.messages.pop_front();
@@ -290,17 +298,10 @@ impl CodexAdapter {
             return;
         }
         let Some(stream) = self.streams.get_mut(thread) else { return };
-        if stream.unknown_turn && !stream.closed.iter().any(|v| v.as_str() == id) {
+        if stream.active.is_none() && (stream.unknown_turn || stream.items.observed(id)) && !stream.closed.iter().any(|v| v.as_str() == id) {
             self.begin(now, thread, id, TurnOrigin::Unknown, out);
         }
         let Some(stream) = self.streams.get_mut(thread) else { return };
-        if stream.active.as_ref().map(NativeId::as_str) != Some(id) {
-            if !stream.closed.iter().any(|old| old.as_str() == id) {
-                stream.remember_end(id.into());
-            }
-            return;
-        }
-        let Some(turn) = stream.active.take() else { return };
         let outcome = match string(value, "status") {
             Some("completed") => TurnOutcome::Completed,
             Some("interrupted") => TurnOutcome::Interrupted,
@@ -310,8 +311,23 @@ impl CodexAdapter {
             }
             _ => TurnOutcome::Unknown,
         };
-        stream.remember_end(turn.clone());
+        if stream.active.as_ref().map(NativeId::as_str) != Some(id) {
+            if !stream.closed.iter().any(|old| old.as_str() == id) {
+                let turn = NativeId::from(id);
+                if let Some(start) = stream.starting.as_mut().filter(|_| stream.active.is_none()) {
+                    let outcome = match outcome {
+                        TurnOutcome::Failed { message } => TurnOutcome::Failed { message: items::capped(&message, 4096) },
+                        other => other,
+                    };
+                    start.completions.insert(turn.0.clone(), outcome);
+                }
+                stream.remember_end(turn);
+            }
+            return;
+        }
+        let Some(turn) = stream.active.take() else { return };
         stream.background(now, &turn, out);
+        stream.remember_end(turn.clone());
         self.approvals.end(thread, &turn, out);
         stream.agent_ended(now, &outcome, out);
         stream.route.emit(out, AgentEvent::TurnEnded { turn, outcome });
@@ -402,6 +418,10 @@ impl CodexAdapter {
         };
         let route = stream.route.clone();
         let turn = string(&params, "turnId").unwrap_or_default();
+        if matches!(method, "item/started" | "item/fileChange/patchUpdated" | "turn/plan/updated") && stream.closed.iter().any(|old| old.as_str() == turn) {
+            self.diagnostics.dropped += 1;
+            return;
+        }
         match method {
             "thread/started" if parent.is_some() => self.child_started(now, thread, thread_data, out),
             "thread/started" => {}

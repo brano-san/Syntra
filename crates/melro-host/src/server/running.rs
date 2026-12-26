@@ -64,7 +64,7 @@ impl Running {
             let cleanup = match supervise(process, launch, &out, worker, rx, kill) {
                 Ok(cleanup) => cleanup,
                 Err(error) => {
-                    let _ = out.control.send(FromHost::SpawnFailed { process, error });
+                    let _ = out.notify(FromHost::SpawnFailed { process, error });
                     Cleanup::Complete
                 }
             };
@@ -106,7 +106,7 @@ impl Running {
     }
 }
 
-fn pump(process: ProcessId, mut input: impl Write, shared: &Shared, wake: Receiver<()>, tx: &Sender<FromHost>) {
+fn pump(process: ProcessId, mut input: impl Write, shared: &Shared, wake: Receiver<()>, out: &Outbox) {
     let mut written = 0;
     'outer: loop {
         let (bytes, closed) = {
@@ -123,7 +123,7 @@ fn pump(process: ProcessId, mut input: impl Write, shared: &Shared, wake: Receiv
                 Ok(n) => {
                     written += n as u64;
                     shared.state().outstanding -= n;
-                    if tx.send(FromHost::StdinCredit { process, bytes: n as u32 }).is_err() {
+                    if out.notify(FromHost::StdinCredit { process, bytes: n as u32 }).is_err() {
                         break 'outer;
                     }
                     part = &part[n..];
@@ -139,7 +139,7 @@ fn pump(process: ProcessId, mut input: impl Write, shared: &Shared, wake: Receiv
     }
     drop(input);
     shared.state().closed = true;
-    let _ = tx.send(FromHost::StdinClosed { process, written });
+    let _ = out.notify(FromHost::StdinClosed { process, written });
 }
 
 fn read_pipe(mut stream: impl Read, process: ProcessId, pipe: Pipe, window: &Window, tx: &Sender<FromHost>, abort: &Receiver<()>) -> bool {
@@ -188,7 +188,7 @@ fn supervise(process: ProcessId, mut launch: Launch, out: &Outbox, shared: Arc<S
             let _ = done.send(success);
         })?;
     }
-    let control = out.control.clone();
+    let control = out.clone();
     let writer = shared.clone();
     thread::Builder::new().name("host-input".into()).spawn(move || {
         if started.recv().is_err() {
@@ -197,7 +197,7 @@ fn supervise(process: ProcessId, mut launch: Launch, out: &Outbox, shared: Arc<S
         pump(process, stdin, &writer, wake, &control);
         let _ = done.send(true);
     })?;
-    if out.control.send(FromHost::Spawned { process, os_pid: tree.pid, executable, cwd: launch.cwd }).is_err() {
+    if out.notify(FromHost::Spawned { process, os_pid: tree.pid, executable, cwd: launch.cwd }).is_err() {
         return Err(HostError::cancelled());
     }
     for _ in 0..3 {
@@ -241,6 +241,6 @@ fn supervise(process: ProcessId, mut launch: Launch, out: &Outbox, shared: Arc<S
         }
     }
     drop(abort);
-    let _ = out.control.send(FromHost::Exited { process, code: exit.code, signal: exit.signal, truncated, cleanup: exit.cleanup });
+    let _ = out.notify(FromHost::Exited { process, code: exit.code, signal: exit.signal, truncated, cleanup: exit.cleanup });
     Ok(exit.cleanup)
 }

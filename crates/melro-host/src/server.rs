@@ -2,7 +2,7 @@ use crate::frame::{self, FrameError};
 use crate::proto::*;
 use crate::{requests, resolve};
 use crossbeam_channel::{bounded, never, select, select_biased, Receiver, Sender};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -12,6 +12,10 @@ use running::Running;
 pub use crate::resolve::facts;
 #[cfg(unix)]
 pub use crate::process::reap;
+
+const CLEANUP_TIME: Duration = Duration::from_millis(900);
+const FLUSH_TIME: Duration = Duration::from_millis(50);
+const MAX_DEFERRED_REPLIES: usize = 132;
 
 pub fn serve(mut input: impl Read + Send + 'static, mut output: impl Write + Send + 'static) -> Result<(), FrameError> {
     frame::handshake_server(&mut input, &mut output)?;
@@ -35,7 +39,7 @@ pub fn serve(mut input: impl Read + Send + 'static, mut output: impl Write + Sen
         }
     })?;
     let mut buf = Vec::new();
-    dispatch(rx, move |msg| frame::write_frame(&mut output, &msg, &mut buf))?;
+    dispatch(rx, move |msg, _| frame::write_frame(&mut output, &msg, &mut buf))?;
     if let Ok(e) = failed.try_recv() {
         return Err(e);
     }
@@ -43,32 +47,55 @@ pub fn serve(mut input: impl Read + Send + 'static, mut output: impl Write + Sen
 }
 
 pub fn serve_channels(input: Receiver<ToHost>, output: Sender<FromHost>) -> Result<(), FrameError> {
-    dispatch(input, move |msg| output.send(msg).map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe).into()))
+    dispatch(input, move |msg, abort| send_interruptible(&output, msg, abort))
+}
+
+fn send_interruptible(output: &Sender<FromHost>, msg: FromHost, abort: &Receiver<()>) -> Result<(), FrameError> {
+    select_biased! {
+        recv(abort) -> _ => Err(io::Error::from(io::ErrorKind::TimedOut).into()),
+        send(output, msg) -> result => result.map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe).into()),
+    }
 }
 
 #[derive(Clone)]
 struct Outbox {
     control: Sender<FromHost>,
     bulk: Sender<FromHost>,
+    abort: Receiver<()>,
 }
 
-fn dispatch(input: Receiver<ToHost>, mut send: impl FnMut(FromHost) -> Result<(), FrameError> + Send + 'static) -> Result<(), FrameError> {
+impl Outbox {
+    fn notify(&self, msg: FromHost) -> Result<(), FrameError> {
+        send_interruptible(&self.control, msg, &self.abort)
+    }
+}
+
+enum Disconnect {
+    Input,
+    Writer,
+    Overflow,
+}
+
+fn dispatch(input: Receiver<ToHost>, mut send: impl FnMut(FromHost, &Receiver<()>) -> Result<(), FrameError> + Send + 'static) -> Result<(), FrameError> {
     let mut pool = requests::Pool::new()?;
     let (control, high) = bounded(128);
     let (bulk, low) = bounded(0);
-    let out = Outbox { control, bulk };
+    let (cancel, abort) = bounded(0);
+    let out = Outbox { control, bulk, abort: abort.clone() };
     let (closed, loss) = bounded::<()>(0);
+    let mut cancel = Some(cancel);
     let writer = thread::Builder::new().name("host-writer".into()).spawn(move || {
         let _closed = closed;
-        send(FromHost::Welcome { facts: resolve::facts() })?;
+        send(FromHost::Welcome { facts: resolve::facts() }, &abort)?;
         loop {
             let msg = select_biased! {
-                recv(high)->v=>v,
-                recv(low)->v=>v,
+                recv(abort) -> _ => break,
+                recv(high) -> v => v,
+                recv(low) -> v => v,
             };
             let Ok(msg) = msg else { break };
             let drained = matches!(msg, FromHost::Drained { .. });
-            send(msg)?;
+            send(msg, &abort)?;
             if drained {
                 break;
             }
@@ -78,70 +105,152 @@ fn dispatch(input: Receiver<ToHost>, mut send: impl FnMut(FromHost) -> Result<()
     let (done, completed) = bounded(64);
     let mut running = HashMap::<ProcessId, Running>::new();
     let mut cleanup = Cleanup::Complete;
-    let mut shutdown = None;
-    let mut lost = false;
+    let mut shutdown: Option<Instant> = None;
+    let mut lost = None;
     let mut timeout = never();
+    let mut pending = VecDeque::new();
     let mut input = input;
     let mut loss = loss;
     loop {
-        if shutdown.is_some() && running.is_empty() && pool.idle() {
-            if !lost {
-                let _ = out.control.send(FromHost::Drained { cleanup });
-            }
+        if shutdown.is_some() && running.is_empty() && pool.idle() && pending.is_empty() {
             break;
         }
         let mut end = None;
-        select! {
-            recv(input)->msg=>match msg{
-                Ok(ToHost::Spawn{process,launch})=>{
-                    if running.len()>=64 || running.contains_key(&process){
-                        let error=HostError::new(HostErrorKind::TooLarge,"process limit or duplicate id");
-                        let _=out.control.send(FromHost::SpawnFailed{process,error});
-                    }else{
-                        match Running::start(process,launch,out.clone(),done.clone()){
-                            Ok(child)=>{running.insert(process,child);}
-                            Err(e)=>{let _=out.control.send(FromHost::SpawnFailed{process,error:e.into()});}
+        let mut reply = None;
+        let command = if let Some(msg) = pending.pop_front() {
+            select_biased! {
+                recv(timeout) -> _ => return Err(io::Error::from(io::ErrorKind::TimedOut).into()),
+                send(out.control, msg) -> result => {
+                    if result.is_err() {
+                        lost = Some(Disconnect::Writer);
+                        end = Some(Instant::now());
+                    }
+                    None
+                },
+                recv(input) -> command => {
+                    pending.push_front(msg);
+                    Some(command)
+                }
+            }
+        } else {
+            select! {
+                recv(input) -> command => Some(command),
+                recv(loss) -> _ => {
+                    lost = Some(Disconnect::Writer);
+                    end = Some(Instant::now());
+                    None
+                },
+                recv(completed) -> result => {
+                    if let Ok((id, state)) = result {
+                        running.remove(&id);
+                        cleanup = combine(cleanup, state);
+                    }
+                    None
+                },
+                recv(pool.results) -> result => {
+                    if let Ok((id, result)) = result {
+                        pool.complete(id);
+                        if lost.is_none() {
+                            reply = Some(FromHost::Reply { id, result });
+                        }
+                    }
+                    None
+                },
+                recv(timeout) -> _ => {
+                    cleanup = Cleanup::Unknown;
+                    break
+                }
+            }
+        };
+        if let Some(msg) = command {
+            match msg {
+                Ok(ToHost::Spawn { process, launch }) => {
+                    if running.len() >= 64 || running.contains_key(&process) {
+                        let error = HostError::new(HostErrorKind::TooLarge, "process limit or duplicate id");
+                        reply = Some(FromHost::SpawnFailed { process, error });
+                    } else {
+                        match Running::start(process, launch, out.clone(), done.clone()) {
+                            Ok(child) => {
+                                running.insert(process, child);
+                            }
+                            Err(e) => reply = Some(FromHost::SpawnFailed { process, error: e.into() }),
                         }
                     }
                 }
-                Ok(ToHost::Stdin{process,bytes})=>if let Some(child)=running.get(&process){child.input(bytes.0)},
-                Ok(ToHost::CloseStdin{process})=>if let Some(child)=running.get(&process){child.close()},
-                Ok(ToHost::Kill{process,grace_ms})=>if let Some(child)=running.get(&process){child.stop(deadline(grace_ms))},
-                Ok(ToHost::Credit{process,pipe,bytes})=>if let Some(child)=running.get(&process){child.credit(pipe,bytes)},
-                Ok(ToHost::Ping{nonce})=>{let _=out.control.send(FromHost::Pong{nonce});}
-                Ok(ToHost::Request{id,request})=>if let Err(error)=pool.submit(id,request){let _=out.control.send(FromHost::Reply{id,result:Err(error)});},
-                Ok(ToHost::Cancel{id})=>pool.cancel(id),
-                Ok(ToHost::Upload{id,offset,bytes})=>pool.upload(id,offset,bytes),
-                Ok(ToHost::Goodbye{grace_ms})=>end=Some(deadline(grace_ms.saturating_sub(950))),
-                Err(_)=>{lost=true;end=Some(Instant::now());}
-            },
-            recv(loss)->_=>{lost=true;loss=never();end=Some(Instant::now());},
-            recv(completed)->result=>if let Ok((id,state))=result{
-                running.remove(&id);
-                cleanup=combine(cleanup,state);
-            },
-            recv(pool.results)->result=>if let Ok((id,result))=result{
-                pool.complete(id);
-                if !lost{let _=out.control.send(FromHost::Reply{id,result});}
-            },
-            recv(timeout)->_=>{
-                if !lost{let _=out.control.send(FromHost::Drained{cleanup:Cleanup::Unknown});}
-                break
+                Ok(ToHost::Stdin { process, bytes }) => {
+                    if let Some(child) = running.get(&process) {
+                        child.input(bytes.0)
+                    }
+                }
+                Ok(ToHost::CloseStdin { process }) => {
+                    if let Some(child) = running.get(&process) {
+                        child.close()
+                    }
+                }
+                Ok(ToHost::Kill { process, grace_ms }) => {
+                    if let Some(child) = running.get(&process) {
+                        child.stop(deadline(grace_ms))
+                    }
+                }
+                Ok(ToHost::Credit { process, pipe, bytes }) => {
+                    if let Some(child) = running.get(&process) {
+                        child.credit(pipe, bytes)
+                    }
+                }
+                Ok(ToHost::Ping { nonce }) => reply = Some(FromHost::Pong { nonce }),
+                Ok(ToHost::Request { id, request }) => {
+                    if let Err(error) = pool.submit(id, request) {
+                        reply = Some(FromHost::Reply { id, result: Err(error) });
+                    }
+                }
+                Ok(ToHost::Cancel { id }) => pool.cancel(id),
+                Ok(ToHost::Upload { id, offset, bytes }) => pool.upload(id, offset, bytes),
+                Ok(ToHost::Goodbye { grace_ms }) => {
+                    let grace = Duration::from_millis(u64::from(grace_ms.min(2000)));
+                    end = Some(Instant::now() + grace.saturating_sub(CLEANUP_TIME + FLUSH_TIME));
+                }
+                Err(_) => {
+                    lost = Some(Disconnect::Input);
+                    end = Some(Instant::now());
+                }
+            }
+        }
+        if let Some(msg) = reply {
+            if pending.len() < MAX_DEFERRED_REPLIES {
+                pending.push_back(msg);
+            } else {
+                lost = Some(Disconnect::Overflow);
+                end = Some(Instant::now());
             }
         }
         if let Some(end) = end {
             input = never();
+            if lost.is_some() {
+                pending.clear();
+                cancel.take();
+                loss = never();
+            }
             pool.stop();
             for child in running.values() {
                 child.stop(end)
             }
-            shutdown = Some(end);
-            timeout = crossbeam_channel::at(end + Duration::from_millis(900));
+            let finish = end + CLEANUP_TIME + FLUSH_TIME;
+            let limit = shutdown.map_or(finish, |previous| previous.min(finish));
+            shutdown = Some(limit);
+            timeout = crossbeam_channel::at(limit - FLUSH_TIME);
         }
     }
-    drop(out);
-    if lost {
-        return Ok(());
+    match lost {
+        Some(Disconnect::Overflow) => return Err(io::Error::new(io::ErrorKind::WouldBlock, "host control queue full").into()),
+        Some(Disconnect::Input) => return Ok(()),
+        Some(Disconnect::Writer) => {}
+        None => {
+            let deadline = shutdown.unwrap_or_else(Instant::now);
+            let _ = out.control.send_deadline(FromHost::Drained { cleanup }, deadline);
+            if loss.recv_deadline(deadline).is_err_and(|e| e.is_timeout()) {
+                return Err(io::Error::from(io::ErrorKind::TimedOut).into());
+            }
+        }
     }
     writer.join().map_err(|_| io::Error::other("writer stopped"))?
 }

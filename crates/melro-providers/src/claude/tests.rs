@@ -984,3 +984,101 @@ fn commands_come_only_from_the_provider_and_only_for_the_main_chat() {
     let out = input(&mut a, json!({"type":"assistant","slash_commands":["bad"],"message":{"id":"m","content":[]}}));
     assert!(listed(&out).is_empty());
 }
+
+#[test]
+fn reused_tool_ids_do_not_replace_the_previous_turn() {
+    let mut a = initialized();
+    let mut state = SessionState::new(SESSION, Default::default());
+    state.connecting(CONNECTION);
+    for command in ["first", "second"] {
+        for line in [assistant("m", json!([tool("op", "Bash", json!({"command":command}))])), result("op", json!(command), Value::Null), json!({"type":"result","subtype":"success"})] {
+            for event in input(&mut a, line).events {
+                assert!(state.apply(SessionEvent { session: SESSION, connection: CONNECTION, at_ms: 2, scope: event.scope, event: event.event }));
+            }
+        }
+    }
+    let records: Vec<_> = state
+        .transcript()
+        .live()
+        .filter_map(|block| match &block.body {
+            Body::Work(group) => Some(group.operations.iter()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert_eq!(records.len(), 2);
+    assert_ne!(records[0].key, records[1].key);
+    for (record, name) in records.iter().zip(["first", "second"]) {
+        assert_eq!(record.operation.title, name);
+        assert_eq!(record.output.text, name);
+    }
+}
+
+#[test]
+fn reused_tool_approval_before_snapshot_belongs_to_the_new_turn() {
+    let mut a = initialized();
+    let old = input(&mut a, assistant("m", json!([tool("op", "Bash", json!({"command":"date"}))])));
+    let AgentEvent::OperationStarted { key: first, .. } = &old.events.last().unwrap().event else { panic!() };
+    input(&mut a, json!({"type":"result","subtype":"success"}));
+    let stale = input(&mut a, ask(json!("old"), "Bash", json!({"command":"date"})));
+    assert!(stale.events.is_empty());
+    assert_eq!(parsed(&stale.lines[0])["response"]["subtype"], "error");
+    let next = input(&mut a, json!({"type":"system","subtype":"init"}));
+    let AgentEvent::TurnStarted { turn, .. } = &next.events.last().unwrap().event else { panic!() };
+    let question = input(&mut a, ask(json!("new"), "Bash", json!({"command":"pwd"})));
+    assert!(question.lines.is_empty());
+    let approval = prompt(&question);
+    let reply = cmd(&mut a, answer(approval, ApprovalChoice::Deny));
+    assert_eq!(reply.lines[0].only_during.as_ref(), Some(turn));
+    assert_eq!(parsed(&reply.lines[0])["response"]["request_id"], "new");
+    let start = input(&mut a, assistant("n", json!([tool("op", "Bash", json!({"command":"pwd"}))])));
+    let AgentEvent::OperationStarted { key, .. } = &start.events[0].event else { panic!() };
+    assert_ne!(key, first);
+    assert_eq!(approval.operation.as_ref(), Some(key));
+    let end = input(&mut a, result("op", json!("denied"), Value::Null));
+    assert!(matches!(&end.events[0].event, AgentEvent::OperationFinished { key: finished, result } if finished == key && result.status == OperationStatus::Denied));
+}
+
+#[test]
+fn duplicate_between_turns_cannot_complete_a_future_tool_with_the_same_id() {
+    let mut a = initialized();
+    let mut state = SessionState::new(SESSION, Default::default());
+    state.connecting(CONNECTION);
+    for line in [
+        assistant("m", json!([tool("op", "Bash", json!({"command":"date"}))])),
+        result("op", json!("old"), Value::Null),
+        json!({"type":"result","subtype":"success"}),
+        result("op", json!("old"), Value::Null),
+        assistant("n", json!([tool("op", "Bash", json!({"command":"pwd"}))])),
+        result("op", json!("new"), Value::Null),
+    ] {
+        for routed in input(&mut a, line).events {
+            assert!(state.apply(SessionEvent { session: SESSION, connection: CONNECTION, at_ms: 2, scope: routed.scope, event: routed.event }));
+        }
+    }
+    let Body::Work(group) = &state.transcript().live().last().unwrap().body else { panic!() };
+    let latest = group.operations.last().unwrap();
+    assert_eq!(latest.operation.title, "pwd");
+    assert_eq!(latest.output.text, "new");
+}
+
+#[test]
+fn early_tool_result_and_reuse_after_a_missing_result() {
+    let mut a = initialized();
+    let first = input(&mut a, assistant("m", json!([tool("op", "Bash", json!({"command":"date"}))])));
+    input(&mut a, json!({"type":"result","subtype":"success"}));
+    let second = input(&mut a, assistant("m", json!([tool("op", "Bash", json!({"command":"pwd"}))])));
+    let keys: Vec<_> = [first, second]
+        .into_iter()
+        .flat_map(|out| out.events)
+        .filter_map(|r| match r.event {
+            AgentEvent::OperationStarted { key, .. } => Some(key),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(keys.len(), 2);
+    assert_ne!(keys[0], keys[1]);
+    let early = input(&mut a, result("another", json!("ok"), Value::Null));
+    let start = input(&mut a, assistant("n", json!([tool("another", "Bash", json!({"command":"date"}))])));
+    assert!(matches!((&early.events[0].event, &start.events[0].event), (AgentEvent::OperationFinished {key: a, ..},AgentEvent::OperationStarted {key: b,..}) if a == b));
+}

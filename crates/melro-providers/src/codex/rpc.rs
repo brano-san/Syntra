@@ -152,7 +152,8 @@ impl CodexAdapter {
 
     fn malformed(&mut self, out: &mut Outbox) {
         self.diagnostics.malformed += 1;
-        if self.diagnostics.malformed == 1 {
+        if !self.warned_invalid_response {
+            self.warned_invalid_response = true;
             self.broadcast(notice(Severity::Warning, phrase!("Invalid Codex response", "Повреждён ответ Codex")), out);
         }
     }
@@ -274,12 +275,16 @@ impl CodexAdapter {
                     self.disconnect(session, DisconnectReason::ProtocolError, "turn/start".into(), out);
                     return;
                 };
-                if let Some(stream) = self.streams.get_mut(&thread.0) {
-                    stream.settings = settings.clone();
-                    stream.starting = None;
-                }
+                let Some(stream) = self.streams.get_mut(&thread.0) else { return };
+                stream.settings = settings.clone();
+                let completed = stream.starting.take().filter(|s| s.message == message && stream.active.is_none()).and_then(|mut s| s.completions.remove(turn));
                 out.emit(session, Scope::Foreground, AgentEvent::SettingsApplied(settings));
-                if self.streams.get(&thread.0).is_some_and(|s| s.active.is_some() || s.closed.iter().any(|id| id.as_str() == turn)) {
+                if let Some(outcome) = completed {
+                    let turn = NativeId::from(turn);
+                    stream.route.emit(out, AgentEvent::TurnStarted { turn: turn.clone(), origin: TurnOrigin::User { message } });
+                    stream.route.emit(out, AgentEvent::TurnEnded { turn, outcome });
+                    self.list_terminals(thread.as_str(), out);
+                } else if stream.active.is_some() || stream.closed.iter().any(|id| id.as_str() == turn) {
                     out.emit(session, Scope::Foreground, AgentEvent::MessageAccepted { key: message });
                 } else {
                     self.begin(now, thread.as_str(), turn, TurnOrigin::User { message }, out);
@@ -321,7 +326,7 @@ impl CodexAdapter {
             }
             Pending::Start(s, message, _) | Pending::Steer(s, message, _) => {
                 if let Some(stream) = self.sessions.get(&s).and_then(|s| s.thread.as_ref()).and_then(|id| self.streams.get_mut(&id.0)) {
-                    if stream.starting.as_ref() == Some(&message) {
+                    if stream.starting.as_ref().is_some_and(|start| start.message == message) {
                         stream.starting = None;
                     }
                     stream.messages.retain(|m| m != &message);

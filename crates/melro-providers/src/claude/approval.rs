@@ -216,18 +216,30 @@ impl ClaudeAdapter {
             self.request_error(rpc, out);
             return;
         }
-        let operation = request["tool_use_id"].as_str().map(|id| operation_key(self.connection, id));
-        let call = operation.as_ref().and_then(|op| self.calls.get(op));
-        if call.is_some_and(|c| c.ended) {
-            out.write_urgent(self.session, None, encode(json!({"type":"control_response","response":{"request_id":rpc,"subtype":"error","error":"Turn ended"}})));
-            return;
-        }
+        let raw = request["tool_use_id"].as_str().filter(|id| !id.is_empty());
+        let previous = raw.and_then(|id| self.workers.bound(id));
+        let call = previous.and_then(|op| self.calls.get(op)).filter(|call| !call.ended);
         let scope = match call {
             Some(c) => c.scope.clone(),
             None if scope == Scope::Foreground => self.workers.scope(self.connection, request["parent_tool_use_id"].as_str(), request["agent_id"].as_str()),
             None => scope,
         };
+        if previous.is_some() && self.turn(&scope).is_none() && !(scope == Scope::Foreground && self.sent.is_some()) {
+            out.write_urgent(self.session, None, encode(json!({"type":"control_response","response":{"request_id":rpc,"subtype":"error","error":"Turn ended"}})));
+            return;
+        }
         self.begin(&scope, out);
+        let operation = match raw {
+            Some(id) => {
+                let Some(key) = self.requested_tool(&scope, id, name) else {
+                    self.request_error(rpc, out);
+                    self.overflow(out);
+                    return;
+                };
+                Some(key)
+            }
+            None => None,
+        };
         self.approvals.serial += 1;
         let id = ApprovalId { connection: self.connection, serial: self.approvals.serial };
         let input = request["input"].take();
