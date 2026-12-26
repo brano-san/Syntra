@@ -36,6 +36,8 @@ serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["raw_value"] }
 smallvec = "1.15"
 unicode-segmentation = "1.12"
+unicode-bidi = "0.3"
+unicode-linebreak = "0.1"
 windows = "0.101"
 windows-core = "0.101"
 
