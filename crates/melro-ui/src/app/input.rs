@@ -92,7 +92,7 @@ impl App {
             self.insert(f, &text, false)
         }
     }
-    fn field(&self) -> Option<Field> {
+    pub(super) fn field(&self) -> Option<Field> {
         if let Some(p) = &self.popup {
             return p.editable().then_some(Field::Dialog(p.field));
         }
@@ -134,10 +134,13 @@ impl App {
             } else {
                 e.insert(text, typing)
             }
-            self.edited(f)
+            self.edited(f, text.len())
         }
     }
-    fn edited(&mut self, f: Field) {
+    fn edited(&mut self, f: Field, inserted: usize) {
+        if let Field::Composer(id) = f {
+            self.suggest(id, inserted);
+        }
         if let Field::Dialog(id) = f {
             if let Some(p) = self.popup.as_mut().filter(|p| p.field == id) {
                 self.found.clear();
@@ -185,7 +188,7 @@ impl App {
                     return;
                 }
             }
-            self.edited(f)
+            self.edited(f, 0)
         }
     }
     fn cycle(&mut self, back: bool, regions: bool) {
@@ -228,6 +231,9 @@ impl App {
     }
     fn key(&mut self, k: Key, m: Mods, repeat: bool, cx: &mut dyn WindowCx) {
         use Key::*;
+        if self.suggestion_key(k, m, repeat, cx) {
+            return;
+        }
         let k = match k {
             Char(c) => Char(c.to_ascii_lowercase()),
             _ => k,
@@ -514,6 +520,9 @@ impl App {
             self.run(Action::Back(button == MouseButton::Back), Rect::default(), cx);
             return;
         }
+        if !matches!(self.surface.at(x, y), Some((Action::Complete(..), ..))) {
+            self.suggestions = None;
+        }
         if self.overlay && self.popup.is_none() && y >= 36. * self.scale && x > self.settings.sidebar_width * self.scale + 4. * self.scale {
             self.settings.sidebar_open = false;
             self.overlay = false;
@@ -686,7 +695,9 @@ impl App {
             }
             Event::Wheel { x, y, dx, dy, precise, .. } => {
                 let by = -(if dy != 0. { dy } else { dx }) * if precise { 1. } else { 34. * self.scale };
-                if let Some(p) = &mut self.popup {
+                if self.suggestion_wheel(x, y, by) {
+                    cx.request_frame();
+                } else if let Some(p) = &mut self.popup {
                     p.scroll = (p.scroll + by).max(0.)
                 } else if self.on_side(x, y) {
                     self.side_scroll = (self.side_scroll + by).clamp(0., self.side_max)
@@ -707,6 +718,7 @@ impl App {
             Event::CaptureLost | Event::Focus(false) => {
                 self.cancel(cx);
                 if matches!(e, Event::Focus(false)) {
+                    self.suggestions = None;
                     self.popup = None;
                     self.save_due(Instant::now(), true);
                 }
@@ -776,6 +788,11 @@ impl App {
                             }
                         }
                         _ => {
+                            if let Action::Complete(id, row) = a {
+                                self.select_suggestion(id, row);
+                                cx.request_frame();
+                                return;
+                            }
                             self.focus = r;
                             self.focused = Some(a.clone());
                             if let Action::Field(f) = a {
@@ -806,6 +823,7 @@ impl App {
             Event::Resized { .. } | Event::ScaleChanged(_) => self.popup = None,
             _ => {}
         }
+        self.validate_suggestions();
         if self.closing {
             cx.minimize()
         }

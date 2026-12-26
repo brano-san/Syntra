@@ -27,6 +27,7 @@ impl Cancellation {
 enum Key {
     Copy,
     History,
+    FileSuggestions(u64),
     Find(SessionId),
     Icon(ProjectId),
     Image(u64),
@@ -39,6 +40,7 @@ impl Key {
         match effect {
             Effect::CopyRange { .. } => Key::Copy,
             Effect::SearchHistory { .. } => Key::History,
+            Effect::FileSuggestions { request, .. } => Key::FileSuggestions(*request),
             Effect::FindInSession { session, .. } => Key::Find(*session),
             Effect::DecodeImage { key, .. } => Key::Image(*key),
             Effect::SetProjectIcon { project, .. } => Key::Icon(*project),
@@ -152,6 +154,10 @@ impl Pool {
 impl Engine {
     fn work_failed(&mut self, key: Key, error: Error) {
         match key {
+            Key::FileSuggestions(request) => {
+                self.emit(Update::FileSuggestions { request, paths: None, truncated: false });
+                return;
+            }
             Key::Attach(session) => self.emit(Update::Attached { session, attachments: Vec::new() }),
             Key::Preview(key) => self.emit(Update::Preview { key, text: "".into(), truncated: false }),
             Key::Image(key) => self.emit(Update::Image { key, image: Err(error.to_string()) }),
@@ -164,6 +170,14 @@ impl Engine {
         if self.closing.is_some() {
             return;
         }
+        if matches!(effect, Effect::FileSuggestions { refresh: true, .. }) {
+            self.pool.deferred.retain(|(_, waiting, _)| !matches!(waiting, Effect::FileSuggestions { .. }));
+            for (key, cancel, _) in self.pool.pending.values() {
+                if matches!(key, Key::FileSuggestions(_)) {
+                    cancel.cancel();
+                }
+            }
+        }
         if matches!(&effect,Effect::AttachFiles{paths,..} if paths.len()>64) {
             self.work_failed(key, Error::TooLarge);
             return;
@@ -173,6 +187,7 @@ impl Engine {
             _ => None,
         };
         let needs_host = match &effect {
+            Effect::FileSuggestions { root, .. } => Some(&root.target),
             Effect::StorePastedImage { .. } | Effect::AttachFiles { .. } => root.as_ref().map(|root| &root.target),
             Effect::OpenResource { target, .. } | Effect::ResolveLink { target, .. } => Some(target),
             Effect::DecodeImage { target, source: ImageSource::Path(_), .. } => Some(target),
@@ -235,7 +250,7 @@ impl Engine {
                     self.emit(update);
                 }
             }
-            Err(Error::Cancelled) => {}
+            Err(Error::Cancelled) if !matches!(key, Key::FileSuggestions(_)) => {}
             Err(e) => self.work_failed(key, e),
         }
     }
@@ -424,6 +439,7 @@ impl Job {
                 Update::Copied { request, text: text.into() }
             }
             Effect::ResolveLink { request, target, base, link } => Update::Link { request, link: resolve(port, &target, base, link, c)? },
+            Effect::FileSuggestions { request, root, query, refresh } => files::suggest(request, root, query, refresh, |target, search| port.request(target, search, c))?,
             Effect::OpenUrl { url: link } => {
                 if !url(&link) {
                     return Err(Error::InvalidData);

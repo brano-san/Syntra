@@ -10,6 +10,7 @@ impl Chat {
             revision: s.revision,
             blocks: s.blocks,
             status: SessionStatus::default(),
+            commands: None,
             workers: s.workers,
             editor: Editor::from_draft(s.draft),
             scope,
@@ -188,6 +189,7 @@ impl App {
     fn apply(&mut self, u: Update) {
         self.refresh_docs |= !matches!(&u, Update::Quota(_) | Update::Setup { .. } | Update::Host { .. } | Update::SessionHits { .. } | Update::HistoryHits { .. });
         match u {
+            Update::FileSuggestions { request, paths, truncated } => self.file_results(request, paths, truncated),
             Update::Loaded(s) => {
                 self.settings = s.settings;
                 self.settings.sidebar_width = if self.settings.sidebar_width.is_finite() { self.settings.sidebar_width.clamp(220., 420.) } else { Settings::default().sidebar_width };
@@ -217,6 +219,11 @@ impl App {
                     } else {
                         c.publish(b)
                     }
+                }
+            }
+            Update::ProviderCommands { session, connection, names } => {
+                if let Some(chat) = self.chats.get_mut(&session) {
+                    chat.commands = Some((connection, names));
                 }
             }
             Update::SessionMeta(meta) => {
@@ -542,7 +549,9 @@ impl App {
 }
 fn weight(u: &Update) -> usize {
     match u {
+        Update::FileSuggestions { paths: Some(paths), .. } => paths.iter().map(|p| p.capacity() + 24).sum(),
         Update::Session(b) => b.weight(),
+        Update::ProviderCommands { names, .. } => names.iter().map(|name| name.capacity() + 24).sum(),
         Update::Blocks { blocks, .. } => blocks.iter().map(|b| b.weight()).sum(),
         Update::Image { image: Ok(i), .. } => i.rgba.len(),
         Update::Index { metas, .. } => metas.len() * 12,

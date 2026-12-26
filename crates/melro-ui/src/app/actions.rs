@@ -1,6 +1,7 @@
 use super::*;
 impl App {
     pub(super) fn changed_layout(&mut self, old: Option<TabId>) {
+        self.suggestions = None;
         self.switch_tabs(old.and_then(|tab| self.session(tab)));
         self.past.retain(|t| self.layout.tab(*t).is_ok());
         self.future.retain(|t| self.layout.tab(*t).is_ok());
@@ -332,6 +333,7 @@ impl App {
             self.popup = None
         }
         match a {
+            A::Complete(id, row) => self.complete(id, row, cx),
             A::Window(HitArea::Minimize) => cx.minimize(),
             A::Window(HitArea::Maximize) => cx.toggle_maximize(),
             A::Window(HitArea::Close) => self.shutdown(),

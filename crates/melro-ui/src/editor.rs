@@ -117,6 +117,9 @@ impl Editor {
         let run = if typing && self.selection().is_empty() && !text.contains('\n') { Run::Typing } else { Run::Break };
         self.replace(self.selection(), text, run)
     }
+    pub fn complete(&mut self, start: usize, text: &str) {
+        self.replace(start..self.draft.cursor, text, Run::Break)
+    }
     fn replace(&mut self, r: Range<usize>, s: &str, run: Run) {
         if r.is_empty() && s.is_empty() {
             return;

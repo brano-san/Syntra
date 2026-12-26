@@ -140,7 +140,8 @@ impl App {
             self.tabs(&mut ui, id, r);
             self.surface.parent = id.0;
             if let Some(s) = self.layout.pane(id).ok().and_then(|p| p.active).and_then(|t| self.session(t)) {
-                self.body(&mut ui, s, Rect::new(r.x, r.y + 34. * k, r.w, (r.h - 34. * k).max(0.)), info.focused && id == self.layout.focused(), &mut ime)
+                self.body(&mut ui, s, Rect::new(r.x, r.y + 34. * k, r.w, (r.h - 34. * k).max(0.)), info.focused && id == self.layout.focused(), &mut ime);
+                self.draw_suggestions(&mut ui, s, r)
             }
             ui.gfx.dl.confine(first, r);
             self.surface.clip(None)
@@ -631,12 +632,13 @@ impl App {
         let lines = c.editor.draft.text.split('\n').take(50).map(|s| (s.chars().take(4096).count() as f32 * 7. * k * ui.text_scale / (w - 96. * k).max(1.)).ceil().max(1.)).sum::<f32>();
         let split = w < (if l.0 { 475. } else { 335. }) * k && (new || r.h >= 218. * k);
         let footer = if split { 60. } else { 34. } * k;
-        let spacious = new && r.h >= footer + chip + 140. * k;
+        let suggesting = self.suggestions.as_ref().is_some_and(|s| s.session == id);
+        let spacious = new && r.h >= footer + chip + (if suggesting { 185. } else { 140. }) * k;
         let min_height = (ui.line_height(Style::Prose) + 20. * k).max(44. * k) + chip;
         let height = if spacious { 112. * k + chip } else { (lines * ui.line_height(Style::Prose) + 20. * k + chip).clamp(min_height, (r.h * 0.4).max(min_height)) };
-        let top = if new { r.y + ((r.h - height) * 0.46).min(r.h - height - footer).max(0.) } else { r.bottom() - height - footer };
+        let top = if new { r.y + ((r.h - height) * 0.46).max(if suggesting { 70. * k } else { 0. }).min(r.h - height - footer).max(0.) } else { r.bottom() - height - footer };
         let input = Rect::new(x, top, w, height);
-        if new && top - r.y >= 44. * k {
+        if new && top - r.y >= 44. * k && !suggesting {
             let rect = Rect::new(x, (top - 62. * k).max(r.y), w, 44. * k);
             let scale = ui.text_scale;
             let natural = ui.measure(l.t(L::Greeting), Style::Greeting);

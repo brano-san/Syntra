@@ -93,6 +93,7 @@ pub enum Request {
     Search { root: String, query: String, limit: u32 },
     GitStatus { path: String, limit: u32 },
     GitDiff { path: String, file: Option<String>, limit: u32 },
+    FileSuggestions { root: String, query: String, refresh: bool },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -104,6 +105,7 @@ pub enum Reply {
     Entries { entries: Vec<DirEntry>, truncated: bool },
     GitStatus(GitStatus),
     Text { text: Arc<str>, truncated: bool },
+    FileSuggestions { paths: Vec<String>, truncated: bool },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

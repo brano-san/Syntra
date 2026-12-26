@@ -420,12 +420,7 @@ impl Engine {
                 self.emit(Update::Setup { target: p.scope.target.clone(), provider: p.scope.provider, setup });
                 self.remove(connection, reason, error.to_string());
             }
-            HostEvent::Line { connection, bytes } => {
-                let now = self.ms;
-                if self.processes.get(&connection).is_some_and(|p| p.executable.is_some()) {
-                    self.call(connection, |a, out| a.line(now, &bytes, out));
-                }
-            }
+            HostEvent::Line { connection, bytes } => self.provider_line(connection, &bytes),
             HostEvent::LineTooLong { connection } => self.stop(connection, DisconnectReason::ProtocolError, self.local(melro_core::phrase!("Provider line too long", "Слишком длинная строка провайдера"))),
             HostEvent::Written { connection, tag } => self.written(connection, tag),
             HostEvent::Exited { connection, code, signal, stderr_tail, truncated, cleanup } => {
