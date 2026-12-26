@@ -188,6 +188,10 @@ impl WindowCx for Cx<'_> {
     fn set_title(&mut self, title: &str) {
         self.state.window.set_title(title);
     }
+    fn hide(&mut self) {
+        self.state.window.set_visible(false);
+        self.state.visible = false;
+    }
     fn minimize(&mut self) {
         self.state.window.set_minimized(true);
         self.state.minimized = true;

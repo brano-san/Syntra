@@ -317,6 +317,8 @@ impl IRawElementProviderSimple_Impl for Element_Impl {
                 id if id == UIA_SelectionItemIsSelectedPropertyId => flag(n.selected.unwrap_or(false)),
                 id if id == UIA_ExpandCollapseExpandCollapseStatePropertyId && n.expanded.is_some() => int(expansion_state(n.expanded).0),
                 id if id == UIA_ToggleToggleStatePropertyId => int(toggle_state(n.selected.unwrap_or(false)).0),
+                id if id == UIA_PositionInSetPropertyId && n.position.is_some() => int(n.position.map_or(0, |p| p.index as i32 + 1)),
+                id if id == UIA_SizeOfSetPropertyId && n.position.is_some() => int(n.position.map_or(0, |p| p.size as i32)),
                 id if id == UIA_AutomationIdPropertyId && n.id != self.hub.root => text(&format!("{:x}", n.id)),
                 id if id == UIA_FrameworkIdPropertyId => text("Melro"),
                 _ => VARIANT::default(),

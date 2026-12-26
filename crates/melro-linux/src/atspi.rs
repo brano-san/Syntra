@@ -503,7 +503,10 @@ fn app_info(hub: &Hub, parent: &Ref) -> Info {
 fn node_info(v: View) -> Info {
     let (t, n) = (v.tree(), v.node());
     let index = if v.k == 0 { v.hub.windows.iter().position(|w| w.id == v.win.id) } else { v.win.children[v.win.parents[v.k]].iter().position(|&c| c == v.k) };
-    let attrs = vec![("toolkit".to_owned(), TOOLKIT.to_owned())];
+    let mut attrs = vec![("toolkit".to_owned(), TOOLKIT.to_owned())];
+    if let Some(position) = n.position {
+        attrs.extend([("posinset".to_owned(), (position.index + 1).to_string()), ("setsize".to_owned(), position.size.to_string())]);
+    }
     Info {
         name: n.name.clone(),
         description: n.help.clone().or_else(|| n.value.clone()).unwrap_or_default(),

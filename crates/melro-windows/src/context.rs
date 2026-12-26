@@ -114,6 +114,12 @@ impl WindowCx for Context<'_> {
             let _ = SetWindowTextW(self.0.hwnd, PCWSTR(wide(title).as_ptr()));
         }
     }
+    fn hide(&mut self) {
+        // SAFETY: The window belongs to this thread and stays alive through the call.
+        unsafe {
+            let _ = ShowWindow(self.0.hwnd, SW_HIDE);
+        }
+    }
     fn minimize(&mut self) {
         // SAFETY: The context borrows a live HWND on its owner thread.
         unsafe {

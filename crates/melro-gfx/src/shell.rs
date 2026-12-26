@@ -51,6 +51,7 @@ pub trait WindowCx {
     fn set_cursor(&mut self, cursor: CursorIcon);
     fn capture_pointer(&mut self, on: bool);
     fn set_title(&mut self, title: &str);
+    fn hide(&mut self);
     fn minimize(&mut self);
     fn toggle_maximize(&mut self);
     fn placement(&self) -> Option<Placement>;
