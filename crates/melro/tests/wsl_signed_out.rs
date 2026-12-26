@@ -25,13 +25,10 @@ fn real_programs_without_an_account_explain_the_next_step() {
     s.pair();
     s.say(0, "Reply with exactly one word: pong");
     s.say(1, "Reply with exactly one word: pong");
-    std::thread::sleep(std::time::Duration::from_secs(7));
-    s.settle();
+    s.wait("sign-in help for both WSL providers", |tree| ["claude auth login", "codex login"].iter().all(|command| tree.nodes.iter().any(|node| shows(node, command))));
     s.shot("signed-out");
-    println!("{}", describe(&s.tree()));
     s.click(Role::Button, "Settings");
     s.settle();
     s.shot("signed-out-settings");
-    println!("{}", describe(&s.tree()));
     s.close();
 }

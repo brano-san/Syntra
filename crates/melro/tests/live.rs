@@ -3,7 +3,7 @@ mod stage;
 
 use melro_gfx::a11y::Role;
 use melro_gfx::input::{Key, Mods};
-use stage::{Stage, describe, shows};
+use stage::{Stage, has};
 
 fn say(stage: &mut Stage, text: &str) {
     stage.click(Role::Edit, "");
@@ -29,10 +29,9 @@ fn both_real_providers_answer() {
             stage.select(0, "Codex");
         }
         say(&mut stage, "Reply with exactly one word: pong");
-        stage.wait(provider, |tree| tree.nodes.iter().any(|node| node.role == Role::Text && (node.name.trim() == "pong" || node.name.trim() == "Pong")) || tree.nodes.iter().any(|node| shows(node, "failed")));
+        stage.wait(provider, |tree| !has(tree, Role::Button, "Stop") && tree.nodes.iter().any(|node| node.role == Role::Text && node.name.trim().eq_ignore_ascii_case("pong")));
         stage.settle();
         stage.shot(&format!("live-{provider}"));
-        println!("{}", describe(&stage.tree()));
     }
     stage.close();
     let _ = std::fs::remove_dir_all(folder);
