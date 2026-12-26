@@ -339,6 +339,12 @@ impl App {
             _ => None,
         };
         self.tabbed |= matches!(k, Tab | F(6));
+        if k == F(8) && m == Mods::NONE {
+            if !repeat {
+                self.run(Action::NextAttention, Rect::default(), cx)
+            }
+            return;
+        }
         if k == F(1) {
             self.show(Panel::Shortcuts, Rect::default());
             return;
@@ -676,6 +682,7 @@ impl App {
         cx.capture_pointer(false);
     }
     pub fn event(&mut self, e: Event, cx: &mut dyn WindowCx) {
+        self.attention.event(&e);
         self.flush_window(cx);
         if self.closing {
             return;

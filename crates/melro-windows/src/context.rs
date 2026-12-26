@@ -143,6 +143,15 @@ pub fn valid_url(url: &str) -> bool {
 }
 
 impl WindowCx for Context<'_> {
+    fn attention(&mut self) {
+        let flash = FLASHWINFO { cbSize: size_of::<FLASHWINFO>() as u32, hwnd: self.0.hwnd, dwFlags: FLASHW_TRAY | FLASHW_TIMERNOFG, uCount: u32::MAX, dwTimeout: 0 };
+        // SAFETY: The owner thread holds the live window and the flash descriptor for this call.
+        unsafe {
+            if GetForegroundWindow() != flash.hwnd {
+                let _ = FlashWindowEx(&flash);
+            }
+        }
+    }
     fn request_frame(&mut self) {
         self.0.dirty.set(true);
     }

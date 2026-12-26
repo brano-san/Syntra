@@ -42,6 +42,7 @@ struct State {
     occluded: bool,
     minimized: bool,
     focused: bool,
+    attention: bool,
     capture: bool,
     pressed: u8,
     outside: bool,
@@ -88,6 +89,7 @@ impl State {
             occluded: false,
             minimized: false,
             focused,
+            attention: false,
             capture: false,
             pressed: 0,
             outside: false,
@@ -170,6 +172,12 @@ struct Cx<'a> {
     el: &'a dyn ActiveEventLoop,
 }
 impl WindowCx for Cx<'_> {
+    fn attention(&mut self) {
+        if !self.state.focused && !self.state.attention {
+            self.state.window.request_user_attention(Some(winit::window::UserAttentionType::Informational));
+            self.state.attention = true;
+        }
+    }
     fn request_frame(&mut self) {
         self.state.redraw();
     }
@@ -402,6 +410,9 @@ impl Cx<'_> {
                 self.state.clicks.reset();
                 if focus {
                     self.state.minimized = false;
+                    if std::mem::take(&mut self.state.attention) {
+                        self.state.window.request_user_attention(None);
+                    }
                 } else {
                     self.lose_capture(app);
                     self.state.clipboard.cancel();

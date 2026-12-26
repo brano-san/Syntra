@@ -294,6 +294,10 @@ impl App {
             }
             Setting::Enter => v.enter_sends = !v.enter_sends,
             Setting::Motion => v.reduce_motion = !v.reduce_motion,
+            Setting::WindowAttention => {
+                self.attention.muted = !self.attention.muted;
+                return;
+            }
             Setting::Provider(ProviderKind::Claude) => v.claude = !v.claude,
             Setting::Provider(ProviderKind::Codex) => v.codex = !v.codex,
             Setting::Size(d) => v.text_scale = (v.text_scale + d as f32 * 0.1).clamp(0.8, 1.5),
@@ -359,6 +363,12 @@ impl App {
             }
             A::Reopen => {
                 if self.layout.reopen_closed().is_ok() {
+                    self.changed_layout(old)
+                }
+            }
+            A::NextAttention => {
+                if let Some((id, block)) = self.next_attention() {
+                    self.reveal(id, block);
                     self.changed_layout(old)
                 }
             }
