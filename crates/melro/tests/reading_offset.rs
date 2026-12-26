@@ -5,7 +5,6 @@ use melro_gfx::a11y::Role;
 use stage::*;
 
 #[test]
-#[ignore = "Reading position shifts two pixels on restart"]
 fn identical_viewport_keeps_the_exact_scroll_offset() {
     let shop = Workshop::new();
     let mut s = shop.start(false, 1366, 768, 1.);
