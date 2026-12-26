@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 const BLOCK: usize = 8;
 const TOLERANCE: i32 = 20;
-const DIFFERENT_PER_MILLE: usize = 4;
+const DIFFERENT_PER_MILLE: usize = 1;
 
 struct Picture {
     width: usize,
