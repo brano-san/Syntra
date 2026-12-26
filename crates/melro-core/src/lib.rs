@@ -4,6 +4,7 @@ pub mod event;
 pub mod ids;
 pub mod layout;
 pub mod quota;
+pub mod records;
 pub mod session;
 pub mod target;
 pub mod transcript;

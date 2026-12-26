@@ -747,6 +747,7 @@ version = "0.1.0"
 dependencies = [
  "crossbeam-channel",
  "melro-core",
+ "postcard",
  "rusqlite",
  "serde",
  "serde_json",

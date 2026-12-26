@@ -73,7 +73,7 @@ pub fn create(db: &Connection, m: SessionMeta) -> Result<()> {
     }
     db.execute(
         "INSERT INTO sessions(id,project,workspace,target,provider,external_id,title,meta,active_ms) VALUES(?,?,?,?,?,?,?,?,?)",
-        params![m.id.0, m.project.0, m.workspace.0, identity(&m.root.target)?, m.provider.label(), m.external_id.as_ref().map(NativeId::as_str), m.title, encode(&m)?, m.active_ms],
+        params![m.id.0, m.project.0, m.workspace.0, identity(&m.root.target)?, m.provider.label(), m.external_id.as_ref().map(NativeId::as_str), m.title, to_record(&m)?, m.active_ms],
     )?;
     title(db, &m)?;
     high(db, m.id.0)
@@ -86,7 +86,7 @@ fn title(db: &Connection, m: &SessionMeta) -> Result<()> {
 }
 fn metadata(db: &Connection, id: SessionId) -> Result<SessionMeta> {
     revision(db, id)?;
-    decode(&db.prepare_cached("SELECT meta FROM sessions WHERE id=?")?.query_row([id.0], |r| r.get::<_, Vec<u8>>(0))?)
+    from_record(&db.prepare_cached("SELECT meta FROM sessions WHERE id=?")?.query_row([id.0], |r| r.get::<_, Vec<u8>>(0))?)
 }
 pub fn bind(db: &Connection, id: SessionId, external: NativeId, facts: Option<TargetFacts>) -> Result<()> {
     let mut m = metadata(db, id)?;
@@ -98,7 +98,7 @@ pub fn bind(db: &Connection, id: SessionId, external: NativeId, facts: Option<Ta
         m.facts.get_or_insert_with(|| Arc::new(facts));
     }
     m.external_id = Some(external.clone());
-    db.execute("UPDATE sessions SET external_id=?,meta=? WHERE id=?", (external.as_str(), encode(&m)?, id.0))?;
+    db.execute("UPDATE sessions SET external_id=?,meta=? WHERE id=?", (external.as_str(), to_record(&m)?, id.0))?;
     Ok(())
 }
 pub fn edit(db: &Connection, id: SessionId, edit: SessionEdit) -> Result<()> {
@@ -118,7 +118,7 @@ pub fn edit(db: &Connection, id: SessionId, edit: SessionEdit) -> Result<()> {
         SessionEdit::Archived(b) => m.archived = b,
         SessionEdit::Settings(s) => m.settings = s,
     }
-    db.execute("UPDATE sessions SET title=?,meta=? WHERE id=?", (&m.title, encode(&m)?, id.0))?;
+    db.execute("UPDATE sessions SET title=?,meta=? WHERE id=?", (&m.title, to_record(&m)?, id.0))?;
     Ok(())
 }
 
@@ -129,7 +129,7 @@ pub fn draft(db: &Connection, id: SessionId, d: Draft, clear: bool) -> Result<()
     } else {
         "INSERT INTO drafts VALUES(?,?,?) ON CONFLICT(session) DO UPDATE SET revision=excluded.revision,data=excluded.data WHERE drafts.revision<excluded.revision"
     };
-    db.execute(sql, (id.0, d.revision, encode(&d)?))?;
+    db.execute(sql, (id.0, d.revision, to_record(&d)?))?;
     Ok(())
 }
 pub fn view(db: &Connection, id: SessionId, at: u64, v: ViewState) -> Result<()> {
@@ -137,7 +137,7 @@ pub fn view(db: &Connection, id: SessionId, at: u64, v: ViewState) -> Result<()>
     if at > current {
         return Err(Error::Revision { session: id, expected: current, from: at });
     }
-    db.execute("INSERT INTO views VALUES(?,?,?) ON CONFLICT(session) DO UPDATE SET revision=excluded.revision,data=excluded.data WHERE views.revision<=excluded.revision", (id.0, at, encode(&v)?))?;
+    db.execute("INSERT INTO views VALUES(?,?,?) ON CONFLICT(session) DO UPDATE SET revision=excluded.revision,data=excluded.data WHERE views.revision<=excluded.revision", (id.0, at, to_record(&v)?))?;
     Ok(())
 }
 
@@ -153,13 +153,15 @@ fn highest(n: &Node) -> u64 {
 pub fn layout(db: &Connection, window: WindowId, l: Layout) -> Result<()> {
     let id = l.closed().iter().map(|c| c.pane.0.max(tab(&c.tab))).fold(window.0.max(highest(l.root())), u64::max);
     high(db, id)?;
-    db.execute("INSERT INTO layouts VALUES(?,?) ON CONFLICT(window) DO UPDATE SET data=excluded.data", (window.0, encode(&l)?))?;
+    db.execute("INSERT INTO layouts VALUES(?,?) ON CONFLICT(window) DO UPDATE SET data=excluded.data", (window.0, to_record(&l)?))?;
     Ok(())
 }
 
-fn optional<T: DeserializeOwned + Default>(db: &Connection, sql: &str, id: u64) -> Result<T> {
-    let data = db.prepare_cached(sql)?.query_row([id], |r| r.get::<_, Vec<u8>>(0)).optional()?;
-    data.as_deref().map(decode).transpose().map(Option::unwrap_or_default)
+fn optional(db: &Connection, sql: &str, id: u64) -> Result<Option<Vec<u8>>> {
+    Ok(db.prepare_cached(sql)?.query_row([id], |r| r.get(0)).optional()?)
+}
+fn replaceable<T: DeserializeOwned + Default>(data: Option<Vec<u8>>) -> T {
+    data.and_then(|bytes| from_record(&bytes).ok()).unwrap_or_default()
 }
 
 pub fn load(db: &Connection, id: SessionId) -> Result<StoredSession> {
@@ -182,14 +184,14 @@ pub fn load(db: &Connection, id: SessionId) -> Result<StoredSession> {
         revision,
         blocks,
         streams,
-        workers: optional(db, "SELECT data FROM workers WHERE session=?", id.0)?,
-        draft: optional(db, "SELECT data FROM drafts WHERE session=?", id.0)?,
-        view: optional(db, "SELECT data FROM views WHERE session=?", id.0)?,
+        workers: optional(db, "SELECT data FROM workers WHERE session=?", id.0)?.as_deref().map(decode).transpose()?.unwrap_or_default(),
+        draft: optional(db, "SELECT data FROM drafts WHERE session=?", id.0)?.as_deref().map(from_record).transpose()?.unwrap_or_default(),
+        view: replaceable(optional(db, "SELECT data FROM views WHERE session=?", id.0)?),
         interrupted,
     })
 }
 pub fn snapshot(db: &Connection) -> Result<Snapshot> {
-    let mut out = Snapshot { settings: optional(db, "SELECT data FROM settings WHERE id=?", 1)?, quota: optional(db, "SELECT data FROM quota_observations WHERE id=?", 1)?, ..Snapshot::default() };
+    let mut out = Snapshot { settings: replaceable(optional(db, "SELECT data FROM settings WHERE id=?", 1)?), quota: replaceable(optional(db, "SELECT data FROM quota_observations WHERE id=?", 1)?), ..Snapshot::default() };
     let mut stmt = db.prepare("SELECT id,name,collapsed,archived,ordinal,icon_revision,EXISTS(SELECT 1 FROM icons WHERE project=projects.id) FROM projects ORDER BY ordinal,id")?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
@@ -210,7 +212,9 @@ pub fn snapshot(db: &Connection) -> Result<Snapshot> {
     }
     for row in db.prepare("SELECT window,data FROM layouts")?.query_map([], |r| Ok((WindowId(r.get(0)?), r.get::<_, Vec<u8>>(1)?)))? {
         let (w, data) = row?;
-        out.layouts.push((w, Layout::restore(decode(&data)?, |s| live.contains(&s)).map_err(Error::Layout)?));
+        if let Some(layout) = from_record(&data).ok().and_then(|layout| Layout::restore(layout, |s| live.contains(&s)).ok()) {
+            out.layouts.push((w, layout));
+        }
     }
     for row in db.prepare("SELECT target,facts FROM targets")?.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?)))? {
         let (target, facts) = row?;

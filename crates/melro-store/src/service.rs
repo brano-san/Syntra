@@ -230,13 +230,13 @@ impl Store {
     }
     pub fn save_settings(&self, v: Settings) -> Result<Ticket<()>> {
         self.action(move |db| {
-            db.execute("INSERT INTO settings VALUES(1,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data", [encode(&v)?])?;
+            db.execute("INSERT INTO settings VALUES(1,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data", [to_record(&v)?])?;
             Ok(())
         })
     }
     pub fn save_quota(&self, v: QuotaCache) -> Result<Ticket<()>> {
         self.action(move |db| {
-            db.execute("INSERT INTO quota_observations VALUES(1,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data", [encode(&v)?])?;
+            db.execute("INSERT INTO quota_observations VALUES(1,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data", [to_record(&v)?])?;
             Ok(())
         })
     }
@@ -279,6 +279,8 @@ fn validate(db: &Connection, batches: &[Batch], accepted: &mut HashMap<SessionId
     Ok(())
 }
 fn persist(db: &mut Connection, writes: &mut [Write]) -> Result<()> {
+    let durable = writes.iter().any(|w| w.draft.is_some());
+    db.pragma_update(None, "synchronous", if durable { "FULL" } else { "NORMAL" })?;
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let mut accepted = HashMap::new();
     for w in writes.iter_mut() {

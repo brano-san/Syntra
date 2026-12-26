@@ -5,6 +5,7 @@ mod blocks;
 mod search;
 mod service;
 
+pub use melro_core::records::*;
 pub use model::*;
 pub use service::{Store, Ticket, Reads};
 pub use schema::SCHEMA_VERSION;
@@ -40,6 +41,7 @@ pub enum Error {
     Database(Arc<rusqlite::Error>),
     Io(Arc<std::io::Error>),
     Codec(postcard::Error),
+    Record(Arc<serde_json::Error>),
     Layout(melro_core::layout::LayoutError),
 }
 
@@ -58,6 +60,11 @@ impl From<postcard::Error> for Error {
         Self::Codec(e)
     }
 }
+impl From<serde_json::Error> for Error {
+    fn from(e: serde_json::Error) -> Self {
+        Self::Record(Arc::new(e))
+    }
+}
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "Store: {self:?}")
@@ -67,6 +74,12 @@ impl std::error::Error for Error {}
 
 fn encode<T: Serialize>(v: &T) -> Result<Vec<u8>> {
     Ok(postcard::to_stdvec(v)?)
+}
+fn to_record<T: Serialize>(v: &T) -> Result<Vec<u8>> {
+    Ok(serde_json::to_vec(v)?)
+}
+fn from_record<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
+    Ok(serde_json::from_slice(bytes)?)
 }
 fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
     let (value, rest) = postcard::take_from_bytes(bytes)?;
