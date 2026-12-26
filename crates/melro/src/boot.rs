@@ -73,10 +73,10 @@ impl AdapterFactory for Adapters {
     fn create(&self, connection: ConnectionId, scope: &QuotaScope, session: Option<(SessionId, SessionSpec)>) -> Result<Box<dyn Adapter>> {
         Ok(match scope.provider {
             ProviderKind::Codex => Box::new(CodexAdapter::new(connection, scope.target.clone())),
-            ProviderKind::Claude => {
-                let (session, spec) = session.unwrap_or_else(|| (SessionId::fresh(), probe(&scope.target)));
-                Box::new(ClaudeAdapter::new(connection, session, spec))
-            }
+            ProviderKind::Claude => Box::new(match session {
+                Some((session, spec)) => ClaudeAdapter::new(connection, session, spec),
+                None => ClaudeAdapter::account_only(connection, SessionId::fresh(), probe(&scope.target)),
+            }),
         })
     }
 }

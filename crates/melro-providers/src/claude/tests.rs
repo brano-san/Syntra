@@ -945,3 +945,12 @@ fn review_inline_capacity_never_makes_a_foreground_command_stoppable() {
         assert!(!out.events.iter().any(|e| matches!(&e.event,AgentEvent::WorkerUpserted(w) if w.can_stop)));
     }
 }
+
+#[test]
+fn an_account_check_runs_no_hooks_servers_or_history() {
+    let spec = SessionSpec { cwd: TargetPath { target: Target::Local, path: "".into() }, settings: ProviderSettings::default(), open: Open::New { wanted: "a".into() } };
+    let args = ClaudeAdapter::account_only(ConnectionId(1), SessionId(1), spec.clone()).launch().args;
+    assert!(args.iter().any(|a| a.contains("disableAllHooks")) && args.iter().any(|a| a == "--strict-mcp-config") && args.iter().any(|a| a == "--no-session-persistence"));
+    let args = ClaudeAdapter::new(ConnectionId(1), SessionId(1), spec).launch().args;
+    assert!(!args.iter().any(|a| a.contains("disableAllHooks") || a == "--strict-mcp-config" || a == "--no-session-persistence"));
+}

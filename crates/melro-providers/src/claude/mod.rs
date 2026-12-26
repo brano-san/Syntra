@@ -85,6 +85,7 @@ struct Stream {
 }
 
 pub struct ClaudeAdapter {
+    asks_only: bool,
     connection: ConnectionId,
     session: SessionId,
     spec: SessionSpec,
@@ -120,6 +121,10 @@ pub struct ClaudeAdapter {
 }
 
 impl ClaudeAdapter {
+    pub fn account_only(connection: ConnectionId, session: SessionId, spec: SessionSpec) -> Self {
+        Self { asks_only: true, ..Self::new(connection, session, spec) }
+    }
+
     pub fn new(connection: ConnectionId, session: SessionId, spec: SessionSpec) -> Self {
         let external = match &spec.open {
             Open::New { wanted } | Open::Resume(wanted) => wanted.clone(),
@@ -134,6 +139,7 @@ impl ClaudeAdapter {
             applied.permissions = PermissionMode::Plan;
         }
         Self {
+            asks_only: false,
             connection,
             session,
             spec,
@@ -256,6 +262,8 @@ fn failure(error: &str) -> &'static str {
     }
 }
 
+const ACCOUNT_ONLY: [&str; 4] = ["--no-session-persistence", "--strict-mcp-config", "--settings", r#"{"disableAllHooks":true}"#];
+
 impl Adapter for ClaudeAdapter {
     fn provider(&self) -> ProviderKind {
         ProviderKind::Claude
@@ -278,6 +286,9 @@ impl Adapter for ClaudeAdapter {
             Open::New { wanted } => args.extend(["--session-id", wanted.as_str()]),
             Open::Resume(id) => args.extend(["--resume", id.as_str()]),
             Open::Fork { source } => args.extend(["--resume", source.as_str(), "--fork-session", "--session-id", self.external.as_str()]),
+        }
+        if self.asks_only {
+            args.extend(ACCOUNT_ONLY);
         }
         let env = [
             "CLAUDECODE",
