@@ -5,3 +5,8 @@ pub mod theme;
 pub mod ui;
 pub mod markdown;
 pub mod transcript;
+pub mod app;
+mod strings;
+mod editor;
+mod doc;
+pub use app::App;

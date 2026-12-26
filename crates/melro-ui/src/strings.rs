@@ -1,0 +1,216 @@
+use melro_core::event::{ApprovalChoice, WorkerKind};
+use melro_core::command::PermissionMode;
+use melro_core::target::Target;
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Lang(pub bool);
+macro_rules! catalogue {
+    ($($key:ident: $en:literal, $ru:literal;)*)=>{
+        #[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
+        pub(crate) enum Label { $($key,)* }
+        pub(crate) const ALL:&[Label]=&[$(Label::$key,)*];
+        impl Lang {
+            pub fn t(self,key:Label)-> &'static str {
+                let (en,ru)=match key {$(Label::$key=>($en,$ru),)*};
+                if self.0 {ru} else {en}
+            }
+        }
+    }
+}
+catalogue! {
+Sidebar:"Toggle sidebar","Боковая панель";
+Back:"Back","Назад";
+Forward:"Forward","Вперёд";
+Minimize:"Minimize","Свернуть";
+Maximize:"Maximize","Развернуть";
+Restore:"Restore","Восстановить";
+Close:"Close","Закрыть";
+CloseTab:"Close tab","Закрыть вкладку";
+New:"New chat","Новый чат";
+Search:"Search chats and commands","Поиск чатов и команд";
+Find:"Find in chat","Найти в чате";
+Add:"Add project","Добавить проект";
+AddFolder:"Add folder","Добавить папку";
+Projects:"Projects","Проекты";
+Settings:"Settings","Настройки";
+Archive:"Archive","Архив";
+ToArchive:"Archive chat","В архив";
+Unarchive:"Restore from archive","Из архива";
+Pin:"Pin","Закрепить";
+Unpin:"Unpin","Открепить";
+Rename:"Rename","Переименовать";
+Delete:"Delete","Удалить";
+ConfirmDelete:"Confirm deletion","Подтвердить удаление";
+ChangeIcon:"Change icon","Сменить значок";
+ResetIcon:"Reset icon","Сбросить значок";
+IconError:"Project icon unavailable","Значок проекта недоступен";
+Tabs:"Tabs","Вкладки";
+Pane:"Chat pane","Панель чата";
+Resize:"Resize","Изменить размер";
+Prev:"Previous tabs","Предыдущие вкладки";
+More:"More tabs","Следующие вкладки";
+Greeting:"How can I help?","Чем могу помочь?";
+Prompt:"Write a message…","Напишите сообщение…";
+Attach:"Attach files","Прикрепить файлы";
+Remove:"Remove attachment","Убрать вложение";
+Send:"Send","Отправить";
+Stop:"Stop","Остановить";
+Steer:"Steer","Уточнить";
+Project:"Project","Проект";
+Target:"Target","Среда";
+Local:"Local","Локально";
+Model:"Model","Модель";
+Effort:"Effort","Усилие";
+Permissions:"Permissions","Разрешения";
+Ask:"Ask","Спрашивать";
+Accept:"Accept edits","Правки";
+Plan:"Plan","План";
+Read:"Read only","Только чтение";
+Default:"Default","По умолчанию";
+Pending:"Applies to the next message","Со следующего сообщения";
+Locked:"Fixed after the first message","После отправки изменить нельзя";
+Choose:"Choose a project folder first","Сначала выберите папку проекта";
+WrongTarget:"Attachment belongs to another target","Вложение из другой среды";
+Disabled:"Provider disabled in settings","Провайдер выключен в настройках";
+Unsupported:"Provider does not support this action","Провайдер не поддерживает это действие";
+Running:"Running","В работе";
+Unread:"Unread","Не прочитано";
+Attention:"Needs a decision","Нужно решение";
+Review:"Review request","Проверить запрос";
+Allow:"Allow once","Разрешить";
+Session:"Allow for session","Разрешить в сессии";
+Rule:"Allow rule","Разрешить правило";
+Mode:"Allow mode","Разрешить режим";
+Answer:"Answer","Ответить";
+Deny:"Deny","Отклонить";
+DenyStop:"Deny and stop","Отклонить и остановить";
+Latest:"Jump to latest","К последнему";
+Workers:"Workers","Работники";
+Background:"Background tasks","Фоновые задачи";
+Agents:"Running agents","Активные агенты";
+Finished:"Finished","Завершённые";
+StopAgents:"Stop all agents","Остановить всех агентов";
+StopTasks:"Stop all tasks","Остановить все задачи";
+ConfirmStop:"Confirm stop","Подтвердить остановку";
+Main:"Main conversation","Основной чат";
+Quota:"Usage limits","Лимиты";
+Refresh:"Refresh","Обновить";
+Used:"used","использовано";
+Left:"left","осталось";
+Reset:"reset","сброс";
+Updated:"Updated","Обновлено";
+Ago:"ago","назад";
+Source:"Source","Источник";
+NoData:"No data yet","Данных пока нет";
+Unlimited:"Unlimited","Без ограничений";
+SignedOut:"Sign in","Войдите в аккаунт";
+Blocked:"Limit reached","Лимит исчерпан";
+Hour:"h","ч";
+Day:"d","д";
+Minute:"m","м";
+Theme:"Theme","Тема";
+English:"English","English";
+Russian:"Русский","Русский";
+Language:"Language","Язык";
+System:"System","Системная";
+Dark:"Dark","Тёмная";
+Light:"Light","Светлая";
+TextSize:"Text size","Размер текста";
+Increase:"Increase text size","Увеличить текст";
+Decrease:"Decrease text size","Уменьшить текст";
+Enter:"Send with","Отправка";
+Providers:"Providers","Провайдеры";
+On:"On","Вкл";
+Off:"Off","Выкл";
+Motion:"Reduce motion","Уменьшить движение";
+Diagnostics:"Target diagnostics","Диагностика среды";
+Connect:"Connect","Подключить";
+Reconnect:"Reconnect","Переподключиться";
+Idle:"Not connected","Нет подключения";
+Connecting:"Connecting…","Подключение…";
+Checking:"Checking…","Проверка…";
+Setup:"Check installation","Проверить установку";
+Install:"Install the CLI on this target and add it to PATH","Установите CLI в этой среде и добавьте в PATH";
+Foreign:"Install the Linux CLI inside WSL. Windows executable found","Установите Linux-версию CLI в WSL. Найден файл Windows";
+Missing:"Not found","Не найдено";
+Clipboard:"Clipboard unavailable","Буфер обмена недоступен";
+Failed:"Action failed","Действие не выполнено";
+Empty:"No results","Совпадений нет";
+Save:"Save","Сохранить";
+SplitRight:"Split right","Разделить вправо";
+SplitDown:"Split down","Разделить вниз";
+Reopen:"Reopen closed tab","Вернуть вкладку";
+Copy:"Copy","Копировать";
+Paste:"Paste","Вставить";
+Cut:"Cut","Вырезать";
+All:"Select all","Выделить всё";
+Undo:"Undo","Отменить";
+Redo:"Redo","Повторить";
+Open:"Open","Открыть";
+Outside:"Open outside the project?","Открыть за пределами проекта?";
+Loading:"Loading history…","Загрузка истории…";
+Reload:"Load history again","Загрузить историю снова";
+Recover:"Return message to draft","Вернуть сообщение в черновик";
+Waiting:"Waiting for delivery","Ожидание доставки";
+UnsupportedStop:"This provider cannot interrupt the current turn","Провайдер не поддерживает остановку этого хода";
+Retry:"Send again","Отправить снова";
+Queued:"Queued","В очереди";
+Sent:"Sent","Отправлено";
+Accepted:"Accepted","Принято";
+Rejected:"Rejected","Отклонено";
+Unconfirmed:"Unconfirmed","Не подтверждено";
+Work:"Actions","Действия";
+Image:"Image","Изображение";
+Boundary:"History boundary","Граница истории";
+}
+use Label::*;
+impl Lang {
+    pub fn count(self, k: WorkerKind, n: usize) -> String {
+        let forms = match (self.0, k) {
+            (false, WorkerKind::Agent) => ["agent", "agents", "agents"],
+            (false, WorkerKind::Task) => ["task", "tasks", "tasks"],
+            (true, WorkerKind::Agent) => ["агент", "агента", "агентов"],
+            (true, WorkerKind::Task) => ["задача", "задачи", "задач"],
+        };
+        let i = if self.0 {
+            match (n % 10, n % 100) {
+                (1, r) if r != 11 => 0,
+                (2..=4, r) if !(12..=14).contains(&r) => 1,
+                _ => 2,
+            }
+        } else {
+            usize::from(n != 1)
+        };
+        format!("{n} {}", forms[i])
+    }
+    pub fn target(self, target: &Target) -> String {
+        match target {
+            Target::Local => self.t(Local).into(),
+            Target::Wsl(w) => format!("WSL · {}@{}", w.user, w.distro),
+        }
+    }
+    pub fn permission(self, p: PermissionMode) -> &'static str {
+        self.t(match p {
+            PermissionMode::Ask => Ask,
+            PermissionMode::AcceptEdits => Accept,
+            PermissionMode::ReadOnly => Read,
+            PermissionMode::Plan => Plan,
+        })
+    }
+    pub fn option(self, o: &ApprovalChoice) -> String {
+        use ApprovalChoice as A;
+        match o {
+            A::AllowRule { rule } => format!("{} · {rule}", self.t(Rule)),
+            A::AllowMode { mode, destination } => format!("{} · {mode} · {destination}", self.t(Mode)),
+            A::Grant { access, whole_session } => format!("{} · {access}", self.t(if *whole_session { Session } else { Allow })),
+            _ => self
+                .t(match o {
+                    A::AllowOnce => Allow,
+                    A::AllowSession => Session,
+                    A::Deny => Deny,
+                    A::DenyAndStop => DenyStop,
+                    _ => Answer,
+                })
+                .to_owned(),
+        }
+    }
+}
