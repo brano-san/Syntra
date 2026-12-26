@@ -167,9 +167,9 @@ pub(super) fn option_name(option: &ApprovalOption, ru: bool) -> String {
         }
         (ApprovalChoice::AllowSession | ApprovalChoice::AllowRule { .. }, Some((what, place))) => return format!("{} {} {}", say(phrase!("Allow", "Разрешить")), say(what), say(place)),
         (ApprovalChoice::AllowOnce, _) => say(phrase!("Allow once", "Разрешить")),
-        (ApprovalChoice::AllowSession, _) => say(phrase!("Allow in session", "Разрешить в сессии")),
+        (ApprovalChoice::AllowSession, _) => say(phrase!("Allow in this chat", "Разрешить в этом чате")),
         (ApprovalChoice::AllowRule { rule }, _) => format!("{} {}", say(phrase!("Allow rule", "Разрешить правило")), say(rule)),
-        (ApprovalChoice::Grant { access, whole_session }, _) => format!("{} · {}", say(access), say(if *whole_session { phrase!("Full session", "На всю сессию") } else { phrase!("Once", "Один раз") })),
+        (ApprovalChoice::Grant { access, whole_session }, _) => format!("{} · {}", say(access), say(if *whole_session { phrase!("For this chat", "Для этого чата") } else { phrase!("Once", "Один раз") })),
         (ApprovalChoice::Deny, _) => say(phrase!("Deny", "Отклонить")),
         (ApprovalChoice::DenyAndStop, _) => say(phrase!("Deny and stop", "Отклонить и остановить")),
         (ApprovalChoice::Answer, _) => say(phrase!("Answer", "Ответить")),
