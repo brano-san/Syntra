@@ -2,6 +2,58 @@ use super::*;
 use code::Listing;
 use melro_core::transcript::{WorkGroup, OperationRecord};
 
+pub(super) fn relative<'a>(path: &'a str, root: &str) -> &'a str {
+    let win = root.as_bytes().get(1) == Some(&b':') || root.starts_with("\\\\");
+    let base = if win { root.trim_end_matches(['\\', '/']) } else { root.trim_end_matches('/') };
+    let Some(prefix) = path.get(..base.len()) else { return path };
+    if root.is_empty() || !(prefix == base || win && prefix.replace('/', "\\").eq_ignore_ascii_case(&base.replace('/', "\\"))) {
+        return path;
+    }
+    let rest = &path[base.len()..];
+    if rest.is_empty() {
+        return ".";
+    }
+    rest.strip_prefix('/').or_else(|| if win { rest.strip_prefix('\\') } else { None }).unwrap_or(path)
+}
+
+pub(super) fn full(path: &str, base: &str) -> String {
+    if path.starts_with(['/', '\\']) || path.as_bytes().get(1) == Some(&b':') || base.is_empty() {
+        return path.to_string();
+    }
+    let sep = if base.contains('\\') { "\\" } else { "/" };
+    format!("{}{sep}{path}", base.trim_end_matches(['/', '\\']))
+}
+
+pub(super) fn input<'a>(op: &'a Operation, root: &str, ru: bool) -> std::borrow::Cow<'a, str> {
+    let raw = op.input.as_deref().unwrap_or_default();
+    if raw.len() <= 65536 && raw.trim_start().starts_with('{') {
+        if let Ok(serde_json::Value::Object(fields)) = serde_json::from_str(raw) {
+            if op.kind == OperationKind::Command {
+                if let Some(command) = fields.get("command").and_then(|v| v.as_str()) {
+                    return command.to_owned().into();
+                }
+            } else {
+                let mut lines = Vec::new();
+                for (key, value) in fields.iter().take(16) {
+                    let text = match value {
+                        serde_json::Value::String(s) => short(relative(s, root), 160),
+                        other => short(&other.to_string(), 160),
+                    };
+                    let end = if value.as_str().is_some_and(|s| s.len() > 160) { "…" } else { "" };
+                    lines.push(format!("{}: {}{end}", pick(key, ru), pick(&text, ru)));
+                }
+                if fields.len() > 16 {
+                    lines.push("…".into())
+                }
+                if !lines.is_empty() {
+                    return lines.join("\n").into();
+                }
+            }
+        }
+    }
+    pick(raw, ru)
+}
+
 fn plural(n: u32) -> usize {
     match (n % 100, n % 10) {
         (11..=14, _) => 2,
@@ -48,7 +100,7 @@ fn part(kind: OperationKind, n: u32, ru: bool) -> String {
     }
 }
 
-fn parts(g: &WorkGroup, ru: bool) -> (Vec<String>, u32, u32, u32) {
+fn parts(g: &WorkGroup, ru: bool, root: &str) -> (Vec<String>, u32, u32, u32) {
     let s = g.summary();
     let mut list = Vec::new();
     for item in s.parts {
@@ -59,8 +111,12 @@ fn parts(g: &WorkGroup, ru: bool) -> (Vec<String>, u32, u32, u32) {
     }
     if let Some(i) = s.active {
         let op = &g.operations[i].operation;
-        list.push(if !op.title.is_empty() {
-            short(&op.title, 128)
+        list.push(if op.kind == OperationKind::Command {
+            let cmd = input(op, "", ru);
+            let name = if cmd.is_empty() { pick(&op.title, ru) } else { cmd };
+            format!("{} {}", if ru { "выполняется" } else { "running" }, short(&name, 128)).trim_end().to_string()
+        } else if !op.title.is_empty() {
+            short(relative(&pick(&op.title, ru), root), 128)
         } else if ru {
             "выполняется".into()
         } else {
@@ -110,7 +166,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
         let block = self.block.id;
         let expand = Expanded { block, operation: None };
         let expanded = self.state.expanded.contains(&expand);
-        let (parts, added, removed, failed) = parts(group, self.ui.russian);
+        let (parts, added, removed, failed) = parts(group, self.ui.russian, &self.context.root.path);
         let mut tail = Vec::new();
         if added > 0 || removed > 0 {
             tail.push((format!("+{added}"), p.green));
@@ -149,7 +205,8 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
         }
         let mut offset = 0;
         for text in &group.reasoning {
-            self.plain(text, role, p.secondary, gap, self.w - gap, offset);
+            let text = pick(text, self.ui.russian);
+            self.plain(&text, role, p.secondary, gap, self.w - gap, offset);
             offset += text.len() + 1;
         }
         for (i, record) in group.operations.iter().enumerate() {
@@ -164,10 +221,10 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
                     OperationStatus::Failed | OperationStatus::Denied => p.red,
                     _ => p.secondary,
                 };
-                self.item(Rect::new(gap, self.y, self.px(12.), area.h), Draw::Toggle(open, c), None);
-                let mut right = self.w;
-                let duration = record.result.duration_ms.map(|n| format!("{} {}", n, self.say("ms", "мс")));
-                let exit = record.result.exit_code.map(|n| format!("{} {n}", self.say("exit", "код")));
+                self.item(Rect::new(gap, self.y, self.px(12.), area.h), Draw::Toggle(open, p.secondary), None);
+                let mut right = self.w - gap;
+                let duration = record.result.duration_ms.filter(|n| *n >= 1000).map(|n| format!("{:.1} {}", n as f64 / 1000., self.say("s", "с")));
+                let exit = record.result.exit_code.filter(|_| !open || record.operation.kind != OperationKind::Command).map(|n| format!("{} {n}", self.say("exit", "код")));
                 for field in [duration, exit].into_iter().flatten() {
                     let w = self.ui.measure(&field, TextRole::Caption);
                     if right - w < self.px(90.) {
@@ -179,7 +236,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
                 }
                 let mark = match record.result.status {
                     OperationStatus::Running => "●",
-                    OperationStatus::Failed => "!",
+                    OperationStatus::Failed => "×",
                     OperationStatus::Denied => "×",
                     OperationStatus::Cancelled => "–",
                     OperationStatus::Unknown => "?",
@@ -187,8 +244,10 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
                 };
                 self.label(Rect::new(self.px(22.), self.y, self.px(13.), area.h), mark, TextRole::Caption, c);
                 let x = self.px(36.);
-                let title = short(&record.operation.title, 512);
-                let l = self.cache.layout(self.ui, &Rich::plain(&title, 0), cache::Format { width: right - x, role, color: c, wrap: false }, None, self.stats);
+                let color = if matches!(record.result.status, OperationStatus::Failed | OperationStatus::Denied) { p.red } else { p.text };
+                let title = pick(&record.operation.title, self.ui.russian);
+                let title = short(relative(&title, &self.context.root.path), 512);
+                let l = self.cache.layout(self.ui, &Rich::plain(&title, 0), cache::Format { width: right - x, role, color, wrap: false }, None, self.stats);
                 self.item(Rect::new(x, self.y + (area.h - l.layout.height()) / 2., right - x, l.layout.height()), Draw::Text(operation(index, OperationField::Title, 0), l), None);
                 self.item(area, Draw::Area, Some(Action::Expand(expand)));
             }
@@ -205,23 +264,38 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
         let block = self.block.id;
         let op = &record.operation;
         let gap = self.px(6.);
-        if let Some(cwd) = &op.cwd {
-            let area = self.rect(20.);
-            self.item(area, Draw::Label(cwd.clone(), TextRole::Caption, p.secondary), Some(Action::Link(cwd.clone(), None)));
-            self.y += area.h;
+        if op.input.is_some() {
+            let shown = input(op, &self.context.root.path, self.ui.russian);
+            self.field(&shown, operation(index, Input, 0), 0, if op.kind == OperationKind::Command { "sh" } else { "tool" });
         }
-        if let Some(input) = op.input.as_deref() {
-            self.field(input, operation(index, Input, 0), 0, if op.kind == OperationKind::Command { "sh" } else { "json" });
+        if op.kind == OperationKind::Command || op.cwd.is_some() {
+            let cwd = op.cwd.as_deref().unwrap_or(&self.context.root.path);
+            let name = match relative(cwd, &self.context.root.path) {
+                "." => cwd.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or(cwd),
+                other => other,
+            };
+            let label = if op.cwd.is_some() { self.say("Folder", "Папка") } else { self.say("Project", "Проект") };
+            let exit =
+                if op.kind == OperationKind::Command && record.result.status != OperationStatus::Running { format!("{} {}", self.say("Exit code", "Код выхода"), record.result.exit_code.map_or_else(|| "—".into(), |v| v.to_string())) } else { String::new() };
+            let row = self.rect(24.);
+            let w = self.ui.measure(&exit, TextRole::Caption) + gap;
+            self.item(Rect::new(0., row.y, self.w - w, row.h), Draw::Label(format!("{label} · {name}"), TextRole::Caption, p.secondary), Some(Action::Link(cwd.into(), None)));
+            self.label(Rect::new(self.w - w, row.y, w, row.h), exit, TextRole::Caption, p.secondary);
+            self.y += row.h;
+        }
+        for path in op.paths.iter().filter(|path| !record.result.changes.iter().any(|change| change.path == **path)).take(6) {
+            self.path_row(path, op.cwd.as_deref(), self.w);
         }
         let output = &record.output;
         if output.end() > 0 {
-            self.field(&output.text, operation(index, Output, 0), output.dropped, "")
+            self.field(&pick(&output.text, self.ui.russian), operation(index, Output, 0), output.dropped, "")
         }
         if let Some(err) = &record.result.error {
+            let err = pick(err, self.ui.russian);
             if err.len() >= 65533 {
-                self.field(err, operation(index, Error, 0), 0, "")
+                self.field(&err, operation(index, Error, 0), 0, "")
             } else {
-                self.text(&Rich::plain(err, 0), TextRole::Control, p.red, 0., self.w, operation(index, Error, 0));
+                self.text(&Rich::plain(&err, 0), TextRole::Control, p.red, 0., self.w, operation(index, Error, 0));
             }
         }
         let changes = &record.result.changes;
@@ -235,8 +309,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
                 self.label(Rect::new(x, self.y, w, row.h), s, TextRole::Caption, c);
             }
             let path = change.moved_to.as_ref().unwrap_or(&change.path);
-            self.item(Rect::new(0., self.y, x, row.h), Draw::Label(path.clone(), TextRole::Control, p.blue), Some(Action::Link(path.clone(), op.cwd.clone())));
-            self.y += row.h;
+            self.path_row(path, op.cwd.as_deref(), x - gap);
             if let Some(diff) = &change.diff {
                 self.field(diff, operation(index, Diff, part as u16), 0, "diff")
             }
@@ -246,6 +319,18 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
             self.y += self.px(24.);
         }
         self.y += gap;
+    }
+
+    fn path_row(&mut self, path: &str, cwd: Option<&str>, width: f32) {
+        let root = &self.context.root.path;
+        let path = full(path, cwd.unwrap_or(root));
+        let copy = self.say("Copy path", "Копировать путь");
+        let w = self.ui.measure(copy, TextRole::Caption) + self.px(16.);
+        let row = self.rect(24.);
+        let label = relative(&path, root);
+        self.item(Rect::new(0., self.y, (width - w - self.px(4.)).max(1.), row.h), Draw::Label(label.to_owned(), TextRole::Control, self.ui.palette.blue), Some(Action::Link(path.clone(), None)));
+        self.button(Rect::new(width - w, self.y, w, row.h), copy, Action::CopyPath(path));
+        self.y += row.h;
     }
 
     fn field(&mut self, text: &str, leaf: Leaf, base: u64, language: &str) {
@@ -259,13 +344,26 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
         };
         let row = self.rect(24.);
         self.label(row, name, TextRole::Caption, p.secondary);
-        let w = self.px(90.);
-        self.button(Rect::new(self.w - w, self.y, w, row.h), self.say("Copy", "Копировать"), Action::Copy(pos(block, leaf, 0), pos(block, leaf, u64::MAX)));
+        let copy = self.say("Copy", "Копировать");
+        let w = self.ui.measure(copy, TextRole::Caption) + self.px(16.);
+        let action = match leaf {
+            Leaf::Operation { index, field: OperationField::Input, .. } if language == "tool" => Action::RawInput(block, index),
+            _ => Action::Copy(pos(block, leaf, 0), pos(block, leaf, u64::MAX)),
+        };
+        self.button(Rect::new(self.w - w, self.y, w, row.h), copy, action);
         self.y += row.h;
         let page = self.interact.pages.get(&(block, leaf)).copied();
         let loaded = page.and_then(|from| self.context.page(block, leaf, self.block.revision, from));
         let (shown, offset) = loaded.map_or((text, base), |p| (p.text.as_ref(), p.from));
-        self.listing(Listing { text: shown, leaf, base: offset as usize, language, lines: None, max_height: Some(self.px(240.)) });
+        let mut content = shown;
+        if language == "diff" && shown.starts_with("--- ") {
+            if let Some((_, rest)) = shown.split_once('\n') {
+                if let Some((_, body)) = rest.strip_prefix("+++ ").and_then(|s| s.split_once('\n')) {
+                    content = body;
+                }
+            }
+        }
+        self.listing(Listing { text: content, leaf, base: offset as usize + shown.len() - content.len(), language, lines: None, max_height: Some(self.px(240.)) });
         let partial = match leaf {
             Leaf::Operation { field: OperationField::Output, .. } => base > 0,
             _ => (65533..=65536).contains(&text.len()),
@@ -295,6 +393,6 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
 
 #[cfg(test)]
 pub(super) fn summary<B: TextBackend>(ui: &mut Ui<'_, B>, g: &WorkGroup, width: f32) -> String {
-    let (list, ..) = parts(g, ui.russian);
+    let (list, ..) = parts(g, ui.russian, "");
     fit(ui, list, width)
 }

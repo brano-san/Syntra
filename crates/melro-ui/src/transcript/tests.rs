@@ -299,7 +299,7 @@ fn expand_stays_and_output_has_absolute_offsets() {
 }
 
 #[test]
-fn manual_scroll_is_only_way_back_to_follow() {
+fn visible_end_restores_follow_after_resize() {
     let mut t = Test::new((0..100).map(|i| prose(i, "item")).collect());
     t.frame();
     assert!(t.view.following());
@@ -317,7 +317,7 @@ fn manual_scroll_is_only_way_back_to_follow() {
     assert!((t.view.top - 360.).abs() < 1.0);
     t.area.h = 5000.;
     t.frame();
-    assert!(!t.view.following());
+    assert!(t.view.following());
     t.event(key(Key::End));
     assert!(t.view.following());
 }
@@ -506,4 +506,289 @@ fn mixed_giant_fence_and_text() {
     t.event(key(Key::Home));
     t.frame();
     assert!(t.view.interact.texts.iter().any(|t| t.laid.rich.text == "Title"));
+}
+
+#[test]
+#[ignore]
+fn million_word_scroll_cost() {
+    let source = "Read the report and compare the results. Проверим таблицу ещё раз. ".repeat(9);
+    assert_eq!(source.split_whitespace().count(), 99);
+    let mut t = Test::new((0..10000).map(|i| prose(i, &format!("**{i}** {source}"))).collect());
+    t.area = Rect::new(0., 0., 760., 900.);
+    t.frame();
+    let mut times = Vec::new();
+    for i in 0..1050 {
+        let start = Instant::now();
+        t.view.scroll_to(t.view.top - 55., t.area, false);
+        std::hint::black_box(t.frame());
+        if i >= 50 {
+            times.push(start.elapsed())
+        }
+    }
+    times.sort_unstable();
+    eprintln!("million words 1000 frames p50 {:?} p95 {:?} p99 {:?}", times[499], times[949], times[989]);
+}
+
+fn interactive(request: ApprovalRequest) -> Test {
+    let mut t = Test::new(vec![block(0, Body::Approval { request: request.clone(), worker: None, resolution: None })]);
+    t.status.connection = Some(request.id.connection);
+    t.status.approvals.push(melro_core::session::PendingApproval { request, block: BlockId(0), answered: false, worker: None });
+    t
+}
+
+fn press(k: Key) -> Event {
+    Event::Key { key: k, mods: Mods::NONE, pressed: true, repeat: false }
+}
+
+impl Test {
+    fn contains(&self, s: &str) -> bool {
+        self.view.interact.nodes.iter().any(|n| n.name.contains(s))
+    }
+    fn render_at(&mut self, scale: f32, dark: bool, ms: i64, motion: bool, images: &[ImageInfo]) -> (FrameStats, Option<Duration>) {
+        let palette = if dark { DARK } else { LIGHT };
+        self.gfx.begin(palette.background);
+        let mut ui = Ui { gfx: &mut self.gfx, palette, scale, text_scale: 1., now: Instant::now(), now_ms: ms, pointer: None, russian: self.ru, animate: motion, next_frame: None };
+        let ctx = DocContext { root: &self.root, status: &self.status, budget: &self.budget, find: &self.find, images, leaves: &[] };
+        let stats = self.view.frame(&mut ui, self.area, &mut self.doc, &ctx, &mut self.out);
+        (stats, ui.next_frame)
+    }
+}
+
+#[test]
+fn expand_collapse_at_end_keeps_header_and_hides_jump() {
+    let mut t = Test::new(vec![prose(0, "Start"), block(1, Body::Work(group(1))), prose(2, "Finish")]);
+    let row = |t: &Test, op| t.view.interact.hits.iter().find(|h| matches!(h.action,Action::Expand(e) if e.operation==op)).unwrap().rect;
+    t.frame();
+    let summary = row(&t, None);
+    t.click(summary.x + 4., summary.y + 8., 1);
+    t.frame();
+    assert!(t.view.following());
+    assert_eq!(row(&t, None).y, summary.y);
+    let operation = row(&t, Some(0));
+    t.click(operation.x + 4., operation.y + 8., 1);
+    t.frame();
+    assert!(t.view.following());
+    t.area.h = 160.;
+    t.view.reveal(BlockId(0));
+    t.frame();
+    assert!(!t.view.following());
+    let before = row(&t, Some(0));
+    t.click(before.x + 4., before.y + 8., 1);
+    t.frame();
+    assert_eq!(row(&t, Some(0)).y, before.y);
+    assert!(t.view.following());
+    t.event(key(Key::End));
+    t.frame();
+    let before = row(&t, None);
+    t.click(before.x + 4., before.y + 8., 1);
+    t.frame();
+    assert_eq!(row(&t, None).y, before.y);
+    assert!(t.view.following());
+}
+
+#[test]
+fn options_wrap_preserve_order_and_decisions_reopen() {
+    let mut req = pending();
+    req.options.insert(1, ApprovalOption { id: "session".into(), kind: ApprovalChoice::AllowSession, detail: None });
+    req.options.insert(2, ApprovalOption { id: "rule".into(), kind: ApprovalChoice::AllowRule { rule: "git --version".into() }, detail: None });
+    let mut t = interactive(req.clone());
+    t.area.w = 300.;
+    t.frame();
+    let actions = t.view.interact.hits.iter().filter_map(|h| if let Action::Reply(_, _, i) = h.action { Some((i, h.rect)) } else { None }).collect::<Vec<_>>();
+    assert_eq!(actions.iter().map(|(i, _)| *i).collect::<Vec<_>>(), [0, 1, 2, 3]);
+    assert!(actions[0].1.w < 150. && actions[0].1.y == actions[1].1.y && actions[2].1.y > actions[0].1.y);
+    assert!(t.contains("Allow rule git --version"));
+    let mut t = Test::new(vec![block(0, Body::Approval { request: req, worker: None, resolution: Some(ApprovalResolution::Allowed) })]);
+    t.frame();
+    assert!(t.contains("Allowed · cargo fmt --all --check"));
+    assert!(!t.contains("/work/melro"));
+    let id = t.action(|a| matches!(a, Action::Expand(_)));
+    t.event(Event::A11yInvoke(id));
+    t.frame();
+    assert!(t.contains("/work/melro"));
+    assert!(!t.view.interact.hits.iter().any(|h| matches!(h.action, Action::Reply(..))));
+}
+
+#[test]
+fn keyboard_focus_only_and_question_choice_includes_description() {
+    let mut req = pending();
+    req.subject =
+        ApprovalSubject::Questions(vec![Question { id: "choice".into(), header: "Language".into(), text: "Choose".into(), multiple: false, free_text: true, secret: false, choices: vec![QuestionChoice { label: "English".into(), description: "Use English".into() }] }]);
+    req.options[0].kind = ApprovalChoice::Answer;
+    let mut t = interactive(req);
+    t.frame();
+    let item = t.view.interact.nodes.iter().find(|n| n.name.contains("English")).unwrap();
+    assert_eq!(item.help.as_deref(), Some("Use English"));
+    assert!(t.contains("Your answer"));
+    t.click(item.bounds.x + 30., item.bounds.bottom() - 6., 1);
+    t.frame();
+    assert!(t.contains("✓ English"));
+    let has_focus = |t: &Test| t.gfx.dl.instances.iter().any(|i| i.color == DARK.focus.0 && i.border == 1.);
+    assert!(!has_focus(&t));
+    t.event(press(Key::Down));
+    t.frame();
+    assert!(has_focus(&t));
+    t.event(press(Key::Right));
+    t.frame();
+    assert!(t.contains("✓ English"));
+    t.event(press(Key::Tab));
+    t.event(Event::Text("Italian".into()));
+    t.frame();
+    let buttons = t.view.interact.hits.iter().filter(|h| matches!(h.action, Action::Reply(..))).collect::<Vec<_>>();
+    assert_eq!(buttons[0].rect.y, buttons[1].rect.y);
+    t.event(press(Key::Enter));
+    let Effect::Agent(cmd) = &t.out[0] else { panic!() };
+    let melro_core::command::AgentCommand::ResolveApproval { answers, .. } = &cmd.command else { panic!() };
+    assert_eq!(answers.0["choice"], ["Italian"]);
+}
+
+#[test]
+fn commands_are_verbatim_and_tool_copy_is_raw() {
+    let mut g = group(2);
+    let first = Arc::make_mut(&mut g.operations[0]);
+    first.operation.input = Some(r#"{"command":"git --version","description":"Check Git version"}"#.into());
+    first.result = OperationResult::running();
+    let second = Arc::make_mut(&mut g.operations[1]);
+    second.operation.kind = OperationKind::Read;
+    second.operation.title = "/work/src/main.rs".into();
+    second.operation.paths.push("/work/src/main.rs".into());
+    let json = r#"{"file":"/work/src/main.rs","limit":10}"#;
+    second.operation.input = Some(json.into());
+    second.result.duration_ms = Some(1250);
+    let mut t = Test::new(vec![]);
+    assert_eq!(work::summary(&mut t.ui(), &g, 500.), "Read 1 file, running git --version");
+    let second = g.operations.pop().unwrap();
+    assert_eq!(work::summary(&mut t.ui(), &g, 500.), "Running git --version");
+    g.operations.push(second);
+
+    let r = Arc::make_mut(&mut g.operations[0]);
+    r.result.status = OperationStatus::Succeeded;
+    r.result.duration_ms = Some(999);
+    r.result.exit_code = Some(0);
+    let mut t = Test::new(vec![block(0, Body::Work(g))]);
+    t.area.h = 800.;
+    t.view.state.expanded = [None, Some(0), Some(1)].map(|operation| Expanded { block: BlockId(0), operation }).to_vec();
+    t.frame();
+    assert!(t.contains("git --version") && t.contains("Exit code 0"));
+    assert!(!t.contains("description") && !t.contains("999"));
+    assert!(t.contains("1.2 s") && t.contains("file: src/main.rs"));
+    let raw = t.action(|a| matches!(a, Action::RawInput(..)));
+    assert_eq!(t.event(Event::A11yInvoke(raw)).clipboard.as_deref(), Some(json));
+    let path = t.action(|a| matches!(a, Action::CopyPath(..)));
+    assert_eq!(t.event(Event::A11yInvoke(path)).clipboard.as_deref(), Some("/work/src/main.rs"));
+    assert_eq!(work::relative(r"C:\Orchard\src\a.rs", "c:/orchard"), r"src\a.rs");
+    assert_eq!(work::relative("/work-old/a", "/work"), "/work-old/a");
+}
+
+#[test]
+fn progress_uses_turn_clock_reuses_layout_and_stops_when_hidden() {
+    let mut t = Test::new((0..40).map(|i| prose(i, "item")).collect());
+    let turn = melro_core::session::Turn { id: "t".into(), origin: TurnOrigin::Unknown, started_ms: 2000, interrupting: false };
+    t.status.turn = Some(turn.clone());
+    let (stats, next) = t.render_at(1., true, 14300, false, &[]);
+    assert!(stats.measured > 0 && t.contains("Working · 12s"));
+    assert_eq!(next, Some(Duration::from_millis(700)));
+    let last_y = t.view.interact.texts.last().unwrap().rect.y;
+    let (stats, _) = t.render_at(1., true, 15000, false, &[]);
+    assert!(t.contains("Working · 13s"));
+    assert_eq!(stats.measured, 0);
+    t.status.turn = None;
+    assert_eq!(t.render_at(1., true, 15001, true, &[]).1, None);
+    assert!(!t.contains("Working"));
+    assert_eq!(last_y, t.view.interact.texts.last().unwrap().rect.y);
+    t.status.turn = Some(turn.clone());
+    t.event(key(Key::Home));
+    assert_eq!(t.render_at(1., true, 16000, true, &[]).1, None);
+    assert!(!t.contains("Working"));
+    let mut t = Test::new(vec![block(0, Body::Assistant { key: "m".into(), text: "stream".into(), complete: false })]);
+    t.status.turn = Some(turn);
+    assert_eq!(t.render_at(1., true, 16000, true, &[]).1, None);
+    assert!(!t.contains("Working"));
+}
+
+#[test]
+fn event_phrases_switch_before_layout_selection_search_and_accessibility() {
+    let mut req = pending();
+    req.reason = Some(melro_core::phrase!("Explanation", "Причина").into());
+    req.options[0].detail = Some(melro_core::phrase!("Limited", "Ограничено").into());
+    let mut t = interactive(req);
+    let mut g = group(1);
+    let op = Arc::make_mut(&mut g.operations[0]);
+    op.operation.title = melro_core::phrase!("Title", "Название").into();
+    op.result.error = Some(melro_core::phrase!("Broken", "Сбой").into());
+    op.result.status = OperationStatus::Failed;
+    for b in [block(1, Body::Notice { severity: Severity::Error, text: melro_core::phrase!("Notice", "Уведомление").into(), detail: Some(melro_core::phrase!("Detail", "Подробности").into()) }), block(2, Body::Work(g))] {
+        let change = t.doc.apply(melro_core::transcript::Patch::Put { meta: BlockMeta::of(&b), block: b });
+        t.view.sync(change, &t.doc);
+    }
+    t.view.state.expanded = [None, Some(0)].map(|operation| Expanded { block: BlockId(2), operation }).to_vec();
+    t.area.h = 900.;
+    t.frame();
+    assert!(t.contains("Explanation") && !t.contains("Сбой"));
+    t.ru = true;
+    t.find = "подробности".into();
+    t.render_at(1., true, 0, false, &[]);
+    assert!(t.gfx.dl.instances.iter().any(|i| i.color == DARK.amber.alpha(90).0));
+    t.event(key(Key::Char('A')));
+    let copied = t.event(key(Key::Char('C'))).clipboard.unwrap();
+    for word in ["Причина", "Ограничено", "Название", "Сбой", "Уведомление", "Подробности"] {
+        assert!(t.contains(word) && copied.contains(word), "{word} / {copied}");
+    }
+    assert!(!copied.contains(['\u{1e}', '\u{1f}']) && !t.contains("Notice") && !t.contains("Title"));
+    let line = t.view.interact.texts.iter().find(|h| h.laid.rich.text == "Подробности").unwrap().rect;
+    t.click(line.x + 3., line.y + 5., 3);
+    assert_eq!(t.view.copy(&mut t.doc), CopyResult::Ready("Подробности".into()));
+}
+
+#[test]
+fn width_scale_theme_and_language_matrix() {
+    let mut req = pending();
+    req.options.insert(1, ApprovalOption { id: "allow-rule".into(), kind: ApprovalChoice::AllowRule { rule: "git --version".into() }, detail: None });
+    let mut t = interactive(req);
+    let b = prose(1, "## Results\n\n1. First line\n2. Another line which wraps in narrow columns\n\n| A long table heading which needs scrolling | Count |\n|---|---|\n| alpha | 1 |\n| beta | 123 |\n\n~~~rust\nlet x = 1;\n~~~");
+    let change = t.doc.apply(melro_core::transcript::Patch::Put { meta: BlockMeta::of(&b), block: b });
+    t.view.sync(change, &t.doc);
+    for width in [300., 460., 760., 1200.] {
+        for scale in [1., 1.25, 1.5, 1.75, 2.] {
+            for dark in [true, false] {
+                for ru in [true, false] {
+                    t.ru = ru;
+                    t.area = Rect::new(0., 0., width * scale, 850. * scale);
+                    t.render_at(scale, dark, 0, false, &[]);
+                    let replies = t.view.interact.hits.iter().filter(|h| matches!(h.action, Action::Reply(..))).collect::<Vec<_>>();
+                    assert_eq!(replies.len(), 3);
+                    assert!(replies.iter().all(|h| h.rect.h >= 25. * scale && h.rect.right() <= t.area.right() && h.rect.x > 0.));
+                    let heading = t.view.interact.texts.iter().find(|h| h.laid.rich.text == "Results").unwrap();
+                    assert!(heading.rect.w <= 760. * scale);
+                    if width == 300. {
+                        assert!(t.view.interact.bars.iter().any(|bar| bar.horizontal))
+                    }
+                    let numbers = t.view.interact.texts.iter().filter(|h| matches!(h.laid.rich.text.as_str(), "1" | "123")).map(|h| h.rect.x + h.laid.layout.lines()[0].width).collect::<Vec<_>>();
+                    if numbers.len() == 2 {
+                        assert!((numbers[0] - numbers[1]).abs() < 1.);
+                    }
+                    assert!(t.view.following());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn long_diff_and_image_failures() {
+    let mut t = Test::new(vec![prose(0, &format!("~~~diff\n@@ -8,12 +8,12 @@\n{}~~~\n", " context\n-old\n+new\n".repeat(4)))]);
+    t.frame();
+    assert!(t.contains("Show more") && t.contains("8"));
+    let id = t.action(|a| matches!(a, Action::Diff(_)));
+    t.event(Event::A11yInvoke(id));
+    t.frame();
+    assert!(t.contains("Show less") && t.contains("15"));
+    let mut t = Test::new(vec![block(0, Body::Image { key: "i".into(), image: ImageSource::Path("test.png".into()), alt: "".into() })]);
+    t.frame();
+    let Effect::DecodeImage { key, .. } = t.out[0] else { panic!() };
+    for (error, title) in [("TooLarge", "Image is too large"), ("NotFound", "Image unavailable")] {
+        t.render_at(1., true, 0, false, &[ImageInfo { key, width: 0, height: 0, error: Some(error.into()) }]);
+        assert!(t.contains(title));
+    }
+    assert_eq!(t.out.len(), 1);
 }
