@@ -1,5 +1,7 @@
 [package]
 name = "melro-lab"
+default-run = "melro-lab"
+publish = false
 description = "Corpus generator, provider replay fakes and benchmarks for Melro"
 version.workspace = true
 edition.workspace = true

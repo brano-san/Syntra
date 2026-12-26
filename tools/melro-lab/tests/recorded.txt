@@ -1,0 +1,96 @@
+account/rateLimits/updated - - method params emittedAtMs
+account/rateLimits/updated params - rateLimits
+account/rateLimits/updated params/rateLimits - limitId limitName normalModelSlug primary secondary credits individualLimit spendControlReached planType rateLimitReachedType
+account/updated - - method params emittedAtMs
+account/updated params - authMode planType reason
+assistant - - type message parent_tool_use_id agent_id session_id uuid timestamp request_id subagent_type task_description
+assistant - - type message parent_tool_use_id session_id uuid timestamp request_id
+assistant - - type message parent_tool_use_id session_id uuid timestamp request_id aborted
+assistant - - type message parent_tool_use_id session_id uuid timestamp request_id thinking_duration_ms thinking_display
+assistant - - type message parent_tool_use_id session_id uuid timestamp request_id wire_tool_inputs
+assistant message - model id type role content container stop_reason stop_sequence stop_details usage input_transformations diagnostics context_management
+control_request - - type request_id request
+control_request request - subtype tool_name display_name input description permission_suggestions tool_use_id
+control_response - - type response
+control_response response - subtype request_id response
+control_response response - subtype request_id response pending_permission_requests pending_user_dialog_requests
+item/agentMessage/delta - - method params emittedAtMs
+item/agentMessage/delta params - threadId turnId itemId delta
+item/commandExecution/outputDelta - - method params emittedAtMs
+item/commandExecution/outputDelta params - threadId turnId itemId delta
+item/commandExecution/requestApproval - - method id params
+item/commandExecution/requestApproval params - kind threadId turnId itemId startedAtMs environmentId command cwd commandActions proposedExecpolicyAmendment availableDecisions
+item/completed - - method params emittedAtMs
+item/completed params - item threadId turnId contentTokenCount completedAtMs
+item/completed params/item agentMessage type moderation id text phase memoryCitation delivery questions startedAtMs completedAtMs
+item/completed params/item commandExecution type id pluginId scriptPath command cwd processId source status commandActions aggregatedOutput exitCode durationMs startedAtMs completedAtMs
+item/completed params/item fileChange type id changes status startedAtMs completedAtMs
+item/completed params/item userMessage type id clientId content startedAtMs completedAtMs
+item/fileChange/requestApproval - - method id params
+item/fileChange/requestApproval params - threadId turnId itemId startedAtMs reason grantRoot
+item/started - - method params emittedAtMs
+item/started params - item threadId turnId startedAtMs
+item/started params/item agentMessage type moderation id text phase memoryCitation delivery questions startedAtMs completedAtMs
+item/started params/item commandExecution type id pluginId scriptPath command cwd processId source status commandActions aggregatedOutput exitCode durationMs startedAtMs completedAtMs
+item/started params/item fileChange type id changes status startedAtMs completedAtMs
+item/started params/item userMessage type id clientId content startedAtMs completedAtMs
+mcpServer/startupStatus/updated - - method params emittedAtMs
+mcpServer/startupStatus/updated params - threadId name environmentId status durationMs error failureReason
+rate_limit_event - - type rate_limit_info uuid session_id written_at
+rate_limit_event rate_limit_info - status resetsAt rateLimitType overageStatus overageDisabledReason isUsingOverage unifiedWindows usageScopes
+remoteControl/status/changed - - method params emittedAtMs
+remoteControl/status/changed params - status serverName installationId environmentId
+result/error_during_execution - - duration_api_ms stop_reason session_id total_cost_usd usage modelUsage permission_denials terminal_reason fast_mode_state fast_mode_disabled_reason subagent_stats safety_stops is_error num_turns subtype errors type duration_ms uuid begun_message_ids queued_turn_count result_index model_usage_since_last_result credential_expires_at written_at
+result/success - - duration_api_ms stop_reason session_id total_cost_usd usage modelUsage permission_denials terminal_reason fast_mode_state fast_mode_disabled_reason origin subagent_stats safety_stops is_error num_turns subtype api_error_status result ttft_ms type duration_ms uuid begun_message_ids ttft_stream_ms time_to_request_ms first_content_frame_ms queued_turn_count result_index model_usage_since_last_result credential_expires_at written_at
+result/success - - duration_api_ms stop_reason session_id total_cost_usd usage modelUsage permission_denials terminal_reason fast_mode_state fast_mode_disabled_reason subagent_stats safety_stops is_error num_turns subtype api_error_status result ttft_ms type duration_ms uuid begun_message_ids ttft_stream_ms time_to_request_ms first_content_frame_ms queued_turn_count result_index model_usage_since_last_result credential_expires_at written_at
+rpc - - id result
+rpc result thread thread model modelProvider serviceTier disabledPluginIds cwd runtimeWorkspaceRoots instructionSources approvalPolicy approvalsReviewer sandbox activePermissionProfile reasoningEffort multiAgentMode
+rpc result turn turn
+rpc result userAgent userAgent codexHome platformFamily platformOs
+rpc result/thread - id environments extra sessionId forkedFromId attachedToThreadId parentThreadId preview ephemeral section sectionEnteredAt projectId historyMode modelProvider model reasoningEffort createdAt updatedAt recencyAt status path cwd cliVersion originator source canAcceptDirectInput threadSource agentNickname agentRole gitInfo name daybreakEnabled daybreakProgramPropagationEnrolled turns
+rpc result/turn - id clientTurnId rootTurnId items itemsView status error startedAt completedAt durationMs
+serverRequest/resolved - - method params emittedAtMs
+serverRequest/resolved params - threadId requestId
+skills/changed - - method params emittedAtMs
+skills/changed params -
+stream_event/content_block_delta - - type event session_id parent_tool_use_id uuid api_message_id
+stream_event/content_block_delta - - type event session_id parent_tool_use_id uuid thinking_display api_message_id
+stream_event/content_block_delta event - type index delta
+stream_event/content_block_start - - type event session_id parent_tool_use_id uuid api_message_id
+stream_event/content_block_start - - type event session_id parent_tool_use_id uuid thinking_display api_message_id
+stream_event/content_block_start event - type index content_block
+stream_event/content_block_stop - - type event session_id parent_tool_use_id uuid api_message_id
+stream_event/content_block_stop event - type index
+stream_event/message_delta - - type event session_id parent_tool_use_id uuid api_message_id
+stream_event/message_delta event - type context_management delta usage
+stream_event/message_delta event - type delta usage context_management
+stream_event/message_start - - type event session_id parent_tool_use_id uuid ttft_ms thinking_display api_message_id
+stream_event/message_start event - type message
+stream_event/message_stop - - type event session_id parent_tool_use_id uuid api_message_id
+stream_event/message_stop - - type event session_id parent_tool_use_id uuid api_message_id abandoned_blocks
+stream_event/message_stop event - type
+system/background_tasks_changed - - type subtype tasks uuid session_id written_at
+system/commands_changed - - type subtype commands uuid session_id written_at
+system/init - - type subtype cwd session_id tools mcp_servers model permissionMode slash_commands terminal_slash_commands apiKeySource claude_code_version output_style agents skills plugins capabilities analytics_disabled product_feedback_disabled served_by_anthropic uuid sandbox_enabled memory_paths original_cwd additional_directories messaging_socket_path fast_mode_state fast_mode_disabled_reason per_turn_effort_active ultrathink_available ultrathink_typed_raises view_mode powershell_path written_at
+system/status - - type subtype status session_id uuid written_at
+system/task_notification - - type subtype task_id run_id tool_use_id status output_file summary duration_ms uuid session_id written_at
+system/task_notification - - type subtype task_id run_id tool_use_id status output_file summary summary_is_report report_message_uuids usage uuid session_id written_at
+system/task_started - - type subtype task_id run_id tool_use_id description is_backgrounded task_type uuid session_id written_at
+system/task_started - - type subtype task_id run_id tool_use_id description subagent_type is_backgrounded spawn_depth task_type prompt accepts_messages uuid session_id written_at
+system/task_updated - - type subtype task_id run_id patch uuid session_id written_at
+system/thinking_tokens - - type subtype estimated_tokens estimated_tokens_delta session_id uuid
+thread/started - - method params emittedAtMs
+thread/started params - thread
+thread/started params/thread - id environments extra sessionId forkedFromId attachedToThreadId parentThreadId preview ephemeral section sectionEnteredAt projectId historyMode modelProvider model reasoningEffort createdAt updatedAt recencyAt status path cwd cliVersion originator source canAcceptDirectInput threadSource agentNickname agentRole gitInfo name daybreakEnabled daybreakProgramPropagationEnrolled turns
+thread/status/changed - - method params emittedAtMs
+thread/status/changed params - threadId status
+thread/tokenUsage/updated - - method params emittedAtMs
+thread/tokenUsage/updated params - threadId turnId tokenUsage
+turn/diff/updated - - method params emittedAtMs
+turn/diff/updated params - threadId turnId diff
+turn/started - - method params emittedAtMs
+turn/started params - threadId turn
+turn/started params/turn - id clientTurnId rootTurnId items itemsView status error startedAt completedAt durationMs
+user - - type message parent_tool_use_id session_id uuid timestamp
+user - - type message parent_tool_use_id session_id uuid timestamp tool_use_result tool_result_meta
+user message - role content
