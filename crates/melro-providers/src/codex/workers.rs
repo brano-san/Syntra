@@ -180,7 +180,7 @@ impl CodexAdapter {
                     agent.operation = Some(key.clone());
                 }
                 if let Some(title) = field(v, "agentPath") {
-                    agent.title = title;
+                    agent.title = title.strip_prefix("/root/").map(str::to_owned).unwrap_or(title);
                 }
                 if let Some(summary) = string(state, "message") {
                     agent.summary = Some(items::capped(summary, 4096));

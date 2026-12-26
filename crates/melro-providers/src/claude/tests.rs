@@ -505,6 +505,18 @@ fn nested_workers_scoped_approval_and_late_tool_result() {
 }
 
 #[test]
+fn an_inline_command_is_not_a_background_task_until_it_moves_there() {
+    let mut a = initialized();
+    let workers = |out: &Outbox| out.events.iter().filter(|event| matches!(event.event, AgentEvent::WorkerUpserted(_))).count();
+    let start = |id: &str| json!({"type":"system","subtype":"task_started","task_id":id,"task_type":"local_bash","is_backgrounded":false,"description":"sleep"});
+    let update = |patch: Value| json!({"type":"system","subtype":"task_updated","task_id":"x","patch":patch});
+    assert_eq!(workers(&input(&mut a, start("x"))), 0);
+    assert_eq!(workers(&input(&mut a, update(json!({"status":"completed"})))), 0);
+    assert_eq!(workers(&input(&mut a, start("x"))), 0);
+    assert_eq!(workers(&input(&mut a, update(json!({"is_backgrounded":true})))), 1);
+}
+
+#[test]
 fn terminal_runs_and_stops_are_bound_to_kind_and_run() {
     let mut a = initialized();
     let snapshot = json!({"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"a","task_type":"local_agent","run_id":"A"},{"task_id":"b","task_type":"local_bash","run_id":"B"},{"task_id":"c","task_type":"local_bash","run_id":"C"}]});

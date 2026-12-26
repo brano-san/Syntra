@@ -8,6 +8,7 @@ pub(super) struct Registry {
     current: HashMap<NativeId, String>,
     previous: VecDeque<(NativeId, String)>,
     foreground: HashSet<NativeId>,
+    inline: HashSet<NativeId>,
 }
 
 impl Registry {
@@ -181,6 +182,20 @@ impl ClaudeAdapter {
         if self.workers.rows.all().len() >= LIMIT && self.workers.rows.get(&id).is_none() {
             self.overflow(out);
             return;
+        }
+        let inline = f.is_backgrounded == Some(false) && f.task_type.is_some_and(|kind| worker_kind(kind) == WorkerKind::Task);
+        if inline && self.workers.rows.get(&id).is_none() && self.workers.inline.len() < LIMIT {
+            self.workers.inline.insert(id);
+            return;
+        }
+        if self.workers.inline.contains(&id) {
+            if f.is_backgrounded != Some(true) && f.patch["is_backgrounded"] != true {
+                if f.patch["status"].as_str().or(f.status.as_str()).and_then(status).is_some_and(terminal) {
+                    self.workers.inline.remove(&id);
+                }
+                return;
+            }
+            self.workers.inline.remove(&id);
         }
         let Some(mut w) = self.workers.row(now, id.clone(), f.run_id, f.task_type) else { return };
         if let Some(raw) = f.tool_use_id {
