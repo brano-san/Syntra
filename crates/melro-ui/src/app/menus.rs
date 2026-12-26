@@ -70,6 +70,7 @@ impl App {
             Panel::Shortcuts => {
                 for (name, keys) in [
                     (L::Shortcuts, "F1"),
+                    (L::NextAttention, "F8"),
                     (L::New, "Ctrl+T"),
                     (L::CloseTab, "Ctrl+W"),
                     (L::Reopen, "Ctrl+Shift+T"),
@@ -143,6 +144,7 @@ impl App {
                         row(L::SplitRight, A::Split(Side::Right)),
                         row(L::SplitDown, A::Split(Side::Bottom)),
                         row(L::Reopen, A::Reopen),
+                        row(L::NextAttention, if self.next_attention().is_some() { A::NextAttention } else { A::Disabled }).value("F8"),
                     ]
                     .into_iter()
                     .filter(|v| (v.action != A::Reopen || !self.layout.closed().is_empty()) && v.name.to_lowercase().contains(&query)),
@@ -343,6 +345,7 @@ impl App {
             setting(L::TextSize, &format!("{:.0}%", v.text_scale * 100.), Setting::Size(1)),
             Item::new(t(L::Shortcuts), A::Open(Panel::Shortcuts)).value("F1"),
             heading(L::Messages),
+            setting(L::WindowAttention, switch(!self.attention.muted), Setting::WindowAttention),
             setting(L::Enter, if v.enter_sends { "Enter" } else { "Shift + Enter" }, Setting::Enter),
             heading(L::Providers),
         ];

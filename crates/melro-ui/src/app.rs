@@ -27,6 +27,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod state;
+mod attention;
 mod actions;
 mod input;
 mod suggestions;
@@ -82,6 +83,7 @@ enum Setting {
     Language,
     Enter,
     Motion,
+    WindowAttention,
     Provider(ProviderKind),
     Size(i8),
 }
@@ -131,6 +133,7 @@ enum Action {
     New(PaneId),
     NewIn(ProjectId, WorkspaceId),
     Reopen,
+    NextAttention,
     Split(Side),
     Tab(TabId),
     Close(TabId),
@@ -311,6 +314,7 @@ struct Chat {
     revision: u64,
     blocks: u32,
     status: SessionStatus,
+    notice: attention::Notice,
     commands: Option<(ConnectionId, Vec<String>)>,
     workers: Workers,
     editor: Editor,
@@ -346,9 +350,6 @@ impl Chat {
     fn can_steer(&self) -> bool {
         self.status.ready.as_ref().is_some_and(|r| r.capabilities.steer)
     }
-    fn unread(&self) -> bool {
-        self.blocks > self.saved.read_until.map_or(0, |b| b.0.saturating_add(1))
-    }
 }
 struct PendingFolder {
     project: Option<ProjectId>,
@@ -372,6 +373,7 @@ pub struct App {
     fresh: HashMap<TabId, SessionId>,
     sidebar_rows: Vec<(ProjectId, Option<SessionId>)>,
     sidebar_dirty: bool,
+    attention: attention::Window,
     hosts: HashMap<Target, HostStatus>,
     targets: Vec<Target>,
     setup: HashMap<(ProviderKind, Target), ProviderSetup>,
@@ -444,6 +446,7 @@ impl App {
             fresh: HashMap::new(),
             sidebar_rows: vec![],
             sidebar_dirty: true,
+            attention: attention::Window::default(),
             hosts: HashMap::new(),
             targets: vec![Target::Local],
             setup: HashMap::new(),
@@ -542,6 +545,9 @@ impl App {
         self.done
     }
     pub fn flush_window(&mut self, cx: &mut dyn WindowCx) {
+        if !self.closing {
+            self.attention.flush(cx);
+        }
         if self.done && !self.quit {
             self.quit = true;
             cx.quit()

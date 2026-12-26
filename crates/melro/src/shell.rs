@@ -26,6 +26,25 @@ const RETRY: Duration = Duration::from_millis(4);
 const SHOW_WITHIN: Duration = Duration::from_millis(500);
 const ASK_PROVIDERS_AFTER: Duration = Duration::from_millis(1200);
 
+fn attention_preference(save: Option<bool>) -> std::io::Result<bool> {
+    use std::io::{Error, ErrorKind, Read};
+    let path = crate::boot::data_folder().ok_or(ErrorKind::NotFound)?.join("window-attention");
+    if let Some(enabled) = save {
+        std::fs::write(path, [u8::from(enabled)])?;
+        return Ok(enabled);
+    }
+    let mut byte = [0];
+    match std::fs::File::open(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(true),
+        file => file?.read_exact(&mut byte)?,
+    }
+    match byte[0] {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(Error::from(ErrorKind::InvalidData)),
+    }
+}
+
 pub struct Shell {
     app: App,
     runtime: Option<Runtime>,
@@ -49,6 +68,9 @@ pub struct Shell {
     visible: (bool, HashSet<SessionId>),
     shown: bool,
     hidden: bool,
+    waker: Option<Arc<dyn Waker>>,
+    preference: Option<Receiver<std::io::Result<bool>>>,
+    attention_enabled: bool,
 }
 
 impl Shell {
@@ -76,11 +98,29 @@ impl Shell {
             visible: Default::default(),
             shown: true,
             hidden: false,
+            waker: None,
+            preference: None,
+            attention_enabled: true,
         }
     }
 
     pub fn ready_to_show(&self) -> bool {
         self.ready_to_show
+    }
+
+    fn sync_attention(&mut self, save: Option<bool>) {
+        let Some(waker) = self.waker.clone() else { return };
+        let (tx, rx) = bounded(1);
+        let job = thread::Builder::new().name("window-preference".into()).spawn(move || {
+            if tx.send(attention_preference(save)).is_ok() {
+                waker.wake();
+            }
+        });
+        if job.is_ok() {
+            self.preference = Some(rx);
+        } else {
+            self.app.attention_setting_error();
+        }
     }
 
     fn drain_updates(&mut self) -> bool {
@@ -125,6 +165,20 @@ impl Shell {
     }
 
     fn receive(&mut self, cx: &mut dyn WindowCx) {
+        if let Some(result) = self.preference.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.preference = None;
+            match result {
+                Ok(enabled) if self.attention_enabled == self.app.window_attention() => {
+                    self.attention_enabled = enabled;
+                    self.app.set_window_attention(enabled);
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    self.app.attention_setting_error();
+                    cx.request_frame();
+                }
+            }
+        }
         match self.boot.as_ref().and_then(|boot| boot.try_recv().ok()) {
             Some(Boot::Running(runtime, hosts)) => {
                 self.runtime = Some(runtime);
@@ -261,6 +315,15 @@ impl Shell {
     }
 
     fn settle(&mut self, cx: &mut dyn WindowCx) {
+        if self.preference.is_none() && self.attention_enabled != self.app.window_attention() {
+            self.attention_enabled = self.app.window_attention();
+            self.sync_attention(Some(self.attention_enabled));
+        }
+        if self.app.drain_background() || !self.shown && self.updates.as_ref().is_some_and(|rx| !rx.is_empty()) {
+            if let Some(waker) = &self.waker {
+                waker.wake();
+            }
+        }
         self.deliver();
         if self.app.should_hide() && !self.hidden {
             self.hidden = true;
@@ -272,6 +335,8 @@ impl Shell {
 
 impl Application for Shell {
     fn start(&mut self, waker: Arc<dyn Waker>, _cx: &mut dyn WindowCx) {
+        self.waker = Some(waker.clone());
+        self.sync_attention(None);
         let (updates, updates_rx) = bounded(4);
         let (asks, asks_rx) = bounded(2);
         let (boot, boot_rx) = bounded(1);
@@ -339,6 +404,11 @@ impl Application for Shell {
         self.initialized |= self.loaded;
         if self.drain_updates() {
             outcome.next = Some(Duration::ZERO);
+        }
+        if self.app.attention_pending() {
+            if let Some(waker) = &self.waker {
+                waker.wake();
+            }
         }
         self.deliver();
         if !self.waiting.is_empty() && self.runtime.is_some() {

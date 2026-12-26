@@ -69,6 +69,7 @@ impl Surface {
 }
 impl App {
     pub fn frame<B: TextBackend>(&mut self, gfx: &mut Gfx<B>, info: FrameInfo) -> FrameOutcome {
+        let focused = self.attention.frame_focus(info.focused);
         self.drain();
         let k = info.scale.max(0.5);
         self.scale = k;
@@ -144,10 +145,14 @@ impl App {
             self.surface.clip(Some(r));
             self.surface.group(Role::Pane, l.t(L::Pane), r, Region::Tabs, id.0);
             self.surface.put(r, Action::Focus(id), Role::Pane, l.t(L::Pane));
+            let session = self.layout.pane(id).ok().and_then(|p| p.active).and_then(|t| self.session(t));
+            if let Some(s) = session.filter(|_| focused && r.h > 34. * k && (!self.overlay || r.right() > side)) {
+                self.acknowledge(s);
+            }
             self.tabs(&mut ui, id, r);
             self.surface.parent = id.0;
-            if let Some(s) = self.layout.pane(id).ok().and_then(|p| p.active).and_then(|t| self.session(t)) {
-                self.body(&mut ui, s, Rect::new(r.x, r.y + 34. * k, r.w, (r.h - 34. * k).max(0.)), info.focused && id == self.layout.focused(), &mut ime);
+            if let Some(s) = session {
+                self.body(&mut ui, s, Rect::new(r.x, r.y + 34. * k, r.w, (r.h - 34. * k).max(0.)), focused && id == self.layout.focused(), &mut ime);
                 self.draw_suggestions(&mut ui, s, r)
             }
             ui.gfx.dl.confine(first, r);
@@ -286,6 +291,7 @@ impl App {
     fn rebuild_sidebar(&mut self) {
         self.sidebar_dirty = false;
         self.sidebar_rows.clear();
+        self.attention.projects.clear();
         self.projects.sort_by_key(|p| p.order);
         let mut grouped: HashMap<ProjectId, Vec<&Chat>> = HashMap::new();
         for c in self.chats.values().filter(|c| c.persisted) {
@@ -298,6 +304,9 @@ impl App {
                 continue;
             }
             self.sidebar_rows.push((p.id, None));
+            if let Some(mark) = chats.iter().filter_map(|c| c.notice.mark()).min() {
+                self.attention.projects.insert(p.id, mark);
+            }
             if p.collapsed {
                 continue;
             }
@@ -359,16 +368,20 @@ impl App {
                     center(ui, Rect::new(17. * k, r.y, 16. * k, h), "◆", Style::Caption, p.secondary)
                 }
                 ui.label(Rect::new(44. * k, r.y, side.w - 80. * k, h), &title, Style::Control, p.text);
-                let mark = mark(ui, c, r.right() - 14. * k, r.y + h * 0.5);
+                let mark = mark(ui, chat_label(c), r.right() - 14. * k, r.y + h * 0.5);
                 if let Some(n) = self.surface.put(r, Action::Reveal(id, None), Role::TreeItem, &title) {
                     n.selected = Some(sel);
-                    n.help = Some(mark.map_or_else(|| title.to_string(), |m| format!("{title} · {}", l.t(m))))
+                    describe_mark(n, l, mark);
                 }
             } else if let Some(pr) = self.projects.iter().find(|pr| pr.id == project) {
                 ui.gfx.dl.chevron((20. * k, r.y + 14. * k), 8. * k, if pr.collapsed { 0. } else { 90. }, 1.3 * k, p.secondary);
                 self.icon(ui, project, Rect::new(32. * k, r.y + 6. * k, 16. * k, 16. * k));
                 let label = self.project_label(pr);
                 let mut name_rect = Rect::new(56. * k, r.y, side.w - 80. * k, h);
+                let state = mark(ui, self.attention.projects.get(&project).map(|m| m.label()), r.right() - 14. * k, r.y + h * 0.5);
+                if state.is_some() {
+                    name_rect.w -= 14. * k;
+                }
                 if let Some(extra) = label.strip_prefix(&pr.name).and_then(|s| s.strip_prefix(" · ")) {
                     let width = ui.measure(extra, Style::Caption).min(name_rect.w * 0.56);
                     ui.label(Rect::new(name_rect.right() - width, r.y, width, h), extra, Style::Caption, p.secondary);
@@ -376,7 +389,10 @@ impl App {
                 }
                 ui.label(name_rect, &pr.name, Style::Control, p.text);
                 if let Some(n) = self.surface.put(r, Action::Expand(project), Role::TreeItem, &label) {
-                    n.help = pr.workspaces.first().map(|w| format!("{label}\n{}", w.root.path));
+                    describe_mark(n, l, state);
+                    if let Some(w) = pr.workspaces.first() {
+                        n.help = Some(format!("{}\n{}", n.name, w.root.path));
+                    }
                     n.expanded = Some(!pr.collapsed)
                 }
             }
@@ -450,14 +466,14 @@ impl App {
             }
             let close = active || hot;
             let mut end = tab.right() - if close { 27. * k } else { 8. * k };
-            let status = chat.and_then(|c| mark(ui, c, end - 5. * k, tab.y + h * 0.5));
+            let status = mark(ui, chat.and_then(chat_label), end - 5. * k, tab.y + h * 0.5);
             if status.is_some() {
                 end -= 14. * k
             }
             ui.label(Rect::new(x, r.y, (end - x).max(0.), h), &title, Style::Control, p.text);
             if let Some(n) = self.surface.put(tab, Action::Tab(t.id), Role::Tab, &title) {
                 n.selected = Some(active);
-                n.help = Some(status.map_or_else(|| title.to_string(), |m| format!("{title} · {}", l.t(m))))
+                describe_mark(n, l, status);
             }
             if close {
                 self.surface.button(ui, Rect::new(tab.right() - 24. * k, r.y + 7. * k, 20. * k, 20. * k), Action::Close(t.id), l.t(L::CloseTab), "×")
@@ -594,25 +610,31 @@ fn sidebar_icon<B: TextBackend>(ui: &mut Ui<'_, B>, icon: L, x: f32, y: f32) {
         _ => {}
     }
 }
-fn mark<B: TextBackend>(ui: &mut Ui<'_, B>, c: &Chat, x: f32, y: f32) -> Option<L> {
+fn describe_mark(node: &mut Node, l: Lang, state: Option<L>) {
+    if let Some(label) = state {
+        node.name.push_str(" · ");
+        node.name.push_str(l.t(label));
+    }
+    node.help = Some(node.name.clone());
+}
+
+fn chat_label(c: &Chat) -> Option<L> {
+    c.notice.mark().map(attention::Mark::label).or_else(|| (c.status.activity() == Activity::Running).then_some(L::Running))
+}
+
+fn mark<B: TextBackend>(ui: &mut Ui<'_, B>, label: Option<L>, x: f32, y: f32) -> Option<L> {
     let p = ui.palette;
     let k = ui.scale;
-    let (label, color) = match c.status.activity() {
-        Activity::NeedsAnswer => (L::Attention, p.amber),
-        Activity::Running => (L::Running, p.green),
-        Activity::Quiet if matches!(c.status.link, Link::Lost { .. }) || matches!(c.status.last_outcome, Some(TurnOutcome::Failed { .. })) => (L::Failed, p.red),
-        Activity::Quiet if c.unread() => (L::Unread, p.blue),
-        _ => return None,
-    };
+    let label = label?;
     let r = Rect::new(x - 4. * k, y - 4. * k, 8. * k, 8. * k);
     match label {
-        L::Attention => ui.gfx.dl.polyline(&[(x, y - 4. * k), (x + 4. * k, y), (x, y + 4. * k), (x - 4. * k, y), (x, y - 4. * k)], 1.5 * k, color),
-        L::Failed => {
-            ui.gfx.dl.polyline(&[(r.x, r.y), (r.right(), r.bottom())], 1.6 * k, color);
-            ui.gfx.dl.polyline(&[(r.right(), r.y), (r.x, r.bottom())], 1.6 * k, color)
+        L::Attention => ui.gfx.dl.polyline(&[(x, r.y), (r.right(), y), (x, r.bottom()), (r.x, y), (x, r.y)], 1.5 * k, p.amber),
+        L::ChatFailed => {
+            let top = (x, y - 5. * k);
+            ui.gfx.dl.polyline(&[top, (x + 5. * k, r.bottom()), (x - 5. * k, r.bottom()), top], 1.5 * k, p.red);
         }
-        L::Running => ui.gfx.dl.ring(r, color, 1.8 * k),
-        _ => ui.gfx.dl.circle(r.inset(k / 2., k / 2.), color),
+        L::Running => ui.gfx.dl.ring(r, p.green, 1.8 * k),
+        _ => ui.gfx.dl.circle(r.inset(k / 2., k / 2.), p.blue),
     }
     Some(label)
 }

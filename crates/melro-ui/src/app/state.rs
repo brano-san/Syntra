@@ -10,6 +10,7 @@ impl Chat {
             revision: s.revision,
             blocks: s.blocks,
             status: SessionStatus::default(),
+            notice: attention::Notice::default(),
             commands: None,
             workers: s.workers,
             editor: Editor::from_draft(s.draft),
@@ -52,7 +53,7 @@ impl Chat {
             s.view.release_layout()
         }
         while let Some(b) = self.waiting.pop_front() {
-            self.publish(b)
+            self.publish(b);
         }
         self.weight = 0;
     }
@@ -85,10 +86,11 @@ impl Chat {
             self.recovery = false;
         }
     }
-    fn publish(&mut self, b: Batch) {
+    fn publish(&mut self, b: Batch) -> bool {
         if b.through <= self.revision {
-            return;
+            return false;
         }
+        let mut notify = false;
         for change in b.changes.iter() {
             match change {
                 Change::Block { stream, patch } => {
@@ -98,6 +100,10 @@ impl Chat {
                         if let Patch::Put { block, .. } = patch {
                             self.meta.active_ms = self.meta.active_ms.max(block.at_ms);
                             if let Body::User { key, delivery, text, attachments, .. } = &block.body {
+                                if matches!(delivery, Delivery::Rejected | Delivery::Unconfirmed) {
+                                    self.notice.fail();
+                                    notify = true;
+                                }
                                 if self.pending.as_ref().is_some_and(|p| p.message == *key) {
                                     self.queued = self.pending.take().map(|p| (key.clone(), p.draft_revision));
                                     self.recovery = false;
@@ -128,6 +134,7 @@ impl Chat {
                 }
                 Change::Workers(w) => self.workers.clone_from(w),
                 Change::Status(st) => {
+                    notify |= self.notice.status(&self.status, st);
                     self.status.clone_from(st);
                     self.opened |= self.status.connection.is_some();
                     self.answered.clear();
@@ -141,6 +148,7 @@ impl Chat {
             }
         }
         self.revision = b.through;
+        notify
     }
 }
 impl App {
@@ -209,15 +217,21 @@ impl App {
                     p.workers_changed |= b.changes.iter().any(|change| matches!(change, Change::Workers(_) | Change::Status(_)));
                 }
                 if let Some(c) = self.chats.get_mut(&id) {
-                    if c.streams.values().any(|s| s.loading) {
+                    let before = c.notice;
+                    let notify = if c.streams.values().any(|s| s.loading) {
                         c.weight += b.weight();
                         c.waiting.push_back(b);
                         if c.weight > 16 << 20 || c.waiting.len() > 2048 {
                             c.hide(&mut self.effects);
                             c.show(&mut self.effects)
                         }
+                        before != c.notice && c.notice.mark().is_some()
                     } else {
                         c.publish(b)
+                    };
+                    self.sidebar_dirty |= before.mark() != c.notice.mark();
+                    if notify {
+                        self.attention.notify();
                     }
                 }
             }
@@ -379,6 +393,9 @@ impl App {
             Update::Failure { session, message } => {
                 if let Some(c) = session.and_then(|id| self.chats.get_mut(&id)) {
                     if let Some(p) = &c.pending {
+                        c.notice.fail();
+                        self.sidebar_dirty = true;
+                        self.attention.notify();
                         if c.editor.draft.revision == p.draft_revision && c.editor.draft.text.is_empty() {
                             c.restore_message()
                         } else {
@@ -445,6 +462,7 @@ impl App {
                         self.previous = Some((*id, c.revision, std::mem::take(&mut s.document)));
                     }
                 }
+                self.sidebar_dirty |= !c.waiting.is_empty();
                 c.hide(&mut self.effects)
             }
             c.persisted || self.fresh.values().any(|v| v == id)
