@@ -181,7 +181,7 @@ fn assemble(outlets: &Outlets) -> Result<(Runtime, Hosts, impl FnOnce() + 'stati
             publish(Update::ProjectIcon { project: project.id, icon });
         }
         drop(shelf);
-        crate::targets::discover(&folder, targets, |found| publish(Update::Targets(found)));
+        publish(Update::Targets(crate::targets::discover(&folder, targets)));
     };
     Ok((runtime, hosts.ok_or(Error::Closed)?, discover))
 }
