@@ -3,7 +3,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub(super) static RUSSIAN: AtomicBool = AtomicBool::new(false);
 use crate::markdown::{Markdown, Kind};
 use crate::model::{Leaf, OperationField, TextPosition};
-use melro_core::event::ApprovalSubject;
+use melro_core::event::{ApprovalSubject, ChangeKind, FileChange};
+use melro_core::phrase;
 use melro_core::transcript::{Block, BlockId, Body};
 use std::sync::Arc;
 use std::ops::Range;
@@ -77,34 +78,26 @@ pub(crate) fn markdown_text(doc: &Markdown, src: &str, range: Range<u64>, out: &
     }
 }
 
+pub(super) fn changed_file(change: &FileChange) -> String {
+    let verb = match change.kind {
+        ChangeKind::Add => phrase!("Create", "Создать"),
+        ChangeKind::Modify if change.moved_to.is_some() => phrase!("Move", "Переместить"),
+        ChangeKind::Modify => phrase!("Edit", "Изменить"),
+        ChangeKind::Delete => phrase!("Delete", "Удалить"),
+    };
+    let to = change.moved_to.as_ref().map_or_else(String::new, |to| format!(" → {to}"));
+    format!("{verb} · {}{to}", change.path)
+}
+
+pub(super) fn changed_lines(diff: &str) -> &str {
+    diff.strip_prefix("--- ").and_then(|s| s.split_once('\n')).and_then(|(_, rest)| rest.strip_prefix("+++ ")).and_then(|s| s.split_once('\n')).map_or(diff, |(_, body)| body)
+}
+
 pub(super) fn approval_text(subject: &ApprovalSubject) -> String {
     match subject {
         ApprovalSubject::Command { command, cwd, extra, .. } => std::iter::once(command).chain(cwd).chain(extra).map(String::as_str).collect::<Vec<_>>().join("\n"),
         ApprovalSubject::Tool { name, input } => format!("{name}\n{input}"),
-        ApprovalSubject::Edit { changes } => {
-            use melro_core::event::ChangeKind;
-            use std::fmt::Write;
-            let mut text = String::new();
-            for c in changes {
-                let kind = match c.kind {
-                    ChangeKind::Add => "+",
-                    ChangeKind::Modify => "~",
-                    ChangeKind::Delete => "-",
-                };
-                if !text.is_empty() {
-                    text.push('\n');
-                }
-                let _ = write!(text, "{kind} {}", c.path);
-                if let Some(to) = &c.moved_to {
-                    let _ = write!(text, " → {to}");
-                }
-                if let Some(diff) = &c.diff {
-                    text.push('\n');
-                    text.push_str(diff);
-                }
-            }
-            text
-        }
+        ApprovalSubject::Edit { changes } => changes.iter().flat_map(|c| std::iter::once(changed_file(c)).chain(c.diff.as_deref().map(|diff| changed_lines(diff).to_owned()))).collect::<Vec<_>>().join("\n"),
         ApprovalSubject::Questions(items) => items.iter().map(|q| q.text.as_str()).collect::<Vec<_>>().join("\n"),
     }
 }

@@ -15,6 +15,7 @@ use crate::ui::{Ui, TextRole};
 use melro_core::document::{Applied, Document};
 use melro_core::event::*;
 use melro_core::ids::{ApprovalId, SessionId};
+use melro_core::phrase;
 use melro_core::phrase::pick;
 use melro_core::session::SessionStatus;
 use melro_core::target::TargetPath;

@@ -16,6 +16,11 @@ fn approval_and_recovery() {
         s.click(Role::Button, choice);
         s.answer(answer);
     }
+    s.say(0, "approve");
+    s.wait("the edit with its change", |t| has(t, Role::Button, "Allow once") && t.nodes.iter().any(|n| shows(n, "gamma")));
+    s.shot("approve-edit");
+    s.click(Role::Button, "Allow once");
+    s.wait("the edit is applied", |t| count(t, Role::Text, "approved") == 2 && !has(t, Role::Button, "Stop"));
     s.say(1, "question");
     s.wait_text("Which language");
     s.click(Role::Edit, "Your answer");
@@ -43,10 +48,10 @@ fn approval_and_recovery() {
     s.say(0, "text resumed");
     s.answer("resumed");
     let t = s.tree();
-    for text in ["question", "slow 20", "course correction", "approved", "denied", "fail", "crash", "text resumed", "resumed"] {
+    for text in ["question", "slow 20", "course correction", "denied", "fail", "crash", "text resumed", "resumed"] {
         assert_eq!(count(&t, Role::Text, text), 1, "{text}");
     }
-    assert_eq!(count(&t, Role::Text, "approve"), 2);
+    assert_eq!((count(&t, Role::Text, "approve"), count(&t, Role::Text, "approved")), (3, 2));
     assert_eq!(nodes(&t, Role::Text).iter().map(|n| n.name.matches("Steered: course correction").count()).sum::<usize>(), 1);
     s.close();
 }

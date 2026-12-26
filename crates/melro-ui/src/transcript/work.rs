@@ -116,7 +116,16 @@ fn parts(g: &WorkGroup, ru: bool, root: &str) -> (Vec<String>, u32, u32, u32) {
             let name = if cmd.is_empty() { pick(&op.title, ru) } else { cmd };
             format!("{} {}", if ru { "выполняется" } else { "running" }, short(&name, 128)).trim_end().to_string()
         } else if !op.title.is_empty() {
-            short(relative(&pick(&op.title, ru), root), 128)
+            use OperationKind::*;
+            let verb = match op.kind {
+                Edit => phrase!("editing ", "изменяется "),
+                Create => phrase!("creating ", "создаётся "),
+                Delete => phrase!("deleting ", "удаляется "),
+                Read => phrase!("reading ", "читается "),
+                Search => phrase!("searching ", "поиск "),
+                _ => "",
+            };
+            format!("{}{}", pick(verb, ru), short(relative(&pick(&op.title, ru), root), 128))
         } else if ru {
             "выполняется".into()
         } else {
@@ -354,15 +363,8 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
         let page = self.interact.pages.get(&(block, leaf)).copied();
         let loaded = page.and_then(|from| self.context.page(block, leaf, self.block.revision, from));
         let (shown, offset) = loaded.map_or((text, base), |p| (p.text.as_ref(), p.from));
-        let mut content = shown;
-        if language == "diff" && shown.starts_with("--- ") {
-            if let Some((_, rest)) = shown.split_once('\n') {
-                if let Some((_, body)) = rest.strip_prefix("+++ ").and_then(|s| s.split_once('\n')) {
-                    content = body;
-                }
-            }
-        }
-        self.listing(Listing { text: content, leaf, base: offset as usize + shown.len() - content.len(), language, lines: None, max_height: Some(self.px(240.)) });
+        let content = if language == "diff" { copy::changed_lines(shown) } else { shown };
+        self.listing(Listing { text: content, leaf, base: offset as usize + shown.len() - content.len(), language, lines: None, max_height: Some(self.px(240.)), fold: true });
         let partial = match leaf {
             Leaf::Operation { field: OperationField::Output, .. } => base > 0,
             _ => (65533..=65536).contains(&text.len()),

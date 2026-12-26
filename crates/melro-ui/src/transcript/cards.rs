@@ -143,23 +143,41 @@ pub(super) fn restates(proposal: &str, steps: &[PlanStep]) -> bool {
     !steps.is_empty() && lines.eq(steps.iter().map(|step| step.text.trim()))
 }
 
+fn lifetime(destination: &str) -> Option<&'static str> {
+    Some(match destination {
+        "session" => phrase!("in this chat", "в этом чате"),
+        "localSettings" => phrase!("always in this project", "всегда в этом проекте"),
+        "projectSettings" => phrase!("always in this project, for everyone", "всегда в этом проекте, для всех"),
+        "userSettings" => phrase!("always, in every project", "всегда, во всех проектах"),
+        _ => return None,
+    })
+}
+
 pub(super) fn option_name(option: &ApprovalOption, ru: bool) -> String {
-    let say = |en, rus| if ru { rus } else { en };
-    let mut name = match &option.kind {
-        ApprovalChoice::AllowOnce => say("Allow once", "Разрешить").to_string(),
-        ApprovalChoice::AllowSession => say("Allow in session", "Разрешить в сессии").to_string(),
-        ApprovalChoice::AllowRule { rule } => format!("{} {rule}", say("Allow rule", "Разрешить правило")),
-        ApprovalChoice::AllowMode { mode, destination } => format!("{} {mode} · {destination}", say("Allow mode", "Разрешить режим")),
-        ApprovalChoice::Grant { access, whole_session } => format!("{access} · {}", if *whole_session { say("Full session", "На всю сессию") } else { say("Once", "Один раз") }),
-        ApprovalChoice::Deny => say("Deny", "Отклонить").to_string(),
-        ApprovalChoice::DenyAndStop => say("Deny and stop", "Отклонить и остановить").to_string(),
-        ApprovalChoice::Answer => say("Answer", "Ответить").to_string(),
+    let say = |text: &str| pick(text, ru).into_owned();
+    let detail = option.detail.as_deref();
+    let scoped = detail.and_then(|d| d.strip_suffix(')')).and_then(|d| d.rsplit_once(" (")).and_then(|(what, place)| Some((what, lifetime(place)?)));
+    let name = match (&option.kind, scoped) {
+        (ApprovalChoice::AllowMode { mode, destination }, _) => {
+            let place = lifetime(destination).unwrap_or(destination);
+            return match mode.as_str() {
+                "acceptEdits" => format!("{} {}", say(phrase!("Allow edits without asking", "Разрешать правки без вопросов")), say(place)),
+                other => format!("{} {other} {}", say(phrase!("Allow mode", "Разрешить режим")), say(place)),
+            };
+        }
+        (ApprovalChoice::AllowSession | ApprovalChoice::AllowRule { .. }, Some((what, place))) => return format!("{} {} {}", say(phrase!("Allow", "Разрешить")), say(what), say(place)),
+        (ApprovalChoice::AllowOnce, _) => say(phrase!("Allow once", "Разрешить")),
+        (ApprovalChoice::AllowSession, _) => say(phrase!("Allow in session", "Разрешить в сессии")),
+        (ApprovalChoice::AllowRule { rule }, _) => format!("{} {}", say(phrase!("Allow rule", "Разрешить правило")), say(rule)),
+        (ApprovalChoice::Grant { access, whole_session }, _) => format!("{} · {}", say(access), say(if *whole_session { phrase!("Full session", "На всю сессию") } else { phrase!("Once", "Один раз") })),
+        (ApprovalChoice::Deny, _) => say(phrase!("Deny", "Отклонить")),
+        (ApprovalChoice::DenyAndStop, _) => say(phrase!("Deny and stop", "Отклонить и остановить")),
+        (ApprovalChoice::Answer, _) => say(phrase!("Answer", "Ответить")),
     };
-    if let Some(detail) = &option.detail {
-        name.push_str(" · ");
-        name.push_str(detail)
+    match detail {
+        Some(detail) => format!("{name} · {}", say(detail)),
+        None => name,
     }
-    pick(&name, ru).into_owned()
 }
 
 fn encoded_ratio(image: &ImageSource) -> Option<f32> {
@@ -428,10 +446,17 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
                         self.plain(&text, TextRole::Caption, p.secondary, gap, width, offset);
                         offset += text.len() + 1;
                     }
+                } else if let ApprovalSubject::Edit { changes } = &request.subject {
+                    self.changes(changes, gap);
                 } else {
                     self.plain(&pick(&copy::approval_text(&request.subject), self.ui.russian), TextRole::Code, p.text, gap, width, 0)
                 }
-                if let Some(reason) = request.reason.as_ref().filter(|reason| !matches!(&request.subject,ApprovalSubject::Questions(items) if items.iter().any(|q|q.text==**reason))) {
+                let repeated = |reason: &str| match &request.subject {
+                    ApprovalSubject::Questions(items) => items.iter().any(|q| q.text == reason),
+                    ApprovalSubject::Edit { changes } => changes.iter().any(|c| c.path == reason || work::relative(&c.path, &self.context.root.path) == reason),
+                    _ => false,
+                };
+                if let Some(reason) = request.reason.as_ref().filter(|reason| !repeated(reason)) {
                     self.y += self.px(4.);
                     let start = pick(&copy::approval_text(&request.subject), self.ui.russian).len() + 1;
                     self.plain(&pick(reason, self.ui.russian), role, p.secondary, gap, width, start);
@@ -445,6 +470,36 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
                 }
             }
             Body::Work(_) | Body::Assistant { .. } => {}
+        }
+    }
+
+    fn changes(&mut self, changes: &[FileChange], left: f32) {
+        let p = self.ui.palette;
+        let full = self.w;
+        let mut offset = 0;
+        for change in changes {
+            let named = pick(&copy::changed_file(change), self.ui.russian).into_owned();
+            let shown =
+                pick(&copy::changed_file(&FileChange { path: work::relative(&change.path, &self.context.root.path).into(), moved_to: change.moved_to.as_ref().map(|to| work::relative(to, &self.context.root.path).into()), diff: None, ..change.clone() }), self.ui.russian)
+                    .into_owned();
+            let row = self.rect(24.);
+            self.item(Rect::new(left, row.y, full - 2. * left, row.h), Draw::Label(shown, TextRole::Control, p.text), Some(Action::Link(change.path.clone(), None)));
+            self.y += row.h;
+            offset += named.len() + 1;
+            let Some(diff) = &change.diff else { continue };
+            let lines = copy::changed_lines(diff);
+            let first = self.scene.items.len();
+            self.w = full - 2. * left;
+            self.listing(code::Listing { text: lines, leaf: Leaf::Text, base: offset, language: "diff", lines: None, max_height: Some(self.px(240.)), fold: false });
+            self.w = full;
+            for item in &mut self.scene.items[first..] {
+                item.rect.x += left;
+                if let Some(clip) = &mut item.clip {
+                    clip.x += left
+                }
+            }
+            offset += lines.len() + 1;
+            self.y += self.px(6.);
         }
     }
 

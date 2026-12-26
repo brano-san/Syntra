@@ -852,3 +852,16 @@ fn edit_card_includes_move_and_diff() {
     let shown = copy::approval_text(&ApprovalSubject::Edit { changes: vec![change] });
     assert!(shown.contains("new.txt") && shown.contains("-old\n+new"));
 }
+
+#[test]
+fn approval_buttons_say_what_is_allowed_and_for_how_long() {
+    let name = |kind, detail: &str, ru| cards::option_name(&ApprovalOption { id: "x".into(), kind, detail: (!detail.is_empty()).then(|| detail.into()) }, ru);
+    let mode = |mode: &str, to: &str| ApprovalChoice::AllowMode { mode: mode.into(), destination: to.into() };
+    assert_eq!(name(mode("acceptEdits", "session"), "acceptEdits (session)", false), "Allow edits without asking in this chat");
+    assert_eq!(name(mode("plan", "userSettings"), "", true), "Разрешить режим plan всегда, во всех проектах");
+    let rule = ApprovalChoice::AllowRule { rule: "Bash(git status:*)".into() };
+    assert_eq!(name(rule.clone(), "Bash(git status:*) (localSettings)", false), "Allow Bash(git status:*) always in this project");
+    assert_eq!(name(rule, "", false), "Allow rule Bash(git status:*)");
+    assert_eq!(name(ApprovalChoice::AllowSession, "Bash (session)", true), "Разрешить Bash в этом чате");
+    assert_eq!(name(ApprovalChoice::AllowOnce, "", true), "Разрешить");
+}

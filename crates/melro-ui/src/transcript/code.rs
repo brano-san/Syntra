@@ -271,6 +271,7 @@ pub(super) struct Listing<'a> {
     pub language: &'a str,
     pub lines: Option<usize>,
     pub max_height: Option<f32>,
+    pub fold: bool,
 }
 
 impl<B: TextBackend> Builder<'_, '_, '_, B> {
@@ -284,11 +285,11 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
         let at = |b| pos(self.block.id, Leaf::Text, b as u64);
         self.button(Rect::new(self.w - w, self.y, w, header.h), copy, Action::Copy(at(base), at(base + text.len())));
         self.y = header.bottom();
-        self.listing(Listing { text, base, leaf: Leaf::Text, language: lang, lines, max_height: None });
+        self.listing(Listing { text, base, leaf: Leaf::Text, language: lang, lines, max_height: None, fold: true });
     }
 
     pub fn listing(&mut self, list: Listing<'_>) {
-        let Listing { text, base, leaf, language, lines, max_height } = list;
+        let Listing { text, base, leaf, language, lines, max_height, fold } = list;
         let p = self.ui.palette;
         let region = (self.block.id, leaf, base);
         let line_h = self.ui.line_height(TextRole::Code);
@@ -297,7 +298,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
         let index = self.cache.lines.entry((leaf, base)).or_default();
         let count = index.update(text, lines);
         let diff = language == "diff";
-        let fold = diff && count > 10;
+        let fold = fold && diff && count > 10;
         let open = self.interact.diffs.contains(&region);
         let visible_count = if fold && !open { 8 } else { count };
         let full_h = visible_count as f32 * line_h + pad * 2.;
