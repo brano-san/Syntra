@@ -33,6 +33,7 @@ mod actions;
 mod input;
 mod suggestions;
 mod paint;
+mod navigation;
 mod preferences;
 use preferences::Setting;
 mod menus;
@@ -102,6 +103,8 @@ enum Panel {
     Setup(SessionId),
     Find(SessionId),
     Settings,
+    Changes(TargetPath),
+    Working,
     Chat(SessionId),
     Project(ProjectId),
     Rename(SessionId),
@@ -140,6 +143,11 @@ enum Action {
     Archive,
     Expand(ProjectId),
     Reveal(SessionId, Option<BlockId>),
+    Working(SessionId),
+    OpenBeside(SessionId, Side),
+    InspectChange(TargetPath, String),
+    FoldWorking,
+    ProjectFolder(TargetPath),
     Add(Option<ProjectId>),
     Icon(ProjectId, bool),
     Pin(SessionId, bool),
@@ -375,6 +383,7 @@ pub struct App {
     fresh: HashMap<TabId, SessionId>,
     sidebar_rows: Vec<(ProjectId, Option<SessionId>)>,
     sidebar_dirty: bool,
+    navigation: navigation::Navigation,
     preferences: preferences::State,
     attention: attention::Window,
     hosts: HashMap<Target, HostStatus>,
@@ -450,6 +459,7 @@ impl App {
             fresh: HashMap::new(),
             sidebar_rows: vec![],
             sidebar_dirty: true,
+            navigation: navigation::Navigation::default(),
             preferences: preferences::State::default(),
             attention: attention::Window::default(),
             hosts: HashMap::new(),

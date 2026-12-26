@@ -349,6 +349,7 @@ impl Engine {
         let Some(target) = self.hosts.iter().find(|(_, h)| h.generation == generation).map(|(t, _)| t.clone()) else { return };
         self.hosts.remove(&target);
         self.resume_work(&target, false);
+        self.git_connection(&target, false);
         let ids: Vec<_> = self.processes.iter().filter(|(_, p)| p.scope.target == target).map(|(id, _)| *id).collect();
         for id in ids {
             if let Some(p) = self.processes.get(&id).filter(|_| reason != DisconnectReason::Requested) {
@@ -390,6 +391,7 @@ impl Engine {
         }
         self.emit(Update::Host { target: target.clone(), status: HostStatus::Ready(facts) });
         self.resume_work(&target, true);
+        self.git_connection(&target, true);
         let ids: Vec<_> = self.processes.iter().filter(|(_, p)| p.scope.target == target).map(|(id, _)| *id).collect();
         for id in ids {
             self.launch(id);

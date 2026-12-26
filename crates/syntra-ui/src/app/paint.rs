@@ -81,9 +81,41 @@ impl App {
             ThemeChoice::Dark => true,
             ThemeChoice::Light => false,
         };
-        let p = if dark { DARK } else { LIGHT };
+        let mut p = if dark { DARK } else { LIGHT };
+        let look = &self.settings.appearance;
+        p.reading_font = look.reading_font;
+        p.line_height = look.line_height;
+        p.accent = match look.accent {
+            1 => {
+                if dark {
+                    Color::rgb(0x81B8EE)
+                } else {
+                    Color::rgb(0x2267A7)
+                }
+            }
+            2 => {
+                if dark {
+                    Color::rgb(0x74C9B2)
+                } else {
+                    Color::rgb(0x20765B)
+                }
+            }
+            3 => {
+                if dark {
+                    Color::rgb(0xBCABEF)
+                } else {
+                    Color::rgb(0x7254AE)
+                }
+            }
+            _ => p.accent,
+        };
+        let alpha = look.transparent && gfx.supports_transparency;
+        let opacity = |percent: u8| if alpha { ((percent.clamp(65, 100) as u16 * 255 + 50) / 100) as u8 } else { 255 };
+        let window = p.window.alpha(opacity(look.background));
+        let chat = p.background.alpha(opacity(look.conversation));
+        p.tabs = p.tabs.alpha(opacity(look.background));
         self.refresh_docs |= gfx.atlas_reset || gfx.cache_bytes() == 0;
-        gfx.begin(p.background);
+        gfx.begin(if alpha { Color::rgba(0) } else { p.background });
         self.refresh_docs |= gfx.atlas_reset;
         self.doc_nodes.clear();
         for (key, image) in std::mem::take(&mut self.images) {
@@ -92,7 +124,18 @@ impl App {
             }
         }
         let l = self.lang();
-        let mut ui = Ui { gfx, palette: p, scale: k, text_scale: self.settings.text_scale, now: info.now, now_ms: now_ms(), pointer: self.pointer.filter(|_| self.popup.is_none()), russian: l.0, animate: self.motion && !self.settings.reduce_motion, next_frame: None };
+        let mut ui = Ui {
+            gfx,
+            palette: p,
+            scale: k,
+            text_scale: self.settings.text_scale,
+            now: info.now,
+            now_ms: now_ms(),
+            pointer: self.pointer.filter(|_| self.popup.is_none()),
+            russian: l.0,
+            animate: self.motion && !self.settings.reduce_motion && !self.navigation.hidden,
+            next_frame: None,
+        };
         let mut ime = None;
         let bar = 36. * k;
         let side = if self.settings.sidebar_open { self.settings.sidebar_width * k } else { 0. };
@@ -116,13 +159,13 @@ impl App {
         surface.tree.nodes.push(Node::new(1, None, Role::Window, "Syntra", self.size));
         surface.parent = 1;
         surface.region = Some(Region::Title);
-        ui.gfx.dl.rect(Rect::new(0., 0., w, bar), p.sidebar);
+        ui.gfx.dl.rect(Rect::new(0., 0., w, bar), window);
         for (i, (hint, label, a)) in [(L::Sidebar, "◫", Action::Sidebar), (L::Back, "←", Action::Back(true)), (L::Forward, "→", Action::Back(false))].into_iter().enumerate() {
             let r = Rect::new((6. + i as f32 * 32.) * k, 2. * k, 32. * k, 32. * k);
             let unavailable = matches!(a,Action::Back(true) if self.past.is_empty()) || matches!(a,Action::Back(false) if self.future.is_empty());
             surface.button(&mut ui, r, if unavailable { Action::Disabled } else { a }, l.t(hint), label)
         }
-        center(&mut ui, Rect::new(110. * k, 0., (w - 260. * k).max(0.), bar), "Syntra", Style::Control, p.secondary);
+        center(&mut ui, Rect::new(138. * k, 0., (w - 276. * k).max(0.), bar), "Syntra", Style::Control, p.secondary);
         for (i, (hit, hint, label)) in [(HitArea::Close, L::Close, "×"), (HitArea::Maximize, if info.maximized { L::Restore } else { L::Maximize }, if info.maximized { "❐" } else { "□" }), (HitArea::Minimize, L::Minimize, "−")].into_iter().enumerate() {
             let r = Rect::new(w - (i + 1) as f32 * 46. * k, 0., 46. * k, bar);
             surface.button(&mut ui, r, Action::Window(hit), l.t(hint), label)
@@ -130,6 +173,7 @@ impl App {
         if let Some(message) = &self.held {
             let message = l.pick(message);
             let area = Rect::new(0., bar, w, (h - bar).max(0.));
+            ui.gfx.dl.rect(area, chat);
             if !message.is_empty() {
                 center(&mut ui, area.inset(24. * k, 0.), &message, Style::Control, p.secondary);
                 self.surface.tree.nodes.push(Node::new(3, Some(1), Role::Alert, message.as_ref(), area));
@@ -150,6 +194,9 @@ impl App {
             if let Some(s) = session.filter(|_| focused && r.h > 34. * k && (!self.overlay || r.right() > side)) {
                 self.acknowledge(s);
             }
+            if alpha {
+                ui.gfx.dl.rect(Rect::new(r.x, r.y + 34. * k, r.w, (r.h - 34. * k).max(0.)), chat);
+            }
             self.tabs(&mut ui, id, r);
             self.surface.parent = id.0;
             if let Some(s) = session {
@@ -169,6 +216,8 @@ impl App {
         }
         if side > 0. {
             self.sidebar(&mut ui, Rect::new(0., bar, side.min(w), (h - bar).max(0.)))
+        } else {
+            self.navigation.sleep(&mut self.effects);
         }
         self.preview(&mut ui);
         if self.popup.is_some() {
@@ -276,22 +325,19 @@ impl App {
         }
     }
     fn icon<B: TextBackend>(&self, ui: &mut Ui<'_, B>, id: ProjectId, r: Rect) {
-        if self.icons.get(&id).is_some_and(|key| ui.gfx.image(*key, r)) {
+        if self.settings.project_icons && self.icons.get(&id).is_some_and(|key| ui.gfx.image(*key, r)) {
             return;
         }
         let p = ui.palette;
-        let colors = [p.accent, p.blue, p.green, p.amber, p.secondary];
-        let color = colors[id.0 as usize % colors.len()];
-        ui.gfx.dl.round_rect(r, color.alpha(44), 4. * ui.scale);
-        if let Some(name) = self.projects.iter().find(|pr| pr.id == id).and_then(|pr| pr.name.chars().next()) {
-            center(ui, r, &name.to_uppercase().to_string(), Style::Caption, color)
-        } else {
-            center(ui, r, "+", Style::Caption, color)
-        }
+        let k = r.w / 16.;
+        let color = p.secondary;
+        let pt = |x: f32, y: f32| (r.x + x * k, r.y + y * k);
+        ui.gfx.dl.polyline(&[pt(1., 6.), pt(1., 3.5), pt(2., 2.5), pt(6., 2.5), pt(8., 4.5), pt(14., 4.5), pt(15., 5.5), pt(15., 12.5), pt(14., 13.5), pt(2., 13.5), pt(1., 12.5), pt(1., 6.), pt(14.5, 6.)], 1.2 * k, color);
     }
     fn rebuild_sidebar(&mut self) {
         self.sidebar_dirty = false;
         self.sidebar_rows.clear();
+        self.navigation.refresh(&self.chats);
         self.attention.projects.clear();
         self.projects.sort_by_key(|p| p.order);
         let mut grouped: HashMap<ProjectId, Vec<&Chat>> = HashMap::new();
@@ -325,7 +371,9 @@ impl App {
         if self.overlay {
             ui.gfx.dl.shadow(side, p.shadow, 0., 16. * k)
         }
-        ui.gfx.dl.rect(side, p.sidebar);
+        let faint = self.settings.appearance.transparent && ui.gfx.supports_transparency && !self.overlay;
+        let a = if faint { ((self.settings.appearance.sidebar.clamp(65, 100) as u16 * 255 + 50) / 100) as u8 } else { 255 };
+        ui.gfx.dl.rect(side, p.sidebar.alpha(a));
         ui.gfx.dl.rect(Rect::new(side.right() - k, side.y, k, side.h), p.border);
         self.surface.hits.set_layer(1);
         self.surface.group(Role::Tree, l.t(L::Projects), side, Region::Sidebar, 2);
@@ -345,18 +393,24 @@ impl App {
             ui.label(Rect::new(r.x + 36. * k, y, r.w - 40. * k, r.h), l.t(hint), Style::Control, p.text);
             self.surface.put(r, a, Role::Button, l.t(hint));
         }
+        let work_height = self.working_section(ui, side);
         let short = side.h < 246. * k;
         let offset = if short { 104. } else { 140. } * k;
-        let view = Rect::new(0., side.y + offset, side.w, (side.h - offset - 72. * k).max(0.));
+        let view = Rect::new(0., side.y + offset, side.w, (side.h - offset - 72. * k - work_height - if work_height > 0. { 7. * k } else { 0. }).max(0.));
         if !short {
             ui.label(Rect::new(18. * k, view.y - 30. * k, side.w - 36. * k, 26. * k), l.t(if self.archive { L::Archive } else { L::Projects }), Style::Caption, p.secondary);
         }
-        let h = 28. * k;
+        let h = (if self.settings.appearance.compact { 26. } else { 30. } * k).max(ui.line_height(Style::Control) + 4. * k);
         self.side_max = (self.sidebar_rows.len() as f32 * h - view.h).max(0.);
         self.side_scroll = self.side_scroll.min(self.side_max);
         self.surface.clip(Some(view));
         let first = ui.gfx.dl.instances.len();
-        for (i, &(project, session)) in self.sidebar_rows.iter().enumerate().skip((self.side_scroll / h) as usize).take((view.h / h).ceil() as usize + 1) {
+        let start = (self.side_scroll / h) as usize;
+        let end = (start + (view.h / h).ceil() as usize + 1).min(self.sidebar_rows.len());
+        self.watch_projects(start..end);
+        self.navigation.waves.retain(|id, _| self.sidebar_rows[start..end].iter().any(|(_, s)| s == &Some(*id)));
+        for i in start..end {
+            let (project, session) = self.sidebar_rows[i];
             let r = Rect::new(8. * k, view.y + i as f32 * h - self.side_scroll, side.w - 16. * k, h);
             let sel = session.is_some() && session == self.current();
             if sel || ui.hovered(r) {
@@ -368,7 +422,10 @@ impl App {
                 if c.meta.pinned {
                     center(ui, Rect::new(17. * k, r.y, 16. * k, h), "◆", Style::Caption, p.secondary)
                 }
-                ui.label(Rect::new(44. * k, r.y, side.w - 80. * k, h), &title, Style::Control, p.text);
+                let label = Rect::new(42. * k, r.y, side.w - 78. * k, h);
+                if r.y < view.bottom() && r.bottom() > view.y {
+                    navigation::title(&mut self.navigation, ui, c, label, &title, self.settings.appearance.shimmer);
+                }
                 let mark = mark(ui, chat_label(c), r.right() - 14. * k, r.y + h * 0.5);
                 if let Some(n) = self.surface.put(r, Action::Reveal(id, None), Role::TreeItem, &title) {
                     n.selected = Some(sel);
@@ -383,8 +440,9 @@ impl App {
                 if state.is_some() {
                     name_rect.w -= 14. * k;
                 }
+                let extra_buttons = self.project_accessories(ui, pr, r, &mut name_rect);
                 if let Some(extra) = label.strip_prefix(&pr.name).and_then(|s| s.strip_prefix(" · ")) {
-                    let width = ui.measure(extra, Style::Caption).min(name_rect.w * 0.56);
+                    let width = ui.measure(extra, Style::Caption).min(name_rect.w * 0.42);
                     ui.label(Rect::new(name_rect.right() - width, r.y, width, h), extra, Style::Caption, p.secondary);
                     name_rect.w -= width + 6. * k
                 }
@@ -396,6 +454,11 @@ impl App {
                     }
                     n.expanded = Some(!pr.collapsed)
                 }
+                for (bounds, action, name, detail) in extra_buttons {
+                    if let Some(n) = self.surface.put(bounds, action, Role::Button, &name) {
+                        n.help = Some(detail)
+                    }
+                }
             }
         }
         ui.gfx.dl.confine(first, view);
@@ -406,6 +469,114 @@ impl App {
         }
         self.surface.put(Rect::new(side.right() - 4. * k, side.y, 7. * k, side.h), Action::Resize, Role::Splitter, l.t(L::Resize));
     }
+    fn working_section<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, side: Rect) -> f32 {
+        let k = ui.scale;
+        let p = ui.palette;
+        let all = self.navigation.working.len();
+        if self.archive || !self.settings.working || all == 0 || side.h < 330. * k {
+            return 0.;
+        }
+        let open = self.settings.working_open;
+        let rows = if open { all.min((((side.h / k - 300.) / 130.).ceil() as usize).clamp(1, 3)) } else { 0 };
+        let height = (36. + rows as f32 * 46.) * k;
+        let head = Rect::new(8. * k, side.bottom() - 72. * k - height, side.w - 16. * k, 32. * k);
+        let label = if ui.russian { format!("В работе  {all}") } else { format!("Working  {all}") };
+        ui.gfx.dl.rect(Rect::new(16. * k, head.y, side.w - 32. * k, k), p.border);
+        if ui.hovered(head) {
+            ui.gfx.dl.round_rect(head, p.hover, 5. * k)
+        }
+        ui.gfx.dl.chevron((20. * k, head.y + 16. * k), 8. * k, if open { 90. } else { 0. }, 1.3 * k, p.secondary);
+        ui.label(Rect::new(34. * k, head.y, head.w - 64. * k, head.h), &label, Style::Caption, p.secondary);
+        if let Some(node) = self.surface.put(head, Action::FoldWorking, Role::Button, &label) {
+            node.expanded = Some(open)
+        }
+        if rows < all {
+            self.surface.button(ui, Rect::new(head.right() - 32. * k, head.y, 32. * k, head.h), Action::Open(Panel::Working), ui.say("All active chats", "Все активные чаты"), "…");
+        }
+        for (i, id) in self.navigation.working.iter().take(rows).enumerate() {
+            let Some(c) = self.chats.get(id) else { continue };
+            let Some(project) = self.projects.iter().find(|p| p.id == c.meta.project) else { continue };
+            let r = Rect::new(head.x, head.bottom() + 46. * k * i as f32, head.w, 45. * k);
+            if ui.hovered(r) {
+                ui.gfx.dl.round_rect(r, p.hover, 5. * k)
+            }
+            self.icon(ui, project.id, Rect::new(r.x + 9. * k, r.y + 7. * k, 16. * k, 16. * k));
+            let title = c.title(self.lang());
+            let mut detail = self.working_detail(c, project, ui.now_ms);
+            if let Some(started) = c.work_start().filter(|_| !self.navigation.hidden && c.work_activity() == Activity::Running) {
+                let ms = ui.now_ms.saturating_sub(started).max(0) as u64;
+                ui.wake_in(Duration::from_millis(60_000 - ms % 60_000));
+            }
+            ui.label(Rect::new(r.x + 34. * k, r.y + 2. * k, r.w - 60. * k, 21. * k), &title, Style::Control, p.text);
+            ui.label(Rect::new(r.x + 34. * k, r.y + 22. * k, r.w - 40. * k, 19. * k), &detail, Style::Caption, p.secondary);
+            let state = mark(ui, chat_label(c), r.right() - 14. * k, r.y + 13. * k);
+            if let Some(n) = self.surface.put(r, Action::Working(*id), Role::Button, &title) {
+                describe_mark(n, Lang(ui.russian), state);
+                detail.push_str(&format!(" · {} · {}", c.meta.provider.label(), Lang(ui.russian).target(&c.meta.root.target)));
+                n.help = Some(format!("{title}\n{detail}"));
+            }
+        }
+        height
+    }
+
+    fn project_accessories<B: TextBackend>(&self, ui: &mut Ui<'_, B>, pr: &Project, r: Rect, name: &mut Rect) -> Vec<(Rect, Action, String, String)> {
+        let k = ui.scale;
+        let p = ui.palette;
+        let mut out = Vec::new();
+        let mut right = name.right() + 8. * k;
+        if self.attention.projects.contains_key(&pr.id) {
+            right -= 8. * k
+        }
+        if let Some((root, stats)) = self.project_root(pr).and_then(|root| self.navigation.stats.get(root).map(|s| (root, s))).filter(|(_, s)| s.changed > 0) {
+            let mut x = right;
+            for (n, sign, color) in [(stats.deletions, "−", p.red), (stats.additions, "+", p.green)] {
+                if n == 0 {
+                    continue;
+                }
+                let value = if n >= 1000000 {
+                    format!("{sign}{}M", n / 1_000_000)
+                } else if n >= 10000 {
+                    format!("{sign}{}k", n / 1000)
+                } else {
+                    format!("{sign}{n}")
+                };
+                let width = ui.measure(&value, Style::Caption).ceil() + k;
+                if x - width - name.x < 32. * k {
+                    break;
+                }
+                let label = Rect::new(x - width, r.y, width, r.h);
+                ui.label(label, &value, Style::Caption, color);
+                x = label.x - 6. * k;
+            }
+            if x == right {
+                x -= 14. * k;
+                ui.gfx.dl.ring(Rect::new(x + 3. * k, r.y + r.h / 2. - 3. * k, 6. * k, 6. * k), p.neutral, k);
+            }
+            let zone = Rect::new(x, r.y, right - x, r.h);
+            let detail = navigation::stats_detail(stats, ui.russian);
+            out.push((zone, Action::Open(Panel::Changes(root.clone())), format!("{} · {} +{} −{}", pr.name, self.lang().t(L::GitChanges), stats.additions, stats.deletions), detail));
+            right = x;
+        }
+        if ui.hovered(r) && !pr.archived && right - name.x > 54. * k {
+            if let Some(w) = self.project_root(pr).and_then(|root| pr.workspaces.iter().find(|w| w.root == *root)) {
+                let rect = Rect::new(right - 21. * k, r.y + 2. * k, 22. * k, r.h - 4. * k);
+                if ui.hovered(rect) {
+                    ui.gfx.dl.round_rect(rect, p.selected, 4. * k)
+                }
+                center(ui, rect, "+", Style::Strong, p.text);
+                let label = self.lang().t(L::New).to_owned();
+                out.push((rect, Action::NewIn(pr.id, w.id), label.clone(), label));
+                right = rect.x - 5. * k;
+            }
+        }
+        if let Some(n) = self.navigation.counts.get(&pr.id).filter(|n| **n > 1 && right - name.x > 100. * k) {
+            right -= 22. * k;
+            center(ui, Rect::new(right, r.y, 20. * k, r.h), &n.to_string(), Style::Caption, p.secondary);
+        }
+        name.w = (right - name.x - 4. * k).max(0.);
+        out
+    }
+
     fn tabs<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, id: PaneId, r: Rect) {
         let Ok(pane) = self.layout.pane(id) else { return };
         let k = ui.scale;
@@ -413,7 +584,7 @@ impl App {
         let p = ui.palette;
         let h = 34. * k;
         let strip = Rect::new(r.x, r.y, r.w, h);
-        ui.gfx.dl.rect(strip, p.sidebar);
+        ui.gfx.dl.rect(strip, p.tabs);
         self.surface.group(Role::TabList, l.t(L::Tabs), strip, Region::Tabs, id.0 ^ 0x4000000000000000);
         let count = pane.tabs.len().max(1) as f32;
         let over = count * 128. * k > r.w - 36. * k;
@@ -446,17 +617,18 @@ impl App {
             }
             let active = Some(t.id) == pane.active;
             let hot = ui.hovered(tab);
+            let tile = tab.inset(2. * k, 3. * k);
             if active || hot {
-                ui.gfx.dl.rect(tab, if active { p.input } else { p.hover })
+                ui.gfx.dl.round_rect(tile, if active { p.selected } else { p.hover }, 6. * k)
             }
             if active && self.layout.focused() == id {
-                ui.gfx.dl.rect(Rect::new(tab.x, tab.y, tab.w, 2. * k), p.accent)
+                ui.gfx.dl.outline(tile, p.focus, 6. * k, k);
             }
             let chat = self.session(t.id).and_then(|id| self.chats.get(&id));
             let title = chat.map_or(l.t(L::New).into(), |c| c.title(l));
             let mut x = tab.x + 10. * k;
             if let Some(c) = chat.filter(|c| c.meta.project.0 != 0) {
-                if tab.w >= 80. * k {
+                if self.settings.project_icons && tab.w >= 80. * k {
                     self.icon(ui, c.meta.project, Rect::new(x, r.y + 9. * k, 16. * k, 16. * k));
                     x += 22. * k
                 }
@@ -465,8 +637,8 @@ impl App {
                 center(ui, Rect::new(x, r.y, 12. * k, h), "◆", Style::Caption, p.secondary);
                 x += 14. * k;
             }
-            let close = active || hot;
-            let mut end = tab.right() - if close { 27. * k } else { 8. * k };
+            let close = active || hot || self.settings.always_close;
+            let mut end = tab.right() - 27. * k;
             let status = mark(ui, chat.and_then(chat_label), end - 5. * k, tab.y + h * 0.5);
             if status.is_some() {
                 end -= 14. * k
@@ -620,7 +792,7 @@ fn describe_mark(node: &mut Node, l: Lang, state: Option<L>) {
 }
 
 fn chat_label(c: &Chat) -> Option<L> {
-    c.mark().map(attention::Mark::label).or_else(|| (c.status.activity() == Activity::Running).then_some(L::Running))
+    c.mark().map(attention::Mark::label).or_else(|| (c.work_activity() == Activity::Running).then_some(L::Running))
 }
 
 fn mark<B: TextBackend>(ui: &mut Ui<'_, B>, label: Option<L>, x: f32, y: f32) -> Option<L> {

@@ -74,6 +74,7 @@ Context:"Context menu","Контекстное меню";
 NewLine:"New line","Новая строка";
 ChatActions:"Chat actions","Действия с чатом";
 ProjectActions:"Project actions","Действия с проектом";
+GitChanges:"Git changes","Изменения Git";
 Settings:"Settings","Настройки";
 Archive:"Archive","Архив";
 ToArchive:"Archive chat","В архив";

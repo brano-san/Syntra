@@ -430,6 +430,42 @@ impl App {
             A::ArchiveProject(p, v) => self.project_edit(p, |p| p.archived = v),
             A::Pin(id, v) => self.edit_meta(id, SessionEdit::Pinned(v)),
             A::ArchiveChat(id, v) => self.edit_meta(id, SessionEdit::Archived(v)),
+            A::FoldWorking => {
+                self.settings.working_open = !self.settings.working_open;
+                self.save_settings();
+            }
+            A::OpenBeside(id, side) => {
+                if let Some(c) = self.chats.get(&id).filter(|c| c.persisted) {
+                    let pane = self.layout.focused();
+                    let dest = Destination::Edge { pane, side };
+                    if let Some(tab) = self.layout.session_tab(id) {
+                        if self.layout.move_tab(tab, dest).is_err() {
+                            return;
+                        }
+                    } else if let Ok(tab) = self.layout.open_at(dest) {
+                        let _ = self.layout.set_session(tab, Some(id));
+                        let _ = self.layout.pin(tab, c.meta.pinned);
+                    } else {
+                        return;
+                    }
+                    self.drawer = false;
+                    self.changed_layout(old)
+                }
+            }
+            A::InspectChange(root, file) => {
+                if let Some(stats) = self.navigation.stats.get(&root).filter(|stats| stats.files.iter().any(|f| f.path == file && !f.status.contains('D'))) {
+                    self.route(Effect::ResolveLink { request: token(), target: root.target, base: stats.worktree.clone(), link: file });
+                }
+            }
+            A::Working(id) => {
+                self.reveal(id, None);
+                self.changed_layout(old)
+            }
+            A::ProjectFolder(root) => {
+                if self.projects.iter().any(|p| p.workspaces.iter().any(|w| w.root == root)) {
+                    self.effects.push(Effect::OpenResource { target: root.target, path: root.path.to_string(), line: None, action: OpenAction::Open })
+                }
+            }
             A::Reveal(id, b) => {
                 self.reveal(id, b);
                 self.changed_layout(old)

@@ -230,6 +230,17 @@ impl App {
             }
             Panel::Chat(id) => {
                 if let Some(c) = self.chats.get(&id) {
+                    let open = self.layout.session_tab(id);
+                    if let Some(tab) = open {
+                        rows.push(row(L::CloseTab, A::Close(tab)));
+                    } else {
+                        rows.push(Item::new(if l.0 { "Открыть в новой вкладке" } else { "Open in new tab" }, A::Reveal(id, None)));
+                    }
+                    let here = self.layout.focused();
+                    if self.layout.pane(here).is_ok_and(|pane| pane.tabs.len() > 1 || pane.active != open) {
+                        rows.extend([Item::new(if l.0 { "Открыть справа" } else { "Open to the right" }, A::OpenBeside(id, Side::Right)), Item::new(if l.0 { "Открыть снизу" } else { "Open below" }, A::OpenBeside(id, Side::Bottom))]);
+                    }
+                    rows.push(Item::new(if l.0 { "Открыть папку проекта" } else { "Open project folder" }, A::ProjectFolder(c.meta.root.clone())).help(c.meta.root.path.as_ref()));
                     rows.extend([
                         row(L::Rename, A::Open(Panel::Rename(id))),
                         row(if c.meta.pinned { L::Unpin } else { L::Pin }, A::Pin(id, !c.meta.pinned)),
@@ -241,8 +252,18 @@ impl App {
             Panel::Project(id) => {
                 if let Some(pr) = self.projects.iter().find(|pr| pr.id == id) {
                     if !pr.archived {
+                        if let Some(last) = self.chats.values().filter(|c| c.meta.project == id && c.persisted && !c.meta.archived).max_by_key(|c| (c.meta.active_ms, c.meta.id)) {
+                            rows.push(Item::new(if l.0 { "Последний чат" } else { "Last chat" }, A::Reveal(last.meta.id, None)).value(&last.title(l)));
+                        }
                         for w in &pr.workspaces {
                             rows.push(row(L::New, A::NewIn(id, w.id)).value(&l.target(&w.root.target)).help(w.root.path.as_ref()))
+                        }
+                    }
+                    if let Some(root) = self.project_root(pr) {
+                        rows.push(Item::new(if l.0 { "Открыть папку" } else { "Open folder" }, A::ProjectFolder(root.clone())));
+                        rows.push(row(L::CopyPath, A::CopyCommand(root.path.to_string())));
+                        if self.navigation.stats.contains_key(root) {
+                            rows.push(Item::new(if l.0 { "Изменения Git" } else { "Git changes" }, A::Open(Panel::Changes(root.clone()))));
                         }
                     }
                     rows.extend([
@@ -263,6 +284,8 @@ impl App {
                     rows.push(row(k, if enabled { A::Edit(f, Key::Char(key)) } else { A::Disabled }))
                 }
             }
+            Panel::Changes(root) => return self.change_items(&root),
+            Panel::Working => return self.working_items(),
             Panel::Settings => return self.settings_entries(p),
             Panel::Quota => return self.quotas(),
             Panel::Workers(id, expanded) => return self.workers(id, expanded),
@@ -472,6 +495,8 @@ impl App {
             Panel::Palette => (L::Search, 580., true),
             Panel::Find(_) => (L::Find, 500., true),
             Panel::Quota => (L::Quota, 560., false),
+            Panel::Changes(_) => (L::GitChanges, 540., false),
+            Panel::Working => (L::Running, 390., false),
             Panel::Workers(..) => (L::Workers, 340., false),
             Panel::Confirm(..) => (L::ConfirmStop, 340., false),
             Panel::Approval(..) => (L::Review, 480., false),

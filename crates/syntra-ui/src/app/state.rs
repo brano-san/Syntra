@@ -182,14 +182,15 @@ impl App {
         }
     }
     fn apply(&mut self, u: Update) {
-        self.refresh_docs |= !matches!(&u, Update::Quota(_) | Update::Setup { .. } | Update::Host { .. } | Update::SessionHits { .. } | Update::HistoryHits { .. });
+        self.refresh_docs |= !matches!(&u, Update::Git { .. } | Update::Quota(_) | Update::Setup { .. } | Update::Host { .. } | Update::SessionHits { .. } | Update::HistoryHits { .. });
         match u {
+            Update::Git { root, stats } => self.navigation.update(root, stats),
             Update::FileSuggestions { request, paths, truncated } => self.file_results(request, paths, truncated),
             Update::Loaded(s) => {
                 self.settings = s.settings;
                 self.settings.sidebar_width = if self.settings.sidebar_width.is_finite() { self.settings.sidebar_width.clamp(220., 420.) } else { Settings::default().sidebar_width };
                 self.settings.text_scale = if self.settings.text_scale.is_finite() { self.settings.text_scale.clamp(0.8, 1.5) } else { 1. };
-                self.layout = s.layout.unwrap_or_default();
+                self.layout = s.layout.filter(|_| self.settings.restore_workspace).unwrap_or_default();
                 self.fresh.clear();
                 self.deleting.clear();
                 self.chats = s.sessions.into_iter().map(|s| (s.meta.id, Chat::stored(s))).collect();
@@ -233,6 +234,7 @@ impl App {
                 }
                 if let Some(c) = self.chats.get_mut(&id) {
                     let before = c.notice;
+                    let activity = c.work_activity();
                     let notify = if c.streams.values().any(|s| s.loading) {
                         c.weight += b.weight();
                         c.waiting.push_back(b);
@@ -244,7 +246,7 @@ impl App {
                     } else {
                         c.publish(b)
                     };
-                    self.sidebar_dirty |= before.mark() != c.notice.mark();
+                    self.sidebar_dirty |= before.mark() != c.notice.mark() || activity != c.work_activity();
                     if notify {
                         self.attention.notify();
                     }
@@ -573,6 +575,7 @@ impl App {
 }
 fn weight(u: &Update) -> usize {
     match u {
+        Update::Git { stats: Some(stats), .. } => stats.files.iter().map(|file| file.path.capacity() + 96).sum::<usize>() + stats.worktree.capacity() + stats.branch.capacity() + 128,
         Update::FileSuggestions { paths: Some(paths), .. } => paths.iter().map(|p| p.capacity() + 24).sum(),
         Update::Queue { state, .. } => state.items.iter().map(|i| i.draft.text.len()).sum(),
         Update::Taken { draft, .. } => draft.text.len(),

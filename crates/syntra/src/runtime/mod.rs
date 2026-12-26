@@ -396,7 +396,7 @@ impl Engine {
             return Some(if self.storage.flushing { end } else { end - FLUSH_RESERVE });
         }
         let frames = self.sessions.iter().filter(|(_, s)| s.state.has_changes()).map(|(&id, s)| self.frame_deadline(id, s));
-        frames.chain(self.storage.due).chain(self.idle_deadline()).chain(self.quota_deadline()).min()
+        frames.chain(self.storage.due).chain(self.idle_deadline()).chain(self.quota_deadline()).chain(self.git_deadline()).min()
     }
 
     fn tick(&mut self) {
@@ -419,6 +419,7 @@ impl Engine {
         }
         self.idle();
         self.quotas();
+        self.poll_git();
     }
 
     fn shutdown(&mut self) {
@@ -449,6 +450,7 @@ impl Engine {
         }
         match effect {
             Effect::Shutdown => self.shutdown(),
+            Effect::WatchGit { roots, include_untracked } => self.watch_git(roots, include_untracked),
             Effect::OpenSession { ref meta, .. } if self.storage.deleting(meta.id) => {}
             Effect::DeleteSession { session } | Effect::Queue { session, .. } | Effect::EditSession { session, .. } | Effect::SaveDraft { session, .. } | Effect::SavePendingDraft { session, .. } if self.storage.deleting(session) => {}
             Effect::OpenSession { meta, open } => self.open(meta, open),

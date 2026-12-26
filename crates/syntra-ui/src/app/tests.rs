@@ -2,6 +2,7 @@
 use super::*;
 mod queue;
 mod login;
+mod redesign;
 use syntra_core::session::{SessionState, Resume};
 use syntra_gfx::testing::TestText;
 use syntra_gfx::shell::Placement;
@@ -949,6 +950,8 @@ fn signed_out_explains_login_and_keeps_the_unconfirmed_message() {
 #[test]
 fn outside_file_only_opens_after_a_deliberate_choice() {
     let mut a = scene(0);
+    frame(&mut a, 1280.);
+    assert!(a.take_effects().iter().all(|effect| matches!(effect, Effect::WatchGit { .. })));
     let mut cx = Window::default();
     for action in [OpenAction::Open, OpenAction::Reveal, OpenAction::CopyImage, OpenAction::Save] {
         let target = Target::wsl("guid", "Debian", "dev");

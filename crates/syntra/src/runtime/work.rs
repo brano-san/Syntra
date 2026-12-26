@@ -7,6 +7,8 @@ use std::path::Path;
 const LIMIT: usize = 64 << 20;
 const PREVIEW_LIMIT: usize = 1 << 20;
 
+mod git;
+
 #[derive(Clone, Default)]
 pub struct Cancellation(Arc<AtomicBool>);
 
@@ -26,6 +28,7 @@ impl Cancellation {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Key {
+    Git,
     Copy,
     History,
     FileSuggestions(u64),
@@ -39,6 +42,7 @@ enum Key {
 impl Key {
     fn of(effect: &Effect) -> Self {
         match effect {
+            Effect::WatchGit { .. } => Key::Git,
             Effect::CopyRange { .. } => Key::Copy,
             Effect::SearchHistory { .. } => Key::History,
             Effect::FileSuggestions { request, .. } => Key::FileSuggestions(*request),
@@ -54,6 +58,7 @@ impl Key {
 
 struct Job {
     id: u64,
+    revisions: Vec<Option<u64>>,
     effect: Effect,
     root: Option<TargetPath>,
     targets: Arc<[Target]>,
@@ -67,17 +72,19 @@ pub(super) struct Completed {
 
 #[derive(Default)]
 struct Output {
+    git: Option<Box<Reply>>,
     update: Option<Update>,
     icon: Option<(ProjectId, Option<Vec<u8>>)>,
 }
 
 impl From<Update> for Output {
     fn from(update: Update) -> Self {
-        Self { update: Some(update), icon: None }
+        Self { update: Some(update), ..Self::default() }
     }
 }
 
 pub(super) struct Pool {
+    git: git::Monitor,
     jobs: Sender<Job>,
     deferred: VecDeque<(Target, Effect, usize)>,
     pub results: Receiver<Completed>,
@@ -106,7 +113,7 @@ impl Pool {
                 }
             })?;
         }
-        Ok(Self { jobs, results, deferred: VecDeque::new(), pending: HashMap::new(), next: 0 })
+        Ok(Self { git: git::Monitor::default(), jobs, results, deferred: VecDeque::new(), pending: HashMap::new(), next: 0 })
     }
 
     fn cancel(&self, key: Key) {
@@ -148,7 +155,11 @@ impl Pool {
         self.next += 1;
         let cancel = Cancellation::default();
         let id = self.next;
-        let job = Job { id, effect, root, targets: targets.into(), cancel: cancel.clone() };
+        let revisions = match &effect {
+            Effect::WatchGit { roots, .. } => roots.iter().map(|root| self.git.known.get(root).copied()).collect(),
+            _ => Vec::new(),
+        };
+        let job = Job { id, effect, root, targets: targets.into(), cancel: cancel.clone(), revisions };
         self.jobs.try_send(job).map_err(|_| Error::Busy)?;
         self.pending.insert(id, (key, cancel, bytes));
         Ok(())
@@ -242,8 +253,12 @@ impl Engine {
         if cancel.check().is_err() {
             return;
         }
+        if key == Key::Git {
+            self.git_reply(job.result.ok().and_then(|output| output.git).map(|reply| *reply));
+            return;
+        }
         match job.result {
-            Ok(Output { update, icon }) => {
+            Ok(Output { update, icon, .. }) => {
                 if let Some((project, original)) = icon {
                     self.write(Write::Icon { project, original });
                 }
@@ -454,6 +469,12 @@ impl Job {
     fn execute(self, port: &dyn WorkPort) -> Result<Output> {
         let c = &self.cancel;
         let update = match self.effect {
+            Effect::WatchGit { roots, include_untracked } => {
+                let target = self.targets.first().ok_or(Error::InvalidData)?;
+                let paths = roots.into_iter().map(|root| root.path.to_string()).zip(self.revisions).collect();
+                let reply = port.request(target, Request::GitChanges { paths, include_untracked }, c)?;
+                return Ok(Output { git: Some(Box::new(reply)), ..Output::default() });
+            }
             Effect::CopyRange { session, request, stream, mut from, mut to, russian, root } => {
                 if to < from {
                     std::mem::swap(&mut from, &mut to);
@@ -546,7 +567,7 @@ impl Job {
                 } else {
                     (IconState::None, None)
                 };
-                return Ok(Output { update: Some(Update::ProjectIcon { project, icon }), icon: Some((project, original)) });
+                return Ok(Output { update: Some(Update::ProjectIcon { project, icon }), icon: Some((project, original)), ..Output::default() });
             }
             Effect::StorePastedImage { session, png } => {
                 let root = self.root.ok_or(Error::InvalidData)?;

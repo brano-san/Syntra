@@ -16,6 +16,7 @@ use crate::model::{Draft, HostStatus, Leaf, Project, ProviderSetup, SessionEdit,
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
+    WatchGit { roots: Vec<TargetPath>, include_untracked: bool },
     OpenSession { meta: SessionMeta, open: Open },
     Submit(Submission),
     Enqueue { session: SessionId, item: Arc<syntra_core::records::QueueItem>, during: Option<(ConnectionId, NativeId)> },
@@ -75,6 +76,7 @@ pub enum OpenAction {
 
 #[derive(Clone, Debug)]
 pub enum Update {
+    Git { root: TargetPath, stats: Option<Arc<syntra_core::git::GitStats>> },
     Queue { session: SessionId, state: QueueView },
     SubmissionResult { session: SessionId, message: NativeId, stored: bool },
     DeleteResult { session: SessionId, deleted: bool },

@@ -24,6 +24,7 @@ struct Log {
     hold_refresh: AtomicBool,
     pages: AtomicUsize,
     reads: AtomicUsize,
+    git: AtomicUsize,
 }
 
 impl HostPort for Arc<Log> {
@@ -52,6 +53,14 @@ impl UiSink for Arc<Log> {
 impl WorkPort for Log {
     fn request(&self, target: &Target, request: Request, _: &Cancellation) -> Result<Reply> {
         match request {
+            Request::GitChanges { paths, .. } if target.is_local() => {
+                self.git.fetch_add(1, Ordering::Relaxed);
+                if paths.len() == 1 && paths[0].1.is_none() {
+                    Ok(Reply::GitChanges { index: 0, revision: 1, stats: Some(syntra_core::git::GitStats::default()) })
+                } else {
+                    Ok(Reply::GitIdle)
+                }
+            }
             Request::Stat { path, .. } if path == "alias.png" => Ok(Reply::Stat(syntra_host::proto::FileStat { path: "C:/Work/flower.png".into(), directory: false, size: 12, modified_ms: 0 })),
             Request::Stat { path, base: None } => Ok(Reply::Stat(syntra_host::proto::FileStat { path: if path == "C:/Linked" { "C:/Work".into() } else { path }, directory: true, size: 0, modified_ms: 0 })),
             Request::Read { path, .. } if path == "C:/Work/flower.png" => {
@@ -466,6 +475,36 @@ fn visible_sessions_first_and_reads_wait_for_commit() {
     ack(&mut e, log.ticket(|w| matches!(w, Write::Commit(_))));
     e.completed(e.pool.results.recv_timeout(GRACE).unwrap());
     assert!(matches!(log.ui.lock().unwrap().last(), Some(Update::Index { .. })));
+}
+
+#[test]
+fn git_watches_coalesce_cancel_and_never_start_offline_wsl() {
+    let (mut e, log) = engine();
+    let local = TargetPath { target: Target::Local, path: "/test".into() };
+    let remote = TargetPath { target: Target::wsl("r", "offline", "user"), path: "/test".into() };
+    let effect = Effect::WatchGit { roots: vec![local.clone(), local.clone(), remote], include_untracked: true };
+    e.effect(effect.clone());
+    advance(&mut e, 100);
+    e.effect(effect.clone());
+    assert_eq!(log.git.load(Ordering::Relaxed), 0);
+    advance(&mut e, 50);
+    let result = e.pool.results.recv_timeout(GRACE).unwrap();
+    e.effect(Effect::WatchGit { roots: vec![], include_untracked: true });
+    e.completed(result);
+    assert!(!log.ui.lock().unwrap().iter().any(|u| matches!(u, Update::Git { .. })));
+    e.effect(effect);
+    advance(&mut e, 150);
+    e.completed(e.pool.results.recv_timeout(GRACE).unwrap());
+    assert!(matches!(log.ui.lock().unwrap().last(), Some(Update::Git { root, stats:Some(_) }) if *root == local));
+    advance(&mut e, 20);
+    e.completed(e.pool.results.recv_timeout(GRACE).unwrap());
+    assert_eq!(log.git.load(Ordering::Relaxed), 3);
+    assert_eq!(log.ui.lock().unwrap().iter().filter(|u| matches!(u, Update::Git { .. })).count(), 1);
+    e.effect(Effect::WatchGit { roots: vec![], include_untracked: false });
+    advance(&mut e, 150);
+    e.completed(e.pool.results.recv_timeout(GRACE).unwrap());
+    assert_eq!(e.git_deadline(), None);
+    assert!(log.host.lock().unwrap().is_empty());
 }
 
 #[test]

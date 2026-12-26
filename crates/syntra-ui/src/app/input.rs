@@ -485,7 +485,7 @@ impl App {
     fn context(&mut self, a: &Action, r: Rect) {
         let p = match a {
             Action::Tab(t) => self.session(*t).filter(|id| self.chats[id].persisted).map(Panel::Chat),
-            Action::Reveal(id, _) => Some(Panel::Chat(*id)),
+            Action::Reveal(id, _) | Action::Working(id) => Some(Panel::Chat(*id)),
             Action::Expand(p) => Some(Panel::Project(*p)),
             Action::Field(f) => Some(Panel::Edit(*f)),
             _ => None,
@@ -720,6 +720,12 @@ impl App {
         cx.capture_pointer(false);
     }
     pub fn event(&mut self, e: Event, cx: &mut dyn WindowCx) {
+        if let Event::Visible(visible) = &e {
+            self.navigation.hidden = !visible;
+            if !visible {
+                self.navigation.sleep(&mut self.effects);
+            }
+        }
         self.attention.event(&e);
         self.flush_window(cx);
         if self.closing {
