@@ -28,6 +28,7 @@ use ports::*;
 use connections::{Process, Host};
 use storage::Storage;
 pub use work::Cancellation;
+pub use image::decode as decode_image;
 
 const FRAME: Duration = Duration::from_millis(8);
 const FLUSH: Duration = Duration::from_millis(250);
@@ -45,6 +46,7 @@ enum Action {
     Effect(Box<Effect>),
     Visible(bool, HashSet<SessionId>),
     CancelImage(u64),
+    Publish(Box<Update>),
 }
 
 pub struct Runtime {
@@ -91,12 +93,35 @@ impl Runtime {
         self.send(Action::Effect(Box::new(effect)))
     }
 
+    pub fn offer(&self, effect: Effect) -> Option<Effect> {
+        if self.stopping.load(Ordering::Acquire) {
+            return None;
+        }
+        let last = matches!(effect, Effect::Shutdown);
+        match self.actions.try_send(Action::Effect(Box::new(effect))) {
+            Err(crossbeam_channel::TrySendError::Full(Action::Effect(refused))) => Some(*refused),
+            _ => {
+                if last {
+                    self.stopping.store(true, Ordering::Release);
+                }
+                None
+            }
+        }
+    }
+
     pub fn visible(&self, window: bool, sessions: HashSet<SessionId>) -> Result<()> {
         self.send(Action::Visible(window, sessions))
     }
 
     pub fn cancel_image(&self, key: u64) -> Result<()> {
         self.send(Action::CancelImage(key))
+    }
+
+    pub fn publisher(&self) -> impl Fn(Update) + Send + Clone + 'static {
+        let actions = self.actions.clone();
+        move |update| {
+            let _ = actions.send(Action::Publish(Box::new(update)));
+        }
     }
 
     pub fn begin_drain(&self) {
@@ -258,6 +283,10 @@ impl Engine {
                         Ok(Action::Visible(window,sessions))=>{self.window=window;self.visible=sessions;}
                         Ok(Action::CancelImage(key))=>self.pool.cancel_image(key),
                         Ok(Action::Effect(effect))=>self.effect(*effect),
+                        Ok(Action::Publish(update))=>{
+                            if let Update::Targets(targets)=&*update{self.targets.clone_from(targets);}
+                            self.emit(*update);
+                        }
                         Err(_)=>self.shutdown(),
                     }
                 },

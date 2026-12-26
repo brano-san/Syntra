@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::hash::{BuildHasher, Hasher, RandomState};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -37,6 +38,12 @@ pub fn allocate_above(highest_stored: u64) {
 pub struct NativeId(pub Arc<str>);
 
 impl NativeId {
+    pub fn unique() -> Self {
+        let random = || RandomState::new().build_hasher().finish();
+        let (high, low) = (random(), random());
+        format!("{:08x}-{:04x}-4{:03x}-{:04x}-{:012x}", high >> 32, (high >> 16) & 0xffff, high & 0xfff, (low >> 48) & 0x3fff | 0x8000, low & 0xffff_ffff_ffff).into()
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }

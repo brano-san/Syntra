@@ -16,12 +16,15 @@ melro-store.workspace = true
 crossbeam-channel.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+image-webp.workspace = true
+png.workspace = true
 
 [lints]
 workspace = true
 
 [target.'cfg(windows)'.dependencies]
 melro-windows.workspace = true
+windows = { workspace = true, features = ["Win32_Foundation", "Win32_Globalization", "Win32_Security_Cryptography"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 melro-linux.workspace = true

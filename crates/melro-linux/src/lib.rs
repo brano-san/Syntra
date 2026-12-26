@@ -36,6 +36,18 @@ use melro_gfx::text::Gfx;
 pub use text::LinuxText;
 pub use window::run;
 
+pub fn open_path(path: &std::path::Path) -> bool {
+    atspi::portal::open_path("", path)
+}
+
+pub fn reveal_path(path: &std::path::Path) -> bool {
+    atspi::portal::reveal(path)
+}
+
+pub fn open_url(url: &str) -> bool {
+    atspi::portal::open_url("", url)
+}
+
 #[derive(Debug)]
 pub enum LinuxError {
     Window(String),
@@ -74,29 +86,52 @@ fn prepare_frame(app: &mut impl Application, gfx: &mut Gfx<LinuxText>, info: Fra
     outcome
 }
 
+pub struct Offscreen {
+    gfx: Gfx<LinuxText>,
+    renderer: gl::Renderer,
+    width: u32,
+    height: u32,
+    pub scale: f32,
+}
+
+impl Offscreen {
+    pub fn new(width: u32, height: u32, scale: f32) -> Result<Self, LinuxError> {
+        if width == 0 || height == 0 || !scale.is_finite() || scale <= 0. {
+            return Err(LinuxError::InvalidSize);
+        }
+        Ok(Self { gfx: Gfx::new(LinuxText::new()?, gl::ATLAS), renderer: gl::Renderer::headless(width, height)?, width, height, scale })
+    }
+
+    pub fn prepare<A: Application>(&mut self, app: &mut A) -> FrameOutcome {
+        let info = FrameInfo { width: self.width as f32, height: self.height as f32, scale: self.scale, now: std::time::Instant::now(), maximized: false, focused: true };
+        prepare_frame(app, &mut self.gfx, info)
+    }
+
+    pub fn draw(&mut self) -> Result<(), LinuxError> {
+        self.renderer.draw(&mut self.gfx, self.width, self.height)
+    }
+
+    pub fn shot<A: Application>(&mut self, app: &mut A) -> Result<Rgba, LinuxError> {
+        let mut recovered = false;
+        for _ in 0..4 {
+            let outcome = self.prepare(app);
+            let mut result = self.draw();
+            if matches!(result, Err(LinuxError::DeviceLost)) && !recovered {
+                recovered = true;
+                self.gfx.device_lost();
+                self.renderer = gl::Renderer::headless(self.width, self.height)?;
+                self.prepare(app);
+                result = self.draw();
+            }
+            result?;
+            if outcome.next.is_none_or(|d| !d.is_zero()) {
+                break;
+            }
+        }
+        self.renderer.pixels()
+    }
+}
+
 pub fn render_offscreen<A: Application>(app: &mut A, width: u32, height: u32, scale: f32) -> Result<Rgba, LinuxError> {
-    if width == 0 || height == 0 || !scale.is_finite() || scale <= 0. {
-        return Err(LinuxError::InvalidSize);
-    }
-    let mut gfx = Gfx::new(LinuxText::new()?, gl::ATLAS);
-    let mut renderer = gl::Renderer::headless(width, height)?;
-    let info = FrameInfo { width: width as f32, height: height as f32, scale, now: std::time::Instant::now(), maximized: false, focused: true };
-    let mut recovered = false;
-    for _ in 0..4 {
-        let outcome = prepare_frame(app, &mut gfx, FrameInfo { now: std::time::Instant::now(), ..info });
-        let mut result = renderer.draw(&mut gfx, width, height);
-        if matches!(result, Err(LinuxError::DeviceLost)) && !recovered {
-            recovered = true;
-            drop(renderer);
-            gfx.device_lost();
-            renderer = gl::Renderer::headless(width, height)?;
-            prepare_frame(app, &mut gfx, info);
-            result = renderer.draw(&mut gfx, width, height);
-        }
-        result?;
-        if outcome.next.is_none_or(|d| !d.is_zero()) {
-            break;
-        }
-    }
-    renderer.pixels()
+    Offscreen::new(width, height, scale)?.shot(app)
 }

@@ -80,6 +80,61 @@ fn execute(hwnd: HWND, target: &[u16]) -> bool {
     unsafe { ShellExecuteW(Some(hwnd), w!("open"), PCWSTR(target.as_ptr()), None, None, SW_SHOWNORMAL).0 as isize > 32 }
 }
 
+fn absolute(path: &Path) -> Option<Vec<u16>> {
+    let mut units: Vec<_> = std::path::absolute(path).ok()?.as_os_str().encode_wide().collect();
+    if units.contains(&0) {
+        return None;
+    }
+    units.push(0);
+    Some(units)
+}
+
+fn open_file(hwnd: HWND, path: &Path) -> bool {
+    absolute(path).is_some_and(|units| execute(hwnd, &units))
+}
+
+fn reveal_file(path: &Path) -> bool {
+    let Some(units) = absolute(path) else { return false };
+    // SAFETY: The path stays live and the PIDL is freed after the shell call.
+    unsafe {
+        let item = ILCreateFromPathW(PCWSTR(units.as_ptr()));
+        if item.is_null() {
+            return false;
+        }
+        let result = SHOpenFolderAndSelectItems(item, None, 0).is_ok();
+        CoTaskMemFree(Some(item.cast()));
+        result
+    }
+}
+
+struct Apartment;
+impl Drop for Apartment {
+    fn drop(&mut self) {
+        // SAFETY: Only created after a successful initialization on this thread.
+        unsafe { CoUninitialize() }
+    }
+}
+
+fn apartment() -> Option<Apartment> {
+    // SAFETY: The guard balances a successful initialization on the same thread.
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok().then_some(Apartment) }
+}
+
+pub fn open_path(path: &Path) -> bool {
+    let _apartment = apartment();
+    open_file(HWND::default(), path)
+}
+
+pub fn reveal_path(path: &Path) -> bool {
+    let _apartment = apartment();
+    reveal_file(path)
+}
+
+pub fn open_url(url: &str) -> bool {
+    let _apartment = apartment();
+    valid_url(url) && execute(HWND::default(), &wide(url))
+}
+
 pub fn valid_url(url: &str) -> bool {
     let Some((scheme, rest)) = url.split_once("://") else {
         return false;
@@ -158,35 +213,10 @@ impl WindowCx for Context<'_> {
         valid_url(url) && execute(self.0.hwnd, &wide(url))
     }
     fn open_path(&mut self, path: &Path) -> bool {
-        let Ok(path) = std::path::absolute(path) else {
-            return false;
-        };
-        let mut units: Vec<_> = path.as_os_str().encode_wide().collect();
-        if units.contains(&0) {
-            return false;
-        }
-        units.push(0);
-        execute(self.0.hwnd, &units)
+        open_file(self.0.hwnd, path)
     }
     fn reveal_path(&mut self, path: &Path) -> bool {
-        let Ok(path) = std::path::absolute(path) else {
-            return false;
-        };
-        let mut units: Vec<_> = path.as_os_str().encode_wide().collect();
-        if units.contains(&0) {
-            return false;
-        }
-        units.push(0);
-        // SAFETY: The path stays live and the PIDL is freed after the shell call.
-        unsafe {
-            let item = ILCreateFromPathW(PCWSTR(units.as_ptr()));
-            if item.is_null() {
-                return false;
-            }
-            let result = SHOpenFolderAndSelectItems(item, None, 0).is_ok();
-            CoTaskMemFree(Some(item.cast()));
-            result
-        }
+        reveal_file(path)
     }
     fn pick_files(&mut self, token: u64, title: &str, folders: bool) {
         self.0.pick(token, title, Pick::Open { folders });

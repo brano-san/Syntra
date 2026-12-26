@@ -19,7 +19,7 @@ pub fn decode(bytes: &[u8], side: u32) -> Result<DecodedImage> {
     } else if bytes.starts_with(b"\0\0\x01\0") {
         "ico"
     } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
-        "webp"
+        return webp(bytes, side);
     } else {
         return Err(Error::Unsupported);
     };
@@ -39,34 +39,43 @@ pub(super) fn dimensions((w, h): (u32, u32), side: u32) -> Result<(u32, u32)> {
     Ok((scale(w), scale(h)))
 }
 
-type WebpInfo = unsafe extern "C" fn(*const u8, usize, *mut i32, *mut i32) -> i32;
-type WebpDecode = unsafe extern "C" fn(*const u8, usize, *mut u8, usize, i32) -> *mut std::ffi::c_void;
+fn webp(bytes: &[u8], side: u32) -> Result<DecodedImage> {
+    let mut decoder = image_webp::WebPDecoder::new(std::io::Cursor::new(bytes)).map_err(|_| Error::InvalidData)?;
+    let original = decoder.dimensions();
+    let (width, height) = dimensions(original, side)?;
+    let mut pixels = vec![0; decoder.output_buffer_size().ok_or(Error::TooLarge)?];
+    decoder.read_image(&mut pixels).map_err(|_| Error::InvalidData)?;
+    let rgba = if decoder.has_alpha() { pixels } else { pixels.as_chunks::<3>().0.iter().flat_map(|&[r, g, b]| [r, g, b, 255]).collect() };
+    let rgba = if original == (width, height) { rgba } else { shrink(&rgba, original, (width, height)) };
+    Ok(DecodedImage { width, height, original, rgba })
+}
 
-fn webp(bytes: &[u8], side: u32, info: WebpInfo, decode: WebpDecode) -> Result<DecodedImage> {
-    let (mut w, mut h) = (0, 0);
-    // SAFETY: Both libwebp calls use the same immutable slice and the checked full-size output buffer.
-    unsafe {
-        if info(bytes.as_ptr(), bytes.len(), &mut w, &mut h) == 0 {
-            return Err(Error::InvalidData);
-        }
-        let original = (w as u32, h as u32);
-        let (width, height) = dimensions(original, side)?;
-        let mut rgba = vec![0; (w * h * 4) as usize];
-        if decode(bytes.as_ptr(), bytes.len(), rgba.as_mut_ptr(), rgba.len(), w * 4).is_null() {
-            return Err(Error::InvalidData);
-        }
-        if original != (width, height) {
-            for y in 0..height {
-                for x in 0..width {
-                    let index = ((y as u64 * h as u64 / height as u64 * w as u64 + x as u64 * w as u64 / width as u64) * 4) as usize;
-                    rgba.copy_within(index..index + 4, ((y * width + x) * 4) as usize);
+fn shrink(source: &[u8], (from_width, from_height): (u32, u32), (width, height): (u32, u32)) -> Vec<u8> {
+    let span = |i: u32, from: u32, to: u32| {
+        let start = (u64::from(i) * u64::from(from) / u64::from(to)) as usize;
+        let end = ((u64::from(i) + 1) * u64::from(from) / u64::from(to)) as usize;
+        start..end.max(start + 1)
+    };
+    let mut out = Vec::with_capacity((width * height * 4) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            let (mut color, mut alpha, mut count) = ([0u64; 3], 0u64, 0u64);
+            for row in span(y, from_height, height) {
+                for column in span(x, from_width, width) {
+                    let at = (row * from_width as usize + column) * 4;
+                    let weight = u64::from(source[at + 3]);
+                    for channel in 0..3 {
+                        color[channel] += u64::from(source[at + channel]) * weight;
+                    }
+                    alpha += weight;
+                    count += 1;
                 }
             }
-            rgba.truncate((width * height * 4) as usize);
-            rgba.shrink_to_fit();
+            out.extend(color.map(|c| (c / alpha.max(1)) as u8));
+            out.push((alpha / count) as u8);
         }
-        Ok(DecodedImage { width, height, original, rgba })
     }
+    out
 }
 
 #[cfg(windows)]
@@ -143,55 +152,7 @@ mod native {
         }
     }
 
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn LoadLibraryExW(name: *const u16, file: Ptr, flags: u32) -> Ptr;
-        fn GetProcAddress(library: Ptr, name: *const std::ffi::c_char) -> Ptr;
-        fn FreeLibrary(library: Ptr) -> i32;
-    }
-
-    struct Library(Ptr);
-    impl Drop for Library {
-        fn drop(&mut self) {
-            // SAFETY: Library owns one successful LoadLibraryExW reference.
-            unsafe {
-                FreeLibrary(self.0);
-            }
-        }
-    }
-
-    fn fallback(bytes: &[u8], side: u32) -> Result<DecodedImage> {
-        use std::os::windows::ffi::OsStrExt;
-        let path = match std::env::var_os("MELRO_WEBP_DLL") {
-            Some(path) if std::path::Path::new(&path).is_absolute() => path,
-            Some(_) => return Err(Error::InvalidData),
-            None => "libwebp.dll".into(),
-        };
-        let name: Vec<_> = path.encode_wide().chain([0]).collect();
-        // SAFETY: Restrict DLL lookup to the application and System32, and retain the handle while using both checked libwebp exports.
-        unsafe {
-            let raw = LoadLibraryExW(name.as_ptr(), null_mut(), 0x900);
-            if raw.is_null() {
-                return Err(Error::Unsupported);
-            }
-            let library = Library(raw);
-            let info = GetProcAddress(library.0, c"WebPGetInfo".as_ptr());
-            let decode = GetProcAddress(library.0, c"WebPDecodeRGBAInto".as_ptr());
-            if info.is_null() || decode.is_null() {
-                return Err(Error::Unsupported);
-            }
-            webp(bytes, side, std::mem::transmute::<Ptr, WebpInfo>(info), std::mem::transmute::<Ptr, WebpDecode>(decode))
-        }
-    }
-
-    pub(super) fn decode(bytes: &[u8], side: u32, format: &str) -> Result<DecodedImage> {
-        match wic(bytes, side) {
-            Err(Error::Service(_)) if format == "webp" => fallback(bytes, side),
-            result => result,
-        }
-    }
-
-    fn wic(bytes: &[u8], side: u32) -> Result<DecodedImage> {
+    pub(super) fn decode(bytes: &[u8], side: u32, _format: &str) -> Result<DecodedImage> {
         // SAFETY: COM pointers stay on this thread, WIC slots match their declared interfaces and CopyPixels receives the checked RGBA allocation.
         unsafe {
             check(CoInitializeEx(null_mut(), 0))?;
@@ -249,11 +210,6 @@ mod native {
         fn g_signal_connect_data(object: Ptr, signal: *const c_char, callback: extern "C" fn(Ptr, i32, i32, Ptr), data: Ptr, destroy: Ptr, flags: i32) -> u64;
         fn g_object_unref(object: Ptr);
     }
-    #[link(name = "webp")]
-    unsafe extern "C" {
-        fn WebPGetInfo(data: *const u8, len: usize, width: *mut i32, height: *mut i32) -> i32;
-        fn WebPDecodeRGBAInto(data: *const u8, len: usize, buffer: *mut u8, size: usize, stride: i32) -> Ptr;
-    }
     struct Loader(Ptr);
     impl Drop for Loader {
         fn drop(&mut self) {
@@ -281,7 +237,6 @@ mod native {
             "jpeg" => c"jpeg",
             "png" => c"png",
             "ico" => c"ico",
-            "webp" => return webp(bytes, side, WebPGetInfo, WebPDecodeRGBAInto),
             _ => return Err(Error::Unsupported),
         };
         let mut size = Size { original: (0, 0), side };

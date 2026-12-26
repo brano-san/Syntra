@@ -184,6 +184,12 @@ impl Engine {
         for routed in out.events {
             let id = routed.session;
             if self.sessions.get(&id).and_then(Session::connection) != Some(conn) {
+                match routed.event {
+                    AgentEvent::Quota(_) | AgentEvent::ModelsListed { .. } => self.account(conn, routed.event),
+                    AgentEvent::Ready(ready) => self.describe(conn, &ready),
+                    AgentEvent::Disconnected { reason: DisconnectReason::SignedOut, .. } => self.sign_out(conn),
+                    _ => {}
+                }
                 continue;
             }
             if routed.scope == Scope::Foreground {
@@ -239,16 +245,19 @@ impl Engine {
             self.disconnect(id, DisconnectReason::ProtocolError, self.local("External session conflict", "Конфликт внешней сессии"));
             return;
         }
-        if let Some(p) = self.processes.get_mut(&conn) {
-            if let ProviderSetup::Ready { version, capabilities, .. } = &mut p.setup {
-                *version = ready.provider_version.clone();
-                *capabilities = ready.capabilities;
-            }
-            let setup = p.setup.clone();
-            self.emit(Update::Setup { target: scope.target, provider: scope.provider, setup });
-        }
+        self.describe(conn, &ready);
         self.apply(id, Scope::Foreground, AgentEvent::Ready(ready));
         self.bind(id, external);
+    }
+
+    fn describe(&mut self, conn: ConnectionId, ready: &SessionReady) {
+        let Some(p) = self.processes.get_mut(&conn) else { return };
+        if let ProviderSetup::Ready { version, capabilities, .. } = &mut p.setup {
+            *version = ready.provider_version.clone();
+            *capabilities = ready.capabilities;
+        }
+        let update = Update::Setup { target: p.scope.target.clone(), provider: p.scope.provider, setup: p.setup.clone() };
+        self.emit(update);
     }
 
     fn pump(&mut self, conn: ConnectionId) {
