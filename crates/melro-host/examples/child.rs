@@ -1,0 +1,43 @@
+use std::io::{self, Read, Write};
+use std::process::{Command, ExitCode, Stdio};
+
+fn main() -> io::Result<ExitCode> {
+    let mut args = std::env::args().skip(1);
+    match args.next().as_deref() {
+        Some("echo") => {
+            io::copy(&mut io::stdin().lock(), &mut io::stdout().lock())?;
+            io::stderr().write_all(&vec![b'x'; 128 << 10])?;
+            eprint!("tail");
+            print!("last");
+            return Ok(ExitCode::from(37));
+        }
+        Some("flood") => {
+            let mut out = io::stdout().lock();
+            for _ in 0..2048 {
+                out.write_all(&[b'a'; 65536])?
+            }
+        }
+        Some("arg") => println!("{}", args.next().unwrap_or_default()),
+        Some("tree") => {
+            let mut child = Command::new(std::env::current_exe()?).arg("grandchild").arg(args.next().unwrap_or_default()).stdin(Stdio::null()).spawn()?;
+            child.wait()?;
+        }
+        Some("grandchild") => {
+            #[cfg(unix)]
+            {
+                // SAFETY: This child creates a session for itself and is not the process group leader.
+                if unsafe { libc::setsid() } < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            let mut socket = std::net::TcpStream::connect(args.next().unwrap_or_default())?;
+            socket.write_all(b"R")?;
+            let mut b = [0u8; 1];
+            while socket.read(&mut b)? != 0 {
+                socket.write_all(&b)?
+            }
+        }
+        _ => return Err(io::Error::other("unknown mode")),
+    }
+    Ok(ExitCode::SUCCESS)
+}

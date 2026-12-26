@@ -1,0 +1,68 @@
+#![allow(clippy::unwrap_used)]
+use super::*;
+
+#[test]
+fn four_silent_lines_never_block_twenty_other_processes() {
+    let mut lines = lines::Lines::default();
+    for i in 1..=24 {
+        lines.open(ProcessId(i));
+    }
+    let mut rejected = Vec::new();
+    let mut complete = 0;
+    let mut event = |event| match event {
+        HostEvent::LineTooLong { process } => rejected.push(process),
+        HostEvent::Line { bytes, .. } => {
+            assert_eq!(bytes, b"hello");
+            complete += 1;
+        }
+        _ => unreachable!(),
+    };
+    let chunk = vec![b'a'; MAX_CHUNK];
+    for _ in 0..256 {
+        for i in 1..=4 {
+            lines.output(ProcessId(i), Pipe::Stdout, &chunk, &mut event);
+        }
+    }
+    for i in 5..=24 {
+        lines.output(ProcessId(i), Pipe::Stdout, b"he", &mut event);
+        lines.output(ProcessId(i), Pipe::Stdout, b"llo\r\n", &mut event);
+    }
+    assert_eq!(complete, 20);
+    assert_eq!(rejected.len(), 1);
+    assert!(rejected[0].0 <= 4);
+}
+
+#[test]
+fn generations_reject_late_events() {
+    let (tx, rx) = bounded(2);
+    let gate = Generations::default();
+    let old = gate.next(Box::new(move |_| {
+        let _ = tx.send(1);
+    }));
+    let new = gate.next(Box::new(|_| {}));
+    old(HostEvent::Drained { cleanup: Cleanup::Complete });
+    new(HostEvent::Drained { cleanup: Cleanup::Complete });
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn pending_requests_are_uncertain_on_eof() {
+    let (tx, commands) = bounded(4);
+    let (responses, rx) = bounded(4);
+    let (events, seen) = bounded(8);
+    let host = connect(
+        Transport::channels(tx, rx),
+        Box::new(move |e| {
+            let _ = events.send(e);
+        }),
+        |_| Ok(()),
+    )
+    .unwrap();
+    responses.send(FromHost::Welcome { facts: crate::server::facts() }).unwrap();
+    assert!(matches!(seen.recv().unwrap(), HostEvent::Ready(_)));
+    let id = host.request(Request::List { path: ".".into(), after: None, limit: 10 });
+    assert!(matches!(commands.recv().unwrap(), ToHost::Request { .. }));
+    drop(responses);
+    assert!(matches!(seen.recv().unwrap(),HostEvent::Reply{id:got,result:Err(HostError{kind:HostErrorKind::OutcomeUnknown,..})} if got==id));
+    assert!(matches!(seen.recv().unwrap(), HostEvent::Lost { .. }));
+}

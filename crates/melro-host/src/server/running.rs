@@ -1,0 +1,237 @@
+use super::*;
+use crate::process::{Exit, Tree};
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU32, Ordering};
+
+struct Window {
+    remaining: AtomicU32,
+    limit: u32,
+    wake: Sender<()>,
+    ready: Receiver<()>,
+}
+
+impl Window {
+    fn new(limit: u32) -> Self {
+        let (wake, ready) = bounded(1);
+        Self { remaining: AtomicU32::new(limit), limit, wake, ready }
+    }
+    fn add(&self, n: u32) {
+        let _ = self.remaining.fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| Some(v.saturating_add(n).min(self.limit)));
+        let _ = self.wake.try_send(());
+    }
+}
+
+#[derive(Default)]
+struct Input {
+    bytes: Vec<u8>,
+    outstanding: usize,
+    closed: bool,
+    stop: Option<Instant>,
+}
+
+struct Shared {
+    stdout: Window,
+    stderr: Window,
+    input: Mutex<Input>,
+    wake: Sender<()>,
+    stop: Sender<()>,
+}
+
+impl Shared {
+    fn window(&self, pipe: Pipe) -> &Window {
+        match pipe {
+            Pipe::Stdout => &self.stdout,
+            Pipe::Stderr => &self.stderr,
+        }
+    }
+    fn state(&self) -> std::sync::MutexGuard<'_, Input> {
+        self.input.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+pub(super) struct Running(Arc<Shared>);
+
+impl Running {
+    pub fn start(process: ProcessId, launch: Launch, out: Outbox, done: Sender<(ProcessId, Cleanup)>) -> io::Result<Self> {
+        let (wake, rx) = bounded(1);
+        let (stop, kill) = bounded(1);
+        let shared = Arc::new(Shared { stdout: Window::new(STDOUT_WINDOW), stderr: Window::new(STDERR_WINDOW), input: Mutex::default(), wake, stop });
+        let worker = shared.clone();
+        thread::Builder::new().name("host-process".into()).spawn(move || {
+            let cleanup = match supervise(process, launch, &out, worker, rx, kill) {
+                Ok(cleanup) => cleanup,
+                Err(error) => {
+                    let _ = out.control.send(FromHost::SpawnFailed { process, error });
+                    Cleanup::Complete
+                }
+            };
+            let _ = done.send((process, cleanup));
+        })?;
+        Ok(Self(shared))
+    }
+    pub fn input(&self, bytes: Vec<u8>) {
+        let mut state = self.0.state();
+        if state.closed {
+            return;
+        }
+        if bytes.len() > MAX_CHUNK || state.outstanding + bytes.len() > STDIN_WINDOW as usize {
+            state.closed = true;
+        } else {
+            state.outstanding += bytes.len();
+            if state.bytes.is_empty() {
+                state.bytes = bytes;
+            } else {
+                state.bytes.extend(bytes);
+            }
+        }
+        let _ = self.0.wake.try_send(());
+    }
+    pub fn close(&self) {
+        self.0.state().closed = true;
+        let _ = self.0.wake.try_send(());
+    }
+    pub fn stop(&self, deadline: Instant) {
+        let mut state = self.0.state();
+        state.closed = true;
+        state.bytes.clear();
+        state.stop = Some(state.stop.map_or(deadline, |old| old.min(deadline)));
+        let _ = self.0.wake.try_send(());
+        let _ = self.0.stop.try_send(());
+    }
+    pub fn credit(&self, pipe: Pipe, n: u32) {
+        self.0.window(pipe).add(n)
+    }
+}
+
+fn pump(process: ProcessId, mut input: impl Write, shared: &Shared, wake: Receiver<()>, tx: &Sender<FromHost>) {
+    let mut written = 0;
+    'outer: loop {
+        let (bytes, closed) = {
+            let mut state = shared.state();
+            (std::mem::take(&mut state.bytes), state.closed)
+        };
+        let mut part = bytes.as_slice();
+        while !part.is_empty() {
+            if shared.state().stop.is_some() {
+                break 'outer;
+            }
+            match input.write(part) {
+                Ok(0) => break 'outer,
+                Ok(n) => {
+                    written += n as u64;
+                    shared.state().outstanding -= n;
+                    if tx.send(FromHost::StdinCredit { process, bytes: n as u32 }).is_err() {
+                        break 'outer;
+                    }
+                    part = &part[n..];
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break 'outer,
+            }
+        }
+        drop(bytes);
+        if closed || wake.recv().is_err() {
+            break;
+        }
+    }
+    drop(input);
+    shared.state().closed = true;
+    let _ = tx.send(FromHost::StdinClosed { process, written });
+}
+
+fn read_pipe(mut stream: impl Read, process: ProcessId, pipe: Pipe, window: &Window, tx: &Sender<FromHost>, abort: &Receiver<()>) -> bool {
+    let mut buf = [0; MAX_CHUNK];
+    loop {
+        let n = match stream.read(&mut buf) {
+            Ok(0) => return true,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        };
+        let mut part = &buf[..n];
+        while !part.is_empty() {
+            let size = part.len().min(window.remaining.load(Ordering::Acquire) as usize);
+            if size == 0 {
+                select! {recv(abort)->_=>return false,recv(window.ready)->_=>continue}
+            }
+            window.remaining.fetch_sub(size as u32, Ordering::AcqRel);
+            let msg = FromHost::Output { process, pipe, bytes: Payload(part[..size].to_vec()) };
+            select_biased! {recv(abort)->_=>return false,send(tx,msg)->r=>if r.is_err(){return false}}
+            part = &part[size..];
+        }
+    }
+}
+
+fn supervise(process: ProcessId, mut launch: Launch, out: &Outbox, shared: Arc<Shared>, wake: Receiver<()>, kill: Receiver<()>) -> Result<Cleanup, HostError> {
+    let executable = resolve::prepare(&mut launch)?;
+    if shared.state().stop.is_some() {
+        return Err(HostError::cancelled());
+    }
+    let mut tree = Tree::start(&executable, &launch, false)?;
+    let missing = || io::Error::other("missing child pipe");
+    let stdin = tree.child.stdin.take().ok_or_else(missing)?;
+    let stdout = tree.child.stdout.take().ok_or_else(missing)?;
+    let stderr = tree.child.stderr.take().ok_or_else(missing)?;
+    let (abort, stopped) = bounded(0);
+    let (done, drain) = bounded(3);
+    let (start, started) = bounded::<()>(0);
+    for (pipe, reader) in [(Pipe::Stdout, Box::new(stdout) as Box<dyn Read + Send>), (Pipe::Stderr, Box::new(stderr))] {
+        let (tx, shared, stopped, done, started) = (out.bulk.clone(), shared.clone(), stopped.clone(), done.clone(), started.clone());
+        thread::Builder::new().name("host-output".into()).spawn(move || {
+            let _ = started.recv();
+            let success = read_pipe(reader, process, pipe, shared.window(pipe), &tx, &stopped);
+            let _ = done.send(success);
+        })?;
+    }
+    let control = out.control.clone();
+    let writer = shared.clone();
+    thread::Builder::new().name("host-input".into()).spawn(move || {
+        let _ = started.recv();
+        pump(process, stdin, &writer, wake, &control);
+        let _ = done.send(true);
+    })?;
+    if out.control.send(FromHost::Spawned { process, os_pid: tree.pid, executable, cwd: launch.cwd }).is_err() {
+        return Err(HostError::cancelled());
+    }
+    drop(start);
+    let mut deadline = None;
+    let mut forced = None;
+    let exit = loop {
+        match tree.poll() {
+            Ok(Some(exit)) => break exit,
+            Err(_) => break Exit { code: None, signal: None, cleanup: Cleanup::Unknown },
+            Ok(None) => {}
+        }
+        let now = Instant::now();
+        if forced.is_some_and(|end| now >= end) {
+            break Exit { code: None, signal: None, cleanup: Cleanup::Unknown };
+        }
+        if forced.is_none() && deadline.is_some_and(|end| now >= end) {
+            tree.stop(true);
+            forced = Some(now + Duration::from_millis(800));
+        }
+        if kill.recv_timeout(Duration::from_millis(15)).is_ok() {
+            deadline = shared.state().stop;
+            if deadline.is_some_and(|end| end > Instant::now()) {
+                tree.stop(false);
+            }
+        }
+    };
+    shared.state().closed = true;
+    let _ = shared.wake.try_send(());
+    let until = Instant::now() + Duration::from_millis(400);
+    let mut truncated = false;
+    for _ in 0..3 {
+        match drain.recv_deadline(until) {
+            Ok(true) => {}
+            Ok(false) => truncated = true,
+            Err(_) => {
+                truncated = true;
+                break;
+            }
+        }
+    }
+    drop(abort);
+    let _ = out.control.send(FromHost::Exited { process, code: exit.code, signal: exit.signal, truncated, cleanup: exit.cleanup });
+    Ok(exit.cleanup)
+}
