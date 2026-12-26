@@ -46,6 +46,8 @@ fn fake_cli_dialogs() {
         let mut approvals = 0;
         let mut boundaries = 0;
         let mut texts = 0;
+        let mut full = false;
+        let mut restored = false;
         let messages = ["text hello", "approve", "question", "compact"];
         for now in 1..512 {
             for line in o.lines.drain(..) {
@@ -60,11 +62,19 @@ fn fake_cli_dialogs() {
                             next += 1;
                             break;
                         }
-                        let settings = ProviderSettings { model: Some("test-model".into()), effort: Some("high".into()), permissions: PermissionMode::AcceptEdits };
+                        let settings = if next == 0 { ProviderSettings { permissions: PermissionMode::Full, fast: !claude, ..Default::default() } } else { ProviderSettings { model: Some("test-model".into()), effort: Some("high".into()), ..Default::default() } };
                         let command = if messages[next] == "compact" { AgentCommand::Compact } else { AgentCommand::Send { message: format!("m{next}").into(), text: messages[next].into(), settings, attachments: vec![] } };
                         a.command(now, session, command, &mut o);
                         next += 1;
                     }
+                    AgentEvent::SettingsApplied(s) if s.permissions == PermissionMode::Full => {
+                        assert_ne!(s.fast, claude);
+                        if !claude {
+                            assert_eq!(s.effort.as_deref(), Some("high"));
+                        }
+                        full = true;
+                    }
+                    AgentEvent::SettingsApplied(s) if full && s.permissions == PermissionMode::Ask && !s.fast => restored = true,
                     AgentEvent::ApprovalRequested(q) => {
                         approvals += 1;
                         let mut answers = Answers::default();
@@ -94,6 +104,7 @@ fn fake_cli_dialogs() {
         drop(process);
         reader.join().unwrap();
         assert_eq!((next, approvals, boundaries), (5, 2, 1), "{}", plan.program);
+        assert!(full && restored);
         assert!(texts >= 3);
     }
 }

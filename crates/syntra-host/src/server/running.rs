@@ -167,6 +167,12 @@ fn read_pipe(mut stream: impl Read, process: ProcessId, pipe: Pipe, window: &Win
 
 fn supervise(process: ProcessId, mut launch: Launch, out: &Outbox, shared: Arc<Shared>, wake: Receiver<()>, kill: Receiver<()>) -> Result<Cleanup, HostError> {
     let executable = resolve::prepare(&mut launch)?;
+    if matches!(&launch.program, Program::Named(name) if name == "claude") && launch.args.iter().any(|arg| arg == "--allow-dangerously-skip-permissions") {
+        let restricted = std::env::var_os("CLAUDE_CODE_RESTRICTED").is_some();
+        if restricted || cfg!(unix) && (std::env::var_os("SUDO_UID").is_some() || resolve::facts().uid == Some(0)) {
+            launch.args.retain(|arg| arg != "--allow-dangerously-skip-permissions");
+        }
+    }
     if shared.state().stop.is_some() {
         return Err(HostError::cancelled());
     }

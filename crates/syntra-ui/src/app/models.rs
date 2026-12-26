@@ -98,38 +98,32 @@ pub(super) fn names(l: Lang, models: &[ModelInfo], settings: &ProviderSettings) 
     let model = selection(models, settings.model.as_deref());
     let name = model.map(|m| label(l, m)).or_else(|| settings.model.as_deref().map(|s| display_name(&l.pick(s)))).filter(|s| !s.is_empty() && s != "default").unwrap_or_else(|| l.t(L::DefaultModel).into());
     let level = settings.effort.as_deref().filter(|s| *s != "default").or_else(|| model?.default_effort.as_deref()).filter(|s| *s != "default").map_or_else(|| l.t(L::DefaultEffort).into(), |s| effort(l, s));
+    let name = if settings.fast { format!("{name} · Fast") } else { name };
     (name, level)
 }
 
-#[derive(Clone, Copy, Default)]
-pub(super) struct Chosen {
-    model: bool,
-    effort: bool,
+pub(super) fn supports_fast(models: &[ModelInfo], settings: &ProviderSettings) -> bool {
+    selection(models, settings.model.as_deref()).is_some_and(|model| model.supports_fast)
 }
 
-impl Chosen {
-    pub(super) fn note(&mut self, choice: &Choice) {
-        self.model = matches!(choice, Choice::Model(_, None));
-        self.effort = matches!(choice, Choice::Effort(None) | Choice::Model(..));
-    }
+pub(super) fn default_model(models: &[ModelInfo]) -> Option<String> {
+    find(models, None).filter(|m| m.id != "default").map(|m| m.id.clone())
+}
 
-    pub(super) fn resolve_codex_defaults(&self, models: &[ModelInfo], settings: &mut ProviderSettings) {
-        if self.model {
-            settings.model = find(models, None).filter(|m| m.id != "default").map(|m| m.id.clone());
-        }
-        if self.effort && settings.effort.is_none() {
-            settings.effort = find(models, settings.model.as_deref()).and_then(|m| m.default_effort.clone()).filter(|s| s != "default");
-        }
-    }
+fn recommended(model: &ModelInfo) -> Option<&str> {
+    model.default_effort.as_deref().filter(|s| !s.is_empty() && *s != "default")
 }
 
 impl Chat {
-    pub(super) fn next_settings(&self) -> ProviderSettings {
-        let (next, applied) = (&self.meta.settings, self.applied());
-        if self.meta.provider == ProviderKind::Claude {
-            return next.clone();
+    pub(super) fn next_settings(&self, models: &[ModelInfo]) -> ProviderSettings {
+        let mut next = self.meta.settings.clone();
+        if self.meta.provider == ProviderKind::Codex && next.model.is_none() {
+            next.model.clone_from(&self.applied().model);
         }
-        ProviderSettings { model: next.model.clone().or_else(|| applied.model.clone()), effort: next.effort.clone().or_else(|| applied.effort.clone()), permissions: next.permissions }
+        if next.effort.as_deref().is_none_or(|s| s == "default") {
+            next.effort = selection(models, next.model.as_deref()).and_then(recommended).map(str::to_owned);
+        }
+        next
     }
 
     pub(super) fn applied(&self) -> &ProviderSettings {
@@ -149,7 +143,7 @@ impl App {
             item.checked = Some(checked);
             rows.push(item)
         };
-        let next = c.next_settings();
+        let next = c.next_settings(models);
         if !self.settings.enabled(m.provider) {
             rows.push(Item::new(l.t(L::Disabled), Action::Disabled));
             return rows;
@@ -163,9 +157,11 @@ impl App {
             }
         } else {
             let model = selection(models, next.model.as_deref());
-            let base = model.and_then(|m| m.default_effort.as_deref()).filter(|s| *s != "default");
+            let base = model.and_then(recommended);
             let current = next.effort.as_deref();
-            add(default(base.map(|s| effort(l, s)).unwrap_or_default()), Choice::Effort(None), current.is_none() || current == base || current == Some("default"), "");
+            let recommended = l.t(L::DefaultEffort);
+            let name = base.map_or_else(|| recommended.to_string(), |s| format!("{recommended} · {}", effort(l, s)));
+            add(name, Choice::Effort(None), current.is_none() || current == base || current == Some("default"), "");
             if let Some(model) = model {
                 for level in model.efforts.iter().filter(|s| !s.eq_ignore_ascii_case("default") && Some(s.as_str()) != base) {
                     add(effort(l, level), Choice::Effort(Some(level.clone())), current == Some(level), "")
@@ -178,6 +174,10 @@ impl App {
             let mut item = Item::new(name, Action::Disabled).help(l.t(L::Applied));
             item.checked = Some(true);
             rows.insert(1, item);
+        }
+        if selector == Selector::Model && m.provider == ProviderKind::Codex {
+            let item = if next.fast || supports_fast(models, &next) { Item::new(l.t(L::FastUsage), Action::Pick(m.id, Choice::Fast(!next.fast))).value(l.t(if next.fast { L::On } else { L::Off })) } else { Item::new(l.t(L::FastUnsupported), Action::Disabled) };
+            rows.insert(0, item);
         }
         if models.is_empty() {
             rows.push(Item::new(l.t(L::Setup), Action::Check(m.root.target.clone())))

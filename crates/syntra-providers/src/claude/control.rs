@@ -17,12 +17,15 @@ impl ClaudeAdapter {
         if !self.initialized {
             return;
         }
-        let Some(pending) = self.pending.take() else { return };
+        let Some(mut pending) = self.pending.take() else { return };
         if self.turn(&Scope::Foreground).is_some() {
             self.reject(out, Some(pending.key), RejectReason::Busy, None);
             return;
         }
-        let desired = &pending.settings;
+        let desired = &mut pending.settings;
+        if desired.effort.is_none() {
+            desired.effort = self.default_efforts.get(desired.model.as_deref().unwrap_or("default")).cloned();
+        }
         if desired.model != self.applied.model {
             self.control(out, Control::Model(desired.model.clone()), json!({"subtype":"set_model","model":desired.model.as_deref().unwrap_or("default")}));
         } else if desired.effort != self.applied.effort {
@@ -48,15 +51,25 @@ impl ClaudeAdapter {
         self.plan = account["subscriptionType"].as_str().map(str::to_owned);
         self.no_login_source = account["apiProvider"] == "firstParty" && account["tokenSource"] == "none" && account["apiKeySource"].is_null() && account["email"].is_null() && self.account.is_none() && self.plan.is_none();
         self.quota_read = items(&data["capabilities"]).iter().any(|v| v == "get_usage_detached_v1" || v == "get_usage");
+        if self.applied.permissions == PermissionMode::Full && data["current_permission_mode"] != "bypassPermissions" {
+            self.applied.permissions = PermissionMode::Ask;
+            self.mode_unconfirmed = true;
+        }
         if let Some(mode) = data["current_permission_mode"].as_str() {
             if let Some(p) = permission(mode) {
-                self.applied.permissions = p
+                if p == PermissionMode::Full && self.spec.settings.permissions != PermissionMode::Full {
+                    self.disconnect(out, "", DisconnectReason::ProtocolError, UNEXPECTED_FULL.into());
+                    return;
+                }
+                self.applied.permissions = p;
+                self.mode_unconfirmed = false;
             } else {
                 self.mode_unconfirmed = true
             }
         }
-        let models = items(&data["models"])
+        let models: Vec<_> = items(&data["models"])
             .iter()
+            .take(1024)
             .filter_map(|m| {
                 let id = m["value"].as_str()?;
                 Some(ModelInfo {
@@ -64,11 +77,20 @@ impl ClaudeAdapter {
                     label: m["displayName"].as_str().unwrap_or(id).into(),
                     description: string(m, "description").into(),
                     efforts: items(&m["supportedEffortLevels"]).iter().filter_map(|v| v.as_str().map(str::to_owned)).collect(),
-                    default_effort: m["defaultEffortLevel"].as_str().map(str::to_owned),
+                    default_effort: m["defaultEffortLevel"].as_str().filter(|level| !level.is_empty() && *level != "default").map(str::to_owned),
+                    supports_fast: false,
                     is_default: id == "default" || m["isDefault"] == true,
                 })
             })
             .collect();
+        for model in &models {
+            if let Some(level) = &model.default_effort {
+                self.default_efforts.insert(model.id.clone(), level.clone());
+                if model.is_default || models.len() == 1 {
+                    self.default_efforts.insert("default".into(), level.clone());
+                }
+            }
+        }
         out.account.push(AgentEvent::ModelsListed { models });
         self.emit(
             out,
@@ -107,8 +129,8 @@ impl ClaudeAdapter {
         let Some(control) = self.requests.remove(string(r, "request_id")) else { return };
         let data = &r["response"];
         let consistent = match &control {
-            Control::Mode(mode) => data.get("mode").or_else(|| data.get("current_permission_mode")).is_none_or(|v| v.as_str().and_then(permission) == Some(*mode)),
-            Control::Effort(effort) => data.get("effort").is_none_or(|v| v == &json!(effort)),
+            Control::Mode(mode) => ["mode", "current_permission_mode", "permissionMode"].iter().filter_map(|name| data.get(name)).all(|v| v.as_str().and_then(permission) == Some(*mode)),
+            Control::Effort(effort) => data.get("effort").or_else(|| data.get("effortLevel")).is_none_or(|v| v == &json!(effort)),
             Control::Model(Some(model)) => data.get("model").is_none_or(|v| v == model),
             _ => true,
         };
@@ -129,12 +151,17 @@ impl ClaudeAdapter {
                     if let Some(model) = data["model"].as_str() {
                         self.applied.model = Some(model.into());
                     }
-                    if let Some(effort) = data.get("effort") {
+                    if let Some(effort) = data.get("effort").or_else(|| data.get("effortLevel")) {
                         self.applied.effort = effort.as_str().map(str::to_owned);
                     }
                     self.mode_unconfirmed = true;
                 }
                 if let Some(p) = self.pending.take() {
+                    let reason = if matches!(control, Control::Mode(PermissionMode::Full)) {
+                        phrase!("Claude Code did not allow full access. Choose another permission mode.", "Claude Code не разрешил полный доступ. Выберите другой режим разрешений.")
+                    } else {
+                        reason
+                    };
                     self.reject(out, Some(p.key), RejectReason::Refused, Some(reason))
                 }
             }

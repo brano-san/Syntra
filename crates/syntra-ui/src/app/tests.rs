@@ -706,7 +706,15 @@ fn send_and_enter_request_project_without_spending_draft() {
 }
 
 fn model_setup(name: &str) -> ProviderSetup {
-    let model = ModelInfo { id: "default".into(), label: format!("Default ({name})"), description: syntra_core::phrase!("Fast", "Быстро").into(), efforts: vec!["low".into(), "high".into(), "default".into()], default_effort: Some("high".into()), is_default: true };
+    let model = ModelInfo {
+        id: "default".into(),
+        label: format!("Default ({name})"),
+        description: syntra_core::phrase!("Fast", "Быстро").into(),
+        efforts: vec!["low".into(), "high".into(), "default".into()],
+        default_effort: Some("high".into()),
+        supports_fast: false,
+        is_default: true,
+    };
     let mut models = vec![model.clone()];
     for i in 0..14 {
         models.push(ModelInfo { id: format!("id{i}"), label: format!("{name} v{i}"), is_default: false, ..model.clone() })
@@ -741,19 +749,18 @@ fn model_header_survives_scroll_switches_only_enabled_and_locks_at_submit() {
     a.settings.codex = true;
     key(&mut a, &mut cx, Key::Right, Mods::NONE);
     assert_eq!(a.chats[&id].meta.provider, ProviderKind::Codex);
-    assert!(a.popup.as_ref().unwrap().entries.iter().all(|i| i.name.contains("GPT")));
+    assert!(a.popup.as_ref().unwrap().entries.iter().all(|i| i.name.contains("GPT") || i.name == a.lang().t(L::FastUnsupported)));
     a.show(Panel::Select(id, Selector::Effort), Rect::default());
     let rows = &a.popup.as_ref().unwrap().entries;
     assert_eq!(rows.len(), 2);
-    assert_eq!(rows[0].name, "Default · High");
+    assert_eq!(rows[0].name, "Recommended · High");
     assert_eq!(rows[1].name, "Low");
     let chat = a.chats.get_mut(&id).unwrap();
     chat.status.applied = Some(ProviderSettings { effort: Some("xhigh".into()), ..ProviderSettings::default() });
-    chat.chosen = Default::default();
     a.refresh_choices();
     let applied = a.popup.as_ref().unwrap().entries.iter().find(|i| i.checked == Some(true)).unwrap();
-    assert_eq!(applied.name, "Extra high");
-    assert_eq!(applied.action, Action::Disabled);
+    assert_eq!(applied.name, "Recommended · High");
+    assert_eq!(applied.action, Action::Pick(id, Choice::Effort(None)));
     key(&mut a, &mut cx, Key::Escape, Mods::NONE);
     a.event(Event::Text("send".into()), &mut cx);
     key(&mut a, &mut cx, Key::Enter, Mods::NONE);

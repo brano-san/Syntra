@@ -275,6 +275,31 @@ fn sent(e: &Engine, id: SessionId) -> Delivery {
 }
 
 #[test]
+fn sending_recommended_effort_does_not_pin_the_recommendation_or_override_permissions() {
+    let (mut e, log) = engine();
+    open(&mut e, A, ProviderKind::Codex);
+    for settings in [ProviderSettings { fast: true, ..Default::default() }, ProviderSettings { permissions: syntra_core::command::PermissionMode::Full, ..Default::default() }] {
+        e.effect(Effect::Submit(Submission { settings, ..submit(A) }));
+        assert!(log.host.lock().unwrap().is_empty());
+    }
+    let recommended = ProviderSettings { model: Some("reported".into()), effort: Some("high".into()), ..Default::default() };
+    e.effect(Effect::Submit(Submission { settings: recommended.clone(), ..submit(A) }));
+    let s = &e.sessions[&A];
+    assert_eq!(s.meta.settings, ProviderSettings::default());
+    assert_eq!(s.pending.as_ref().unwrap().submission.settings, recommended);
+}
+
+#[test]
+fn codex_resolves_automatic_effort_after_opening_the_actual_model() {
+    let (mut e, log) = engine();
+    start(&mut e, &log, A, ProviderKind::Codex);
+    let preview = ProviderSettings { effort: Some("high".into()), ..Default::default() };
+    e.effect(Effect::Submit(Submission { settings: preview, ..submit(A) }));
+    ack(&mut e, log.ticket(|w| matches!(w, Write::Submit { .. })));
+    assert!(matches!(&log.commands.lock().unwrap()[0].1, AgentCommand::Send { settings, .. } if settings.effort.is_none()));
+}
+
+#[test]
 fn durable_submit_and_external_binding_gate_both_orders() {
     for submit_first in [true, false] {
         let (mut e, log) = engine();
@@ -1066,9 +1091,53 @@ fn shared_codex() -> (Engine, Arc<Log>, ConnectionId) {
     adapter.attach(A, e.sessions[&A].spec(), &mut init);
     adapter.started(0, &mut init);
     adapter.line(1, br#"{"id":1,"result":{}}"#, &mut init);
+    adapter.line(2, br#"{"id":2,"result":{"data":[]}}"#, &mut init);
     adapter.line(2, br#"{"id":5,"result":{"thread":{"id":"thread-1"}}}"#, &mut init);
     e.processes.get_mut(&conn).unwrap().adapter = Box::new(adapter);
     (e, log, conn)
+}
+
+#[test]
+fn codex_command_approvals_use_the_original_host_and_exact_server_decision_once() {
+    use serde_json::{json, Value};
+    for target in [Target::Local, Target::wsl("guid", "Ubuntu", "user")] {
+        let (mut e, log) = engine();
+        e.ports.adapters = Box::new(crate::boot::Adapters);
+        let mut m = meta(A, ProviderKind::Codex);
+        m.root.target = target.clone();
+        e.open(m, Open::New { wanted: "one".into() });
+        e.reconnect(A);
+        let connection = e.sessions[&A].connection().unwrap();
+        let generation = e.hosts[&target].generation;
+        e.host_event(HostEvent::Ready { generation, facts: TargetFacts { registration: Some("guid".into()), ..facts() } });
+        e.host_event(HostEvent::Spawned { connection, executable: "mock".into() });
+        let input = |engine: &mut Engine, value: Value| engine.host_event(HostEvent::Line { connection, bytes: serde_json::to_vec(&value).unwrap() });
+        e.written(connection, None);
+        input(&mut e, json!({"id":1,"result":{}}));
+        while e.processes[&connection].writing.is_some() {
+            e.written(connection, None);
+        }
+        let open = log.lines().into_iter().map(|(_, line)| serde_json::from_slice::<Value>(&line).unwrap()).find(|v| v["method"] == "thread/start").unwrap();
+        input(&mut e, json!({"id":open["id"],"result":{"thread":{"id":"main"}}}));
+        ack(&mut e, log.ticket(|w| matches!(w, Write::BindExternal { .. })));
+        let rule = json!({"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["git","status"]}});
+        for (rpc, option, decision) in [(json!(0), "accept", json!("accept")), (json!("1"), "acceptForSession", json!("acceptForSession")), (json!(2), "rule", rule)] {
+            let request = json!({"id":rpc,"method":"item/commandExecution/requestApproval","params":{"threadId":"main","turnId":"turn","itemId":"command","kind":"command","command":"git status","cwd":"/work","startedAtMs":1,"availableDecisions":[decision,"cancel"]}});
+            input(&mut e, request);
+            let id = e.sessions[&A].state.status().approvals[0].request.id;
+            let response = CommandEnvelope { session: A, connection, command: AgentCommand::ResolveApproval { id, option: option.into(), answers: Answers::default(), note: None } };
+            let before = log.lines().len();
+            e.effect(Effect::Agent(response.clone()));
+            e.written(connection, None);
+            e.effect(Effect::Agent(response));
+            let lines = log.lines();
+            assert_eq!(lines.len(), before + 1);
+            let (to, bytes) = &lines[before];
+            assert_eq!(*to, connection);
+            assert_eq!(serde_json::from_slice::<Value>(bytes).unwrap(), json!({"id":rpc,"result":{"decision":decision}}));
+            assert!(e.sessions[&A].state.status().approvals.is_empty());
+        }
+    }
 }
 
 #[test]

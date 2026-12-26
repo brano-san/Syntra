@@ -293,6 +293,7 @@ fn launch_plans_and_init_gate() {
             "haiku",
             "--effort",
             "high",
+            "--allow-dangerously-skip-permissions",
             "--session-id",
             "0e1a1069-5a46-468b-a1fc-2499b14cc939"
         ]
@@ -319,9 +320,66 @@ fn launch_plans_and_init_gate() {
 }
 
 #[test]
+fn full_access_requires_explicit_selection_and_does_not_apply_to_account_checks() {
+    let launch = adapter().launch();
+    assert!(launch.args.windows(2).any(|w| w == ["--permission-mode", "default"]));
+    assert!(launch.args.iter().any(|arg| arg == "--allow-dangerously-skip-permissions"));
+    assert!(!launch.args.iter().any(|arg| arg == "--dangerously-skip-permissions" || arg == "bypassPermissions"));
+    let mut full = spec();
+    full.settings.permissions = PermissionMode::Full;
+    let probe = ClaudeAdapter::account_only(CONNECTION, SESSION, full.clone()).launch();
+    assert!(probe.args.windows(2).any(|w| w == ["--permission-mode", "default"]));
+    assert!(!probe.args.iter().any(|arg| arg.contains("skip-permissions") || arg == "bypassPermissions"));
+    let mut a = ClaudeAdapter::new(CONNECTION, SESSION, full);
+    assert!(a.launch().args.windows(2).any(|w| w == ["--permission-mode", "bypassPermissions"]));
+    a.started(0, &mut Outbox::default());
+    let response = reply(&mut a, &json!("init"), json!({"current_permission_mode":"bypassPermissions"}));
+    assert!(matches!(&response.events[0].event,AgentEvent::Ready(r) if r.settings.permissions==PermissionMode::Full));
+    let restore = cmd(&mut a, send("safe", Default::default()));
+    assert!(restore.lines[0].message.is_none());
+    let update = parsed(&restore.lines[0]);
+    assert_eq!(update["request"], json!({"subtype":"set_permission_mode","mode":"default"}));
+    let applied = reply(&mut a, &update["request_id"], json!({"mode":"default"}));
+    assert_eq!(applied.lines[0].message, Some("safe".into()));
+}
+
+#[test]
+fn refused_or_unexpected_full_access_never_sends_user_text() {
+    let mut a = adapter();
+    a.started(0, &mut Outbox::default());
+    cmd(&mut a, send("queued", Default::default()));
+    let unexpected = reply(&mut a, &json!("init"), json!({"current_permission_mode":"bypassPermissions"}));
+    assert!(unexpected.lines.is_empty());
+    assert!(matches!(&unexpected.events[0].event, AgentEvent::Disconnected { .. }));
+    let mut a = initialized();
+    let full = ProviderSettings { permissions: PermissionMode::Full, ..Default::default() };
+    let update = parsed(&cmd(&mut a, send("requested", full.clone())).lines[0]);
+    assert_eq!(update["request"], json!({"subtype":"set_permission_mode","mode":"bypassPermissions"}));
+    let refused = reply(&mut a, &update["request_id"], json!({"permissionMode":"default"}));
+    rejected(&refused, RejectReason::Refused);
+    let update = parsed(&cmd(&mut a, send("explicit", full)).lines[0]);
+    let accepted = reply(&mut a, &update["request_id"], json!({"mode":"bypassPermissions"}));
+    assert_eq!(accepted.lines[0].message, Some("explicit".into()));
+    assert!(matches!(&accepted.events[0].event, AgentEvent::SettingsApplied(s) if s.permissions==PermissionMode::Full));
+}
+
+#[test]
+fn provider_recommended_effort_is_used_when_listed_and_fast_is_codex_only() {
+    let mut a = adapter();
+    a.started(0, &mut Outbox::default());
+    let response = reply(&mut a, &json!("init"), json!({"models":[{"value":"default","supportsFastMode":true,"defaultEffortLevel":"medium","supportedEffortLevels":["medium","high"]}]}));
+    assert!(matches!(&response.account[0],AgentEvent::ModelsListed{models} if !models[0].supports_fast && models[0].default_effort.as_deref()==Some("medium")));
+    rejected(&cmd(&mut a, send("fast", ProviderSettings { fast: true, ..Default::default() })), RejectReason::Unsupported);
+    let update = parsed(&cmd(&mut a, send("recommended", Default::default())).lines[0]);
+    assert_eq!(update["request"]["settings"]["effortLevel"], "medium");
+    let confirmed = reply(&mut a, &update["request_id"], json!({}));
+    assert_eq!(confirmed.lines[0].message, Some("recommended".into()));
+}
+
+#[test]
 fn settings_are_confirmed_one_by_one_and_refusal_never_sends() {
     let mut a = initialized();
-    let mut settings = ProviderSettings { model: Some("opus".into()), permissions: PermissionMode::Plan, effort: None };
+    let mut settings = ProviderSettings { model: Some("opus".into()), permissions: PermissionMode::Plan, effort: None, fast: false };
     let out = cmd(&mut a, send("m", settings.clone()));
     let model = parsed(&out.lines[0]);
     assert_eq!(model["request"], json!({"subtype":"set_model","model":"opus"}));
@@ -393,6 +451,7 @@ fn approvals_preserve_rpc_type_exact_suggestion_and_never_reopen() {
     let out = input(&mut a, req.clone());
     let p = prompt(&out);
     assert_eq!(p.options.len(), 6);
+    assert!(!p.options.iter().any(|o| matches!(&o.kind,ApprovalChoice::AllowMode{mode,..} if mode=="bypassPermissions")));
     assert_eq!(p.id.connection, CONNECTION);
     assert!(matches!(&p.subject,ApprovalSubject::Command{extra,kind:CommandRequest::Run,..} if extra[0].contains("Network")));
     assert!(p.options.iter().any(|o| o.kind == ApprovalChoice::AllowSession));

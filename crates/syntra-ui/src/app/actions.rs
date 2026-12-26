@@ -72,10 +72,13 @@ impl App {
         let Some(c) = self.chats.get_mut(&id) else { return };
         let mut settings = c.meta.settings.clone();
         let mut binding = c.meta.clone();
-        c.chosen.note(&choice);
+        let models = models::catalogue(&self.setup, &binding);
         match choice {
             Choice::Workspace(p, w) => {
                 let Some(ws) = self.projects.iter().find(|it| it.id == p).and_then(|it| it.workspaces.iter().find(|it| it.id == w)) else { return };
+                if binding.root != ws.root && settings.permissions == PermissionMode::Full {
+                    settings.permissions = PermissionMode::Ask;
+                }
                 binding.project = p;
                 binding.workspace = w;
                 binding.root = ws.root.clone();
@@ -85,21 +88,31 @@ impl App {
                     settings = ProviderSettings::default();
                     binding.provider = provider
                 }
+                let available = models::catalogue(&self.setup, &binding);
+                let model = if provider == ProviderKind::Codex { model.or_else(|| models::default_model(available)) } else { model };
                 if settings.model != model {
                     settings.model = model;
-                    settings.effort = None
+                    settings.effort = None;
+                    settings.fast &= models::supports_fast(available, &settings);
                 }
             }
             Choice::Effort(v) => {
                 if binding.provider == ProviderKind::Codex && settings.model.is_none() {
-                    settings.model = c.next_settings().model;
+                    settings.model = c.next_settings(models).model;
                 }
                 settings.effort = v;
             }
+            Choice::Fast(enabled) => {
+                let next = c.next_settings(models);
+                if binding.provider != ProviderKind::Codex || enabled && !models::supports_fast(models, &next) {
+                    return;
+                }
+                if enabled {
+                    settings.model = next.model.or_else(|| models::default_model(models));
+                }
+                settings.fast = enabled;
+            }
             Choice::Permission(v) => settings.permissions = v,
-        }
-        if binding.provider == ProviderKind::Codex && binding.provider == c.meta.provider {
-            c.chosen.resolve_codex_defaults(models::catalogue(&self.setup, &binding), &mut settings);
         }
         if binding != c.meta {
             if c.attaching > 0 {
@@ -193,7 +206,7 @@ impl App {
             self.effects.push(Effect::SaveDraft { session: id, draft: c.editor.draft.clone() });
         }
         let d = &c.editor.draft;
-        let p = Submission { session: id, message: NativeId::unique(), draft_revision: d.revision, text: d.text.as_str().into(), attachments: d.attachments.clone(), settings: c.meta.settings.clone(), steer };
+        let p = Submission { session: id, message: NativeId::unique(), draft_revision: d.revision, text: d.text.as_str().into(), attachments: d.attachments.clone(), settings: c.next_settings(models::catalogue(&self.setup, &c.meta)), steer };
         let title = if !c.started && !c.meta.titled_by_user { p.text.trim().lines().next().map(|s| s.chars().take(80).collect()) } else { None };
         c.started = true;
         c.pending = Some(p.clone());
@@ -253,7 +266,7 @@ impl App {
                     }
                     p.draft_revision = 0;
                     p.message = native();
-                    p.settings = c.meta.settings.clone();
+                    p.settings = c.next_settings(models::catalogue(&self.setup, &c.meta));
                     p.steer = None;
                     c.pending = Some(p.clone());
                     self.effects.push(Effect::Submit(p))
@@ -332,6 +345,11 @@ impl App {
         let l = self.lang();
         if matches!(a, A::CopyCommand(_) | A::Transcript(..)) && !self.popup.as_ref().is_some_and(|p| self.entries(p).iter().any(|i| i.action == a)) {
             return;
+        }
+        if let A::Pick(session, Choice::Permission(PermissionMode::Full)) = &a {
+            if !self.popup.as_ref().is_some_and(|p| p.kind == Panel::FullAccess(*session) && p.entries.iter().any(|i| i.action == a)) {
+                return;
+            }
         }
         if matches!(a, A::StopGroup(..) | A::Delete(_) | A::DeleteProject(_) | A::Resource(..) | A::CopyLocation | A::Visit) && !self.popup.as_ref().is_some_and(|p| p.entries.iter().any(|i| i.action == a)) {
             return;

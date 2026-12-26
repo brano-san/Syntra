@@ -208,6 +208,15 @@ impl App {
                 }
             }
             Panel::Rename(_) | Panel::RenameProject(_) => rows.push(row(L::Save, if p.editor.draft.text.trim().is_empty() { A::Disabled } else { A::Save })),
+            Panel::FullAccess(id) => {
+                if let Some(chat) = self.chats.get(&id) {
+                    rows.push(Item::new(format!("{} · {}", chat.meta.provider.label(), l.target(&chat.meta.root.target)), A::Disabled).decor(Decor::Heading));
+                    rows.push(row(L::FullWarning, A::Disabled));
+                    rows.push(row(L::FullScope, A::Disabled));
+                    rows.push(row(L::Cancel, A::Dismiss));
+                    rows.push(row(L::EnableFull, A::Pick(id, Choice::Permission(PermissionMode::Full))));
+                }
+            }
             Panel::Delete(id) => {
                 if let Some(c) = self.chats.get(&id) {
                     rows.push(Item::new(c.title(l), A::Disabled).decor(Decor::Heading));
@@ -342,8 +351,19 @@ impl App {
                         }
                         Selector::Model | Selector::Effort => return self.model_choices(c, selector),
                         Selector::Permission => {
-                            for mode in [PermissionMode::Ask, PermissionMode::AcceptEdits, PermissionMode::Plan, PermissionMode::ReadOnly] {
-                                rows.push(pick(l.permission(mode).into(), Choice::Permission(mode)))
+                            for mode in [PermissionMode::Ask, PermissionMode::AcceptEdits, PermissionMode::Plan, PermissionMode::ReadOnly, PermissionMode::Full] {
+                                if mode == PermissionMode::ReadOnly && m.provider == ProviderKind::Claude {
+                                    continue;
+                                }
+                                let active = mode == m.settings.permissions;
+                                let action = match mode {
+                                    PermissionMode::Full if !active => A::Open(Panel::FullAccess(id)),
+                                    PermissionMode::Full => A::Dismiss,
+                                    _ => A::Pick(id, Choice::Permission(mode)),
+                                };
+                                let mut item = Item::new(l.permission(mode), action);
+                                item.checked = Some(active);
+                                rows.push(item);
                             }
                         }
                     }
@@ -432,6 +452,7 @@ impl App {
             Panel::Confirm(..) => (L::ConfirmStop, 340., false),
             Panel::Approval(..) => (L::Review, 480., false),
             Panel::Rename(_) | Panel::RenameProject(_) => (L::Rename, 440., true),
+            Panel::FullAccess(_) => (L::Full, 560., true),
             Panel::Delete(_) => (L::Delete, 550., true),
             Panel::DeleteProject(_) => (L::RemoveProject, 550., true),
             Panel::Link(..) => (L::Open, 550., true),
@@ -556,6 +577,8 @@ impl App {
             }
             let color = if !enabled {
                 p.secondary
+            } else if matches!(item.action, A::Pick(_, Choice::Permission(PermissionMode::Full))) {
+                p.amber
             } else if matches!(item.action, A::Delete(_) | A::DeleteProject(_) | A::StopGroup(..)) {
                 p.red
             } else {
@@ -568,7 +591,11 @@ impl App {
                     ui.gfx.dl.check(Rect::new(rr.right() - 25. * k, rr.y + 8. * k, 14. * k, 14. * k), p.accent)
                 }
             }
-            if let Some(value) = &item.value {
+            if let A::Pick(_, Choice::Fast(next)) = item.action {
+                paint::toggle(ui, text, !next);
+                text.w = (text.w - 48. * k).max(0.);
+                ui.label(text, &item.name, Style::Control, color);
+            } else if let Some(value) = &item.value {
                 let vw = ui.measure(value, Style::Control).min(text.w * 0.48);
                 ui.label(Rect::new(text.x, text.y, text.w - vw - 12. * k, text.h), &item.name, Style::Control, color);
                 ui.label(Rect::new(text.right() - vw - 4. * k, text.y, vw, text.h), value, Style::Control, p.secondary);

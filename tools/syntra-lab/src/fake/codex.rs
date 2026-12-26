@@ -18,7 +18,7 @@ fn limits(pct: [u32; 2]) -> Value {
 fn model() -> Value {
     json!({"id":MODEL,"model":MODEL,"upgrade":null,"upgradeInfo":null,"availabilityNux":null,"displayName":MODEL,"description":"Lab","modelSpecialty":null,"hidden":false,
     "supportedReasoningEfforts":[{"reasoningEffort":"low","description":"Quick"},{"reasoningEffort":"high","description":"Detailed"}],"defaultReasoningEffort":"high","inputModalities":["text","image"],"supportsPersonality":false,"multiAgentVersion":null,
-    "additionalSpeedTiers":[],"serviceTiers":[],"defaultServiceTier":null,"availableAccessPrograms":null,"isDefault":true})
+    "additionalSpeedTiers":[],"serviceTiers":[{"id":"priority","name":"Fast","description":"Priority processing"}],"defaultServiceTier":null,"availableAccessPrograms":null,"isDefault":true})
 }
 
 pub struct Codex {
@@ -52,7 +52,7 @@ impl Codex {
         }
         let thread = chat.thread();
         let s = &chat.settings;
-        let mut result = json!({"thread":thread,"model":s["model"],"modelProvider":"openai","serviceTier":null,"disabledPluginIds":[],"cwd":s["cwd"],"runtimeWorkspaceRoots":[s["cwd"]],"instructionSources":[],
+        let mut result = json!({"thread":thread,"model":s["model"],"modelProvider":"openai","serviceTier":s["serviceTier"],"disabledPluginIds":[],"cwd":s["cwd"],"runtimeWorkspaceRoots":[s["cwd"]],"instructionSources":[],
         "approvalPolicy":s["approvalPolicy"],"approvalsReviewer":"user","sandbox":s["sandboxPolicy"],"activePermissionProfile":null,"reasoningEffort":s["effort"],"multiAgentMode":"explicitRequestOnly"});
         if resume {
             for field in ["collaborationMode", "initialTurnsPage", "turnsBackwardsCursor", "itemsBackwardsCursor"] {
@@ -123,7 +123,7 @@ impl Driver for Codex {
                 chat.settings_updated()
             }
             "turn/start" if !chat.active => {
-                let changed = ["model", "approvalPolicy", "sandboxPolicy", "effort"].iter().any(|&field| !p[field].is_null() && p[field] != chat.settings[field]);
+                let changed = ["model", "approvalPolicy", "sandboxPolicy", "effort", "serviceTier"].iter().any(|&field| !p[field].is_null() && p[field] != chat.settings[field]);
                 chat.configure(p);
                 chat.start(Some(rpc), &p["clientTurnId"])?;
                 if changed {

@@ -36,6 +36,20 @@ fn committed(e: &mut Engine, log: &Log, id: SessionId, name: &str) {
 }
 
 #[test]
+fn changed_fast_or_full_access_pauses_automatic_queue_delivery() {
+    for settings in [ProviderSettings { fast: true, ..Default::default() }, ProviderSettings { permissions: syntra_core::command::PermissionMode::Full, ..Default::default() }] {
+        let (mut e, log) = engine();
+        start(&mut e, &log, A, ProviderKind::Codex);
+        begin(&mut e, A, "turn", "user");
+        committed(&mut e, &log, A, "queued");
+        event(&mut e, A, AgentEvent::SettingsApplied(settings));
+        finish(&mut e, A, "turn", TurnOutcome::Completed);
+        assert_eq!(view(&log, A).pause, Some(QueuePause::Settings));
+        assert!(log.lines().is_empty());
+    }
+}
+
+#[test]
 fn ack_order_and_exactly_one_send_in_each_chat() {
     let (mut e, log) = engine();
     let mut tickets = Vec::new();

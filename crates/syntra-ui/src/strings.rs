@@ -125,7 +125,13 @@ Plan:"Plan","План";
 Read:"Read only","Только чтение";
 Default:"Default","По умолчанию";
 DefaultModel:"Default model","Модель по умолчанию";
-DefaultEffort:"Default effort","Усилие по умолчанию";
+DefaultEffort:"Recommended","Рекомендуемое";
+Full:"Full access","Полный доступ";
+FullWarning:"Commands and file changes will run without approval.","Команды и правки файлов без подтверждения.";
+FullScope:"The agent can access other folders and the network.","Агент получит доступ к другим папкам и сети.";
+EnableFull:"Enable for this chat","Включить для этого чата";
+FastUsage:"Fast · Higher usage","Fast · Повышенный расход";
+FastUnsupported:"Fast is unavailable for this model","Fast недоступен для этой модели";
 Pending:"Applies to the next message","Со следующего сообщения";
 Locked:"Fixed after the first message","После отправки изменить нельзя";
 Choose:"Choose a project folder first","Сначала выберите папку проекта";
@@ -273,6 +279,7 @@ impl Lang {
     }
     pub fn permission(self, p: PermissionMode) -> &'static str {
         self.t(match p {
+            PermissionMode::Full => Full,
             PermissionMode::Ask => Ask,
             PermissionMode::AcceptEdits => Accept,
             PermissionMode::ReadOnly => Read,

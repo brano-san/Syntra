@@ -17,6 +17,7 @@ mod quota;
 mod tests;
 
 const LIMIT: usize = 4096;
+const UNEXPECTED_FULL: &str = phrase!("Claude Code enabled full access without approval", "Claude Code включил полный доступ без подтверждения");
 const FIELD_BYTES: usize = 256 << 10;
 const TRUNCATED: &str = concat!("\n[", phrase!("truncated", "обрезано"), "]");
 
@@ -47,6 +48,7 @@ fn mode(p: PermissionMode) -> &'static str {
         PermissionMode::Ask => "default",
         PermissionMode::AcceptEdits => "acceptEdits",
         PermissionMode::Plan | PermissionMode::ReadOnly => "plan",
+        PermissionMode::Full => "bypassPermissions",
     }
 }
 
@@ -55,6 +57,7 @@ fn permission(s: &str) -> Option<PermissionMode> {
         "default" | "manual" => Some(PermissionMode::Ask),
         "acceptEdits" => Some(PermissionMode::AcceptEdits),
         "plan" => Some(PermissionMode::Plan),
+        "bypassPermissions" => Some(PermissionMode::Full),
         _ => None,
     }
 }
@@ -91,6 +94,7 @@ pub struct ClaudeAdapter {
     spec: SessionSpec,
     external: NativeId,
     applied: ProviderSettings,
+    default_efforts: HashMap<String, String>,
     mode_unconfirmed: bool,
     initialized: bool,
     started: bool,
@@ -122,7 +126,8 @@ pub struct ClaudeAdapter {
 }
 
 impl ClaudeAdapter {
-    pub fn account_only(connection: ConnectionId, session: SessionId, spec: SessionSpec) -> Self {
+    pub fn account_only(connection: ConnectionId, session: SessionId, mut spec: SessionSpec) -> Self {
+        spec.settings = ProviderSettings::default();
         Self { asks_only: true, ..Self::new(connection, session, spec) }
     }
 
@@ -136,6 +141,7 @@ impl ClaudeAdapter {
             }
         };
         let mut applied = spec.settings.clone();
+        applied.fast = false;
         if applied.permissions == PermissionMode::ReadOnly {
             applied.permissions = PermissionMode::Plan;
         }
@@ -146,6 +152,7 @@ impl ClaudeAdapter {
             spec,
             external,
             applied,
+            default_efforts: HashMap::new(),
             mode_unconfirmed: false,
             initialized: false,
             started: false,
@@ -289,6 +296,9 @@ impl Adapter for ClaudeAdapter {
         if let Some(effort) = &self.spec.settings.effort {
             args.extend(["--effort", effort]);
         }
+        if !self.asks_only && self.spec.settings.permissions != PermissionMode::Full {
+            args.push("--allow-dangerously-skip-permissions");
+        }
         match &self.spec.open {
             Open::New { wanted } => args.extend(["--session-id", wanted.as_str()]),
             Open::Resume(id) => args.extend(["--resume", id.as_str()]),
@@ -360,6 +370,8 @@ impl Adapter for ClaudeAdapter {
             AgentCommand::Send { message, text, attachments, settings } => {
                 if self.busy() {
                     self.reject(out, Some(message), RejectReason::Busy, None)
+                } else if settings.fast {
+                    self.reject(out, Some(message), RejectReason::Unsupported, Some(phrase!("Fast mode is only available for Codex", "Режим Fast доступен только для Codex")))
                 } else if settings.permissions == PermissionMode::ReadOnly {
                     self.reject(out, Some(message), RejectReason::Unsupported, Some(phrase!("Read-only mode unavailable", "Режим только для чтения недоступен")))
                 } else if attachments.iter().any(|a| a.source.target != self.spec.cwd.target || a.source.path.contains(['\n', '\r', '"'])) {

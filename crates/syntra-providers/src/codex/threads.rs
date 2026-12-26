@@ -85,7 +85,7 @@ impl Stream {
         self.closed.push_back(turn);
     }
 
-    fn busy(&self) -> bool {
+    pub(super) fn busy(&self) -> bool {
         self.preparing.is_some() || self.compacting || self.active.is_some() || self.unknown_turn || self.starting.is_some()
     }
 }
@@ -95,6 +95,15 @@ fn policies(mode: PermissionMode) -> (&'static str, &'static str) {
         PermissionMode::Ask => ("untrusted", "workspace-write"),
         PermissionMode::AcceptEdits => ("on-request", "workspace-write"),
         PermissionMode::Plan | PermissionMode::ReadOnly => ("never", "read-only"),
+        PermissionMode::Full => ("never", "danger-full-access"),
+    }
+}
+
+fn service_tier(fast: bool) -> &'static str {
+    if fast {
+        "priority"
+    } else {
+        "default"
     }
 }
 
@@ -108,11 +117,13 @@ fn applied(value: &Value, wanted: &ProviderSettings) -> Option<ProviderSettings>
         Some("readOnly" | "read-only") => PermissionMode::ReadOnly,
         Some("workspaceWrite" | "workspace-write") if value["approvalPolicy"] == "on-request" => PermissionMode::AcceptEdits,
         Some("workspaceWrite" | "workspace-write") if value["approvalPolicy"].is_null() || value["approvalPolicy"] == "untrusted" => PermissionMode::Ask,
-        None if sandbox.is_null() => wanted.permissions,
+        Some("dangerFullAccess" | "danger-full-access") if wanted.permissions == PermissionMode::Full && value["approvalPolicy"] == "never" => PermissionMode::Full,
+        None if sandbox.is_null() && wanted.permissions != PermissionMode::Full => wanted.permissions,
         _ => return None,
     };
     let effort = if value.get("reasoningEffort").is_some() || value.get("effort").is_some() { field(value, "reasoningEffort").or_else(|| field(value, "effort")) } else { wanted.effort.clone() };
-    Some(ProviderSettings { model: field(value, "model").or_else(|| field(&value["thread"], "model")).or_else(|| wanted.model.clone()), effort, permissions })
+    let fast = string(value, "serviceTier").is_some_and(account::fast_tier);
+    Some(ProviderSettings { model: field(value, "model").or_else(|| field(&value["thread"], "model")).or_else(|| wanted.model.clone()), effort, permissions, fast })
 }
 
 impl CodexAdapter {
@@ -120,7 +131,7 @@ impl CodexAdapter {
         let Some(state) = self.sessions.get(&session) else { return };
         let spec = &state.spec;
         let (policy, sandbox) = policies(spec.settings.permissions);
-        let mut params = json!({"cwd":spec.cwd.path,"model":spec.settings.model,"approvalPolicy":policy,"sandbox":sandbox});
+        let mut params = json!({"cwd":spec.cwd.path,"model":spec.settings.model,"approvalPolicy":policy,"sandbox":sandbox,"serviceTier":service_tier(spec.settings.fast)});
         let method = match &spec.open {
             Open::New { .. } => {
                 params["ephemeral"] = false.into();
@@ -178,7 +189,7 @@ impl CodexAdapter {
                 capabilities: Capabilities { steer: true, interrupt: true, resume: true, fork: true, approvals: true, stop_worker: !self.terminals_unavailable, message_worker: false, quota_read: true, images: true },
             }),
         );
-        let queued = std::mem::take(&mut state.queued);
+        let queued = state.queued.take();
         self.detached.retain(|thread| thread != &external_id.0);
         self.streams.insert(external_id.0.clone(), stream);
         if active {
@@ -189,8 +200,8 @@ impl CodexAdapter {
             }
         }
         self.replay(out);
-        for command in queued {
-            self.command(now, session, command, out);
+        if let Some(command) = queued {
+            self.command(now, session, *command, out);
         }
     }
 
@@ -206,10 +217,22 @@ impl CodexAdapter {
                     return;
                 }
                 settings.model = settings.model.or_else(|| stream.settings.model.clone());
-                settings.effort = settings.effort.or_else(|| stream.settings.effort.clone());
+                let model = self.models.iter().find(|m| match settings.model.as_deref() {
+                    Some(id) if id != "default" => m.id == id,
+                    _ => m.is_default || m.id == "default" || self.models.len() == 1,
+                });
+                if settings.fast && !model.is_some_and(|m| m.supports_fast) {
+                    reject(out, session, Some(message), RejectReason::Unsupported, Some(phrase!("Fast mode is unavailable for this Codex model", "Для этой модели Codex режим Fast недоступен").into()));
+                    return;
+                }
+                settings.effort = settings.effort.or_else(|| model?.effort.clone()).or_else(|| stream.settings.effort.clone().filter(|_| settings.model == stream.settings.model));
                 let (policy, sandbox) = policies(settings.permissions);
-                let sandbox = if sandbox == "read-only" { json!({"type":"readOnly","networkAccess":false}) } else { json!({"type":"workspaceWrite","writableRoots":[],"networkAccess":false,"excludeTmpdirEnvVar":false,"excludeSlashTmp":false}) };
-                let params = json!({"model":settings.model,"effort":settings.effort,"approvalPolicy":policy,"sandboxPolicy":sandbox});
+                let sandbox = match sandbox {
+                    "read-only" => json!({"type":"readOnly","networkAccess":false}),
+                    "danger-full-access" => json!({"type":"dangerFullAccess"}),
+                    _ => json!({"type":"workspaceWrite","writableRoots":[],"networkAccess":false,"excludeTmpdirEnvVar":false,"excludeSlashTmp":false}),
+                };
+                let params = json!({"model":settings.model,"effort":settings.effort,"approvalPolicy":policy,"sandboxPolicy":sandbox,"serviceTier":service_tier(settings.fast)});
                 if settings != stream.settings {
                     if let Some(stream) = self.streams.get_mut(&thread.0) {
                         stream.preparing = Some(settings.clone());
@@ -219,7 +242,7 @@ impl CodexAdapter {
                     let command = AgentCommand::Send { message, text, attachments, settings };
                     self.call(Pending::Configure(session, Box::new(command)), "thread/settings/update", params, out);
                 } else {
-                    self.send(thread, Pending::Start(session, message, settings), params, &text, attachments, out);
+                    self.send(thread, Pending::Start(session, message), params, &text, attachments, out);
                 }
             }
             AgentCommand::Steer { turn, message, text, attachments } => {
@@ -245,7 +268,7 @@ impl CodexAdapter {
     fn send(&mut self, thread: NativeId, p: Pending, mut params: Value, text: &str, attachments: Vec<Attachment>, out: &mut Outbox) {
         let Some(stream) = self.streams.get_mut(&thread.0) else { return };
         let (method, message) = match &p {
-            Pending::Start(_, m, _) => ("turn/start", m),
+            Pending::Start(_, m) => ("turn/start", m),
             Pending::Steer(_, m, turn) => {
                 params["expectedTurnId"] = json!(turn);
                 ("turn/steer", m)
@@ -288,6 +311,12 @@ impl CodexAdapter {
         stream.compacting = false;
         stream.preparing = None;
         stream.active = Some(turn.clone());
+        if stream.route.scope == Scope::Foreground {
+            let session = stream.route.session;
+            if let Some(command) = self.sessions.get_mut(&session).and_then(|s| s.queued.take()) {
+                reject(out, session, message_key(&command), RejectReason::Busy, None);
+            }
+        }
         stream.agent_started(now, out);
         stream.route.emit(out, AgentEvent::TurnStarted { turn, origin });
     }

@@ -70,7 +70,13 @@ impl Engine {
             self.reject(id, None, RejectReason::Refused);
             return;
         };
-        let reason = if s.failed || s.messages.contains(&sub.message) || sub.attachments.iter().any(|a| a.source.target != s.meta.root.target) || s.state.transcript().live().any(|b| matches!(&b.body,Body::User{key,..} if key==&sub.message)) {
+        let reason = if s.failed
+            || s.meta.settings.permissions != sub.settings.permissions
+            || s.meta.settings.fast != sub.settings.fast
+            || s.messages.contains(&sub.message)
+            || sub.attachments.iter().any(|a| a.source.target != s.meta.root.target)
+            || s.state.transcript().live().any(|b| matches!(&b.body,Body::User{key,..} if key==&sub.message))
+        {
             Some(RejectReason::Refused)
         } else if s.pending.is_some() || s.waiting.is_some() {
             Some(RejectReason::Busy)
@@ -94,11 +100,7 @@ impl Engine {
             self.reject(id, None, reason);
             return;
         }
-        let start = s.connection().is_none();
-        if let Some(s) = self.sessions.get_mut(&id) {
-            s.meta.settings = sub.settings.clone();
-        }
-        if start {
+        if s.connection().is_none() {
             self.reconnect(id);
         }
         let Some(s) = self.sessions.get_mut(&id).filter(|s| s.connection().is_some()) else { return };
@@ -157,7 +159,7 @@ impl Engine {
             }
             return;
         }
-        let Some(Pending { submission: Submission { steer, text, attachments, message, settings, .. }, .. }) = s.pending.take() else { return };
+        let Some(Pending { submission: Submission { steer, text, attachments, message, mut settings, .. }, .. }) = s.pending.take() else { return };
         let command = if let Some((expected, turn)) = steer {
             if expected != conn || !s.during(&turn) || s.state.status().turn.as_ref().is_some_and(|t| t.interrupting) {
                 self.reject(id, Some(message), RejectReason::StaleTurn);
@@ -168,6 +170,9 @@ impl Engine {
             if s.state.status().turn.is_some() || !s.state.status().approvals.is_empty() || s.meta.archived || self.queues.get(&id).is_some_and(|q| q.blocks(&message, conn)) {
                 self.reject(id, Some(message), RejectReason::Busy);
                 return;
+            }
+            if s.meta.provider == ProviderKind::Codex && settings.model.is_none() && s.meta.settings.effort.is_none() {
+                settings.effort = None;
             }
             AgentCommand::Send { message: message.clone(), text, attachments, settings }
         };

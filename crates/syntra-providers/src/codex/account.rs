@@ -54,7 +54,18 @@ fn quota(value: &Value, coverage: QuotaCoverage) -> QuotaObservation {
     QuotaObservation { account: field(value, "accountId"), plan, availability, buckets, coverage, blocked }
 }
 
+pub(super) fn fast_tier(tier: &str) -> bool {
+    matches!(tier, "priority" | "fast")
+}
+
 impl CodexAdapter {
+    pub(super) fn models_ready(&mut self, out: &mut Outbox) {
+        let waiting: Vec<_> = self.sessions.iter_mut().filter_map(|(&id, s)| Some((id, s.thread.clone()?, s.queued.take()?))).collect();
+        for (session, thread, command) in waiting {
+            self.dispatch(session, thread, *command, out);
+        }
+    }
+
     pub(super) fn models(&mut self, mut models: Vec<ModelInfo>, page: u16, result: &Value, out: &mut Outbox) {
         for model in array(result, "data").iter().filter(|m| m["hidden"] != true).take(1024 - models.len()) {
             let Some(id) = string(model, "id").or_else(|| string(model, "model")) else { continue };
@@ -63,14 +74,17 @@ impl CodexAdapter {
                 label: string(model, "displayName").unwrap_or(id).into(),
                 description: field(model, "description").unwrap_or_default(),
                 efforts: array(model, "supportedReasoningEfforts").iter().filter_map(|v| field(v, "reasoningEffort")).collect(),
-                default_effort: field(model, "defaultReasoningEffort"),
+                default_effort: field(model, "defaultReasoningEffort").filter(|level| !level.is_empty() && level != "default"),
+                supports_fast: array(model, "serviceTiers").iter().any(|tier| string(tier, "id").is_some_and(fast_tier)) || array(model, "additionalSpeedTiers").iter().any(|tier| tier.as_str().is_some_and(fast_tier)),
                 is_default: model["isDefault"] == true,
             });
         }
         if let Some(cursor) = string(result, "nextCursor").filter(|_| page < 64 && models.len() < 1024) {
             self.call(Pending::Models(models, page + 1), "model/list", json!({"cursor":cursor}), out);
         } else {
+            self.models = models.iter().map(|m| ModelDefaults { id: m.id.clone(), is_default: m.is_default, effort: m.default_effort.clone(), supports_fast: m.supports_fast }).collect();
             out.account.push(AgentEvent::ModelsListed { models });
+            self.models_ready(out);
         }
     }
 

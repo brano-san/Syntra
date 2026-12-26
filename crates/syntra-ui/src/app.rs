@@ -98,6 +98,7 @@ enum Choice {
     Workspace(ProjectId, WorkspaceId),
     Model(ProviderKind, Option<String>),
     Effort(Option<String>),
+    Fast(bool),
     Permission(PermissionMode),
 }
 #[derive(Clone, Debug, PartialEq)]
@@ -116,6 +117,7 @@ enum Panel {
     Delete(SessionId),
     DeleteProject(ProjectId),
     Select(SessionId, Selector),
+    FullAccess(SessionId),
     Workers(SessionId, Option<WorkerKind>),
     Quota,
     Edit(Field),
@@ -328,7 +330,6 @@ struct Chat {
     blocks: u32,
     status: SessionStatus,
     notice: attention::Notice,
-    chosen: models::Chosen,
     commands: Option<(ConnectionId, Vec<String>)>,
     workers: Workers,
     editor: Editor,

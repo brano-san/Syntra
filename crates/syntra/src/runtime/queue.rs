@@ -3,7 +3,7 @@ use syntra_core::records::{Draft, QueueEdit, QueueItem, MAX_QUEUE_ITEMS, MAX_QUE
 
 fn settings_applied(session: &Session) -> bool {
     let desired = &session.meta.settings;
-    session.state.status().applied.as_ref().is_some_and(|applied| desired.permissions == applied.permissions && (desired.model.is_none() || desired.model == applied.model) && (desired.effort.is_none() || desired.effort == applied.effort))
+    session.state.status().applied.as_ref().is_some_and(|applied| desired.permissions == applied.permissions && desired.fast == applied.fast && (desired.model.is_none() || desired.model == applied.model) && (desired.effort.is_none() || desired.effort == applied.effort))
 }
 
 enum Gate {

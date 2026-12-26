@@ -75,6 +75,30 @@ fn old_settings_keep_preferences_and_new_controls_survive_reopening() {
     assert_eq!(restored.sessions.len(), 1);
 }
 
+#[test]
+fn legacy_chat_settings_stay_safe_and_explicit_provider_modes_round_trip() {
+    use syntra_core::command::{PermissionMode, ProviderSettings};
+    let tmp = Temp::new();
+    drop(tmp.setup());
+    {
+        let db = rusqlite::Connection::open(tmp.path()).unwrap();
+        let mut old = serde_json::to_value(SessionMeta { provider: ProviderKind::Codex, ..meta() }).unwrap();
+        old["settings"] = serde_json::json!({"model":"m","effort":null,"permissions":"ask"});
+        db.execute("UPDATE sessions SET provider='Codex', meta=? WHERE id=?", (serde_json::to_vec(&old).unwrap(), S.0)).unwrap();
+    }
+    let db = tmp.open();
+    let safe = ProviderSettings { model: Some("m".into()), ..Default::default() };
+    assert_eq!(run(db.load(S)).meta.settings, safe);
+    let full = ProviderSettings { permissions: PermissionMode::Full, fast: true, effort: Some("high".into()), ..safe.clone() };
+    run(db.edit_session(S, SessionEdit::Settings(full.clone())));
+    drop(db);
+    let db = tmp.open();
+    assert_eq!(run(db.load(S)).meta.settings, full);
+    run(db.edit_session(S, SessionEdit::Settings(safe.clone())));
+    drop(db);
+    assert_eq!(run(tmp.open().load(S)).meta.settings, safe);
+}
+
 fn root() -> TargetPath {
     TargetPath { target: Target::Local, path: "dir".into() }
 }

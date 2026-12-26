@@ -90,7 +90,7 @@ pub(super) enum Pending {
     Unsubscribe(SessionId),
     Latest(SessionId, NativeId),
     Configure(SessionId, Box<AgentCommand>),
-    Start(SessionId, NativeId, ProviderSettings),
+    Start(SessionId, NativeId),
     Steer(SessionId, NativeId, NativeId),
     Interrupt(SessionId, NativeId),
     Compact(SessionId),
@@ -138,7 +138,7 @@ impl CodexAdapter {
         envelope["params"] = params;
         let bytes = encode(&envelope);
         match &p {
-            Pending::Start(s, m, _) => out.write_message(*s, m.clone(), None, bytes),
+            Pending::Start(s, m) => out.write_message(*s, m.clone(), None, bytes),
             Pending::Steer(s, m, t) => out.write_message(*s, m.clone(), Some(t.clone()), bytes),
             Pending::Interrupt(s, t) => out.write_urgent(*s, Some(t.clone()), bytes),
             Pending::Stop(s, _, id, run) => out.write_stop(*s, WorkerRun { id: id.clone(), run: *run }, bytes),
@@ -268,7 +268,7 @@ impl CodexAdapter {
                 }
                 self.dispatch(session, thread, *command, out);
             }
-            Pending::Start(session, message, settings) => {
+            Pending::Start(session, message) => {
                 let Some(thread) = self.sessions.get(&session).and_then(|s| s.thread.clone()) else { return };
                 let Some(turn) = string(&result["turn"], "id").filter(|s| !s.is_empty()) else {
                     self.malformed(out);
@@ -276,9 +276,8 @@ impl CodexAdapter {
                     return;
                 };
                 let Some(stream) = self.streams.get_mut(&thread.0) else { return };
-                stream.settings = settings.clone();
                 let completed = stream.starting.take().filter(|s| s.message == message && stream.active.is_none()).and_then(|mut s| s.completions.remove(turn));
-                out.emit(session, Scope::Foreground, AgentEvent::SettingsApplied(settings));
+                out.emit(session, Scope::Foreground, AgentEvent::SettingsApplied(stream.settings.clone()));
                 if let Some(outcome) = completed {
                     let turn = NativeId::from(turn);
                     stream.route.emit(out, AgentEvent::TurnStarted { turn: turn.clone(), origin: TurnOrigin::User { message } });
@@ -311,7 +310,10 @@ impl CodexAdapter {
             Pending::Initialize => self.close(DisconnectReason::ProtocolError, detail, out),
             Pending::Open(s) => self.disconnect(s, DisconnectReason::ProtocolError, detail, out),
             Pending::Account | Pending::Limits(_) => self.account_error(p, error, out),
-            Pending::Models(..) => self.broadcast(notice(Severity::Warning, detail), out),
+            Pending::Models(..) => {
+                self.broadcast(notice(Severity::Warning, detail), out);
+                self.models_ready(out);
+            }
             Pending::Configure(s, command) => {
                 if let Some(stream) = self.sessions.get(&s).and_then(|s| s.thread.as_ref()).and_then(|id| self.streams.get_mut(&id.0)) {
                     stream.preparing = None;
@@ -324,7 +326,7 @@ impl CodexAdapter {
                 }
                 reject(out, s, None, RejectReason::Refused, Some(detail));
             }
-            Pending::Start(s, message, _) | Pending::Steer(s, message, _) => {
+            Pending::Start(s, message) | Pending::Steer(s, message, _) => {
                 if let Some(stream) = self.sessions.get(&s).and_then(|s| s.thread.as_ref()).and_then(|id| self.streams.get_mut(&id.0)) {
                     if stream.starting.as_ref().is_some_and(|start| start.message == message) {
                         stream.starting = None;

@@ -21,6 +21,7 @@ pub struct Claude {
     cwd: String,
     model: String,
     mode: String,
+    allow_full: bool,
     replay: bool,
     index: usize,
     messages: Vec<String>,
@@ -69,6 +70,7 @@ impl Claude {
             cwd: std::env::current_dir()?.display().to_string(),
             model: option("--model").unwrap_or_else(|| "claude-haiku-5-5".into()),
             mode: option("--permission-mode").unwrap_or_else(|| "default".into()),
+            allow_full: args.contains(&"--allow-dangerously-skip-permissions") || option("--permission-mode").as_deref() == Some("bypassPermissions"),
             replay: args.contains(&"--replay-user-messages"),
             index: 0,
             messages: vec![],
@@ -473,6 +475,7 @@ impl Claude {
                 self.model = p["model"].as_str().unwrap_or("default").into();
                 json!({"model":self.model})
             }
+            "set_permission_mode" if p["mode"] == "bypassPermissions" && !self.allow_full => return control_error(request, "full access unavailable"),
             "set_permission_mode" => {
                 self.mode = p["mode"].as_str().unwrap_or("default").into();
                 json!({"mode":self.mode})

@@ -35,6 +35,8 @@ pub struct ProviderSettings {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub permissions: PermissionMode,
+    #[serde(default)]
+    pub fast: bool,
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -73,6 +75,7 @@ pub enum PermissionMode {
     AcceptEdits,
     Plan,
     ReadOnly,
+    Full,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

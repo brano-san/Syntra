@@ -122,6 +122,10 @@ impl ClaudeAdapter {
                         let reported = permission(mode);
                         self.mode_unconfirmed = reported.is_none();
                         if let Some(p) = reported.filter(|p| *p != self.applied.permissions) {
+                            if p == PermissionMode::Full && !self.requests.values().any(|r| matches!(r, Control::Mode(PermissionMode::Full))) {
+                                self.disconnect(out, "", DisconnectReason::ProtocolError, UNEXPECTED_FULL.into());
+                                return;
+                            }
                             self.applied.permissions = p;
                             self.emit(out, AgentEvent::SettingsApplied(self.applied.clone()));
                         }

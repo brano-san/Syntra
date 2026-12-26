@@ -111,7 +111,9 @@ fn suggestion(v: &Value, name: &str) -> Option<(ApprovalChoice, String)> {
     match string(v, "type") {
         "setMode" => {
             let mode = v["mode"].as_str()?;
-            permission(mode)?;
+            if permission(mode)? == PermissionMode::Full {
+                return None;
+            }
             Some((ApprovalChoice::AllowMode { mode: mode.into(), destination: destination.into() }, format!("{mode} ({destination})")))
         }
         "addRules" if v["behavior"] == "allow" => {

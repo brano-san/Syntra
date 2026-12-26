@@ -44,7 +44,14 @@ enum Phase {
 struct Session {
     spec: SessionSpec,
     thread: Option<NativeId>,
-    queued: VecDeque<AgentCommand>,
+    queued: Option<Box<AgentCommand>>,
+}
+
+struct ModelDefaults {
+    id: String,
+    is_default: bool,
+    effort: Option<String>,
+    supports_fast: bool,
 }
 
 pub struct CodexAdapter {
@@ -54,6 +61,7 @@ pub struct CodexAdapter {
     next_id: i64,
     pending: HashMap<i64, Pending>,
     sessions: BTreeMap<SessionId, Session>,
+    models: Vec<ModelDefaults>,
     streams: HashMap<Arc<str>, Stream>,
     detached: VecDeque<Arc<str>>,
     buffered: VecDeque<threads::Deferred>,
@@ -101,6 +109,7 @@ impl CodexAdapter {
             next_id: 0,
             pending: HashMap::new(),
             sessions: BTreeMap::new(),
+            models: Vec::new(),
             streams: HashMap::new(),
             detached: VecDeque::new(),
             buffered: VecDeque::new(),
@@ -126,7 +135,7 @@ impl CodexAdapter {
     fn disconnect(&mut self, session: SessionId, reason: DisconnectReason, detail: String, out: &mut Outbox) {
         if let Some(state) = self.sessions.remove(&session) {
             let resumable = state.thread.is_some() || matches!(state.spec.open, Open::Resume(_));
-            for command in state.queued {
+            if let Some(command) = state.queued {
                 reject(out, session, message_key(&command), RejectReason::Refused, None);
             }
             self.streams.retain(|thread, stream| {
@@ -190,7 +199,7 @@ impl Adapter for CodexAdapter {
             out.emit(session, Scope::Foreground, AgentEvent::Disconnected { reason, detail: String::new(), resumable: matches!(spec.open, Open::Resume(_)) });
             return;
         }
-        self.sessions.insert(session, Session { spec, thread: None, queued: VecDeque::new() });
+        self.sessions.insert(session, Session { spec, thread: None, queued: None });
         if self.phase == Phase::Ready {
             self.open(session, out);
         }
@@ -220,11 +229,16 @@ impl Adapter for CodexAdapter {
             reject(out, session, message_key(&command), RejectReason::StaleConnection, None);
             return;
         };
-        let Some(thread) = state.thread.clone() else {
-            if !matches!(command, AgentCommand::Send { .. }) || !state.queued.is_empty() {
+        if state.queued.is_some() && matches!(command, AgentCommand::Send { .. } | AgentCommand::Compact) {
+            reject(out, session, message_key(&command), RejectReason::Busy, None);
+            return;
+        }
+        let needs_models = matches!(&command, AgentCommand::Send { settings, .. } if settings.fast || settings.effort.is_none()) && self.pending.values().any(|pending| matches!(pending, Pending::Models(..)));
+        let Some(thread) = state.thread.clone().filter(|_| !needs_models) else {
+            if !matches!(command, AgentCommand::Send { .. }) || state.thread.as_ref().and_then(|id| self.streams.get(&id.0)).is_some_and(Stream::busy) {
                 reject(out, session, message_key(&command), RejectReason::Busy, None);
             } else {
-                state.queued.push_back(command);
+                state.queued = Some(Box::new(command));
             }
             return;
         };

@@ -177,7 +177,7 @@ fn review_stale_metadata_does_not_restore_old_permissions() {
     a.choose(id, Choice::Permission(PermissionMode::Plan));
     a.update(Update::SessionMeta(old));
     a.drain();
-    assert_eq!(a.chats[&id].next_settings().permissions, PermissionMode::Plan);
+    assert_eq!(a.chats[&id].next_settings(&[]).permissions, PermissionMode::Plan);
 }
 
 #[test]
@@ -205,7 +205,7 @@ fn review_codex_default_choices_override_previous_values_even_after_report() {
     let sub = a.take_effects().into_iter().find_map(|e| if let Effect::Submit(sub) = e { Some(sub) } else { None }).unwrap();
     assert_eq!(sub.settings.model.as_deref(), Some("base"));
     assert_eq!(sub.settings.effort.as_deref(), Some("high"));
-    assert_eq!(a.chats[&id].next_settings(), sub.settings);
+    assert_eq!(a.chats[&id].next_settings(models::catalogue(&a.setup, &a.chats[&id].meta)), sub.settings);
 }
 
 #[test]
@@ -221,7 +221,7 @@ fn review_claude_selector_shows_what_send_will_set() {
     a.event(Event::Text("send".into()), &mut cx);
     key(&mut a, &mut cx, Key::Enter, Mods::NONE);
     let sub = a.take_effects().into_iter().find_map(|e| if let Effect::Submit(sub) = e { Some(sub) } else { None }).unwrap();
-    assert_eq!(a.chats[&id].next_settings(), sub.settings);
+    assert_eq!(a.chats[&id].next_settings(&[]), sub.settings);
 }
 
 #[test]
@@ -340,10 +340,10 @@ fn codex_effort_menu_tracks_reported_model_and_persists_explicit_choices() {
             a.choose(id, permission);
         }
         let mut meta = a.chats[&id].meta.clone();
-        let desired = ProviderSettings { model: Some("id0".into()), effort: Some("xhigh".into()), permissions: PermissionMode::ReadOnly };
-        assert_eq!(a.chats[&id].next_settings(), desired);
+        let desired = ProviderSettings { model: Some("id0".into()), effort: Some("xhigh".into()), permissions: PermissionMode::ReadOnly, fast: false };
+        assert_eq!(a.chats[&id].next_settings(&[]), desired);
         meta.settings = a.take_effects().into_iter().rev().find_map(|e| if let Effect::EditSession { edit: SessionEdit::Settings(s), .. } = e { Some(s) } else { None }).unwrap();
         let restored = Chat::stored(StoredSession { meta, revision: 1, blocks: 1, workers: Workers::default(), draft: Draft::default(), view: ViewState::default() });
-        assert_eq!(restored.next_settings(), desired);
+        assert_eq!(restored.next_settings(&[]), desired);
     }
 }

@@ -8,7 +8,7 @@ enum Icon {
     Branch,
     Model(ProviderKind),
     Effort,
-    Shield,
+    Shield(bool),
 }
 
 fn draw_icon<B: TextBackend>(ui: &mut Ui<'_, B>, icon: Icon, x: f32, y: f32, color: Color) {
@@ -54,7 +54,7 @@ fn draw_icon<B: TextBackend>(ui: &mut Ui<'_, B>, icon: Icon, x: f32, y: f32, col
                 dl.round_rect(rect(-6.5 + i as f32 * 3.6, 6. - h, 2.1, h), color, k)
             }
         }
-        Icon::Shield => {
+        Icon::Shield(_) => {
             dl.polyline(&[(0., -6.5), (5.5, -4.5), (5.5, 0.), (4., 3.5), (0., 6.5), (-4., 3.5), (-5.5, 0.), (-5.5, -4.5), (0., -6.5)].map(pt), stroke, color);
             dl.polyline(&[(-2.2, -0.5), (-0.6, 1.3), (2.5, -2.)].map(pt), stroke, color)
         }
@@ -86,10 +86,17 @@ impl Control {
         let p = ui.palette;
         let locked = self.action == Action::Disabled;
         let pressed = matches!(&self.action,Action::Open(panel) if popup.is_some_and(|pop| &pop.kind==panel));
-        if pressed || !locked && ui.hovered(r) {
-            ui.gfx.dl.round_rect(r.inset(0., k), if pressed { p.pressed } else { p.hover }, 6. * k)
+        let hover = surface.feedback.hover(ui, r, !locked && ui.hovered(r));
+        if let Some(color) = if pressed { Some(p.pressed) } else { hover } {
+            ui.gfx.dl.round_rect(r.inset(0., k), color, 6. * k)
         }
-        let color = if pressed || !locked && ui.hovered(r) || matches!(self.icon, Some(Icon::Model(_))) { p.text } else { p.secondary };
+        let color = if matches!(self.icon, Some(Icon::Shield(true))) {
+            p.amber
+        } else if pressed || !locked && ui.hovered(r) || matches!(self.icon, Some(Icon::Model(_))) {
+            p.text
+        } else {
+            p.secondary
+        };
         let center = r.y + r.h / 2.;
         let mut text = r.inset(5. * k, 0.);
         if matches!(&self.action, Action::Open(Panel::Select(..))) && r.w > 36. * k {
@@ -128,7 +135,7 @@ impl Footer {
         let k = ui.scale;
         let id = c.meta.id;
         let applied = c.applied();
-        let next = c.next_settings();
+        let next = c.next_settings(models);
         let (model, effort) = models::names(l, models, &next);
         let running = c.status.turn.as_ref().map(|_| models::names(l, models, applied));
         let pending = |current: fn(&(String, String)) -> &String, next: &String| running.as_ref().map(current).filter(|s| *s != next).map(String::as_str);
@@ -153,8 +160,8 @@ impl Footer {
         let mut left = vec![select(Selector::Project, Icon::Folder, L::Project, project.into(), project, None), select(Selector::Target, env_icon, L::Target, env, &target, None)];
         let mut right = vec![
             select(Selector::Model, Icon::Model(c.meta.provider), L::Model, if model == l.t(L::DefaultModel) { c.meta.provider.label().into() } else { model.clone() }, &model, pending(|n| &n.0, &model)),
-            select(Selector::Effort, Icon::Effort, L::Effort, if effort == l.t(L::DefaultEffort) { l.t(L::Effort).into() } else { effort.clone() }, &effort, pending(|n| &n.1, &effort)),
-            select(Selector::Permission, Icon::Shield, L::Permissions, permission.into(), permission, (running.is_some() && applied.permissions != next.permissions).then_some(l.permission(applied.permissions))),
+            select(Selector::Effort, Icon::Effort, L::Effort, effort.clone(), &effort, pending(|n| &n.1, &effort)),
+            select(Selector::Permission, Icon::Shield(next.permissions == PermissionMode::Full), L::Permissions, permission.into(), permission, (running.is_some() && applied.permissions != next.permissions).then_some(l.permission(applied.permissions))),
         ];
         for control in left.iter_mut().chain(&mut right) {
             control.measure(ui, (r.w * 0.55).min(210. * k))
@@ -163,7 +170,7 @@ impl Footer {
         let split = width(&left) + width(&right) + gap > r.w && (r.h > 210. * k || !c.started);
         if !split && width(&left) + width(&right) > r.w {
             for item in left.iter_mut().chain(&mut right) {
-                if matches!(item.icon, Some(Icon::Folder | Icon::Desktop | Icon::Shield)) {
+                if matches!(item.icon, Some(Icon::Folder | Icon::Desktop | Icon::Shield(_))) {
                     item.width = 26. * k;
                     item.label.clear();
                 } else {
@@ -175,6 +182,9 @@ impl Footer {
         if split && width(&right) > r.w {
             if effort == l.t(L::ExtraHigh) {
                 right[1].label = l.t(L::ExtraHighShort).into()
+            }
+            if effort == l.t(L::DefaultEffort) {
+                right[1].label = l.t(L::Effort).into();
             }
             if next.permissions == PermissionMode::Ask && r.w < 290. * k {
                 right[2].label = l.t(L::ShortAsk).into()

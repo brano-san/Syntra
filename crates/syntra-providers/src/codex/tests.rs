@@ -42,7 +42,7 @@ fn ready() -> (CodexAdapter, Outbox) {
 }
 
 fn send() -> AgentCommand {
-    AgentCommand::Send { message: "client".into(), text: "hello".into(), attachments: vec![], settings: ProviderSettings { model: Some("m".into()), effort: Some("low".into()), permissions: PermissionMode::AcceptEdits } }
+    AgentCommand::Send { message: "client".into(), text: "hello".into(), attachments: vec![], settings: ProviderSettings { model: Some("m".into()), effort: Some("low".into()), permissions: PermissionMode::AcceptEdits, fast: false } }
 }
 
 fn turn(thread: &str, id: &str, status: &str) -> Value {
@@ -121,7 +121,7 @@ fn handshake_and_send_wait_for_thread_and_match_client() {
     feed(&mut a, &mut o, json!({"id":1,"result":{}}));
     let calls = o.lines.iter().map(parse).collect::<Vec<_>>();
     assert_eq!(calls.iter().map(|v| v["method"].as_str().unwrap()).collect::<Vec<_>>(), ["initialize", "initialized", "model/list", "account/read", "account/rateLimits/read", "thread/start"]);
-    assert_eq!(calls[5]["params"], json!({"model":null,"cwd":"/project","approvalPolicy":"untrusted","sandbox":"workspace-write","ephemeral":false}));
+    assert_eq!(calls[5]["params"], json!({"model":null,"cwd":"/project","approvalPolicy":"untrusted","sandbox":"workspace-write","serviceTier":"default","ephemeral":false}));
     feed(&mut a, &mut o, json!({"id":5,"result":{"thread":{"id":"main"}}}));
     assert_eq!(parse(&o.lines[6])["method"], "thread/settings/update");
     assert!(o.lines[6].message.is_none());
@@ -142,6 +142,126 @@ fn handshake_and_send_wait_for_thread_and_match_client() {
     assert!(matches!(&o.events.last().unwrap().event,AgentEvent::MessageAccepted{key} if key.as_str()=="client"));
     assert_eq!(o.events.iter().filter(|r| matches!(r.event, AgentEvent::TurnStarted { .. })).count(), 1);
     assert!(o.events.iter().any(|r| matches!(&r.event,AgentEvent::SettingsApplied(s) if s.permissions==PermissionMode::AcceptEdits)));
+}
+
+#[test]
+fn full_access_and_fast_are_explicit_and_must_be_confirmed() {
+    let mut spec = new_chat();
+    spec.settings.permissions = PermissionMode::Full;
+    spec.settings.fast = true;
+    for (sandbox, policy, ok) in [(json!({"type":"dangerFullAccess"}), "never", true), (json!({"type":"dangerFullAccess"}), "untrusted", false), (Value::Null, "never", false)] {
+        let (mut a, mut o) = initialized(spec.clone());
+        let p = &parse(&o.lines[5])["params"];
+        assert_eq!(p["approvalPolicy"], "never");
+        assert_eq!(p["sandbox"], "danger-full-access");
+        assert_eq!(p["serviceTier"], "priority");
+        feed(&mut a, &mut o, json!({"id":5,"result":{"thread":{"id":"main"},"sandbox":sandbox,"approvalPolicy":policy,"serviceTier":"priority"}}));
+        if ok {
+            assert!(matches!(&o.events[0].event, AgentEvent::Ready(r) if r.settings==spec.settings));
+        } else {
+            assert!(a.is_idle());
+            assert!(matches!(o.events.last().unwrap().event, AgentEvent::Disconnected { .. }));
+        }
+    }
+}
+
+fn message(key: &str, settings: ProviderSettings) -> AgentCommand {
+    AgentCommand::Send { message: key.into(), text: "hello".into(), settings, attachments: vec![] }
+}
+
+#[test]
+fn late_catalogue_resolves_effort_and_switching_back_clears_full_and_fast() {
+    let (mut a, mut o) = ready();
+    let full = ProviderSettings { permissions: PermissionMode::Full, fast: true, ..Default::default() };
+    a.command(1, SID, message("first", full), &mut o);
+    assert!(o.lines.is_empty());
+    feed(&mut a, &mut o, json!({"id":2,"result":{"data":[{"id":"m","defaultReasoningEffort":"medium","serviceTiers":[{"id":"priority"}]}]}}));
+    let update = parse(&o.lines[0]);
+    assert_eq!(update["method"], "thread/settings/update");
+    let p = &update["params"];
+    assert_eq!(p["sandboxPolicy"], json!({"type":"dangerFullAccess"}));
+    assert_eq!(p["approvalPolicy"], "never");
+    assert_eq!(p["serviceTier"], "priority");
+    assert_eq!(p["effort"], "medium");
+    assert!(p.get("input").is_none());
+    feed(&mut a, &mut o, json!({"method":"thread/settings/updated","params":{"threadId":"main","threadSettings":p}}));
+    feed(&mut a, &mut o, json!({"id":update["id"],"result":{}}));
+    let first = parse(&o.lines[1]);
+    assert_eq!(first["method"], "turn/start");
+    for key in ["sandboxPolicy", "approvalPolicy", "serviceTier", "effort"] {
+        assert_eq!(first["params"][key], p[key]);
+    }
+    feed(&mut a, &mut o, json!({"id":first["id"],"result":{"turn":{"id":"one"}}}));
+    feed(&mut a, &mut o, turn("main", "one", "completed"));
+    o.lines.clear();
+    a.command(2, SID, message("second", ProviderSettings { effort: Some("low".into()), ..Default::default() }), &mut o);
+    let reset = parse(&o.lines[0]);
+    assert_eq!(reset["method"], "thread/settings/update");
+    assert_eq!(reset["params"]["sandboxPolicy"]["type"], "workspaceWrite");
+    assert_eq!(reset["params"]["approvalPolicy"], "untrusted");
+    assert_eq!(reset["params"]["serviceTier"], "default");
+    assert_eq!(reset["params"]["effort"], "low");
+    feed(&mut a, &mut o, json!({"id":reset["id"],"result":{}}));
+    let second = parse(&o.lines[1]);
+    assert_eq!(second["method"], "turn/start");
+    assert_eq!(second["params"]["serviceTier"], "default");
+    assert_eq!(second["params"]["sandboxPolicy"]["type"], "workspaceWrite");
+}
+
+#[test]
+fn unknown_fast_support_and_contradictory_confirmation_never_send_text() {
+    for (catalogue, supported) in [(json!({"error":{"message":"failed"}}), false), (json!({"result":{"data":[{"id":"m","serviceTiers":[{"id":"flex"}]}]}}), false), (json!({"result":{"data":[{"id":"m","additionalSpeedTiers":["fast"]}]}}), true)] {
+        let (mut a, mut o) = ready();
+        a.command(1, SID, message("first", ProviderSettings { fast: true, ..Default::default() }), &mut o);
+        let mut reply = catalogue;
+        reply["id"] = 2.into();
+        feed(&mut a, &mut o, reply);
+        assert_eq!(!o.lines.is_empty(), supported);
+        if supported {
+            let update = parse(&o.lines[0]);
+            assert_eq!(update["method"], "thread/settings/update");
+            let mut p = update["params"].clone();
+            p["serviceTier"] = Value::Null;
+            feed(&mut a, &mut o, json!({"method":"thread/settings/updated","params":{"threadId":"main","threadSettings":p}}));
+            feed(&mut a, &mut o, json!({"id":update["id"],"result":{}}));
+        }
+        assert!(o.lines.iter().all(|l| l.message.is_none()));
+        assert!(matches!(o.events.last().unwrap().event, AgentEvent::CommandRejected { message: Some(_), .. }));
+    }
+}
+
+#[test]
+fn turn_acknowledgement_does_not_overwrite_newer_reported_modes() {
+    let (mut a, mut o) = ready();
+    feed(&mut a, &mut o, json!({"id":2,"result":{"data":[{"id":"m","serviceTiers":[{"id":"priority"}]}]}}));
+    a.command(1, SID, message("first", ProviderSettings { fast: true, permissions: PermissionMode::Full, ..Default::default() }), &mut o);
+    feed(&mut a, &mut o, json!({"id":6,"result":{}}));
+    assert_eq!(parse(&o.lines[1])["method"], "turn/start");
+    feed(&mut a, &mut o, json!({"method":"thread/settings/updated","params":{"threadId":"main","threadSettings":{"sandboxPolicy":{"type":"workspaceWrite"},"approvalPolicy":"untrusted","serviceTier":"default"}}}));
+    feed(&mut a, &mut o, json!({"id":7,"result":{"turn":{"id":"a"}}}));
+    let state = apply(o);
+    let current = state.status().applied.as_ref().unwrap();
+    assert_eq!(current.permissions, PermissionMode::Ask);
+    assert!(!current.fast);
+}
+
+#[test]
+fn recommended_effort_waits_for_model_list_and_does_not_cross_a_turn() {
+    for interrupted in [false, true] {
+        let (mut a, mut o) = ready();
+        a.command(1, SID, message("first", ProviderSettings::default()), &mut o);
+        assert!(o.lines.is_empty());
+        if interrupted {
+            feed(&mut a, &mut o, turn("main", "other", "inProgress"));
+            feed(&mut a, &mut o, turn("main", "other", "completed"));
+        }
+        feed(&mut a, &mut o, json!({"id":2,"result":{"data":[{"id":"m","defaultReasoningEffort":"low"}]}}));
+        if interrupted {
+            assert!(o.lines.iter().all(|l| !matches!(parse(l)["method"].as_str(), Some("turn/start" | "thread/settings/update"))));
+        } else {
+            assert_eq!(parse(&o.lines[0])["params"]["effort"], "low");
+        }
+    }
 }
 
 #[test]
@@ -748,6 +868,7 @@ fn review_approval_without_active_turn_cannot_outlive_child() {
 #[test]
 fn review_message_tracking_survives_missing_client_echoes() {
     let (mut a, mut o) = ready();
+    feed(&mut a, &mut o, json!({"id":2,"result":{"data":[]}}));
     for i in 0..300 {
         o.lines.clear();
         let id = i.to_string();

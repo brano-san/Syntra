@@ -138,6 +138,74 @@ fn only_available_model_exposes_efforts_without_overriding_default() {
 }
 
 #[test]
+fn full_access_requires_confirmation_and_cannot_follow_a_workspace_change() {
+    let mut a = scene(0);
+    let id = a.current().unwrap();
+    let mut cx = Window::default();
+    let full = Action::Pick(id, Choice::Permission(PermissionMode::Full));
+    a.run(full.clone(), Rect::default(), &mut cx);
+    assert_eq!(a.chats[&id].meta.settings.permissions, PermissionMode::Ask);
+    a.show(Panel::Select(id, Selector::Permission), Rect::default());
+    assert!(!a.popup.as_ref().unwrap().entries.iter().any(|e| e.action == Action::Pick(id, Choice::Permission(PermissionMode::ReadOnly))));
+    a.run(Action::Open(Panel::FullAccess(id)), Rect::default(), &mut cx);
+    let pop = a.popup.as_ref().unwrap();
+    assert_eq!(pop.entries[pop.selected].action, Action::Dismiss);
+    a.run(full, Rect::default(), &mut cx);
+    assert_eq!(a.chats[&id].meta.settings.permissions, PermissionMode::Full);
+    a.choose(id, Choice::Workspace(ProjectId(1), WorkspaceId(11)));
+    assert!(!a.chats[&id].meta.root.target.is_local());
+    assert_eq!(a.chats[&id].meta.settings.permissions, PermissionMode::Ask);
+}
+
+#[test]
+fn fast_and_recommended_effort_follow_the_selected_model() {
+    let mut a = scene(0);
+    let id = a.current().unwrap();
+    let mut setup = model_setup("GPT");
+    if let ProviderSetup::Ready { models, .. } = &mut setup {
+        models[0].supports_fast = true;
+        models[1].default_effort = Some("low".into());
+    }
+    a.setup.insert((ProviderKind::Codex, Target::Local), setup);
+    a.choose(id, Choice::Model(ProviderKind::Codex, None));
+    a.choose(id, Choice::Fast(true));
+    let next = |a: &App| {
+        let c = &a.chats[&id];
+        c.next_settings(models::catalogue(&a.setup, &c.meta))
+    };
+    assert!(next(&a).fast);
+    assert_eq!(next(&a).effort.as_deref(), Some("high"));
+    a.choose(id, Choice::Effort(Some("high".into())));
+    a.choose(id, Choice::Model(ProviderKind::Codex, Some("id0".into())));
+    assert!(!next(&a).fast);
+    assert_eq!(next(&a).effort.as_deref(), Some("low"));
+    a.choose(id, Choice::Fast(true));
+    assert!(!next(&a).fast);
+    a.choose(id, Choice::Effort(Some("high".into())));
+    assert_eq!(next(&a).effort.as_deref(), Some("high"));
+    a.choose(id, Choice::Effort(None));
+    assert_eq!(next(&a).effort.as_deref(), Some("low"));
+}
+
+#[test]
+fn caption_buttons_stay_reachable_above_menus_and_settings() {
+    for panel in [Panel::Settings, Panel::Quota] {
+        let mut a = scene(0);
+        let mut g = Gfx::new(TestText, 1024);
+        for scale in [1., 1.5, 2.] {
+            let frame = FrameInfo { scale, ..info(640. * scale, 480. * scale) };
+            a.frame(&mut g, frame);
+            a.show(panel.clone(), Rect::default());
+            a.frame(&mut g, frame);
+            for area in [HitArea::Minimize, HitArea::Maximize, HitArea::Close] {
+                let r = button(&a, &Action::Window(area));
+                assert_eq!(a.hit_area(r.x + 0.5 * r.w, r.y + 0.5 * r.h), area);
+            }
+        }
+    }
+}
+
+#[test]
 fn workers_keep_results_separate_and_hide_unsupported_stops() {
     let mut a = scene(1);
     let id = a.current().unwrap();

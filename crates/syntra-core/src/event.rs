@@ -324,6 +324,8 @@ pub struct ModelInfo {
     pub description: String,
     pub efforts: Vec<String>,
     pub default_effort: Option<String>,
+    #[serde(default)]
+    pub supports_fast: bool,
     pub is_default: bool,
 }
 
