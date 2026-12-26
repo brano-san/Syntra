@@ -227,6 +227,14 @@ unsafe extern "system" fn finish_idle(hwnd: HWND, _: u32, id: usize, _: u32) {
     let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
 }
 
+fn finish_after(milliseconds: u32, id: usize) {
+    // SAFETY: The one-shot timer belongs to the hidden window that this test thread owns.
+    unsafe {
+        let hwnd = FindWindowW(PCWSTR(wide(&format!("Melro-{}", GetCurrentThreadId())).as_ptr()), None).unwrap();
+        assert_ne!(SetTimer(Some(hwnd), id, milliseconds, Some(finish_idle)), 0);
+    }
+}
+
 impl Application for Idle {
     fn start(&mut self, waker: Arc<dyn Waker>, _: &mut dyn WindowCx) {
         self.waker = Some(waker);
@@ -236,7 +244,12 @@ impl Application for Idle {
             self.settings.push(e.clone());
         }
         match e {
-            Event::Wake => self.wakes += 1,
+            Event::Wake => {
+                self.wakes += 1;
+                if self.wakes == 1 {
+                    finish_after(120, 31);
+                }
+            }
             Event::MouseMove { .. } => self.moves += 1,
             Event::CloseRequested => cx.quit(),
             Event::Timer => panic!("unscheduled timer"),
@@ -254,8 +267,8 @@ impl Application for Idle {
             unsafe {
                 let hwnd = FindWindowW(PCWSTR(wide(&format!("Melro-{}", GetCurrentThreadId())).as_ptr()), None).unwrap();
                 PostMessageW(Some(hwnd), WM_MOUSEMOVE, WPARAM(0), LPARAM(1)).unwrap();
-                assert_ne!(SetTimer(Some(hwnd), 31, 120, Some(finish_idle)), 0);
             }
+            finish_after(5000, 32);
             self.waker.as_ref().unwrap().wake();
         }
         FrameOutcome::default()
