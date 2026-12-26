@@ -13,7 +13,7 @@ fn indexed_million_and_four_active_chats() {
     let shop = Workshop::new();
     let data = shop.0.join("data");
     let start = Instant::now();
-    Seed { words: 1_000_000, sessions: 24 }.create(&data).unwrap();
+    Seed { words: 1_000_000, sessions: 24, large: 4 }.create(&data).unwrap();
     eprintln!("seed {:?}", start.elapsed());
     let start = Instant::now();
     let mut s = Stage::open(false, 1920, 1080, 1.);
