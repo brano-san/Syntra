@@ -1,6 +1,7 @@
 pub mod ports;
 mod storage;
 mod connections;
+mod files;
 mod routing;
 mod work;
 mod image;
@@ -437,6 +438,7 @@ impl Engine {
             Effect::RefreshQuota { target, provider } => self.refresh_scope(QuotaScope { provider, target }),
             Effect::Submit(sub) => self.submit(sub),
             Effect::Agent(cmd) => self.command(cmd),
+            Effect::FileSuggestions { .. } => self.job(effect),
             Effect::LoadIndex { session, .. } | Effect::LoadBlocks { session, .. } | Effect::LoadLeaf { session, .. } | Effect::CopyRange { session, .. } | Effect::FindInSession { session, .. } => self.after_commit(session, effect),
             Effect::SearchHistory { .. } | Effect::DecodeImage { .. } | Effect::ResolveLink { .. } | Effect::OpenResource { .. } | Effect::OpenUrl { .. } | Effect::SetProjectIcon { .. } | Effect::StorePastedImage { .. } | Effect::AttachFiles { .. } => self.job(effect),
             Effect::AddWorkspace { project, target, path } => match work::picked(&self.targets, target, &path) {

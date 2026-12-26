@@ -954,3 +954,24 @@ fn an_account_check_runs_no_hooks_servers_or_history() {
     let args = ClaudeAdapter::new(ConnectionId(1), SessionId(1), spec).launch().args;
     assert!(!args.iter().any(|a| a.contains("disableAllHooks") || a == "--strict-mcp-config" || a == "--no-session-persistence"));
 }
+
+#[test]
+fn commands_come_only_from_the_provider_and_only_for_the_main_chat() {
+    fn listed(out: &Outbox) -> Vec<Vec<String>> {
+        out.events.iter().filter_map(|r| if let AgentEvent::CommandsListed { names } = &r.event { Some(names.clone()) } else { None }).collect()
+    }
+    let mut a = adapter();
+    let mut out = Outbox::default();
+    a.started(0, &mut out);
+    let id = parsed(&out.lines[0])["request_id"].clone();
+    let out = reply(&mut a, &id, json!({"commands":[{"name":"review"},{"name":"compact"},{"name":"wrong\nargs"},{"name":""}],"models":[]}));
+    assert_eq!(listed(&out), [["compact", "review"]]);
+    let out = input(&mut a, json!({"type":"system","subtype":"init","session_id":"s","slash_commands":["help","help"],"terminal_slash_commands":["terminal"]}));
+    assert_eq!(listed(&out), [["help"]]);
+    let out = input(&mut a, json!({"type":"system","subtype":"commands_changed","session_id":"s","commands":[{"name":"explain"}]}));
+    assert_eq!(listed(&out), [["explain"]]);
+    let out = input(&mut a, json!({"type":"system","subtype":"commands_changed","session_id":"s","parent_tool_use_id":"child","commands":[{"name":"hidden"}]}));
+    assert!(listed(&out).is_empty());
+    let out = input(&mut a, json!({"type":"assistant","slash_commands":["bad"],"message":{"id":"m","content":[]}}));
+    assert!(listed(&out).is_empty());
+}

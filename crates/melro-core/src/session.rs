@@ -250,7 +250,7 @@ impl SessionState {
                 self.status.context = Some(context);
             }
             AgentEvent::Disconnected { reason, detail, resumable } if foreground => self.disconnected(at_ms, reason, detail, resumable),
-            AgentEvent::Ready(_) | AgentEvent::SettingsApplied(_) | AgentEvent::Context(_) | AgentEvent::Disconnected { .. } | AgentEvent::ModelsListed { .. } | AgentEvent::Quota(_) => {}
+            AgentEvent::Ready(_) | AgentEvent::SettingsApplied(_) | AgentEvent::Context(_) | AgentEvent::Disconnected { .. } | AgentEvent::ModelsListed { .. } | AgentEvent::CommandsListed { .. } | AgentEvent::Quota(_) => {}
             AgentEvent::TurnStarted { turn, origin } => self.turn_started(at_ms, scope, turn, origin),
             AgentEvent::TurnEnded { turn, outcome } => self.turn_ended(at_ms, scope, &turn, outcome),
             AgentEvent::ApprovalRequested(request) => self.approval_requested(at_ms, scope, request),

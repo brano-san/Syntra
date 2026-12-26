@@ -17,6 +17,14 @@ macro_rules! catalogue {
     }
 }
 catalogue! {
+SlashExpired:"This command is no longer available","Команда больше недоступна";
+SlashCommands:"Chat commands","Команды чата";
+SlashHelp:"Tab  Choose    Esc  Keep as text","Tab  Выбрать    Esc  Оставить текст";
+MentionFiles:"Project files","Файлы проекта";
+MentionBusy:"Searching files…","Поиск файлов…";
+MentionFailed:"Cannot read the project folder","Не удалось прочитать папку проекта";
+MentionPartial:"Partial results","Неполный список";
+MentionHelp:"↑ ↓  Select    Tab ↵  Insert    Esc  Close","↑ ↓  Выбор    Tab ↵  Вставить    Esc  Закрыть";
 Sidebar:"Toggle sidebar","Боковая панель";
 Back:"Back","Назад";
 Forward:"Forward","Вперёд";

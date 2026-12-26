@@ -221,6 +221,10 @@ impl Engine {
                         self.provider_disconnected(id, reason, detail, resumable);
                         continue;
                     }
+                    AgentEvent::CommandsListed { names } => {
+                        self.emit(Update::ProviderCommands { session: id, connection: conn, names });
+                        continue;
+                    }
                     AgentEvent::Quota(_) | AgentEvent::ModelsListed { .. } => {
                         self.account(conn, routed.event);
                         continue;

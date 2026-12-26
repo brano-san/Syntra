@@ -80,7 +80,22 @@ impl ClaudeAdapter {
                 capabilities: Capabilities { interrupt: true, resume: true, fork: true, approvals: true, stop_worker: true, quota_read: self.quota_read, images: true, ..Capabilities::default() },
             }),
         );
+        self.commands(&data["commands"], out);
         self.advance(out);
+    }
+
+    pub(super) fn commands(&mut self, listed: &Value, out: &mut Outbox) {
+        let Some(listed) = listed.as_array() else { return };
+        let mut names: Vec<String> = listed
+            .iter()
+            .filter_map(|command| command.as_str().or_else(|| command["name"].as_str()))
+            .filter(|name| !name.is_empty() && name.len() <= 96 && name.chars().all(|c| c.is_alphanumeric() || matches!(c, ':' | '_' | '-' | '.')))
+            .take(256)
+            .map(String::from)
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        self.emit(out, AgentEvent::CommandsListed { names });
     }
 
     pub(super) fn response(&mut self, r: &Value, out: &mut Outbox) {

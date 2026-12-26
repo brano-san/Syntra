@@ -29,6 +29,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 mod state;
 mod actions;
 mod input;
+mod suggestions;
 mod paint;
 mod menus;
 mod quota;
@@ -162,6 +163,7 @@ enum Action {
     Reload(SessionId),
     Recover(SessionId),
     Field(Field),
+    Complete(u64, usize),
     Edit(Field, Key),
     Attach(SessionId),
     Remove(SessionId, usize),
@@ -309,6 +311,7 @@ struct Chat {
     revision: u64,
     blocks: u32,
     status: SessionStatus,
+    commands: Option<(ConnectionId, Vec<String>)>,
     workers: Workers,
     editor: Editor,
     scope: Scope,
@@ -394,6 +397,7 @@ pub struct App {
     focused: Option<Action>,
     focus_node: Option<u64>,
     popup: Option<Popup>,
+    suggestions: Option<suggestions::Suggestions>,
     pointer: Option<(f32, f32)>,
     capture: Option<Capture>,
     hover: Option<Action>,
@@ -465,6 +469,7 @@ impl App {
             focused: None,
             focus_node: None,
             popup: None,
+            suggestions: None,
             pointer: None,
             capture: None,
             hover: None,

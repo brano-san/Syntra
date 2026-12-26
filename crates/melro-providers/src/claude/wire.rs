@@ -37,6 +37,8 @@ pub(super) struct Frame<'a> {
     pub is_backgrounded: Option<bool>,
     #[serde(rename = "permissionMode")]
     mode: Option<&'a str>,
+    slash_commands: Value,
+    commands: Value,
     usage: Value,
     #[serde(rename = "modelUsage")]
     models: Value,
@@ -127,9 +129,13 @@ impl ClaudeAdapter {
                     if f.subtype == "init" || f.status == "requesting" {
                         self.begin(&scope, out);
                     }
+                    if scope == Scope::Foreground {
+                        self.commands(&f.slash_commands, out);
+                    }
                 }
                 "task_started" | "task_updated" | "task_progress" | "task_notification" | "background_tasks_changed" => self.task(now, f.subtype, &f, out),
                 "compact_boundary" => out.emit(self.session, scope, AgentEvent::HistoryBoundary { compacted: true }),
+                "commands_changed" if scope == Scope::Foreground => self.commands(if f.commands.is_array() { &f.commands } else { &f.slash_commands }, out),
                 "thinking_tokens" | "commands_changed" | "hook_started" | "hook_response" | "hook_progress" | "files_persisted" => {}
                 _ => self.unknown += 1,
             },
