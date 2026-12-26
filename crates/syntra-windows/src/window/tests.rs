@@ -152,12 +152,24 @@ impl Application for InputScene {
         // SAFETY: Messages are posted to this thread's own hidden test window without borrowed payloads.
         unsafe {
             let hwnd = FindWindowW(PCWSTR(wide(&format!("Syntra-{}", GetCurrentThreadId())).as_ptr()), None).unwrap();
-            for (msg, wp, lp) in [(WM_KEYDOWN, VK_LEFT.0 as usize, 1 << 30), (WM_CHAR, 0xd83d, 0), (WM_CHAR, 0xde42, 0), (WM_MOUSEWHEEL, 30 << 16, 0), (WM_LBUTTONDOWN, 1, 5), (WM_LBUTTONUP, 0, 5), (WM_KILLFOCUS, 0, 0), (WM_CLOSE, 0, 0)] {
+            for (msg, wp, lp) in [(WM_KEYDOWN, VK_LEFT.0 as usize, 1 << 30), (WM_CHAR, 0xd83d, 0), (WM_CHAR, 0xde42, 0), (WM_MOUSEWHEEL, 30 << 16, 0), (WM_LBUTTONDOWN, 1, 5)] {
                 PostMessageW(Some(hwnd), msg, WPARAM(wp), LPARAM(lp)).unwrap();
             }
         }
     }
     fn event(&mut self, e: Event, cx: &mut dyn WindowCx) {
+        if matches!(e, Event::MouseDown { .. }) {
+            cx.capture_pointer(true);
+            cx.capture_pointer(true);
+            // SAFETY: The test thread owns this window and its mouse capture.
+            unsafe {
+                let hwnd = GetCapture();
+                assert!(!hwnd.is_invalid());
+                PostMessageW(Some(hwnd), WM_LBUTTONUP, WPARAM(0), LPARAM(5)).unwrap();
+                PostMessageW(Some(hwnd), WM_KILLFOCUS, WPARAM(0), LPARAM(0)).unwrap();
+                PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)).unwrap();
+            }
+        }
         if matches!(e, Event::CloseRequested) {
             cx.quit();
         }
@@ -176,7 +188,9 @@ impl Application for InputScene {
         assert!(self.events.iter().any(|e| matches!(e, Event::Key { key: Key::Left, repeat: true, .. })));
         assert!(self.events.contains(&Event::Text("🙂".into())));
         assert!(self.events.iter().any(|e| matches!(e, Event::Wheel { dy: 0.25, precise: true, .. })));
-        assert!(self.events.contains(&Event::CaptureLost));
+        let at = |predicate: fn(&Event) -> bool| self.events.iter().position(predicate).unwrap();
+        assert!(at(|e| matches!(e, Event::MouseDown { .. })) < at(|e| matches!(e, Event::MouseUp { .. })));
+        assert!(at(|e| matches!(e, Event::MouseUp { .. })) < at(|e| matches!(e, Event::CaptureLost)));
         assert!(self.events.windows(2).any(|events| events == [Event::Preedit(Preedit::default()), Event::Focus(false)]));
     }
 }
@@ -202,6 +216,7 @@ fn shell_file_drop_reports_all_phases() -> Result<()> {
             overflow: Cell::default(),
             minimum: (1., 1.),
             surrogate: Cell::default(),
+            caption_press: Cell::default(),
             access: RefCell::default(),
             ime: Cell::default(),
         });

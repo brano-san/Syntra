@@ -165,9 +165,10 @@ impl WindowCx for Context<'_> {
     fn capture_pointer(&mut self, on: bool) {
         // SAFETY: Only the window thread manipulates its own pointer capture.
         unsafe {
-            if on {
+            let captured = GetCapture() == self.0.hwnd;
+            if on && !captured {
                 SetCapture(self.0.hwnd);
-            } else if GetCapture() == self.0.hwnd {
+            } else if !on && captured {
                 let _ = ReleaseCapture();
             }
         }

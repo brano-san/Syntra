@@ -55,6 +55,7 @@ pub struct Shared {
     overflow: Cell<bool>,
     minimum: (f32, f32),
     surrogate: Cell<Option<u16>>,
+    caption_press: Cell<Option<HitArea>>,
     pub access: RefCell<Option<Rc<crate::uia::Access>>>,
     ime: Cell<Option<syntra_gfx::render::Rect>>,
 }
@@ -165,6 +166,47 @@ unsafe extern "system" fn procedure<A: Application>(hwnd: HWND, msg: u32, wp: WP
                 HitArea::Minimize => HTMINBUTTON,
             } as isize);
         }
+        WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK if matches!(wp.0 as u32, HTCLOSE | HTMINBUTTON | HTMAXBUTTON) => {
+            let button = match wp.0 as u32 {
+                HTCLOSE => HitArea::Close,
+                HTMINBUTTON => HitArea::Minimize,
+                _ => HitArea::Maximize,
+            };
+            let mut p = lparam_point(lp);
+            if ScreenToClient(hwnd, &mut p).as_bool() && host.app.try_borrow().is_ok_and(|app| app.hit_area(p.x as f32, p.y as f32) == button) {
+                if GetCapture() != hwnd {
+                    SetCapture(hwnd);
+                }
+                s.caption_press.set(Some(button));
+                return LRESULT(0);
+            }
+        }
+        WM_LBUTTONUP | WM_NCLBUTTONUP if s.caption_press.get().is_some() => {
+            let pressed = s.caption_press.take();
+            let mut p = lparam_point(lp);
+            let valid = msg == WM_LBUTTONUP || ScreenToClient(hwnd, &mut p).as_bool();
+            let held = GetCapture() == hwnd;
+            if held {
+                let _ = ReleaseCapture();
+            }
+            if held && valid && host.app.try_borrow().is_ok_and(|app| Some(app.hit_area(p.x as f32, p.y as f32)) == pressed) {
+                let command = match pressed {
+                    Some(HitArea::Minimize) => SC_MINIMIZE,
+                    Some(HitArea::Maximize) if IsZoomed(hwnd).as_bool() => SC_RESTORE,
+                    Some(HitArea::Maximize) => SC_MAXIMIZE,
+                    Some(HitArea::Close) => SC_CLOSE,
+                    _ => return LRESULT(0),
+                };
+                let _ = PostMessageW(Some(hwnd), WM_SYSCOMMAND, WPARAM(command as usize), LPARAM(0));
+            }
+            return LRESULT(0);
+        }
+        WM_CAPTURECHANGED => {
+            s.caption_press.set(None);
+            s.send(Event::CaptureLost);
+            return LRESULT(0);
+        }
+        WM_CANCELMODE => s.caption_press.set(None),
         WM_GETMINMAXINFO => {
             let info = &mut *(lp.0 as *mut MINMAXINFO);
             let k = GetDpiForWindow(hwnd) as f32 / 96.;
@@ -365,6 +407,7 @@ pub fn run_when_ready<A: Application>(app: A, options: WindowOptions, ready_to_s
                 jobs,
                 preferences: Cell::default(),
                 surrogate: Cell::default(),
+                caption_press: Cell::default(),
                 access: RefCell::default(),
                 ime: Cell::default(),
                 hwnd,

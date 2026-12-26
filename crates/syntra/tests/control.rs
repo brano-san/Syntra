@@ -2,6 +2,8 @@
 mod stage;
 
 use syntra_gfx::a11y::Role;
+use syntra_gfx::input::{MouseButton, Event};
+use std::time::Duration;
 use stage::*;
 
 #[test]
@@ -13,7 +15,17 @@ fn approval_and_recovery() {
         s.say(1, "approve");
         s.wait("approval", |t| has(t, Role::Button, choice));
         s.shot(choice);
-        s.click(Role::Button, choice);
+        let point = center(s.node(Role::Button, choice).bounds);
+        s.press(point, MouseButton::Left);
+        s.step(Duration::from_millis(45));
+        s.event(Event::CaptureLost);
+        s.release(point, MouseButton::Left);
+        assert!(has(&s.tree(), Role::Button, choice));
+        s.press(point, MouseButton::Left);
+        s.step(Duration::from_millis(45));
+        s.move_to((point.0 + 1., point.1));
+        s.release(point, MouseButton::Left);
+        s.event(Event::CaptureLost);
         s.answer(answer);
     }
     s.say(0, "approve");

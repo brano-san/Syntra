@@ -126,7 +126,6 @@ pub(super) unsafe fn handle(s: &Shared, hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             }
         }
         WM_MOUSELEAVE | WM_NCMOUSELEAVE => s.send(Event::MouseLeave),
-        WM_CAPTURECHANGED => s.send(Event::CaptureLost),
         WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
             let (x, y) = screen_xy();
             let delta = (wp.0 >> 16) as i16 as f32 / WHEEL_DELTA as f32;
@@ -177,7 +176,9 @@ pub(super) unsafe fn handle(s: &Shared, hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                 }
             } else {
                 let clicks = if matches!(msg, WM_LBUTTONDBLCLK | WM_MBUTTONDBLCLK | WM_RBUTTONDBLCLK | WM_XBUTTONDBLCLK) { 2 } else { 1 };
-                SetCapture(hwnd);
+                if GetCapture() != hwnd {
+                    SetCapture(hwnd);
+                }
                 s.send(Event::MouseDown { x, y, button, clicks, mods: mods() });
             }
             return Some(LRESULT(isize::from(matches!(button, MouseButton::Back | MouseButton::Forward))));
