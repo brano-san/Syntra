@@ -1,3 +1,6 @@
+use melro_core::phrase::pick;
+use std::sync::atomic::{AtomicBool, Ordering};
+pub(super) static RUSSIAN: AtomicBool = AtomicBool::new(false);
 use crate::markdown::{Markdown, Kind};
 use crate::model::{Leaf, OperationField, TextPosition};
 use melro_core::event::ApprovalSubject;
@@ -84,6 +87,9 @@ pub(super) fn approval_text(subject: &ApprovalSubject) -> String {
 }
 
 pub fn copy_text(blocks: &[Arc<Block>], from: TextPosition, to: TextPosition, out: &mut String) {
+    localized(blocks, from, to, out, RUSSIAN.load(Ordering::Relaxed), "")
+}
+pub(super) fn localized(blocks: &[Arc<Block>], from: TextPosition, to: TextPosition, out: &mut String, ru: bool, root: &str) {
     let range = (from.min(to), from.max(to));
     for block in blocks.iter().filter(|b| b.id >= range.0.block && b.id <= range.1.block) {
         let selection = |leaf| selected(block.id, leaf, range);
@@ -93,44 +99,68 @@ pub fn copy_text(blocks: &[Arc<Block>], from: TextPosition, to: TextPosition, ou
             Body::User { text, .. } => plain(out, text),
             Body::Assistant { text, .. } => markdown_text(&Markdown::parse(text), text, text_range, out),
             Body::Notice { text, detail, .. } => {
-                plain(out, text);
+                let text = pick(text, ru);
+                plain(out, &text);
                 if let Some(detail) = detail {
-                    write(out, cut(detail, text.len() as u64 + 1, &text_range), "\n")
+                    write(out, cut(&pick(detail, ru), text.len() as u64 + 1, &text_range), "\n")
                 }
             }
-            Body::Image { alt, .. } => plain(out, alt),
-            Body::Approval { request, .. } => plain(out, &approval_text(&request.subject)),
+            Body::Image { alt, .. } => plain(out, &pick(alt, ru)),
+            Body::Approval { request, resolution, .. } => {
+                let mut s = pick(&approval_text(&request.subject), ru).into_owned();
+                if let Some(reason) = &request.reason {
+                    s.push('\n');
+                    s.push_str(&pick(reason, ru));
+                }
+                if let ApprovalSubject::Questions(items) = &request.subject {
+                    for q in items {
+                        for part in std::iter::once(&q.header).chain(q.choices.iter().flat_map(|c| [&c.label, &c.description])).filter(|s| !s.is_empty()) {
+                            s.push('\n');
+                            s.push_str(&pick(part, ru));
+                        }
+                    }
+                }
+                if resolution.is_none() {
+                    for opt in &request.options {
+                        s.push('\n');
+                        s.push_str(&super::cards::option_name(opt, ru));
+                    }
+                }
+                plain(out, &s)
+            }
             Body::Boundary { .. } => plain(out, "---"),
             Body::Plan { steps, proposal, .. } => {
                 let mut offset = 0;
                 for step in steps {
-                    write(out, cut(&step.text, offset, &text_range), "\n");
-                    offset += step.text.len() as u64 + 1;
+                    let step = pick(&step.text, ru);
+                    write(out, cut(&step, offset, &text_range), "\n");
+                    offset += step.len() as u64 + 1;
                 }
                 if let Some(proposal) = proposal {
-                    write(out, cut(proposal, offset, &text_range), "\n")
+                    write(out, cut(&pick(proposal, ru), offset, &text_range), "\n")
                 }
             }
             Body::Work(group) => {
                 let mut offset = 0;
                 for note in &group.reasoning {
-                    write(out, cut(note, offset, &text_range), "\n");
+                    let note = pick(note, ru);
+                    write(out, cut(&note, offset, &text_range), "\n");
                     offset += note.len() as u64 + 1;
                 }
                 for (i, record) in group.operations.iter().enumerate() {
                     let mut field = |kind, part, base, s: &str| write(out, cut(s, base, &selection(operation(i as u32, kind, part))), "\n");
-                    field(OperationField::Title, 0, 0, &record.operation.title);
-                    if let Some(input) = &record.operation.input {
-                        field(OperationField::Input, 0, 0, input)
+                    field(OperationField::Title, 0, 0, super::work::relative(&pick(&record.operation.title, ru), root));
+                    if record.operation.input.is_some() {
+                        field(OperationField::Input, 0, 0, &super::work::input(&record.operation, root, ru))
                     }
-                    field(OperationField::Output, 0, record.output.dropped, &record.output.text);
+                    field(OperationField::Output, 0, record.output.dropped, &pick(&record.output.text, ru));
                     for (n, change) in record.result.changes.iter().enumerate() {
                         if let Some(diff) = &change.diff {
                             field(OperationField::Diff, n as u16, 0, diff)
                         }
                     }
                     if let Some(error) = &record.result.error {
-                        field(OperationField::Error, 0, 0, error)
+                        field(OperationField::Error, 0, 0, &pick(error, ru))
                     }
                 }
             }

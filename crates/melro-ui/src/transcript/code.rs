@@ -234,6 +234,36 @@ fn changed(a: &str, b: &str) -> Range<usize> {
     left..end
 }
 
+#[derive(Clone, Copy)]
+struct DiffLines {
+    old: u64,
+    new: u64,
+}
+
+impl DiffLines {
+    fn advance(&mut self, line: &str) -> Option<u64> {
+        if let Some(header) = line.strip_prefix("@@ -") {
+            let number = |s: &str| s.split([',', ' ']).next()?.parse().ok();
+            if let Some((old, new)) = header.split_once(" +") {
+                self.old = number(old).unwrap_or(1);
+                self.new = number(new).unwrap_or(1);
+            }
+            return None;
+        }
+        if line.starts_with('\\') || line.starts_with("--- ") || line.starts_with("+++ ") {
+            return None;
+        }
+        let shown = if line.starts_with('-') { self.old } else { self.new };
+        if !line.starts_with('+') {
+            self.old = self.old.saturating_add(1)
+        }
+        if !line.starts_with('-') {
+            self.new = self.new.saturating_add(1)
+        }
+        Some(shown)
+    }
+}
+
 pub(super) struct Listing<'a> {
     pub text: &'a str,
     pub base: usize,
@@ -262,11 +292,15 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
         let p = self.ui.palette;
         let region = (self.block.id, leaf, base);
         let line_h = self.ui.line_height(TextRole::Code);
-        let em = self.ui.measure("0", TextRole::Code).max(1.);
+        let em = self.ui.gfx.measure("0", cache::code_font(self.ui)).max(1.);
         let pad = self.px(7.);
         let index = self.cache.lines.entry((leaf, base)).or_default();
         let count = index.update(text, lines);
-        let full_h = count as f32 * line_h + pad * 2.;
+        let diff = language == "diff";
+        let fold = diff && count > 10;
+        let open = self.interact.diffs.contains(&region);
+        let visible_count = if fold && !open { 8 } else { count };
+        let full_h = visible_count as f32 * line_h + pad * 2.;
         let height = full_h.min(max_height.unwrap_or(f32::MAX));
         let max_y = full_h - height;
         let tail = matches!(leaf, Leaf::Operation { field: OperationField::Output, .. }) && !self.interact.pages.contains_key(&(self.block.id, leaf));
@@ -276,10 +310,11 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
         self.item(area, Draw::Fill(p.code, 0.), None);
         self.y += height;
         let top = area.y + pad - sy;
-        let clip = Rect::new(pad, area.y, self.w - 2. * pad, height);
+        let gutter = if diff { self.px(42.) } else { 0. };
+        let clip = Rect::new(pad + gutter, area.y, self.w - 2. * pad - gutter, height);
         let mut a = ((self.window.start.max(area.y) - top) / line_h) as usize;
         let mut b = (((self.window.end.min(area.bottom()) - top) / line_h).ceil() as usize).min(count);
-        if lines.is_some() {
+        if lines.is_some() && (!fold || open) {
             let radius = ((self.window.end - self.window.start) / 3. / line_h).ceil() as usize + 1;
             if self.follow_end {
                 a = count.saturating_sub(radius);
@@ -291,7 +326,22 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
             }
         }
         let syntax = syntax::language(language.split_whitespace().next().unwrap_or_default());
-        let diff = language == "diff";
+        b = b.min(visible_count);
+        let mut numbers = DiffLines { old: 1, new: 1 };
+        if diff && a > 0 {
+            let from = a.saturating_sub(1024);
+            numbers = DiffLines { old: from as u64 + 1, new: from as u64 + 1 };
+            let idx = self.cache.lines.entry((leaf, base)).or_default();
+            for i in from..a.min(visible_count) {
+                if let Some(&offset) = idx.offsets.get(i) {
+                    let line = &text[offset as usize..];
+                    numbers.advance(line[..line.floor_char_boundary(line.len().min(96))].lines().next().unwrap_or_default());
+                } else {
+                    numbers = DiffLines { old: a as u64 + 1, new: a as u64 + 1 };
+                    break;
+                }
+            }
+        }
         let mut tokens = Vec::new();
         let mut prev = None;
         for i in a..b {
@@ -319,7 +369,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
             let column = span.start;
             let line = &raw[span];
             let y = top + i as f32 * line_h;
-            let x = pad + columns as f32 * em - sx;
+            let x = clip.x + columns as f32 * em - sx;
             let mut state = idx.states.get(&i).copied().flatten();
             tokens.clear();
             if let Some(s) = syntax {
@@ -342,15 +392,29 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
                 let (l, r) = (l as usize, r as usize);
                 rich.push(&line[l..r], start + l..start + r, &Style { tone: Some(tone), ..Style::default() });
             }
-            if diff && line.starts_with(['+', '-']) {
-                let bg = if line.starts_with('+') { p.added } else { p.removed };
-                self.item(Rect::new(pad, y, clip.w, line_h), Draw::Fill(bg, 0.), None);
-                if let Some(old) = prev.take().filter(|_: &&str| line.starts_with('+')) {
-                    let change = changed(&line[1..], &old[1..]);
-                    self.item(Rect::new(x + (1 + change.start) as f32 * em, y, change.len() as f32 * em, line_h), Draw::Fill(bg.alpha(70), 0.), None);
+            if diff {
+                let first = self.scene.items.len();
+                let number = numbers.advance(raw);
+                if number.is_some() && raw.starts_with(['+', '-']) {
+                    let bg = if raw.starts_with('+') { p.added } else { p.removed };
+                    self.item(Rect::new(0., y, self.w, line_h), Draw::Fill(bg, 0.), None);
+                    if let Some(old) = prev.take().filter(|_: &&str| line.starts_with('+') && column == 0) {
+                        let change = changed(&line[1..], &old[1..]);
+                        let left = x + (1 + line[1..][..change.start].chars().count()) as f32 * em;
+                        let w = line[1..][change].chars().count() as f32 * em;
+                        self.scene.items.push(Item { rect: Rect::new(left, y, w, line_h), draw: Draw::Fill(bg.alpha(70), 0.), action: None, clip: Some(clip) });
+                    }
                 }
+                if let Some(n) = number {
+                    let s = n.to_string();
+                    let width = self.ui.measure(&s, TextRole::Caption).ceil().min(gutter - pad);
+                    self.label(Rect::new(gutter - width, y, width, line_h), s, TextRole::Caption, p.secondary);
+                }
+                for item in &mut self.scene.items[first..] {
+                    item.clip.get_or_insert(area);
+                }
+                prev = (column == 0 && line.starts_with('-')).then_some(line);
             }
-            prev = line.starts_with('-').then_some(line);
             let format = cache::Format { role: TextRole::Code, width: clip.w, color: p.text, wrap: false };
             let laid = self.cache.layout(self.ui, &rich, format, None, self.stats);
             self.scene.items.push(Item { rect: Rect::new(x, y, (clip.w + sx).max(em), line_h), draw: Draw::Text(leaf, laid), action: None, clip: Some(clip) });
@@ -362,5 +426,12 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
             self.bar(area, Some(region), true, sx.min(max_x) as f64, max_x as f64);
         }
         self.bar(area, Some(region), false, sy as f64, max_y as f64);
+        if fold {
+            let label = if open { self.say("Show less", "Свернуть") } else { self.say("Show more", "Показать ещё") };
+            let w = self.ui.measure(label, TextRole::Caption) + self.px(16.);
+            let rect = Rect::new(0., self.y, w, self.px(25.));
+            self.button(rect, label, Action::Diff(region));
+            self.y += rect.h;
+        }
     }
 }

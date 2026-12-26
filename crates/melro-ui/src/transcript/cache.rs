@@ -113,6 +113,12 @@ pub(super) struct Laid {
     pub spans: Vec<Span>,
 }
 
+pub(super) fn code_font<B: TextBackend>(ui: &Ui<'_, B>) -> melro_gfx::text::FontStyle {
+    let mut font = ui.style(TextRole::Code);
+    font.size_q = ui.style(TextRole::Prose).size_q;
+    font
+}
+
 impl Cache {
     pub fn markdown(&mut self, src: &str) -> Rc<Markdown> {
         let md = self.md.get_or_insert_with(|| Rc::new(Markdown::default()));
@@ -154,13 +160,13 @@ impl Cache {
 
     pub fn layout<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, rich: &Rich, format: Format, budget: Option<&LayoutBudget>, stats: &mut FrameStats) -> Rc<Laid> {
         let Format { role, width, color, wrap } = format;
-        let key = hash((rich, width.to_bits(), color.0, ui.style(role), ui.line_height(role).to_bits(), ui.palette.dark, wrap));
+        let key = hash((rich, width.to_bits(), color.0, ui.style(role), ui.line_height(role).to_bits(), ui.palette.dark, ui.russian, wrap));
         let (tick, cached) = self.text.entry(key).or_insert_with(|| {
             let spans = rich
                 .runs
                 .iter()
                 .map(|r| {
-                    let mut font = ui.style(if r.style.code { TextRole::Code } else { role });
+                    let mut font = if r.style.code || role == TextRole::Code { code_font(ui) } else { ui.style(role) };
                     font.bold |= r.style.strong;
                     font.italic = r.style.emphasis;
                     let mut span = Span::new(r.shown.clone(), font, if r.style.link.is_some() { ui.palette.blue } else { code::tone(ui.palette, r.style.tone, color) });
@@ -170,7 +176,7 @@ impl Cache {
                     span
                 })
                 .collect();
-            let layout = TextLayout::new(width, ui.line_height(role), ui.style(TextRole::Code).px() * 2.4, wrap);
+            let layout = TextLayout::new(width, ui.line_height(role), code_font(ui).px() * 2.4, wrap);
             (self.tick, Rc::new(Laid { rich: rich.clone(), layout, spans }))
         });
         *tick = self.tick;

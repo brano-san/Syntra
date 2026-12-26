@@ -6,6 +6,7 @@ use crate::markdown::Part;
 pub(super) enum Action {
     Expand(Expanded),
     More(BlockId, u32),
+    Diff(Region),
     Page(BlockId, Leaf, u64),
     Link(String, Option<String>),
     Picture(Picture),
@@ -14,6 +15,8 @@ pub(super) enum Action {
     Reply(BlockId, ApprovalId, usize),
     Choice(BlockId, usize, usize),
     Edit(BlockId, usize),
+    CopyPath(String),
+    RawInput(BlockId, u32),
     Copy(TextPosition, TextPosition),
     Retry(BlockId),
 }
@@ -53,6 +56,7 @@ pub(super) enum Draw {
     Area,
     Text(Leaf, Rc<Laid>),
     Control(Rc<Laid>),
+    Target(String, Option<String>, Option<bool>),
     Label(String, TextRole, Color),
     Fill(Color, f32),
     Border(Color, f32),
@@ -89,7 +93,16 @@ pub(super) struct Builder<'a, 'd, 'g, B: TextBackend> {
     pub w: f32,
     pub y: f32,
     pub window: Range<f32>,
+    pub before_work: bool,
     pub follow_end: bool,
+}
+
+pub(super) fn gap(body: &Body, before_work: bool) -> f32 {
+    if before_work || matches!(body, Body::Work(_) | Body::Approval { resolution: Some(_), .. }) {
+        7.
+    } else {
+        16.
+    }
 }
 
 impl<'d, B: TextBackend> Builder<'_, 'd, '_, B> {
@@ -151,7 +164,7 @@ impl<'d, B: TextBackend> Builder<'_, 'd, '_, B> {
             Body::Work(group) => self.work(group),
             body => self.card(body),
         }
-        self.scene.height = self.y + self.px(if matches!(self.block.body, Body::Work(_)) { 10. } else { 12. });
+        self.scene.height = self.y + self.px(gap(&self.block.body, self.before_work));
     }
 
     fn markdown(&mut self, md: &Markdown, text: &'d str) {
@@ -160,7 +173,16 @@ impl<'d, B: TextBackend> Builder<'_, 'd, '_, B> {
         while i < md.parts.len() {
             let part = &md.parts[i];
             if i > 0 {
-                self.y += self.px(if part.depth > 0 { 3. } else { 12. })
+                let prev = &md.parts[i - 1];
+                self.y += self.px(if matches!(prev.kind, Kind::Heading(_)) {
+                    6.
+                } else if part.depth > 0 && prev.depth > 0 {
+                    3.
+                } else if matches!(part.kind, Kind::Heading(_)) {
+                    18.
+                } else {
+                    14.
+                })
             }
             let x = self.px(12. * part.quote as f32 + 15. * part.depth.saturating_sub(1) as f32).min(self.w * 0.45);
             let start = self.y;
@@ -187,8 +209,17 @@ impl<'d, B: TextBackend> Builder<'_, 'd, '_, B> {
                         Kind::Code { .. } => TextRole::Code,
                         _ => TextRole::Prose,
                     };
-                    let display = part.marker_display();
-                    self.text(display.as_ref().unwrap_or(&part.rich), role, if part.quote > 0 { p.secondary } else { p.text }, x, self.w - x, Leaf::Text);
+                    let color = if part.quote > 0 { p.secondary } else { p.text };
+                    if let Some((marker, body)) = part.marker_display() {
+                        let indent = self.px(26.).max(self.ui.measure(&marker.text, role) + self.px(6.));
+                        self.text(&marker, role, p.secondary, x, indent, Leaf::Text);
+                        let marker_end = self.y;
+                        self.y = start;
+                        self.text(&body, role, color, x + indent, (self.w - x - indent).max(1.), Leaf::Text);
+                        self.y = self.y.max(marker_end);
+                    } else {
+                        self.text(&part.rich, role, color, x, self.w - x, Leaf::Text);
+                    }
                 }
             }
             if part.quote > 0 {
@@ -200,15 +231,23 @@ impl<'d, B: TextBackend> Builder<'_, 'd, '_, B> {
 
     fn table(&mut self, cells: &[Part], table: usize) {
         let mut widths = Vec::<f32>::new();
+        let mut numeric = Vec::new();
         let role = TextRole::Control;
         let pad = self.px(8.);
         let h = self.ui.line_height(role) + pad;
         for cell in cells {
-            if let Kind::Cell { column, .. } = cell.kind {
+            if let Kind::Cell { column, row, .. } = cell.kind {
                 if widths.len() <= column {
-                    widths.resize(column + 1, self.px(60.))
+                    widths.resize(column + 1, self.px(60.));
+                    numeric.resize(column + 1, true)
                 }
-                widths[column] = widths[column].max(self.ui.measure(&cell.rich.text, role) + 2. * pad);
+                let text = cell.rich.text.trim();
+                if row > 0 && !text.is_empty() {
+                    numeric[column] &= text.chars().any(|c| c.is_ascii_digit()) && text.chars().all(|c| c.is_ascii_digit() || c.is_whitespace() || "+-−,%.eE".contains(c));
+                }
+                let mut style = self.ui.style(role);
+                style.bold = row == 0;
+                widths[column] = widths[column].max(self.ui.gfx.measure(text, style).ceil() + 2. * pad + 1.);
             }
         }
         let total: f32 = widths.iter().sum();
@@ -236,14 +275,20 @@ impl<'d, B: TextBackend> Builder<'_, 'd, '_, B> {
             }
             self.item(rect, Draw::Border(self.ui.palette.border, 0.), None);
             let layout = self.cache.layout(self.ui, &cell.rich, Format { role, width: w, color: self.ui.palette.text, wrap: false }, None, self.stats);
-            self.item(rect.inset(pad, pad / 2.), Draw::Text(Leaf::Text, layout), None);
+            let mut cell_rect = rect.inset(pad, pad / 2.);
+            if numeric[column] {
+                let w = layout.layout.lines().first().map_or(0., |l| l.width);
+                cell_rect.x += (cell_rect.w - w).max(0.);
+            }
+            self.item(cell_rect, Draw::Text(Leaf::Text, layout), None);
             for item in &mut self.scene.items[first..] {
                 item.clip = Some(Rect::new(0., rect.y, self.w, h))
             }
         }
+        self.item(Rect::new(0., self.y - 1., self.w, 1.), Draw::Fill(self.ui.palette.border, 0.), None);
         if max > 0. {
-            self.bar(Rect::new(0., y, self.w, self.y - y), Some(region), true, scroll as f64, max as f64);
             self.y += self.px(6.);
+            self.bar(Rect::new(0., y, self.w, self.y - y), Some(region), true, scroll as f64, max as f64);
         }
     }
 

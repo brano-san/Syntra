@@ -10,6 +10,21 @@ fn intersect(a: Rect, b: Rect) -> Rect {
     Rect::new(x, y, (a.right().min(b.right()) - x).max(0.), (a.bottom().min(b.bottom()) - y).max(0.))
 }
 
+pub(super) struct Idle {
+    area: Rect,
+    instances: Vec<melro_gfx::render::Instance>,
+    visible: Range<u32>,
+    keep: Range<u32>,
+    dark: bool,
+    pointer: Option<(f32, f32)>,
+    y: f32,
+}
+impl Idle {
+    pub fn bytes(&self) -> usize {
+        self.instances.capacity() * size_of::<melro_gfx::render::Instance>()
+    }
+}
+
 struct Positioned {
     scene: Scene,
     index: usize,
@@ -68,8 +83,9 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
             scene: Scene::default(),
             w: self.column.w,
             y: 0.,
+            before_work: self.doc.metas().get(i + 1).is_some_and(|m| m.kind == melro_core::transcript::BlockKind::Work),
             window: y - h..y + 2. * h,
-            follow_end: view.following() && i + 1 == self.doc.len(),
+            follow_end: matches!(view.state.scroll, Scroll::Follow) && i + 1 == self.doc.len(),
             session: view.session,
         };
         b.build();
@@ -95,7 +111,7 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
 
     fn arrange(&mut self, view: &mut TranscriptView) -> Vec<Positioned> {
         let scale = self.ui.scale as f64;
-        let screen = self.area.h as f64 / scale;
+        let screen = (self.area.h - self.ui.px(26.)).max(1.) as f64 / scale;
         let (index, anchor, offset) = match view.state.scroll {
             Scroll::Reading { at, offset } => (at.block.0 as usize, Some(at), offset),
             Scroll::Follow => (self.doc.len() - 1, None, 0.),
@@ -155,13 +171,20 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
         }
         view.max = (view.heights.top(self.doc.len()) - screen).max(0.);
         let wanted = view.heights.top(index) + relative;
+        if view.pinned {
+            view.max = view.max.max(wanted);
+        }
         view.top = wanted.clamp(0., view.max);
+        let last_gap = self.doc.block(BlockId((self.doc.len() - 1) as u32)).map_or(0., |b| scene::gap(&b.body, false));
+        let tail = if view.working(self.doc, self.ctx.status).is_some() { self.ui.px(22.) } else { -self.ui.px(last_gap) };
+        let end = (view.heights.top(self.doc.len()) - view.top) * scale + tail as f64;
+        view.end_visible = next == self.doc.len() && end <= self.area.h as f64 + 0.5;
         for b in &mut list {
             b.offset += wanted - view.top
         }
         list.sort_unstable_by_key(|b| b.index);
         self.stats.keep = prev as u32..next as u32;
-        self.stats.visible = view.heights.at(view.top) as u32..(view.heights.at(view.top + (screen - 0.01).max(0.)) + 1) as u32;
+        self.stats.visible = view.heights.at(view.top) as u32..(view.heights.at(view.top + (self.area.h as f64 / scale - 0.01).max(0.)) + 1) as u32;
         list
     }
 
@@ -203,15 +226,23 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
             let mut role = Role::Text;
             let mut name = String::new();
             let mut expanded = None;
+            let mut help = None;
+            let mut selected_choice = None;
             let on = visible.w > 0. && visible.h > 0.;
+            let shape = matches!(item.draw, Draw::Fill(..) | Draw::Border(..));
             match item.draw {
                 Draw::Area => {
                     if let Some(Action::Expand(e)) = &action {
-                        name = if let Some(index) = e.operation {
-                            self.doc.block(id).and_then(|b| if let Body::Work(g) = &b.body { g.operations.get(index as usize) } else { None }).map_or_else(String::new, |r| r.operation.title.chars().take(512).collect())
+                        if let (Some(index), Some(Body::Work(group))) = (e.operation, self.doc.block(id).map(|b| &b.body)) {
+                            if let Some(record) = group.operations.get(index as usize) {
+                                let op = &record.operation;
+                                let path = op.paths.first().or_else(|| record.result.changes.first().map(|c| &c.path));
+                                help = path.map(|path| work::full(path, op.cwd.as_deref().unwrap_or(&self.ctx.root.path)));
+                                name = pick(&op.title, ui.russian).chars().take(512).collect();
+                            }
                         } else {
-                            ui.say("Show operations", "Показать операции").to_string()
-                        };
+                            name = ui.say("Show operations", "Показать операции").to_string()
+                        }
                     }
                     if on && ui.hovered(visible) {
                         ui.gfx.dl.round_rect(rect, p.text.alpha(10), ui.px(4.))
@@ -224,7 +255,7 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
                 }
                 Draw::Border(color, radius) => {
                     if on {
-                        ui.gfx.dl.outline(rect, color, radius, ui.px(1.))
+                        ui.gfx.dl.outline(rect, color, radius, 1.)
                     }
                 }
                 Draw::Toggle(open, c) => {
@@ -252,21 +283,37 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
                     role = Role::Image;
                     name = pic.alt.clone();
                     if on {
-                        let info = self.ctx.images.iter().rev().find(|j| j.key == pic.key);
-                        let error = info.and_then(|j| j.error.as_deref());
                         if ui.gfx.image(pic.key, rect) {
                             view.interact.images.remove(&pic.key);
+                            let radius = ui.px(7.).min(rect.w.min(rect.h) / 2.);
+                            let bg = if self.doc.block(id).is_some_and(|b| matches!(b.body, Body::User { .. })) { p.input } else { p.background };
+                            ui.gfx.dl.outline(rect.inset(-radius, -radius), bg, 2. * radius, radius);
                         } else {
-                            if error.is_none() && view.interact.images.insert(pic.key) {
+                            if view.interact.images.insert(pic.key) {
                                 self.out.push(Effect::DecodeImage { key: pic.key, target: self.ctx.root.target.clone(), base: self.ctx.root.path.to_string(), source: src, max_side: 2048 });
                             }
                             ui.gfx.dl.round_rect(rect, p.code, ui.px(6.));
-                            ui.label(rect.inset(ui.px(8.), 0.), error.unwrap_or(&name), TextRole::Caption, p.secondary);
+                            let size = ui.px(4.);
+                            for i in [-2., 0., 2.] {
+                                ui.gfx.dl.circle(Rect::new(rect.x + rect.w * 0.5 + (i - 0.5) * size, rect.y + (rect.h - size) * 0.5, size, size), p.track);
+                            }
                         }
                     }
                 }
+                Draw::Target(label, detail, selected) => {
+                    name = label;
+                    help = detail;
+                    selected_choice = selected;
+                    role = match action {
+                        Some(Action::Edit(..)) => Role::Edit,
+                        Some(Action::Choice(..)) => Role::ToggleButton,
+                        _ => Role::Button,
+                    };
+                    if on && action.is_some() && ui.hovered(visible) {
+                        ui.gfx.dl.round_rect(rect, p.text.alpha(15), ui.px(6.))
+                    }
+                }
                 Draw::Control(l) => {
-                    name = l.rich.text.clone();
                     if on {
                         l.layout.draw(ui.gfx, &l.rich.text, &l.spans, rect.x, rect.y, 0..l.layout.lines().len())
                     }
@@ -314,7 +361,7 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
                     }
                 }
             }
-            ui.gfx.dl.confine(first, intersect(rect, clip));
+            ui.gfx.dl.confine(first, if shape { clip } else { intersect(rect, clip) });
             if let Some(Action::Expand(e)) = &action {
                 expanded = Some(view.state.expanded.contains(e));
                 role = Role::ToggleButton;
@@ -322,13 +369,26 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
             if action.is_some() && role == Role::Text {
                 role = if matches!(action, Some(Action::Edit(..))) { Role::Edit } else { Role::Button }
             }
+            if let Some(Action::Link(path, _)) = &action {
+                help = Some(path.clone());
+            }
             if !name.is_empty() || action.is_some() {
                 let mut node = Node::new(key, Some(parent), role, name, rect);
+                if on && !self.ctx.find.is_empty() && !matches!(role, Role::Text | Role::Heading) && (!find(&node.name, self.ctx.find).is_empty() || help.as_ref().is_some_and(|s| !find(s, self.ctx.find).is_empty())) {
+                    ui.gfx.dl.outline(visible, p.amber, ui.px(4.), 1.);
+                }
+                node.help = help;
+                node.selected = selected_choice;
+                node.enabled = action.is_some() || !matches!(role, Role::Button);
                 node.expanded = expanded;
                 node.focusable = action.is_some();
                 view.interact.nodes.push(node);
             }
             if let Some(action) = action.take() {
+                if on && view.interact.keyboard.as_ref() == Some(&action) && !matches!(action, Action::Edit(..)) {
+                    ui.gfx.dl.outline(rect.inset(0.5, 0.5), p.focus, ui.px(5.), 1.);
+                    ui.gfx.dl.confine(first, clip);
+                }
                 view.interact.hits.push(Hit { rect: visible, action, id: key })
             }
         }
@@ -356,12 +416,58 @@ fn find(text: &str, query: &str) -> Vec<Range<usize>> {
 }
 
 impl TranscriptView {
+    fn working(&self, doc: &Document, status: &SessionStatus) -> Option<i64> {
+        let turn = status.turn.as_ref()?;
+        if self.state.stream.is_some() || turn.interrupting || self.interact.zoom.is_some() || status.approvals.iter().any(|a| !a.answered) {
+            return None;
+        }
+        if let Some(i) = doc.len().checked_sub(1) {
+            let last = doc.block(BlockId(i as u32))?;
+            if matches!(last.body, Body::Assistant { complete: false, .. }) {
+                return None;
+            }
+        }
+        Some(turn.started_ms)
+    }
+
+    fn progress<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, column: Rect, y: f32, start: i64) {
+        if let Some(last) = self.last_output {
+            let quiet = Duration::from_millis(650);
+            let elapsed = ui.now.saturating_duration_since(last);
+            if elapsed < quiet {
+                ui.wake_in(quiet - elapsed);
+                return;
+            }
+        }
+        let elapsed = ui.now_ms.saturating_sub(start).max(0) as u64;
+        let seconds = elapsed / 1000;
+        let title = ui.say("Working", "Работаю");
+        let valid_time = seconds < 365 * 24 * 3600 && ui.now_ms >= start;
+        let text = if valid_time { format!("{title} · {seconds}{}", ui.say("s", " с")) } else { title.to_owned() };
+        let size = ui.px(6.);
+        let rect = Rect::new(column.x, y, column.w, ui.px(22.));
+        let dot = Rect::new(column.x, y + (rect.h - size) / 2., size, size);
+        let color = ui.palette.secondary;
+        let first = ui.gfx.dl.instances.len();
+        let opacity = if ui.animate && seconds % 2 == 1 { 155 } else { 255 };
+        ui.gfx.dl.circle(dot, color.alpha(opacity));
+        ui.label(Rect::new(column.x + ui.px(12.), y, column.w - ui.px(12.), rect.h), &text, TextRole::Control, color);
+        ui.gfx.dl.confine(first, column);
+        self.interact.nodes.push(Node::new(cache::hash((self.id, "working")), None, Role::Status, text, rect));
+        if valid_time {
+            ui.wake_in(Duration::from_millis(1000 - elapsed % 1000));
+        }
+    }
+
     pub fn frame<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, area: Rect, doc: &mut Document, context: &DocContext, out: &mut Vec<Effect>) -> FrameStats {
         if let Some(e) = self.queued.take() {
             out.push(e)
         }
+        let idle = self.idle.take();
+        self.root = context.root.path.clone();
+        copy::RUSSIAN.store(ui.russian, Ordering::Relaxed);
         self.count = doc.len();
-        if doc.is_empty() || area.h <= 0. || area.w <= 0. {
+        if area.h <= 0. || area.w <= 0. {
             self.release_layout();
             return FrameStats::default();
         }
@@ -370,8 +476,31 @@ impl TranscriptView {
         let w = (area.w - 2. * pad).max(1.).min(ui.px(760.));
         let column = Rect::new((area.x + (area.w - w) / 2.).round(), area.y, w, area.h);
         let metrics = [w, ui.scale, ui.text_scale];
-        if self.metrics != metrics || self.heights.len() > doc.len() {
+        let working = self.working(doc, context.status);
+        if doc.is_empty() {
+            self.release_layout();
+            self.jump_to_latest();
+            if let Some(start) = working {
+                self.progress(ui, column, area.y + ui.px(8.), start);
+            }
+            return FrameStats::default();
+        }
+        if let (Some(saved), Some(start)) = (idle, working) {
+            if saved.area == area && saved.dark == ui.palette.dark && self.russian == ui.russian && self.metrics == metrics && saved.pointer == ui.pointer && !ui.gfx.atlas_reset && context.find.is_empty() && context.status.approvals.is_empty() {
+                ui.gfx.dl.instances.extend_from_slice(&saved.instances);
+                if self.interact.nodes.last().is_some_and(|n| n.role == Role::Status) {
+                    self.interact.nodes.pop();
+                }
+                self.progress(ui, column, saved.y, start);
+                let stats = FrameStats { visible: saved.visible.clone(), keep: saved.keep.clone(), cursor: ui.pointer.map_or(CursorIcon::Default, |(x, y)| self.interact.cursor(x, y)), ..FrameStats::default() };
+                self.idle = Some(saved);
+                return stats;
+            }
+        }
+        if self.metrics != metrics || self.russian != ui.russian || self.heights.len() > doc.len() {
             self.metrics = metrics;
+            self.russian = ui.russian;
+            self.pinned = false;
             self.heights = heights::Heights::build(doc.metas(), w / ui.scale, ui.text_scale);
             cache::release(self.id);
         } else {
@@ -397,6 +526,7 @@ impl TranscriptView {
         self.interact.images.retain(|key| self.interact.hits.iter().any(|h| matches!(&h.action,Action::Picture(pic) if pic.key==*key)));
         self.interact.loading.retain(|(b, l, from, rev)| stats.keep.contains(&b.0) && context.page(*b, *l, *rev, *from).is_none());
         self.interact.pages.retain(|(b, _), _| stats.keep.contains(&b.0));
+        self.interact.diffs.retain(|(b, ..)| stats.keep.contains(&b.0));
         self.interact.more.retain(|(b, _)| stats.keep.contains(&b.0));
         for (&(block, leaf), &from) in &self.interact.pages {
             if let Some(b) = doc.block(block) {
@@ -405,7 +535,7 @@ impl TranscriptView {
                 }
             }
         }
-        if matches!(self.state.scroll,Scroll::Reading{at,offset} if at.byte==0 && offset>0.) && !stats.pending {
+        if !self.end_visible && !self.pinned && matches!(self.state.scroll,Scroll::Reading{at,offset} if at.byte==0 && offset>0.) && !stats.pending {
             self.scroll_to(self.top, area, false)
         }
         doc.touch(stats.keep.clone());
@@ -419,6 +549,29 @@ impl TranscriptView {
             ui.gfx.dl.round_rect(thumb, if ui.hovered(thumb) { ui.palette.secondary } else { ui.palette.track }, ui.px(3.));
             self.interact.bars.push(Bar { area, thumb, region: None, horizontal: false, max: self.max, position: self.top });
         }
+        if self.interact.zoom.is_none() {
+            if let Some((x, y)) = ui.pointer {
+                let hovered = self.interact.hits.iter().rev().find(|h| h.rect.contains(x, y));
+                let tip = hovered.and_then(|h| match &h.action {
+                    Action::Link(path, _) => Some(path.as_str()),
+                    Action::Expand(Expanded { operation: Some(_), .. }) => self.interact.nodes.iter().find(|n| n.id == h.id)?.help.as_deref(),
+                    _ => None,
+                });
+                if let Some(path) = tip {
+                    let pad = ui.px(7.);
+                    let role = TextRole::Caption;
+                    let width = (ui.measure(path, role).ceil() + pad * 2. + 1.).min(column.w);
+                    let spans = [melro_gfx::paragraph::Span::new(0..path.len(), ui.style(role), ui.palette.text)];
+                    let mut text = crate::doc::Paragraph::new(path, &spans, (width - 2. * pad).max(1.), ui.line_height(role), 4. * pad, true);
+                    text.layout(ui.gfx);
+                    let height = text.height() + pad;
+                    let y = if y + height + pad > area.bottom() { (y - height - pad).max(area.y) } else { y + pad };
+                    let tooltip = Rect::new(x.min(column.right() - width).max(column.x), y, width, height);
+                    ui.gfx.dl.round_rect(tooltip, ui.palette.pressed, ui.px(5.));
+                    text.draw(ui.gfx, tooltip.x + pad, tooltip.y + pad / 2., 0..text.lines().len(), area);
+                }
+            }
+        }
         self.overlay(ui, area, context);
         if stats.pending {
             ui.wake_in(Duration::ZERO)
@@ -427,6 +580,26 @@ impl TranscriptView {
             stats.cursor = self.interact.cursor(x, y)
         }
         ui.gfx.dl.confine(first, area);
+        if let Some(start) = working {
+            let y = area.y + ((self.heights.top(doc.len()) - self.top) * ui.scale as f64) as f32;
+            if y >= area.y && y < area.bottom() {
+                let instances = &ui.gfx.dl.instances[first..];
+                if !stats.pending
+                    && self.motion == 0.
+                    && self.interact.drag.is_none()
+                    && self.interact.missing.is_empty()
+                    && self.interact.loading.is_empty()
+                    && self.interact.images.is_empty()
+                    && context.status.approvals.is_empty()
+                    && context.find.is_empty()
+                    && instances.len() <= 8192
+                    && !instances.iter().any(|i| i.texture_id().is_some())
+                {
+                    self.idle = Some(Idle { area, instances: instances.to_vec(), visible: stats.visible.clone(), keep: stats.keep.clone(), dark: ui.palette.dark, pointer: ui.pointer, y });
+                }
+                self.progress(ui, column, y, start);
+            }
+        }
         stats
     }
 }

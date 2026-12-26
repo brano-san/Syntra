@@ -130,7 +130,7 @@ pub(crate) struct Part {
 }
 
 impl Part {
-    pub fn marker_display(&self) -> Option<Rich> {
+    pub fn marker_display(&self) -> Option<(Rich, Rich)> {
         if self.depth == 0 {
             return None;
         }
@@ -140,12 +140,17 @@ impl Part {
             ("□", 5)
         } else if self.rich.text.starts_with("- ") {
             ("•", 1)
+        } else if let Some((number, _)) = self.rich.text.split_once(". ").filter(|(s, _)| s.parse::<u64>().is_ok()) {
+            (&self.rich.text[..number.len() + 1], number.len() + 1)
         } else {
             return None;
         };
         let mut rich = Rich::default();
         let marker = self.rich.source(0, false)..self.rich.source(len, true);
         rich.push(prefix, marker, &Style { tone: Some(if prefix == "✓" { syntax::Tone::Added } else { syntax::Tone::Comment }), ..Style::default() });
+        let symbol = rich;
+        let mut rich = Rich::default();
+        let len = len + 1;
         for r in &self.rich.runs {
             if r.shown.end <= len {
                 continue;
@@ -153,7 +158,7 @@ impl Part {
             let start = len.max(r.shown.start);
             rich.push(&self.rich.text[start..r.shown.end], self.rich.source(start, false)..r.source.end, &r.style);
         }
-        Some(rich)
+        Some((symbol, rich))
     }
 }
 
@@ -382,6 +387,11 @@ impl Builder {
         if self.part.rich.text.is_empty() && matches!(self.part.kind, Kind::Prose | Kind::Heading(_)) {
             self.part = Part::default();
             return;
+        }
+        if matches!(self.part.kind, Kind::Cell { row: 0, .. }) {
+            for run in &mut self.part.rich.runs {
+                run.style.strong = true
+            }
         }
         self.part.quote = self.quotes.min(6) as u8;
         self.part.depth = self.lists.len().min(6) as u8;

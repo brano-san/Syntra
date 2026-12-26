@@ -12,13 +12,13 @@ fn every_split() {
         "# Title\n\nHi *мир* and **bold** ~~bad~~ [name][x].\n\n- [x] yep\n  - nested\n  - list\n\n> https://example.com and src/lib.rs:3:7\n\n| key | value |\n| --- | --- |\n| foo | `bar` |\n\n~~~rust\nlet x = 1;\n~~~\n\n![img](a.png)\n\n---\n\n[x]: https://example.com\n",
         "alpha\n\n```py\nprint(12)\n```\n\n**tail**\n\n[r]: ./ok\n\n[ref][r]",
         "before\n\n1. one\n\n2. two\n   > hi\n\n> quote\n> *end*\n\n# last\n\n```\nunclosed",
-    ]{
-        let full=Markdown::parse(src);
-        for (i,_) in src.char_indices(){
-            let mut md=Markdown::parse(&src[..i]);
+    ] {
+        let full = Markdown::parse(src);
+        for (i, _) in src.char_indices() {
+            let mut md = Markdown::parse(&src[..i]);
             md.append(src);
-            assert_eq!(md.parts,full.parts,"split {i}");
-            assert_eq!(visible(&md,src),visible(&full,src));
+            assert_eq!(md.parts, full.parts, "split {i}");
+            assert_eq!(visible(&md, src), visible(&full, src));
         }
     }
 }
