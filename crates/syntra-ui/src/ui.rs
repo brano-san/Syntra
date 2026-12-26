@@ -30,27 +30,27 @@ pub enum TextRole {
 impl TextRole {
     pub fn size(self) -> f32 {
         match self {
-            Self::Prose | Self::Strong => 14.5,
+            Self::Prose | Self::Strong => 15.0,
             Self::Heading(1) => 19.0,
             Self::Heading(2) => 17.0,
             Self::Heading(_) => 15.5,
-            Self::Control => 12.5,
-            Self::Caption => 11.5,
+            Self::Control => 13.5,
+            Self::Caption => 12.5,
             Self::Code => 13.0,
-            Self::Greeting => 26.0,
+            Self::Greeting => 30.0,
         }
     }
 
     pub fn line(self) -> f32 {
         match self {
-            Self::Prose | Self::Strong => 22.0,
+            Self::Prose | Self::Strong => 23.0,
             Self::Heading(1) => 27.0,
             Self::Heading(2) => 25.0,
             Self::Heading(_) => 23.0,
-            Self::Control => 18.0,
-            Self::Caption => 16.0,
+            Self::Control => 20.0,
+            Self::Caption => 18.0,
             Self::Code => 19.0,
-            Self::Greeting => 36.0,
+            Self::Greeting => 42.0,
         }
     }
 }
@@ -62,6 +62,8 @@ impl<B: TextBackend> Ui<'_, B> {
 
     pub fn style(&self, role: TextRole) -> FontStyle {
         let family = match role {
+            TextRole::Prose | TextRole::Strong if self.palette.reading_font == 1 => FontFamily::Serif,
+            TextRole::Prose | TextRole::Strong if self.palette.reading_font == 2 => FontFamily::Mono,
             TextRole::Code => FontFamily::Mono,
             TextRole::Greeting => FontFamily::Serif,
             _ => FontFamily::Ui,
@@ -70,7 +72,8 @@ impl<B: TextBackend> Ui<'_, B> {
     }
 
     pub fn line_height(&self, role: TextRole) -> f32 {
-        self.px(role.line() * self.text_scale)
+        let extra = if matches!(role, TextRole::Prose | TextRole::Strong) { self.palette.line_height.min(3) as f32 } else { 0. };
+        self.px((role.line() + extra) * self.text_scale)
     }
 
     pub fn label(&mut self, area: Rect, text: &str, role: TextRole, color: Color) -> f32 {
