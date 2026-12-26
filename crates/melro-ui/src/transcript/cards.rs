@@ -1,4 +1,5 @@
 use super::*;
+use crate::strings::Lang;
 use melro_core::command::{Answers, AgentCommand, CommandEnvelope};
 use melro_core::transcript::Delivery;
 use melro_gfx::input::Key;
@@ -141,43 +142,6 @@ fn ready(status: &SessionStatus, request: &ApprovalRequest, block: BlockId) -> b
 pub(super) fn restates(proposal: &str, steps: &[PlanStep]) -> bool {
     let lines = proposal.lines().map(|line| line.trim().trim_start_matches(|c: char| c.is_ascii_digit()).trim_start_matches(['.', ')', '-', '*', ' ']).trim_end()).filter(|line| !line.is_empty());
     !steps.is_empty() && lines.eq(steps.iter().map(|step| step.text.trim()))
-}
-
-fn lifetime(destination: &str) -> Option<&'static str> {
-    Some(match destination {
-        "session" => phrase!("in this chat", "в этом чате"),
-        "localSettings" => phrase!("always in this project", "всегда в этом проекте"),
-        "projectSettings" => phrase!("always in this project, for everyone", "всегда в этом проекте, для всех"),
-        "userSettings" => phrase!("always, in every project", "всегда, во всех проектах"),
-        _ => return None,
-    })
-}
-
-pub(super) fn option_name(option: &ApprovalOption, ru: bool) -> String {
-    let say = |text: &str| pick(text, ru).into_owned();
-    let detail = option.detail.as_deref();
-    let scoped = detail.and_then(|d| d.strip_suffix(')')).and_then(|d| d.rsplit_once(" (")).and_then(|(what, place)| Some((what, lifetime(place)?)));
-    let name = match (&option.kind, scoped) {
-        (ApprovalChoice::AllowMode { mode, destination }, _) => {
-            let place = lifetime(destination).unwrap_or(destination);
-            return match mode.as_str() {
-                "acceptEdits" => format!("{} {}", say(phrase!("Allow edits without asking", "Разрешать правки без вопросов")), say(place)),
-                other => format!("{} {other} {}", say(phrase!("Allow mode", "Разрешить режим")), say(place)),
-            };
-        }
-        (ApprovalChoice::AllowSession | ApprovalChoice::AllowRule { .. }, Some((what, place))) => return format!("{} {} {}", say(phrase!("Allow", "Разрешить")), say(what), say(place)),
-        (ApprovalChoice::AllowOnce, _) => say(phrase!("Allow once", "Разрешить")),
-        (ApprovalChoice::AllowSession, _) => say(phrase!("Allow in this chat", "Разрешить в этом чате")),
-        (ApprovalChoice::AllowRule { rule }, _) => format!("{} {}", say(phrase!("Allow rule", "Разрешить правило")), say(rule)),
-        (ApprovalChoice::Grant { access, whole_session }, _) => format!("{} · {}", say(access), say(if *whole_session { phrase!("For this chat", "Для этого чата") } else { phrase!("Once", "Один раз") })),
-        (ApprovalChoice::Deny, _) => say(phrase!("Deny", "Отклонить")),
-        (ApprovalChoice::DenyAndStop, _) => say(phrase!("Deny and stop", "Отклонить и остановить")),
-        (ApprovalChoice::Answer, _) => say(phrase!("Answer", "Ответить")),
-    };
-    match detail {
-        Some(detail) => format!("{name} · {}", say(detail)),
-        None => name,
-    }
 }
 
 fn encoded_ratio(image: &ImageSource) -> Option<f32> {
@@ -525,7 +489,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
             let quiet = matches!(opt.kind, ApprovalChoice::Deny | ApprovalChoice::DenyAndStop);
             let primary = first && !quiet && valid;
             first &= quiet;
-            let name = option_name(opt, self.ui.russian);
+            let name = Lang(self.ui.russian).option(opt);
             let role = TextRole::Control;
             let hint = match opt.kind {
                 ApprovalChoice::Answer if shortcuts => "   Alt+A",

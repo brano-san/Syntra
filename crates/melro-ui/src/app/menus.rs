@@ -300,12 +300,7 @@ impl App {
                     if !matches!(a.request.subject, ApprovalSubject::Questions(_) | ApprovalSubject::Edit { .. }) {
                         for option in &a.request.options {
                             if option.kind != ApprovalChoice::Answer {
-                                let mut title = l.option(&option.kind);
-                                if let Some(d) = &option.detail {
-                                    title.push_str(" · ");
-                                    title.push_str(d)
-                                }
-                                rows.push(Item::new(title, A::Answer(id, approval, option.id.clone())))
+                                rows.push(Item::new(l.option(option), A::Answer(id, approval, option.id.clone())))
                             }
                         }
                     }

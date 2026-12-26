@@ -630,7 +630,7 @@ fn options_wrap_preserve_order_and_decisions_reopen() {
     req.options.insert(1, ApprovalOption { id: "session".into(), kind: ApprovalChoice::AllowSession, detail: None });
     req.options.insert(2, ApprovalOption { id: "rule".into(), kind: ApprovalChoice::AllowRule { rule: "git --version".into() }, detail: None });
     let mut t = interactive(req.clone());
-    t.area.w = 300.;
+    t.area.w = 320.;
     t.frame();
     let actions = t.view.interact.hits.iter().filter_map(|h| if let Action::Reply(_, _, i) = h.action { Some((i, h.rect)) } else { None }).collect::<Vec<_>>();
     assert_eq!(actions.iter().map(|(i, _)| *i).collect::<Vec<_>>(), [0, 1, 2, 3]);
@@ -855,7 +855,7 @@ fn edit_card_includes_move_and_diff() {
 
 #[test]
 fn approval_buttons_say_what_is_allowed_and_for_how_long() {
-    let name = |kind, detail: &str, ru| cards::option_name(&ApprovalOption { id: "x".into(), kind, detail: (!detail.is_empty()).then(|| detail.into()) }, ru);
+    let name = |kind, detail: &str, ru| crate::strings::Lang(ru).option(&ApprovalOption { id: "x".into(), kind, detail: (!detail.is_empty()).then(|| detail.into()) });
     let mode = |mode: &str, to: &str| ApprovalChoice::AllowMode { mode: mode.into(), destination: to.into() };
     assert_eq!(name(mode("acceptEdits", "session"), "acceptEdits (session)", false), "Allow edits without asking in this chat");
     assert_eq!(name(mode("plan", "userSettings"), "", true), "Разрешить режим plan всегда, во всех проектах");

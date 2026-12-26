@@ -139,7 +139,7 @@ pub(super) fn localized(blocks: &[Arc<Block>], from: TextPosition, to: TextPosit
                 if resolution.is_none() {
                     for opt in &request.options {
                         s.push('\n');
-                        s.push_str(&super::cards::option_name(opt, ru));
+                        s.push_str(&crate::strings::Lang(ru).option(opt));
                     }
                 }
                 plain(out, &s)

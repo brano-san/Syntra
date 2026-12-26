@@ -994,7 +994,7 @@ impl App {
                 ApprovalSubject::Command { command, kind: CommandRequest::Run, extra, cwd: None } if extra.is_empty() && !command.contains(['\n', '\r']) => Some(l.pick(command)),
                 _ => None,
             };
-            let option_width = choices.iter().map(|o| ui.measure(&l.option(&o.kind), Style::Control) + 24. * k).sum::<f32>();
+            let option_width = choices.iter().map(|o| ui.measure(&l.option(o), Style::Control) + 24. * k).sum::<f32>();
             if let Some(command) = summary.filter(|command| {
                 a.worker.is_none()
                     && a.request.reason.is_none()
@@ -1005,7 +1005,7 @@ impl App {
                 ui.label(Rect::new(rest.x, rest.y, rest.w - option_width, rest.h), &command, Style::Code, p.text);
                 let mut left = rest.right() - option_width;
                 for o in choices {
-                    let label = l.option(&o.kind);
+                    let label = l.option(o);
                     let width = ui.measure(&label, Style::Control) + 24. * k;
                     self.surface.button(ui, Rect::new(left, row.y, width, row.h), Action::Answer(id, a.request.id, o.id.clone()), &format!("{label} · {command}"), &label);
                     left += width

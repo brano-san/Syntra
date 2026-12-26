@@ -1,4 +1,5 @@
-use melro_core::event::{ApprovalChoice, WorkerKind};
+use melro_core::event::{ApprovalChoice, ApprovalOption, WorkerKind};
+use melro_core::phrase;
 use melro_core::command::PermissionMode;
 use melro_core::target::Target;
 #[derive(Clone, Copy, Default)]
@@ -116,13 +117,6 @@ Running:"Running","В работе";
 Unread:"Unread","Не прочитано";
 Attention:"Needs a decision","Нужно решение";
 Review:"Review request","Проверить запрос";
-Allow:"Allow once","Разрешить";
-Session:"Allow for session","Разрешить в сессии";
-Rule:"Allow rule","Разрешить правило";
-Mode:"Allow mode","Разрешить режим";
-Answer:"Answer","Ответить";
-Deny:"Deny","Отклонить";
-DenyStop:"Deny and stop","Отклонить и остановить";
 Latest:"Jump to latest","К последнему";
 Workers:"Workers","Работники";
 Background:"Background tasks","Фоновые задачи";
@@ -168,7 +162,6 @@ Providers:"Providers","Провайдеры";
 On:"On","Вкл";
 Off:"Off","Выкл";
 Motion:"Reduce motion","Уменьшить движение";
-Diagnostics:"Target diagnostics","Диагностика среды";
 Connect:"Connect","Подключить";
 Reconnect:"Reconnect","Переподключиться";
 Ready:"Ready","Готово";
@@ -216,15 +209,6 @@ Reload:"Load history again","Загрузить историю снова";
 Recover:"Return message to draft","Вернуть сообщение в черновик";
 Waiting:"Waiting for delivery","Ожидание доставки";
 UnsupportedStop:"This provider cannot interrupt the current turn","Провайдер не поддерживает остановку этого хода";
-Retry:"Send again","Отправить снова";
-Queued:"Queued","В очереди";
-Sent:"Sent","Отправлено";
-Accepted:"Accepted","Принято";
-Rejected:"Rejected","Отклонено";
-Unconfirmed:"Unconfirmed","Не подтверждено";
-Work:"Actions","Действия";
-Image:"Image","Изображение";
-Boundary:"History boundary","Граница истории";
 }
 use Label::*;
 impl Lang {
@@ -264,22 +248,40 @@ impl Lang {
             PermissionMode::Plan => Plan,
         })
     }
-    pub fn option(self, o: &ApprovalChoice) -> String {
-        use ApprovalChoice as A;
-        let label = match o {
-            A::AllowRule { rule } => format!("{} · {rule}", self.t(Rule)),
-            A::AllowMode { mode, destination } => format!("{} · {mode} · {destination}", self.t(Mode)),
-            A::Grant { access, whole_session } => format!("{} · {access}", self.t(if *whole_session { Session } else { Allow })),
-            _ => self
-                .t(match o {
-                    A::AllowOnce => Allow,
-                    A::AllowSession => Session,
-                    A::Deny => Deny,
-                    A::DenyAndStop => DenyStop,
-                    _ => Answer,
-                })
-                .to_owned(),
+    pub fn option(self, option: &ApprovalOption) -> String {
+        let say = |text: &str| self.pick(text).into_owned();
+        let detail = option.detail.as_deref();
+        let scoped = detail.and_then(|d| d.strip_suffix(')')).and_then(|d| d.rsplit_once(" (")).and_then(|(what, place)| Some((what, lifetime(place)?)));
+        let name = match (&option.kind, scoped) {
+            (ApprovalChoice::AllowMode { mode, destination }, _) => {
+                let place = lifetime(destination).unwrap_or(destination);
+                return match mode.as_str() {
+                    "acceptEdits" => format!("{} {}", say(phrase!("Allow edits without asking", "Разрешать правки без вопросов")), say(place)),
+                    other => format!("{} {other} {}", say(phrase!("Allow mode", "Разрешить режим")), say(place)),
+                };
+            }
+            (ApprovalChoice::AllowSession | ApprovalChoice::AllowRule { .. }, Some((what, place))) => return format!("{} {} {}", say(phrase!("Allow", "Разрешить")), say(what), say(place)),
+            (ApprovalChoice::AllowOnce, _) => say(phrase!("Allow once", "Разрешить")),
+            (ApprovalChoice::AllowSession, _) => say(phrase!("Allow in this chat", "Разрешить в этом чате")),
+            (ApprovalChoice::AllowRule { rule }, _) => format!("{} {}", say(phrase!("Allow rule", "Разрешить правило")), say(rule)),
+            (ApprovalChoice::Grant { access, whole_session }, _) => format!("{} · {}", say(access), say(if *whole_session { phrase!("For this chat", "Для этого чата") } else { phrase!("Once", "Один раз") })),
+            (ApprovalChoice::Deny, _) => say(phrase!("Deny", "Отклонить")),
+            (ApprovalChoice::DenyAndStop, _) => say(phrase!("Deny and stop", "Отклонить и остановить")),
+            (ApprovalChoice::Answer, _) => say(phrase!("Answer", "Ответить")),
         };
-        self.pick(&label).into_owned()
+        match detail {
+            Some(detail) => format!("{name} · {}", say(detail)),
+            None => name,
+        }
     }
+}
+
+fn lifetime(destination: &str) -> Option<&'static str> {
+    Some(match destination {
+        "session" => phrase!("in this chat", "в этом чате"),
+        "localSettings" => phrase!("always in this project", "всегда в этом проекте"),
+        "projectSettings" => phrase!("always in this project, for everyone", "всегда в этом проекте, для всех"),
+        "userSettings" => phrase!("always, in every project", "всегда, во всех проектах"),
+        _ => return None,
+    })
 }
