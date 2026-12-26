@@ -167,7 +167,9 @@ fn strip_midpoints_scroll_and_clamped_edges() {
         s.body.w = width;
         let g = StripGeometry { strips: &[s], ..Default::default() };
         assert_eq!(g.hit_test(point(threshold, 200.0)), Some(Destination::Edge { pane, side: Side::Left }));
-        assert_eq!(g.hit_test(point(threshold + 1.0, 200.0)), None);
+        assert_eq!(g.hit_test(point(threshold + 1.0, 200.0)), Some(Destination::Strip { pane, index: 2 }));
+        let own = StripGeometry { home: Some(pane), ..g };
+        assert_eq!(own.hit_test(point(threshold + 1.0, 200.0)), None);
     }
 }
 
@@ -177,7 +179,7 @@ fn new_drag_places_once_on_all_pane_and_root_sides() {
         for root in [false, true] {
             let (mut l, pane, _) = one();
             let targets = [(side, area(400.0, 430.0))];
-            let g = StripGeometry { strips: &[strip(pane, &[])], root_targets: if root { &targets } else { &[] } };
+            let g = StripGeometry { strips: &[strip(pane, &[])], root_targets: if root { &targets } else { &[] }, home: None };
             let mut drag = TabDrag::new(Source::New);
             drag.press(Point::default());
             assert!(drag.moved(point, 5.0));
@@ -210,7 +212,7 @@ fn cancel_invalid_drop_and_own_edge_are_byte_identical() {
             if cancel {
                 drag.cancel();
             } else {
-                assert!(drag.target(point(200.0, 200.0), &g).is_none());
+                assert!(drag.target(point(450.0, 200.0), &g).is_none());
             }
             assert!(drag.drop().is_none());
         }

@@ -24,6 +24,7 @@ pub struct Strip<'a> {
 pub struct StripGeometry<'a> {
     pub strips: &'a [Strip<'a>],
     pub root_targets: &'a [(Side, Area)],
+    pub home: Option<PaneId>,
 }
 
 impl StripGeometry<'_> {
@@ -44,7 +45,9 @@ impl StripGeometry<'_> {
                 let horizontal = (w * 0.22).clamp(40.0, 160.0);
                 let vertical = (h * 0.22).clamp(40.0, 160.0);
                 let zones = [(Side::Left, (point.x - x) / horizontal), (Side::Right, (x + w - point.x) / horizontal), (Side::Top, (point.y - y) / vertical), (Side::Bottom, (y + h - point.y) / vertical)];
-                return zones.into_iter().filter(|(_, distance)| *distance <= 1.0).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(side, _)| Destination::Edge { pane, side });
+                let edge = zones.into_iter().filter(|(_, distance)| *distance <= 1.0).min_by(|a, b| a.1.total_cmp(&b.1));
+                let join = (self.home != Some(pane)).then_some(Destination::Strip { pane, index: strip.tabs.len() });
+                return edge.map(|(side, _)| Destination::Edge { pane, side }).or(join);
             }
         }
         None

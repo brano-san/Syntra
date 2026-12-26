@@ -444,6 +444,11 @@ impl App {
             match d.dest {
                 Some(Destination::Strip { pane, index }) => {
                     if let Some(rail) = self.rails.get_mut(&pane) {
+                        if rail.body.contains(Point { x, y }) {
+                            let body = rect(rail.body);
+                            ui.gfx.dl.rect(body, p.drop);
+                            ui.gfx.dl.outline(body, p.accent, 0., k)
+                        }
                         let pos = rail.tabs.get(index).map(|a| a.x).or_else(|| rail.tabs.last().map(|a| a.x + a.w)).unwrap_or(rail.strip.x);
                         ui.gfx.dl.rect(Rect::new(pos, rail.strip.y, 2. * k, rail.strip.h), p.accent);
                         let before = rail.offset;
@@ -477,7 +482,9 @@ impl App {
                 _ => {}
             }
         }
-        let ghost = Rect::new(x + 10. * k, y + 12. * k, 160. * k, 30. * k);
+        let right = self.space.x + self.space.w - 164. * k;
+        let bottom = self.space.y + self.space.h - 34. * k;
+        let ghost = Rect::new((x + 10. * k).min(right), (y + 12. * k).min(bottom), 160. * k, 30. * k);
         ui.gfx.dl.round_rect(ghost, p.pressed.alpha(220), 6. * k);
         center(ui, ghost.inset(8. * k, 0.), &title, Style::Control, p.text)
     }

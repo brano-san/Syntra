@@ -172,6 +172,10 @@ impl Layout {
         }
     }
 
+    pub fn home(&self, id: TabId) -> Option<PaneId> {
+        self.locate(id).ok().map(|(pane, _)| pane)
+    }
+
     fn locate(&self, id: TabId) -> Result<(PaneId, usize), LayoutError> {
         self.root.find_map(&|p| p.tabs.iter().position(|t| t.id == id).map(|i| (p.id, i))).ok_or(LayoutError::UnknownTab(id))
     }

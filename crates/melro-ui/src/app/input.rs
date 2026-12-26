@@ -453,7 +453,8 @@ impl App {
     pub(super) fn drag_target(&mut self, p: Point) -> f32 {
         let Some(Capture::Drag(d)) = &mut self.capture else { return 0. };
         let strips: Vec<_> = self.rails.iter().map(|(&pane, r)| Strip { pane, area: r.strip, body: r.body, tabs: &r.tabs }).collect();
-        let geometry = StripGeometry { strips: &strips, root_targets: &[] };
+        let home = if let Action::Tab(t) = d.origin { self.layout.home(t) } else { None };
+        let geometry = StripGeometry { strips: &strips, root_targets: &[], home };
         d.dest = d.tab.target(p, &geometry);
         geometry.auto_scroll_velocity(p)
     }
@@ -516,7 +517,8 @@ impl App {
                 let old = self.active();
                 if d.moving {
                     let strips: Vec<_> = self.rails.iter().map(|(&pane, r)| Strip { pane, area: r.strip, body: r.body, tabs: &r.tabs }).collect();
-                    d.tab.target(Point { x, y }, &StripGeometry { strips: &strips, root_targets: &[] });
+                    let home = if let Action::Tab(t) = d.origin { self.layout.home(t) } else { None };
+                    d.tab.target(Point { x, y }, &StripGeometry { strips: &strips, root_targets: &[], home });
                     if !self.on_side(x, y) {
                         if let Some(action) = d.tab.drop() {
                             if self.layout.apply_drop(action).is_ok() {

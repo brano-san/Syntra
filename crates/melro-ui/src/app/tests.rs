@@ -259,6 +259,30 @@ fn new_drag_has_no_extra_click_and_cancels() {
     assert!(a.layout.focus_history().iter().all(|p| a.layout.pane(*p).unwrap().tabs.len() == 1))
 }
 #[test]
+fn a_drop_in_the_middle_of_a_pane_joins_its_tabs() {
+    let mut a = App::new(false);
+    let mut c = Window::default();
+    frame(&mut a, 1280.);
+    let left = a.layout.focused();
+    drag(&mut a, &mut c, Action::New(left), 1270., 400., None);
+    frame(&mut a, 1280.);
+    let right = a.layout.focused();
+    let middle = |a: &App, pane| {
+        let body = a.rails[&pane].body;
+        (body.x + body.w / 2., body.y + body.h / 2.)
+    };
+    let tab = a.active().unwrap();
+    let (x, y) = middle(&a, right);
+    drag(&mut a, &mut c, Action::Tab(tab), x, y, None);
+    assert_eq!(a.layout.home(tab), Some(right));
+    let (x, y) = middle(&a, left);
+    drag(&mut a, &mut c, Action::Tab(tab), x, y, None);
+    assert_eq!(a.layout.home(tab), Some(left));
+    assert_eq!(a.layout.pane(left).unwrap().tabs.len(), 2);
+    assert_eq!(a.layout.focus_history().len(), 1);
+    assert_eq!(a.active(), Some(tab));
+}
+#[test]
 fn moving_live_tab_preserves_address_and_turn() {
     let mut a = scene(2);
     let mut c = Window::default();
