@@ -3,6 +3,7 @@ use super::*;
 mod queue;
 mod login;
 mod redesign;
+mod motion;
 mod composer_controls;
 use syntra_core::session::{SessionState, Resume};
 use syntra_gfx::testing::TestText;
@@ -365,25 +366,23 @@ fn shortcuts() {
 fn quotas_by_width_and_focus_colors() {
     let mut a = scene(2);
     let mut cx = Window::default();
-    for (width, count) in [(320., 1), (440., 2), (560., 2)] {
-        let mut gfx = Gfx::new(TestText, 512);
-        let mut ui = Ui { gfx: &mut gfx, palette: DARK, scale: 1., text_scale: 1., now: Instant::now(), now_ms: now_ms(), pointer: None, russian: false, animate: false, next_frame: None };
-        let mut surface = Surface::default();
-        quota::strip(&mut ui, &mut surface, &a.quota, &a.settings, &Target::Local, 0, Rect::new(0., 0., width, 22.));
-        assert_eq!(surface.tree.nodes.len(), 2);
-        for n in &surface.tree.nodes {
-            assert_eq!(n.value.as_ref().unwrap().matches("used").count(), count)
-        }
-    }
     for width in [960., 1280., 1920.] {
         let g = frame(&mut a, width);
-        assert_eq!(a.surface.actions.iter().filter(|v| v.1 == Action::Open(Panel::Quota)).count(), 4);
+        assert_eq!(a.surface.actions.iter().filter(|v| v.1 == Action::Open(Panel::Quota)).count(), 1);
+        let target = |a: &App| a.chats[&a.current().unwrap()].meta.root.target.clone();
+        let before_target = target(&a);
+        let summary = |a: &App| a.surface.tree.nodes.iter().find(|n| n.name == a.lang().t(L::Quota)).unwrap().value.clone().unwrap();
+        assert!(summary(&a).contains(&a.lang().target(&before_target)));
         let colors = |g: &Gfx<TestText>| g.dl.instances.iter().filter(|i| i.kind == 1 && i.rect[1] > 36. && i.rect[1] < 580. && i.rect[0] > 285.).map(|i| (i.rect, i.color)).collect::<Vec<_>>();
         let before = colors(&g);
         assert!(!before.is_empty());
         key(&mut a, &mut cx, Key::Right, Mods { alt: true, ..Mods::CTRL });
         let after = colors(&frame(&mut a, width));
         assert_eq!(before, after);
+        assert_ne!(before_target, target(&a));
+        assert!(summary(&a).contains(&a.lang().target(&target(&a))));
+        assert!(!summary(&a).contains(&a.lang().target(&before_target)));
+        assert!(matches!(&a.quotas()[0].action, Action::Refresh(_, t) if t == &target(&a)));
         key(&mut a, &mut cx, Key::Left, Mods { alt: true, ..Mods::CTRL });
     }
 }
@@ -791,25 +790,37 @@ fn quota_groups_shrink_without_losing_provider_or_percentage() {
     assert_eq!(quota::duration(Lang(true), 1440), "1д");
     let mut a = scene(3);
     a.settings.theme = ThemeChoice::Light;
-    for (w, h) in [(1366., 768.), (1920., 1080.)] {
+    for (w, h) in [(640., 480.), (1366., 768.), (1920., 1080.)] {
         for scale in [1., 1.25, 1.5, 1.75, 2.] {
             let mut gfx = Gfx::new(TestText, 1024);
             a.frame(&mut gfx, FrameInfo { scale, ..info(w, h) });
             let groups: Vec<_> = a.surface.tree.nodes.iter().filter(|n| n.role == Role::Button && n.name.contains("Лимиты")).collect();
-            assert_eq!(groups.len(), 8);
-            for (i, pair) in groups.as_chunks::<2>().0.iter().enumerate() {
-                assert!(pair[0].name.starts_with("Claude") && pair[1].name.starts_with("Codex"));
-                assert!(pair[0].bounds.right() <= pair[1].bounds.x);
-                assert!(pair[1].bounds.right() <= rect(a.solved.panes[i].1).right());
-                assert!(pair.iter().all(|n| n.value.as_ref().unwrap().contains('%')));
-            }
+            assert_eq!(groups.len(), 1);
+            let n = groups[0];
+            assert_eq!(n.parent, Some(1));
+            let value = n.value.as_ref().unwrap();
+            assert!(value.contains("Claude") && value.contains("Codex"));
+            assert_eq!(value.matches('%').count(), 8);
+            let r = n.bounds;
+            assert!(r.x > 102. * scale && r.right() < w - 138. * scale && r.bottom() <= 36. * scale);
+            let mid = r.y + r.h / 2.;
+            assert_eq!(a.hit_area(r.x - scale, mid), HitArea::Caption);
+            assert_eq!(a.hit_area(r.x + scale, mid), HitArea::Client);
+            assert_eq!(a.hit_area(r.right() - scale, mid), HitArea::Client);
+            assert_eq!(a.hit_area(w - 23. * scale, mid), HitArea::Close);
         }
     }
     a.settings.claude = false;
+    frame(&mut a, 1280.);
+    let n = a.surface.tree.nodes.iter().find(|n| n.name == a.lang().t(L::Quota)).unwrap();
+    assert!(!n.value.as_ref().unwrap().contains("Claude"));
     let items = a.quotas();
     assert!(items.iter().all(|i| !matches!(i.action, Action::Refresh(ProviderKind::Claude, _))));
     assert_eq!(items.iter().filter(|i| matches!(i.decor, Decor::Meter { .. })).count(), 4);
     assert_eq!(items.iter().filter(|i| matches!(i.decor, Decor::Footnote)).count(), 2);
+    a.settings.codex = false;
+    frame(&mut a, 1280.);
+    assert!(!a.surface.actions.iter().any(|v| v.1 == Action::Open(Panel::Quota)));
 }
 
 #[test]
@@ -838,7 +849,7 @@ fn workers_have_distinct_detail_stop_and_scoped_confirmation() {
 }
 
 #[test]
-fn reconnect_notice_wraps_above_quota_and_invokes_once() {
+fn reconnect_notice_wraps_above_composer_and_invokes_once() {
     let mut a = scene(1);
     let id = a.current().unwrap();
     let c = a.chats.get_mut(&id).unwrap();
@@ -851,8 +862,8 @@ fn reconnect_notice_wraps_above_quota_and_invokes_once() {
     assert!(notice.name.contains("кодом 42") && !notice.name.contains("stopped"));
     assert_eq!(notice.bounds.h, 72.);
     let reconnect = button(&a, &Action::Reconnect(id));
-    let quota = button(&a, &Action::Open(Panel::Quota));
-    assert!(notice.bounds.bottom() <= quota.y && reconnect.bottom() <= quota.y && notice.bounds.right() <= reconnect.x);
+    let field = button(&a, &Action::Field(Field::Composer(id)));
+    assert!(notice.bounds.bottom() <= field.y && reconnect.bottom() <= field.y && notice.bounds.right() <= reconnect.x);
     a.take_effects();
     let mut cx = Window::default();
     a.event(Event::MouseDown { x: reconnect.x + 2., y: reconnect.y + 2., button: MouseButton::Left, clicks: 1, mods: Mods::NONE }, &mut cx);

@@ -4,6 +4,15 @@ pub(super) fn center<B: TextBackend>(ui: &mut Ui<'_, B>, r: Rect, text: &str, ro
     let w = ui.measure(text, role);
     ui.label(Rect::new(r.x + (r.w - w).max(0.) * 0.5, r.y, r.w, r.h), text, role, color);
 }
+pub(super) fn toggle<B: TextBackend>(ui: &mut Ui<'_, B>, button: Rect, on: bool) {
+    let (k, p) = (ui.scale, ui.palette);
+    let pill = Rect::new(button.right() - 38. * k, button.y + button.h / 2. - 10. * k, 38. * k, 20. * k);
+    ui.gfx.dl.round_rect(pill, if on { p.accent } else { p.track }, 10. * k);
+    if !on {
+        ui.gfx.dl.outline(pill, p.neutral, 10. * k, k)
+    }
+    ui.gfx.dl.circle(Rect::new(pill.x + if on { 21. } else { 3. } * k, pill.y + 3. * k, 14. * k, 14. * k), if on { p.on_accent } else { p.secondary });
+}
 impl Surface {
     pub(super) fn clip(&mut self, clip: Option<Rect>) {
         self.clip = clip;
@@ -60,8 +69,8 @@ impl Surface {
     }
     pub(super) fn button<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, r: Rect, a: Action, name: &str, text: &str) {
         let p = ui.palette;
-        if ui.hovered(r) && a != Action::Disabled {
-            ui.gfx.dl.round_rect(r.inset(1., 2.), p.hover, 5. * ui.scale)
+        if let Some(hover) = self.feedback.hover(ui, r, ui.hovered(r) && a != Action::Disabled) {
+            ui.gfx.dl.round_rect(r.inset(1., 2.), hover, 5. * ui.scale)
         }
         let color = if a == Action::Disabled { p.secondary } else { p.text };
         center(ui, r, text, Style::Control, color);
@@ -145,14 +154,19 @@ impl App {
         self.crowded = side > 0. && self.solved.overflow;
         self.drawer &= self.crowded;
         self.overlay = self.drawer;
-        let side = if self.crowded && !self.drawer { 0. } else { side };
-        if self.crowded {
-            self.space.x = 0.;
-            self.space.w = w;
+        let side_target = if self.crowded && !self.drawer { 0. } else { side.min(w) };
+        let resizing = matches!(self.capture, Some(Capture::Resize | Capture::Divider(_)));
+        let side = self.transitions.sidebar(&mut ui, self.size, side_target, self.drawer, resizing);
+        let inset = if self.crowded { 0. } else { side };
+        if inset != self.space.x {
+            self.space.x = inset;
+            self.space.w = (w - inset).max(0.);
             self.layout.solve_into(self.space, min, k, &mut self.solved)
         }
         let surface = &mut self.surface;
+        surface.feedback.begin();
         surface.hits.clear();
+        surface.clip = None;
         surface.actions.clear();
         surface.tree.nodes.clear();
         surface.tree.focus = None;
@@ -165,11 +179,14 @@ impl App {
             let unavailable = matches!(a,Action::Back(true) if self.past.is_empty()) || matches!(a,Action::Back(false) if self.future.is_empty());
             surface.button(&mut ui, r, if unavailable { Action::Disabled } else { a }, l.t(hint), label)
         }
-        center(&mut ui, Rect::new(138. * k, 0., (w - 276. * k).max(0.), bar), "Syntra", Style::Control, p.secondary);
+        self.quota_toolbar(&mut ui, Rect::new(106. * k, 0., (w - 248. * k).max(0.), bar));
+        let surface = &mut self.surface;
+        surface.hits.set_layer(5);
         for (i, (hit, hint, label)) in [(HitArea::Close, L::Close, "×"), (HitArea::Maximize, if info.maximized { L::Restore } else { L::Maximize }, if info.maximized { "❐" } else { "□" }), (HitArea::Minimize, L::Minimize, "−")].into_iter().enumerate() {
             let r = Rect::new(w - (i + 1) as f32 * 46. * k, 0., 46. * k, bar);
             surface.button(&mut ui, r, Action::Window(hit), l.t(hint), label)
         }
+        surface.hits.set_layer(0);
         if let Some(message) = &self.held {
             let message = l.pick(message);
             let area = Rect::new(0., bar, w, (h - bar).max(0.));
@@ -180,6 +197,8 @@ impl App {
             }
             return FrameOutcome { next: ui.next_frame, ime: None };
         }
+        let pointer = ui.pointer;
+        ui.pointer = pointer.filter(|&(x, y)| x >= side || y < bar);
         for i in 0..self.solved.panes.len() {
             let (id, area) = self.solved.panes[i];
             let r = rect(area);
@@ -191,7 +210,7 @@ impl App {
             self.surface.group(Role::Pane, l.t(L::Pane), r, Region::Tabs, id.0);
             self.surface.put(r, Action::Focus(id), Role::Pane, l.t(L::Pane));
             let session = self.layout.pane(id).ok().and_then(|p| p.active).and_then(|t| self.session(t));
-            if let Some(s) = session.filter(|_| focused && r.h > 34. * k && (!self.overlay || r.right() > side)) {
+            if let Some(s) = session.filter(|_| focused && r.h > 34. * k && r.right() > side) {
                 self.acknowledge(s);
             }
             if alpha {
@@ -214,26 +233,35 @@ impl App {
             let zone = if horiz { r.inset(-3. * k, 0.) } else { r.inset(0., -3. * k) };
             self.surface.put(zone, Action::Divider(i, d.axis), Role::Splitter, l.t(L::Resize));
         }
-        if side > 0. {
-            self.sidebar(&mut ui, Rect::new(0., bar, side.min(w), (h - bar).max(0.)))
-        } else {
+        if side_target <= 0. {
             self.navigation.sleep(&mut self.effects);
         }
+        ui.pointer = pointer.filter(|_| side_target > 0.);
+        if side > 0. {
+            let width = (self.settings.sidebar_width * k).min(w);
+            self.sidebar(&mut ui, Rect::new(side - width, bar, width, (h - bar).max(0.)), side_target > 0.);
+        }
+        ui.pointer = pointer;
         self.preview(&mut ui);
-        if self.popup.is_some() {
+        if let Some(field) = self.popup.as_ref().map(|p| p.field) {
+            let first = ui.gfx.dl.instances.len();
             ui.pointer = self.pointer;
-            self.draw_popup(&mut ui, &mut ime)
+            self.draw_popup(&mut ui, &mut ime);
+            self.transitions.popup(&mut ui, field, first);
         }
         self.focus_and_tip(&mut ui);
         if let Some((msg, until)) = &self.toast {
             if *until > info.now {
                 let msg = &l.pick(msg);
                 let rw = (ui.measure(msg, Style::Control) + 32. * k).min(w - 16. * k);
-                let r = Rect::new((w - rw) / 2., h - 62. * k, rw, 38. * k);
+                let first = ui.gfx.dl.instances.len();
+                let (dy, opacity) = self.transitions.toast(&mut ui, *until);
+                let r = Rect::new((w - rw) / 2., h - 62. * k + dy, rw, 38. * k);
                 ui.gfx.dl.shadow(r, p.shadow, 8. * k, 12. * k);
                 ui.gfx.dl.round_rect(r, p.input, 8. * k);
                 ui.gfx.dl.outline(r, p.red, 8. * k, k);
                 center(&mut ui, r.inset(8. * k, 0.), msg, Style::Control, p.text);
+                ui.gfx.dl.fade(first, opacity);
                 self.surface.tree.nodes.push(Node::new(3, Some(1), Role::Alert, msg.as_ref(), r));
                 ui.wake_in(*until - info.now)
             } else {
@@ -361,23 +389,28 @@ impl App {
             self.sidebar_rows.extend(chats.into_iter().map(|c| (p.id, Some(c.meta.id))))
         }
     }
-    fn sidebar<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, side: Rect) {
+    fn sidebar<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, side: Rect, open: bool) {
         if self.sidebar_dirty {
             self.rebuild_sidebar()
         }
         let k = ui.scale;
         let l = self.lang();
         let p = ui.palette;
-        if self.overlay {
+        if self.crowded {
             ui.gfx.dl.shadow(side, p.shadow, 0., 16. * k)
         }
-        let faint = self.settings.appearance.transparent && ui.gfx.supports_transparency && !self.overlay;
+        let faint = self.settings.appearance.transparent && ui.gfx.supports_transparency && !self.crowded;
         let a = if faint { ((self.settings.appearance.sidebar.clamp(65, 100) as u16 * 255 + 50) / 100) as u8 } else { 255 };
         ui.gfx.dl.rect(side, p.sidebar.alpha(a));
         ui.gfx.dl.rect(Rect::new(side.right() - k, side.y, k, side.h), p.border);
         self.surface.hits.set_layer(1);
-        self.surface.group(Role::Tree, l.t(L::Projects), side, Region::Sidebar, 2);
-        self.surface.put(side, Action::Disabled, Role::Pane, l.t(L::Projects));
+        let visible = overlap(side, self.size);
+        let interactive = if open { visible } else { Rect::default() };
+        if open {
+            self.surface.group(Role::Tree, l.t(L::Projects), visible, Region::Sidebar, 2);
+        }
+        self.surface.put(visible, Action::Disabled, Role::Pane, l.t(L::Projects));
+        self.surface.clip(Some(interactive));
         for (hint, a, y) in [
             (L::New, Action::New(self.layout.focused()), side.y + 8. * k),
             (L::Search, Action::Open(Panel::Palette), side.y + 40. * k),
@@ -385,9 +418,10 @@ impl App {
             (L::Archive, Action::Archive, side.bottom() - 72. * k),
             (L::Settings, Action::Open(Panel::Settings), side.bottom() - 40. * k),
         ] {
-            let r = Rect::new(8. * k, y, side.w - 16. * k, 32. * k);
-            if ui.hovered(r) || a == Action::Archive && self.archive {
-                ui.gfx.dl.round_rect(r, p.hover, 6. * k)
+            let r = Rect::new(side.x + 8. * k, y, side.w - 16. * k, 32. * k);
+            let hover = if a == Action::Archive && self.archive { Some(p.hover) } else { self.surface.feedback.hover(ui, r, ui.hovered(r)) };
+            if let Some(color) = hover {
+                ui.gfx.dl.round_rect(r, color, 6. * k)
             }
             sidebar_icon(ui, hint, r.x + 16. * k, y + 16. * k);
             ui.label(Rect::new(r.x + 36. * k, y, r.w - 40. * k, r.h), l.t(hint), Style::Control, p.text);
@@ -396,47 +430,52 @@ impl App {
         let work_height = self.working_section(ui, side);
         let short = side.h < 246. * k;
         let offset = if short { 104. } else { 140. } * k;
-        let view = Rect::new(0., side.y + offset, side.w, (side.h - offset - 72. * k - work_height - if work_height > 0. { 7. * k } else { 0. }).max(0.));
+        let view = Rect::new(side.x, side.y + offset, side.w, (side.h - offset - 72. * k - work_height - if work_height > 0. { 7. * k } else { 0. }).max(0.));
         if !short {
-            ui.label(Rect::new(18. * k, view.y - 30. * k, side.w - 36. * k, 26. * k), l.t(if self.archive { L::Archive } else { L::Projects }), Style::Caption, p.secondary);
+            ui.label(Rect::new(side.x + 18. * k, view.y - 30. * k, side.w - 36. * k, 26. * k), l.t(if self.archive { L::Archive } else { L::Projects }), Style::Caption, p.secondary);
         }
         let h = (if self.settings.appearance.compact { 26. } else { 30. } * k).max(ui.line_height(Style::Control) + 4. * k);
         self.side_max = (self.sidebar_rows.len() as f32 * h - view.h).max(0.);
         self.side_scroll = self.side_scroll.min(self.side_max);
-        self.surface.clip(Some(view));
+        self.surface.clip(Some(overlap(view, interactive)));
         let first = ui.gfx.dl.instances.len();
         let start = (self.side_scroll / h) as usize;
         let end = (start + (view.h / h).ceil() as usize + 1).min(self.sidebar_rows.len());
-        self.watch_projects(start..end);
+        if open {
+            self.watch_projects(start..end);
+        }
+        self.transitions.retain_projects(&self.sidebar_rows[start..end]);
         self.navigation.waves.retain(|id, _| self.sidebar_rows[start..end].iter().any(|(_, s)| s == &Some(*id)));
         for i in start..end {
             let (project, session) = self.sidebar_rows[i];
-            let r = Rect::new(8. * k, view.y + i as f32 * h - self.side_scroll, side.w - 16. * k, h);
+            let r = Rect::new(side.x + 8. * k, view.y + i as f32 * h - self.side_scroll, side.w - 16. * k, h);
             let sel = session.is_some() && session == self.current();
-            if sel || ui.hovered(r) {
-                ui.gfx.dl.round_rect(r, if sel { p.pressed } else { p.hover }, 6. * k)
+            let hover = if sel { Some(p.pressed) } else { self.surface.feedback.hover(ui, r, ui.hovered(r) && ui.hovered(view)) };
+            if let Some(color) = hover {
+                ui.gfx.dl.round_rect(r, color, 6. * k)
             }
             if let Some(c) = session.and_then(|id| self.chats.get(&id)) {
                 let title = c.title(l);
                 let id = c.meta.id;
                 if c.meta.pinned {
-                    center(ui, Rect::new(17. * k, r.y, 16. * k, h), "◆", Style::Caption, p.secondary)
+                    center(ui, Rect::new(side.x + 17. * k, r.y, 16. * k, h), "◆", Style::Caption, p.secondary)
                 }
-                let mut label = Rect::new(42. * k, r.y, side.w - 60. * k, h);
+                let mut label = Rect::new(side.x + 42. * k, r.y, side.w - 60. * k, h);
                 let state = chat_label(c);
                 reserve_status(ui, &mut label, state);
                 if r.y < view.bottom() && r.bottom() > view.y {
-                    navigation::title(&mut self.navigation, ui, c, label, &title, self.settings.appearance.shimmer);
+                    navigation::title(&mut self.navigation, ui, c, label, &title, open && self.settings.appearance.shimmer);
                 }
                 if let Some(n) = self.surface.put(r, Action::Reveal(id, None), Role::TreeItem, &title) {
                     n.selected = Some(sel);
                     describe_mark(n, l, state);
                 }
             } else if let Some(pr) = self.projects.iter().find(|pr| pr.id == project) {
-                ui.gfx.dl.chevron((20. * k, r.y + 14. * k), 8. * k, if pr.collapsed { 0. } else { 90. }, 1.3 * k, p.secondary);
-                self.icon(ui, project, Rect::new(32. * k, r.y + 6. * k, 16. * k, 16. * k));
+                let angle = self.transitions.project(ui, pr);
+                ui.gfx.dl.chevron((side.x + 20. * k, r.y + 14. * k), 8. * k, angle, 1.3 * k, p.secondary);
+                self.icon(ui, project, Rect::new(side.x + 32. * k, r.y + 6. * k, 16. * k, 16. * k));
                 let label = self.project_label(pr);
-                let mut name_rect = Rect::new(56. * k, r.y, side.w - 80. * k, h);
+                let mut name_rect = Rect::new(side.x + 56. * k, r.y, side.w - 80. * k, h);
                 let state = mark(ui, self.attention.projects.get(&project).map(|m| m.label()), r.right() - 14. * k, r.y + h * 0.5);
                 if state.is_some() {
                     name_rect.w -= 14. * k;
@@ -468,7 +507,9 @@ impl App {
             let h = view.h * view.h / (view.h + self.side_max);
             ui.gfx.dl.round_rect(Rect::new(side.right() - 5. * k, view.y + (view.h - h) * self.side_scroll / self.side_max, 3. * k, h), p.track, 2. * k)
         }
-        self.surface.put(Rect::new(side.right() - 4. * k, side.y, 7. * k, side.h), Action::Resize, Role::Splitter, l.t(L::Resize));
+        if open && side.x == 0. {
+            self.surface.put(Rect::new(side.right() - 4. * k, side.y, 7. * k, side.h), Action::Resize, Role::Splitter, l.t(L::Resize));
+        }
     }
     fn working_section<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, side: Rect) -> f32 {
         let k = ui.scale;
@@ -478,28 +519,33 @@ impl App {
             return 0.;
         }
         let open = self.settings.working_open;
-        let rows = if open { all.min((((side.h / k - 300.) / 130.).ceil() as usize).clamp(1, 3)) } else { 0 };
-        let height = (36. + rows as f32 * 46.) * k;
-        let head = Rect::new(8. * k, side.bottom() - 72. * k - height, side.w - 16. * k, 32. * k);
+        let progress = self.transitions.working(ui, open);
+        let rows = if progress > 0. { all.min((((side.h / k - 300.) / 130.).ceil() as usize).clamp(1, 3)) } else { 0 };
+        let height = (36. + rows as f32 * 46. * progress) * k;
+        let head = Rect::new(side.x + 8. * k, side.bottom() - 72. * k - height, side.w - 16. * k, 32. * k);
         let label = if ui.russian { format!("В работе  {all}") } else { format!("Working  {all}") };
-        ui.gfx.dl.rect(Rect::new(16. * k, head.y, side.w - 32. * k, k), p.border);
-        if ui.hovered(head) {
-            ui.gfx.dl.round_rect(head, p.hover, 5. * k)
+        ui.gfx.dl.rect(Rect::new(side.x + 16. * k, head.y, side.w - 32. * k, k), p.border);
+        if let Some(hover) = self.surface.feedback.hover(ui, head, ui.hovered(head)) {
+            ui.gfx.dl.round_rect(head, hover, 5. * k)
         }
-        ui.gfx.dl.chevron((20. * k, head.y + 16. * k), 8. * k, if open { 90. } else { 0. }, 1.3 * k, p.secondary);
-        ui.label(Rect::new(34. * k, head.y, head.w - 64. * k, head.h), &label, Style::Caption, p.secondary);
+        ui.gfx.dl.chevron((side.x + 20. * k, head.y + 16. * k), 8. * k, 90. * progress, 1.3 * k, p.secondary);
+        ui.label(Rect::new(side.x + 34. * k, head.y, head.w - 64. * k, head.h), &label, Style::Caption, p.secondary);
         if let Some(node) = self.surface.put(head, Action::FoldWorking, Role::Button, &label) {
             node.expanded = Some(open)
         }
         if rows < all {
             self.surface.button(ui, Rect::new(head.right() - 32. * k, head.y, 32. * k, head.h), Action::Open(Panel::Working), ui.say("All active chats", "Все активные чаты"), "…");
         }
+        let first = ui.gfx.dl.instances.len();
+        let view = Rect::new(side.x, head.bottom(), side.w, height - head.h);
+        let outer = self.surface.clip;
+        self.surface.clip(Some(if open { outer.map_or(view, |r| overlap(view, r)) } else { Rect::default() }));
         for (i, id) in self.navigation.working.iter().take(rows).enumerate() {
             let Some(c) = self.chats.get(id) else { continue };
             let Some(project) = self.projects.iter().find(|p| p.id == c.meta.project) else { continue };
             let r = Rect::new(head.x, head.bottom() + 46. * k * i as f32, head.w, 45. * k);
-            if ui.hovered(r) {
-                ui.gfx.dl.round_rect(r, p.hover, 5. * k)
+            if let Some(hover) = self.surface.feedback.hover(ui, r, ui.hovered(view) && ui.hovered(r)) {
+                ui.gfx.dl.round_rect(r, hover, 5. * k)
             }
             self.icon(ui, project.id, Rect::new(r.x + 9. * k, r.y + 7. * k, 16. * k, 16. * k));
             let title = c.title(self.lang());
@@ -527,6 +573,8 @@ impl App {
                 n.help = Some(format!("{title}\n{detail}"));
             }
         }
+        ui.gfx.dl.confine(first, view);
+        self.surface.clip(outer);
         height
     }
 
@@ -615,28 +663,29 @@ impl App {
         rail.offset = rail.offset.clamp(0., rail.max);
         rail.strip = area(strip);
         rail.body = area(Rect::new(r.x, r.y + h, r.w, (r.h - h).max(0.)));
-        rail.tabs.clear();
         let offset = rail.offset;
         let viewport = Rect::new(r.x, r.y, room, h);
         self.surface.clip(Some(viewport));
         let first = ui.gfx.dl.instances.len();
-        for (i, t) in pane.tabs.iter().enumerate() {
-            let tab = Rect::new(r.x + i as f32 * tw - offset, r.y, tw, h);
-            if let Some(rail) = self.rails.get_mut(&id) {
-                rail.tabs.push(area(tab));
+        let dragging = matches!(&self.capture, Some(Capture::Drag(d)) if d.moving);
+        let (selection, end) = rail.animate(ui, pane, viewport, tw, dragging, &mut self.surface);
+        if let Some(tile) = selection.map(|r| r.inset(2. * k, 3. * k)) {
+            ui.gfx.dl.round_rect(tile, p.selected, 6. * k);
+            if self.layout.focused() == id {
+                ui.gfx.dl.outline(tile, p.focus, 6. * k, k);
             }
+        }
+        for (t, tab) in pane.tabs.iter().zip(self.rails[&id].tabs.iter().copied().map(rect)) {
             if tab.right() <= viewport.x || tab.x >= viewport.right() {
                 continue;
             }
             let active = Some(t.id) == pane.active;
-            let hot = ui.hovered(tab);
+            let hot = ui.hovered(tab) && ui.hovered(viewport);
             let tile = tab.inset(2. * k, 3. * k);
-            if active || hot {
-                ui.gfx.dl.round_rect(tile, if active { p.selected } else { p.hover }, 6. * k)
+            if let Some(hover) = self.surface.feedback.hover(ui, tab, hot && !active).filter(|_| !active) {
+                ui.gfx.dl.round_rect(tile, hover, 6. * k)
             }
-            if active && self.layout.focused() == id {
-                ui.gfx.dl.outline(tile, p.focus, 6. * k, k);
-            }
+            let content = ui.gfx.dl.instances.len();
             let chat = self.session(t.id).and_then(|id| self.chats.get(&id));
             let title = chat.map_or(l.t(L::New).into(), |c| c.title(l));
             let mut x = tab.x + 10. * k;
@@ -646,26 +695,29 @@ impl App {
                     x += 22. * k
                 }
             }
-            if t.pinned {
+            if t.pinned && tab.w >= 56. * k {
                 center(ui, Rect::new(x, r.y, 12. * k, h), "◆", Style::Caption, p.secondary);
                 x += 14. * k;
             }
             let close = active || hot || self.settings.always_close;
             let status = chat.and_then(chat_label);
             let mut label = Rect::new(x, r.y, (tab.right() - 27. * k - x).max(0.), h);
-            reserve_status(ui, &mut label, status);
+            if label.w >= 18. * k {
+                reserve_status(ui, &mut label, status);
+            }
             ui.label(label, &title, Style::Control, p.text);
+            ui.gfx.dl.confine(content, tab);
             if let Some(n) = self.surface.put(tab, Action::Tab(t.id), Role::Tab, &title) {
                 n.selected = Some(active);
                 describe_mark(n, l, status);
             }
-            if close {
+            if close && tab.w >= 28. * k {
                 self.surface.button(ui, Rect::new(tab.right() - 24. * k, r.y + 7. * k, 20. * k, 20. * k), Action::Close(t.id), l.t(L::CloseTab), "×")
             }
         }
         ui.gfx.dl.confine(first, viewport);
         self.surface.clip(Some(r));
-        let mut x = r.x + (tw * count).min(room);
+        let mut x = if over { viewport.right() } else { end };
         if over {
             for (d, label, text) in [(-1, L::Prev, "‹"), (1, L::More, "›")] {
                 let available = if d < 0 { offset > 0. } else { offset < (count * tw - room).max(0.) };

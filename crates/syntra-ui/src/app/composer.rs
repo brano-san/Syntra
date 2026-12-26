@@ -27,19 +27,9 @@ impl App {
         let toolbar = footer::Footer::new(ui, c, project, models::catalogue(&self.setup, &c.meta), branch, Rect::new(x, r.y, w, r.h));
         let footer = toolbar.height(k);
         let suggesting = self.suggestions.as_ref().is_some_and(|s| s.session == id);
-        let limits = self.settings.show_limits && (self.settings.claude || self.settings.codex);
         let compact = r.h < 240. * k || self.settings.appearance.compact;
-        let strip = if limits {
-            if compact {
-                24. * k
-            } else {
-                36. * k
-            }
-        } else {
-            0.
-        };
         let line = ui.line_height(Style::Prose);
-        let spacious = new && r.h >= footer + chip + strip + (if suggesting { 186. } else { 124. }) * k;
+        let spacious = new && r.h >= footer + chip + (if suggesting { 186. } else { 124. }) * k;
         let live = c.live();
         let sending = c.pending.is_some() || c.outbox.adding.is_some() || c.outbox.taking.is_some();
         let filled = !sending && c.attaching == 0 && (!c.editor.draft.text.trim().is_empty() || chip > 0.);
@@ -54,15 +44,15 @@ impl App {
         } * k)
             .max(1.);
         let minimum = if spacious { 112. * k } else { (line + padding).max(46. * k) };
-        let max_height = (r.h * 0.40).min(248. * k).min(r.h - footer - strip - chip - 68. * k).max(minimum);
+        let max_height = (r.h * 0.40).min(248. * k).min(r.h - footer - chip - 68. * k).max(minimum);
         let content = c.editor.content_height(ui, edit_width, max_height - padding);
         let height = (content + padding).max(minimum) + chip;
-        let greeting = if spacious && r.h - height - footer - strip > 68. * k { 66. * k } else { 0. };
+        let greeting = if spacious && r.h - height - footer > 68. * k { 66. * k } else { 0. };
         let available = (r.h - height - footer).max(0.);
-        let top = if new { r.y + ((available + greeting + strip) * 0.46).max(if suggesting { 70. * k } else { strip }).min(available) } else { r.bottom() - height - footer };
+        let top = if new { r.y + ((available + greeting) * 0.46).max(if suggesting { 70. * k } else { 0. }).min(available) } else { r.bottom() - height - footer };
         let input = Rect::new(x, top, w, height);
         if greeting > 0. && !suggesting {
-            let rect = Rect::new(x, (top - strip - greeting).max(r.y), w, 44. * k);
+            let rect = Rect::new(x, (top - greeting).max(r.y), w, 44. * k);
             let scale = ui.text_scale;
             let natural = ui.measure(l.t(L::Greeting), Style::Greeting);
             ui.text_scale *= ((w - 3. * k) / natural).clamp(0.55, 1.);
@@ -228,12 +218,7 @@ impl App {
             }
         }
         toolbar.draw(ui, &mut self.surface, self.popup.as_ref(), input);
-        let mut y = top;
-        if limits && top >= r.y + strip {
-            y -= strip;
-            quota::strip(ui, &mut self.surface, &self.quota, &self.settings, &c.meta.root.target, self.utc_offset_ms, Rect::new(x, y, w, strip - if compact { 2. * k } else { 6. * k }));
-        }
-        y = queue::draw(ui, &mut self.surface, c, Rect::new(x, r.y, w, y - r.y));
+        let mut y = queue::draw(ui, &mut self.surface, c, Rect::new(x, r.y, w, top - r.y));
         if new {
             return;
         }
@@ -301,22 +286,27 @@ impl App {
             self.surface.button(ui, Rect::new(x, r.y + 12. * k, w, 32. * k), Action::Reload(id), l.t(L::Reload), l.t(L::Reload));
             return;
         };
-        let doc = Rect::new(r.x, r.y + 8. * k, r.w, (y - r.y - 10. * k).max(0.));
+        let viewport = Rect::new(r.x, r.y + 8. * k, r.w, (y - r.y - 10. * k).max(0.));
+        let (doc, shift) = self.transitions.document(s.bounds, viewport);
+        s.shift = shift;
         let reuse = !self.refresh_docs && s.bounds == doc && !s.draw.is_empty();
         s.bounds = doc;
-        let doc_node = self.surface.put(doc, Action::Doc(id), Role::List, &l.pick(if c.meta.title.is_empty() { l.t(L::Main) } else { &c.meta.title })).map(|n| n.id).unwrap_or(self.surface.parent);
+        let doc_node = self.surface.put(viewport, Action::Doc(id), Role::List, &l.pick(if c.meta.title.is_empty() { l.t(L::Main) } else { &c.meta.title })).map(|n| n.id).unwrap_or(self.surface.parent);
         let mut effects = vec![];
         if s.loading {
-            center(ui, doc, l.t(L::Loading), Style::Control, p.secondary)
+            center(ui, viewport, l.t(L::Loading), Style::Control, p.secondary)
         } else if doc.h > 0. {
+            let first = ui.gfx.dl.instances.len();
             if reuse {
                 ui.gfx.dl.instances.extend_from_slice(&s.draw);
             } else {
                 let find = self.popup.as_ref().filter(|p| p.kind == Panel::Find(id)).map_or("", |p| p.editor.draft.text.as_str());
                 let context = doc::DocContext { root: &c.meta.root, status: &c.status, find, budget: &self.layout_budget, leaves: &s.leaves, images: &self.image_info };
-                let first = ui.gfx.dl.instances.len();
                 let previous = ui.next_frame.take();
+                let pointer = ui.pointer;
+                ui.pointer = pointer.filter(|&(x, y)| viewport.contains(x, y)).map(|(x, y)| (x - shift, y));
                 let stats = s.view.frame(ui, doc, &mut s.document, &context, &mut effects);
+                ui.pointer = pointer;
                 let idle = ui.next_frame.is_none() && !stats.pending;
                 if let Some(delay) = previous {
                     ui.wake_in(delay)
@@ -338,9 +328,16 @@ impl App {
                     s.draw.extend_from_slice(instances)
                 }
             }
+            if shift != 0. {
+                ui.gfx.dl.shift(first, shift, 0.);
+            }
             let start = self.surface.tree.nodes.len();
             s.view.accessibility(doc_node, &mut self.surface.tree.nodes);
             for node in &mut self.surface.tree.nodes[start..] {
+                if viewport != doc {
+                    node.bounds.x += shift;
+                    node.bounds = overlap(node.bounds, viewport);
+                }
                 for text in std::iter::once(&mut node.name).chain(node.value.iter_mut()).chain(node.help.iter_mut()) {
                     if let std::borrow::Cow::Owned(chosen) = l.pick(text) {
                         *text = chosen

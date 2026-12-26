@@ -98,6 +98,8 @@ fn screens_match_the_recorded_pictures() {
     drop(store);
     let mut failures = Vec::new();
     let mut s = shop.start(false, 1280, 720, 1.);
+    s.event(Event::ReducedMotion(true));
+    s.wait("initial limits", |t| t.nodes.iter().any(|n| n.name == "Usage limits" && n.value.as_deref().is_some_and(|v| v.matches("used 11%").count() == 2)));
     check(&mut s, "new-chat", &mut failures);
     assert!(!s.shell.prefers_hardware());
     s.say(0, "mixed");

@@ -108,7 +108,6 @@ struct Gauge {
     reading: Reading,
     value: String,
     reset: String,
-    help: String,
 }
 
 struct Group {
@@ -120,6 +119,7 @@ struct Group {
 #[derive(Clone, Copy)]
 struct Layout {
     icons: bool,
+    names: bool,
     clock: bool,
     reset: bool,
     windows: bool,
@@ -130,7 +130,10 @@ struct Layout {
 impl Group {
     fn width<B: TextBackend>(&self, ui: &mut Ui<'_, B>, layout: Layout) -> f32 {
         let k = ui.scale;
-        let mut w = ui.measure(self.provider.label(), Style::Control) + if layout.icons { 26. } else { 6. } * k;
+        let mut w = if layout.icons { 20. * k } else { 0. };
+        if layout.names {
+            w += ui.measure(self.provider.label(), Style::Control) + 6. * k;
+        }
         if self.gauges.is_empty() {
             return w + ui.measure("—", Style::Caption);
         }
@@ -158,7 +161,9 @@ impl Group {
             x += 20. * k;
         }
         let label = |ui: &mut Ui<'_, B>, x: f32, text: &str, role, color| ui.label(Rect::new(x, row.y, (row.right() - x + 1.).max(0.), row.h), text, role, color);
-        x += label(ui, x, self.provider.label(), Style::Control, p.text) + 6. * k;
+        if layout.names {
+            x += label(ui, x, self.provider.label(), Style::Control, p.text) + 6. * k;
+        }
         if self.gauges.is_empty() {
             label(ui, x, "—", Style::Caption, p.secondary);
         }
@@ -185,121 +190,143 @@ impl Group {
     }
 }
 
-pub(super) fn strip<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Surface, cache: &QuotaCache, settings: &Settings, target: &Target, offset: i64, r: Rect) {
-    if !settings.show_limits || !settings.claude && !settings.codex || r.w <= 0. {
-        return;
-    }
-    let k = ui.scale;
-    let l = Lang(ui.russian);
-    let p = ui.palette;
-    let now = ui.now_ms;
-    let mut groups = Vec::with_capacity(2);
-    for provider in ProviderKind::ALL.into_iter().filter(|v| settings.enabled(*v)) {
-        let q = cache.entry(&QuotaScope { provider, target: target.clone() });
-        let mut gauges = vec![];
-        let mut help = String::new();
-        if let Some(q) = q.filter(|q| !q.buckets.is_empty()) {
-            for m in q.ordered().into_iter().take(2) {
-                let reading = q.reading(m, now);
-                let reset = m.bucket.resets_at_ms.filter(|t| *t > now).map(|t| countdown(l, t, now)).unwrap_or_default();
-                if !reset.is_empty() || matches!(reading, Reading::Percent { stale: false, .. }) {
-                    ui.wake_in(Duration::from_millis((60000 - now.rem_euclid(60000)) as u64))
-                }
-                let detail = details(l, q, m, now, offset);
-                if !help.is_empty() {
-                    help.push('\n')
-                }
-                help.push_str(&detail);
-                let value = match reading {
-                    Reading::Threshold(BucketStatus::Exhausted) => "!".into(),
-                    Reading::AwaitingReset => "↻".into(),
-                    _ => percent(l, reading),
-                };
-                gauges.push(Gauge { window: window(l, m), reading, value, reset, help: detail })
-            }
-        } else {
-            help = l.pick(reason(l, q)).into_owned();
-        }
-        groups.push(Group { provider, gauges, help })
-    }
-    let old_scale = ui.text_scale;
-    ui.text_scale = ui.text_scale.min((r.h / (18. * k)).max(1.));
-    let pad = if r.w < 280. * k { 5. } else { 9. } * k;
-    let gap = if r.w < 280. * k { 12. } else { 22. } * k;
-    let available = (r.w - 2. * pad - gap * groups.len().saturating_sub(1) as f32).max(1.);
-    let total = |ui: &mut Ui<'_, B>, groups: &[Group], layout| groups.iter().map(|g| g.width(ui, layout)).sum::<f32>();
-    let mut layout = Layout { icons: true, clock: settings.reset_times, reset: settings.reset_times, windows: true, gap: 16. * k, bar: 24. * k };
-    if layout.clock && total(ui, &groups, layout) > available {
-        layout.clock = false;
-        layout.gap = 12. * k;
-    }
-    if total(ui, &groups, layout) > available {
-        layout.reset = false;
-        layout.gap = 9. * k;
-        layout.bar = 18. * k;
-    }
-    if total(ui, &groups, layout) > available {
-        layout.icons = false;
-    }
-    if total(ui, &groups, layout) > available {
-        for group in &mut groups {
-            group.gauges.truncate(1);
-        }
-        layout.icons = total(ui, &groups, Layout { icons: true, ..layout }) <= available
-    }
-    if total(ui, &groups, layout) > available {
-        layout.windows = false;
-        layout.bar = 12. * k;
-    }
-    if total(ui, &groups, layout) > available {
-        let base = total(ui, &groups, Layout { bar: 0., ..layout });
-        layout.bar = ((available - base) / groups.len() as f32).clamp(6. * k, 12. * k);
-        for _ in 0..10 {
-            if total(ui, &groups, layout) <= available {
-                break;
-            }
-            ui.text_scale *= 0.94;
-        }
-    }
-    let count = groups.iter().map(|group| group.gauges.len()).sum::<usize>().max(1);
-    layout.bar += ((available - total(ui, &groups, layout)).max(0.) / count as f32).min(24. * k);
-    let content = total(ui, &groups, layout);
-    let strip_w = (content + 2. * pad + gap * groups.len().saturating_sub(1) as f32).min(r.w);
-    let strip = Rect::new(r.x + (r.w - strip_w) * 0.5, r.y, strip_w, r.h);
-    ui.gfx.dl.round_rect(strip, p.sidebar, 8. * k);
-    ui.gfx.dl.outline(strip, p.border, 8. * k, k);
-    let mut x = strip.x + pad;
-    let mut left = strip.x;
-    let last = groups.len() - 1;
-    for (i, group) in groups.into_iter().enumerate() {
-        let row = Rect::new(x, r.y, group.width(ui, layout).min((strip.right() - x).max(0.)), r.h);
-        let right = if i == last { strip.right() } else { row.right() + gap / 2. };
-        let hit = Rect::new(left, r.y, right - left, r.h);
-        if ui.hovered(hit) {
-            ui.gfx.dl.round_rect(hit.inset(k, k), p.hover, 7. * k)
-        }
-        if i != last {
-            ui.gfx.dl.rect(Rect::new(right - k / 2., r.y + r.h * 0.20, k, r.h * 0.6), p.outline)
-        }
-        let start = ui.gfx.dl.instances.len();
-        group.draw(ui, row, layout);
-        ui.gfx.dl.confine(start, hit);
-        if let Some(n) = surface.put(hit, Action::Open(Panel::Quota), Role::Button, &format!("{} · {}", group.provider.label(), l.t(L::Quota))) {
-            n.value = Some(if group.gauges.is_empty() { group.help.clone() } else { group.gauges.iter().map(|g| g.help.as_str()).collect::<Vec<_>>().join("\n") });
-            n.help = Some(if group.gauges.is_empty() { format!("{} · {}\n{}", group.provider.label(), l.target(target), group.help) } else { group.help })
-        }
-        x = row.right() + gap;
-        left = right;
-    }
-    ui.text_scale = old_scale;
-}
-
 impl App {
+    fn quota_target(&self) -> &Target {
+        self.current().and_then(|id| self.chats.get(&id)).map_or(&Target::Local, |c| &c.meta.root.target)
+    }
+
+    pub(super) fn quota_toolbar<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, area: Rect) {
+        let k = ui.scale;
+        let settings = &self.settings;
+        let title = ui.measure("Syntra", Style::Control);
+        if self.held.is_some() || !settings.show_limits || !settings.claude && !settings.codex || area.w < 48. * k {
+            if area.w >= title {
+                let x = ((self.size.w - title) * 0.5).clamp(area.x, (area.right() - title).max(area.x));
+                ui.label(Rect::new(x, area.y, title + k, area.h), "Syntra", Style::Control, ui.palette.secondary);
+            }
+            return;
+        }
+        let target = self.quota_target();
+        let drag = (area.w - 48. * k).min(64. * k);
+        let r = area.inset(drag * 0.5, 4. * k);
+        let l = Lang(ui.russian);
+        let p = ui.palette;
+        let now = ui.now_ms;
+        let mut groups = Vec::with_capacity(2);
+        for provider in ProviderKind::ALL.into_iter().filter(|v| settings.enabled(*v)) {
+            let q = self.quota.entry(&QuotaScope { provider, target: target.clone() });
+            let mut gauges = vec![];
+            let mut help = String::new();
+            if let Some(q) = q.filter(|q| !q.buckets.is_empty()) {
+                for m in q.ordered().into_iter().take(2) {
+                    let reading = q.reading(m, now);
+                    let reset = m.bucket.resets_at_ms.filter(|t| *t > now).map(|t| countdown(l, t, now)).unwrap_or_default();
+                    if !reset.is_empty() || matches!(reading, Reading::Percent { stale: false, .. }) {
+                        ui.wake_in(Duration::from_millis((60000 - now.rem_euclid(60000)) as u64))
+                    }
+                    let detail = details(l, q, m, now, self.utc_offset_ms);
+                    if !help.is_empty() {
+                        help.push('\n')
+                    }
+                    help.push_str(&detail);
+                    let value = match reading {
+                        Reading::Threshold(BucketStatus::Exhausted) => "!".into(),
+                        Reading::AwaitingReset => "↻".into(),
+                        _ => percent(l, reading),
+                    };
+                    gauges.push(Gauge { window: window(l, m), reading, value, reset })
+                }
+            } else {
+                let state = match self.setup.get(&(provider, target.clone())) {
+                    Some(ProviderSetup::Checking) if q.is_none() => l.t(L::Checking),
+                    Some(ProviderSetup::SignedOut { .. }) => l.t(L::SignedOut),
+                    _ => reason(l, q),
+                };
+                help = format!("{} · {} · {}", provider.label(), l.target(target), l.pick(state));
+            }
+            groups.push(Group { provider, gauges, help })
+        }
+        let old_scale = ui.text_scale;
+        ui.text_scale = ui.text_scale.min((r.h / (18. * k)).max(1.));
+        let pad = if r.w < 280. * k { 5. } else { 9. } * k;
+        let gap = if r.w < 280. * k { 12. } else { 22. } * k;
+        let available = (r.w - 2. * pad - gap * groups.len().saturating_sub(1) as f32).max(1.);
+        let total = |ui: &mut Ui<'_, B>, groups: &[Group], layout| groups.iter().map(|g| g.width(ui, layout)).sum::<f32>();
+        let mut layout = Layout { icons: true, names: true, clock: settings.reset_times, reset: settings.reset_times, windows: true, gap: 16. * k, bar: 24. * k };
+        if layout.clock && total(ui, &groups, layout) > available {
+            layout.clock = false;
+            layout.gap = 12. * k;
+        }
+        if total(ui, &groups, layout) > available {
+            layout.reset = false;
+            layout.gap = 9. * k;
+            layout.bar = 18. * k;
+        }
+        if total(ui, &groups, layout) > available {
+            layout.icons = false;
+        }
+        if total(ui, &groups, layout) > available {
+            for group in &mut groups {
+                group.gauges.truncate(1);
+            }
+            layout.icons = total(ui, &groups, Layout { icons: true, ..layout }) <= available
+        }
+        if total(ui, &groups, layout) > available {
+            layout.windows = false;
+            layout.bar = 12. * k;
+        }
+        if total(ui, &groups, layout) > available {
+            layout.icons = true;
+            layout.names = false;
+        }
+        let count = groups.iter().map(|group| group.gauges.len()).sum::<usize>().max(1);
+        layout.bar += ((available - total(ui, &groups, layout)).max(0.) / count as f32).min(24. * k);
+        let content = total(ui, &groups, layout);
+        let mini = content > available;
+        let strip_w = if mini { 24. * k * groups.len() as f32 } else { content + 2. * pad + gap * groups.len().saturating_sub(1) as f32 };
+        let strip = Rect::new(((self.size.w - strip_w) * 0.5).clamp(r.x, (r.right() - strip_w).max(r.x)), r.y, strip_w, r.h);
+        let open = self.popup.as_ref().is_some_and(|pop| pop.kind == Panel::Quota);
+        let background = if open {
+            p.pressed
+        } else if ui.hovered(strip) {
+            p.hover
+        } else {
+            p.sidebar
+        };
+        ui.gfx.dl.round_rect(strip, background, 8. * k);
+        ui.gfx.dl.outline(strip, p.border, 8. * k, k);
+        let mut x = strip.x + pad;
+        for (i, group) in groups.iter().enumerate() {
+            if mini {
+                let mid = strip.x + (12. + i as f32 * 24.) * k;
+                composer::provider(ui, group.provider, mid, strip.y + 11. * k);
+                bar(ui, Rect::new(mid - 8. * k, strip.y + 21. * k, 16. * k, 3. * k), group.gauges.first().map_or(Reading::Unavailable, |g| g.reading));
+                continue;
+            }
+            let row = Rect::new(x, r.y, group.width(ui, layout), r.h);
+            group.draw(ui, row, layout);
+            x = row.right() + gap;
+        }
+        ui.text_scale = old_scale;
+        if strip.x - area.x >= title + 20. * k {
+            ui.label(Rect::new(area.x + 10. * k, area.y, title + k, area.h), "Syntra", Style::Control, p.secondary);
+        }
+        if let Some(n) = self.surface.put(strip, Action::Open(Panel::Quota), Role::Button, l.t(L::Quota)) {
+            let help = groups.into_iter().map(|group| group.help).collect::<Vec<_>>().join("\n");
+            n.value = Some(help.clone());
+            n.help = Some(help);
+            n.expanded = Some(open);
+        }
+    }
+
     pub(super) fn quotas(&self) -> Vec<Item> {
         let mut rows = vec![];
         let l = self.lang();
         let now = now_ms();
         let mut targets = self.targets.clone();
+        let active = self.quota_target();
+        targets.retain(|target| target != active);
+        targets.insert(0, active.clone());
         for e in self.quota.entries() {
             if !targets.contains(&e.scope.target) {
                 targets.push(e.scope.target.clone())

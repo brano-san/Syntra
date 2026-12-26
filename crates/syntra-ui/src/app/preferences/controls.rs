@@ -255,12 +255,7 @@ fn draw_card<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface, row: Rect, ca
         }
     }
     if let Some(on) = item.checked {
-        let pill = Rect::new(button.right() - 38. * k, button.y + height / 2. - 10. * k, 38. * k, 20. * k);
-        ui.gfx.dl.round_rect(pill, if on { p.accent } else { p.track }, 10. * k);
-        if !on {
-            ui.gfx.dl.outline(pill, p.neutral, 10. * k, k)
-        }
-        ui.gfx.dl.circle(Rect::new(pill.x + if on { 21. } else { 3. } * k, pill.y + 3. * k, 14. * k, 14. * k), if on { p.on_accent } else { p.secondary });
+        paint::toggle(ui, button, on);
     } else if let A::Setting(Setting::Slider(kind)) = item.action {
         let val = (55. * k * ui.text_scale.max(1.)).min(button.w * 0.4);
         let hit = Rect::new(button.x + 7. * k, button.y, (button.w - val - 18. * k).max(1.), height);

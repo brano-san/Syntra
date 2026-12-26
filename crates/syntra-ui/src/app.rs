@@ -41,6 +41,7 @@ use preferences::Setting;
 mod menus;
 mod quota;
 mod models;
+mod motion;
 mod rows;
 mod resources;
 #[cfg(test)]
@@ -275,6 +276,7 @@ enum Capture {
 }
 #[derive(Default)]
 struct Rail {
+    motion: motion::StripMotion,
     offset: f32,
     max: f32,
     shown: Option<TabId>,
@@ -284,6 +286,7 @@ struct Rail {
 }
 #[derive(Default)]
 struct Surface {
+    feedback: motion::Feedback,
     hits: HitMap<usize>,
     actions: Vec<(u64, Action, Region)>,
     tree: Tree,
@@ -305,11 +308,12 @@ struct Stream {
     through: u64,
     visible: Range<u32>,
     bounds: Rect,
+    shift: f32,
     loading: bool,
 }
 impl Stream {
     fn new(id: SessionId, state: ViewState, loading: bool) -> Self {
-        Self { draw: Vec::new(), leaves: vec![], view: TranscriptView::new(id, state), document: Document::default(), through: 0, visible: 0..0, bounds: Rect::default(), loading }
+        Self { draw: Vec::new(), leaves: vec![], view: TranscriptView::new(id, state), document: Document::default(), through: 0, visible: 0..0, bounds: Rect::default(), shift: 0., loading }
     }
 }
 struct Chat {
@@ -372,6 +376,7 @@ pub struct App {
     russian_system: bool,
     dark: bool,
     motion: bool,
+    transitions: motion::Transitions,
     settings: Settings,
     layout: Layout,
     solved: Solved,
@@ -448,6 +453,7 @@ impl App {
             russian_system,
             dark: true,
             motion: true,
+            transitions: Default::default(),
             settings: Settings::default(),
             layout: Layout::new(),
             solved: Solved::default(),

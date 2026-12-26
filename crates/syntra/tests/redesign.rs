@@ -11,9 +11,10 @@ fn review() {
     let mut s = Stage::open(false, 1280, 720, 1.);
     s.wait("initial tab", |t| has(t, Role::Edit, ""));
     s.event(Event::ThemeChanged { dark: true });
+    s.event(Event::ReducedMotion(true));
     s.shot("empty");
     shop.add(&mut s, "Atlas");
-    s.wait("local providers", |t| t.nodes.iter().any(|n| n.name.contains("Claude") && n.value.as_ref().is_some_and(|v| v.contains("11%"))));
+    s.wait("local providers", |t| t.nodes.iter().any(|n| n.name == "Usage limits" && shows(n, "Source Claude") && shows(n, "11%")));
     s.shot("new-chat");
     s.resize(1600, 900, 1.25);
     s.click(Role::Button, "Model ·");
@@ -55,7 +56,7 @@ fn review() {
     s.say(0, "text The tile cache is ready. Indexing now takes 72 ms.");
     s.answer("The tile cache is ready. Indexing now takes 72 ms.");
     s.shot("one-chat");
-    s.click(Role::Button, "Claude · Usage limits");
+    s.click(Role::Button, "Usage limits");
     s.shot("usage");
     s.key(Key::Escape, Mods::NONE);
     let project = s.node(Role::TreeItem, "Atlas");

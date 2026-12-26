@@ -83,8 +83,10 @@ fn split_move_resize_reopen_without_dimming() {
     let before = layout(&mut s);
     s.ctrl('b');
     assert!(!has(&s.tree(), Role::Tree, ""));
+    s.wait("sidebar slides out", |t| nodes(t, Role::TabList)[0].bounds.x == 0.);
     assert_eq!(s.pane(0).x, 0.);
     s.click(Role::Button, "Toggle sidebar");
+    s.wait("sidebar slides back", |t| nodes(t, Role::TabList)[0].bounds.x == before[0].1.x);
     assert_eq!(layout(&mut s), before);
     s.ctrl('t');
     s.say(3, "text travelling");

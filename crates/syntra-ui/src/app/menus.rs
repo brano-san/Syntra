@@ -444,14 +444,30 @@ impl App {
         };
         let line = 30. * k;
         let rows_h = pop.entries.iter().filter(|i| !matches!(i.decor, Decor::Stop)).count() as f32 * line;
+        if matches!(pop.kind, Panel::Quota | Panel::Select(..)) {
+            if let Some(hit) = self.surface.hits.iter().find(|h| matches!(&self.surface.actions[h.action].1, A::Open(panel) if *panel == pop.kind)) {
+                pop.anchor = hit.area;
+            }
+        }
         let anchor = pop.anchor;
-        let max = if center || anchor == Rect::default() { self.size.h - 24. * k } else { (anchor.y.max(self.size.h - anchor.bottom()) - 10. * k).max(header + line + 6. * k) };
+        let above = anchor.y - 10. * k;
+        let below = self.size.h - anchor.bottom() - 10. * k;
+        let prefer_up = matches!(pop.kind, Panel::Workers(..) | Panel::Confirm(..) | Panel::Select(..)) && (above >= header + line + 6. * k || above >= below);
+        let max = if center || anchor == Rect::default() {
+            self.size.h - 24. * k
+        } else if prefer_up {
+            above
+        } else {
+            above.max(below)
+        };
         let available = ((max - header - 6. * k) / line).floor().max(1.) * line;
         let h = rows_h.min(available).min(if center { rows_h } else { 360. * k }) + header + 6. * k;
         let (x, y) = if center || anchor == Rect::default() {
             ((self.size.w - width) / 2., (88. * k).min((self.size.h - h) / 2.))
         } else {
-            (anchor.x, (if !matches!(pop.kind, Panel::Workers(..) | Panel::Confirm(..) | Panel::Quota) && anchor.bottom() + h + 4. * k <= self.size.h { anchor.bottom() + 3. * k } else { anchor.y - h - 4. * k }))
+            let x = if pop.kind == Panel::Quota { anchor.x + (anchor.w - width) / 2. } else { anchor.x };
+            let y = if prefer_up || h > below && above > below { anchor.y - h - 4. * k } else { anchor.bottom() + 3. * k };
+            (x, y)
         };
         let r = Rect::new(x.clamp(6. * k, (self.size.w - width - 6. * k).max(6. * k)), y.clamp(6. * k, (self.size.h - h - 6. * k).max(6. * k)), width, h);
         let sf = &mut self.surface;

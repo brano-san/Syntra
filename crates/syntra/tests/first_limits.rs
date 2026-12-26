@@ -8,8 +8,13 @@ use stage::*;
 fn both_limits_and_models_arrive_before_the_first_message() {
     let shop = Workshop::new();
     let mut s = shop.start(false, 1366, 768, 1.);
-    let known = |t: &syntra_gfx::a11y::Tree, provider: &str| t.nodes.iter().any(|n| n.role == Role::Button && n.name.starts_with(provider) && n.help.as_deref().is_some_and(|help| help.contains('%')));
-    s.wait("both limits", |t| known(t, "Claude") && known(t, "Codex"));
+    s.wait("both limits", |t| {
+        t.nodes.iter().any(|n| {
+            n.role == Role::Button
+                && n.name == "Usage limits"
+                && n.help.as_deref().is_some_and(|help| ["Claude", "Codex"].iter().all(|provider| help.lines().zip(help.lines().skip(1)).any(|(usage, source)| usage.contains('%') && source.contains(&format!("Source {provider}")))))
+        })
+    });
     s.shot("limits-first");
     s.close();
 }

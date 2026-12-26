@@ -51,7 +51,10 @@ fn empty_composer_grows_then_scrolls_and_sending_is_disabled_without_content() {
     assert!(full.h <= 248.1, "{full:?}");
     let quota = button(&a, &Action::Open(Panel::Quota));
     let greeting = a.surface.tree.nodes.iter().find(|n| n.role == Role::Heading && n.name == a.lang().t(L::Greeting)).unwrap();
-    assert!(greeting.bounds.bottom() <= quota.y && quota.bottom() <= full.y);
+    assert!(quota.bottom() <= greeting.bounds.y && greeting.bounds.bottom() <= full.y);
+    a.settings.show_limits = false;
+    frame(&mut a, 1100.);
+    assert_eq!(button(&a, &field), full);
 }
 
 #[test]
@@ -68,25 +71,41 @@ fn stop_is_busy_until_confirmation_and_cannot_be_submitted_twice() {
 }
 
 #[test]
+fn quota_toolbar_handles_startup_and_providers_without_readings() {
+    let mut a = scene(0);
+    a.quota = QuotaCache::default();
+    a.hold(Some(String::new()));
+    frame(&mut a, 960.);
+    assert!(!a.surface.actions.iter().any(|v| v.1 == Action::Open(Panel::Quota)));
+    a.hold(None);
+    a.setup.insert((ProviderKind::Claude, Target::Local), ProviderSetup::Checking);
+    frame(&mut a, 960.);
+    let n = a.surface.tree.nodes.iter().find(|n| n.name == "Usage limits").unwrap();
+    assert!(n.enabled && n.focusable);
+    let help = n.help.as_deref().unwrap();
+    assert!(help.lines().any(|line| line.starts_with("Claude") && line.ends_with("Checking…")));
+    assert!(help.lines().any(|line| line.starts_with("Codex") && line.ends_with("No data yet")));
+}
+
+#[test]
 fn quota_settings_keep_cached_detail_but_remove_the_strip_and_countdowns() {
     let mut a = scene(0);
     let mut gfx = Gfx::new(TestText, 512);
     let mut ui = Ui { gfx: &mut gfx, palette: DARK, scale: 1., text_scale: 1., now: Instant::now(), now_ms: now_ms(), pointer: None, russian: false, animate: false, next_frame: None };
-    let mut render = |settings: &Settings| {
-        let mut surface = Surface::default();
+    let mut render = |a: &mut App| {
+        a.surface = Surface::default();
         ui.gfx.begin(DARK.background);
-        quota::strip(&mut ui, &mut surface, &a.quota, settings, &Target::Local, 0, Rect::new(0., 0., 760., 30.));
-        (ui.gfx.dl.instances.len(), surface.tree.nodes)
+        a.quota_toolbar(&mut ui, Rect::new(0., 0., 920., 36.));
+        (ui.gfx.dl.instances.len(), a.surface.tree.nodes.clone())
     };
-    let (all, visible) = render(&a.settings);
-    assert_eq!(visible.len(), 2);
+    let (all, visible) = render(&mut a);
+    assert_eq!(visible.len(), 1);
     a.settings.reset_times = false;
-    let (compact, small) = render(&a.settings);
+    let (compact, small) = render(&mut a);
     assert!(all > compact);
     assert_eq!(small[0].help, visible[0].help);
     a.settings.show_limits = false;
-    let (none, hidden) = render(&a.settings);
-    assert_eq!(none, 0);
+    let (_, hidden) = render(&mut a);
     assert!(hidden.is_empty());
     assert!(a.quotas().iter().any(|i| matches!(i.decor, Decor::Meter { .. })));
 }

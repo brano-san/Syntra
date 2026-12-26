@@ -362,6 +362,7 @@ impl App {
             A::Window(HitArea::Maximize) => cx.toggle_maximize(),
             A::Window(HitArea::Close) => self.shutdown(),
             A::Sidebar => {
+                self.transitions.toggle_sidebar();
                 if self.settings.sidebar_open && self.crowded {
                     self.drawer = !self.drawer
                 } else {

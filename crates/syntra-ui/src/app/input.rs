@@ -509,7 +509,8 @@ impl App {
         let Some(s) = c.streams.get_mut(&c.scope) else { return false };
         let mut effects = vec![];
         let context = doc::DocContext { root: &c.meta.root, status: &c.status, find: "", budget: &self.layout_budget, leaves: &s.leaves, images: &self.image_info };
-        let response = s.view.event(e, s.bounds, &mut s.document, &context, &mut effects);
+        let local = motion::document_event(e, s.shift);
+        let response = s.view.event(local.as_ref().unwrap_or(e), s.bounds, &mut s.document, &context, &mut effects);
         if response.redraw {
             s.draw.clear()
         }
@@ -546,7 +547,7 @@ impl App {
         if !matches!(self.surface.at(x, y), Some((Action::Complete(..), ..))) {
             self.suggestions = None;
         }
-        if self.overlay && self.popup.is_none() && y >= 36. * self.scale && x > self.settings.sidebar_width * self.scale + 4. * self.scale {
+        if self.overlay && self.popup.is_none() && y >= 36. * self.scale && x > self.transitions.side_width() + 4. * self.scale {
             self.drawer = false;
             self.overlay = false;
             return;
@@ -624,7 +625,7 @@ impl App {
         self.solved.panes.iter().find(|(_, a)| a.contains(Point { x, y })).map(|v| v.0)
     }
     pub(super) fn on_side(&self, x: f32, y: f32) -> bool {
-        self.settings.sidebar_open && (!self.crowded || self.drawer) && y >= 36. * self.scale && x < self.settings.sidebar_width * self.scale
+        y >= 36. * self.scale && x < self.transitions.side_width()
     }
     pub(super) fn drag_target(&mut self, p: Point) -> f32 {
         let Some(Capture::Drag(d)) = &mut self.capture else { return 0. };
@@ -845,7 +846,7 @@ impl App {
             }
             Event::A11yFocus(id) | Event::A11yInvoke(id) | Event::A11yReveal(id) | Event::A11ySetValue { id, .. } => {
                 if let Some((_, a, r)) = self.surface.actions.iter().find(|v| v.0 == id && !matches!(v.1, Action::DocumentItem(..))).cloned() {
-                    if self.popup.is_some() && r != Region::Menu {
+                    if self.popup.is_some() && r != Region::Menu && !matches!(a, Action::Window(_)) {
                         return;
                     }
                     match e {
