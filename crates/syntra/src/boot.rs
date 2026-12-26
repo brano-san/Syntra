@@ -3,7 +3,7 @@ use crate::hosts::Hosts;
 use crate::library::{Library, Shelf, WINDOW};
 use crate::runtime::ports::{AdapterFactory, Error, Ports, Result, Startup, UiSink};
 use crate::runtime::{Runtime, decode_image};
-use crossbeam_channel::Sender;
+use crossbeam_channel::{Sender, bounded};
 use syntra_core::command::{Open, ProviderSettings, SessionSpec};
 use syntra_core::event::ProviderKind;
 use syntra_core::ids::{ConnectionId, NativeId, SessionId};
@@ -142,18 +142,29 @@ fn local_snapshot(stored: syntra_store::Snapshot) -> Startup {
     startup
 }
 
-fn assemble(outlets: &Outlets) -> Result<(Runtime, Hosts, impl FnOnce() + 'static)> {
-    let service = Error::from;
+struct Catalog {
+    folder: PathBuf,
+    store: Arc<Store>,
+    notice: Option<String>,
+    startup: Startup,
+}
+
+fn load_catalog() -> Result<Catalog> {
     let folder = data_folder().ok_or(Error::Unsupported)?;
-    std::fs::create_dir_all(&folder).map_err(service)?;
+    std::fs::create_dir_all(&folder)?;
     let database = folder.join("syntra.db");
     let (store, notice) = open_store(&database)?;
     let store = Arc::new(store);
-    let shelf = Shelf::new(&store);
     let mut stored = store.snapshot()?.wait()?;
     mark_interrupted(&store, &mut stored)?;
     let mut startup = local_snapshot(stored);
     startup.highest_id = store.highest_id;
+    Ok(Catalog { folder, store, notice, startup })
+}
+
+fn assemble(catalog: Catalog, outlets: &Outlets) -> Result<(Runtime, Hosts, impl FnOnce() + 'static)> {
+    let Catalog { folder, store, notice, mut startup } = catalog;
+    let shelf = Shelf::new(&store);
     startup.russian_system = outlets.russian_system;
     let projects = startup.snapshot.projects.clone();
     let targets = startup.snapshot.targets.clone();
@@ -165,8 +176,7 @@ fn assemble(outlets: &Outlets) -> Result<(Runtime, Hosts, impl FnOnce() + 'stati
         let library = Library::new(store.clone(), &projects, input.store)?;
         let work = Desktop { hosts: connected.clone(), shelf: shelf.clone(), asks: outlets.asks.clone(), waker: outlets.waker.clone(), attachments, store: Arc::downgrade(&store) };
         Ok(Ports { host: Box::new(connected), store: Box::new(library), adapters: Box::new(Adapters), work: Arc::new(work), ui: Box::new(Window { finished: outlets.finished.clone(), updates: outlets.updates.clone(), waker: outlets.waker.clone() }) })
-    })
-    .map_err(service)?;
+    })?;
     if let Some(message) = notice {
         runtime.publisher()(Update::Failure { session: None, message });
     }
@@ -191,11 +201,14 @@ pub fn activate_running() -> bool {
     data_folder().is_some_and(|folder| instance::activate(&folder.join("syntra.db")))
 }
 
-pub fn begin(outlets: Outlets) -> std::io::Result<()> {
+pub fn prepare() -> std::io::Result<Sender<Outlets>> {
+    let (sender, receiver) = bounded(1);
     #[cfg(windows)]
     let thread = instance::current_thread();
     thread::Builder::new().name("boot".into()).spawn(move || {
-        let outcome = match assemble(&outlets) {
+        let catalog = load_catalog();
+        let Ok(outlets) = receiver.recv() else { return };
+        let outcome = match catalog.and_then(|catalog| assemble(catalog, &outlets)) {
             Ok((runtime, hosts, discover)) => {
                 #[cfg(windows)]
                 let _ = instance::register(thread);
@@ -213,5 +226,5 @@ pub fn begin(outlets: Outlets) -> std::io::Result<()> {
         let _ = outlets.boot.send(outcome);
         outlets.waker.wake();
     })?;
-    Ok(())
+    Ok(sender)
 }

@@ -470,7 +470,10 @@ unsafe fn message_loop<A: Application>(host: &Host<A>, gfx: &mut Gfx<DWriteText>
                 let renderer = gpu.as_mut().ok_or(E_POINTER)?;
                 match result.and_then(|device| renderer.accelerate(device, gfx)) {
                     Ok(()) => ready = false,
-                    Err(error) => eprintln!("Syntra: hardware rendering unavailable: {error}"),
+                    Err(error) => {
+                        state.dirty.set(true);
+                        eprintln!("Syntra: hardware rendering unavailable: {error}");
+                    }
                 }
             }
         }

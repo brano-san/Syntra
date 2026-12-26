@@ -406,7 +406,12 @@ impl D3dRenderer {
         let composition = self.present.as_ref().ok_or(E_POINTER)?.composition.clone();
         let mut next = Self::windowed(&device, self.size, self.atlas_size, composition)?;
         self.transfer(&mut next)?;
-        next.draw(gfx)?;
+        if let Err(error) = next.draw(gfx) {
+            if let Some(previous) = &mut self.present {
+                previous.shown = false;
+            }
+            return Err(error);
+        }
         *self = next;
         Ok(())
     }

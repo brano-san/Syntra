@@ -544,6 +544,9 @@ impl App {
     pub fn visible_sessions(&self) -> std::collections::HashSet<SessionId> {
         self.solved.panes.iter().filter_map(|&(pane, _)| self.session(self.layout.pane(pane).ok()?.active?)).collect()
     }
+    pub fn has_history(&self, id: SessionId) -> bool {
+        self.chats.get(&id).is_some_and(|chat| chat.blocks > 0)
+    }
     pub fn set_utc_offset(&mut self, offset: Duration, behind: bool) {
         let ms = offset.as_millis() as i64;
         self.utc_offset_ms = if behind { -ms } else { ms };

@@ -3,6 +3,7 @@ mod stage;
 
 use syntra_gfx::a11y::Role;
 use syntra_gfx::input::{Event, Key, Mods};
+use syntra_gfx::shell::Application;
 use syntra_core::{
     ids::{ProjectId, WorkspaceId},
     records::{Project, Workspace},
@@ -98,9 +99,11 @@ fn screens_match_the_recorded_pictures() {
     let mut failures = Vec::new();
     let mut s = shop.start(false, 1280, 720, 1.);
     check(&mut s, "new-chat", &mut failures);
+    assert!(!s.shell.prefers_hardware());
     s.say(0, "mixed");
     s.wait("answer", |t| has(t, Role::Button, "Copy") && count(t, Role::Button, "Stop") == 0);
     check(&mut s, "one-chat", &mut failures);
+    assert!(s.shell.prefers_hardware());
     s.key(Key::F(1), Mods::NONE);
     s.wait_text("Ctrl+Shift+PgUp");
     check(&mut s, "keys", &mut failures);

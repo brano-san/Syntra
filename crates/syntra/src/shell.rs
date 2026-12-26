@@ -1,9 +1,9 @@
-use crate::boot::{Boot, Outlets, begin};
+use crate::boot::{Boot, Outlets, prepare};
 use crate::desktop::{Ask, save_copy};
 use crate::hosts::Hosts;
 use crate::locale;
 use crate::runtime::Runtime;
-use crossbeam_channel::{Receiver, bounded};
+use crossbeam_channel::{Receiver, Sender, bounded};
 use crate::runtime::ports::Error;
 use std::time::Instant;
 use syntra_core::ids::SessionId;
@@ -42,6 +42,7 @@ pub struct Shell {
     russian_system: bool,
     russian: bool,
     asks: Option<Receiver<Ask>>,
+    loader: Option<std::io::Result<Sender<Outlets>>>,
     boot: Option<Receiver<Boot>>,
     waiting: VecDeque<Effect>,
     saving: Option<TargetPath>,
@@ -70,6 +71,7 @@ impl Shell {
             russian_system,
             russian: russian_system,
             asks: None,
+            loader: None,
             boot: None,
             waiting: VecDeque::new(),
             saving: None,
@@ -79,6 +81,11 @@ impl Shell {
             hidden: false,
             waker: None,
         }
+    }
+
+    pub fn preload(mut self) -> Self {
+        self.loader = Some(prepare());
+        self
     }
 
     pub fn ready_to_show(&self) -> bool {
@@ -294,7 +301,7 @@ impl Shell {
 
 impl Application for Shell {
     fn prefers_hardware(&self) -> bool {
-        !self.visible.1.is_empty()
+        self.visible.1.iter().any(|&id| self.app.has_history(id))
     }
 
     fn start(&mut self, waker: Arc<dyn Waker>, _cx: &mut dyn WindowCx) {
@@ -309,7 +316,9 @@ impl Application for Shell {
         self.follow_clock();
         self.began = Instant::now();
         self.app.hold(Some(String::new()));
-        match begin(Outlets { updates, finished, asks, boot, waker, russian_system: self.russian_system }) {
+        let outlets = Outlets { updates, finished, asks, boot, waker, russian_system: self.russian_system };
+        let loader = self.loader.take().unwrap_or_else(prepare);
+        match loader.and_then(|sender| sender.try_send(outlets).map_err(|_| std::io::Error::from(std::io::ErrorKind::BrokenPipe))) {
             Ok(()) => self.boot = Some(boot_rx),
             Err(error) => self.app.hold(Some(syntra_core::phrase::pick(&Error::from(error).to_string(), self.russian).into_owned())),
         }
