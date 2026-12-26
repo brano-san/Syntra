@@ -256,14 +256,19 @@ impl Drop for Window {
     }
 }
 
-const INITIAL_ATLAS: u32 = 1024;
+const INITIAL_ATLAS: u32 = 512;
 
 fn renderer(hwnd: HWND, size: (u32, u32), device: Result<D3dDevice>, atlas: u32) -> Result<D3dRenderer> {
     device.and_then(|dev| D3dRenderer::new(&dev, hwnd, size, atlas)).or_else(|_| D3dRenderer::new(&D3dDevice::new(true)?, hwnd, size, atlas))
 }
 
 pub fn run<A: Application>(app: A, options: WindowOptions) -> Result<()> {
+    run_when_ready(app, options, |_| true)
+}
+
+pub fn run_when_ready<A: Application>(app: A, options: WindowOptions, ready_to_show: fn(&A) -> bool) -> Result<()> {
     let device = std::thread::Builder::new().name("d3d-init".into()).spawn(|| D3dDevice::new(false));
+    let fonts = std::thread::Builder::new().name("dwrite-init".into()).spawn(DWriteText::fonts);
     // SAFETY: All window operations run on the owning STA and the Host address stays fixed until Window drops.
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -321,17 +326,15 @@ pub fn run<A: Application>(app: A, options: WindowOptions) -> Result<()> {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&host as *const Host<A>) as isize);
         SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED)?;
         let waker = Wake::new()?;
-        let mut gfx = Gfx::new(DWriteText::new()?, INITIAL_ATLAS);
-        let ready = match device {
-            Ok(worker) => worker.join().map_err(|_| WindowsError::from_hresult(E_FAIL))?,
-            Err(_) => D3dDevice::new(false),
-        };
-        let mut gpu = renderer(hwnd, client_size(hwnd)?, ready, INITIAL_ATLAS)?;
         host.app.borrow_mut().start(waker.clone(), &mut Context(&host.state));
         for event in host.state.settings() {
             host.app.borrow_mut().event(event, &mut Context(&host.state));
         }
-        let result = message_loop(&host, &mut gfx, &mut gpu, &waker, options);
+        let text = match fonts {
+            Ok(worker) => worker.join().map_err(|_| WindowsError::from_hresult(E_FAIL)).and_then(|result| result).map(DWriteText::with_fonts),
+            Err(_) => DWriteText::new(),
+        };
+        let result = text.and_then(|text| message_loop(&host, &mut Gfx::new(text, INITIAL_ATLAS), device.ok(), &waker, options, ready_to_show));
         host.state.jobs.close();
         host.state.access.take();
         host.app.borrow_mut().stop();
@@ -352,11 +355,13 @@ fn needs_frame(event: &Event) -> bool {
     )
 }
 
-unsafe fn message_loop<A: Application>(host: &Host<A>, gfx: &mut Gfx<DWriteText>, gpu: &mut D3dRenderer, waker: &Wake, options: WindowOptions) -> Result<()> {
+unsafe fn message_loop<A: Application>(host: &Host<A>, gfx: &mut Gfx<DWriteText>, mut device: Option<std::thread::JoinHandle<Result<D3dDevice>>>, waker: &Wake, options: WindowOptions, ready_to_show: fn(&A) -> bool) -> Result<()> {
     let state = &host.state;
     let hwnd = state.hwnd;
     let mut deadline: Option<Instant> = None;
     let mut shown = false;
+    let mut gpu: Option<D3dRenderer> = None;
+    let mut prepared = None;
     let mut ready = false;
     let mut recoveries = 0;
     let mut retry_atlas = false;
@@ -399,22 +404,33 @@ unsafe fn message_loop<A: Application>(host: &Host<A>, gfx: &mut Gfx<DWriteText>
             break;
         }
         let active = !IsIconic(hwnd).as_bool();
-        if ready && active && state.dirty.replace(false) {
+        if (gpu.is_none() || ready) && active && state.dirty.replace(false) {
+            prepared = None;
             let (width, height) = client_size(hwnd)?;
             gfx.begin(Color::default());
             let info = FrameInfo { width: width as f32, height: height as f32, scale: GetDpiForWindow(hwnd) as f32 / 96., now: Instant::now(), maximized: IsZoomed(hwnd).as_bool(), focused: GetFocus() == hwnd };
             let outcome = host.app.borrow_mut().frame(gfx, info);
-            if gfx.atlas_full() && !retry_atlas {
+            deadline = outcome.next.and_then(|d| Instant::now().checked_add(d));
+            if gfx.atlas_full() && (!retry_atlas || gfx.atlas_size() < ATLAS) {
                 if gfx.atlas_size() < ATLAS {
-                    gpu.grow_atlas(ATLAS)?;
-                    gfx.resize_atlas(ATLAS);
+                    let size = (gfx.atlas_size() * 2).min(ATLAS);
+                    gfx.resize_atlas(size);
                 }
                 retry_atlas = true;
                 state.dirty.set(true);
                 continue;
             }
             retry_atlas = false;
-            ready = false;
+            if gpu.is_none() {
+                if !ready_to_show(&host.app.borrow()) {
+                    continue;
+                }
+                let initial = match device.take() {
+                    Some(worker) => worker.join().map_err(|_| WindowsError::from_hresult(E_FAIL))?,
+                    None => D3dDevice::new(false),
+                };
+                gpu = Some(renderer(hwnd, (width, height), initial, gfx.atlas_size())?);
+            }
             let access = state.access.borrow().clone();
             if let Some(access) = access {
                 if let Some(tree) = host.app.borrow_mut().accessibility() {
@@ -426,7 +442,12 @@ unsafe fn message_loop<A: Application>(host: &Host<A>, gfx: &mut Gfx<DWriteText>
                     messages::position(hwnd, a);
                 }
             }
-            deadline = outcome.next.and_then(|d| Instant::now().checked_add(d));
+            prepared = Some((width, height));
+        }
+        if let Some((width, height)) = prepared.filter(|_| ready && active) {
+            prepared = None;
+            ready = false;
+            let gpu = gpu.as_mut().ok_or(E_POINTER)?;
             match gpu.resize(width, height).and_then(|_| gpu.draw(gfx)) {
                 Ok(()) => recoveries = 0,
                 Err(e) if gpu.lost(&e) && recoveries < 3 => {
@@ -445,8 +466,12 @@ unsafe fn message_loop<A: Application>(host: &Host<A>, gfx: &mut Gfx<DWriteText>
             }
             continue;
         }
-        let handles = [*waker.0, state.jobs.handle(), gpu.waitable().ok_or(E_POINTER)?];
-        let count = if active && state.dirty.get() && !ready { 3 } else { 2 };
+        let mut handles = [*waker.0, state.jobs.handle(), HANDLE::default()];
+        let mut count = 2;
+        if let Some(gpu) = gpu.as_ref().filter(|_| active && (state.dirty.get() || prepared.is_some()) && !ready) {
+            handles[2] = gpu.waitable().ok_or(E_POINTER)?;
+            count = 3;
+        }
         let timeout = if state.jobs.copying() { 0 } else { deadline.filter(|_| active).map_or(INFINITE, |d| d.saturating_duration_since(Instant::now()).as_nanos().div_ceil(1_000_000).min((INFINITE - 1) as u128) as u32) };
         let r = MsgWaitForMultipleObjectsEx(Some(&handles[..count]), timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
         if r == WAIT_FAILED {

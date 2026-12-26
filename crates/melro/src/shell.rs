@@ -30,6 +30,8 @@ pub struct Shell {
     updates: Option<Receiver<Update>>,
     finished: Option<Receiver<Option<u32>>>,
     loaded: bool,
+    initial_reads: usize,
+    ready_to_show: bool,
     initialized: bool,
     russian_system: bool,
     russian: bool,
@@ -52,6 +54,8 @@ impl Shell {
             updates: None,
             finished: None,
             loaded: false,
+            initial_reads: 0,
+            ready_to_show: !cfg!(windows),
             initialized: false,
             russian_system,
             russian: russian_system,
@@ -66,6 +70,10 @@ impl Shell {
         }
     }
 
+    pub fn ready_to_show(&self) -> bool {
+        self.ready_to_show
+    }
+
     fn drain_updates(&mut self) -> bool {
         let (Some(runtime), Some(updates)) = (&self.runtime, &self.updates) else { return false };
         runtime.begin_drain();
@@ -76,6 +84,9 @@ impl Shell {
             if let Update::Loaded(snapshot) = &update {
                 self.loaded = true;
                 self.russian = language(snapshot.settings.language, self.russian_system);
+            }
+            if matches!(update, Update::Index { .. } | Update::Blocks { .. } | Update::Failure { .. }) {
+                self.initial_reads = self.initial_reads.saturating_sub(1);
             }
             translate(&mut update, self.russian);
             self.app.update(update);
@@ -181,6 +192,9 @@ impl Shell {
                 self.app.update(Update::Failure { session, message: melro_core::phrase::pick(&Error::Busy.to_string(), self.russian).into_owned() });
                 continue;
             }
+            if !self.ready_to_show && matches!(effect, Effect::LoadIndex { .. } | Effect::LoadBlocks { .. }) {
+                self.initial_reads += 1;
+            }
             self.waiting.push_back(effect);
         }
         if closing {
@@ -269,6 +283,9 @@ impl Application for Shell {
     }
 
     fn frame<B: TextBackend>(&mut self, gfx: &mut Gfx<B>, info: FrameInfo) -> FrameOutcome {
+        if !self.ready_to_show && !self.loaded && (self.boot.is_some() || self.runtime.is_some()) {
+            return FrameOutcome::default();
+        }
         let mut outcome = self.app.frame(gfx, info);
         self.initialized |= self.loaded;
         if self.drain_updates() {
@@ -277,6 +294,9 @@ impl Application for Shell {
         self.deliver();
         if !self.waiting.is_empty() && self.runtime.is_some() {
             outcome.next = Some(outcome.next.map_or(RETRY, |next| next.min(RETRY)));
+        }
+        if self.runtime.is_none() || (self.initial_reads == 0 && outcome.next != Some(Duration::ZERO)) {
+            self.ready_to_show = true;
         }
         outcome
     }

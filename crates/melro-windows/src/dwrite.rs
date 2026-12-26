@@ -118,12 +118,23 @@ pub struct DWriteText {
 
 impl DWriteText {
     pub fn new() -> Result<Self, WindowsError> {
-        // SAFETY: Static UTF-16 names and collection outputs live throughout initialization.
+        Self::fonts().map(Self::with_fonts)
+    }
+
+    pub(crate) fn fonts() -> Result<(IDWriteFactory2, IDWriteFontCollection), WindowsError> {
+        // SAFETY: The factory and collection outputs remain valid through both calls.
         unsafe {
             let factory: IDWriteFactory2 = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let mut collection = None;
             factory.GetSystemFontCollection(&mut collection, false)?;
             let collection = collection.ok_or_else(|| WindowsError::new(windows::Win32::Foundation::E_FAIL, "no system font collection"))?;
+            Ok((factory, collection))
+        }
+    }
+
+    pub(crate) fn with_fonts((factory, collection): (IDWriteFactory2, IDWriteFontCollection)) -> Self {
+        // SAFETY: Static family names are terminated and the collection is owned by this backend.
+        unsafe {
             let has = |name: PCWSTR| {
                 let (mut i, mut exists) = (0u32, BOOL(0));
                 collection.FindFamilyName(name, &mut i, &mut exists).is_ok() && exists.as_bool()
@@ -140,7 +151,7 @@ impl DWriteText {
             let serif = if has(w!("Georgia")) { w!("Georgia") } else { w!("Cambria") };
             let collector = ComObject::new(Collector(ThreadBound::new(RefCell::default())));
             let renderer: IDWriteTextRenderer = collector.to_interface();
-            Ok(Self {
+            Self {
                 factory,
                 collection,
                 default_ui,
@@ -154,7 +165,7 @@ impl DWriteText {
                 collector,
                 renderer,
                 wide: Vec::new(),
-            })
+            }
         }
     }
 
