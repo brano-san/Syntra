@@ -1,7 +1,7 @@
 use super::*;
 impl App {
     pub(super) fn changed_layout(&mut self, old: Option<TabId>) {
-        self.ensure_tabs();
+        self.switch_tabs(old.and_then(|tab| self.session(tab)));
         self.past.retain(|t| self.layout.tab(*t).is_ok());
         self.future.retain(|t| self.layout.tab(*t).is_ok());
         if let Some(t) = old.filter(|t| Some(*t) != self.active() && self.layout.tab(*t).is_ok()) {

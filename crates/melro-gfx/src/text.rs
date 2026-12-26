@@ -261,6 +261,10 @@ impl<B: TextBackend> Gfx<B> {
     pub fn reset_atlas(&mut self) {
         self.split().1.reset();
     }
+    pub fn resize_atlas(&mut self, size: u32) {
+        self.atlas = Atlas::new(size);
+        self.atlas_full = true;
+    }
 
     fn split(&mut self) -> (&mut Shapes, GlyphCtx<'_, B>) {
         let Self { shapes, text, glyphs, atlas, uploads, dl, scratch, atlas_reset, atlas_full, mode, .. } = self;

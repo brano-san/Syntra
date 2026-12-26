@@ -97,11 +97,11 @@ fn replaces_composition_and_reuploads_after_loss() -> Result<()> {
         let _apartment = Apartment;
         let hwnd = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, windows::core::w!("STATIC"), None, WS_OVERLAPPEDWINDOW, 0, 0, 300, 200, None, None, None, None)?;
         let mut gfx = Gfx::new(DWriteText::new()?, ATLAS);
-        let mut gpu = renderer(hwnd, (300, 200))?;
+        let mut gpu = renderer(hwnd, (300, 200), D3dDevice::new(false), ATLAS)?;
         for i in 0..2 {
             if i == 1 {
                 gpu.detach();
-                gpu = renderer(hwnd, (300, 200))?;
+                gpu = renderer(hwnd, (300, 200), D3dDevice::new(false), ATLAS)?;
                 assert_eq!(gfx.device_lost(), &[27]);
                 assert!(gfx.textures.get(27).is_none());
             }

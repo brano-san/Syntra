@@ -34,6 +34,24 @@ impl Rich {
         rich
     }
 
+    pub fn origin(&self) -> Option<usize> {
+        self.runs.first().map(|run| run.source.start)
+    }
+
+    pub fn shared_prefix(&self, next: &Self) -> usize {
+        let mut shared = 0;
+        for (a, b) in self.runs.iter().zip(&next.runs) {
+            if a.style != b.style || a.shown.start != b.shown.start {
+                break;
+            }
+            shared = a.shown.end.min(b.shown.end);
+            if a.shown.end != b.shown.end {
+                break;
+            }
+        }
+        self.text.as_bytes()[..shared].iter().zip(next.text.as_bytes()).take_while(|(a, b)| a == b).count()
+    }
+
     pub fn push(&mut self, text: &str, source: Range<usize>, style: &Style) {
         if text.is_empty() {
             return;

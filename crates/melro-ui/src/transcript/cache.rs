@@ -61,6 +61,15 @@ pub(super) fn put(id: u64, block: BlockId, mut cache: Cache) {
         s.entries.insert((id, block), (stamp, weight, cache));
     })
 }
+pub(super) fn rewrap(id: u64) {
+    STORE.with_borrow_mut(|s| {
+        for ((view, _), (_, _, entry)) in &mut s.entries {
+            if *view == id {
+                entry.pages.clear();
+            }
+        }
+    })
+}
 pub(super) fn release(id: u64) {
     let _ = STORE.try_with(|store| {
         let mut s = store.borrow_mut();
@@ -108,6 +117,7 @@ pub(super) struct Cache {
 }
 
 pub(super) struct Laid {
+    format: u64,
     pub rich: Rich,
     pub layout: TextLayout,
     pub spans: Vec<Span>,
@@ -117,6 +127,22 @@ pub(super) fn code_font<B: TextBackend>(ui: &Ui<'_, B>) -> melro_gfx::text::Font
     let mut font = ui.style(TextRole::Code);
     font.size_q = ui.style(TextRole::Prose).size_q;
     font
+}
+
+fn spans<B: TextBackend>(ui: &Ui<'_, B>, rich: &Rich, role: TextRole, color: Color) -> Vec<Span> {
+    rich.runs
+        .iter()
+        .map(|r| {
+            let mut font = if r.style.code || role == TextRole::Code { code_font(ui) } else { ui.style(role) };
+            font.bold |= r.style.strong;
+            font.italic = r.style.emphasis;
+            let mut span = Span::new(r.shown.clone(), font, if r.style.link.is_some() { ui.palette.blue } else { code::tone(ui.palette, r.style.tone, color) });
+            span.underline = r.style.link.is_some();
+            span.strike = r.style.strike;
+            span.background = r.style.code.then_some(ui.palette.input);
+            span
+        })
+        .collect()
 }
 
 impl Cache {
@@ -161,23 +187,21 @@ impl Cache {
     pub fn layout<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, rich: &Rich, format: Format, budget: Option<&LayoutBudget>, stats: &mut FrameStats) -> Rc<Laid> {
         let Format { role, width, color, wrap } = format;
         let key = hash((rich, width.to_bits(), color.0, ui.style(role), ui.line_height(role).to_bits(), ui.palette.dark, ui.russian, wrap));
+        let format = hash((width.to_bits(), color.0, ui.style(role), ui.line_height(role).to_bits(), ui.palette.dark, ui.russian, wrap));
+        if self.growing && !self.text.contains_key(&key) {
+            let previous = self.text.iter().find_map(|(&k, (_, l))| (l.format == format && l.rich.origin() == rich.origin()).then_some(k));
+            if let Some((_, mut cached)) = previous.and_then(|k| self.text.remove(&k)) {
+                let shared = cached.rich.shared_prefix(rich);
+                if let Some(l) = Rc::get_mut(&mut cached).and_then(|l| l.layout.resume(shared, &rich.text).then_some(l)) {
+                    l.rich.clone_from(rich);
+                    l.spans = spans(ui, rich, role, color);
+                    self.text.insert(key, (self.tick, cached));
+                }
+            }
+        }
         let (tick, cached) = self.text.entry(key).or_insert_with(|| {
-            let spans = rich
-                .runs
-                .iter()
-                .map(|r| {
-                    let mut font = if r.style.code || role == TextRole::Code { code_font(ui) } else { ui.style(role) };
-                    font.bold |= r.style.strong;
-                    font.italic = r.style.emphasis;
-                    let mut span = Span::new(r.shown.clone(), font, if r.style.link.is_some() { ui.palette.blue } else { code::tone(ui.palette, r.style.tone, color) });
-                    span.underline = r.style.link.is_some();
-                    span.strike = r.style.strike;
-                    span.background = r.style.code.then_some(ui.palette.input);
-                    span
-                })
-                .collect();
             let layout = TextLayout::new(width, ui.line_height(role), code_font(ui).px() * 2.4, wrap);
-            (self.tick, Rc::new(Laid { rich: rich.clone(), layout, spans }))
+            (self.tick, Rc::new(Laid { format, rich: rich.clone(), layout, spans: spans(ui, rich, role, color) }))
         });
         *tick = self.tick;
         if !cached.layout.is_complete() {

@@ -21,6 +21,9 @@ gif.workspace = true
 png.workspace = true
 zune-jpeg.workspace = true
 
+[dev-dependencies]
+melro-lab = { path = "../../tools/melro-lab" }
+
 [lints]
 workspace = true
 

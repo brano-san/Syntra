@@ -11,8 +11,20 @@ pub(super) struct Heights {
 
 impl Heights {
     pub fn build(metas: &[BlockMeta], width: f32, scale: f32) -> Self {
+        let mut h = Self::default();
+        h.rebuild(metas, width, scale);
+        h
+    }
+
+    pub fn rebuild(&mut self, metas: &[BlockMeta], width: f32, scale: f32) {
         let n = metas.len();
-        let mut h = Self { values: Vec::with_capacity(n), tree: vec![0.; n], columns: (width / (7.5 * scale)).max(8.) as u32, line: 22. * scale };
+        let h = self;
+        h.columns = (width / (7.5 * scale)).max(8.) as u32;
+        h.line = 22. * scale;
+        h.values.clear();
+        h.values.reserve_exact(n);
+        h.tree.clear();
+        h.tree.resize(n, 0.);
         for (i, &meta) in metas.iter().enumerate() {
             let v = h.estimate(meta);
             h.values.push(v);
@@ -22,7 +34,6 @@ impl Heights {
                 h.tree[parent] += h.tree[i]
             }
         }
-        h
     }
 
     fn estimate(&self, meta: BlockMeta) -> f32 {

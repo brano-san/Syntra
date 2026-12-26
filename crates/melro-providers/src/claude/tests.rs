@@ -254,7 +254,7 @@ fn permission_interrupt_and_stop_recordings() {
     let r = replay(FIXTURES[3], 5, 2);
     assert_eq!(rows(r.state.transcript()), ["user", "text", "Stopped"]);
     assert_eq!(r.state.status().last_outcome, Some(TurnOutcome::Interrupted));
-    assert!(matches!(&r.state.transcript().live().last().unwrap().body,Body::Assistant{text,..} if text=="# Rivers: The Long Argument"));
+    assert!(matches!(&r.state.transcript().live().nth(1).unwrap().body,Body::Assistant{text,..} if text=="# Rivers: The Long Argument"));
     let r = replay(FIXTURES[4], 5, 2);
     assert_eq!(r.active.iter().map(|a| a.tasks).collect::<Vec<_>>(), [0, 1, 2, 1]);
     assert_eq!(r.state.workers().all()[0].status, WorkerStatus::Stopped);

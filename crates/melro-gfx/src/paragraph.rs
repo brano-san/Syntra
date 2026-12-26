@@ -116,6 +116,26 @@ impl TextLayout {
         self.complete
     }
 
+    pub fn resume(&mut self, common: usize, text: &str) -> bool {
+        if !self.complete || !self.wrap {
+            return false;
+        }
+        let Some(keep) = self.lines.partition_point(|line| line.range.end <= common).checked_sub(2).filter(|keep| *keep > 0) else { return false };
+        let line = &self.lines[keep];
+        if !text.get(..line.range.start).is_some_and(|kept| kept.ends_with([' ', '\n'])) {
+            return false;
+        }
+        self.cursor = line.range.start;
+        self.start = self.cursor;
+        self.fragment = self.cursor;
+        self.first_run = line.runs.start;
+        self.lines.truncate(keep);
+        self.runs.truncate(self.first_run);
+        self.steps.truncate(self.runs.last().map_or(0, |run| run.steps.end));
+        self.complete = false;
+        true
+    }
+
     pub fn heap_bytes(&self) -> usize {
         self.lines.capacity() * size_of::<Line>() + self.runs.capacity() * size_of::<Run>() + self.steps.capacity() * size_of::<Step>() + self.pending.capacity() * size_of::<Unit>()
     }
@@ -179,6 +199,19 @@ impl TextLayout {
         let look = s.ceil_char_boundary(from.saturating_sub(256));
         let next = s[end..].chars().next().map_or(end, |c| end + c.len_utf8());
         let mut breaks = linebreaks(&s[look..next]).map(|(i, _)| i + look).peekable();
+        let part = &s[from..end];
+        let span = Self::style_at(spans, from);
+        if spans.get(span).is_some_and(|s| s.range.end >= end) && part.bytes().all(|b| (32..127).contains(&b)) {
+            let shaped = gfx.shape(part, spans[span].style);
+            for c in text::cells(part, shaped) {
+                let end = from + c.end;
+                while breaks.peek().is_some_and(|&b| b < end) {
+                    breaks.next();
+                }
+                self.add(gfx, text, spans, Unit { end, width: c.width(), tab: false, allowed: breaks.peek() == Some(&end) });
+            }
+            return;
+        }
         let mut indices = s[from..end].grapheme_indices(true).peekable();
         while let Some((i, g)) = indices.next() {
             let i = from + i;
@@ -273,6 +306,35 @@ impl TextLayout {
         self.fragment = next;
     }
 
+    fn emit_run<B: TextBackend>(&mut self, gfx: &mut Gfx<B>, text: &str, spans: &[Span], range: Range<usize>, span: usize, rtl: bool) {
+        let part = &text[range.clone()];
+        let first = self.steps.len();
+        let width = if part == "\t" {
+            let w = self.tab(self.x);
+            self.steps.push(Step { end: range.end as u32, bytes: 1, dx: w });
+            w
+        } else {
+            let shaped = gfx.shape(part, self.span(spans, span).style);
+            for c in text::cells(part, shaped) {
+                let step = Step { end: (range.start + c.end) as u32, bytes: (c.end - c.start) as u32, dx: c.width() };
+                if let Some(last) = self.steps[first..].last_mut().filter(|l| l.dx == step.dx && l.bytes == step.bytes) {
+                    last.end = step.end;
+                } else {
+                    self.steps.push(step);
+                }
+            }
+            shaped.width
+        };
+        let run = Run { range, span, width, x: self.x, steps: first..self.steps.len() };
+        if rtl {
+            for step in &mut self.steps[run.steps.clone()] {
+                step.dx = -step.dx;
+            }
+        }
+        self.runs.push(run);
+        self.x += width;
+    }
+
     fn emit<B: TextBackend>(&mut self, gfx: &mut Gfx<B>, text: &str, spans: &[Span], end: usize) {
         let start = self.fragment;
         if start >= end {
@@ -280,6 +342,11 @@ impl TextLayout {
         }
         self.fragment = end;
         let s = &text[start..end];
+        let span = Self::style_at(spans, start);
+        if spans.get(span).is_some_and(|s| s.range.end >= end) && s.chars().all(|c| matches!(c, ' '..='~' | 'А'..='я' | 'ё' | 'Ё')) {
+            self.emit_run(gfx, text, spans, start..end, span, false);
+            return;
+        }
         let info = BidiInfo::new(s, None);
         for p in &info.paragraphs {
             let (levels, visual) = info.visual_runs(p, p.range.clone());
@@ -306,32 +373,7 @@ impl TextLayout {
                     pieces.reverse();
                 }
                 for (range, span) in pieces {
-                    let part = &text[range.clone()];
-                    let first = self.steps.len();
-                    let width = if part == "\t" {
-                        let w = self.tab(self.x);
-                        self.steps.push(Step { end: range.end as u32, bytes: 1, dx: w });
-                        w
-                    } else {
-                        let shaped = gfx.shape(part, self.span(spans, span).style);
-                        for c in text::cells(part, shaped) {
-                            let step = Step { end: (range.start + c.end) as u32, bytes: (c.end - c.start) as u32, dx: c.width() };
-                            if let Some(last) = self.steps[first..].last_mut().filter(|l| l.dx == step.dx && l.bytes == step.bytes) {
-                                last.end = step.end;
-                            } else {
-                                self.steps.push(step);
-                            }
-                        }
-                        shaped.width
-                    };
-                    let run = Run { range, span, width, x: self.x, steps: first..self.steps.len() };
-                    if rtl {
-                        for step in &mut self.steps[run.steps.clone()] {
-                            step.dx = -step.dx;
-                        }
-                    }
-                    self.runs.push(run);
-                    self.x += width;
+                    self.emit_run(gfx, text, spans, range, span, rtl);
                 }
             }
         }

@@ -147,14 +147,38 @@ struct Slow {
     next: Instant,
     end: Instant,
     text: String,
+    interval: Option<Duration>,
 }
 impl Slow {
     fn new(arg: &str) -> Self {
         let now = Instant::now();
         let seconds = arg.trim().parse::<f64>().ok().filter(|s| s.is_finite()).unwrap_or(5.).clamp(0., 86400.);
-        Self { next: now, end: now + Duration::from_secs_f64(seconds), text: String::new() }
+        Self { next: now, end: now + Duration::from_secs_f64(seconds), text: String::new(), interval: None }
+    }
+    fn paced(op: &str, arg: &str) -> Self {
+        if op == "slow" {
+            return Self::new(arg);
+        }
+        let now = Instant::now();
+        let interval = Duration::from_micros(if op == "burst" { 800 } else { 2000 });
+        Self { next: now, end: now + Duration::from_secs(3), text: String::new(), interval: Some(interval) }
+    }
+    fn finished(&self, now: Instant) -> bool {
+        self.end <= now && (self.interval.is_none() || self.next >= self.end)
     }
     fn advance(&mut self) -> &'static str {
+        if let Some(interval) = self.interval {
+            self.next += interval;
+            let chunk = if self.text.is_empty() {
+                "start"
+            } else if self.next >= self.end {
+                " done"
+            } else {
+                " word"
+            };
+            self.text.push_str(chunk);
+            return chunk;
+        }
         self.next = (Instant::now() + Duration::from_millis(200)).min(self.end);
         let chunk = "streaming… ";
         self.text.push_str(chunk);

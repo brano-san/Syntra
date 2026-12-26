@@ -368,6 +368,10 @@ impl App {
         self.targets = t
     }
     pub(super) fn ensure_tabs(&mut self) {
+        self.previous = None;
+        self.switch_tabs(None)
+    }
+    pub(super) fn switch_tabs(&mut self, previous: Option<SessionId>) {
         if self.active().is_none() {
             let _ = self.layout.open_tab(self.layout.focused(), 0);
         }
@@ -382,10 +386,23 @@ impl App {
             }
         }
         self.fresh.retain(|tab, _| self.layout.tab(*tab).is_ok() || self.layout.closed().iter().any(|e| e.tab.id == *tab));
+        if let Some((id, revision, document)) = self.previous.take() {
+            if let Some(c) = self.chats.get_mut(&id).filter(|c| visible.contains(&id) && c.scope == Scope::Foreground && c.revision == revision && c.streams.is_empty()) {
+                let mut stream = Stream::new(id, c.saved.clone(), false);
+                stream.through = revision;
+                stream.document = document;
+                c.streams.insert(Scope::Foreground, stream);
+            }
+        }
         self.chats.retain(|id, c| {
             if visible.contains(id) {
                 c.show(&mut self.effects)
             } else if !c.streams.is_empty() {
+                if previous == Some(*id) && c.scope == Scope::Foreground && c.waiting.is_empty() && c.persisted {
+                    if let Some(s) = c.streams.get_mut(&Scope::Foreground).filter(|s| !s.loading && s.document.len() <= 32768 && s.document.loaded_bytes() <= 2 << 20) {
+                        self.previous = Some((*id, c.revision, std::mem::take(&mut s.document)));
+                    }
+                }
                 c.hide(&mut self.effects)
             }
             c.persisted || self.fresh.values().any(|v| v == id)
@@ -468,6 +485,9 @@ impl App {
     }
     pub(super) fn budget(&mut self) {
         let mut total = self.chats.values().flat_map(|c| c.streams.values()).map(|s| s.document.loaded_bytes()).sum::<usize>();
+        if self.previous.as_ref().is_some_and(|(_, _, doc)| total + doc.loaded_bytes() > BODY_LIMIT) {
+            self.previous = None;
+        }
         for s in self.chats.values_mut().flat_map(|c| c.streams.values_mut()) {
             if total <= BODY_LIMIT {
                 break;

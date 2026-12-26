@@ -83,6 +83,44 @@ impl Test {
     }
 }
 
+fn append(test: &mut Test, text: &mut String, revision: u32, suffix: &str) -> FrameStats {
+    let patch = melro_core::transcript::Patch::AppendText { block: BlockId(0), revision, at: text.len() as u64, text: suffix.into(), lines: 0 };
+    let applied = test.doc.apply(patch);
+    test.view.sync(applied, &test.doc);
+    text.push_str(suffix);
+    test.frame()
+}
+
+fn assert_same_layout(test: &Test, text: &str) {
+    let mut reference = Test::new(vec![prose(0, text)]);
+    reference.frame();
+    let (actual, expected) = (&test.view.interact.texts, &reference.view.interact.texts);
+    assert_eq!(actual.len(), expected.len());
+    for (actual, expected) in actual.iter().zip(expected) {
+        assert_eq!(actual.laid.rich, expected.laid.rich);
+        let place = |laid: &super::cache::Laid| laid.layout.lines().iter().map(|line| (line.range.clone(), line.width, line.runs.len())).collect::<Vec<_>>();
+        assert_eq!(place(&actual.laid), place(&expected.laid));
+    }
+}
+
+#[test]
+fn a_growing_paragraph_keeps_its_finished_lines() {
+    let sentence = "Слово, word (and more): **bold text**, `code`, then a [link](https://example.com/path) — конец. ";
+    let mut text = sentence.repeat(60);
+    let mut test = Test::new(vec![prose(0, &text)]);
+    test.frame();
+    let grown = "Next, **a bold tail** arrives; `let x = 1;` and שלום עולם with 日本語のテキスト. Конец!";
+    let mut revision = 1;
+    for chunk in grown.chars().collect::<Vec<_>>().chunks(3) {
+        revision += 1;
+        let stats = append(&mut test, &mut text, revision, &chunk.iter().collect::<String>());
+        assert!(stats.layout_bytes < 900, "{} bytes laid out again", stats.layout_bytes);
+        assert_same_layout(&test, &text);
+    }
+    append(&mut test, &mut text, revision + 1, "\n\nAnother paragraph, with its own words.");
+    assert_same_layout(&test, &text);
+}
+
 #[test]
 fn grouping() {
     let mut t = Test::new(vec![]);

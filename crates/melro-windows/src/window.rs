@@ -256,12 +256,14 @@ impl Drop for Window {
     }
 }
 
-fn renderer(hwnd: HWND, size: (u32, u32)) -> Result<D3dRenderer> {
-    let create = |warp| D3dRenderer::new(&D3dDevice::new(warp)?, hwnd, size, ATLAS);
-    create(false).or_else(|_| create(true))
+const INITIAL_ATLAS: u32 = 1024;
+
+fn renderer(hwnd: HWND, size: (u32, u32), device: Result<D3dDevice>, atlas: u32) -> Result<D3dRenderer> {
+    device.and_then(|dev| D3dRenderer::new(&dev, hwnd, size, atlas)).or_else(|_| D3dRenderer::new(&D3dDevice::new(true)?, hwnd, size, atlas))
 }
 
 pub fn run<A: Application>(app: A, options: WindowOptions) -> Result<()> {
+    let device = std::thread::Builder::new().name("d3d-init".into()).spawn(|| D3dDevice::new(false));
     // SAFETY: All window operations run on the owning STA and the Host address stays fixed until Window drops.
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -319,8 +321,12 @@ pub fn run<A: Application>(app: A, options: WindowOptions) -> Result<()> {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&host as *const Host<A>) as isize);
         SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED)?;
         let waker = Wake::new()?;
-        let mut gfx = Gfx::new(DWriteText::new()?, ATLAS);
-        let mut gpu = renderer(hwnd, client_size(hwnd)?)?;
+        let mut gfx = Gfx::new(DWriteText::new()?, INITIAL_ATLAS);
+        let ready = match device {
+            Ok(worker) => worker.join().map_err(|_| WindowsError::from_hresult(E_FAIL))?,
+            Err(_) => D3dDevice::new(false),
+        };
+        let mut gpu = renderer(hwnd, client_size(hwnd)?, ready, INITIAL_ATLAS)?;
         host.app.borrow_mut().start(waker.clone(), &mut Context(&host.state));
         for event in host.state.settings() {
             host.app.borrow_mut().event(event, &mut Context(&host.state));
@@ -399,6 +405,10 @@ unsafe fn message_loop<A: Application>(host: &Host<A>, gfx: &mut Gfx<DWriteText>
             let info = FrameInfo { width: width as f32, height: height as f32, scale: GetDpiForWindow(hwnd) as f32 / 96., now: Instant::now(), maximized: IsZoomed(hwnd).as_bool(), focused: GetFocus() == hwnd };
             let outcome = host.app.borrow_mut().frame(gfx, info);
             if gfx.atlas_full() && !retry_atlas {
+                if gfx.atlas_size() < ATLAS {
+                    gpu.grow_atlas(ATLAS)?;
+                    gfx.resize_atlas(ATLAS);
+                }
                 retry_atlas = true;
                 state.dirty.set(true);
                 continue;
@@ -422,7 +432,7 @@ unsafe fn message_loop<A: Application>(host: &Host<A>, gfx: &mut Gfx<DWriteText>
                 Err(e) if gpu.lost(&e) && recoveries < 3 => {
                     recoveries += 1;
                     gpu.detach();
-                    *gpu = renderer(hwnd, (width, height))?;
+                    *gpu = renderer(hwnd, (width, height), D3dDevice::new(false), gfx.atlas_size())?;
                     gfx.device_lost();
                     state.send(Event::DeviceLost);
                     continue;

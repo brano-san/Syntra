@@ -210,7 +210,7 @@ pub fn device_lost(code: HRESULT) -> bool {
 impl D3dRenderer {
     fn with_target(dev: &D3dDevice, size: (u32, u32), atlas_size: u32, present: Option<Presentation>, rtv: Option<ID3D11RenderTargetView>) -> Result<Self, WindowsError> {
         let device = &dev.gpu.device;
-        let capacity = 16 * 1024;
+        let capacity = 1024;
         let instances = buffer(device, capacity * size_of::<Instance>(), D3D11_BIND_VERTEX_BUFFER)?;
         let globals = buffer(device, size_of::<Globals>(), D3D11_BIND_CONSTANT_BUFFER)?;
         let (atlas, atlas_srv) = texture(device, (atlas_size, atlas_size))?;
@@ -231,6 +231,28 @@ impl D3dRenderer {
             self.instances = instances;
             self.capacity = capacity;
         }
+        Ok(())
+    }
+
+    pub fn wait_for_gpu(&self) -> Result<(), WindowsError> {
+        // SAFETY: The query and the flag outlive every synchronous call that uses them.
+        unsafe {
+            let mut query = None;
+            self.dev.device.CreateQuery(&D3D11_QUERY_DESC { Query: D3D11_QUERY_EVENT, MiscFlags: 0 }, Some(&mut query))?;
+            let query = query.ok_or_else(|| Error::from_hresult(E_POINTER))?;
+            self.dev.ctx.End(&query);
+            let mut done = 0u32;
+            while done == 0 {
+                self.dev.ctx.GetData(&query, Some((&raw mut done).cast()), size_of::<u32>() as u32, 0)?;
+                std::hint::spin_loop();
+            }
+        }
+        Ok(())
+    }
+
+    pub fn grow_atlas(&mut self, size: u32) -> Result<(), WindowsError> {
+        (self.atlas, self.atlas_srv) = texture(&self.dev.device, (size, size))?;
+        self.atlas_size = size;
         Ok(())
     }
 

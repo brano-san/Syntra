@@ -11,15 +11,27 @@ mod os;
 mod os;
 
 #[derive(Default, serde::Serialize)]
-struct Process {
+pub struct Process {
     pid: u32,
     parent_pid: u32,
     threads: u32,
-    private_bytes: Option<u64>,
-    working_set_bytes: Option<u64>,
+    pub private_bytes: Option<u64>,
+    pub working_set_bytes: Option<u64>,
     peak_working_set_bytes: Option<u64>,
     handles: Option<u64>,
     gpu_bytes: Option<u64>,
+}
+
+pub fn memory(pid: u32) -> Process {
+    let mut row = Process { pid, ..Default::default() };
+    os::sample(&mut row);
+    row
+}
+
+pub fn process(pid: u32) -> io::Result<Process> {
+    let mut row = os::snapshot(pid, false)?.remove(&pid).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("process {pid} not found")))?;
+    os::sample(&mut row);
+    Ok(row)
 }
 
 pub fn run(root: u32, tree: bool) -> io::Result<()> {

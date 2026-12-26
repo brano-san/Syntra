@@ -10,6 +10,7 @@ license.workspace = true
 
 [dependencies]
 melro-core.workspace = true
+melro-store.workspace = true
 melro-providers.workspace = true
 serde.workspace = true
 serde_json.workspace = true

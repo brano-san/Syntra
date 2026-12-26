@@ -498,11 +498,16 @@ impl TranscriptView {
             }
         }
         if self.metrics != metrics || self.russian != ui.russian || self.heights.len() > doc.len() {
+            if self.heights.len() == 0 || self.metrics[1..] != metrics[1..] || self.russian != ui.russian || self.heights.len() > doc.len() {
+                self.heights = heights::Heights::build(doc.metas(), w / ui.scale, ui.text_scale);
+                cache::release(self.id);
+            } else {
+                self.heights.rebuild(doc.metas(), w / ui.scale, ui.text_scale);
+                cache::rewrap(self.id);
+            }
             self.metrics = metrics;
             self.russian = ui.russian;
             self.pinned = false;
-            self.heights = heights::Heights::build(doc.metas(), w / ui.scale, ui.text_scale);
-            cache::release(self.id);
         } else {
             self.heights.extend(doc.metas())
         }

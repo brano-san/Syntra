@@ -688,6 +688,7 @@ dependencies = [
  "melro-core",
  "melro-gfx",
  "melro-host",
+ "melro-lab",
  "melro-linux",
  "melro-providers",
  "melro-store",
@@ -742,6 +743,7 @@ version = "0.1.0"
 dependencies = [
  "melro-core",
  "melro-providers",
+ "melro-store",
  "serde",
  "serde_json",
 ]
