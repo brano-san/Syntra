@@ -141,6 +141,10 @@ impl<'d, B: TextBackend> Builder<'_, 'd, '_, B> {
     pub fn build(&mut self) {
         let p = self.ui.palette;
         match &self.block.body {
+            Body::Plan { steps, proposal: Some(text), .. } if steps.is_empty() => {
+                let plan = self.cache.markdown(text);
+                self.markdown(&plan, text);
+            }
             Body::Assistant { text, .. } => {
                 if text.len() > 65536 {
                     if let Some(f) = code::large_fence(text, self.meta.lines) {

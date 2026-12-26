@@ -136,8 +136,10 @@ pub(super) fn localized(blocks: &[Arc<Block>], from: TextPosition, to: TextPosit
                     write(out, cut(&step, offset, &text_range), "\n");
                     offset += step.len() as u64 + 1;
                 }
-                if let Some(proposal) = proposal {
-                    write(out, cut(&pick(proposal, ru), offset, &text_range), "\n")
+                match proposal.as_deref().filter(|text| !super::cards::restates(text, steps)) {
+                    Some(text) if steps.is_empty() => markdown_text(&Markdown::parse(text), text, text_range, out),
+                    Some(text) => write(out, cut(text, offset, &text_range), "\n"),
+                    None => {}
                 }
             }
             Body::Work(group) => {

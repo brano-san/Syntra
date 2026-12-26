@@ -136,6 +136,11 @@ fn ready(status: &SessionStatus, request: &ApprovalRequest, block: BlockId) -> b
     status.connection == Some(request.id.connection) && status.approvals.iter().any(|p| p.block == block && !p.answered && p.request == *request)
 }
 
+pub(super) fn restates(proposal: &str, steps: &[PlanStep]) -> bool {
+    let lines = proposal.lines().map(|line| line.trim().trim_start_matches(|c: char| c.is_ascii_digit()).trim_start_matches(['.', ')', '-', '*', ' ']).trim_end()).filter(|line| !line.is_empty());
+    !steps.is_empty() && lines.eq(steps.iter().map(|step| step.text.trim()))
+}
+
 pub(super) fn option_name(option: &ApprovalOption, ru: bool) -> String {
     let say = |en, rus| if ru { rus } else { en };
     let mut name = match &option.kind {
@@ -290,8 +295,8 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
                     self.y += (row.h - self.ui.line_height(role)) / 2.;
                     offset += step_text.len() + 1;
                 }
-                if let Some(text) = proposal {
-                    self.plain(&pick(text, self.ui.russian), TextRole::Prose, p.text, 0., self.w, offset)
+                if let Some(text) = proposal.as_deref().filter(|text| !restates(text, steps)) {
+                    self.plain(text, TextRole::Prose, p.text, 0., self.w, offset)
                 }
             }
             Body::Approval { request, worker, resolution } => {

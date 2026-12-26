@@ -275,8 +275,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
                 other => other,
             };
             let label = if op.cwd.is_some() { self.say("Folder", "Папка") } else { self.say("Project", "Проект") };
-            let exit =
-                if op.kind == OperationKind::Command && record.result.status != OperationStatus::Running { format!("{} {}", self.say("Exit code", "Код выхода"), record.result.exit_code.map_or_else(|| "—".into(), |v| v.to_string())) } else { String::new() };
+            let exit = record.result.exit_code.filter(|_| op.kind == OperationKind::Command).map_or_else(String::new, |code| format!("{} {code}", self.say("Exit code", "Код выхода")));
             let row = self.rect(24.);
             let w = self.ui.measure(&exit, TextRole::Caption) + gap;
             self.item(Rect::new(0., row.y, self.w - w, row.h), Draw::Label(format!("{label} · {name}"), TextRole::Caption, p.secondary), Some(Action::Link(cwd.into(), None)));

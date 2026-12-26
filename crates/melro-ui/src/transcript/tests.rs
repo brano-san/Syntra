@@ -830,3 +830,18 @@ fn long_diff_and_image_failures() {
     }
     assert_eq!(t.out.len(), 1);
 }
+
+#[test]
+fn a_plan_is_shown_once_and_a_written_plan_keeps_its_markdown() {
+    use melro_core::event::{PlanStatus, PlanStep};
+    let steps = vec![PlanStep { text: "Read the file".into(), status: PlanStatus::Done }, PlanStep { text: "Run tests".into(), status: PlanStatus::Pending }];
+    let plan = |steps: &[PlanStep], text: &str| block(0, Body::Plan { key: "p".into(), steps: steps.to_vec(), proposal: Some(text.into()) });
+    let shown = |block| {
+        let mut test = Test::new(vec![block]);
+        test.frame();
+        test.view.interact.texts.iter().map(|text| text.laid.rich.text.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(shown(plan(&steps, "1. Read the file\n2. Run tests")), ["Read the file", "Run tests"]);
+    assert_eq!(shown(plan(&steps, "Read the file, then think")).len(), 3);
+    assert_eq!(shown(plan(&[], "# Plan\n\nMove **one** file")), ["Plan", "Move one file"]);
+}
