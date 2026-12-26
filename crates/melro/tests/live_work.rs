@@ -50,16 +50,7 @@ fn real_providers_edit_stop_and_resume() {
         if provider == "Codex" {
             s.click(Role::Button, "New chat");
             s.settle();
-            let model = s.node(Role::Button, "Model ·").bounds;
-            s.hit(model);
-            for _ in 0..20 {
-                if s.find(Role::MenuItem, "Codex").is_some() {
-                    break;
-                }
-                let menu = s.node(Role::MenuItem, "Claude").bounds;
-                s.wheel(menu, -120.0);
-            }
-            s.click(Role::MenuItem, "Codex");
+            s.select(0, "Codex");
         }
         let file = format!("{}.txt", provider.to_lowercase());
         s.say(0, &format!("Create the file {file} in the current folder with the single word apple, using your file editing tool. Then reply with exactly: saved"));

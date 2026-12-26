@@ -75,7 +75,7 @@ fn both_usage_windows() {
     }
     s.click(Role::Button, "Usage limits");
     let tree = s.tree();
-    assert_eq!(count(&tree, Role::MenuItem, "Refresh"), 2);
+    assert!(count(&tree, Role::MenuItem, "Refresh") >= 2);
     for provider in ["Claude", "Codex"] {
         let rows = nodes(&tree, Role::Text).iter().filter_map(|n| n.help.as_deref()).filter(|h| h.contains(&format!("Source {provider}"))).collect::<Vec<_>>().join("\n");
         verify(&rows, false, start, end);

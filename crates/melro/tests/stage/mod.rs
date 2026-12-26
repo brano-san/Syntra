@@ -406,6 +406,9 @@ impl Stage {
         let model = self.in_pane(index, Role::Button, "Model ·");
         self.hit(model.bounds);
         self.click(Role::MenuItem, provider);
+        self.settle();
+        self.key(Key::Escape, Mods::NONE);
+        self.settle();
         self.in_pane(index, Role::Button, &format!("Model · {provider}"));
     }
 
@@ -466,8 +469,8 @@ impl Stage {
         let frame = self.pixels();
         assert!(label == self.crop(&frame, both.bounds), "visible status must stay at 2 agents");
         self.hit(both.bounds);
-        assert_eq!(count(&self.tree(), Role::Text, "Running agents · 2"), 1);
-        assert_eq!(count(&self.tree(), Role::Text, "Background tasks · 3"), 1);
+        assert_eq!(count(&self.tree(), Role::Heading, "Running agents · 2"), 1);
+        assert_eq!(count(&self.tree(), Role::Heading, "Background tasks · 3"), 1);
         assert_eq!(count(&self.tree(), Role::MenuItem, "Review changes"), 2);
         assert_eq!(count(&self.tree(), Role::MenuItem, "Run background tests"), 3);
     }

@@ -26,17 +26,7 @@ fn both_real_providers_answer() {
     for provider in ["Claude", "Codex"] {
         if provider == "Codex" {
             stage.click(Role::Button, "New chat");
-            stage.click(Role::Button, "Model");
-            for _ in 0..20 {
-                if stage.find(Role::MenuItem, "Codex").is_some() {
-                    break;
-                }
-                let menu = stage.find(Role::MenuItem, "Claude").unwrap().bounds;
-                stage.event(Event::Wheel { x: menu.x + 20.0, y: menu.y + 40.0, dx: 0.0, dy: -120.0, precise: false, mods: Mods::default() });
-                stage.settle();
-            }
-            stage.shot("live-models");
-            stage.click(Role::MenuItem, "Codex");
+            stage.select(0, "Codex");
         }
         say(&mut stage, "Reply with exactly one word: pong");
         stage.wait(provider, |tree| tree.nodes.iter().any(|node| node.role == Role::Text && (node.name.trim() == "pong" || node.name.trim() == "Pong")) || tree.nodes.iter().any(|node| shows(node, "failed")));

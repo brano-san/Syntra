@@ -674,12 +674,12 @@ impl App {
         }
         let first = if split { 3 } else { values.len() };
         let tiny = w < 220. * k;
-        let short = if l.0 { w < 285. * k || !split && compact } else { w < 192. * k || !split && w < 335. * k };
         let shown = values.map(|(sel, hint, value, _)| match sel {
             Selector::Target if compact && !c.meta.root.target.is_local() => "WSL",
             Selector::Target if tiny && new => l.t(L::LocalShort),
             Selector::Effort if tiny && value == l.t(L::ExtraHigh) => l.t(L::ExtraHighShort),
-            Selector::Model | Selector::Effort if short && (value == l.t(L::DefaultModel) || value == l.t(L::DefaultEffort)) => l.t(hint),
+            Selector::Model if value == l.t(L::DefaultModel) => c.meta.provider.label(),
+            Selector::Effort if value == l.t(L::DefaultEffort) => l.t(hint),
             Selector::Permission if tiny && applied.permissions == PermissionMode::Ask => l.t(L::ShortAsk),
             _ => value,
         });

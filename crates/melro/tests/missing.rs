@@ -13,7 +13,7 @@ fn missing_provider_is_reported() {
     s.say(0, "text unavailable");
     s.wait_text("Reconnect");
     s.shot("missing-provider");
-    assert_eq!(s.node(Role::Button, "Reconnect").help.as_deref(), Some("claude not found on PATH"));
+    assert!(s.node(Role::Alert, "").name.contains("claude not found on PATH"));
     assert_eq!(count(&s.tree(), Role::Text, "Not sent"), 1);
     s.close();
 }

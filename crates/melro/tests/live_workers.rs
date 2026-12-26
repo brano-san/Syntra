@@ -32,16 +32,7 @@ fn real_agents_and_background_tasks_are_counted() {
         if provider == "Codex" {
             s.click(Role::Button, "New chat");
             s.settle();
-            let model = s.node(Role::Button, "Model ·").bounds;
-            s.hit(model);
-            for _ in 0..20 {
-                if s.find(Role::MenuItem, "Codex").is_some() {
-                    break;
-                }
-                let menu = s.node(Role::MenuItem, "Claude").bounds;
-                s.wheel(menu, -120.0);
-            }
-            s.click(Role::MenuItem, "Codex");
+            s.select(0, "Codex");
         }
         s.say(0, prompt);
         let start = Instant::now();
