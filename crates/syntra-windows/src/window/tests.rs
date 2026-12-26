@@ -165,7 +165,8 @@ impl Application for InputScene {
             unsafe {
                 let hwnd = GetCapture();
                 assert!(!hwnd.is_invalid());
-                PostMessageW(Some(hwnd), WM_LBUTTONUP, WPARAM(0), LPARAM(5)).unwrap();
+                SendMessageW(hwnd, WM_LBUTTONUP, Some(WPARAM(0)), Some(LPARAM(5)));
+                assert!(GetCapture().is_invalid());
                 PostMessageW(Some(hwnd), WM_KILLFOCUS, WPARAM(0), LPARAM(0)).unwrap();
                 PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)).unwrap();
             }
@@ -190,7 +191,7 @@ impl Application for InputScene {
         assert!(self.events.iter().any(|e| matches!(e, Event::Wheel { dy: 0.25, precise: true, .. })));
         let at = |predicate: fn(&Event) -> bool| self.events.iter().position(predicate).unwrap();
         assert!(at(|e| matches!(e, Event::MouseDown { .. })) < at(|e| matches!(e, Event::MouseUp { .. })));
-        assert!(at(|e| matches!(e, Event::MouseUp { .. })) < at(|e| matches!(e, Event::CaptureLost)));
+        assert!(self.events.windows(2).any(|events| matches!(events, [Event::MouseUp { .. }, Event::CaptureLost])), "{:?}", self.events);
         assert!(self.events.windows(2).any(|events| events == [Event::Preedit(Preedit::default()), Event::Focus(false)]));
     }
 }
@@ -377,6 +378,7 @@ fn first_show_waits_for_content_after_dpi_resize_and_atlas_growth() {
 #[derive(Default)]
 struct Idle {
     waker: Option<Arc<dyn Waker>>,
+    transparency: Option<bool>,
     frames: usize,
     wakes: usize,
     moves: usize,
@@ -420,7 +422,11 @@ impl Application for Idle {
     fn hit_area(&self, _: f32, _: f32) -> HitArea {
         HitArea::Client
     }
-    fn frame<B: syntra_gfx::text::TextBackend>(&mut self, _: &mut Gfx<B>, _: FrameInfo) -> FrameOutcome {
+    fn frame<B: syntra_gfx::text::TextBackend>(&mut self, gfx: &mut Gfx<B>, _: FrameInfo) -> FrameOutcome {
+        if self.transparency.replace(gfx.supports_transparency) == Some(true) && !gfx.supports_transparency {
+            assert_eq!(self.frames, 1);
+            return FrameOutcome::default();
+        }
         self.frames += 1;
         if self.frames == 1 {
             assert!(matches!(self.settings.as_slice(), [Event::ThemeChanged { .. }, Event::Contrast(_), Event::ReducedMotion(_)]));
