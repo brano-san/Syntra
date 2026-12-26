@@ -25,7 +25,6 @@ bytemuck = { version = "1.25", features = ["derive"] }
 crossbeam-channel = "0.5"
 hashbrown = { version = "0.17", default-features = false, features = ["default-hasher", "inline-more"] }
 image-webp = "0.2"
-jpeg-decoder = { version = "0.3", default-features = false }
 libc = "0.2"
 memchr = "2.7"
 png = "0.18"

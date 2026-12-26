@@ -18,7 +18,6 @@ skrifa = { version = "0.50", default-features = false, features = ["std"] }
 swash = { version = "0.2.11", default-features = false, features = ["std", "render"] }
 unicode-bidi.workspace = true
 winit = { version = "=0.31.0-beta.5", default-features = false, features = ["wayland", "wayland-dlopen", "x11"] }
-melro-core.workspace = true
 melro-gfx.workspace = true
 bytemuck.workspace = true
 
