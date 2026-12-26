@@ -454,7 +454,7 @@ impl Job {
     fn execute(self, port: &dyn WorkPort) -> Result<Output> {
         let c = &self.cancel;
         let update = match self.effect {
-            Effect::CopyRange { session, request, stream, mut from, mut to } => {
+            Effect::CopyRange { session, request, stream, mut from, mut to, russian, root } => {
                 if to < from {
                     std::mem::swap(&mut from, &mut to);
                 }
@@ -473,7 +473,7 @@ impl Job {
                         }
                         next += 1;
                     }
-                    port.copy_text()(&blocks, from, to, &mut text);
+                    port.copy_text()(&blocks, from, to, &mut text, russian, &root);
                     if text.len() > LIMIT {
                         return Err(Error::TooLarge);
                     }

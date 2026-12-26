@@ -77,7 +77,9 @@ fn two_providers_queue_and_restart() {
     s.wait("taken", |t| nodes(t, Role::Edit).iter().any(|n| n.value.as_deref() == Some("Check release builds")));
     s.key(Key::Escape, Mods::NONE);
     s = s.restart(true, 1.);
-    s.wait("Russian queue", |t| has(t, Role::Button, "Продолжить") && has(t, Role::Button, "Изменить сообщение") && has(t, Role::Text, "Пауза · перезапуск"));
+    s.wait("Russian queue and restored history", |t| {
+        has(t, Role::Button, "Продолжить") && has(t, Role::Button, "Изменить сообщение") && has(t, Role::Text, "Пауза · перезапуск") && has(t, Role::Text, "Review the changes") && has(t, Role::Text, "second-0") && has(t, Role::Text, "slow 60")
+    });
     shots(&mut s, "four-ru");
     s.close();
 }

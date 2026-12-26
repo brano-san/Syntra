@@ -1,6 +1,4 @@
 use melro_core::phrase::pick;
-use std::sync::atomic::{AtomicBool, Ordering};
-pub(super) static RUSSIAN: AtomicBool = AtomicBool::new(false);
 use crate::markdown::{Markdown, Kind};
 use crate::model::{Leaf, OperationField, TextPosition};
 use melro_core::event::{ApprovalSubject, ChangeKind, FileChange};
@@ -50,6 +48,7 @@ fn write(out: &mut String, text: &str, join: &str) {
 }
 
 pub(crate) fn markdown_text(doc: &Markdown, src: &str, range: Range<u64>, out: &mut String) {
+    let mut previous_row = None;
     for part in &doc.parts {
         let r = &part.rich;
         let a = r.visible(range.start as usize);
@@ -57,7 +56,18 @@ pub(crate) fn markdown_text(doc: &Markdown, src: &str, range: Range<u64>, out: &
         let text = r.text.get(a..b).unwrap_or_default();
         match &part.kind {
             Kind::Code { content, .. } if r.text.is_empty() => write(out, cut(&src[content.clone()], content.start as u64, &range), "\n"),
-            Kind::Cell { column, .. } if *column > 0 => write(out, text, "\t"),
+            Kind::Cell { row, table, at, .. } => {
+                if text.is_empty() && (!r.text.is_empty() || !range.contains(&(*at as u64))) {
+                    continue;
+                }
+                if previous_row == Some((*table, *row)) {
+                    out.push('\t');
+                } else if previous_row.is_some() || !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                previous_row = Some((*table, *row));
+                out.push_str(text);
+            }
             Kind::Rule => {}
             _ if !text.is_empty() => {
                 if !out.is_empty() && !out.ends_with('\n') {
@@ -102,10 +112,7 @@ pub(super) fn approval_text(subject: &ApprovalSubject) -> String {
     }
 }
 
-pub fn copy_text(blocks: &[Arc<Block>], from: TextPosition, to: TextPosition, out: &mut String) {
-    localized(blocks, from, to, out, RUSSIAN.load(Ordering::Relaxed), "")
-}
-pub(super) fn localized(blocks: &[Arc<Block>], from: TextPosition, to: TextPosition, out: &mut String, ru: bool, root: &str) {
+pub fn copy_text(blocks: &[Arc<Block>], from: TextPosition, to: TextPosition, out: &mut String, ru: bool, root: &str) {
     let range = (from.min(to), from.max(to));
     for block in blocks.iter().filter(|b| b.id >= range.0.block && b.id <= range.1.block) {
         let selection = |leaf| selected(block.id, leaf, range);

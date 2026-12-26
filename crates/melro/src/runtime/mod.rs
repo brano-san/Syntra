@@ -449,14 +449,13 @@ impl Engine {
         }
         match effect {
             Effect::Shutdown => self.shutdown(),
+            Effect::OpenSession { ref meta, .. } if self.storage.deleting(meta.id) => {}
+            Effect::DeleteSession { session } | Effect::Queue { session, .. } | Effect::EditSession { session, .. } | Effect::SaveDraft { session, .. } | Effect::SavePendingDraft { session, .. } if self.storage.deleting(session) => {}
             Effect::OpenSession { meta, open } => self.open(meta, open),
             Effect::Reconnect { session } => self.reconnect(session),
             Effect::ReleaseSession { session } => self.release(session),
             Effect::DeleteSession { session } => {
-                self.forget_jobs(session);
                 self.release(session);
-                self.saved.remove(&session);
-                self.queues.remove(&session);
                 self.write(Write::Save(effect));
             }
             Effect::ConnectTarget { target } => self.connect(target),

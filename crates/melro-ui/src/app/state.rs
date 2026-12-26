@@ -136,6 +136,9 @@ impl Chat {
     }
 }
 impl App {
+    fn chat_for_update(&mut self, id: SessionId) -> Option<&mut Chat> {
+        self.chats.get_mut(&id).or_else(|| self.deleting.get_mut(&id).map(|d| &mut d.chat))
+    }
     pub fn update(&mut self, u: Update) {
         match u {
             Update::ShutdownComplete { left_running } => {
@@ -188,6 +191,7 @@ impl App {
                 self.settings.text_scale = if self.settings.text_scale.is_finite() { self.settings.text_scale.clamp(0.8, 1.5) } else { 1. };
                 self.layout = s.layout.unwrap_or_default();
                 self.fresh.clear();
+                self.deleting.clear();
                 self.chats = s.sessions.into_iter().map(|s| (s.meta.id, Chat::stored(s))).collect();
                 self.quota = s.quota;
                 self.projects = s.projects;
@@ -195,16 +199,18 @@ impl App {
                 self.ensure_tabs();
                 self.sidebar_dirty = true;
             }
+            Update::DeleteResult { session, deleted } => self.deletion_result(session, deleted),
             Update::Queue { session, state } => {
-                if let Some(c) = self.chats.get_mut(&session) {
+                if let Some(c) = self.chat_for_update(session) {
                     c.started |= !state.items.is_empty();
                     c.outbox.state = state;
                 }
             }
             Update::SubmissionResult { session, message, stored } => {
-                if let Some(c) = self.chats.get_mut(&session) {
+                let hidden = self.deleting.contains_key(&session);
+                if let Some(c) = self.chat_for_update(session) {
                     c.submission_result(message, stored);
-                    if !stored {
+                    if !stored && !hidden {
                         c.notice.fail();
                         self.sidebar_dirty = true;
                         self.attention.notify();
@@ -212,12 +218,16 @@ impl App {
                 }
             }
             Update::Taken { session, draft } => {
-                if let Some(c) = self.chats.get_mut(&session) {
+                if let Some(c) = self.chat_for_update(session) {
                     c.take_draft(draft);
                 }
             }
             Update::Session(b) => {
                 let id = b.session;
+                if let Some(pending) = self.deleting.get_mut(&id) {
+                    pending.chat.publish(b);
+                    return;
+                }
                 if let Some(p) = self.popup.as_mut().filter(|p| matches!(p.kind,Panel::Workers(s,_) if id==s)) {
                     p.workers_changed |= b.changes.iter().any(|change| matches!(change, Change::Workers(_) | Change::Status(_)));
                 }
@@ -246,16 +256,17 @@ impl App {
                 }
             }
             Update::SessionMeta(meta) => {
-                if let Some(c) = self.chats.get_mut(&meta.id) {
+                if let Some(c) = self.chat_for_update(meta.id) {
                     if c.started && (c.meta.root != meta.root || c.meta.provider != meta.provider || c.meta.workspace != meta.workspace || c.meta.project != meta.project) {
                         self.error(self.lang().t(L::Locked));
                         return;
                     }
                     c.started |= meta.external_id.is_some();
-                    c.meta = meta;
+                    if meta.external_id.is_some() {
+                        c.meta.external_id = meta.external_id;
+                        c.meta.facts = meta.facts;
+                    }
                     c.persisted = true;
-                } else {
-                    self.chats.insert(meta.id, Chat::stored(StoredSession { meta, revision: 0, blocks: 0, workers: Workers::default(), draft: Draft::default(), view: ViewState::default() }));
                 }
                 self.sidebar_dirty = true
             }
@@ -378,7 +389,7 @@ impl App {
                 }
             }
             Update::Attached { session, attachments } => {
-                if let Some(c) = self.chats.get_mut(&session) {
+                if let Some(c) = self.chat_for_update(session) {
                     c.attaching = c.attaching.saturating_sub(1);
                     if attachments.is_empty() {
                         return;
@@ -540,7 +551,7 @@ impl App {
         }
         for id in due {
             if !self.chats[&id].meta.root.path.is_empty() && self.persist(id) {
-                self.effects.push(Effect::SaveDraft { session: id, draft: self.chats[&id].editor.draft.clone() })
+                self.effects.push(self.chats[&id].save_draft())
             }
         }
         next

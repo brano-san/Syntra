@@ -360,6 +360,10 @@ struct PendingFolder {
     root: TargetPath,
     deadline: Instant,
 }
+struct PendingDeletion {
+    chat: Chat,
+    restore_if_active: Option<TabId>,
+}
 pub struct App {
     russian_system: bool,
     dark: bool,
@@ -372,6 +376,7 @@ pub struct App {
     size: Rect,
     projects: Vec<Project>,
     chats: HashMap<SessionId, Chat>,
+    deleting: HashMap<SessionId, PendingDeletion>,
     previous: Option<(SessionId, u64, Document)>,
     fresh: HashMap<TabId, SessionId>,
     sidebar_rows: Vec<(ProjectId, Option<SessionId>)>,
@@ -445,6 +450,7 @@ impl App {
             size: Rect::default(),
             projects: vec![],
             chats: HashMap::new(),
+            deleting: HashMap::new(),
             previous: None,
             fresh: HashMap::new(),
             sidebar_rows: vec![],

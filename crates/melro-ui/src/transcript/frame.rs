@@ -230,6 +230,7 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
             let mut selected_choice = None;
             let on = visible.w > 0. && visible.h > 0.;
             let shape = matches!(item.draw, Draw::Fill(..) | Draw::Border(..));
+            let summary_area = matches!(item.draw, Draw::Area) && matches!(action, Some(Action::Expand(Expanded { operation: None, .. })));
             match item.draw {
                 Draw::Area => {
                     if let Some(Action::Expand(e)) = &action {
@@ -279,10 +280,11 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
                     role = Role::Button;
                     name = s;
                 }
-                Draw::Picture(pic, src) => {
+                Draw::Picture(pic, src, width, height) => {
                     role = Role::Image;
                     name = pic.alt.clone();
                     if on {
+                        let rect = rect.inset((rect.w - width.max(1.)) * 0.5, (rect.h - height.max(1.)) * 0.5);
                         if ui.gfx.image(pic.key, rect) {
                             view.interact.images.remove(&pic.key);
                             let radius = ui.px(7.).min(rect.w.min(rect.h) / 2.);
@@ -334,9 +336,28 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
                         let start = ((visible.y - rect.y) / height).floor() as usize;
                         let end = (((visible.bottom() - rect.y) / height).ceil() as usize).min(lines.len());
                         let bytes = lines.get(start).map_or(0, |l| l.range.start)..lines.get(end.saturating_sub(1)).map_or(0, |l| l.range.end);
-                        let selection = view.state.selection.map(|(a, b)| selected(id, leaf, (a.min(b), a.max(b))));
+                        let selection = view
+                            .state
+                            .selection
+                            .map(|(a, b)| selected(id, leaf, (a.min(b), a.max(b))))
+                            .filter(|r| !r.is_empty())
+                            .map(|r| rich.visible(r.start as usize)..rich.visible(r.end as usize))
+                            .filter(|r| r.start < bytes.end && r.end > bytes.start && !r.is_empty());
+                        let mut spans = std::borrow::Cow::Borrowed(l.spans.as_slice());
                         let mut highlight = |r: Range<usize>, c| {
-                            for cell in l.layout.selection(r.start.max(bytes.start)..r.end.min(bytes.end)) {
+                            let r = r.start.max(bytes.start)..r.end.min(bytes.end);
+                            if r.is_empty() {
+                                return;
+                            }
+                            let start = spans.partition_point(|s| s.range.end <= r.start);
+                            let end = spans.partition_point(|s| s.range.start < r.end);
+                            if spans[start..end].iter().any(|s| s.color != p.text || s.background.is_some()) {
+                                for span in &mut spans.to_mut()[start..end] {
+                                    span.color = p.text;
+                                    span.background = None;
+                                }
+                            }
+                            for cell in l.layout.selection(r) {
                                 ui.gfx.dl.rect(shift(cell, rect.x, rect.y), c)
                             }
                         };
@@ -346,17 +367,22 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
                             }
                         }
                         if let Some(s) = selection {
-                            highlight(rich.visible(s.start as usize)..rich.visible(s.end as usize), p.selection);
+                            highlight(s, if p.dark { Color::rgb(0x324a65) } else { Color::rgb(0xc4d8ef) });
                         }
-                        l.layout.draw(ui.gfx, &rich.text, &l.spans, rect.x, rect.y, start..end);
+                        l.layout.draw(ui.gfx, &rich.text, &spans, rect.x, rect.y, start..end);
                         for run in rich.runs.iter().filter(|r| r.shown.start < bytes.end && r.shown.end > bytes.start) {
                             if let Some(url) = &run.style.link {
+                                let mut first_visible = true;
                                 for (k, cell) in l.layout.selection(run.shown.start.max(bytes.start)..run.shown.end.min(bytes.end)).into_iter().enumerate() {
                                     let cell = intersect(shift(cell, rect.x, rect.y), clip);
+                                    if cell.w <= 0. || cell.h <= 0. {
+                                        continue;
+                                    }
                                     let link_id = cache::hash((key, run.shown.start, k));
                                     view.interact.hits.push(Hit { rect: cell, action: Action::Link(url.to_string(), cwd(leaf)), id: link_id });
                                     let mut node = Node::new(link_id, Some(parent), Role::Link, &rich.text[run.shown.clone()], cell);
-                                    node.focusable = true;
+                                    node.focusable = first_visible;
+                                    first_visible = false;
                                     view.interact.nodes.push(node);
                                 }
                             }
@@ -377,7 +403,7 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
                 help = Some(path.clone());
             }
             if !name.is_empty() || action.is_some() {
-                let mut node = Node::new(key, Some(parent), role, name, rect);
+                let mut node = Node::new(key, Some(parent), role, name, if on && action.is_some() { visible } else { rect });
                 if on && !self.ctx.find.is_empty() && !matches!(role, Role::Text | Role::Heading) && (!find(&node.name, self.ctx.find).is_empty() || help.as_ref().is_some_and(|s| !find(s, self.ctx.find).is_empty())) {
                     ui.gfx.dl.outline(visible, p.amber, ui.px(4.), 1.);
                 }
@@ -385,7 +411,7 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
                 node.selected = selected_choice;
                 node.enabled = action.is_some() || !matches!(role, Role::Button);
                 node.expanded = expanded;
-                node.focusable = action.is_some();
+                node.focusable = on && action.is_some() && !summary_area;
                 view.interact.nodes.push(node);
             }
             if let Some(action) = action.take() {
@@ -472,7 +498,6 @@ impl TranscriptView {
         }
         let idle = self.idle.take();
         self.root = context.root.path.clone();
-        copy::RUSSIAN.store(ui.russian, Ordering::Relaxed);
         self.count = doc.len();
         if area.h <= 0. || area.w <= 0. {
             self.release_layout();
@@ -572,15 +597,16 @@ impl TranscriptView {
                 if let Some(path) = tip {
                     let pad = ui.px(7.);
                     let role = TextRole::Caption;
+                    let path = &path[..path.floor_char_boundary(path.len().min(4096))];
                     let width = (ui.measure(path, role).ceil() + pad * 2. + 1.).min(column.w);
                     let spans = [melro_gfx::paragraph::Span::new(0..path.len(), ui.style(role), ui.palette.text)];
                     let mut text = crate::doc::Paragraph::new(path, &spans, (width - 2. * pad).max(1.), ui.line_height(role), 4. * pad, true);
                     text.layout(ui.gfx);
-                    let height = text.height() + pad;
+                    let height = (text.height() + pad).min(area.h);
                     let y = if y + height + pad > area.bottom() { (y - height - pad).max(area.y) } else { y + pad };
                     let tooltip = Rect::new(x.min(column.right() - width).max(column.x), y, width, height);
                     ui.gfx.dl.round_rect(tooltip, ui.palette.pressed, ui.px(5.));
-                    text.draw(ui.gfx, tooltip.x + pad, tooltip.y + pad / 2., 0..text.lines().len(), area);
+                    text.draw(ui.gfx, tooltip.x + pad, tooltip.y + pad / 2., 0..text.lines().len(), tooltip);
                 }
             }
         }

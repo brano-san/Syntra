@@ -64,7 +64,7 @@ pub fn set_icon(db: &Connection, p: ProjectId, revision: u32, bytes: Option<Vec<
     Ok(())
 }
 pub fn create(db: &Connection, m: SessionMeta) -> Result<()> {
-    let root = db.query_row("SELECT root FROM workspaces WHERE id=? AND project=?", (m.workspace.0, m.project.0), |r| r.get::<_, Vec<u8>>(0)).optional()?.ok_or(Error::Missing)?;
+    let root = db.query_row("SELECT root FROM workspaces WHERE id=? AND project=? AND project NOT IN removed_projects", (m.workspace.0, m.project.0), |r| r.get::<_, Vec<u8>>(0)).optional()?.ok_or(Error::Missing)?;
     if decode::<TargetPath>(&root)? != m.root {
         return Err(Error::AlreadyBound);
     }
@@ -130,7 +130,9 @@ pub fn draft(db: &Connection, id: SessionId, d: Draft, clear: bool) -> Result<()
     } else {
         "INSERT INTO drafts VALUES(?,?,?) ON CONFLICT(session) DO UPDATE SET revision=excluded.revision,data=excluded.data WHERE drafts.revision<excluded.revision"
     };
-    db.execute(sql, (id.0, d.revision, to_record(&d)?))?;
+    if db.execute(sql, (id.0, d.revision, to_record(&d)?))? != 0 {
+        trash::remember(db, id, &d.attachments)?;
+    }
     Ok(())
 }
 pub fn view(db: &Connection, id: SessionId, at: u64, v: ViewState) -> Result<()> {
@@ -195,7 +197,7 @@ pub fn load(db: &Connection, id: SessionId) -> Result<StoredSession> {
 }
 pub fn snapshot(db: &Connection) -> Result<Snapshot> {
     let mut out = Snapshot { settings: replaceable(optional(db, "SELECT data FROM settings WHERE id=?", 1)?), quota: replaceable(optional(db, "SELECT data FROM quota_observations WHERE id=?", 1)?), ..Snapshot::default() };
-    let mut stmt = db.prepare("SELECT id,name,collapsed,archived,ordinal,icon_revision,EXISTS(SELECT 1 FROM icons WHERE project=projects.id) FROM projects ORDER BY ordinal,id")?;
+    let mut stmt = db.prepare("SELECT id,name,collapsed,archived,ordinal,icon_revision,EXISTS(SELECT 1 FROM icons WHERE project=projects.id) FROM projects WHERE id NOT IN removed_projects ORDER BY ordinal,id")?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
         let id = ProjectId(row.get(0)?);

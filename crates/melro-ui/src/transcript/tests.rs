@@ -177,6 +177,43 @@ fn missing_and_copy() {
 }
 
 #[test]
+fn paged_copy_uses_the_rendered_paths_and_language_for_both_bounds() {
+    let file = |id, title: &str| {
+        let mut g = group(1);
+        let r = Arc::make_mut(&mut g.operations[0]);
+        r.operation.title = title.into();
+        r.operation.input = None;
+        r.output = OutputTail::default();
+        block(id, Body::Work(g))
+    };
+    let start = file(0, melro_core::phrase!("/work/src/first.rs", "/work/src/начало.rs"));
+    let end = file(129, melro_core::phrase!("/work/tests/last.rs", "/work/tests/конец.rs"));
+    let mut blocks = vec![start];
+    blocks.extend((1..129).map(|i| prose(i, "**OK**")));
+    blocks.push(end);
+    let mut t = Test::new(blocks.clone());
+    t.ru = true;
+    t.view.state.expanded = vec![Expanded { block: BlockId(129), operation: None }];
+    t.frame();
+    assert!(t.contains("tests/конец.rs"));
+    let title = operation(0, OperationField::Title, 0);
+    let a = pos(BlockId(0), title, "src/на".len() as u64);
+    let b = pos(BlockId(129), title, "tests/кон".len() as u64);
+    t.view.state.selection = Some((b, a));
+    let pending = t.event(key(Key::Char('C'))).pending.unwrap();
+    let Effect::CopyRange { request, from, to, russian, root, .. } = t.out.pop().unwrap() else { panic!() };
+    assert_eq!((request, from, to), (pending, a, b));
+    t.ru = false;
+    t.root.path = "/different".into();
+    t.frame();
+    let mut out = String::new();
+    for page in blocks.chunks(128) {
+        copy::copy_text(page, from, to, &mut out, russian, &root);
+    }
+    assert_eq!(out, format!("чало.rs\n{}tests/кон", "OK\n".repeat(128)));
+}
+
+#[test]
 fn hit_grapheme_and_link() {
     let mut t = Test::new(vec![prose(0, "**A👩‍💻B** hello [open](src/lib.rs:3:8)")]);
     t.find = "Hello".into();
@@ -509,7 +546,7 @@ fn source_offsets_in_output_and_diff() {
     let blocks = [block(0, Body::Work(g))];
     let b = BlockId(0);
     let mut out = String::new();
-    copy::copy_text(&blocks, pos(b, operation(0, OperationField::Output, 0), 8_000_000_005), pos(b, operation(0, OperationField::Diff, 1), 2), &mut out);
+    copy::copy_text(&blocks, pos(b, operation(0, OperationField::Output, 0), 8_000_000_005), pos(b, operation(0, OperationField::Diff, 1), 2), &mut out, false, "");
     assert_eq!(out, "rs:7:2\n-red\n+g");
     let mut t = Test::new(blocks.to_vec());
     t.view.state.expanded = vec![Expanded { block: b, operation: None }, Expanded { block: b, operation: Some(0) }];
@@ -864,4 +901,235 @@ fn approval_buttons_say_what_is_allowed_and_for_how_long() {
     assert_eq!(name(rule, "", false), "Allow rule Bash(git status:*)");
     assert_eq!(name(ApprovalChoice::AllowSession, "Bash (session)", true), "Разрешить Bash в этом чате");
     assert_eq!(name(ApprovalChoice::AllowOnce, "", true), "Разрешить");
+}
+
+#[test]
+fn summary_reports_actual_outcomes() {
+    let mut t = Test::new(vec![]);
+    let mut g = group(6);
+    for (record, status) in g.operations.iter_mut().zip([OperationStatus::Failed, OperationStatus::Cancelled, OperationStatus::Denied, OperationStatus::Running, OperationStatus::Running, OperationStatus::Succeeded]) {
+        Arc::make_mut(record).result.status = status;
+    }
+    assert_eq!(work::summary(&mut t.ui(), &g, 1600.), "Ran 1 command, 1 cancelled, 1 denied, running cargo test (+1)");
+    t.ru = true;
+    assert_eq!(work::summary(&mut t.ui(), &g, 1600.), "Выполнена 1 команда, отменено 1, отклонено 1, выполняется cargo test (+1)");
+    let mut t = Test::new(vec![block(0, Body::Work(g))]);
+    t.ru = true;
+    t.area.w = 1000.;
+    t.view.state.expanded.push(Expanded { block: BlockId(0), operation: None });
+    t.frame();
+    for label in ["1 с ошибкой", "Отклонено", "Отменено"] {
+        assert!(t.contains(label))
+    }
+}
+
+#[test]
+fn unsuccessful_edits_do_not_hide_a_successful_change_to_the_same_file() {
+    let mut t = Test::new(vec![]);
+    let mut g = group(3);
+    for (record, status) in g.operations.iter_mut().zip([OperationStatus::Failed, OperationStatus::Succeeded, OperationStatus::Succeeded]) {
+        let r = Arc::make_mut(record);
+        r.operation.kind = OperationKind::Edit;
+        r.result.status = status;
+        r.result.changes.push(FileChange { kind: ChangeKind::Modify, path: "src/lib.rs".into(), added: 1, removed: 0, moved_to: None, diff: None });
+    }
+    for _ in 0..2 {
+        assert_eq!(work::summary(&mut t.ui(), &g, 1600.), "Edited 1 file");
+        g.operations.reverse();
+    }
+}
+
+#[test]
+fn large_work_summary_is_reused_until_the_block_changes() {
+    let mut group = group(4096);
+    Arc::make_mut(&mut group.operations[0]).result.status = OperationStatus::Running;
+    let original = block(0, Body::Work(group));
+    let mut t = Test::new(vec![original.clone()]);
+    t.frame();
+    let view = t.view.id;
+    let cached = |b: &Block| {
+        let entry = cache::take(view, b);
+        let summary = entry.summary.clone().unwrap();
+        cache::put(view, b.id, entry);
+        summary
+    };
+    let summary = cached(&original);
+    for _ in 0..3 {
+        t.frame();
+        assert!(Rc::ptr_eq(&summary, &cached(&original)));
+    }
+    let mut changed = original.as_ref().clone();
+    changed.revision += 1;
+    let Body::Work(group) = &mut changed.body else { panic!() };
+    Arc::make_mut(&mut group.operations[0]).result.status = OperationStatus::Succeeded;
+    let changed = Arc::new(changed);
+    let applied = t.doc.apply(melro_core::transcript::Patch::Put { meta: BlockMeta::of(&changed), block: changed.clone() });
+    t.view.sync(applied, &t.doc);
+    t.frame();
+    assert!(!Rc::ptr_eq(&summary, &cached(&changed)));
+    assert!(t.contains("Ran 4096 commands"));
+}
+
+#[test]
+fn narrow_file_rows_and_diffs_match_the_selection_order() {
+    let mut g = group(1);
+    let r = Arc::make_mut(&mut g.operations[0]);
+    r.result.status = OperationStatus::Failed;
+    r.result.duration_ms = Some(1240);
+    r.result.error = Some("Failed to save".into());
+    r.result.changes.push(FileChange { kind: ChangeKind::Modify, path: "src/long folder/another folder/target.rs".into(), added: 2000, removed: 20, moved_to: None, diff: Some("Binary files differ".into()) });
+    let mut t = Test::new(vec![block(0, Body::Work(g))]);
+    t.ru = true;
+    t.area = Rect::new(0., 0., 225., 700.);
+    t.view.state.expanded = [None, Some(0)].map(|operation| Expanded { block: BlockId(0), operation }).to_vec();
+    t.frame();
+    let node = |s: &str| t.view.interact.nodes.iter().find(|n| n.name == s).unwrap().bounds;
+    assert!(node("target.rs").bottom() <= node("Копировать путь").y);
+    assert!(node("+2000").right() < node("Копировать путь").x);
+    assert!(node("Binary files differ").bottom() <= node("Failed to save").y);
+    assert!(!t.view.interact.nodes.iter().any(|n| n.name == "1"));
+    assert!(t.contains("1,2 с"));
+    let b = BlockId(0);
+    let a = pos(b, operation(0, OperationField::Diff, 0), 0);
+    let z = pos(b, operation(0, OperationField::Error, 0), 6);
+    for selection in [(a, z), (z, a)] {
+        t.view.state.selection = Some(selection);
+        assert_eq!(t.view.copy(&mut t.doc), CopyResult::Ready("Binary files differ\nFailed".into()))
+    }
+}
+
+#[test]
+fn inline_code_table_and_selection_use_the_same_font_and_visible_background() {
+    let mut t = Test::new(vec![prose(0, "|Name|Result|\n|---|---|\n| `release-optimized-trace-2026` | 32 |\n\n```rust\nlet value = 42;\n```")]);
+    t.area.w = 380.;
+    t.view.state.selection = Some((first(BlockId(0)), last(BlockId(0))));
+    for dark in [true, false] {
+        t.render_at(1., dark, 0, false, &[]);
+        let cell = t.view.interact.texts.iter().find(|h| h.laid.rich.text.starts_with("release")).unwrap();
+        assert!(cell.laid.layout.lines()[0].width <= cell.rect.w);
+        assert_eq!(cell.laid.spans[0].style.px(), TextRole::Code.size());
+        let shade = if dark { 0x324a65 } else { 0xc4d8ef };
+        assert!(t.gfx.dl.instances.iter().any(|i| i.color == Color::rgb(shade).0));
+        assert!(!t.gfx.dl.instances.iter().any(|i| i.color == if dark { DARK.blue.0 } else { LIGHT.blue.0 }));
+    }
+}
+
+#[test]
+fn extreme_aspect_ratio_previews_have_reachable_targets() {
+    let mut t = Test::new(vec![block(0, Body::Image { key: "pic".into(), image: ImageSource::Path("photo.png".into()), alt: "photo.png".into() })]);
+    t.frame();
+    let Effect::DecodeImage { key, .. } = t.out[0] else { panic!() };
+    for (width, height) in [(1600, 4), (4, 1600)] {
+        t.render_at(1., true, 0, false, &[ImageInfo { key, width, height, error: None }]);
+        let hit = t.view.interact.hits.iter().find(|h| matches!(h.action, Action::Picture(_))).unwrap();
+        assert!(hit.rect.w.min(hit.rect.h) >= 24.);
+        assert!(t.view.interact.nodes.iter().any(|n| n.role == Role::Text && n.name == "photo.png"));
+    }
+    t.render_at(1., true, 0, false, &[ImageInfo { key, width: 0, height: 0, error: Some("Missing".into()) }]);
+    assert!(t.contains("Image unavailable · photo.png"));
+}
+
+#[test]
+fn rejected_messages_do_not_offer_an_unsupported_retry() {
+    let mut t = Test::new(vec![block(0, Body::User { key: "m".into(), text: "Save".into(), attachments: vec![], steering: false, delivery: Delivery::Rejected })]);
+    t.frame();
+    assert!(t.contains("Not sent"));
+    assert!(!t.view.interact.hits.iter().any(|h| matches!(h.action, Action::Retry(_))));
+}
+
+#[test]
+fn retry_stays_next_to_the_right_aligned_message_when_it_wraps() {
+    let mut t = Test::new(vec![block(0, Body::User { key: "m".into(), text: "Повтор".into(), attachments: vec![], steering: false, delivery: Delivery::Unconfirmed })]);
+    t.ru = true;
+    t.area.w = 235.;
+    t.frame();
+    let retry = t.view.interact.hits.iter().find(|h| matches!(h.action, Action::Retry(_))).unwrap();
+    let label = t.view.interact.nodes.iter().find(|n| n.name == "Доставка не подтверждена").unwrap();
+    assert!(retry.rect.y >= label.bounds.bottom());
+    assert!((retry.rect.right() - label.bounds.right()).abs() < 1.);
+}
+
+#[test]
+fn approval_scrollbar_aligns_with_inset_and_accounts_for_tabs() {
+    let mut req = pending();
+    req.subject = ApprovalSubject::Edit { changes: vec![FileChange { path: "a".into(), kind: ChangeKind::Add, moved_to: None, added: 1, removed: 0, diff: Some(format!("+{}end", "\t".repeat(34)).into()) }] };
+    let mut t = interactive(req);
+    t.area.w = 440.;
+    t.frame();
+    let bar = t.view.interact.bars.iter().find(|b| b.horizontal).unwrap();
+    assert_eq!(bar.area.x, 30.);
+    assert_eq!(bar.thumb.x, 30.);
+    assert!(bar.max > 0.);
+}
+
+#[test]
+fn diff_scrolled_past_a_thousand_lines_keeps_hunk_numbers() {
+    let mut g = group(1);
+    let r = Arc::make_mut(&mut g.operations[0]);
+    r.operation.input = None;
+    r.output = OutputTail::default();
+    let diff = format!("@@ -12,0 +401,2000 @@\n{}", "+new\n".repeat(2000));
+    r.result.changes.push(FileChange { path: "index".into(), kind: ChangeKind::Modify, moved_to: None, added: 2000, removed: 0, diff: Some(diff.into()) });
+    let mut t = Test::new(vec![block(0, Body::Work(g))]);
+    t.area.h = 650.;
+    t.view.state.expanded = [None, Some(0)].map(|operation| Expanded { block: BlockId(0), operation }).to_vec();
+    t.frame();
+    let id = t.action(|a| matches!(a, Action::Diff(_)));
+    t.event(Event::A11yInvoke(id));
+    t.frame();
+    let bar = t.view.interact.bars.iter().find(|b| !b.horizontal && b.region.is_some()).unwrap();
+    t.event(Event::Wheel { x: bar.area.x + 20., y: bar.area.y + 35., dx: 0., dy: -50000., precise: true, mods: Mods::NONE });
+    assert!(t.frame().code_lines < 20);
+    assert!(t.view.interact.nodes.iter().any(|n| n.name == "2400"));
+    assert!(t.frame().layout_bytes == 0);
+}
+
+#[test]
+fn transcript_text_contrast_meets_aa() {
+    use crate::markdown::syntax::Tone;
+    let over = |fg: Color, bg: Color| {
+        let [r, g, b, a] = fg.to_f32();
+        let [x, y, z, _] = bg.to_f32();
+        let channel = |f: f32, b: f32| ((f * a + b * (1. - a)) * 255.).round() as u32;
+        Color::rgb(channel(r, x) << 16 | channel(g, y) << 8 | channel(b, z))
+    };
+    let luminance = |c: Color| {
+        let [r, g, b, _] = c.to_f32().map(|x| if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).powf(2.4) });
+        0.05 + 0.2126 * r + 0.7152 * g + 0.0722 * b
+    };
+    let check = |fg: Color, bg: Color| {
+        let ratio = luminance(fg) / luminance(bg);
+        let contrast = ratio.max(1. / ratio);
+        assert!(contrast >= 4.5, "{fg:?} on {bg:?}: {contrast}");
+    };
+    for p in [DARK, LIGHT] {
+        for fg in [p.text, p.secondary, p.amber, p.red, p.green, p.blue] {
+            check(fg, p.background);
+        }
+        for tone in [Tone::Comment, Tone::Number, Tone::Keyword, Tone::String] {
+            check(code::tone(p, Some(tone), p.text), p.code)
+        }
+        let plus = over(p.added, p.code);
+        let minus = over(p.removed, p.code);
+        check(code::tone(p, Some(Tone::Added), p.text), over(p.added.alpha(70), plus));
+        check(code::tone(p, Some(Tone::Removed), p.text), minus);
+        for bg in [plus, minus] {
+            check(if p.dark { p.secondary } else { Color::rgb(0x605d58) }, bg)
+        }
+        check(p.on_accent, p.accent);
+        check(p.text, over(p.selection, p.background));
+        check(p.text, if p.dark { Color::rgb(0x324a65) } else { Color::rgb(0xc4d8ef) });
+    }
+}
+
+#[test]
+fn keyboard_skips_offscreen_controls_and_duplicate_targets() {
+    let mut t = Test::new(vec![prose(0, "```rust\nlet n = 1;\n```"), block(1, Body::Work(group(1))), prose(2, "[a link long enough to wrap across several lines in this narrow pane](docs/notes.md)")]);
+    t.area = Rect::new(0., 0., 210., 156.);
+    t.frame();
+    let nodes = &t.view.interact.nodes;
+    assert_eq!(nodes.iter().filter(|n| n.role == Role::Link && n.focusable).count(), 1);
+    assert_eq!(nodes.iter().filter(|n| n.role == Role::ToggleButton && n.focusable).count(), 1);
+    assert!(!nodes.iter().any(|n| n.name == "Copy" && n.focusable));
+    assert!(nodes.iter().filter(|n| n.focusable && n.role != Role::ListItem).all(|n| n.bounds.y >= 0. && n.bounds.bottom() <= t.area.bottom()));
 }

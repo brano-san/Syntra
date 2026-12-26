@@ -5,6 +5,7 @@ mod queue;
 mod blocks;
 mod search;
 mod service;
+mod trash;
 
 pub use melro_core::records::*;
 pub use model::*;
@@ -17,7 +18,6 @@ use std::{path::PathBuf, sync::Arc, fmt};
 
 pub const PAGE_LIMIT: usize = 4 << 20;
 pub const CHUNK_SIZE: usize = 64 << 10;
-pub const TRASH_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 
 pub type Result<T> = std::result::Result<T, Error>;
 

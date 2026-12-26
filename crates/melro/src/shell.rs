@@ -212,6 +212,14 @@ impl Shell {
                         self.app.update(Update::SubmissionResult { session: *session, message: item.message.clone(), stored: false });
                         Some(*session)
                     }
+                    Effect::Queue { session, message, action: melro_ui::effect::QueueAction::Take(_) } => {
+                        self.app.update(Update::SubmissionResult { session: *session, message: message.clone(), stored: false });
+                        Some(*session)
+                    }
+                    Effect::DeleteSession { session } => {
+                        self.app.update(Update::DeleteResult { session: *session, deleted: false });
+                        Some(*session)
+                    }
                     Effect::Agent(cmd) => Some(cmd.session),
                     Effect::AttachFiles { session, .. } | Effect::StorePastedImage { session, .. } => {
                         self.app.update(Update::Attached { session: *session, attachments: Vec::new() });
@@ -270,7 +278,7 @@ impl Shell {
     }
 
     fn settle(&mut self, cx: &mut dyn WindowCx) {
-        if self.app.drain_background() || !self.shown && self.updates.as_ref().is_some_and(|rx| !rx.is_empty()) {
+        if self.app.drain_background() || !self.shown && self.runtime.is_some() && self.updates.as_ref().is_some_and(|rx| !rx.is_empty()) {
             if let Some(waker) = &self.waker {
                 waker.wake();
             }
@@ -407,3 +415,6 @@ fn translate(update: &mut Update, russian: bool) {
         *text = chosen;
     }
 }
+
+#[cfg(test)]
+mod tests;

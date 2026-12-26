@@ -163,7 +163,7 @@ fn assemble(outlets: &Outlets) -> Result<(Runtime, Hosts, impl FnOnce() + 'stati
         let connected = Hosts::new(input.host);
         hosts = Some(connected.clone());
         let library = Library::new(store.clone(), &projects, input.store)?;
-        let work = Desktop { hosts: connected.clone(), shelf: shelf.clone(), asks: outlets.asks.clone(), waker: outlets.waker.clone(), attachments };
+        let work = Desktop { hosts: connected.clone(), shelf: shelf.clone(), asks: outlets.asks.clone(), waker: outlets.waker.clone(), attachments, store: Arc::downgrade(&store) };
         Ok(Ports { host: Box::new(connected), store: Box::new(library), adapters: Box::new(Adapters), work: Arc::new(work), ui: Box::new(Window { finished: outlets.finished.clone(), updates: outlets.updates.clone(), waker: outlets.waker.clone() }) })
     })
     .map_err(service)?;

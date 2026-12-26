@@ -8,7 +8,7 @@ use melro_core::{
     event::Scope,
     quota::QuotaCache,
 };
-use crossbeam_channel::{bounded, Receiver, Sender, TrySendError, select_biased};
+use crossbeam_channel::{bounded, Receiver, RecvTimeoutError, Sender, TrySendError, select_biased};
 use std::{
     path::Path,
     ops::{Deref, Range},
@@ -114,10 +114,13 @@ impl Store {
         let held = lock.clone();
         let write = thread::Builder::new().name("store".into()).spawn(move || {
             let _guard = held;
-            match schema::writer(&file) {
-                Ok((mut db, highest)) => {
+            match schema::writer(&file).and_then(|(db, highest)| {
+                let trash = trash::Trash::found(&db)?;
+                Ok((db, highest, trash))
+            }) {
+                Ok((mut db, highest, trash)) => {
                     if ready.send(Ok(highest)).is_ok() {
-                        write_loop(&mut db, input, pending)
+                        write_loop(&mut db, input, pending, trash)
                     }
                 }
                 Err(e) => {
@@ -219,12 +222,19 @@ impl Store {
         self.action(move |db| catalog::workspace(db, p, w))
     }
     pub fn delete_project(&self, p: ProjectId) -> Result<Ticket<()>> {
-        self.action(move |db| {
+        self.transaction(true, move |db| {
+            if db.prepare_cached("SELECT 1 FROM sessions WHERE project=?1 AND deleted_ms IS NOT NULL AND NOT EXISTS(SELECT 1 FROM sessions WHERE project=?1 AND deleted_ms IS NULL)")?.exists([p.0])? {
+                db.execute("INSERT INTO removed_projects VALUES(?)", [p.0])?;
+                return Ok(());
+            }
             if db.execute("DELETE FROM projects WHERE id=?", [p.0])? == 0 {
                 return Err(Error::Missing);
             }
             Ok(())
         })
+    }
+    pub fn register_local_paste(&self, path: PathBuf) -> Result<Ticket<()>> {
+        self.transaction(true, move |db| trash::register(db, &path))
     }
     pub fn set_icon(&self, p: ProjectId, revision: u32, bytes: Option<Vec<u8>>) -> Result<Ticket<()>> {
         if bytes.as_ref().is_some_and(|b| b.len() > PAGE_LIMIT) {
@@ -267,24 +277,10 @@ impl Store {
         })
     }
     pub fn delete_session(&self, s: SessionId, now_ms: i64) -> Result<Ticket<()>> {
-        self.action(move |db| {
+        self.transaction(true, move |db| {
             revision(db, s)?;
             db.execute("DELETE FROM message_queue WHERE session=?", [s.0])?;
             db.execute("UPDATE sessions SET deleted_ms=? WHERE id=?", (now_ms, s.0))?;
-            Ok(())
-        })
-    }
-    pub fn restore_session(&self, s: SessionId) -> Result<Ticket<()>> {
-        self.action(move |db| {
-            if db.execute("UPDATE sessions SET deleted_ms=NULL WHERE id=? AND deleted_ms IS NOT NULL", [s.0])? == 0 {
-                return Err(Error::Missing);
-            }
-            Ok(())
-        })
-    }
-    pub fn purge(&self, now_ms: i64) -> Result<Ticket<()>> {
-        self.action(move |db| {
-            db.execute("DELETE FROM sessions WHERE deleted_ms<=?", [now_ms.saturating_sub(TRASH_MS)])?;
             Ok(())
         })
     }
@@ -341,10 +337,27 @@ fn persist(db: &mut Connection, writes: &mut [Write]) -> Result<()> {
     TRANSACTIONS.fetch_add(1, Ordering::Relaxed);
     Ok(())
 }
-fn write_loop(db: &mut Connection, input: Receiver<Command>, pending: Arc<AtomicUsize>) {
+fn wait_or_erase(db: &mut Connection, input: &Receiver<Command>, trash: &mut Option<trash::Trash>) -> Option<Command> {
+    while let Some(old) = trash.as_mut() {
+        match input.recv_deadline(old.deadline) {
+            Ok(command) => return Some(command),
+            Err(RecvTimeoutError::Disconnected) => return None,
+            Err(RecvTimeoutError::Timeout) => match old.erase_some(db) {
+                Ok(true) => continue,
+                Ok(false) => *trash = None,
+                Err(error) => {
+                    eprintln!("Melro: history cleanup interrupted: {error}");
+                    *trash = None;
+                }
+            },
+        }
+    }
+    input.recv().ok()
+}
+fn write_loop(db: &mut Connection, input: Receiver<Command>, pending: Arc<AtomicUsize>, mut trash: Option<trash::Trash>) {
     let mut next = None;
     let mut failure = None;
-    while let Some(command) = next.take().or_else(|| input.recv().ok()) {
+    while let Some(command) = next.take().or_else(|| wait_or_erase(db, &input, &mut trash)) {
         match command {
             Command::Write(first) => {
                 let deadline = Instant::now() + WINDOW;

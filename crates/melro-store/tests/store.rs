@@ -258,6 +258,21 @@ fn million_words() {
     assert_eq!(run(db.index(S, MAIN)).metas.len(), 100000);
     assert!(matches!(old.wait(), Err(Error::Cancelled)));
     assert!(new.wait().unwrap().is_empty());
+    run(db.delete_session(S, 1));
+    drop(view);
+    drop(db);
+    let db = tmp.open();
+    let start = Instant::now();
+    let mut waits = Vec::new();
+    while !matches!(db.load(S).unwrap().wait(), Err(Error::Missing)) {
+        let tick = Instant::now();
+        db.flush().unwrap();
+        waits.push(tick.elapsed());
+        assert!(start.elapsed().as_secs() < 90);
+        std::thread::sleep(std::time::Duration::from_millis(27));
+    }
+    waits.sort();
+    println!("1M words, erased in {:?}, {} flushes, p50 {:?}, p99 {:?}, maximum {:?}", start.elapsed(), waits.len(), waits[waits.len() / 2], waits[waits.len() * 99 / 100], waits.last().unwrap());
 }
 
 #[test]
@@ -350,34 +365,125 @@ fn submit_draft_ack_and_rollback() {
     assert!(run(db.search("rollback", 5)).is_empty());
 }
 #[test]
-fn trash_purge_and_late_batch() {
+fn deleted_chat_refuses_late_work_and_is_erased_after_the_next_open() {
     let tmp = Temp::new();
+    let folder = tmp.0.join("attachments");
+    fs::create_dir(&folder).unwrap();
+    let file = |path: PathBuf| melro_core::command::Attachment { source: TargetPath { target: Target::Local, path: path.to_str().unwrap().into() }, media_type: "text/plain".into(), image: false };
+    let paste = || format!("{}-paste.png", NativeId::unique().as_str());
+    let (sent, drafted, queued) = (folder.join(paste()), folder.join(paste()), folder.join(paste()));
+    let (own, plain, shared) = (tmp.0.join(paste()), folder.join("personal.png"), folder.join(paste()));
+    let (manual, replaced) = (folder.join(paste()), folder.join(paste()));
     let db = tmp.setup();
+    for path in [&sent, &drafted, &queued, &shared, &replaced] {
+        fs::write(path, "x").unwrap();
+        run(db.register_local_paste(path.clone()));
+    }
+    for path in [&manual, &plain, &own] {
+        fs::write(path, "mine").unwrap();
+    }
+    fs::write(&replaced, "different contents").unwrap();
     let mut s = state();
-    text(&mut s, "m", "keep");
+    s.queue_message(1, "u".into(), "with files".into(), vec![file(sent.clone()), file(own.clone()), file(plain.clone()), file(shared.clone()), file(manual.clone()), file(replaced.clone())], false);
+    text(&mut s, "m", &"keep ".repeat(200_000));
     commit(&db, &mut s);
+    let other = SessionId(5);
+    run(db.create_session(SessionMeta { id: other, ..meta() }));
+    let alias = if cfg!(windows) { shared.to_str().unwrap().to_uppercase().into() } else { shared.clone() };
+    run(db.save_draft(other, Draft { revision: 7, attachments: vec![file(alias)], ..Default::default() }));
+    let item = QueueItem { message: "next".into(), draft: Draft { revision: 80, attachments: vec![file(queued.clone())], ..Default::default() } };
+    run(db.edit_session(S, SessionEdit::Queue(QueueEdit::Add(Arc::new(item)))));
+    run(db.save_draft(S, Draft { revision: 90, attachments: vec![file(drafted.clone())], ..Default::default() }));
     let t = db.delete_session(S, 100).unwrap();
     text(&mut s, "m", " late");
-    let b = s.take_batch().unwrap();
-    let late = db.commit(vec![b.clone()], |_, _| panic!()).unwrap();
+    let late = db.commit(vec![s.take_batch().unwrap()], |_, _| panic!()).unwrap();
     t.wait().unwrap();
     assert!(matches!(db.flush(), Err(Error::Trashed)));
     assert!(matches!(late.wait(), Err(Error::Trashed)));
-    assert!(run(db.snapshot()).sessions.is_empty());
+    assert_eq!(run(db.snapshot()).sessions.len(), 1);
     assert!(run(db.search("keep", 10)).is_empty());
-    run(db.purge(99 + TRASH_MS));
-    run(db.restore_session(S));
-    assert_eq!(run(db.search("keep", 10)).len(), 1);
-    run(db.delete_session(S, 100));
-    run(db.purge(100 + TRASH_MS));
-    let late = db.commit(vec![b], |_, _| panic!()).unwrap();
-    assert!(matches!(db.flush(), Err(Error::Missing)));
-    assert!(matches!(late.wait(), Err(Error::Missing)));
-    assert!(matches!(db.load(S).unwrap().wait(), Err(Error::Missing)));
+    assert!(sent.exists());
+    drop(db);
+    let db = tmp.open();
+    let deadline = Instant::now() + std::time::Duration::from_secs(20);
+    while !matches!(db.load(S).unwrap().wait(), Err(Error::Missing)) || sent.exists() || drafted.exists() || queued.exists() {
+        db.flush().unwrap();
+        assert!(Instant::now() < deadline, "the deleted chat is still stored");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(own.exists() && plain.exists() && shared.exists());
+    assert_eq!(fs::read_to_string(manual).unwrap(), "mine");
+    assert_eq!(fs::read_to_string(replaced).unwrap(), "different contents");
+    assert_eq!(run(db.load(other)).draft.attachments.len(), 1);
     let sql = rusqlite::Connection::open(tmp.path()).unwrap();
-    for table in ["blocks", "parts", "history", "streams"] {
+    for table in ["blocks", "parts", "streams", "message_queue", "submissions"] {
+        assert_eq!(sql.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get::<_, usize>(0)).unwrap(), 0, "{table}");
+    }
+    for table in ["history", "drafts", "local_pastes"] {
+        assert_eq!(sql.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get::<_, usize>(0)).unwrap(), 1, "{table}");
+    }
+}
+
+#[test]
+fn v4_files_without_proof_of_ownership_are_retained_when_the_project_is_removed() {
+    let tmp = Temp::new();
+    let folder = tmp.0.join("attachments");
+    fs::create_dir(&folder).unwrap();
+    let paste = || {
+        let path = folder.join(format!("{}-paste.png", NativeId::unique().as_str()));
+        fs::write(&path, "image").unwrap();
+        melro_core::command::Attachment { source: TargetPath { target: Target::Local, path: path.to_str().unwrap().into() }, media_type: "image/png".into(), image: true }
+    };
+    let db = tmp.setup();
+    let mut s = state();
+    s.queue_message(1, "first".into(), "first".into(), vec![paste()], false);
+    commit(&db, &mut s);
+    let item = QueueItem { message: "next".into(), draft: Draft { revision: 8, attachments: vec![paste()], ..Default::default() } };
+    run(db.edit_session(S, SessionEdit::Queue(QueueEdit::Add(Arc::new(item)))));
+    run(db.save_draft(S, Draft { revision: 9, attachments: vec![paste()], ..Default::default() }));
+    drop(db);
+    let sql = rusqlite::Connection::open(tmp.path()).unwrap();
+    sql.execute_batch("DROP TABLE paste_sessions; DROP TABLE local_pastes; DROP TABLE removed_projects; UPDATE schema_version SET version=4").unwrap();
+    drop(sql);
+    let db = tmp.open();
+    assert_eq!(run(db.load(S)).draft.queued.len(), 1);
+    let sql = rusqlite::Connection::open(tmp.path()).unwrap();
+    assert_eq!(sql.query_row("SELECT count(*) FROM local_pastes", [], |r| r.get::<_, usize>(0)).unwrap(), 0);
+    assert!(db.delete_project(ProjectId(1)).unwrap().wait().is_err());
+    run(db.delete_session(S, 100));
+    run(db.delete_project(ProjectId(1)));
+    assert!(run(db.snapshot()).projects.is_empty());
+    assert!(matches!(db.create_session(SessionMeta { id: SessionId(5), ..meta() }).unwrap().wait(), Err(Error::Missing)));
+    assert_eq!(fs::read_dir(&folder).unwrap().count(), 3);
+    assert_eq!(sql.query_row("SELECT count(*) FROM message_queue", [], |r| r.get::<_, usize>(0)).unwrap(), 0);
+    drop(db);
+    let db = tmp.open();
+    let deadline = Instant::now() + std::time::Duration::from_secs(10);
+    assert!(run(db.snapshot()).projects.is_empty());
+    while !matches!(db.load(S).unwrap().wait(), Err(Error::Missing)) {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(fs::read_dir(&folder).unwrap().count(), 3);
+    for table in ["projects", "workspaces", "removed_projects"] {
         assert_eq!(sql.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get::<_, usize>(0)).unwrap(), 0);
     }
+}
+
+#[test]
+fn rejected_delete_preserves_the_queue_and_draft() {
+    let tmp = Temp::new();
+    let db = tmp.setup();
+    let item = QueueItem { message: "next".into(), draft: Draft { revision: 8, text: "queued".into(), ..Default::default() } };
+    run(db.edit_session(S, SessionEdit::Queue(QueueEdit::Add(Arc::new(item)))));
+    run(db.save_draft(S, Draft { revision: 9, text: "still editing".into(), ..Default::default() }));
+    let before = run(db.load(S)).draft;
+    let sql = rusqlite::Connection::open(tmp.path()).unwrap();
+    sql.execute_batch("CREATE TRIGGER reject_delete BEFORE UPDATE OF deleted_ms ON sessions BEGIN SELECT RAISE(ABORT,'delete failed'); END;").unwrap();
+    assert!(matches!(db.delete_session(S, 100).unwrap().wait(), Err(Error::Database(_))));
+    drop(db);
+    let db = tmp.open();
+    assert_eq!(run(db.load(S)).draft, before);
 }
 #[test]
 fn migrations_backup_newer_and_damage() {

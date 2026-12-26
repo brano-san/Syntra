@@ -12,6 +12,11 @@ const MIGRATIONS: &[&str] = &[
     "CREATE TABLE quota_observations(id INTEGER PRIMARY KEY CHECK(id=1), data BLOB NOT NULL); UPDATE schema_version SET version=2;",
     "CREATE TABLE submissions(session INTEGER REFERENCES sessions ON DELETE CASCADE, message TEXT, PRIMARY KEY(session,message)) WITHOUT ROWID; UPDATE schema_version SET version=3;",
     "CREATE TABLE IF NOT EXISTS message_queue(session INTEGER REFERENCES sessions ON DELETE CASCADE, message TEXT, ordinal INTEGER NOT NULL, bytes INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY(session,message), UNIQUE(session,ordinal)) WITHOUT ROWID; UPDATE schema_version SET version=4;",
+    "CREATE TABLE IF NOT EXISTS local_pastes(name TEXT PRIMARY KEY COLLATE NOCASE, size INTEGER NOT NULL, modified INTEGER NOT NULL) WITHOUT ROWID;
+     CREATE TABLE IF NOT EXISTS paste_sessions(session INTEGER REFERENCES sessions ON DELETE CASCADE, name TEXT COLLATE NOCASE REFERENCES local_pastes ON DELETE CASCADE, PRIMARY KEY(session,name)) WITHOUT ROWID;
+     CREATE INDEX IF NOT EXISTS paste_name ON paste_sessions(name);
+     CREATE TABLE IF NOT EXISTS removed_projects(project INTEGER PRIMARY KEY REFERENCES projects ON DELETE CASCADE);
+     UPDATE schema_version SET version=5;",
 ];
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 

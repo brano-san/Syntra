@@ -37,6 +37,7 @@ pub struct Desktop {
     pub asks: Sender<Ask>,
     pub waker: Arc<dyn Waker>,
     pub attachments: PathBuf,
+    pub store: std::sync::Weak<melro_store::Store>,
 }
 
 fn native_path(source: &TargetPath) -> Result<PathBuf> {
@@ -159,6 +160,7 @@ impl WorkPort for Desktop {
         if bytes.len() > 64 << 20 {
             return Err(Error::TooLarge);
         }
+        let paste = root.target.is_local() && name == "paste.png";
         let name = upload_name(name)?;
         let path = if root.target.is_local() {
             std::fs::create_dir_all(&self.attachments)?;
@@ -171,7 +173,16 @@ impl WorkPort for Desktop {
             format!("{}/{PASTE_FOLDER}/{name}", home.trim_end_matches('/'))
         };
         match self.hosts.upload(&root.target, path, bytes, true, cancel)? {
-            Reply::Written { path } => Ok(TargetPath { target: root.target.clone(), path: path.into() }),
+            Reply::Written { path } => {
+                if paste {
+                    let result = self.store.upgrade().ok_or(melro_store::Error::Closed).and_then(|store| store.register_local_paste(PathBuf::from(&path))?.wait());
+                    if let Err(error) = result {
+                        std::fs::remove_file(&path)?;
+                        return Err(error.into());
+                    }
+                }
+                Ok(TargetPath { target: root.target.clone(), path: path.into() })
+            }
             _ => Err(Error::InvalidData),
         }
     }

@@ -12,6 +12,7 @@ enum Gate {
     Validating(ConnectionId),
     Ready(ConnectionId),
     Starting(ConnectionId, NativeId),
+    Confirming { connection: ConnectionId, message: NativeId, turn: NativeId, completed: bool },
 }
 
 pub(super) struct Queue {
@@ -49,7 +50,17 @@ impl Engine {
         self.emit(Update::Queue { session: id, state });
     }
 
+    pub(super) fn pause_matching(&mut self, why: QueuePause, matches: impl Fn(&Session) -> bool) {
+        let ids: Vec<_> = self.sessions.iter().filter_map(|(&id, s)| matches(s).then_some(id)).collect();
+        for id in ids {
+            self.pause_queue(id, why);
+        }
+    }
+
     pub(super) fn pause_queue(&mut self, id: SessionId, why: QueuePause) {
+        if matches!(why, QueuePause::Settings | QueuePause::Archive | QueuePause::Stop) {
+            self.cancel_unwritten(id);
+        }
         if let Some(q) = self.queues.get_mut(&id) {
             if matches!(q.gate, Gate::Paused(QueuePause::Storage)) && why == QueuePause::Connection {
                 return;
@@ -142,10 +153,16 @@ impl Engine {
 
     pub(super) fn queue_action(&mut self, id: SessionId, message: NativeId, action: QueueAction) {
         let Some(q) = self.queues.get(&id).filter(|q| !q.busy()) else {
+            if matches!(action, QueueAction::Take(_)) {
+                self.submit_result(id, message, false);
+            }
             self.failure(Some(id), Error::Busy);
             return;
         };
         let Some(index) = q.items.iter().position(|i| i.message == message) else {
+            if matches!(action, QueueAction::Take(_)) {
+                self.submit_result(id, message, false);
+            }
             self.failure(Some(id), Error::InvalidData);
             return;
         };
@@ -207,6 +224,7 @@ impl Engine {
                     self.emit(Update::Taken { session: id, draft });
                 }
             }
+            QueueEdit::Take { message, .. } => self.submit_result(id, message, false),
             QueueEdit::Remove(message) if success => q.items.retain(|i| i.message != message),
             _ => {}
         }
@@ -229,15 +247,27 @@ impl Engine {
     }
 
     pub(super) fn queue_event(&mut self, id: SessionId, scope: &Scope, event: &AgentEvent) {
+        if *scope != Scope::Foreground {
+            return;
+        }
+        if matches!(event, AgentEvent::TurnStarted { turn, .. } if self.sessions.get(&id).is_some_and(|s| !s.during(turn))) || matches!(event, AgentEvent::Notice { severity: Severity::Error, .. }) {
+            self.cancel_unwritten(id);
+        }
         let Some(q) = self.queues.get_mut(&id) else { return };
         let Some(s) = self.sessions.get(&id) else { return };
         let Some(conn) = s.connection() else { return };
-        if *scope != Scope::Foreground || matches!(q.gate, Gate::Paused(_)) {
+        if matches!(q.gate, Gate::Paused(_)) {
             return;
         }
         let status = s.state.status();
         let reason = match event {
             AgentEvent::TurnStarted { turn, origin } if !s.during(turn) => {
+                if let (Gate::Starting(c, key), TurnOrigin::Unknown) = (&q.gate, origin) {
+                    if *c == conn && s.meta.provider == ProviderKind::Codex && q.sending.is_none() {
+                        q.gate = Gate::Confirming { connection: conn, message: key.clone(), turn: turn.clone(), completed: false };
+                        return;
+                    }
+                }
                 if matches!((&q.gate,origin),(Gate::Starting(c,key),TurnOrigin::User{message}) if *c==conn && key==message) {
                     q.gate = Gate::Turn(conn, turn.clone());
                     return;
@@ -245,7 +275,7 @@ impl Engine {
                 QueuePause::ChangedTurn
             }
             AgentEvent::TurnEnded { turn, outcome } if s.during(turn) => {
-                if !matches!(&q.gate,Gate::Turn(c,t) if *c==conn && t==turn) {
+                if !matches!(&q.gate, Gate::Turn(c,t) | Gate::Confirming { connection: c, turn: t, .. } if *c==conn && t==turn) {
                     QueuePause::ChangedTurn
                 } else if status.turn.as_ref().is_some_and(|t| t.interrupting) || *outcome == TurnOutcome::Interrupted {
                     QueuePause::Stop
@@ -253,8 +283,11 @@ impl Engine {
                     QueuePause::Error
                 } else if !settings_applied(s) {
                     QueuePause::Settings
-                } else if !status.approvals.is_empty() {
+                } else if status.approvals.iter().any(|a| !a.answered || a.worker.is_some()) {
                     QueuePause::Approval
+                } else if let Gate::Confirming { completed, .. } = &mut q.gate {
+                    *completed = true;
+                    return;
                 } else {
                     q.gate = Gate::Ready(conn);
                     return;
@@ -271,6 +304,33 @@ impl Engine {
             _ => return,
         };
         self.pause_queue(id, reason);
+    }
+
+    pub(super) fn confirm_turn(&mut self, id: SessionId, conn: ConnectionId, message: &NativeId, bytes: &[u8]) {
+        let Some(q) = self.queues.get_mut(&id) else { return };
+        let Gate::Confirming { connection: expected, message: key, turn, completed } = &q.gate else { return };
+        if *expected != conn || key != message {
+            return;
+        }
+        #[derive(serde::Deserialize)]
+        struct Reply {
+            result: Started,
+        }
+        #[derive(serde::Deserialize)]
+        struct Started {
+            turn: StartedTurn,
+        }
+        #[derive(serde::Deserialize)]
+        struct StartedTurn {
+            id: String,
+        }
+        if let Ok(reply) = serde_json::from_slice::<Reply>(bytes) {
+            if reply.result.turn.id == turn.as_str() {
+                q.gate = if *completed { Gate::Ready(conn) } else { Gate::Turn(conn, turn.clone()) };
+            } else {
+                self.pause_queue(id, QueuePause::ChangedTurn);
+            }
+        }
     }
 
     pub(super) fn drive_queue(&mut self, id: SessionId) {

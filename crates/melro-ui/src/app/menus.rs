@@ -184,6 +184,7 @@ impl App {
                 if let Some(c) = self.chats.get(&id) {
                     rows.push(Item::new(c.title(l), A::Disabled).decor(Decor::Heading));
                     rows.push(row(L::DeleteChatWarning, A::Disabled));
+                    rows.push(row(L::DeleteChatCleanup, A::Disabled));
                     rows.push(row(L::KeepFiles, A::Disabled));
                     rows.push(row(L::Cancel, A::Dismiss));
                     rows.push(row(L::ConfirmDelete, A::Delete(id)));

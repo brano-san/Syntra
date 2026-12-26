@@ -170,7 +170,8 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
             let text = unavailable(self.ui, error);
             let area = Rect::new(x, self.y, w, self.px(36.));
             self.item(area, Draw::Fill(self.ui.palette.code, self.px(6.)), None);
-            self.label(area.inset(self.px(8.), 0.), text, TextRole::Control, self.ui.palette.secondary);
+            let label = if alt.is_empty() { text.to_owned() } else { format!("{text} · {alt}") };
+            self.label(area.inset(self.px(8.), 0.), label, TextRole::Control, self.ui.palette.secondary);
             self.y += area.h + self.px(4.);
             return;
         }
@@ -181,10 +182,12 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
             ImageSource::Path(s) => Some(s.clone()),
             _ => None,
         };
-        let caption = !alt.is_empty() && path.as_deref() != Some(&alt) && !matches!(alt.as_ref(), "Image" | "image" | "Изображение");
+        let thin = width.min(height) < self.px(24.);
+        let caption = !alt.is_empty() && (thin || path.as_deref() != Some(&alt)) && !matches!(alt.as_ref(), "Image" | "image" | "Изображение");
         let pic = scene::Picture { key, path, alt: if alt.is_empty() { self.say("Image", "Изображение").into() } else { alt.to_string() } };
-        self.item(Rect::new(x, self.y, width, height), Draw::Picture(pic.clone(), image), Some(Action::Picture(pic)));
-        self.y += height + self.px(4.);
+        let area = Rect::new(x, self.y, width.max(self.px(24.)).min(w), height.max(self.px(24.)));
+        self.item(area, Draw::Picture(pic.clone(), image, width, height), Some(Action::Picture(pic)));
+        self.y += area.h + self.px(4.);
         if caption {
             let rect = Rect::new(x, self.y, w, self.ui.line_height(TextRole::Caption));
             self.label(rect, alt, TextRole::Caption, self.ui.palette.secondary);
@@ -241,13 +244,16 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
                 let w = self.ui.measure(s, TextRole::Caption) + 1.;
                 let h = self.px(22.);
                 self.label(Rect::new(self.w - w, self.y, w, h), s, TextRole::Caption, c);
-                if matches!(delivery, Delivery::Unconfirmed | Delivery::Rejected) {
+                if matches!(delivery, Delivery::Unconfirmed) {
                     let label = self.say("Send again", "Отправить снова");
                     let bw = self.ui.measure(label, TextRole::Caption) + self.px(16.);
-                    if bw + w > self.w {
-                        self.y += h
-                    }
-                    self.button(Rect::new((self.w - w - bw - gap).max(0.), self.y, bw, h), label, Action::Retry(block));
+                    let left = if bw + w + gap > self.w {
+                        self.y += h;
+                        self.w - bw
+                    } else {
+                        self.w - w - bw - gap
+                    };
+                    self.button(Rect::new(left.max(0.), self.y, bw, h), label, Action::Retry(block));
                 }
                 self.y += h;
             }
@@ -368,7 +374,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
                             self.label(Rect::new(gap * 2., self.y, gap * 2., self.ui.line_height(role)), mark, role, if on { p.blue } else { p.secondary });
                             self.control_text(&label, role, p.text, gap * 4., width - gap * 4.);
                             if !detail.is_empty() {
-                                self.control_text(&detail, TextRole::Caption, p.secondary, gap * 4., width - gap * 4.);
+                                self.control_text(&detail, TextRole::Caption, if on { p.text } else { p.secondary }, gap * 4., width - gap * 4.);
                             }
                             self.y += self.px(5.);
                             let rect = Rect::new(gap, start, width, self.y - start);
@@ -453,9 +459,14 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
             let Some(diff) = &change.diff else { continue };
             let lines = copy::changed_lines(diff);
             let first = self.scene.items.len();
+            let bar_start = self.scene.bars.len();
             self.w = full - 2. * left;
             self.listing(code::Listing { text: lines, leaf: Leaf::Text, base: offset, language: "diff", lines: None, max_height: Some(self.px(240.)), fold: false });
             self.w = full;
+            for bar in &mut self.scene.bars[bar_start..] {
+                bar.area.x += left;
+                bar.thumb.x += left;
+            }
             for item in &mut self.scene.items[first..] {
                 item.rect.x += left;
                 if let Some(clip) = &mut item.clip {

@@ -1,5 +1,6 @@
 use super::*;
 use melro_core::records::{QueueEdit, QueueItem, Draft};
+use melro_ui::effect::DraftOperation;
 
 fn begin(e: &mut Engine, id: SessionId, turn: &str, message: &str) {
     event(e, id, AgentEvent::TurnStarted { turn: turn.into(), origin: TurnOrigin::User { message: message.into() } });
@@ -168,4 +169,494 @@ fn limit_refusal_leaves_the_queue_unchanged() {
     let updates = log.ui.lock().unwrap();
     assert!(updates.iter().any(|u| matches!(u,Update::SubmissionResult{stored:false,message,..} if message.as_str()=="overflow")));
     assert!(updates.iter().any(|u| matches!(u,Update::Failure{message,..} if message.contains("32"))));
+}
+
+fn queued_turn() -> (Engine, Arc<Log>, ConnectionId) {
+    let (mut e, log) = engine();
+    let conn = start(&mut e, &log, A, ProviderKind::Codex);
+    begin(&mut e, A, "turn", "user");
+    committed(&mut e, &log, A, "queued");
+    (e, log, conn)
+}
+
+fn worker_turn(e: &mut Engine) {
+    event(e, A, AgentEvent::TurnStarted { turn: "automatic".into(), origin: TurnOrigin::Worker { id: "worker".into() } });
+    finish(e, A, "automatic", TurnOutcome::Completed);
+}
+
+#[test]
+fn review_project_archive_pauses_its_chats() {
+    let (mut e, log, _) = queued_turn();
+    let project = melro_core::records::Project { id: ProjectId(1), archived: true, name: "test".into(), workspaces: vec![], collapsed: false, order: 0, icon_revision: 0, has_icon: false };
+    e.effect(Effect::SaveProject(project));
+    finish(&mut e, A, "turn", TurnOutcome::Completed);
+    assert_eq!(view(&log, A).pause, Some(QueuePause::Archive));
+    assert!(!log.store.lock().unwrap().iter().any(|(_, w)| matches!(w, Write::Submit { .. })));
+}
+
+#[test]
+fn review_disabling_and_reenabling_provider_requires_continue() {
+    let (mut e, log, _) = queued_turn();
+    let settings = e.settings.clone();
+    e.effect(Effect::SaveSettings(Settings { codex: false, ..settings.clone() }));
+    e.effect(Effect::SaveSettings(settings));
+    finish(&mut e, A, "turn", TurnOutcome::Completed);
+    assert_eq!(view(&log, A).pause, Some(QueuePause::Settings));
+}
+
+#[test]
+fn review_answered_question_at_completed_turn_does_not_stall_queue() {
+    let (mut e, log, conn) = queued_turn();
+    let request = question(conn);
+    let id = request.id;
+    event(&mut e, A, AgentEvent::ApprovalRequested(request));
+    e.command(CommandEnvelope { session: A, connection: conn, command: AgentCommand::ResolveApproval { id, option: "allow".into(), answers: Answers::default(), note: None } });
+    assert!(e.sessions[&A].state.status().approvals[0].answered);
+    finish(&mut e, A, "turn", TurnOutcome::Completed);
+    assert!(e.sessions[&A].state.status().approvals.is_empty());
+    assert_eq!(view(&log, A).pause, None);
+    ack(&mut e, log.ticket(|w| matches!(w, Write::Submit { .. })));
+    assert_eq!(log.lines().len(), 1);
+}
+
+#[test]
+fn review_worker_turn_between_commit_request_and_ack() {
+    let (mut e, log, _) = queued_turn();
+    finish(&mut e, A, "turn", TurnOutcome::Completed);
+    worker_turn(&mut e);
+    ack(&mut e, log.ticket(|w| matches!(w, Write::Submit { .. })));
+    assert!(log.lines().is_empty());
+    assert_eq!(sent(&e, A), Delivery::Rejected);
+}
+
+#[test]
+fn review_direct_send_does_not_cross_autonomous_turn() {
+    let (mut e, log) = engine();
+    start(&mut e, &log, A, ProviderKind::Claude);
+    e.effect(Effect::Submit(submit(A)));
+    worker_turn(&mut e);
+    ack(&mut e, log.ticket(|w| matches!(w, Write::Submit { .. })));
+    assert!(log.lines().is_empty());
+    assert_eq!(sent(&e, A), Delivery::Rejected);
+}
+
+fn delayed_line() -> (Engine, Arc<Log>, ConnectionId) {
+    let (mut e, log, conn) = queued_turn();
+    let mut out = Outbox::default();
+    out.write(Some(A), b"previous".to_vec());
+    e.route(conn, out);
+    finish(&mut e, A, "turn", TurnOutcome::Completed);
+    ack(&mut e, log.ticket(|w| matches!(w, Write::Submit { .. })));
+    assert_eq!(log.lines().len(), 1);
+    assert_eq!(sent(&e, A), Delivery::Queued);
+    (e, log, conn)
+}
+
+#[test]
+fn review_unwritten_line_does_not_cross_autonomous_turn() {
+    let (mut e, log, conn) = delayed_line();
+    worker_turn(&mut e);
+    e.written(conn, None);
+    assert_eq!(log.lines().len(), 1);
+    assert_eq!(sent(&e, A), Delivery::Rejected);
+}
+
+#[test]
+fn review_unwritten_line_invalidated_by_settings() {
+    let (mut e, log, conn) = delayed_line();
+    e.effect(Effect::EditSession { session: A, edit: SessionEdit::Settings(ProviderSettings { model: Some("other".into()), ..Default::default() }) });
+    e.written(conn, None);
+    assert_eq!(log.lines().len(), 1);
+    assert_eq!(sent(&e, A), Delivery::Rejected);
+}
+
+#[test]
+fn review_archive_ack_cannot_roll_back_newer_choice() {
+    let (mut e, log, _) = queued_turn();
+    let old = e.sessions[&A].meta.clone();
+    e.effect(Effect::EditSession { session: A, edit: SessionEdit::Pinned(true) });
+    let ticket = log.ticket(|w| matches!(w, Write::Save(Effect::EditSession { edit: SessionEdit::Pinned(_), .. })));
+    e.effect(Effect::EditSession { session: A, edit: SessionEdit::Archived(true) });
+    let wanted = ProviderSettings { model: Some("other".into()), ..Default::default() };
+    e.effect(Effect::EditSession { session: A, edit: SessionEdit::Settings(wanted.clone()) });
+    e.ack(Ack { ticket, result: Ok(vec![Update::SessionMeta(SessionMeta { pinned: true, ..old })]) });
+    assert_eq!(e.sessions[&A].meta.settings, wanted);
+    assert!(e.sessions[&A].meta.archived);
+}
+
+#[test]
+fn review_codex_start_notification_before_rpc_response() {
+    for (accepted, late) in [("next", false), ("other", false), ("next", true), ("other", true)] {
+        let (mut e, log, connection) = shared_codex();
+        begin(&mut e, A, "turn", "user");
+        committed(&mut e, &log, A, "head");
+        committed(&mut e, &log, A, "tail");
+        finish(&mut e, A, "turn", TurnOutcome::Completed);
+        let first = log.ticket(|w| matches!(w, Write::Submit { .. }));
+        ack(&mut e, first);
+        let rpc: serde_json::Value = serde_json::from_slice(&log.lines()[0].1).unwrap();
+        assert_eq!(rpc["method"], "turn/start");
+        e.written(connection, Some("head".into()));
+        let mut events = [
+            serde_json::json!({"method":"turn/started","params":{"threadId":"thread-1","turn":{"id":"next","status":"inProgress"}}}),
+            serde_json::json!({"id":rpc["id"],"result":{"turn":{"id":accepted}}}),
+            serde_json::json!({"method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"next","status":"completed"}}}),
+        ];
+        if late {
+            events.swap(1, 2);
+        }
+        for value in events {
+            e.host_event(HostEvent::Line { connection, bytes: serde_json::to_vec(&value).unwrap() });
+        }
+        let last = log.ticket(|w| matches!(w, Write::Submit { .. }));
+        assert_eq!(last != first, accepted == "next", "accepted={accepted} late={late}");
+    }
+}
+
+#[test]
+fn review_stop_cancels_pending_steer() {
+    let (mut e, log) = engine();
+    let connection = start(&mut e, &log, A, ProviderKind::Codex);
+    begin(&mut e, A, "turn", "user");
+    e.effect(Effect::Submit(Submission { steer: Some((connection, "turn".into())), ..submit(A) }));
+    e.command(CommandEnvelope { session: A, connection, command: AgentCommand::Interrupt { turn: "turn".into() } });
+    ack(&mut e, log.ticket(|w| matches!(w, Write::Submit { .. })));
+    e.written(connection, None);
+    assert_eq!(log.lines(), vec![(connection, b"stop".to_vec())]);
+}
+
+#[test]
+fn review_queue_storage_failure_and_delete_never_send() {
+    for delete in [false, true] {
+        let (mut e, log) = engine();
+        start(&mut e, &log, A, ProviderKind::Codex);
+        begin(&mut e, A, "turn", "user");
+        let ticket = enqueue(&mut e, &log, A, "queued");
+        if delete {
+            e.effect(Effect::DeleteSession { session: A });
+            ack(&mut e, ticket);
+            assert!(log.lines().is_empty());
+            ack(&mut e, log.ticket(|w| matches!(w, Write::Save(Effect::DeleteSession { session: A }))));
+        } else {
+            e.ack(Ack { ticket, result: Err(Error::Service("disk full".into())) });
+            finish(&mut e, A, "turn", TurnOutcome::Completed);
+            assert!(log.ui.lock().unwrap().iter().any(|u| matches!(u, Update::SubmissionResult { session: A, stored: false, .. })));
+        }
+        assert!(!e.queues.contains_key(&A));
+        assert!(log.lines().is_empty());
+    }
+}
+
+#[test]
+fn closing_saves_the_correct_draft_on_either_side_of_receipt() {
+    for taking in [false, true] {
+        for success in [false, true] {
+            for close_first in [false, true] {
+                let (mut e, log) = engine();
+                start(&mut e, &log, A, ProviderKind::Codex);
+                begin(&mut e, A, "turn", "user");
+                let mut ticket = enqueue(&mut e, &log, A, "queued");
+                if taking {
+                    ack(&mut e, ticket);
+                    e.effect(Effect::Queue { session: A, message: "queued".into(), action: QueueAction::Take(2) });
+                    ticket = log.ticket(|w| matches!(w, Write::Save(Effect::EditSession { edit: SessionEdit::Queue(QueueEdit::Take { .. }), .. })));
+                }
+                let original = if taking { "new" } else { "queuednew" };
+                let recorded = if taking { "queued\nnew" } else { "new" };
+                let fallback = Draft { text: original.into(), revision: 2, ..Default::default() };
+                let stored = Draft { text: recorded.into(), revision: if taking { 3 } else { 2 }, ..Default::default() };
+                let operation = if taking { DraftOperation::Take("queued".into()) } else { DraftOperation::Submit("queued".into()) };
+                let result = if success { Ok(vec![]) } else { Err(Error::Service("disk full".into())) };
+                let close = |e: &mut Engine| {
+                    e.effect(Effect::SavePendingDraft { session: A, operation, stored, fallback });
+                    e.shutdown();
+                    e.lost_all();
+                    e.tick();
+                };
+                if close_first {
+                    close(&mut e);
+                    assert!(!log.store.lock().unwrap().iter().any(|(_, w)| matches!(w, Write::Flush)));
+                    e.ack(Ack { ticket, result });
+                } else {
+                    e.ack(Ack { ticket, result });
+                    close(&mut e);
+                }
+                let writes = log.store.lock().unwrap();
+                let (at, saved) = writes
+                    .iter()
+                    .find_map(|(t, w)| match w {
+                        Write::Save(Effect::SaveDraft { draft, .. }) => Some((*t, draft)),
+                        _ => None,
+                    })
+                    .unwrap();
+                assert!(saved.queued.is_empty());
+                assert_eq!(saved.text, if success { recorded } else { original });
+                assert!(writes.iter().any(|(t, w)| *t > at && matches!(w, Write::Flush)));
+                assert!(log.lines().is_empty());
+            }
+        }
+    }
+}
+
+fn pending_text(session: SessionId, message: &str, text: &str, revision: u64) -> Effect {
+    let stored = Draft { text: text.into(), revision, ..Default::default() };
+    let fallback = Draft { text: format!("{message}{text}"), revision, ..Default::default() };
+    Effect::SavePendingDraft { session, operation: DraftOperation::Submit(message.into()), stored, fallback }
+}
+
+#[test]
+fn restored_queue_never_replaces_composer_or_leaks_into_draft_write() {
+    let log = Arc::new(Log::default());
+    let mut startup = Startup::default();
+    let item = Arc::new(QueueItem { message: "one".into(), draft: Draft { text: "queued".into(), revision: 1, ..Default::default() } });
+    let draft = Draft { text: "composer".into(), queued: vec![item.clone()], revision: 2, ..Default::default() };
+    startup.snapshot.sessions.push(melro_ui::effect::StoredSession { meta: meta(A, ProviderKind::Codex), revision: 3, blocks: 1, workers: Default::default(), draft: draft.clone(), view: Default::default() });
+    let mut e = Engine::new(startup, ports(&log), work::Pool::new(log.clone()).unwrap(), Arc::default());
+    assert!(matches!(log.ui.lock().unwrap().first(), Some(Update::Loaded(s)) if s.sessions[0].draft.queued.is_empty() && s.sessions[0].draft.text == "composer"));
+    e.effect(Effect::SaveDraft { session: A, draft });
+    assert!(matches!(&log.store.lock().unwrap()[0].1, Write::Save(Effect::SaveDraft { draft, .. }) if draft.queued.is_empty() && draft.text == "composer"));
+    assert_eq!(view(&log, A).pause, Some(QueuePause::Restart));
+    assert_eq!(view(&log, A).items, [item]);
+    assert!(log.lines().is_empty());
+}
+
+#[test]
+fn sqlite_restart_preserves_both_editors_when_closed_before_add_and_take_receipts() {
+    use melro_store::{Project, Store, Workspace};
+
+    let folder = std::env::temp_dir().join(format!("melro-draft-{}-{}", std::process::id(), SessionId::fresh().0));
+    std::fs::create_dir(&folder).unwrap();
+    let path = folder.join("history.db");
+    let db = Arc::new(Store::open(&path).unwrap());
+    let workspace = Workspace { id: WorkspaceId(1), root: meta(A, ProviderKind::Codex).root };
+    let project = Project { id: ProjectId(1), archived: false, name: "test".into(), workspaces: vec![workspace], collapsed: false, order: 0, icon_revision: 0, has_icon: false };
+    db.create_project(project.clone()).unwrap().wait().unwrap();
+    let (mut e, log) = engine();
+    let (send, receive) = bounded(16);
+    e.ports.store = Box::new(crate::library::Library::new(db, &[project], send).unwrap());
+    let receipt = || receive.recv_timeout(Duration::from_secs(5)).unwrap();
+    let item = Arc::new(QueueItem { message: "one".into(), draft: Draft { text: "queued".into(), revision: 1, ..Default::default() } });
+    for session in [B, A] {
+        open(&mut e, session, ProviderKind::Codex);
+        e.effect(Effect::Enqueue { session, item: item.clone(), during: None });
+    }
+    e.ack(receipt());
+    e.ack(receipt());
+    e.effect(pending_text(A, "one", "next", 2));
+    e.effect(Effect::Queue { session: B, message: "one".into(), action: QueueAction::Take(2) });
+    let stored = Draft { text: "queued\nnew".into(), revision: 3, ..Default::default() };
+    let fallback = Draft { text: "new".into(), revision: 2, ..Default::default() };
+    e.effect(Effect::SavePendingDraft { session: B, operation: DraftOperation::Take("one".into()), stored: stored.clone(), fallback });
+    e.shutdown();
+    e.tick();
+    while !e.storage.done {
+        e.ack(receipt());
+    }
+    assert!(e.report.store_flushed);
+    assert!(log.lines().is_empty());
+    drop(e);
+    let db = Store::open(&path).unwrap();
+    let first = db.load(A).unwrap().wait().unwrap().draft;
+    assert_eq!(first.text, "next");
+    assert_eq!(first.queued, [item]);
+    assert_eq!(db.load(B).unwrap().wait().unwrap().draft, stored);
+    drop(db);
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn direct_submission_and_queue_share_no_drafts_and_flush_once() {
+    let (mut e, log) = engine();
+    start(&mut e, &log, A, ProviderKind::Codex);
+    start(&mut e, &log, B, ProviderKind::Codex);
+    e.effect(Effect::Submit(submit(A)));
+    let direct = log.ticket(|w| matches!(w, Write::Submit { .. }));
+    begin(&mut e, B, "turn", "user");
+    let queued = enqueue(&mut e, &log, B, "msg");
+    e.effect(pending_text(A, "msg", "early", 6));
+    e.effect(pending_text(B, "msg", "beta", 2));
+    e.effect(pending_text(A, "msg", "latest", 7));
+    e.shutdown();
+    e.lost_all();
+    e.tick();
+    e.ack(Ack { ticket: queued, result: Err(Error::Busy) });
+    assert!(!log.store.lock().unwrap().iter().any(|(_, w)| matches!(w, Write::Flush)));
+    ack(&mut e, direct);
+    ack(&mut e, queued);
+    let writes = log.store.lock().unwrap();
+    let drafts = writes
+        .iter()
+        .filter_map(|(_, w)| match w {
+            Write::Save(Effect::SaveDraft { session, draft }) if draft.revision != 5 => Some((*session, draft.text.as_str())),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(drafts, [(B, "msgbeta"), (A, "latest")]);
+    assert!(matches!(writes.last(), Some((_, Write::Flush))));
+    assert_eq!(writes.iter().filter(|(_, w)| matches!(w, Write::Flush)).count(), 1);
+    assert!(log.lines().is_empty());
+}
+
+#[test]
+fn deleting_with_pending_draft_releases_flush_and_discards_late_text() {
+    let (mut e, log) = engine();
+    start(&mut e, &log, A, ProviderKind::Codex);
+    begin(&mut e, A, "turn", "user");
+    let ticket = enqueue(&mut e, &log, A, "queued");
+    e.effect(pending_text(A, "queued", "before", 2));
+    e.effect(Effect::DeleteSession { session: A });
+    e.effect(pending_text(A, "queued", "after", 3));
+    e.shutdown();
+    e.lost_all();
+    e.tick();
+    ack(&mut e, ticket);
+    assert!(!log.store.lock().unwrap().iter().any(|(_, w)| matches!(w, Write::Flush)));
+    ack(&mut e, log.ticket(|w| matches!(w, Write::Save(Effect::DeleteSession { session: A }))));
+    let flush = log.ticket(|w| matches!(w, Write::Flush));
+    ack(&mut e, flush);
+    assert!(e.report.store_flushed);
+    assert!(!log.store.lock().unwrap().iter().any(|(_, w)| matches!(w, Write::Save(Effect::SaveDraft { .. } | Effect::SavePendingDraft { .. }))));
+    assert!(!e.queues.contains_key(&A));
+}
+
+#[test]
+fn closing_without_a_draft_still_observes_failed_deletion() {
+    let (mut e, log) = engine();
+    open(&mut e, A, ProviderKind::Codex);
+    e.effect(Effect::DeleteSession { session: A });
+    e.shutdown();
+    e.tick();
+    assert!(!log.store.lock().unwrap().iter().any(|(_, w)| matches!(w, Write::Flush)));
+    let ticket = log.ticket(|w| matches!(w, Write::Save(Effect::DeleteSession { session: A })));
+    e.ack(Ack { ticket, result: Err(Error::Busy) });
+    ack(&mut e, log.ticket(|w| matches!(w, Write::Flush)));
+    assert!(e.storage.done);
+    assert!(!e.report.store_flushed);
+}
+
+#[test]
+fn failed_delete_restores_paused_queue_and_preserves_input_before_flush() {
+    let (mut e, log) = engine();
+    let conn = start(&mut e, &log, A, ProviderKind::Codex);
+    start(&mut e, &log, B, ProviderKind::Codex);
+    begin(&mut e, A, "turn", "user");
+    let ticket = enqueue(&mut e, &log, A, "queued");
+    e.effect(pending_text(A, "queued", "keep", 2));
+    e.effect(Effect::DeleteSession { session: A });
+    let delete = log.ticket(|w| matches!(w, Write::Save(Effect::DeleteSession { session: A })));
+    open(&mut e, A, ProviderKind::Codex);
+    e.effect(Effect::Queue { session: A, message: "queued".into(), action: QueueAction::Continue });
+    e.effect(Effect::DeleteSession { session: A });
+    assert!(!e.sessions.contains_key(&A));
+    assert_eq!(e.sessions[&B].connection(), Some(conn));
+    e.shutdown();
+    e.lost_all();
+    e.tick();
+    ack(&mut e, ticket);
+    e.ack(Ack { ticket: delete, result: Err(Error::Service("SQLite abort".into())) });
+    ack(&mut e, delete);
+    let saved = log.ticket(|w| matches!(w, Write::Save(Effect::SaveDraft { session: A, draft }) if draft.text == "keep"));
+    let flush = log.ticket(|w| matches!(w, Write::Flush));
+    assert!(saved < flush);
+    ack(&mut e, saved);
+    ack(&mut e, flush);
+    assert!(!e.report.store_flushed);
+    assert!(e.saved.contains_key(&A));
+    assert_eq!(view(&log, A).items[0].draft.text, "queued");
+    assert_eq!(view(&log, A).pause, Some(QueuePause::Connection));
+    assert!(log.lines().is_empty());
+    let updates = log.ui.lock().unwrap();
+    assert!(updates.iter().any(|u| matches!(u, Update::Failure { session: Some(A), message } if message.contains("SQLite abort"))));
+    assert!(updates.iter().any(|u| matches!(u, Update::DeleteResult { session: A, deleted: false })));
+    assert!(!updates.iter().any(|u| matches!(u, Update::DeleteResult { session: A, deleted: true })));
+}
+
+#[test]
+fn refused_delete_allows_reopening_only_by_explicit_action() {
+    struct RejectDelete;
+    impl StorePort for RejectDelete {
+        fn send(&mut self, _: u64, write: Write) -> Result<()> {
+            if matches!(write, Write::Save(Effect::DeleteSession { .. })) {
+                Err(Error::Busy)
+            } else {
+                Ok(())
+            }
+        }
+    }
+    let (mut e, log, _) = queued_turn();
+    let original = e.sessions[&A].meta.clone();
+    e.ports.store = Box::new(RejectDelete);
+    e.effect(Effect::DeleteSession { session: A });
+    assert!(log.ui.lock().unwrap().iter().any(|u| matches!(u, Update::DeleteResult { session: A, deleted: false })));
+    assert!(!e.sessions.contains_key(&A));
+    open(&mut e, A, ProviderKind::Codex);
+    assert_eq!(e.sessions[&A].meta, original);
+    assert_eq!(e.sessions[&A].connection(), None);
+    assert!(log.lines().is_empty());
+}
+
+#[test]
+fn failed_draft_prevents_positive_flush_report() {
+    let (mut e, log) = engine();
+    e.effect(Effect::SaveDraft { session: A, draft: Draft::default() });
+    let ticket = log.ticket(|w| matches!(w, Write::Save(Effect::SaveDraft { .. })));
+    e.ack(Ack { ticket, result: Err(Error::Service("disk full".into())) });
+    e.shutdown();
+    e.tick();
+    ack(&mut e, log.ticket(|w| matches!(w, Write::Flush)));
+    assert!(!e.report.store_flushed);
+    assert!(log.ui.lock().unwrap().iter().any(|u| matches!(u, Update::Failure { session: Some(A), .. })));
+}
+
+#[test]
+fn take_reports_the_rejected_message_when_busy_missing_or_not_saved() {
+    let (mut e, log, _) = queued_turn();
+    let take = |e: &mut Engine, msg: &str| e.effect(Effect::Queue { session: A, message: msg.into(), action: QueueAction::Take(2) });
+    take(&mut e, "missing");
+    let busy = enqueue(&mut e, &log, A, "second");
+    take(&mut e, "queued");
+    ack(&mut e, busy);
+    take(&mut e, "second");
+    let ticket = log.ticket(|w| matches!(w, Write::Save(Effect::EditSession { edit: SessionEdit::Queue(QueueEdit::Take { .. }), .. })));
+    e.ack(Ack { ticket, result: Err(Error::Busy) });
+    let updates = log.ui.lock().unwrap();
+    let failed = updates
+        .iter()
+        .filter_map(|u| match u {
+            Update::SubmissionResult { session: A, stored: false, message } => Some(message.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(failed, ["missing", "queued", "second"]);
+}
+
+#[test]
+fn worker_scoped_completion_cannot_drain_a_foreground_worker_turn() {
+    let (mut e, log) = engine();
+    let conn = start(&mut e, &log, A, ProviderKind::Claude);
+    event(&mut e, A, AgentEvent::TurnStarted { turn: "automatic".into(), origin: TurnOrigin::Worker { id: "worker".into() } });
+    committed(&mut e, &log, A, "one");
+    let mut out = Outbox::default();
+    out.emit(A, Scope::Worker("child".into()), AgentEvent::TurnStarted { turn: "automatic".into(), origin: TurnOrigin::Unknown });
+    out.emit(A, Scope::Worker("child".into()), AgentEvent::TurnEnded { turn: "automatic".into(), outcome: TurnOutcome::Completed });
+    e.route(conn, out);
+    assert!(!log.store.lock().unwrap().iter().any(|(_, w)| matches!(w, Write::Submit { .. })));
+    finish(&mut e, A, "automatic", TurnOutcome::Completed);
+    ack(&mut e, log.ticket(|w| matches!(w, Write::Submit { .. })));
+    assert_eq!(log.lines().len(), 1);
+}
+
+#[test]
+fn review_failed_submit_never_reappears_after_disconnect_is_published() {
+    let (mut e, log, _) = queued_turn();
+    finish(&mut e, A, "turn", TurnOutcome::Completed);
+    let ticket = log.ticket(|w| matches!(w, Write::Submit { .. }));
+    e.ack(Ack { ticket, result: Err(Error::Service("disk full".into())) });
+    e.publish(true);
+    assert_eq!(view(&log, A).items.len(), 1);
+    let updates = log.ui.lock().unwrap();
+    let phantom = updates
+        .iter()
+        .any(|u| matches!(u, Update::Session(b) if b.changes.iter().any(|change| matches!(change,melro_core::session::Change::Block{patch:melro_core::transcript::Patch::Put{block,..},..} if matches!(&block.body,Body::User{key,..} if key.as_str()=="queued")))));
+    assert!(!phantom);
 }

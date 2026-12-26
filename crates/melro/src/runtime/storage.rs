@@ -1,4 +1,6 @@
 use super::*;
+use melro_core::records::{Draft, QueueEdit};
+use melro_ui::effect::DraftOperation;
 
 const BATCH_LIMIT: usize = 4 << 20;
 const CREDIT_LIMIT: usize = 32 << 20;
@@ -11,6 +13,9 @@ pub(super) struct Storage {
     buffered: usize,
     published: HashMap<SessionId, u64>,
     submitting: HashMap<SessionId, u64>,
+    draft_changes: HashMap<SessionId, DraftChange>,
+    deleting: HashMap<SessionId, Option<Draft>>,
+    flush_pending: bool,
     outstanding: usize,
     paused: bool,
     next: u64,
@@ -22,9 +27,19 @@ pub(super) struct Storage {
 }
 
 impl Storage {
+    pub(super) fn deleting(&self, session: SessionId) -> bool {
+        self.deleting.contains_key(&session)
+    }
+
     pub(super) fn depths(&self) -> [usize; 6] {
         [self.buffered, self.batches.len(), self.outstanding, self.tickets.len(), self.views.len(), self.reads.len()]
     }
+}
+
+struct DraftChange {
+    operation: DraftOperation,
+    ticket: Option<u64>,
+    waiting: Option<Box<(Draft, Draft)>>,
 }
 
 struct SubmitReceipt {
@@ -36,6 +51,8 @@ enum Receipt {
     Data { items: Vec<(SessionId, u64, usize)>, submit: Option<SubmitReceipt> },
     Bind(SessionId, NativeId, TargetFacts),
     Create(SessionId),
+    Delete(SessionId),
+    Draft(SessionId),
     Queue(SessionId, melro_core::records::QueueEdit),
     Flush,
     Other,
@@ -127,12 +144,45 @@ impl Engine {
     }
 
     pub(super) fn write(&mut self, write: Write) {
+        let mut write = match write {
+            Write::Save(Effect::SavePendingDraft { session, operation, stored, fallback }) => {
+                if !self.sessions.contains_key(&session) && !self.saved.contains_key(&session) {
+                    return;
+                }
+                let draft = match self.storage.draft_changes.get_mut(&session).filter(|c| c.operation == operation) {
+                    Some(change) if change.ticket.is_some() => {
+                        change.waiting = Some(Box::new((stored, fallback)));
+                        return;
+                    }
+                    Some(_) => stored,
+                    None => fallback,
+                };
+                Write::Save(Effect::SaveDraft { session, draft })
+            }
+            Write::Flush if !self.storage.deleting.is_empty() || self.storage.draft_changes.values().any(|c| c.waiting.is_some()) => {
+                self.storage.flush_pending = true;
+                return;
+            }
+            other => other,
+        };
+        match &mut write {
+            Write::Save(Effect::SaveDraft { draft, .. }) => draft.queued.clear(),
+            Write::Save(Effect::SaveProject(project)) if project.archived => self.pause_matching(QueuePause::Archive, |s| s.meta.project == project.id),
+            Write::Save(Effect::DeleteProject { project }) => self.pause_matching(QueuePause::Archive, |s| s.meta.project == *project),
+            Write::Save(Effect::SaveSettings(settings)) => self.pause_matching(QueuePause::Settings, |s| !settings.enabled(s.meta.provider)),
+            _ => {}
+        }
         let record = |b: &Batch| (b.session, b.through, b.weight());
         let receipt = match &write {
             Write::Commit(batches) => Receipt::Data { items: batches.iter().map(record).collect(), submit: None },
             Write::Submit { batch, .. } => Receipt::Data { items: vec![record(batch)], submit: self.sessions.get(&batch.session).and_then(|s| s.pending.as_ref()).map(|p| SubmitReceipt { message: p.submission.message.clone(), updates: vec![batch.clone()] }) },
             Write::BindExternal { session, external, facts } => Receipt::Bind(*session, external.clone(), facts.clone()),
             Write::Create(meta) => Receipt::Create(meta.id),
+            Write::Save(Effect::DeleteSession { session }) => {
+                self.storage.deleting.insert(*session, None);
+                Receipt::Delete(*session)
+            }
+            Write::Save(Effect::SaveDraft { session, .. }) => Receipt::Draft(*session),
             Write::Save(Effect::EditSession { session, edit: SessionEdit::Queue(edit) }) => Receipt::Queue(*session, edit.clone()),
             Write::Flush => Receipt::Flush,
             _ => Receipt::Other,
@@ -144,6 +194,15 @@ impl Engine {
         }
         self.storage.next += 1;
         let ticket = self.storage.next;
+        let change = match &write {
+            Write::Save(Effect::EditSession { session, edit: SessionEdit::Queue(QueueEdit::Add(item)) }) => Some((*session, DraftOperation::Submit(item.message.clone()))),
+            Write::Save(Effect::EditSession { session, edit: SessionEdit::Queue(QueueEdit::Take { message, .. }) }) => Some((*session, DraftOperation::Take(message.clone()))),
+            Write::Submit { batch, draft_revision } if *draft_revision != 0 => self.sessions.get(&batch.session).and_then(|s| s.pending.as_ref()).map(|p| (batch.session, DraftOperation::Submit(p.submission.message.clone()))),
+            _ => None,
+        };
+        if let Some((id, operation)) = change {
+            self.storage.draft_changes.insert(id, DraftChange { operation, ticket: Some(ticket), waiting: None });
+        }
         if let Write::Submit { batch, .. } = &write {
             self.storage.submitting.insert(batch.session, ticket);
         }
@@ -165,11 +224,35 @@ impl Engine {
     pub(super) fn ack(&mut self, ack: Ack) {
         let Some(receipt) = self.storage.tickets.remove(&ack.ticket) else { return };
         let success = ack.result.is_ok();
+        let changed = match &receipt {
+            Receipt::Data { items, submit: Some(_) } => items.first().map(|x| x.0),
+            Receipt::Queue(id, _) => Some(*id),
+            _ => None,
+        };
+        if let Some(session) = changed {
+            if let Some(change) = self.storage.draft_changes.get_mut(&session).filter(|c| c.ticket == Some(ack.ticket)) {
+                change.ticket = None;
+                let waiting = change.waiting.take();
+                if !success {
+                    self.storage.draft_changes.remove(&session);
+                }
+                if let Some(waiting) = waiting {
+                    let (stored, fallback) = *waiting;
+                    let draft = if success { stored } else { fallback };
+                    if let Some(pending) = self.storage.deleting.get_mut(&session) {
+                        *pending = Some(draft);
+                    } else {
+                        self.write(Write::Save(Effect::SaveDraft { session, draft }));
+                        self.resume_flush();
+                    }
+                }
+            }
+        }
         match ack.result {
             Ok(updates) => {
                 for update in updates.into_iter().filter(|_| !matches!(receipt, Receipt::Queue(..))) {
                     match &update {
-                        Update::SessionMeta(meta) => self.update_meta(meta),
+                        Update::SessionMeta(_) => continue,
                         Update::Targets(targets) => self.targets.clone_from(targets),
                         _ => {}
                     }
@@ -177,13 +260,18 @@ impl Engine {
                 }
             }
             Err(e) => {
-                self.storage.broken |= matches!(receipt, Receipt::Data { .. } | Receipt::Bind(..) | Receipt::Create(_));
+                self.storage.broken |= matches!(receipt, Receipt::Data { .. } | Receipt::Bind(..) | Receipt::Create(_) | Receipt::Draft(_) | Receipt::Delete(_));
                 let session = match &receipt {
                     Receipt::Data { items, .. } if items.len() == 1 => Some(items[0].0),
-                    Receipt::Queue(id, _) | Receipt::Create(id) | Receipt::Bind(id, ..) => Some(*id),
+                    Receipt::Queue(id, _) | Receipt::Create(id) | Receipt::Bind(id, ..) | Receipt::Draft(id) | Receipt::Delete(id) => Some(*id),
                     _ => None,
                 };
-                self.failure(session, e);
+                if matches!(receipt, Receipt::Delete(_)) {
+                    let message = self.local(melro_core::phrase!("Could not delete the chat", "Не удалось удалить чат"));
+                    self.failure(session, format!("{message} · {e}"));
+                } else {
+                    self.failure(session, e);
+                }
             }
         }
         match receipt {
@@ -198,6 +286,9 @@ impl Engine {
                             self.submitted(id, held.message.clone(), false);
                         }
                         self.store_failed(id);
+                        if let Some(held) = &submit {
+                            self.publish_failed_submission(id, held);
+                        }
                         continue;
                     }
                     if self.storage.published.get(&id).is_some_and(|at| *at <= through) {
@@ -256,6 +347,19 @@ impl Engine {
                 }
             }
             Receipt::Create(id) if !success => self.store_failed(id),
+            Receipt::Delete(session) => {
+                let pending = self.storage.deleting.remove(&session).flatten();
+                if success {
+                    self.forget_jobs(session);
+                    self.saved.remove(&session);
+                    self.queues.remove(&session);
+                    self.storage.draft_changes.remove(&session);
+                } else if let Some(draft) = pending {
+                    self.write(Write::Save(Effect::SaveDraft { session, draft }));
+                }
+                self.emit(Update::DeleteResult { session, deleted: success });
+                self.resume_flush();
+            }
             Receipt::Flush => {
                 self.storage.done = true;
                 self.report.store_flushed = success && !self.storage.broken;
@@ -264,14 +368,25 @@ impl Engine {
         }
     }
 
-    fn update_meta(&mut self, meta: &SessionMeta) {
-        if let Some(slot) = self.sessions.get_mut(&meta.id) {
-            slot.meta.title.clone_from(&meta.title);
-            slot.meta.titled_by_user = meta.titled_by_user;
-            slot.meta.pinned = meta.pinned;
-            slot.meta.archived = meta.archived;
-            slot.meta.settings.clone_from(&meta.settings);
+    fn resume_flush(&mut self) {
+        if std::mem::take(&mut self.storage.flush_pending) {
+            self.write(Write::Flush);
         }
+    }
+
+    fn publish_failed_submission(&mut self, id: SessionId, held: &SubmitReceipt) {
+        let Some(slot) = self.sessions.get_mut(&id) else { return };
+        let Some(first) = held.updates.first() else { return };
+        let batch = slot.state.take_batch();
+        let Some(last) = batch.as_ref().or_else(|| held.updates.last()) else { return };
+        let mut changes = Vec::new();
+        for change in held.updates.iter().chain(batch.as_ref()).flat_map(|b| b.changes.iter()) {
+            if !matches!(change, melro_core::session::Change::Block { .. }) {
+                changes.push(change.clone());
+            }
+        }
+        slot.published = last.through;
+        self.emit(Update::Session(Batch { session: id, from: first.from, through: last.through, changes: Arc::new(changes) }));
     }
 
     fn store_failed(&mut self, id: SessionId) {

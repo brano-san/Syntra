@@ -125,9 +125,11 @@ fn migrate_three_order_take_preserve_newer_draft_and_trash() {
     assert!(matches!(db.submit(submit(&mut state(), &one), 8).unwrap().wait(), Err(Error::DuplicateMessage)));
     assert!(matches!(edit(&db, QueueEdit::Add(one)), Err(Error::DuplicateMessage)));
     edit(&db, QueueEdit::Add(two)).unwrap();
-    run(db.delete_session(S, 1));
-    run(db.restore_session(S));
-    assert_eq!(run(db.load(S)).draft, expected);
+    run(db.delete_session(S, 100));
+    assert!(matches!(db.load(S).unwrap().wait(), Err(Error::Trashed)));
+    assert!(matches!(edit(&db, QueueEdit::Add(item("later"))), Err(Error::Trashed)));
+    let sql = rusqlite::Connection::open(tmp.path()).unwrap();
+    assert_eq!(sql.query_row("SELECT count(*) FROM message_queue", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
 }
 
 #[test]

@@ -148,7 +148,6 @@ impl App {
         let c = self.chats.get(&id)?;
         let block = match mark {
             Mark::Answer => c.notice.answer.or_else(|| c.status.approvals.iter().find(|a| !a.answered).map(|a| a.block)),
-            _ if c.scope != Scope::Foreground => c.blocks.checked_sub(1).map(BlockId),
             _ => None,
         };
         Some((id, block))
@@ -159,9 +158,17 @@ impl App {
             return;
         }
         if let Some(c) = self.chats.get_mut(&id) {
-            if c.scope == Scope::Foreground && c.notice.mark().is_some() && c.current().is_some_and(|s| !s.loading && (s.document.is_empty() || s.document.loaded_bytes() > 0)) {
-                c.notice = Notice::default();
-                self.sidebar_dirty = true;
+            if let Some(s) = c.current().filter(|s| c.scope == Scope::Foreground && c.notice.mark().is_some() && !s.loading) {
+                let before = c.notice;
+                let mut next = before;
+                if s.view.following() && (s.document.is_empty() || c.blocks.checked_sub(1).is_some_and(|i| s.document.block(BlockId(i)).is_some())) {
+                    next.result = None;
+                }
+                if next.answer.is_some_and(|id| s.visible.contains(&id.0) && s.document.block(id).is_some()) {
+                    next.answer = None;
+                }
+                c.notice = next;
+                self.sidebar_dirty |= before != next;
             }
         }
     }

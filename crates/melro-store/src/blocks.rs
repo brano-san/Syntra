@@ -190,6 +190,9 @@ fn put(db: &Connection, s: SessionId, stream: &[u8], block: &Block, meta: BlockM
         }
         other => other,
     };
+    if let Body::User { attachments, .. } = compact {
+        trash::remember(db, s, attachments)?;
+    }
     let base = search::plain(compact);
     let text = match &block.body {
         Body::Assistant { text, .. } => text.as_str(),

@@ -77,7 +77,7 @@ impl Engine {
         } else if let Some((conn, turn)) = &sub.steer {
             if Some(*conn) != s.connection() {
                 Some(RejectReason::StaleConnection)
-            } else if !s.during(turn) {
+            } else if !s.during(turn) || s.state.status().turn.as_ref().is_some_and(|t| t.interrupting) {
                 Some(RejectReason::StaleTurn)
             } else if !s.state.status().ready.as_ref().is_some_and(|r| r.capabilities.steer) {
                 Some(RejectReason::Unsupported)
@@ -118,6 +118,26 @@ impl Engine {
         self.publish_one(id);
     }
 
+    pub(super) fn cancel_unwritten(&mut self, id: SessionId) {
+        let Some(s) = self.sessions.get_mut(&id) else { return };
+        let Some(conn) = s.connection() else { return };
+        if let Some(pending) = s.pending.take() {
+            if let Some(p) = self.processes.get_mut(&conn) {
+                p.deferred.retain(|session| *session != id);
+            }
+            self.reject(id, Some(pending.submission.message), RejectReason::Busy);
+            return;
+        }
+        let Some(key) = s.waiting.as_ref() else { return };
+        let buffered = self.processes.get(&conn).is_some_and(|p| p.normal.iter().chain(&p.urgent).any(|line| line.session == Some(id) && line.message.as_ref() == Some(key) && line.only_during.is_none()));
+        if s.permitted.is_some() || buffered {
+            let key = s.waiting.take();
+            s.permitted = None;
+            self.reject(id, key, RejectReason::Busy);
+            self.disconnect(id, DisconnectReason::Requested, String::new());
+        }
+    }
+
     pub(super) fn dispatch(&mut self, id: SessionId) {
         if self.closing.is_some() {
             return;
@@ -127,9 +147,19 @@ impl Engine {
         if !s.bound || s.failed || s.state.status().link != Link::Ready || !s.pending.as_ref().is_some_and(|p| p.acknowledged) {
             return;
         }
+        if let Some(p) = self.processes.get_mut(&conn).filter(|p| p.writing.is_some()) {
+            if !p.deferred.contains(&id) {
+                if p.deferred.len() + p.normal.len() + p.urgent.len() >= 1024 {
+                    self.cancel_unwritten(id);
+                    return;
+                }
+                p.deferred.push_back(id);
+            }
+            return;
+        }
         let Some(Pending { submission: Submission { steer, text, attachments, message, settings, .. }, .. }) = s.pending.take() else { return };
         let command = if let Some((expected, turn)) = steer {
-            if expected != conn || !s.during(&turn) {
+            if expected != conn || !s.during(&turn) || s.state.status().turn.as_ref().is_some_and(|t| t.interrupting) {
                 self.reject(id, Some(message), RejectReason::StaleTurn);
                 return;
             }
@@ -264,7 +294,7 @@ impl Engine {
                 line.session = None;
             }
             p.bytes += line.bytes.len();
-            if p.bytes > 64 << 20 || p.normal.len() + p.urgent.len() >= 1024 {
+            if p.bytes > 64 << 20 || p.normal.len() + p.urgent.len() + p.deferred.len() >= 1024 {
                 self.stop(conn, DisconnectReason::ProtocolError, self.local(melro_core::phrase!("Provider queue full", "Очередь провайдера заполнена")));
                 return;
             }
@@ -363,6 +393,9 @@ impl Engine {
             }
         }
         self.pump(conn);
+        while let Some(id) = self.processes.get_mut(&conn).filter(|p| p.writing.is_none()).and_then(|p| p.deferred.pop_front()) {
+            self.dispatch(id);
+        }
     }
 
     pub(super) fn refresh_scope(&mut self, scope: QuotaScope) {

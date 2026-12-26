@@ -124,7 +124,7 @@ pub struct Ack {
     pub result: Result<Vec<Update>>,
 }
 
-pub type CopyText = fn(&[Arc<Block>], TextPosition, TextPosition, &mut String);
+pub type CopyText = fn(&[Arc<Block>], TextPosition, TextPosition, &mut String, bool, &str);
 
 pub trait WorkPort: Send + Sync {
     fn request(&self, target: &Target, request: Request, cancel: &Cancellation) -> Result<Reply>;

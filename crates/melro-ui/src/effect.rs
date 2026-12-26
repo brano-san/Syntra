@@ -29,7 +29,7 @@ pub enum Effect {
     LoadIndex { session: SessionId, stream: Scope },
     LoadBlocks { session: SessionId, stream: Scope, blocks: Range<u32> },
     LoadLeaf { session: SessionId, stream: Scope, block: BlockId, leaf: Leaf, from: u64, limit: u32 },
-    CopyRange { request: u64, session: SessionId, stream: Scope, from: TextPosition, to: TextPosition },
+    CopyRange { request: u64, session: SessionId, stream: Scope, from: TextPosition, to: TextPosition, russian: bool, root: Arc<str> },
     SearchHistory { query: String },
     FileSuggestions { request: u64, root: TargetPath, query: String, refresh: bool },
     FindInSession { session: SessionId, query: String },
@@ -40,6 +40,7 @@ pub enum Effect {
     AddWorkspace { project: Option<ProjectId>, target: Target, path: String },
     SetProjectIcon { project: ProjectId, source: Option<PathBuf> },
     SaveDraft { session: SessionId, draft: Draft },
+    SavePendingDraft { session: SessionId, operation: DraftOperation, stored: Draft, fallback: Draft },
     SaveView { session: SessionId, at_revision: u64, view: ViewState },
     SaveLayout(Layout),
     SaveSettings(Settings),
@@ -76,6 +77,7 @@ pub enum OpenAction {
 pub enum Update {
     Queue { session: SessionId, state: QueueView },
     SubmissionResult { session: SessionId, message: NativeId, stored: bool },
+    DeleteResult { session: SessionId, deleted: bool },
     Taken { session: SessionId, draft: Draft },
     Loaded(Box<Snapshot>),
     Session(Batch),
@@ -196,6 +198,12 @@ pub fn picked_path(targets: &[Target], target: Target, path: &str) -> Result<Tar
         return Err(PickError::Invalid);
     }
     Ok(TargetPath { target, path: path.into() })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DraftOperation {
+    Submit(NativeId),
+    Take(NativeId),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

@@ -328,11 +328,11 @@ impl TranscriptView {
         }
         if blocks.last().is_some_and(|b| b.id == to.block) {
             let mut out = String::new();
-            copy::localized(&blocks, from, to, &mut out, self.russian, &self.root);
+            copy::copy_text(&blocks, from, to, &mut out, self.russian, &self.root);
             return CopyResult::Ready(out);
         }
         let request = next();
-        self.queued = Some(Effect::CopyRange { request, session: self.session, stream: self.scope(), from, to });
+        self.queued = Some(Effect::CopyRange { request, session: self.session, stream: self.scope(), from, to, russian: self.russian, root: self.root.clone() });
         CopyResult::Pending(request)
     }
 }

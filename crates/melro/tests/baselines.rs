@@ -3,6 +3,11 @@ mod stage;
 
 use melro_gfx::a11y::Role;
 use melro_gfx::input::{Event, Key, Mods};
+use melro_core::{
+    ids::{ProjectId, WorkspaceId},
+    records::{Project, Workspace},
+    target::{Target, TargetPath},
+};
 use stage::*;
 use std::path::{Path, PathBuf};
 
@@ -83,6 +88,13 @@ fn check(s: &mut Stage, name: &str, failures: &mut Vec<String>) {
 #[ignore = "Compares with pictures recorded on one machine. Run with --ignored, set MELRO_BASELINES=write to record"]
 fn screens_match_the_recorded_pictures() {
     let shop = Workshop::new();
+    let data = shop.0.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let root = TargetPath { target: Target::Local, path: shop.0.join("Orchard").to_str().unwrap().into() };
+    let project = Project { id: ProjectId(1), name: "Orchard".into(), workspaces: vec![Workspace { id: WorkspaceId(2), root }], collapsed: false, archived: false, order: 1, icon_revision: 0, has_icon: false };
+    let store = melro_store::Store::open(data.join("melro.db")).unwrap();
+    store.create_project(project).unwrap().wait().unwrap();
+    drop(store);
     let mut failures = Vec::new();
     let mut s = shop.start(false, 1280, 720, 1.);
     check(&mut s, "new-chat", &mut failures);

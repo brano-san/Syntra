@@ -90,8 +90,16 @@ impl App {
                     settings.effort = None
                 }
             }
-            Choice::Effort(v) => settings.effort = v,
+            Choice::Effort(v) => {
+                if binding.provider == ProviderKind::Codex && settings.model.is_none() {
+                    settings.model = c.next_settings().model;
+                }
+                settings.effort = v;
+            }
             Choice::Permission(v) => settings.permissions = v,
+        }
+        if binding.provider == ProviderKind::Codex && binding.provider == c.meta.provider {
+            c.chosen.resolve_codex_defaults(models::catalogue(&self.setup, &binding), &mut settings);
         }
         if binding != c.meta {
             if c.attaching > 0 {
@@ -165,7 +173,7 @@ impl App {
             self.show(Panel::Setup(id), Rect::default());
             return;
         }
-        if c.pending.is_some() || c.outbox.adding.is_some() || !self.persist(id) {
+        if c.pending.is_some() || c.outbox.adding.is_some() || c.outbox.taking.is_some() || !self.persist(id) {
             return;
         }
         let Some(c) = self.chats.get_mut(&id) else { return };
@@ -203,7 +211,9 @@ impl App {
                             return;
                         }
                         if let Some(q) = c.status.approvals.iter_mut().find(|q| q.request.id == *id) {
-                            q.answered = true
+                            q.answered = true;
+                            c.notice.status(&c.status, &c.status);
+                            self.sidebar_dirty = true;
                         }
                     }
                     AgentCommand::Interrupt { turn } => {
@@ -281,6 +291,27 @@ impl App {
             }
         }
         self.drawer = false;
+    }
+    pub(super) fn deletion_result(&mut self, id: SessionId, deleted: bool) {
+        let Some(PendingDeletion { mut chat, restore_if_active }) = self.deleting.remove(&id) else { return };
+        if deleted {
+            return;
+        }
+        chat.opened = false;
+        self.chats.insert(id, chat);
+        self.sidebar_dirty = true;
+        let old = self.active();
+        if let Some(tab) = restore_if_active.filter(|tab| Some(*tab) == old) {
+            if self.session(tab).and_then(|current| self.chats.get(&current)).is_some_and(|c| c.attaching > 0 || !c.editor.draft.text.is_empty() || !c.editor.draft.attachments.is_empty()) {
+                return;
+            }
+            if self.fresh.contains_key(&tab) && self.layout.set_session(tab, Some(id)).is_ok() {
+                self.fresh.remove(&tab);
+                let _ = self.layout.pin(tab, self.chats[&id].meta.pinned);
+            }
+            self.reveal(id, None);
+            self.changed_layout(old);
+        }
     }
     fn setting(&mut self, s: Setting) {
         let v = &mut self.settings;
@@ -373,6 +404,12 @@ impl App {
             A::NextAttention => {
                 if let Some((id, block)) = self.next_attention() {
                     self.reveal(id, block);
+                    if block.is_none() {
+                        self.stream(id, None);
+                        if let Some(s) = self.chats.get_mut(&id).and_then(Chat::current_mut) {
+                            s.view.jump_to_latest();
+                        }
+                    }
                     self.changed_layout(old)
                 }
             }
@@ -423,10 +460,15 @@ impl App {
             }
             A::Icon(project, true) => self.effects.push(Effect::SetProjectIcon { project, source: None }),
             A::Delete(session) => {
+                let active = self.current() == Some(session);
+                let Some(mut chat) = self.chats.remove(&session) else { return };
+                chat.hide(&mut self.effects);
+                if chat.editor.due.is_some() {
+                    self.effects.push(chat.save_draft());
+                }
                 if let Some(tab) = self.layout.session_tab(session) {
                     let _ = self.layout.close_tab(tab);
                 }
-                self.chats.remove(&session);
                 let state = melro_core::layout::LayoutState {
                     root: Some(self.layout.root().clone()),
                     focused: Some(self.layout.focused()),
@@ -439,7 +481,8 @@ impl App {
                 }
                 self.effects.push(Effect::DeleteSession { session });
                 self.sidebar_dirty = true;
-                self.changed_layout(old)
+                self.changed_layout(old);
+                self.deleting.insert(session, PendingDeletion { chat, restore_if_active: self.active().filter(|_| active) });
             }
             A::DeleteProject(project) => {
                 self.save_due(Instant::now(), true);

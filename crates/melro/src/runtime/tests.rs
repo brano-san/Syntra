@@ -76,9 +76,9 @@ impl WorkPort for Log {
         Ok(vec![Arc::new(Block { id: melro_core::transcript::BlockId(range.start), revision: 0, at_ms: 0, body: Body::Boundary { compacted: false } })])
     }
     fn copy_text(&self) -> CopyText {
-        |blocks, _, _, out| {
+        |blocks, _, _, out, russian, root| {
             for b in blocks {
-                out.push_str(&b.id.0.to_string());
+                out.push_str(&format!("{root}/{}/{}\n", if russian { "ru" } else { "en" }, b.id.0));
             }
         }
     }
@@ -500,7 +500,7 @@ fn copy_pages_only_latest_result_published() {
     let (mut e, log) = engine();
     let pos = |n| TextPosition { block: melro_core::transcript::BlockId(n), leaf: Default::default(), byte: 0, after: false };
     for request in [1, 2] {
-        e.effect(Effect::CopyRange { session: A, request, stream: Scope::Foreground, from: pos(3), to: pos(1) });
+        e.effect(Effect::CopyRange { session: A, request, stream: Scope::Foreground, from: pos(3), to: pos(1), russian: request == 2, root: format!("/project-{request}").into() });
     }
     for _ in 0..2 {
         e.completed(e.pool.results.recv_timeout(GRACE).unwrap());
@@ -508,7 +508,7 @@ fn copy_pages_only_latest_result_published() {
     assert!(log.pages.load(Ordering::Relaxed) >= 3);
     let ui = log.ui.lock().unwrap();
     assert_eq!(ui.iter().filter(|u| matches!(u, Update::Copied { .. })).count(), 1);
-    assert!(matches!(ui.last(),Some(Update::Copied{request:2,text}) if text.as_ref()=="123"));
+    assert!(matches!(ui.last(),Some(Update::Copied{request:2,text}) if text.as_ref()=="/project-2/ru/1\n/project-2/ru/2\n/project-2/ru/3\n"));
 }
 
 const GIF: &[u8] = b"GIF89a\x01\0\x01\0\x80\0\0\xff\0\0\0\0\0,\0\0\0\0\x01\0\x01\0\0\x02\x02D\x01\0;";
@@ -801,6 +801,8 @@ fn deletion_while_submit_is_pending_never_writes_to_provider() {
     e.effect(Effect::DeleteSession { session: A });
     ack(&mut e, ticket);
     e.host_event(HostEvent::Written { connection: conn, tag: Some("msg".into()) });
+    assert!(log.lines().is_empty());
+    ack(&mut e, log.ticket(|w| matches!(w, Write::Save(Effect::DeleteSession { session: A }))));
     assert!(!e.sessions.contains_key(&A) && !e.saved.contains_key(&A));
     assert_eq!(e.sessions[&B].connection(), Some(conn));
     assert!(log.lines().is_empty());

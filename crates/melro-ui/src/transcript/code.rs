@@ -9,8 +9,27 @@ use unicode_segmentation::UnicodeSegmentation;
 pub(super) fn tone(p: Palette, tone: Option<Tone>, default: Color) -> Color {
     match tone {
         Some(Tone::Keyword) => p.blue,
-        Some(Tone::String | Tone::Added) => p.green,
-        Some(Tone::Removed) => p.red,
+        Some(Tone::String) => {
+            if p.dark {
+                p.green
+            } else {
+                Color::rgb(0x287650)
+            }
+        }
+        Some(Tone::Added) => {
+            if p.dark {
+                Color::rgb(0x91dfb6)
+            } else {
+                Color::rgb(0x194f35)
+            }
+        }
+        Some(Tone::Removed) => {
+            if p.dark {
+                Color::rgb(0xf3847d)
+            } else {
+                Color::rgb(0xa32e2a)
+            }
+        }
         Some(Tone::Comment) => p.secondary,
         Some(Tone::Number) => p.amber,
         _ => default,
@@ -114,6 +133,7 @@ impl Columns {
 pub(super) struct Index {
     columns: BTreeMap<usize, Columns>,
     offsets: Vec<u32>,
+    diff_lines: Vec<DiffLines>,
     back: Vec<u32>,
     states: BTreeMap<usize, Option<u8>>,
     len: usize,
@@ -122,13 +142,14 @@ pub(super) struct Index {
 
 impl Index {
     pub fn weight(&self) -> usize {
-        (self.offsets.capacity() + self.back.capacity()) * 4 + self.states.len() * 48 + self.columns.values().map(|c| c.checkpoints.capacity() * 16 + 96).sum::<usize>()
+        (self.offsets.capacity() + self.back.capacity()) * 4 + self.diff_lines.capacity() * size_of::<DiffLines>() + self.states.len() * 48 + self.columns.values().map(|c| c.checkpoints.capacity() * 16 + 96).sum::<usize>()
     }
     fn update(&mut self, s: &str, count: Option<usize>) -> usize {
         if self.len != s.len() {
             self.back.clear();
             if s.len() < self.len {
                 self.offsets.clear();
+                self.diff_lines.clear();
                 self.states.clear();
                 self.longest = 0
             }
@@ -198,6 +219,23 @@ impl Index {
 
         Some(range)
     }
+    fn numbers(&mut self, text: &str, at: usize) -> DiffLines {
+        const PAGE: usize = 128;
+        if self.diff_lines.is_empty() {
+            self.diff_lines.push(DiffLines { old: 1, new: 1 });
+        }
+        let page = (at / PAGE).min(self.diff_lines.len() - 1);
+        let mut numbers = self.diff_lines[page];
+        for i in page * PAGE..at {
+            let Some(&offset) = self.offsets.get(i) else { return DiffLines { old: at as u64 + 1, new: at as u64 + 1 } };
+            let line = &text[offset as usize..];
+            numbers.advance(line[..line.floor_char_boundary(line.len().min(96))].lines().next().unwrap_or_default());
+            if (i + 1).is_multiple_of(PAGE) && self.offsets.get(i + 1).is_some() {
+                self.diff_lines.push(numbers);
+            }
+        }
+        numbers
+    }
 }
 
 fn strip_newline(line: &str) -> &str {
@@ -250,7 +288,7 @@ impl DiffLines {
             }
             return None;
         }
-        if line.starts_with('\\') || line.starts_with("--- ") || line.starts_with("+++ ") {
+        if line.starts_with('\\') || line.starts_with("--- ") || line.starts_with("+++ ") || line.starts_with("Binary files ") || line.starts_with("diff --git ") || line.starts_with("index ") {
             return None;
         }
         let shown = if line.starts_with('-') { self.old } else { self.new };
@@ -329,19 +367,9 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
         let syntax = syntax::language(language.split_whitespace().next().unwrap_or_default());
         b = b.min(visible_count);
         let mut numbers = DiffLines { old: 1, new: 1 };
-        if diff && a > 0 {
-            let from = a.saturating_sub(1024);
-            numbers = DiffLines { old: from as u64 + 1, new: from as u64 + 1 };
+        if diff && a > 0 && a < b {
             let idx = self.cache.lines.entry((leaf, base)).or_default();
-            for i in from..a.min(visible_count) {
-                if let Some(&offset) = idx.offsets.get(i) {
-                    let line = &text[offset as usize..];
-                    numbers.advance(line[..line.floor_char_boundary(line.len().min(96))].lines().next().unwrap_or_default());
-                } else {
-                    numbers = DiffLines { old: a as u64 + 1, new: a as u64 + 1 };
-                    break;
-                }
-            }
+            numbers = idx.numbers(text, a);
         }
         let mut tokens = Vec::new();
         let mut prev = None;
@@ -364,7 +392,6 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
                 };
                 result
             } else {
-                idx.longest = idx.longest.max(raw.chars().count());
                 (0..raw.len(), 0)
             };
             let column = span.start;
@@ -409,7 +436,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
                 if let Some(n) = number {
                     let s = n.to_string();
                     let width = self.ui.measure(&s, TextRole::Caption).ceil().min(gutter - pad);
-                    self.label(Rect::new(gutter - width, y, width, line_h), s, TextRole::Caption, p.secondary);
+                    self.label(Rect::new(gutter - width, y, width + 1., line_h), s, TextRole::Caption, if p.dark { p.secondary } else { Color::rgb(0x605d58) });
                 }
                 for item in &mut self.scene.items[first..] {
                     item.clip.get_or_insert(area);
@@ -418,6 +445,13 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
             }
             let format = cache::Format { role: TextRole::Code, width: clip.w, color: p.text, wrap: false };
             let laid = self.cache.layout(self.ui, &rich, format, None, self.stats);
+            if raw.len() <= 4096 {
+                if let Some(line) = laid.layout.lines().first() {
+                    if let Some(index) = self.cache.lines.get_mut(&(leaf, base)) {
+                        index.longest = index.longest.max((line.width / em).ceil() as usize);
+                    }
+                }
+            }
             self.scene.items.push(Item { rect: Rect::new(x, y, (clip.w + sx).max(em), line_h), draw: Draw::Text(leaf, laid), action: None, clip: Some(clip) });
             self.stats.code_lines += 1;
         }
