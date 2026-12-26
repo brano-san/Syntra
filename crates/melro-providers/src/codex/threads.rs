@@ -30,6 +30,7 @@ pub(super) struct Stream {
     pub unknown_turn: bool,
     pub compacting: bool,
     last_boundary: Option<NativeId>,
+    retried: Option<NativeId>,
     pub preparing: Option<ProviderSettings>,
     pub closed: VecDeque<NativeId>,
     pub messages: VecDeque<NativeId>,
@@ -46,6 +47,7 @@ impl Stream {
             settings,
             compacting: false,
             last_boundary: None,
+            retried: None,
             preparing: None,
             active: None,
             starting: None,
@@ -469,6 +471,17 @@ impl CodexAdapter {
             "thread/compacted" => {
                 self.diagnostics.deprecated += 1;
                 stream.compacted(turn, out);
+            }
+            "error" if params["willRetry"] == true && !self.approvals.secret_sent => {
+                let turn = NativeId::from(turn);
+                if stream.retried.as_ref() != Some(&turn) {
+                    stream.retried = Some(turn);
+                    let mut retry = notice(Severity::Warning, phrase!("Codex lost its connection and is trying again", "Codex потерял связь и повторяет попытку"));
+                    if let AgentEvent::Notice { detail, .. } = &mut retry {
+                        *detail = field(&params["error"], "message");
+                    }
+                    route.emit(out, retry);
+                }
             }
             "error" | "warning" | "guardianWarning" | "configWarning" | "deprecationNotice" => {
                 self.diagnostics.deprecated += u64::from(method == "deprecationNotice");

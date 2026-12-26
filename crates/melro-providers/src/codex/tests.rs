@@ -386,6 +386,9 @@ fn retry_summary_images_plan_and_mcp_tool() {
     let (mut a, mut o) = ready();
     feed(&mut a, &mut o, turn("main", "a", "inProgress"));
     feed(&mut a, &mut o, json!({"method":"error","params":{"threadId":"main","turnId":"a","willRetry":true,"error":{"message":"retry"}}}));
+    let shown = o.events.len();
+    feed(&mut a, &mut o, json!({"method":"error","params":{"threadId":"main","turnId":"a","willRetry":true,"error":{"message":"retry 2/5"}}}));
+    assert_eq!(o.events.len(), shown);
     feed(&mut a, &mut o, json!({"method":"item/reasoning/textDelta","params":{"threadId":"main","turnId":"a","itemId":"r","delta":"internal"}}));
     feed(&mut a, &mut o, json!({"method":"turn/plan/updated","params":{"threadId":"main","turnId":"a","plan":[{"step":"first","status":"inProgress"}]}}));
     for v in [
