@@ -7,7 +7,7 @@ const IDLE: Duration = Duration::from_millis(REFRESH_IDLE_MS as u64);
 
 pub(super) struct Refresh {
     last: Instant,
-    flight: Option<(ConnectionId, i64)>,
+    pub(super) flight: Option<(ConnectionId, i64)>,
 }
 
 impl Engine {
@@ -331,9 +331,11 @@ impl Engine {
             *version = ready.provider_version.clone();
             *capabilities = ready.capabilities;
         }
-        let update = Update::Setup { target: p.scope.target.clone(), provider: p.scope.provider, setup: p.setup.clone() };
         let scope = p.scope.clone();
-        self.emit(update);
+        if p.probe_until.is_none() {
+            let setup = p.setup_status();
+            self.emit(Update::Setup { target: scope.target.clone(), provider: scope.provider, setup });
+        }
         if scope.provider == ProviderKind::Claude {
             self.refresh_scope(scope);
         }
@@ -402,7 +404,7 @@ impl Engine {
         if self.closing.is_some() || self.refresh.get(&scope).is_some_and(|r| r.flight.is_some() || self.now < r.last + FLOOR) {
             return;
         }
-        let Some((&conn, _)) = self.processes.iter().find(|(_, p)| p.scope == scope && p.executable.is_some() && (p.initialized || scope.provider == ProviderKind::Codex)) else { return };
+        let Some((&conn, _)) = self.processes.iter().find(|(_, p)| p.scope == scope && p.can_refresh()) else { return };
         let now = self.ms;
         self.refresh.insert(scope, Refresh { last: self.now, flight: Some((conn, now)) });
         self.call(conn, |a, out| a.refresh_account(now, out));
@@ -417,10 +419,7 @@ impl Engine {
     }
 
     fn timers(&self) -> impl Iterator<Item = (&QuotaScope, Instant)> {
-        self.refresh
-            .iter()
-            .filter(|(scope, state)| self.window && state.flight.is_none() && self.processes.values().any(|p| p.scope == **scope && p.executable.is_some() && (p.initialized || scope.provider == ProviderKind::Codex)))
-            .map(|(scope, state)| (scope, state.last + IDLE))
+        self.refresh.iter().filter(|(scope, state)| self.window && state.flight.is_none() && self.processes.values().any(|p| p.scope == **scope && p.can_refresh())).map(|(scope, state)| (scope, state.last + IDLE))
     }
     pub(super) fn quota_deadline(&self) -> Option<Instant> {
         self.timers().map(|(_, at)| at).min()
@@ -436,17 +435,6 @@ impl Engine {
         self.account(conn, AgentEvent::Quota(QuotaObservation { account: None, plan: None, availability: QuotaAvailability::SignedOut, buckets: Vec::new(), coverage: QuotaCoverage::Patch, blocked: None }));
     }
 
-    fn signed_out(&mut self, conn: ConnectionId) {
-        let Some(p) = self.processes.get_mut(&conn) else { return };
-        let command = match p.scope.provider {
-            ProviderKind::Claude => "claude auth login",
-            ProviderKind::Codex => "codex login",
-        };
-        p.setup = ProviderSetup::SignedOut { executable: p.executable.clone().unwrap_or_default(), command: command.into() };
-        let update = Update::Setup { target: p.scope.target.clone(), provider: p.scope.provider, setup: p.setup.clone() };
-        self.emit(update);
-    }
-
     fn account(&mut self, conn: ConnectionId, event: AgentEvent) {
         let Some(p) = self.processes.get_mut(&conn) else { return };
         let scope = p.scope.clone();
@@ -458,11 +446,14 @@ impl Engine {
                 if let ProviderSetup::Ready { models: known, .. } = &mut p.setup {
                     *known = models;
                 }
-                let setup = p.setup.clone();
-                self.emit(Update::Setup { provider: scope.provider, target: scope.target, setup });
+                if p.initialized && p.probe_until.is_none() {
+                    let setup = p.setup_status();
+                    self.emit(Update::Setup { provider: scope.provider, target: scope.target, setup });
+                }
             }
             AgentEvent::Quota(seen) => {
-                let complete = p.probe_until.is_some() && matches!(seen.coverage, QuotaCoverage::Full { .. });
+                let full = matches!(seen.coverage, QuotaCoverage::Full { .. });
+                let probing = p.probe_until.is_some();
                 if seen.availability == QuotaAvailability::SignedOut {
                     self.forget_refresh(conn, &scope);
                 }
@@ -473,8 +464,13 @@ impl Engine {
                     }
                 }
                 self.quota.observe(scope.clone(), self.ms, seen);
-                if self.quota.entry(&scope).is_some_and(|e| e.availability == QuotaAvailability::SignedOut) {
-                    self.signed_out(conn);
+                let Some(p) = self.processes.get_mut(&conn) else { return };
+                let signed_out = self.quota.entry(&scope).is_some_and(|e| e.availability == QuotaAvailability::SignedOut);
+                let complete = probing && (signed_out || full);
+                if complete || signed_out || p.signed_out && full {
+                    p.signed_out = signed_out;
+                    let setup = if complete && !signed_out { p.setup.clone() } else { p.setup_status() };
+                    self.emit(Update::Setup { provider: scope.provider, target: scope.target, setup });
                 }
                 self.write(Write::Quota(self.quota.clone()));
                 self.emit(Update::Quota(self.quota.clone()));
@@ -485,6 +481,8 @@ impl Engine {
             AgentEvent::Disconnected { reason, detail, .. } => {
                 if reason == DisconnectReason::SignedOut {
                     self.sign_out(conn);
+                } else if p.probe_until.is_some() {
+                    self.emit(Update::Setup { provider: scope.provider, target: scope.target, setup: ProviderSetup::Failed { reason: detail.clone() } });
                 }
                 self.stop(conn, reason, detail);
             }

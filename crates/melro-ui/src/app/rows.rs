@@ -129,8 +129,9 @@ impl Surface {
                 let left = Rect::new(t.x, t.y, t.w - width - 8. * k, t.h);
                 let right = Rect::new(t.right() - width, t.y, width, t.h);
                 ui.label(left, name, if command { Style::Code } else { Style::Control }, if command { p.secondary } else { p.text });
-                let text = middle(ui, value, width, Style::Control);
-                ui.label(right, &text, if command { Style::Caption } else { Style::Control }, if command { p.blue } else { p.secondary });
+                let style = if command { Style::Caption } else { Style::Control };
+                let text = middle(ui, value, width, style);
+                ui.label(right, &text, style, if command { p.blue } else { p.secondary });
             }
         }
         if let Some(n) = self.put(r, item.action.clone(), role, name) {

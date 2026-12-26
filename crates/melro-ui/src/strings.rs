@@ -198,6 +198,11 @@ FolderTimeout:"Folder not confirmed. Select the project again.","Папка не
 Discover:"Looking for the WSL distribution…","Поиск дистрибутива WSL…";
 NoDistro:"WSL distribution unavailable","Дистрибутив WSL недоступен";
 Login:"Sign in on this target, then reconnect","Войдите в этой среде и переподключитесь";
+SignIn:"Sign in","Войти";
+CheckLogin:"Check sign-in","Проверить вход";
+PowerShellLogin:"Run the command in PowerShell, then check sign-in","Выполните команду в PowerShell и проверьте вход";
+RunInWsl:"Run in this WSL terminal","Выполните в терминале этой WSL";
+CopyPowerShell:"Copy for PowerShell","Копировать для PowerShell";
 Setup:"Check installation","Проверить установку";
 Install:"The program is not installed here, or its folder is not in PATH","Программа здесь не установлена, или её папки нет в PATH";
 Foreign:"Install the Linux CLI inside WSL. Windows executable found","Установите Linux-версию CLI в WSL. Найден файл Windows";

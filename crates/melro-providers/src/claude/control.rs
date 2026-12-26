@@ -46,6 +46,7 @@ impl ClaudeAdapter {
             .find(|s| !s.is_empty() && s.len() <= 128 && s.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')))
             .map(str::to_owned);
         self.plan = account["subscriptionType"].as_str().map(str::to_owned);
+        self.no_login_source = account["apiProvider"] == "firstParty" && account["tokenSource"] == "none" && account["apiKeySource"].is_null() && account["email"].is_null() && self.account.is_none() && self.plan.is_none();
         self.quota_read = items(&data["capabilities"]).iter().any(|v| v == "get_usage_detached_v1" || v == "get_usage");
         if let Some(mode) = data["current_permission_mode"].as_str() {
             if let Some(p) = permission(mode) {

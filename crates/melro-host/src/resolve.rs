@@ -44,7 +44,7 @@ fn find(name: &str, dirs: &[PathBuf], cwd: &Path, depth: u8) -> Result<PathBuf, 
     if name.contains(['/', '\\']) {
         return check(&cwd.join(name), dirs, cwd, depth);
     }
-    let mut error = None;
+    let mut error: Option<HostError> = None;
     for dir in dirs {
         #[cfg(windows)]
         let names = if name.to_ascii_lowercase().ends_with(".exe") || name.to_ascii_lowercase().ends_with(".cmd") { vec![name.to_owned()] } else { vec![format!("{name}.exe"), format!("{name}.cmd")] };
@@ -57,25 +57,30 @@ fn find(name: &str, dirs: &[PathBuf], cwd: &Path, depth: u8) -> Result<PathBuf, 
                     Ok(path) => return Ok(path),
                     Err(e) if depth > 0 && e.kind == HostErrorKind::ForeignExecutable => return Err(e),
                     Err(e) => {
-                        if error.is_none() {
+                        if error.as_ref().is_none_or(|old| old.kind == HostErrorKind::ForeignExecutable && e.kind != HostErrorKind::ForeignExecutable) {
                             error = Some(e)
                         }
                     }
                 }
             }
         }
-        #[cfg(unix)]
-        if error.is_none() {
-            for suffix in [".exe", ".cmd"] {
-                let path = dir.join(format!("{name}{suffix}"));
+    }
+    if let Some(error) = error {
+        return Err(error);
+    }
+    #[cfg(unix)]
+    {
+        let windows = [format!("{name}.exe"), format!("{name}.cmd")];
+        for dir in dirs {
+            for file in &windows {
+                let path = dir.join(file);
                 if path.is_file() {
-                    error = Some(HostError::new(HostErrorKind::ForeignExecutable, path.to_string_lossy()));
-                    break;
+                    return Err(HostError::new(HostErrorKind::ForeignExecutable, path.to_string_lossy()));
                 }
             }
         }
     }
-    Err(error.unwrap_or_else(|| HostError::new(HostErrorKind::NotFound, format!("{name} not found on PATH"))))
+    Err(HostError::new(HostErrorKind::NotFound, format!("{name} not found on PATH")))
 }
 
 #[cfg(windows)]

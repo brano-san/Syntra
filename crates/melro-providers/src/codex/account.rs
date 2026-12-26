@@ -1,4 +1,5 @@
 use super::*;
+use melro_core::phrase;
 
 #[derive(Default)]
 pub(super) struct Account {
@@ -75,6 +76,9 @@ impl CodexAdapter {
 
     pub(super) fn read_account(&mut self, now: i64, out: &mut Outbox) {
         if self.pending.values().any(|p| matches!(p, Pending::Limits(_) | Pending::Account)) {
+            if self.account.signed_out && self.account.stale {
+                self.account.refresh_pending = true;
+            }
             return;
         }
         self.account.stale = false;
@@ -98,8 +102,12 @@ impl CodexAdapter {
         if self.account.stale {
             return;
         }
-        if value["account"].is_null() && value["requiresOpenaiAuth"] != false {
-            self.signed_out(out);
+        if !value["account"].is_object() && value["requiresOpenaiAuth"] != false {
+            if value.get("account") == Some(&Value::Null) {
+                self.signed_out(out);
+            } else {
+                self.account_unavailable(out);
+            }
             return;
         }
         self.account.signed_out = false;
@@ -178,6 +186,20 @@ impl CodexAdapter {
         if let Pending::Limits(asked_ms) = p {
             let availability = if error["code"] == -32601 || error["data"]["reason"] == "usageUnavailable" { QuotaAvailability::Unsupported } else { QuotaAvailability::Failed { reason: "account/rateLimits/read".into() } };
             self.publish(QuotaObservation { availability, ..quota(&Value::Null, QuotaCoverage::Full { asked_ms }) }, out);
+        } else {
+            self.account_unavailable(out);
+        }
+    }
+
+    fn account_unavailable(&mut self, out: &mut Outbox) {
+        if self.account.stale {
+            return;
+        }
+        if self.sessions.is_empty() {
+            self.account.stale = true;
+            out.account.push(AgentEvent::Disconnected { reason: DisconnectReason::ProtocolError, detail: phrase!("Could not check Codex sign-in", "Не удалось проверить вход в Codex").into(), resumable: false });
+        } else if self.account.signed_out {
+            self.signed_out(out);
         } else if let Some(observed) = self.account.deferred.take() {
             self.publish(observed, out);
         }

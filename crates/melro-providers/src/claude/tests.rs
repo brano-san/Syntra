@@ -446,6 +446,35 @@ fn cancellation_deny_stop_and_question_answer() {
 }
 
 #[test]
+fn anonymous_first_party_probe_needs_both_login_and_usage_evidence() {
+    let anonymous = json!({"apiProvider":"firstParty", "tokenSource":"none"});
+    for (account, available, signed_out) in [
+        (anonymous.clone(), false, true),
+        (anonymous, true, false),
+        (Value::Null, false, false),
+        (json!({"apiProvider":"firstParty"}), false, false),
+        (json!({"apiProvider":"firstParty", "tokenSource":"oauth"}), false, false),
+        (json!({"apiProvider":"firstParty", "tokenSource":"none","apiKeySource":"env"}), false, false),
+        (json!({"apiProvider":"firstParty", "tokenSource":"none","accountId":"a"}), false, false),
+        (json!({"apiProvider":"firstParty", "tokenSource":"none","subscriptionType":"team"}), false, false),
+        (json!({"apiProvider":"bedrock", "tokenSource":"none"}), false, false),
+    ] {
+        let mut a = ClaudeAdapter::account_only(CONNECTION, SESSION, spec());
+        a.started(0, &mut Outbox::default());
+        let init = reply(&mut a, &json!("init"), json!({"account":account,"capabilities":["get_usage_detached_v1"]}));
+        assert!(init.lines.is_empty() && !init.account.iter().any(|e| matches!(e, AgentEvent::Quota(_))));
+        let mut out = Outbox::default();
+        a.refresh_account(2, &mut out);
+        let request = parsed(&out.lines[0]);
+        assert_eq!(request["request"]["subtype"], "get_usage");
+        let result = reply(&mut a, &request["request_id"], json!({"rate_limits_available":available}));
+        let [AgentEvent::Quota(seen)] = result.account.as_slice() else { panic!() };
+        assert_eq!(seen.availability == QuotaAvailability::SignedOut, signed_out);
+        assert!(result.lines.is_empty());
+    }
+}
+
+#[test]
 fn one_usage_read_at_a_time_nulls_and_offsets() {
     let mut a = initialized();
     let mut out = Outbox::default();

@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use super::*;
 mod queue;
+mod login;
 use melro_core::ids::{ApprovalId, WorkspaceId};
 use melro_core::transcript::{Body, Delivery, Block};
 use melro_core::command::{Answers, ProviderSettings};

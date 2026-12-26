@@ -1,6 +1,46 @@
 use super::*;
 use Action as A;
+
+fn powershell_literal(value: &str) -> Option<String> {
+    if value.is_empty() || value.starts_with('-') || value.trim() != value || !value.chars().all(|c| c.is_alphanumeric() || " ._+-@/()'".contains(c)) {
+        return None;
+    }
+    Some(format!("'{}'", value.replace('\'', "''")))
+}
+
 impl App {
+    fn wsl_login(&self, target: &Target, provider: ProviderKind, executable: &str) -> Option<String> {
+        let Target::Wsl(wsl) = self.targets.iter().find(|t| *t == target)? else { return None };
+        let HostStatus::Ready(facts) = self.hosts.get(target)? else { return None };
+        target.accepts(None, facts).ok()?;
+        if wsl.registration.is_empty() || facts.distro.as_deref() != Some(&wsl.distro) || !executable.starts_with('/') || executable.split('/').skip(1).any(|s| matches!(s, "" | "." | "..")) {
+            return None;
+        }
+        let lower = executable.to_ascii_lowercase();
+        if [".exe", ".cmd", ".bat", ".ps1"].iter().any(|ext| lower.ends_with(ext)) {
+            return None;
+        }
+        let distro = powershell_literal(&wsl.distro)?;
+        let user = powershell_literal(&wsl.user)?;
+        let path = powershell_literal(executable)?;
+        let args = match provider {
+            ProviderKind::Claude => "auth login",
+            ProviderKind::Codex => "login",
+        };
+        Some(format!("wsl.exe -d {distro} -u {user} --exec {path} {args}"))
+    }
+
+    fn login_item(&self, target: &Target, provider: ProviderKind, executable: &str, command: &str) -> Item {
+        let l = self.lang();
+        if target.is_local() {
+            Item::new(command, A::CopyCommand(command.into())).value(l.t(L::Copy)).decor(Decor::Command)
+        } else if let Some(full) = self.wsl_login(target, provider, executable) {
+            Item::new(command, A::CopyCommand(full.clone())).value(l.t(L::CopyPowerShell)).help(full).decor(Decor::Command)
+        } else {
+            Item::new(l.t(L::RunInWsl), A::Disabled).value(command).decor(Decor::Diagnostic)
+        }
+    }
+
     pub(super) fn show(&mut self, kind: Panel, anchor: Rect) {
         self.links.clear();
         let anchor = if anchor == Rect::default() { self.surface.hits.iter().find(|h| matches!(&self.surface.actions[h.action].1, A::Open(panel) if *panel == kind)).map_or(anchor, |h| h.area) } else { anchor };
@@ -14,7 +54,7 @@ impl App {
         editor.select_all();
         self.history.clear();
         self.found.clear();
-        let mut popup = Popup { kind, anchor, field: token(), editor, entries: vec![], selected: 0, scroll: 0., reveal: true, workers_changed: false };
+        let mut popup = Popup { kind, anchor, field: token(), editor, entries: vec![], selected: 0, scroll: 0., reveal: true, follow_check: false, workers_changed: false };
         popup.entries = self.entries(&popup);
         popup.selected = popup.entries.iter().position(|v| matches!(v.action, A::Stream(..)) || v.checked == Some(true) && v.action != A::Disabled).or_else(|| popup.entries.iter().position(|v| v.action != A::Disabled)).unwrap_or_default();
         if popup.kind == Panel::Shortcuts {
@@ -31,7 +71,7 @@ impl App {
             self.popup = Some(p)
         }
     }
-    fn entries(&self, p: &Popup) -> Vec<Item> {
+    pub(super) fn entries(&self, p: &Popup) -> Vec<Item> {
         let l = self.lang();
         let mut items = self.build_entries(p);
         for i in &mut items {
@@ -113,14 +153,20 @@ impl App {
             Panel::Setup(id) => {
                 if let Some(chat) = self.chats.get(&id) {
                     let provider = chat.meta.provider;
-                    let target = &chat.meta.root.target;
+                    let original = &chat.meta.root.target;
+                    let target = self.targets.iter().find(|t| *t == original).unwrap_or(original);
                     rows.push(Item::new(format!("{} · {}", provider.label(), l.target(target)), A::Disabled).decor(Decor::Heading));
+                    let mut check = L::Setup;
                     match self.setup.get(&(provider, target.clone())) {
-                        Some(ProviderSetup::SignedOut { command, .. }) => {
-                            rows.push(row(L::Login, A::Disabled));
-                            if !command.is_empty() {
-                                rows.push(Item::new(command, A::CopyCommand(command.clone())).value(t(L::Copy)).decor(Decor::Command))
+                        Some(ProviderSetup::SignedOut { executable, command }) => {
+                            let login = self.login_item(target, provider, executable, command);
+                            if target.is_local() {
+                                rows.push(row(L::Login, A::Disabled));
+                            } else if login.action != A::Disabled {
+                                rows.push(row(L::PowerShellLogin, A::Disabled));
                             }
+                            rows.push(login);
+                            check = L::CheckLogin;
                         }
                         Some(ProviderSetup::Missing { .. }) => rows.push(row(L::Install, A::Disabled)),
                         Some(ProviderSetup::Foreign { .. }) => rows.push(row(L::Foreign, A::Disabled)),
@@ -128,7 +174,7 @@ impl App {
                         Some(ProviderSetup::Failed { reason }) => rows.push(Item::new(reason, A::Disabled)),
                         _ => rows.push(row(L::Checking, A::Disabled)),
                     }
-                    rows.push(row(L::Setup, A::Check(target.clone())));
+                    rows.push(row(check, A::Check(target.clone())));
                     rows.push(row(L::Settings, A::Open(Panel::Settings)));
                 }
             }
@@ -364,6 +410,7 @@ impl App {
                 _ => t(L::Idle).into(),
             };
             rows.push(diagnostic(l.target(target), status));
+            let mut check = L::Setup;
             for provider in ProviderKind::ALL {
                 let install = match provider {
                     ProviderKind::Claude => "npm install -g @anthropic-ai/claude-code@latest",
@@ -371,7 +418,12 @@ impl App {
                 };
                 let (status, command) = match self.setup.get(&(provider, target.clone())) {
                     Some(ProviderSetup::Ready { executable, version, .. }) => (format!("{} · {executable}", version.as_deref().unwrap_or(t(L::Ready))), None),
-                    Some(ProviderSetup::SignedOut { executable, command }) => (format!("{} · {executable}", t(L::SignedOut)), Some(command.as_str())),
+                    Some(ProviderSetup::SignedOut { executable, command }) => {
+                        rows.push(diagnostic(provider.label().into(), format!("{} · {executable}", t(L::SignedOut))));
+                        rows.push(self.login_item(target, provider, executable, command));
+                        check = L::CheckLogin;
+                        continue;
+                    }
                     Some(ProviderSetup::Missing { searched }) => (format!("{} · {searched}", t(L::Missing)), Some(install)),
                     Some(ProviderSetup::Foreign { found }) => (format!("{} · {found}", t(L::Foreign)), Some(install)),
                     Some(ProviderSetup::Failed { reason }) => (reason.clone(), None),
@@ -387,7 +439,7 @@ impl App {
             if !matches!(host, Some(HostStatus::Ready(_) | HostStatus::Connecting)) {
                 rows.push(Item::new(t(L::Connect), A::Connect(target.clone())).value(&l.target(target)))
             }
-            rows.push(Item::new(t(L::Setup), A::Check(target.clone())).value(&l.target(target)));
+            rows.push(Item::new(t(check), A::Check(target.clone())).value(&l.target(target)));
         }
         rows
     }
@@ -491,7 +543,20 @@ impl App {
             pop.entries = next;
             pop.workers_changed = false;
         } else if !matches!(pop.kind, Panel::Workers(..)) {
-            pop.entries = self.entries(&pop);
+            let next = self.entries(&pop);
+            if matches!(pop.kind, Panel::Settings | Panel::Setup(_)) {
+                if let Some(previous) = pop.entries.get(pop.selected).map(|i| &i.action).filter(|a| **a != A::Disabled) {
+                    let position = next.iter().position(|i| i.action == *previous).or_else(|| {
+                        let A::Connect(target) = previous else { return None };
+                        next.iter().position(|i| matches!(&i.action, A::Check(t) if t == target))
+                    });
+                    if let Some(index) = position {
+                        pop.reveal |= pop.follow_check && index != pop.selected && matches!(next[index].action, A::Check(_));
+                        pop.selected = index;
+                    }
+                }
+            }
+            pop.entries = next;
             pop.selected = pop.selected.min(pop.entries.len().saturating_sub(1));
         }
         let editable = pop.editable();

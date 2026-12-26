@@ -355,6 +355,49 @@ fn npm_shim_selects_native_binary() {
 
 #[cfg(unix)]
 #[test]
+fn linux_npm_launch_and_diagnostics_take_precedence_over_windows_shims() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let temp = Temp::new("npm-linux");
+    let windows = temp.0.join("windows");
+    let bin = temp.0.join("bin");
+    let script = temp.0.join("lib/node_modules/@openai/codex/bin/codex.js");
+    fs::create_dir(&windows).unwrap();
+    fs::create_dir(&bin).unwrap();
+    fs::create_dir_all(script.parent().unwrap()).unwrap();
+    fs::write(windows.join("codex.cmd"), b"windows").unwrap();
+    let (host, rx) = start(true);
+    let mut plan = launch(&[]);
+    plan.program = Program::Named("codex".into());
+    plan.env.push(("PATH".into(), Some(std::env::join_paths([&windows, &bin]).unwrap().into_string().unwrap())));
+    let resolve = || reply(&rx, host.request(Request::Resolve { launch: plan.clone() }));
+    assert_eq!(resolve().unwrap_err().kind, HostErrorKind::ForeignExecutable);
+
+    fs::write(&script, b"#!/usr/bin/env node\n").unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    symlink(&script, bin.join("codex")).unwrap();
+    let missing = resolve().unwrap_err();
+    assert_eq!(missing.kind, HostErrorKind::NotFound);
+    assert!(missing.message.contains("node"));
+    fs::write(windows.join("codex"), b"MZ").unwrap();
+    assert_eq!(resolve().unwrap_err().kind, HostErrorKind::NotFound);
+    fs::write(windows.join("node.exe"), b"MZ").unwrap();
+    assert_eq!(resolve().unwrap_err().kind, HostErrorKind::ForeignExecutable);
+
+    symlink("/bin/echo", bin.join("node")).unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(resolve().unwrap_err().kind, HostErrorKind::PermissionDenied);
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let Reply::Resolved { executable, .. } = resolve().unwrap() else { panic!("wrong reply") };
+    assert_eq!(PathBuf::from(&executable), script.canonicalize().unwrap());
+    let process = host.spawn(plan);
+    assert!(matches!(next(&rx), HostEvent::Spawned { process: id, executable: path, .. } if id == process && path == executable));
+    assert!(matches!(next(&rx), HostEvent::Line { bytes, .. } if bytes == executable.as_bytes()));
+    assert!(matches!(next(&rx), HostEvent::Exited { code: Some(0), .. }));
+    shutdown(&host, &rx);
+}
+
+#[cfg(unix)]
+#[test]
 fn foreign_files_and_wrappers_are_rejected() {
     use std::os::unix::fs::PermissionsExt;
     let temp = Temp::new("foreign");

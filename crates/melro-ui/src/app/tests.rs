@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use super::*;
 mod queue;
+mod login;
 use melro_core::session::{SessionState, Resume};
 use melro_gfx::testing::TestText;
 use melro_gfx::shell::Placement;

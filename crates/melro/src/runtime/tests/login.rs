@@ -1,0 +1,131 @@
+use super::*;
+use serde_json::{Value, json};
+
+fn reply(e: &mut Engine, connection: ConnectionId, value: Value) {
+    e.host_event(HostEvent::Line { connection, bytes: serde_json::to_vec(&value).unwrap() });
+}
+
+fn last_status(log: &Log, provider: ProviderKind, target: &Target) -> ProviderSetup {
+    log.ui
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find_map(|u| match u {
+            Update::Setup { provider: p, target: t, setup } if *p == provider && t == target => Some(setup.clone()),
+            _ => None,
+        })
+        .unwrap()
+}
+
+#[test]
+fn wsl_installation_probe_waits_for_login_and_rechecks_immediately_without_a_chat() {
+    let (mut e, log) = engine();
+    e.ports.adapters = Box::new(crate::boot::Adapters);
+    let target = Target::wsl("guid", "Ubuntu", "user");
+    e.setup(target.clone());
+    let generation = e.hosts[&target].generation;
+    e.host_event(HostEvent::Ready { generation, facts: TargetFacts { registration: Some("guid".into()), distro: Some("Ubuntu".into()), ..facts() } });
+    for authenticated in [false, true] {
+        if authenticated {
+            e.setup(target.clone());
+        }
+        e.setup(target.clone());
+        assert_eq!(e.processes.len(), 2);
+        for provider in ProviderKind::ALL {
+            let connection = *e.processes.iter().find(|(_, p)| p.scope.provider == provider).unwrap().0;
+            let executable = match provider {
+                ProviderKind::Claude => "/opt/cli/claude",
+                ProviderKind::Codex => "/opt/cli/codex",
+            };
+            e.host_event(HostEvent::Spawned { connection, executable: executable.into() });
+            e.written(connection, None);
+            assert_eq!(last_status(&log, provider, &target), ProviderSetup::Checking);
+            match provider {
+                ProviderKind::Claude => {
+                    let source = if authenticated { "oauth" } else { "none" };
+                    let init = json!({"account":{"apiProvider":"firstParty","tokenSource":source},"capabilities":["get_usage_detached_v1"],"claude_code_version":"2.1"});
+                    reply(&mut e, connection, json!({"type":"control_response","response":{"request_id":"init","subtype":"success","response":init}}));
+                    assert_eq!(last_status(&log, provider, &target), ProviderSetup::Checking);
+                    let usage: Value = serde_json::from_slice(&log.lines().last().unwrap().1).unwrap();
+                    assert_eq!(usage["request"]["subtype"], "get_usage");
+                    reply(&mut e, connection, json!({"type":"control_response","response":{"request_id":usage["request_id"],"subtype":"success","response":{"rate_limits_available":authenticated}}}));
+                }
+                ProviderKind::Codex => {
+                    reply(&mut e, connection, json!({"id":1,"result":{}}));
+                    for _ in 0..4 {
+                        e.written(connection, None);
+                    }
+                    reply(&mut e, connection, json!({"id":2,"result":{"data":[{"id":"model"}]}}));
+                    assert_eq!(last_status(&log, provider, &target), ProviderSetup::Checking);
+                    let account = if authenticated { json!({"type":"chatgpt"}) } else { Value::Null };
+                    reply(&mut e, connection, json!({"id":3,"result":{"account":account,"requiresOpenaiAuth":true}}));
+                    if authenticated {
+                        reply(&mut e, connection, json!({"id":4,"result":{"rateLimits":{}}}));
+                    } else {
+                        assert!(!e.processes.contains_key(&connection));
+                        reply(&mut e, connection, json!({"id":4,"result":{"accountId":"obsolete"}}));
+                    }
+                }
+            }
+            assert!(!e.processes.contains_key(&connection));
+            let status = last_status(&log, provider, &target);
+            if authenticated {
+                assert!(matches!(status, ProviderSetup::Ready{executable: ref path, ..} if path == executable));
+            } else {
+                assert!(matches!(status, ProviderSetup::SignedOut{executable: ref path, ..} if path == executable));
+            }
+        }
+    }
+    assert!(e.sessions.is_empty());
+    assert!(!log.store.lock().unwrap().iter().any(|(_, w)| matches!(w, Write::Submit { .. } | Write::Create(_) | Write::BindExternal { .. })));
+    assert!(log.lines().iter().all(|(_, bytes)| {
+        let rpc: Value = serde_json::from_slice(bytes).unwrap();
+        matches!(rpc["method"].as_str(), Some("initialize" | "initialized" | "model/list" | "account/read" | "account/rateLimits/read")) || matches!(rpc["request"]["subtype"].as_str(), Some("initialize" | "get_usage"))
+    }));
+}
+
+#[test]
+fn failed_sign_in_checks_never_show_ready_or_echo_provider_error_contents() {
+    let (mut e, log) = engine();
+    e.ports.adapters = Box::new(crate::boot::Adapters);
+    e.setup(Target::Local);
+    ready(&mut e);
+    for provider in ProviderKind::ALL {
+        let connection = *e.processes.iter().find(|(_, p)| p.scope.provider == provider).unwrap().0;
+        e.host_event(HostEvent::Spawned { connection, executable: "/bin/cli".into() });
+        e.written(connection, None);
+        match provider {
+            ProviderKind::Claude => {
+                let init = json!({"account":{"apiProvider":"firstParty","tokenSource":"none"},"capabilities":["get_usage_detached_v1"]});
+                reply(&mut e, connection, json!({"type":"control_response","response":{"request_id":"init","subtype":"success","response":init}}));
+                let usage: Value = serde_json::from_slice(&log.lines().last().unwrap().1).unwrap();
+                reply(&mut e, connection, json!({"type":"control_response","response":{"request_id":usage["request_id"],"subtype":"error","error":"private test detail"}}));
+            }
+            ProviderKind::Codex => {
+                reply(&mut e, connection, json!({"id":1,"result":{}}));
+                reply(&mut e, connection, json!({"id":4,"result":{"rateLimits":{}}}));
+                reply(&mut e, connection, json!({"id":3,"error":{"code":-32000,"message":"private test detail"}}));
+            }
+        }
+        assert!(matches!(last_status(&log, provider, &Target::Local), ProviderSetup::Failed { reason } if !reason.contains("private test detail")));
+        assert!(!e.processes.contains_key(&connection));
+    }
+    assert!(!log.ui.lock().unwrap().iter().any(|u| matches!(u, Update::Setup { setup: ProviderSetup::Ready { .. }, .. })));
+}
+
+#[test]
+fn rechecking_shared_codex_keeps_both_chats_and_restores_the_installed_capabilities() {
+    let (mut e, log) = engine();
+    let conn = start(&mut e, &log, A, ProviderKind::Codex);
+    start(&mut e, &log, B, ProviderKind::Codex);
+    let initial = last_status(&log, ProviderKind::Codex, &Target::Local);
+    assert!(matches!(initial, ProviderSetup::Ready { .. }));
+    event(&mut e, A, AgentEvent::Quota(QuotaObservation { account: None, plan: None, availability: QuotaAvailability::SignedOut, buckets: Vec::new(), coverage: QuotaCoverage::Patch, blocked: None }));
+    assert!(matches!(last_status(&log, ProviderKind::Codex, &Target::Local), ProviderSetup::SignedOut { .. }));
+    e.setup(Target::Local);
+    assert_eq!(e.processes[&conn].members, HashSet::from([A, B]));
+    assert_eq!(last_status(&log, ProviderKind::Codex, &Target::Local), initial);
+    assert_eq!(log.refresh.load(Ordering::Acquire), 2);
+    assert!(log.commands.lock().unwrap().is_empty());
+}

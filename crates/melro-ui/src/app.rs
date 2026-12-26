@@ -243,6 +243,7 @@ struct Popup {
     selected: usize,
     scroll: f32,
     reveal: bool,
+    follow_check: bool,
     workers_changed: bool,
 }
 impl Popup {

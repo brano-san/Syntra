@@ -18,6 +18,7 @@ pub(super) struct Process {
     pub launched: bool,
     pub executable: Option<String>,
     pub setup: ProviderSetup,
+    pub signed_out: bool,
     pub urgent: VecDeque<Line>,
     pub normal: VecDeque<Line>,
     pub bytes: usize,
@@ -29,6 +30,28 @@ pub(super) struct Process {
 }
 
 impl Process {
+    pub(super) fn setup_status(&self) -> ProviderSetup {
+        if self.signed_out {
+            let command = match self.scope.provider {
+                ProviderKind::Claude => "claude auth login",
+                ProviderKind::Codex => "codex login",
+            };
+            ProviderSetup::SignedOut { executable: self.executable.clone().unwrap_or_default(), command: command.into() }
+        } else if self.probe_until.is_some() || !self.initialized {
+            ProviderSetup::Checking
+        } else {
+            self.setup.clone()
+        }
+    }
+
+    fn reusable(&self) -> bool {
+        !self.signed_out || self.scope.provider == ProviderKind::Codex
+    }
+
+    pub(super) fn can_refresh(&self) -> bool {
+        self.reusable() && self.executable.is_some() && (self.initialized || self.scope.provider == ProviderKind::Codex)
+    }
+
     fn unwritten(&self) -> HashSet<(SessionId, NativeId)> {
         self.normal.iter().chain(&self.urgent).filter_map(|line| Some((line.session?, line.message.clone()?))).collect()
     }
@@ -102,8 +125,12 @@ impl Engine {
                 continue;
             }
             let scope = QuotaScope { provider, target: target.clone() };
-            if let Some(p) = self.processes.values().find(|p| p.scope == scope) {
-                let setup = p.setup.clone();
+            let process = self.processes.values().find(|p| p.scope == scope && p.reusable());
+            if process.is_none_or(|p| p.signed_out) && self.refresh.get(&scope).is_some_and(|r| r.flight.is_none()) {
+                self.refresh.remove(&scope);
+            }
+            if let Some(p) = process {
+                let setup = p.setup_status();
                 self.emit(Update::Setup { provider, target: target.clone(), setup });
                 self.refresh_scope(scope);
             } else {
@@ -157,6 +184,7 @@ impl Engine {
                     launched: false,
                     executable: None,
                     setup: ProviderSetup::Checking,
+                    signed_out: false,
                     urgent: VecDeque::new(),
                     normal: VecDeque::new(),
                     bytes: 0,
@@ -377,8 +405,6 @@ impl Engine {
         p.setup = ProviderSetup::Ready { executable, version: None, models: Vec::new(), capabilities: Capabilities::default() };
         let scope = p.scope.clone();
         let sessions: Vec<_> = p.members.iter().copied().collect();
-        let setup = p.setup.clone();
-        self.emit(Update::Setup { target: scope.target.clone(), provider: scope.provider, setup });
         let now = self.ms;
         self.call(conn, |a, out| a.started(now, out));
         for id in sessions {
@@ -441,7 +467,7 @@ impl Engine {
             HostEvent::Written { connection, tag } => self.written(connection, tag),
             HostEvent::Exited { connection, code, signal, stderr_tail, truncated, cleanup } => {
                 let Some(p) = self.processes.get_mut(&connection) else { return };
-                let uninitialized = p.probe_until.is_some() && !p.initialized;
+                let probing = p.probe_until.is_some();
                 let scope = p.scope.clone();
                 let mut out = Outbox::default();
                 p.adapter.exited(code, &stderr_tail, &mut out);
@@ -452,7 +478,7 @@ impl Engine {
                 }
                 out.lines.clear();
                 self.route(connection, out);
-                if uninitialized && self.closing.is_none() && self.processes.get(&connection).is_some_and(|p| !matches!(p.setup, ProviderSetup::SignedOut { .. })) {
+                if probing && self.closing.is_none() && self.processes.contains_key(&connection) {
                     self.emit(Update::Setup {
                         target: scope.target, provider: scope.provider, setup: ProviderSetup::Failed { reason: melro_core::phrase!("Provider exited during setup", "Провайдер завершил работу во время проверки").into() }
                     });
@@ -516,7 +542,7 @@ impl Engine {
             }
         }
         for conn in stop {
-            if let Some(p) = self.processes.get(&conn).filter(|p| p.probe_until.is_some() && !p.initialized && !matches!(p.setup, ProviderSetup::SignedOut { .. })) {
+            if let Some(p) = self.processes.get(&conn).filter(|p| p.probe_until.is_some()) {
                 self.emit(Update::Setup { target: p.scope.target.clone(), provider: p.scope.provider, setup: ProviderSetup::Failed { reason: melro_core::phrase!("Provider check timed out", "Истекло время проверки провайдера").into() } });
             }
             self.stop(conn, DisconnectReason::Requested, String::new());

@@ -265,6 +265,27 @@ fn human_only_withdrawal_permissions_secret_and_forms() {
 }
 
 #[test]
+fn explicit_sign_in_check_waits_for_stale_limits_without_losing_the_request() {
+    let (mut a, mut o) = ready();
+    feed(&mut a, &mut o, json!({"id":3,"result":{"account":null,"requiresOpenaiAuth":true}}));
+    assert!(matches!(o.account.as_slice(), [AgentEvent::Quota(q)] if q.availability == QuotaAvailability::SignedOut));
+    a.refresh_account(80, &mut o);
+    a.refresh_account(80, &mut o);
+    assert!(o.lines.is_empty());
+    feed(&mut a, &mut o, json!({"id":4,"result":{"accountId":"stale","rateLimits":{}}}));
+    assert_eq!(o.account.len(), 1);
+    assert_eq!(o.lines.len(), 2);
+    assert_eq!(parse(&o.lines[0])["method"], "account/read");
+    assert_eq!(parse(&o.lines[0])["params"]["refreshToken"], false);
+    assert_eq!(parse(&o.lines[1])["method"], "account/rateLimits/read");
+    feed(&mut a, &mut o, json!({"id":7,"result":{"accountId":"new","rateLimits":{}}}));
+    assert_eq!(o.account.len(), 1);
+    feed(&mut a, &mut o, json!({"id":6,"result":{"account":{"type":"chatgpt"}}}));
+    assert!(matches!(o.account.last(), Some(AgentEvent::Quota(q)) if q.account.as_deref() == Some("new") && matches!(q.coverage, QuotaCoverage::Full{..})));
+    assert!(o.events.is_empty());
+}
+
+#[test]
 fn sparse_quota_and_signed_out() {
     let (mut a, mut o) = ready();
     a.refresh_account(81, &mut o);

@@ -169,7 +169,8 @@ impl App {
             self.error(self.lang().t(L::Disabled));
             return;
         }
-        if c.live().is_none() && !matches!(c.status.link, Link::Ready) && matches!(self.setup.get(&(c.meta.provider, c.meta.root.target.clone())), Some(ProviderSetup::SignedOut { .. } | ProviderSetup::Missing { .. } | ProviderSetup::Foreign { .. })) {
+        let setup = self.setup.get(&(c.meta.provider, c.meta.root.target.clone()));
+        if c.live().is_none() && (matches!(setup, Some(ProviderSetup::SignedOut { .. })) || !matches!(c.status.link, Link::Ready) && matches!(setup, Some(ProviderSetup::Missing { .. } | ProviderSetup::Foreign { .. }))) {
             self.show(Panel::Setup(id), Rect::default());
             return;
         }
@@ -356,6 +357,9 @@ impl App {
         use Action as A;
         let old = self.active();
         let l = self.lang();
+        if matches!(a, A::CopyCommand(_)) && !self.popup.as_ref().is_some_and(|p| self.entries(p).iter().any(|i| i.action == a)) {
+            return;
+        }
         if matches!(a, A::StopGroup(..) | A::Delete(_) | A::DeleteProject(_) | A::Resource(..) | A::CopyLocation | A::Visit) && !self.popup.as_ref().is_some_and(|p| p.entries.iter().any(|i| i.action == a)) {
             return;
         }
@@ -367,6 +371,15 @@ impl App {
             (A::Open(Panel::Workers(..) | Panel::Confirm(..)), Some(p)) if matches!(p.kind, Panel::Workers(..)) => p.anchor,
             _ => r,
         };
+        if let Some(p) = self.popup.as_mut().filter(|p| p.kind == Panel::Settings) {
+            p.follow_check = matches!(a, A::Check(_) | A::Connect(_));
+            if p.follow_check {
+                if let Some(index) = p.entries.iter().position(|i| i.action == a) {
+                    p.selected = index;
+                    p.reveal = true;
+                }
+            }
+        }
         if !matches!(a, A::CopyCommand(_) | A::Provider(..) | A::Setting(_) | A::Connect(_) | A::Check(_) | A::Refresh(..) | A::Field(_) | A::Save | A::Disabled) {
             self.popup = None
         }

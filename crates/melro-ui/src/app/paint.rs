@@ -902,16 +902,28 @@ impl App {
                 self.surface.button(ui, Rect::new(button.right(), y, (w - button.w).max(0.), 26. * k), Action::Stream(id, None), l.t(L::Main), l.t(L::Main))
             }
         }
-        if let Link::Lost { detail, reason: lost, .. } = &c.status.link {
+        let target = &c.meta.root.target;
+        let setup = self.setup.get(&(c.meta.provider, target.clone()));
+        let login = !target.is_local() && matches!(setup, Some(ProviderSetup::SignedOut { .. }));
+        if login || matches!(c.status.link, Link::Lost { .. }) {
+            let (lost, detail) = match &c.status.link {
+                Link::Lost { reason: DisconnectReason::SignedOut, .. } if matches!(setup, Some(ProviderSetup::Ready { .. })) => (None, ""),
+                Link::Lost { reason, detail, .. } => (Some(*reason), detail.as_str()),
+                _ => (None, ""),
+            };
             let reason = l.pick(detail);
-            let mut msg = match self.setup.get(&(c.meta.provider, c.meta.root.target.clone())) {
+            let mut msg = match setup {
+                Some(ProviderSetup::SignedOut { command, .. }) if login => {
+                    let current = self.targets.iter().find(|t| *t == target).unwrap_or(target);
+                    format!("{} · {} · {command}", l.t(L::SignedOut), l.target(current))
+                }
                 Some(ProviderSetup::SignedOut { command, .. }) => format!("{} · {command}.", l.t(L::Login)),
                 Some(ProviderSetup::Foreign { .. }) => l.t(L::Foreign).to_owned(),
                 Some(ProviderSetup::Missing { .. }) => l.t(L::Install).to_owned(),
                 _ => l
                     .t(match lost {
-                        DisconnectReason::SignedOut => L::Login,
-                        DisconnectReason::ExecutableMissing => L::Install,
+                        Some(DisconnectReason::SignedOut) => L::Login,
+                        Some(DisconnectReason::ExecutableMissing) => L::Install,
                         _ => L::Disconnected,
                     })
                     .to_owned(),
@@ -926,7 +938,7 @@ impl App {
                     msg.push('.')
                 }
             }
-            let label = l.t(L::Reconnect);
+            let (action, label) = if login { (Action::Open(Panel::Setup(id)), l.t(L::SignIn)) } else { (Action::Reconnect(id), l.t(L::Reconnect)) };
             let bw = (ui.measure(label, Style::Control) + 20. * k).min(w);
             let stack = w - bw < 100. * k;
             let mw = if stack { w } else { w - bw - 10. * k };
@@ -945,7 +957,7 @@ impl App {
             let b = Rect::new(if stack { x } else { x + w - bw }, y + if stack { text_h + 4. * k } else { (row_h - bh) / 2. }, bw, bh);
             ui.gfx.dl.round_rect(b, p.input, 6. * k);
             ui.gfx.dl.outline(b, p.track, 6. * k, k);
-            self.surface.button(ui, b, Action::Reconnect(id), label, label);
+            self.surface.button(ui, b, action, label, label);
         }
         self.surface.region = Some(Region::Document);
         let Some(s) = c.streams.get_mut(&c.scope) else {

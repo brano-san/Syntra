@@ -106,8 +106,13 @@ impl ClaudeAdapter {
 
     pub(super) fn usage(&mut self, asked_ms: i64, success: bool, data: &Value, error: &str, out: &mut Outbox) {
         let coverage = QuotaCoverage::Full { asked_ms };
-        if !success && signed_out(error) {
+        let anonymous = success && self.no_login_source && data["rate_limits_available"] == false && data["subscription_type"].is_null();
+        if anonymous || !success && signed_out(error) {
             self.sign_out(out);
+            return;
+        }
+        if self.asks_only && self.no_login_source && !success {
+            out.account.push(AgentEvent::Disconnected { reason: DisconnectReason::ProtocolError, detail: phrase!("Could not check Claude sign-in", "Не удалось проверить вход в Claude").into(), resumable: false });
             return;
         }
         if let Some(plan) = data["subscription_type"].as_str() {

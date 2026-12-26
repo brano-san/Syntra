@@ -711,6 +711,10 @@ impl App {
                 if self.suggestion_wheel(x, y, by) {
                     cx.request_frame();
                 } else if let Some(p) = &mut self.popup {
+                    if p.follow_check {
+                        p.follow_check = false;
+                        p.reveal = false;
+                    }
                     p.scroll = (p.scroll + by).max(0.)
                 } else if self.on_side(x, y) {
                     self.side_scroll = (self.side_scroll + by).clamp(0., self.side_max)
