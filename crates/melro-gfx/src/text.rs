@@ -147,6 +147,7 @@ struct Generation {
 }
 
 struct Shapes {
+    hasher: hashbrown::DefaultHashBuilder,
     now: Generation,
     old: Generation,
     oversized: ShapedText,
@@ -173,6 +174,7 @@ pub struct Gfx<B: TextBackend> {
     metrics: HashMap<FontStyle, FontMetrics>,
     scratch: GlyphBitmap,
     pub atlas_reset: bool,
+    atlas_full: bool,
     pub textures: TexturePool,
     ui_family: String,
     ui_found: bool,
@@ -187,11 +189,12 @@ impl<B: TextBackend> Gfx<B> {
             dl: DrawList::default(),
             uploads: Uploads::default(),
             atlas: Atlas::new(atlas_size),
-            shapes: Shapes { now: Generation::default(), old: Generation::default(), budget: 8 << 20, oversized: ShapedText::default() },
+            shapes: Shapes { hasher: Default::default(), now: Generation::default(), old: Generation::default(), budget: 8 << 20, oversized: ShapedText::default() },
             glyphs: Default::default(),
             metrics: Default::default(),
             scratch: GlyphBitmap::default(),
             atlas_reset: false,
+            atlas_full: false,
             textures: TexturePool::default(),
             ui_family: String::new(),
             ui_found: true,
@@ -225,9 +228,10 @@ impl<B: TextBackend> Gfx<B> {
 
     pub fn begin(&mut self, clear: Color) {
         self.dl.reset(clear);
+        self.shapes.oversized = ShapedText::default();
         self.atlas_reset = false;
         let mode = self.text.glyph_mode();
-        if mode != self.mode {
+        if mode != self.mode || self.atlas_full {
             self.mode = mode;
             self.reset_atlas();
         }
@@ -246,6 +250,9 @@ impl<B: TextBackend> Gfx<B> {
     pub fn atlas_size(&self) -> u32 {
         self.atlas.size()
     }
+    pub fn atlas_full(&self) -> bool {
+        self.atlas_full
+    }
     pub fn device_lost(&mut self) -> &[u64] {
         self.reset_atlas();
         self.textures.device_lost()
@@ -256,8 +263,8 @@ impl<B: TextBackend> Gfx<B> {
     }
 
     fn split(&mut self) -> (&mut Shapes, GlyphCtx<'_, B>) {
-        let Self { shapes, text, glyphs, atlas, uploads, dl, scratch, atlas_reset, mode, .. } = self;
-        (shapes, GlyphCtx { text, glyphs, atlas, uploads, dl, scratch, atlas_reset, subpixel: mode.subpixel })
+        let Self { shapes, text, glyphs, atlas, uploads, dl, scratch, atlas_reset, atlas_full, mode, .. } = self;
+        (shapes, GlyphCtx { text, glyphs, atlas, uploads, dl, scratch, atlas_reset, atlas_full, subpixel: mode.subpixel })
     }
 
     pub fn metrics(&mut self, style: FontStyle) -> FontMetrics {
@@ -328,8 +335,8 @@ impl<B: TextBackend> Gfx<B> {
 }
 
 fn shape<'a, B: TextBackend>(shapes: &'a mut Shapes, text: &mut B, s: &str, style: FontStyle) -> &'a ShapedText {
-    let Shapes { now, old, budget, oversized } = shapes;
-    let k = hashbrown::DefaultHashBuilder::default().hash_one((s, style));
+    let Shapes { now, old, budget, oversized, hasher } = shapes;
+    let k = hasher.hash_one((s, style));
     let matches = |c: &Cached| c.style == style && &*c.text == s;
     if now.map.get(&k).is_some_and(matches) {
         return &now.map[&k].shaped;
@@ -445,6 +452,7 @@ struct GlyphCtx<'a, B> {
     dl: &'a mut DrawList,
     scratch: &'a mut GlyphBitmap,
     atlas_reset: &'a mut bool,
+    atlas_full: &'a mut bool,
     subpixel: Subpixel,
 }
 
@@ -485,6 +493,7 @@ impl<B: TextBackend> GlyphCtx<'_, B> {
         self.glyphs.clear();
         self.uploads.clear();
         *self.atlas_reset = true;
+        *self.atlas_full = false;
     }
 
     fn rasterize(&mut self, key: GlyphKey) -> Option<GlyphSlot> {
@@ -499,12 +508,11 @@ impl<B: TextBackend> GlyphCtx<'_, B> {
         if self.scratch.data.len() != (w as usize).checked_mul(h as usize)?.checked_mul(per_pixel)? {
             return None;
         }
-        let slot = match self.atlas.alloc(w, h) {
-            Some(s) => s,
-            None => {
-                self.reset();
-                self.atlas.alloc(w, h)?
+        let Some(slot) = self.atlas.alloc(w, h) else {
+            if w < self.atlas.size() && h < self.atlas.size() {
+                *self.atlas_full = true;
             }
+            return None;
         };
         let bm = &*self.scratch;
         self.uploads.rects.push((slot, self.uploads.data.len()));

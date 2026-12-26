@@ -304,6 +304,8 @@ version = "0.1.0"
 dependencies = [
  "melro-gfx",
  "png",
+ "unicode-bidi",
+ "unicode-segmentation",
  "windows",
  "windows-core",
 ]

@@ -1,0 +1,202 @@
+use crate::clipboard;
+use crate::window::Shared;
+use melro_gfx::shell::{WindowCx, Placement, ClipboardImage};
+use melro_gfx::input::CursorIcon;
+use std::path::{Path, PathBuf};
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use windows::Win32::{
+    Foundation::*,
+    System::Com::*,
+    UI::{WindowsAndMessaging::*, Shell::*, Input::KeyboardAndMouse::*},
+};
+use windows::core::{w, PCWSTR, Result};
+use windows::Win32::UI::Accessibility::*;
+
+pub struct Context<'a>(pub &'a Shared);
+
+pub fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+
+pub fn cursor(c: CursorIcon) -> HCURSOR {
+    let id = match c {
+        CursorIcon::Default => IDC_ARROW,
+        CursorIcon::Text => IDC_IBEAM,
+        CursorIcon::Hand | CursorIcon::Grabbing => IDC_HAND,
+        CursorIcon::ResizeHorizontal => IDC_SIZEWE,
+        CursorIcon::ResizeVertical => IDC_SIZENS,
+        CursorIcon::NotAllowed => IDC_NO,
+    };
+    // SAFETY: The cursor identifier is a predefined system resource.
+    unsafe { LoadCursorW(None, id).unwrap_or_default() }
+}
+
+fn path_of(item: IShellItem) -> Result<PathBuf> {
+    // SAFETY: The shell string is copied before freeing its COM allocation.
+    unsafe {
+        let path = item.GetDisplayName(SIGDN_FILESYSPATH)?;
+        let result = std::ffi::OsString::from_wide(path.as_wide());
+        CoTaskMemFree(Some(path.0.cast()));
+        Ok(result.into())
+    }
+}
+
+fn open(hwnd: HWND, title: &str, folders: bool) -> Result<Vec<PathBuf>> {
+    // SAFETY: The dialog runs in the window STA and copies the NUL terminated title.
+    unsafe {
+        let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+        d.SetTitle(PCWSTR(wide(title).as_ptr()))?;
+        let mut flags = d.GetOptions()? | FOS_FORCEFILESYSTEM | FOS_ALLOWMULTISELECT;
+        if folders {
+            flags |= FOS_PICKFOLDERS;
+        }
+        d.SetOptions(flags)?;
+        d.Show(Some(hwnd))?;
+        let items = d.GetResults()?;
+        (0..items.GetCount()?).map(|i| path_of(items.GetItemAt(i)?)).collect()
+    }
+}
+fn save(hwnd: HWND, title: &str, name: &str) -> Result<PathBuf> {
+    // SAFETY: The STA dialog copies both UTF-16 inputs before returning.
+    unsafe {
+        let d: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)?;
+        d.SetTitle(PCWSTR(wide(title).as_ptr()))?;
+        d.SetFileName(PCWSTR(wide(name).as_ptr()))?;
+        d.SetOptions(d.GetOptions()? | FOS_FORCEFILESYSTEM | FOS_OVERWRITEPROMPT)?;
+        d.Show(Some(hwnd))?;
+        path_of(d.GetResult()?)
+    }
+}
+
+fn execute(hwnd: HWND, target: &[u16]) -> bool {
+    // SAFETY: Callers supply a NUL terminated target and a live owner window.
+    unsafe { ShellExecuteW(Some(hwnd), w!("open"), PCWSTR(target.as_ptr()), None, None, SW_SHOWNORMAL).0 as isize > 32 }
+}
+
+pub fn valid_url(url: &str) -> bool {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return false;
+    };
+    (scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http")) && !rest.is_empty() && !rest.starts_with(['/', '?', '#']) && !url.contains(|c: char| c.is_control() || c.is_whitespace() || matches!(c, '"' | '\\'))
+}
+
+impl WindowCx for Context<'_> {
+    fn request_frame(&mut self) {
+        self.0.dirty.set(true);
+    }
+    fn set_cursor(&mut self, c: CursorIcon) {
+        self.0.cursor.set(c);
+        // SAFETY: The system owns this shared cursor.
+        unsafe {
+            SetCursor(Some(cursor(c)));
+        }
+    }
+    fn capture_pointer(&mut self, on: bool) {
+        // SAFETY: Only the window thread manipulates its own pointer capture.
+        unsafe {
+            if on {
+                SetCapture(self.0.hwnd);
+            } else if GetCapture() == self.0.hwnd {
+                let _ = ReleaseCapture();
+            }
+        }
+    }
+    fn set_title(&mut self, title: &str) {
+        // SAFETY: The UTF-16 title lives through SetWindowTextW.
+        unsafe {
+            let _ = SetWindowTextW(self.0.hwnd, PCWSTR(wide(title).as_ptr()));
+        }
+    }
+    fn minimize(&mut self) {
+        // SAFETY: The context borrows a live HWND on its owner thread.
+        unsafe {
+            let _ = ShowWindow(self.0.hwnd, SW_MINIMIZE);
+        }
+    }
+    fn toggle_maximize(&mut self) {
+        // SAFETY: The context borrows a live HWND on its owner thread.
+        unsafe {
+            let _ = ShowWindow(self.0.hwnd, if IsZoomed(self.0.hwnd).as_bool() { SW_RESTORE } else { SW_MAXIMIZE });
+        }
+    }
+    fn placement(&self) -> Option<Placement> {
+        let mut p = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+        // SAFETY: The initialized placement buffer includes the required size.
+        unsafe {
+            GetWindowPlacement(self.0.hwnd, &mut p).ok()?;
+        }
+        let r = p.rcNormalPosition;
+        Some(Placement { x: r.left, y: r.top, width: (r.right - r.left) as u32, height: (r.bottom - r.top) as u32, maximized: p.showCmd == SW_MAXIMIZE.0 as u32 || p.flags.0 & WPF_RESTORETOMAXIMIZED.0 != 0 })
+    }
+    fn drag_threshold(&self) -> f32 {
+        // SAFETY: Both metric indices are defined by the platform.
+        unsafe { GetSystemMetrics(SM_CXDRAG).max(GetSystemMetrics(SM_CYDRAG)) as f32 }
+    }
+    fn clipboard_text(&mut self) -> Option<String> {
+        clipboard::text(self.0.hwnd)
+    }
+    fn clipboard_image(&mut self) -> Option<ClipboardImage> {
+        clipboard::image(self.0.hwnd)
+    }
+    fn set_clipboard_text(&mut self, s: &str) -> bool {
+        clipboard::set_text(self.0.hwnd, s)
+    }
+    fn set_clipboard_png(&mut self, png: &[u8]) -> bool {
+        clipboard::set_png(self.0.hwnd, png)
+    }
+    fn open_url(&mut self, url: &str) -> bool {
+        valid_url(url) && execute(self.0.hwnd, &wide(url))
+    }
+    fn open_path(&mut self, path: &Path) -> bool {
+        let Ok(path) = std::path::absolute(path) else {
+            return false;
+        };
+        let mut units: Vec<_> = path.as_os_str().encode_wide().collect();
+        if units.contains(&0) {
+            return false;
+        }
+        units.push(0);
+        execute(self.0.hwnd, &units)
+    }
+    fn reveal_path(&mut self, path: &Path) -> bool {
+        let Ok(path) = std::path::absolute(path) else {
+            return false;
+        };
+        let mut units: Vec<_> = path.as_os_str().encode_wide().collect();
+        if units.contains(&0) {
+            return false;
+        }
+        units.push(0);
+        // SAFETY: The path stays live and the PIDL is freed after the shell call.
+        unsafe {
+            let item = ILCreateFromPathW(PCWSTR(units.as_ptr()));
+            if item.is_null() {
+                return false;
+            }
+            let result = SHOpenFolderAndSelectItems(item, None, 0).is_ok();
+            CoTaskMemFree(Some(item.cast()));
+            result
+        }
+    }
+    fn pick_files(&mut self, title: &str, folders: bool) -> Vec<PathBuf> {
+        open(self.0.hwnd, title, folders).unwrap_or_default()
+    }
+    fn pick_save(&mut self, title: &str, name: &str) -> Option<PathBuf> {
+        save(self.0.hwnd, title, name).ok()
+    }
+    fn announce(&mut self, text: &str, urgent: bool) {
+        // SAFETY: The provider and notification strings remain live through the synchronous call.
+        unsafe {
+            let root = self.0.access.borrow().as_ref().map(|a| a.root.clone());
+            if let Ok(provider) = root.map_or_else(|| UiaHostProviderFromHwnd(self.0.hwnd), Ok) {
+                let processing = if urgent { NotificationProcessing_ImportantMostRecent } else { NotificationProcessing_MostRecent };
+                let _ = UiaRaiseNotificationEvent(&provider, NotificationKind_Other, processing, &text.into(), &"Melro".into());
+            }
+        }
+    }
+    fn quit(&mut self) {
+        self.0.quit.set(true);
+    }
+}
+#[cfg(test)]
+mod tests;

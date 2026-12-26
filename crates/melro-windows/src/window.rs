@@ -1,0 +1,400 @@
+mod messages;
+use std::rc::Rc;
+use crate::{
+    context::{cursor, wide, Context},
+    D3dDevice, D3dRenderer, DWriteText, WindowsError, ATLAS,
+};
+use melro_gfx::{shell::*, input::*, render::Color, text::Gfx};
+use std::{
+    cell::{Cell, RefCell},
+    collections::VecDeque,
+    sync::Arc,
+    time::Instant,
+};
+use windows::Win32::{
+    Foundation::*,
+    Graphics::{Dwm::*, Gdi::*},
+    System::{Ole::*, LibraryLoader::*, Threading::*},
+    UI::{WindowsAndMessaging::*, HiDpi::*, Input::KeyboardAndMouse::*},
+};
+use windows::core::{Owned, PCWSTR, Result, BOOL};
+
+struct Wake(Owned<HANDLE>);
+// SAFETY: Event handles are process-wide and Arc keeps the handle alive during SetEvent.
+unsafe impl Send for Wake {}
+// SAFETY: SetEvent is thread safe and the owned handle is never mutated.
+unsafe impl Sync for Wake {}
+impl Waker for Wake {
+    fn wake(&self) {
+        // SAFETY: The owned event remains live for this shared call.
+        unsafe {
+            let _ = SetEvent(*self.0);
+        }
+    }
+}
+
+pub struct Shared {
+    pub hwnd: HWND,
+    pub dirty: Cell<bool>,
+    pub quit: Cell<bool>,
+    pub cursor: Cell<CursorIcon>,
+    queue: RefCell<VecDeque<Event>>,
+    overflow: Cell<bool>,
+    minimum: (f32, f32),
+    surrogate: Cell<Option<u16>>,
+    pub access: RefCell<Option<Rc<crate::uia::Access>>>,
+    ime: Cell<Option<melro_gfx::render::Rect>>,
+}
+impl Shared {
+    fn settings(&self) {
+        use windows::Win32::System::Registry::*;
+        use windows::Win32::UI::Accessibility::{HIGHCONTRASTW, HCF_HIGHCONTRASTON};
+        use windows::core::w;
+        let mut light = 1u32;
+        let mut bytes = size_of::<u32>() as u32;
+        let mut animation = BOOL(1);
+        let mut contrast = HIGHCONTRASTW { cbSize: size_of::<HIGHCONTRASTW>() as u32, ..Default::default() };
+        // SAFETY: Each settings query writes to a local buffer matching the requested type and size.
+        unsafe {
+            if RegGetValueW(HKEY_CURRENT_USER, w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"), w!("AppsUseLightTheme"), RRF_RT_REG_DWORD, None, Some((&mut light as *mut u32).cast()), Some(&mut bytes)).is_ok() {
+                self.send(Event::ThemeChanged { dark: light == 0 });
+            }
+            if SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some((&mut animation as *mut BOOL).cast()), Default::default()).is_ok() {
+                self.send(Event::ReducedMotion(!animation.as_bool()));
+            }
+            if SystemParametersInfoW(SPI_GETHIGHCONTRAST, contrast.cbSize, Some((&mut contrast as *mut HIGHCONTRASTW).cast()), Default::default()).is_ok() {
+                self.send(Event::Contrast(contrast.dwFlags.0 & HCF_HIGHCONTRASTON.0 != 0));
+            }
+        }
+    }
+
+    pub(crate) fn send(&self, event: Event) {
+        let mut q = self.queue.borrow_mut();
+        if (matches!(event, Event::MouseMove { .. }) && matches!(q.back(), Some(Event::MouseMove { .. }))) || (matches!(event, Event::Files { phase: DropPhase::Over, .. }) && matches!(q.back(), Some(Event::Files { phase: DropPhase::Over, .. }))) {
+            q.pop_back();
+        }
+        if q.len() >= 4096 {
+            self.overflow.set(true);
+        } else {
+            q.push_back(event);
+        }
+    }
+}
+struct Host<A> {
+    state: Rc<Shared>,
+    app: RefCell<A>,
+}
+
+fn frame_thickness(dpi: u32) -> i32 {
+    // SAFETY: The DPI comes from the window and both indices are system metrics.
+    unsafe { GetSystemMetricsForDpi(SM_CXFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi) }
+}
+
+fn lparam_point(lp: LPARAM) -> POINT {
+    POINT { x: (lp.0 & 0xFFFF) as i16 as i32, y: ((lp.0 >> 16) & 0xFFFF) as i16 as i32 }
+}
+
+unsafe extern "system" fn procedure<A: Application>(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Host<A>;
+    let Some(host) = ptr.as_ref() else { return DefWindowProcW(hwnd, msg, wp, lp) };
+    let s = &host.state;
+    match msg {
+        WM_NCCALCSIZE if wp.0 != 0 => {
+            let p = lp.0 as *mut NCCALCSIZE_PARAMS;
+            let top = (*p).rgrc[0].top;
+            let r = DefWindowProcW(hwnd, msg, wp, lp);
+            (*p).rgrc[0].top = top + if IsZoomed(hwnd).as_bool() { frame_thickness(GetDpiForWindow(hwnd)) } else { 0 };
+            return r;
+        }
+        WM_NCHITTEST => {
+            let def = DefWindowProcW(hwnd, msg, wp, lp);
+            if def.0 as u32 != HTCLIENT {
+                return def;
+            }
+            let mut p = lparam_point(lp);
+            let _ = ScreenToClient(hwnd, &mut p);
+            if !IsZoomed(hwnd).as_bool() && p.y < frame_thickness(GetDpiForWindow(hwnd)) / 2 {
+                return LRESULT(HTTOP as isize);
+            }
+            let area = host.app.try_borrow().map_or(HitArea::Client, |app| app.hit_area(p.x as f32, p.y as f32));
+            return LRESULT(match area {
+                HitArea::Client => HTCLIENT,
+                HitArea::Caption => HTCAPTION,
+                HitArea::Close => HTCLOSE,
+                HitArea::Maximize => HTMAXBUTTON,
+                HitArea::Minimize => HTMINBUTTON,
+            } as isize);
+        }
+        WM_GETMINMAXINFO => {
+            let info = &mut *(lp.0 as *mut MINMAXINFO);
+            let k = GetDpiForWindow(hwnd) as f32 / 96.;
+            info.ptMinTrackSize = POINT { x: (s.minimum.0 * k).ceil() as i32, y: (s.minimum.1 * k).ceil() as i32 };
+            return LRESULT(0);
+        }
+        WM_DPICHANGED => {
+            s.send(Event::ScaleChanged((wp.0 & 65535) as f32 / 96.));
+            let r = &*(lp.0 as *const RECT);
+            let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+            return LRESULT(0);
+        }
+        WM_PAINT => {
+            let _ = ValidateRect(Some(hwnd), None);
+            s.dirty.set(true);
+            return LRESULT(0);
+        }
+        WM_ERASEBKGND => return LRESULT(1),
+        WM_SIZE => {
+            s.send(Event::Visible(wp.0 as u32 != SIZE_MINIMIZED));
+            s.send(Event::Resized { width: lp.0 as u32 & 65535, height: lp.0 as u32 >> 16 });
+        }
+        WM_SETCURSOR if lp.0 as u32 & 65535 == HTCLIENT => {
+            SetCursor(Some(cursor(s.cursor.get())));
+            return LRESULT(1);
+        }
+        WM_SETFOCUS | WM_KILLFOCUS => {
+            s.surrogate.set(None);
+            s.send(Event::Focus(msg == WM_SETFOCUS));
+        }
+        WM_SETTINGCHANGE | WM_THEMECHANGED | WM_SYSCOLORCHANGE => s.settings(),
+        WM_CLOSE => {
+            s.send(Event::CloseRequested);
+            return LRESULT(0);
+        }
+        WM_ENDSESSION if wp.0 != 0 => s.send(Event::SessionEnding),
+        WM_GETOBJECT if lp.0 as i32 == windows::Win32::UI::Accessibility::UiaRootObjectId => {
+            if s.access.borrow().is_none() {
+                if let Ok(mut app) = host.app.try_borrow_mut() {
+                    let access = app.accessibility().and_then(|tree| crate::uia::Access::new(hwnd, tree)).map(Rc::new);
+                    s.access.replace(access);
+                }
+            }
+            let access = s.access.borrow().clone();
+            if let Some(access) = access {
+                return access.object(wp, lp);
+            }
+        }
+        crate::uia::ACTION => {
+            if let Some(access) = s.access.borrow().as_ref() {
+                if let Some(event) = access.next_event() {
+                    s.send(event);
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_DESTROY => s.quit.set(true),
+        _ => {
+            if let Some(r) = messages::handle(s, hwnd, msg, wp, lp) {
+                return r;
+            }
+        }
+    }
+    DefWindowProcW(hwnd, msg, wp, lp)
+}
+
+struct Apartment;
+impl Drop for Apartment {
+    fn drop(&mut self) {
+        // SAFETY: OleInitialize succeeded on the current thread.
+        unsafe {
+            OleUninitialize();
+        }
+    }
+}
+
+struct Window {
+    hwnd: HWND,
+    instance: HINSTANCE,
+    class: Vec<u16>,
+}
+impl Drop for Window {
+    fn drop(&mut self) {
+        // SAFETY: The window is destroyed before its borrowed Host and class name leave scope.
+        unsafe {
+            SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
+            let _ = DestroyWindow(self.hwnd);
+            let _ = UnregisterClassW(PCWSTR(self.class.as_ptr()), Some(self.instance));
+        }
+    }
+}
+
+fn renderer(hwnd: HWND, size: (u32, u32)) -> Result<D3dRenderer> {
+    let create = |warp| D3dRenderer::new(&D3dDevice::new(warp)?, hwnd, size, ATLAS);
+    create(false).or_else(|_| create(true))
+}
+
+pub fn run<A: Application>(app: A, options: WindowOptions) -> Result<()> {
+    // SAFETY: All window operations run on the owning STA and the Host address stays fixed until Window drops.
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        OleInitialize(None)?;
+        let _apartment = Apartment;
+        let instance: HINSTANCE = GetModuleHandleW(None)?.into();
+        let class = wide(&format!("Melro-{}", GetCurrentThreadId()));
+        let wc = WNDCLASSW { lpfnWndProc: Some(procedure::<A>), style: CS_DBLCLKS, hInstance: instance, lpszClassName: PCWSTR(class.as_ptr()), ..Default::default() };
+        if RegisterClassW(&wc) == 0 {
+            return Err(WindowsError::from_thread());
+        }
+        let scale = GetDpiForSystem() as f32 / 96.;
+        let p = options.placement;
+        let created = CreateWindowExW(
+            WS_EX_NOREDIRECTIONBITMAP,
+            PCWSTR(class.as_ptr()),
+            PCWSTR(wide(&options.title).as_ptr()),
+            WS_OVERLAPPEDWINDOW,
+            p.map_or(CW_USEDEFAULT, |p| p.x),
+            p.map_or(CW_USEDEFAULT, |p| p.y),
+            p.map_or((options.width * scale) as i32, |p| p.width as i32),
+            p.map_or((options.height * scale) as i32, |p| p.height as i32),
+            None,
+            None,
+            Some(instance),
+            None,
+        );
+        let hwnd = match created {
+            Ok(h) => h,
+            Err(e) => {
+                let _ = UnregisterClassW(PCWSTR(class.as_ptr()), Some(instance));
+                return Err(e);
+            }
+        };
+        let host = Host {
+            app: RefCell::new(app),
+            state: Rc::new(Shared {
+                surrogate: Cell::default(),
+                access: RefCell::default(),
+                ime: Cell::default(),
+                hwnd,
+                dirty: Cell::new(true),
+                quit: Cell::new(false),
+                cursor: Cell::default(),
+                queue: RefCell::default(),
+                overflow: Cell::new(false),
+                minimum: (options.min_width, options.min_height),
+            }),
+        };
+        let _window = Window { hwnd, instance, class };
+        let _drop = crate::dragdrop::Registration::new(&host.state)?;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&host as *const Host<A>) as isize);
+        SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED)?;
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &BOOL(1) as *const _ as _, 4);
+        let waker = Arc::new(Wake(Owned::new(CreateEventW(None, false, false, None)?)));
+        let mut gfx = Gfx::new(DWriteText::new()?, ATLAS);
+        let mut gpu = renderer(hwnd, client_size(hwnd)?)?;
+        host.app.borrow_mut().start(waker.clone(), &mut Context(&host.state));
+        host.state.settings();
+        let result = message_loop(&host, &mut gfx, &mut gpu, &waker, options);
+        host.state.access.take();
+        host.app.borrow_mut().stop();
+        result
+    }
+}
+
+unsafe fn client_size(hwnd: HWND) -> Result<(u32, u32)> {
+    let mut r = RECT::default();
+    GetClientRect(hwnd, &mut r)?;
+    Ok((r.right.max(1) as u32, r.bottom.max(1) as u32))
+}
+
+unsafe fn message_loop<A: Application>(host: &Host<A>, gfx: &mut Gfx<DWriteText>, gpu: &mut D3dRenderer, waker: &Wake, options: WindowOptions) -> Result<()> {
+    let state = &host.state;
+    let hwnd = state.hwnd;
+    let mut deadline: Option<Instant> = None;
+    let mut shown = false;
+    let mut ready = false;
+    let mut recoveries = 0;
+    let mut retry_atlas = false;
+    while !state.quit.get() {
+        let mut msg = MSG::default();
+        for _ in 0..256 {
+            if !PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                break;
+            }
+            if msg.message == WM_QUIT {
+                return Ok(());
+            }
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        if state.overflow.get() {
+            return Err(E_OUTOFMEMORY.into());
+        }
+        let active = !IsIconic(hwnd).as_bool();
+        if active && deadline.is_some_and(|t| t <= Instant::now()) {
+            deadline = None;
+            state.send(Event::Timer);
+        }
+        loop {
+            let event = state.queue.borrow_mut().pop_front();
+            let Some(event) = event else {
+                break;
+            };
+            host.app.borrow_mut().event(event, &mut Context(state));
+            state.dirty.set(true);
+            if state.quit.get() {
+                return Ok(());
+            }
+        }
+        if state.quit.get() {
+            break;
+        }
+        let active = !IsIconic(hwnd).as_bool();
+        if ready && active && state.dirty.replace(false) {
+            let (width, height) = client_size(hwnd)?;
+            gfx.begin(Color::default());
+            let info = FrameInfo { width: width as f32, height: height as f32, scale: GetDpiForWindow(hwnd) as f32 / 96., now: Instant::now(), maximized: IsZoomed(hwnd).as_bool(), focused: GetFocus() == hwnd };
+            let outcome = host.app.borrow_mut().frame(gfx, info);
+            if gfx.atlas_full() && !retry_atlas {
+                retry_atlas = true;
+                state.dirty.set(true);
+                continue;
+            }
+            retry_atlas = false;
+            ready = false;
+            let access = state.access.borrow().clone();
+            if let Some(access) = access {
+                if let Some(tree) = host.app.borrow_mut().accessibility() {
+                    access.update(tree);
+                }
+            }
+            if state.ime.replace(outcome.ime) != outcome.ime {
+                if let Some(a) = outcome.ime {
+                    messages::position(hwnd, a);
+                }
+            }
+            deadline = outcome.next.and_then(|d| Instant::now().checked_add(d));
+            match gpu.resize(width, height).and_then(|_| gpu.draw(gfx)) {
+                Ok(()) => recoveries = 0,
+                Err(e) if gpu.lost(&e) && recoveries < 3 => {
+                    recoveries += 1;
+                    gpu.detach();
+                    *gpu = renderer(hwnd, (width, height))?;
+                    gfx.device_lost();
+                    state.send(Event::DeviceLost);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+            if !shown && options.visible {
+                shown = true;
+                let _ = ShowWindow(hwnd, if options.placement.is_some_and(|p| p.maximized) { SW_MAXIMIZE } else { SW_SHOW });
+            }
+            continue;
+        }
+        let handles = [*waker.0, gpu.waitable().ok_or(E_POINTER)?];
+        let count = if active && state.dirty.get() && !ready { 2 } else { 1 };
+        let timeout = deadline.filter(|_| active).map_or(INFINITE, |d| d.saturating_duration_since(Instant::now()).as_nanos().div_ceil(1_000_000).min((INFINITE - 1) as u128) as u32);
+        let r = MsgWaitForMultipleObjectsEx(Some(&handles[..count]), timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        if r == WAIT_FAILED {
+            return Err(WindowsError::from_thread());
+        }
+        if r == WAIT_OBJECT_0 {
+            state.send(Event::Wake);
+        }
+        if count == 2 && r.0 == WAIT_OBJECT_0.0 + 1 {
+            ready = true;
+        }
+    }
+    Ok(())
+}
+#[cfg(test)]
+mod tests;

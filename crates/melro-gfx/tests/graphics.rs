@@ -71,9 +71,10 @@ fn cache_budget_and_clusters() {
     assert!(c.rgba.contains(&255));
 }
 
-struct Ligature;
+struct Ligature(usize);
 impl TextBackend for Ligature {
     fn shape(&mut self, _: &str, _: FontStyle, t: &mut ShapedText) {
+        self.0 += 1;
         t.width = 18.;
         t.glyphs.push(ShapedGlyph { advance: 18., ..Default::default() });
     }
@@ -86,8 +87,70 @@ impl TextBackend for Ligature {
 }
 #[test]
 fn ligature_has_internal_stops() {
-    let mut g = Gfx::new(Ligature, 64);
+    let mut g = Gfx::new(Ligature(0), 64);
     let s = FontStyle::new(FontFamily::Serif, 14., false);
     assert_eq!(g.caret_x("ffi", s, 1), 6.);
     assert_eq!(g.hit("ffi", s, 13.), 2);
+    assert_eq!(g.text.0, 1);
+}
+
+#[test]
+fn pinned_texture_prevents_destructive_replacement() {
+    let mut pool = TexturePool::new(8);
+    let id = pool.insert(1, 1, 1, vec![0; 4]).unwrap();
+    pool.insert(2, 1, 1, vec![1; 4]).unwrap();
+    pool.touch(2);
+    assert_eq!(pool.insert(1, 1, 2, vec![1; 8]), Err(TextureError::Budget));
+    assert_eq!(pool.get(1), Some(id));
+}
+
+#[test]
+fn atlas_never_reuses_live_slots() {
+    let mut gfx = Gfx::new(TestText, 12);
+    let s = FontStyle::new(FontFamily::Ui, 10., false);
+    let color = Color::rgb(0xFFFFFF);
+    for x in [0., 1.25, 2.5] {
+        gfx.text(x, 10., "a", s, color, 12.);
+    }
+    assert!(gfx.atlas_full());
+    assert_eq!(gfx.uploads.rects.len(), 2);
+    gfx.begin(Color::default());
+    assert!(gfx.atlas_reset);
+    gfx.text(2.5, 10., "a", s, color, 12.);
+    assert_eq!(gfx.uploads.rects.len(), 1);
+}
+
+#[test]
+#[cfg(feature = "testing")]
+fn software_png_roundtrip() {
+    let path = std::env::temp_dir().join(format!("melro-canvas-{}.png", std::process::id()));
+    let mut canvas = Canvas::new(8, 8);
+    let mut dl = DrawList::default();
+    dl.round_rect(Rect::new(0., 0., 8., 8.), Color::rgba(0xabcdef80), 3.);
+    canvas.draw(&dl);
+    canvas.save_png(&path).unwrap();
+    let encoded = std::fs::read(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(encoded)).read_info().unwrap();
+    let mut data = vec![0; decoder.output_buffer_size().unwrap()];
+    decoder.next_frame(&mut data).unwrap();
+    assert_eq!(canvas.rgba, data);
+}
+
+#[test]
+fn primitives_and_clip() {
+    let mut dl = DrawList::default();
+    let mut canvas = Canvas::new(32, 32);
+    dl.shadow(Rect::new(4., 4., 24., 24.), Color::rgb(0x606060), 6., 4.);
+    dl.round_rect(Rect::new(4., 4., 24., 24.), Color::rgb(0x2040ff), 6.);
+    dl.outline(Rect::new(4., 4., 24., 24.), Color::rgb(0xffffff), 6., 2.);
+    dl.confine(0, Rect::new(0., 0., 20., 32.));
+    dl.polyline(&[], 0., Color::default());
+    canvas.draw(&dl);
+    let pixel = |x: usize, y: usize| canvas.rgba.as_chunks::<4>().0[y * 32 + x];
+    assert!(pixel(16, 3)[3] > 0);
+    assert_eq!(pixel(16, 4), [255; 4]);
+    assert_eq!(pixel(16, 16), [32, 64, 255, 255]);
+    assert_eq!(pixel(21, 16), [0; 4]);
+    assert_ne!(pixel(4, 4), [255; 4]);
 }

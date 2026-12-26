@@ -7,3 +7,4 @@ pub mod input;
 pub mod shell;
 pub mod a11y;
 pub mod testing;
+pub mod paragraph;

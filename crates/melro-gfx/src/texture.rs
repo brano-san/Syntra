@@ -36,6 +36,7 @@ pub struct TexturePool {
     serial: u32,
     stamp: u64,
     pinned: BTreeSet<u64>,
+    pinned_bytes: usize,
     budget: usize,
     used: usize,
 }
@@ -48,7 +49,7 @@ impl Default for TexturePool {
 
 impl TexturePool {
     pub fn new(budget: usize) -> Self {
-        Self { entries: HashMap::new(), order: BTreeSet::new(), pending: BTreeSet::new(), evicted: Vec::new(), missing: Vec::new(), serial: 0, stamp: 0, pinned: BTreeSet::new(), budget, used: 0 }
+        Self { entries: HashMap::new(), order: BTreeSet::new(), pending: BTreeSet::new(), evicted: Vec::new(), missing: Vec::new(), serial: 0, stamp: 0, pinned: BTreeSet::new(), pinned_bytes: 0, budget, used: 0 }
     }
 
     pub fn bytes(&self) -> usize {
@@ -60,6 +61,7 @@ impl TexturePool {
     }
 
     pub fn begin_frame(&mut self) {
+        self.pinned_bytes = 0;
         for key in std::mem::take(&mut self.pinned) {
             self.order.insert((self.entries[&key].stamp, key));
         }
@@ -93,18 +95,15 @@ impl TexturePool {
         if bytes == 0 || (w as usize).checked_mul(h as usize).and_then(|n| n.checked_mul(4)) != Some(bytes) {
             return Err(TextureError::InvalidDimensions);
         }
-        if bytes > self.budget {
-            return Err(TextureError::Budget);
-        }
         if self.pinned.contains(&key) {
             return Err(TextureError::InUse);
+        }
+        if bytes > self.budget.saturating_sub(self.pinned_bytes) {
+            return Err(TextureError::Budget);
         }
         let id = TextureId(self.serial.checked_add(1).ok_or(TextureError::Exhausted)?);
         self.remove(key);
         self.trim(bytes);
-        if self.used > self.budget - bytes {
-            return Err(TextureError::Budget);
-        }
         self.serial = id.0;
         self.stamp += 1;
         self.used += bytes;
@@ -119,7 +118,9 @@ impl TexturePool {
         self.order.remove(&(e.stamp, key));
         self.stamp += 1;
         e.stamp = self.stamp;
-        self.pinned.insert(key);
+        if self.pinned.insert(key) {
+            self.pinned_bytes += e.bytes;
+        }
         Some(e.id)
     }
 
@@ -155,6 +156,7 @@ impl TexturePool {
         self.pending.clear();
         self.order.clear();
         self.pinned.clear();
+        self.pinned_bytes = 0;
         self.evicted.clear();
         self.used = 0;
         &self.missing
