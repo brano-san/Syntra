@@ -11,6 +11,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("schema.sql"),
     "CREATE TABLE quota_observations(id INTEGER PRIMARY KEY CHECK(id=1), data BLOB NOT NULL); UPDATE schema_version SET version=2;",
     "CREATE TABLE submissions(session INTEGER REFERENCES sessions ON DELETE CASCADE, message TEXT, PRIMARY KEY(session,message)) WITHOUT ROWID; UPDATE schema_version SET version=3;",
+    "CREATE TABLE IF NOT EXISTS message_queue(session INTEGER REFERENCES sessions ON DELETE CASCADE, message TEXT, ordinal INTEGER NOT NULL, bytes INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY(session,message), UNIQUE(session,ordinal)) WITHOUT ROWID; UPDATE schema_version SET version=4;",
 ];
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 

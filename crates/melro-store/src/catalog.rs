@@ -104,6 +104,7 @@ pub fn bind(db: &Connection, id: SessionId, external: NativeId, facts: Option<Ta
 pub fn edit(db: &Connection, id: SessionId, edit: SessionEdit) -> Result<()> {
     let mut m = metadata(db, id)?;
     match edit {
+        SessionEdit::Queue(edit) => return queue::edit(db, &m, edit),
         SessionEdit::SuggestedTitle(_) if m.titled_by_user => return Ok(()),
         SessionEdit::SuggestedTitle(s) => {
             m.title = s;
@@ -179,13 +180,15 @@ pub fn load(db: &Connection, id: SessionId) -> Result<StoredSession> {
             Scope::Worker(w) => streams.push((w, row.get(1)?)),
         }
     }
+    let mut draft: Draft = optional(db, "SELECT data FROM drafts WHERE session=?", id.0)?.as_deref().map(from_record).transpose()?.unwrap_or_default();
+    draft.queued = queue::load(db, id)?;
     Ok(StoredSession {
         meta,
         revision,
         blocks,
         streams,
         workers: optional(db, "SELECT data FROM workers WHERE session=?", id.0)?.as_deref().map(decode).transpose()?.unwrap_or_default(),
-        draft: optional(db, "SELECT data FROM drafts WHERE session=?", id.0)?.as_deref().map(from_record).transpose()?.unwrap_or_default(),
+        draft,
         view: replaceable(optional(db, "SELECT data FROM views WHERE session=?", id.0)?),
         interrupted,
     })

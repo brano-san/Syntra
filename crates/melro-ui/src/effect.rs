@@ -18,6 +18,8 @@ use crate::model::{Draft, HostStatus, Leaf, Project, ProviderSetup, SessionEdit,
 pub enum Effect {
     OpenSession { meta: SessionMeta, open: Open },
     Submit(Submission),
+    Enqueue { session: SessionId, item: Arc<melro_core::records::QueueItem>, during: Option<(ConnectionId, NativeId)> },
+    Queue { session: SessionId, message: NativeId, action: QueueAction },
     Agent(CommandEnvelope),
     Reconnect { session: SessionId },
     ReleaseSession { session: SessionId },
@@ -72,6 +74,9 @@ pub enum OpenAction {
 
 #[derive(Clone, Debug)]
 pub enum Update {
+    Queue { session: SessionId, state: QueueView },
+    SubmissionResult { session: SessionId, message: NativeId, stored: bool },
+    Taken { session: SessionId, draft: Draft },
     Loaded(Box<Snapshot>),
     Session(Batch),
     ProviderCommands { session: SessionId, connection: ConnectionId, names: Vec<String> },
@@ -191,4 +196,34 @@ pub fn picked_path(targets: &[Target], target: Target, path: &str) -> Result<Tar
         return Err(PickError::Invalid);
     }
     Ok(TargetPath { target, path: path.into() })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum QueueAction {
+    Up,
+    Down,
+    Remove,
+    Take(u64),
+    Continue,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueuePause {
+    Restart,
+    Stop,
+    Error,
+    Rejected,
+    Connection,
+    Settings,
+    Archive,
+    Approval,
+    Storage,
+    ChangedTurn,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct QueueView {
+    pub items: Vec<Arc<melro_core::records::QueueItem>>,
+    pub pause: Option<QueuePause>,
+    pub busy: bool,
 }

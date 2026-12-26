@@ -47,6 +47,7 @@ impl App {
     fn edit_meta(&mut self, id: SessionId, edit: SessionEdit) {
         let Some(c) = self.chats.get_mut(&id) else { return };
         match &edit {
+            SessionEdit::Queue(_) => return,
             SessionEdit::Title(s) => {
                 c.meta.title.clone_from(s);
                 c.meta.titled_by_user = true
@@ -144,7 +145,7 @@ impl App {
             self.error(self.lang().t(status));
             return;
         }
-        if c.pending.is_some() || c.status.turn.is_some() != steer.is_some() || steer.is_some() && (!c.can_steer() || steer != c.live()) {
+        if steer.is_some() && (!c.can_steer() || steer != c.live()) {
             return;
         }
         if c.meta.root.path.is_empty() {
@@ -163,7 +164,7 @@ impl App {
             self.show(Panel::Setup(id), Rect::default());
             return;
         }
-        if !self.persist(id) {
+        if c.pending.is_some() || c.outbox.adding.is_some() || !self.persist(id) {
             return;
         }
         let Some(c) = self.chats.get_mut(&id) else { return };
@@ -172,12 +173,17 @@ impl App {
             self.effects.push(Effect::OpenSession { meta: c.meta.clone(), open });
             c.opened = true;
         }
+        if steer.is_none() && (c.status.turn.is_some() || !c.outbox.state.items.is_empty()) {
+            let item = Arc::new(QueueItem { message: NativeId::unique(), draft: c.editor.draft.clone() });
+            c.outbox.adding = Some(item.clone());
+            self.effects.push(Effect::Enqueue { session: id, item, during: c.live() });
+            return;
+        }
         if !matches!(c.status.link, Link::Ready) && c.editor.due.is_some() {
             self.effects.push(Effect::SaveDraft { session: id, draft: c.editor.draft.clone() });
         }
-        let d = std::mem::take(&mut c.editor.draft);
-        c.editor = Editor::from_draft(Draft { revision: d.revision, ..Draft::default() });
-        let p = Submission { session: id, message: native(), draft_revision: d.revision, text: d.text.into(), attachments: d.attachments, settings: c.meta.settings.clone(), steer };
+        let d = &c.editor.draft;
+        let p = Submission { session: id, message: NativeId::unique(), draft_revision: d.revision, text: d.text.as_str().into(), attachments: d.attachments.clone(), settings: c.meta.settings.clone(), steer };
         let title = if !c.started && !c.meta.titled_by_user { p.text.trim().lines().next().map(|s| s.chars().take(80).collect()) } else { None };
         c.started = true;
         c.pending = Some(p.clone());
@@ -478,9 +484,10 @@ impl App {
                     c.show(&mut self.effects)
                 }
             }
-            A::Recover(id) => {
-                if let Some(c) = self.chats.get_mut(&id).filter(|c| c.recovery) {
-                    c.restore_message()
+            A::Queue(id, message, action) => self.queue_action(id, message, action),
+            A::ScrollQueue(id, down) => {
+                if let Some(c) = self.chats.get_mut(&id) {
+                    c.outbox.scroll(down);
                 }
             }
             A::Reconnect(session) => self.effects.push(Effect::Reconnect { session }),

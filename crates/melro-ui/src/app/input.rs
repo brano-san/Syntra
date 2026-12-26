@@ -706,7 +706,9 @@ impl App {
                     if self.rails.get(&p).is_some_and(|r| r.strip.contains(Point { x, y })) {
                         self.scroll_tabs(p, by)
                     } else if let Some(id) = self.layout.pane(p).ok().and_then(|p| p.active).and_then(|t| self.session(t)) {
-                        if matches!(self.surface.at(x, y), Some((Action::Field(_), ..))) {
+                        if let Some(c) = self.chats.get_mut(&id).filter(|c| c.outbox.contains(x, y)) {
+                            c.outbox.scroll(by > 0.);
+                        } else if matches!(self.surface.at(x, y), Some((Action::Field(_), ..))) {
                             if let Some(c) = self.chats.get_mut(&id) {
                                 c.editor.scroll(by)
                             }

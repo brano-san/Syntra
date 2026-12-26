@@ -26,6 +26,7 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod queue;
 mod state;
 mod actions;
 mod input;
@@ -161,7 +162,8 @@ enum Action {
     Refresh(ProviderKind, Target),
     Reconnect(SessionId),
     Reload(SessionId),
-    Recover(SessionId),
+    Queue(SessionId, NativeId, QueueAction),
+    ScrollQueue(SessionId, bool),
     Field(Field),
     Complete(u64, usize),
     Edit(Field, Key),
@@ -322,7 +324,7 @@ struct Chat {
     answered: HashSet<ApprovalId>,
     interrupt: Option<(ConnectionId, NativeId)>,
     pending: Option<Submission>,
-    recovery: bool,
+    outbox: queue::PanelState,
     attaching: usize,
     queued: Option<(NativeId, u64)>,
 }

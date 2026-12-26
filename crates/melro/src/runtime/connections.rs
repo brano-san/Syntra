@@ -211,9 +211,7 @@ impl Engine {
             if !self.check_target(id) {
                 continue;
             }
-            if let Some(sub) = self.sessions.get_mut(&id).and_then(|s| s.validating.take()) {
-                self.submit(sub);
-            }
+            self.drive_queue(id);
             if let Some(slot) = self.sessions.get(&id).filter(|s| s.meta.provider == ProviderKind::Claude && !s.bound) {
                 match slot.open.clone() {
                     Open::New { wanted } | Open::Resume(wanted) => {
@@ -280,7 +278,7 @@ impl Engine {
     fn mark_lost(&mut self, id: SessionId, conn: ConnectionId, reason: DisconnectReason, detail: String, resumable: bool, unwritten: &HashSet<(SessionId, NativeId)>) {
         let detail = self.local(&detail);
         let Some(slot) = self.sessions.get_mut(&id).filter(|s| s.connection() == Some(conn)) else { return };
-        let validating = slot.validating.take().is_some();
+        let validating = self.queues.get(&id).is_some_and(queue::Queue::validating);
         let unsent = slot.pending.take().map(|p| p.submission.message).or_else(|| slot.waiting.take().filter(|key| unwritten.contains(&(id, key.clone()))));
         slot.waiting = None;
         slot.permitted = None;
@@ -291,6 +289,7 @@ impl Engine {
             slot.open = Open::Resume(external.clone());
         }
         slot.state.apply(SessionEvent { session: id, connection: conn, at_ms: self.ms, scope: Scope::Foreground, event: AgentEvent::Disconnected { reason, detail, resumable } });
+        self.pause_queue(id, QueuePause::Connection);
         if validating && reason != DisconnectReason::Requested {
             self.failure(Some(id), melro_core::phrase!("Message not sent. Could not verify the target.", "Сообщение не отправлено. Не удалось проверить цель."));
         }
