@@ -195,6 +195,7 @@ impl WorkPort for Desktop {
         match action {
             OpenAction::Open if open_document(&path) || path.is_dir() => opened(platform::open_path(&path)),
             OpenAction::Open | OpenAction::Reveal => opened(platform::reveal_path(&path)),
+            OpenAction::Preview(_) => Err(Error::Unsupported),
             OpenAction::CopyImage => self.ask(Ask::CopyPng(encode_png(&image.ok_or(Error::InvalidData)?)?)),
             OpenAction::Save => {
                 let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();

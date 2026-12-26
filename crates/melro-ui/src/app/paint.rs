@@ -46,7 +46,7 @@ impl Surface {
             _ => CursorIcon::Hand,
         };
         let mut n = Node::new(id, Some(self.parent), role, name, bounds);
-        n.focusable = !matches!(a, Action::Disabled | Action::Dismiss | Action::Focus(_));
+        n.focusable = !matches!(a, Action::Disabled | Action::Focus(_)) && (a != Action::Dismiss || role != Role::Pane);
         n.enabled = a != Action::Disabled;
         self.hits.add(bounds, cursor, self.actions.len());
         self.actions.push((id, a, self.region.unwrap_or(Region::Title)));
@@ -177,6 +177,22 @@ impl App {
                 self.toast = None
             }
         }
+        if let Some(deadline) = self.discovery.filter(|_| !self.waiting_folders.is_empty()) {
+            if info.now >= deadline {
+                self.finish_discovery();
+                ui.wake_in(Duration::ZERO)
+            } else {
+                ui.wake_in(deadline - info.now)
+            }
+        }
+        if self.folders.front().is_some_and(|f| f.deadline <= info.now) {
+            self.folders.retain(|f| f.deadline > info.now);
+            self.error(l.t(L::FolderTimeout));
+            ui.wake_in(Duration::ZERO)
+        }
+        if let Some(folder) = self.folders.front() {
+            ui.wake_in(folder.deadline - info.now)
+        }
         if let Some(next) = self.save_due(info.now, false) {
             ui.wake_in(next)
         }
@@ -199,7 +215,7 @@ impl App {
         } else {
             self.focused.clone().or_else(|| self.current().map(|id| if self.focus == Region::Document { Action::Doc(id) } else { Action::Field(Field::Composer(id)) }))
         };
-        if let Some((id, a, _)) = self.surface.actions.iter().rev().find(|(_, a, _)| Some(a) == desired.as_ref()) {
+        if let Some((id, a, _)) = self.surface.actions.iter().filter(|(_, a, _)| Some(a) == desired.as_ref()).max_by_key(|(id, _, _)| Some(*id) == self.focus_node) {
             self.surface.tree.focus = Some(*id);
             if self.focused.is_some() && !matches!(a, Action::Field(_)) && self.popup.is_none() {
                 if let Some(n) = self.surface.tree.nodes.iter().find(|n| n.id == *id) {
@@ -343,8 +359,16 @@ impl App {
             } else if let Some(pr) = self.projects.iter().find(|pr| pr.id == project) {
                 ui.gfx.dl.chevron((20. * k, r.y + 14. * k), 8. * k, if pr.collapsed { 0. } else { 90. }, 1.3 * k, p.secondary);
                 self.icon(ui, project, Rect::new(32. * k, r.y + 6. * k, 16. * k, 16. * k));
-                ui.label(Rect::new(56. * k, r.y, side.w - 80. * k, h), &pr.name, Style::Control, p.text);
-                if let Some(n) = self.surface.put(r, Action::Expand(project), Role::TreeItem, &pr.name) {
+                let label = self.project_label(pr);
+                let mut name_rect = Rect::new(56. * k, r.y, side.w - 80. * k, h);
+                if let Some(extra) = label.strip_prefix(&pr.name).and_then(|s| s.strip_prefix(" · ")) {
+                    let width = ui.measure(extra, Style::Caption).min(name_rect.w * 0.56);
+                    ui.label(Rect::new(name_rect.right() - width, r.y, width, h), extra, Style::Caption, p.secondary);
+                    name_rect.w -= width + 6. * k
+                }
+                ui.label(name_rect, &pr.name, Style::Control, p.text);
+                if let Some(n) = self.surface.put(r, Action::Expand(project), Role::TreeItem, &label) {
+                    n.help = pr.workspaces.first().map(|w| format!("{label}\n{}", w.root.path));
                     n.expanded = Some(!pr.collapsed)
                 }
             }
@@ -407,10 +431,14 @@ impl App {
             let title = chat.map_or(l.t(L::New).into(), |c| c.title(l));
             let mut x = tab.x + 10. * k;
             if let Some(c) = chat.filter(|c| c.meta.project.0 != 0) {
-                if tab.w >= 115. * k {
+                if tab.w >= 80. * k {
                     self.icon(ui, c.meta.project, Rect::new(x, r.y + 9. * k, 16. * k, 16. * k));
                     x += 22. * k
                 }
+            }
+            if t.pinned {
+                center(ui, Rect::new(x, r.y, 12. * k, h), "◆", Style::Caption, p.secondary);
+                x += 14. * k;
             }
             let close = active || hot;
             let mut end = tab.right() - if close { 27. * k } else { 8. * k };
@@ -432,7 +460,8 @@ impl App {
         let mut x = r.x + (tw * count).min(room);
         if over {
             for (d, label, text) in [(-1, L::Prev, "‹"), (1, L::More, "›")] {
-                self.surface.button(ui, Rect::new(x, r.y, 24. * k, h), Action::ScrollTabs(id, d), l.t(label), text);
+                let available = if d < 0 { offset > 0. } else { offset < (count * tw - room).max(0.) };
+                self.surface.button(ui, Rect::new(x, r.y, 24. * k, h), if available { Action::ScrollTabs(id, d) } else { Action::Disabled }, l.t(label), text);
                 x += 24. * k
             }
         }
@@ -581,6 +610,7 @@ fn mark<B: TextBackend>(ui: &mut Ui<'_, B>, c: &Chat, x: f32, y: f32) -> Option<
 }
 impl App {
     fn body<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, id: SessionId, r: Rect, focused: bool, ime: &mut Option<Rect>) {
+        let folder = self.folder_status(id);
         let Some(c) = self.chats.get_mut(&id) else { return };
         let p = ui.palette;
         let k = ui.scale;
@@ -597,7 +627,7 @@ impl App {
 
         self.surface.region = Some(Region::Composer);
         let new = !c.started;
-        let chip = if c.editor.draft.attachments.is_empty() { 0. } else { 28. * k };
+        let chip = if c.editor.draft.attachments.is_empty() { 0. } else { 42. * k };
         let lines = c.editor.draft.text.split('\n').take(50).map(|s| (s.chars().take(4096).count() as f32 * 7. * k * ui.text_scale / (w - 96. * k).max(1.)).ceil().max(1.)).sum::<f32>();
         let split = w < (if l.0 { 475. } else { 335. }) * k && (new || r.h >= 218. * k);
         let footer = if split { 60. } else { 34. } * k;
@@ -633,22 +663,67 @@ impl App {
             node.value = Some(c.editor.draft.text[..c.editor.draft.text.floor_char_boundary(c.editor.draft.text.len().min(4096))].into())
         }
         let n = c.editor.draft.attachments.len();
-        for (i, a) in c.editor.draft.attachments.iter().enumerate() {
-            let width = ((w - 16. * k) / n as f32).min(160. * k);
-            let r = Rect::new(x + 8. * k + i as f32 * width, top + 5. * k, width - 2. * k, 22. * k);
-            ui.gfx.dl.round_rect(r, p.track, 6. * k);
-            let filename = a.source.path.rsplit(['/', '\\']).next().unwrap_or_default();
-            ui.label(Rect::new(r.x + 5. * k, r.y, r.w - 22. * k, r.h), filename, Style::Caption, p.text);
-            center(ui, Rect::new(r.right() - 18. * k, r.y, 16. * k, r.h), "×", Style::Caption, p.text);
-            self.surface.put(r, Action::Remove(id, i), Role::Button, &format!("{} · {filename}", l.t(L::Remove)));
+        if n > 0 {
+            let capacity = (((w - 16. * k) / (124. * k)) as usize).max(1);
+            let visible = if n > capacity { capacity.saturating_sub(1) } else { n };
+            let width = ((w - 16. * k) / n.min(capacity) as f32).min(200. * k);
+            let chip_rect = |i: usize| Rect::new(x + 8. * k + i as f32 * width, top + 6. * k, (width - 4. * k).max(1.), 34. * k);
+            for (i, a) in c.editor.draft.attachments.iter().take(visible).enumerate() {
+                let r = chip_rect(i);
+                ui.gfx.dl.round_rect(r, if ui.hovered(r) { p.hover } else { p.track }, 6. * k);
+                let name = resources::filename(&a.source.path);
+                let mut left = r.x + 6. * k;
+                if a.image {
+                    let key = if let Some(key) = self.thumbnails.get(&a.source) {
+                        *key
+                    } else {
+                        if self.thumbnails.len() >= 256 {
+                            self.thumbnails.clear()
+                        }
+                        let key = token();
+                        self.thumbnails.insert(a.source.clone(), key);
+                        self.effects.push(resources::decode(key, &a.source, 96));
+                        key
+                    };
+                    if let Some(size) = resources::fit(&self.image_info, key, Rect::new(r.x + 3. * k, r.y + 3. * k, 28. * k, 28. * k)) {
+                        if ui.gfx.image(key, size) {
+                            self.surface.tree.nodes.push(Node::new(key ^ id.0.rotate_left(20) ^ (i as u64) << 40, Some(self.surface.parent), Role::Image, name, size));
+                        } else {
+                            self.thumbnails.remove(&a.source);
+                            ui.wake_in(Duration::ZERO);
+                        }
+                    }
+                    left += 30. * k;
+                }
+                let remove = Rect::new(r.right() - 26. * k, r.y, 26. * k, r.h);
+                ui.label(Rect::new(left, r.y, (remove.x - left).max(1.), r.h), name, Style::Caption, p.text);
+                if let Some(node) = self.surface.put(Rect::new(r.x, r.y, (r.w - remove.w).max(1.), r.h), Action::Inspect(id, i), Role::Button, &format!("{} · {name}", l.t(L::Preview))) {
+                    node.help = Some(a.source.path.to_string());
+                }
+                self.surface.button(ui, remove, Action::Remove(id, i), &format!("{} · {name}", l.t(L::Remove)), "×");
+            }
+            if n > visible {
+                let r = chip_rect(visible);
+                ui.gfx.dl.round_rect(r, p.track, 6. * k);
+                let name = format!("{} · {}", l.t(L::Attachments), n);
+                self.surface.button(ui, r, Action::Open(Panel::Attachments(id)), &name, &name)
+            }
         }
         let bottom = input.bottom() - 37. * k;
-        self.surface.button(ui, Rect::new(x + 7. * k, bottom, 30. * k, 30. * k), Action::Attach(id), l.t(L::Attach), "＋");
+        self.surface.button(ui, Rect::new(x + 7. * k, bottom, 30. * k, 30. * k), if folder.is_some() { Action::Disabled } else { Action::Attach(id) }, l.t(L::Attach), "＋");
         let live = c.live();
-        let filled = !c.editor.draft.text.trim().is_empty() || n > 0;
+        let filled = c.attaching == 0 && (!c.editor.draft.text.trim().is_empty() || n > 0);
         let steer = live.is_some() && c.can_steer() && filled;
         let edit = if spacious { Rect::new(x + 14. * k, top + 12. * k + chip, w - 28. * k, height - 54. * k - chip) } else { Rect::new(x + 42. * k, top + 10. * k + chip, (w - if steer { 126. * k } else { 86. * k }).max(1.), height - 20. * k - chip) };
-        let hint = if ui.measure(l.t(L::Prompt), Style::Prose) > edit.w { l.t(L::ShortPrompt) } else { l.t(L::Prompt) };
+        let hint = if let Some(status) = folder {
+            l.t(status)
+        } else if c.attaching > 0 {
+            l.t(L::Attaching)
+        } else if ui.measure(l.t(L::Prompt), Style::Prose) > edit.w {
+            l.t(L::ShortPrompt)
+        } else {
+            l.t(L::Prompt)
+        };
         if let Some(caret) = c.editor.draw(ui, edit, focus, hint) {
             *ime = Some(caret)
         }
@@ -663,7 +738,19 @@ impl App {
                 (Action::Disabled, L::UnsupportedStop, "■")
             }
         } else {
-            (if (filled || c.meta.root.path.is_empty()) && c.pending.is_none() { Action::Submit(id, None) } else { Action::Disabled }, if c.pending.is_some() { L::Waiting } else { L::Send }, "↑")
+            (
+                if folder.is_none() && (filled || c.meta.root.path.is_empty()) && c.pending.is_none() { Action::Submit(id, None) } else { Action::Disabled },
+                if let Some(status) = folder {
+                    status
+                } else if c.attaching > 0 {
+                    L::Attaching
+                } else if c.pending.is_some() {
+                    L::Waiting
+                } else {
+                    L::Send
+                },
+                "↑",
+            )
         };
         let enabled = a != Action::Disabled;
         ui.gfx.dl.circle(send, if enabled { p.accent } else { p.track });
@@ -691,7 +778,10 @@ impl App {
         let first = if split { 3 } else { values.len() };
         let tiny = w < 220. * k;
         let shown = values.map(|(sel, hint, value, _)| match sel {
-            Selector::Target if compact && !c.meta.root.target.is_local() => "WSL",
+            Selector::Target if compact && !c.meta.root.target.is_local() => match &c.meta.root.target {
+                Target::Wsl(w) => w.distro.as_ref(),
+                _ => value,
+            },
             Selector::Target if tiny && new => l.t(L::LocalShort),
             Selector::Effort if tiny && value == l.t(L::ExtraHigh) => l.t(L::ExtraHighShort),
             Selector::Model if value == l.t(L::DefaultModel) => c.meta.provider.label(),
@@ -777,10 +867,24 @@ impl App {
             y -= 28. * k;
             self.surface.button(ui, Rect::new(x, y, w, 26. * k), Action::Recover(id), l.t(L::Recover), l.t(L::Recover))
         }
-        if let Link::Lost { detail, .. } = &c.status.link {
+        if let Link::Lost { detail, reason: lost, .. } = &c.status.link {
             let reason = l.pick(detail);
-            let mut msg = l.t(L::Disconnected).to_owned();
+            let mut msg = match self.setup.get(&(c.meta.provider, c.meta.root.target.clone())) {
+                Some(ProviderSetup::SignedOut { command, .. }) => format!("{} · {command}.", l.t(L::Login)),
+                Some(ProviderSetup::Foreign { .. }) => l.t(L::Foreign).to_owned(),
+                Some(ProviderSetup::Missing { .. }) => l.t(L::Install).to_owned(),
+                _ => l
+                    .t(match lost {
+                        DisconnectReason::SignedOut => L::Login,
+                        DisconnectReason::ExecutableMissing => L::Install,
+                        _ => L::Disconnected,
+                    })
+                    .to_owned(),
+            };
             if !reason.trim().is_empty() {
+                if !msg.ends_with(['.', '!', '?', '…']) {
+                    msg.push('.')
+                }
                 msg.push(' ');
                 msg.push_str(reason.trim());
                 if !msg.ends_with(['.', '!', '?', '…']) {
@@ -857,6 +961,9 @@ impl App {
                     if let std::borrow::Cow::Owned(chosen) = l.pick(text) {
                         *text = chosen
                     }
+                }
+                if node.focusable && node.enabled && matches!(node.role, Role::Button | Role::ToggleButton | Role::Link | Role::Edit) {
+                    self.surface.actions.push((node.id, Action::DocumentItem(id, node.id), Region::Document));
                 }
                 self.doc_nodes.insert(node.id, id);
             }

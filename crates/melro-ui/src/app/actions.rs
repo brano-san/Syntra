@@ -15,6 +15,17 @@ impl App {
         self.focused = None;
         self.save_layout()
     }
+    pub(super) fn new_in(&mut self, project: ProjectId, workspace: WorkspaceId) {
+        let pane = self.layout.focused();
+        let old = self.active();
+        let index = self.layout.pane(pane).map_or(0, |p| p.tabs.len());
+        if self.layout.open_tab(pane, index).is_ok() {
+            self.changed_layout(old);
+            if let Some(id) = self.current() {
+                self.choose(id, Choice::Workspace(project, workspace))
+            }
+        }
+    }
     fn history_move(&mut self, back: bool) {
         let old = self.active();
         while let Some(t) = if back { self.past.pop_back() } else { self.future.pop() } {
@@ -79,6 +90,10 @@ impl App {
             Choice::Permission(v) => settings.permissions = v,
         }
         if binding != c.meta {
+            if c.attaching > 0 {
+                self.error(self.lang().t(L::Attaching));
+                return;
+            }
             if c.started {
                 self.error(self.lang().t(L::Locked));
                 return;
@@ -95,12 +110,13 @@ impl App {
                 binding.id = new;
                 binding.created_ms = now_ms();
                 binding.active_ms = binding.created_ms;
-                let mut draft = std::mem::take(&mut c.editor.draft);
-                draft.revision += 1;
-                c.editor = Editor::from_draft(Draft { revision: draft.revision, ..Draft::default() });
+                let mut editor = std::mem::take(&mut c.editor);
+                editor.changed();
+                c.editor = Editor::from_draft(Draft { revision: editor.draft.revision, ..Draft::default() });
                 self.effects.push(Effect::SaveDraft { session: id, draft: c.editor.draft.clone() });
-                let mut next = Chat::stored(StoredSession { meta: binding, revision: 0, blocks: 0, workers: Workers::default(), draft, view: ViewState::default() });
+                let mut next = Chat::stored(StoredSession { meta: binding, revision: 0, blocks: 0, workers: Workers::default(), draft: Draft::default(), view: ViewState::default() });
                 next.persisted = false;
+                next.editor = editor;
                 next.editor.due = Some(Instant::now());
                 self.chats.insert(new, next);
                 let _ = self.layout.set_session(tab, None);
@@ -118,6 +134,14 @@ impl App {
     }
     fn submit(&mut self, id: SessionId, steer: Option<(ConnectionId, NativeId)>) {
         let Some(c) = self.chats.get(&id) else { return };
+        if c.attaching > 0 {
+            self.error(self.lang().t(L::Attaching));
+            return;
+        }
+        if let Some(status) = self.folder_status(id) {
+            self.error(self.lang().t(status));
+            return;
+        }
         if c.pending.is_some() || c.status.turn.is_some() != steer.is_some() || steer.is_some() && (!c.can_steer() || steer != c.live()) {
             return;
         }
@@ -131,6 +155,10 @@ impl App {
         }
         if !self.settings.enabled(c.meta.provider) {
             self.error(self.lang().t(L::Disabled));
+            return;
+        }
+        if c.live().is_none() && !matches!(c.status.link, Link::Ready) && matches!(self.setup.get(&(c.meta.provider, c.meta.root.target.clone())), Some(ProviderSetup::SignedOut { .. } | ProviderSetup::Missing { .. } | ProviderSetup::Foreign { .. })) {
+            self.show(Panel::Setup(id), Rect::default());
             return;
         }
         if !self.persist(id) {
@@ -289,7 +317,11 @@ impl App {
         use Action as A;
         let old = self.active();
         let l = self.lang();
-        if matches!(a, A::StopGroup(..) | A::Delete(_) | A::DeleteProject(_) | A::Resource(..)) && !self.popup.as_ref().is_some_and(|p| p.entries.iter().any(|i| i.action == a)) {
+        if matches!(a, A::StopGroup(..) | A::Delete(_) | A::DeleteProject(_) | A::Resource(..) | A::CopyLocation | A::Visit) && !self.popup.as_ref().is_some_and(|p| p.entries.iter().any(|i| i.action == a)) {
+            return;
+        }
+        if matches!(a, A::Resource(..) | A::Visit | A::CopyLocation) {
+            self.resource_action(a, cx);
             return;
         }
         let anchor = match (&a, self.popup.as_ref()) {
@@ -314,6 +346,7 @@ impl App {
                 }
                 self.changed_layout(old)
             }
+            A::NewIn(project, workspace) => self.new_in(project, workspace),
             A::Split(side) => {
                 let _ = self.layout.split_with_new(self.layout.focused(), side);
                 self.changed_layout(old)
@@ -347,6 +380,7 @@ impl App {
             A::Open(p) => self.show(p, anchor),
             A::Archive => {
                 self.archive = !self.archive;
+                self.side_scroll = 0.;
                 self.sidebar_dirty = true
             }
             A::Expand(p) => self.project_edit(p, |p| p.collapsed = !p.collapsed),
@@ -373,14 +407,32 @@ impl App {
                     let _ = self.layout.close_tab(tab);
                 }
                 self.chats.remove(&session);
+                let state = melro_core::layout::LayoutState {
+                    root: Some(self.layout.root().clone()),
+                    focused: Some(self.layout.focused()),
+                    history: self.layout.focus_history().to_vec(),
+                    closed: self.layout.closed().iter().filter(|e| e.tab.session != Some(session)).copied().collect(),
+                    ..Default::default()
+                };
+                if let Ok(layout) = Layout::try_from(state) {
+                    self.layout = layout
+                }
                 self.effects.push(Effect::DeleteSession { session });
                 self.sidebar_dirty = true;
                 self.changed_layout(old)
             }
             A::DeleteProject(project) => {
-                self.effects.push(Effect::DeleteProject { project });
-                self.projects.retain(|p| p.id != project);
-                self.sidebar_dirty = true
+                self.save_due(Instant::now(), true);
+                for chat in self.chats.values_mut().filter(|c| !c.persisted && c.meta.project == project) {
+                    chat.meta.project = ProjectId(0);
+                    chat.meta.workspace = WorkspaceId(0);
+                    chat.meta.root = TargetPath { target: Target::Local, path: "".into() };
+                }
+                if self.chats.values().any(|c| c.meta.project == project) {
+                    self.project_edit(project, |p| p.archived = true);
+                } else {
+                    self.effects.push(Effect::DeleteProject { project });
+                }
             }
             A::Save => {
                 if let Some(p) = self.popup.take() {
@@ -446,7 +498,14 @@ impl App {
                     s.view.jump_to_latest()
                 }
             }
-            A::Resource(target, path, line) => self.effects.push(Effect::OpenResource { target, path, line, action: OpenAction::Open }),
+            A::Resource(_) | A::Visit | A::CopyLocation => {}
+            A::Inspect(id, index) => self.inspect_attachment(id, index),
+            A::DocumentItem(id, node) => {
+                self.focus_field(Field::Composer(id));
+                self.focus = Region::Document;
+                self.focused = Some(A::Doc(id));
+                self.doc_event(id, &Event::A11yInvoke(node), cx);
+            }
             A::Doc(_) => self.focus = Region::Document,
             A::Dismiss | A::Disabled | A::Window(_) | A::Divider(..) | A::Resize => {}
         }

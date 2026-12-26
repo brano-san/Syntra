@@ -16,6 +16,9 @@ impl App {
         let mut popup = Popup { kind, anchor, field: token(), editor, entries: vec![], selected: 0, scroll: 0., reveal: true, workers_changed: false };
         popup.entries = self.entries(&popup);
         popup.selected = popup.entries.iter().position(|v| matches!(v.action, A::Stream(..)) || v.checked == Some(true) && v.action != A::Disabled).or_else(|| popup.entries.iter().position(|v| v.action != A::Disabled)).unwrap_or_default();
+        if popup.kind == Panel::Shortcuts {
+            popup.selected = 0;
+        }
         self.popup = Some(popup);
     }
     pub(super) fn refresh_choices(&mut self) {
@@ -44,18 +47,96 @@ impl App {
         }
         items
     }
+    pub(super) fn project_label(&self, project: &Project) -> String {
+        let Some(w) = project.workspaces.first() else { return project.name.clone() };
+        let mut same = self.projects.iter().filter(|p| p.id != project.id && p.name == project.name).peekable();
+        if same.peek().is_none() {
+            return project.name.clone();
+        }
+        let mut suffix = self.lang().target(&w.root.target);
+        if same.any(|p| p.workspaces.first().is_some_and(|other| other.root.target == w.root.target)) {
+            let parent = w.root.path.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).nth(1).unwrap_or_default();
+            suffix = format!("{suffix} · {parent} #{}", project.order);
+        }
+        format!("{} · {suffix}", project.name)
+    }
     fn build_entries(&self, p: &Popup) -> Vec<Item> {
         let l = self.lang();
         let t = |k| l.t(k);
         let row = |k, a| Item::new(t(k), a);
         let mut rows = vec![];
         match p.kind.clone() {
+            Panel::Shortcuts => {
+                for (name, keys) in [
+                    (L::Shortcuts, "F1"),
+                    (L::New, "Ctrl+T"),
+                    (L::CloseTab, "Ctrl+W"),
+                    (L::Reopen, "Ctrl+Shift+T"),
+                    (L::CycleTabs, "Ctrl+Tab / Ctrl+Shift+Tab"),
+                    (L::JumpTab, "Ctrl+1…9"),
+                    (L::Reorder, "Ctrl+Shift+PgUp / PgDn"),
+                    (L::SplitRight, "Ctrl+D / Ctrl+\\"),
+                    (L::SplitDown, "Ctrl+Shift+D / Ctrl+Shift+\\"),
+                    (L::FocusPane, "Ctrl+Alt+← ↑ → ↓"),
+                    (L::MoveTab, "Ctrl+Shift+← ↑ → ↓"),
+                    (L::Back, "Alt+←"),
+                    (L::Forward, "Alt+→"),
+                    (L::Sidebar, "Ctrl+B"),
+                    (L::Search, "Ctrl+K"),
+                    (L::Find, "Ctrl+F"),
+                    (L::ChatActions, "Ctrl+Shift+K"),
+                    (L::ProjectActions, "Ctrl+Shift+P"),
+                    (L::Context, "Shift+F10"),
+                    (L::Regions, "F6 / Shift+F6"),
+                    (L::Controls, "Tab / Shift+Tab"),
+                    (L::ResizeKeys, "← ↑ → ↓"),
+                    (L::FocusComposer, "Ctrl+L"),
+                    (L::Latest, "Ctrl+End"),
+                    (L::Attach, "Ctrl+O"),
+                    (L::Send, if self.settings.enter_sends { "Enter" } else { "Shift+Enter" }),
+                    (L::NewLine, if self.settings.enter_sends { "Shift+Enter" } else { "Enter" }),
+                    (L::Steer, "Ctrl+Enter"),
+                    (L::Stop, "Esc"),
+                    (L::Undo, "Ctrl+Z"),
+                    (L::Redo, "Ctrl+Y / Ctrl+Shift+Z"),
+                    (L::Copy, "Ctrl+C"),
+                    (L::Cut, "Ctrl+X"),
+                    (L::Paste, "Ctrl+V"),
+                    (L::All, "Ctrl+A"),
+                ] {
+                    rows.push(row(name, A::Disabled).value(keys))
+                }
+                rows.push(row(L::Close, A::Dismiss));
+            }
+            Panel::Setup(id) => {
+                if let Some(chat) = self.chats.get(&id) {
+                    let provider = chat.meta.provider;
+                    let target = &chat.meta.root.target;
+                    rows.push(Item::new(format!("{} · {}", provider.label(), l.target(target)), A::Disabled).decor(Decor::Heading));
+                    match self.setup.get(&(provider, target.clone())) {
+                        Some(ProviderSetup::SignedOut { command, .. }) => {
+                            rows.push(row(L::Login, A::Disabled));
+                            if !command.is_empty() {
+                                rows.push(Item::new(command, A::CopyCommand(command.clone())).value(t(L::Copy)).decor(Decor::Command))
+                            }
+                        }
+                        Some(ProviderSetup::Missing { .. }) => rows.push(row(L::Install, A::Disabled)),
+                        Some(ProviderSetup::Foreign { .. }) => rows.push(row(L::Foreign, A::Disabled)),
+                        Some(ProviderSetup::Ready { .. }) => rows.push(row(L::Ready, A::Dismiss)),
+                        Some(ProviderSetup::Failed { reason }) => rows.push(Item::new(reason, A::Disabled)),
+                        _ => rows.push(row(L::Checking, A::Disabled)),
+                    }
+                    rows.push(row(L::Setup, A::Check(target.clone())));
+                    rows.push(row(L::Settings, A::Open(Panel::Settings)));
+                }
+            }
             Panel::Palette => {
                 let query = p.editor.draft.text.trim().to_lowercase();
                 rows.extend(
                     [
                         row(L::New, A::New(self.layout.focused())),
                         row(L::Settings, A::Open(Panel::Settings)),
+                        row(L::Shortcuts, A::Open(Panel::Shortcuts)).value("F1"),
                         row(L::Add, A::Add(None)),
                         row(L::Sidebar, A::Sidebar),
                         row(L::SplitRight, A::Split(Side::Right)),
@@ -65,6 +146,11 @@ impl App {
                     .into_iter()
                     .filter(|v| (v.action != A::Reopen || !self.layout.closed().is_empty()) && v.name.to_lowercase().contains(&query)),
                 );
+                for project in self.projects.iter().filter(|p| !p.archived && !query.is_empty() && p.name.to_lowercase().contains(&query)).take(40) {
+                    for w in project.workspaces.iter().take(8) {
+                        rows.push(Item::new(format!("{} · {}", t(L::New), project.name), A::NewIn(project.id, w.id)).value(&l.target(&w.root.target)).help(w.root.path.as_ref()))
+                    }
+                }
                 let mut recent = std::collections::BinaryHeap::new();
                 for c in self.chats.values().filter(|c| c.persisted && (query.is_empty() || c.title(l).to_lowercase().contains(&query))) {
                     recent.push((c.meta.archived, !c.meta.pinned, std::cmp::Reverse(c.meta.active_ms), c.meta.id));
@@ -74,7 +160,7 @@ impl App {
                 }
                 for (_, _, _, id) in recent.into_sorted_vec() {
                     let c = &self.chats[&id];
-                    rows.push(Item::new(c.title(l), A::Reveal(c.meta.id, None)).help(l.target(&c.meta.root.target)))
+                    rows.push(Item::new(c.title(l), A::Reveal(c.meta.id, None)).value(&l.target(&c.meta.root.target)).help(c.meta.root.path.as_ref()))
                 }
                 for hit in &self.history {
                     if hit.excerpt.contains('\u{1e}') && !l.pick(&hit.excerpt).to_lowercase().contains(&query) {
@@ -90,9 +176,26 @@ impl App {
                     rows.push(Item::new(format!("#{}   {}", b.0 + 1, p.editor.draft.text), A::Reveal(id, Some(*b))))
                 }
             }
-            Panel::Rename(_) | Panel::RenameProject(_) => rows.push(row(L::Save, A::Save)),
-            Panel::Delete(id) => rows.push(row(L::ConfirmDelete, A::Delete(id))),
-            Panel::DeleteProject(id) => rows.push(row(L::ConfirmDelete, A::DeleteProject(id))),
+            Panel::Rename(_) | Panel::RenameProject(_) => rows.push(row(L::Save, if p.editor.draft.text.trim().is_empty() { A::Disabled } else { A::Save })),
+            Panel::Delete(id) => {
+                if let Some(c) = self.chats.get(&id) {
+                    rows.push(Item::new(c.title(l), A::Disabled).decor(Decor::Heading));
+                    rows.push(row(L::DeleteChatWarning, A::Disabled));
+                    rows.push(row(L::KeepFiles, A::Disabled));
+                    rows.push(row(L::Cancel, A::Dismiss));
+                    rows.push(row(L::ConfirmDelete, A::Delete(id)));
+                }
+            }
+            Panel::DeleteProject(id) => {
+                if let Some(pr) = self.projects.iter().find(|p| p.id == id) {
+                    rows.push(Item::new(self.project_label(pr), A::Disabled).decor(Decor::Heading));
+                    rows.push(row(L::RemoveWarning, A::Disabled));
+                    rows.push(row(L::KeepHistory, A::Disabled));
+                    rows.push(row(L::KeepFiles, A::Disabled));
+                    rows.push(row(L::Cancel, A::Dismiss));
+                    rows.push(row(L::ConfirmDelete, A::DeleteProject(id)));
+                }
+            }
             Panel::Chat(id) => {
                 if let Some(c) = self.chats.get(&id) {
                     rows.extend([
@@ -105,19 +208,27 @@ impl App {
             }
             Panel::Project(id) => {
                 if let Some(pr) = self.projects.iter().find(|pr| pr.id == id) {
+                    if !pr.archived {
+                        for w in &pr.workspaces {
+                            rows.push(row(L::New, A::NewIn(id, w.id)).value(&l.target(&w.root.target)).help(w.root.path.as_ref()))
+                        }
+                    }
                     rows.extend([
                         row(L::Rename, A::Open(Panel::RenameProject(id))),
                         row(L::AddFolder, A::Add(Some(id))),
                         row(L::ChangeIcon, A::Icon(id, false)),
-                        row(L::ResetIcon, A::Icon(id, true)),
-                        row(if pr.archived { L::Unarchive } else { L::ToArchive }, A::ArchiveProject(id, !pr.archived)),
-                        row(L::Delete, A::Open(Panel::DeleteProject(id))),
-                    ])
+                        row(L::ResetIcon, if pr.has_icon || self.icons.contains_key(&id) { A::Icon(id, true) } else { A::Disabled }),
+                        row(if pr.archived { L::Unarchive } else { L::ArchiveProject }, A::ArchiveProject(id, !pr.archived)),
+                    ]);
+                    if !pr.archived {
+                        rows.push(row(L::Delete, A::Open(Panel::DeleteProject(id))))
+                    }
                 }
             }
             Panel::Edit(f) => {
                 for (k, key) in [(L::Undo, 'z'), (L::Redo, 'y'), (L::Cut, 'x'), (L::Copy, 'c'), (L::Paste, 'v'), (L::All, 'a')] {
-                    rows.push(row(k, A::Edit(f, Key::Char(key))))
+                    let enabled = matches!(f,Field::Composer(id) if self.chats.get(&id).is_some_and(|c|c.editor.can_edit(key)));
+                    rows.push(row(k, if enabled { A::Edit(f, Key::Char(key)) } else { A::Disabled }))
                 }
             }
             Panel::Settings => return self.preferences(),
@@ -133,9 +244,16 @@ impl App {
                     }
                 }
             }
-            Panel::Link(target, path, line) => {
-                rows.push(row(L::Outside, A::Disabled));
-                rows.push(Item::new(format!("{} · {path}", t(L::Open)), A::Resource(target, path, line)))
+            Panel::Link(target, link) => return self.resource_entries(&target, &link),
+            Panel::Preview(..) => rows.push(row(L::Close, A::Dismiss)),
+            Panel::Attachments(id) => {
+                if let Some(chat) = self.chats.get(&id) {
+                    for (i, a) in chat.editor.draft.attachments.iter().enumerate() {
+                        let name = resources::filename(&a.source.path);
+                        rows.push(Item::new(name, A::Inspect(id, i)).help(a.source.path.as_ref()));
+                        rows.push(Item::new(format!("{} · {name}", t(L::Remove)), A::Remove(id, i)));
+                    }
+                }
             }
             Panel::Select(id, selector) => {
                 if let Some(c) = self.chats.get(&id) {
@@ -148,7 +266,10 @@ impl App {
                             }
                             for project in self.projects.iter().filter(|pr| !pr.archived && (selector == Selector::Project || pr.id == m.project)) {
                                 for w in &project.workspaces {
-                                    let title = format!("{} · {}", project.name, l.target(&w.root.target));
+                                    let mut title = format!("{} · {}", project.name, l.target(&w.root.target));
+                                    if self.projects.iter().filter(|pr| pr.name == project.name).flat_map(|pr| &pr.workspaces).filter(|other| other.root.target == w.root.target).nth(1).is_some() {
+                                        title.push_str(&format!(" · #{} · {}", project.order, w.root.path));
+                                    }
                                     rows.push(pick(title, Choice::Workspace(project.id, w.id)).help(w.root.path.as_ref()))
                                 }
                             }
@@ -224,6 +345,7 @@ impl App {
             ),
             setting(L::Motion, switch(v.reduce_motion), Setting::Motion),
             setting(L::TextSize, &format!("{:.0}%", v.text_scale * 100.), Setting::Size(1)),
+            Item::new(t(L::Shortcuts), A::Open(Panel::Shortcuts)).value("F1"),
             heading(L::Messages),
             setting(L::Enter, if v.enter_sends { "Enter" } else { "Shift + Enter" }, Setting::Enter),
             heading(L::Providers),
@@ -354,6 +476,11 @@ impl App {
         let l = self.lang();
         let p = ui.palette;
         let k = ui.scale;
+        if let Panel::Preview(key, ref source, line) = pop.kind {
+            self.draw_preview(ui, key, source, line, &mut pop.scroll, &mut pop.reveal);
+            self.popup = Some(pop);
+            return;
+        }
         if pop.workers_changed {
             let previous = pop.entries.get(pop.selected).map(|i| &i.action);
             let next = self.entries(&pop);
@@ -366,6 +493,8 @@ impl App {
         }
         let editable = pop.editable();
         let (title, width, center) = match pop.kind {
+            Panel::Setup(_) => (L::Setup, 540., true),
+            Panel::Shortcuts => (L::Shortcuts, 620., true),
             Panel::Palette => (L::Search, 580., true),
             Panel::Find(_) => (L::Find, 500., true),
             Panel::Settings => (L::Settings, 620., true),
@@ -374,8 +503,10 @@ impl App {
             Panel::Confirm(..) => (L::ConfirmStop, 340., false),
             Panel::Approval(..) => (L::Review, 480., false),
             Panel::Rename(_) | Panel::RenameProject(_) => (L::Rename, 440., true),
-            Panel::Delete(_) | Panel::DeleteProject(_) => (L::Delete, 320., true),
-            Panel::Link(..) => (L::Open, 470., true),
+            Panel::Delete(_) => (L::Delete, 550., true),
+            Panel::DeleteProject(_) => (L::RemoveProject, 550., true),
+            Panel::Link(..) => (L::Open, 550., true),
+            Panel::Attachments(..) => (L::Attachments, 470., true),
             Panel::Select(..) => (L::Settings, 320., false),
             _ => (L::Settings, 240., false),
         };
@@ -470,7 +601,14 @@ impl App {
             if enabled && (i == pop.selected || ui.hovered(rr)) {
                 ui.gfx.dl.round_rect(rr, if ui.hovered(rr) { p.pressed } else { p.hover }, 6. * k)
             }
-            let indent = (12. + item.indent as f32 * 14.) * k;
+            let mut indent = (12. + item.indent as f32 * 14.) * k;
+            if let A::Pick(_, Choice::Workspace(project, _)) | A::NewIn(project, _) = &item.action {
+                if let Some(key) = self.icons.get(project) {
+                    if ui.gfx.image(*key, Rect::new(rr.x + indent, rr.y + 7. * k, 16. * k, 16. * k)) {
+                        indent += 22. * k
+                    }
+                }
+            }
             let color = if !enabled {
                 p.secondary
             } else if matches!(item.action, A::Delete(_) | A::DeleteProject(_) | A::StopGroup(..)) {

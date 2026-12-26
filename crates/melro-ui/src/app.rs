@@ -34,6 +34,7 @@ mod menus;
 mod quota;
 mod models;
 mod rows;
+mod resources;
 #[cfg(test)]
 mod tests;
 
@@ -101,6 +102,8 @@ enum Choice {
 #[derive(Clone, Debug, PartialEq)]
 enum Panel {
     Palette,
+    Shortcuts,
+    Setup(SessionId),
     Find(SessionId),
     Settings,
     Chat(SessionId),
@@ -114,7 +117,9 @@ enum Panel {
     Quota,
     Edit(Field),
     Confirm(SessionId, ConnectionId, WorkerKind, Vec<WorkerRun>),
-    Link(Target, String, Option<u32>),
+    Link(Target, ResolvedLink),
+    Attachments(SessionId),
+    Preview(u64, TargetPath, Option<u32>),
     Approval(SessionId, ApprovalId),
 }
 #[derive(Clone, Debug, PartialEq)]
@@ -123,6 +128,7 @@ enum Action {
     Sidebar,
     Back(bool),
     New(PaneId),
+    NewIn(ProjectId, WorkspaceId),
     Reopen,
     Split(Side),
     Tab(TabId),
@@ -164,9 +170,13 @@ enum Action {
     Stream(SessionId, Option<NativeId>),
     StopGroup(SessionId, ConnectionId, WorkerKind, Vec<WorkerRun>),
     Doc(SessionId),
+    DocumentItem(SessionId, u64),
     Latest(SessionId),
     Answer(SessionId, ApprovalId, String),
-    Resource(Target, String, Option<u32>),
+    Resource(OpenAction),
+    Visit,
+    CopyLocation,
+    Inspect(SessionId, usize),
 }
 #[derive(Clone, Default)]
 enum Decor {
@@ -310,6 +320,8 @@ struct Chat {
     interrupt: Option<(ConnectionId, NativeId)>,
     pending: Option<Submission>,
     recovery: bool,
+    attaching: usize,
+    queued: Option<(NativeId, u64)>,
 }
 impl Chat {
     fn current(&self) -> Option<&Stream> {
@@ -334,6 +346,12 @@ impl Chat {
     fn unread(&self) -> bool {
         self.blocks > self.saved.read_until.map_or(0, |b| b.0.saturating_add(1))
     }
+}
+struct PendingFolder {
+    project: Option<ProjectId>,
+    session: Option<SessionId>,
+    root: TargetPath,
+    deadline: Instant,
 }
 pub struct App {
     russian_system: bool,
@@ -363,6 +381,8 @@ pub struct App {
     image_info: Vec<doc::ImageInfo>,
     images: Vec<(u64, DecodedImage)>,
     links: HashMap<u64, Target>,
+    thumbnails: HashMap<TargetPath, u64>,
+    preview_text: Option<(u64, Arc<str>, bool)>,
     copy: Option<u64>,
     clipboard: Option<Arc<str>>,
     history: Vec<HistoryHit>,
@@ -372,6 +392,7 @@ pub struct App {
     surface: Surface,
     focus: Region,
     focused: Option<Action>,
+    focus_node: Option<u64>,
     popup: Option<Popup>,
     pointer: Option<(f32, f32)>,
     capture: Option<Capture>,
@@ -385,7 +406,9 @@ pub struct App {
     archive: bool,
     drop: Option<SessionId>,
     requests: HashMap<u64, Request>,
-    folders: VecDeque<(Option<ProjectId>, Option<SessionId>)>,
+    discovery: Option<Instant>,
+    waiting_folders: Vec<(Option<ProjectId>, Option<SessionId>, String)>,
+    folders: VecDeque<PendingFolder>,
     toast: Option<(String, Instant)>,
     held: Option<String>,
     effects: Vec<Effect>,
@@ -426,6 +449,8 @@ impl App {
             image_info: vec![],
             images: vec![],
             links: HashMap::new(),
+            thumbnails: HashMap::new(),
+            preview_text: None,
             copy: None,
             clipboard: None,
             history: vec![],
@@ -435,6 +460,7 @@ impl App {
             surface: Surface::default(),
             focus: Region::Composer,
             focused: None,
+            focus_node: None,
             popup: None,
             pointer: None,
             capture: None,
@@ -448,6 +474,8 @@ impl App {
             archive: false,
             drop: None,
             requests: HashMap::new(),
+            discovery: cfg!(windows).then(|| Instant::now() + Duration::from_secs(30)),
+            waiting_folders: vec![],
             folders: VecDeque::new(),
             toast: None,
             held: None,

@@ -30,7 +30,23 @@ enum Key {
     Find(SessionId),
     Icon(ProjectId),
     Image(u64),
+    Attach(SessionId),
+    Preview(u64),
     Other,
+}
+impl Key {
+    fn of(effect: &Effect) -> Self {
+        match effect {
+            Effect::CopyRange { .. } => Key::Copy,
+            Effect::SearchHistory { .. } => Key::History,
+            Effect::FindInSession { session, .. } => Key::Find(*session),
+            Effect::DecodeImage { key, .. } => Key::Image(*key),
+            Effect::SetProjectIcon { project, .. } => Key::Icon(*project),
+            Effect::AttachFiles { session, .. } | Effect::StorePastedImage { session, .. } => Self::Attach(*session),
+            Effect::OpenResource { action: OpenAction::Preview(key), .. } => Self::Preview(*key),
+            _ => Self::Other,
+        }
+    }
 }
 
 struct Job {
@@ -111,15 +127,8 @@ impl Pool {
     }
 
     fn queue(&mut self, effect: Effect, root: Option<TargetPath>, targets: &[Target]) -> Result<()> {
-        let key = match &effect {
-            Effect::CopyRange { .. } => Key::Copy,
-            Effect::SearchHistory { .. } => Key::History,
-            Effect::FindInSession { session, .. } => Key::Find(*session),
-            Effect::DecodeImage { key, .. } => Key::Image(*key),
-            Effect::SetProjectIcon { project, .. } => Key::Icon(*project),
-            _ => Key::Other,
-        };
-        if key != Key::Other {
+        let key = Key::of(&effect);
+        if !matches!(key, Key::Other | Key::Attach(_)) {
             self.cancel(key);
         }
         let bytes = match &effect {
@@ -141,12 +150,22 @@ impl Pool {
 }
 
 impl Engine {
+    fn work_failed(&mut self, key: Key, error: Error) {
+        match key {
+            Key::Attach(session) => self.emit(Update::Attached { session, attachments: Vec::new() }),
+            Key::Preview(key) => self.emit(Update::Preview { key, text: "".into(), truncated: false }),
+            Key::Image(key) => self.emit(Update::Image { key, image: Err(error.to_string()) }),
+            _ => {}
+        }
+        self.failure(None, error);
+    }
     pub(super) fn job(&mut self, effect: Effect) {
+        let key = Key::of(&effect);
         if self.closing.is_some() {
             return;
         }
         if matches!(&effect,Effect::AttachFiles{paths,..} if paths.len()>64) {
-            self.failure(None, Error::TooLarge);
+            self.work_failed(key, Error::TooLarge);
             return;
         }
         let root = match &effect {
@@ -170,7 +189,7 @@ impl Engine {
                 _ => 0,
             };
             if self.pool.deferred.len() >= 64 || self.pool.deferred.iter().map(|(_, _, bytes)| bytes).sum::<usize>().saturating_add(size) > LIMIT {
-                self.failure(None, Error::Busy);
+                self.work_failed(key, Error::Busy);
                 return;
             }
             self.pool.deferred.push_back((target.clone(), effect, size));
@@ -178,7 +197,7 @@ impl Engine {
             return;
         }
         if let Err(e) = self.pool.queue(effect, root, &self.targets) {
-            self.failure(None, e);
+            self.work_failed(key, e);
         }
     }
 
@@ -194,13 +213,13 @@ impl Engine {
             } else if ready {
                 self.job(effect);
             } else {
-                self.failure(None, Error::Closed);
+                self.work_failed(Key::of(&effect), Error::Closed);
             }
         }
     }
 
     pub(super) fn completed(&mut self, job: Completed) {
-        let Some((_, cancel, _)) = self.pool.pending.remove(&job.id) else { return };
+        let Some((key, cancel, _)) = self.pool.pending.remove(&job.id) else { return };
         if cancel.check().is_err() {
             return;
         }
@@ -217,46 +236,13 @@ impl Engine {
                 }
             }
             Err(Error::Cancelled) => {}
-            Err(e) => self.failure(None, e),
+            Err(e) => self.work_failed(key, e),
         }
     }
 }
 
 pub(super) fn picked(targets: &[Target], target: Target, path: &str) -> Result<TargetPath> {
-    let slash = path.replace('\\', "/");
-    let unc = if slash.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("//?/UNC/")) { slash.get(8..) } else { slash.strip_prefix("//") };
-    if let Some(unc) = unc {
-        let mut parts = unc.split('/');
-        let server = parts.next().unwrap_or_default();
-        if server.eq_ignore_ascii_case("wsl.localhost") || server.eq_ignore_ascii_case("wsl$") {
-            let name = parts.next().ok_or(Error::InvalidData)?;
-            let mut matching = targets.iter().filter(|t| matches!(t,Target::Wsl(w) if w.distro.eq_ignore_ascii_case(name)));
-            let first = matching.next().ok_or(Error::InvalidData)?;
-            let found = if matches!(&target,Target::Wsl(w) if w.distro.eq_ignore_ascii_case(name)) && targets.contains(&target) {
-                target
-            } else if matching.next().is_none() {
-                first.clone()
-            } else {
-                return Err(Error::InvalidData);
-            };
-            let mut path = String::new();
-            for entry in parts.filter(|s| !s.is_empty() && *s != ".") {
-                if entry == ".." {
-                    return Err(Error::InvalidData);
-                }
-                path.push('/');
-                path.push_str(entry);
-            }
-            if path.is_empty() {
-                path.push('/');
-            }
-            return Ok(TargetPath { target: found, path: path.into() });
-        }
-    }
-    if unc.is_some() || !target.is_local() && !path.starts_with('/') {
-        return Err(Error::InvalidData);
-    }
-    Ok(TargetPath { target, path: path.into() })
+    melro_ui::effect::picked_path(targets, target, path).map_err(|_| Error::InvalidData)
 }
 
 fn stat(port: &dyn WorkPort, target: &Target, path: String, base: Option<String>, cancel: &Cancellation) -> Result<melro_host::proto::FileStat> {
@@ -321,10 +307,45 @@ fn suffix(path: &str) -> (&str, Option<u32>) {
     (path, None)
 }
 
+fn file_uri(target: &Target, link: &str) -> Option<String> {
+    let tail = link.get(5..)?;
+    let path = if let Some(rest) = tail.strip_prefix("//") {
+        let (host, path) = rest.split_once('/')?;
+        if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
+            return None;
+        }
+        format!("/{path}")
+    } else {
+        tail.to_owned()
+    };
+    if !path.starts_with('/') || path.contains(['?', '#']) {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(path.len());
+    let mut input = path.bytes();
+    while let Some(b) = input.next() {
+        if b == b'%' {
+            let hi = char::from(input.next()?).to_digit(16)?;
+            let lo = char::from(input.next()?).to_digit(16)?;
+            bytes.push((16 * hi + lo) as u8);
+        } else {
+            bytes.push(b)
+        }
+    }
+    let mut path = String::from_utf8(bytes).ok()?;
+    if cfg!(windows) && target.is_local() {
+        if path.as_bytes().get(2) != Some(&b':') {
+            return None;
+        }
+        path.remove(0);
+    }
+    Some(path)
+}
 fn resolve(port: &dyn WorkPort, target: &Target, base: String, link: String, cancel: &Cancellation) -> Result<ResolvedLink> {
     if url(&link) {
         return Ok(ResolvedLink::Url(link));
     }
+    let link = if link.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("file:")) { file_uri(target, &link).ok_or(Error::InvalidData)? } else { link };
     let (path, last) = suffix(&link);
     let (path, first) = suffix(path);
     let (line, column) = if first.is_some() { (first, last) } else { (last, None) };
@@ -423,6 +444,13 @@ impl Job {
                     return Err(Error::InvalidData);
                 }
                 let source = TargetPath { target, path: info.path.into() };
+                if let OpenAction::Preview(key) = action {
+                    let Reply::Bytes { bytes, total } = port.request(&source.target, Request::Read { path: source.path.to_string(), offset: 0, limit: 16384 }, c)? else { return Err(Error::InvalidData) };
+                    let truncated = total > bytes.0.len() as u64;
+                    let text = String::from_utf8_lossy(&bytes.0);
+                    let text = if text.contains('\0') { "" } else { text.as_ref() };
+                    return Ok(Update::Preview { key, text: text.into(), truncated }.into());
+                }
                 let image = if action == OpenAction::CopyImage { Some(image::decode(&read(port, &source, LIMIT, c)?, u32::MAX)?) } else { None };
                 c.check()?;
                 port.resource(source, action, line, image, c)?;
