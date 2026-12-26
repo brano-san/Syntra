@@ -1,5 +1,7 @@
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+pub mod icons;
+use melro_gfx::render::Rect;
 use melro::shell::Shell;
 use melro_gfx::a11y::{Node, Role, Tree};
 use melro_gfx::input::{ClipboardContent, CursorIcon, Event, Key, Mods, MouseButton};
@@ -30,13 +32,16 @@ pub struct Desk {
     pub urls: Vec<String>,
     pub spoken: Vec<String>,
     pub hidden: bool,
+    pub captured: bool,
     pub quit: bool,
 }
 
 impl WindowCx for Desk {
     fn request_frame(&mut self) {}
     fn set_cursor(&mut self, _: CursorIcon) {}
-    fn capture_pointer(&mut self, _: bool) {}
+    fn capture_pointer(&mut self, captured: bool) {
+        self.captured = captured;
+    }
     fn set_title(&mut self, _: &str) {}
     fn hide(&mut self) {
         self.hidden = true;
@@ -92,7 +97,7 @@ pub struct Stage {
     size: (u32, u32),
 }
 
-pub const PATIENCE: Duration = Duration::from_secs(20);
+pub const PATIENCE: Duration = Duration::from_secs(10);
 
 impl Stage {
     pub fn open(russian: bool, width: u32, height: u32, scale: f32) -> Self {
@@ -132,9 +137,7 @@ impl Stage {
     }
 
     pub fn settle(&mut self) {
-        for _ in 0..12 {
-            self.step(Duration::from_millis(10));
-        }
+        self.step(Duration::ZERO);
     }
 
     pub fn wait(&mut self, what: &str, mut ready: impl FnMut(&Tree) -> bool) -> Tree {
@@ -146,7 +149,7 @@ impl Stage {
                 return tree;
             }
             if Instant::now() > deadline {
-                self.shot("timeout");
+                self.shot(&format!("{}-timeout", env!("CARGO_CRATE_NAME")));
                 panic!("timed out waiting for {what}\n{}", describe(&tree));
             }
         }
@@ -165,11 +168,8 @@ impl Stage {
     }
 
     pub fn click(&mut self, role: Role, name: &str) {
-        let Some(node) = self.find(role, name) else {
-            self.shot("missing");
-            panic!("no {role:?} named {name}\n{}", describe(&self.tree()));
-        };
-        self.click_at(node.bounds.x + node.bounds.w / 2.0, node.bounds.y + node.bounds.h / 2.0);
+        let node = self.node(role, name);
+        self.hit(node.bounds);
     }
 
     pub fn click_at(&mut self, x: f32, y: f32) {
@@ -205,25 +205,34 @@ impl Stage {
 
     pub fn shot(&mut self, name: &str) {
         let Some(folder) = self.shots.clone() else { return };
+        let pixels = self.pixels();
+        let (width, height) = self.size;
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = std::fs::File::create(folder.join(format!("{name}.png"))).unwrap();
+        png(file, width, height, &pixels);
+    }
+
+    pub fn pixels(&mut self) -> Vec<u8> {
         let image = self.screen.shot(&mut self.shell).expect("the frame renders");
         #[cfg(windows)]
         let pixels = image.rgba;
         #[cfg(target_os = "linux")]
         let pixels = image.pixels;
-        std::fs::create_dir_all(&folder).unwrap();
-        let file = std::fs::File::create(folder.join(format!("{name}.png"))).unwrap();
-        let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), image.width, image.height);
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
-        encoder.set_compression(png::Compression::Fast);
-        encoder.write_header().unwrap().write_image_data(&pixels).unwrap();
+        pixels
     }
 
     pub fn close(mut self) {
+        self.shutdown();
+        assert!(self.desk.quit, "the window did not close");
+    }
+
+    fn shutdown(&mut self) {
+        if self.desk.quit {
+            return;
+        }
         self.event(Event::CloseRequested);
         let deadline = Instant::now() + Duration::from_secs(5);
-        while !self.desk.quit {
-            assert!(Instant::now() < deadline, "the window did not close");
+        while !self.desk.quit && Instant::now() < deadline {
             self.step(Duration::from_millis(10));
         }
     }
@@ -244,15 +253,250 @@ pub fn describe(tree: &Tree) -> String {
     tree.nodes.iter().map(|node| format!("{:?} {:?} {:?} {:?}\n", node.role, node.name, node.value.as_deref().map(|value| value.chars().take(120).collect::<String>()), node.bounds)).collect()
 }
 
+pub fn lab_dir() -> PathBuf {
+    std::env::var_os("MELRO_FAKES").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_melro")).parent().unwrap().to_owned())
+}
 pub fn fake_providers(folder: &Path) {
     let suffix = std::env::consts::EXE_SUFFIX;
-    let built = std::env::var_os("MELRO_FAKES").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_melro")).parent().unwrap().to_owned());
+    let built = lab_dir();
     std::fs::create_dir_all(folder).unwrap();
     for name in ["claude", "codex"] {
         std::fs::copy(built.join(format!("fake-{name}{suffix}")), folder.join(format!("{name}{suffix}"))).expect("build melro-lab first: cargo build -p melro-lab --bins");
     }
-    let mut paths = vec![folder.to_owned()];
-    paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
-    // SAFETY: Tests call this before starting any thread that reads the environment.
-    unsafe { std::env::set_var("PATH", std::env::join_paths(paths).unwrap()) };
+}
+
+pub struct Workshop(pub PathBuf);
+
+impl Workshop {
+    pub fn new() -> Self {
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let folder = std::env::temp_dir().join(format!("melro-stage-{}-{unique}", std::process::id()));
+        std::fs::create_dir(&folder).unwrap();
+        let shop = Self(folder);
+        let bin = shop.0.join(".local/bin");
+        fake_providers(&bin);
+        // SAFETY: Each integration binary runs one test and configures its environment before starting the shell.
+        unsafe {
+            std::env::set_var("PATH", &bin);
+            std::env::set_var("HOME", &shop.0);
+            std::env::set_var("MELRO_DATA", shop.0.join("data"));
+            std::env::set_var("MELRO_HOST", env!("CARGO_BIN_EXE_melro"));
+        }
+        shop
+    }
+
+    pub fn start(&self, russian: bool, width: u32, height: u32, scale: f32) -> Stage {
+        let mut s = Stage::open(russian, width, height, scale);
+        s.wait("initial tab", |t| has(t, Role::Edit, ""));
+        self.add(&mut s, "Orchard");
+        s
+    }
+
+    pub fn add(&self, s: &mut Stage, name: &str) {
+        let path = self.0.join(name);
+        std::fs::create_dir_all(path.join("src")).unwrap();
+        std::fs::write(path.join("src/main.rs"), "fn main() {}\n").unwrap();
+        let label = if s.find(Role::Button, "Add project").is_some() { "Add project" } else { "Добавить проект" };
+        s.click(Role::Button, label);
+        s.pick(vec![path]);
+        s.wait(name, |t| has(t, Role::TreeItem, name) && has(t, Role::Button, name));
+    }
+}
+
+impl Drop for Workshop {
+    fn drop(&mut self) {
+        if let Err(e) = std::fs::remove_dir_all(&self.0) {
+            eprintln!("cleanup {:?}: {e}", self.0);
+            assert!(std::thread::panicking());
+        }
+    }
+}
+
+pub fn png(file: impl std::io::Write, width: u32, height: u32, pixels: &[u8]) {
+    let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), width, height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_compression(png::Compression::Fast);
+    encoder.write_header().unwrap().write_image_data(pixels).unwrap();
+}
+
+pub fn has(tree: &Tree, role: Role, name: &str) -> bool {
+    tree.nodes.iter().any(|n| n.role == role && n.name.contains(name))
+}
+
+pub fn center(r: Rect) -> (f32, f32) {
+    (r.x + r.w / 2., r.y + r.h / 2.)
+}
+
+pub fn nodes(t: &Tree, role: Role) -> Vec<&Node> {
+    t.nodes.iter().filter(|n| n.role == role).collect()
+}
+
+impl Stage {
+    pub fn node(&mut self, role: Role, name: &str) -> Node {
+        self.find(role, name).unwrap_or_else(|| {
+            self.shot(&format!("{}-missing", env!("CARGO_CRATE_NAME")));
+            panic!("no {role:?} {name:?}\n{}", describe(&self.tree()))
+        })
+    }
+
+    pub fn hit(&mut self, r: Rect) {
+        let (x, y) = center(r);
+        self.click_at(x, y);
+    }
+
+    pub fn pane(&mut self, index: usize) -> Rect {
+        nodes(&self.tree(), Role::TabList)[index].bounds
+    }
+
+    pub fn in_pane(&mut self, index: usize, role: Role, name: &str) -> Node {
+        let tree = self.tree();
+        let strip = nodes(&tree, Role::TabList)[index].bounds;
+        let pane = nodes(&tree, Role::Pane).into_iter().find(|p| p.bounds.x == strip.x && p.bounds.y == strip.y).unwrap();
+        tree.nodes
+            .iter()
+            .find(|n| {
+                let (x, y) = center(n.bounds);
+                n.role == role && n.name.contains(name) && pane.bounds.contains(x, y)
+            })
+            .unwrap_or_else(|| panic!("no {role:?} {name:?} in pane {index}\n{}", describe(&tree)))
+            .clone()
+    }
+
+    pub fn press(&mut self, p: (f32, f32), button: MouseButton) {
+        let (x, y) = p;
+        self.move_to(p);
+        self.event(Event::MouseDown { x, y, button, clicks: 1, mods: Mods::NONE });
+    }
+
+    pub fn move_to(&mut self, (x, y): (f32, f32)) {
+        self.event(Event::MouseMove { x, y, mods: Mods::NONE });
+        self.settle();
+    }
+
+    pub fn release(&mut self, (x, y): (f32, f32), button: MouseButton) {
+        self.event(Event::MouseUp { x, y, button, mods: Mods::NONE });
+        self.settle();
+    }
+
+    pub fn drag(&mut self, from: (f32, f32), to: (f32, f32)) {
+        self.press(from, MouseButton::Left);
+        self.move_to(to);
+        self.release(to, MouseButton::Left);
+    }
+
+    pub fn wheel(&mut self, r: Rect, dy: f32) {
+        let (x, y) = center(r);
+        self.event(Event::Wheel { x, y, dx: 0., dy, precise: true, mods: Mods::NONE });
+        self.settle();
+    }
+
+    pub fn ctrl(&mut self, c: char) {
+        self.key(Key::Char(c), Mods::CTRL)
+    }
+
+    pub fn say(&mut self, index: usize, text: &str) {
+        let edit = self.in_pane(index, Role::Edit, "");
+        self.hit(edit.bounds);
+        self.text(text);
+        self.key(Key::Enter, Mods::NONE);
+    }
+
+    pub fn select(&mut self, index: usize, provider: &str) {
+        let model = self.in_pane(index, Role::Button, "Model ·");
+        self.hit(model.bounds);
+        self.click(Role::MenuItem, provider);
+        self.in_pane(index, Role::Button, &format!("Model · {provider}"));
+    }
+
+    pub fn pair(&mut self) {
+        self.select(0, "Claude");
+        self.ctrl('\\');
+        self.select(1, "Codex");
+    }
+}
+
+impl Drop for Stage {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+pub fn count(t: &Tree, role: Role, name: &str) -> usize {
+    t.nodes.iter().filter(|n| n.role == role && n.name == name).count()
+}
+
+impl Stage {
+    pub fn answer(&mut self, answer: &str) {
+        self.wait(answer, |t| count(t, Role::Text, answer) > 0 && !has(t, Role::Button, "Stop"));
+    }
+
+    pub fn sample(&self, pixels: &[u8], x: f32, y: f32) -> [u8; 4] {
+        let start = 4 * (y as usize * self.size.0 as usize + x as usize);
+        pixels[start..start + 4].try_into().unwrap()
+    }
+
+    pub fn crop(&self, pixels: &[u8], r: Rect) -> Vec<u8> {
+        let mut out = Vec::new();
+        for y in r.y as usize..r.bottom() as usize {
+            let start = 4 * (y * self.size.0 as usize + r.x as usize);
+            out.extend_from_slice(&pixels[start..start + 4 * r.w as usize]);
+        }
+        out
+    }
+
+    pub fn restart(self, russian: bool, scale: f32) -> Self {
+        let (w, h) = self.size;
+        self.close();
+        Self::open(russian, w, h, scale)
+    }
+
+    pub fn open_workers(&mut self) {
+        self.pair();
+        self.say(1, "slow 20");
+        self.wait_text("streaming");
+        self.say(0, "agents 2");
+        self.wait("only agents", |t| has(t, Role::Button, "2 agents · 0 tasks") && count(t, Role::Text, "started") == 1 && count(t, Role::Button, "Stop") == 1);
+        let a = self.node(Role::Button, "2 agents · 0 tasks");
+        let frame = self.pixels();
+        let label = self.crop(&frame, a.bounds);
+        self.say(0, "tasks 3");
+        self.wait("agents and tasks", |t| count(t, Role::Button, "2 agents · 3 tasks") == 1);
+        let both = self.node(Role::Button, "2 agents · 3 tasks");
+        let frame = self.pixels();
+        assert!(label == self.crop(&frame, both.bounds), "visible status must stay at 2 agents");
+        self.hit(both.bounds);
+        assert_eq!(count(&self.tree(), Role::Text, "Running agents · 2"), 1);
+        assert_eq!(count(&self.tree(), Role::Text, "Background tasks · 3"), 1);
+        assert_eq!(count(&self.tree(), Role::MenuItem, "Review changes"), 2);
+        assert_eq!(count(&self.tree(), Role::MenuItem, "Run background tests"), 3);
+    }
+}
+
+pub fn bilingual_frames(sizes: &[(u32, u32, f32)]) {
+    let shop = Workshop::new();
+    let mut s = shop.start(false, 1280, 720, 1.);
+    s.pair();
+    s.say(0, "mixed");
+    s.say(1, "plan");
+    s.wait("table and plan", |t| has(t, Role::Text, "Build") && has(t, Role::Text, "Run tests") && !has(t, Role::Button, "Stop"));
+    for language in ["en", "ru"] {
+        if language == "ru" {
+            s = s.restart(true, 1.);
+            s.wait("Russian controls and history", |t| has(t, Role::Button, "Новый чат") && has(t, Role::Text, "Build") && has(t, Role::Text, "Run tests"));
+        }
+        for &(w, h, scale) in sizes {
+            s.resize(w, h, scale);
+            for (theme, dark) in [("dark", true), ("light", false)] {
+                s.event(Event::ThemeChanged { dark });
+                s.settle();
+                let t = s.tree();
+                assert_eq!(nodes(&t, Role::List).len(), 2);
+                assert_eq!(count(&t, Role::Text, "Build"), 1);
+                assert!(has(&t, Role::Button, if language == "ru" { "Копировать" } else { "Copy" }));
+                s.shot(&format!("{language}-{theme}-{w}x{h}-{scale}"));
+            }
+        }
+    }
+    s.close();
 }
