@@ -8,6 +8,8 @@ mod tests;
 
 const MAX_PATH: usize = 4096;
 const MAX_RESULTS: usize = 64;
+const MAX_FILES: usize = 30_000;
+const MAX_BYTES: usize = 2 << 20;
 
 #[derive(Default)]
 pub(super) struct Cache {
@@ -118,7 +120,7 @@ impl Index {
                 }
             } else if meta.is_file() {
                 bytes += path.len();
-                if index.files.len() >= MAX_ENTRIES || bytes > 1 << 20 {
+                if index.files.len() >= MAX_FILES || bytes > MAX_BYTES {
                     index.truncated = true;
                     break;
                 }
