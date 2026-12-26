@@ -90,6 +90,7 @@ pub enum Event {
     A11ySetValue { id: u64, value: String },
     A11yReveal(u64),
     Clipboard { token: u64, content: ClipboardContent },
+    Picked { token: u64, paths: Vec<PathBuf> },
     DeviceLost,
     CloseRequested,
     SessionEnding,

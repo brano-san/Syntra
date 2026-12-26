@@ -33,9 +33,7 @@ pub enum Effect {
     DeleteSession { session: SessionId },
     SaveProject(Project),
     DeleteProject { project: ProjectId },
-    AddWorkspace { project: Option<ProjectId>, root: TargetPath },
-    PickWorkspace { project: Option<ProjectId>, target: Target },
-    PickProjectIcon { project: ProjectId },
+    AddWorkspace { project: Option<ProjectId>, target: Target, path: String },
     SetProjectIcon { project: ProjectId, source: Option<PathBuf> },
     SaveDraft { session: SessionId, draft: Draft },
     SaveView { session: SessionId, view: ViewState },
@@ -45,7 +43,7 @@ pub enum Effect {
     ResolveLink { request: u64, target: Target, base: String, link: String },
     OpenResource { target: Target, path: String, line: Option<u32>, action: OpenAction },
     OpenUrl { url: String },
-    PickAttachments { session: SessionId },
+    AttachFiles { session: SessionId, paths: Vec<PathBuf> },
     StorePastedImage { session: SessionId, png: Vec<u8> },
 }
 

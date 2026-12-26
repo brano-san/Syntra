@@ -61,8 +61,8 @@ pub trait WindowCx {
     fn open_url(&mut self, url: &str) -> bool;
     fn open_path(&mut self, path: &Path) -> bool;
     fn reveal_path(&mut self, path: &Path) -> bool;
-    fn pick_files(&mut self, title: &str, folders: bool) -> Vec<std::path::PathBuf>;
-    fn pick_save(&mut self, title: &str, name: &str) -> Option<std::path::PathBuf>;
+    fn pick_files(&mut self, token: u64, title: &str, folders: bool);
+    fn pick_save(&mut self, token: u64, title: &str, name: &str);
     fn announce(&mut self, text: &str, urgent: bool);
     fn quit(&mut self);
 }
