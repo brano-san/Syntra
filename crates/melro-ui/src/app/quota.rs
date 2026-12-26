@@ -164,6 +164,7 @@ pub(super) fn strip<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Surface, c
                 if !reset.is_empty() || matches!(reading, Reading::Percent { stale: false, .. }) {
                     ui.wake_in(Duration::from_millis((60000 - now.rem_euclid(60000)) as u64))
                 }
+                let reset = if reset.is_empty() { reset } else { format!("{} {reset}", l.t(L::ResetsIn)) };
                 let value = if matches!(reading, Reading::Threshold(_)) { "—".into() } else { percent(l, reading) };
                 gauges.push(Gauge { window: window(l, m), reading, value, reset, help: details(l, q, m, now, offset) });
             }
@@ -177,9 +178,11 @@ pub(super) fn strip<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Surface, c
     let gap = if r.w < 230. * k { 10. * k } else { 18. * k };
     let mut length = 28. * k;
     let total = |ui: &mut Ui<'_, B>, groups: &[Group], len| groups.iter().map(|g| g.width(ui, len)).sum::<f32>() + gap * groups.len().saturating_sub(1) as f32;
-    if total(ui, &groups, length) > r.w {
-        for g in groups.iter_mut().flat_map(|group| &mut group.gauges) {
-            g.reset.clear()
+    for keep in [1, 0] {
+        if total(ui, &groups, length) > r.w {
+            for g in groups.iter_mut().flat_map(|group| group.gauges.iter_mut().skip(keep)) {
+                g.reset.clear()
+            }
         }
     }
     if total(ui, &groups, length) > r.w {

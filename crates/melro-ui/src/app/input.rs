@@ -332,6 +332,7 @@ impl App {
             Down => Some(Side::Bottom),
             _ => None,
         };
+        self.tabbed |= matches!(k, Tab | F(6));
         if k == F(1) {
             self.show(Panel::Shortcuts, Rect::default());
             return;
@@ -509,15 +510,15 @@ impl App {
     }
     fn down(&mut self, e: &Event, cx: &mut dyn WindowCx) {
         let Event::MouseDown { x, y, button, clicks, mods } = *e else { return };
+        self.tabbed = false;
         self.pointer = Some((x, y));
         if matches!(button, MouseButton::Back | MouseButton::Forward) {
             self.run(Action::Back(button == MouseButton::Back), Rect::default(), cx);
             return;
         }
         if self.overlay && self.popup.is_none() && y >= 36. * self.scale && x > self.settings.sidebar_width * self.scale + 4. * self.scale {
-            self.settings.sidebar_open = false;
+            self.drawer = false;
             self.overlay = false;
-            self.save_settings();
             return;
         }
         let Some((a, r, _)) = self.surface.at(x, y) else {
@@ -574,7 +575,7 @@ impl App {
         self.solved.panes.iter().find(|(_, a)| a.contains(Point { x, y })).map(|v| v.0)
     }
     pub(super) fn on_side(&self, x: f32, y: f32) -> bool {
-        self.settings.sidebar_open && y >= 36. * self.scale && x < self.settings.sidebar_width * self.scale
+        self.settings.sidebar_open && (!self.crowded || self.drawer) && y >= 36. * self.scale && x < self.settings.sidebar_width * self.scale
     }
     pub(super) fn drag_target(&mut self, p: Point) -> f32 {
         let Some(Capture::Drag(d)) = &mut self.capture else { return 0. };

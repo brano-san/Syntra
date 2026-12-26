@@ -270,10 +270,7 @@ impl App {
                 s.view.reveal(b)
             }
         }
-        if self.overlay {
-            self.settings.sidebar_open = false;
-            self.save_settings()
-        }
+        self.drawer = false;
     }
     fn setting(&mut self, s: Setting) {
         let v = &mut self.settings;
@@ -336,8 +333,13 @@ impl App {
             A::Window(HitArea::Maximize) => cx.toggle_maximize(),
             A::Window(HitArea::Close) => self.shutdown(),
             A::Sidebar => {
-                self.settings.sidebar_open = !self.settings.sidebar_open;
-                self.save_settings()
+                if self.settings.sidebar_open && self.crowded {
+                    self.drawer = !self.drawer
+                } else {
+                    self.settings.sidebar_open = !self.settings.sidebar_open;
+                    self.drawer = self.settings.sidebar_open;
+                    self.save_settings()
+                }
             }
             A::Back(back) => self.history_move(back),
             A::New(p) => {

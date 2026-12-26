@@ -129,6 +129,7 @@ Refresh:"Refresh","Обновить";
 Used:"used","использовано";
 Left:"left","осталось";
 Reset:"reset","сброс";
+ResetsIn:"resets in","сброс через";
 Updated:"Updated","Обновлено";
 Ago:"ago","назад";
 Source:"Source","Источник";

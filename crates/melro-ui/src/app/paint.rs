@@ -93,8 +93,11 @@ impl App {
         let min = MinSize { w: MIN.w * k, h: MIN.h * k };
         self.space = Area { x: side, y: bar, w: (w - side).max(0.), h: (h - bar).max(0.) };
         self.layout.solve_into(self.space, min, k, &mut self.solved);
-        self.overlay = side > 0. && self.solved.overflow;
-        if self.overlay {
+        self.crowded = side > 0. && self.solved.overflow;
+        self.drawer &= self.crowded;
+        self.overlay = self.drawer;
+        let side = if self.crowded && !self.drawer { 0. } else { side };
+        if self.crowded {
             self.space.x = 0.;
             self.space.w = w;
             self.layout.solve_into(self.space, min, k, &mut self.solved)
@@ -217,7 +220,7 @@ impl App {
         };
         if let Some((id, a, _)) = self.surface.actions.iter().filter(|(_, a, _)| Some(a) == desired.as_ref()).max_by_key(|(id, _, _)| Some(*id) == self.focus_node) {
             self.surface.tree.focus = Some(*id);
-            if self.focused.is_some() && !matches!(a, Action::Field(_)) && self.popup.is_none() {
+            if self.focused.is_some() && !matches!(a, Action::Field(_)) && (self.tabbed || !matches!(a, Action::Doc(_))) && self.popup.is_none() {
                 if let Some(n) = self.surface.tree.nodes.iter().find(|n| n.id == *id) {
                     ui.gfx.dl.outline(n.bounds.inset(1., 1.), p.focus, 4. * k, 1.5 * k)
                 }

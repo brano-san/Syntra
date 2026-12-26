@@ -545,10 +545,16 @@ fn hover_idle_overlay_and_dialog_ownership() {
     let mut a = scene(3);
     a.settings.sidebar_open = true;
     frame(&mut a, 1280.);
-    assert!(a.overlay);
+    assert!(a.crowded && !a.overlay);
+    a.run(Action::Sidebar, Rect::default(), &mut c);
+    frame(&mut a, 1280.);
+    assert!(a.overlay && a.settings.sidebar_open);
     assert!(a.solved.panes.iter().all(|(_, p)| p.w >= 319. && p.w <= 320.));
+    a.event(Event::MouseDown { x: 900., y: 400., button: MouseButton::Left, clicks: 1, mods: Mods::NONE }, &mut c);
+    frame(&mut a, 1280.);
+    assert!(!a.overlay && a.settings.sidebar_open);
     frame(&mut a, 1920.);
-    assert!(!a.overlay);
+    assert!(!a.overlay && !a.crowded);
 }
 #[test]
 fn delayed_command_and_changed_enter_setting() {

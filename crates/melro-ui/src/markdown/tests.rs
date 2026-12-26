@@ -65,3 +65,16 @@ fn streamed_one_character_at_a_time() {
         }
     }
 }
+
+#[test]
+fn lines_stay_apart_and_words_are_not_files() {
+    let doc = Markdown::parse("1\n2\n3\n");
+    assert_eq!(doc.parts[0].rich.text, "1\n2\n3");
+    for word in ["/login", "/clear", "and/or", "9/10", "26/12/2026", "etc."] {
+        assert!(!is_link(word, false), "{word}");
+    }
+    assert!(is_link("src/app", true) && !is_link("9/10", true));
+    for path in ["/etc/hosts", "/readme.md", "src/main.rs:12", "file:///C:/a%20b.txt", "./run", "crates/melro/src", "D:\\work"] {
+        assert!(is_link(path, false), "{path}");
+    }
+}

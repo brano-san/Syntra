@@ -99,7 +99,7 @@ impl Rich {
         for token in text.split_inclusive(char::is_whitespace) {
             let t = token.trim_end().trim_start_matches(['(', '<', '"', '\'']);
             let link = t.trim_end_matches(['.', ',', ';', ':', '!', ')', '>', '"', '\'', '?']);
-            if is_link(link) {
+            if is_link(link, style.code) {
                 let i = offset + token.trim_end().len() - t.len();
                 self.push(&text[first..i], range.start + first..range.start + i, style);
                 first = i + link.len();
@@ -111,14 +111,17 @@ impl Rich {
     }
 }
 
-fn is_link(link: &str) -> bool {
-    if link.starts_with("https://") || link.starts_with("http://") {
+fn is_link(link: &str, code: bool) -> bool {
+    if ["https://", "http://", "file:///"].iter().any(|scheme| link.starts_with(scheme)) {
         return true;
     }
     let path = link.rsplitn(3, ':').find(|s| s.parse::<u32>().is_err()).unwrap_or_default();
     let file = path.rsplit(['/', '\\']).next().unwrap_or_default();
     let extension = file.rsplit_once('.').is_some_and(|(stem, ext)| !stem.is_empty() && (1..=12).contains(&ext.len()) && ext.chars().all(|c| c.is_ascii_alphanumeric()) && ext.chars().any(|c| c.is_ascii_alphabetic()));
-    link.len() <= 4096 && !link.contains("://") && (extension || ["./", "../", "/"].iter().any(|p| path.starts_with(p)) || link.contains('\\') || path.contains('/') && path != link)
+    let nested = path.matches('/').count() > usize::from(!code) && path.chars().any(char::is_alphabetic) && path.split('/').all(|part| !part.is_empty());
+    link.len() <= 4096
+        && !link.contains("://")
+        && (extension || ["./", "../"].iter().any(|p| path.starts_with(p)) || path.strip_prefix('/').is_some_and(|rest| rest.trim_end_matches('/').contains('/')) || link.contains('\\') || path.contains('/') && (path != link || nested))
 }
 
 #[derive(Default, Debug, PartialEq, Eq)]
@@ -531,7 +534,7 @@ impl Builder {
                 let style = Style { code: true, ..self.style.clone() };
                 self.part.rich.inline(&t, start..(start + t.len()).min(range.end), &style);
             }
-            SoftBreak | HardBreak => self.part.rich.push(if matches!(event, SoftBreak) { " " } else { "\n" }, range, &self.style),
+            SoftBreak | HardBreak => self.part.rich.push("\n", range, &self.style),
             _ => {}
         }
     }
