@@ -27,7 +27,7 @@ fn four_panes_two_providers_two_hosts() {
     s.key(Key::Escape, Mods::NONE);
     s.click(Role::Button, "Add project");
     s.pick(vec![PathBuf::from(format!(r"\\wsl.localhost\{distro}{}", folder.replace('/', "\\")))]);
-    s.wait("the WSL project", |t| t.nodes.iter().filter(|n| n.role == Role::TreeItem && n.name == "Orchard").count() == 2);
+    s.wait("the WSL project", |t| t.nodes.iter().filter(|n| n.role == Role::TreeItem && n.name.starts_with("Orchard · ")).count() == 2);
     s.ctrl('\\');
     s.ctrl('\\');
     s.ctrl('\\');
