@@ -322,6 +322,12 @@ impl Adapter for ClaudeAdapter {
         }
     }
 
+    fn discard(&mut self, line: &crate::Line) {
+        if let Some(run) = &line.stop {
+            self.requests.retain(|_, control| !matches!(control, Control::Stop(target) if target == run));
+        }
+    }
+
     fn command(&mut self, _: i64, session: SessionId, command: AgentCommand, out: &mut Outbox) {
         if session != self.session || self.closed {
             let message = match command {

@@ -202,6 +202,7 @@ impl ClaudeAdapter {
         let input = &request["input"];
         let name = string(&request, "tool_name");
         if size > FIELD_BYTES
+            || crate::hidden_text(&request)
             || matches!(name, "Bash" | "PowerShell" | "Powershell") && string(input, "command").trim().is_empty()
             || matches!(name, "Edit" | "Write") && (string(input, "file_path").is_empty() || size > FIELD_BYTES / 3)
             || name == "AskUserQuestion" && (questions(input).is_empty() || questions(input).len() != items(&input["questions"]).len())
@@ -316,7 +317,7 @@ impl ClaudeAdapter {
         let mut frame = json!({"type":"control_response","response":{"subtype":"success","request_id":p.rpc}});
         frame["response"]["response"] = response;
         let bytes = encode(frame);
-        out.write_urgent(self.session, self.turn(&p.scope).cloned(), bytes);
+        out.write_scoped(self.session, p.scope.clone(), self.turn(&p.scope).cloned(), bytes);
         out.emit(self.session, p.scope, AgentEvent::ApprovalResolved { id, resolution });
     }
 }

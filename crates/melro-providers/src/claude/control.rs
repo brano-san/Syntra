@@ -7,7 +7,7 @@ impl ClaudeAdapter {
         let bytes = encode(json!({"type":"control_request","request_id":id,"request":request}));
         match &control {
             Control::Interrupt(turn) => out.write_urgent(self.session, Some(turn.clone()), bytes),
-            Control::Stop(_) => out.write_urgent(self.session, None, bytes),
+            Control::Stop(run) => out.write_stop(self.session, run.clone(), bytes),
             _ => out.write(Some(self.session), bytes),
         }
         self.requests.insert(id, control);

@@ -233,16 +233,20 @@ impl Engine {
         let Some(p) = self.processes.get_mut(&conn) else { return };
         for mut line in out.lines {
             if let Some(key) = &line.message {
-                let Some(slot) = line.session.and_then(|id| self.sessions.get_mut(&id)).filter(|s| s.connection() == Some(conn) && s.permitted.as_ref() == Some(key)) else { continue };
+                let Some(slot) = line.session.and_then(|id| self.sessions.get_mut(&id)).filter(|s| s.connection() == Some(conn) && s.permitted.as_ref() == Some(key)) else {
+                    p.adapter.discard(&line);
+                    continue;
+                };
                 slot.permitted = None;
             }
             if line.session.is_some_and(|s| !p.members.contains(&s)) && !p.members.is_empty() {
-                if line.message.is_some() || line.only_during.is_some() || p.scope.provider != ProviderKind::Codex {
+                if line.message.is_some() || line.only_during.is_some() || line.stop.is_some() || p.scope.provider != ProviderKind::Codex {
+                    p.adapter.discard(&line);
                     continue;
                 }
-                let cleanup = serde_json::from_slice::<serde_json::Value>(&line.bytes)
-                    .is_ok_and(|rpc| rpc["method"] == "thread/unsubscribe" || rpc.get("id").is_some() && (rpc.get("error").is_some() || rpc.get("result").is_some_and(|result| !result.to_string().contains("\"accept"))));
+                let cleanup = serde_json::from_slice::<serde_json::Value>(&line.bytes).is_ok_and(|rpc| rpc.get("id").is_some() && rpc.get("result").is_none() && (rpc["method"] == "thread/unsubscribe" || rpc.get("method").is_none() && rpc["error"].is_object()));
                 if !cleanup {
+                    p.adapter.discard(&line);
                     continue;
                 }
                 line.session = None;
@@ -300,9 +304,18 @@ impl Engine {
             let Some(p) = self.processes.get_mut(&conn).filter(|p| p.writing.is_none() && p.launched && p.executable.is_some()) else { return };
             let Some(line) = p.urgent.pop_front().or_else(|| p.normal.pop_front()) else { return };
             p.bytes -= line.bytes.len();
+            if let Some(run) = &line.stop {
+                let Some(id) = line.session else { continue };
+                if !self.sessions.get(&id).is_some_and(|s| s.connection() == Some(conn) && s.state.workers().is_running(run) && s.state.workers().get(&run.id).is_some_and(|w| w.can_stop)) {
+                    p.adapter.discard(&line);
+                    self.reject(id, None, RejectReason::StaleWorker);
+                    continue;
+                }
+            }
             if let Some(turn) = &line.only_during {
                 let Some(id) = line.session else { continue };
-                if !self.sessions.get(&id).is_some_and(|s| s.connection() == Some(conn) && s.during(turn)) {
+                if !self.sessions.get(&id).is_some_and(|s| s.connection() == Some(conn) && s.state.during(&line.scope, turn)) {
+                    p.adapter.discard(&line);
                     self.reject(id, line.message, RejectReason::StaleTurn);
                     continue;
                 }
@@ -347,7 +360,10 @@ impl Engine {
     }
 
     fn timers(&self) -> impl Iterator<Item = (&QuotaScope, Instant)> {
-        self.refresh.iter().filter(|(scope, state)| self.window && state.flight.is_none() && self.processes.values().any(|p| p.scope == **scope && p.executable.is_some())).map(|(scope, state)| (scope, state.last + IDLE))
+        self.refresh
+            .iter()
+            .filter(|(scope, state)| self.window && state.flight.is_none() && self.processes.values().any(|p| p.scope == **scope && p.executable.is_some() && (p.initialized || scope.provider == ProviderKind::Codex)))
+            .map(|(scope, state)| (scope, state.last + IDLE))
     }
     pub(super) fn quota_deadline(&self) -> Option<Instant> {
         self.timers().map(|(_, at)| at).min()
@@ -390,6 +406,9 @@ impl Engine {
             }
             AgentEvent::Quota(seen) => {
                 let complete = p.probe_until.is_some() && matches!(seen.coverage, QuotaCoverage::Full { .. });
+                if seen.availability == QuotaAvailability::SignedOut {
+                    self.forget_refresh(conn, &scope);
+                }
                 if let QuotaCoverage::Full { asked_ms } = seen.coverage {
                     let state = self.refresh.entry(scope.clone()).or_insert(Refresh { last: self.now, flight: None });
                     if state.flight == Some((conn, asked_ms)) || (scope.provider == ProviderKind::Codex && state.flight.is_some_and(|(id, at)| id == conn && at <= asked_ms)) {

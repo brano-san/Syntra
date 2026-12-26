@@ -27,10 +27,18 @@ pub(super) struct Item {
     pub command: Option<Operation>,
     pub process: Option<NativeId>,
     pub changes: Vec<FileChange>,
+    pub incomplete_changes: bool,
     started: bool,
     finished: bool,
     output_len: usize,
     summary: String,
+}
+
+impl Item {
+    fn update_changes(&mut self, value: &Value) {
+        self.incomplete_changes = !complete_changes(value);
+        self.changes = changes(value);
+    }
 }
 
 impl Items {
@@ -62,7 +70,7 @@ impl Items {
             let key = self.key(turn, Some(id));
             let turn = NativeId::from(turn);
             self.latest.insert(id.into(), turn.clone());
-            self.turns.entry(turn.0.clone()).or_default().insert(id.into(), Item { key, started: false, finished: false, command: None, process: None, changes: Vec::new(), output_len: 0, summary: String::new() });
+            self.turns.entry(turn.0.clone()).or_default().insert(id.into(), Item { key, started: false, finished: false, command: None, process: None, changes: Vec::new(), incomplete_changes: false, output_len: 0, summary: String::new() });
         }
         self.turns.get_mut(turn)?.get_mut(id)
     }
@@ -129,7 +137,7 @@ impl Stream {
     }
     pub(super) fn patch(&mut self, turn: &str, params: &Value) {
         if let Some(item) = string(params, "itemId").and_then(|id| self.items.entry(turn, id)).filter(|item| !item.finished) {
-            item.changes = changes(params);
+            item.update_changes(params);
         }
     }
 }
@@ -197,7 +205,7 @@ impl CodexAdapter {
             "collabAgentToolCall" | "subAgentActivity" | "commandExecution" | "fileChange" | "mcpToolCall" | "dynamicToolCall" | "webSearch" => {
                 agents = matches!(kind, "collabAgentToolCall" | "subAgentActivity");
                 if kind == "fileChange" && !array(v, "changes").is_empty() {
-                    item.changes = changes(v);
+                    item.update_changes(v);
                 }
                 let mut op = operation(kind, v, &item.changes);
                 if kind == "commandExecution" {
@@ -213,7 +221,7 @@ impl CodexAdapter {
                     route.emit(out, AgentEvent::OperationUpdated { key: key.clone(), operation: op });
                 }
                 if done {
-                    let result = result(v, item);
+                    let result = result(v, item, self.approvals.secret_sent);
                     if kind == "commandExecution" {
                         list = stream.terminals.command_done(id, item, &result, now, &route, out);
                         item.command = None;
@@ -322,7 +330,7 @@ fn operation(kind: &str, v: &Value, changes: &[FileChange]) -> Operation {
     Operation { kind, title: capped(&title, 512), input, cwd: field(v, "cwd"), paths, background: false }
 }
 
-fn result(v: &Value, item: &mut Item) -> OperationResult {
+fn result(v: &Value, item: &mut Item, secret: bool) -> OperationResult {
     let exit_code = v["exitCode"].as_i64().and_then(|i| i.try_into().ok());
     let status = match string(v, "status") {
         Some("declined" | "denied") => OperationStatus::Denied,
@@ -349,7 +357,18 @@ fn result(v: &Value, item: &mut Item) -> OperationResult {
             let texts = array(&v["result"], "content").iter().filter_map(|v| string(v, "text")).collect::<Vec<_>>();
             (!texts.is_empty()).then(|| texts.join("\n").into())
         });
-    OperationResult { status, exit_code, duration_ms: v["durationMs"].as_u64(), output, changes: std::mem::take(&mut item.changes), error: field(&v["error"], "message") }
+    OperationResult {
+        status,
+        exit_code,
+        duration_ms: v["durationMs"].as_u64(),
+        output,
+        changes: std::mem::take(&mut item.changes),
+        error: field(&v["error"], "message").map(|text| if secret || crate::credential(&text) { phrase!("Codex operation failed", "Ошибка операции Codex").into() } else { text }),
+    }
+}
+
+pub(super) fn complete_changes(value: &Value) -> bool {
+    value["changes"].as_array().is_some_and(|entries| entries.iter().all(|v| string(v, "path").is_some_and(|path| !path.is_empty()) && matches!(string(&v["kind"], "type"), Some("add" | "delete" | "update")) && v["diff"].is_string()))
 }
 
 pub(super) fn changes(value: &Value) -> Vec<FileChange> {

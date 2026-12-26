@@ -899,3 +899,49 @@ fn review_effort_change_waits_for_control_success() {
     let ok = reply(&mut a, &parsed(&next.lines[0])["request_id"], json!({}));
     assert_eq!(ok.lines[0].message, Some("n".into()));
 }
+
+#[test]
+fn review_inline_promoted_by_snapshot_finishes_normally() {
+    let mut a = initialized();
+    input(&mut a, json!({"type":"system","subtype":"task_started","task_id":"x","task_type":"local_bash","is_backgrounded":false}));
+    input(&mut a, json!({"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"x","task_type":"local_bash"}]}));
+    let out = input(&mut a, json!({"type":"system","subtype":"task_notification","task_id":"x","status":"completed"}));
+    assert!(out.events.iter().any(|e| matches!(&e.event, AgentEvent::WorkerUpserted(w) if w.status==WorkerStatus::Completed)));
+    assert!(!a.workers.active());
+}
+
+#[test]
+fn review_stderr_does_not_expose_credentials() {
+    let mut a = initialized();
+    let mut out = Outbox::default();
+    a.exited(Some(2), "request failed: Authorization: Bearer synthetic-value", &mut out);
+    assert!(!format!("{out:?}").contains("synthetic-value"));
+}
+
+#[test]
+fn review_approval_cannot_hide_text_as_translation() {
+    let mut a = initialized();
+    let out = input(&mut a, ask(json!("a"), "Bash", json!({"command":"date\u{1e}one\u{1f}two\u{1e}"})));
+    assert!(!out.events.iter().any(|e| matches!(e.event, AgentEvent::ApprovalRequested(_))));
+}
+
+#[test]
+fn review_completed_inline_commands_do_not_exhaust_the_inline_set() {
+    let mut a = initialized();
+    for n in 0..=LIMIT {
+        let id = n.to_string();
+        for (subtype, status) in [("task_started", "running"), ("task_notification", "completed")] {
+            let out = input(&mut a, json!({"type":"system","subtype":subtype,"task_id":id,"task_type":"local_bash","is_backgrounded":false,"status":status}));
+            assert!(!out.events.iter().any(|e| matches!(e.event, AgentEvent::WorkerUpserted(_) | AgentEvent::Disconnected { .. })));
+        }
+    }
+}
+
+#[test]
+fn review_inline_capacity_never_makes_a_foreground_command_stoppable() {
+    let mut a = initialized();
+    for n in 0..=LIMIT {
+        let out = input(&mut a, json!({"type":"system","subtype":"task_started","task_id":n.to_string(),"task_type":"local_bash","is_backgrounded":false}));
+        assert!(!out.events.iter().any(|e| matches!(&e.event,AgentEvent::WorkerUpserted(w) if w.can_stop)));
+    }
+}

@@ -141,8 +141,11 @@ impl CodexAdapter {
             Pending::Start(s, m, _) => out.write_message(*s, m.clone(), None, bytes),
             Pending::Steer(s, m, t) => out.write_message(*s, m.clone(), Some(t.clone()), bytes),
             Pending::Interrupt(s, t) => out.write_urgent(*s, Some(t.clone()), bytes),
-            Pending::Stop(s, ..) => out.write_urgent(*s, None, bytes),
+            Pending::Stop(s, _, id, run) => out.write_stop(*s, WorkerRun { id: id.clone(), run: *run }, bytes),
             _ => out.write(p.session(), bytes),
+        }
+        if let Some(line) = out.lines.last_mut() {
+            line.rpc = Some(self.next_id);
         }
         self.pending.insert(self.next_id, p);
     }
@@ -276,17 +279,29 @@ impl CodexAdapter {
                     stream.starting = None;
                 }
                 out.emit(session, Scope::Foreground, AgentEvent::SettingsApplied(settings));
-                self.begin(now, thread.as_str(), turn, TurnOrigin::User { message }, out);
+                if self.streams.get(&thread.0).is_some_and(|s| s.active.is_some() || s.closed.iter().any(|id| id.as_str() == turn)) {
+                    out.emit(session, Scope::Foreground, AgentEvent::MessageAccepted { key: message });
+                } else {
+                    self.begin(now, thread.as_str(), turn, TurnOrigin::User { message }, out);
+                }
             }
             Pending::List(_, thread) => self.terminal_page(now, thread, &result, out),
             Pending::Stop(_, thread, process, run) => self.stopped(now, thread, process, run, result["terminated"] == true, out),
-            Pending::Steer(..) | Pending::Interrupt(..) | Pending::Compact(_) | Pending::Unsubscribe(_) => {}
+            Pending::Steer(session, key, turn) => {
+                if string(&result, "turnId") == Some(turn.as_str()) {
+                    out.emit(session, Scope::Foreground, AgentEvent::MessageAccepted { key });
+                } else {
+                    self.disconnect(session, DisconnectReason::ProtocolError, "turn/steer".into(), out);
+                }
+            }
+            Pending::Interrupt(..) | Pending::Compact(_) | Pending::Unsubscribe(_) => {}
         }
     }
 
     fn failed(&mut self, p: Pending, error: &Value, out: &mut Outbox) {
-        let detail = (!self.approvals.secret_sent).then(|| field(error, "message")).flatten().unwrap_or_else(|| phrase!("Codex RPC error", "Ошибка RPC Codex").into());
-        let unavailable = error["code"] == -32601 || detail.contains("experimentalApi") || detail.contains("Method not found");
+        let message = string(error, "message").unwrap_or_default();
+        let unavailable = error["code"] == -32601 || message.contains("experimentalApi") || message.contains("Method not found");
+        let detail = field(error, "message").filter(|text| !self.approvals.secret_sent && !crate::credential(text)).unwrap_or_else(|| phrase!("Codex RPC error", "Ошибка RPC Codex").into());
         match p {
             Pending::Initialize => self.close(DisconnectReason::ProtocolError, detail, out),
             Pending::Open(s) => self.disconnect(s, DisconnectReason::ProtocolError, detail, out),

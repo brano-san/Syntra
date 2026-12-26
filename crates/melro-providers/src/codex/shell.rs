@@ -17,7 +17,7 @@ pub(super) fn from_words(words: Vec<String>) -> Option<Script> {
     let [program, flag, text] = <[String; 3]>::try_from(words).ok()?;
     let name = program.rsplit(['/', '\\']).next().unwrap_or(&program);
     let known = SHELLS.contains(&name.to_ascii_lowercase().trim_end_matches(".exe")) && FLAGS.contains(&flag.to_ascii_lowercase().as_str());
-    (known && !text.trim().is_empty()).then(|| Script { shell: name.to_owned(), text })
+    (known && !text.trim().is_empty()).then(|| Script { shell: format!("{program} {flag}"), text })
 }
 
 pub(super) fn joined(words: &[String]) -> String {

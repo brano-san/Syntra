@@ -171,6 +171,7 @@ impl CodexAdapter {
             }),
         );
         let queued = std::mem::take(&mut state.queued);
+        self.detached.retain(|thread| thread != &external_id.0);
         self.streams.insert(external_id.0.clone(), stream);
         if active {
             if let Some(turn) = array(thread, "turns").iter().find(|t| t["status"] == "inProgress").and_then(|v| string(v, "id")) {
@@ -303,8 +304,10 @@ impl CodexAdapter {
         let outcome = match string(value, "status") {
             Some("completed") => TurnOutcome::Completed,
             Some("interrupted") => TurnOutcome::Interrupted,
-            Some("failed") if self.approvals.secret_sent => TurnOutcome::Failed { message: phrase!("Codex error", "Ошибка Codex").into() },
-            Some("failed") => TurnOutcome::Failed { message: field(&value["error"], "message").unwrap_or_else(|| phrase!("Codex error", "Ошибка Codex").into()) },
+            Some("failed") => {
+                let message = field(&value["error"], "message").filter(|text| !self.approvals.secret_sent && !crate::credential(text));
+                TurnOutcome::Failed { message: message.unwrap_or_else(|| phrase!("Codex turn failed", "Ошибка хода Codex").into()) }
+            }
             _ => TurnOutcome::Unknown,
         };
         stream.remember_end(turn.clone());
@@ -333,7 +336,7 @@ impl CodexAdapter {
     }
 
     pub(super) fn defer(&mut self, v: Deferred, out: &mut Outbox) {
-        if v.size > MAX_BUFFER {
+        if v.size > MAX_BUFFER || self.detached.iter().any(|id| id.as_ref() == v.thread) {
             self.diagnostics.dropped += 1;
             if let Some(id) = v.rpc {
                 self.approvals.reject(out, None, id, -32000);
@@ -404,8 +407,7 @@ impl CodexAdapter {
             "thread/started" => {}
             "turn/started" => {
                 if let Some(id) = string(&params["turn"], "id") {
-                    let origin = stream.starting.clone().map_or(TurnOrigin::Unknown, |message| TurnOrigin::User { message });
-                    self.begin(now, thread, id, origin, out);
+                    self.begin(now, thread, id, TurnOrigin::Unknown, out);
                 }
             }
             "turn/completed" => self.end(now, thread, &params["turn"], out),
@@ -478,7 +480,7 @@ impl CodexAdapter {
                     stream.retried = Some(turn);
                     let mut retry = notice(Severity::Warning, phrase!("Codex lost its connection and is trying again", "Codex потерял связь и повторяет попытку"));
                     if let AgentEvent::Notice { detail, .. } = &mut retry {
-                        *detail = field(&params["error"], "message");
+                        *detail = field(&params["error"], "message").filter(|text| !crate::credential(text));
                     }
                     route.emit(out, retry);
                 }
@@ -507,6 +509,14 @@ fn warning(v: &Value, method: &str, redacted: bool) -> AgentEvent {
     if redacted {
         return notice(severity, phrase!("Codex diagnostic hidden after confidential input", "Диагностика Codex скрыта после ввода секретных данных"));
     }
-    let text = field(v, "message").or_else(|| field(v, "summary")).or_else(|| field(&v["error"], "message")).unwrap_or_else(|| method.into());
-    AgentEvent::Notice { severity, text, detail: field(v, "details") }
+    let text = match method {
+        "configWarning" => phrase!("Codex configuration warning", "Предупреждение о настройках Codex"),
+        "guardianWarning" => phrase!("Codex safety warning", "Предупреждение безопасности Codex"),
+        "deprecationNotice" => phrase!("Codex deprecated feature", "Устаревшая функция Codex"),
+        "error" => phrase!("Codex error", "Ошибка Codex"),
+        _ => phrase!("Codex warning", "Предупреждение Codex"),
+    };
+    let said = field(v, "message").or_else(|| field(v, "summary")).or_else(|| field(&v["error"], "message")).filter(|text| !crate::credential(text));
+    let detail = field(v, "details").filter(|text| !crate::credential(text));
+    AgentEvent::Notice { severity, text: said.unwrap_or_else(|| text.into()), detail }
 }

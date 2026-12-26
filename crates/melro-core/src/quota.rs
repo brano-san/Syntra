@@ -43,6 +43,7 @@ pub enum Reading {
 pub const STALE_AFTER_MS: i64 = 15 * 60_000;
 pub const REFRESH_FLOOR_MS: i64 = 60_000;
 pub const REFRESH_IDLE_MS: i64 = 5 * 60_000;
+const MAX_WINDOWS: usize = 64;
 
 impl QuotaCache {
     pub fn entry(&self, scope: &QuotaScope) -> Option<&QuotaEntry> {
@@ -100,6 +101,7 @@ impl QuotaEntry {
             self.state_at_ms = at_ms;
         }
         let mut incoming: Vec<Measured> = seen.buckets.into_iter().map(|bucket| Measured { bucket, at_ms }).collect();
+        limit_windows(&mut incoming);
         if let QuotaCoverage::Full { asked_ms } = seen.coverage {
             for known in self.buckets.drain(..).filter(|known| known.at_ms >= asked_ms) {
                 match incoming.iter_mut().find(|new| same_window(&new.bucket, &known.bucket)) {
@@ -121,6 +123,7 @@ impl QuotaEntry {
                 }
             }
         }
+        limit_windows(&mut self.buckets);
         self.observed_at_ms = self.observed_at_ms.max(at_ms);
     }
 
@@ -140,6 +143,14 @@ impl QuotaEntry {
         let mut buckets: Vec<_> = self.buckets.iter().collect();
         buckets.sort_by_key(|known| (known.bucket.name.is_some(), known.bucket.window_minutes.unwrap_or(u32::MAX)));
         buckets
+    }
+}
+
+fn limit_windows(windows: &mut Vec<Measured>) {
+    if windows.len() > MAX_WINDOWS {
+        windows.sort_by_key(|m| (m.bucket.name.is_some(), std::cmp::Reverse(m.at_ms)));
+        windows.truncate(MAX_WINDOWS);
+        windows.shrink_to(2 * MAX_WINDOWS);
     }
 }
 

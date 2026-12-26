@@ -212,3 +212,22 @@ fn hidden_sessions_hold_little_memory() {
     state.take_batch();
     assert!(state.transcript().live().map(crate::transcript::Block::weight).sum::<usize>() <= LIVE_BYTES);
 }
+
+#[test]
+fn review_reconnected_operations_can_still_be_corrected_after_eviction() {
+    let mut s = state();
+    feed(&mut s, AgentEvent::Disconnected { reason: DisconnectReason::TargetLost, detail: String::new(), resumable: true });
+    s.take_batch();
+    let conn = ConnectionId(12);
+    s.connecting(conn);
+    let send = |s: &mut SessionState, event| assert!(s.apply(event_on(conn, Scope::Foreground, event)));
+    send(&mut s, AgentEvent::TurnStarted { turn: "new".into(), origin: TurnOrigin::Unknown });
+    send(&mut s, AgentEvent::OperationStarted { key: "op".into(), operation: command(false) });
+    send(&mut s, AgentEvent::TurnEnded { turn: "new".into(), outcome: TurnOutcome::Completed });
+    for n in 0..32 {
+        send(&mut s, AgentEvent::TextFinished { key: format!("text-{n}").into(), text: "x".into() });
+        s.take_batch();
+    }
+    send(&mut s, AgentEvent::OperationFinished { key: "op".into(), result: OperationResult { status: OperationStatus::Succeeded, ..OperationResult::running() } });
+    assert!(s.take_batch().is_some());
+}

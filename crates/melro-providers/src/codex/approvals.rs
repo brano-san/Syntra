@@ -8,6 +8,10 @@ pub(super) fn supported(method: &str) -> bool {
     matches!(method, "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" | "item/permissions/requestApproval" | "item/tool/requestUserInput" | "mcpServer/elicitation/request")
 }
 
+fn incomplete(text: &str) -> bool {
+    text.ends_with(items::TRUNCATED) || text.contains(['\u{1e}', '\u{1f}'])
+}
+
 fn fields(v: &Value, known: &[&str]) -> bool {
     v.as_object().is_some_and(|o| o.keys().all(|k| known.contains(&k.as_str())))
 }
@@ -117,7 +121,7 @@ impl Options {
                 let operation = stream.items.lookup(string(v, "turnId")?, string(v, "itemId")?).and_then(|i| i.command.as_ref());
                 let command = field(v, "command").or_else(|| operation?.input.as_deref().map(str::to_owned)).unwrap_or_default();
                 let cwd = field(v, "cwd").or_else(|| operation?.cwd.clone());
-                if command.len() > MAX_INPUT || command.ends_with(items::TRUNCATED) || (command.trim().is_empty() && extra.is_empty()) {
+                if command.len() > MAX_INPUT || incomplete(&command) || cwd.as_deref().is_some_and(incomplete) || (command.trim().is_empty() && extra.is_empty()) {
                     return None;
                 }
                 let command = match shell::script(&command) {
@@ -131,8 +135,19 @@ impl Options {
             }
             "item/fileChange/requestApproval" => {
                 self.decisions(v, false, false);
-                let changes = if v["changes"].is_array() { items::changes(v) } else { stream.items.lookup(string(v, "turnId")?, string(v, "itemId")?).map(|i| i.changes.clone()).unwrap_or_default() };
-                if (changes.is_empty() && !v["grantRoot"].is_string()) || changes.iter().any(|c| c.diff.as_deref().is_some_and(|s| s.ends_with(items::TRUNCATED))) {
+                let changes = if v["changes"].is_null() {
+                    let item = stream.items.lookup(string(v, "turnId")?, string(v, "itemId")?);
+                    if item.is_some_and(|i| i.incomplete_changes) {
+                        return None;
+                    }
+                    item.map(|i| i.changes.clone()).unwrap_or_default()
+                } else {
+                    if !items::complete_changes(v) {
+                        return None;
+                    }
+                    items::changes(v)
+                };
+                if (changes.is_empty() && !v["grantRoot"].is_string()) || changes.iter().any(|c| incomplete(&c.path) || c.moved_to.as_deref().is_some_and(incomplete) || c.diff.as_deref().is_some_and(incomplete)) {
                     return None;
                 }
                 ApprovalSubject::Edit { changes }
@@ -358,6 +373,7 @@ impl CodexAdapter {
         }
         if matches!(&rpc,RpcId::Str(id) if id.len()>256)
             || size > MAX_BUFFER
+            || crate::hidden_text(&v)
             || table.open.len() >= 256
             || table.closed.len() + table.open.len() >= 65536
             || identity.turn.as_ref().is_some_and(|id| stream.closed.contains(id) || stream.active.as_ref().is_some_and(|turn| turn != id))
@@ -416,7 +432,7 @@ impl Approvals {
         let mut reply = json!({"id":req.rpc});
         reply["result"] = result;
         let bytes = encode(&reply);
-        out.write_urgent(session, req.identity.turn.clone(), bytes);
+        out.write_scoped(session, req.route.scope.clone(), req.identity.turn.clone(), bytes);
         req.route.emit(out, AgentEvent::ApprovalResolved { id, resolution });
         self.closed.insert(req.rpc.clone());
         self.open.remove(&id);
