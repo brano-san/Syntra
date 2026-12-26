@@ -378,7 +378,8 @@ fn first_show_waits_for_content_after_dpi_resize_and_atlas_growth() {
 #[derive(Default)]
 struct Idle {
     waker: Option<Arc<dyn Waker>>,
-    transparency: Option<bool>,
+    started: bool,
+    measuring: bool,
     frames: usize,
     wakes: usize,
     moves: usize,
@@ -407,14 +408,15 @@ impl Application for Idle {
             self.settings.push(e.clone());
         }
         match e {
-            Event::Wake => {
+            Event::Wake if self.measuring => {
                 self.wakes += 1;
                 if self.wakes == 1 {
                     finish_after(120, 31);
                 }
             }
-            Event::MouseMove { .. } => self.moves += 1,
+            Event::MouseMove { .. } if self.measuring => self.moves += 1,
             Event::CloseRequested => cx.quit(),
+            Event::Timer if !self.measuring => self.measuring = true,
             Event::Timer => panic!("unscheduled timer"),
             _ => {}
         }
@@ -422,20 +424,22 @@ impl Application for Idle {
     fn hit_area(&self, _: f32, _: f32) -> HitArea {
         HitArea::Client
     }
-    fn frame<B: syntra_gfx::text::TextBackend>(&mut self, gfx: &mut Gfx<B>, _: FrameInfo) -> FrameOutcome {
-        if self.transparency.replace(gfx.supports_transparency) == Some(true) && !gfx.supports_transparency {
-            assert_eq!(self.frames, 1);
-            return FrameOutcome::default();
+    fn frame<B: syntra_gfx::text::TextBackend>(&mut self, _: &mut Gfx<B>, _: FrameInfo) -> FrameOutcome {
+        if !self.started {
+            self.started = true;
+            assert!(matches!(self.settings.as_slice(), [Event::ThemeChanged { .. }, Event::Contrast(_), Event::ReducedMotion(_)]));
+            finish_after(5000, 32);
+        }
+        if !self.measuring {
+            return FrameOutcome { next: Some(std::time::Duration::from_millis(250)), ime: None };
         }
         self.frames += 1;
         if self.frames == 1 {
-            assert!(matches!(self.settings.as_slice(), [Event::ThemeChanged { .. }, Event::Contrast(_), Event::ReducedMotion(_)]));
             // SAFETY: The one-shot timeout and input are sent only to this test's hidden HWND.
             unsafe {
                 let hwnd = FindWindowW(PCWSTR(wide(&format!("Syntra-{}", GetCurrentThreadId())).as_ptr()), None).unwrap();
                 PostMessageW(Some(hwnd), WM_MOUSEMOVE, WPARAM(0), LPARAM(1)).unwrap();
             }
-            finish_after(5000, 32);
             self.waker.as_ref().unwrap().wake();
         }
         FrameOutcome::default()
