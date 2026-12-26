@@ -1,0 +1,664 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+use super::*;
+use melro_core::session::SessionState;
+use melro_core::target::{Target, TargetPath};
+use melro_core::transcript::{Body, Delivery, Transcript};
+use melro_core::workers::{Active, Indicator};
+use serde::Deserialize;
+use serde_json::value::RawValue;
+use std::io::{BufRead, BufReader};
+
+const SESSION: SessionId = SessionId(7);
+const CONNECTION: ConnectionId = ConnectionId(12);
+const FIXTURES: [&str; 5] = [
+    include_str!("../../fixtures/claude/run1.jsonl"),
+    include_str!("../../fixtures/claude/p2-approve.jsonl"),
+    include_str!("../../fixtures/claude/p2-deny.jsonl"),
+    include_str!("../../fixtures/claude/p2-interrupt.jsonl"),
+    include_str!("../../fixtures/claude/p2-stop.jsonl"),
+];
+
+fn spec() -> SessionSpec {
+    SessionSpec { cwd: TargetPath { target: Target::Local, path: "C:/work/demo".into() }, settings: ProviderSettings::default(), open: Open::New { wanted: "0e1a1069-5a46-468b-a1fc-2499b14cc939".into() } }
+}
+
+fn adapter() -> ClaudeAdapter {
+    ClaudeAdapter::new(CONNECTION, SESSION, spec())
+}
+fn send(key: &str, settings: ProviderSettings) -> AgentCommand {
+    AgentCommand::Send { message: key.into(), text: "message".into(), attachments: vec![], settings }
+}
+
+fn cmd(a: &mut ClaudeAdapter, c: AgentCommand) -> Outbox {
+    let mut out = Outbox::default();
+    a.command(1, SESSION, c, &mut out);
+    out
+}
+
+fn input(a: &mut ClaudeAdapter, v: Value) -> Outbox {
+    let mut out = Outbox::default();
+    a.line(2, &encode(v), &mut out);
+    out
+}
+
+fn parsed(line: &crate::Line) -> Value {
+    assert!(line.bytes.ends_with(b"\n"));
+    serde_json::from_slice(&line.bytes).unwrap()
+}
+
+fn reply(a: &mut ClaudeAdapter, id: &Value, data: Value) -> Outbox {
+    input(a, json!({"type":"control_response","response":{"request_id":id,"subtype":"success","response":data}}))
+}
+
+fn initialized() -> ClaudeAdapter {
+    let mut a = adapter();
+    a.started(0, &mut Outbox::default());
+    reply(&mut a, &json!("init"), json!({"capabilities":["get_usage_detached_v1"]}));
+    a
+}
+
+#[derive(Deserialize)]
+struct Record<'a> {
+    dir: &'a str,
+    t: i64,
+    #[serde(borrow)]
+    m: &'a RawValue,
+}
+
+struct Replay {
+    state: SessionState,
+    events: Vec<(Scope, AgentEvent)>,
+    account: Vec<AgentEvent>,
+    active: Vec<Active>,
+    origins: Vec<TurnOrigin>,
+}
+
+fn replay(fixture: &str, size: usize, repeat: usize) -> Replay {
+    let mut a = adapter();
+    let mut state = SessionState::new(SESSION, Default::default());
+    state.connecting(CONNECTION);
+    let mut events = vec![];
+    let mut account = vec![];
+    let mut active = vec![Active::default()];
+    let mut origins = vec![];
+    let mut messages = 0;
+    let mut requests = HashMap::<String, String>::new();
+    let mut reader = BufReader::with_capacity(size, fixture.as_bytes());
+    let mut buf = String::new();
+    loop {
+        buf.clear();
+        if reader.read_line(&mut buf).unwrap() == 0 {
+            break;
+        }
+        let Record { dir, t, m } = serde_json::from_str(&buf).unwrap();
+        let mut out = Outbox::default();
+        if dir == "in" {
+            let mut line = m.get().to_owned();
+            if line.contains("\"control_response\"") {
+                for (id, new) in &requests {
+                    line = line.replace(&format!("\"request_id\":\"{id}\""), &format!("\"request_id\":\"{new}\""));
+                }
+            }
+            for _ in 0..repeat {
+                a.line(t, line.as_bytes(), &mut out)
+            }
+        } else {
+            let v: Value = serde_json::from_str(m.get()).unwrap();
+            match string(&v, "type") {
+                "user" => {
+                    messages += 1;
+                    let message = NativeId::from(format!("m{messages}"));
+                    let text: Arc<str> = string(&v["message"], "content").into();
+                    state.queue_message(t, message.clone(), text.clone(), vec![], false);
+                    a.command(t, SESSION, AgentCommand::Send { message: message.clone(), text, attachments: vec![], settings: Default::default() }, &mut out);
+                    assert_eq!(parsed(&out.lines[0]), v);
+                    assert_eq!(out.lines[0].message, Some(message.clone()));
+                    state.apply(SessionEvent { session: SESSION, connection: CONNECTION, at_ms: t, scope: Scope::Foreground, event: AgentEvent::MessageSent { key: message } });
+                }
+                "control_request" => {
+                    let request = &v["request"];
+                    match string(request, "subtype") {
+                        "initialize" => a.started(t, &mut out),
+                        "interrupt" => a.command(t, SESSION, AgentCommand::Interrupt { turn: state.status().turn.as_ref().unwrap().id.clone() }, &mut out),
+                        "get_usage" => a.refresh_account(t, &mut out),
+                        "stop_task" => {
+                            let id = NativeId::from(string(request, "task_id"));
+                            let worker = state.workers().get(&id).unwrap();
+                            a.command(t, SESSION, AgentCommand::StopWorkers { kind: worker.kind, confirmed: vec![WorkerRun { id, run: worker.run }] }, &mut out);
+                        }
+                        _ => panic!(),
+                    }
+                    if let Some(line) = out.lines.first() {
+                        assert_eq!(parsed(line)["request"], *request);
+                        assert_eq!(line.urgent, matches!(string(request, "subtype"), "stop_task" | "interrupt"));
+                        requests.insert(string(&v, "request_id").into(), string(&parsed(line), "request_id").into());
+                    } else {
+                        assert_eq!(request["subtype"], "get_usage")
+                    }
+                }
+                "control_response" => {
+                    let p = &state.status().approvals[0].request;
+                    let kind = if v["response"]["response"]["behavior"] == "deny" { ApprovalChoice::Deny } else { ApprovalChoice::AllowOnce };
+                    let option = p.options.iter().find(|o| o.kind == kind).unwrap().id.clone();
+                    a.command(t, SESSION, AgentCommand::ResolveApproval { id: p.id, option, answers: Default::default(), note: None }, &mut out);
+                    assert!(out.lines[0].urgent);
+                    assert_eq!(out.lines[0].only_during.as_ref(), state.status().turn.as_ref().map(|t| &t.id));
+                    assert_eq!(parsed(&out.lines[0]), v);
+                }
+                _ => panic!(),
+            }
+        }
+        account.extend(out.account);
+        for routed in out.events {
+            assert_eq!(routed.session, SESSION);
+            assert!(!matches!(routed.event, AgentEvent::Notice { .. } | AgentEvent::CommandRejected { .. }), "{:?}", routed.event);
+            if let (Scope::Foreground, AgentEvent::TurnStarted { origin, .. }) = (&routed.scope, &routed.event) {
+                origins.push(origin.clone())
+            }
+            events.push((routed.scope.clone(), routed.event.clone()));
+            state.apply(SessionEvent { session: SESSION, connection: CONNECTION, at_ms: t, scope: routed.scope, event: routed.event });
+            let current = state.workers().active();
+            if active.last() != Some(&current) {
+                active.push(current)
+            }
+        }
+        state.take_batch();
+    }
+    assert_eq!(a.unknown_count(), 0);
+    assert!(state.status().turn.is_none());
+    assert!(state.status().approvals.is_empty());
+    Replay { state, events, account, active, origins }
+}
+
+fn rows(t: &Transcript) -> Vec<String> {
+    t.live()
+        .map(|block| match &block.body {
+            Body::Assistant { complete, text, .. } => {
+                assert!(*complete && !text.is_empty());
+                "text".into()
+            }
+            Body::Work(group) => group.operations.iter().map(|o| format!("{:?}", o.operation.kind)).collect::<Vec<_>>().join("+"),
+            Body::User { delivery, .. } => {
+                assert_eq!(*delivery, Delivery::Accepted);
+                "user".into()
+            }
+            Body::Approval { resolution, .. } => format!("{:?}", resolution.unwrap()),
+            _ => panic!(),
+        })
+        .collect()
+}
+
+#[test]
+fn full_fragmented_and_duplicated_recordings() {
+    for fixture in FIXTURES {
+        let full = replay(fixture, fixture.len(), 1);
+        for (size, repeat) in [(1, 1), (2, 2), (3, 1), (7, 2), (31, 1), (257, 2), (4096, 1), (fixture.len(), 2)] {
+            let other = replay(fixture, size, repeat);
+            assert_eq!(full.events, other.events);
+            assert_eq!(full.account, other.account);
+            assert_eq!(full.active, other.active);
+            assert_eq!(full.state.workers(), other.state.workers());
+            assert_eq!(rows(full.state.transcript()), rows(other.state.transcript()));
+        }
+    }
+}
+
+#[test]
+fn run1_transcript_worker_history_and_quota() {
+    let r = replay(FIXTURES[0], 1, 2);
+    assert_eq!(rows(r.state.transcript()), ["user", "text", "Read", "text", "Command", "text", "user", "SpawnAgent+Command", "text", "text", "text"]);
+    let state = &r.state;
+    let Body::Work(group) = &state.transcript().live().nth(7).unwrap().body else { panic!() };
+    assert!(group.operations.iter().all(|op| op.operation.background && op.result.status == OperationStatus::Succeeded));
+    let workers = state.workers().all();
+    assert_eq!(workers.len(), 2);
+    assert!(workers.iter().all(|w| w.run == 1 && w.status == WorkerStatus::Completed && w.operation.is_some() && w.output_path.is_some()));
+    let agent = &workers[0];
+    assert_eq!(agent.kind, WorkerKind::Agent);
+    let child = state.stream(&agent.id).unwrap();
+    assert_eq!(rows(child), ["text"]);
+    assert!(matches!(&child.live().next().unwrap().body,Body::Assistant{text,..} if text=="pong"));
+    assert_eq!(state.status().finished_turns, 4);
+    assert_eq!(r.origins, [TurnOrigin::User { message: "m1".into() }, TurnOrigin::User { message: "m2".into() }, TurnOrigin::Worker { id: agent.id.clone() }, TurnOrigin::Worker { id: workers[1].id.clone() }]);
+    assert_eq!(r.active.iter().map(|a| (a.agents, a.tasks)).collect::<Vec<_>>(), [(0, 0), (1, 0), (1, 1), (0, 1), (0, 0)]);
+    assert_eq!(r.active.iter().map(|a| a.indicator()).collect::<Vec<_>>(), [None, Some(Indicator::Agents(1)), Some(Indicator::Agents(1)), Some(Indicator::Tasks(1)), None]);
+    assert_eq!(state.status().context.unwrap().window_tokens, Some(1000000));
+    let [AgentEvent::ModelsListed { models }, AgentEvent::Quota(patch), AgentEvent::Quota(full)] = r.account.as_slice() else { panic!() };
+    assert!(models[0].efforts.contains(&"xhigh".into()));
+    assert_eq!(patch.coverage, QuotaCoverage::Patch);
+    assert!(matches!(full.coverage, QuotaCoverage::Full { .. }));
+    assert_eq!(patch.buckets[0].used_percent, Some(11.0));
+    assert_eq!(patch.buckets[1].used_percent, Some(21.0));
+    assert_eq!(full.buckets[0].used_percent, Some(11.3));
+    assert_eq!(full.buckets[1].used_percent, Some(20.7));
+    assert_eq!(full.buckets[2].name.as_deref(), Some("Fable"));
+    for (i, reset) in [1798291200000, 1798812000000].into_iter().enumerate() {
+        assert_eq!(patch.buckets[i].resets_at_ms, Some(reset));
+        assert_eq!(full.buckets[i].resets_at_ms, Some(reset));
+    }
+}
+
+#[test]
+fn permission_interrupt_and_stop_recordings() {
+    let r = replay(FIXTURES[1], 5, 2);
+    assert_eq!(rows(r.state.transcript()), ["user", "Search+Read+Edit", "Allowed", "text"]);
+    let Body::Work(group) = &r.state.transcript().live().nth(1).unwrap().body else { panic!() };
+    let diff = &group.operations[2].result.changes[0];
+    assert_eq!((diff.added, diff.removed), (1, 1));
+    assert!(diff.diff.as_ref().unwrap().contains("@@ -1,2 +1,2 @@\n alpha\n-beta\n+gamma"));
+    let r = replay(FIXTURES[2], 5, 2);
+    assert_eq!(rows(r.state.transcript()), ["user", "Create", "Denied", "text"]);
+    let Body::Work(group) = &r.state.transcript().live().nth(1).unwrap().body else { panic!() };
+    assert_eq!(group.operations[0].result.status, OperationStatus::Denied);
+    let r = replay(FIXTURES[3], 5, 2);
+    assert_eq!(rows(r.state.transcript()), ["user", "text"]);
+    assert_eq!(r.state.status().last_outcome, Some(TurnOutcome::Interrupted));
+    assert!(matches!(&r.state.transcript().live().last().unwrap().body,Body::Assistant{text,..} if text=="# Rivers: The Long Argument"));
+    let r = replay(FIXTURES[4], 5, 2);
+    assert_eq!(r.active.iter().map(|a| a.tasks).collect::<Vec<_>>(), [0, 1, 2, 1]);
+    assert_eq!(r.state.workers().all()[0].status, WorkerStatus::Stopped);
+    assert_eq!(r.state.workers().all()[1].status, WorkerStatus::Running);
+}
+
+fn rejected(out: &Outbox, reason: RejectReason) {
+    assert!(out.lines.is_empty());
+    assert!(out.events.iter().any(|e| matches!(&e.event,AgentEvent::CommandRejected{reason:r,..} if *r==reason)))
+}
+
+#[test]
+fn launch_plans_and_init_gate() {
+    let mut s = spec();
+    s.settings.model = Some("haiku".into());
+    s.settings.effort = Some("high".into());
+    s.settings.permissions = PermissionMode::AcceptEdits;
+    let new = ClaudeAdapter::new(CONNECTION, SESSION, s.clone());
+    let launch = new.launch();
+    assert_eq!(
+        launch.args,
+        [
+            "-p",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--include-partial-messages",
+            "--forward-subagent-text",
+            "--permission-prompt-tool",
+            "stdio",
+            "--permission-mode",
+            "acceptEdits",
+            "--model",
+            "haiku",
+            "--effort",
+            "high",
+            "--session-id",
+            "0e1a1069-5a46-468b-a1fc-2499b14cc939"
+        ]
+    );
+    assert!(launch.env.contains(&("CLAUDECODE".into(), None)));
+    assert!(launch.env.iter().all(|(_, v)| v.is_none()));
+    s.open = Open::Resume("source".into());
+    let resume = ClaudeAdapter::new(CONNECTION, SESSION, s.clone());
+    assert!(resume.launch().args.ends_with(&["--resume".to_owned(), "source".to_owned()]));
+    s.open = Open::Fork { source: "source".into() };
+    let fork = ClaudeAdapter::new(CONNECTION, SESSION, s);
+    assert!(fork.launch().args.windows(3).any(|w| w == ["--resume", "source", "--fork-session"]));
+    assert_ne!(fork.external.as_str(), "source");
+    let mut a = adapter();
+    let mut out = Outbox::default();
+    a.started(0, &mut out);
+    assert!(cmd(&mut a, send("m", Default::default())).lines.is_empty());
+    rejected(&cmd(&mut a, send("n", Default::default())), RejectReason::Busy);
+    let response = reply(&mut a, &parsed(&out.lines[0])["request_id"], json!({"stored_login_organization_uuid":"org-1","account":{"email":"private@example.invalid","accountId":"other"},"capabilities":["get_usage_detached_v1"]}));
+    assert_eq!(a.account.as_deref(), Some("org-1"));
+    assert!(!format!("{response:?}").contains("private"));
+    assert_eq!(response.lines[0].message, Some("m".into()));
+    assert!(matches!(&response.events[0].event,AgentEvent::Ready(r) if r.capabilities.quota_read && !r.capabilities.steer));
+}
+
+#[test]
+fn settings_are_confirmed_one_by_one_and_refusal_never_sends() {
+    let mut a = initialized();
+    let mut settings = ProviderSettings { model: Some("opus".into()), permissions: PermissionMode::Plan, effort: None };
+    let out = cmd(&mut a, send("m", settings.clone()));
+    let model = parsed(&out.lines[0]);
+    assert_eq!(model["request"], json!({"subtype":"set_model","model":"opus"}));
+    let out = reply(&mut a, &model["request_id"], json!({}));
+    assert!(matches!(&out.events[0].event,AgentEvent::SettingsApplied(s) if s.permissions==PermissionMode::Ask));
+    let mode = parsed(&out.lines[0]);
+    assert_eq!(mode["request"], json!({"subtype":"set_permission_mode","mode":"plan"}));
+    assert_ne!(mode["request_id"], model["request_id"]);
+    let refusal = input(&mut a, json!({"type":"control_response","response":{"request_id":mode["request_id"],"subtype":"error","error":"unavailable"}}));
+    rejected(&refusal, RejectReason::Refused);
+    assert!(matches!(&refusal.events[0].event,AgentEvent::CommandRejected{message:Some(k),..} if k.as_str()=="m"));
+    assert!(reply(&mut a, &mode["request_id"], json!({})).lines.is_empty());
+    settings.effort = Some("high".into());
+    rejected(&cmd(&mut a, send("n", settings.clone())), RejectReason::Unsupported);
+    settings.effort = None;
+    let out = cmd(&mut a, send("p", settings));
+    let out = reply(&mut a, &parsed(&out.lines[0])["request_id"], json!({}));
+    assert_eq!(out.lines.len(), 1);
+    assert_eq!(out.lines[0].message, Some("p".into()));
+    let started = input(&mut a, json!({"type":"system","subtype":"init"}));
+    assert!(matches!(&started.events[0].event,AgentEvent::MessageAccepted{key} if key.as_str()=="p"));
+    rejected(&cmd(&mut a, send("q", Default::default())), RejectReason::Busy);
+}
+
+#[test]
+fn stale_turn_interrupt_ack_and_text_after_ack() {
+    let mut a = initialized();
+    let line = cmd(&mut a, AgentCommand::Compact);
+    assert_eq!(parsed(&line.lines[0])["message"]["content"], "/compact");
+    input(&mut a, json!({"type":"system","subtype":"init"}));
+    rejected(&cmd(&mut a, AgentCommand::Steer { turn: "other".into(), message: "u".into(), text: "x".into(), attachments: vec![] }), RejectReason::StaleTurn);
+    rejected(&cmd(&mut a, AgentCommand::Interrupt { turn: "other".into() }), RejectReason::StaleTurn);
+    let out = cmd(&mut a, AgentCommand::Interrupt { turn: "t1".into() });
+    assert_eq!(out.lines[0].only_during, Some("t1".into()));
+    assert!(out.lines[0].urgent);
+    let ack = reply(&mut a, &parsed(&out.lines[0])["request_id"], json!({}));
+    assert!(ack.events.is_empty());
+    let out = input(&mut a, json!({"type":"stream_event","api_message_id":"m","event":{"type":"content_block_delta","index":4,"delta":{"type":"text_delta","text":"ещё"}}}));
+    assert!(matches!(&out.events[0].event,AgentEvent::TextDelta{key,text} if key.as_str()=="m#4" && &**text=="ещё"));
+    let out = input(&mut a, json!({"type":"result","terminal_reason":"aborted_streaming","is_error":true}));
+    assert!(matches!(&out.events[0].event,AgentEvent::TextClosed{key} if key.as_str()=="m#4"));
+    assert!(matches!(&out.events[1].event, AgentEvent::TurnEnded { outcome: TurnOutcome::Interrupted, .. }));
+    assert!(a.is_idle())
+}
+
+fn ask(rpc: Value, name: &str, input: Value) -> Value {
+    json!({"type":"control_request","request_id":rpc,"request":{"subtype":"can_use_tool","tool_name":name,"input":input,"tool_use_id":"op"}})
+}
+
+fn prompt(out: &Outbox) -> &ApprovalRequest {
+    out.events.iter().find_map(|e| if let AgentEvent::ApprovalRequested(p) = &e.event { Some(p) } else { None }).unwrap()
+}
+
+fn answer(p: &ApprovalRequest, kind: ApprovalChoice) -> AgentCommand {
+    AgentCommand::ResolveApproval { id: p.id, option: p.options.iter().find(|o| o.kind == kind).unwrap().id.clone(), answers: Answers::default(), note: None }
+}
+
+#[test]
+fn approvals_preserve_rpc_type_exact_suggestion_and_never_reopen() {
+    let mut a = initialized();
+    let mut req = ask(json!(17), "Bash", json!({"command":"echo hi","additional_permissions":{"network":true}}));
+    let rule = json!({"type":"addRules","rules":[{"toolName":"Bash","ruleContent":"echo hi"}],"behavior":"allow","destination":"session"});
+    req["request"]["permission_suggestions"] =
+        json!([rule,{"type":"setMode","mode":"acceptEdits","destination":"session"},{"type":"setMode","mode":"bypassPermissions","destination":"session"},{"type":"addRules","rules":[{"toolName":"Bash"}],"behavior":"allow","destination":"session"}]);
+    let out = input(&mut a, req.clone());
+    let p = prompt(&out);
+    assert_eq!(p.options.len(), 6);
+    assert_eq!(p.id.connection, CONNECTION);
+    assert!(matches!(&p.subject,ApprovalSubject::Command{extra,kind:CommandRequest::Run,..} if extra[0].contains("Network")));
+    assert!(p.options.iter().any(|o| o.kind == ApprovalChoice::AllowSession));
+    assert!(p.options.iter().any(|o| matches!(&o.kind,ApprovalChoice::AllowMode{mode,destination} if mode=="acceptEdits" && destination=="session")));
+    assert!(input(&mut a, req.clone()).events.is_empty());
+    let choice = answer(p, ApprovalChoice::AllowRule { rule: "Bash(echo hi)".into() });
+    let result = cmd(&mut a, choice.clone());
+    let wire = parsed(&result.lines[0]);
+    assert_eq!(wire["response"]["request_id"], 17);
+    assert_eq!(wire["response"]["response"]["updatedPermissions"], json!([rule]));
+    assert_eq!(wire["response"]["response"]["updatedInput"], req["request"]["input"]);
+    rejected(&cmd(&mut a, choice), RejectReason::StaleApproval);
+    assert!(input(&mut a, req).events.is_empty());
+}
+
+#[test]
+fn cancellation_deny_stop_and_question_answer() {
+    let mut a = initialized();
+    let req = ask(json!("n"), "ExitPlanMode", json!({"plan":"test"}));
+    let out = input(&mut a, req.clone());
+    assert!(out.events.iter().any(|e| matches!(e.event, AgentEvent::PlanProposed { .. })));
+    let choice = answer(prompt(&out), ApprovalChoice::AllowOnce);
+    let out = input(&mut a, json!({"type":"control_cancel_request","request_id":"n"}));
+    assert!(matches!(out.events[0].event, AgentEvent::ApprovalResolved { resolution: ApprovalResolution::Withdrawn, .. }));
+    assert!(input(&mut a, req).events.is_empty());
+    rejected(&cmd(&mut a, choice), RejectReason::StaleApproval);
+    let req = ask(json!("d"), "Bash", json!({"command":"echo hi"}));
+    let out = input(&mut a, req);
+    let denial = cmd(&mut a, answer(prompt(&out), ApprovalChoice::DenyAndStop));
+    assert_eq!(parsed(&denial.lines[0])["response"]["response"]["interrupt"], true);
+    let req = ask(json!("q"), "AskUserQuestion", json!({"questions":[{"header":"Title","question":"Which?","multiSelect":true,"options":[{"label":"A"},{"label":"B"}]}]}));
+    let out = input(&mut a, req);
+    let p = prompt(&out);
+    assert!(matches!(&p.subject,ApprovalSubject::Questions(q) if q[0].multiple && q[0].choices.len()==2));
+    let mut choice = answer(p, ApprovalChoice::Answer);
+    assert!(matches!(cmd(&mut a, choice.clone()).events[0].event, AgentEvent::ApprovalReplyFailed { retryable: true, .. }));
+    if let AgentCommand::ResolveApproval { answers, .. } = &mut choice {
+        answers.0.insert("Which?".into(), vec!["A".into(), "B".into()]);
+    }
+    let out = cmd(&mut a, choice);
+    assert_eq!(parsed(&out.lines[0])["response"]["response"]["updatedInput"]["answers"], json!({"Which?":"A, B"}));
+}
+
+#[test]
+fn one_usage_read_at_a_time_nulls_and_offsets() {
+    let mut a = initialized();
+    let mut out = Outbox::default();
+    a.refresh_account(123, &mut out);
+    a.refresh_account(456, &mut out);
+    assert_eq!(out.lines.len(), 1);
+    let id = parsed(&out.lines[0])["request_id"].clone();
+    let answer = reply(&mut a, &id, json!({"rate_limits":{"five_hour":null,"seven_day":{"utilization":null,"resets_at":null},"limits":null}}));
+    let AgentEvent::Quota(q) = &answer.account[0] else { panic!() };
+    assert_eq!(q.coverage, QuotaCoverage::Full { asked_ms: 123 });
+    assert_eq!(q.buckets.len(), 1);
+    assert_eq!(q.buckets[0].used_percent, None);
+    assert_eq!(q.buckets[0].resets_at_ms, None);
+    assert_eq!(q.blocked, None);
+    a.refresh_account(789, &mut out);
+    let next = parsed(&out.lines[1])["request_id"].clone();
+    assert_ne!(next, id);
+    let out = reply(&mut a, &next, json!({"rate_limits":{"five_hour":{"utilization":0.5,"resets_at":"1970-01-01T01:00:00.123+01:00"}}}));
+    let AgentEvent::Quota(q) = &out.account[0] else { panic!() };
+    assert_eq!(q.buckets[0].used_percent, Some(0.5));
+    assert_eq!(q.buckets[0].resets_at_ms, Some(123));
+}
+
+fn assistant(id: &str, content: Value) -> Value {
+    json!({"type":"assistant","message":{"id":id,"content":content}})
+}
+fn tool(id: &str, name: &str, input: Value) -> Value {
+    json!({"type":"tool_use","id":id,"name":name,"input":input})
+}
+fn result(id: &str, content: Value, data: Value) -> Value {
+    json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":id,"content":content}]},"tool_use_result":data})
+}
+
+#[test]
+fn nested_workers_scoped_approval_and_late_tool_result() {
+    let mut a = initialized();
+    let mut state = SessionState::new(SESSION, Default::default());
+    state.connecting(CONNECTION);
+    let mut feed = |line| {
+        for routed in input(&mut a, line).events {
+            state.apply(SessionEvent { session: SESSION, connection: CONNECTION, at_ms: 2, scope: routed.scope, event: routed.event });
+        }
+    };
+    feed(assistant("m", json!([tool("parent", "Agent", json!({"run_in_background":true}))])));
+    feed(json!({"type":"system","subtype":"task_started","task_id":"a","task_type":"local_agent","tool_use_id":"parent"}));
+    let mut nested = assistant("ma", json!([tool("nested", "Agent", json!({"description":"child"}))]));
+    nested["parent_tool_use_id"] = "parent".into();
+    feed(nested);
+    let mut child = assistant("mb", json!([{"type":"text","text":"inner"},tool("op","Bash",json!({"command":"one\ntwo"}))]));
+    child["parent_tool_use_id"] = "nested".into();
+    feed(child);
+    feed(ask(json!("q"), "Bash", json!({"command":"one\ntwo"})));
+    feed(json!({"type":"result","subtype":"success"}));
+    feed(assistant("next", json!([{"type":"text","text":"after"}])));
+    feed(result("op", json!("result"), json!({"stdout":"out","stderr":"err","exitCode":3})));
+    assert_eq!(state.workers().depth(&"nested".into()), 1);
+    assert_eq!(state.status().approvals[0].worker, Some("nested".into()));
+    assert_eq!(rows(state.stream(&"a".into()).unwrap()), ["SpawnAgent"]);
+    let child = state.stream(&"nested".into()).unwrap();
+    assert_eq!(rows(child), ["text", "Command"]);
+    let Body::Work(work) = &child.live().nth(1).unwrap().body else { panic!() };
+    assert_eq!(work.operations[0].operation.title, "one");
+    assert_eq!(work.operations[0].result.exit_code, Some(3));
+    assert_eq!(work.operations[0].output.text, "out\nerr");
+    let done = input(&mut a, result("nested", json!("ok"), Value::Null));
+    assert!(done.events.iter().any(|e| matches!(&e.event,AgentEvent::WorkerUpserted(w) if w.id.as_str()=="nested" && w.status==WorkerStatus::Completed)));
+}
+
+#[test]
+fn terminal_runs_and_stops_are_bound_to_kind_and_run() {
+    let mut a = initialized();
+    let snapshot = json!({"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"a","task_type":"local_agent","run_id":"A"},{"task_id":"b","task_type":"local_bash","run_id":"B"},{"task_id":"c","task_type":"local_bash","run_id":"C"}]});
+    input(&mut a, snapshot.clone());
+    let run = |id: &str, run| WorkerRun { id: id.into(), run };
+    let stop = |confirmed| AgentCommand::StopWorkers { kind: WorkerKind::Task, confirmed };
+    let out = cmd(&mut a, stop(vec![run("a", 1), run("b", 1), run("b", 1)]));
+    assert_eq!(out.lines.len(), 1);
+    assert_eq!(parsed(&out.lines[0])["request"]["task_id"], "b");
+    input(&mut a, json!({"type":"system","subtype":"task_updated","task_id":"b","patch":{"status":"killed"}}));
+    let out = input(&mut a, snapshot);
+    assert!(matches!(&out.events[0].event,AgentEvent::WorkersRunning{kind:None,workers} if workers.len()==2));
+    let out = input(&mut a, json!({"type":"system","subtype":"task_started","task_id":"b","run_id":"B2"}));
+    assert!(matches!(&out.events[0].event,AgentEvent::WorkerUpserted(w) if w.run==2 && w.status==WorkerStatus::Running));
+    assert!(input(&mut a, json!({"type":"system","subtype":"task_notification","task_id":"b","run_id":"B","status":"completed"})).events.is_empty());
+    rejected(&cmd(&mut a, stop(vec![run("b", 1)])), RejectReason::StaleWorker);
+    let out = cmd(&mut a, stop(vec![run("a", 1), run("b", 2), run("c", 1)]));
+    assert_eq!(out.lines.len(), 2);
+    assert!(out.lines.iter().all(|l| l.urgent));
+    assert_ne!(parsed(&out.lines[0])["request_id"], parsed(&out.lines[1])["request_id"]);
+}
+
+#[test]
+fn no_partials_late_result_replaces_only_its_original_operation() {
+    let mut a = initialized();
+    let mut state = SessionState::new(SESSION, Default::default());
+    state.connecting(CONNECTION);
+    for line in [
+        assistant("id", json!([{"type":"text","text":"first"},tool("tool","Read",json!({"file_path":"x/y"}))])),
+        assistant("id", json!([{"type":"text","text":"second"}])),
+        json!({"type":"result","subtype":"success"}),
+        assistant("next", json!([{"type":"text","text":"third"}])),
+        result("tool", json!("late"), Value::Null),
+    ] {
+        for event in input(&mut a, line).events {
+            state.apply(SessionEvent { session: SESSION, connection: CONNECTION, at_ms: 3, scope: event.scope, event: event.event });
+        }
+    }
+    assert_eq!(rows(state.transcript()), ["text", "Read", "text", "text"]);
+    let mut rows = state.transcript().live();
+    assert!(matches!(&rows.next().unwrap().body,Body::Assistant{key,..} if key.as_str()=="id#0"));
+    let Body::Work(w) = &rows.next().unwrap().body else { panic!() };
+    assert_eq!(w.operations[0].output.text, "late");
+    assert_eq!(w.operations[0].result.status, OperationStatus::Succeeded);
+    assert!(matches!(&rows.next().unwrap().body,Body::Assistant{key,..} if key.as_str()=="id#2"));
+}
+
+#[test]
+fn capped_input_diff_images_partial_output_and_plans() {
+    let mut a = initialized();
+    let huge = "界".repeat(100000);
+    let out = input(&mut a, assistant("m", json!([tool("e", "Edit", json!({"file_path":"test.txt","new_string":huge})), tool("f", "WebFetch", json!({"url":"https://example.net:42/p"})), tool("mc", "mcp__demo__list", json!({}))])));
+    let operations: Vec<_> = out.events.iter().filter_map(|e| if let AgentEvent::OperationStarted { operation, .. } = &e.event { Some(operation) } else { None }).collect();
+    let value = operations[0].input.as_ref().unwrap();
+    assert!(value.len() <= FIELD_BYTES && value.ends_with(TRUNCATED));
+    assert_eq!(operations[1].title, "example.net");
+    assert_eq!(operations[2].title, "demo / list");
+    let out = input(&mut a, result("e", json!("ok"), json!({"structuredPatch":[{"oldStart":1,"oldLines":1,"newStart":1,"newLines":2,"lines":["-a",format!("+{huge}"),"+b"]}]})));
+    let AgentEvent::OperationFinished { result: r, .. } = &out.events[0].event else { panic!() };
+    assert_eq!((r.changes[0].removed, r.changes[0].added), (1, 2));
+    let diff = r.changes[0].diff.as_ref().unwrap();
+    assert!(diff.len() <= FIELD_BYTES && diff.ends_with(TRUNCATED));
+    let out = input(&mut a, result("f", json!([{"type":"image","source":{"type":"base64","media_type":"image/png","data":"eA=="}},{"type":"text","text":"part"}]), json!({"truncated":true})));
+    assert!(matches!(&out.events[0].event,AgentEvent::Image{image:ImageSource::Encoded{bytes,..},..} if &**bytes==b"x"));
+    assert!(matches!(&out.events[1].event,AgentEvent::OperationOutput{chunk,..} if &**chunk=="part"));
+    assert!(matches!(&out.events[2].event,AgentEvent::OperationFinished{result,..} if result.output.is_none()));
+    let out = input(&mut a, assistant("m2", json!([tool("p", "TodoWrite", json!({"todos":[{"content":"done","status":"completed"}]})), tool("list", "TaskList", json!({}))])));
+    assert_eq!(out.events.len(), 1);
+    assert!(matches!(&out.events[0].event,AgentEvent::Plan{steps,..} if steps[0].status==PlanStatus::Done));
+    let out = input(&mut a, result("list", Value::Null, json!({"tasks":[{"id":"one","subject":"new","status":"pending"}]})));
+    assert!(matches!(&out.events[0].event,AgentEvent::Plan{steps,..} if steps[0].text=="new"));
+}
+
+#[test]
+fn diagnostics_errors_and_redaction() {
+    let mut a = initialized();
+    let mut out = Outbox::default();
+    a.line(0, b"{", &mut out);
+    a.line(1, b"bad", &mut out);
+    assert_eq!(out.events.len(), 1);
+    input(&mut a, json!({"type":"future"}));
+    let out = input(&mut a, json!({"type":"control_request","request_id":4,"request":{"subtype":"unknown"}}));
+    assert_eq!(parsed(&out.lines[0])["response"]["subtype"], "error");
+    assert_eq!(a.unknown_count(), 2);
+    let out = input(&mut a, json!({"type":"result","subtype":"error_during_execution","api_error_status":429}));
+    assert!(matches!(&out.account[0],AgentEvent::Quota(q) if q.blocked==Some(true)));
+    let out = input(&mut a, json!({"type":"result","is_error":true,"errors":["model not available"]}));
+    assert!(matches!(&out.events.last().unwrap().event,AgentEvent::TurnEnded{outcome:TurnOutcome::Failed{message},..} if message.contains("Model")));
+    let out = input(&mut a, json!({"type":"result","is_error":true,"api_error_status":401}));
+    assert!(matches!(&out.account[0],AgentEvent::Quota(q) if q.availability==QuotaAvailability::SignedOut));
+    let mut out = Outbox::default();
+    a.exited(Some(1), "token private@example.invalid", &mut out);
+    assert!(!format!("{out:?}").contains("private"));
+    assert!(matches!(&out.events[0].event, AgentEvent::Disconnected { reason: DisconnectReason::SignedOut, .. }));
+    let mut a = initialized();
+    let mut out = Outbox::default();
+    a.exited(Some(2), "fatal error", &mut out);
+    assert!(matches!(&out.events[0].event,AgentEvent::Disconnected{detail,..} if detail.contains("fatal error") && detail.contains('2')));
+}
+
+#[test]
+fn interrupted_foreground_agent_does_not_leave_an_active_worker() {
+    let mut a = initialized();
+    input(&mut a, assistant("m", json!([tool("parent", "Agent", json!({}))])));
+    let mut child = assistant("child", json!([{"type":"text","text":"hi"}]));
+    child["parent_tool_use_id"] = "parent".into();
+    input(&mut a, child);
+    let out = input(&mut a, json!({"type":"result","terminal_reason":"aborted_streaming","is_error":true}));
+    assert!(a.is_idle());
+    assert!(out.events.iter().any(|e| matches!(&e.event,AgentEvent::WorkerUpserted(w) if w.status==WorkerStatus::Stopped)));
+    assert_eq!(out.events.iter().filter(|e| matches!(e.event, AgentEvent::TurnEnded { .. })).count(), 2);
+}
+
+#[test]
+fn stale_snapshots_cannot_partially_advance_a_different_worker() {
+    let mut a = initialized();
+    let snapshot = |x: &str, y: &str| json!({"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"x","run_id":x},{"task_id":"y","run_id":y}]});
+    input(&mut a, snapshot("a", "b"));
+    input(&mut a, snapshot("a", "b2"));
+    assert!(input(&mut a, snapshot("a2", "b")).events.is_empty());
+    let out = input(&mut a, snapshot("a", "b2"));
+    assert!(matches!(&out.events[0].event,AgentEvent::WorkersRunning{workers,..} if workers[0].run==1 && workers[1].run==2));
+}
+
+#[test]
+fn same_type_blocks_and_final_snapshot_are_matched_without_delta_replay() {
+    let mut a = initialized();
+    let mut state = SessionState::new(SESSION, Default::default());
+    state.connecting(CONNECTION);
+    for line in [
+        json!({"type":"stream_event","event":{"type":"message_start","message":{"id":"m"}}}),
+        json!({"type":"stream_event","event":{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}}),
+        json!({"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"draft"}}}),
+        json!({"type":"stream_event","event":{"type":"content_block_start","index":3,"content_block":{"type":"text","text":"draft2"}}}),
+        assistant("m", json!([{"type":"text","text":"first"},{"type":"text","text":"second"}])),
+        json!({"type":"stream_event","event":{"type":"message_stop"}}),
+    ] {
+        for event in input(&mut a, line).events {
+            state.apply(SessionEvent { session: SESSION, connection: CONNECTION, at_ms: 3, scope: event.scope, event: event.event });
+        }
+    }
+    let texts: Vec<_> = state.transcript().live().filter_map(|b| if let Body::Assistant { key, text, complete: true } = &b.body { Some((key.as_str(), text.as_str())) } else { None }).collect();
+    assert_eq!(texts, [("m#1", "first"), ("m#3", "second")]);
+}
+
+#[test]
+fn mode_suggestion_does_not_silently_change_the_next_message() {
+    let mut a = initialized();
+    let mut req = ask(json!("mode"), "Edit", json!({"file_path":"file","old_string":"a","new_string":"b"}));
+    let change = json!({"type":"setMode","mode":"acceptEdits","destination":"session"});
+    req["request"]["permission_suggestions"] = json!([change]);
+    let out = input(&mut a, req);
+    let response = cmd(&mut a, answer(prompt(&out), ApprovalChoice::AllowMode { mode: "acceptEdits".into(), destination: "session".into() }));
+    assert_eq!(parsed(&response.lines[0])["response"]["response"]["updatedPermissions"], json!([change]));
+    input(&mut a, json!({"type":"result","subtype":"success"}));
+    let next = cmd(&mut a, send("m", Default::default()));
+    let line = parsed(&next.lines[0]);
+    assert_eq!(line["request"], json!({"subtype":"set_permission_mode","mode":"default"}));
+    let ok = reply(&mut a, &line["request_id"], json!({}));
+    assert_eq!(ok.lines[0].message, Some("m".into()));
+}

@@ -1,0 +1,126 @@
+use super::*;
+
+impl ClaudeAdapter {
+    pub(super) fn control(&mut self, out: &mut Outbox, control: Control, request: Value) {
+        self.serial += 1;
+        let id = if matches!(control, Control::Init) { "init".to_owned() } else { format!("r{}", self.serial) };
+        let bytes = encode(json!({"type":"control_request","request_id":id,"request":request}));
+        match &control {
+            Control::Interrupt(turn) => out.write_urgent(self.session, Some(turn.clone()), bytes),
+            Control::Stop(_) => out.write_urgent(self.session, None, bytes),
+            _ => out.write(Some(self.session), bytes),
+        }
+        self.requests.insert(id, control);
+    }
+
+    pub(super) fn advance(&mut self, out: &mut Outbox) {
+        if !self.initialized {
+            return;
+        }
+        let Some(pending) = self.pending.take() else { return };
+        if self.turn(&Scope::Foreground).is_some() {
+            self.reject(out, Some(pending.key), RejectReason::Busy, None);
+            return;
+        }
+        let desired = &pending.settings;
+        if desired.model != self.applied.model {
+            self.control(out, Control::Model(desired.model.clone()), json!({"subtype":"set_model","model":desired.model.as_deref().unwrap_or("default")}));
+        } else if self.mode_unconfirmed || desired.permissions != self.applied.permissions {
+            self.control(out, Control::Mode(desired.permissions), json!({"subtype":"set_permission_mode","mode":mode(desired.permissions)}));
+        } else {
+            out.write_message(self.session, pending.key.clone(), None, user_line(&pending.text));
+            self.sent = Some(pending.key);
+            return;
+        }
+        self.pending = Some(pending);
+    }
+
+    fn initialize(&mut self, data: &Value, out: &mut Outbox) {
+        self.initialized = true;
+        let account = &data["account"];
+        self.account = [&data["stored_login_organization_uuid"], &account["organizationUuid"], &account["organization_uuid"], &account["organization"]["uuid"], &account["accountId"], &account["account_id"], &account["id"], &data["account_id"]]
+            .into_iter()
+            .filter_map(Value::as_str)
+            .find(|s| !s.is_empty() && s.len() <= 128 && s.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')))
+            .map(str::to_owned);
+        self.plan = account["subscriptionType"].as_str().map(str::to_owned);
+        self.quota_read = items(&data["capabilities"]).iter().any(|v| v == "get_usage_detached_v1" || v == "get_usage");
+        if let Some(mode) = data["current_permission_mode"].as_str() {
+            if let Some(p) = permission(mode) {
+                self.applied.permissions = p
+            } else {
+                self.mode_unconfirmed = true
+            }
+        }
+        let models = items(&data["models"])
+            .iter()
+            .filter_map(|m| {
+                let id = m["value"].as_str()?;
+                Some(ModelInfo {
+                    id: id.into(),
+                    label: m["displayName"].as_str().unwrap_or(id).into(),
+                    description: string(m, "description").into(),
+                    efforts: items(&m["supportedEffortLevels"]).iter().filter_map(|v| v.as_str().map(str::to_owned)).collect(),
+                    default_effort: m["defaultEffortLevel"].as_str().map(str::to_owned),
+                    is_default: id == "default" || m["isDefault"] == true,
+                })
+            })
+            .collect();
+        out.account.push(AgentEvent::ModelsListed { models });
+        self.emit(
+            out,
+            AgentEvent::Ready(SessionReady {
+                external_id: self.external.clone(),
+                settings: self.applied.clone(),
+                cwd: self.spec.cwd.path.to_string(),
+                executable: None,
+                provider_version: data["claude_code_version"].as_str().map(str::to_owned),
+                capabilities: Capabilities { interrupt: true, resume: true, fork: true, approvals: true, stop_worker: true, quota_read: self.quota_read, images: true, ..Capabilities::default() },
+            }),
+        );
+        self.advance(out);
+    }
+
+    pub(super) fn response(&mut self, r: &Value, out: &mut Outbox) {
+        let Some(control) = self.requests.remove(string(r, "request_id")) else { return };
+        let success = r["subtype"] == "success";
+        let data = &r["response"];
+        let error = string(r, "error");
+        let reason = failure(error);
+        match control {
+            Control::Init if success => self.initialize(data, out),
+            Control::Init => {
+                if let Some(p) = self.pending.take() {
+                    self.reject(out, Some(p.key), RejectReason::Refused, None)
+                }
+                self.disconnect(out, error, DisconnectReason::ProtocolError, reason.into());
+            }
+            Control::Usage(asked) => self.usage(asked, success, data, error, out),
+            Control::Model(_) | Control::Mode(_) if !success => {
+                if let Some(p) = self.pending.take() {
+                    self.reject(out, Some(p.key), RejectReason::Refused, Some(reason))
+                }
+            }
+            Control::Model(_) | Control::Mode(_) => {
+                match control {
+                    Control::Model(model) => self.applied.model = model,
+                    Control::Mode(p) => {
+                        self.applied.permissions = p;
+                        self.mode_unconfirmed = false;
+                    }
+                    _ => return,
+                }
+                self.emit(out, AgentEvent::SettingsApplied(self.applied.clone()));
+                self.advance(out)
+            }
+            Control::Interrupt(turn) => {
+                if !success && self.interrupt.as_ref() == Some(&turn) {
+                    self.interrupt = None;
+                    self.reject(out, None, RejectReason::Refused, Some(reason))
+                }
+            }
+            Control::Stop(_) if !success => self.reject(out, None, RejectReason::Refused, Some(reason)),
+            Control::Stop(_) => {}
+        }
+    }
+}

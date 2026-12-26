@@ -1,0 +1,336 @@
+use super::*;
+use serde::Deserialize;
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub(super) struct Frame<'a> {
+    #[serde(rename = "type")]
+    kind: &'a str,
+    subtype: &'a str,
+    uuid: Option<&'a str>,
+    pub parent_tool_use_id: Option<&'a str>,
+    agent_id: Option<&'a str>,
+    api_message_id: Option<&'a str>,
+    #[serde(borrow)]
+    event: Event<'a>,
+    message: Value,
+    tool_use_result: Value,
+    tool_result_meta: Value,
+    request_id: Value,
+    request: Value,
+    response: Value,
+    rate_limit_info: Value,
+    pub tasks: Value,
+    pub task_id: Option<&'a str>,
+    pub tool_use_id: Option<&'a str>,
+    pub run_id: Option<&'a str>,
+    pub task_type: Option<&'a str>,
+    pub subagent_type: Option<&'a str>,
+    pub description: Option<String>,
+    pub summary: Option<String>,
+    pub output_file: Option<String>,
+    pub patch: Value,
+    pub status: Value,
+    pub start_time: Option<i64>,
+    pub is_backgrounded: Option<bool>,
+    #[serde(rename = "permissionMode")]
+    mode: Option<&'a str>,
+    usage: Value,
+    #[serde(rename = "modelUsage")]
+    models: Value,
+    terminal_reason: Option<&'a str>,
+    is_error: bool,
+    errors: Value,
+    result: Option<String>,
+    api_error_status: Option<u16>,
+    error: Value,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Event<'a> {
+    #[serde(rename = "type")]
+    kind: &'a str,
+    index: u32,
+    #[serde(borrow)]
+    message: Part<'a>,
+    #[serde(borrow)]
+    content_block: Part<'a>,
+    #[serde(borrow)]
+    delta: Part<'a>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Part<'a> {
+    #[serde(rename = "type")]
+    kind: &'a str,
+    id: Option<&'a str>,
+    #[serde(borrow)]
+    text: Cow<'a, str>,
+}
+
+#[derive(Default)]
+pub(super) struct Message {
+    next: u32,
+    open: BTreeMap<u32, Block>,
+}
+
+struct Block {
+    kind: String,
+    tool: Option<NativeId>,
+    key: NativeId,
+}
+
+impl ClaudeAdapter {
+    pub(super) fn receive(&mut self, now: i64, f: Frame<'_>, out: &mut Outbox) {
+        if let Some(uuid) = f.uuid {
+            let id = NativeId::from(uuid);
+            if !self.uuids.insert(id.clone()) {
+                return;
+            }
+            self.recent.push_back(id);
+            if self.recent.len() > LIMIT {
+                if let Some(old) = self.recent.pop_front() {
+                    self.uuids.remove(&old);
+                }
+            }
+        }
+        let scope = self.workers.scope(f.parent_tool_use_id, f.agent_id);
+        if self.streams.len() >= LIMIT && !self.streams.contains_key(&scope) {
+            self.overflow(out);
+            return;
+        }
+        match f.kind {
+            "control_response" => self.response(&f.response, out),
+            "control_request" => self.request(scope, f.request_id, f.request, out),
+            "control_cancel_request" => self.cancel(f.request_id, out),
+            "rate_limit_event" => {
+                if !self.signed_out {
+                    self.rate(&f.rate_limit_info, out)
+                }
+            }
+            "system" => match f.subtype {
+                "init" | "status" => {
+                    if let Some(mode) = f.mode.filter(|_| scope == Scope::Foreground) {
+                        let reported = permission(mode);
+                        self.mode_unconfirmed = reported.is_none();
+                        if let Some(p) = reported.filter(|p| *p != self.applied.permissions) {
+                            self.applied.permissions = p;
+                            self.emit(out, AgentEvent::SettingsApplied(self.applied.clone()));
+                        }
+                    }
+                    if f.subtype == "init" || f.status == "requesting" {
+                        self.begin(&scope, out);
+                    }
+                }
+                "task_started" | "task_updated" | "task_progress" | "task_notification" | "background_tasks_changed" => self.task(now, f.subtype, &f, out),
+                "compact_boundary" => out.emit(self.session, scope, AgentEvent::HistoryBoundary { compacted: true }),
+                "thinking_tokens" | "commands_changed" | "hook_started" | "hook_response" | "hook_progress" | "files_persisted" => {}
+                _ => self.unknown += 1,
+            },
+            "stream_event" => self.stream(scope, f.api_message_id, f.event, out),
+            "assistant" => {
+                self.begin(&scope, out);
+                let Some(id) = f.message["id"].as_str().or(f.api_message_id).or(f.uuid) else {
+                    self.unknown += 1;
+                    return;
+                };
+                for block in items(&f.message["content"]) {
+                    self.block(now, &scope, id, block, out)
+                }
+                if let Some(error) = f.error.as_str() {
+                    self.provider_error(error, out);
+                }
+            }
+            "user" => {
+                for b in items(&f.message["content"]).iter().filter(|b| b["type"] == "tool_result") {
+                    self.tool_result(now, &scope, b, &f.tool_use_result, &f.tool_result_meta, out)
+                }
+            }
+            "result" => self.result(now, scope, &f, out),
+            "keep_alive" | "tool_progress" | "tool_use_summary" | "auth_status" => {}
+            _ => self.unknown += 1,
+        }
+    }
+
+    pub(super) fn begin(&mut self, scope: &Scope, out: &mut Outbox) {
+        if self.turn(scope).is_some() {
+            return;
+        }
+        self.turn_count += 1;
+        let turn = NativeId::from(format!("t{}", self.turn_count));
+        let origin = match scope {
+            Scope::Worker(id) => TurnOrigin::Worker { id: id.clone() },
+            Scope::Foreground => {
+                self.compacting = false;
+                if let Some(message) = self.sent.take() {
+                    self.notification = None;
+                    self.emit(out, AgentEvent::MessageAccepted { key: message.clone() });
+                    TurnOrigin::User { message }
+                } else if let Some(id) = self.notification.take() {
+                    TurnOrigin::Worker { id }
+                } else {
+                    TurnOrigin::Unknown
+                }
+            }
+        };
+        self.streams.entry(scope.clone()).or_default().turn = Some(turn.clone());
+        out.emit(self.session, scope.clone(), AgentEvent::TurnStarted { turn, origin });
+    }
+
+    pub(super) fn end(&mut self, scope: &Scope, outcome: TurnOutcome, out: &mut Outbox) {
+        let Some(stream) = self.streams.get_mut(scope) else { return };
+        let Some(turn) = stream.turn.take() else { return };
+        for msg in stream.messages.values() {
+            for block in msg.open.values().filter(|b| b.kind == "text") {
+                out.emit(self.session, scope.clone(), AgentEvent::TextClosed { key: block.key.clone() })
+            }
+        }
+        stream.messages.clear();
+        stream.current = None;
+        if scope == &Scope::Foreground {
+            self.interrupt = None;
+            self.requests.retain(|_, r| !matches!(r, Control::Interrupt(_)));
+        } else {
+            self.streams.remove(scope);
+        }
+        self.settle_calls(scope);
+        self.approvals.finish(scope);
+        out.emit(self.session, scope.clone(), AgentEvent::TurnEnded { turn, outcome });
+    }
+
+    fn stream(&mut self, scope: Scope, api: Option<&str>, e: Event<'_>, out: &mut Outbox) {
+        if !matches!(e.kind, "message_start" | "content_block_start" | "content_block_delta" | "content_block_stop" | "message_stop" | "message_delta" | "ping") {
+            self.unknown += 1;
+            return;
+        }
+        if matches!(e.kind, "ping" | "message_delta") {
+            return;
+        }
+        self.begin(&scope, out);
+        let stream = self.streams.entry(scope.clone()).or_default();
+        let Some(id) = api.or(e.message.id).map(|id| stream.current.as_ref().filter(|v| v.as_str() == id).cloned().unwrap_or_else(|| id.into())).or_else(|| stream.current.clone()) else { return };
+        if e.kind == "message_stop" {
+            if let Some(message) = stream.messages.remove(&id) {
+                for b in message.open.into_values().filter(|b| b.kind == "text") {
+                    out.emit(self.session, scope.clone(), AgentEvent::TextClosed { key: b.key })
+                }
+            }
+            if stream.current.as_ref() == Some(&id) {
+                stream.current = None
+            }
+            return;
+        }
+        if e.kind == "message_start" {
+            stream.current = Some(id.clone())
+        }
+        if stream.messages.len() >= LIMIT && !stream.messages.contains_key(&id) {
+            self.overflow(out);
+            return;
+        }
+        let msg = stream.messages.entry(id.clone()).or_default();
+        if msg.open.len() >= LIMIT && !msg.open.contains_key(&e.index) {
+            self.overflow(out);
+            return;
+        }
+        let index = e.index;
+        match e.kind {
+            "content_block_start" => {
+                let b = e.content_block;
+                let key = NativeId::from(format!("{}#{index}", id.as_str()));
+                msg.next = msg.next.max(index.saturating_add(1));
+                if b.kind == "text" && !b.text.is_empty() {
+                    out.emit(self.session, scope, AgentEvent::TextDelta { key: key.clone(), text: b.text.as_ref().into() })
+                }
+                msg.open.insert(index, Block { kind: b.kind.into(), tool: b.id.map(NativeId::from), key });
+            }
+            "content_block_delta" => match e.delta.kind {
+                "text_delta" => {
+                    let key = msg.open.entry(index).or_insert_with(|| Block { kind: "text".into(), tool: None, key: format!("{}#{index}", id.as_str()).into() }).key.clone();
+                    msg.next = msg.next.max(index.saturating_add(1));
+                    if !e.delta.text.is_empty() {
+                        out.emit(self.session, scope, AgentEvent::TextDelta { key, text: e.delta.text.as_ref().into() })
+                    }
+                }
+                "thinking_delta" | "signature_delta" | "input_json_delta" | "citations_delta" => {}
+                _ => self.unknown += 1,
+            },
+            "content_block_stop" => {
+                if let Some(b) = msg.open.remove(&index).filter(|b| b.kind == "text") {
+                    out.emit(self.session, scope, AgentEvent::TextClosed { key: b.key })
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn block(&mut self, now: i64, scope: &Scope, id: &str, b: &Value, out: &mut Outbox) {
+        let kind = string(b, "type");
+        let messages = &mut self.streams.entry(scope.clone()).or_default().messages;
+        let id = NativeId::from(id);
+        if messages.len() >= LIMIT && !messages.contains_key(&id) {
+            self.overflow(out);
+            return;
+        }
+        let msg = messages.entry(id.clone()).or_default();
+        let index = msg.open.iter().find(|(_, open)| open.kind == kind && open.tool.as_ref().is_none_or(|t| t.as_str() == string(b, "id"))).map(|(i, _)| *i);
+        let key = if let Some(open) = index.and_then(|i| msg.open.remove(&i)) {
+            open.key
+        } else {
+            let i = msg.next;
+            msg.next = msg.next.saturating_add(1);
+            format!("{}#{i}", id.as_str()).into()
+        };
+        let event = match kind {
+            "text" => AgentEvent::TextFinished { key, text: string(b, "text").into() },
+            "tool_use" | "server_tool_use" => return self.tool(now, scope, b, out),
+            "image" => return self.image(scope, key, b, out),
+            "thinking" | "redacted_thinking" => return,
+            _ => {
+                self.unknown += 1;
+                return;
+            }
+        };
+        out.emit(self.session, scope.clone(), event);
+    }
+
+    fn provider_error(&mut self, error: &str, out: &mut Outbox) {
+        if signed_out(error) {
+            self.sign_out(out);
+        } else if error.contains("limit") || error.contains("429") {
+            self.blocked(out);
+        }
+    }
+
+    fn result(&mut self, now: i64, scope: Scope, f: &Frame<'_>, out: &mut Outbox) {
+        self.begin(&scope, out);
+        let usage = items(&f.usage["iterations"]).last().unwrap_or(&f.usage);
+        let keys = ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens"];
+        if keys.iter().any(|k| usage[k].is_u64()) {
+            let used_tokens = keys.iter().filter_map(|k| usage[k].as_u64()).fold(0u64, u64::saturating_add);
+            let window_tokens = f.models.as_object().and_then(|m| m.values().find_map(|v| v["contextWindow"].as_u64()));
+            out.emit(self.session, scope.clone(), AgentEvent::Context(ContextUsage { used_tokens, window_tokens }));
+        }
+        let outcome = if matches!(f.terminal_reason, Some("aborted_streaming" | "interrupted" | "aborted")) || (scope == Scope::Foreground && self.interrupt.is_some() && f.is_error) {
+            TurnOutcome::Interrupted
+        } else if f.is_error || f.subtype.starts_with("error") {
+            let error = match f.api_error_status {
+                Some(401) => "401",
+                Some(429) => "429",
+                Some(404) => "model",
+                _ => items(&f.errors).first().and_then(Value::as_str).or(f.error.as_str()).or(f.result.as_deref()).unwrap_or(f.subtype),
+            };
+            self.provider_error(error, out);
+            TurnOutcome::Failed { message: failure(error).into() }
+        } else if f.subtype == "success" || f.terminal_reason == Some("completed") {
+            TurnOutcome::Completed
+        } else {
+            TurnOutcome::Unknown
+        };
+        self.settle_agents(now, &scope, outcome == TurnOutcome::Interrupted, out);
+        self.end(&scope, outcome, out);
+    }
+}

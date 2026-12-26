@@ -1,0 +1,389 @@
+use crate::{Adapter, LaunchPlan, Outbox, Sharing};
+use melro_core::command::*;
+use melro_core::event::*;
+use melro_core::ids::{ApprovalId, ConnectionId, NativeId, SessionId};
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
+
+mod wire;
+mod control;
+mod approval;
+mod tools;
+mod workers;
+mod quota;
+#[cfg(test)]
+mod tests;
+
+const LIMIT: usize = 4096;
+const FIELD_BYTES: usize = 256 << 10;
+const TRUNCATED: &str = "\n[truncated / обрезано]";
+
+fn capped(s: &str, limit: usize) -> String {
+    if s.len() <= limit {
+        return s.to_owned();
+    }
+    let cut = s.floor_char_boundary(limit - TRUNCATED.len());
+    format!("{}{TRUNCATED}", &s[..cut])
+}
+
+fn string<'a>(v: &'a Value, key: &str) -> &'a str {
+    v[key].as_str().unwrap_or_default()
+}
+
+fn items(v: &Value) -> &[Value] {
+    v.as_array().map_or(&[], Vec::as_slice)
+}
+
+fn encode(value: Value) -> Vec<u8> {
+    let mut bytes = value.to_string().into_bytes();
+    bytes.push(b'\n');
+    bytes
+}
+
+fn mode(p: PermissionMode) -> &'static str {
+    match p {
+        PermissionMode::Ask => "default",
+        PermissionMode::AcceptEdits => "acceptEdits",
+        PermissionMode::Plan | PermissionMode::ReadOnly => "plan",
+    }
+}
+
+fn permission(s: &str) -> Option<PermissionMode> {
+    match s {
+        "default" | "manual" => Some(PermissionMode::Ask),
+        "acceptEdits" => Some(PermissionMode::AcceptEdits),
+        "plan" => Some(PermissionMode::Plan),
+        _ => None,
+    }
+}
+
+struct Pending {
+    key: NativeId,
+    text: Arc<str>,
+    settings: ProviderSettings,
+}
+
+enum Control {
+    Init,
+    Model(Option<String>),
+    Mode(PermissionMode),
+    Usage(i64),
+    Interrupt(NativeId),
+    Stop(WorkerRun),
+}
+
+#[derive(Default)]
+struct Stream {
+    turn: Option<NativeId>,
+    messages: HashMap<NativeId, wire::Message>,
+    current: Option<NativeId>,
+    tasks: Vec<(String, PlanStep)>,
+}
+
+pub struct ClaudeAdapter {
+    connection: ConnectionId,
+    session: SessionId,
+    spec: SessionSpec,
+    external: NativeId,
+    applied: ProviderSettings,
+    mode_unconfirmed: bool,
+    initialized: bool,
+    started: bool,
+    closed: bool,
+    signed_out: bool,
+    account: Option<String>,
+    plan: Option<String>,
+    quota_read: bool,
+    requests: HashMap<String, Control>,
+    serial: u64,
+    pending: Option<Pending>,
+    sent: Option<NativeId>,
+    compacting: bool,
+    interrupt: Option<NativeId>,
+    turn_count: u64,
+    notification: Option<NativeId>,
+    streams: HashMap<Scope, Stream>,
+    approvals: approval::Approvals,
+    workers: workers::Registry,
+    calls: HashMap<NativeId, tools::Call>,
+    late: VecDeque<NativeId>,
+    recent: VecDeque<NativeId>,
+    uuids: HashSet<NativeId>,
+    malformed: bool,
+    unknown: u64,
+}
+
+impl ClaudeAdapter {
+    pub fn new(connection: ConnectionId, session: SessionId, spec: SessionSpec) -> Self {
+        let external = match &spec.open {
+            Open::New { wanted } | Open::Resume(wanted) => wanted.clone(),
+            Open::Fork { .. } => {
+                let a = connection.0;
+                let b = session.0;
+                format!("{:08x}-{:04x}-4{:03x}-8{:03x}-{:012x}", a >> 32, (a >> 16) & 65535, a & 4095, ((a >> 12) & 15) << 8 | ((b >> 48) & 255), b & 0xffffffffffff).into()
+            }
+        };
+        let mut applied = spec.settings.clone();
+        if applied.permissions == PermissionMode::ReadOnly {
+            applied.permissions = PermissionMode::Plan;
+        }
+        Self {
+            connection,
+            session,
+            spec,
+            external,
+            applied,
+            mode_unconfirmed: false,
+            initialized: false,
+            started: false,
+            closed: false,
+            signed_out: false,
+            account: None,
+            plan: None,
+            quota_read: false,
+            requests: HashMap::new(),
+            serial: 0,
+            pending: None,
+            sent: None,
+            compacting: false,
+            interrupt: None,
+            turn_count: 0,
+            notification: None,
+            streams: HashMap::new(),
+            approvals: Default::default(),
+            workers: Default::default(),
+            calls: HashMap::new(),
+            late: VecDeque::new(),
+            recent: VecDeque::new(),
+            uuids: HashSet::new(),
+            malformed: false,
+            unknown: 0,
+        }
+    }
+
+    pub fn unknown_count(&self) -> u64 {
+        self.unknown
+    }
+
+    fn emit(&self, out: &mut Outbox, event: AgentEvent) {
+        out.emit(self.session, Scope::Foreground, event)
+    }
+
+    fn reject(&self, out: &mut Outbox, message: Option<NativeId>, reason: RejectReason, detail: Option<&str>) {
+        self.emit(out, AgentEvent::CommandRejected { message, reason, detail: detail.map(str::to_owned) })
+    }
+
+    fn turn(&self, scope: &Scope) -> Option<&NativeId> {
+        self.streams.get(scope)?.turn.as_ref()
+    }
+
+    fn busy(&self) -> bool {
+        self.turn(&Scope::Foreground).is_some() || self.pending.is_some() || self.sent.is_some() || self.compacting
+    }
+
+    fn overflow(&mut self, out: &mut Outbox) {
+        self.disconnect(out, "", DisconnectReason::ProtocolError, "Claude protocol state limit exceeded / Превышен лимит состояния протокола Claude".into());
+    }
+
+    fn disconnect(&mut self, out: &mut Outbox, error: &str, mut reason: DisconnectReason, detail: String) {
+        if self.closed {
+            return;
+        }
+        self.closed = true;
+        if signed_out(error) || self.signed_out {
+            reason = DisconnectReason::SignedOut;
+            self.sign_out(out)
+        }
+        self.emit(out, AgentEvent::Disconnected { reason, detail, resumable: self.turn_count > 0 || matches!(self.spec.open, Open::Resume(_)) });
+        self.approvals = Default::default();
+        self.pending = None;
+        self.requests.clear();
+        self.calls.clear();
+        self.late.clear();
+        self.streams.clear();
+    }
+}
+
+fn user_line(text: &str) -> Vec<u8> {
+    encode(json!({"type":"user","message":{"role":"user","content":text},"session_id":"","parent_tool_use_id":null}))
+}
+
+fn signed_out(error: &str) -> bool {
+    let s = error.to_ascii_lowercase();
+    ["not logged in", "not_logged_in", "signed out", "signed_out", "authentication_failed", "authentication_error", "invalid api key", "please run /login", "unauthorized", "401"].iter().any(|k| s.contains(k))
+}
+
+fn failure(error: &str) -> &'static str {
+    let s = error.to_ascii_lowercase();
+    if signed_out(&s) {
+        "Sign in to Claude Code / Войдите в Claude Code"
+    } else if s.contains("limit") || s.contains("429") {
+        "Claude limit reached / Лимит Claude исчерпан"
+    } else if s.contains("model") || s.contains("not_found") {
+        "Model unavailable / Модель недоступна"
+    } else {
+        "Claude Code request failed / Ошибка запроса Claude Code"
+    }
+}
+
+impl Adapter for ClaudeAdapter {
+    fn provider(&self) -> ProviderKind {
+        ProviderKind::Claude
+    }
+    fn sharing(&self) -> Sharing {
+        Sharing::PerSession
+    }
+    fn connection(&self) -> ConnectionId {
+        self.connection
+    }
+    fn launch(&self) -> LaunchPlan {
+        let mut args = vec!["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--forward-subagent-text", "--permission-prompt-tool", "stdio", "--permission-mode", mode(self.spec.settings.permissions)];
+        if let Some(model) = &self.spec.settings.model {
+            args.extend(["--model", model]);
+        }
+        if let Some(effort) = &self.spec.settings.effort {
+            args.extend(["--effort", effort]);
+        }
+        match &self.spec.open {
+            Open::New { wanted } => args.extend(["--session-id", wanted.as_str()]),
+            Open::Resume(id) => args.extend(["--resume", id.as_str()]),
+            Open::Fork { source } => args.extend(["--resume", source.as_str(), "--fork-session", "--session-id", self.external.as_str()]),
+        }
+        let env = [
+            "CLAUDECODE",
+            "CLAUDE_CODE_ENTRYPOINT",
+            "CLAUDE_CODE_SESSION_ID",
+            "CLAUDE_CODE_PARENT_SESSION_ID",
+            "CLAUDE_CODE_SUBAGENT",
+            "CLAUDE_CODE_SUBAGENT_ID",
+            "CLAUDE_CODE_PARENT_PID",
+            "CLAUDE_CODE_PIPE_NAME",
+            "CLAUDE_CODE_AGENT_ID",
+            "CLAUDE_CODE_AGENT_NAME",
+            "CLAUDE_CODE_TEAM_NAME",
+            "CLAUDE_CODE_TASK_LIST_ID",
+            "CLAUDE_CODE_SSE_PORT",
+            "CLAUDE_CODE_SDK",
+            "CLAUDE_CODE_REMOTE",
+            "CLAUDE_CODE_NESTED_SESSION",
+        ]
+        .into_iter()
+        .map(|name| (name.into(), None))
+        .collect();
+        LaunchPlan { program: "claude".into(), cwd: self.spec.cwd.path.to_string(), args: args.into_iter().map(str::to_owned).collect(), env }
+    }
+
+    fn started(&mut self, _: i64, out: &mut Outbox) {
+        if !self.started && !self.closed {
+            self.started = true;
+            self.control(out, Control::Init, json!({"subtype":"initialize"}))
+        }
+    }
+
+    fn attach(&mut self, session: SessionId, spec: SessionSpec, out: &mut Outbox) {
+        if session != self.session || spec != self.spec {
+            out.emit(session, Scope::Foreground, AgentEvent::CommandRejected { message: None, reason: RejectReason::StaleConnection, detail: None })
+        }
+    }
+
+    fn detach(&mut self, session: SessionId, out: &mut Outbox) {
+        if session == self.session {
+            self.disconnect(out, "", DisconnectReason::Requested, String::new())
+        }
+    }
+
+    fn command(&mut self, _: i64, session: SessionId, command: AgentCommand, out: &mut Outbox) {
+        if session != self.session || self.closed {
+            let message = match command {
+                AgentCommand::Send { message, .. } | AgentCommand::Steer { message, .. } => Some(message),
+                _ => None,
+            };
+            out.emit(session, Scope::Foreground, AgentEvent::CommandRejected { message, reason: RejectReason::StaleConnection, detail: None });
+            return;
+        }
+        let active = self.turn(&Scope::Foreground);
+        match command {
+            AgentCommand::Send { message, text, attachments, settings } => {
+                if self.busy() {
+                    self.reject(out, Some(message), RejectReason::Busy, None)
+                } else if settings.effort != self.applied.effort {
+                    self.reject(out, Some(message), RejectReason::Unsupported, Some("Changing effort requires restart with --resume / Для смены усилия перезапустите с --resume"))
+                } else if settings.permissions == PermissionMode::ReadOnly {
+                    self.reject(out, Some(message), RejectReason::Unsupported, Some("Read-only mode unavailable / Режим только для чтения недоступен"))
+                } else if attachments.iter().any(|a| a.source.target != self.spec.cwd.target || a.source.path.contains(['\n', '\r', '"'])) {
+                    self.reject(out, Some(message), RejectReason::Unsupported, Some("Invalid attachment path / Недопустимый путь вложения"))
+                } else {
+                    let text = if attachments.is_empty() {
+                        text
+                    } else {
+                        let mut content = text.to_string();
+                        for a in attachments {
+                            content.push_str("\n@\"");
+                            content.push_str(&a.source.path);
+                            content.push('"')
+                        }
+                        content.into()
+                    };
+                    self.pending = Some(Pending { key: message, text, settings });
+                    self.advance(out)
+                }
+            }
+            AgentCommand::Steer { turn, message, .. } => self.reject(out, Some(message), if active == Some(&turn) { RejectReason::Unsupported } else { RejectReason::StaleTurn }, None),
+            AgentCommand::Interrupt { turn } => {
+                if active != Some(&turn) {
+                    self.reject(out, None, RejectReason::StaleTurn, None)
+                } else if self.interrupt.is_some() {
+                    self.reject(out, None, RejectReason::Busy, None)
+                } else {
+                    self.interrupt = Some(turn.clone());
+                    self.control(out, Control::Interrupt(turn), json!({"subtype":"interrupt"}))
+                }
+            }
+            AgentCommand::Compact => {
+                if self.busy() || !self.initialized {
+                    self.reject(out, None, RejectReason::Busy, None)
+                } else {
+                    self.compacting = true;
+                    out.write(Some(session), user_line("/compact"))
+                }
+            }
+            AgentCommand::MessageWorker { .. } => self.reject(out, None, RejectReason::Unsupported, None),
+            AgentCommand::StopWorkers { kind, confirmed } => self.stop(kind, confirmed, out),
+            AgentCommand::ResolveApproval { id, option, answers, note } => self.resolve(id, &option, answers, note, out),
+        }
+    }
+
+    fn refresh_account(&mut self, now: i64, out: &mut Outbox) {
+        if self.closed || !self.initialized || self.signed_out || self.requests.values().any(|r| matches!(r, Control::Usage(_))) {
+            return;
+        }
+        self.control(out, Control::Usage(now), json!({"subtype":"get_usage"}))
+    }
+
+    fn line(&mut self, now: i64, line: &[u8], out: &mut Outbox) {
+        if self.closed || line.iter().all(u8::is_ascii_whitespace) {
+            return;
+        }
+        match serde_json::from_slice(line) {
+            Ok(frame) => self.receive(now, frame, out),
+            Err(_) if !self.malformed => {
+                self.malformed = true;
+                self.emit(out, AgentEvent::Notice { severity: Severity::Warning, text: "Invalid Claude Code response / Некорректный ответ Claude Code".into(), detail: None })
+            }
+            Err(_) => {}
+        }
+    }
+
+    fn exited(&mut self, code: Option<i32>, stderr_tail: &str, out: &mut Outbox) {
+        let s = stderr_tail.to_ascii_lowercase();
+        let private = ["@", "token", "key", "secret", "password", "bearer", "authorization", "cookie", "sk-", "credential"].iter().any(|word| s.contains(word));
+        let tail = if private { failure(stderr_tail) } else { &stderr_tail[stderr_tail.ceil_char_boundary(stderr_tail.len().saturating_sub(4096))..] };
+        let code = code.map_or_else(|| "?".to_string(), |c| c.to_string());
+        self.disconnect(out, stderr_tail, DisconnectReason::ProcessExited, format!("Claude Code ({code}) {tail}"))
+    }
+
+    fn is_idle(&self) -> bool {
+        self.closed || (self.initialized && !self.busy() && self.approvals.is_empty() && !self.workers.active() && self.requests.is_empty() && !self.streams.values().any(|s| s.turn.is_some()))
+    }
+}
