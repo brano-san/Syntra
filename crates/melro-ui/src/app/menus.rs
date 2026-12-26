@@ -472,7 +472,10 @@ impl App {
         rows
     }
     pub(super) fn draw_popup<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, ime: &mut Option<Rect>) {
-        let Some(mut pop) = self.popup.take() else { return };
+        let Some(mut pop) = self.popup.take() else {
+            self.preview_text = None;
+            return;
+        };
         let l = self.lang();
         let p = ui.palette;
         let k = ui.scale;

@@ -1,6 +1,8 @@
 use super::*;
 use super::paint::center;
 
+const PREVIEW_LINE: usize = 4096;
+
 pub(super) fn filename(path: &str) -> &str {
     let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
     if name.get(..37).is_some_and(|s| s.ends_with('-') && s.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')) {
@@ -129,17 +131,27 @@ impl App {
             }
             *scroll = scroll.clamp(0., (count as f32 * h - body.h).max(0.));
             if count as f32 * h > body.h {
-                let track = body.h * body.h / (count as f32 * h);
-                ui.gfx.dl.round_rect(Rect::new(body.right() + 6. * k, body.y + *scroll * body.h / (count as f32 * h), 3. * k, track.max(3. * k)), p.track, 2. * k);
+                let total = count as f32 * h;
+                let thumb = (body.h * body.h / total).max(24. * k).min(body.h);
+                let y = body.y + *scroll / (total - body.h) * (body.h - thumb);
+                ui.gfx.dl.round_rect(Rect::new(body.right() + 6. * k, y, 3. * k, thumb), p.track, 2. * k);
             }
             let skip = (*scroll / h) as usize;
             let first = ui.gfx.dl.instances.len();
+            let digits = ui.measure(&"0".repeat(lines.max(1).to_string().len()), Style::Code);
+            let gutter = digits + 14. * k;
             for (i, s) in text.lines().chain(truncated.then_some(l.t(L::Truncated))).enumerate().skip(skip).take((body.h / h).ceil() as usize + 1) {
                 let row = Rect::new(body.x, body.y + i as f32 * h - *scroll, body.w, h);
                 if line == Some(i as u32 + 1) && i < lines {
                     ui.gfx.dl.round_rect(row, p.selection, 3. * k)
                 }
-                ui.label(row, s, Style::Code, p.text);
+                let s = &s[..s.floor_char_boundary(PREVIEW_LINE)];
+                if i < lines {
+                    let number = (i + 1).to_string();
+                    let w = ui.measure(&number, Style::Code);
+                    ui.label(Rect::new(row.x + digits - w, row.y, w + 1., h), &number, Style::Code, p.secondary);
+                }
+                ui.label(Rect::new(row.x + gutter, row.y, (row.w - gutter).max(1.), h), s, Style::Code, p.text);
                 sf.tree.nodes.push(Node::new(key.wrapping_add(i as u64 + 1) ^ 1 << 62, Some(key), Role::Text, s, overlap(row, body)));
             }
             ui.gfx.dl.confine(first, body);

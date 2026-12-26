@@ -5,6 +5,7 @@ use melro_core::command::Attachment;
 use std::path::Path;
 
 const LIMIT: usize = 64 << 20;
+const PREVIEW_LIMIT: usize = 1 << 20;
 
 #[derive(Clone, Default)]
 pub struct Cancellation(Arc<AtomicBool>);
@@ -250,6 +251,24 @@ fn stat(port: &dyn WorkPort, target: &Target, path: String, base: Option<String>
     Ok(stat)
 }
 
+fn beginning(port: &dyn WorkPort, source: &TargetPath, cancel: &Cancellation) -> Result<(Vec<u8>, bool)> {
+    let mut data = Vec::new();
+    loop {
+        cancel.check()?;
+        let limit = (PREVIEW_LIMIT - data.len()).min(512 << 10) as u32;
+        let req = Request::Read { path: source.path.to_string(), offset: data.len() as u64, limit };
+        let Reply::Bytes { bytes, total } = port.request(&source.target, req, cancel)? else { return Err(Error::InvalidData) };
+        if bytes.0.len() > limit as usize {
+            return Err(Error::InvalidData);
+        }
+        data.extend_from_slice(&bytes.0);
+        let truncated = total > data.len() as u64;
+        if !truncated || bytes.0.is_empty() || data.len() >= PREVIEW_LIMIT {
+            return Ok((data, truncated));
+        }
+    }
+}
+
 fn read(port: &dyn WorkPort, source: &TargetPath, limit: usize, cancel: &Cancellation) -> Result<Vec<u8>> {
     let mut data = Vec::new();
     let mut size = None;
@@ -445,9 +464,11 @@ impl Job {
                 }
                 let source = TargetPath { target, path: info.path.into() };
                 if let OpenAction::Preview(key) = action {
-                    let Reply::Bytes { bytes, total } = port.request(&source.target, Request::Read { path: source.path.to_string(), offset: 0, limit: 16384 }, c)? else { return Err(Error::InvalidData) };
-                    let truncated = total > bytes.0.len() as u64;
-                    let text = String::from_utf8_lossy(&bytes.0);
+                    let (mut data, truncated) = beginning(port, &source, c)?;
+                    if truncated {
+                        data.truncate(data.iter().rposition(|b| *b == b'\n').map_or(data.len(), |end| end + 1));
+                    }
+                    let text = String::from_utf8_lossy(&data);
                     let text = if text.contains('\0') { "" } else { text.as_ref() };
                     return Ok(Update::Preview { key, text: text.into(), truncated }.into());
                 }

@@ -39,8 +39,8 @@ fn preview_drop_paste_remove_and_copy() {
     assert_eq!(s.node(Role::Edit, "Write").value.as_deref(), Some("Keep this"));
     assert!(!has(&s.tree(), Role::Button, "Remove attachment"));
     s.ctrl('a');
-    std::fs::write(root.join("src/main.rs"), (1..=100).map(|i| format!("Line {i}\n")).collect::<String>()).unwrap();
-    s.text("text [source](src/main.rs:77:2) [website](https://example.org)");
+    std::fs::write(root.join("src/main.rs"), (1..=9000).map(|i| format!("Line {i}\n")).collect::<String>()).unwrap();
+    s.text("text [source](src/main.rs:8765:2) [website](https://example.org)");
     s.key(Key::Enter, Mods::NONE);
     s.wait("links", |t| has(t, Role::Link, "source") && !has(t, Role::Button, "Stop"));
     s.click(Role::Link, "source");
@@ -52,7 +52,7 @@ fn preview_drop_paste_remove_and_copy() {
     s.click(Role::Link, "source");
     s.wait_text("Copy path");
     s.click(Role::MenuItem, "Preview");
-    s.wait_text("Line 77");
+    s.wait_text("Line 8765");
     s.shot("audit-line");
     s.key(Key::Escape, Mods::NONE);
     s.click(Role::Link, "website");
