@@ -1,0 +1,49 @@
+use std::{
+    io::{self, Write},
+    collections::HashSet,
+};
+
+#[cfg(target_os = "linux")]
+#[path = "procstat/linux.rs"]
+mod os;
+#[cfg(windows)]
+#[path = "procstat/windows.rs"]
+mod os;
+
+#[derive(Default, serde::Serialize)]
+struct Process {
+    pid: u32,
+    parent_pid: u32,
+    threads: u32,
+    private_bytes: Option<u64>,
+    working_set_bytes: Option<u64>,
+    peak_working_set_bytes: Option<u64>,
+    handles: Option<u64>,
+    gpu_bytes: Option<u64>,
+}
+
+pub fn run(root: u32, tree: bool) -> io::Result<()> {
+    let mut processes = os::snapshot(root, tree)?;
+    let mut order = vec![root];
+    let mut seen = HashSet::from([root]);
+    let mut out = io::stdout().lock();
+    let mut at = 0;
+    while at < order.len() {
+        let pid = order[at];
+        at += 1;
+        let mut row = processes.remove(&pid).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("process {pid} not found")))?;
+        if tree {
+            let from = order.len();
+            for p in processes.values().filter(|p| p.parent_pid == pid) {
+                if seen.insert(p.pid) {
+                    order.push(p.pid);
+                }
+            }
+            order[from..].sort_unstable();
+        }
+        os::sample(&mut row);
+        serde_json::to_writer(&mut out, &row)?;
+        writeln!(out)?;
+    }
+    Ok(())
+}
