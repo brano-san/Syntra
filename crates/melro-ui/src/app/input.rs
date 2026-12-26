@@ -1,0 +1,689 @@
+use super::*;
+impl App {
+    pub fn hit_area(&self, x: f32, y: f32) -> HitArea {
+        match self.surface.at(x, y) {
+            Some((Action::Window(h), ..)) => h,
+            None if y >= 0. && y < 36. * self.scale => HitArea::Caption,
+            _ => HitArea::Client,
+        }
+    }
+    pub(super) fn request(&mut self, req: Request) -> Option<u64> {
+        if self.requests.len() >= 64 {
+            self.error(self.lang().t(L::Failed));
+            return None;
+        }
+        let t = token();
+        self.requests.insert(t, req);
+        Some(t)
+    }
+    fn clipboard(&mut self, token: u64, c: ClipboardContent) {
+        let Some(Request::Clipboard(f)) = self.requests.remove(&token) else { return };
+        if let Field::Composer(id) = f {
+            if let Some(png) = c.png {
+                if self.persist(id) {
+                    self.effects.push(Effect::StorePastedImage { session: id, png })
+                }
+                return;
+            }
+            if !c.files.is_empty() {
+                if self.persist(id) {
+                    self.effects.push(Effect::AttachFiles { session: id, paths: c.files })
+                }
+                return;
+            }
+        }
+        if let Some(text) = c.text {
+            self.insert(f, &text, false)
+        }
+    }
+    fn field(&self) -> Option<Field> {
+        if let Some(p) = &self.popup {
+            return p.editable().then_some(Field::Dialog(p.field));
+        }
+        if self.focus == Region::Composer && self.focused.as_ref().is_none_or(|a| matches!(a, Action::Field(_))) {
+            return self.current().map(Field::Composer);
+        }
+        None
+    }
+    fn editor(&mut self, f: Field) -> Option<&mut Editor> {
+        match f {
+            Field::Composer(id) => self.chats.get_mut(&id).map(|c| &mut c.editor),
+            Field::Dialog(id) => self.popup.as_mut().filter(|p| p.field == id).map(|p| &mut p.editor),
+        }
+    }
+    pub(super) fn focus_field(&mut self, f: Field) {
+        if let Field::Composer(id) = f {
+            self.focus_session(id);
+            self.focus = Region::Composer;
+            self.focused = None
+        }
+    }
+    fn focus_session(&mut self, id: SessionId) {
+        if self.current() == Some(id) {
+            return;
+        }
+        let t = self.layout.session_tab(id).or_else(|| self.fresh.iter().find_map(|(&t, &s)| (s == id).then_some(t)));
+        if let Some(t) = t {
+            let old = self.active();
+            if self.layout.activate(t).is_ok() {
+                self.changed_layout(old)
+            }
+        }
+    }
+    fn insert(&mut self, f: Field, text: &str, typing: bool) {
+        if let Some(e) = self.editor(f) {
+            if matches!(f, Field::Dialog(_)) {
+                let limit = 4096usize.saturating_sub(e.draft.text.len() - e.selection().len());
+                e.insert(&text[..text.floor_char_boundary(limit.min(text.len()))].replace(['\n', '\r'], " "), typing)
+            } else {
+                e.insert(text, typing)
+            }
+            self.edited(f)
+        }
+    }
+    fn edited(&mut self, f: Field) {
+        if let Field::Dialog(id) = f {
+            if let Some(p) = self.popup.as_mut().filter(|p| p.field == id) {
+                self.found.clear();
+                self.history.clear();
+                p.scroll = 0.;
+                p.selected = 0;
+                let query = p.editor.draft.text.clone();
+                if query.is_empty() {
+                    return;
+                }
+                match p.kind {
+                    Panel::Palette => self.effects.push(Effect::SearchHistory { query }),
+                    Panel::Find(session) => self.effects.push(Effect::FindInSession { session, query }),
+                    _ => {}
+                }
+            }
+        }
+    }
+    pub(super) fn edit_key(&mut self, f: Field, k: Key, m: Mods, cx: &mut dyn WindowCx) {
+        if m.ctrl && k == Key::Char('v') || m.shift && k == Key::Insert {
+            if let Some(t) = self.request(Request::Clipboard(f)) {
+                cx.request_clipboard(t)
+            }
+            return;
+        }
+        if let Some(e) = self.editor(f) {
+            let before = e.draft.revision;
+            if m.ctrl && matches!(k, Key::Char('c' | 'x') | Key::Insert) {
+                let r = e.selection();
+                if r.is_empty() {
+                    return;
+                }
+                if !cx.set_clipboard_text(&e.draft.text[r]) {
+                    self.error(self.lang().t(L::Clipboard));
+                    return;
+                }
+                if k == Key::Char('x') {
+                    e.insert("", false)
+                }
+                self.copy = None;
+                self.clipboard = None;
+            } else {
+                e.key(k, m);
+                if before == e.draft.revision {
+                    return;
+                }
+            }
+            self.edited(f)
+        }
+    }
+    fn cycle(&mut self, back: bool, regions: bool) {
+        let choices: Vec<_> = self.surface.actions.iter().filter(|(_, a, _)| !matches!(a, Action::Disabled | Action::Focus(_) | Action::Dismiss)).collect();
+        if choices.is_empty() {
+            return;
+        }
+        let cur = choices.iter().position(|(_, a, _)| Some(a) == self.focused.as_ref() || self.focused.is_none() && matches!(a,Action::Field(f) if Some(*f)==self.field())).unwrap_or(0);
+        let mut last = None;
+        for step in 1..=choices.len() {
+            let n = choices.len();
+            let i = if back { (cur + n - step) % n } else { (cur + step) % n };
+            let (_, a, r) = choices[i];
+            if regions && *r == self.focus {
+                continue;
+            }
+            if regions && back {
+                if last.is_some_and(|(_, prev)| prev != *r) {
+                    break;
+                }
+                last = Some((a, *r))
+            } else {
+                last = Some((a, *r));
+                break;
+            }
+        }
+        if let Some((a, r)) = last {
+            let a = a.clone();
+            self.focus = r;
+            self.focused = Some(a.clone());
+            if let Action::Field(f) = a {
+                self.focus_field(f)
+            }
+        }
+    }
+    fn key(&mut self, k: Key, m: Mods, repeat: bool, cx: &mut dyn WindowCx) {
+        use Key::*;
+        let k = match k {
+            Char(c) => Char(c.to_ascii_lowercase()),
+            _ => k,
+        };
+        if k == Escape {
+            if self.capture.is_some() {
+                self.cancel(cx);
+                return;
+            }
+            if self.popup.take().is_some() {
+                return;
+            }
+            if self.focus == Region::Document {
+                if let Some(id) = self.current() {
+                    self.doc_event(id, &Event::Key { key: k, mods: m, pressed: true, repeat }, cx);
+                }
+                return;
+            }
+            if let Some(f) = self.field() {
+                if let Some(e) = self.editor(f).filter(|e| !e.preedit.text.is_empty()) {
+                    e.preedit = Preedit::default();
+                    return;
+                }
+                if let Field::Composer(id) = f {
+                    if let Some((conn, t)) = self.chats[&id].live() {
+                        self.run(Action::Stop(id, conn, t), Rect::default(), cx)
+                    }
+                }
+            }
+            return;
+        }
+        if matches!(k, Enter | Up | Down | Tab | PageDown | PageUp) && self.popup.as_ref().is_some_and(Popup::editable) {
+            self.refresh_choices()
+        }
+        if let Some(p) = self.popup.as_mut() {
+            if matches!(k, Left | Right) && p.entries.get(p.selected).is_some_and(|i| matches!(i.action, Action::Setting(Setting::Size(_)))) {
+                self.run(Action::Setting(Setting::Size(if k == Left { -1 } else { 1 })), Rect::default(), cx);
+                return;
+            }
+            if matches!(k, Up | Down | Tab | PageDown | PageUp) && !p.entries.is_empty() {
+                let n = p.entries.len();
+                let back = k == Up || k == PageUp || k == Tab && m.shift;
+                let step = if matches!(k, PageUp | PageDown) { 8.min(n) } else { 1 };
+                for j in 0..n {
+                    let jump = if j == 0 { step } else { 1 };
+                    p.selected = (p.selected + if back { n - jump } else { jump }) % n;
+                    if p.entries[p.selected].action != Action::Disabled {
+                        break;
+                    }
+                }
+                let h = 30. * self.scale;
+                let y = p.selected as f32 * h;
+                p.scroll = p.scroll.min(y).max(y + h - (self.size.h - 160. * self.scale).clamp(h, 360. * self.scale));
+                return;
+            }
+            if k == Enter || k == Space && !p.editable() {
+                if !repeat {
+                    if let Some(a) = p.entries.get(p.selected).map(|i| i.action.clone()) {
+                        self.run(a, Rect::default(), cx)
+                    }
+                }
+                return;
+            }
+            if let Some(f) = self.field() {
+                self.edit_key(f, k, m, cx)
+            }
+            return;
+        }
+        let old = self.active();
+        let pane = self.layout.focused();
+        let side = match k {
+            Left => Some(Side::Left),
+            Right => Some(Side::Right),
+            Up => Some(Side::Top),
+            Down => Some(Side::Bottom),
+            _ => None,
+        };
+        if m.ctrl {
+            if let Some(side) = side.filter(|_| m.alt || m.shift) {
+                if m.alt {
+                    if self.layout.move_focus(side, &self.solved).is_ok() {
+                        self.changed_layout(old)
+                    }
+                } else if let Some(t) = old {
+                    if self.layout.move_focus(side, &self.solved).is_ok() {
+                        let dest = self.layout.focused();
+                        let index = self.layout.pane(dest).map_or(0, |p| p.tabs.len());
+                        let _ = self.layout.move_tab(t, Destination::Strip { pane: dest, index });
+                    } else {
+                        let _ = self.layout.move_tab(t, Destination::Edge { pane, side });
+                    }
+                    self.changed_layout(old)
+                }
+                return;
+            }
+            let action = match k {
+                Char('t') => Some(if m.shift { Action::Reopen } else { Action::New(pane) }),
+                Char('w') => old.map(Action::Close),
+                Char('b') => Some(Action::Sidebar),
+                Char('k') => Some(Action::Open(Panel::Palette)),
+                Char('f') => self.current().map(|s| Action::Open(Panel::Find(s))),
+                Char('l') => self.current().map(|s| Action::Field(Field::Composer(s))),
+                Char('\\') | Char('|') => Some(Action::Split(if m.shift { Side::Bottom } else { Side::Right })),
+                Char(n @ '1'..='9') => {
+                    if self.layout.jump_to_tab(n as usize - '1' as usize).is_ok() {
+                        self.changed_layout(old)
+                    }
+                    return;
+                }
+                Tab => {
+                    if self.layout.cycle_tabs(if m.shift { -1 } else { 1 }).is_ok() {
+                        self.changed_layout(old)
+                    }
+                    return;
+                }
+                End => self.current().map(Action::Latest),
+                Enter => self.current().and_then(|id| self.chats[&id].live().map(|t| Action::Submit(id, Some(t)))),
+                _ => None,
+            };
+            if let Some(a) = action {
+                if !repeat {
+                    self.run(a, Rect::default(), cx)
+                }
+                return;
+            }
+        }
+        if k == F(6) || k == Tab {
+            self.cycle(m.shift, k == F(6));
+            return;
+        }
+        if k == Apps || k == F(10) && m.shift {
+            if let Some(a) = self.focused.clone().or_else(|| self.current().map(|id| Action::Field(Field::Composer(id)))) {
+                self.context(&a, Rect::default())
+            }
+            return;
+        }
+        if let Some(f) = self.field() {
+            if k == Enter {
+                if let Field::Composer(id) = f {
+                    if !self.chats[&id].editor.preedit.text.is_empty() {
+                        return;
+                    }
+                    if self.settings.enter_sends != m.shift {
+                        if !repeat {
+                            self.run(Action::Submit(id, None), Rect::default(), cx)
+                        }
+                    } else {
+                        self.insert(f, "\n", false)
+                    }
+                }
+            } else {
+                self.edit_key(f, k, m, cx)
+            }
+        } else if matches!(k, Space | Enter) && self.focused.is_some() && !repeat {
+            if let Some(a) = self.focused.clone() {
+                self.run(a, Rect::default(), cx)
+            }
+        } else if self.focus == Region::Document {
+            if let Some(id) = self.current() {
+                self.doc_event(id, &Event::Key { key: k, mods: m, pressed: true, repeat }, cx);
+            }
+        }
+    }
+    fn context(&mut self, a: &Action, r: Rect) {
+        let p = match a {
+            Action::Tab(t) => self.session(*t).filter(|id| self.chats[id].persisted).map(Panel::Chat),
+            Action::Reveal(id, _) => Some(Panel::Chat(*id)),
+            Action::Expand(p) => Some(Panel::Project(*p)),
+            Action::Field(f) => Some(Panel::Edit(*f)),
+            _ => None,
+        };
+        if let Some(p) = p {
+            self.show(p, r)
+        }
+    }
+    fn cancel(&mut self, cx: &mut dyn WindowCx) {
+        if let Some(Capture::Doc(id)) = self.capture.take() {
+            self.doc_event(id, &Event::CaptureLost, cx);
+        }
+        self.drop = None;
+        cx.capture_pointer(false)
+    }
+    pub(super) fn doc_event(&mut self, id: SessionId, e: &Event, cx: &mut dyn WindowCx) -> bool {
+        let Some(c) = self.chats.get_mut(&id) else { return false };
+        let Some(s) = c.streams.get_mut(&c.scope) else { return false };
+        let mut effects = vec![];
+        let context = doc::DocContext { root: &c.meta.root, status: &c.status, find: "", budget: &self.layout_budget, leaves: &s.leaves, images: &self.image_info };
+        let response = s.view.event(e, s.bounds, &mut s.document, &context, &mut effects);
+        if let Some(b) = response.retry.and_then(|id| s.document.block(id)) {
+            if let Body::User { delivery: Delivery::Unconfirmed, text, attachments, .. } = &b.body {
+                effects.push(Effect::Submit(Submission { session: id, message: native(), draft_revision: 0, text: text.clone(), attachments: attachments.clone(), settings: c.meta.settings.clone(), steer: None }))
+            }
+        }
+        for e in effects {
+            self.route(e)
+        }
+        if let Some(t) = response.clipboard {
+            self.copy = None;
+            self.clipboard = Some(t.into())
+        }
+        if let Some(t) = response.pending {
+            self.copy = Some(t)
+        }
+        if response.capture {
+            self.capture = Some(Capture::Doc(id));
+            cx.capture_pointer(true)
+        }
+        cx.set_cursor(response.cursor);
+        response.redraw
+    }
+    fn down(&mut self, e: &Event, cx: &mut dyn WindowCx) {
+        let Event::MouseDown { x, y, button, clicks, mods } = *e else { return };
+        self.pointer = Some((x, y));
+        if matches!(button, MouseButton::Back | MouseButton::Forward) {
+            self.run(Action::Back(button == MouseButton::Back), Rect::default(), cx);
+            return;
+        }
+        if self.overlay && self.popup.is_none() && y >= 36. * self.scale && x > self.settings.sidebar_width * self.scale + 4. * self.scale {
+            self.settings.sidebar_open = false;
+            self.overlay = false;
+            self.save_settings();
+            return;
+        }
+        let Some((a, r, _)) = self.surface.at(x, y) else {
+            self.popup = None;
+            return;
+        };
+        if button == MouseButton::Right {
+            self.context(&a, Rect::new(x, y, 0., 0.));
+            return;
+        }
+        if button == MouseButton::Middle {
+            if let Action::Tab(t) = a {
+                self.run(Action::Close(t), r, cx)
+            }
+            return;
+        }
+        if self.popup.is_none() && !matches!(a, Action::Tab(_) | Action::New(_) | Action::Divider(..) | Action::Resize) {
+            if let Some(p) = self.pane_at(x, y).filter(|_| x >= self.space.x && !self.on_side(x, y)) {
+                if p != self.layout.focused() {
+                    let old = self.active();
+                    let _ = self.layout.focus(p);
+                    self.changed_layout(old)
+                }
+            }
+        }
+        match a {
+            Action::Tab(_) | Action::New(_) if self.popup.is_none() => {
+                let source = if let Action::Tab(t) = a { Source::Existing(t) } else { Source::New };
+                let mut tab = TabDrag::new(source);
+                tab.press(Point { x, y });
+                self.capture = Some(Capture::Drag(Drag { tab, origin: a, moving: false, dest: None }))
+            }
+            Action::Resize => self.capture = Some(Capture::Resize),
+            Action::Divider(i, _) => self.capture = self.solved.dividers.get(i).cloned().map(Capture::Divider),
+            Action::Field(f) => {
+                self.focus_field(f);
+                if let Some(ed) = self.editor(f) {
+                    ed.pointer(x, y, mods.shift, clicks);
+                    self.capture = Some(Capture::Text(f))
+                }
+            }
+            Action::Doc(id) => {
+                self.focus = Region::Document;
+                self.focused = Some(Action::Doc(id));
+                self.doc_event(id, e, cx);
+            }
+            _ => self.run(a, r, cx),
+        }
+        if self.capture.is_some() {
+            cx.capture_pointer(true)
+        }
+    }
+    fn pane_at(&self, x: f32, y: f32) -> Option<PaneId> {
+        self.solved.panes.iter().find(|(_, a)| a.contains(Point { x, y })).map(|v| v.0)
+    }
+    pub(super) fn on_side(&self, x: f32, y: f32) -> bool {
+        self.settings.sidebar_open && y >= 36. * self.scale && x < self.settings.sidebar_width * self.scale
+    }
+    pub(super) fn drag_target(&mut self, p: Point) -> f32 {
+        let Some(Capture::Drag(d)) = &mut self.capture else { return 0. };
+        let strips: Vec<_> = self.rails.iter().map(|(&pane, r)| Strip { pane, area: r.strip, body: r.body, tabs: &r.tabs }).collect();
+        let geometry = StripGeometry { strips: &strips, root_targets: &[] };
+        d.dest = d.tab.target(p, &geometry);
+        geometry.auto_scroll_velocity(p)
+    }
+    fn moved(&mut self, e: &Event, cx: &mut dyn WindowCx) -> bool {
+        let Event::MouseMove { x, y, .. } = *e else { return false };
+        let (ox, oy) = self.pointer.replace((x, y)).unwrap_or((x, y));
+        let p = Point { x, y };
+        match &mut self.capture {
+            Some(Capture::Drag(d)) => {
+                d.moving = d.tab.moved(p, cx.drag_threshold());
+                if !d.moving {
+                    return false;
+                }
+                self.drag_target(p);
+                cx.set_cursor(CursorIcon::Grabbing)
+            }
+            Some(Capture::Resize) => self.settings.sidebar_width = (x / self.scale).clamp(220., 420.),
+            Some(Capture::Divider(d)) => {
+                let delta = if d.axis == Axis::Horizontal { x - ox } else { y - oy };
+                let _ = self.layout.resize_divider(&d.path, d.index, delta, self.space, MinSize { w: MIN.w * self.scale, h: MIN.h * self.scale }, self.scale);
+            }
+            Some(Capture::Text(f)) => {
+                let f = *f;
+                if let Some(ed) = self.editor(f) {
+                    ed.pointer(x, y, true, 1)
+                }
+            }
+            Some(Capture::Doc(id)) => {
+                let id = *id;
+                return self.doc_event(id, e, cx);
+            }
+            None => {
+                let hit = self.surface.at(x, y);
+                cx.set_cursor(hit.as_ref().map_or(CursorIcon::Default, |h| h.2));
+                let a = hit.map(|h| h.0);
+                if let Some(p) = self.popup.as_mut() {
+                    if let Some(index) = p.entries.iter().position(|item| item.action != Action::Disabled && Some(&item.action) == a.as_ref()) {
+                        p.selected = index
+                    }
+                }
+                let doc_changed = if let Some(Action::Doc(id)) = a { self.doc_event(id, e, cx) } else { false };
+                let hover_id = self.surface.hits.at(x, y).map(|h| self.surface.actions[h.action].0);
+                if hover_id == self.hover_id && a == self.hover {
+                    return doc_changed;
+                }
+                if let Some(Action::Doc(id)) = self.hover {
+                    self.doc_event(id, &Event::MouseLeave, cx);
+                }
+                self.hover_id = hover_id;
+                self.hover = a;
+                self.hover_since = Instant::now();
+            }
+        }
+        true
+    }
+    fn up(&mut self, e: &Event, cx: &mut dyn WindowCx) {
+        let Event::MouseUp { x, y, button: MouseButton::Left, .. } = *e else { return };
+        match self.capture.take() {
+            Some(Capture::Drag(mut d)) => {
+                let old = self.active();
+                if d.moving {
+                    let strips: Vec<_> = self.rails.iter().map(|(&pane, r)| Strip { pane, area: r.strip, body: r.body, tabs: &r.tabs }).collect();
+                    d.tab.target(Point { x, y }, &StripGeometry { strips: &strips, root_targets: &[] });
+                    if !self.on_side(x, y) {
+                        if let Some(action) = d.tab.drop() {
+                            if self.layout.apply_drop(action).is_ok() {
+                                self.changed_layout(old)
+                            }
+                        }
+                    }
+                } else if self.surface.at(x, y).is_some_and(|h| h.0 == d.origin) {
+                    self.run(d.origin, Rect::default(), cx)
+                }
+            }
+            Some(Capture::Resize) => self.save_settings(),
+            Some(Capture::Divider(_)) => self.save_layout(),
+            Some(Capture::Doc(id)) => {
+                self.doc_event(id, e, cx);
+            }
+            _ => {}
+        }
+        cx.capture_pointer(false);
+    }
+    pub fn event(&mut self, e: Event, cx: &mut dyn WindowCx) {
+        self.flush_window(cx);
+        if self.closing {
+            return;
+        }
+        self.refresh_docs |= !matches!(&e, Event::Wake | Event::Timer);
+        let mut redraw = true;
+        match e {
+            Event::MouseMove { .. } => redraw = self.moved(&e, cx),
+            Event::MouseDown { .. } => self.down(&e, cx),
+            Event::MouseUp { .. } => self.up(&e, cx),
+            Event::MouseLeave => {
+                self.pointer = None;
+                if let Some(Action::Doc(id)) = self.hover {
+                    self.doc_event(id, &Event::MouseLeave, cx);
+                }
+                self.hover_id = None;
+                redraw = self.hover.take().is_some()
+            }
+            Event::Wheel { x, y, dx, dy, precise, .. } => {
+                let by = -(if dy != 0. { dy } else { dx }) * if precise { 1. } else { 34. * self.scale };
+                if let Some(p) = &mut self.popup {
+                    p.scroll = (p.scroll + by).max(0.)
+                } else if self.on_side(x, y) {
+                    self.side_scroll = (self.side_scroll + by).clamp(0., self.side_max)
+                } else if let Some(p) = self.pane_at(x, y) {
+                    if self.rails.get(&p).is_some_and(|r| r.strip.contains(Point { x, y })) {
+                        self.scroll_tabs(p, by)
+                    } else if let Some(id) = self.layout.pane(p).ok().and_then(|p| p.active).and_then(|t| self.session(t)) {
+                        if matches!(self.surface.at(x, y), Some((Action::Field(_), ..))) {
+                            if let Some(c) = self.chats.get_mut(&id) {
+                                c.editor.scroll(by)
+                            }
+                        } else {
+                            self.doc_event(id, &e, cx);
+                        }
+                    }
+                }
+            }
+            Event::CaptureLost | Event::Focus(false) => {
+                self.cancel(cx);
+                if matches!(e, Event::Focus(false)) {
+                    self.popup = None
+                }
+            }
+            Event::Key { key, mods, pressed: true, repeat } => self.key(key, mods, repeat, cx),
+            Event::Key { .. } => redraw = false,
+            Event::Text(s) => {
+                if let Some(f) = self.field() {
+                    if !s.chars().all(char::is_control) {
+                        self.insert(f, &s, true)
+                    }
+                } else if self.focus == Region::Document {
+                    if let Some(id) = self.current() {
+                        self.doc_event(id, &Event::Text(s), cx);
+                    }
+                }
+            }
+            Event::Preedit(p) => {
+                if let Some(f) = self.field() {
+                    if let Some(ed) = self.editor(f) {
+                        ed.preedit = p
+                    }
+                }
+            }
+            Event::Files { x, y, phase, paths } => {
+                self.drop = self.pane_at(x, y).and_then(|p| self.layout.pane(p).ok()?.active).and_then(|t| self.session(t));
+                if phase == DropPhase::Drop {
+                    if let Some(id) = self.drop.take() {
+                        if self.persist(id) {
+                            self.effects.push(Effect::AttachFiles { session: id, paths })
+                        }
+                    }
+                }
+                if phase == DropPhase::Leave {
+                    self.drop = None
+                }
+            }
+            Event::Clipboard { token, content } => self.clipboard(token, content),
+            Event::Picked { token, paths } => {
+                if let Some(path) = paths.first() {
+                    match self.requests.remove(&token) {
+                        Some(Request::Folder(project, session)) => {
+                            if self.folders.len() >= 64 {
+                                self.folders.pop_front();
+                            }
+                            self.folders.push_back((project, session));
+                            self.effects.push(Effect::AddWorkspace { project, target: Target::Local, path: path.to_string_lossy().into_owned() })
+                        }
+                        Some(Request::Files(session)) => self.effects.push(Effect::AttachFiles { session, paths }),
+                        Some(Request::Icon(project)) => self.effects.push(Effect::SetProjectIcon { project, source: Some(path.clone()) }),
+                        _ => {}
+                    }
+                } else {
+                    self.requests.remove(&token);
+                }
+            }
+            Event::A11yFocus(id) | Event::A11yInvoke(id) | Event::A11yReveal(id) | Event::A11ySetValue { id, .. } => {
+                if let Some((_, a, r)) = self.surface.actions.iter().find(|v| v.0 == id).cloned() {
+                    if self.popup.is_some() && r != Region::Menu {
+                        return;
+                    }
+                    match e {
+                        Event::A11yInvoke(_) => {
+                            let anchor = self.surface.tree.nodes.iter().find(|n| n.id == id).map_or(Rect::default(), |n| n.bounds);
+                            self.run(a, anchor, cx)
+                        }
+                        Event::A11ySetValue { value, .. } => {
+                            if let Action::Field(f) = a {
+                                if let Some(ed) = self.editor(f) {
+                                    ed.select_all()
+                                }
+                                self.insert(f, &value, false)
+                            }
+                        }
+                        _ => {
+                            self.focus = r;
+                            self.focused = Some(a.clone());
+                            if let Action::Field(f) = a {
+                                self.focus_field(f)
+                            }
+                        }
+                    }
+                } else if let Some(session) = self.doc_nodes.get(&id).copied() {
+                    self.focus_session(session);
+                    self.focus = Region::Document;
+                    self.focused = None;
+                    self.doc_event(session, &e, cx);
+                }
+            }
+            Event::CloseRequested | Event::SessionEnding => self.shutdown(),
+            Event::ThemeChanged { dark } => self.dark = dark,
+            Event::ReducedMotion(value) => self.motion = !value,
+            Event::DeviceLost => {
+                self.image_info.clear();
+                for c in self.chats.values_mut() {
+                    if let Some(s) = c.current_mut() {
+                        s.view.release_layout()
+                    }
+                }
+            }
+            Event::Wake => redraw = !self.queue.is_empty() || self.toast.is_some(),
+            Event::Resized { .. } | Event::ScaleChanged(_) => self.popup = None,
+            _ => {}
+        }
+        if self.closing {
+            cx.minimize()
+        }
+        self.flush_window(cx);
+        if redraw {
+            cx.request_frame()
+        }
+    }
+}

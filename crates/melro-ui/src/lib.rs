@@ -3,3 +3,8 @@ pub mod hit;
 pub mod model;
 pub mod theme;
 pub mod ui;
+pub mod app;
+mod strings;
+mod editor;
+mod doc;
+pub use app::App;

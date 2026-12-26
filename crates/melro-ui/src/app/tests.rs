@@ -1,0 +1,590 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+use super::*;
+use melro_core::session::{SessionState, Resume};
+use melro_gfx::testing::TestText;
+use melro_gfx::shell::Placement;
+use std::path::Path;
+#[derive(Default)]
+struct Window {
+    frames: usize,
+    quit: usize,
+    captured: bool,
+    token: u64,
+    copied: String,
+}
+impl WindowCx for Window {
+    fn request_frame(&mut self) {
+        self.frames += 1
+    }
+    fn set_cursor(&mut self, _: CursorIcon) {}
+    fn capture_pointer(&mut self, v: bool) {
+        self.captured = v
+    }
+    fn set_title(&mut self, _: &str) {}
+    fn minimize(&mut self) {}
+    fn toggle_maximize(&mut self) {}
+    fn placement(&self) -> Option<Placement> {
+        None
+    }
+    fn drag_threshold(&self) -> f32 {
+        5.
+    }
+    fn request_clipboard(&mut self, t: u64) {
+        self.token = t
+    }
+    fn set_clipboard_text(&mut self, text: &str) -> bool {
+        self.copied = text.into();
+        true
+    }
+    fn set_clipboard_png(&mut self, _: &[u8]) -> bool {
+        false
+    }
+    fn open_url(&mut self, _: &str) -> bool {
+        false
+    }
+    fn open_path(&mut self, _: &Path) -> bool {
+        false
+    }
+    fn reveal_path(&mut self, _: &Path) -> bool {
+        false
+    }
+    fn pick_files(&mut self, t: u64, _: &str, _: bool) {
+        self.token = t
+    }
+    fn pick_save(&mut self, t: u64, _: &str, _: &str) {
+        self.token = t
+    }
+    fn announce(&mut self, _: &str, _: bool) {}
+    fn quit(&mut self) {
+        self.quit += 1
+    }
+}
+fn info(w: f32, h: f32) -> FrameInfo {
+    FrameInfo { width: w, height: h, scale: 1., now: Instant::now(), maximized: false, focused: true }
+}
+fn frame(a: &mut App, w: f32) -> Gfx<TestText> {
+    let mut g = Gfx::new(TestText, 1024);
+    a.frame(&mut g, info(w, 720.));
+    g
+}
+fn key(a: &mut App, c: &mut Window, key: Key, mods: Mods) {
+    a.event(Event::Key { key, mods, pressed: true, repeat: false }, c)
+}
+fn drag(a: &mut App, c: &mut Window, from: Action, x: f32, y: f32, cancel: Option<Event>) {
+    let r = a.surface.hits.iter().find(|h| a.surface.actions[h.action].1 == from).unwrap().area;
+    a.event(Event::MouseDown { x: r.x + r.w / 2., y: r.y + r.h / 2., button: MouseButton::Left, clicks: 1, mods: Mods::NONE }, c);
+    a.event(Event::MouseMove { x, y, mods: Mods::NONE }, c);
+    if let Some(e) = cancel {
+        a.event(e, c)
+    }
+    a.event(Event::MouseUp { x, y, button: MouseButton::Left, mods: Mods::NONE }, c)
+}
+fn project(i: u64, name: &str) -> Project {
+    Project {
+        id: ProjectId(i),
+        name: name.into(),
+        workspaces: vec![
+            Workspace { id: WorkspaceId(i), root: TargetPath { target: Target::Local, path: format!("D:/Projects/{name}").into() } },
+            Workspace { id: WorkspaceId(i + 10), root: TargetPath { target: Target::wsl("guid", "Ubuntu", "dev"), path: format!("/home/dev/{name}").into() } },
+        ],
+        icon_revision: 0,
+        has_icon: false,
+        collapsed: false,
+        archived: false,
+        order: i as i64,
+    }
+}
+fn quotas() -> QuotaCache {
+    let mut q = QuotaCache::default();
+    let now = now_ms();
+    for (i, p) in ProviderKind::ALL.into_iter().enumerate() {
+        let buckets = [(300, 12. + 60. * i as f32, 130), (10080, 21. + 70. * i as f32, 2880)]
+            .map(|(minutes, used, after)| QuotaBucket { id: minutes.to_string(), name: None, window_minutes: Some(minutes), used_percent: Some(used), status: BucketStatus::Normal, resets_at_ms: Some(now + after * 60000) })
+            .to_vec();
+        for target in [Target::Local, Target::wsl("guid", "Ubuntu", "dev")] {
+            q.observe(QuotaScope { provider: p, target }, now, QuotaObservation { account: Some("Demo".into()), plan: Some("Pro".into()), availability: QuotaAvailability::Reported, buckets: buckets.clone(), coverage: QuotaCoverage::Patch, blocked: Some(false) })
+        }
+    }
+    q
+}
+fn worker(id: &str, title: &str, kind: WorkerKind, parent: Option<&str>) -> Worker {
+    Worker { id: id.into(), run: 1, kind, parent: parent.map(Into::into), operation: None, title: title.into(), role: None, status: WorkerStatus::Running, started_ms: None, ended_ms: None, summary: None, output_path: None, can_stop: true, can_message: false }
+}
+fn scene(index: usize) -> App {
+    let mut app = App::new(index != 0);
+    let mut layout = Layout::new();
+    let projects = vec![project(1, "Melro"), project(2, "Atlas"), project(3, "Studio")];
+    let titles = ["Проверка релиза", "История сообщений", "Навигация по вкладкам", "План тестирования", "Доступность интерфейса", "Лимиты и уведомления", "Сборка Linux", "Сетка карточек", "Состояние фильтров", "Метрики проекта", "Синхронизация", "Шрифты и контраст"];
+    let mut sessions = vec![];
+    let mut batches = vec![];
+    let n = [0, 1, 2, 4, 1][index];
+    for (i, title) in titles.into_iter().enumerate() {
+        let project = &projects[if i < 6 {
+            0
+        } else if i < 9 {
+            1
+        } else {
+            2
+        }];
+        let w = &project.workspaces[usize::from(i == 1 || i == 3)];
+        let provider = ProviderKind::ALL[(i / 2) % 2];
+        let id = SessionId::fresh();
+        let meta = SessionMeta {
+            id,
+            project: project.id,
+            workspace: w.id,
+            root: w.root.clone(),
+            provider,
+            facts: None,
+            external_id: Some(format!("demo-{i}").into()),
+            settings: ProviderSettings { model: Some(if provider == ProviderKind::Claude { "Sonnet" } else { "Codex" }.into()), effort: Some("high".into()), ..ProviderSettings::default() },
+            title: title.into(),
+            titled_by_user: true,
+            pinned: i == 0,
+            archived: false,
+            created_ms: 0,
+            active_ms: 100 - i as i64,
+        };
+        sessions.push(StoredSession { meta: meta.clone(), revision: 0, blocks: 0, workers: Workers::default(), draft: Draft::default(), view: ViewState::default() });
+        if i >= n {
+            continue;
+        }
+        let tab = if i == 0 { layout.open_tab(layout.focused(), 0).unwrap() } else { layout.open_at(Destination::Root { side: Side::Right }).unwrap() };
+        layout.set_session(tab, Some(id)).unwrap();
+        let mut state = SessionState::new(id, Resume::default());
+        let connection = ConnectionId::fresh();
+        state.connecting(connection);
+        let mut emit = |event| {
+            state.apply(SessionEvent { session: id, connection, at_ms: 1000, scope: Scope::Foreground, event });
+        };
+        emit(AgentEvent::Ready(SessionReady {
+            external_id: "test".into(),
+            cwd: meta.root.path.to_string(),
+            settings: meta.settings,
+            executable: None,
+            provider_version: None,
+            capabilities: Capabilities { interrupt: true, steer: true, stop_worker: true, ..Capabilities::default() },
+        }));
+        emit(AgentEvent::UserMessage {
+            key: "one".into(), text: ["Проверь, что осталось перед выпуском.", "Как устроено восстановление истории?", "Проверь клавиатурную навигацию.", "Подготовь тесты для режима WSL."][i].into(), steering: false
+        });
+        emit(AgentEvent::TurnStarted { turn: "turn-1".into(), origin: TurnOrigin::Unknown });
+        emit(AgentEvent::TextFinished {
+            key: "first".into(),
+            text: [
+                "Сначала проверю сборку и изменения после последнего тега. Затем сравню результаты тестов на обеих платформах.",
+                "При старте загружается только индекс блоков. Текст подгружается для видимой области и ещё одного экрана по краям.",
+                "Проверю переключение между панелями и восстановление закрытой вкладки.",
+                "Разделю проверки по целям. Для каждого дистрибутива нужен отдельный рабочий каталог.",
+            ][i]
+                .into(),
+        });
+        emit(AgentEvent::OperationStarted { key: "op".into(), operation: Operation { kind: OperationKind::Command, title: "cargo test --workspace".into(), input: None, cwd: None, paths: vec![], background: false } });
+        emit(AgentEvent::OperationFinished { key: "op".into(), result: OperationResult { status: OperationStatus::Succeeded, exit_code: Some(0), duration_ms: Some(1820), output: Some("Tests passed".into()), changes: vec![], error: None } });
+        emit(AgentEvent::TextFinished {
+            key: "second".into(),
+            text: "**Что уже проверено**\n\n- Открытие проекта и выбор среды\n- Возврат к последнему сообщению\n- Сохранение черновика после перезапуска\n\nВсе проверки прошли. Осталось проверить работу при потере соединения.".into(),
+        });
+        if i == 0 {
+            emit(AgentEvent::WorkerUpserted(worker("builder", "Проверка сборки", WorkerKind::Agent, None)));
+            emit(AgentEvent::WorkerUpserted(worker("linux", "Тесты в Ubuntu", WorkerKind::Agent, Some("builder"))));
+            emit(AgentEvent::WorkerUpserted(worker("test", "cargo clippy", WorkerKind::Task, None)));
+        } else if i == 2 {
+            emit(AgentEvent::ApprovalRequested(ApprovalRequest {
+                id: ApprovalId { connection, serial: 1 },
+                operation: None,
+                blocking: true,
+                subject: ApprovalSubject::Command { command: "cargo test".into(), cwd: None, kind: CommandRequest::Run, extra: vec![] },
+                reason: None,
+                options: vec![ApprovalOption { id: "allow".into(), kind: ApprovalChoice::AllowOnce, detail: None }, ApprovalOption { id: "deny".into(), kind: ApprovalChoice::Deny, detail: None }],
+            }))
+        }
+        batches.push(state.take_batch().unwrap())
+    }
+    if n == 0 {
+        layout.open_tab(layout.focused(), 0).unwrap();
+    }
+    if n > 1 {
+        layout.set_weights(&[], &vec![1.; n]).unwrap()
+    }
+    layout.focus(layout.focus_history()[0]).unwrap();
+    app.update(Update::Loaded(Box::new(Snapshot {
+        projects,
+        sessions,
+        layout: Some(layout),
+        quota: quotas(),
+        settings: Settings { sidebar_open: index != 3, theme: if index == 4 { ThemeChoice::Light } else { ThemeChoice::Dark }, ..Settings::default() },
+        targets: vec![Target::Local, Target::wsl("guid", "Ubuntu", "dev")],
+    })));
+    for b in batches {
+        app.update(Update::Session(b))
+    }
+    while !app.queue.is_empty() {
+        app.drain()
+    }
+    app.take_effects();
+    app
+}
+#[test]
+fn catalog_and_precedence() {
+    for key in crate::strings::ALL {
+        for l in [Lang(true), Lang(false)] {
+            assert!(!l.t(*key).is_empty())
+        }
+    }
+    let l = Lang(true);
+    assert_eq!(l.count(WorkerKind::Agent, 11), "11 агентов");
+    assert_eq!(l.count(WorkerKind::Task, 22), "22 задачи");
+    assert_eq!(l.count(WorkerKind::Task, 101), "101 задача");
+    let a = scene(1);
+    let workers = &a.chats[&a.current().unwrap()].workers;
+    assert_eq!(workers.active().indicator(), Some(Indicator::Agents(2)));
+    assert_eq!(workers.depth(&"linux".into()), 1);
+}
+#[test]
+fn new_drag_has_no_extra_click_and_cancels() {
+    let mut a = App::new(false);
+    let mut c = Window::default();
+    frame(&mut a, 1280.);
+    let p = a.layout.focused();
+    for cancel in [Event::CaptureLost, Event::Key { key: Key::Escape, mods: Mods::NONE, pressed: true, repeat: false }] {
+        drag(&mut a, &mut c, Action::New(p), 1270., 400., Some(cancel));
+        assert_eq!(a.layout.focus_history().len(), 1);
+        assert!(!c.captured)
+    }
+    drag(&mut a, &mut c, Action::New(p), 1270., 400., None);
+    assert_eq!(a.layout.focus_history().len(), 2);
+    assert_eq!(a.fresh.len(), 2);
+    assert!(a.layout.focus_history().iter().all(|p| a.layout.pane(*p).unwrap().tabs.len() == 1))
+}
+#[test]
+fn moving_live_tab_preserves_address_and_turn() {
+    let mut a = scene(2);
+    let mut c = Window::default();
+    frame(&mut a, 1280.);
+    let t = a.active().unwrap();
+    let id = a.current().unwrap();
+    let live = a.chats[&id].live().unwrap();
+    drag(&mut a, &mut c, Action::Tab(t), 1050., 48., None);
+    assert_eq!(a.layout.focus_history().len(), 1);
+    assert_eq!(a.current(), Some(id));
+    assert_eq!(a.chats[&id].live(), Some(live.clone()));
+    key(&mut a, &mut c, Key::Escape, Mods::NONE);
+    assert!(a.take_effects().iter().any(|e| matches!(e,Effect::Agent(CommandEnvelope{session,connection,command:AgentCommand::Interrupt{turn}})if *session==id&&*connection==live.0&&turn==&live.1)))
+}
+#[test]
+fn shortcuts() {
+    let mut a = scene(0);
+    let mut c = Window::default();
+    let first = a.active().unwrap();
+    let ctrl = Mods::CTRL;
+    let shift = Mods::CTRL_SHIFT;
+    for _ in 1..9 {
+        key(&mut a, &mut c, Key::Char('t'), ctrl)
+    }
+    let tabs = a.layout.pane(a.layout.focused()).unwrap().tabs.clone();
+    assert_eq!(tabs.len(), 9);
+    for (i, t) in tabs.iter().enumerate() {
+        key(&mut a, &mut c, Key::Char((b'1' + i as u8) as char), ctrl);
+        assert_eq!(a.active(), Some(t.id))
+    }
+    key(&mut a, &mut c, Key::Tab, ctrl);
+    assert_eq!(a.active(), Some(first));
+    key(&mut a, &mut c, Key::Tab, shift);
+    assert_eq!(a.active(), Some(tabs[8].id));
+    key(&mut a, &mut c, Key::Char('w'), ctrl);
+    assert_eq!(a.layout.closed().len(), 1);
+    key(&mut a, &mut c, Key::Char('t'), shift);
+    assert_eq!(a.active(), Some(tabs[8].id));
+    for (k, kind) in [('k', Panel::Palette), ('f', Panel::Find(a.current().unwrap()))] {
+        key(&mut a, &mut c, Key::Char(k), ctrl);
+        assert_eq!(a.popup.as_ref().unwrap().kind, kind);
+        key(&mut a, &mut c, Key::Escape, Mods::NONE)
+    }
+    key(&mut a, &mut c, Key::Char('b'), ctrl);
+    assert!(!a.settings.sidebar_open);
+    let left = a.layout.focused();
+    key(&mut a, &mut c, Key::Char('\\'), ctrl);
+    let right = a.layout.focused();
+    key(&mut a, &mut c, Key::Char('\\'), shift);
+    let bottom = a.layout.focused();
+    frame(&mut a, 1280.);
+    for (k, p) in [(Key::Up, right), (Key::Left, left), (Key::Right, right), (Key::Down, bottom)] {
+        key(&mut a, &mut c, k, Mods { alt: true, ..ctrl });
+        assert_eq!(a.layout.focused(), p)
+    }
+    let moving = a.active();
+    key(&mut a, &mut c, Key::Up, shift);
+    assert_eq!(a.active(), moving);
+    assert_eq!(a.layout.focused(), right);
+    frame(&mut a, 1280.);
+    key(&mut a, &mut c, Key::F(6), Mods::NONE);
+    assert_ne!(a.focus, Region::Composer);
+    key(&mut a, &mut c, Key::Char('l'), ctrl);
+    assert_eq!(a.focus, Region::Composer);
+    a.event(Event::Text("draft".into()), &mut c);
+    key(&mut a, &mut c, Key::Enter, Mods::SHIFT);
+    let id = a.current().unwrap();
+    assert_eq!(a.chats[&id].editor.draft.text, "draft\n");
+    key(&mut a, &mut c, Key::Enter, Mods::NONE);
+    assert_eq!(a.take_effects().iter().filter(|e| matches!(e, Effect::Submit(_))).count(), 1);
+    a.chats.get_mut(&id).unwrap().current_mut().unwrap().view.reveal(BlockId(0));
+    key(&mut a, &mut c, Key::End, ctrl);
+    assert!(a.chats[&id].current().unwrap().view.following())
+}
+#[test]
+fn quotas_by_width_and_focus_colors() {
+    let mut a = scene(2);
+    let mut cx = Window::default();
+    let q = &a.quota.entries()[0];
+    for (width, count) in [(320., 1), (440., 2), (560., 2)] {
+        assert_eq!(quota::selected(q, width).len(), count)
+    }
+    for width in [960., 1280., 1920.] {
+        let g = frame(&mut a, width);
+        assert_eq!(a.surface.actions.iter().filter(|v| v.1 == Action::Open(Panel::Quota)).count(), 4);
+        let colors = |g: &Gfx<TestText>| g.dl.instances.iter().filter(|i| i.kind == 1 && i.rect[1] > 36. && i.rect[1] < 580. && i.rect[0] > 285.).map(|i| (i.rect, i.color)).collect::<Vec<_>>();
+        let before = colors(&g);
+        assert!(!before.is_empty());
+        key(&mut a, &mut cx, Key::Right, Mods { alt: true, ..Mods::CTRL });
+        let after = colors(&frame(&mut a, width));
+        assert_eq!(before, after);
+        key(&mut a, &mut cx, Key::Left, Mods { alt: true, ..Mods::CTRL });
+    }
+}
+#[test]
+fn draft_and_target_paste_follow_requester() {
+    let mut a = scene(1);
+    let mut c = Window::default();
+    let id = a.current().unwrap();
+    a.choose(id, Choice::Workspace(ProjectId(1), WorkspaceId(11)));
+    assert_eq!(a.chats[&id].meta.root.target, Target::Local);
+    key(&mut a, &mut c, Key::Char('v'), Mods::CTRL);
+    let token = c.token;
+    key(&mut a, &mut c, Key::Char('t'), Mods::CTRL);
+    a.event(Event::Clipboard { token, content: ClipboardContent { text: Some("original".into()), ..Default::default() } }, &mut c);
+    assert!(a.chats[&a.current().unwrap()].editor.draft.text.is_empty());
+    assert_eq!(a.chats[&id].editor.draft.text, "original");
+    a.save_due(Instant::now(), false);
+    assert!(!a.effects.iter().any(|e| matches!(e, Effect::SaveDraft { .. })));
+    a.save_due(Instant::now() + Duration::from_secs(1), false);
+    let draft = a.take_effects().into_iter().find_map(|e| if let Effect::SaveDraft { draft, .. } = e { Some(draft) } else { None }).unwrap();
+    let restored = Chat::stored(StoredSession { meta: a.chats[&id].meta.clone(), revision: 1, blocks: 0, draft, workers: Workers::default(), view: ViewState::default() });
+    assert_eq!(restored.editor.draft.text, "original");
+    assert_eq!(restored.editor.draft.cursor, 8)
+}
+#[test]
+fn editor_graphemes_undo_and_ime() {
+    let mut e = Editor::default();
+    e.insert("a", true);
+    e.insert("👩‍💻", true);
+    e.insert("е\u{301}", true);
+    e.key(Key::Backspace, Mods::NONE);
+    assert_eq!(e.draft.text, "a👩‍💻");
+    e.key(Key::Backspace, Mods::NONE);
+    assert_eq!(e.draft.text, "a");
+    e.key(Key::Char('z'), Mods::CTRL);
+    assert_eq!(e.draft.text, "a👩‍💻е\u{301}");
+    e.key(Key::Char('z'), Mods::CTRL);
+    assert!(e.draft.text.is_empty());
+    e.key(Key::Char('y'), Mods::CTRL);
+    assert_eq!(e.draft.revision, 8);
+    let mut a = scene(0);
+    let mut c = Window::default();
+    a.event(Event::Preedit(Preedit { text: "かな".into(), cursor: Some(3) }), &mut c);
+    let mut g = Gfx::new(TestText, 512);
+    assert!(a.frame(&mut g, info(1280., 720.)).ime.is_some());
+    a.event(Event::Text("仮名".into()), &mut c);
+    assert_eq!(a.chats[&a.current().unwrap()].editor.draft.text, "仮名")
+}
+#[test]
+fn no_auto_replay_and_shutdown_once() {
+    let mut a = scene(1);
+    let mut c = Window::default();
+    let id = a.current().unwrap();
+    a.event(Event::Text("fix".into()), &mut c);
+    key(&mut a, &mut c, Key::Enter, Mods::NONE);
+    assert!(a.take_effects().is_empty());
+    key(&mut a, &mut c, Key::Enter, Mods::CTRL);
+    assert!(matches!(&a.take_effects()[..],[Effect::Submit(Submission{session,steer:Some(_),..})] if *session==id));
+    for _ in 0..2 {
+        a.event(Event::CloseRequested, &mut c)
+    }
+    assert_eq!(a.take_effects().iter().filter(|e| **e == Effect::Shutdown).count(), 1);
+    assert!(a.should_hide());
+    a.update(Update::ShutdownComplete { left_running: None });
+    a.event(Event::Wake, &mut c);
+    assert_eq!(c.quit, 1)
+}
+#[test]
+fn five_compositions() {
+    for i in 0..5 {
+        for (w, h) in [(1280., 720.), (1920., 1080.)] {
+            let mut a = scene(i);
+            let mut g = Gfx::new(TestText, 1024);
+            a.frame(&mut g, info(w, h));
+            if i == 4 {
+                a.show(Panel::Workers(a.current().unwrap(), None), Rect::new(420., h - 140., 100., 26.));
+                a.frame(&mut g, info(w, h));
+            }
+            let tree = a.accessibility().unwrap();
+            assert!(tree.nodes.iter().filter(|n| n.role == Role::Button).all(|n| !n.name.trim().is_empty()));
+            assert!(tree.focus.is_some());
+            assert!(g.dl.instances.iter().all(|i| i.rect.iter().all(|n| n.is_finite())));
+        }
+    }
+}
+
+#[test]
+fn index_waits_for_matching_revision_and_drops_hidden_layout() {
+    use melro_core::document::BlockMeta;
+    use melro_core::transcript::BlockKind;
+    let mut app = scene(1);
+    let id = app.current().unwrap();
+    let c = app.chats.get_mut(&id).unwrap();
+    let from = c.revision;
+    c.hide(&mut app.effects);
+    assert!(c.streams.is_empty());
+    c.show(&mut app.effects);
+    assert!(c.current().unwrap().loading);
+    let mut before = c.status.clone();
+    before.turn = None;
+    let mut after = before.clone();
+    after.finished_turns = 3;
+    let batch = |from, changes| Update::Session(Batch { session: id, from, through: from + 1, changes: Arc::new(changes) });
+    app.update(batch(from, vec![Change::Status(Box::new(before)), Change::Block { stream: Scope::Foreground, patch: Patch::AppendText { block: BlockId(0), revision: 2, at: 1, text: "x".into(), lines: 0 } }]));
+    app.update(batch(from + 1, vec![Change::Status(Box::new(after.clone())), Change::Workers(Workers::default()), Change::Block { stream: Scope::Foreground, patch: Patch::AppendText { block: BlockId(0), revision: 3, at: 12, text: "z".into(), lines: 0 } }]));
+    app.drain();
+    assert!(app.chats[&id].status.turn.is_some());
+    app.update(Update::Index { session: id, stream: Scope::Foreground, through: from + 1, metas: vec![BlockMeta { kind: BlockKind::Assistant, bytes: 12, lines: 1 }] });
+    while !app.queue.is_empty() {
+        app.drain()
+    }
+    let c = &app.chats[&id];
+    assert_eq!(c.status, after);
+    assert!(c.workers.all().is_empty());
+    assert_eq!(c.current().unwrap().document.metas()[0].bytes, 13);
+    assert_eq!(c.revision, from + 2);
+}
+#[test]
+fn approval_once_and_worker_snapshot() {
+    let mut a = scene(3);
+    let mut cx = Window::default();
+    let id = a.chats.iter().find(|(_, c)| !c.status.approvals.is_empty()).unwrap().0.to_owned();
+    let approval = a.chats[&id].status.approvals[0].request.id;
+    for _ in 0..2 {
+        a.run(Action::Answer(id, approval, "allow".into()), Rect::default(), &mut cx)
+    }
+    assert!(a.chats[&id].status.approvals[0].answered);
+    assert!(matches!(&a.take_effects()[..],[Effect::Agent(CommandEnvelope{session,connection,command:AgentCommand::ResolveApproval{..}})] if *session==id&&*connection==approval.connection));
+    let main = a.current().unwrap();
+    a.show(Panel::Workers(main, None), Rect::default());
+    let action = a.popup.as_ref().unwrap().entries.iter().find(|i| matches!(i.action, Action::Open(Panel::Confirm(_, _, WorkerKind::Agent, _)))).unwrap().action.clone();
+    a.run(action, Rect::default(), &mut cx);
+    let confirm = a.popup.as_ref().unwrap().entries[0].action.clone();
+    assert!(a.effects.is_empty());
+    a.chats.get_mut(&main).unwrap().workers.upsert(worker("late", "Late", WorkerKind::Agent, None));
+    a.run(confirm.clone(), Rect::default(), &mut cx);
+    assert!(matches!(&a.take_effects()[..],[Effect::Agent(CommandEnvelope{command:AgentCommand::StopWorkers{kind:WorkerKind::Agent,confirmed},..})] if confirmed.len()==2&&confirmed.iter().all(|w|w.id.as_str()!="late")));
+    let mut restarted = worker("builder", "Restarted", WorkerKind::Agent, None);
+    restarted.run = 2;
+    a.chats.get_mut(&main).unwrap().workers.upsert(restarted);
+    a.run(confirm, Rect::default(), &mut cx);
+    assert!(a.effects.is_empty());
+}
+#[test]
+fn hover_idle_overlay_and_dialog_ownership() {
+    let mut a = scene(0);
+    let mut c = Window::default();
+    let mut g = Gfx::new(TestText, 512);
+    assert!(a.frame(&mut g, info(1280., 720.)).next.is_none());
+    for x in [9., 11., 14.] {
+        a.event(Event::MouseMove { x, y: 15., mods: Mods::NONE }, &mut c)
+    }
+    assert_eq!(c.frames, 1);
+    let old = a.current().unwrap();
+    a.run(Action::Add(None), Rect::default(), &mut c);
+    let t = c.token;
+    key(&mut a, &mut c, Key::Char('t'), Mods::CTRL);
+    a.event(Event::Picked { token: t, paths: vec!["D:/Temp/demo".into()] }, &mut c);
+    a.update(Update::WorkspaceAdded { project: ProjectId(2), workspace: WorkspaceId(2) });
+    a.drain();
+    assert_eq!(a.chats[&old].meta.project, ProjectId(2));
+    assert_eq!(a.chats[&a.current().unwrap()].meta.project, ProjectId(1));
+    let mut a = scene(3);
+    a.settings.sidebar_open = true;
+    frame(&mut a, 1280.);
+    assert!(a.overlay);
+    assert!(a.solved.panes.iter().all(|(_, p)| p.w >= 319. && p.w <= 320.));
+    frame(&mut a, 1920.);
+    assert!(!a.overlay);
+}
+#[test]
+fn delayed_command_and_changed_enter_setting() {
+    let mut a = scene(1);
+    let id = a.current().unwrap();
+    let mut c = Window::default();
+    let (conn, turn) = a.chats[&id].live().unwrap();
+    a.chats.get_mut(&id).unwrap().status.turn.as_mut().unwrap().id = "other".into();
+    a.run(Action::Stop(id, conn, turn.clone()), Rect::default(), &mut c);
+    a.event(Event::Text("keep".into()), &mut c);
+    a.run(Action::Submit(id, Some((conn, turn))), Rect::default(), &mut c);
+    assert!(a.take_effects().is_empty());
+    assert_eq!(a.chats[&id].editor.draft.text, "keep");
+    a.chats.get_mut(&id).unwrap().status.turn = None;
+    a.settings.enter_sends = false;
+    key(&mut a, &mut c, Key::Enter, Mods::NONE);
+    assert_eq!(a.chats[&id].editor.draft.text, "keep\n");
+    key(&mut a, &mut c, Key::Enter, Mods::SHIFT);
+    assert!(matches!(&a.take_effects()[..], [Effect::Submit(Submission { steer: None, .. })]))
+}
+
+#[test]
+fn palette_and_settings_use_current_query_and_target() {
+    let mut a = scene(1);
+    let mut c = Window::default();
+    let id = a.current().unwrap();
+    key(&mut a, &mut c, Key::Char('k'), Mods::CTRL);
+    a.event(Event::Text("Настройки".into()), &mut c);
+    key(&mut a, &mut c, Key::Enter, Mods::NONE);
+    assert_eq!(a.popup.as_ref().unwrap().kind, Panel::Settings);
+    frame(&mut a, 1280.);
+    let toggle = a.surface.actions.iter().find(|(_, action, _)| *action == Action::Setting(Setting::Enter)).unwrap().0;
+    a.event(Event::A11yInvoke(toggle), &mut c);
+    assert!(!a.settings.enter_sends);
+    key(&mut a, &mut c, Key::Escape, Mods::NONE);
+    a.choose(id, Choice::Permission(PermissionMode::ReadOnly));
+    frame(&mut a, 1280.);
+    assert!(a.surface.tree.nodes.iter().any(|n| n.help.as_ref().is_some_and(|s| s.contains(a.lang().t(L::Pending)))));
+    assert!(a.take_effects().iter().any(|e| matches!(e,Effect::EditSession{session,edit:SessionEdit::Settings(s)}if *session==id&&s.permissions==PermissionMode::ReadOnly)));
+}
+#[test]
+fn large_paste_keeps_grapheme_and_revision() {
+    let mut a = scene(0);
+    let mut cx = Window::default();
+    let id = a.current().unwrap();
+    let s = "Же\u{301}👩‍💻".repeat(4096);
+    let size = s.len();
+    key(&mut a, &mut cx, Key::Char('v'), Mods::CTRL);
+    a.event(Event::Clipboard { token: cx.token, content: ClipboardContent { text: Some(s), ..Default::default() } }, &mut cx);
+    let mut g = Gfx::new(TestText, 1024);
+    let r = a.frame(&mut g, info(1280., 720.));
+    assert!(r.ime.is_some_and(|caret| caret.y > 0. && caret.bottom() < 720.));
+    key(&mut a, &mut cx, Key::Backspace, Mods::NONE);
+    let d = &a.chats[&id].editor.draft;
+    assert_eq!(d.text.len(), size - "👩‍💻".len());
+    assert_eq!(d.revision, 2);
+}
+#[test]
+fn quota_only_frame_reuses_visible_glyphs() {
+    let mut a = scene(1);
+    let mut g = Gfx::new(TestText, 1024);
+    let id = a.current().unwrap();
+    a.frame(&mut g, info(1280., 720.));
+    let before = a.chats[&id].current().unwrap().draw.clone();
+    assert!(!before.is_empty());
+    a.update(Update::Quota(QuotaCache::default()));
+    let outcome = a.frame(&mut g, info(1280., 720.));
+    assert!(outcome.next.is_none());
+    assert!(g.dl.instances.windows(before.len()).any(|items| items.iter().zip(&before).all(|(a, b)| a.rect == b.rect && a.color == b.color && a.uv == b.uv)))
+}
