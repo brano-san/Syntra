@@ -77,12 +77,12 @@ impl<B: TextBackend> Ui<'_, B> {
         let style = self.style(role);
         let metrics = self.gfx.metrics(style);
         let baseline = area.y + (area.h + metrics.ascent - metrics.descent) / 2.0;
-        self.gfx.text(area.x, baseline.round(), text, style, color, area.w.max(0.0))
+        self.gfx.text(area.x, baseline.round(), &melro_core::phrase::pick(text, self.russian), style, color, area.w.max(0.0))
     }
 
     pub fn measure(&mut self, text: &str, role: TextRole) -> f32 {
         let style = self.style(role);
-        self.gfx.measure(text, style)
+        self.gfx.measure(&melro_core::phrase::pick(text, self.russian), style)
     }
 
     pub fn hovered(&self, area: Rect) -> bool {

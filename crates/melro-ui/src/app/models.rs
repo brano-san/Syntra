@@ -1,0 +1,140 @@
+use super::*;
+
+pub(super) fn catalogue<'a>(setup: &'a HashMap<(ProviderKind, Target), ProviderSetup>, meta: &SessionMeta) -> &'a [ModelInfo] {
+    match setup.get(&(meta.provider, meta.root.target.clone())) {
+        Some(ProviderSetup::Ready { models, .. }) => models,
+        _ => &[],
+    }
+}
+
+fn is_default(m: &ModelInfo) -> bool {
+    m.is_default || m.id.eq_ignore_ascii_case("default")
+}
+
+fn find<'a>(models: &'a [ModelInfo], id: Option<&str>) -> Option<&'a ModelInfo> {
+    models.iter().find(|m| match id {
+        None | Some("default") => is_default(m),
+        Some(s) => m.id == s,
+    })
+}
+
+fn display_name(name: &str) -> String {
+    let name = name.strip_prefix("Claude · ").or_else(|| name.strip_prefix("Codex · ")).or_else(|| name.strip_prefix("Claude ")).unwrap_or(name);
+    if let Some(id) = name.strip_prefix("claude-") {
+        let terms: Vec<_> = id.split('-').collect();
+        if let [family, major, minor] = terms.as_slice() {
+            if major.parse::<u8>().is_ok() && minor.parse::<u8>().is_ok() {
+                let mut chars = family.chars();
+                if let Some(first) = chars.next() {
+                    return format!("{}{} {major}.{minor}", first.to_uppercase(), chars.as_str());
+                }
+            }
+        }
+    }
+    name.to_owned()
+}
+
+fn label(l: Lang, model: &ModelInfo) -> String {
+    let raw = l.pick(&model.label);
+    let name = raw.trim().strip_prefix("Default (").and_then(|s| s.strip_suffix(')')).or_else(|| raw.strip_prefix("Default · ")).unwrap_or(raw.trim());
+    if name.eq_ignore_ascii_case("default") || name.is_empty() {
+        if model.id == "default" {
+            String::new()
+        } else {
+            model.id.clone()
+        }
+    } else {
+        display_name(name)
+    }
+}
+
+fn effort(l: Lang, id: &str) -> String {
+    let s = l.pick(id);
+    match s.as_ref() {
+        "low" if l.0 => "Низкое".into(),
+        "medium" if l.0 => "Среднее".into(),
+        "high" if l.0 => "Высокое".into(),
+        "max" if l.0 => "Максимальное".into(),
+        "xhigh" => l.t(L::ExtraHigh).into(),
+        _ => {
+            let mut chars = s.chars();
+            chars.next().map(|c| format!("{}{}", c.to_uppercase(), chars.as_str())).unwrap_or_default()
+        }
+    }
+}
+
+pub(super) fn names(l: Lang, models: &[ModelInfo], settings: &ProviderSettings) -> (String, String) {
+    let model = find(models, settings.model.as_deref());
+    let name = model.map(|m| label(l, m)).or_else(|| settings.model.as_deref().map(|s| display_name(&l.pick(s)))).filter(|s| !s.is_empty() && s != "default").unwrap_or_else(|| l.t(L::DefaultModel).into());
+    let level = settings.effort.as_deref().filter(|s| *s != "default").or_else(|| model?.default_effort.as_deref()).filter(|s| *s != "default").map_or_else(|| l.t(L::DefaultEffort).into(), |s| effort(l, s));
+    (name, level)
+}
+
+impl Chat {
+    pub(super) fn applied(&self) -> &ProviderSettings {
+        self.status.applied.as_ref().or_else(|| self.status.ready.as_ref().map(|r| &r.settings)).unwrap_or(&self.meta.settings)
+    }
+}
+
+impl App {
+    pub(super) fn model_choices(&self, c: &Chat, selector: Selector) -> Vec<Item> {
+        let l = self.lang();
+        let m = &c.meta;
+        let models = catalogue(&self.setup, m);
+        let mut rows = vec![];
+        let default = |name: String| if name.is_empty() { l.t(L::Default).into() } else { format!("{} · {name}", l.t(L::Default)) };
+        let mut add = |name: String, choice, checked, help: &str| {
+            let mut item = Item::new(name, Action::Pick(m.id, choice)).help(l.pick(help));
+            item.checked = Some(checked);
+            rows.push(item)
+        };
+        let applied = c.applied();
+        if !self.settings.enabled(m.provider) {
+            rows.push(Item::new(l.t(L::Disabled), Action::Disabled));
+            return rows;
+        }
+        if selector == Selector::Model {
+            let current = applied.model.as_deref();
+            let first = find(models, None);
+            add(default(first.map(|v| label(l, v)).unwrap_or_default()), Choice::Model(m.provider, None), current.is_none() || current == Some("default") || find(models, current).is_some_and(is_default), first.map_or("", |v| &v.description));
+            for model in models.iter().filter(|v| !is_default(v)) {
+                add(label(l, model), Choice::Model(m.provider, Some(model.id.clone())), current == Some(&model.id), &model.description)
+            }
+        } else {
+            let model = find(models, m.settings.model.as_deref());
+            let base = model.and_then(|m| m.default_effort.as_deref()).filter(|s| *s != "default");
+            let current = applied.effort.as_deref();
+            add(default(base.map(|s| effort(l, s)).unwrap_or_default()), Choice::Effort(None), current.is_none() || current == base || current == Some("default"), "");
+            if let Some(model) = model {
+                for level in model.efforts.iter().filter(|s| !s.eq_ignore_ascii_case("default") && Some(s.as_str()) != base) {
+                    add(effort(l, level), Choice::Effort(Some(level.clone())), current == Some(level), "")
+                }
+            }
+        }
+        if !rows.iter().any(|i| i.checked == Some(true)) {
+            let (model, level) = names(l, models, applied);
+            let name = if selector == Selector::Model { model } else { level };
+            let mut item = Item::new(name, Action::Disabled).help(l.t(L::Applied));
+            item.checked = Some(true);
+            rows.insert(1, item);
+        }
+        if models.is_empty() {
+            rows.push(Item::new(l.t(L::Setup), Action::Check(m.root.target.clone())))
+        }
+        rows
+    }
+
+    pub(super) fn switch_provider(&mut self, id: SessionId, provider: ProviderKind) {
+        let Some(p) = self.popup.as_ref() else { return };
+        let Panel::Select(session, selector @ (Selector::Model | Selector::Effort)) = p.kind else { return };
+        if session != id || !self.settings.enabled(provider) || !self.chats.get(&id).is_some_and(|c| !c.started && c.meta.provider != provider) {
+            return;
+        }
+        let anchor = p.anchor;
+        self.focus_field(Field::Composer(id));
+        self.choose(id, Choice::Model(provider, None));
+        if let Some(id) = self.current() {
+            self.show(Panel::Select(id, selector), anchor)
+        }
+    }
+}

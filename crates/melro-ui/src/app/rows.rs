@@ -1,0 +1,170 @@
+use super::*;
+use super::paint::center;
+
+impl Popup {
+    pub(super) fn row_index(&self, index: usize) -> usize {
+        self.entries.iter().take(index + 1).filter(|i| !matches!(i.decor, Decor::Stop)).count().saturating_sub(1)
+    }
+}
+
+fn refresh<B: TextBackend>(ui: &mut Ui<'_, B>, r: Rect, color: Color) {
+    let k = ui.scale;
+    let x = r.x + r.w / 2.;
+    let y = r.y + r.h / 2.;
+    let arc: [_; 23] = std::array::from_fn(|i| {
+        let (s, c) = (0.2 + i as f32 * 0.24).sin_cos();
+        (x + c * 5.5 * k, y + s * 5.5 * k)
+    });
+    ui.gfx.dl.polyline(&arc, 1.35 * k, color);
+    ui.gfx.dl.polyline(&[(x + 5. * k, y - 7. * k), (x + 5. * k, y - 3. * k), (x + k, y - 3. * k)], 1.35 * k, color);
+}
+
+impl Surface {
+    pub(super) fn row<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, mut r: Rect, item: &Item, selected: bool) -> bool {
+        let k = ui.scale;
+        let l = Lang(ui.russian);
+        let p = ui.palette;
+        let enabled = item.action != Action::Disabled;
+        let hot = |r: Rect, ui: &mut Ui<'_, B>| {
+            if enabled && (selected || ui.hovered(r)) {
+                ui.gfx.dl.round_rect(r.inset(0., k), if ui.hovered(r) { p.pressed } else { p.hover }, 6. * k)
+            }
+        };
+        let name = item.name.as_str();
+        let mut role = if enabled { Role::MenuItem } else { Role::Text };
+        match &item.decor {
+            Decor::Plain => return false,
+            Decor::Header(title) => {
+                let icon = matches!(item.action, Action::Refresh(..));
+                let width = if icon {
+                    30. * k
+                } else if name.is_empty() {
+                    0.
+                } else {
+                    (ui.measure(name, Style::Caption) + 16. * k).min(r.w * 0.56)
+                };
+                let title_rect = Rect::new(r.x + 10. * k, r.y, r.w - width - 14. * k, r.h);
+                ui.label(title_rect, title, Style::Control, p.text);
+                self.put(title_rect, Action::Disabled, Role::Heading, title);
+                if width == 0. {
+                    return true;
+                }
+                r = Rect::new(r.right() - width, r.y, width, r.h);
+                hot(r, ui);
+                if icon {
+                    refresh(ui, r, p.secondary)
+                } else {
+                    center(ui, r, name, Style::Caption, if enabled { p.red } else { p.secondary })
+                }
+            }
+            Decor::Meter { window, reading, reset } => {
+                let t = r.inset(10. * k, 0.);
+                let reset_w = (ui.measure("00.00 00:00", Style::Caption) + 6. * k).min(t.w * 0.38);
+                let used_w = (ui.measure("◷100%", Style::Caption) + 12. * k).min(t.w * 0.25);
+                let window_w = (t.w * 0.22).min(100. * k);
+                let bar_x = t.x + window_w;
+                let bar_w = t.w - window_w - used_w - reset_w;
+                let value = quota::percent(l, *reading);
+                ui.label(Rect::new(t.x, t.y, window_w - 4. * k, t.h), window, Style::Control, p.text);
+                quota::bar(ui, Rect::new(bar_x, t.y + t.h / 2. - 2.5 * k, bar_w, 5. * k), *reading);
+                center(ui, Rect::new(bar_x + bar_w, t.y, used_w, t.h), &value, Style::Caption, p.text);
+                let rw = ui.measure(reset, Style::Caption).min(reset_w);
+                ui.label(Rect::new(t.right() - rw, t.y, rw + 1., t.h), reset, Style::Caption, p.secondary);
+            }
+            Decor::Footnote => {
+                ui.label(r.inset(10. * k, 0.), name, Style::Caption, p.secondary);
+            }
+            Decor::Worker { state, started, ended, stop } => {
+                let running = *state == WorkerStatus::Running;
+                let elapsed = started
+                    .zip(ended.or_else(|| running.then_some(ui.now_ms)))
+                    .filter(|(start, end)| *start > 0 && start <= end)
+                    .map(|(start, end)| {
+                        let seconds = (end - start) / 1000;
+                        if running {
+                            ui.wake_in(Duration::from_secs(if seconds >= 3600 { 60 } else { 1 }))
+                        }
+                        if seconds >= 3600 {
+                            quota::duration(l, (seconds / 60) as u32)
+                        } else {
+                            format!("{}:{:02}", seconds / 60, seconds % 60)
+                        }
+                    })
+                    .unwrap_or_default();
+                if *stop {
+                    r.w -= 30. * k
+                }
+                hot(r, ui);
+                let x = r.x + (12. + item.indent as f32 * 14.) * k;
+                let y = r.y + r.h / 2.;
+                let color = match state {
+                    WorkerStatus::Running => p.green,
+                    WorkerStatus::Completed => p.blue,
+                    WorkerStatus::Failed | WorkerStatus::Lost => p.red,
+                    _ => p.secondary,
+                };
+                ui.gfx.dl.circle(Rect::new(x - 3.5 * k, y - 3.5 * k, 7. * k, 7. * k), color);
+                let width = ui.measure(&elapsed, Style::Caption);
+                let time_x = r.right() - width - 26. * k;
+                ui.label(Rect::new(x + 11. * k, r.y, time_x - x - 18. * k, r.h), name, Style::Control, p.text);
+                ui.label(Rect::new(time_x, r.y, width + 1., r.h), &elapsed, Style::Caption, p.secondary);
+                ui.gfx.dl.chevron((r.right() - 11. * k, y), 7. * k, 0., 1.3 * k, p.secondary);
+            }
+            Decor::Stop => {
+                r = Rect::new(r.right() - 30. * k, r.y, 30. * k, r.h);
+                hot(r, ui);
+                ui.gfx.dl.outline(r.inset(8. * k, 8. * k), p.red, 4. * k, 1.3 * k);
+                ui.gfx.dl.round_rect(r.inset(12. * k, 12. * k), p.red, k);
+            }
+            Decor::Heading => {
+                role = Role::Heading;
+                ui.label(r.inset(10. * k, 0.), name, Style::Strong, p.text);
+            }
+            Decor::Diagnostic | Decor::Command => {
+                hot(r, ui);
+                let command = matches!(item.decor, Decor::Command);
+                let t = r.inset(10. * k, 0.);
+                let value = item.value.as_deref().unwrap_or_default();
+                let width = if command { (ui.measure(value, Style::Caption) + 10. * k).min(t.w * 0.33) } else { (t.w * 0.69).min(ui.measure(value, Style::Control) + k) };
+                let left = Rect::new(t.x, t.y, t.w - width - 8. * k, t.h);
+                let right = Rect::new(t.right() - width, t.y, width, t.h);
+                ui.label(left, name, if command { Style::Code } else { Style::Control }, if command { p.secondary } else { p.text });
+                let text = middle(ui, value, width, Style::Control);
+                ui.label(right, &text, if command { Style::Caption } else { Style::Control }, if command { p.blue } else { p.secondary });
+            }
+        }
+        if let Some(n) = self.put(r, item.action.clone(), role, name) {
+            if enabled {
+                n.selected = Some(selected)
+            }
+            n.value.clone_from(&item.value);
+            if !item.detail.is_empty() {
+                n.help = Some(item.detail.clone())
+            }
+        }
+        true
+    }
+}
+
+fn middle<B: TextBackend>(ui: &mut Ui<'_, B>, s: &str, width: f32, style: Style) -> String {
+    use unicode_segmentation::UnicodeSegmentation;
+    if ui.measure(s, style) <= width {
+        return s.to_owned();
+    }
+    let mut lo = 0;
+    let mut hi = s.graphemes(true).take(256).count();
+    let shortened = |n: usize| {
+        let left = s.grapheme_indices(true).nth(n / 2).map_or(0, |(at, _)| at);
+        let right = s.grapheme_indices(true).rev().nth(n.div_ceil(2)).map_or(s.len(), |(at, g)| at + g.len());
+        format!("{}…{}", &s[..left], &s[right..])
+    };
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        if ui.measure(&shortened(mid), style) <= width {
+            lo = mid
+        } else {
+            hi = mid - 1
+        }
+    }
+    shortened(lo)
+}

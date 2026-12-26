@@ -337,9 +337,15 @@ fn shortcuts() {
 fn quotas_by_width_and_focus_colors() {
     let mut a = scene(2);
     let mut cx = Window::default();
-    let q = &a.quota.entries()[0];
     for (width, count) in [(320., 1), (440., 2), (560., 2)] {
-        assert_eq!(quota::selected(q, width).len(), count)
+        let mut gfx = Gfx::new(TestText, 512);
+        let mut ui = Ui { gfx: &mut gfx, palette: DARK, scale: 1., text_scale: 1., now: Instant::now(), now_ms: now_ms(), pointer: None, russian: false, animate: false, next_frame: None };
+        let mut surface = Surface::default();
+        quota::strip(&mut ui, &mut surface, &a.quota, &a.settings, &Target::Local, 0, Rect::new(0., 0., width, 22.));
+        assert_eq!(surface.tree.nodes.len(), 2);
+        for n in &surface.tree.nodes {
+            assert_eq!(n.value.as_ref().unwrap().matches("used").count(), count)
+        }
     }
     for width in [960., 1280., 1920.] {
         let g = frame(&mut a, width);
@@ -588,4 +594,211 @@ fn quota_only_frame_reuses_visible_glyphs() {
     let outcome = a.frame(&mut g, info(1280., 720.));
     assert!(outcome.next.is_none());
     assert!(g.dl.instances.windows(before.len()).any(|items| items.iter().zip(&before).all(|(a, b)| a.rect == b.rect && a.color == b.color && a.uv == b.uv)))
+}
+
+fn button(a: &App, action: &Action) -> Rect {
+    a.surface.hits.iter().find(|h| a.surface.actions[h.action].1 == *action).unwrap().area
+}
+
+#[test]
+fn send_and_enter_request_project_without_spending_draft() {
+    for enter in [true, false] {
+        let mut a = App::new(false);
+        let mut cx = Window::default();
+        let id = a.current().unwrap();
+        a.event(Event::Text("keep this".into()), &mut cx);
+        a.save_due(Instant::now(), true);
+        assert!(a.toast.is_none());
+        frame(&mut a, 900.);
+        let project_menu = Panel::Select(id, Selector::Project);
+        let anchor = button(&a, &Action::Open(project_menu.clone()));
+        if enter {
+            key(&mut a, &mut cx, Key::Enter, Mods::NONE);
+        } else {
+            let r = button(&a, &Action::Submit(id, None));
+            a.event(Event::MouseDown { x: r.x + 8., y: r.y + 10., button: MouseButton::Left, clicks: 1, mods: Mods::NONE }, &mut cx)
+        }
+        let popup = a.popup.as_ref().unwrap();
+        assert_eq!(popup.kind, project_menu);
+        assert_eq!(popup.anchor, anchor);
+        assert_eq!(popup.entries[0].name, Lang(false).t(L::Choose));
+        assert_eq!(a.chats[&id].editor.draft.text, "keep this");
+        a.projects.push(project(1, "Test"));
+        frame(&mut a, 900.);
+        key(&mut a, &mut cx, Key::Enter, Mods::NONE);
+        assert_eq!(a.chats[&id].meta.project, ProjectId(1));
+        assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Submit(_))));
+        key(&mut a, &mut cx, Key::Enter, Mods::NONE);
+        assert_eq!(a.take_effects().iter().filter(|e| matches!(e,Effect::Submit(s) if &*s.text=="keep this")).count(), 1);
+    }
+}
+
+fn model_setup(name: &str) -> ProviderSetup {
+    let model = ModelInfo { id: "default".into(), label: format!("Default ({name})"), description: melro_core::phrase!("Fast", "Быстро").into(), efforts: vec!["low".into(), "high".into(), "default".into()], default_effort: Some("high".into()), is_default: true };
+    let mut models = vec![model.clone()];
+    for i in 0..14 {
+        models.push(ModelInfo { id: format!("id{i}"), label: format!("{name} v{i}"), is_default: false, ..model.clone() })
+    }
+    ProviderSetup::Ready { executable: "demo".into(), version: None, models, capabilities: Capabilities::default() }
+}
+
+#[test]
+fn model_header_survives_scroll_switches_only_enabled_and_locks_at_submit() {
+    let mut a = scene(0);
+    let id = a.current().unwrap();
+    let mut cx = Window::default();
+    a.setup.insert((ProviderKind::Claude, Target::Local), model_setup("Opus 5.5"));
+    a.setup.insert((ProviderKind::Codex, Target::Local), model_setup("GPT"));
+    frame(&mut a, 1200.);
+    a.show(Panel::Select(id, Selector::Model), Rect::default());
+    let rows = &a.popup.as_ref().unwrap().entries;
+    assert_eq!(rows[0].name, "Default · Opus 5.5");
+    assert_eq!(rows[0].checked, Some(true));
+    assert_eq!(rows.iter().filter(|i| i.name.contains("Default")).count(), 1);
+    assert!(rows.iter().all(|i| !i.name.contains("Claude") && !i.name.contains("GPT")));
+    a.popup.as_mut().unwrap().scroll = 200.;
+    a.popup.as_mut().unwrap().reveal = false;
+    frame(&mut a, 1200.);
+    let codex = Action::Provider(id, ProviderKind::Codex);
+    assert!(button(&a, &codex).h > 0.);
+    a.settings.codex = false;
+    frame(&mut a, 1200.);
+    assert!(!a.surface.tree.nodes.iter().any(|n| n.role == Role::MenuItem && n.name == "Codex"));
+    key(&mut a, &mut cx, Key::Right, Mods::NONE);
+    assert_eq!(a.chats[&id].meta.provider, ProviderKind::Claude);
+    a.settings.codex = true;
+    key(&mut a, &mut cx, Key::Right, Mods::NONE);
+    assert_eq!(a.chats[&id].meta.provider, ProviderKind::Codex);
+    assert!(a.popup.as_ref().unwrap().entries.iter().all(|i| i.name.contains("GPT")));
+    a.show(Panel::Select(id, Selector::Effort), Rect::default());
+    let rows = &a.popup.as_ref().unwrap().entries;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].name, "Default · High");
+    assert_eq!(rows[1].name, "Low");
+    a.chats.get_mut(&id).unwrap().status.applied = Some(ProviderSettings { effort: Some("xhigh".into()), ..ProviderSettings::default() });
+    a.refresh_choices();
+    let applied = a.popup.as_ref().unwrap().entries.iter().find(|i| i.checked == Some(true)).unwrap();
+    assert_eq!(applied.name, "Extra high");
+    assert_eq!(applied.action, Action::Disabled);
+    key(&mut a, &mut cx, Key::Escape, Mods::NONE);
+    a.event(Event::Text("send".into()), &mut cx);
+    key(&mut a, &mut cx, Key::Enter, Mods::NONE);
+    a.show(Panel::Select(id, Selector::Model), Rect::default());
+    key(&mut a, &mut cx, Key::Left, Mods::NONE);
+    assert_eq!(a.chats[&id].meta.provider, ProviderKind::Codex);
+    a.chats.get_mut(&id).unwrap().status.applied = Some(ProviderSettings::default());
+    a.choose(id, Choice::Model(ProviderKind::Codex, Some("id3".into())));
+    frame(&mut a, 1200.);
+    assert!(a.surface.tree.nodes.iter().any(|n| n.name == "Model · Codex · GPT" && n.help.as_deref().is_some_and(|s| s.contains("next message") && s.contains("GPT v3"))));
+}
+
+#[test]
+fn localized_display_search_approval_diagnostics_and_copy() {
+    let mut a = scene(3);
+    let text = melro_core::phrase!("Fast", "Быстро");
+    let id = *a.chats.iter().find(|(_, c)| !c.status.approvals.is_empty()).unwrap().0;
+    let c = a.chats.get_mut(&id).unwrap();
+    c.meta.title = text.into();
+    let request = &mut c.status.approvals[0].request;
+    let approval = request.id;
+    request.reason = Some(text.into());
+    request.options[0].detail = Some(text.into());
+    a.hosts.insert(Target::Local, HostStatus::Lost { reason: text.into() });
+    a.setup.insert((ProviderKind::Claude, Target::Local), ProviderSetup::SignedOut { executable: text.into(), command: "claude auth login".into() });
+    a.error(text);
+    a.show(Panel::Settings, Rect::default());
+    frame(&mut a, 1280.);
+    let mut cx = Window::default();
+    let copy = a.surface.tree.nodes.iter().find(|n| n.name == "claude auth login").unwrap().id;
+    a.event(Event::A11yInvoke(copy), &mut cx);
+    assert_eq!(cx.copied, "claude auth login");
+    for panel in [Panel::Settings, Panel::Approval(id, approval)] {
+        a.show(panel, Rect::default());
+        frame(&mut a, 1280.);
+        let tree = a.accessibility().unwrap();
+        let exposed = format!("{tree:?}");
+        assert!(!exposed.contains("Fast"));
+        assert!(!exposed.contains("\\u{1e}"));
+        assert!(exposed.contains("Быстро"));
+    }
+    a.show(Panel::Palette, Rect::default());
+    for (query, found) in [("fast", false), ("быстро", true)] {
+        a.popup.as_mut().unwrap().editor.draft.text = query.into();
+        a.refresh_choices();
+        assert_eq!(a.popup.as_ref().unwrap().entries.iter().any(|i| i.action == Action::Reveal(id, None)), found)
+    }
+}
+
+#[test]
+fn quota_groups_shrink_without_losing_provider_or_percentage() {
+    assert_eq!(quota::duration(Lang(false), 145 * 60 + 33), "6d 1h");
+    assert_eq!(quota::duration(Lang(true), 1440), "1д");
+    let mut a = scene(3);
+    a.settings.theme = ThemeChoice::Light;
+    for (w, h) in [(1366., 768.), (1920., 1080.)] {
+        for scale in [1., 1.25, 1.5, 1.75, 2.] {
+            let mut gfx = Gfx::new(TestText, 1024);
+            a.frame(&mut gfx, FrameInfo { scale, ..info(w, h) });
+            let groups: Vec<_> = a.surface.tree.nodes.iter().filter(|n| n.role == Role::Button && n.name.contains("Лимиты")).collect();
+            assert_eq!(groups.len(), 8);
+            for (i, pair) in groups.as_chunks::<2>().0.iter().enumerate() {
+                assert!(pair[0].name.starts_with("Claude") && pair[1].name.starts_with("Codex"));
+                assert!(pair[0].bounds.right() <= pair[1].bounds.x);
+                assert!(pair[1].bounds.right() <= rect(a.solved.panes[i].1).right());
+                assert!(pair.iter().all(|n| n.value.as_ref().unwrap().contains('%')));
+            }
+        }
+    }
+    a.settings.claude = false;
+    let items = a.quotas();
+    assert!(items.iter().all(|i| !matches!(i.action, Action::Refresh(ProviderKind::Claude, _))));
+    assert_eq!(items.iter().filter(|i| matches!(i.decor, Decor::Meter { .. })).count(), 4);
+    assert_eq!(items.iter().filter(|i| matches!(i.decor, Decor::Footnote)).count(), 2);
+}
+
+#[test]
+fn workers_have_distinct_detail_stop_and_scoped_confirmation() {
+    let mut a = scene(3);
+    let id = a.current().unwrap();
+    let mut cx = Window::default();
+    frame(&mut a, 1366.);
+    assert!(a.surface.tree.nodes.iter().any(|n| n.name == "2 агента · 1 задача"));
+    a.show(Panel::Workers(id, None), Rect::default());
+    frame(&mut a, 1366.);
+    let popup = a.popup.as_ref().unwrap();
+    let child = popup.entries.iter().find(|i| i.action == Action::Stream(id, Some("linux".into()))).unwrap();
+    assert_eq!(child.indent, 1);
+    let stop = popup.entries.iter().find(|i| matches!(&i.action,Action::StopGroup(_,_,WorkerKind::Agent,v) if v.len()==1 && v[0].id.as_str()=="linux")).unwrap().action.clone();
+    assert_eq!(button(&a, &child.action).right(), button(&a, &stop).x);
+    a.take_effects();
+    a.run(stop, Rect::default(), &mut cx);
+    assert!(matches!(&a.take_effects()[..],[Effect::Agent(CommandEnvelope{session,command:AgentCommand::StopWorkers{kind:WorkerKind::Agent,confirmed},..})] if *session==id && confirmed.len()==1 && confirmed[0].id.as_str()=="linux"));
+    a.show(Panel::Workers(id, None), Rect::default());
+    let tasks = a.popup.as_ref().unwrap().entries.iter().find(|i| matches!(i.action, Action::Open(Panel::Confirm(_, _, WorkerKind::Task, _)))).unwrap().action.clone();
+    a.run(tasks, Rect::default(), &mut cx);
+    assert!(a.take_effects().is_empty());
+    key(&mut a, &mut cx, Key::Escape, Mods::NONE);
+    assert!(a.take_effects().is_empty());
+}
+
+#[test]
+fn reconnect_notice_wraps_above_quota_and_invokes_once() {
+    let mut a = scene(1);
+    let id = a.current().unwrap();
+    let c = a.chats.get_mut(&id).unwrap();
+    c.status.link = Link::Lost { reason: DisconnectReason::ProcessExited, detail: melro_core::phrase!("stopped", "Программа неожиданно завершилась с кодом 42").into(), resumable: true };
+    c.status.turn = None;
+    a.settings.sidebar_open = false;
+    let mut g = Gfx::new(TestText, 1024);
+    a.frame(&mut g, FrameInfo { scale: 2., ..info(640., 480.) });
+    let notice = a.surface.tree.nodes.iter().find(|n| n.role == Role::Alert).unwrap();
+    assert!(notice.name.contains("кодом 42") && !notice.name.contains("stopped"));
+    assert_eq!(notice.bounds.h, 72.);
+    let reconnect = button(&a, &Action::Reconnect(id));
+    let quota = button(&a, &Action::Open(Panel::Quota));
+    assert!(notice.bounds.bottom() <= quota.y && reconnect.bottom() <= quota.y && notice.bounds.right() <= reconnect.x);
+    a.take_effects();
+    let mut cx = Window::default();
+    a.event(Event::MouseDown { x: reconnect.x + 2., y: reconnect.y + 2., button: MouseButton::Left, clicks: 1, mods: Mods::NONE }, &mut cx);
+    assert!(matches!(&a.take_effects()[..],[Effect::Reconnect{session}] if *session==id));
 }
