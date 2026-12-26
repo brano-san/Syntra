@@ -84,14 +84,23 @@ impl Surface {
                     title_rect.x += 22. * k;
                     title_rect.w -= 22. * k;
                 }
-                let compact = middle(ui, title, title_rect.w, Style::Control);
-                ui.label(title_rect, &compact, Style::Control, p.text);
+                let destructive = matches!(item.action, Action::Open(Panel::Confirm(..)));
+                let style = if destructive { Style::Strong } else { Style::Control };
+                let compact = middle(ui, title, title_rect.w, style);
+                ui.label(title_rect, &compact, style, p.text);
                 self.put(title_rect, Action::Disabled, Role::Heading, title);
                 if width == 0. {
                     return true;
                 }
                 r = Rect::new(r.right() - width, r.y, width, r.h);
-                hot(r, ui);
+                if destructive && (selected || ui.hovered(r)) {
+                    ui.gfx.dl.round_rect(r.inset(0., 3. * k), p.red.alpha(if ui.hovered(r) { 36 } else { 22 }), 6. * k);
+                    if selected {
+                        ui.gfx.dl.outline(r.inset(0., 3. * k), p.red.alpha(150), 6. * k, k);
+                    }
+                } else {
+                    hot(r, ui);
+                }
                 if icon {
                     if enabled {
                         refresh(ui, r, check)
@@ -132,7 +141,7 @@ impl Surface {
             Decor::Footnote => {
                 ui.label(r.inset(10. * k, 0.), name, Style::Caption, p.secondary);
             }
-            Decor::Worker { state, started, ended, stop } => {
+            Decor::Worker { state, started, ended } => {
                 let running = *state == WorkerStatus::Running;
                 let elapsed = started
                     .zip(ended.or_else(|| running.then_some(ui.now_ms)))
@@ -149,11 +158,9 @@ impl Surface {
                         }
                     })
                     .unwrap_or_default();
-                if *stop {
-                    r.w -= 30. * k
-                }
+                r.w = (r.w - 30. * k).max(0.);
                 hot(r, ui);
-                let x = r.x + (12. + item.indent as f32 * 14.) * k;
+                let x = r.x + 13. * k;
                 let y = r.y + r.h / 2.;
                 let color = match state {
                     WorkerStatus::Running => p.green,
@@ -162,25 +169,39 @@ impl Surface {
                     _ => p.secondary,
                 };
                 ui.gfx.dl.circle(Rect::new(x - 3.5 * k, y - 3.5 * k, 7. * k, 7. * k), color);
-                let width = ui.measure(&elapsed, Style::Caption);
-                let time_x = r.right() - width - 26. * k;
                 let status = item.value.as_deref().unwrap_or_default();
-                let status_w = ui.measure(status, Style::Caption) + 14. * k;
-                let remaining = time_x - x - 18. * k;
-                let label_w = if remaining > status_w + 78. * k {
-                    ui.label(Rect::new(time_x - status_w, r.y, status_w, r.h), status, Style::Caption, p.secondary);
-                    remaining - status_w
-                } else {
-                    remaining
-                };
+                let unit = ui.measure("0", Style::Caption).max(6. * k);
+                let time_w = if r.w > 148. * k { unit * 8. + 6. * k } else { 0. };
+                let time_x = r.right() - time_w - 23. * k;
+                let status_w = if time_x - x > 196. * k * ui.text_scale { 104. * k * ui.text_scale } else { 0. };
+                let available = (time_x - status_w - x - 18. * k).max(0.);
+                let indent = (item.indent as f32 * 12. * k).min((available - 72. * k).max(0.));
+                let label_w = available - indent;
                 let short = middle(ui, name, label_w, Style::Control);
-                ui.label(Rect::new(x + 11. * k, r.y, label_w, r.h), &short, Style::Control, p.text);
-                ui.label(Rect::new(time_x, r.y, width + 1., r.h), &elapsed, Style::Caption, p.secondary);
+                ui.label(Rect::new(x + 12. * k + indent, r.y, label_w, r.h), &short, Style::Control, p.text);
+                if status_w > 0. {
+                    ui.label(Rect::new(time_x - status_w, r.y, status_w - 4. * k, r.h), status, Style::Caption, p.secondary);
+                }
+                if time_w > 0. {
+                    let mut right = time_x + time_w;
+                    for ch in elapsed.chars().rev() {
+                        let glyph = ch.to_string();
+                        let w = if ch.is_ascii_digit() { unit } else { ui.measure(&glyph, Style::Caption) };
+                        right -= w;
+                        if right < time_x {
+                            break;
+                        }
+                        center(ui, Rect::new(right, r.y, w + 1., r.h), &glyph, Style::Caption, p.secondary);
+                    }
+                }
                 ui.gfx.dl.chevron((r.right() - 11. * k, y), 7. * k, 0., 1.3 * k, p.secondary);
             }
             Decor::Stop => {
                 r = Rect::new(r.right() - 30. * k, r.y, 30. * k, r.h);
-                hot(r, ui);
+                r = r.inset(0., (r.h - 30. * k) / 2.);
+                if selected || ui.hovered(r) {
+                    ui.gfx.dl.round_rect(r, p.red.alpha(32), 6. * k);
+                }
                 ui.gfx.dl.outline(r.inset(8. * k, 8. * k), p.red, 4. * k, 1.3 * k);
                 ui.gfx.dl.round_rect(r.inset(12. * k, 12. * k), p.red, k);
             }

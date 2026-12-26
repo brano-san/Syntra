@@ -18,7 +18,7 @@ fn progress<B: TextBackend>(ui: &mut Ui<'_, B>, since: Instant, ms: u64) -> f32 
 }
 
 #[derive(Default)]
-struct Tween {
+pub(crate) struct Tween {
     shown: f32,
     target: f32,
     start: Option<(Instant, f32)>,
@@ -28,7 +28,7 @@ impl Tween {
         Self { shown: value, target: value, start: None }
     }
 
-    fn step<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, target: f32, ms: u64, animate: bool) -> f32 {
+    pub(crate) fn step<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, target: f32, ms: u64, animate: bool) -> f32 {
         if !animate || !ui.animate {
             *self = Self::at(target);
         } else if target != self.target {

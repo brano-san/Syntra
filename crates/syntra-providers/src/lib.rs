@@ -119,6 +119,7 @@ pub trait Adapter: Send {
         false
     }
     fn command(&mut self, now_ms: i64, session: SessionId, command: AgentCommand, out: &mut Outbox);
+    fn refresh_models(&mut self, _out: &mut Outbox) {}
     fn refresh_account(&mut self, now_ms: i64, out: &mut Outbox);
     fn line(&mut self, now_ms: i64, line: &[u8], out: &mut Outbox);
     fn exited(&mut self, code: Option<i32>, stderr_tail: &str, out: &mut Outbox);

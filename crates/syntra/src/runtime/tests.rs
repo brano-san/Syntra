@@ -93,7 +93,7 @@ impl WorkPort for Log {
     }
     fn page(&self, _: SessionId, _: &Scope, range: Range<u32>, _: &Cancellation) -> Result<Vec<Arc<Block>>> {
         self.pages.fetch_add(1, Ordering::Relaxed);
-        Ok(vec![Arc::new(Block { id: syntra_core::transcript::BlockId(range.start), revision: 0, at_ms: 0, body: Body::Boundary { compacted: false } })])
+        Ok(vec![Arc::new(Block { id: syntra_core::transcript::BlockId(range.start), revision: 0, at_ms: 0, body: Body::Boundary { compacted: false, automatic: false } })])
     }
     fn copy_text(&self) -> CopyText {
         |blocks, _, _, out, russian, root| {

@@ -33,38 +33,131 @@ pub struct SessionEvent {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum AgentEvent {
     Ready(SessionReady),
-    TurnStarted { turn: NativeId, origin: TurnOrigin },
-    TurnEnded { turn: NativeId, outcome: TurnOutcome },
-    UserMessage { key: NativeId, text: Arc<str>, steering: bool },
-    TextDelta { key: NativeId, text: Arc<str> },
-    TextFinished { key: NativeId, text: Arc<str> },
-    TextClosed { key: NativeId },
-    ReasoningSummary { key: NativeId, text: Arc<str> },
-    OperationStarted { key: NativeId, operation: Operation },
-    OperationUpdated { key: NativeId, operation: Operation },
-    OperationOutput { key: NativeId, chunk: Arc<str> },
-    OperationFinished { key: NativeId, result: OperationResult },
-    Plan { key: NativeId, steps: Vec<PlanStep> },
-    PlanProposed { key: NativeId, text: Arc<str> },
-    Image { key: NativeId, image: ImageSource, alt: String },
+    TurnStarted {
+        turn: NativeId,
+        origin: TurnOrigin,
+    },
+    TurnEnded {
+        turn: NativeId,
+        outcome: TurnOutcome,
+    },
+    UserMessage {
+        key: NativeId,
+        text: Arc<str>,
+        steering: bool,
+    },
+    TextDelta {
+        key: NativeId,
+        text: Arc<str>,
+    },
+    TextFinished {
+        key: NativeId,
+        text: Arc<str>,
+    },
+    TextClosed {
+        key: NativeId,
+    },
+    ReasoningSummary {
+        key: NativeId,
+        text: Arc<str>,
+    },
+    OperationStarted {
+        key: NativeId,
+        operation: Operation,
+    },
+    OperationUpdated {
+        key: NativeId,
+        operation: Operation,
+    },
+    OperationOutput {
+        key: NativeId,
+        chunk: Arc<str>,
+    },
+    OperationFinished {
+        key: NativeId,
+        result: OperationResult,
+    },
+    Plan {
+        key: NativeId,
+        steps: Vec<PlanStep>,
+    },
+    PlanProposed {
+        key: NativeId,
+        text: Arc<str>,
+    },
+    Image {
+        key: NativeId,
+        image: ImageSource,
+        alt: String,
+    },
     ApprovalRequested(ApprovalRequest),
-    ApprovalResolved { id: ApprovalId, resolution: ApprovalResolution },
+    ApprovalResolved {
+        id: ApprovalId,
+        resolution: ApprovalResolution,
+    },
     WorkerUpserted(Worker),
-    WorkersRunning { kind: Option<WorkerKind>, workers: Vec<Worker> },
+    WorkersRunning {
+        kind: Option<WorkerKind>,
+        workers: Vec<Worker>,
+    },
     SettingsApplied(ProviderSettings),
+    EffectiveModel(String),
+    TuningRejected {
+        requested: ProviderSettings,
+        accepted: ProviderSettings,
+    },
     Context(ContextUsage),
-    ModelsListed { models: Vec<ModelInfo> },
-    CommandResult { request: u64, rows: Option<Vec<String>> },
-    CommandsListed { names: Vec<String> },
+    ModelsListed {
+        models: Vec<ModelInfo>,
+    },
+    CommandResult {
+        request: u64,
+        rows: Option<Vec<String>>,
+    },
+    CommandsListed {
+        names: Vec<String>,
+    },
     Quota(QuotaObservation),
-    Notice { severity: Severity, text: String, detail: Option<String> },
-    HistoryBoundary { compacted: bool },
-    MessageSent { key: NativeId },
-    MessageAccepted { key: NativeId },
-    ApprovalReplyFailed { id: ApprovalId, retryable: bool },
-    CommandRejected { message: Option<NativeId>, reason: RejectReason, detail: Option<String> },
-    Disconnected { reason: DisconnectReason, detail: String, resumable: bool },
-    WorkerHistory { run: u32, state: WorkerHistory },
+    Notice {
+        severity: Severity,
+        text: String,
+        detail: Option<String>,
+    },
+    HistoryBoundary {
+        compacted: bool,
+        #[serde(default)]
+        automatic: bool,
+    },
+    MessageSent {
+        key: NativeId,
+    },
+    MessageAccepted {
+        key: NativeId,
+    },
+    ApprovalReplyFailed {
+        id: ApprovalId,
+        retryable: bool,
+    },
+    CommandRejected {
+        message: Option<NativeId>,
+        reason: RejectReason,
+        detail: Option<String>,
+    },
+    Disconnected {
+        reason: DisconnectReason,
+        detail: String,
+        resumable: bool,
+    },
+    WorkerHistory {
+        run: u32,
+        state: WorkerHistory,
+    },
+    ImageViewed {
+        key: NativeId,
+        image: ImageSource,
+        alt: String,
+        operation: Option<NativeId>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -337,6 +430,10 @@ pub struct ContextUsage {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelInfo {
     pub id: String,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    #[serde(default)]
+    pub unavailable: bool,
     pub label: String,
     pub description: String,
     pub efforts: Vec<String>,

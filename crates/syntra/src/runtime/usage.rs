@@ -195,9 +195,21 @@ impl Engine {
         }
         self.quota.observe(scope.clone(), self.ms, seen);
         let Some(p) = self.processes.get_mut(&conn) else { return };
-        let complete = p.probe_until.is_some() && (signed_out || full);
-        if complete || signed_out || p.signed_out && full {
+        if changed && p.initialized && p.probe_until.is_none() {
+            if let ProviderSetup::Ready { models, .. } = &mut p.setup {
+                models.clear();
+            }
+        }
+        let probing = p.probe_until.is_some();
+        if probing && full && !signed_out {
+            p.probe_authenticated = true;
+        }
+        let complete = probing && (signed_out || full && (scope.provider != ProviderKind::Codex || p.initialized));
+        let publish_setup = complete || changed || p.signed_out && full;
+        if publish_setup {
             p.signed_out = signed_out;
+        }
+        if p.catalog_owner && publish_setup {
             let setup = if complete && !signed_out { p.setup.clone() } else { p.setup_status() };
             self.emit(Update::Setup { provider: scope.provider, target: scope.target.clone(), setup });
         }

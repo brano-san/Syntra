@@ -8,7 +8,7 @@
 
 <p align="center">
   <a href=".github/workflows/ci.yml"><img src="https://img.shields.io/badge/CI-workflow-555?style=flat-square&logo=github" alt="CI workflow"></a>
-  <a href="docs/STATUS.md"><img src="https://img.shields.io/badge/Status-in%20development-0078d4?style=flat-square" alt="In development"></a>
+  <a href="https://github.com/brano-san/syntra/releases/latest"><img src="https://img.shields.io/github/v/release/brano-san/syntra?style=flat-square" alt="Latest release"></a>
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-stable-orange?style=flat-square&logo=rust" alt="Rust stable"></a>
   <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20Linux-blue?style=flat-square" alt="Windows and Linux">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="MIT license"></a>
@@ -42,7 +42,11 @@ Syntra хранит историю, черновики и раскладку л�
 
 ## Getting Syntra
 
-Syntra находится в разработке. [Состояние функций и проверок](docs/STATUS.md) приведено отдельно для Windows, WSL и Linux. Для работы установите Claude Code или Codex, выполните вход и убедитесь, что команда `claude` или `codex` доступна в нужной системе.
+[Скачать Syntra для Windows и Linux](https://github.com/brano-san/syntra/releases/latest) · [Что нового в 0.1.0](docs/releases/0.1.0.md)
+
+Распакуйте архив для x86-64. На Windows запустите `syntra.exe`, на Linux — `bin/syntra`. Для установки в домашнюю папку Linux выполните из распакованного каталога `sh scripts/install-linux.sh ./bin/syntra`.
+
+[Состояние функций и проверок](docs/STATUS.md) приведено отдельно для Windows, WSL и Linux. Для работы установите Claude Code или Codex, выполните вход и убедитесь, что команда `claude` или `codex` доступна в нужной системе.
 
 Для WSL откройте **Настройки → Среды выполнения**, найдите нужного пользователя и дистрибутив и нажмите **Проверить установку**. Если Syntra просит войти, нажмите **Как войти**, скопируйте команду для PowerShell, выполните её и нажмите **Проверить вход**. Команда запускает Linux-версию CLI в выбранном дистрибутиве. Учётные данные остаются у провайдера. После входа отправьте сообщение сами.
 
@@ -87,7 +91,9 @@ sh scripts/install-linux.sh
 | Перейти в соседнюю панель | `Ctrl+Alt+стрелка` |
 | Перенести вкладку в соседнюю панель | `Ctrl+Shift+стрелка` |
 | Следующая вкладка, вкладка по номеру, переставить | `Ctrl+Tab`, `Ctrl+1` … `Ctrl+9`, `Ctrl+Shift+PgUp` / `PgDn` |
-| Назад и вперёд по чатам | `Alt+←`, `Alt+→` |
+| Предыдущий или следующий запрос | `Alt+↑` / `Alt+↓`, затем стрелки, `Home`, `End`, `PgUp` / `PgDn` |
+| Перейти к запросу, переключить закладку, закрыть просмотр | `Enter`, `Пробел`, `Esc` |
+| Назад и вперёд по запросам и чатам | `Alt+←`, `Alt+→` |
 | Боковая панель, поле ввода, конец ленты | `Ctrl+B`, `Ctrl+L`, `Ctrl+End` |
 | Приложить файлы | `Ctrl+O` |
 | Действия чата, проекта | `Ctrl+Shift+K`, `Ctrl+Shift+P` |

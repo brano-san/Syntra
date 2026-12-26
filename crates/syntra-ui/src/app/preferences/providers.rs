@@ -15,6 +15,7 @@ pub(super) enum Value {
     Environment(Target),
     Access(DefaultAccess),
     Model(DefaultModel),
+    Retry(ProviderKind),
     Effort(Option<String>),
 }
 
@@ -52,13 +53,19 @@ impl App {
             }
             FieldKind::Model(p) => {
                 let catalogue = self.settings_models(p);
-                choices.push((l.t(L::ProviderDefault).into(), Value::Model(DefaultModel::Provider)));
-                let suggested = p.suggestion(catalogue);
-                choices.extend(catalogue.iter().filter(|model| !model.id.is_empty() && model.id != "default").map(|model| {
-                    let preference = if Some(model) == suggested && matches!(self.settings.defaults(p).model, DefaultModel::Suggested) { DefaultModel::Suggested } else { DefaultModel::Id(model.id.clone()) };
-                    (models::label(l, model), Value::Model(preference))
-                }));
-                Value::Model(self.settings.defaults(p).model)
+                let profile = self.settings.defaults(p);
+                let current = self.settings.for_new_chat(p, catalogue);
+                let selected = if current.awaiting_catalog {
+                    let name = current.model.as_deref().map_or_else(|| p.suggested_model().into(), |id| models::names(l, catalogue, &ProviderSettings { model: Some(id.to_owned()), ..Default::default() }).0);
+                    let status = models::catalogue_status(l, catalogue, current.model.as_deref());
+                    choices.push((format!("{name} · {status}"), Value::Retry(p)));
+                    Value::Retry(p)
+                } else {
+                    Value::Model(current.model.map(DefaultModel::Id).unwrap_or(profile.model))
+                };
+                choices.push((if l.0 { "Автоматически" } else { "Provider default" }.into(), Value::Model(DefaultModel::Provider)));
+                choices.extend(catalogue.iter().filter(|model| !model.unavailable && !model.id.is_empty() && model.id != "default").map(|model| (models::label(l, model), Value::Model(DefaultModel::Id(model.id.clone())))));
+                selected
             }
             FieldKind::Effort(p) => {
                 let catalogue = self.settings_models(p);
@@ -91,6 +98,10 @@ impl App {
                 return;
             }
             (FieldKind::Preferred, Value::Preferred(provider)) => self.settings.preferred = provider,
+            (FieldKind::Model(p), Value::Retry(owner)) if p == owner => {
+                self.effects.push(Effect::RefreshSetup { target: self.settings_target() });
+                return;
+            }
             (FieldKind::Model(p), Value::Model(model)) => {
                 self.settings.provider_defaults.entry(p).or_default().model = model;
                 let catalogue = self.settings_models(p);
@@ -169,7 +180,7 @@ impl App {
             if current.model.is_none() {
                 model = if current.awaiting_catalog { p.suggested_model().into() } else { l.t(L::ProviderDefault).into() };
             }
-            let hint = if current.awaiting_catalog { say("Unavailable here. Choose a model or check sign-in.", "Недоступна. Выберите модель или проверьте вход.") } else { "" };
+            let hint = if current.awaiting_catalog { models::catalogue_status(l, catalogue, current.model.as_deref()) } else { "" };
             rows.push(picker(FieldKind::Model(p), format!("{} · {}", p.label(), l.t(L::DefaultModel)), &model, hint));
             let hint = if !current.awaiting_catalog && !current.available(catalogue) { l.t(L::ChooseModel) } else { "" };
             rows.push(picker(FieldKind::Effort(p), format!("{} · {}", p.label(), l.t(L::Effort)), if current.effort.is_some() { &level } else { l.t(L::DefaultEffort) }, hint));

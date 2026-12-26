@@ -67,27 +67,28 @@ fn plural(n: u32) -> usize {
 
 fn part(kind: OperationKind, n: u32, ru: bool) -> String {
     use OperationKind::*;
-    let (verb, noun, one, many, forms) = match kind {
-        Command => ("ran", "command", "выполнена", "выполнено", ["команда", "команды", "команд"]),
-        Read => ("read", "file", "прочитан", "прочитано", ["файл", "файла", "файлов"]),
-        Search => ("ran", "search", "выполнен", "выполнено", ["поиск", "поиска", "поисков"]),
-        List => ("listed", "folder", "просмотрена", "просмотрено", ["папка", "папки", "папок"]),
-        Edit => ("edited", "file", "изменён", "изменено", ["файл", "файла", "файлов"]),
-        Create => ("created", "file", "создан", "создано", ["файл", "файла", "файлов"]),
-        Delete => ("deleted", "file", "удалён", "удалено", ["файл", "файла", "файлов"]),
-        WebSearch => ("ran", "web search", "выполнен", "выполнено", ["поиск в сети", "поиска в сети", "поисков в сети"]),
-        WebFetch => ("fetched", "page", "загружена", "загружено", ["страница", "страницы", "страниц"]),
-        SpawnAgent => ("started", "agent", "запущен", "запущено", ["агент", "агента", "агентов"]),
-        AgentMessage => ("sent", "message", "отправлено", "отправлено", ["сообщение", "сообщения", "сообщений"]),
-        TaskControl => ("created", "task", "создана", "создано", ["задача", "задачи", "задач"]),
-        Tool => ("used", "tool", "использован", "использовано", ["инструмент", "инструмента", "инструментов"]),
+    let (verb, noun, action, forms) = match kind {
+        Command => ("Ran", "command", "Выполнил", ["команду", "команды", "команд"]),
+        Read => ("Read", "file", "Прочитал", ["файл", "файла", "файлов"]),
+        Search => ("Ran", "search", "Выполнил", ["поиск", "поиска", "поисков"]),
+        List => ("Listed", "folder", "Просмотрел", ["папку", "папки", "папок"]),
+        Edit => ("Edited", "file", "Изменил", ["файл", "файла", "файлов"]),
+        Create => ("Created", "file", "Создал", ["файл", "файла", "файлов"]),
+        Delete => ("Deleted", "file", "Удалил", ["файл", "файла", "файлов"]),
+        WebSearch => ("Ran", "web search", "Выполнил", ["поиск в сети", "поиска в сети", "поисков в сети"]),
+        WebFetch => ("Fetched", "page", "Загрузил", ["страницу", "страницы", "страниц"]),
+        SpawnAgent => ("Started", "agent", "Запустил", ["агента", "агентов", "агентов"]),
+        AgentMessage => ("Sent", "message", "Отправил", ["сообщение", "сообщения", "сообщений"]),
+        TaskControl => ("Managed", "task", "Обработал", ["задачу", "задачи", "задач"]),
+        Tool => ("Used", "tool", "Использовал", ["инструмент", "инструмента", "инструментов"]),
     };
     if ru {
-        if n == 1 && kind == TaskControl {
-            return "создана задача".into();
+        let form = forms[plural(n)];
+        if n == 1 {
+            format!("{action} {form}")
+        } else {
+            format!("{action} {n} {form}")
         }
-        let i = plural(n);
-        format!("{} {n} {}", if i == 0 { one } else { many }, forms[i])
     } else {
         format!(
             "{verb} {n} {noun}{}",
@@ -102,6 +103,21 @@ fn part(kind: OperationKind, n: u32, ru: bool) -> String {
     }
 }
 
+fn service(title: &str) -> Option<String> {
+    let (server, _) = title.split_once('/')?;
+    let words = server.trim().trim_start_matches("mcp__").trim_start_matches("codex_apps__");
+    let name = words
+        .split(['_', '-', ' '])
+        .filter(|s| !s.is_empty())
+        .map(|word| {
+            let mut chars = word.chars();
+            chars.next().into_iter().flat_map(char::to_uppercase).chain(chars).collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    (!name.is_empty()).then_some(name)
+}
+
 #[derive(Default)]
 pub(super) struct Summary {
     totals: WorkSummary,
@@ -113,6 +129,8 @@ pub(super) struct Summary {
     background_finishes: u32,
     background_running: bool,
     waited: bool,
+    services: Vec<String>,
+    icon: Option<Glyph>,
 }
 
 fn waits_for_agents(op: &Operation) -> bool {
@@ -122,15 +140,8 @@ fn waits_for_agents(op: &Operation) -> bool {
 impl Summary {
     fn new(g: &WorkGroup) -> Self {
         use OperationStatus::*;
-        let mut summary = Self { totals: g.summary(), ..Self::default() };
-        if g.operations.iter().all(|r| r.result.status == Succeeded && !r.operation.background && !waits_for_agents(&r.operation)) {
-            return summary;
-        }
-        for item in &mut summary.totals.parts {
-            item.count = 0;
-        }
-        let mut edited = HashSet::new();
-        for r in &g.operations {
+        let mut summary = Self { icon: Some(activity::icon(g)), ..Self::default() };
+        summary.totals = g.summary_for(|r| {
             if r.operation.background && r.operation.kind == OperationKind::Command && matches!(r.result.status, Running | Succeeded) {
                 if r.result.status == Succeeded && r.result.exit_code.is_some() {
                     summary.background_finishes += 1;
@@ -138,35 +149,46 @@ impl Summary {
                     summary.background_starts += 1;
                     summary.background_running |= r.result.status == Running;
                 }
-                continue;
+                return false;
             }
             match r.result.status {
                 Succeeded if waits_for_agents(&r.operation) => summary.waited = true,
-                Succeeded => {
-                    if let Some(item) = summary.totals.parts.iter_mut().find(|item| item.kind == r.operation.kind) {
-                        let changes = &r.result.changes;
-                        item.count += if changes.is_empty() { 1 } else { changes.iter().filter(|c| edited.insert(c.path.as_str())).count() as u32 };
+                Succeeded if r.operation.kind == OperationKind::Tool => {
+                    let Some(name) = service(&r.operation.title) else { return true };
+                    if !summary.services.contains(&name) && summary.services.len() < 3 {
+                        summary.services.push(name);
                     }
                 }
+                Succeeded if r.operation.kind == OperationKind::Read && g.images.iter().any(|i| i.operation.as_ref() == Some(&r.key)) => {}
+                Succeeded => return true,
                 Denied => summary.denied += 1,
                 Cancelled => summary.cancelled += 1,
                 Unknown => summary.unknown += 1,
                 Running => summary.running += 1,
                 Failed => {}
             }
-        }
+            false
+        });
+        summary.totals.parts.sort_by_key(|item| match item.kind {
+            OperationKind::Tool | OperationKind::WebSearch => 0,
+            OperationKind::Command => 2,
+            _ => 1,
+        });
         summary
     }
 
     pub fn weight(&self) -> usize {
         let parts = &self.totals.parts;
-        size_of::<Self>() + 16 + if parts.spilled() { parts.capacity() * size_of::<SummaryPart>() } else { 0 }
+        size_of::<Self>() + 16 + self.services.iter().map(|name| size_of::<String>() + name.capacity()).sum::<usize>() + if parts.spilled() { parts.capacity() * size_of::<SummaryPart>() } else { 0 }
     }
 }
 
 fn parts(g: &WorkGroup, summary: &Summary, ru: bool, root: &str) -> Vec<String> {
     let Summary { ref totals, denied, cancelled, unknown, running, background_starts, background_finishes, .. } = *summary;
     let mut list = Vec::new();
+    for name in &summary.services {
+        list.push(if ru { format!("Использовал {name}") } else { format!("Used {name}") });
+    }
     for item in &totals.parts {
         let n = item.count;
         if n > 0 {
@@ -197,6 +219,8 @@ fn parts(g: &WorkGroup, summary: &Summary, ru: bool, root: &str) -> Vec<String> 
             let cmd = input(op, "", ru);
             let name = if cmd.is_empty() { pick(&op.title, ru) } else { cmd };
             format!("{} {}", if ru { "выполняется" } else { "running" }, short(&name, 128)).trim_end().to_string()
+        } else if op.kind == OperationKind::Tool {
+            service(&op.title).map_or_else(|| if ru { "использует инструмент" } else { "using a tool" }.to_owned(), |name| if ru { format!("использует {name}") } else { format!("using {name}") })
         } else if !op.title.is_empty() {
             use OperationKind::*;
             let verb = match op.kind {
@@ -220,6 +244,15 @@ fn parts(g: &WorkGroup, summary: &Summary, ru: bool, root: &str) -> Vec<String> 
     } else if running > 0 {
         list.push(if ru { format!("в работе {running}") } else { format!("{running} running") });
     }
+    if !g.images.is_empty() {
+        let count = g.images.len();
+        list.push(if ru {
+            let form = plural(count as u32);
+            format!("Просмотрено {count} {}", ["изображение", "изображения", "изображений"][form])
+        } else {
+            format!("Viewed {count} image{}", if count == 1 { "" } else { "s" })
+        });
+    }
     if summary.waited && list.is_empty() {
         list.push(if ru { "ожидание агентов завершено" } else { "finished waiting for agents" }.into());
     }
@@ -241,15 +274,20 @@ fn short(s: &str, limit: usize) -> String {
 }
 
 fn fit<B: TextBackend>(ui: &mut Ui<'_, B>, mut parts: Vec<String>, width: f32) -> String {
-    use unicode_segmentation::UnicodeSegmentation;
     let role = TextRole::Control;
-    while parts.len() > 1 && ui.measure(&parts.join(", "), role) > width {
+    while parts.len() > 1 && ui.measure(&parts.join(" · "), role) > width {
         parts.remove(0);
     }
-    let mut joined = parts.join(", ");
+    let mut joined = parts.join(" · ");
     if let Some(c) = joined.chars().next() {
         joined.replace_range(..c.len_utf8(), &c.to_uppercase().to_string())
     }
+    truncate(ui, joined, width)
+}
+
+pub(super) fn truncate<B: TextBackend>(ui: &mut Ui<'_, B>, mut joined: String, width: f32) -> String {
+    use unicode_segmentation::UnicodeSegmentation;
+    let role = TextRole::Control;
     if ui.measure(&joined, role) <= width {
         return joined;
     }
@@ -274,9 +312,10 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
         let expand = Expanded { block, operation: None };
         let expanded = self.state.expanded.contains(&expand);
         let summary = self.cache.summary.get_or_insert_with(|| Rc::new(Summary::new(group)));
-        let parts = parts(group, summary, self.ui.russian, &self.context.root.path);
+        let parts = if group.agents.is_empty() { parts(group, summary, self.ui.russian, &self.context.root.path) } else { Vec::new() };
         let WorkSummary { added, removed, failed, .. } = summary.totals;
         let active = summary.running > 0 || summary.background_running;
+        let icon = summary.icon;
         let mut tail = Vec::new();
         let single = expanded
             && match group.operations.as_slice() {
@@ -294,18 +333,29 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
         let row = self.rect(26.);
         let gap = self.px(7.);
         let role = TextRole::Control;
-        let mut x = 0.;
-        if failed > 0 || active {
-            self.item(Rect::new(0., row.y + row.h / 2. - self.px(3.), self.px(6.), self.px(6.)), Draw::Fill(if failed > 0 { p.red } else { p.blue }, self.px(3.)), None);
-            x = self.px(12.);
-        }
+        let start = if group.agents.is_empty() {
+            let color = if failed > 0 {
+                p.red
+            } else if active {
+                p.blue
+            } else {
+                p.secondary
+            };
+            self.item(Rect::new(0., row.y, self.px(16.), row.h), Draw::Glyph(icon.unwrap_or(Glyph::Context), color), None);
+            self.px(22.)
+        } else {
+            self.agent_icons(&group.agents, row)
+        };
+        let mut x = start;
         let mut suffix = tail.iter().map(|(s, _)| self.ui.measure(s, role) + gap).sum::<f32>();
-        if show_counts && suffix > self.w * 0.58 {
+        let room = self.w - self.px(20.) - x;
+        if show_counts && (suffix > self.w * 0.58 || self.ui.measure(&parts.join(" · "), role) > room - suffix) {
             for (s, _) in tail.drain(..2) {
                 suffix -= self.ui.measure(&s, role) + gap
             }
         }
-        let text = fit(self.ui, parts, self.w - suffix - self.px(20.) - x);
+        let line = activity::AgentLine::new(self.ui, &group.agents, room - suffix);
+        let text = if group.agents.is_empty() { fit(self.ui, parts, room - suffix) } else { truncate(self.ui, line.text.clone(), room - suffix) };
         let width = self.ui.measure(&text, role);
         self.item(Rect::new(x, self.y, width + 1., row.h), Draw::Label(text, role, p.secondary), Some(Action::Expand(expand)));
         x += width + gap;
@@ -316,10 +366,13 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
         }
         self.item(Rect::new(x, self.y, self.px(12.), row.h), Draw::Toggle(expanded, p.secondary), None);
         self.item(row, Draw::Area, Some(Action::Expand(expand)));
+        self.agent_links(&group.agents, line, Rect::new(start, row.y, width, row.h));
         self.y = row.bottom();
         if !expanded {
             return;
         }
+        self.thumbnails(&group.images);
+        self.agent_details(&group.agents);
         let mut offset = 0;
         for text in &group.reasoning {
             let text = pick(text, self.ui.russian);
@@ -340,6 +393,8 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
                 }
                 continue;
             }
+            let details =
+                record.operation.kind == OperationKind::Command || record.operation.input.is_some() || record.operation.cwd.is_some() || !record.operation.paths.is_empty() || record.result.error.is_some() || !record.result.changes.is_empty() || record.output.end() > 0;
             let area = self.rect(26.);
             if area.bottom() > self.window.start && area.y < self.window.end {
                 let c = match record.result.status {
@@ -348,7 +403,9 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
                     OperationStatus::Failed | OperationStatus::Denied => p.red,
                     _ => p.secondary,
                 };
-                self.item(Rect::new(gap, self.y, self.px(12.), area.h), Draw::Toggle(open, p.secondary), None);
+                if details {
+                    self.item(Rect::new(gap, self.y, self.px(12.), area.h), Draw::Toggle(open, p.secondary), None);
+                }
                 let mut right = self.w - gap;
                 let duration = record.result.duration_ms.filter(|n| *n >= 1000).map(|n| {
                     let seconds = format!("{:.1}", n as f64 / 1000.);
@@ -397,10 +454,12 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
                 };
                 let l = self.cache.layout(self.ui, &Rich::plain(&title, 0), cache::Format { width: right - x, role, color, wrap: false }, None, self.stats);
                 self.item(Rect::new(x, self.y + (area.h - l.layout.height()) / 2., right - x, l.layout.height()), Draw::Text(operation(index, OperationField::Title, 0), l), None);
-                self.item(area, Draw::Area, Some(Action::Expand(expand)));
+                if details {
+                    self.item(area, Draw::Area, Some(Action::Expand(expand)));
+                }
             }
             self.y += area.h;
-            if open {
+            if open && details {
                 self.details(index, record, false)
             }
         }

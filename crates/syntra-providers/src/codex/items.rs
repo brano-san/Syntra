@@ -218,7 +218,8 @@ impl CodexAdapter {
             "plan" if done => route.emit(out, AgentEvent::PlanProposed { key, text: string(v, "text").unwrap_or_default().into() }),
             "imageView" | "imageGeneration" if done => {
                 if let Some(image) = image(v) {
-                    route.emit(out, AgentEvent::Image { key, image, alt: field(v, "revisedPrompt").or_else(|| field(v, "path")).unwrap_or_default() });
+                    let alt = field(v, "revisedPrompt").or_else(|| field(v, "path")).unwrap_or_default();
+                    route.emit(out, if kind == "imageView" { AgentEvent::ImageViewed { key, image, alt, operation: None } } else { AgentEvent::Image { key, image, alt } });
                 } else {
                     route.emit(out, notice(Severity::Warning, phrase!("Image unavailable", "Изображение недоступно")));
                 }

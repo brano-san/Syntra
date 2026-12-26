@@ -558,7 +558,7 @@ fn retry_summary_images_plan_and_mcp_tool() {
     assert!(o.events.iter().any(|r| matches!(&r.event,AgentEvent::ReasoningSummary{text,..} if &**text=="brief")));
     assert!(o.events.iter().any(|r| matches!(&r.event,AgentEvent::OperationFinished{result,..} if result.output.as_deref()==Some("ok"))));
     assert!(o.events.iter().any(|r| matches!(&r.event,AgentEvent::Plan{steps,..} if steps[0].status==PlanStatus::Active)));
-    assert_eq!(o.events.iter().filter(|r| matches!(r.event, AgentEvent::Image { .. })).count(), 2);
+    assert_eq!(o.events.iter().filter(|r| matches!(r.event, AgentEvent::Image { .. } | AgentEvent::ImageViewed { .. })).count(), 2);
     assert_eq!(apply(o).status().turn.as_ref().unwrap().id.as_str(), "a");
 }
 
@@ -1521,4 +1521,18 @@ fn daybreak_preferences_validate_arguments_and_thread_identity() {
     let id = parse(&out.lines[0])["id"].clone();
     feed(&mut a, &mut out, json!({"id":id,"result":{"thread":{"id":"other","daybreakEnabled":true}}}));
     assert!(matches!(out.events[0].event, AgentEvent::CommandResult { request: 204, rows: None }));
+}
+
+#[test]
+fn stale_catalogue_after_account_switch_is_discarded() {
+    let (mut a, mut o) = ready();
+    feed(&mut a, &mut o, json!({"method":"account/updated","params":{"authMode":"chatgpt"}}));
+    feed(&mut a, &mut o, json!({"id":2,"result":{"data":[{"id":"previous"}]}}));
+    assert!(o.account.is_empty());
+    for id in [3, 4, 6, 7] {
+        feed(&mut a, &mut o, json!({"id":id,"result":{"account":{"type":"chatgpt"},"accountId":"current","rateLimits":{}}}));
+    }
+    let list = o.lines.iter().map(parse).find(|rpc| rpc["method"] == "model/list").unwrap();
+    feed(&mut a, &mut o, json!({"id":list["id"],"result":{"data":[{"id":"new","additionalSpeedTiers":["priority"]}]}}));
+    assert!(matches!(o.account.last(),Some(AgentEvent::ModelsListed{models}) if models.len()==1 && models[0].id=="new" && models[0].supports_fast));
 }

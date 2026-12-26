@@ -90,6 +90,7 @@ pub struct ViewState {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent: Option<Box<ViewState>>,
     pub expanded: Vec<Expanded>,
+    pub bookmarks: Arc<std::collections::BTreeSet<(Option<NativeId>, BlockId)>>,
     pub scroll: Scroll,
     pub selection: Option<(TextPosition, TextPosition)>,
     pub read_until: Option<BlockId>,

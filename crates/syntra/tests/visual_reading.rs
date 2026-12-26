@@ -134,13 +134,13 @@ fn operation(kind: OperationKind, status: OperationStatus) -> Arc<OperationRecor
 fn work(status: OperationStatus) -> Body {
     use OperationKind::*;
     let operations = [Command, Read, Search, List, Edit, Create, Delete, WebSearch, WebFetch, SpawnAgent, AgentMessage, TaskControl, Tool].into_iter().map(|k| operation(k, status)).collect();
-    Body::Work(WorkGroup { operations, reasoning: vec![] })
+    Body::Work(WorkGroup { operations, ..Default::default() })
 }
 
 fn details() -> Body {
     let mut edit = operation(OperationKind::Edit, OperationStatus::Succeeded);
     Arc::make_mut(&mut edit).result.changes = changes();
-    Body::Work(WorkGroup { operations: vec![operation(OperationKind::Command, OperationStatus::Failed), edit], reasoning: vec!["The warm run skipped the migration. Checking the cold path.".into()] })
+    Body::Work(WorkGroup { operations: vec![operation(OperationKind::Command, OperationStatus::Failed), edit], reasoning: vec!["The warm run skipped the migration. Checking the cold path.".into()], ..Default::default() })
 }
 
 fn approval(subject: ApprovalSubject, kinds: Vec<ApprovalChoice>, resolution: Option<ApprovalResolution>) -> Body {
@@ -217,7 +217,7 @@ fn gallery() -> Vec<(&'static str, Page)> {
     use OperationStatus::*;
     let tool = approval(ApprovalSubject::Tool { name: "Read trace".into(), input: r#"{"path":"results/startup.json"}"#.into() }, vec![Grant { access: "results/".into(), whole_session: false }, Grant { access: "results/".into(), whole_session: true }, Deny], None);
     let edit = approval(ApprovalSubject::Edit { changes: changes().into_iter().take(4).collect() }, vec![AllowOnce, AllowSession, Deny], None);
-    let mut delivery = vec![Body::Boundary { compacted: false }, user("Проверь старую версию.", Delivery::Rejected), user("Сравни с текущей.", Delivery::Unconfirmed), Body::Boundary { compacted: true }];
+    let mut delivery = vec![Body::Boundary { compacted: false, automatic: false }, user("Проверь старую версию.", Delivery::Rejected), user("Сравни с текущей.", Delivery::Unconfirmed), Body::Boundary { compacted: true, automatic: true }];
     for (severity, s) in [(Severity::Info, "Cache restored"), (Severity::Warning, "Index is stale"), (Severity::Error, "Could not open the report")] {
         delivery.push(Body::Notice { severity, text: s.into(), detail: Some("results/startup.json".into()) });
     }

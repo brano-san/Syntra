@@ -294,20 +294,21 @@ fn crash_at_committed_wal_boundary() {
     assert_eq!(loaded.revision, rev);
     assert_eq!(loaded.workers.all()[0].status, WorkerStatus::Lost);
     assert_eq!(loaded.streams, vec![("child".into(), 1)]);
-    assert_eq!(loaded.blocks, 5);
+    assert_eq!(loaded.blocks, 6);
     let page = run(recovered.blocks(S, MAIN, 0..10));
-    for b in &page.blocks[..2] {
+    assert!(matches!(&page.blocks[0].body,Body::Work(w) if w.agents.len()==1 && w.agents[0].id.as_str()=="child" && w.agents[0].status==WorkerStatus::Running));
+    for b in &page.blocks[1..3] {
         assert!(matches!(b.body, Body::User { delivery: Delivery::Unconfirmed, .. }))
     }
-    assert!(matches!(&page.blocks[2].body,Body::Work(w) if w.operations[0].result.status==OperationStatus::Unknown));
-    assert!(matches!(page.blocks[3].body, Body::Approval { resolution: Some(ApprovalResolution::Withdrawn), .. }));
-    assert!(matches!(&page.blocks[4].body,Body::Assistant{text,complete:true,..} if text=="saved prefix"));
-    assert_eq!(page.incomplete, vec![BlockId(4)]);
+    assert!(matches!(&page.blocks[3].body,Body::Work(w) if w.operations[0].result.status==OperationStatus::Unknown));
+    assert!(matches!(page.blocks[4].body, Body::Approval { resolution: Some(ApprovalResolution::Withdrawn), .. }));
+    assert!(matches!(&page.blocks[5].body,Body::Assistant{text,complete:true,..} if text=="saved prefix"));
+    assert_eq!(page.incomplete, vec![BlockId(5)]);
     let mut resumed = SessionState::new(S, loaded.resume());
     assert!(resumed.take_batch().is_none());
     resumed.queue_message(30, "fresh".into(), "fresh".into(), vec![], false);
     run(recovered.submit(resumed.take_batch().unwrap(), 0));
-    assert_eq!(run(recovered.index(S, MAIN)).metas.len(), 6);
+    assert_eq!(run(recovered.index(S, MAIN)).metas.len(), 7);
 }
 
 fn batch(start: u32, count: u32, value: &str) -> Batch {
@@ -383,7 +384,7 @@ fn catalog_roundtrip_and_first_contact() {
     run(db.edit_session(S, SessionEdit::Title("Заголовок".into())));
     run(db.edit_session(S, SessionEdit::SuggestedTitle("Ignore".into())));
     run(db.edit_session(S, SessionEdit::Pinned(true)));
-    let view = ViewState { read_until: Some(BlockId(7)), ..Default::default() };
+    let view = ViewState { read_until: Some(BlockId(7)), bookmarks: [(None, BlockId(3)), (Some("worker".into()), BlockId(4))].into_iter().collect::<std::collections::BTreeSet<_>>().into(), ..Default::default() };
     run(db.save_view(S, 0, view.clone()));
     assert!(matches!(db.save_view(S, 1, ViewState::default()).unwrap().wait(), Err(Error::Revision { .. })));
     run(db.set_icon(ProjectId(1), 2, Some(vec![0, 255])));

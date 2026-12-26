@@ -49,6 +49,8 @@ fn model_details_selection_and_draft_return_together() {
     let mut s = s.restart(false, 1.);
     s.wait("the chat returns", |t| nodes(t, Role::Button).iter().any(|n| n.name == "Copy"));
     s.settle();
+    let expected_model = labels.iter().find(|label| label.starts_with("Model ·")).unwrap();
+    s.wait("restored model verified by the provider", |tree| count(tree, Role::Button, expected_model) == 1);
     s.shot("view-after");
     assert_eq!(selectors(&mut s), labels);
     assert_eq!(s.in_pane(0, Role::Edit, "").value.as_deref(), Some("draft that waits"));

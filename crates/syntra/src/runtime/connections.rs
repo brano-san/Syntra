@@ -27,6 +27,8 @@ pub(super) struct Process {
     idle_since: Option<Instant>,
     pub probe_until: Option<Instant>,
     pub initialized: bool,
+    pub catalog_owner: bool,
+    pub probe_authenticated: bool,
 }
 
 impl Process {
@@ -145,11 +147,16 @@ impl Engine {
                 continue;
             }
             let scope = QuotaScope { provider, target: target.clone() };
-            let process = self.processes.values().find(|p| p.scope == scope && p.reusable());
+            let process = self.processes.values().find(|p| p.scope == scope && p.reusable() && p.catalog_owner && (provider == ProviderKind::Codex || p.probe_until.is_some() || !p.initialized));
             if let Some(p) = process {
                 let signed_out = p.signed_out;
                 let setup = p.setup_status();
                 self.emit(Update::Setup { provider, target: target.clone(), setup });
+                if provider == ProviderKind::Codex {
+                    if let Some(conn) = self.processes.iter().find_map(|(id, p)| (p.scope == scope).then_some(*id)) {
+                        self.call(conn, |a, out| a.refresh_models(out));
+                    }
+                }
                 self.read_usage(scope, signed_out);
             } else {
                 self.start(scope, None);
@@ -193,6 +200,9 @@ impl Engine {
                     return;
                 }
             };
+            for existing in self.processes.values_mut().filter(|p| p.scope == scope) {
+                existing.catalog_owner = false;
+            }
             self.processes.insert(
                 conn,
                 Process {
@@ -211,6 +221,8 @@ impl Engine {
                     idle_since: None,
                     probe_until: session.is_none().then_some(self.now + PROBE),
                     initialized: false,
+                    catalog_owner: true,
+                    probe_authenticated: false,
                 },
             );
             self.emit(Update::Setup { provider: scope.provider, target: scope.target.clone(), setup: ProviderSetup::Checking });
@@ -473,7 +485,9 @@ impl Engine {
                     HostErrorKind::TargetMismatch => (DisconnectReason::TargetMismatch, ProviderSetup::Failed { reason: error.to_string() }),
                     _ => (DisconnectReason::ProcessExited, ProviderSetup::Failed { reason: error.to_string() }),
                 };
-                self.emit(Update::Setup { target: p.scope.target.clone(), provider: p.scope.provider, setup });
+                if p.catalog_owner {
+                    self.emit(Update::Setup { target: p.scope.target.clone(), provider: p.scope.provider, setup });
+                }
                 self.remove(connection, reason, error.to_string());
             }
             HostEvent::Line { connection, bytes } => {
@@ -495,7 +509,7 @@ impl Engine {
             HostEvent::Written { connection, tag } => self.written(connection, tag),
             HostEvent::Exited { connection, code, signal, stderr_tail, truncated, cleanup } => {
                 let Some(p) = self.processes.get_mut(&connection) else { return };
-                let probing = p.probe_until.is_some();
+                let probing = p.catalog_owner && p.probe_until.is_some();
                 let scope = p.scope.clone();
                 let mut out = Outbox::default();
                 p.adapter.exited(code, &stderr_tail, &mut out);
@@ -570,7 +584,7 @@ impl Engine {
             }
         }
         for conn in stop {
-            if let Some(p) = self.processes.get(&conn).filter(|p| p.probe_until.is_some()) {
+            if let Some(p) = self.processes.get(&conn).filter(|p| p.catalog_owner && p.probe_until.is_some()) {
                 self.emit(Update::Setup { target: p.scope.target.clone(), provider: p.scope.provider, setup: ProviderSetup::Failed { reason: syntra_core::phrase!("Provider check timed out", "Истекло время проверки провайдера").into() } });
             }
             self.stop(conn, DisconnectReason::Requested, String::new());

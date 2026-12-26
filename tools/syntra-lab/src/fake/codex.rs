@@ -132,6 +132,13 @@ impl Driver for Codex {
                 _ => error(rpc, "invalid child request"),
             };
         }
+        if let Some(thread) = self.chats.values().find_map(|c| c.finished.iter().find(|t| t["id"] == key)) {
+            return match method {
+                "thread/read" => reply(rpc, json!({"thread":thread})),
+                "thread/turns/list" => reply(rpc, json!({"data":thread["turns"],"nextCursor":null})),
+                _ => error(rpc, "finished thread"),
+            };
+        }
         let Some(chat) = self.chats.get_mut(key) else { return error(rpc, "unknown thread") };
         match method {
             "thread/read" => reply(rpc, json!({"thread":chat.thread()})),
@@ -300,6 +307,7 @@ struct Chat {
     late: Option<(String, Value)>,
     tasks: Vec<Task>,
     agents: Vec<Agent>,
+    finished: std::collections::VecDeque<Value>,
     wake: bool,
     child: Option<Sleeper>,
     next_pid: u64,
@@ -341,6 +349,7 @@ impl Chat {
             late: None,
             tasks: vec![],
             agents: vec![],
+            finished: Default::default(),
             wake: false,
             child: None,
             next_pid: 100,
@@ -601,6 +610,20 @@ impl Chat {
                 self.edit()?;
                 self.answer("edited")
             }
+            "activity" => {
+                self.text("Checking the two renderings.", "commentary")?;
+                self.output(&self.turn, self.command(COMMAND)?, true)?;
+                self.pair(json!({"type":"contextCompaction"}))?;
+                for name in ["before.png", "after.png"] {
+                    self.pair(json!({"type":"imageView","path":name}))?;
+                }
+                self.text("The second rendering uses the updated scale.", "commentary")?;
+                self.edit()?;
+                for _ in 0..3 {
+                    self.output(&self.turn, self.command(COMMAND)?, true)?;
+                }
+                self.answer("Both renderings checked.")
+            }
             "image" => {
                 self.pair(json!({"type":"imageGeneration","status":"completed","revisedPrompt":null,"failure":null,"generationId":id(),"result":PNG}))?;
                 self.answer("image")
@@ -672,6 +695,13 @@ impl Chat {
             agent.interrupt()?;
         } else {
             agent.answer("Checks passed")?;
+        }
+        let mut thread = agent.thread();
+        thread["turns"] = json!([agent.turn_info(if stopped { "interrupted" } else { "completed" })]);
+        self.finished.append(&mut agent.finished);
+        self.finished.push_back(thread);
+        while self.finished.len() > 256 {
+            self.finished.pop_front();
         }
         self.activity(&agent.key, if stopped { "interrupted" } else { "completed" })?;
         self.wake = true;

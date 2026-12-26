@@ -203,6 +203,12 @@ impl App {
         }
         self.refresh_choices();
     }
+    pub(super) fn reload_provider_choices(&mut self) {
+        if let Some((kind @ Select::Provider(_), _)) = self.preferences.menu {
+            self.setting(Setting::Menu(kind));
+        }
+    }
+
     pub(super) fn setting(&mut self, s: Setting) {
         if let Setting::Menu(Select::Provider(field)) = s {
             let (choices, current) = self.provider_choices(field);

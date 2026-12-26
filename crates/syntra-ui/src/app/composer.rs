@@ -24,6 +24,7 @@ impl App {
         let footer = toolbar.height(k) + status_height;
         if c.scope != Scope::Foreground {
             let input = Rect::new(x, r.bottom() - footer - 36. * k, w, 36. * k);
+            self.surface.worker_space.insert(id, Rect::new(r.x, r.y, r.w, (input.y - r.y).max(0.)));
             workers::read_history(c, self.settings.enabled(c.meta.provider), &mut self.effects);
             let start = workers::inspector(ui, &mut self.surface, c, column, input, self.utc_offset_ms);
             toolbar.draw(ui, &mut self.surface, self.popup.as_ref(), input);
@@ -56,6 +57,7 @@ impl App {
         let available = (r.h - height - footer).max(0.);
         let top = if new { r.y + ((available + greeting) * 0.5).max(if suggesting { 70. * k } else { 0. }).min(available) } else { r.bottom() - height - footer };
         let input = Rect::new(x, top, w, height);
+        self.surface.worker_space.insert(id, Rect::new(r.x, r.y, r.w, (top - r.y).max(0.)));
         if greeting > 0. && !suggesting {
             let rect = Rect::new(x, (top - greeting).max(r.y), w, 44. * k);
             let scale = ui.text_scale;
@@ -323,7 +325,7 @@ impl App {
             return;
         };
         let approval_space = if c.scope != Scope::Foreground && c.status.approvals.iter().any(|a| !a.answered && !c.answered.contains(&a.request.id)) { 30. * k } else { 0. };
-        let viewport = Rect::new(r.x, r.y + 8. * k, r.w, (y - r.y - 10. * k - approval_space).max(0.));
+        let viewport = Rect::new(r.x, r.y + 8. * k, r.w, (y - r.y - 18. * k - approval_space).max(0.));
         let (doc, shift) = self.transitions.document(s.bounds, viewport);
         s.shift = shift;
         let reuse = !self.refresh_docs && s.bounds == doc && !s.draw.is_empty();

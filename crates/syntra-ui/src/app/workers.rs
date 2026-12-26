@@ -1,5 +1,6 @@
 use super::*;
 use Action as A;
+mod overlay;
 
 pub(super) fn trace(c: &Chat, stage: &'static str, scope: &Scope, revision: u64) {
     if let Scope::Worker(child) = scope {
@@ -194,7 +195,8 @@ impl App {
                     let runs = active.iter().map(|w| WorkerRun { id: w.id.clone(), run: w.run }).collect();
                     A::Open(Panel::Confirm(id, conn, kind, runs))
                 });
-                rows.push(Item::new(l.t(if agents { L::StopAgents } else { L::StopTasks }), action).help(if stop.is_none() { l.t(L::Unsupported) } else { "" }).decor(Decor::Header(header)));
+                let stop_label = if stop.is_some() { l.t(if agents { L::StopAgents } else { L::StopTasks }) } else { "" };
+                rows.push(Item::new(stop_label, action).decor(Decor::Header(header)));
             }
             active.sort_by_cached_key(|w| {
                 let mut path = vec![w.id.clone()];
@@ -227,7 +229,7 @@ impl App {
                     help.push('\n');
                     help.push_str(l.t(L::Unsupported))
                 }
-                let mut item = Item::new(&title, A::Stream(id, Some(w.id.clone()))).help(help).value(status).decor(Decor::Worker { state: w.status, started: w.started_ms, ended: w.ended_ms, stop: stop.is_some() });
+                let mut item = Item::new(&title, A::Stream(id, Some(w.id.clone()))).help(help).value(status).decor(Decor::Worker { state: w.status, started: w.started_ms, ended: w.ended_ms });
                 item.indent = c.workers.depth(&w.id).min(8);
                 rows.push(item);
                 if let Some(conn) = stop {

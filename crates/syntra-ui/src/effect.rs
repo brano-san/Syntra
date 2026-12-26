@@ -121,6 +121,7 @@ pub enum Update {
     CommandResult { session: SessionId, connection: ConnectionId, request: u64, rows: Option<Vec<String>> },
     ProviderCommands { session: SessionId, connection: ConnectionId, names: Vec<String> },
     SessionMeta(SessionMeta),
+    TuningRejected { session: SessionId, connection: ConnectionId, requested: ProviderSettings, accepted: ProviderSettings },
     SettingsSaved { session: SessionId, settled: Option<ProviderSettings>, success: bool },
     Index { session: SessionId, stream: Scope, through: u64, metas: Vec<BlockMeta> },
     Blocks { session: SessionId, stream: Scope, requested: Range<u32>, blocks: Vec<Arc<Block>> },

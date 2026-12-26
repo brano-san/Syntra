@@ -46,6 +46,47 @@ impl Default for ProviderDefaults {
     }
 }
 
+const RECOMMENDATIONS_V1: [&str; 2] = ["Opus 5.6", "GPT-6.3 Astra"];
+
+impl ModelInfo {
+    pub fn normalize(rows: Vec<Self>) -> Vec<Self> {
+        let mut result: Vec<Self> = Vec::new();
+        let mut indexes = std::collections::HashMap::<String, usize>::new();
+        for mut row in rows {
+            if row.id.trim().is_empty() || row.id.chars().any(char::is_control) {
+                continue;
+            }
+            row.aliases.retain(|a| !a.is_empty() && *a != row.id && a != "default");
+            if let Some(i) = indexes.get(&row.id) {
+                let prior = &mut result[*i];
+                if prior.is_default && !row.is_default {
+                    std::mem::swap(prior, &mut row);
+                }
+                prior.is_default |= row.is_default;
+                prior.aliases.extend(row.aliases);
+                prior.aliases.sort();
+                prior.aliases.dedup();
+            } else {
+                indexes.insert(row.id.clone(), result.len());
+                result.push(row);
+            }
+        }
+        result
+    }
+
+    pub fn lookup<'a>(models: &'a [Self], id: Option<&str>) -> Option<&'a Self> {
+        let Some(id) = id.filter(|s| *s != "default") else {
+            return models.iter().find(|m| m.is_default || m.id == "default").or_else(|| (models.len() == 1).then(|| &models[0]));
+        };
+        if let Some(exact) = models.iter().find(|m| m.id == id) {
+            return Some(exact);
+        }
+        let mut matches = models.iter().filter(|m| m.aliases.iter().any(|a| a == id));
+        let only = matches.next()?;
+        matches.next().is_none().then_some(only)
+    }
+}
+
 impl ProviderKind {
     pub fn display_name(self) -> &'static str {
         match self {
@@ -70,8 +111,8 @@ impl ProviderKind {
 
     pub fn suggested_model(self) -> &'static str {
         match self {
-            Self::Claude => "Opus 5.6",
-            Self::Codex => "GPT-6.3 Astra",
+            Self::Claude => RECOMMENDATIONS_V1[0],
+            Self::Codex => RECOMMENDATIONS_V1[1],
         }
     }
 
@@ -101,7 +142,7 @@ impl ProviderKind {
             text.split(|c: char| !c.is_ascii_alphanumeric()).filter(|v| !v.is_empty()).collect::<Vec<_>>().join(" ")
         };
         let expected = normalize(self.suggested_model());
-        let mut matches = models.iter().filter(|m| !m.id.is_empty() && m.id != "default" && (normalize(&m.id) == expected || normalize(&m.label) == expected));
+        let mut matches = models.iter().filter(|m| !m.unavailable && !m.id.is_empty() && m.id != "default" && (normalize(&m.id) == expected || normalize(&m.label) == expected));
         let first = matches.next()?;
         matches.all(|m| m.id == first.id).then_some(first)
     }
@@ -155,7 +196,7 @@ impl ProviderSettings {
             return false;
         }
         let model = match &self.model {
-            Some(id) => models.iter().find(|m| &m.id == id),
+            Some(id) => ModelInfo::lookup(models, Some(id)).filter(|m| !m.unavailable),
             None => provider.suggestion(models),
         };
         let Some(model) = model else { return false };
@@ -168,10 +209,7 @@ impl ProviderSettings {
         if self.awaiting_catalog {
             return false;
         }
-        let selected = match self.model.as_deref() {
-            None | Some("default") => models.iter().find(|m| m.is_default || m.id == "default").or_else(|| (models.len() == 1).then(|| &models[0])),
-            Some(id) => models.iter().find(|m| m.id == id),
-        };
+        let selected = ModelInfo::lookup(models, self.model.as_deref()).filter(|m| !m.unavailable);
         selected.map_or_else(|| self.model.is_none() && self.effort.is_none() && !self.fast, |m| (!self.fast || m.supports_fast) && self.effort.as_deref().is_none_or(|v| v == "default" || m.efforts.iter().any(|e| e == v) || m.default_effort.as_deref() == Some(v)))
     }
 }

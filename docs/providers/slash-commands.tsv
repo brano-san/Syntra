@@ -41,6 +41,7 @@ claude	2.1.347	cli	copy	copy	/copy [N]	Copy loaded reply	syntra-ui	enabled / app
 claude	2.1.347	cli	cost	usage	/cost	Quota panel	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
 claude	2.1.347	cli	dataviz	dataviz	/dataviz	Optional catalog / dataviz	claude-sdk	advertised name only	deny	modal	claude_slash + registry	not-run
 claude	2.1.347	cli	debug	debug	/debug	Development / debug	claude-sdk	advertised name only	deny	modal	claude_slash + registry	not-run
+claude	2.1.347	syntra	debug-config	debug-config	/debug-config	Session configuration and provider-reported model	syntra-ui	applicable chat	local	no external action	native + registry	not-run
 claude	2.1.347	cli	deep-research	deep-research	/deep-research	Parallel work / deep-research	claude-sdk	advertised name only	deny	modal	claude_slash + registry	not-run
 claude	2.1.347	cli	design consent	design consent	/design consent	Extension / design consent	retired	no verified executor	deny	no external action	registry	not-run
 claude	2.1.347	cli	design revoke	design revoke	/design revoke	Extension / design revoke	retired	no verified executor	deny	no external action	registry	not-run

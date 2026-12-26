@@ -258,6 +258,12 @@ impl Adapter for CodexAdapter {
         self.dispatch(session, thread, command, out);
     }
 
+    fn refresh_models(&mut self, out: &mut Outbox) {
+        if self.phase == Phase::Ready && !self.account.stale && !self.account.signed_out && !self.pending.values().any(|p| matches!(p, Pending::Models(..))) {
+            self.call(Pending::Models(Vec::new(), 0), "model/list", json!({}), out);
+        }
+    }
+
     fn refresh_account(&mut self, now_ms: i64, out: &mut Outbox) {
         if self.phase == Phase::Ready {
             self.read_account(now_ms, out);

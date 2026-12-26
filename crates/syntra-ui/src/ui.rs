@@ -112,8 +112,9 @@ impl<B: TextBackend> Ui<'_, B> {
         } else {
             24.
         } * self.scale;
-        let width = (area.w - 2. * gutter).clamp(1., 760. * self.scale);
-        Rect::new((area.x + (area.w - width) / 2.).round(), area.y, width, area.h)
+        let left = (28. * self.scale).min(area.w * 0.14);
+        let width = (area.w - left - gutter).clamp(1., 760. * self.scale);
+        Rect::new((area.x + left.max((area.w - width) / 2.)).round(), area.y, width, area.h)
     }
 
     pub fn wake_in(&mut self, delay: std::time::Duration) {

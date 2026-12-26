@@ -14,6 +14,7 @@ pub struct SessionStatus {
     pub connection: Option<ConnectionId>,
     pub ready: Option<SessionReady>,
     pub applied: Option<ProviderSettings>,
+    pub effective_model: Option<String>,
     pub turn: Option<Turn>,
     pub last_outcome: Option<TurnOutcome>,
     pub approvals: Vec<PendingApproval>,
@@ -201,6 +202,7 @@ impl SessionState {
         self.status.worker_history.clear();
         self.status.connection = Some(connection);
         self.status.applied = None;
+        self.status.effective_model = None;
         self.closed_approvals.clear();
         self.changed_status();
     }
@@ -238,10 +240,17 @@ impl SessionState {
         let foreground = scope == Scope::Foreground;
         match event {
             AgentEvent::Ready(ready) if foreground => {
+                self.status.effective_model = None;
                 self.status.link = Link::Ready;
                 self.status.applied = Some(ready.settings.clone());
                 self.status.ready = Some(ready);
                 self.status_dirty = true;
+            }
+            AgentEvent::EffectiveModel(id) => {
+                if foreground && self.status.effective_model.as_ref() != Some(&id) {
+                    self.status.effective_model = Some(id);
+                    self.status_dirty = true;
+                }
             }
             AgentEvent::SettingsApplied(settings) if foreground => {
                 self.status_dirty |= self.status.applied.as_ref() != Some(&settings);
@@ -273,8 +282,26 @@ impl SessionState {
                     }
                 }
             }
-            AgentEvent::WorkerUpserted(worker) => self.workers_dirty |= self.workers.upsert(worker),
-            AgentEvent::WorkersRunning { kind, workers } => self.workers_dirty |= self.workers.reconcile(kind, workers, at_ms),
+            AgentEvent::WorkerUpserted(worker) => {
+                let id = worker.id.clone();
+                let before = self.workers.get(&id).map(worker_state);
+                let named = self.workers.get(&id).is_some_and(|old| old.title != worker.title && !worker.title.is_empty() && worker.title != id.as_str());
+                if self.workers.upsert(worker) {
+                    self.workers_dirty = true;
+                    if let Some(worker) = self.workers.get(&id).filter(|w| w.kind == WorkerKind::Agent && (named || Some(worker_state(w)) != before)).cloned() {
+                        if named {
+                            let parent = worker.parent.clone().map_or(Scope::Foreground, Scope::Worker);
+                            self.stream_mut(parent).transcript.name_agent(&worker);
+                        }
+                        if Some(worker_state(&worker)) != before {
+                            self.record_agent(at_ms, worker);
+                        }
+                    }
+                }
+            }
+            AgentEvent::WorkersRunning { kind, workers } => {
+                self.reconcile_workers(at_ms, |current| current.reconcile(kind, workers, at_ms));
+            }
             AgentEvent::MessageSent { key } => self.main.transcript.delivered(&key, Delivery::Sent),
             AgentEvent::MessageAccepted { key } => self.main.transcript.delivered(&key, Delivery::Accepted),
             AgentEvent::CommandRejected { message, detail, .. } => {
@@ -288,6 +315,22 @@ impl SessionState {
             event => transcribe(&mut self.stream_mut(scope).transcript, at_ms, event),
         }
         true
+    }
+
+    fn record_agent(&mut self, at_ms: i64, worker: Worker) {
+        let scope = worker.parent.clone().map_or(Scope::Foreground, Scope::Worker);
+        self.stream_mut(scope).transcript.agent_activity(at_ms, &worker);
+    }
+
+    fn reconcile_workers(&mut self, at_ms: i64, update: impl FnOnce(&mut Workers) -> bool) {
+        let before: HashMap<_, _> = self.workers.all().iter().filter(|w| w.kind == WorkerKind::Agent).map(|w| (w.id.clone(), worker_state(w))).collect();
+        if update(&mut self.workers) {
+            self.workers_dirty = true;
+            let changed: Vec<_> = self.workers.all().iter().filter(|w| w.kind == WorkerKind::Agent && before.get(&w.id) != Some(&worker_state(w))).cloned().collect();
+            for worker in changed {
+                self.record_agent(at_ms, worker);
+            }
+        }
     }
 
     fn stream_mut(&mut self, scope: Scope) -> &mut Stream {
@@ -403,7 +446,7 @@ impl SessionState {
         if self.status.turn.is_some() {
             self.note(at_ms, phrase!("Interrupted: the connection was lost", "Прервано: связь потеряна"));
         }
-        self.workers_dirty |= self.workers.lose(at_ms, |_| true);
+        self.reconcile_workers(at_ms, |current| current.lose(at_ms, |_| true));
         let quiet = reason == DisconnectReason::Requested;
         self.status.link = if quiet { Link::Idle } else { Link::Lost { reason, detail, resumable } };
         self.status.connection = None;
@@ -439,6 +482,10 @@ impl SessionState {
     }
 }
 
+fn worker_state(worker: &Worker) -> (WorkerKind, u32, WorkerStatus) {
+    (worker.kind, worker.run, worker.status)
+}
+
 fn transcribe(stream: &mut Transcript, at_ms: i64, event: AgentEvent) {
     match event {
         AgentEvent::UserMessage { key, text, steering } => stream.user_message(at_ms, key, text, Vec::new(), steering, Delivery::Accepted),
@@ -451,9 +498,10 @@ fn transcribe(stream: &mut Transcript, at_ms: i64, event: AgentEvent) {
         AgentEvent::OperationFinished { key, result } => stream.operation_finished(at_ms, &key, result),
         AgentEvent::Plan { key, steps } => stream.plan(at_ms, key, steps),
         AgentEvent::PlanProposed { key, text } => stream.plan_proposed(at_ms, key, text),
+        AgentEvent::ImageViewed { key, image, alt, operation } => stream.viewed(at_ms, key, image, alt, operation),
         AgentEvent::Image { key, image, alt } => stream.image(at_ms, key, image, alt),
         AgentEvent::Notice { severity, text, detail } => stream.notice(at_ms, severity, text, detail),
-        AgentEvent::HistoryBoundary { compacted } => stream.boundary(at_ms, compacted),
+        AgentEvent::HistoryBoundary { compacted, automatic } => stream.boundary(at_ms, compacted, automatic),
         _ => {}
     }
 }

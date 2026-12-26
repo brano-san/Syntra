@@ -189,7 +189,7 @@ impl ClaudeAdapter {
         }
     }
 
-    pub(super) fn image(&self, scope: &Scope, key: NativeId, b: &Value, out: &mut Outbox) {
+    pub(super) fn image(&self, scope: &Scope, key: NativeId, b: &Value, operation: Option<&NativeId>, out: &mut Outbox) {
         let source = &b["source"];
         let image = if let Some(data) = source["data"].as_str() {
             let Ok(bytes) = STANDARD.decode(data) else { return };
@@ -199,7 +199,12 @@ impl ClaudeAdapter {
         } else {
             return;
         };
-        out.emit(self.session, scope.clone(), AgentEvent::Image { key, image, alt: string(b, "alt").into() });
+        let alt = string(b, "alt").into();
+        let event = match operation {
+            Some(id) => AgentEvent::ImageViewed { key, image, alt, operation: Some(id.clone()) },
+            None => AgentEvent::Image { key, image, alt },
+        };
+        out.emit(self.session, scope.clone(), event);
     }
 
     pub(super) fn tool_result(&mut self, now: i64, scope: &Scope, b: &Value, data: &Value, meta: &Value, out: &mut Outbox) {
@@ -254,7 +259,7 @@ impl ClaudeAdapter {
         let content = &b["content"];
         for (i, part) in items(content).iter().enumerate() {
             if part["type"] == "image" {
-                self.image(scope, format!("image/{i}/{}", key.as_str()).into(), part, out)
+                self.image(scope, format!("image/{i}/{}", key.as_str()).into(), part, Some(&key), out)
             } else if let Some(s) = part["text"].as_str() {
                 append(text.to_mut(), s)
             }

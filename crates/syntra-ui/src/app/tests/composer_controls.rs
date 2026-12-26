@@ -368,6 +368,7 @@ fn workers_pill_below_input_follows_its_anchor_and_exposes_active_counts() {
         a.frame(&mut g, info);
         assert_eq!(a.popup.as_ref().unwrap().anchor, pill);
         let menu = a.surface.tree.nodes.iter().find(|n| n.role == Role::Menu).unwrap();
-        assert!(menu.bounds.bottom() <= pill.y);
+        assert!((field.y - menu.bounds.bottom() - 10. * scale).abs() < 0.1);
+        assert!(menu.bounds.x >= 12. * scale && menu.bounds.right() <= (width - 12.) * scale + 0.1);
     }
 }

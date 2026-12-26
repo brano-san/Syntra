@@ -379,3 +379,37 @@ fn seeded_turn_lifecycles() {
         checker.check(&mut s);
     }
 }
+
+#[test]
+fn activity_replay_deduplicates_snapshots_and_commands_across_connections() {
+    let mut state = state();
+    let command_event = AgentEvent::OperationStarted { key: "command-1".into(), operation: command(false) };
+    let result = AgentEvent::OperationFinished { key: "command-1".into(), result: OperationResult { status: OperationStatus::Succeeded, exit_code: Some(0), ..OperationResult::running() } };
+    turn(&mut state, "first");
+    for event in [command_event.clone(), result.clone(), result.clone()] {
+        feed(&mut state, event);
+    }
+    feed(&mut state, AgentEvent::TurnEnded { turn: "first".into(), outcome: TurnOutcome::Completed });
+    feed(&mut state, AgentEvent::Disconnected { reason: DisconnectReason::Requested, detail: String::new(), resumable: true });
+    let next = ConnectionId(8);
+    state.connecting(next);
+    let agent = Worker { kind: WorkerKind::Agent, ..worker("worker", WorkerStatus::Running) };
+    let snapshot = AgentEvent::WorkersRunning { kind: Some(WorkerKind::Agent), workers: vec![agent.clone()] };
+    let named = Worker { title: "Reviewer".into(), ..agent.clone() };
+    let complete = AgentEvent::WorkerUpserted(Worker { status: WorkerStatus::Completed, ..named.clone() });
+    let retry = AgentEvent::OperationStarted { key: "command-2".into(), operation: command(false) };
+    let events = [command_event, result, retry, AgentEvent::WorkerUpserted(agent), snapshot.clone(), snapshot, AgentEvent::WorkerUpserted(named), complete.clone(), complete];
+    for event in events {
+        assert!(state.apply(event_on(next, Scope::Foreground, event)));
+    }
+    let blocks = state.transcript().live().collect::<Vec<_>>();
+    assert_eq!(blocks.len(), 3);
+    for (index, expected) in [(0, "command-1"), (1, "command-2")] {
+        let Body::Work(group) = &blocks[index].body else { panic!() };
+        assert_eq!(group.operations.len(), 1);
+        assert_eq!(group.operations[0].key.as_str(), expected);
+    }
+    let Body::Work(group) = &blocks[2].body else { panic!() };
+    assert_eq!(group.agents.iter().map(|a| a.status).collect::<Vec<_>>(), [WorkerStatus::Running, WorkerStatus::Completed]);
+    assert!(group.agents.iter().all(|a| a.id.as_str() == "worker" && a.at_ms == 5 && a.name == "Reviewer"));
+}

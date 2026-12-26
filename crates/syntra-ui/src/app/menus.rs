@@ -62,6 +62,7 @@ impl App {
         self.history.clear();
         self.found.clear();
         let mut popup = Popup { kind, anchor, field: token(), editor, entries: vec![], selected: 0, scroll: 0., reveal: true, follow_check: false, workers_changed: false, provider_scroll: HashMap::new() };
+        self.expand_finished(&mut popup, None);
         popup.entries = self.entries(&popup);
         popup.selected = popup.entries.iter().position(|v| matches!(v.action, A::Stream(..)) || v.checked == Some(true) && v.action != A::Disabled).or_else(|| popup.entries.iter().position(|v| v.action != A::Disabled)).unwrap_or_default();
         if matches!(popup.kind, Panel::Select(_, Selector::Effort)) && !popup.entries.iter().any(|i| i.checked == Some(true)) {
@@ -475,9 +476,20 @@ impl App {
         }
         let refreshing = matches!(pop.kind, Panel::Select(id, Selector::Effort) if pop.entries.len()>3 && self.chats.get(&id).is_some_and(|c|self.settings.enabled(c.meta.provider)&&matches!(self.setup.get(&(c.meta.provider,c.meta.root.target.clone())),Some(ProviderSetup::Checking))));
         if pop.workers_changed {
-            let previous = pop.entries.get(pop.selected).map(|i| &i.action);
+            let previous = pop.entries.get(pop.selected).map(|i| i.action.clone());
+            self.expand_finished(&mut pop, previous.as_ref());
+            let previous = previous.as_ref();
             let next = self.entries(&pop);
-            pop.selected = next.iter().position(|i| Some(&i.action) == previous).or_else(|| next.iter().position(|i| matches!(i.action, A::Stream(..)))).unwrap_or_default();
+            pop.selected = next
+                .iter()
+                .position(|i| Some(&i.action) == previous)
+                .or_else(|| {
+                    let A::StopGroup(_, _, _, runs) = previous? else { return None };
+                    next.iter().position(|i| matches!(&i.action,A::Stream(_, Some(worker)) if runs.first().is_some_and(|run|run.id==*worker)))
+                })
+                .or_else(|| next.iter().position(|i| matches!(i.action, A::Stream(..))))
+                .unwrap_or_default();
+            pop.reveal |= pop.entries.get(pop.selected).is_none_or(|i| Some(&i.action) != previous);
             pop.entries = next;
             pop.workers_changed = false;
         } else if !refreshing && !matches!(pop.kind, Panel::Workers(..)) {
@@ -499,6 +511,14 @@ impl App {
             }
             pop.entries = next;
             pop.selected = pop.selected.min(pop.entries.len().saturating_sub(1));
+        }
+        if let Panel::Workers(id, _) | Panel::Confirm(id, ..) = pop.kind {
+            if !self.surface.worker_space.contains_key(&id) {
+                return;
+            }
+            self.draw_worker_overlay(ui, &mut pop, id);
+            self.popup = Some(pop);
+            return;
         }
         if pop.confirmation() {
             self.draw_confirmation(ui, &mut pop);
@@ -545,8 +565,6 @@ impl App {
             Panel::Resend(..) => (L::Review, 460., true),
             Panel::Changes(_) => (L::GitChanges, 540., false),
             Panel::Working => (L::Running, 390., false),
-            Panel::Workers(..) => (L::Workers, 460., false),
-            Panel::Confirm(..) => (L::ConfirmStop, 340., false),
             Panel::Approval(..) => (L::Review, 480., false),
             Panel::Rename(_) | Panel::RenameProject(_) => (L::Rename, 440., true),
             Panel::Link(..) => (L::Open, 296., false),
@@ -571,7 +589,7 @@ impl App {
             42. * k
         } else if editable {
             54. * k
-        } else if center || matches!(pop.kind, Panel::Quota | Panel::Confirm(..) | Panel::Approval(..)) {
+        } else if center || matches!(pop.kind, Panel::Quota | Panel::Approval(..)) {
             42. * k
         } else {
             6. * k
@@ -579,11 +597,6 @@ impl App {
         let line = if providers.is_some() { 46. * k } else { 30. * k };
         let pinned = usize::from(pop.kind == Panel::Quota);
         let rows_h = pop.entries.iter().skip(pinned).filter(|i| !matches!(i.decor, Decor::Stop)).count() as f32 * line;
-        if let Panel::Workers(session, _) = pop.kind {
-            if let Some(hit) = self.surface.hits.iter().find(|h| self.surface.actions[h.action].1 == A::Open(Panel::Workers(session, None))) {
-                pop.anchor = hit.area;
-            }
-        }
         if let Panel::Select(session, Selector::Model) = pop.kind {
             if pop.anchor == Rect::default() {
                 pop.anchor = self.tuning_anchor(session);
@@ -597,7 +610,7 @@ impl App {
         let anchor = pop.anchor;
         let above = anchor.y - 10. * k;
         let below = self.size.h - anchor.bottom() - 10. * k;
-        let prefer_up = if providers.is_some() { above >= below } else { matches!(pop.kind, Panel::Workers(..) | Panel::Confirm(..) | Panel::Select(..)) && (above >= header + line + 6. * k || above >= below) };
+        let prefer_up = if providers.is_some() { above >= below } else { matches!(pop.kind, Panel::Select(..)) && (above >= header + line + 6. * k || above >= below) };
         let max = if center || anchor == Rect::default() {
             self.size.h - 24. * k
         } else if prefer_up {

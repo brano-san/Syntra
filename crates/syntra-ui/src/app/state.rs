@@ -48,7 +48,8 @@ impl Chat {
             Scope::Foreground => None,
             Scope::Worker(n) => Some(n.clone()),
         };
-        let state = if saved.stream == stream { saved } else { ViewState { stream, ..ViewState::default() } };
+        let mut state = if saved.stream == stream { saved } else { ViewState { stream, ..ViewState::default() } };
+        state.bookmarks = self.saved.bookmarks.clone();
         workers::trace(self, "subscribe", &self.scope, self.revision);
         self.streams.insert(self.scope.clone(), Stream::new(id, state, load));
         if load {
@@ -314,6 +315,19 @@ impl App {
                     chat.commands = Some((connection, names));
                 }
             }
+            Update::TuningRejected { session, connection, requested, accepted } => {
+                let Some(chat) = self.chats.get(&session).filter(|c| c.status.connection == Some(connection)) else { return };
+                let current = chat.next_settings(models::catalogue(&self.setup, &chat.meta));
+                if current.model == requested.model && current.effort == requested.effort && current.fast == requested.fast && accepted.model == requested.model {
+                    let mut restore = chat.meta.settings.clone();
+                    restore.effort = accepted.effort;
+                    restore.fast = accepted.fast;
+                    if restore != chat.meta.settings {
+                        self.edit_meta(session, SessionEdit::Settings(restore));
+                        self.error(if self.lang().0 { "Провайдер отклонил настройки. Восстановлены прежние усилие и Fast." } else { "Provider rejected settings. Previous effort and Fast restored." });
+                    }
+                }
+            }
             Update::SettingsSaved { session, settled, success } => {
                 if let Some(chat) = self.chat_for_update(session) {
                     chat.saving_settings = chat.saving_settings.saturating_sub(1);
@@ -433,14 +447,27 @@ impl App {
             Update::Setup { provider, .. } if !self.settings.enabled(provider) => {}
             Update::Setup { provider, target, setup } => {
                 if let ProviderSetup::Ready { models, .. } = &setup {
-                    for chat in self.chats.values_mut().filter(|c| !c.started && c.meta.provider == provider && c.meta.root.target == target) {
-                        if chat.meta.settings.resolve_model(provider, models) && chat.persisted {
+                    for chat in self.chats.values_mut().filter(|c| c.meta.provider == provider && c.meta.root.target == target) {
+                        let settings = &mut chat.meta.settings;
+                        let changed = if settings.awaiting_catalog {
+                            !chat.started && settings.resolve_model(provider, models)
+                        } else if let Some(resolved) = settings.model.as_deref().filter(|id| *id != "default").and_then(|id| models::selection(models, Some(id))).filter(|m| Some(&m.id) != settings.model.as_ref()) {
+                            settings.model = Some(resolved.id.clone());
+                            true
+                        } else {
+                            false
+                        };
+                        if changed && chat.persisted {
                             chat.saving_settings += 1;
                             self.effects.push(Effect::EditSession { session: chat.meta.id, edit: SessionEdit::Settings(chat.meta.settings.clone()) });
                         }
                     }
                 }
+                if self.popup.as_ref().is_some_and(|p| matches!(p.kind,Panel::Select(id,Selector::Effort) if self.chats.get(&id).is_some_and(|c|c.meta.provider==provider && c.meta.root.target==target))) && self.setup.get(&(provider, target.clone())) != Some(&setup) {
+                    self.effort_motion.cancel();
+                }
                 self.setup.insert((provider, target), setup);
+                self.reload_provider_choices();
             }
             Update::Quota(q) => self.replace_quota(q),
             Update::QuotaCooldown { scope, until } => {

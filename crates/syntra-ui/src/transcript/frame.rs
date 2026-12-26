@@ -626,7 +626,7 @@ impl TranscriptView {
             }
             self.metrics = metrics;
             self.russian = ui.russian;
-            self.scroll.pinned = false;
+            self.scroll.pinned &= self.navigator.anchored(&self.state.scroll);
         } else {
             self.heights.extend(doc.metas())
         }
@@ -670,13 +670,14 @@ impl TranscriptView {
             self.state.read_until = self.state.read_until.max(Some(BlockId(stats.visible.end - 1)))
         }
         self.render_bar(ui);
+        self.draw_navigator(ui, area, column, doc, context.status, out);
         let last_hint = self.interact.hint.take();
         let mut pending_hint = false;
         if self.interact.drag.is_none() && self.interact.pressed.is_none() {
             if let Some((x, y)) = ui.pointer {
                 let hovered = self.interact.hits.iter().rev().find(|h| h.rect.contains(x, y));
                 let tip = hovered.and_then(|h| match &h.action {
-                    Action::Timestamp(_) | Action::CopyMessage(_) | Action::Retry(_) => self.interact.nodes.iter().find(|n| n.id == h.id)?.help.as_deref(),
+                    Action::Timestamp(_) | Action::CopyMessage(_) | Action::Retry(_) | Action::Agent(_) => self.interact.nodes.iter().find(|n| n.id == h.id)?.help.as_deref(),
                     Action::Link(path, _) => Some(self.interact.nodes.iter().find(|n| n.id == h.id).and_then(|n| n.help.as_deref()).unwrap_or(path.as_str())),
                     Action::Expand(Expanded { operation: Some(_), .. }) | Action::FoldFile(..) | Action::CodeOption(..) | Action::Copy(..) | Action::CopyPath(_) | Action::RawInput(..) => self.interact.nodes.iter().find(|n| n.id == h.id)?.help.as_deref(),
                     _ => None,
@@ -719,6 +720,7 @@ impl TranscriptView {
                 let instances = &ui.gfx.dl.instances[first..];
                 if !stats.pending
                     && !pending_hint
+                    && !self.navigator.changing()
                     && self.scroll.motion == 0.
                     && self.scroll.settling.is_none()
                     && self.interact.drag.is_none()

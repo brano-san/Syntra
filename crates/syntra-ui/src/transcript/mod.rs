@@ -2,6 +2,7 @@ pub mod copy;
 pub mod pictures;
 mod heights;
 mod scroll;
+mod navigator;
 mod cache;
 mod math;
 mod scene;
@@ -9,6 +10,7 @@ mod code;
 mod frame;
 mod input;
 mod work;
+mod activity;
 mod cards;
 mod messages;
 pub(crate) mod icons;
@@ -127,6 +129,7 @@ pub struct Response {
     pub pending: Option<u64>,
     pub retry: Option<BlockId>,
     pub gallery: Option<GalleryImage>,
+    pub worker: Option<syntra_core::ids::NativeId>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -186,6 +189,7 @@ pub struct TranscriptView {
     idle: Option<frame::Idle>,
     last_output: Option<Instant>,
     scroll: scroll::Controller,
+    navigator: navigator::Navigator,
     requests: HashSet<u32>,
     queued: Option<Effect>,
     interact: Interactions,
@@ -206,6 +210,7 @@ impl TranscriptView {
             idle: None,
             last_output: None,
             scroll: scroll::Controller::default(),
+            navigator: navigator::Navigator::default(),
             requests: HashSet::new(),
             queued: None,
             interact: Interactions::default(),
@@ -222,6 +227,7 @@ impl TranscriptView {
         self.count = document.len();
         match applied {
             Applied::Missing(id) | Applied::Appended(id) | Applied::Changed(id) => {
+                self.navigator.invalidate(id);
                 if (id.0 as usize) < self.heights.len() {
                     self.scroll.invalidate(id);
                 }
@@ -236,6 +242,7 @@ impl TranscriptView {
                 }
             }
             Applied::Grown { block, from } => {
+                self.navigator.invalidate(block);
                 self.scroll.invalidate(block);
                 cache::grow(self.id, block, from);
             }
@@ -272,12 +279,13 @@ impl TranscriptView {
         self.metrics = [0.; 5];
         self.requests = HashSet::new();
         self.scroll.clear_layout();
+        self.navigator = navigator::Navigator::default();
         let questions = std::mem::take(&mut self.interact.questions);
         self.interact = Interactions { questions, ..Interactions::default() };
     }
 
     pub fn heap_bytes(&self) -> usize {
-        self.idle.as_ref().map_or(0, frame::Idle::bytes) + self.heights.bytes() + self.scroll.bytes() + cache::bytes(self.id) + self.interact.bytes() + self.state.expanded.capacity() * size_of::<Expanded>() + self.requests.capacity() * 8
+        self.idle.as_ref().map_or(0, frame::Idle::bytes) + self.heights.bytes() + self.navigator.bytes() + self.scroll.bytes() + cache::bytes(self.id) + self.interact.bytes() + self.state.expanded.capacity() * size_of::<Expanded>() + self.requests.capacity() * 8
     }
 
     pub fn accessibility(&self, parent: u64, out: &mut Vec<Node>) {

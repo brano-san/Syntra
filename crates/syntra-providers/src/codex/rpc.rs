@@ -365,12 +365,16 @@ impl CodexAdapter {
             }
             Pending::Account | Pending::Limits(_) => self.account_error(p, error, out),
             Pending::Models(..) => {
+                self.models.clear();
+                out.account.push(AgentEvent::ModelsListed { models: Vec::new() });
                 self.broadcast(notice(Severity::Warning, detail), out);
                 self.models_ready(out);
             }
             Pending::Configure(s, command) => {
                 if let Some(stream) = self.sessions.get(&s).and_then(|s| s.thread.as_ref()).and_then(|id| self.streams.get_mut(&id.0)) {
-                    stream.preparing = None;
+                    if let Some(requested) = stream.preparing.take() {
+                        stream.route.emit(out, AgentEvent::TuningRejected { requested, accepted: stream.settings.clone() });
+                    }
                 }
                 reject(out, s, message_key(&command), RejectReason::Refused, Some(detail));
             }

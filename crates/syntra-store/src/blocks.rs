@@ -9,7 +9,10 @@ use rusqlite::params;
 use std::{collections::HashMap, ops::Range};
 use OperationField::{Diff, Input, Output};
 
-const BODY_VERSION: u8 = 1;
+#[cfg(test)]
+mod tests;
+
+const BODY_VERSION: u8 = 2;
 const BASE: i64 = -1;
 const KINDS: [BlockKind; 8] = [BlockKind::User, BlockKind::Assistant, BlockKind::Work, BlockKind::Plan, BlockKind::Approval, BlockKind::Image, BlockKind::Notice, BlockKind::Boundary];
 
@@ -25,6 +28,17 @@ fn op(index: u32, field: OperationField, part: u16) -> Leaf {
 
 pub fn body(bytes: &[u8]) -> Result<Body> {
     let (&version, data) = bytes.split_first().ok_or(Error::InvalidData)?;
+    if version == 1 {
+        let (kind, fields) = postcard::take_from_bytes::<u32>(data)?;
+        return match KINDS.get(kind as usize) {
+            Some(BlockKind::Work) => {
+                let (operations, reasoning) = decode(fields)?;
+                Ok(Body::Work(syntra_core::transcript::WorkGroup { operations, reasoning, ..Default::default() }))
+            }
+            Some(BlockKind::Boundary) => Ok(Body::Boundary { compacted: decode(fields)?, automatic: false }),
+            _ => decode(data),
+        };
+    }
     if version != BODY_VERSION {
         return Err(Error::UnsupportedBody(version));
     }

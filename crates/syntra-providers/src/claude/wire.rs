@@ -15,6 +15,7 @@ pub(super) struct Frame<'a> {
     api_message_id: Option<&'a str>,
     #[serde(borrow)]
     event: Event<'a>,
+    model: Option<String>,
     message: Value,
     tool_use_result: Value,
     tool_result_meta: Value,
@@ -38,6 +39,7 @@ pub(super) struct Frame<'a> {
     pub is_backgrounded: Option<bool>,
     #[serde(rename = "permissionMode")]
     mode: Option<&'a str>,
+    compact_metadata: Value,
     slash_commands: Value,
     commands: Value,
     usage: Value,
@@ -108,6 +110,16 @@ impl ClaudeAdapter {
             self.overflow(out);
             return;
         }
+        if scope == Scope::Foreground {
+            let model = match (f.kind, f.subtype) {
+                ("system", "init") => f.model.as_deref(),
+                ("assistant", _) => f.message["model"].as_str(),
+                _ => None,
+            };
+            if let Some(id) = model.filter(|v| !v.is_empty() && v.len() <= 256 && !v.starts_with('<')) {
+                self.emit(out, AgentEvent::EffectiveModel(id.to_owned()));
+            }
+        }
         match f.kind {
             "control_response" => self.response(&f.response, out),
             "control_request" => self.request(scope, f.request_id, f.request, size, out),
@@ -139,7 +151,7 @@ impl ClaudeAdapter {
                     }
                 }
                 "task_started" | "task_updated" | "task_progress" | "task_notification" | "background_tasks_changed" => self.task(now, f.subtype, &f, out),
-                "compact_boundary" => out.emit(self.session, scope, AgentEvent::HistoryBoundary { compacted: true }),
+                "compact_boundary" => out.emit(self.session, scope, AgentEvent::HistoryBoundary { compacted: true, automatic: f.compact_metadata["trigger"] == "auto" }),
                 "commands_changed" if scope == Scope::Foreground => self.commands(if f.commands.is_array() { &f.commands } else { &f.slash_commands }, out),
                 "thinking_tokens" | "commands_changed" | "hook_started" | "hook_response" | "hook_progress" | "files_persisted" => {}
                 _ => self.unknown += 1,
@@ -336,7 +348,7 @@ impl ClaudeAdapter {
                 AgentEvent::TextFinished { key, text: string(b, "text").into() }
             }
             "tool_use" | "server_tool_use" => return self.tool(now, scope, b, out),
-            "image" => return self.image(scope, key, b, out),
+            "image" => return self.image(scope, key, b, None, out),
             "thinking" | "redacted_thinking" => return,
             _ => {
                 self.unknown += 1;

@@ -91,18 +91,22 @@ impl ClaudeAdapter {
             .iter()
             .take(1024)
             .filter_map(|m| {
-                let id = m["value"].as_str()?;
+                let value = m["value"].as_str()?;
+                let id = m["resolvedModel"].as_str().filter(|v| !v.is_empty()).unwrap_or(value);
                 Some(ModelInfo {
                     id: id.into(),
+                    aliases: vec![value.into()],
+                    unavailable: m["available"] == false,
                     label: m["displayName"].as_str().unwrap_or(id).into(),
                     description: string(m, "description").into(),
                     efforts: items(&m["supportedEffortLevels"]).iter().filter_map(|v| v.as_str().map(str::to_owned)).collect(),
                     default_effort: m["defaultEffortLevel"].as_str().filter(|level| !level.is_empty() && *level != "default").map(str::to_owned),
                     supports_fast: false,
-                    is_default: id == "default" || m["isDefault"] == true,
+                    is_default: value == "default" || m["isDefault"] == true,
                 })
             })
             .collect();
+        let models = ModelInfo::normalize(models);
         for model in &models {
             if let Some(level) = &model.default_effort {
                 self.default_efforts.insert(model.id.clone(), level.clone());
@@ -189,6 +193,7 @@ impl ClaudeAdapter {
             Control::Usage(asked) => self.usage(asked, success, data, error, out),
             Control::Remote(request) => self.emit(out, AgentEvent::CommandResult { request, rows: success.then(Vec::new) }),
             Control::Model(_) | Control::Effort(_) | Control::Mode(_) if !success => {
+                let accepted = self.applied.clone();
                 if !consistent {
                     if let Some(model) = data["model"].as_str() {
                         self.applied.model = Some(model.into());
@@ -199,7 +204,12 @@ impl ClaudeAdapter {
                     self.mode_unconfirmed = true;
                 }
                 if let Some(p) = self.pending.take() {
-                    let reason = if matches!(control, Control::Mode(PermissionMode::Full)) {
+                    if matches!(control, Control::Effort(_)) {
+                        self.emit(out, AgentEvent::TuningRejected { requested: p.settings, accepted });
+                    }
+                    let reason = if matches!(control, Control::Effort(_)) {
+                        phrase!("Claude Code rejected the reasoning effort. The message was not sent.", "Claude Code отклонил уровень усилия. Сообщение не отправлено.")
+                    } else if matches!(control, Control::Mode(PermissionMode::Full)) {
                         phrase!("Claude Code did not allow full access. Choose another permission mode.", "Claude Code не разрешил полный доступ. Выберите другой режим разрешений.")
                     } else {
                         reason

@@ -47,6 +47,8 @@ pub fn plain(body: &Body) -> Cow<'_, str> {
         }
         Body::Work(group) => {
             fields.extend(group.reasoning.iter().map(AsRef::as_ref));
+            fields.extend(group.agents.iter().map(|a| a.name.as_str()));
+            fields.extend(group.images.iter().map(|i| i.alt.as_str()));
             for item in &group.operations {
                 fields.push(&item.operation.title);
                 fields.extend(item.operation.input.as_deref());

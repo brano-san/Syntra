@@ -2,6 +2,12 @@ use super::*;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Glyph {
+    Terminal,
+    Pencil,
+    Context,
+    Photograph,
+    Search,
+    Agent(u8),
     Copy,
     CopyMessage,
     SendAgain,
@@ -58,6 +64,42 @@ impl Glyph {
             c
         };
         match self {
+            Self::Terminal => {
+                dl.outline(rect(1., 2.5, 14., 11.), color, 2. * k, stroke);
+                dl.polyline(&[(4., 5.5), (6.5, 8.), (4., 10.5)].map(point), stroke, color);
+                dl.rect(rect(8., 10., 4., 1.3), color);
+            }
+            Self::Pencil => {
+                dl.polyline(&[(2., 14.), (2.8, 10.2), (11.4, 1.6), (14.4, 4.6), (5.8, 13.2), (2., 14.)].map(point), stroke, color);
+                dl.polyline(&[(9., 4.), (12., 7.)].map(point), stroke, color);
+            }
+            Self::Context => {
+                for (a, b) in [(1.5, 5.), (14.5, 11.)] {
+                    dl.polyline(&[(4.5, a), (8., b), (11.5, a)].map(point), stroke, color);
+                }
+                dl.rect(rect(1., 7.25, 14., 1.5), color);
+            }
+            Self::Photograph => {
+                dl.outline(rect(1., 2., 14., 12.), color, 2. * k, stroke);
+                dl.circle(rect(4., 4., 3., 3.), color);
+                dl.polyline(&[(2., 12.), (5., 9.), (7., 11.), (11., 7.), (15., 11.)].map(point), stroke, color);
+            }
+            Self::Search => {
+                dl.outline(rect(1.5, 1.5, 10., 10.), color, 5. * k, stroke);
+                dl.polyline(&[(10., 10.), (14.5, 14.5)].map(point), stroke, color);
+            }
+            Self::Agent(face) => {
+                dl.outline(rect(1.5, 4., 13., 10.), color, (2. + f32::from(face % 3)) * k, stroke);
+                let a = 5. + f32::from(face % 4) * 2.;
+                dl.polyline(&[(a, 4.), (a, 1.5)].map(point), stroke, color);
+                for i in [4.5, 9.5] {
+                    if face & 4 == 0 {
+                        dl.round_rect(rect(i, 7.5, 2., 3.), color, k);
+                    } else {
+                        dl.rect(rect(i - 0.5, 8., 3., 1.5), color);
+                    }
+                }
+            }
             Self::Numbers => {
                 for i in [5., 10.] {
                     dl.rect(rect(2., i, 12., 1.4), color);

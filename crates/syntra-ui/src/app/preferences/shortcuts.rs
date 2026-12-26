@@ -38,6 +38,8 @@ const SHORTCUTS: &[Shortcut] = &[
     shortcut("attention", L::NextAttention, F(8), Mods::NONE),
     shortcut("back", L::Back, Left, ALT),
     shortcut("forward", L::Forward, Right, ALT),
+    shortcut("prompt_up", L::Prompts, Up, ALT),
+    shortcut("prompt_down", L::Prompts, Down, ALT),
     shortcut("next_tab", L::CycleTabs, Tab, CTRL),
     shortcut("previous_tab", L::CycleTabs, Tab, CTRL_SHIFT),
     shortcut("tab_left", L::Reorder, PageUp, CTRL_SHIFT),

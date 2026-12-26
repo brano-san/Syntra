@@ -47,7 +47,7 @@ fn providers_preferences_popover_and_scope_confirmations() {
     s.key(Key::Down, Mods::NONE);
     s.key(Key::Enter, Mods::NONE);
     s.click(Role::MenuItem, "Codex · Default model");
-    s.key(Key::Enter, Mods::NONE);
+    s.click(Role::MenuItem, "Provider default");
     s.click(Role::Tab, "Permissions");
     s.shot("v3-default-access");
     s.click(Role::MenuItem, "Default access");

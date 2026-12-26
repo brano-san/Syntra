@@ -167,22 +167,31 @@ impl App {
         let sf = &mut self.surface;
         sf.hits.set_layer(4);
         sf.put(self.size, A::Setting(Setting::Close), Role::Pane, ui.say("Close list", "Закрыть список"));
+        let model = matches!(kind, Select::Provider(FieldKind::Model(_)));
+        let head = if model { 30. * k * ui.text_scale.max(1.) } else { 0. };
         let step = 34. * k * ui.text_scale.max(1.);
-        let count = (((self.size.h - 26. * k) / step).max(1.) as usize).min(options.len()).min(14);
+        let count = (((self.size.h - head - 26. * k) / step).max(1.) as usize).min(options.len()).min(14);
         let start = selected.saturating_sub(count / 2).min(options.len().saturating_sub(count));
-        let h = step * count as f32 + 8. * k;
+        let h = step * count as f32 + 8. * k + head;
         let y = if a.bottom() + h + 8. * k <= self.size.h { a.bottom() + 4. * k } else { (a.y - h - 4. * k).max(4. * k) };
-        let b = Rect::new(a.x, y, a.w, h);
+        let w = if model { a.w.max(308. * k).min((self.size.w - 8. * k).max(k)) } else { a.w };
+        let b = Rect::new((a.right() - w).max(4. * k), y, w, h);
         ui.gfx.dl.shadow(b, p.shadow, 8. * k, 10. * k);
         ui.gfx.dl.round_rect(b, p.raised, 8. * k);
         ui.gfx.dl.outline(b, p.outline, 8. * k, k);
+        if model {
+            let title = ui.say("Model selection", "Выбор модели");
+            let r = Rect::new(b.x + 12. * k, b.y + 3. * k, w - 24. * k, head);
+            ui.label(r, title, Style::Strong, p.text);
+            sf.put(r, A::Disabled, Role::Heading, title);
+        }
         if count < options.len() {
-            let travel = h - 8. * k;
+            let travel = h - head - 8. * k;
             let unit = travel / options.len() as f32;
-            ui.gfx.dl.round_rect(Rect::new(b.right() - 6. * k, b.y + 4. * k + start as f32 * unit, 3. * k, (count as f32 * unit).max(4. * k)), p.outline, k);
+            ui.gfx.dl.round_rect(Rect::new(b.right() - 6. * k, b.y + head + 4. * k + start as f32 * unit, 3. * k, (count as f32 * unit).max(4. * k)), p.outline, k);
         }
         for (i, value) in options.iter().enumerate().skip(start).take(count) {
-            let row = Rect::new(b.x + 4. * k, b.y + 4. * k + step * (i - start) as f32, b.w - 8. * k, step);
+            let row = Rect::new(b.x + 4. * k, b.y + head + 4. * k + step * (i - start) as f32, b.w - 8. * k, step);
             if i == selected || ui.hovered(row) {
                 ui.gfx.dl.round_rect(row, p.selected, 5. * k)
             }
@@ -209,6 +218,9 @@ impl App {
             }
             if let Some(n) = sf.put(row, A::Setting(Setting::Pick(kind, i)), Role::MenuItem, value) {
                 n.selected = Some(i == index);
+                if model && self.preferences.choices.get(i).is_some_and(|(_, v)| matches!(v, Value::Retry(_))) {
+                    n.help = Some(ui.say("Check again", "Проверить ещё раз").into());
+                }
             }
         }
     }

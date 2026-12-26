@@ -272,6 +272,30 @@ impl App {
             Char(c) => Char(c.to_ascii_lowercase()),
             _ => k,
         };
+        if self.popup.is_none() && self.capture.is_none() {
+            if k == Escape {
+                if let Some(Action::Doc(id)) = self.hover {
+                    if self.chats.get(&id).and_then(Chat::current).is_some_and(|s| s.view.has_preview()) {
+                        self.doc_event(id, &Event::Key { key: k, mods: m, pressed: true, repeat }, cx);
+                        return;
+                    }
+                }
+            }
+            if let Some(id) = self.current() {
+                if let Some(stream) = self.chats.get(&id).and_then(Chat::current) {
+                    let (key, mods) = self.shortcut_keys(k, m).unwrap_or((Other, Mods::NONE));
+                    let enter = mods.alt && !mods.ctrl && !mods.shift && matches!(key, Up | Down) && stream.document.prompts().len() > 1;
+                    let traverse = stream.view.keyboard_preview() && mods == Mods::NONE && matches!(key, Up | Down | PageUp | PageDown | Home | End | Enter | Space | Escape);
+                    if enter || traverse {
+                        self.doc_event(id, &Event::Key { key, mods, pressed: true, repeat }, cx);
+                        return;
+                    }
+                    if stream.view.keyboard_preview() {
+                        self.doc_event(id, &Event::Key { key: Escape, mods: Mods::NONE, pressed: true, repeat: false }, cx);
+                    }
+                }
+            }
+        }
         if self.popup.is_none() && self.shortcut_keys(k, m) == Some((Char('b'), Mods::CTRL_SHIFT)) {
             if let Some(id) = self.current().filter(|_| !repeat) {
                 self.open_side(id, "");
@@ -397,7 +421,7 @@ impl App {
                     return;
                 }
             }
-            if p.confirmation() && matches!(k, Left | Right | Tab | Up | Down) {
+            if (p.confirmation() || matches!(p.kind, Panel::Workers(..))) && matches!(k, Left | Right | Tab | Up | Down | PageUp | PageDown) {
                 self.tabbed = true;
             }
             if (matches!(k, Up | Down | Tab | PageDown | PageUp) || p.confirmation() && matches!(k, Left | Right)) && !p.entries.is_empty() {
@@ -537,6 +561,12 @@ impl App {
         }
         if k == F(6) || k == Tab {
             self.cycle(m.shift, k == F(6));
+            if let Some(Action::DocumentItem(id, node)) = self.focused {
+                if self.chats.get(&id).and_then(Chat::current).is_some_and(|s| s.view.prompt_button(node)) {
+                    self.focus_session(id);
+                    self.doc_event(id, &Event::A11yFocus(node), cx);
+                }
+            }
             return;
         }
         if k == Apps || k == F(10) && m.shift {
@@ -596,6 +626,9 @@ impl App {
         }
     }
     fn cancel(&mut self, cx: &mut dyn WindowCx) {
+        if matches!(self.capture, Some(Capture::Effort(_))) {
+            self.effort_motion.cancel();
+        }
         if matches!(self.capture, Some(Capture::Slider(..))) {
             self.save_settings()
         }
@@ -645,6 +678,9 @@ impl App {
             let from = gallery::Conversation { session: id, stream: c.scope.clone(), root: c.meta.root.clone(), blocks: s.document.len() as u32 };
             self.open_gallery(picture, Some(from));
         }
+        if let Some(worker) = response.worker.take() {
+            self.run(Action::Stream(id, Some(worker)), Rect::default(), cx);
+        }
         cx.set_cursor(response.cursor);
         let redraw = response.redraw;
         self.doc_result(response, effects);
@@ -675,6 +711,11 @@ impl App {
         let Event::MouseDown { x, y, button, clicks, mods } = *e else { return };
         self.tabbed = false;
         self.pointer = Some((x, y));
+        if let Some(stream) = self.current().and_then(|id| self.chats.get_mut(&id)).and_then(Chat::current_mut) {
+            if !stream.bounds.contains(x, y) {
+                stream.view.dismiss_navigation();
+            }
+        }
         self.links.clear();
         self.copied = None;
         let owner = self.popup.as_ref().map(|p| p.field);
@@ -756,8 +797,9 @@ impl App {
                 self.capture = Some(Capture::Drag(Drag { tab, origin: a, moving: false, dest: None, unavailable: false, last_frame: None }))
             }
             Action::Pick(id, Choice::Effort(_)) => {
-                self.tuning_action(&a);
-                self.capture = Some(Capture::Effort(id));
+                if self.effort_motion.press(x) {
+                    self.capture = Some(Capture::Effort(id));
+                }
             }
             Action::Setting(Setting::Slider(kind)) => {
                 self.adjust_slider(kind, r, x);
@@ -930,7 +972,7 @@ impl App {
                 self.drawer = open;
                 self.save_settings()
             }
-            Some(Capture::Effort(id)) => self.drag_effort(id, x),
+            Some(Capture::Effort(id)) => self.release_effort(id, x),
             Some(Capture::Slider(..)) => self.save_settings(),
             Some(Capture::Divider(_)) => self.save_layout(),
             Some(Capture::Doc(id)) => {
@@ -1032,6 +1074,7 @@ impl App {
             Event::Key { key, mods, pressed: true, repeat } => self.key(key, mods, repeat, cx),
             Event::Key { .. } => redraw = false,
             Event::Dictated { token, text } => self.dictated(token, text),
+            Event::Text(ref s) if s == " " && self.current().and_then(|id| self.chats.get(&id)).and_then(Chat::current).is_some_and(|s| s.view.keyboard_preview()) => {}
             Event::Text(_) if self.ignore_settings_text() => {}
             Event::Text(ref s) if self.vim_text(s) => {}
             Event::Text(s) => {
@@ -1104,7 +1147,7 @@ impl App {
                             }
                         }
                         _ => {
-                            if let Some(pop) = self.popup.as_mut().filter(|p| matches!(p.kind, Panel::Select(_, Selector::Model | Selector::Effort))) {
+                            if let Some(pop) = self.popup.as_mut().filter(|p| matches!(p.kind, Panel::Select(_, Selector::Model | Selector::Effort) | Panel::Workers(..))) {
                                 if let Some(index) = pop.entries.iter().position(|i| i.action == a && a != Action::Disabled) {
                                     pop.selected = index;
                                     pop.reveal = true;

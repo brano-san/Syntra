@@ -33,6 +33,7 @@ impl Surface {
         self.parent.hash(&mut hasher);
         std::mem::discriminant(&a).hash(&mut hasher);
         match &a {
+            Action::Stream(id, child) => (id, child).hash(&mut hasher),
             Action::Tab(t) | Action::Close(t) => t.hash(&mut hasher),
             Action::Expand(p) => p.hash(&mut hasher),
             Action::Reveal(s, b) => {
@@ -176,9 +177,11 @@ impl App {
             self.space.w = (w - inset).max(0.);
             self.layout.solve_into(self.space, min, k, &mut self.solved)
         }
+        let navigation = self.current().and_then(|id| self.chats.get(&id)).and_then(Chat::current).map(|s| s.view.history_available()).unwrap_or_default();
         let surface = &mut self.surface;
         surface.feedback.begin();
         surface.hits.clear();
+        surface.worker_space.clear();
         surface.clip = None;
         surface.actions.clear();
         surface.tree.nodes.clear();
@@ -189,7 +192,7 @@ impl App {
         ui.gfx.dl.rect(Rect::new(0., 0., w, bar), window);
         for (i, (hint, label, a)) in [(L::Sidebar, "◫", Action::Sidebar), (L::Back, "←", Action::Back(true)), (L::Forward, "→", Action::Back(false))].into_iter().enumerate() {
             let r = Rect::new((6. + i as f32 * 32.) * k, 2. * k, 32. * k, 32. * k);
-            let unavailable = matches!(a,Action::Back(true) if self.past.is_empty()) || matches!(a,Action::Back(false) if self.future.is_empty());
+            let unavailable = matches!(a,Action::Back(true) if self.past.is_empty() && !navigation.0) || matches!(a,Action::Back(false) if self.future.is_empty() && !navigation.1);
             surface.button(&mut ui, r, if unavailable { Action::Disabled } else { a }, l.t(hint), label)
         }
         self.quota_toolbar(&mut ui, Rect::new(106. * k, 0., (w - 248. * k).max(0.), bar));
@@ -401,6 +404,19 @@ impl App {
                 }
             }
         }
+        if self.popup.is_none() {
+            if let Some(node) = self.current().and_then(|id| self.chats.get(&id)).and_then(Chat::current).and_then(|s| s.view.focused_prompt()) {
+                self.surface.tree.focus = Some(node);
+            }
+        }
+        if self.tabbed && self.popup.as_ref().is_some_and(|pop| matches!(pop.kind, Panel::Workers(..))) {
+            if let Some(node) = self.surface.tree.nodes.iter().find(|n| Some(n.id) == self.surface.tree.focus && n.role == Role::MenuItem) {
+                if ui.measure(&node.name, Style::Control) > node.bounds.w - 210. * k && matches!(desired, Some(Action::Stream(_, Some(_)))) {
+                    self.draw_tip(ui, &node.name, node.bounds.x, node.bounds.y);
+                    return;
+                }
+            }
+        }
         let Some((x, y)) = self.pointer.filter(|_| self.capture.is_none() && self.hover.is_some()) else { return };
         let Some(hit) = self.surface.hits.at(x, y) else { return };
         let (id, a, _) = &self.surface.actions[hit.action];
@@ -417,7 +433,10 @@ impl App {
             ui.wake_in(delay - elapsed);
             return;
         }
-        let msg = n.help.as_deref().unwrap_or(&n.name);
+        self.draw_tip(ui, n.help.as_deref().unwrap_or(&n.name), x, y);
+    }
+    fn draw_tip<B: TextBackend>(&self, ui: &mut Ui<'_, B>, msg: &str, x: f32, y: f32) {
+        let (p, k) = (ui.palette, ui.scale);
         let mut wrapped = Vec::new();
         for line in msg.lines().take(8) {
             let mut rest = line;

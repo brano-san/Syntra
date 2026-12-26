@@ -2,6 +2,8 @@
 
 Syntra — нативное настольное приложение на Rust для нескольких живых чатов Claude Code и Codex в одном окне. Начните с [docs/PROJECT.md](docs/PROJECT.md), затем [docs/architecture/architecture.md](docs/architecture/architecture.md) и [docs/STATUS.md](docs/STATUS.md).
 
+Перед выпуском откройте [руководство по выпуску](docs/RELEASE.md). В нём приведены шаблон заметок и проверка пакетов.
+
 ## Проверка изменений
 
 ```powershell

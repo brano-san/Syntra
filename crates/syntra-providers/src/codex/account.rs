@@ -72,6 +72,8 @@ impl CodexAdapter {
             let Some(id) = string(model, "id").or_else(|| string(model, "model")) else { continue };
             models.push(ModelInfo {
                 id: id.into(),
+                aliases: string(model, "model").map(str::to_owned).into_iter().collect(),
+                unavailable: model["available"] == false,
                 label: string(model, "displayName").unwrap_or(id).into(),
                 description: field(model, "description").unwrap_or_default(),
                 efforts: array(model, "supportedReasoningEfforts").iter().filter_map(|v| field(v, "reasoningEffort")).collect(),
@@ -83,7 +85,8 @@ impl CodexAdapter {
         if let Some(cursor) = string(result, "nextCursor").filter(|_| page < 64 && models.len() < 1024) {
             self.call(Pending::Models(models, page + 1), "model/list", json!({"cursor":cursor}), out);
         } else {
-            self.models = models.iter().map(|m| ModelDefaults { id: m.id.clone(), is_default: m.is_default, effort: m.default_effort.clone(), supports_fast: m.supports_fast }).collect();
+            let models = ModelInfo::normalize(models);
+            self.models = models.iter().filter(|m| !m.unavailable).map(|m| ModelDefaults { id: m.id.clone(), is_default: m.is_default, effort: m.default_effort.clone(), supports_fast: m.supports_fast }).collect();
             out.account.push(AgentEvent::ModelsListed { models });
             self.models_ready(out);
         }
@@ -108,7 +111,13 @@ impl CodexAdapter {
         }
     }
 
+    fn invalidate_models(&mut self) {
+        self.pending.retain(|_, request| !matches!(request, Pending::Models(..)));
+        self.models.clear();
+    }
+
     fn signed_out(&mut self, out: &mut Outbox) {
+        self.invalidate_models();
         self.owner_epoch = self.owner_epoch.wrapping_add(1);
         self.clear_skills(out);
         self.account = Account { signed_out: true, stale: true, ..Default::default() };
@@ -127,6 +136,8 @@ impl CodexAdapter {
             }
             return;
         }
+        let owner = self.account.tag;
+        let switched = self.account.signed_out || self.owner_epoch != 0 && !self.account.published;
         self.account.signed_out = false;
         self.account.tag = string(&value["account"], "email").filter(|s| !s.is_empty()).map(|email| {
             use std::hash::{Hash, Hasher};
@@ -134,6 +145,10 @@ impl CodexAdapter {
             email.hash(&mut h);
             h.finish()
         });
+        if switched || owner.is_some() && self.account.tag != owner {
+            self.invalidate_models();
+            self.call(Pending::Models(Vec::new(), 0), "model/list", json!({}), out);
+        }
         self.account.plan = field(&value["account"], "planType");
         if let Some(observation) = self.account.deferred.take() {
             self.publish(observation, out);
@@ -177,6 +192,7 @@ impl CodexAdapter {
                 if !same_owner {
                     self.owner_epoch = self.owner_epoch.wrapping_add(1);
                     self.clear_skills(out);
+                    self.invalidate_models();
                     let reset = self.account.published;
                     self.account = Account { stale: true, refresh_pending: true, ..Default::default() };
                     if reset {

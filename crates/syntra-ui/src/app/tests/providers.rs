@@ -177,3 +177,112 @@ fn switching_disabled_provider_does_not_elevate_an_existing_chat() {
     a.update(Update::Setup { provider: ProviderKind::Codex, target: Target::Local, setup: discovery(ProviderKind::Codex) });
     assert!(a.chats[&id].meta.settings.awaiting_catalog);
 }
+
+#[test]
+fn unavailable_suggested_model_remains_in_the_settings_menu() {
+    let mut a = scene(1);
+    a.settings.provider_defaults.clear();
+    let mut setup = model_setup("Opus 5.5");
+    if let ProviderSetup::Ready { models, .. } = &mut setup {
+        models.remove(0);
+        models.truncate(3);
+        for (m, name) in models.iter_mut().zip(["Opus 5.5", "Fable 5.2", "Sonnet 5.5"]) {
+            m.label = name.into();
+        }
+    }
+    a.update(Update::Setup { provider: ProviderKind::Claude, target: Target::Local, setup });
+    a.show(Panel::Settings, Rect::default());
+    a.category(Page::Providers);
+    frame(&mut a, 1280.);
+    let item = a.popup.as_ref().unwrap().entries.iter().find(|i| i.value.as_deref() == Some("Opus 5.6")).unwrap().clone();
+    let Action::Setting(Setting::Menu(field)) = item.action else { panic!() };
+    a.setting(Setting::Menu(field));
+    frame(&mut a, 1280.);
+    let options: Vec<_> = a.surface.tree.nodes.iter().filter(|n| n.role == Role::MenuItem).map(|n| (&n.name, n.selected)).collect();
+    assert!(a.surface.tree.nodes.iter().any(|n| n.role == Role::Heading && n.name == "Выбор модели"));
+    assert!(options.iter().any(|(s, _)| s.contains("Не удалось проверить")));
+    assert_eq!(options.iter().filter(|(s, checked)| s.contains("Opus 5.6") && *checked == Some(true)).count(), 1);
+}
+
+#[test]
+fn offline_alias_survives_restore_then_resolves_once_and_unknown_model_is_selectable() {
+    let mut a = scene(1);
+    let id = a.current().unwrap();
+    let p = ProviderKind::Claude;
+    let settings = &mut a.chats.get_mut(&id).unwrap().meta.settings;
+    settings.model = Some("opus".into());
+    let update = |setup| Update::Setup { provider: p, target: Target::Local, setup };
+    a.update(update(ProviderSetup::Failed { reason: "offline".into() }));
+    frame(&mut a, 1280.);
+    assert_eq!(a.chats[&id].meta.settings.model.as_deref(), Some("opus"));
+    assert!(a.model_names(&a.chats[&id]).0.contains("⚠"));
+    let mut setup = discovery(p);
+    if let ProviderSetup::Ready { models, .. } = &mut setup {
+        models[1].aliases.push("opus".into());
+        models[2].id = "unknown".into();
+        models[2].label = "New family".into();
+        models[3].unavailable = true;
+    }
+    a.update(update(setup));
+    frame(&mut a, 1280.);
+    let chat = &a.chats[&id];
+    assert_eq!(chat.meta.settings.model.as_deref(), Some("verified-Claude"));
+    let rows = a.model_choices(chat, Selector::Model);
+    assert_eq!(rows.iter().filter(|i| i.checked == Some(true) && i.name == "Opus 5.6").count(), 1);
+    assert!(!rows.iter().any(|i| i.action == Action::Pick(id, Choice::Model(p, Some("id2".into())))));
+    a.show(Panel::Select(id, Selector::Model), Rect::default());
+    assert!(a.tuning_action(&rows.iter().find(|i| i.name == "New family").unwrap().action));
+    assert_eq!(a.chats[&id].meta.settings.model.as_deref(), Some("unknown"));
+}
+
+#[test]
+fn effort_preview_commits_once_and_cancels_on_loss_or_model_change() {
+    let mut a = scene(1);
+    let mut cx = Window::default();
+    let id = a.current().unwrap();
+    a.chats.get_mut(&id).unwrap().meta.settings.model = Some("id1".into());
+    a.setup.insert((ProviderKind::Claude, Target::Local), model_setup("Lab"));
+    a.show(Panel::Select(id, Selector::Effort), Rect::default());
+    frame(&mut a, 1280.);
+    let low = button(&a, &Action::Pick(id, Choice::Effort(Some("low".into()))));
+    let (x, y) = (low.x + 20., low.y + 12.);
+    let press = Event::MouseDown { x, y, button: MouseButton::Left, clicks: 1, mods: Mods::NONE };
+    let release = Event::MouseUp { x, y, button: MouseButton::Left, mods: Mods::NONE };
+    let changes = |a: &mut App| a.take_effects().iter().filter(|e| matches!(e, Effect::EditSession { edit: SessionEdit::Settings(_), .. })).count();
+    a.take_effects();
+    a.event(press.clone(), &mut cx);
+    for dx in [190., 20., 85., 160., 0.] {
+        a.event(Event::MouseMove { x: x + dx, y, mods: Mods::NONE }, &mut cx);
+        frame(&mut a, 1280.);
+        assert_eq!(changes(&mut a), 0);
+    }
+    a.event(Event::CaptureLost, &mut cx);
+    a.event(release.clone(), &mut cx);
+    assert_eq!(changes(&mut a), 0);
+    a.event(press.clone(), &mut cx);
+    a.event(release.clone(), &mut cx);
+    assert_eq!(changes(&mut a), 1);
+    assert_eq!(a.chats[&id].meta.settings.effort.as_deref(), Some("low"));
+    a.event(press, &mut cx);
+    a.choose(id, Choice::Model(ProviderKind::Claude, Some("id3".into())));
+    a.event(release, &mut cx);
+    assert_eq!(changes(&mut a), 1);
+    assert_eq!(a.chats[&id].meta.settings.effort, None);
+}
+
+#[test]
+fn rejected_effort_restores_only_the_matching_request() {
+    let mut a = scene(1);
+    let id = a.current().unwrap();
+    let chat = &a.chats[&id];
+    let requested = chat.meta.settings.clone();
+    let accepted = ProviderSettings { effort: Some("low".into()), ..requested.clone() };
+    let update = Update::TuningRejected { session: id, connection: chat.status.connection.unwrap(), requested, accepted };
+    a.update(update.clone());
+    frame(&mut a, 1100.);
+    assert_eq!(a.chats[&id].meta.settings.effort.as_deref(), Some("low"));
+    a.choose(id, Choice::Effort(Some("medium".into())));
+    a.update(update);
+    frame(&mut a, 1100.);
+    assert_eq!(a.chats[&id].meta.settings.effort.as_deref(), Some("medium"));
+}

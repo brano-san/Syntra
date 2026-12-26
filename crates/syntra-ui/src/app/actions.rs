@@ -29,6 +29,13 @@ impl App {
         }
     }
     fn history_move(&mut self, back: bool) {
+        if let Some(stream) = self.current().and_then(|id| self.chats.get_mut(&id)).and_then(Chat::current_mut) {
+            if stream.view.navigate_history(back) {
+                stream.draw.clear();
+                self.refresh_docs = true;
+                return;
+            }
+        }
         let old = self.active();
         while let Some(t) = if back { self.past.pop_back() } else { self.future.pop() } {
             if self.layout.activate(t).is_ok() {
@@ -44,7 +51,7 @@ impl App {
             }
         }
     }
-    fn edit_meta(&mut self, id: SessionId, edit: SessionEdit) {
+    pub(super) fn edit_meta(&mut self, id: SessionId, edit: SessionEdit) {
         let Some(c) = self.chats.get_mut(&id) else { return };
         match &edit {
             SessionEdit::Queue(_) => return,
@@ -351,12 +358,16 @@ impl App {
                         return;
                     }
                 }
+                let bookmarks = c.current().map(|s| s.view.state().bookmarks);
                 c.streams.retain(|key, _| *key == Scope::Foreground);
                 if !c.streams.values().any(|s| s.loading) {
                     c.flush_held();
                 }
                 c.scope = scope;
                 c.show(&mut self.effects);
+                if let (Some(bookmarks), Some(stream)) = (bookmarks, c.current_mut()) {
+                    stream.view.set_bookmarks(bookmarks);
+                }
                 self.suggestions = None;
                 self.focused = None;
                 self.focus = if c.scope == Scope::Foreground { Region::Composer } else { Region::Document };
@@ -473,6 +484,18 @@ impl App {
         }
         if self.tuning_action(&a) {
             return;
+        }
+        if let (A::Open(Panel::Workers(session, expanded)), Some(Panel::Workers(id, previous))) = (&a, self.popup.as_ref().map(|p| &p.kind)) {
+            if id == session {
+                let kind = expanded.or(*previous);
+                let Some(mut pop) = self.popup.take() else { return };
+                pop.kind = Panel::Workers(*session, *expanded);
+                pop.entries = self.entries(&pop);
+                pop.selected = pop.entries.iter().position(|row| matches!(row.action,A::Open(Panel::Workers(_,target)) if target == if expanded.is_some() {None} else {kind})).unwrap_or_default();
+                pop.reveal = true;
+                self.popup = Some(pop);
+                return;
+            }
         }
         let anchor = match (&a, self.popup.as_ref()) {
             (A::Open(Panel::Workers(..) | Panel::Confirm(..)), Some(p)) if matches!(p.kind, Panel::Workers(..)) => p.anchor,

@@ -144,7 +144,7 @@ pub(super) fn restates(proposal: &str, steps: &[PlanStep]) -> bool {
     !steps.is_empty() && lines.eq(steps.iter().map(|step| step.text.trim()))
 }
 
-fn encoded_ratio(image: &ImageSource) -> Option<f32> {
+pub(super) fn encoded_ratio(image: &ImageSource) -> Option<f32> {
     let ImageSource::Encoded { bytes, .. } = image else { return None };
     if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         return None;
@@ -153,7 +153,7 @@ fn encoded_ratio(image: &ImageSource) -> Option<f32> {
     let h = u32::from_be_bytes(bytes.get(20..24)?.try_into().ok()?);
     (w > 0 && h > 0).then_some(w as f32 / h as f32)
 }
-fn unavailable<B: TextBackend>(ui: &Ui<'_, B>, error: &str) -> &'static str {
+pub(super) fn unavailable<B: TextBackend>(ui: &Ui<'_, B>, error: &str) -> &'static str {
     match error {
         "TooLarge" => ui.say("Image is too large", "Изображение слишком большое"),
         "InvalidData" | "Unsupported" => ui.say("Unsupported image", "Формат не поддерживается"),
@@ -273,8 +273,16 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
                     self.plain(&pick(detail, self.ui.russian), TextRole::Caption, p.secondary, 0., self.w, text.len() + 1)
                 }
             }
-            Body::Boundary { compacted } => {
-                let s = if *compacted { self.say("Context compacted", "Контекст сокращён") } else { self.say("History boundary", "Граница истории") };
+            Body::Boundary { compacted: true, automatic } => {
+                let text = if *automatic { self.say("Context automatically compacted", "Контекст автоматически сжат") } else { self.say("Context compacted", "Контекст сжат") };
+                let row = self.rect(26.);
+                let x = self.px(22.);
+                self.item(Rect::new(0., row.y, self.px(16.), row.h), Draw::Glyph(icons::Glyph::Context, p.secondary), None);
+                self.label(Rect::new(x, row.y, self.w - x, row.h), text, role, p.secondary);
+                self.y += row.h;
+            }
+            Body::Boundary { compacted: false, .. } => {
+                let s = self.say("History boundary", "Граница истории");
                 let w = self.ui.measure(s, TextRole::Caption);
                 let x = (self.w - w) / 2.;
                 for start in [0., x + w + gap] {

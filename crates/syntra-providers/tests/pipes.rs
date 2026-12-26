@@ -90,7 +90,7 @@ fn fake_cli_dialogs() {
                         a.command(now, session, AgentCommand::ResolveApproval { id: q.id, option, answers, note: None }, &mut o);
                     }
                     AgentEvent::TextFinished { .. } => texts += 1,
-                    AgentEvent::HistoryBoundary { compacted: true } => boundaries += 1,
+                    AgentEvent::HistoryBoundary { compacted: true, .. } => boundaries += 1,
                     e @ (AgentEvent::Disconnected { .. } | AgentEvent::CommandRejected { .. } | AgentEvent::TurnEnded { .. }) => panic!("{} {e:?}", plan.program),
                     _ => {}
                 }

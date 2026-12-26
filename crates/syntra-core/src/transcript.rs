@@ -24,14 +24,44 @@ pub struct Block {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Body {
-    User { key: NativeId, text: Arc<str>, attachments: Vec<Attachment>, steering: bool, delivery: Delivery },
-    Assistant { key: NativeId, text: String, complete: bool },
+    User {
+        key: NativeId,
+        text: Arc<str>,
+        attachments: Vec<Attachment>,
+        steering: bool,
+        delivery: Delivery,
+    },
+    Assistant {
+        key: NativeId,
+        text: String,
+        complete: bool,
+    },
     Work(WorkGroup),
-    Plan { key: NativeId, steps: Vec<PlanStep>, proposal: Option<Arc<str>> },
-    Approval { request: ApprovalRequest, worker: Option<NativeId>, resolution: Option<ApprovalResolution> },
-    Image { key: NativeId, image: ImageSource, alt: String },
-    Notice { severity: Severity, text: String, detail: Option<String> },
-    Boundary { compacted: bool },
+    Plan {
+        key: NativeId,
+        steps: Vec<PlanStep>,
+        proposal: Option<Arc<str>>,
+    },
+    Approval {
+        request: ApprovalRequest,
+        worker: Option<NativeId>,
+        resolution: Option<ApprovalResolution>,
+    },
+    Image {
+        key: NativeId,
+        image: ImageSource,
+        alt: String,
+    },
+    Notice {
+        severity: Severity,
+        text: String,
+        detail: Option<String>,
+    },
+    Boundary {
+        compacted: bool,
+        #[serde(default)]
+        automatic: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,6 +89,40 @@ impl Delivery {
 pub struct WorkGroup {
     pub operations: Vec<Arc<OperationRecord>>,
     pub reasoning: Vec<Arc<str>>,
+    #[serde(default)]
+    pub agents: Vec<AgentActivity>,
+    #[serde(default)]
+    pub images: Vec<ViewedImage>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AgentActivity {
+    pub id: NativeId,
+    pub run: u32,
+    pub operation: Option<NativeId>,
+    pub at_ms: i64,
+    pub name: String,
+    pub status: WorkerStatus,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ViewedImage {
+    pub key: NativeId,
+    pub at_ms: i64,
+    pub operation: Option<NativeId>,
+    pub image: ImageSource,
+    pub alt: String,
+}
+
+impl ViewedImage {
+    fn weight(&self) -> usize {
+        size_of::<Self>()
+            + self.alt.len()
+            + match &self.image {
+                ImageSource::Encoded { bytes, .. } => bytes.len(),
+                ImageSource::Path(path) | ImageSource::Remote(path) => path.len(),
+            }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -165,8 +229,12 @@ pub struct SummaryPart {
 
 impl WorkGroup {
     pub fn summary(&self) -> WorkSummary {
+        self.summary_for(|_| true)
+    }
+
+    pub fn summary_for(&self, mut count: impl FnMut(&OperationRecord) -> bool) -> WorkSummary {
         let mut summary = WorkSummary::default();
-        let mut edited: Vec<&str> = Vec::new();
+        let mut edited = hashbrown::HashSet::new();
         for (index, record) in self.operations.iter().enumerate() {
             let running = record.result.status == OperationStatus::Running && !record.operation.background;
             if running {
@@ -175,20 +243,25 @@ impl WorkGroup {
             if record.result.status == OperationStatus::Failed {
                 summary.failed += 1;
             }
-            summary.elapsed_ms += record.result.duration_ms.unwrap_or(0);
-            let mut weight = 1;
-            if !record.result.changes.is_empty() {
-                weight = 0;
-                for change in &record.result.changes {
-                    summary.added += change.added;
-                    summary.removed += change.removed;
-                    if !edited.contains(&change.path.as_str()) {
-                        edited.push(&change.path);
-                        weight += 1;
-                    }
-                }
+            summary.elapsed_ms = summary.elapsed_ms.saturating_add(record.result.duration_ms.unwrap_or(0));
+            if !count(record) {
+                continue;
             }
             let kind = record.operation.kind;
+            let mut weight = 1;
+            for change in &record.result.changes {
+                summary.added = summary.added.saturating_add(change.added);
+                summary.removed = summary.removed.saturating_add(change.removed);
+            }
+            if matches!(kind, OperationKind::Edit | OperationKind::Create | OperationKind::Delete) {
+                let paths = record.operation.paths.iter().map(String::as_str);
+                let changes = record.result.changes.iter().map(|c| c.path.as_str());
+                if !record.result.changes.is_empty() {
+                    weight = changes.filter(|path| edited.insert(*path)).count() as u32;
+                } else if !record.operation.paths.is_empty() {
+                    weight = paths.filter(|path| edited.insert(*path)).count() as u32;
+                }
+            }
             match summary.parts.iter().position(|part| part.kind == kind) {
                 Some(at) => {
                     let mut part = summary.parts.remove(at);
@@ -196,7 +269,7 @@ impl WorkGroup {
                     part.running |= running;
                     summary.parts.push(part);
                 }
-                None => summary.parts.push(SummaryPart { kind, count: weight.max(1), running }),
+                None => summary.parts.push(SummaryPart { kind, count: weight, running }),
             }
         }
         summary
@@ -270,7 +343,12 @@ impl Block {
             + match &self.body {
                 Body::User { text, attachments, .. } => text.len() + attachments.len() * size_of::<Attachment>(),
                 Body::Assistant { text, .. } => text.capacity(),
-                Body::Work(group) => group.operations.iter().map(|record| record.weight()).sum::<usize>() + group.reasoning.iter().map(|text| text.len()).sum::<usize>(),
+                Body::Work(group) => {
+                    group.operations.iter().map(|record| record.weight()).sum::<usize>()
+                        + group.reasoning.iter().map(|text| text.len()).sum::<usize>()
+                        + group.images.iter().map(ViewedImage::weight).sum::<usize>()
+                        + group.agents.iter().map(|agent| size_of::<AgentActivity>() + agent.name.len()).sum::<usize>()
+                }
                 Body::Plan { steps, proposal, .. } => steps.iter().map(|step| step.text.len() + size_of::<PlanStep>()).sum::<usize>() + proposal.as_ref().map_or(0, |text| text.len()),
                 Body::Approval { .. } => 1024,
                 Body::Image { image: ImageSource::Encoded { bytes, .. }, .. } => bytes.len(),
@@ -442,6 +520,7 @@ impl Transcript {
                 Body::Work(group) => {
                     let operations = group.operations.iter().map(|record| slot(Domain::Operation, &record.key));
                     self.settled_keys.extend(operations);
+                    self.settled_keys.extend(group.images.iter().map(|v| slot(Domain::Other, &v.key)));
                 }
                 Body::User { key, .. } | Body::Assistant { key, .. } => self.settled_keys.push_back(slot(Domain::Message, key)),
                 Body::Image { key, .. } => self.settled_keys.push_back(slot(Domain::Other, key)),
@@ -508,6 +587,7 @@ impl Transcript {
 
     pub fn begin_turn(&mut self) {
         self.turn_plan = None;
+        self.open_work = None;
     }
 
     pub fn text_delta(&mut self, at_ms: i64, key: &NativeId, chunk: &str) {
@@ -603,6 +683,62 @@ impl Transcript {
         })
     }
 
+    fn separate_activity(&mut self, agents: bool, images: bool) {
+        let Some(block) = self.open_work.and_then(|id| self.block(id)) else { return };
+        let Body::Work(group) = &block.body else { return };
+        let agent_group = !group.agents.is_empty() || group.operations.first().is_some_and(|o| matches!(o.operation.kind, OperationKind::SpawnAgent | OperationKind::AgentMessage | OperationKind::TaskControl));
+        if (agents != agent_group && (!group.operations.is_empty() || !group.agents.is_empty())) || (!images && !group.images.is_empty()) {
+            self.open_work = None;
+        }
+    }
+
+    pub(crate) fn name_agent(&mut self, worker: &Worker) {
+        let matches = |a: &AgentActivity| a.id == worker.id && a.run == worker.run && a.name != worker.title;
+        let found = self.live.iter().rev().take(32).find_map(|(&id, block)| matches!(&block.body,Body::Work(group) if group.agents.iter().any(matches)).then_some(BlockId(id)));
+        if let Some(id) = found {
+            self.change(id, |body| {
+                let Body::Work(group) = body else { return false };
+                for a in group.agents.iter_mut().filter(|a| matches(a)) {
+                    a.name.clone_from(&worker.title);
+                }
+                true
+            });
+        }
+    }
+
+    pub fn agent_activity(&mut self, at_ms: i64, worker: &Worker) {
+        self.separate_activity(true, false);
+        let id = self.open_group(at_ms);
+        let name = if worker.title.trim().is_empty() { worker.id.as_str() } else { &worker.title };
+        let event = AgentActivity { id: worker.id.clone(), run: worker.run, operation: worker.operation.clone(), at_ms, name: name.to_owned(), status: worker.status };
+        self.change(id, |body| {
+            let Body::Work(group) = body else { return false };
+            group.agents.push(event);
+            true
+        });
+    }
+
+    pub fn viewed(&mut self, at_ms: i64, key: NativeId, image: ImageSource, alt: String, operation: Option<NativeId>) {
+        if self.known(Domain::Other, &key).is_some() {
+            return;
+        }
+        let linked = operation.as_ref().and_then(|op| self.known(Domain::Operation, op));
+        if let Some(block) = self.open_work.and_then(|id| self.block(id)) {
+            if let Body::Work(group) = &block.body {
+                if linked != Some(block.id) && group.images.is_empty() || group.images.len() >= 32 || block.weight() > 4 << 20 {
+                    self.open_work = None;
+                }
+            }
+        }
+        let id = self.open_group(at_ms);
+        self.index.insert(slot(Domain::Other, &key), id);
+        self.change(id, |body| {
+            let Body::Work(group) = body else { return false };
+            group.images.push(ViewedImage { at_ms, key, image, alt, operation });
+            true
+        });
+    }
+
     pub fn operation_started(&mut self, at_ms: i64, key: &NativeId, operation: Operation) {
         if self.known(Domain::Operation, key).is_some() {
             self.change_record(key, |record| {
@@ -614,6 +750,7 @@ impl Transcript {
         }
         let at = slot(Domain::Operation, key);
         let early = self.early.remove(&at);
+        self.separate_activity(matches!(operation.kind, OperationKind::SpawnAgent | OperationKind::AgentMessage | OperationKind::TaskControl), operation.kind == OperationKind::Read);
         let id = self.open_group(at_ms);
         self.index.insert(at, id);
         let record = OperationRecord { key: key.clone(), operation, started_ms: at_ms, result: OperationResult::running(), output: OutputTail::default() };
@@ -649,6 +786,7 @@ impl Transcript {
             }
             return;
         };
+        let failed = matches!(result.status, OperationStatus::Failed | OperationStatus::Denied);
         let snapshot = result.output.take();
         let mut replaced = None;
         let changed = self.change(id, |body| {
@@ -670,6 +808,9 @@ impl Transcript {
             record.result = result;
             true
         });
+        if changed && failed && self.open_work == Some(id) {
+            self.open_work = None;
+        }
         if let (true, Some((at, generation)), Some(full)) = (changed, replaced, snapshot) {
             self.dirty.entry(id.0).or_default().spool(at, key, (generation, 0), &full);
             self.spooled += full.len();
@@ -740,8 +881,8 @@ impl Transcript {
         self.append(at_ms, Body::Notice { severity, text, detail });
     }
 
-    pub fn boundary(&mut self, at_ms: i64, compacted: bool) {
-        self.append(at_ms, Body::Boundary { compacted });
+    pub fn boundary(&mut self, at_ms: i64, compacted: bool, automatic: bool) {
+        self.append(at_ms, Body::Boundary { compacted, automatic });
     }
 
     pub fn settle(&mut self, foreground: OperationStatus, background: Option<OperationStatus>) {

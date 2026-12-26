@@ -19,10 +19,7 @@ fn find<'a>(models: &'a [ModelInfo], id: Option<&str>) -> Option<&'a ModelInfo> 
 }
 
 pub(super) fn selection<'a>(models: &'a [ModelInfo], id: Option<&str>) -> Option<&'a ModelInfo> {
-    match (models, id) {
-        ([only], None | Some("default")) => Some(only),
-        _ => find(models, id),
-    }
+    ModelInfo::lookup(models, id).filter(|m| !m.unavailable)
 }
 
 fn display_name(name: &str) -> String {
@@ -114,11 +111,25 @@ fn recommended(model: &ModelInfo) -> Option<&str> {
     model.default_effort.as_deref().filter(|s| !s.is_empty() && *s != "default")
 }
 
+pub(super) fn catalogue_status(l: Lang, models: &[ModelInfo], id: Option<&str>) -> &'static str {
+    match (l.0, id.is_some() && ModelInfo::lookup(models, id).is_some_and(|m| m.unavailable)) {
+        (true, true) => "Недоступна",
+        (false, true) => "Unavailable",
+        (true, false) => "Не удалось проверить",
+        (false, false) => "Unverified",
+    }
+}
+
 impl Chat {
     pub(super) fn next_settings(&self, models: &[ModelInfo]) -> ProviderSettings {
         let mut next = self.meta.settings.clone();
         if self.meta.provider.pin_default() && next.model.is_none() && !next.awaiting_catalog {
             next.model.clone_from(&self.applied().model);
+        }
+        if next.model.as_deref().is_some_and(|id| id != "default") && !next.awaiting_catalog {
+            if let Some(resolved) = selection(models, next.model.as_deref()) {
+                next.model = Some(resolved.id.clone());
+            }
         }
         if !next.awaiting_catalog && next.effort.as_deref().is_none_or(|s| s == "default") {
             next.effort = selection(models, next.model.as_deref()).and_then(recommended).map(str::to_owned);
@@ -144,7 +155,7 @@ impl App {
         if next.awaiting_catalog && next.model.is_none() {
             name = c.meta.provider.suggested_model().into();
         }
-        if next.awaiting_catalog || !models.is_empty() && !next.available(models) {
+        if next.awaiting_catalog || next.model.is_some() && models.is_empty() || !models.is_empty() && !next.available(models) {
             name = format!("⚠ {name}");
         }
         (name, level)
@@ -185,7 +196,7 @@ impl App {
             return self.tuning_choices(c, models, &next);
         }
         let current = next.model.as_deref();
-        let first = find(models, None);
+        let first = find(models, None).filter(|m| !m.unavailable);
         let description = first.map_or("", |v| v.description.as_str());
         let description = if !description.is_empty() {
             description
@@ -194,8 +205,10 @@ impl App {
         } else {
             "The provider chooses the model"
         };
-        add(default(first.map(|v| label(l, v)).unwrap_or_default()), Choice::Model(m.provider, None), !next.awaiting_catalog && (current.is_none() || current == Some("default") || find(models, current).is_some_and(is_default)), description);
-        for model in models.iter().filter(|v| !is_default(v)) {
+        let separate_default = m.provider == ProviderKind::Claude && first.is_some_and(|v| v.id != "default");
+        let automatic = current.is_none() || current == Some("default") || !separate_default && find(models, current).is_some_and(is_default);
+        add(default(first.filter(|_| !separate_default).map(|v| label(l, v)).unwrap_or_default()), Choice::Model(m.provider, None), !next.awaiting_catalog && automatic, description);
+        for model in models.iter().filter(|v| !v.unavailable && (!is_default(v) || separate_default && v.id != "default")) {
             add(label(l, model), Choice::Model(m.provider, Some(model.id.clone())), current == Some(&model.id), &model.description)
         }
         if models.is_empty() {
@@ -210,10 +223,11 @@ impl App {
             rows.insert(0, Item::new(l.t(status), Action::Disabled).decor(Decor::Diagnostic));
             rows.push(Item::new(l.t(L::Setup), Action::Check(m.root.target.clone())));
         }
-        if next.awaiting_catalog || !models.is_empty() && !next.available(models) {
+        if next.awaiting_catalog || next.model.is_some() && models.is_empty() || !models.is_empty() && !next.available(models) {
             let (name, level) = self.model_names(c);
             rows.insert(0, Item::new(l.t(L::ChooseModel), Action::Disabled).decor(Decor::Diagnostic));
-            rows.insert(0, Item::new(format!("{name} · {level}"), Action::Disabled).help(l.t(L::ModelUnavailable)).decor(Decor::Heading));
+            let diagnosis = if next.awaiting_catalog || selection(models, current).is_none() { catalogue_status(l, models, current) } else { l.t(L::ModelUnavailable) };
+            rows.insert(0, Item::new(format!("{name} · {level} · {diagnosis}"), Action::Disabled).decor(Decor::Heading));
         }
         rows
     }

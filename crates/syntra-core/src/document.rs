@@ -44,6 +44,7 @@ fn clamp(value: usize) -> u32 {
 #[derive(Debug, Default)]
 pub struct Document {
     metas: Vec<BlockMeta>,
+    prompts: Vec<BlockId>,
     loaded: HashMap<u32, Loaded>,
     required: HashMap<u32, u32>,
     bytes: usize,
@@ -69,7 +70,33 @@ pub enum Applied {
 
 impl Document {
     pub fn new(metas: Vec<BlockMeta>) -> Self {
-        Self { metas, ..Self::default() }
+        let prompts = metas.iter().enumerate().filter(|(_, meta)| meta.kind == BlockKind::User).map(|(i, _)| BlockId(i as u32)).collect();
+        Self { metas, prompts, ..Self::default() }
+    }
+
+    pub fn prompts(&self) -> &[BlockId] {
+        &self.prompts
+    }
+
+    fn set_meta(&mut self, id: BlockId, meta: BlockMeta) {
+        let i = id.0 as usize;
+        let user = meta.kind == BlockKind::User;
+        if i >= self.metas.len() {
+            if user {
+                self.prompts.extend((self.metas.len()..=i).map(|n| BlockId(n as u32)));
+            }
+            self.metas.resize(i + 1, meta);
+        } else {
+            if (self.metas[i].kind == BlockKind::User) != user {
+                let at = self.prompts.partition_point(|p| *p < id);
+                if user {
+                    self.prompts.insert(at, id);
+                } else {
+                    self.prompts.remove(at);
+                }
+            }
+            self.metas[i] = meta;
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -102,8 +129,8 @@ impl Document {
                 continue;
             }
             let newer = self.block(block.id).is_some_and(|known| known.revision >= block.revision);
-            if let Some(meta) = self.metas.get_mut(id as usize).filter(|_| !newer) {
-                *meta = BlockMeta::of(&block);
+            if !newer && (id as usize) < self.metas.len() {
+                self.set_meta(block.id, BlockMeta::of(&block));
                 self.insert(block);
             }
         }
@@ -134,10 +161,7 @@ impl Document {
                     return Applied::Nothing;
                 }
                 let grown = at >= self.metas.len();
-                if grown {
-                    self.metas.resize(at + 1, meta);
-                }
-                self.metas[at] = meta;
+                self.set_meta(id, meta);
                 self.insert(block);
                 if grown {
                     Applied::Appended(id)

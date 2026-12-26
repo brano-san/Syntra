@@ -129,3 +129,26 @@ fn rechecking_shared_codex_keeps_both_chats_and_restores_the_installed_capabilit
     assert_eq!(log.refresh.load(Ordering::Acquire), 2);
     assert!(log.commands.lock().unwrap().is_empty());
 }
+
+#[test]
+fn login_completing_before_the_catalogue_keeps_the_probe_alive() {
+    let (mut e, log) = engine();
+    e.ports.adapters = Box::new(crate::boot::Adapters);
+    e.settings.claude = false;
+    e.setup(Target::Local);
+    let generation = e.hosts[&Target::Local].generation;
+    e.host_event(HostEvent::Ready { generation, facts: facts() });
+    let conn = *e.processes.keys().next().unwrap();
+    e.host_event(HostEvent::Spawned { connection: conn, executable: "codex".into() });
+    e.written(conn, None);
+    reply(&mut e, conn, json!({"id":1,"result":{}}));
+    for _ in 0..4 {
+        e.written(conn, None);
+    }
+    reply(&mut e, conn, json!({"id":3,"result":{"account":{"type":"chatgpt"}}}));
+    reply(&mut e, conn, json!({"id":4,"result":{"rateLimits":{}}}));
+    assert!(e.processes.contains_key(&conn));
+    reply(&mut e, conn, json!({"id":2,"result":{"data":[{"id":"late"}]}}));
+    assert!(!e.processes.contains_key(&conn));
+    assert!(matches!(last_status(&log,ProviderKind::Codex,&Target::Local),ProviderSetup::Ready{models,..} if models.len()==1 && models[0].id=="late"));
+}

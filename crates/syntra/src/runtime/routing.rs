@@ -296,6 +296,10 @@ impl Engine {
                         self.provider_disconnected(id, reason, detail, resumable);
                         continue;
                     }
+                    AgentEvent::TuningRejected { requested, accepted } => {
+                        self.emit(Update::TuningRejected { session: id, connection: conn, requested, accepted });
+                        continue;
+                    }
                     AgentEvent::CommandResult { request, rows } => {
                         self.emit(Update::CommandResult { session: id, connection: conn, request, rows });
                         continue;
@@ -396,7 +400,7 @@ impl Engine {
             *capabilities = ready.capabilities;
         }
         let scope = p.scope.clone();
-        if p.probe_until.is_none() {
+        if p.catalog_owner && p.probe_until.is_none() {
             let setup = p.setup_status();
             self.emit(Update::Setup { target: scope.target.clone(), provider: scope.provider, setup });
         }
@@ -493,16 +497,20 @@ impl Engine {
                 if let ProviderSetup::Ready { models: known, .. } = &mut p.setup {
                     *known = models;
                 }
-                if p.initialized && p.probe_until.is_none() {
-                    let setup = p.setup_status();
+                let complete = p.probe_until.is_some() && p.probe_authenticated && scope.provider == ProviderKind::Codex;
+                if p.catalog_owner && p.initialized && (p.probe_until.is_none() || complete) {
+                    let setup = if complete { p.setup.clone() } else { p.setup_status() };
                     self.emit(Update::Setup { provider: scope.provider, target: scope.target, setup });
+                }
+                if complete {
+                    self.stop(conn, DisconnectReason::Requested, String::new());
                 }
             }
             AgentEvent::Quota(seen) => self.observe_usage(conn, scope, seen),
             AgentEvent::Disconnected { reason, detail, .. } => {
                 if reason == DisconnectReason::SignedOut {
                     self.sign_out(conn);
-                } else if p.probe_until.is_some() {
+                } else if p.catalog_owner && p.probe_until.is_some() {
                     self.emit(Update::Setup { provider: scope.provider, target: scope.target, setup: ProviderSetup::Failed { reason: detail.clone() } });
                 }
                 self.stop(conn, reason, detail);

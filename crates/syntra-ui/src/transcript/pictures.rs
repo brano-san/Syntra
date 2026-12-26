@@ -25,6 +25,12 @@ pub fn visit(block: &Block, mut emit: impl FnMut(ImageLocation, ImageSource)) {
             }
             return;
         }
+        Body::Work(group) => {
+            for (index, view) in group.images.iter().enumerate() {
+                add(index, view.image.clone())
+            }
+            return;
+        }
         Body::Image { image, .. } => {
             add(0, image.clone());
             return;

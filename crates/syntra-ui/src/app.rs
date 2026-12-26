@@ -54,6 +54,7 @@ mod quota;
 mod models;
 mod tuning;
 mod motion;
+pub(crate) use motion::Tween;
 mod rows;
 mod resources;
 mod gallery;
@@ -252,7 +253,6 @@ enum Decor {
         state: WorkerStatus,
         started: Option<i64>,
         ended: Option<i64>,
-        stop: bool,
     },
     Stop,
     Heading,
@@ -342,6 +342,7 @@ struct Rail {
 }
 #[derive(Default)]
 struct Surface {
+    worker_space: HashMap<SessionId, Rect>,
     feedback: motion::Feedback,
     hits: HitMap<usize>,
     actions: Vec<(u64, Action, Region)>,
@@ -500,6 +501,7 @@ pub struct App {
     suggestions: Option<suggestions::Suggestions>,
     pointer: Option<(f32, f32)>,
     capture: Option<Capture>,
+    effort_motion: tuning::EffortMotion,
     hover: Option<Action>,
     hover_id: Option<u64>,
     hover_since: Instant,
@@ -590,6 +592,7 @@ impl App {
             suggestions: None,
             pointer: None,
             capture: None,
+            effort_motion: Default::default(),
             hover: None,
             hover_id: None,
             hover_since: Instant::now(),

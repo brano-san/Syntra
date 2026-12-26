@@ -182,6 +182,7 @@ fn rows(t: &Transcript) -> Vec<String> {
                 assert!(*complete && !text.is_empty());
                 "text".into()
             }
+            Body::Work(group) if group.operations.is_empty() && !group.agents.is_empty() => format!("{:?}", group.agents[0].status),
             Body::Work(group) => group.operations.iter().map(|o| format!("{:?}", o.operation.kind)).collect::<Vec<_>>().join("+"),
             Body::User { delivery, .. } => {
                 assert_eq!(*delivery, Delivery::Accepted);
@@ -212,11 +213,14 @@ fn full_fragmented_and_duplicated_recordings() {
 #[test]
 fn run1_transcript_worker_history_and_quota() {
     let r = replay(FIXTURES[0], 1, 2);
-    assert_eq!(rows(r.state.transcript()), ["user", "text", "Read", "text", "Command", "text", "user", "SpawnAgent+Command", "text", "text", "text"]);
+    assert_eq!(rows(r.state.transcript()), ["user", "text", "Read", "text", "Command", "text", "user", "SpawnAgent", "Command", "Completed", "text", "text", "text"]);
     let state = &r.state;
     let Body::Work(group) = &state.transcript().live().nth(7).unwrap().body else { panic!() };
     assert!(group.operations.iter().all(|op| op.operation.background && op.result.status == OperationStatus::Succeeded));
     let workers = state.workers().all();
+    assert_eq!(group.agents.len(), 1);
+    assert_eq!(group.agents[0].id, workers[0].id);
+    assert_eq!(group.agents[0].status, WorkerStatus::Running);
     assert_eq!(workers.len(), 2);
     assert!(workers.iter().all(|w| w.run == 1 && w.status == WorkerStatus::Completed && w.operation.is_some() && w.output_path.is_some()));
     let agent = &workers[0];
@@ -685,7 +689,7 @@ fn capped_input_diff_images_partial_output_and_plans() {
     let diff = r.changes[0].diff.as_ref().unwrap();
     assert!(diff.len() <= FIELD_BYTES && diff.ends_with(TRUNCATED));
     let out = input(&mut a, result("f", json!([{"type":"image","source":{"type":"base64","media_type":"image/png","data":"eA=="}},{"type":"text","text":"part"}]), json!({"truncated":true})));
-    assert!(matches!(&out.events[0].event,AgentEvent::Image{image:ImageSource::Encoded{bytes,..},..} if &**bytes==b"x"));
+    assert!(matches!(&out.events[0].event,AgentEvent::ImageViewed{image:ImageSource::Encoded{bytes,..},operation:Some(_),..} if &**bytes==b"x"));
     assert!(matches!(&out.events[1].event,AgentEvent::OperationOutput{chunk,..} if &**chunk=="part"));
     assert!(matches!(&out.events[2].event,AgentEvent::OperationFinished{result,..} if result.output.is_none()));
     let out = input(&mut a, assistant("m2", json!([tool("p", "TodoWrite", json!({"todos":[{"content":"done","status":"completed"}]})), tool("list", "TaskList", json!({}))])));
@@ -1198,4 +1202,45 @@ fn background_assignment_uses_native_task_not_tool_id() {
     child["parent_tool_use_id"] = "parent-call".into();
     let out = input(&mut a, child);
     assert!(out.events.iter().any(|e| e.scope == Scope::Worker("native".into()) && matches!(&e.event, AgentEvent::TextFinished { text, .. } if text.as_ref() == "done")));
+}
+
+#[test]
+fn discovery_aliases_preserve_canonical_request_and_reported_model() {
+    let mut a = adapter();
+    a.started(0, &mut Outbox::default());
+    let out = reply(
+        &mut a,
+        &json!("init"),
+        json!({"models":[
+            {"value":"default","resolvedModel":"opaque-id","displayName":"Default (recommended)"},
+            {"value":"opus","resolvedModel":"opaque-id","displayName":"Opus 5.6","supportedEffortLevels":["medium","high"]},
+            {"value":"future","resolvedModel":"never-seen","displayName":"Future 8"}
+        ]}),
+    );
+    let AgentEvent::ModelsListed { models } = &out.account[0] else { panic!() };
+    assert_eq!(models.len(), 2);
+    assert!(models[0].is_default);
+    assert_eq!(models[0].aliases, ["opus"]);
+    assert_eq!(ModelInfo::lookup(models, Some("future")).unwrap().id, "never-seen");
+    let requested = syntra_core::records::Settings::default().for_new_chat(ProviderKind::Claude, models);
+    assert_eq!(requested.model.as_deref(), Some("opaque-id"));
+    let out = cmd(&mut a, send("test", requested));
+    let wire = parsed(&out.lines[0]);
+    assert_eq!(wire["request"], json!({"subtype":"set_model","model":"opaque-id"}));
+    let out = reply(&mut a, &wire["request_id"], json!({"model":"opaque-id"}));
+    let wire = parsed(&out.lines[0]);
+    assert_eq!(wire["request"]["settings"]["effortLevel"], "high");
+    reply(&mut a, &wire["request_id"], json!({}));
+    let out = input(&mut a, json!({"type":"system","subtype":"init","model":"provider-selected"}));
+    assert!(out.events.iter().any(|e| matches!(&e.event,AgentEvent::EffectiveModel(id) if id=="provider-selected")));
+}
+
+#[test]
+fn effort_rejection_reports_last_accepted_and_does_not_send_text() {
+    let mut a = initialized();
+    let out = cmd(&mut a, send("attempt", ProviderSettings { effort: Some("high".into()), ..Default::default() }));
+    let wire = parsed(&out.lines[0]);
+    let out = input(&mut a, json!({"type":"control_response","response":{"request_id":wire["request_id"],"subtype":"error","error":"unsupported"}}));
+    assert!(out.lines.is_empty());
+    assert!(out.events.iter().any(|r| matches!(&r.event,AgentEvent::TuningRejected{requested,accepted} if requested.effort.as_deref()==Some("high") && accepted.effort.is_none())));
 }

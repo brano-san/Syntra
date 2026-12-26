@@ -182,7 +182,7 @@ impl TranscriptView {
         });
     }
 
-    fn commit(&mut self, anchor: Scroll, requested: f64, input: Input) {
+    pub(super) fn commit(&mut self, anchor: Scroll, requested: f64, input: Input) {
         let old = self.scroll.top;
         let applied = requested.clamp(0., self.scroll.max);
         self.state.scroll = anchor;
@@ -237,7 +237,7 @@ impl TranscriptView {
         self.scroll.direction = 0.;
     }
 
-    fn reading(&self, top: f64) -> Scroll {
+    pub(super) fn reading(&self, top: f64) -> Scroll {
         let i = self.heights.at(top);
         let block = BlockId(i as u32);
         let scale = self.scroll.scale.max(0.01) as f64;

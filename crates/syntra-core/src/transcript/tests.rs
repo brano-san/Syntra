@@ -282,3 +282,26 @@ fn the_plan_of_a_long_turn_stays_one_block() {
     t.plan(3, key("p"), step(PlanStatus::Done));
     assert_eq!(t.len(), 101);
 }
+
+#[test]
+fn activity_boundaries_and_path_only_edits() {
+    let mut t = Transcript::default();
+    for (id, path) in [("edit-a", "one"), ("edit-b", "two"), ("edit-c", "one")] {
+        let mut op = operation(OperationKind::Edit, "edit");
+        op.paths = vec![path.into()];
+        t.operation_started(1, &key(id), op);
+        t.operation_finished(2, &key(id), done(OperationStatus::Succeeded));
+    }
+    assert_eq!(group(&t, 0).summary().parts[0].count, 2);
+    t.begin_turn();
+    t.operation_started(3, &key("bad"), operation(OperationKind::Command, "test"));
+    t.operation_finished(4, &key("bad"), done(OperationStatus::Failed));
+    t.operation_started(5, &key("next"), operation(OperationKind::Command, "test"));
+    for id in ["one", "one", "two"] {
+        t.viewed(6, key(id), ImageSource::Path(id.into()), id.into(), None);
+    }
+    t.text_finished(7, &key("message"), "Checked.");
+    assert_eq!(shape(&t), "W3 W1 W1 W0 A");
+    assert_eq!(group(&t, 3).images.len(), 2);
+    assert_eq!(group(&t, 3).images[1].key, key("two"));
+}

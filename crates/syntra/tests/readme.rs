@@ -70,6 +70,16 @@ fn chat(index: usize, meta: &SessionMeta, now: i64, with_question: bool) -> (Bat
         provider_version: None,
         capabilities: Capabilities { interrupt: true, approvals: true, steer: meta.provider == ProviderKind::Codex, ..Default::default() },
     }));
+    if std::env::var_os("SYNTRA_RAIL").is_some() {
+        for _ in 0..15 {
+            let key = NativeId::unique();
+            let turn = NativeId::unique();
+            emit(UserMessage { key: key.clone(), text: "Как ускорить поиск в каталоге и не потерять совпадения?".into(), steering: false });
+            emit(TurnStarted { turn: turn.clone(), origin: TurnOrigin::User { message: key } });
+            emit(TextFinished { key: NativeId::unique(), text: "Добавлю **индекс** по названию и проверю на реальных запросах, как изменится время ответа.".into() });
+            emit(TurnEnded { turn, outcome: TurnOutcome::Completed });
+        }
+    }
     emit(UserMessage { key: "request".into(), text: QUESTIONS[index].into(), steering: false });
     emit(TurnStarted { turn: "turn".into(), origin: TurnOrigin::User { message: "request".into() } });
     let prose = |text: &str| TextFinished { key: NativeId::unique(), text: text.into() };
@@ -248,19 +258,52 @@ fn render(with_question: bool) {
             snapshot.sessions.push(StoredSession { meta, view, revision: 0, blocks: 0, workers: Default::default(), draft: Default::default() });
         }
     }
-    let root = Node::Split(Split { axis: Axis::Horizontal, children, weights: vec![1. / 3.; 3] });
+    let single = std::env::var_os("SYNTRA_RAIL_SINGLE").is_some();
+    let english = std::env::var_os("SYNTRA_RAIL_EN").is_some();
+    if english {
+        snapshot.settings.language = Language::English;
+    }
+    let root = if single { children.remove(0) } else { Node::Split(Split { axis: Axis::Horizontal, children, weights: vec![1. / 3.; 3] }) };
     snapshot.layout = Some(Layout::try_from(LayoutState { root: Some(root), focused: Some(PaneId(1)), ..Default::default() }).unwrap());
     let start = Instant::now();
     let mut app = Demo(App::new(true), start);
     app.0.update(Update::Loaded(Box::new(snapshot)));
-    let (width, height) = (1920, 1080);
-    let mut screen = syntra_windows::Offscreen::new(width, height, 1.25, false).unwrap();
+    let scale = std::env::var("SYNTRA_RAIL_SCALE").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(1.25);
+    let (width, height) = ((1536. * scale) as u32, (864. * scale) as u32);
+    let mut screen = syntra_windows::Offscreen::new(width, height, scale, false).unwrap();
     screen.prepare(&mut app);
     for update in updates {
         app.0.update(update);
     }
     screen.prepare(&mut app);
     app.1 = start + Duration::from_millis(450);
+    if let Some(directory) = std::env::var_os("SYNTRA_RAIL") {
+        let pane = app.accessibility().unwrap().nodes.iter().find(|n| n.role == Role::List).unwrap().bounds;
+        let mut desk = stage::Desk::default();
+        app.event(Event::MouseMove { x: pane.x + 14. * scale, y: pane.y + pane.h / 2. + 4. * scale, mods: Mods::NONE }, &mut desk);
+        screen.prepare(&mut app);
+        app.1 += Duration::from_millis(200);
+        let frame = screen.shot(&mut app).unwrap();
+        let language = if english { "en" } else { "ru" };
+        let arrangement = if single { "single" } else { "split" };
+        let tree = app.accessibility().unwrap();
+        assert_eq!(tree.nodes.iter().filter(|n| n.name == if english { "Bookmark prompt" } else { "Добавить закладку" }).count(), 1);
+        stage::png(fs::File::create(Path::new(&directory).join(format!("preview-{scale}-{language}-{arrangement}.png"))).unwrap(), width, height, &frame.rgba);
+        if std::env::var_os("SYNTRA_RAIL_TIME").is_some() {
+            let mut timings = Vec::new();
+            for frame in 0..180 {
+                app.1 += Duration::from_micros(16667);
+                let before = Instant::now();
+                app.event(Event::MouseMove { x: pane.x + 16. * scale, y: pane.y + pane.h / 2. + ((frame % 150) as f32 - 75.) * scale, mods: Mods::NONE }, &mut desk);
+                screen.prepare(&mut app);
+                screen.draw_and_wait().unwrap();
+                timings.push(before.elapsed());
+            }
+            timings.sort();
+            println!("180 Windows offscreen frames p50 {:?} p95 {:?} p99 {:?} maximum {:?} over budget {}", timings[90], timings[171], timings[178], timings[179], timings.iter().filter(|t| t.as_micros() > 16667).count());
+        }
+        return;
+    }
     let frame = screen.shot(&mut app).unwrap();
     let output = std::env::var_os("SYNTRA_REVIEW");
     if let Some(dir) = output.as_ref().map(Path::new) {

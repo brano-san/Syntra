@@ -52,7 +52,7 @@ fn raw_preserves_markdown_and_never_uses_an_older_answer_in_place_of_missing_tex
     let chat = a.chats.get_mut(&id).unwrap();
     chat.meta.provider = ProviderKind::Codex;
     let doc = &chat.current().unwrap().document;
-    let latest = doc.len() as u32 - 1;
+    let latest = doc.metas().iter().rposition(|meta| meta.kind == syntra_core::transcript::BlockKind::Assistant).unwrap() as u32;
     let Body::Assistant { text, .. } = &doc.block(BlockId(latest)).unwrap().body else { panic!() };
     let original = text.clone();
     invoke_with(&mut a, "/raw", &mut cx);

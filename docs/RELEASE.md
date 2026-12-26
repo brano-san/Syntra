@@ -1,0 +1,78 @@
+# Выпуск Syntra
+
+Единственный источник версии — `workspace.package.version` в Cargo.toml. Обновите также Cargo.lock. Окно «О Syntra», `--version`, ресурсы Windows (четвёртая цифра равна нулю), WSL-помощник и архивы используют эту версию.
+
+## Заметки
+
+Ориентиры — Aster `docs/releases/0.1.0.md` и `0.20.1.md`, Flit `docs/releases/0.20.0.md`, их опубликованные версии, оба `.github/workflows/ci.yml`, `.github/release/{draft,publish}.sh` Aster и `scripts/package-linux.sh` Flit. У первого выпуска структура Aster. Заголовок «Syntra X.Y.Z» и дата публикации UTC принадлежат GitHub. В `docs/releases/X.Y.Z.md` хранится только тело по-английски, без второго заголовка, даты и дублирующего перевода. Короткий вводный абзац, заметные изменения первыми, затем исправления, при необходимости ограничения и шаги перехода. Оставляйте только нужные разделы. Каждый пункт — законченное предложение с точкой. Не включайте номера задач, планы и неподтверждённые возможности.
+
+```markdown
+Syntra X.Y.Z adds … .
+
+## New
+
+- Open … .
+
+## Fixes
+
+- … now … .
+
+## Getting started
+
+… .
+```
+
+## Проверки
+
+Работайте из чистого дерева. Нужны Rust stable с rustfmt и Clippy, Git, GitHub CLI и системные зависимости из CI. Проверяйте версии в Cargo.lock через `cargo metadata --locked --no-deps --format-version 1`. На Windows (PowerShell) выполните
+
+```powershell
+$env:CARGO_BUILD_JOBS = '8'
+$env:SYNTRA_REQUIRE_HOSTD = '1'
+rustup target add x86_64-unknown-linux-musl
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo build --locked -p syntra -p syntra-lab --bins
+cargo test --workspace --locked -- --test-threads=2
+./scripts/package-windows.ps1
+```
+
+На Linux x86-64, включая отдельный каталог сборки в WSL, выполните
+
+```bash
+export CARGO_BUILD_JOBS=8
+rustup target add x86_64-unknown-linux-musl
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo build --locked -p syntra -p syntra-lab --bins
+xvfb-run -a cargo test --workspace --locked -- --test-threads=2
+cargo build --profile dist --locked -p syntra-host --bin syntra-hostd --target x86_64-unknown-linux-musl
+bash scripts/package-linux.sh
+```
+
+Архивы в `$CARGO_TARGET_DIR/packages` (обычно `target/packages`). Распакуйте каждый, проверьте на новом `SYNTRA_DATA` и на копии закрытого тестового профиля. Откройте настройки, смените модель, отправьте сообщение тестовому провайдеру, откройте агента, оставьте черновик, перезапустите и проверьте вкладки, историю и черновик. Отдельно проверьте WSL. Не упаковывайте профили и журналы.
+
+## Публикация
+
+Проверьте владельца `brano-san/syntra`, отсутствие одноимённых тега и выпуска, включая черновики, и весь diff относительно удалённого master. После локальных проверок отправьте проверенный коммит обычной перемоткой master и дождитесь успеха CI. В примере замените версию. Не переносите существующий тег.
+
+```bash
+tag=v0.1.0
+git fetch origin master
+git diff --check origin/master...HEAD
+git push origin HEAD:refs/heads/master
+gh run list --commit "$(git rev-parse HEAD)"
+gh run watch RUN_ID --exit-status
+git tag "$tag" HEAD
+git push origin "refs/tags/$tag"
+gh run list --branch "$tag"
+gh run watch TAG_RUN_ID --exit-status
+gh release view "$tag"
+test "$(gh api "repos/brano-san/syntra/commits/$tag" --jq .sha)" = "$(git rev-parse HEAD)"
+gh release download "$tag" --dir verified
+(cd verified && sha256sum -c SHA256SUMS)
+for archive in verified/syntra-*; do
+  gh attestation verify "$archive" -R brano-san/syntra --signer-workflow brano-san/syntra/.github/workflows/ci.yml --source-ref "refs/tags/$tag" --source-digest "$(git rev-parse HEAD)"
+done
+```
+
+Оба задания CI проверяют и собирают архивы. Только тег запускает `release`. Скрипт проверяет версию, репозиторий и коммит. Actions выпускает аттестацию происхождения для двух SHA-256. Сертификат Authenticode не настроен. После побайтовой проверки загруженных из черновика файлов задание публикует его. Если черновик уже существует, остановитесь и проверьте его вручную. Не перезаписывайте файлы. Повторите запуск из скачанных архивов.

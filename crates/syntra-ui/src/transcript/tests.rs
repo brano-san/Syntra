@@ -1,5 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use super::*;
+mod navigator;
+mod activity;
 use syntra_core::document::BlockMeta;
 use syntra_core::ids::{NativeId, ConnectionId};
 use syntra_core::target::Target;
@@ -128,19 +130,19 @@ fn grouping() {
     let mut task = g.operations[0].as_ref().clone();
     task.operation.kind = OperationKind::TaskControl;
     g.operations.push(Arc::new(task));
-    assert_eq!(work::summary(&mut t.ui(), &g, 500.), "Ran 3 commands, created 1 task");
+    assert_eq!(work::summary(&mut t.ui(), &g, 500.), "Managed 1 task · Ran 3 commands");
     t.ru = true;
-    assert_eq!(work::summary(&mut t.ui(), &g, 500.), "Выполнено 3 команды, создана задача");
-    assert_eq!(work::summary(&mut t.ui(), &group(11), 500.), "Выполнено 11 команд");
-    assert_eq!(work::summary(&mut t.ui(), &group(21), 500.), "Выполнена 21 команда");
+    assert_eq!(work::summary(&mut t.ui(), &g, 500.), "Обработал задачу · Выполнил 3 команды");
+    assert_eq!(work::summary(&mut t.ui(), &group(11), 500.), "Выполнил 11 команд");
+    assert_eq!(work::summary(&mut t.ui(), &group(21), 500.), "Выполнил 21 команду");
     let last = Arc::make_mut(g.operations.last_mut().unwrap());
     last.result = OperationResult::running();
     last.operation.title = "запускает тесты".into();
     assert_eq!(work::summary(&mut t.ui(), &g, 135.), "Запускает тесты");
     Arc::make_mut(g.operations.last_mut().unwrap()).operation.title = "wait".into();
-    assert_eq!(work::summary(&mut t.ui(), &g, 500.), "Выполнено 3 команды, ожидание агентов");
+    assert_eq!(work::summary(&mut t.ui(), &g, 500.), "Выполнил 3 команды · ожидание агентов");
     Arc::make_mut(g.operations.last_mut().unwrap()).result.status = OperationStatus::Succeeded;
-    assert_eq!(work::summary(&mut t.ui(), &g, 500.), "Выполнено 3 команды");
+    assert_eq!(work::summary(&mut t.ui(), &g, 500.), "Выполнил 3 команды");
 }
 
 #[test]
@@ -739,7 +741,7 @@ fn commands_are_verbatim_and_tool_copy_is_raw() {
     second.operation.input = Some(json.into());
     second.result.duration_ms = Some(1250);
     let mut t = Test::new(vec![]);
-    assert_eq!(work::summary(&mut t.ui(), &g, 500.), "Read 1 file, running git --version");
+    assert_eq!(work::summary(&mut t.ui(), &g, 500.), "Read 1 file · running git --version");
     let second = g.operations.pop().unwrap();
     assert_eq!(work::summary(&mut t.ui(), &g, 500.), "Running git --version");
     g.operations.push(second);
@@ -918,9 +920,9 @@ fn summary_reports_actual_outcomes() {
     for (record, status) in g.operations.iter_mut().zip([OperationStatus::Failed, OperationStatus::Cancelled, OperationStatus::Denied, OperationStatus::Running, OperationStatus::Running, OperationStatus::Succeeded]) {
         Arc::make_mut(record).result.status = status;
     }
-    assert_eq!(work::summary(&mut t.ui(), &g, 1600.), "Ran 1 command, 1 cancelled, 1 denied, running cargo test (+1)");
+    assert_eq!(work::summary(&mut t.ui(), &g, 1600.), "Ran 1 command · 1 cancelled · 1 denied · running cargo test (+1)");
     t.ru = true;
-    assert_eq!(work::summary(&mut t.ui(), &g, 1600.), "Выполнена 1 команда, отменено 1, отклонено 1, выполняется cargo test (+1)");
+    assert_eq!(work::summary(&mut t.ui(), &g, 1600.), "Выполнил команду · отменено 1 · отклонено 1 · выполняется cargo test (+1)");
     let mut t = Test::new(vec![block(0, Body::Work(g))]);
     t.ru = true;
     t.area.w = 1000.;
@@ -1238,9 +1240,9 @@ fn background_commands_are_separate_from_foreground_work() {
     r.result.status = OperationStatus::Running;
     r.result.exit_code = None;
     let mut t = Test::new(vec![]);
-    assert_eq!(work::summary(&mut t.ui(), &g, 1600.), "Ran 1 command, started 1 background command, finished 1 background command");
+    assert_eq!(work::summary(&mut t.ui(), &g, 1600.), "Ran 1 command · started 1 background command · finished 1 background command");
     Arc::make_mut(&mut g.operations[0]).result.exit_code = None;
-    assert_eq!(work::summary(&mut t.ui(), &g, 1600.), "Ran 1 command, started 2 background commands");
+    assert_eq!(work::summary(&mut t.ui(), &g, 1600.), "Ran 1 command · started 2 background commands");
     Arc::make_mut(&mut g.operations[1]).result.status = OperationStatus::Succeeded;
     Arc::make_mut(&mut g.operations[2]).operation.background = true;
     Arc::make_mut(&mut g.operations[2]).result.exit_code = None;
@@ -1248,10 +1250,10 @@ fn background_commands_are_separate_from_foreground_work() {
     t.ru = true;
     assert_eq!(work::summary(&mut t.ui(), &g, 1600.), "Запущено 3 фоновые команды");
     Arc::make_mut(&mut g.operations[2]).result.exit_code = Some(0);
-    assert_eq!(work::summary(&mut t.ui(), &g, 1600.), "Запущено 2 фоновые команды, завершена 1 фоновая команда");
+    assert_eq!(work::summary(&mut t.ui(), &g, 1600.), "Запущено 2 фоновые команды · завершена 1 фоновая команда");
     Arc::make_mut(&mut g.operations[1]).result.status = OperationStatus::Denied;
     Arc::make_mut(&mut g.operations[2]).result.status = OperationStatus::Failed;
-    assert_eq!(work::summary(&mut t.ui(), &g, 1600.), "Запущена 1 фоновая команда, отклонено 1");
+    assert_eq!(work::summary(&mut t.ui(), &g, 1600.), "Запущена 1 фоновая команда · отклонено 1");
 }
 
 fn replay_scroll(t: &mut Test, dy: f32, precise: bool) {

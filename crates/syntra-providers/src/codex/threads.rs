@@ -75,8 +75,9 @@ impl Stream {
             return;
         }
         self.last_boundary = Some(turn.into());
+        let automatic = !self.compacting && self.active.is_some();
         self.compacting = false;
-        self.route.emit(out, AgentEvent::HistoryBoundary { compacted: true });
+        self.route.emit(out, AgentEvent::HistoryBoundary { compacted: true, automatic });
     }
 
     fn remember_end(&mut self, turn: NativeId) {
@@ -194,6 +195,9 @@ impl CodexAdapter {
                 capabilities: Capabilities { steer: true, interrupt: true, resume: true, fork: true, approvals: true, stop_worker: true, message_worker: false, quota_read: true, images: true, ..Capabilities::default() },
             }),
         );
+        if let Some(model) = field(result, "model").or_else(|| field(thread, "model")) {
+            stream.route.emit(out, AgentEvent::EffectiveModel(model));
+        }
         state.skills = string(result, "cwd").or_else(|| string(thread, "cwd")).and_then(|cwd| skills::Catalog::confirmed(&self.target, &state.spec.cwd.path, cwd));
         let queued = state.queued.take();
         self.detached.retain(|thread| thread != &external_id.0);
@@ -230,6 +234,7 @@ impl CodexAdapter {
                     _ => m.is_default || m.id == "default" || self.models.len() == 1,
                 });
                 if settings.fast && !model.is_some_and(|m| m.supports_fast) {
+                    stream.route.emit(out, AgentEvent::TuningRejected { requested: settings, accepted: stream.settings.clone() });
                     reject(out, session, Some(message), RejectReason::Unsupported, Some(phrase!("Fast mode is unavailable for this Codex model", "Для этой модели Codex режим Fast недоступен").into()));
                     return;
                 }

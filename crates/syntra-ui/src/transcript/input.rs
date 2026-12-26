@@ -165,6 +165,7 @@ impl TranscriptView {
 
     fn activate(&mut self, a: Action, doc: &Document, ctx: &DocContext, out: &mut Vec<Effect>, r: &mut Response) {
         match a {
+            Action::Navigate(command) => self.navigate(command, doc),
             Action::Expand(e) => {
                 self.pin_header(e.block);
                 if self.state.expanded.contains(&e) {
@@ -223,6 +224,7 @@ impl TranscriptView {
             }
             Action::Link(link, cwd) => out.push(Effect::ResolveLink { request: next(), target: ctx.root.target.clone(), base: cwd.unwrap_or_else(|| ctx.root.path.to_string()), link }),
             Action::Picture(pic) => r.gallery = Some(pic.image),
+            Action::Agent(id) => r.worker = Some(id),
             Action::Retry(id) => r.retry = Some(id),
             Action::Choice(id, q, i) => {
                 if let Some(block) = doc.block(id) {
@@ -259,6 +261,9 @@ impl TranscriptView {
         self.idle = None;
         self.scroll.sequence = self.scroll.sequence.wrapping_add(1);
         let mut r = Response::default();
+        if self.navigator_event(event, doc) {
+            return Response { handled: true, redraw: true, cursor: CursorIcon::Hand, ..r };
+        }
         if matches!(self.interact.drag, Some(Drag::Bar(_))) && matches!(event, Event::Wheel { .. } | Event::Key { key: Key::PageDown | Key::PageUp | Key::Home | Key::End, .. }) {
             return Response { handled: true, ..r };
         }
@@ -290,7 +295,12 @@ impl TranscriptView {
             if navigation && !mods.ctrl && !mods.alt {
                 let answering = self.interact.hits.iter().any(|h| matches!(h.action, Action::Choice(..) | Action::Edit(..) | Action::Reply(..)) && h.rect.h > 0.);
                 let targets = self.interact.hits.iter().filter(|h| {
-                    h.rect.h > 0. && if answering { matches!(h.action, Action::Choice(..) | Action::Edit(..) | Action::Reply(..)) } else { matches!(h.action, Action::Link(..) | Action::CopyMessage(_) | Action::Copy(..) | Action::Retry(_) | Action::CopyPath(_)) }
+                    h.rect.h > 0.
+                        && if answering {
+                            matches!(h.action, Action::Choice(..) | Action::Edit(..) | Action::Reply(..))
+                        } else {
+                            matches!(h.action, Action::Link(..) | Action::Agent(_) | Action::CopyMessage(_) | Action::Copy(..) | Action::Retry(_) | Action::CopyPath(_))
+                        }
                 });
                 let count = targets.clone().count();
                 if count > 0 {
@@ -356,10 +366,10 @@ impl TranscriptView {
                 self.interact.questions.blur();
                 self.interact.drag = None;
                 self.interact.pressed = None;
-                if let Some(bar) = self.interact.bar(x, y) {
+                let action = self.interact.hit(x, y).map(|h| h.action.clone());
+                if let Some(bar) = self.interact.bar(x, y).filter(|_| !matches!(action, Some(Action::Navigate(_)))) {
                     self.begin_bar(bar, x, y);
                 } else {
-                    let action = self.interact.hit(x, y).map(|h| h.action.clone());
                     let selectable = action.is_none() || matches!(action, Some(Action::Link(..) | Action::Expand(..)));
                     if clicks == 1 {
                         self.interact.pressed = action.map(|a| (a, x, y))
@@ -391,7 +401,7 @@ impl TranscriptView {
                     }
                     None => {
                         let hover = self.interact.hit(x, y).map(|h| h.id);
-                        if self.interact.hover == hover {
+                        if self.interact.hover == hover && !self.navigator.tracking(x, y) {
                             return r;
                         }
                         self.interact.hover = hover;

@@ -52,6 +52,7 @@ pub(super) fn extend(chat: &Chat, _pane: PaneId, l: Lang, query: &str, list: &mu
         }
     }
     add("recap", L::SlashRecap, Report::Recap.open(id));
+    add("debug-config", L::SlashConfiguration, Report::Configuration.open(id));
     if chat.persisted {
         add("export", L::SlashExport, Action::Disabled);
         if codex {
@@ -61,7 +62,6 @@ pub(super) fn extend(chat: &Chat, _pane: PaneId, l: Lang, query: &str, list: &mu
     if codex {
         add("agents", L::SlashAgents, Report::Agents.open(id));
         add("warnings", L::SlashWarnings, Report::Warnings.open(id));
-        add("debug-config", L::SlashConfiguration, Report::Configuration.open(id));
         let stop = matches("stop", L::SlashStopTerminals) || matches("clean", L::SlashStopTerminals);
         if let Some(connection) = chat.status.connection.filter(|_| stop && chat.scope == Scope::Foreground && chat.status.link == Link::Ready && chat.status.ready.as_ref().is_some_and(|r| r.capabilities.stop_worker)) {
             let runs: Vec<_> = chat.workers.running(WorkerKind::Task).filter(|w| w.can_stop && w.parent.is_none()).map(|w| WorkerRun { id: w.id.clone(), run: w.run }).collect();
@@ -248,6 +248,7 @@ pub(super) fn entries(app: &App, c: &Chat, l: Lang, report: Report) -> Vec<Item>
                 settings(t(L::Applied), c.applied());
             }
             settings(t(L::SlashSavedConfig), &c.meta.settings);
+            rows.push(Item::new(if l.0 { "Модель по данным провайдера" } else { "Provider-reported model" }, Action::Disabled).value(c.status.effective_model.as_deref().unwrap_or(t(L::NoData))));
         }
         Report::Recap | Report::Warnings => {
             let warnings = report == Report::Warnings;

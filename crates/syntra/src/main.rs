@@ -6,6 +6,10 @@ use syntra::shell::Shell;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == "--version") {
+        println!("Syntra {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
     #[cfg(target_os = "linux")]
     if let Some(code) = syntra_host::program::run_if_asked() {
         return code;

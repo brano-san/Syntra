@@ -37,7 +37,7 @@ fn registry_covers_published_actions_and_rejects_inventory_drift() {
             fields
         })
         .collect::<Vec<_>>();
-    for (provider, label, n) in [(ProviderKind::Claude, "claude", 159), (ProviderKind::Codex, "codex", 87)] {
+    for (provider, label, n) in [(ProviderKind::Claude, "claude", 160), (ProviderKind::Codex, "codex", 87)] {
         let mut a = App::new(false);
         let id = a.current().unwrap();
         let c = a.chats.get_mut(&id).unwrap();

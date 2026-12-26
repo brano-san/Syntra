@@ -1,12 +1,14 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use super::*;
 mod queue;
+mod prompt_navigation;
 mod login;
 mod redesign;
 mod motion;
 mod interactions;
 mod usage;
 mod composer_controls;
+mod worker_overlay;
 mod child_inspector;
 mod feedback;
 mod v4;
@@ -741,6 +743,8 @@ fn send_and_enter_request_project_without_spending_draft() {
 
 fn model_setup(name: &str) -> ProviderSetup {
     let model = ModelInfo {
+        aliases: vec![],
+        unavailable: false,
         id: "default".into(),
         label: format!("Default ({name})"),
         description: syntra_core::phrase!("Fast", "Быстро").into(),

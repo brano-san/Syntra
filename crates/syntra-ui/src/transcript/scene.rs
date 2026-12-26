@@ -4,7 +4,9 @@ use crate::markdown::Part;
 
 #[derive(Clone, PartialEq)]
 pub(super) enum Action {
+    Navigate(navigator::Command),
     Expand(Expanded),
+    Agent(syntra_core::ids::NativeId),
     More(BlockId, u32),
     Diff(Region),
     FoldFile(BlockId, Leaf),
