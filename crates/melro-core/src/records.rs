@@ -128,11 +128,12 @@ pub struct Settings {
     pub claude: bool,
     pub codex: bool,
     pub reduce_motion: bool,
+    pub window_attention: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { theme: ThemeChoice::System, language: Language::System, enter_sends: true, sidebar_open: true, sidebar_width: 285.0, text_scale: 1.0, claude: true, codex: true, reduce_motion: false }
+        Self { theme: ThemeChoice::System, language: Language::System, enter_sends: true, sidebar_open: true, sidebar_width: 285.0, text_scale: 1.0, claude: true, codex: true, reduce_motion: false, window_attention: true }
     }
 }
 

@@ -294,10 +294,7 @@ impl App {
             }
             Setting::Enter => v.enter_sends = !v.enter_sends,
             Setting::Motion => v.reduce_motion = !v.reduce_motion,
-            Setting::WindowAttention => {
-                self.attention.muted = !self.attention.muted;
-                return;
-            }
+            Setting::WindowAttention => v.window_attention = !v.window_attention,
             Setting::Provider(ProviderKind::Claude) => v.claude = !v.claude,
             Setting::Provider(ProviderKind::Codex) => v.codex = !v.codex,
             Setting::Size(d) => v.text_scale = (v.text_scale + d as f32 * 0.1).clamp(0.8, 1.5),

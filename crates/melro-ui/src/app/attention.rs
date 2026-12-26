@@ -67,7 +67,6 @@ impl Notice {
 #[derive(Default)]
 pub(super) struct Window {
     pub(super) projects: HashMap<ProjectId, Mark>,
-    pub(super) muted: bool,
     lost_focus: bool,
     frame_unfocused: bool,
     hidden: bool,
@@ -105,30 +104,28 @@ impl Window {
     }
 
     pub(super) fn notify(&mut self) {
-        self.pending |= self.background() && !self.muted && !self.requested;
+        self.pending |= self.background() && !self.requested;
     }
 
-    pub(super) fn flush(&mut self, cx: &mut dyn WindowCx) {
-        if std::mem::take(&mut self.pending) && self.background() && !self.muted && !self.requested {
+    pub(super) fn flush(&mut self, enabled: bool, cx: &mut dyn WindowCx) {
+        if std::mem::take(&mut self.pending) && self.background() && enabled && !self.requested {
             self.requested = true;
             cx.attention();
         }
     }
 }
 
+impl Chat {
+    fn waits_for_answer(&self) -> bool {
+        self.status.activity() == Activity::NeedsAnswer
+    }
+
+    pub(super) fn mark(&self) -> Option<Mark> {
+        self.waits_for_answer().then_some(Mark::Answer).or(self.notice.mark())
+    }
+}
+
 impl App {
-    pub fn window_attention(&self) -> bool {
-        !self.attention.muted
-    }
-
-    pub fn set_window_attention(&mut self, enabled: bool) {
-        self.attention.muted = !enabled;
-    }
-
-    pub fn attention_setting_error(&mut self) {
-        self.error(self.lang().t(L::AttentionSettingError))
-    }
-
     pub fn drain_background(&mut self) -> bool {
         if self.queue.is_empty() || !self.attention.background() {
             return false;
@@ -142,10 +139,15 @@ impl App {
     }
 
     pub(super) fn next_attention(&self) -> Option<(SessionId, Option<BlockId>)> {
-        let (mark, id) = self.chats.values().filter_map(|c| Some((c.notice.mark()?, c.meta.id))).min()?;
+        let unseen = self.chats.values().filter_map(|c| Some((c.notice.mark()?, c.meta.id))).min();
+        let (mark, id) = unseen.or_else(|| {
+            let current = self.current();
+            let waiting = self.chats.values().filter(|c| c.waits_for_answer() && Some(c.meta.id) != current).map(|c| c.meta.id);
+            waiting.min_by_key(|id| (Some(*id) < current, *id)).map(|id| (Mark::Answer, id))
+        })?;
         let c = self.chats.get(&id)?;
         let block = match mark {
-            Mark::Answer => c.notice.answer,
+            Mark::Answer => c.notice.answer.or_else(|| c.status.approvals.iter().find(|a| !a.answered).map(|a| a.block)),
             _ if c.scope != Scope::Foreground => c.blocks.checked_sub(1).map(BlockId),
             _ => None,
         };

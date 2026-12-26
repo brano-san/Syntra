@@ -345,7 +345,7 @@ impl App {
             setting(L::TextSize, &format!("{:.0}%", v.text_scale * 100.), Setting::Size(1)),
             Item::new(t(L::Shortcuts), A::Open(Panel::Shortcuts)).value("F1"),
             heading(L::Messages),
-            setting(L::WindowAttention, switch(!self.attention.muted), Setting::WindowAttention),
+            setting(L::WindowAttention, switch(v.window_attention), Setting::WindowAttention),
             setting(L::Enter, if v.enter_sends { "Enter" } else { "Shift + Enter" }, Setting::Enter),
             heading(L::Providers),
         ];

@@ -45,9 +45,10 @@ fn background_priority_focus_and_restart() {
     assert!(!has(&s.tree(), Role::TreeItem, "approve"));
     s.key(Key::F(8), Mods::NONE);
     s.wait_text("Allow once");
-    s.node(Role::TreeItem, "Orchard · Failed");
+    s.node(Role::TreeItem, "Orchard · Needs a decision");
     s.click(Role::Button, "Allow once");
     s.answer("approved");
+    s.wait("next in line", |t| has(t, Role::TreeItem, "Orchard · Failed"));
     s.ctrl('k');
     s.click(Role::MenuItem, "Next chat needing attention");
     s.wait_text("request failed");
@@ -81,7 +82,14 @@ fn background_priority_focus_and_restart() {
     s.resize(1280, 720, 1.);
     themes(&mut s, "four-panes-1280x720");
     s.event(Event::Focus(true));
-    s.wait("all visible panes acknowledged", |t| !has(t, Role::Tab, " · Finished") && !has(t, Role::Tab, " · Failed") && !has(t, Role::Tab, " · Needs a decision"));
+    s.wait("all visible panes acknowledged", |t| !has(t, Role::Tab, " · Finished") && !has(t, Role::Tab, " · Failed") && has(t, Role::Tab, "question · Needs a decision"));
+    s.key(Key::F(8), Mods::NONE);
+    s.settle();
+    s.text("typed next to the question");
+    let edit = s.in_pane(3, Role::Edit, "");
+    assert!(shows(&edit, "typed next to the question"), "{edit:?}");
+    s.ctrl('a');
+    s.key(Key::Delete, Mods::NONE);
     s.resize(1920, 1080, 1.);
     s.event(Event::Focus(false));
     s.say(1, "text Before restart");

@@ -126,7 +126,7 @@ fn minimized_requests_once_without_a_frame_and_marks_do_not_schedule_work() {
     assert_eq!(window.requests, 2);
     app.event(Event::Focus(true), &mut window);
     app.frame(&mut gfx, info);
-    app.set_window_attention(false);
+    app.settings.window_attention = false;
     app.event(Event::Focus(false), &mut window);
     outcome(&mut app, id, 5, TurnOutcome::Completed);
     app.drain_background();

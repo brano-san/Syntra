@@ -116,7 +116,6 @@ Stopped:"Stopped","Остановлено";
 Running:"Running","В работе";
 NextAttention:"Next chat needing attention","Следующий чат, требующий внимания";
 WindowAttention:"Highlight the window for chat updates","Подсвечивать окно при событиях в чатах";
-AttentionSettingError:"Could not access the window alert setting","Не удалось прочитать или сохранить настройку подсветки окна";
 ChatFinished:"Finished","Завершено";
 ChatFailed:"Failed","Ошибка";
 Attention:"Needs a decision","Нужно решение";

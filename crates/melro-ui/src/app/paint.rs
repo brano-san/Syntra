@@ -304,7 +304,7 @@ impl App {
                 continue;
             }
             self.sidebar_rows.push((p.id, None));
-            if let Some(mark) = chats.iter().filter_map(|c| c.notice.mark()).min() {
+            if let Some(mark) = chats.iter().filter_map(|c| c.mark()).min() {
                 self.attention.projects.insert(p.id, mark);
             }
             if p.collapsed {
@@ -619,7 +619,7 @@ fn describe_mark(node: &mut Node, l: Lang, state: Option<L>) {
 }
 
 fn chat_label(c: &Chat) -> Option<L> {
-    c.notice.mark().map(attention::Mark::label).or_else(|| (c.status.activity() == Activity::Running).then_some(L::Running))
+    c.mark().map(attention::Mark::label).or_else(|| (c.status.activity() == Activity::Running).then_some(L::Running))
 }
 
 fn mark<B: TextBackend>(ui: &mut Ui<'_, B>, label: Option<L>, x: f32, y: f32) -> Option<L> {

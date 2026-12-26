@@ -546,7 +546,7 @@ impl App {
     }
     pub fn flush_window(&mut self, cx: &mut dyn WindowCx) {
         if !self.closing {
-            self.attention.flush(cx);
+            self.attention.flush(self.settings.window_attention, cx);
         }
         if self.done && !self.quit {
             self.quit = true;
