@@ -42,14 +42,21 @@ unsafe impl GlobalAlloc for Heap {
 }
 
 #[derive(Clone, Copy, Default, serde::Serialize)]
-struct Memory {
+pub struct Memory {
     heap_bytes: usize,
     working_set_bytes: u64,
     private_bytes: u64,
 }
 
 impl Memory {
-    fn sample() -> Self {
+    pub fn peak(&mut self) {
+        let now = Self::sample();
+        self.working_set_bytes = self.working_set_bytes.max(now.working_set_bytes);
+        self.private_bytes = self.private_bytes.max(now.private_bytes);
+        self.heap_bytes = self.heap_bytes.max(now.heap_bytes);
+    }
+
+    pub fn sample() -> Self {
         let p = procstat::memory(std::process::id());
         Self { heap_bytes: LIVE.load(Relaxed), working_set_bytes: p.working_set_bytes.unwrap(), private_bytes: p.private_bytes.unwrap() }
     }

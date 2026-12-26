@@ -12,7 +12,7 @@ mod os;
 
 #[derive(Default, serde::Serialize)]
 pub struct Process {
-    pid: u32,
+    pub pid: u32,
     parent_pid: u32,
     threads: u32,
     pub private_bytes: Option<u64>,
@@ -34,11 +34,11 @@ pub fn process(pid: u32) -> io::Result<Process> {
     Ok(row)
 }
 
-pub fn run(root: u32, tree: bool) -> io::Result<()> {
+pub fn processes(root: u32, tree: bool) -> io::Result<Vec<Process>> {
     let mut processes = os::snapshot(root, tree)?;
     let mut order = vec![root];
     let mut seen = HashSet::from([root]);
-    let mut out = io::stdout().lock();
+    let mut rows = Vec::new();
     let mut at = 0;
     while at < order.len() {
         let pid = order[at];
@@ -54,6 +54,14 @@ pub fn run(root: u32, tree: bool) -> io::Result<()> {
             order[from..].sort_unstable();
         }
         os::sample(&mut row);
+        rows.push(row);
+    }
+    Ok(rows)
+}
+
+pub fn run(root: u32, tree: bool) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    for row in processes(root, tree)? {
         serde_json::to_writer(&mut out, &row)?;
         writeln!(out)?;
     }

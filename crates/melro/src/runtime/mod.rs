@@ -1,4 +1,5 @@
 pub mod ports;
+pub mod metrics;
 mod storage;
 mod connections;
 mod routing;
@@ -31,6 +32,7 @@ pub use work::Cancellation;
 pub use image::decode as decode_image;
 
 const FRAME: Duration = Duration::from_millis(8);
+const BACKGROUND_TEXT_FRAME: Duration = Duration::from_millis(64);
 const FLUSH: Duration = Duration::from_millis(250);
 const GRACE: Duration = Duration::from_secs(2);
 const FLUSH_RESERVE: Duration = Duration::from_millis(100);
@@ -168,6 +170,7 @@ struct Session {
     waiting: Option<NativeId>,
     permitted: Option<NativeId>,
     next_frame: Instant,
+    text_only: bool,
     streams: HashMap<NativeId, u32>,
     messages: VecDeque<NativeId>,
     published: u64,
@@ -191,6 +194,7 @@ impl Session {
             waiting: None,
             permitted: None,
             next_frame: now,
+            text_only: false,
             published: through,
             bound,
             binding: None,
@@ -302,6 +306,9 @@ impl Engine {
         loop {
             self.clock();
             self.tick();
+            if metrics::enabled() {
+                metrics::observe([ui.len(), host.len(), store.len(), jobs.len()], &self.storage, &self.pool);
+            }
             if let Some(deadline) = self.closing {
                 if !stopping {
                     ui = crossbeam_channel::never();
@@ -365,11 +372,19 @@ impl Engine {
         self.ms = unix_ms();
     }
 
+    fn frame_deadline(&self, id: SessionId, slot: &Session) -> Instant {
+        if slot.text_only && !self.visible.contains(&id) && slot.state.status().turn.is_some() {
+            slot.next_frame + (BACKGROUND_TEXT_FRAME - FRAME)
+        } else {
+            slot.next_frame
+        }
+    }
+
     fn deadline(&self) -> Option<Instant> {
         if let Some(end) = self.closing {
             return Some(if self.storage.flushing { end } else { end - FLUSH_RESERVE });
         }
-        let frames = self.sessions.values().filter(|s| s.state.has_changes()).map(|s| s.next_frame);
+        let frames = self.sessions.iter().filter(|(_, s)| s.state.has_changes()).map(|(&id, s)| self.frame_deadline(id, s));
         frames.chain(self.storage.due).chain(self.idle_deadline()).chain(self.quota_deadline()).min()
     }
 
@@ -447,10 +462,7 @@ impl Engine {
                 self.settings = settings.clone();
                 self.write(Write::Save(effect));
             }
-            Effect::SaveView { .. } => {
-                self.commit();
-                self.write(Write::Save(effect));
-            }
+            Effect::SaveView { session, at_revision, view } => self.save_view(session, at_revision, view),
             Effect::EditSession { session, ref edit } => {
                 if let Some(slot) = self.sessions.get_mut(&session) {
                     let meta = &mut slot.meta;

@@ -492,7 +492,7 @@ impl Chat {
                 self.late = Some((self.turn.clone(), self.command(COMMAND)?));
                 self.answer("started")
             }
-            "slow" | "stream" | "burst" => {
+            "slow" | "stream" | "burst" | "replay" => {
                 self.slow = Some((self.message("final_answer")?, Slow::paced(op, arg)));
                 Ok(())
             }
@@ -620,7 +620,7 @@ impl Chat {
                 self.end("completed")?;
             } else if slow.next <= now {
                 let piece = slow.advance();
-                self.delta(piece)?;
+                self.delta(&piece)?;
             }
         }
         let mut next = None;

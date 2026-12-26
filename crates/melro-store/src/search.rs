@@ -124,7 +124,7 @@ pub fn find(db: &Connection, s: SessionId, scope: &Scope, query: &str) -> Result
     if terms.is_empty() {
         return Ok(Vec::new());
     }
-    let sql = matches(&terms) + "SELECT b.block FROM matched m JOIN blocks b ON b.id=m.owner WHERE b.session=? AND b.stream=? ORDER BY b.block";
+    let sql = matches(&terms) + "SELECT b.block FROM matched m CROSS JOIN blocks b ON b.id=m.owner WHERE b.session=? AND b.stream=? ORDER BY b.block";
     let mut stmt = db.prepare(&sql)?;
     for (i, t) in terms.iter().enumerate() {
         stmt.raw_bind_parameter(i + 1, t)?

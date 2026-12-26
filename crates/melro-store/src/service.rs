@@ -21,6 +21,13 @@ use std::{
     collections::HashMap,
 };
 
+static TRANSACTIONS: AtomicUsize = AtomicUsize::new(0);
+static PEAK_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+pub fn write_stats() -> (usize, usize) {
+    (TRANSACTIONS.load(Ordering::Relaxed), PEAK_BYTES.load(Ordering::Relaxed))
+}
+
 const WRITE_BUDGET: usize = 32 << 20;
 const WINDOW: Duration = Duration::from_millis(250);
 const CAPACITY: usize = 256;
@@ -175,7 +182,10 @@ impl Store {
                 return Err(Error::Busy);
             }
             match self.bytes.compare_exchange_weak(held, held.saturating_add(bytes), Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => break,
+                Ok(_) => {
+                    PEAK_BYTES.fetch_max(held.saturating_add(bytes), Ordering::Relaxed);
+                    break;
+                }
                 Err(actual) => held = actual,
             }
         }
@@ -322,6 +332,7 @@ fn persist(db: &mut Connection, writes: &mut [Write]) -> Result<()> {
         }
     }
     tx.commit()?;
+    TRANSACTIONS.fetch_add(1, Ordering::Relaxed);
     Ok(())
 }
 fn write_loop(db: &mut Connection, input: Receiver<Command>, pending: Arc<AtomicUsize>) {
@@ -368,6 +379,7 @@ fn write_loop(db: &mut Connection, input: Receiver<Command>, pending: Arc<Atomic
                     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
                     action(&tx)?;
                     tx.commit()?;
+                    TRANSACTIONS.fetch_add(1, Ordering::Relaxed);
                     Ok(())
                 })();
                 let _ = done.send(result);

@@ -39,6 +39,8 @@ impl Engine {
                     slot.permitted = None;
                 }
             }
+            slot.text_only = matches!(event, AgentEvent::TextDelta { .. }) && (slot.text_only || !slot.state.has_changes());
+            metrics::event(&event);
             slot.state.apply(SessionEvent { connection, session: id, scope, event, at_ms: self.ms });
         }
     }

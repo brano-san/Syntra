@@ -24,8 +24,6 @@ fn one() -> usize {
     1
 }
 
-const STYLES: [Style; 4] = [Style::Mixed, Style::Code, Style::Tools, Style::Prose];
-
 fn session(i: usize) -> SessionId {
     SessionId(100 + i as u64)
 }
@@ -62,8 +60,8 @@ fn populate(store: &Store, i: usize, words: usize, style: Style) -> Result<()> {
 
 impl Seed {
     pub fn create(&self, folder: &Path) -> Result<()> {
-        if self.words == 0 || !(4..=1024).contains(&self.sessions) {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "expected positive words and 4..1024 sessions").into());
+        if self.large == 0 || self.large > self.sessions || self.words == 0 || !(4..=1024).contains(&self.sessions) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "expected positive words, 4..1024 sessions and 1..sessions large chats").into());
         }
         fs::create_dir_all(folder)?;
         if fs::read_dir(folder)?.next().transpose()?.is_some() {
@@ -105,7 +103,18 @@ impl Seed {
                 })?
                 .wait()?;
             let large = i < self.large;
-            populate(&store, i, if large { self.words } else { self.words.min(1000) }, if large { STYLES[i % 4] } else { Style::Mixed })?;
+            populate(
+                &store,
+                i,
+                if large { self.words } else { self.words.min(1000) },
+                if large && self.large >= 4 {
+                    Style::Stress
+                } else if large {
+                    [Style::Mixed, Style::Code, Style::Tools][i]
+                } else {
+                    Style::Mixed
+                },
+            )?;
         }
         store.save_layout(WindowId(1), layout(self.sessions)?)?.wait()?;
         store.save_settings(Settings { sidebar_open: false, language: Language::English, ..Default::default() })?.wait()?;
