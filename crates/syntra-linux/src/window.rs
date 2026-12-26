@@ -339,6 +339,7 @@ impl Cx<'_> {
         }
         let redraw = matches!(event, Event::Resized { .. } | Event::ScaleChanged(_) | Event::Focus(_) | Event::ThemeChanged { .. } | Event::Contrast(_) | Event::DeviceLost | Event::Visible(true) | Event::A11yFocus(_) | Event::A11yInvoke(_) | Event::A11ySetValue { .. });
         let redraw = redraw || matches!(event, Event::A11yReveal(_));
+        syntra_gfx::diagnostics::input(&event, 0);
         app.event(event, self);
         if redraw {
             self.request_frame();
@@ -363,7 +364,13 @@ impl Cx<'_> {
         let w = &*state.window;
         let size = w.surface_size();
         let info = FrameInfo { width: size.width as f32, height: size.height as f32, scale: w.scale_factor() as f32, now: Instant::now(), maximized: w.is_maximized(), focused: state.focused };
+        if syntra_gfx::diagnostics::active() {
+            let hz = w.current_monitor().and_then(|m| m.current_video_mode()).and_then(|v| v.refresh_rate_millihertz()).map_or(0., |r| f64::from(r.get()) / 1000.);
+            syntra_gfx::diagnostics::frame(info.scale, hz, "opengl");
+        }
+        let prep = syntra_gfx::diagnostics::span("prepare");
         let outcome = crate::prepare_frame(app, &mut state.gfx, info);
+        drop(prep);
         let transparent = state.gfx.supports_transparency && state.gfx.dl.clear.0 >> 24 != 255;
         if transparent != state.transparent {
             w.set_transparent(transparent);
@@ -373,12 +380,13 @@ impl Cx<'_> {
         let result = renderer.draw(&mut state.gfx, size.width, size.height).and_then(|_| {
             if state.visible {
                 w.pre_present_notify();
-                renderer.present()
+                renderer.present().map(|()| syntra_gfx::diagnostics::submit())
             } else {
                 Ok(())
             }
         });
         if matches!(result, Err(LinuxError::DeviceLost)) && !state.recovering {
+            syntra_gfx::diagnostics::warn("device_lost");
             state.recovering = true;
             state.renderer = None;
             state.gfx.device_lost();
@@ -393,7 +401,7 @@ impl Cx<'_> {
             atspi::publish(app.accessibility(), origin);
         }
         state.update_ime(outcome.ime);
-        state.next = outcome.next.and_then(|delay| Instant::now().checked_add(delay));
+        state.next = outcome.next.and_then(|delay| info.now.checked_add(delay));
         Ok(())
     }
     fn button(&mut self, app: &mut impl Application, button: MouseButton, pressed: bool) {

@@ -15,11 +15,26 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     let options = WindowOptions { title: "Syntra".into(), width: 1280.0, height: 800.0, min_width: 640.0, min_height: 480.0, placement: None, visible: true };
+    use syntra_gfx::diagnostics::{self, Recorder};
+    let recorder = syntra::data_folder().and_then(|p| Recorder::start(p.join("logs")).ok());
+    let trace = std::env::var_os("SYNTRA_TRACE").is_some_and(|s| s == "capture");
+    if trace {
+        diagnostics::command(diagnostics::Command::Start);
+    }
     let shell = Shell::new(locale::russian_system()).preload();
     #[cfg(windows)]
     let outcome = syntra_windows::run_when_ready(shell, options, Shell::ready_to_show);
     #[cfg(target_os = "linux")]
     let outcome = syntra_linux::run(shell, options);
+    if outcome.is_err() {
+        diagnostics::warn("window_failed")
+    }
+    if trace {
+        diagnostics::command(diagnostics::Command::Export);
+    }
+    if let Some(recorder) = recorder {
+        recorder.finish()
+    }
     match outcome {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

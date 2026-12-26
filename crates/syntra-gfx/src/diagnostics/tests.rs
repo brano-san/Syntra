@@ -1,0 +1,54 @@
+use super::*;
+#[test]
+fn capture_is_opt_in_redacted_and_preserves_a_mark_across_stop_and_rotation() {
+    use crate::input::Event;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    scroll(9, 8, || panic!("inactive trace"));
+    let folder = std::env::temp_dir().join(format!("syntra-trace-test-{}-{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("warnings.jsonl"), vec![b' '; 256 * 1024]).unwrap();
+    fs::write(folder.join("trace-not-mine.jsonl"), "keep").unwrap();
+    let recorder = Recorder::start(folder.clone()).unwrap();
+    warn("offline");
+    assert!(!command(Command::Incident));
+    assert!(command(Command::Start));
+    input(&Event::Text("private-payload".to_owned()), 42);
+    frame(1.25, 144., "test");
+    input(&Event::CaptureLost, 2);
+    for _ in 0..2 {
+        scroll(9, 8, || Scroll { sequence: 1, source: "wheel", reason: "delta", ..Scroll::default() });
+    }
+    submit();
+    for _ in 0..6 {
+        assert!(command(Command::Export));
+    }
+    assert!(command(Command::Incident));
+    drop(span("after"));
+    assert!(command(Command::Stop));
+    scroll(9, 8, || panic!("stopped"));
+    recorder.finish();
+    assert_eq!(status(), Status::Saved);
+    assert!(folder.join("warnings.old.jsonl").exists());
+    assert!(fs::read_to_string(folder.join("warnings.jsonl")).unwrap().contains("offline"));
+    let mut files = fs::read_dir(&folder).unwrap().map(|f| f.unwrap().path()).filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("trace-")).collect::<Vec<_>>();
+    files.sort();
+    assert_eq!(files.len(), 6);
+    assert_eq!(fs::read_to_string(files.pop().unwrap()).unwrap(), "keep");
+    let text = fs::read_to_string(files.pop().unwrap()).unwrap();
+    assert!(!text.contains("private-payload"));
+    assert!(!text.contains(&*folder.to_string_lossy()));
+    let rows = text.lines().map(|s| serde_json::from_str::<serde_json::Value>(s).unwrap()).collect::<Vec<_>>();
+    assert_eq!(rows[0]["frames"], 1);
+    assert_eq!(rows[0]["scrolls"], 2);
+    assert_eq!(rows[0]["dropped"], 0);
+    assert!(rows.iter().any(|e| e["kind"] == "incident"));
+    assert_eq!(rows.last().unwrap()["stage"], "after");
+    let mut movements = rows.iter().filter(|v| v["kind"] == "scroll");
+    let first = movements.next().unwrap();
+    assert_ne!(first["session"], 8);
+    assert_ne!(first["view"], 9);
+    assert_eq!(first["view"], movements.next().unwrap()["view"]);
+    fs::remove_dir_all(folder).unwrap();
+}

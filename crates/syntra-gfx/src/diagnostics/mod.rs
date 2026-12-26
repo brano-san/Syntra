@@ -1,0 +1,241 @@
+mod scroll;
+mod writer;
+pub use scroll::Scroll;
+
+use serde::Serialize;
+use std::hash::{BuildHasher, RandomState};
+use std::path::PathBuf;
+use std::sync::{
+    OnceLock,
+    atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
+    mpsc::{sync_channel, SyncSender},
+};
+use std::time::{Duration, Instant};
+use std::thread::JoinHandle;
+
+static LOG: OnceLock<Log> = OnceLock::new();
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+static DROPPED: AtomicU64 = AtomicU64::new(0);
+static FRAME: AtomicU64 = AtomicU64::new(0);
+static INPUT: AtomicU64 = AtomicU64::new(0);
+static STATE: AtomicU8 = AtomicU8::new(0);
+static OPEN: AtomicBool = AtomicBool::new(false);
+static WAKER: OnceLock<std::sync::Arc<dyn crate::shell::Waker>> = OnceLock::new();
+pub fn wake_with(waker: std::sync::Arc<dyn crate::shell::Waker>) {
+    if LOG.get().is_some() {
+        let _ = WAKER.set(waker);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Command {
+    Start,
+    Stop,
+    Incident,
+    Export,
+    Folder,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Status {
+    Idle,
+    Saving,
+    Saved,
+    Error,
+}
+
+struct Log {
+    start: Instant,
+    hash: RandomState,
+    tx: SyncSender<Work>,
+    folder: PathBuf,
+}
+
+#[derive(Serialize, Clone, Copy)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum Kind {
+    Input {
+        source: &'static str,
+        backlog: usize,
+    },
+    Frame {
+        scale: f32,
+        hz: f64,
+        renderer: &'static str,
+    },
+    Span {
+        stage: &'static str,
+        elapsed_us: u64,
+    },
+    Submit,
+    Display {
+        present: u32,
+        refresh: u32,
+        sync: u32,
+        qpc: i64,
+    },
+    Scroll {
+        view: u64,
+        session: u64,
+        #[serde(flatten)]
+        data: Scroll,
+    },
+    Warning {
+        code: &'static str,
+    },
+    Incident,
+}
+
+#[derive(Serialize, Clone, Copy)]
+struct Entry {
+    us: u64,
+    frame: u64,
+    seq: u64,
+    #[serde(flatten)]
+    event: Kind,
+}
+
+#[expect(clippy::large_enum_variant, reason = "Inline samples keep the bounded producer path allocation-free")]
+enum Work {
+    Entry(Entry),
+    Control(Command),
+    Quit,
+}
+
+pub struct Recorder(JoinHandle<()>);
+
+impl Recorder {
+    pub fn start(folder: PathBuf) -> std::io::Result<Self> {
+        let (tx, rx) = sync_channel(2048);
+        let log = Log { start: Instant::now(), hash: RandomState::new(), tx, folder: folder.clone() };
+        let worker = std::thread::Builder::new().name("diagnostics".into()).spawn(move || writer::run(folder, rx))?;
+        LOG.set(log).map_err(|_| std::io::ErrorKind::AlreadyExists)?;
+        Ok(Self(worker))
+    }
+    pub fn finish(self) {
+        if let Some(log) = LOG.get() {
+            ACTIVE.store(false, Ordering::Relaxed);
+            let _ = log.tx.send(Work::Quit);
+        }
+        let _ = self.0.join();
+    }
+}
+
+pub fn active() -> bool {
+    ACTIVE.load(Ordering::Relaxed)
+}
+pub fn dropped() -> u64 {
+    DROPPED.load(Ordering::Relaxed)
+}
+pub fn status() -> Status {
+    match STATE.load(Ordering::Acquire) {
+        1 => Status::Saving,
+        2 => Status::Saved,
+        3 => Status::Error,
+        _ => Status::Idle,
+    }
+}
+pub fn take_folder() -> Option<&'static std::path::Path> {
+    OPEN.swap(false, Ordering::AcqRel).then(|| LOG.get().map(|log| log.folder.as_path())).flatten()
+}
+pub fn folder_failed() {
+    STATE.store(3, Ordering::Release)
+}
+fn push(log: &Log, work: Work) -> bool {
+    if log.tx.try_send(work).is_err() {
+        DROPPED.fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+    true
+}
+impl Log {
+    fn emit(&self, event: Kind) {
+        push(self, Work::Entry(Entry { us: self.start.elapsed().as_micros() as u64, frame: FRAME.load(Ordering::Relaxed), seq: INPUT.load(Ordering::Relaxed), event }));
+    }
+}
+pub fn command(cmd: Command) -> bool {
+    let Some(log) = LOG.get() else { return false };
+    if cmd == Command::Incident && !active() {
+        return false;
+    }
+    if matches!(cmd, Command::Export | Command::Incident | Command::Folder) {
+        STATE.store(1, Ordering::Release)
+    }
+    if !push(log, Work::Control(cmd)) {
+        STATE.store(3, Ordering::Release);
+        return false;
+    }
+    if matches!(cmd, Command::Start | Command::Stop) {
+        ACTIVE.store(cmd == Command::Start, Ordering::Relaxed)
+    }
+    true
+}
+pub fn warn(code: &'static str) {
+    if let Some(log) = LOG.get() {
+        log.emit(Kind::Warning { code })
+    }
+}
+fn record(event: Kind) {
+    if let Some(log) = LOG.get() {
+        log.emit(event)
+    }
+}
+
+pub fn input(event: &crate::input::Event, backlog: usize) {
+    if !active() {
+        return;
+    }
+    use crate::input::Event::*;
+    let source = match event {
+        MouseMove { .. } => "move",
+        MouseDown { .. } => "down",
+        MouseUp { .. } => "up",
+        Wheel { precise: true, .. } => "precision",
+        Wheel { .. } => "wheel",
+        Key { .. } => "key",
+        Resized { .. } => "resize",
+        ScaleChanged(_) => "scale",
+        CaptureLost => "capture_lost",
+        _ => return,
+    };
+    INPUT.fetch_add(1, Ordering::Relaxed);
+    record(Kind::Input { source, backlog });
+}
+pub fn frame(scale: f32, hz: f64, renderer: &'static str) {
+    if active() {
+        FRAME.fetch_add(1, Ordering::Relaxed);
+        record(Kind::Frame { scale, hz, renderer })
+    }
+}
+pub fn submit() {
+    if active() {
+        record(Kind::Submit)
+    }
+}
+pub fn display(present: u32, refresh: u32, sync: u32, qpc: i64) {
+    if active() {
+        record(Kind::Display { present, refresh, sync, qpc })
+    }
+}
+pub fn scroll(view: u64, session: u64, data: impl FnOnce() -> Scroll) {
+    if active() {
+        if let Some(log) = LOG.get() {
+            log.emit(Kind::Scroll { view: log.hash.hash_one((0u8, view)), session: log.hash.hash_one((1u8, session)), data: data() });
+        }
+    }
+}
+#[must_use]
+pub struct Span(&'static str, Option<Instant>);
+pub fn span(stage: &'static str) -> Span {
+    Span(stage, active().then(Instant::now))
+}
+impl Drop for Span {
+    fn drop(&mut self) {
+        if let Some(start) = self.1 {
+            record(Kind::Span { stage: self.0, elapsed_us: start.elapsed().as_micros() as u64 })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

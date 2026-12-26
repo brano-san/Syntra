@@ -367,6 +367,7 @@ fn shape<'a, B: TextBackend>(shapes: &'a mut Shapes, text: &mut B, s: &str, styl
         c
     } else {
         let mut shaped = ShapedText::default();
+        let _shape = crate::diagnostics::span("shape_miss");
         text.shape(s, style, &mut shaped);
         if s.len() + size_of::<Cached>() + 24 + shaped.glyphs.capacity() * size_of::<ShapedGlyph>() > *budget {
             *now = Generation::default();

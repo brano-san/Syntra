@@ -218,6 +218,7 @@ impl Renderer {
     }
 
     pub fn draw(&mut self, gfx: &mut Gfx<LinuxText>, w: u32, h: u32) -> Result<(), LinuxError> {
+        let upload = syntra_gfx::diagnostics::span("gpu_upload");
         let context = self.context.as_ref().ok_or(LinuxError::DeviceLost)?;
         if let Some(surface) = &self.surface {
             if !context.is_current() {
@@ -261,6 +262,7 @@ impl Renderer {
                 gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, slot.x as i32, slot.y as i32, slot.w as i32, slot.h as i32, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(pixels)));
             }
             gfx.uploads.clear();
+            drop(upload);
             gl.bind_framebuffer(glow::FRAMEBUFFER, self.output);
             gl.viewport(0, 0, w as i32, h as i32);
             gl.uniform_2_f32(Some(&self.viewport), w as f32, h as f32);

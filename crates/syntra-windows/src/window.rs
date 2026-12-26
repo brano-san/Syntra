@@ -465,6 +465,7 @@ unsafe fn message_loop<A: Application>(host: &Host<A>, gfx: &mut Gfx<DWriteText>
     let mut ready = false;
     let mut recoveries = 0;
     let mut retry_atlas = false;
+    let mut display = None;
     while !state.quit.get() {
         let mut msg = MSG::default();
         for _ in 0..256 {
@@ -481,7 +482,7 @@ unsafe fn message_loop<A: Application>(host: &Host<A>, gfx: &mut Gfx<DWriteText>
         if state.overflow.get() {
             return Err(E_OUTOFMEMORY.into());
         }
-        let active = !IsIconic(hwnd).as_bool();
+        let active = !IsIconic(hwnd).as_bool() && (!shown || IsWindowVisible(hwnd).as_bool());
         if active && deadline.is_some_and(|t| t <= Instant::now()) {
             deadline = None;
             state.dirty.set(true);
@@ -496,6 +497,7 @@ unsafe fn message_loop<A: Application>(host: &Host<A>, gfx: &mut Gfx<DWriteText>
                 state.dirty.set(true);
             }
             interacted |= interactive(&event);
+            syntra_gfx::diagnostics::input(&event, state.queue.borrow().len());
             host.app.borrow_mut().event(event, &mut Context(state));
             if state.quit.get() {
                 return Ok(());
@@ -504,7 +506,7 @@ unsafe fn message_loop<A: Application>(host: &Host<A>, gfx: &mut Gfx<DWriteText>
         if state.quit.get() {
             break;
         }
-        let active = !IsIconic(hwnd).as_bool();
+        let active = !IsIconic(hwnd).as_bool() && (!shown || IsWindowVisible(hwnd).as_bool());
         if active && shown && !retry_atlas && prepared.is_none() {
             if matches!(acceleration, Acceleration::Idle) && (interacted || host.app.borrow().prefers_hardware()) {
                 acceleration.start(waker.clone());
@@ -516,6 +518,7 @@ unsafe fn message_loop<A: Application>(host: &Host<A>, gfx: &mut Gfx<DWriteText>
                     Err(error) => {
                         state.dirty.set(true);
                         eprintln!("Syntra: hardware rendering unavailable: {error}");
+                        syntra_gfx::diagnostics::warn("hardware_unavailable");
                     }
                 }
             }
@@ -525,8 +528,21 @@ unsafe fn message_loop<A: Application>(host: &Host<A>, gfx: &mut Gfx<DWriteText>
             let (width, height) = client_size(hwnd)?;
             gfx.begin(Color::default());
             let info = FrameInfo { width: width as f32, height: height as f32, scale: GetDpiForWindow(hwnd) as f32 / 96., now: Instant::now(), maximized: IsZoomed(hwnd).as_bool(), focused: GetFocus() == hwnd };
+            if syntra_gfx::diagnostics::active() {
+                let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                if display.is_none_or(|(last, updated, _): (HMONITOR, Instant, f64)| last != monitor || info.now.saturating_duration_since(updated).as_secs() >= 2) {
+                    let mut details = MONITORINFOEXW::default();
+                    details.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+                    let mut mode = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
+                    let hz = if GetMonitorInfoW(monitor, &mut details.monitorInfo).as_bool() && EnumDisplaySettingsW(PCWSTR(details.szDevice.as_ptr()), ENUM_CURRENT_SETTINGS, &mut mode).as_bool() { mode.dmDisplayFrequency as f64 } else { 0. };
+                    display = Some((monitor, info.now, hz));
+                }
+                syntra_gfx::diagnostics::frame(info.scale, display.map_or(0., |(_, _, hz)| hz), gpu.as_ref().map_or("d3d11", D3dRenderer::renderer_name));
+            }
+            let prep = syntra_gfx::diagnostics::span("prepare");
             let outcome = host.app.borrow_mut().frame(gfx, info);
-            deadline = outcome.next.and_then(|d| Instant::now().checked_add(d));
+            drop(prep);
+            deadline = outcome.next.and_then(|d| info.now.checked_add(d));
             if gfx.atlas_full() && (!retry_atlas || gfx.atlas_size() < ATLAS) {
                 if gfx.atlas_size() < ATLAS {
                     let size = (gfx.atlas_size() * 2).min(ATLAS);
@@ -578,6 +594,7 @@ unsafe fn message_loop<A: Application>(host: &Host<A>, gfx: &mut Gfx<DWriteText>
             match gpu.resize(width, height).and_then(|_| gpu.draw(gfx)) {
                 Ok(()) => recoveries = 0,
                 Err(e) if gpu.lost(&e) && recoveries < 3 => {
+                    syntra_gfx::diagnostics::warn("device_lost");
                     recoveries += 1;
                     acceleration = Acceleration::Done;
                     gpu.detach();

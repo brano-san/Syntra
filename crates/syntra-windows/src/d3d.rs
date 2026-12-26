@@ -27,6 +27,7 @@ struct Globals {
 
 #[derive(Clone)]
 struct Gpu {
+    warp: bool,
     device: ID3D11Device,
     ctx: ID3D11DeviceContext,
     vs: ID3D11VertexShader,
@@ -206,7 +207,7 @@ impl D3dDevice {
             let rd = D3D11_RASTERIZER_DESC { FillMode: D3D11_FILL_SOLID, CullMode: D3D11_CULL_NONE, DepthClipEnable: true.into(), ..Default::default() };
             let mut raster = None;
             device.CreateRasterizerState(&rd, Some(&mut raster))?;
-            let gpu = Gpu { device, ctx, vs: com_output(vs)?, ps: com_output(ps)?, layout: com_output(layout)?, sampler: com_output(sampler)?, blend: com_output(blend)?, raster: com_output(raster)? };
+            let gpu = Gpu { warp, device, ctx, vs: com_output(vs)?, ps: com_output(ps)?, layout: com_output(layout)?, sampler: com_output(sampler)?, blend: com_output(blend)?, raster: com_output(raster)? };
             Ok(Self { gpu })
         }
     }
@@ -300,7 +301,17 @@ impl D3dRenderer {
         device_lost(e.code()) || unsafe { self.dev.device.GetDeviceRemovedReason() }.is_err()
     }
 
+    pub(crate) fn renderer_name(&self) -> &'static str {
+        if self.dev.warp {
+            "d3d11-warp"
+        } else {
+            "d3d11-hardware"
+        }
+    }
+
     pub fn draw<B: TextBackend>(&mut self, gfx: &mut Gfx<B>) -> Result<(), WindowsError> {
+        use syntra_gfx::diagnostics;
+        let upload = diagnostics::span("gpu_upload");
         if self.atlas_size != gfx.atlas_size() {
             self.grow_atlas(gfx.atlas_size())?;
         }
@@ -317,6 +328,7 @@ impl D3dRenderer {
             update(&self.dev.ctx, &self.atlas, (self.atlas_size, self.atlas_size), slot, gfx.uploads.data.get(offset..).ok_or(E_INVALIDARG)?)?;
         }
         gfx.uploads.clear();
+        drop(upload);
         let list = &gfx.dl;
         // SAFETY: The immediate context and bound views belong to this device and instance ranges fit the uploaded buffer.
         unsafe {
@@ -361,6 +373,13 @@ impl D3dRenderer {
             ctx.PSSetShaderResources(0, Some(&[None, None]));
             if let Some(present) = &mut self.present {
                 present.swap.Present(1, DXGI_PRESENT(0)).ok()?;
+                diagnostics::submit();
+                if diagnostics::active() {
+                    let mut stats = DXGI_FRAME_STATISTICS::default();
+                    if present.swap.GetFrameStatistics(&mut stats).is_ok() && stats.PresentCount != 0 {
+                        diagnostics::display(stats.PresentCount, stats.PresentRefreshCount, stats.SyncRefreshCount, stats.SyncQPCTime);
+                    }
+                }
                 if !present.shown {
                     if let WindowTarget::Composite(composition) = &present.target {
                         composition.show(&present.swap)?;
