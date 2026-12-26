@@ -16,7 +16,7 @@ use melro_core::session::{SessionState, Batch, Resume, Link};
 use melro_core::target::{Target, TargetFacts, TargetPath};
 use melro_providers::{Adapter, Outbox, Line};
 use melro_ui::effect::{Effect, Update, Snapshot, Submission};
-use melro_ui::model::{SessionMeta, Settings, Language, HostStatus, ProviderSetup};
+use melro_ui::model::{SessionEdit, SessionMeta, Settings, Language, HostStatus, ProviderSetup};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{
     Arc,
@@ -452,9 +452,18 @@ impl Engine {
                 self.write(Write::Save(effect));
             }
             Effect::EditSession { session, ref edit } => {
-                if let melro_ui::model::SessionEdit::Settings(s) = edit {
-                    if let Some(slot) = self.sessions.get_mut(&session) {
-                        slot.meta.settings = s.clone();
+                if let Some(slot) = self.sessions.get_mut(&session) {
+                    let meta = &mut slot.meta;
+                    match edit {
+                        SessionEdit::Title(title) => {
+                            meta.title.clone_from(title);
+                            meta.titled_by_user = true;
+                        }
+                        SessionEdit::SuggestedTitle(title) if !meta.titled_by_user => meta.title.clone_from(title),
+                        SessionEdit::SuggestedTitle(_) => {}
+                        SessionEdit::Archived(archived) => meta.archived = *archived,
+                        SessionEdit::Pinned(pinned) => meta.pinned = *pinned,
+                        SessionEdit::Settings(settings) => meta.settings.clone_from(settings),
                     }
                 }
                 self.write(Write::Save(effect));

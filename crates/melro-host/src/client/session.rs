@@ -364,14 +364,15 @@ impl Session {
             }
             FromHost::Exited { process, code, signal, truncated, cleanup } => {
                 shared.lock().inputs.remove(&process);
-                self.inputs.remove(&process);
+                let killed = self.inputs.remove(&process).is_some_and(|input| input.killed);
+                let cut = truncated || killed || self.closing || signal.is_some();
                 self.rotation.retain(|p| *p != process);
                 if self.inputs.is_empty() {
                     self.heartbeat.waiting = None;
                     self.heartbeat.missed = 0;
                     shared.suspended.store(false, Ordering::Release);
                 }
-                let stderr_tail = self.lines.finish(process, truncated, |event| shared.emit(event));
+                let stderr_tail = self.lines.finish(process, cut, |event| shared.emit(event));
                 shared.emit(HostEvent::Exited { process, code, signal, stderr_tail, truncated, cleanup });
             }
             FromHost::Pong { nonce } => self.heartbeat.pong(nonce, shared),

@@ -963,3 +963,18 @@ fn failed_startup_never_starts_runtime() {
     let result = Runtime::try_spawn(Startup::default(), |_| Err(std::io::Error::other("writer failed")));
     assert!(result.is_err());
 }
+
+#[test]
+fn a_late_binding_keeps_the_title_suggested_meanwhile() {
+    let (mut e, log) = engine();
+    open(&mut e, A, ProviderKind::Claude);
+    e.effect(Effect::Submit(submit(A)));
+    ready(&mut e);
+    e.effect(Effect::EditSession { session: A, edit: SessionEdit::SuggestedTitle("hello".into()) });
+    ack(&mut e, log.ticket(|w| matches!(w, Write::BindExternal { .. })));
+    let titles: Vec<_> = log.ui.lock().unwrap().iter().filter_map(|u| if let Update::SessionMeta(meta) = u { Some(meta.title.clone()) } else { None }).collect();
+    assert_eq!(titles, ["hello"]);
+    e.effect(Effect::EditSession { session: A, edit: SessionEdit::Title("mine".into()) });
+    e.effect(Effect::EditSession { session: A, edit: SessionEdit::SuggestedTitle("late".into()) });
+    assert_eq!(e.sessions[&A].meta.title, "mine");
+}

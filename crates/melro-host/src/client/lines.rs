@@ -83,10 +83,10 @@ impl Lines {
             }
         }
     }
-    pub fn finish(&mut self, process: ProcessId, truncated: bool, emit: impl FnOnce(HostEvent)) -> Vec<u8> {
+    pub fn finish(&mut self, process: ProcessId, cut: bool, emit: impl FnOnce(HostEvent)) -> Vec<u8> {
         let Some(line) = self.pipes.remove(&process) else { return Vec::new() };
         self.used -= line.bytes.capacity();
-        if !line.bytes.is_empty() && !truncated {
+        if !line.bytes.is_empty() && !cut {
             emit(HostEvent::Line { process, bytes: line.bytes });
         }
         line.stderr.into()
