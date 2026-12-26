@@ -865,11 +865,12 @@ impl App {
                 }
             }
         }
-        let mut y = queue::draw(ui, &mut self.surface, c, Rect::new(x, r.y, w, top - r.y)) - 24. * k;
+        let mut y = top - 24. * k;
         if y < r.y {
             return;
         }
         quota::strip(ui, &mut self.surface, &self.quota, &self.settings, &c.meta.root.target, self.utc_offset_ms, Rect::new(x, y, w, 22. * k));
+        y = queue::draw(ui, &mut self.surface, c, Rect::new(x, r.y, w, y - r.y));
         if new {
             return;
         }
