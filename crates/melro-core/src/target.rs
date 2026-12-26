@@ -1,17 +1,40 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Target {
     Local,
-    Wsl { distro: Arc<str> },
+    Wsl(WslTarget),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WslTarget {
+    pub registration: Arc<str>,
+    pub user: Arc<str>,
+    pub distro: Arc<str>,
+}
+
+impl PartialEq for WslTarget {
+    fn eq(&self, other: &Self) -> bool {
+        self.registration == other.registration && self.user == other.user
+    }
+}
+
+impl Eq for WslTarget {}
+
+impl Hash for WslTarget {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.registration.hash(state);
+        self.user.hash(state);
+    }
 }
 
 impl Target {
-    pub fn wsl(distro: &str) -> Self {
-        Self::Wsl { distro: distro.into() }
+    pub fn wsl(registration: &str, distro: &str, user: &str) -> Self {
+        Self::Wsl(WslTarget { registration: registration.into(), user: user.into(), distro: distro.into() })
     }
 
     pub fn is_local(&self) -> bool {
@@ -24,15 +47,40 @@ impl Target {
             _ => PathStyle::Posix,
         }
     }
+
+    pub fn accepts(&self, bound: Option<&TargetFacts>, reported: &TargetFacts) -> Result<(), TargetMismatch> {
+        if let Self::Wsl(wsl) = self {
+            if reported.distro.as_deref() != Some(&*wsl.distro) {
+                return Err(TargetMismatch::Distro);
+            }
+            if reported.user != *wsl.user {
+                return Err(TargetMismatch::User);
+            }
+        }
+        match bound {
+            Some(bound) if bound.os != reported.os => Err(TargetMismatch::System),
+            Some(bound) if bound.uid != reported.uid || bound.user != reported.user => Err(TargetMismatch::User),
+            Some(bound) if bound.home != reported.home => Err(TargetMismatch::Home),
+            _ => Ok(()),
+        }
+    }
 }
 
 impl fmt::Display for Target {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Local => f.write_str("local"),
-            Self::Wsl { distro } => write!(f, "wsl:{distro}"),
+            Self::Wsl(wsl) => write!(f, "wsl:{}:{}", wsl.distro, wsl.user),
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TargetMismatch {
+    System,
+    Distro,
+    User,
+    Home,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,6 +100,10 @@ pub struct TargetFacts {
     pub os: String,
     pub distro: Option<String>,
     pub user: String,
+    pub uid: Option<u32>,
     pub home: String,
     pub helper_version: String,
 }
+
+#[cfg(test)]
+mod tests;

@@ -17,7 +17,7 @@ macro_rules! ids {
     )+};
 }
 
-ids!(ProjectId, WorkspaceId, SessionId, TabId, PaneId, WindowId);
+ids!(ProjectId, WorkspaceId, SessionId, TabId, PaneId, WindowId, ConnectionId);
 
 const SEQUENCE_BITS: u32 = 20;
 static LAST: AtomicU64 = AtomicU64::new(0);
@@ -29,6 +29,10 @@ fn next_id() -> u64 {
     match LAST.fetch_update(Ordering::Relaxed, Ordering::Relaxed, step) {
         Ok(last) | Err(last) => floor.max(last + 1),
     }
+}
+
+pub fn allocate_above(highest_stored: u64) {
+    LAST.fetch_max(highest_stored, Ordering::Relaxed);
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -52,3 +56,12 @@ impl From<String> for NativeId {
         Self(value.into())
     }
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ApprovalId {
+    pub connection: ConnectionId,
+    pub serial: u32,
+}
+
+#[cfg(test)]
+mod tests;

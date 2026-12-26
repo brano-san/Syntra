@@ -1,42 +1,80 @@
 use super::*;
 
-fn bucket(minutes: u32, used: Option<f32>, resets_at: Option<i64>) -> QuotaBucket {
-    QuotaBucket { id: "main".into(), name: None, window_minutes: Some(minutes), used_percent: used, status: BucketStatus::Normal, resets_at }
+fn bucket(minutes: u32, used: Option<f32>, resets_at_ms: Option<i64>) -> QuotaBucket {
+    QuotaBucket { id: "main".into(), name: None, window_minutes: Some(minutes), used_percent: used, status: BucketStatus::Normal, resets_at_ms }
 }
 
-fn seen(account: Option<&str>, partial: bool, buckets: Vec<QuotaBucket>) -> QuotaObservation {
-    QuotaObservation { account: account.map(Into::into), plan: None, availability: QuotaAvailability::Reported, buckets, partial }
+fn seen(account: Option<&str>, coverage: QuotaCoverage, buckets: Vec<QuotaBucket>) -> QuotaObservation {
+    QuotaObservation { account: account.map(Into::into), plan: None, availability: QuotaAvailability::Reported, buckets, coverage, blocked: None }
+}
+
+fn full(asked_ms: i64) -> QuotaCoverage {
+    QuotaCoverage::Full { asked_ms }
 }
 
 fn scope(target: Target) -> QuotaScope {
     QuotaScope { provider: ProviderKind::Codex, target }
 }
 
+fn used(cache: &QuotaCache) -> Vec<(Option<f32>, Option<i64>)> {
+    cache.entry(&scope(Target::Local)).unwrap().ordered().iter().map(|m| (m.bucket.used_percent, m.bucket.resets_at_ms)).collect()
+}
+
 #[test]
 fn sparse_update_keeps_the_other_window_and_known_reset() {
     let mut cache = QuotaCache::default();
-    cache.observe(scope(Target::Local), 1, seen(Some("a"), false, vec![bucket(300, Some(10.0), Some(900)), bucket(10080, Some(40.0), Some(9000))]));
-    cache.observe(scope(Target::Local), 2, seen(None, true, vec![bucket(300, Some(12.0), None)]));
+    cache.observe(scope(Target::Local), 1, seen(Some("a"), full(0), vec![bucket(300, Some(10.0), Some(900)), bucket(10080, Some(40.0), Some(9000))]));
+    cache.observe(scope(Target::Local), 2, seen(None, QuotaCoverage::Patch, vec![bucket(300, Some(12.0), None)]));
+    assert_eq!(used(&cache), [(Some(12.0), Some(900)), (Some(40.0), Some(9000))]);
+}
+
+#[test]
+fn a_slow_full_read_does_not_undo_a_newer_update() {
+    let mut cache = QuotaCache::default();
+    cache.observe(scope(Target::Local), 20, seen(Some("a"), QuotaCoverage::Patch, vec![bucket(300, Some(55.0), None)]));
+    cache.observe(scope(Target::Local), 30, seen(Some("a"), full(10), vec![bucket(300, Some(50.0), None), bucket(10080, Some(7.0), None)]));
+    assert_eq!(used(&cache), [(Some(55.0), None), (Some(7.0), None)]);
+    cache.observe(scope(Target::Local), 40, seen(Some("a"), full(35), vec![bucket(300, Some(56.0), None)]));
+    assert_eq!(used(&cache), [(Some(56.0), None)]);
+}
+
+#[test]
+fn one_fresh_window_does_not_refresh_the_other() {
+    let mut cache = QuotaCache::default();
+    cache.observe(scope(Target::Local), 0, seen(None, full(0), vec![bucket(300, Some(1.0), None), bucket(10080, Some(2.0), None)]));
+    let later = STALE_AFTER_MS + 1;
+    cache.observe(scope(Target::Local), later, seen(None, QuotaCoverage::Patch, vec![bucket(300, Some(3.0), None)]));
     let entry = cache.entry(&scope(Target::Local)).unwrap();
-    assert_eq!(entry.ordered().iter().map(|b| (b.used_percent, b.resets_at)).collect::<Vec<_>>(), [(Some(12.0), Some(900)), (Some(40.0), Some(9000))]);
+    let readings: Vec<_> = entry.ordered().iter().map(|m| entry.reading(m, later)).collect();
+    assert_eq!(readings, [Reading::Percent { used: 3.0, stale: false }, Reading::Percent { used: 2.0, stale: true }]);
 }
 
 #[test]
 fn another_account_replaces_and_targets_never_merge() {
     let mut cache = QuotaCache::default();
-    cache.observe(scope(Target::Local), 1, seen(Some("a"), false, vec![bucket(300, Some(90.0), None)]));
-    cache.observe(scope(Target::wsl("Ubuntu")), 2, seen(Some("b"), false, vec![bucket(300, Some(5.0), None)]));
-    assert_eq!(cache.entry(&scope(Target::Local)).unwrap().buckets[0].used_percent, Some(90.0));
-    cache.observe(scope(Target::Local), 3, seen(Some("c"), true, vec![bucket(10080, Some(1.0), None)]));
+    let wsl = scope(Target::wsl("{1}", "Ubuntu", "ann"));
+    cache.observe(scope(Target::Local), 1, seen(Some("a"), full(0), vec![bucket(300, Some(90.0), None)]));
+    cache.observe(wsl, 2, seen(Some("b"), full(1), vec![bucket(300, Some(5.0), None)]));
+    assert_eq!(used(&cache), [(Some(90.0), None)]);
+    cache.observe(scope(Target::Local), 3, seen(Some("c"), QuotaCoverage::Patch, vec![bucket(10080, Some(1.0), None)]));
+    assert_eq!(used(&cache), [(Some(1.0), None)]);
+    assert_eq!(cache.entry(&scope(Target::Local)).unwrap().account.as_deref(), Some("c"));
+}
+
+#[test]
+fn signing_out_drops_the_numbers() {
+    let mut cache = QuotaCache::default();
+    cache.observe(scope(Target::Local), 1, seen(Some("a"), full(0), vec![bucket(300, Some(90.0), None)]));
+    cache.observe(scope(Target::Local), 2, QuotaObservation { availability: QuotaAvailability::SignedOut, ..seen(None, full(1), vec![]) });
     let entry = cache.entry(&scope(Target::Local)).unwrap();
-    assert_eq!((entry.buckets.len(), entry.account.as_deref()), (1, Some("c")));
+    assert!(entry.buckets.is_empty() && entry.account.is_none());
 }
 
 #[test]
 fn readings_are_honest() {
     let mut cache = QuotaCache::default();
     let exhausted = QuotaBucket { status: BucketStatus::Exhausted, ..bucket(60, None, None) };
-    cache.observe(scope(Target::Local), 1_000, seen(None, false, vec![bucket(300, Some(0.0), Some(10)), bucket(10080, Some(100.0), Some(9_999_999)), bucket(1, None, None), exhausted]));
+    cache.observe(scope(Target::Local), 1_000, seen(None, full(0), vec![bucket(300, Some(0.0), Some(10_000)), bucket(10080, Some(100.0), Some(i64::MAX)), bucket(1, None, None), exhausted]));
     let entry = cache.entry(&scope(Target::Local)).unwrap();
     let read = |n: usize, now| entry.reading(&entry.buckets[n], now);
     assert_eq!(read(0, 2_000), Reading::Percent { used: 0.0, stale: false });
@@ -50,9 +88,9 @@ fn readings_are_honest() {
 #[test]
 fn a_failed_refresh_keeps_the_last_numbers_marked_stale() {
     let mut cache = QuotaCache::default();
-    cache.observe(scope(Target::Local), 1, seen(None, false, vec![bucket(300, Some(10.0), None)]));
-    cache.observe(scope(Target::Local), 2, QuotaObservation { availability: QuotaAvailability::Failed { reason: "offline".into() }, ..seen(None, false, vec![]) });
+    cache.observe(scope(Target::Local), 1, seen(None, full(0), vec![bucket(300, Some(10.0), None)]));
+    cache.observe(scope(Target::Local), 2, QuotaObservation { availability: QuotaAvailability::Failed { reason: "offline".into() }, ..seen(None, full(1), vec![]) });
     let entry = cache.entry(&scope(Target::Local)).unwrap();
     assert_eq!(entry.reading(&entry.buckets[0], 3), Reading::Percent { used: 10.0, stale: true });
-    assert_eq!(entry.observed_at, 1);
+    assert_eq!(entry.observed_at_ms, 1);
 }

@@ -1,0 +1,128 @@
+use super::*;
+use hashbrown::HashSet;
+
+pub(super) fn present<T: Serialize, S: serde::Serializer>(value: &T, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_some(value)
+}
+
+pub(super) fn weights<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<f32>, D::Error> {
+    if !deserializer.is_human_readable() {
+        return Vec::<f32>::deserialize(deserializer);
+    }
+    let raw = Vec::<Option<f32>>::deserialize(deserializer)?;
+    Ok(raw.into_iter().flatten().collect())
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LayoutState {
+    pub version: u32,
+    pub root: Option<Node>,
+    pub focused: Option<PaneId>,
+    pub history: Vec<PaneId>,
+    pub closed: VecDeque<ClosedTab>,
+}
+
+impl Default for LayoutState {
+    fn default() -> Self {
+        Self { version: VERSION, root: None, focused: None, history: Vec::new(), closed: VecDeque::new() }
+    }
+}
+
+impl std::fmt::Display for LayoutError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Layout error {self:?}")
+    }
+}
+
+impl std::error::Error for LayoutError {}
+
+impl TryFrom<LayoutState> for Layout {
+    type Error = LayoutError;
+
+    fn try_from(state: LayoutState) -> Result<Self, Self::Error> {
+        Self::restore(state, |_| true)
+    }
+}
+
+#[derive(Default)]
+struct Repair {
+    panes: HashSet<PaneId>,
+    tabs: HashSet<TabId>,
+    sessions: HashSet<SessionId>,
+    order: Vec<PaneId>,
+}
+
+impl Repair {
+    fn tab(&mut self, tab: &mut Tab, known: &mut impl FnMut(SessionId) -> bool) {
+        while !self.tabs.insert(tab.id) {
+            tab.id = TabId::fresh();
+        }
+        tab.session = tab.session.filter(|&s| known(s));
+    }
+
+    fn visit(&mut self, node: &mut Node, depth: usize, known: &mut impl FnMut(SessionId) -> bool) -> Result<(), LayoutError> {
+        if depth > tree::MAX_DEPTH {
+            return Err(LayoutError::TooDeep);
+        }
+        match node {
+            Node::Split(s) => {
+                for child in &mut s.children {
+                    self.visit(child, depth + 1, known)?;
+                }
+            }
+            Node::Pane(p) => {
+                while !self.panes.insert(p.id) {
+                    p.id = PaneId::fresh();
+                }
+                self.order.push(p.id);
+                let mut active = None;
+                for tab in &mut p.tabs {
+                    let was_active = p.active == Some(tab.id);
+                    self.tab(tab, known);
+                    tab.session = tab.session.filter(|&s| self.sessions.insert(s));
+                    if was_active && active.is_none() {
+                        active = Some(tab.id);
+                    }
+                }
+                p.tabs.sort_by_key(|t| !t.pinned);
+                p.active = active.or_else(|| p.tabs.first().map(|t| t.id));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Layout {
+    pub fn restore(state: LayoutState, mut known: impl FnMut(SessionId) -> bool) -> Result<Self, LayoutError> {
+        let LayoutState { version, root, focused, history, mut closed } = state;
+        if version != VERSION {
+            return Err(LayoutError::UnsupportedVersion(version));
+        }
+        let mut repair = Repair::default();
+        let mut layout = Self::new();
+        if let Some(mut root) = root {
+            repair.visit(&mut root, 0, &mut known)?;
+            if root.compact() || matches!(root, Node::Pane(_)) {
+                layout.root = root;
+                layout.history.clear();
+                let mut seen = HashSet::new();
+                for id in history.into_iter().rev().chain(repair.order.iter().rev().copied()) {
+                    if layout.pane(id).is_ok() && seen.insert(id) {
+                        layout.history.push(id);
+                    }
+                }
+                layout.history.reverse();
+                if let Some(id) = focused.filter(|&id| seen.contains(&id)).or_else(|| layout.history.last().copied()) {
+                    layout.focus(id)?;
+                }
+            }
+        }
+        closed.drain(..closed.len().saturating_sub(CLOSED_LIMIT));
+        for mut entry in closed {
+            repair.tab(&mut entry.tab, &mut known);
+            layout.remember(entry);
+        }
+        Ok(layout)
+    }
+}

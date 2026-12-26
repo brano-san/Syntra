@@ -1,4 +1,5 @@
-use crate::ids::{NativeId, SessionId};
+use crate::command::RejectReason;
+use crate::ids::{ApprovalId, ConnectionId, NativeId, SessionId};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -23,37 +24,40 @@ impl ProviderKind {
 #[derive(Clone, Debug)]
 pub struct SessionEvent {
     pub session: SessionId,
-    pub generation: u32,
+    pub connection: ConnectionId,
     pub sequence: u64,
     pub at_ms: i64,
+    pub scope: Scope,
     pub event: AgentEvent,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum AgentEvent {
     Ready(SessionReady),
-    TurnStarted { turn: NativeId },
+    TurnStarted { turn: NativeId, origin: TurnOrigin },
     TurnEnded { turn: NativeId, outcome: TurnOutcome },
     UserMessage { key: NativeId, text: Arc<str>, steering: bool },
-    TextStarted { key: NativeId, scope: Scope },
-    TextDelta { key: NativeId, scope: Scope, text: Arc<str> },
-    TextFinished { key: NativeId, scope: Scope, text: Arc<str> },
-    ReasoningSummary { key: NativeId, scope: Scope, text: Arc<str> },
-    OperationStarted { key: NativeId, scope: Scope, operation: Operation },
-    OperationUpdated { key: NativeId, scope: Scope, operation: Operation },
-    OperationOutput { key: NativeId, scope: Scope, chunk: Arc<str> },
-    OperationFinished { key: NativeId, scope: Scope, result: OperationResult },
+    TextDelta { key: NativeId, text: Arc<str> },
+    TextFinished { key: NativeId, text: Arc<str> },
+    ReasoningSummary { key: NativeId, text: Arc<str> },
+    OperationStarted { key: NativeId, operation: Operation },
+    OperationUpdated { key: NativeId, operation: Operation },
+    OperationOutput { key: NativeId, chunk: Arc<str> },
+    OperationFinished { key: NativeId, result: OperationResult },
     Plan { key: NativeId, steps: Vec<PlanStep> },
-    Image { key: NativeId, scope: Scope, image: ImageSource, alt: String },
+    PlanProposed { key: NativeId, text: Arc<str> },
+    Image { key: NativeId, image: ImageSource, alt: String },
     ApprovalRequested(ApprovalRequest),
-    ApprovalResolved { id: NativeId, resolution: ApprovalResolution },
+    ApprovalResolved { id: ApprovalId, resolution: ApprovalResolution },
     WorkerUpserted(Worker),
-    WorkersRunning { ids: Vec<NativeId> },
+    WorkersRunning { workers: Vec<Worker> },
     Context(ContextUsage),
     ModelsListed { models: Vec<ModelInfo> },
     Quota(QuotaObservation),
     Notice { severity: Severity, text: String, detail: Option<String> },
     HistoryBoundary { compacted: bool },
+    MessageAccepted { key: NativeId },
+    CommandRejected { message: Option<NativeId>, reason: RejectReason, detail: Option<String> },
     Disconnected { reason: DisconnectReason, detail: String, resumable: bool },
 }
 
@@ -96,6 +100,15 @@ pub enum TurnOutcome {
     Completed,
     Interrupted,
     Failed { message: String },
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnOrigin {
+    User { message: NativeId },
+    Worker { id: NativeId },
+    Unknown,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -189,9 +202,9 @@ pub enum ImageSource {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ApprovalRequest {
-    pub id: NativeId,
+    pub id: ApprovalId,
     pub operation: Option<NativeId>,
-    pub scope: Scope,
+    pub blocking: bool,
     pub subject: ApprovalSubject,
     pub reason: Option<String>,
     pub options: Vec<ApprovalOption>,
@@ -214,6 +227,7 @@ pub struct Question {
     pub choices: Vec<QuestionChoice>,
     pub multiple: bool,
     pub free_text: bool,
+    pub secret: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -229,14 +243,17 @@ pub struct ApprovalOption {
     pub detail: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalChoice {
     AllowOnce,
     AllowSession,
+    AllowRule { rule: String },
+    AllowMode { mode: String, destination: String },
+    Grant { access: String, whole_session: bool },
+    Answer,
     Deny,
     DenyAndStop,
-    Answer,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -305,7 +322,15 @@ pub struct QuotaObservation {
     pub plan: Option<String>,
     pub availability: QuotaAvailability,
     pub buckets: Vec<QuotaBucket>,
-    pub partial: bool,
+    pub coverage: QuotaCoverage,
+    pub blocked: Option<bool>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaCoverage {
+    Full { asked_ms: i64 },
+    Patch,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -325,7 +350,7 @@ pub struct QuotaBucket {
     pub window_minutes: Option<u32>,
     pub used_percent: Option<f32>,
     pub status: BucketStatus,
-    pub resets_at: Option<i64>,
+    pub resets_at_ms: Option<i64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -352,5 +377,6 @@ pub enum DisconnectReason {
     SignedOut,
     ProcessExited,
     TargetLost,
+    TargetMismatch,
     ProtocolError,
 }

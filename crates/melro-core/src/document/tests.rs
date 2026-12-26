@@ -1,0 +1,91 @@
+use super::*;
+use crate::event::{Operation, OperationKind, OperationResult, OperationStatus};
+use crate::ids::NativeId;
+use crate::transcript::{Transcript, OUTPUT_TAIL_LIMIT};
+
+fn key(name: &str) -> NativeId {
+    name.into()
+}
+
+fn command() -> Operation {
+    Operation { kind: OperationKind::Command, title: "run".into(), input: None, cwd: None, paths: Vec::new(), background: false }
+}
+
+fn assert_mirrors(transcript: &Transcript, document: &Document) {
+    assert_eq!(transcript.len(), document.len());
+    for block in transcript.live() {
+        assert_eq!(**document.block(block.id).unwrap(), *block);
+    }
+    let weights: usize = document.loaded.values().map(|loaded| loaded.weight).sum();
+    assert_eq!(weights, document.loaded_bytes());
+}
+
+#[test]
+fn the_mirror_equals_the_source_after_any_flush_schedule() {
+    for every in 1..12 {
+        let (mut transcript, mut document) = (Transcript::default(), Document::default());
+        for step in 0..240u32 {
+            let name = key(&format!("{}", step / 12));
+            match step % 12 {
+                0 => transcript.operation_started(1, &name, command()),
+                1..=4 => transcript.operation_output(&name, &"строка\n".repeat(20_000)),
+                5 if step % 24 < 12 => transcript.operation_finished(2, &name, OperationResult { status: OperationStatus::Succeeded, ..OperationResult::running() }),
+                6..=9 => transcript.text_delta(3, &name, "часть\n"),
+                10 => transcript.text_finished(4, &name, "часть\nчасть\nчасть\nчасть\n"),
+                _ => {}
+            }
+            if step % every == 0 {
+                for patch in transcript.take_patches() {
+                    document.apply(patch);
+                }
+            }
+        }
+        for patch in transcript.take_patches() {
+            document.apply(patch);
+        }
+        assert_mirrors(&transcript, &document);
+    }
+}
+
+#[test]
+fn shedding_keeps_the_visible_range_and_reports_what_to_load() {
+    let mut transcript = Transcript::default();
+    for n in 0..100 {
+        transcript.text_finished(n, &key(&n.to_string()), &"x".repeat(1000));
+    }
+    let mut document = Document::default();
+    for patch in transcript.take_patches() {
+        document.apply(patch);
+    }
+    document.shed(20_000, 40..45);
+    assert!(document.loaded_bytes() <= 20_000);
+    assert_eq!(document.missing(40..45), None);
+    assert_eq!(document.missing(38..47), Some(38..47));
+    assert_eq!(document.len(), 100);
+    document.supply((38..40).map(|id| transcript.block(BlockId(id)).unwrap().clone()));
+    assert_eq!(document.missing(38..45), None);
+}
+
+#[test]
+fn a_late_load_never_replaces_a_newer_revision() {
+    let mut transcript = Transcript::default();
+    transcript.text_delta(1, &key("m"), "old");
+    let mut document = Document::default();
+    transcript.take_patches().into_iter().for_each(|patch| _ = document.apply(patch));
+    let stale = document.block(BlockId(0)).unwrap().clone();
+    transcript.text_delta(1, &key("m"), " new");
+    transcript.take_patches().into_iter().for_each(|patch| _ = document.apply(patch));
+    document.supply([stale]);
+    assert_mirrors(&transcript, &document);
+}
+
+#[test]
+fn output_mirrors_keep_the_same_bounded_tail() {
+    let mut transcript = Transcript::default();
+    transcript.operation_started(1, &key("c"), command());
+    let mut document = Document::default();
+    transcript.take_patches().into_iter().for_each(|patch| _ = document.apply(patch));
+    transcript.operation_output(&key("c"), &"a".repeat(OUTPUT_TAIL_LIMIT * 3));
+    transcript.take_patches().into_iter().for_each(|patch| _ = document.apply(patch));
+    assert_mirrors(&transcript, &document);
+}

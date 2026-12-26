@@ -1,7 +1,10 @@
 pub mod command;
+pub mod document;
 pub mod event;
 pub mod ids;
+pub mod layout;
 pub mod quota;
+pub mod session;
 pub mod target;
 pub mod transcript;
 pub mod workers;

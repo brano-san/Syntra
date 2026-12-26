@@ -59,6 +59,13 @@ pub enum DropPhase {
     Leave,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ClipboardContent {
+    pub text: Option<String>,
+    pub png: Option<Vec<u8>>,
+    pub files: Vec<PathBuf>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     Resized { width: u32, height: u32 },
@@ -81,6 +88,8 @@ pub enum Event {
     A11yInvoke(u64),
     A11yFocus(u64),
     A11ySetValue { id: u64, value: String },
+    A11yReveal(u64),
+    Clipboard { token: u64, content: ClipboardContent },
     DeviceLost,
     CloseRequested,
     SessionEnding,

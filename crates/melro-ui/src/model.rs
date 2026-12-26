@@ -3,6 +3,7 @@ use melro_core::event::{Capabilities, ModelInfo, ProviderKind};
 use melro_core::ids::{NativeId, ProjectId, SessionId, WorkspaceId};
 use melro_core::target::{Target, TargetFacts, TargetPath};
 use melro_core::transcript::BlockId;
+use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -29,6 +30,7 @@ pub struct SessionMeta {
     pub project: ProjectId,
     pub workspace: WorkspaceId,
     pub root: TargetPath,
+    pub facts: Option<Arc<TargetFacts>>,
     pub provider: ProviderKind,
     pub external_id: Option<NativeId>,
     pub title: String,
@@ -51,22 +53,54 @@ pub struct Draft {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ViewState {
-    pub anchor: Option<ScrollAnchor>,
+    pub scroll: Scroll,
     pub selection: Option<(TextPosition, TextPosition)>,
     pub read_until: Option<BlockId>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ScrollAnchor {
-    pub block: BlockId,
-    pub byte: u32,
-    pub offset: f32,
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Scroll {
+    #[default]
+    Follow,
+    Reading {
+        at: TextPosition,
+        offset: f64,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct TextPosition {
     pub block: BlockId,
+    pub leaf: LeafId,
     pub byte: u32,
+    pub after: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct LeafId(pub u32);
+
+impl LeafId {
+    pub const TEXT: Self = Self(0);
+    const FIELDS: u32 = 8;
+
+    pub fn operation(index: u32, field: OperationField) -> Self {
+        Self(1 + index * Self::FIELDS + field as u32)
+    }
+
+    pub fn as_operation(self) -> Option<(u32, u32)> {
+        self.0.checked_sub(1).map(|raw| (raw / Self::FIELDS, raw % Self::FIELDS))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OperationField {
+    Title,
+    Input,
+    Output,
+    Diff,
+    Error,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

@@ -32,6 +32,10 @@ impl Active {
 const FINISHED_LIMIT: usize = 500;
 
 impl Workers {
+    pub fn restore(entries: Vec<Worker>) -> Self {
+        Self { entries }
+    }
+
     pub fn all(&self) -> &[Worker] {
         &self.entries
     }
@@ -111,9 +115,18 @@ impl Workers {
         *known != before
     }
 
-    pub fn reconcile(&mut self, running: &[NativeId], at_ms: i64) -> bool {
+    pub fn reconcile(&mut self, running: Vec<Worker>, at_ms: i64) -> bool {
+        let ids: Vec<NativeId> = running.iter().map(|worker| worker.id.clone()).collect();
         let mut changed = false;
-        for worker in self.entries.iter_mut().filter(|worker| worker.status == WorkerStatus::Running && !running.contains(&worker.id)) {
+        for worker in running {
+            changed |= self.upsert(worker);
+        }
+        changed | self.lose(at_ms, |id| ids.contains(id))
+    }
+
+    pub fn lose(&mut self, at_ms: i64, still_running: impl Fn(&NativeId) -> bool) -> bool {
+        let mut changed = false;
+        for worker in self.entries.iter_mut().filter(|worker| worker.status == WorkerStatus::Running && !still_running(&worker.id)) {
             worker.status = WorkerStatus::Lost;
             worker.ended_ms = Some(at_ms);
             changed = true;

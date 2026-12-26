@@ -2,10 +2,14 @@ use melro_core::target::TargetFacts;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const MAGIC: [u8; 4] = *b"MLRO";
+pub const OLDEST_VERSION: u16 = 1;
+pub const NEWEST_VERSION: u16 = 1;
 pub const MAX_FRAME: usize = 1 << 20;
 pub const MAX_CHUNK: usize = 64 << 10;
-pub const PROCESS_WINDOW: u32 = 1 << 20;
+pub const STDOUT_WINDOW: u32 = 960 << 10;
+pub const STDERR_WINDOW: u32 = 64 << 10;
+pub const STDIN_WINDOW: u32 = 256 << 10;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ProcessId(pub u32);
@@ -13,31 +17,38 @@ pub struct ProcessId(pub u32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct RequestId(pub u64);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Pipe {
+    Stdout,
+    Stderr,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ToHost {
-    Hello { version: u16, client: String },
     Spawn { process: ProcessId, launch: Launch },
     Stdin { process: ProcessId, bytes: Vec<u8> },
     CloseStdin { process: ProcessId },
-    Credit { process: ProcessId, bytes: u32 },
+    Credit { process: ProcessId, pipe: Pipe, bytes: u32 },
     Kill { process: ProcessId, grace_ms: u32 },
     Request { id: RequestId, request: Request },
+    Upload { id: RequestId, offset: u64, bytes: Vec<u8> },
     Cancel { id: RequestId },
     Ping { nonce: u64 },
-    Goodbye,
+    Goodbye { grace_ms: u32 },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum FromHost {
-    Welcome { version: u16, facts: TargetFacts },
-    Refused { version: u16, reason: String },
-    Spawned { process: ProcessId, os_pid: u32, executable: String },
+    Welcome { facts: TargetFacts },
+    Spawned { process: ProcessId, os_pid: u32, executable: String, cwd: String },
     SpawnFailed { process: ProcessId, error: HostError },
-    Stdout { process: ProcessId, bytes: Vec<u8> },
-    Stderr { process: ProcessId, bytes: Vec<u8> },
-    Exited { process: ProcessId, code: Option<i32>, signal: Option<i32> },
+    Output { process: ProcessId, pipe: Pipe, bytes: Vec<u8> },
+    StdinCredit { process: ProcessId, bytes: u32 },
+    StdinClosed { process: ProcessId, written: u64 },
+    Exited { process: ProcessId, code: Option<i32>, signal: Option<i32>, survivors: u32 },
     Reply { id: RequestId, result: Result<Reply, HostError> },
     Pong { nonce: u64 },
+    Drained { survivors: u32 },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,22 +67,22 @@ pub enum Program {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Request {
-    Resolve { program: String },
+    Resolve { launch: Launch },
     Stat { path: String, base: Option<String> },
     Read { path: String, offset: u64, limit: u32 },
-    Write { path: String, bytes: Vec<u8>, create_new: bool },
-    List { path: String, limit: u32 },
+    Write { path: String, size: u64, create_new: bool },
+    List { path: String, after: Option<String>, limit: u32 },
     Search { root: String, query: String, limit: u32 },
-    GitStatus { path: String },
+    GitStatus { path: String, limit: u32 },
     GitDiff { path: String, file: Option<String>, limit: u32 },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Reply {
-    Resolved { path: String, native: bool, version: Option<String> },
+    Resolved { executable: String, version: Option<String> },
     Stat(FileStat),
     Bytes { bytes: Vec<u8>, total: u64 },
-    Written,
+    Written { path: String },
     Entries { entries: Vec<DirEntry>, truncated: bool },
     GitStatus(GitStatus),
     Text { text: Arc<str>, truncated: bool },
@@ -99,6 +110,7 @@ pub struct GitStatus {
     pub ahead: u32,
     pub behind: u32,
     pub changed: Vec<GitChange>,
+    pub truncated: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -119,9 +131,12 @@ pub struct HostError {
 pub enum HostErrorKind {
     NotFound,
     PermissionDenied,
+    AlreadyExists,
     ForeignExecutable,
+    TargetMismatch,
     TooLarge,
     Cancelled,
+    OutcomeUnknown,
     Unsupported,
     Io,
 }

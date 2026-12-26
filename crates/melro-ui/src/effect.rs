@@ -1,10 +1,13 @@
-use melro_core::command::{AgentCommand, Attachment, SessionSpec};
-use melro_core::event::{ImageSource, ProviderKind, SessionEvent};
-use melro_core::ids::{ProjectId, SessionId, WorkspaceId};
+use melro_core::command::{Attachment, CommandEnvelope, Open};
+use melro_core::document::BlockMeta;
+use melro_core::event::{ImageSource, ProviderKind, Scope};
+use melro_core::ids::{NativeId, ProjectId, SessionId, WorkspaceId};
 use melro_core::layout::Layout;
 use melro_core::quota::QuotaCache;
 use melro_core::target::{Target, TargetPath};
+use melro_core::session::Change;
 use melro_core::transcript::{Block, BlockId};
+use melro_core::workers::Workers;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -13,15 +16,17 @@ use crate::model::{Draft, HostStatus, Project, ProviderSetup, SessionMeta, Setti
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
-    StartSession { meta: SessionMeta, spec: SessionSpec },
-    Agent { session: SessionId, command: AgentCommand },
+    OpenSession { meta: SessionMeta, open: Open },
+    Agent(CommandEnvelope),
     Reconnect { session: SessionId },
     ReleaseSession { session: SessionId },
     ConnectTarget { target: Target },
     RefreshSetup { target: Target },
     RefreshQuota { provider: ProviderKind, target: Target },
-    LoadBlocks { session: SessionId, blocks: Range<u32> },
-    LoadOutput { session: SessionId, block: BlockId, operation: usize },
+    LoadIndex { session: SessionId, stream: Scope },
+    LoadBlocks { session: SessionId, stream: Scope, blocks: Range<u32> },
+    LoadOutput { session: SessionId, stream: Scope, operation: NativeId, from: u64 },
+    CopyRange { request: u64, session: SessionId, stream: Scope, blocks: Range<u32> },
     SearchHistory { query: String },
     FindInSession { session: SessionId, query: String },
     SaveSession(SessionMeta),
@@ -41,7 +46,7 @@ pub enum Effect {
     OpenResource { target: Target, path: String, line: Option<u32>, action: OpenAction },
     OpenUrl { url: String },
     PickAttachments { session: SessionId },
-    ReadClipboardImage { session: SessionId },
+    StorePastedImage { session: SessionId, png: Vec<u8> },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,10 +60,12 @@ pub enum OpenAction {
 #[derive(Clone, Debug)]
 pub enum Update {
     Loaded(Box<Snapshot>),
-    Session(SessionEvent),
+    Session { session: SessionId, changes: Vec<Change> },
     SessionSaved(SessionMeta),
-    Blocks { session: SessionId, blocks: Vec<Block> },
-    Output { session: SessionId, block: BlockId, operation: usize, text: Arc<str>, total: u64 },
+    Index { session: SessionId, stream: Scope, metas: Vec<BlockMeta> },
+    Blocks { session: SessionId, stream: Scope, blocks: Vec<Arc<Block>> },
+    Output { session: SessionId, stream: Scope, operation: NativeId, from: u64, text: Arc<str>, total: u64 },
+    CopyBlocks { request: u64, blocks: Vec<Arc<Block>>, last: bool },
     HistoryHits { query: String, hits: Vec<HistoryHit>, complete: bool },
     SessionHits { session: SessionId, query: String, blocks: Vec<BlockId>, complete: bool },
     Project(Project),
@@ -88,6 +95,7 @@ pub struct Snapshot {
 pub struct StoredSession {
     pub meta: SessionMeta,
     pub blocks: u32,
+    pub workers: Workers,
     pub draft: Draft,
     pub view: ViewState,
 }

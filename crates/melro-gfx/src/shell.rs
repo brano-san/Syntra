@@ -42,10 +42,6 @@ pub struct FrameOutcome {
     pub ime: Option<Rect>,
 }
 
-pub struct ClipboardImage {
-    pub png: Vec<u8>,
-}
-
 pub trait Waker: Send + Sync {
     fn wake(&self);
 }
@@ -59,8 +55,7 @@ pub trait WindowCx {
     fn toggle_maximize(&mut self);
     fn placement(&self) -> Option<Placement>;
     fn drag_threshold(&self) -> f32;
-    fn clipboard_text(&mut self) -> Option<String>;
-    fn clipboard_image(&mut self) -> Option<ClipboardImage>;
+    fn request_clipboard(&mut self, token: u64);
     fn set_clipboard_text(&mut self, text: &str) -> bool;
     fn set_clipboard_png(&mut self, png: &[u8]) -> bool;
     fn open_url(&mut self, url: &str) -> bool;

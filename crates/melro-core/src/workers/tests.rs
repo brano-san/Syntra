@@ -45,8 +45,9 @@ fn one_provider_operation_is_never_an_agent_and_a_task() {
 #[test]
 fn missing_from_the_running_list_means_lost() {
     let mut workers = with(1, 1);
-    assert!(workers.reconcile(&["t0".into()], 7));
+    assert!(workers.reconcile(vec![worker("t0", WorkerKind::Task, WorkerStatus::Running), worker("t9", WorkerKind::Task, WorkerStatus::Running)], 7));
     assert_eq!(workers.get(&"a0".into()).unwrap().status, WorkerStatus::Lost);
+    assert_eq!(workers.active(), Active { agents: 0, tasks: 2 });
     workers.upsert(Worker { ended_ms: Some(8), ..worker("a0", WorkerKind::Agent, WorkerStatus::Completed) });
     assert_eq!(workers.get(&"a0".into()).unwrap().status, WorkerStatus::Completed);
 }

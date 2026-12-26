@@ -1,10 +1,11 @@
 use crate::command::Attachment;
 use crate::event::*;
-use crate::ids::NativeId;
+use crate::ids::{ApprovalId, NativeId};
 use hashbrown::HashMap;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 use std::collections::hash_map::DefaultHasher;
+use std::collections::{BTreeMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
@@ -25,8 +26,8 @@ pub enum Body {
     User { key: NativeId, text: Arc<str>, attachments: Vec<Attachment>, steering: bool, delivery: Delivery },
     Assistant { key: NativeId, text: String, complete: bool },
     Work(WorkGroup),
-    Plan { key: NativeId, steps: Vec<PlanStep> },
-    Approval { request: ApprovalRequest, resolution: Option<ApprovalResolution> },
+    Plan { key: NativeId, steps: Vec<PlanStep>, proposal: Option<Arc<str>> },
+    Approval { request: ApprovalRequest, worker: Option<NativeId>, resolution: Option<ApprovalResolution> },
     Image { key: NativeId, image: ImageSource, alt: String },
     Notice { severity: Severity, text: String, detail: Option<String> },
     Boundary { compacted: bool },
@@ -35,14 +36,16 @@ pub enum Body {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Delivery {
-    Sending,
+    Queued,
+    Sent,
     Accepted,
     Unconfirmed,
+    Rejected,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct WorkGroup {
-    pub operations: Vec<OperationRecord>,
+    pub operations: Vec<Arc<OperationRecord>>,
     pub reasoning: Vec<Arc<str>>,
 }
 
@@ -66,14 +69,33 @@ pub const OUTPUT_TAIL_LIMIT: usize = 256 << 10;
 impl OutputTail {
     pub fn push(&mut self, chunk: &str) {
         self.text.push_str(chunk);
-        if self.text.len() > OUTPUT_TAIL_LIMIT * 2 {
-            let mut cut = self.text.len() - OUTPUT_TAIL_LIMIT;
+        let limit = OUTPUT_TAIL_LIMIT as u64;
+        let start = (self.end() / limit).saturating_sub(1) * limit;
+        if start > self.dropped {
+            let mut cut = (start - self.dropped) as usize;
             while !self.text.is_char_boundary(cut) {
                 cut += 1;
             }
             self.text.drain(..cut);
             self.dropped += cut as u64;
         }
+    }
+
+    pub(crate) fn append_at(&mut self, at: u64, chunk: &str) {
+        if at != self.end() {
+            self.text.clear();
+            self.dropped = at;
+        }
+        self.push(chunk);
+    }
+
+    pub fn end(&self) -> u64 {
+        self.dropped + self.text.len() as u64
+    }
+
+    fn since(&self, from: u64) -> (u64, &str) {
+        let start = from.max(self.dropped);
+        (start, self.text.get((start - self.dropped) as usize..).unwrap_or_default())
     }
 }
 
@@ -138,375 +160,505 @@ impl WorkGroup {
     }
 }
 
+impl OperationResult {
+    pub fn running() -> Self {
+        Self { status: OperationStatus::Running, exit_code: None, duration_ms: None, output: None, changes: Vec::new(), error: None }
+    }
+
+    fn weight(&self) -> usize {
+        let diffs: usize = self.changes.iter().map(|change| change.path.len() + change.diff.as_ref().map_or(0, |diff| diff.len()) + size_of::<FileChange>()).sum();
+        diffs + self.error.as_ref().map_or(0, String::len) + self.output.as_ref().map_or(0, |output| output.len())
+    }
+}
+
+impl OperationRecord {
+    fn weight(&self) -> usize {
+        size_of::<Self>() + self.operation.title.len() + self.operation.input.as_ref().map_or(0, |input| input.len()) + self.output.text.len() + self.result.weight()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlockKind {
+    User,
+    Assistant,
+    Work,
+    Plan,
+    Approval,
+    Image,
+    Notice,
+    Boundary,
+}
+
 impl Block {
+    pub fn kind(&self) -> BlockKind {
+        match self.body {
+            Body::User { .. } => BlockKind::User,
+            Body::Assistant { .. } => BlockKind::Assistant,
+            Body::Work(_) => BlockKind::Work,
+            Body::Plan { .. } => BlockKind::Plan,
+            Body::Approval { .. } => BlockKind::Approval,
+            Body::Image { .. } => BlockKind::Image,
+            Body::Notice { .. } => BlockKind::Notice,
+            Body::Boundary { .. } => BlockKind::Boundary,
+        }
+    }
+
     pub fn is_settled(&self) -> bool {
         match &self.body {
             Body::Assistant { complete, .. } => *complete,
             Body::Work(group) => group.is_settled(),
             Body::Approval { resolution, .. } => resolution.is_some(),
-            Body::User { delivery, .. } => *delivery != Delivery::Sending,
+            Body::User { delivery, .. } => !matches!(delivery, Delivery::Queued | Delivery::Sent),
             _ => true,
         }
     }
 
-    fn is_anchor(&self) -> bool {
-        !matches!(self.body, Body::Work(_) | Body::Plan { .. })
+    pub fn weight(&self) -> usize {
+        size_of::<Self>()
+            + match &self.body {
+                Body::User { text, attachments, .. } => text.len() + attachments.len() * size_of::<Attachment>(),
+                Body::Assistant { text, .. } => text.capacity(),
+                Body::Work(group) => group.operations.iter().map(|record| record.weight()).sum::<usize>() + group.reasoning.iter().map(|text| text.len()).sum::<usize>(),
+                Body::Plan { steps, proposal, .. } => steps.iter().map(|step| step.text.len() + size_of::<PlanStep>()).sum::<usize>() + proposal.as_ref().map_or(0, |text| text.len()),
+                Body::Approval { .. } => 1024,
+                Body::Image { image: ImageSource::Encoded { bytes, .. }, .. } => bytes.len(),
+                Body::Image { alt, .. } => alt.len(),
+                Body::Notice { text, detail, .. } => text.len() + detail.as_ref().map_or(0, String::len),
+                Body::Boundary { .. } => 0,
+            }
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Touched {
-    pub blocks: SmallVec<[BlockId; 2]>,
+#[derive(Clone, Debug, PartialEq)]
+pub enum Patch {
+    Put(Arc<Block>),
+    AppendText { block: BlockId, revision: u32, at: u64, text: Arc<str> },
+    AppendOutput { block: BlockId, revision: u32, operation: u32, at: u64, text: Arc<str> },
 }
 
-impl Touched {
-    fn one(id: BlockId) -> Self {
-        Self { blocks: SmallVec::from_slice(&[id]) }
+impl Patch {
+    pub fn block(&self) -> BlockId {
+        match self {
+            Self::Put(block) => block.id,
+            Self::AppendText { block, .. } | Self::AppendOutput { block, .. } => *block,
+        }
     }
 }
 
 #[derive(Debug, Default)]
+struct Dirty {
+    whole: bool,
+    text: Option<u64>,
+    outputs: SmallVec<[(u32, u64); 1]>,
+}
+
+#[derive(Debug, Default)]
 pub struct Transcript {
-    base: u32,
-    tail: Vec<Block>,
+    next: u32,
+    live: BTreeMap<u32, Arc<Block>>,
     index: HashMap<u64, BlockId>,
+    settled_keys: VecDeque<u64>,
     pending_text: HashMap<u64, String>,
     early: HashMap<u64, OperationResult>,
+    open_work: Option<BlockId>,
     turn_plan: Option<BlockId>,
+    dirty: BTreeMap<u32, Dirty>,
 }
 
 const EARLY_LIMIT: usize = 1024;
+const SETTLED_KEY_LIMIT: usize = 4096;
 
-fn slot(domain: u8, key: &NativeId) -> u64 {
+#[derive(Clone, Copy, Hash)]
+enum Domain {
+    Message,
+    Operation,
+    Approval,
+    Other,
+}
+
+fn slot(domain: Domain, key: impl Hash) -> u64 {
     let mut hasher = DefaultHasher::new();
     (domain, key).hash(&mut hasher);
     hasher.finish()
 }
 
-const MESSAGE: u8 = 0;
-const OPERATION: u8 = 1;
-const APPROVAL: u8 = 2;
-const OTHER: u8 = 3;
-
 impl Transcript {
-    pub fn resume(next: BlockId, index: impl IntoIterator<Item = (u64, BlockId)>, tail: Vec<Block>) -> Self {
-        let base = tail.first().map_or(next.0, |block| block.id.0);
-        Self { base, tail, index: index.into_iter().collect(), ..Self::default() }
+    pub fn resume(next: BlockId) -> Self {
+        Self { next: next.0, ..Self::default() }
     }
 
     pub fn len(&self) -> usize {
-        self.base as usize + self.tail.len()
+        self.next as usize
     }
 
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.next == 0
     }
 
-    pub fn tail(&self) -> &[Block] {
-        &self.tail
+    pub fn live(&self) -> impl Iterator<Item = &Block> {
+        self.live.values().map(|block| &**block)
     }
 
-    pub fn first_in_memory(&self) -> BlockId {
-        BlockId(self.base)
+    pub fn block(&self, id: BlockId) -> Option<&Arc<Block>> {
+        self.live.get(&id.0)
     }
 
-    pub fn block(&self, id: BlockId) -> Option<&Block> {
-        self.tail.get(id.0.checked_sub(self.base)? as usize)
+    pub fn is_dirty(&self) -> bool {
+        !self.dirty.is_empty()
     }
 
-    fn block_mut(&mut self, id: BlockId) -> Option<&mut Block> {
-        self.tail.get_mut(id.0.checked_sub(self.base)? as usize)
-    }
-
-    pub fn index(&self) -> impl Iterator<Item = (u64, BlockId)> + '_ {
-        self.index.iter().map(|(key, id)| (*key, *id))
-    }
-
-    pub fn seal(&mut self, keep: usize) -> Vec<Block> {
-        let limit = self.tail.len().saturating_sub(keep);
-        let settled = self.tail.iter().take(limit).take_while(|block| block.is_settled()).count();
-        let sealed: Vec<Block> = self.tail.drain(..settled).collect();
-        self.base += sealed.len() as u32;
-        sealed
-    }
-
-    pub fn restore(&mut self, block: Block) -> bool {
-        if block.id.0 + 1 != self.base {
-            return false;
+    pub fn take_patches(&mut self) -> Vec<Patch> {
+        let mut patches = Vec::with_capacity(self.dirty.len());
+        for (id, dirty) in std::mem::take(&mut self.dirty) {
+            let Some(block) = self.live.get(&id) else { continue };
+            if dirty.whole {
+                patches.push(Patch::Put(block.clone()));
+                continue;
+            }
+            match &block.body {
+                Body::Assistant { text, .. } => {
+                    if let Some(from) = dirty.text {
+                        let added = text.get(from as usize..).unwrap_or_default();
+                        patches.push(Patch::AppendText { block: block.id, revision: block.revision, at: from, text: added.into() });
+                    }
+                }
+                Body::Work(group) => {
+                    for (operation, from) in dirty.outputs {
+                        let Some(record) = group.operations.get(operation as usize) else { continue };
+                        let (at, added) = record.output.since(from);
+                        patches.push(Patch::AppendOutput { block: block.id, revision: block.revision, operation, at, text: added.into() });
+                    }
+                }
+                _ => patches.push(Patch::Put(block.clone())),
+            }
         }
-        self.base = block.id.0;
-        self.tail.insert(0, block);
-        true
+        patches
+    }
+
+    pub fn evict(&mut self, keep: usize) {
+        let limit = self.next.saturating_sub(keep as u32);
+        let gone: Vec<u32> = self.live.range(..limit).filter(|(id, block)| block.is_settled() && !self.dirty.contains_key(id)).map(|(id, _)| *id).collect();
+        for id in gone {
+            let Some(block) = self.live.remove(&id) else { continue };
+            match &block.body {
+                Body::Work(group) => {
+                    let operations = group.operations.iter().map(|record| slot(Domain::Operation, &record.key));
+                    self.settled_keys.extend(operations);
+                }
+                Body::User { key, .. } | Body::Assistant { key, .. } => self.settled_keys.push_back(slot(Domain::Message, key)),
+                Body::Image { key, .. } => self.settled_keys.push_back(slot(Domain::Other, key)),
+                Body::Approval { request, .. } => self.settled_keys.push_back(slot(Domain::Approval, request.id)),
+                _ => {}
+            }
+        }
+        while self.settled_keys.len() > SETTLED_KEY_LIMIT {
+            if let Some(key) = self.settled_keys.pop_front() {
+                self.index.remove(&key);
+            }
+        }
     }
 
     fn append(&mut self, at_ms: i64, body: Body) -> BlockId {
-        let id = BlockId(self.base + self.tail.len() as u32);
-        self.tail.push(Block { id, at_ms, revision: 0, body });
+        let id = BlockId(self.next);
+        self.next += 1;
+        let quiet = matches!(body, Body::Work(_) | Body::Plan { .. });
+        if matches!(body, Body::Work(_)) {
+            self.open_work = Some(id);
+        } else if !quiet {
+            self.open_work = None;
+        }
+        self.live.insert(id.0, Arc::new(Block { id, at_ms, revision: 0, body }));
+        self.dirty.entry(id.0).or_default().whole = true;
         id
     }
 
-    fn touch(&mut self, id: BlockId) -> Touched {
-        if let Some(block) = self.block_mut(id) {
-            block.revision = block.revision.wrapping_add(1);
-        }
-        Touched::one(id)
-    }
-
-    fn known(&self, domain: u8, key: &NativeId) -> Option<BlockId> {
+    fn known(&self, domain: Domain, key: impl Hash) -> Option<BlockId> {
         self.index.get(&slot(domain, key)).copied()
     }
 
-    pub fn evicted_owner(&self, event: &AgentEvent) -> Option<BlockId> {
-        let id = match event {
-            AgentEvent::OperationStarted { key, .. } | AgentEvent::OperationUpdated { key, .. } | AgentEvent::OperationOutput { key, .. } | AgentEvent::OperationFinished { key, .. } => self.known(OPERATION, key),
-            AgentEvent::TextFinished { key, .. } | AgentEvent::TextDelta { key, .. } => self.known(MESSAGE, key),
-            AgentEvent::ApprovalResolved { id, .. } => self.known(APPROVAL, id),
-            _ => None,
-        }?;
-        (id.0 < self.base).then_some(id)
+    fn change(&mut self, id: BlockId, edit: impl FnOnce(&mut Body) -> bool) -> bool {
+        let Some(block) = self.live.get_mut(&id.0) else { return false };
+        let block = Arc::make_mut(block);
+        let changed = edit(&mut block.body);
+        if changed {
+            block.revision = block.revision.wrapping_add(1);
+            self.dirty.entry(id.0).or_default().whole = true;
+        }
+        changed
     }
 
-    pub fn user_message(&mut self, at_ms: i64, key: NativeId, text: Arc<str>, attachments: Vec<Attachment>, steering: bool, delivery: Delivery) -> Touched {
-        if let Some(id) = self.known(MESSAGE, &key) {
-            return match self.block_mut(id) {
-                Some(Block { body: Body::User { delivery: current, .. }, .. }) if *current != delivery && delivery != Delivery::Sending => {
-                    *current = delivery;
-                    self.touch(id)
-                }
-                _ => Touched::default(),
-            };
+    pub fn user_message(&mut self, at_ms: i64, key: NativeId, text: Arc<str>, attachments: Vec<Attachment>, steering: bool, delivery: Delivery) {
+        if self.known(Domain::Message, &key).is_some() {
+            self.delivered(&key, delivery);
+            return;
         }
-        let at = slot(MESSAGE, &key);
+        let at = slot(Domain::Message, &key);
         let id = self.append(at_ms, Body::User { key, text, attachments, steering, delivery });
         self.index.insert(at, id);
-        Touched::one(id)
+    }
+
+    pub fn delivered(&mut self, key: &NativeId, next: Delivery) {
+        let Some(id) = self.known(Domain::Message, key) else { return };
+        self.change(id, |body| match body {
+            Body::User { delivery, .. } if *delivery != next && !matches!((*delivery, next), (_, Delivery::Queued) | (Delivery::Accepted, Delivery::Sent)) => {
+                *delivery = next;
+                true
+            }
+            _ => false,
+        });
     }
 
     pub fn begin_turn(&mut self) {
         self.turn_plan = None;
     }
 
-    pub fn text_delta(&mut self, at_ms: i64, key: &NativeId, chunk: &str) -> Touched {
-        if let Some(id) = self.known(MESSAGE, key) {
-            return match self.block_mut(id) {
-                Some(Block { body: Body::Assistant { text, complete: false, .. }, .. }) => {
-                    text.push_str(chunk);
-                    self.touch(id)
-                }
-                _ => Touched::default(),
-            };
+    pub fn text_delta(&mut self, at_ms: i64, key: &NativeId, chunk: &str) {
+        if let Some(id) = self.known(Domain::Message, key) {
+            let Some(block) = self.live.get_mut(&id.0) else { return };
+            if !matches!(block.body, Body::Assistant { complete: false, .. }) || chunk.is_empty() {
+                return;
+            }
+            let block = Arc::make_mut(block);
+            block.revision = block.revision.wrapping_add(1);
+            if let Body::Assistant { text, .. } = &mut block.body {
+                let from = text.len() as u64;
+                text.push_str(chunk);
+                self.dirty.entry(id.0).or_default().text.get_or_insert(from);
+            }
+            return;
         }
-        let at = slot(MESSAGE, key);
+        let at = slot(Domain::Message, key);
         let mut text = self.pending_text.remove(&at).unwrap_or_default();
         text.push_str(chunk);
         if text.trim().is_empty() {
             self.pending_text.insert(at, text);
-            return Touched::default();
+            return;
         }
         let id = self.append(at_ms, Body::Assistant { key: key.clone(), text, complete: false });
         self.index.insert(at, id);
-        Touched::one(id)
     }
 
-    pub fn text_finished(&mut self, at_ms: i64, key: &NativeId, full: &str) -> Touched {
-        let at = slot(MESSAGE, key);
+    pub fn text_finished(&mut self, at_ms: i64, key: &NativeId, full: &str) {
+        let at = slot(Domain::Message, key);
         self.pending_text.remove(&at);
-        if let Some(id) = self.known(MESSAGE, key) {
-            let Some(Block { body: Body::Assistant { text, complete, .. }, .. }) = self.block_mut(id) else { return Touched::default() };
-            if *complete && text == full {
-                return Touched::default();
-            }
-            *complete = true;
-            if !full.is_empty() && text != full {
-                full.clone_into(text);
-            }
-            text.shrink_to_fit();
-            return self.touch(id);
+        if let Some(id) = self.known(Domain::Message, key) {
+            self.change(id, |body| match body {
+                Body::Assistant { text, complete, .. } if !*complete || text != full => {
+                    *complete = true;
+                    if !full.is_empty() && text != full {
+                        full.clone_into(text);
+                    }
+                    text.shrink_to_fit();
+                    true
+                }
+                _ => false,
+            });
+            return;
         }
         if full.trim().is_empty() {
-            return Touched::default();
+            return;
         }
         let id = self.append(at_ms, Body::Assistant { key: key.clone(), text: full.to_owned(), complete: true });
         self.index.insert(at, id);
-        Touched::one(id)
     }
 
     fn open_group(&mut self, at_ms: i64) -> BlockId {
-        for block in self.tail.iter().rev() {
-            if matches!(block.body, Body::Work(_)) {
-                return block.id;
-            }
-            if block.is_anchor() {
-                break;
-            }
+        match self.open_work.filter(|id| self.live.contains_key(&id.0)) {
+            Some(id) => id,
+            None => self.append(at_ms, Body::Work(WorkGroup::default())),
         }
-        self.append(at_ms, Body::Work(WorkGroup::default()))
     }
 
-    pub fn reasoning(&mut self, at_ms: i64, key: &NativeId, text: Arc<str>) -> Touched {
-        if text.trim().is_empty() || self.known(OTHER, key).is_some() {
-            return Touched::default();
+    pub fn reasoning(&mut self, at_ms: i64, key: &NativeId, text: Arc<str>) {
+        if text.trim().is_empty() || self.known(Domain::Other, key).is_some() {
+            return;
         }
         let id = self.open_group(at_ms);
-        self.index.insert(slot(OTHER, key), id);
-        if let Some(Block { body: Body::Work(group), .. }) = self.block_mut(id) {
-            group.reasoning.push(text);
-        }
-        self.touch(id)
-    }
-
-    fn record_mut(&mut self, id: BlockId, key: &NativeId) -> Option<&mut OperationRecord> {
-        match &mut self.block_mut(id)?.body {
-            Body::Work(group) => group.operations.iter_mut().rev().find(|record| record.key == *key),
-            _ => None,
-        }
-    }
-
-    pub fn operation_started(&mut self, at_ms: i64, key: &NativeId, operation: Operation) -> Touched {
-        if let Some(id) = self.known(OPERATION, key) {
-            let Some(record) = self.record_mut(id, key) else { return Touched::default() };
-            if record.operation == operation {
-                return Touched::default();
+        self.index.insert(slot(Domain::Other, key), id);
+        self.settled_keys.push_back(slot(Domain::Other, key));
+        self.change(id, |body| match body {
+            Body::Work(group) => {
+                group.reasoning.push(text);
+                true
             }
-            record.operation = operation;
-            return self.touch(id);
+            _ => false,
+        });
+    }
+
+    fn change_record(&mut self, key: &NativeId, edit: impl FnOnce(&mut OperationRecord) -> bool) -> bool {
+        let Some(id) = self.known(Domain::Operation, key) else { return false };
+        self.change(id, |body| match body {
+            Body::Work(group) => group.operations.iter_mut().rev().find(|record| record.key == *key).is_some_and(|record| edit(Arc::make_mut(record))),
+            _ => false,
+        })
+    }
+
+    pub fn operation_started(&mut self, at_ms: i64, key: &NativeId, operation: Operation) {
+        if self.known(Domain::Operation, key).is_some() {
+            self.change_record(key, |record| {
+                let changed = record.operation != operation;
+                record.operation = operation;
+                changed
+            });
+            return;
         }
-        let at = slot(OPERATION, key);
-        let running = OperationResult { status: OperationStatus::Running, exit_code: None, duration_ms: None, output: None, changes: Vec::new(), error: None };
-        let result = self.early.remove(&at).unwrap_or(running);
+        let at = slot(Domain::Operation, key);
+        let result = self.early.remove(&at).unwrap_or_else(OperationResult::running);
         let id = self.open_group(at_ms);
-        if let Some(Block { body: Body::Work(group), .. }) = self.block_mut(id) {
-            group.operations.push(OperationRecord { key: key.clone(), operation, started_ms: at_ms, result, output: OutputTail::default() });
-        }
         self.index.insert(at, id);
-        self.touch(id)
+        let record = OperationRecord { key: key.clone(), operation, started_ms: at_ms, result, output: OutputTail::default() };
+        self.change(id, |body| match body {
+            Body::Work(group) => {
+                group.operations.push(Arc::new(record));
+                true
+            }
+            _ => false,
+        });
     }
 
-    pub fn operation_output(&mut self, key: &NativeId, chunk: &str) -> Touched {
-        let Some(id) = self.known(OPERATION, key) else { return Touched::default() };
-        match self.record_mut(id, key) {
-            Some(record) if record.result.status == OperationStatus::Running => {
-                record.output.push(chunk);
-                self.touch(id)
-            }
-            _ => Touched::default(),
+    pub fn operation_output(&mut self, key: &NativeId, chunk: &str) {
+        let Some(id) = self.known(Domain::Operation, key) else { return };
+        let Some(block) = self.live.get_mut(&id.0) else { return };
+        let Body::Work(group) = &block.body else { return };
+        let Some(at) = group.operations.iter().rposition(|record| record.key == *key && record.result.status == OperationStatus::Running) else { return };
+        let block = Arc::make_mut(block);
+        block.revision = block.revision.wrapping_add(1);
+        let Body::Work(group) = &mut block.body else { return };
+        let record = Arc::make_mut(&mut group.operations[at]);
+        let from = record.output.end();
+        record.output.push(chunk);
+        let dirty = self.dirty.entry(id.0).or_default();
+        if !dirty.outputs.iter().any(|(operation, _)| *operation as usize == at) {
+            dirty.outputs.push((at as u32, from));
         }
     }
 
-    pub fn operation_finished(&mut self, at_ms: i64, key: &NativeId, mut result: OperationResult) -> Touched {
-        let Some(id) = self.known(OPERATION, key) else {
+    pub fn operation_finished(&mut self, at_ms: i64, key: &NativeId, mut result: OperationResult) {
+        if self.known(Domain::Operation, key).is_none() {
             if self.early.len() < EARLY_LIMIT {
-                self.early.insert(slot(OPERATION, key), result);
+                self.early.insert(slot(Domain::Operation, key), result);
             }
-            return Touched::default();
-        };
-        let Some(record) = self.record_mut(id, key) else { return Touched::default() };
-        if !matches!(record.result.status, OperationStatus::Running | OperationStatus::Unknown) {
-            return Touched::default();
+            return;
         }
-        if result.duration_ms.is_none() {
-            result.duration_ms = u64::try_from(at_ms - record.started_ms).ok();
-        }
-        if let Some(output) = result.output.take() {
-            record.output = OutputTail::default();
-            record.output.push(&output);
-        }
-        record.result = result;
-        self.touch(id)
+        self.change_record(key, |record| {
+            if !matches!(record.result.status, OperationStatus::Running | OperationStatus::Unknown) {
+                return false;
+            }
+            if result.duration_ms.is_none() {
+                result.duration_ms = u64::try_from(at_ms - record.started_ms).ok();
+            }
+            if let Some(output) = result.output.take() {
+                record.output = OutputTail::default();
+                record.output.push(&output);
+            }
+            record.result = result;
+            true
+        });
     }
 
-    pub fn plan(&mut self, at_ms: i64, key: NativeId, steps: Vec<PlanStep>) -> Touched {
-        if let Some(id) = self.turn_plan {
-            return match self.block_mut(id) {
-                Some(Block { body: Body::Plan { steps: current, .. }, .. }) if *current != steps => {
-                    *current = steps;
-                    self.touch(id)
-                }
-                _ => Touched::default(),
-            };
-        }
-        if steps.is_empty() {
-            return Touched::default();
-        }
-        let id = self.append(at_ms, Body::Plan { key, steps });
-        self.turn_plan = Some(id);
-        Touched::one(id)
+    pub fn plan(&mut self, at_ms: i64, key: NativeId, steps: Vec<PlanStep>) {
+        self.edit_plan(at_ms, key, |current, _| {
+            let changed = *current != steps;
+            *current = steps;
+            changed
+        });
     }
 
-    pub fn image(&mut self, at_ms: i64, key: NativeId, image: ImageSource, alt: String) -> Touched {
-        if self.known(OTHER, &key).is_some() {
-            return Touched::default();
+    pub fn plan_proposed(&mut self, at_ms: i64, key: NativeId, text: Arc<str>) {
+        self.edit_plan(at_ms, key, |_, proposal| {
+            let changed = proposal.as_ref() != Some(&text);
+            *proposal = Some(text);
+            changed
+        });
+    }
+
+    fn edit_plan(&mut self, at_ms: i64, key: NativeId, edit: impl FnOnce(&mut Vec<PlanStep>, &mut Option<Arc<str>>) -> bool) {
+        if let Some(id) = self.turn_plan.filter(|id| self.live.contains_key(&id.0)) {
+            self.change(id, |body| match body {
+                Body::Plan { steps, proposal, .. } => edit(steps, proposal),
+                _ => false,
+            });
+            return;
         }
-        let at = slot(OTHER, &key);
+        let (mut steps, mut proposal) = (Vec::new(), None);
+        if edit(&mut steps, &mut proposal) {
+            self.turn_plan = Some(self.append(at_ms, Body::Plan { key, steps, proposal }));
+        }
+    }
+
+    pub fn image(&mut self, at_ms: i64, key: NativeId, image: ImageSource, alt: String) {
+        if self.known(Domain::Other, &key).is_some() {
+            return;
+        }
+        let at = slot(Domain::Other, &key);
         let id = self.append(at_ms, Body::Image { key, image, alt });
         self.index.insert(at, id);
-        Touched::one(id)
     }
 
-    pub fn approval(&mut self, at_ms: i64, request: ApprovalRequest) -> Touched {
-        if self.known(APPROVAL, &request.id).is_some() {
-            return Touched::default();
+    pub fn approval(&mut self, at_ms: i64, request: ApprovalRequest, worker: Option<NativeId>) {
+        if self.known(Domain::Approval, request.id).is_some() {
+            return;
         }
-        let at = slot(APPROVAL, &request.id);
-        let id = self.append(at_ms, Body::Approval { request, resolution: None });
+        let at = slot(Domain::Approval, request.id);
+        let id = self.append(at_ms, Body::Approval { request, worker, resolution: None });
         self.index.insert(at, id);
-        Touched::one(id)
     }
 
-    pub fn approval_resolved(&mut self, approval: &NativeId, outcome: ApprovalResolution) -> Touched {
-        let Some(id) = self.known(APPROVAL, approval) else { return Touched::default() };
-        match self.block_mut(id) {
-            Some(Block { body: Body::Approval { resolution: resolution @ None, .. }, .. }) => {
+    pub fn approval_resolved(&mut self, approval: ApprovalId, outcome: ApprovalResolution) {
+        let Some(id) = self.known(Domain::Approval, approval) else { return };
+        self.change(id, |body| match body {
+            Body::Approval { resolution: resolution @ None, .. } => {
                 *resolution = Some(outcome);
-                self.touch(id)
+                true
             }
-            _ => Touched::default(),
-        }
+            _ => false,
+        });
     }
 
-    pub fn notice(&mut self, at_ms: i64, severity: Severity, text: String, detail: Option<String>) -> Touched {
-        Touched::one(self.append(at_ms, Body::Notice { severity, text, detail }))
+    pub fn notice(&mut self, at_ms: i64, severity: Severity, text: String, detail: Option<String>) {
+        self.append(at_ms, Body::Notice { severity, text, detail });
     }
 
-    pub fn boundary(&mut self, at_ms: i64, compacted: bool) -> Touched {
-        Touched::one(self.append(at_ms, Body::Boundary { compacted }))
+    pub fn boundary(&mut self, at_ms: i64, compacted: bool) {
+        self.append(at_ms, Body::Boundary { compacted });
     }
 
-    pub fn settle(&mut self, foreground: OperationStatus, background: Option<OperationStatus>) -> Touched {
-        let mut touched = Touched::default();
-        for block in &mut self.tail {
-            let mut changed = false;
-            match &mut block.body {
-                Body::Assistant { complete, .. } if !*complete => {
-                    *complete = true;
-                    changed = true;
-                }
-                Body::Work(group) => {
-                    for record in &mut group.operations {
-                        let next = if record.operation.background { background } else { Some(foreground) };
-                        if let (OperationStatus::Running, Some(next)) = (record.result.status, next) {
-                            record.result.status = next;
-                            changed = true;
-                        }
-                    }
-                }
-                Body::Approval { resolution: resolution @ None, .. } => {
-                    *resolution = Some(ApprovalResolution::Withdrawn);
-                    changed = true;
-                }
-                Body::User { delivery: delivery @ Delivery::Sending, .. } if background.is_some() => {
-                    *delivery = Delivery::Unconfirmed;
-                    changed = true;
-                }
-                _ => {}
-            }
-            if changed {
-                block.revision = block.revision.wrapping_add(1);
-                touched.blocks.push(block.id);
-            }
+    pub fn settle(&mut self, foreground: OperationStatus, background: Option<OperationStatus>) {
+        let open: Vec<BlockId> = self.live.values().filter(|block| !block.is_settled()).map(|block| block.id).collect();
+        for id in open {
+            self.change(id, |body| settle_body(body, foreground, background));
         }
         self.pending_text.clear();
-        touched
+    }
+}
+
+pub fn settle_body(body: &mut Body, foreground: OperationStatus, background: Option<OperationStatus>) -> bool {
+    match body {
+        Body::Assistant { complete: complete @ false, .. } => {
+            *complete = true;
+            true
+        }
+        Body::Work(group) => {
+            let mut changed = false;
+            for record in &mut group.operations {
+                let next = if record.operation.background { background } else { Some(foreground) };
+                if let (OperationStatus::Running, Some(next)) = (record.result.status, next) {
+                    Arc::make_mut(record).result.status = next;
+                    changed = true;
+                }
+            }
+            changed
+        }
+        Body::Approval { worker, resolution: resolution @ None, .. } if worker.is_none() || background.is_some() => {
+            *resolution = Some(ApprovalResolution::Withdrawn);
+            true
+        }
+        Body::User { delivery: delivery @ (Delivery::Queued | Delivery::Sent), .. } if background.is_some() => {
+            *delivery = Delivery::Unconfirmed;
+            true
+        }
+        _ => false,
     }
 }
 

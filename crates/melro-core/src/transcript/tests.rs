@@ -18,8 +18,7 @@ fn change(path: &str, added: u32, removed: u32) -> FileChange {
 
 fn shape(transcript: &Transcript) -> String {
     transcript
-        .tail()
-        .iter()
+        .live()
         .map(|block| match &block.body {
             Body::User { .. } => "U".to_owned(),
             Body::Assistant { .. } => "A".to_owned(),
@@ -60,8 +59,9 @@ fn late_completion_updates_its_own_row() {
     t.operation_started(1, &key("slow"), operation(OperationKind::Command, "slow"));
     t.text_finished(2, &key("m"), "Meanwhile");
     t.operation_started(3, &key("fast"), operation(OperationKind::Command, "fast"));
-    let touched = t.operation_finished(9, &key("slow"), done(OperationStatus::Failed));
-    assert_eq!(touched.blocks.as_slice(), [BlockId(0)]);
+    t.take_patches();
+    t.operation_finished(9, &key("slow"), done(OperationStatus::Failed));
+    assert_eq!(t.take_patches().iter().map(Patch::block).collect::<Vec<_>>(), [BlockId(0)]);
     assert_eq!(shape(&t), "W1 A W1");
     assert_eq!(group(&t, 0).summary().failed, 1);
     assert_eq!(group(&t, 2).summary().active, Some(0));
@@ -92,7 +92,7 @@ fn blank_text_is_not_an_anchor() {
     t.text_delta(5, &key("n"), "  ");
     t.text_delta(5, &key("n"), "real");
     assert_eq!(shape(&t), "W2 A");
-    assert!(matches!(&t.tail()[1].body, Body::Assistant { text, .. } if text == "  real"));
+    assert!(matches!(&t.block(BlockId(1)).unwrap().body, Body::Assistant { text, .. } if text == "  real"));
 }
 
 #[test]
@@ -100,9 +100,11 @@ fn final_text_replaces_deltas_and_later_deltas_are_ignored() {
     let mut t = Transcript::default();
     t.text_delta(1, &key("m"), "Hel");
     t.text_finished(2, &key("m"), "Hello");
-    assert!(t.text_delta(3, &key("m"), "lo").blocks.is_empty());
-    assert!(t.text_finished(3, &key("m"), "Hello").blocks.is_empty());
-    assert!(matches!(&t.tail()[0].body, Body::Assistant { text, complete: true, .. } if text == "Hello"));
+    t.take_patches();
+    t.text_delta(3, &key("m"), "lo");
+    t.text_finished(3, &key("m"), "Hello");
+    assert!(!t.is_dirty());
+    assert!(matches!(&t.block(BlockId(0)).unwrap().body, Body::Assistant { text, complete: true, .. } if text == "Hello"));
 }
 
 #[test]
@@ -147,25 +149,6 @@ fn disconnect_leaves_unknown_not_success() {
 }
 
 #[test]
-fn sealing_keeps_ids_and_reports_the_evicted_owner() {
-    let mut t = Transcript::default();
-    for n in 0..10 {
-        t.operation_started(n, &key(&format!("op{n}")), operation(OperationKind::Command, "x"));
-        if n != 3 {
-            t.operation_finished(n, &key(&format!("op{n}")), done(OperationStatus::Succeeded));
-        }
-        t.text_finished(n, &key(&format!("m{n}")), "text");
-    }
-    let sealed = t.seal(2);
-    assert_eq!(sealed.len(), 6);
-    assert_eq!((t.len(), t.first_in_memory()), (20, BlockId(6)));
-    let late = AgentEvent::OperationFinished { key: key("op1"), scope: Scope::Foreground, result: done(OperationStatus::Failed) };
-    assert_eq!(t.evicted_owner(&late), Some(BlockId(2)));
-    assert!(t.restore(sealed.into_iter().next_back().unwrap()));
-    assert_eq!(t.first_in_memory(), BlockId(5));
-}
-
-#[test]
 fn output_tail_is_bounded_on_character_boundaries() {
     let mut tail = OutputTail::default();
     let chunk = "ж".repeat(50_000);
@@ -174,4 +157,63 @@ fn output_tail_is_bounded_on_character_boundaries() {
     }
     assert!(tail.text.len() <= OUTPUT_TAIL_LIMIT * 2);
     assert_eq!(tail.dropped as usize + tail.text.len(), 20 * chunk.len());
+}
+
+#[test]
+fn eviction_skips_a_long_background_operation_and_ignores_repeats() {
+    let mut t = Transcript::default();
+    t.operation_started(0, &key("server"), Operation { background: true, ..operation(OperationKind::Command, "server") });
+    for n in 0..10 {
+        t.text_finished(n, &key(&format!("m{n}")), "text");
+        t.operation_started(n, &key(&format!("op{n}")), operation(OperationKind::Command, "x"));
+        t.operation_finished(n, &key(&format!("op{n}")), done(OperationStatus::Succeeded));
+    }
+    t.evict(2);
+    assert_eq!(t.live().count(), 21, "nothing leaves before it was handed over");
+    t.take_patches();
+    t.evict(2);
+    assert_eq!(t.live().map(|b| b.id.0).collect::<Vec<_>>(), [0, 19, 20]);
+    t.text_finished(20, &key("m1"), "text");
+    t.operation_started(20, &key("op1"), operation(OperationKind::Command, "x"));
+    assert_eq!((t.len(), t.is_dirty()), (21, false));
+    t.operation_output(&key("server"), "ready\n");
+    t.operation_finished(30, &key("server"), done(OperationStatus::Failed));
+    assert_eq!(group(&t, 0).operations[0].result.status, OperationStatus::Failed);
+}
+
+#[test]
+fn many_deltas_become_one_patch_with_the_right_offset() {
+    let mut t = Transcript::default();
+    t.text_delta(1, &key("m"), "При");
+    t.operation_started(1, &key("c"), operation(OperationKind::Command, "c"));
+    t.take_patches();
+    for part in ["вет", ", ", "мир"] {
+        t.text_delta(2, &key("m"), part);
+        t.operation_output(&key("c"), part);
+    }
+    let patches = t.take_patches();
+    assert_eq!(patches, [Patch::AppendText { block: BlockId(0), revision: 3, at: 6, text: "вет, мир".into() }, Patch::AppendOutput { block: BlockId(1), revision: 4, operation: 0, at: 0, text: "вет, мир".into() },]);
+    assert!(t.take_patches().is_empty());
+}
+
+#[test]
+fn a_proposal_and_the_steps_share_the_plan_block() {
+    let mut t = Transcript::default();
+    t.operation_started(1, &key("a"), operation(OperationKind::Read, "a"));
+    t.plan_proposed(2, key("p"), "First read, then write".into());
+    t.plan(3, key("p"), vec![PlanStep { text: "read".into(), status: PlanStatus::Active }]);
+    t.operation_started(4, &key("b"), operation(OperationKind::Read, "b"));
+    assert_eq!(shape(&t), "W2 P");
+    assert!(matches!(&t.block(BlockId(1)).unwrap().body, Body::Plan { steps, proposal: Some(_), .. } if steps.len() == 1));
+}
+
+#[test]
+fn delivery_only_moves_forward() {
+    let mut t = Transcript::default();
+    t.user_message(1, key("u"), "hi".into(), Vec::new(), false, Delivery::Queued);
+    t.delivered(&key("u"), Delivery::Sent);
+    t.delivered(&key("u"), Delivery::Accepted);
+    t.delivered(&key("u"), Delivery::Sent);
+    t.settle(OperationStatus::Unknown, Some(OperationStatus::Unknown));
+    assert!(matches!(t.block(BlockId(0)).unwrap().body, Body::User { delivery: Delivery::Accepted, .. }));
 }
