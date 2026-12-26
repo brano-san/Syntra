@@ -151,7 +151,7 @@ fn point(x: f32, y: f32) -> Point {
 }
 
 #[test]
-fn strip_midpoints_scroll_and_clamped_edges() {
+fn strip_midpoints_scroll_and_normalized_edges() {
     let pane = PaneId(1);
     let tabs = [area(120.0, 30.0), Area { x: 120.0, ..area(80.0, 30.0) }];
     let strips = [strip(pane, &tabs)];
@@ -162,7 +162,7 @@ fn strip_midpoints_scroll_and_clamped_edges() {
     assert!(g.auto_scroll_velocity(point(1.0, 10.0)) < 0.0);
     assert_eq!(g.auto_scroll_velocity(point(200.0, 10.0)), 0.0);
     assert!(g.auto_scroll_velocity(point(397.0, 10.0)) > 0.0);
-    for (width, threshold) in [(120.0, 40.0), (400.0, 88.0), (2000.0, 160.0)] {
+    for (width, threshold) in [(120.0, 120.0 * 0.32), (400.0, 128.0), (2000.0, 640.0)] {
         let mut s = strips[0];
         s.body.w = width;
         let g = StripGeometry { strips: &[s], ..Default::default() };
@@ -170,6 +170,27 @@ fn strip_midpoints_scroll_and_clamped_edges() {
         assert_eq!(g.hit_test(point(threshold + 1.0, 200.0)), Some(Destination::Strip { pane, index: 2 }));
         let own = StripGeometry { home: Some(pane), ..g };
         assert_eq!(own.hit_test(point(threshold + 1.0, 200.0)), None);
+    }
+}
+
+#[test]
+fn drag_corner_ties_hysteresis_and_final_destination_match_the_preview() {
+    let pane = PaneId(123);
+    let s = strip(pane, &[]);
+    let g = StripGeometry { strips: &[s], ..Default::default() };
+    for scale in [1., 1.25, 1.5, 1.75, 2.] {
+        let mut d = TabDrag::new(Source::New);
+        d.press(point(33., 8.));
+        let edge = Destination::Edge { pane, side: Side::Left };
+        let left = Some(edge);
+        let dock = Some(Destination::Strip { pane, index: 0 });
+        for (x, y, expected) in [(60., 90., left), (128. + 7. * scale, 230., left), (128. + 9. * scale, 230., dock), (128. - 7. * scale, 230., dock), (128. - 9. * scale, 230., left)] {
+            let p = point(x, y);
+            assert!(d.moved(p, 4. * scale));
+            assert_eq!(d.target_scaled(p, &g, scale), expected);
+        }
+        assert_eq!(d.drop(), Some(Drop::Place { source: Source::New, destination: edge }));
+        assert!(d.drop().is_none());
     }
 }
 

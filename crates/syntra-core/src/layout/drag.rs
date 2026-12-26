@@ -29,6 +29,10 @@ pub struct StripGeometry<'a> {
 
 impl StripGeometry<'_> {
     pub fn hit_test(&self, point: Point) -> Option<Destination> {
+        self.resolve(point, None, 0.)
+    }
+
+    fn resolve(&self, point: Point, previous: Option<Destination>, band: f32) -> Option<Destination> {
         for &(side, area) in self.root_targets {
             if area.contains(point) {
                 return Some(Destination::Root { side });
@@ -42,10 +46,22 @@ impl StripGeometry<'_> {
             }
             if strip.body.contains(point) {
                 let Area { x, y, w, h } = strip.body;
-                let horizontal = (w * 0.22).clamp(40.0, 160.0);
-                let vertical = (h * 0.22).clamp(40.0, 160.0);
-                let zones = [(Side::Left, (point.x - x) / horizontal), (Side::Right, (x + w - point.x) / horizontal), (Side::Top, (point.y - y) / vertical), (Side::Bottom, (y + h - point.y) / vertical)];
-                let edge = zones.into_iter().filter(|(_, distance)| *distance <= 1.0).min_by(|a, b| a.1.total_cmp(&b.1));
+                let zones = [(Side::Left, point.x - x, w), (Side::Right, x + w - point.x, w), (Side::Top, point.y - y, h), (Side::Bottom, y + h - point.y, h)];
+                let dock = matches!(previous,Some(Destination::Strip{pane:p,..})if p==pane);
+                let edge = zones
+                    .into_iter()
+                    .filter_map(|(side, distance, extent)| {
+                        let margin = band.min(extent * 0.08);
+                        let distance = if previous == Some(Destination::Edge { pane, side }) {
+                            distance - margin
+                        } else if dock {
+                            distance + margin
+                        } else {
+                            distance
+                        };
+                        (distance <= extent * 0.32).then_some((side, distance / extent))
+                    })
+                    .min_by(|a, b| a.1.total_cmp(&b.1));
                 let join = (self.home != Some(pane)).then_some(Destination::Strip { pane, index: strip.tabs.len() });
                 return edge.map(|(side, _)| Destination::Edge { pane, side }).or(join);
             }
@@ -94,14 +110,19 @@ impl TabDrag {
         match self.phase {
             Phase::Idle => return false,
             Phase::Pressed(start) if (point.x - start.x).hypot(point.y - start.y) <= threshold.max(0.0) => return false,
+            Phase::Dragging(_) => return true,
             _ => self.phase = Phase::Dragging(None),
         }
         true
     }
 
     pub fn target(&mut self, point: Point, geometry: &StripGeometry<'_>) -> Option<Destination> {
+        self.target_scaled(point, geometry, 1.)
+    }
+
+    pub fn target_scaled(&mut self, point: Point, geometry: &StripGeometry<'_>, scale: f32) -> Option<Destination> {
         let Phase::Dragging(target) = &mut self.phase else { return None };
-        *target = geometry.hit_test(point);
+        *target = geometry.resolve(point, *target, 8. * scale.max(0.));
         *target
     }
 
