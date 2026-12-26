@@ -155,6 +155,27 @@ unsafe extern "system" {
     fn DwmFlush() -> i32;
 }
 
+pub fn churn(s: &mut Stage, report: &mut Report) {
+    for round in ["tabs.round1", "tabs.round2", "tabs.round3", "tabs.round4", "tabs.round5", "tabs.round6", "tabs.round7", "tabs.round8"] {
+        let mut frames = Frames::default();
+        for pane in 0..4 {
+            for _ in 0..6 {
+                frames.frame(s, |s| press(s, Key::Tab, Mods::CTRL));
+            }
+            for (key, mods) in [('t', Mods::CTRL), ('w', Mods::CTRL), ('t', Mods::CTRL_SHIFT), ('w', Mods::CTRL)] {
+                frames.frame(s, |s| press(s, Key::Char(key), mods));
+            }
+            if pane < 3 {
+                frames.frame(s, |s| press(s, Key::Right, Mods { ctrl: true, alt: true, shift: false }));
+            }
+        }
+        for _ in 0..3 {
+            frames.frame(s, |s| press(s, Key::Left, Mods { ctrl: true, alt: true, shift: false }));
+        }
+        report.push(round, frames.draw);
+    }
+}
+
 pub fn stream(s: &mut Stage, report: &mut Report, command: &str) {
     let editors: Vec<_> = s.tree().nodes.into_iter().filter(|n| n.role == Role::Edit).collect();
     assert_eq!(editors.len(), 4);

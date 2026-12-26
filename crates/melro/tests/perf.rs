@@ -160,6 +160,7 @@ fn release_workload() {
     input::interact(&mut stage, &mut report, &format!("1 / {blocks}"), &last);
     input::stream(&mut stage, &mut report, "stream");
     input::stream(&mut stage, &mut report, "burst");
+    input::churn(&mut stage, &mut report);
     stage.close();
     released(&path);
     verify_streams(&path);
