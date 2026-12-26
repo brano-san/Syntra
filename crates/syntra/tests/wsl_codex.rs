@@ -11,12 +11,9 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 #[test]
-#[ignore = "uses a signed-in WSL Codex for one read-only response in a disposable project"]
-fn only_codex_answers_in_the_selected_distribution() {
+#[ignore = "checks WSL Codex login and sends one read-only prompt only with SYNTRA_WSL_FOLDER"]
+fn codex_login_in_the_selected_distribution() {
     let distro = std::env::var("SYNTRA_WSL").unwrap();
-    let folder = std::env::var("SYNTRA_WSL_FOLDER").unwrap();
-    let suffix = folder.strip_prefix("/tmp/syntra-codex-").unwrap();
-    assert!(!suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_alphanumeric()));
     let shop = Workshop::new();
     let data = shop.0.join("data");
     std::fs::create_dir(&data).unwrap();
@@ -29,8 +26,19 @@ fn only_codex_answers_in_the_selected_distribution() {
     let ready = s.wait("WSL installation", |tree| tree.nodes.iter().any(|n| n.name == "Check installation" && shows(n, &distro)));
     let check = ready.nodes.iter().find(|n| n.name == "Check installation" && shows(n, &distro)).unwrap();
     s.hit(check.bounds);
-    s.wait("native Codex in WSL", |tree| tree.nodes.iter().any(|n| n.name == "Codex" && n.value.as_deref().is_some_and(|v| v.contains(" · /") && !v.contains("Sign in") && !v.contains("/mnt/"))));
+    s.wait("native Codex in WSL", |tree| {
+        tree.nodes.iter().any(|n| {
+            n.name == "Codex" && n.value.as_deref().and_then(|v| v.split_once(" · ")).is_some_and(|(version, path)| (version == "Ready" || version.contains(|c: char| c.is_ascii_digit())) && path.starts_with('/') && !path.starts_with("/mnt/") && path.ends_with("/codex"))
+        })
+    });
     s.shot("wsl-codex-settings");
+    let Some(folder) = std::env::var_os("SYNTRA_WSL_FOLDER") else {
+        s.close();
+        return;
+    };
+    let folder = folder.to_str().unwrap();
+    let suffix = folder.strip_prefix("/tmp/syntra-codex-").unwrap();
+    assert!(!suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_alphanumeric()));
     s.key(Key::Escape, Mods::NONE);
     s.click(Role::Button, "Add project");
     s.pick(vec![PathBuf::from(format!(r"\\wsl.localhost\{distro}{}", folder.replace('/', "\\")))]);
