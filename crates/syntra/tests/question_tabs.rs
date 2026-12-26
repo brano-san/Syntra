@@ -15,6 +15,7 @@ fn pending_question_survives_tab_switch_and_only_clears_after_an_answer() {
     let tab = s.node(Role::Tab, label);
     assert_eq!(tab.selected, Some(false));
     assert_eq!(tab.help.as_deref(), Some(label));
+    s.wait("new tab expanded", |t| nodes(t, Role::Tab).iter().any(|n| n.selected == Some(true) && n.bounds.w >= 220.));
     s.shot("question-background");
     s.click(Role::Tab, label);
     s.wait_text("Which language");

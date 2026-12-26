@@ -302,6 +302,8 @@ fn render(with_question: bool) {
         for (button, file, expected) in [("+28 ", "git-details", "src/index.rs"), ("1 агент ·", "worker-details", "План запроса PostgreSQL"), ("Настройки", "settings-ru", "Внешний вид")] {
             screen.prepare(&mut app);
             invoke(&mut app, &mut desk, Role::Button, button);
+            screen.prepare(&mut app);
+            app.1 += Duration::from_millis(200);
             let shot = screen.shot(&mut app).unwrap();
             let tree = app.accessibility().unwrap();
             assert!(tree.nodes.iter().any(|n| n.name.contains(expected)), "{file}");
