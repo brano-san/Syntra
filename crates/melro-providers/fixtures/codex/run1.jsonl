@@ -1,0 +1,40 @@
+{"method":"thread/status/changed","params":{"threadId":"main","status":{"type":"active","activeFlags":[]}}}
+{"method":"turn/started","params":{"threadId":"main","turn":{"id":"t","status":"inProgress"}}}
+{"method":"item/started","params":{"item":{"type":"userMessage","id":"i0","clientId":null,"content":[{"type":"text","text":"Say one short sentence, then replace beta with gamma in sample.txt using apply_patch, then run the shell command `git --version`, then say one short sentence.","text_elements":[]}]},"threadId":"main","turnId":"t"}}
+{"method":"item/completed","params":{"item":{"type":"userMessage","id":"i0","clientId":null,"content":[{"type":"text","text":"Say one short sentence, then replace beta with gamma in sample.txt using apply_patch, then run the shell command `git --version`, then say one short sentence.","text_elements":[]}]},"threadId":"main","turnId":"t","contentTokenCount":null}}
+{"method":"item/started","params":{"item":{"type":"agentMessage","moderation":null,"id":"i1","text":"","phase":"commentary","memoryCitation":null,"delivery":null,"questions":null},"threadId":"main","turnId":"t"}}
+{"method":"item/agentMessage/delta","params":{"threadId":"main","turnId":"t","itemId":"i1","delta":"С"}}
+{"method":"item/agentMessage/delta","params":{"threadId":"main","turnId":"t","itemId":"i1","delta":"начала"}}
+{"method":"item/agentMessage/delta","params":{"threadId":"main","turnId":"t","itemId":"i1","delta":" провер"}}
+{"method":"item/agentMessage/delta","params":{"threadId":"main","turnId":"t","itemId":"i1","delta":"ю"}}
+{"method":"item/agentMessage/delta","params":{"threadId":"main","turnId":"t","itemId":"i1","delta":" вер"}}
+{"method":"item/agentMessage/delta","params":{"threadId":"main","turnId":"t","itemId":"i1","delta":"сию"}}
+{"method":"item/agentMessage/delta","params":{"threadId":"main","turnId":"t","itemId":"i1","delta":" Git"}}
+{"method":"item/agentMessage/delta","params":{"threadId":"main","turnId":"t","itemId":"i1","delta":" и"}}
+{"method":"item/agentMessage/delta","params":{"threadId":"main","turnId":"t","itemId":"i1","delta":" внес"}}
+{"method":"item/agentMessage/delta","params":{"threadId":"main","turnId":"t","itemId":"i1","delta":"у"}}
+{"method":"item/agentMessage/delta","params":{"threadId":"main","turnId":"t","itemId":"i1","delta":" замен"}}
+{"method":"item/agentMessage/delta","params":{"threadId":"main","turnId":"t","itemId":"i1","delta":"у"}}
+{"method":"item/agentMessage/delta","params":{"threadId":"main","turnId":"t","itemId":"i1","delta":" в"}}
+{"method":"item/agentMessage/delta","params":{"threadId":"main","turnId":"t","itemId":"i1","delta":" файл"}}
+{"method":"item/agentMessage/delta","params":{"threadId":"main","turnId":"t","itemId":"i1","delta":"."}}
+{"method":"item/completed","params":{"item":{"type":"agentMessage","moderation":null,"id":"i1","text":"Сначала проверю версию Git и внесу замену в файл.","phase":"commentary","memoryCitation":null,"delivery":null,"questions":null},"threadId":"main","turnId":"t","contentTokenCount":16}}
+{"method":"item/started","params":{"item":{"type":"commandExecution","id":"i2","pluginId":null,"scriptPath":null,"command":"powershell.exe -Command 'Get-Content -Raw sample.txt'","cwd":"/project","processId":null,"source":"agent","status":"inProgress","commandActions":[{"type":"read","command":"Get-Content -Raw sample.txt","name":"sample.txt","path":"/project/sample.txt"}],"aggregatedOutput":null,"exitCode":null,"durationMs":null},"threadId":"main","turnId":"t"}}
+{"method":"thread/status/changed","params":{"threadId":"main","status":{"type":"active","activeFlags":["waitingOnApproval"]}}}
+{"method":"item/commandExecution/requestApproval","id":0,"params":{"kind":"command","threadId":"main","turnId":"t","itemId":"i2","environmentId":"local","command":"powershell.exe -Command 'Get-Content -Raw sample.txt'","cwd":"/project","commandActions":[{"type":"read","command":"Get-Content -Raw sample.txt","name":"sample.txt","path":"/project/sample.txt"}],"proposedExecpolicyAmendment":["Get-Content","-Raw","sample.txt"],"availableDecisions":["accept",{"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["Get-Content","-Raw","sample.txt"]}},"cancel"]}}
+{"method":"serverRequest/resolved","params":{"threadId":"main","requestId":0}}
+{"method":"thread/status/changed","params":{"threadId":"main","status":{"type":"active","activeFlags":[]}}}
+{"method":"item/commandExecution/outputDelta","params":{"threadId":"main","turnId":"t","itemId":"i2","delta":"alpha\nbeta\n"}}
+{"method":"item/commandExecution/outputDelta","params":{"threadId":"main","turnId":"t","itemId":"i2","delta":"\r\n"}}
+{"method":"item/completed","params":{"item":{"type":"commandExecution","id":"i2","pluginId":null,"scriptPath":null,"command":"powershell.exe -Command 'Get-Content -Raw sample.txt'","cwd":"/project","processId":"42","source":"unifiedExecStartup","status":"completed","commandActions":[{"type":"read","command":"Get-Content -Raw sample.txt","name":"sample.txt","path":"/project/sample.txt"}],"aggregatedOutput":"alpha\nbeta\n\r\n","exitCode":0,"durationMs":286},"threadId":"main","turnId":"t","contentTokenCount":null}}
+{"method":"thread/tokenUsage/updated","params":{"threadId":"main","turnId":"t","tokenUsage":{"total":{"totalTokens":15641,"inputTokens":15566,"cachedInputTokens":0,"cacheWriteInputTokens":0,"outputTokens":75,"reasoningOutputTokens":0},"last":{"totalTokens":15641,"inputTokens":15566,"cachedInputTokens":0,"cacheWriteInputTokens":0,"outputTokens":75,"reasoningOutputTokens":0},"modelContextWindow":258400}}}
+{"method":"item/started","params":{"item":{"type":"fileChange","id":"i3","changes":[{"path":"/project/sample.txt","kind":{"type":"update","move_path":null},"diff":"@@ -1,2 +1,2 @@\n alpha\n-beta\n+gamma\n"}],"status":"inProgress"},"threadId":"main","turnId":"t"}}
+{"method":"thread/status/changed","params":{"threadId":"main","status":{"type":"active","activeFlags":["waitingOnApproval"]}}}
+{"method":"item/fileChange/requestApproval","id":1,"params":{"threadId":"main","turnId":"t","itemId":"i3","reason":null,"grantRoot":null}}
+{"method":"serverRequest/resolved","params":{"threadId":"main","requestId":1}}
+{"method":"thread/status/changed","params":{"threadId":"main","status":{"type":"active","activeFlags":[]}}}
+{"method":"item/completed","params":{"item":{"type":"fileChange","id":"i3","changes":[{"path":"/project/sample.txt","kind":{"type":"update","move_path":null},"diff":"@@ -1,2 +1,2 @@\n alpha\n-beta\n+gamma\n"}],"status":"completed"},"threadId":"main","turnId":"t","contentTokenCount":null}}
+{"method":"thread/tokenUsage/updated","params":{"threadId":"main","turnId":"t","tokenUsage":{"total":{"totalTokens":31363,"inputTokens":31234,"cachedInputTokens":15563,"cacheWriteInputTokens":0,"outputTokens":129,"reasoningOutputTokens":0},"last":{"totalTokens":15722,"inputTokens":15668,"cachedInputTokens":15563,"cacheWriteInputTokens":0,"outputTokens":54,"reasoningOutputTokens":0},"modelContextWindow":258400}}}
+{"method":"item/started","params":{"item":{"type":"commandExecution","id":"i4","pluginId":null,"scriptPath":null,"command":"powershell.exe -Command 'git --version'","cwd":"/project","processId":null,"source":"agent","status":"inProgress","commandActions":[{"type":"unknown","command":"git --version"}],"aggregatedOutput":null,"exitCode":null,"durationMs":null},"threadId":"main","turnId":"t"}}
+{"method":"thread/status/changed","params":{"threadId":"main","status":{"type":"active","activeFlags":["waitingOnApproval"]}}}
+{"method":"item/commandExecution/requestApproval","id":2,"params":{"kind":"command","threadId":"main","turnId":"t","itemId":"i4","environmentId":"local","command":"powershell.exe -Command 'git --version'","cwd":"/project","commandActions":[{"type":"unknown","command":"git --version"}],"proposedExecpolicyAmendment":["git","--version"],"availableDecisions":["accept",{"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["git","--version"]}},"cancel"]}}

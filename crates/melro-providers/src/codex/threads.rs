@@ -1,0 +1,388 @@
+use super::*;
+
+#[derive(Clone)]
+pub(super) struct Route {
+    pub session: SessionId,
+    pub scope: Scope,
+}
+
+impl Route {
+    pub fn emit(&self, out: &mut Outbox, event: AgentEvent) {
+        out.emit(self.session, self.scope.clone(), event);
+    }
+}
+
+pub(super) struct Deferred {
+    pub thread: String,
+    pub rpc: Option<RpcId>,
+    pub method: String,
+    pub params: Value,
+    pub now: i64,
+    pub size: usize,
+}
+
+pub(super) struct Stream {
+    pub route: Route,
+    pub settings: ProviderSettings,
+    pub active: Option<NativeId>,
+    pub starting: Option<NativeId>,
+    pub unknown_turn: bool,
+    pub closed: VecDeque<NativeId>,
+    pub messages: VecDeque<NativeId>,
+    pub items: items::Items,
+    pub agent: Option<Worker>,
+    pub after_replay: Option<(i64, WorkerStatus)>,
+    pub terminals: workers::Terminals,
+}
+
+impl Stream {
+    pub fn new(route: Route, settings: ProviderSettings) -> Self {
+        Self { route, settings, active: None, starting: None, unknown_turn: false, closed: Default::default(), messages: Default::default(), items: Default::default(), agent: None, after_replay: None, terminals: Default::default() }
+    }
+
+    fn busy(&self) -> bool {
+        self.active.is_some() || self.unknown_turn || self.starting.is_some()
+    }
+}
+
+fn policies(mode: PermissionMode) -> (&'static str, &'static str) {
+    match mode {
+        PermissionMode::Ask => ("untrusted", "workspace-write"),
+        PermissionMode::AcceptEdits => ("on-request", "workspace-write"),
+        PermissionMode::Plan | PermissionMode::ReadOnly => ("never", "read-only"),
+    }
+}
+
+fn applied(value: &Value, wanted: &ProviderSettings) -> Option<ProviderSettings> {
+    let sandbox = value.get("sandboxPolicy").unwrap_or(&value["sandbox"]);
+    let permissions = match string(sandbox, "type").or_else(|| sandbox.as_str()) {
+        Some("readOnly" | "read-only") if wanted.permissions == PermissionMode::Plan => PermissionMode::Plan,
+        Some("readOnly" | "read-only") => PermissionMode::ReadOnly,
+        Some("workspaceWrite" | "workspace-write") if value["approvalPolicy"] == "on-request" => PermissionMode::AcceptEdits,
+        Some("workspaceWrite" | "workspace-write") => PermissionMode::Ask,
+        None if sandbox.is_null() => wanted.permissions,
+        _ => return None,
+    };
+    let effort = if value.get("reasoningEffort").is_some() || value.get("effort").is_some() { field(value, "reasoningEffort").or_else(|| field(value, "effort")) } else { wanted.effort.clone() };
+    Some(ProviderSettings { model: field(value, "model").or_else(|| field(&value["thread"], "model")).or_else(|| wanted.model.clone()), effort, permissions })
+}
+
+impl CodexAdapter {
+    pub(super) fn open(&mut self, session: SessionId, out: &mut Outbox) {
+        let Some(state) = self.sessions.get(&session) else { return };
+        let spec = &state.spec;
+        let (policy, sandbox) = policies(spec.settings.permissions);
+        let mut params = json!({"cwd":spec.cwd.path,"model":spec.settings.model,"approvalPolicy":policy,"sandbox":sandbox});
+        let method = match &spec.open {
+            Open::New { .. } => {
+                params["ephemeral"] = false.into();
+                "thread/start"
+            }
+            Open::Resume(id) => {
+                params["threadId"] = json!(id);
+                params["excludeTurns"] = true.into();
+                "thread/resume"
+            }
+            Open::Fork { source } => {
+                params["threadId"] = json!(source);
+                params["excludeTurns"] = true.into();
+                params["ephemeral"] = false.into();
+                "thread/fork"
+            }
+        };
+        self.call(Pending::Open(session), method, params, out);
+    }
+
+    pub(super) fn unsubscribe(&mut self, session: SessionId, thread: &str, out: &mut Outbox) {
+        self.call(Pending::Unsubscribe(session), "thread/unsubscribe", json!({"threadId":thread}), out);
+    }
+
+    pub(super) fn opened(&mut self, now: i64, session: SessionId, result: &Value, out: &mut Outbox) {
+        let Some(state) = self.sessions.get_mut(&session) else { return };
+        let thread = &result["thread"];
+        let Some(id) = string(thread, "id").filter(|s| !s.is_empty()) else {
+            self.disconnect(session, DisconnectReason::ProtocolError, "thread.id".into(), out);
+            return;
+        };
+        if self.streams.contains_key(id) || matches!(&state.spec.open,Open::Resume(key) if key.as_str()!=id) {
+            self.disconnect(session, DisconnectReason::ProtocolError, "threadId".into(), out);
+            return;
+        }
+        let external_id = NativeId::from(id);
+        state.thread = Some(external_id.clone());
+        let Some(settings) = applied(result, &state.spec.settings) else {
+            self.disconnect(session, DisconnectReason::ProtocolError, "Unsupported sandbox / Неподдерживаемая изоляция".into(), out);
+            self.unsubscribe(session, id, out);
+            return;
+        };
+        let mut stream = Stream::new(Route { session, scope: Scope::Foreground }, settings.clone());
+        let active = thread["status"]["type"] == "active";
+        stream.unknown_turn = active;
+        stream.route.emit(
+            out,
+            AgentEvent::Ready(SessionReady {
+                external_id: external_id.clone(),
+                settings,
+                cwd: string(result, "cwd").or_else(|| string(thread, "cwd")).unwrap_or(&state.spec.cwd.path).into(),
+                executable: None,
+                provider_version: field(thread, "cliVersion"),
+                capabilities: Capabilities { steer: true, interrupt: true, resume: true, fork: true, approvals: true, stop_worker: !self.terminals_unavailable, message_worker: false, quota_read: true, images: true },
+            }),
+        );
+        let queued = std::mem::take(&mut state.queued);
+        self.streams.insert(external_id.0.clone(), stream);
+        if active {
+            if let Some(turn) = array(thread, "turns").iter().find(|t| t["status"] == "inProgress").and_then(|v| string(v, "id")) {
+                self.begin(now, id, turn, TurnOrigin::Unknown, out);
+            } else {
+                self.call(Pending::Latest(session, external_id.clone()), "thread/turns/list", json!({"threadId":id,"limit":1,"sortDirection":"desc","itemsView":"notLoaded"}), out);
+            }
+        }
+        self.replay(out);
+        for command in queued {
+            self.command(now, session, command, out);
+        }
+    }
+
+    pub(super) fn dispatch(&mut self, session: SessionId, thread: NativeId, command: AgentCommand, out: &mut Outbox) {
+        let Some(stream) = self.streams.get(&thread.0) else { return };
+        let busy = stream.busy() || self.pending.values().any(|p| matches!(p,Pending::Compact(s) if *s==session));
+        match command {
+            AgentCommand::Send { message, .. } if busy => reject(out, session, Some(message), RejectReason::Busy, None),
+            AgentCommand::Interrupt { ref turn } | AgentCommand::Steer { ref turn, .. } if stream.active.as_ref() != Some(turn) => reject(out, session, message_key(&command), RejectReason::StaleTurn, None),
+            AgentCommand::Send { message, text, attachments, settings } => {
+                let (policy, sandbox) = policies(settings.permissions);
+                let sandbox = if sandbox == "read-only" { json!({"type":"readOnly","networkAccess":false}) } else { json!({"type":"workspaceWrite","writableRoots":[],"networkAccess":false,"excludeTmpdirEnvVar":false,"excludeSlashTmp":false}) };
+                let params = json!({"model":settings.model,"effort":settings.effort,"approvalPolicy":policy,"sandboxPolicy":sandbox});
+                self.send(thread, Pending::Start(session, message, settings), params, &text, attachments, out);
+            }
+            AgentCommand::Steer { turn, message, text, attachments } => {
+                self.send(thread, Pending::Steer(session, message, turn), json!({}), &text, attachments, out);
+            }
+            AgentCommand::Interrupt { turn } => {
+                let params = json!({"threadId":thread,"turnId":turn});
+                self.call(Pending::Interrupt(session, turn), "turn/interrupt", params, out);
+            }
+            AgentCommand::ResolveApproval { id, option, answers, .. } => self.approvals.answer(session, id, &option, answers, out),
+            AgentCommand::StopWorkers { kind, confirmed } => self.stop_workers(session, kind, confirmed, out),
+            AgentCommand::MessageWorker { .. } => reject(out, session, None, RejectReason::Unsupported, None),
+            AgentCommand::Compact if busy => reject(out, session, None, RejectReason::Busy, None),
+            AgentCommand::Compact => self.call(Pending::Compact(session), "thread/compact/start", json!({"threadId":thread}), out),
+        }
+    }
+
+    fn send(&mut self, thread: NativeId, p: Pending, mut params: Value, text: &str, attachments: Vec<Attachment>, out: &mut Outbox) {
+        let Some(stream) = self.streams.get_mut(&thread.0) else { return };
+        let (method, message) = match &p {
+            Pending::Start(_, m, _) => ("turn/start", m),
+            Pending::Steer(_, m, turn) => {
+                params["expectedTurnId"] = json!(turn);
+                ("turn/steer", m)
+            }
+            _ => return,
+        };
+        if attachments.iter().any(|a| a.source.target != self.target) {
+            reject(out, stream.route.session, Some(message.clone()), RejectReason::Refused, None);
+            return;
+        }
+        if stream.messages.len() >= 256 || stream.messages.contains(message) {
+            reject(out, stream.route.session, Some(message.clone()), RejectReason::Busy, None);
+            return;
+        }
+        let mut input = vec![json!({"type":"text","text":text,"text_elements":[]})];
+        for a in attachments {
+            let path = a.source.path;
+            input.push(if a.image { json!({"type":"localImage","path":path}) } else { json!({"type":"mention","path":path,"name":path.rsplit(['/','\\']).next()}) });
+        }
+        params["threadId"] = json!(thread);
+        params["input"] = Value::Array(input);
+        params["clientUserMessageId"] = json!(message);
+        if matches!(p, Pending::Start(..)) {
+            stream.starting = Some(message.clone());
+        }
+        stream.messages.push_back(message.clone());
+        self.call(p, method, params, out);
+    }
+
+    pub(super) fn begin(&mut self, now: i64, thread: &str, id: &str, origin: TurnOrigin, out: &mut Outbox) {
+        let Some(stream) = self.streams.get_mut(thread) else { return };
+        if id.is_empty() || stream.active.is_some() || stream.closed.iter().any(|v| v.as_str() == id) {
+            return;
+        }
+        let turn = NativeId::from(id);
+        stream.unknown_turn = false;
+        stream.active = Some(turn.clone());
+        stream.agent_started(now, out);
+        stream.route.emit(out, AgentEvent::TurnStarted { turn, origin });
+    }
+
+    fn end(&mut self, now: i64, thread: &str, value: &Value, out: &mut Outbox) {
+        let Some(id) = string(value, "id") else { return };
+        let Some(stream) = self.streams.get_mut(thread) else { return };
+        if stream.unknown_turn && !stream.closed.iter().any(|v| v.as_str() == id) {
+            self.begin(now, thread, id, TurnOrigin::Unknown, out);
+        }
+        let Some(stream) = self.streams.get_mut(thread) else { return };
+        if stream.active.as_ref().map(NativeId::as_str) != Some(id) {
+            return;
+        }
+        let Some(turn) = stream.active.take() else { return };
+        let outcome = match string(value, "status") {
+            Some("completed") => TurnOutcome::Completed,
+            Some("interrupted") => TurnOutcome::Interrupted,
+            Some("failed") => TurnOutcome::Failed { message: field(&value["error"], "message").unwrap_or_else(|| "Codex error / Ошибка Codex".into()) },
+            _ => TurnOutcome::Unknown,
+        };
+        stream.closed.push_back(turn.clone());
+        if stream.closed.len() > 256 {
+            stream.closed.pop_front();
+        }
+        stream.background(now, &turn, out);
+        self.approvals.end(thread, &turn, out);
+        stream.agent_ended(now, &outcome, out);
+        stream.route.emit(out, AgentEvent::TurnEnded { turn, outcome });
+        self.list_terminals(thread, out);
+    }
+
+    pub(super) fn replay(&mut self, out: &mut Outbox) {
+        while let Some(index) = self.buffered.iter().position(|v| self.streams.contains_key(v.thread.as_str())) {
+            let Some(v) = self.buffered.remove(index) else { break };
+            self.buffered_bytes -= v.size;
+            if let Some(id) = v.rpc {
+                self.request(id, &v.method, v.params, v.size, out);
+            } else {
+                self.notification(v.now, &v.method, v.params, v.size, out);
+            }
+        }
+        for stream in self.streams.values_mut() {
+            if let Some((now, status)) = stream.after_replay.take() {
+                stream.agent_status(now, status, out);
+            }
+        }
+    }
+
+    pub(super) fn defer(&mut self, v: Deferred, out: &mut Outbox) {
+        if v.size > MAX_BUFFER {
+            self.diagnostics.dropped += 1;
+            if let Some(id) = v.rpc {
+                rpc::rpc_error(out, None, id, -32000);
+            }
+            return;
+        }
+        while self.buffered_bytes + v.size > MAX_BUFFER || self.buffered.len() >= 256 {
+            let Some(old) = self.buffered.pop_front() else { break };
+            self.buffered_bytes -= old.size;
+            self.diagnostics.dropped += 1;
+            if let Some(id) = old.rpc {
+                rpc::rpc_error(out, None, id, -32000);
+            }
+        }
+        self.buffered_bytes += v.size;
+        self.buffered.push_back(v);
+    }
+
+    pub(super) fn notification(&mut self, now: i64, method: &str, params: Value, size: usize, out: &mut Outbox) {
+        let thread_data = &params["thread"];
+        let parent = string(thread_data, "parentThreadId").or_else(|| string(&thread_data["source"]["subAgent"]["thread_spawn"], "parent_thread_id"));
+        let target = if method == "thread/started" { parent.or_else(|| string(thread_data, "id")) } else { string(&params, "threadId") };
+        if target.is_none() && matches!(method, "warning" | "configWarning" | "deprecationNotice" | "guardianWarning" | "error") {
+            self.diagnostics.deprecated += u64::from(method == "deprecationNotice");
+            self.broadcast(warning(&params, method), out);
+            return;
+        }
+        let Some(thread) = target else {
+            self.diagnostics.unknown += 1;
+            return;
+        };
+        let Some(stream) = self.streams.get_mut(thread) else {
+            self.defer(Deferred { thread: thread.to_owned(), rpc: None, method: method.into(), params, now, size }, out);
+            return;
+        };
+        let route = stream.route.clone();
+        let turn = string(&params, "turnId").unwrap_or_default();
+        match method {
+            "thread/started" if parent.is_some() => self.child_started(now, thread, thread_data, out),
+            "thread/started" => {}
+            "turn/started" => {
+                if let Some(id) = string(&params["turn"], "id") {
+                    self.begin(now, thread, id, TurnOrigin::Unknown, out);
+                }
+            }
+            "turn/completed" => self.end(now, thread, &params["turn"], out),
+            "thread/status/changed" => match string(&params["status"], "type") {
+                Some("active") if stream.active.is_none() => {
+                    stream.unknown_turn = true;
+                    stream.agent_status(now, WorkerStatus::Running, out);
+                }
+                Some("idle" | "notLoaded") => {
+                    stream.unknown_turn = false;
+                    if stream.active.is_none() {
+                        stream.agent_status(now, WorkerStatus::Idle, out);
+                    }
+                }
+                Some("systemError") => {
+                    stream.agent_status(now, WorkerStatus::Failed, out);
+                    route.emit(out, notice(Severity::Error, "Codex system error / Системная ошибка Codex"));
+                }
+                _ => {}
+            },
+            "thread/settings/updated" => {
+                if let Some(settings) = applied(&params["threadSettings"], &stream.settings) {
+                    stream.settings = settings.clone();
+                    route.emit(out, AgentEvent::SettingsApplied(settings));
+                } else if route.scope == Scope::Foreground {
+                    self.disconnect(route.session, DisconnectReason::ProtocolError, "Unsupported sandbox / Неподдерживаемая изоляция".into(), out);
+                    self.unsubscribe(route.session, thread, out);
+                }
+            }
+            "thread/tokenUsage/updated" => {
+                let usage = &params["tokenUsage"];
+                if let Some(used_tokens) = usage["last"]["totalTokens"].as_u64() {
+                    route.emit(out, AgentEvent::Context(ContextUsage { used_tokens, window_tokens: usage["modelContextWindow"].as_u64() }));
+                }
+            }
+            "turn/plan/updated" => {
+                let steps = array(&params, "plan")
+                    .iter()
+                    .filter_map(|s| {
+                        Some(PlanStep {
+                            text: field(s, "step")?,
+                            status: match string(s, "status") {
+                                Some("completed") => PlanStatus::Done,
+                                Some("inProgress") => PlanStatus::Active,
+                                _ => PlanStatus::Pending,
+                            },
+                        })
+                    })
+                    .collect();
+                route.emit(out, AgentEvent::Plan { key: format!("{turn}/plan").into(), steps });
+            }
+            "item/started" | "item/completed" => {
+                if stream.unknown_turn {
+                    self.begin(now, thread, turn, TurnOrigin::Unknown, out);
+                }
+                self.item(now, thread, turn, &params["item"], method == "item/completed", out);
+            }
+            "item/fileChange/patchUpdated" => stream.patch(turn, &params),
+            "serverRequest/resolved" => self.approvals.resolved(thread, &params, out),
+            "thread/compacted" => {
+                self.diagnostics.deprecated += 1;
+                route.emit(out, AgentEvent::HistoryBoundary { compacted: true });
+            }
+            "error" | "warning" | "guardianWarning" | "configWarning" | "deprecationNotice" => {
+                self.diagnostics.deprecated += u64::from(method == "deprecationNotice");
+                route.emit(out, warning(&params, method));
+            }
+            "thread/closed" if route.scope == Scope::Foreground => self.disconnect(route.session, DisconnectReason::ProcessExited, "thread/closed".into(), out),
+            "thread/closed" => stream.agent_status(now, WorkerStatus::Lost, out),
+            _ if params["delta"].is_string() => stream.delta(method, turn, string(&params, "itemId").unwrap_or_default(), string(&params, "delta").unwrap_or_default(), out),
+            _ => self.diagnostics.unknown += 1,
+        }
+    }
+}
+
+fn warning(v: &Value, method: &str) -> AgentEvent {
+    let severity = if method == "error" && v["willRetry"] != true { Severity::Error } else { Severity::Warning };
+    let text = field(v, "message").or_else(|| field(v, "summary")).or_else(|| field(&v["error"], "message")).unwrap_or_else(|| method.into());
+    AgentEvent::Notice { severity, text, detail: field(v, "details") }
+}
