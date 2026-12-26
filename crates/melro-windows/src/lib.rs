@@ -12,7 +12,7 @@ use melro_gfx::{
 use d3d::{D3dDevice, D3dRenderer};
 use std::time::Instant;
 
-const ATLAS: u32 = 2048;
+use melro_gfx::text::MAX_ATLAS_SIZE as ATLAS;
 pub struct Rgba {
     pub width: u32,
     pub height: u32,
@@ -73,6 +73,6 @@ mod window;
 mod context;
 mod clipboard;
 pub use context::{open_path, open_url, reveal_path};
-pub use window::run;
+pub use window::{run, run_when_ready};
 mod dragdrop;
 mod uia;

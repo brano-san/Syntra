@@ -162,6 +162,8 @@ impl Shapes {
     }
 }
 
+pub const MAX_ATLAS_SIZE: u32 = 2048;
+
 const ELLIPSIS: &str = "…";
 
 pub struct Gfx<B: TextBackend> {
@@ -526,7 +528,7 @@ impl<B: TextBackend> GlyphCtx<'_, B> {
             return None;
         }
         let Some(slot) = self.atlas.alloc(w, h) else {
-            if w < self.atlas.size() && h < self.atlas.size() {
+            if w < self.atlas.size().max(MAX_ATLAS_SIZE) && h < self.atlas.size().max(MAX_ATLAS_SIZE) {
                 *self.atlas_full = true;
             }
             return None;

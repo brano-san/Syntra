@@ -6,7 +6,7 @@ use std::{env, fs};
 const HELPER_TARGET: &str = "x86_64-unknown-linux-musl";
 const HELPER_SOURCES: [&str; 2] = ["melro-core", "melro-host"];
 const OUTER_BUILD_ENV: [&str; 6] = ["RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_RUSTFLAGS", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "CARGO_BUILD_TARGET"];
-const DELAYED_LIBRARIES: [&str; 9] = ["d3d11", "dcomp", "dwrite", "dwmapi", "imm32", "ole32", "oleaut32", "shell32", "combase"];
+const DELAYED_LIBRARIES: [&str; 12] = ["d3d11", "dcomp", "dwrite", "dwmapi", "imm32", "ole32", "oleaut32", "shell32", "combase", "uiautomationcore", "propsys", "bcrypt"];
 
 const RT_ICON: u16 = 3;
 const RT_GROUP_ICON: u16 = 14;

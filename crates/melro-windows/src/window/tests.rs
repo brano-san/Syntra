@@ -100,8 +100,10 @@ fn replaces_composition_and_reuploads_after_loss() -> Result<()> {
         let mut gpu = renderer(hwnd, (300, 200), D3dDevice::new(false), ATLAS)?;
         for i in 0..2 {
             if i == 1 {
+                let removed = windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED;
+                assert!(gpu.lost(&WindowsError::from_hresult(removed)));
                 gpu.detach();
-                gpu = renderer(hwnd, (300, 200), D3dDevice::new(false), ATLAS)?;
+                gpu = renderer(hwnd, (300, 200), Err(removed.into()), ATLAS)?;
                 assert_eq!(gfx.device_lost(), &[27]);
                 assert!(gfx.textures.get(27).is_none());
             }
@@ -115,6 +117,100 @@ fn replaces_composition_and_reuploads_after_loss() -> Result<()> {
         DestroyWindow(hwnd)?;
     }
     Ok(())
+}
+
+#[test]
+fn growing_atlas_reuploads_glyphs_on_warp() -> Result<()> {
+    use melro_gfx::text::{FontFamily, FontStyle};
+    let mut gfx = Gfx::new(DWriteText::new()?, 32);
+    let mut gpu = D3dRenderer::offscreen(&D3dDevice::new(true)?, (320, 128), 32)?;
+    let style = FontStyle::new(FontFamily::Ui, 80., false);
+    for size in [32, INITIAL_ATLAS] {
+        if size != gfx.atlas_size() {
+            gfx.resize_atlas(size);
+        }
+        gfx.begin(Color::rgb(0));
+        gfx.text(4., 96., "MW", style, Color::rgb(0xFFFFFF), 300.);
+        assert_eq!(gfx.atlas_full(), size == 32);
+        if size == INITIAL_ATLAS {
+            assert_eq!(gfx.uploads.rects.len(), 2);
+            gpu.draw(&mut gfx)?;
+            assert!(gpu.capture()?.rgba.as_chunks::<4>().0.iter().any(|pixel| pixel[0] > 128));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct StartupScene {
+    scale_changed: bool,
+    sizes: Vec<u32>,
+    ready: bool,
+    presented: bool,
+}
+
+impl Application for StartupScene {
+    fn start(&mut self, _: Arc<dyn Waker>, _: &mut dyn WindowCx) {
+        // SAFETY: The suggested rectangle remains live until the synchronous DPI message returns.
+        unsafe {
+            let hwnd = FindWindowW(PCWSTR(wide(&format!("Melro-{}", GetCurrentThreadId())).as_ptr()), None).unwrap();
+            let rect = RECT { left: 30, top: 40, right: 670, bottom: 520 };
+            SendMessageW(hwnd, WM_DPICHANGED, Some(WPARAM(144 | (144 << 16))), Some(LPARAM(std::ptr::from_ref(&rect) as isize)));
+        }
+    }
+
+    fn event(&mut self, e: Event, cx: &mut dyn WindowCx) {
+        match e {
+            Event::ScaleChanged(scale) => self.scale_changed = scale == 1.5,
+            Event::CloseRequested => cx.quit(),
+            _ => {}
+        }
+    }
+
+    fn frame<B: melro_gfx::text::TextBackend>(&mut self, gfx: &mut Gfx<B>, info: FrameInfo) -> FrameOutcome {
+        use melro_gfx::text::{FontFamily, FontStyle};
+        // SAFETY: The calling thread owns the test window and the posted message has no borrowed data.
+        unsafe {
+            let hwnd = FindWindowW(PCWSTR(wide(&format!("Melro-{}", GetCurrentThreadId())).as_ptr()), None).unwrap();
+            let visible = IsWindowVisible(hwnd).as_bool();
+            if visible {
+                assert!(self.ready);
+                self.presented = true;
+                PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)).unwrap();
+                return FrameOutcome::default();
+            }
+            assert!(self.scale_changed);
+            assert_eq!(client_size(hwnd).unwrap(), (info.width as u32, info.height as u32));
+            assert!(self.sizes.len() < 8);
+            self.sizes.push(gfx.atlas_size());
+            if self.sizes.len() == 1 {
+                return FrameOutcome { next: Some(std::time::Duration::ZERO), ime: None };
+            }
+            gfx.begin(Color::rgb(0x112233));
+            gfx.text(0., 180., "W", FontStyle::new(FontFamily::Ui, 720., false), Color::rgb(0xFFFFFF), 1500.);
+            self.ready = !gfx.atlas_full();
+            FrameOutcome { next: Some(std::time::Duration::from_millis(50)), ime: None }
+        }
+    }
+
+    fn accessibility(&mut self) -> Option<Tree> {
+        None
+    }
+
+    fn hit_area(&self, _: f32, _: f32) -> HitArea {
+        HitArea::Client
+    }
+
+    fn stop(&mut self) {
+        assert!(self.presented);
+        assert!(self.sizes.starts_with(&[INITIAL_ATLAS, INITIAL_ATLAS, INITIAL_ATLAS * 2]));
+    }
+}
+
+#[test]
+fn first_show_waits_for_content_after_dpi_resize_and_atlas_growth() {
+    let options = WindowOptions { title: "Startup test".into(), width: 320., height: 200., min_width: 10., min_height: 10., placement: None, visible: true };
+    run_when_ready(StartupScene::default(), options, |scene| scene.ready).unwrap();
 }
 
 #[derive(Default)]

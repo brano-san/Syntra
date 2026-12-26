@@ -288,6 +288,9 @@ impl D3dRenderer {
     }
 
     pub fn draw<B: TextBackend>(&mut self, gfx: &mut Gfx<B>) -> Result<(), WindowsError> {
+        if self.atlas_size != gfx.atlas_size() {
+            self.grow_atlas(gfx.atlas_size())?;
+        }
         for id in gfx.textures.evictions() {
             self.textures.remove(&id);
         }

@@ -17,7 +17,7 @@ fn main() -> ExitCode {
     let options = WindowOptions { title: "Melro".into(), width: 1280.0, height: 800.0, min_width: 640.0, min_height: 480.0, placement: None, visible: true };
     let shell = Shell::new(locale::russian_system());
     #[cfg(windows)]
-    let outcome = melro_windows::run(shell, options);
+    let outcome = melro_windows::run_when_ready(shell, options, Shell::ready_to_show);
     #[cfg(target_os = "linux")]
     let outcome = melro_linux::run(shell, options);
     match outcome {

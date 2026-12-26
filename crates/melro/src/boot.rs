@@ -135,7 +135,7 @@ fn local_snapshot(stored: melro_store::Snapshot) -> Startup {
     startup
 }
 
-fn assemble(outlets: &Outlets) -> Result<(Runtime, Hosts)> {
+fn assemble(outlets: &Outlets) -> Result<(Runtime, Hosts, impl FnOnce() + 'static)> {
     let service = Error::from;
     let folder = data_folder().ok_or(Error::Unsupported)?;
     std::fs::create_dir_all(&folder).map_err(service)?;
@@ -164,22 +164,19 @@ fn assemble(outlets: &Outlets) -> Result<(Runtime, Hosts)> {
         runtime.publisher()(Update::Failure { session: None, message });
     }
     let publish = runtime.publisher();
-    thread::Builder::new()
-        .name("discover".into())
-        .spawn(move || {
-            for project in projects.iter().filter(|project| project.has_icon) {
-                let icon = match shelf.icon(project.id).ok().flatten().map(|bytes| decode_image(&bytes, ICON_SIDE)) {
-                    None => IconState::Missing,
-                    Some(Ok(image)) => IconState::Ready(image),
-                    Some(Err(error)) => IconState::Corrupt(error.to_string()),
-                };
-                publish(Update::ProjectIcon { project: project.id, icon });
-            }
-            drop(shelf);
-            crate::targets::discover(&folder, targets, |found| publish(Update::Targets(found)));
-        })
-        .map_err(service)?;
-    Ok((runtime, hosts.ok_or(Error::Closed)?))
+    let discover = move || {
+        for project in projects.iter().filter(|project| project.has_icon) {
+            let icon = match shelf.icon(project.id).ok().flatten().map(|bytes| decode_image(&bytes, ICON_SIDE)) {
+                None => IconState::Missing,
+                Some(Ok(image)) => IconState::Ready(image),
+                Some(Err(error)) => IconState::Corrupt(error.to_string()),
+            };
+            publish(Update::ProjectIcon { project: project.id, icon });
+        }
+        drop(shelf);
+        crate::targets::discover(&folder, targets, |found| publish(Update::Targets(found)));
+    };
+    Ok((runtime, hosts.ok_or(Error::Closed)?, discover))
 }
 
 #[cfg(windows)]
@@ -192,10 +189,15 @@ pub fn begin(outlets: Outlets) -> std::io::Result<()> {
     let thread = instance::current_thread();
     thread::Builder::new().name("boot".into()).spawn(move || {
         let outcome = match assemble(&outlets) {
-            Ok((runtime, hosts)) => {
+            Ok((runtime, hosts, discover)) => {
                 #[cfg(windows)]
                 let _ = instance::register(thread);
-                Boot::Running(runtime, hosts)
+                if outlets.boot.send(Boot::Running(runtime, hosts)).is_ok() {
+                    outlets.waker.wake();
+                    drop(outlets);
+                    discover();
+                }
+                return;
             }
             #[cfg(windows)]
             Err(Error::Activated) => Boot::Activated,
