@@ -1,0 +1,415 @@
+use super::*;
+use melro_host::proto::{Request, Reply, HostErrorKind};
+use melro_ui::effect::{IconState, OpenAction, ResolvedLink};
+use melro_core::command::Attachment;
+use std::path::Path;
+
+const LIMIT: usize = 64 << 20;
+
+#[derive(Clone, Default)]
+pub struct Cancellation(Arc<AtomicBool>);
+
+impl Cancellation {
+    pub fn check(&self) -> Result<()> {
+        if self.0.load(Ordering::Acquire) {
+            Err(Error::Cancelled)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn cancel(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Key {
+    Copy,
+    History,
+    Find(SessionId),
+    Icon(ProjectId),
+    Image(u64),
+    Other,
+}
+
+struct Job {
+    id: u64,
+    effect: Effect,
+    root: Option<TargetPath>,
+    targets: Arc<[Target]>,
+    cancel: Cancellation,
+    russian: bool,
+}
+
+pub(super) struct Completed {
+    id: u64,
+    result: Result<Output>,
+}
+
+#[derive(Default)]
+struct Output {
+    update: Option<Update>,
+    icon: Option<(ProjectId, Option<Vec<u8>>)>,
+}
+
+impl From<Update> for Output {
+    fn from(update: Update) -> Self {
+        Self { update: Some(update), icon: None }
+    }
+}
+
+pub(super) struct Pool {
+    jobs: Sender<Job>,
+    pub results: Receiver<Completed>,
+    pending: HashMap<u64, (Key, Cancellation, usize)>,
+    next: u64,
+}
+
+impl Pool {
+    pub fn new(port: Arc<dyn WorkPort>) -> std::io::Result<Self> {
+        let (jobs, rx) = bounded::<Job>(64);
+        let (tx, results) = bounded(8);
+        for i in 0..2 {
+            let rx = rx.clone();
+            let tx = tx.clone();
+            let port = port.clone();
+            thread::Builder::new().name(format!("work-{i}")).spawn(move || {
+                for job in rx {
+                    let id = job.id;
+                    let result = job.cancel.check().and_then(|_| job.execute(port.as_ref()));
+                    if tx.send(Completed { id, result }).is_err() {
+                        break;
+                    }
+                }
+            })?;
+        }
+        Ok(Self { jobs, results, pending: HashMap::new(), next: 0 })
+    }
+
+    fn cancel(&self, key: Key) {
+        for (k, c, _) in self.pending.values() {
+            if *k == key {
+                c.cancel();
+            }
+        }
+    }
+    pub fn supersede(&self, effect: &Effect) {
+        match effect {
+            Effect::CopyRange { .. } => self.cancel(Key::Copy),
+            Effect::FindInSession { session, .. } => self.cancel(Key::Find(*session)),
+            _ => {}
+        }
+    }
+    pub fn cancel_image(&self, key: u64) {
+        self.cancel(Key::Image(key));
+    }
+    pub fn cancel_all(&self) {
+        for (_, c, _) in self.pending.values() {
+            c.cancel();
+        }
+    }
+
+    fn queue(&mut self, effect: Effect, root: Option<TargetPath>, targets: &[Target], russian: bool) -> Result<()> {
+        let key = match &effect {
+            Effect::CopyRange { .. } => Key::Copy,
+            Effect::SearchHistory { .. } => Key::History,
+            Effect::FindInSession { session, .. } => Key::Find(*session),
+            Effect::DecodeImage { key, .. } => Key::Image(*key),
+            Effect::SetProjectIcon { project, .. } => Key::Icon(*project),
+            _ => Key::Other,
+        };
+        if key != Key::Other {
+            self.cancel(key);
+        }
+        let bytes = match &effect {
+            Effect::StorePastedImage { png, .. } => png.len(),
+            Effect::DecodeImage { source: ImageSource::Encoded { bytes, .. }, .. } => bytes.len(),
+            _ => 0,
+        };
+        if bytes + self.pending.values().map(|(_, _, b)| b).sum::<usize>() > LIMIT {
+            return Err(Error::TooLarge);
+        }
+        self.next += 1;
+        let cancel = Cancellation::default();
+        let id = self.next;
+        let job = Job { id, effect, root, targets: targets.into(), cancel: cancel.clone(), russian };
+        self.jobs.try_send(job).map_err(|_| Error::Busy)?;
+        self.pending.insert(id, (key, cancel, bytes));
+        Ok(())
+    }
+}
+
+impl Engine {
+    pub(super) fn job(&mut self, effect: Effect) {
+        if self.closing.is_some() {
+            return;
+        }
+        let root = match &effect {
+            Effect::StorePastedImage { session, .. } | Effect::AttachFiles { session, .. } => self.sessions.get(session).map(|s| s.meta.root.clone()).or_else(|| self.saved.get(session).map(|(m, _)| m.root.clone())),
+            _ => None,
+        };
+        if let Err(e) = self.pool.queue(effect, root, &self.targets, self.settings.language == Language::Russian) {
+            self.failure(None, e);
+        }
+    }
+
+    pub(super) fn completed(&mut self, job: Completed) {
+        let Some((_, cancel, _)) = self.pool.pending.remove(&job.id) else { return };
+        if cancel.check().is_err() {
+            return;
+        }
+        match job.result {
+            Ok(Output { update, icon }) => {
+                if let Some((project, original)) = icon {
+                    self.write(Write::Icon { project, original });
+                }
+                if let Some(update) = update {
+                    self.emit(update);
+                }
+            }
+            Err(Error::Cancelled) => {}
+            Err(e) => self.failure(None, e),
+        }
+    }
+}
+
+pub(super) fn picked(targets: &[Target], target: Target, path: &str) -> Result<TargetPath> {
+    let slash = path.replace('\\', "/");
+    let unc = if slash.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("//?/UNC/")) { slash.get(8..) } else { slash.strip_prefix("//") };
+    if let Some(unc) = unc {
+        let mut parts = unc.split('/');
+        let server = parts.next().unwrap_or_default();
+        if server.eq_ignore_ascii_case("wsl.localhost") || server.eq_ignore_ascii_case("wsl$") {
+            let name = parts.next().ok_or(Error::InvalidData)?;
+            let mut matching = targets.iter().filter(|t| matches!(t,Target::Wsl(w) if w.distro.eq_ignore_ascii_case(name)));
+            let first = matching.next().ok_or(Error::InvalidData)?;
+            let found = if matches!(&target,Target::Wsl(w) if w.distro.eq_ignore_ascii_case(name)) && targets.contains(&target) {
+                target
+            } else if matching.next().is_none() {
+                first.clone()
+            } else {
+                return Err(Error::InvalidData);
+            };
+            let mut path = String::new();
+            for entry in parts.filter(|s| !s.is_empty() && *s != ".") {
+                if entry == ".." {
+                    return Err(Error::InvalidData);
+                }
+                path.push('/');
+                path.push_str(entry);
+            }
+            if path.is_empty() {
+                path.push('/');
+            }
+            return Ok(TargetPath { target: found, path: path.into() });
+        }
+    }
+    if !target.is_local() && (!path.starts_with('/') || unc.is_some()) {
+        return Err(Error::InvalidData);
+    }
+    Ok(TargetPath { target, path: path.into() })
+}
+
+fn stat(port: &dyn WorkPort, target: &Target, path: String, base: Option<String>, cancel: &Cancellation) -> Result<melro_host::proto::FileStat> {
+    let Reply::Stat(stat) = port.request(target, Request::Stat { path, base }, cancel)? else { return Err(Error::InvalidData) };
+    Ok(stat)
+}
+
+fn read(port: &dyn WorkPort, source: &TargetPath, limit: usize, cancel: &Cancellation) -> Result<Vec<u8>> {
+    let mut data = Vec::new();
+    let mut size = None;
+    loop {
+        cancel.check()?;
+        let req = Request::Read { path: source.path.to_string(), offset: data.len() as u64, limit: 512 << 10 };
+        let Reply::Bytes { bytes, total } = port.request(&source.target, req, cancel)? else { return Err(Error::InvalidData) };
+        if total > limit as u64 {
+            return Err(Error::TooLarge);
+        }
+        if bytes.0.is_empty() || data.len() + bytes.0.len() > total as usize {
+            return Err(Error::InvalidData);
+        }
+        if data.is_empty() {
+            data.reserve_exact(total as usize);
+        } else if Some(total) != size {
+            return Err(Error::InvalidData);
+        }
+        size = Some(total);
+        data.extend_from_slice(&bytes.0);
+        if data.len() as u64 == total {
+            return Ok(data);
+        }
+    }
+}
+
+fn url(link: &str) -> bool {
+    link.split_once("://").is_some_and(|(scheme, rest)| (scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http")) && !rest.is_empty() && !rest.starts_with('/') && !link.contains(['\\', ' ']) && !link.chars().any(char::is_control))
+}
+
+fn suffix(path: &str) -> (&str, Option<u32>) {
+    if let Some((path, n)) = path.rsplit_once(':') {
+        if let Ok(value) = n.parse::<u32>() {
+            return (path, Some(value));
+        }
+    }
+    (path, None)
+}
+
+fn resolve(port: &dyn WorkPort, target: &Target, base: String, link: String, cancel: &Cancellation, russian: bool) -> Result<ResolvedLink> {
+    if url(&link) {
+        return Ok(ResolvedLink::Url(link));
+    }
+    let (path, last) = suffix(&link);
+    let (path, first) = suffix(path);
+    let (line, column) = if first.is_some() { (first, last) } else { (last, None) };
+    if path.chars().any(char::is_control) || path.starts_with("\\\\") || path.starts_with("//") || path.split_once(':').is_some_and(|(prefix, _)| prefix.len() != 1 || !target.is_local()) {
+        return Ok(ResolvedLink::Blocked { reason: if russian { "Недопустимый путь" } else { "Invalid path" }.into() });
+    }
+    match stat(port, target, path.into(), Some(base.clone()), cancel) {
+        Ok(info) => {
+            let outside = if cfg!(windows) && target.is_local() {
+                !Path::new(&info.path.to_lowercase()).starts_with(base.to_lowercase())
+            } else {
+                let base = base.trim_end_matches('/');
+                !(info.path == base || info.path.strip_prefix(base).is_some_and(|tail| tail.starts_with('/')))
+            };
+            Ok(ResolvedLink::File { path: info.path, line, column, directory: info.directory, outside })
+        }
+        Err(Error::Host(e)) if e.kind == HostErrorKind::NotFound => Ok(ResolvedLink::Missing { path: path.into() }),
+        Err(e) => Err(e),
+    }
+}
+
+fn attachment(source: TargetPath) -> Attachment {
+    let extension = Path::new(source.path.as_ref()).extension().and_then(|s| s.to_str()).unwrap_or_default().to_ascii_lowercase();
+    let media_type = match extension.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "ico" => "image/x-icon",
+        "pdf" => "application/pdf",
+        "txt" | "md" => "text/plain",
+        _ => "application/octet-stream",
+    };
+    Attachment { source, media_type: media_type.into(), image: media_type.starts_with("image/") }
+}
+
+impl Job {
+    fn execute(self, port: &dyn WorkPort) -> Result<Output> {
+        let c = &self.cancel;
+        let update = match self.effect {
+            Effect::CopyRange { session, request, stream, mut from, mut to } => {
+                if to < from {
+                    std::mem::swap(&mut from, &mut to);
+                }
+                let mut text = String::new();
+                let mut next = from.block.0;
+                let end = to.block.0.checked_add(1).ok_or(Error::TooLarge)?;
+                while next < end {
+                    c.check()?;
+                    let blocks = port.page(session, &stream, next..end.min(next.saturating_add(128)), c)?;
+                    if blocks.is_empty() {
+                        return Err(Error::InvalidData);
+                    }
+                    for block in &blocks {
+                        if block.id.0 != next || next >= end {
+                            return Err(Error::InvalidData);
+                        }
+                        next += 1;
+                    }
+                    port.copy_text()(&blocks, from, to, &mut text);
+                    if text.len() > LIMIT {
+                        return Err(Error::TooLarge);
+                    }
+                }
+                Update::Copied { request, text: text.into() }
+            }
+            Effect::ResolveLink { request, target, base, link } => Update::Link { request, link: resolve(port, &target, base, link, c, self.russian)? },
+            Effect::OpenUrl { url: link } => {
+                if !url(&link) {
+                    return Err(Error::InvalidData);
+                }
+                port.open_url(&link, c)?;
+                return Ok(Output::default());
+            }
+            Effect::OpenResource { target, path, line, action } => {
+                let source = picked(&self.targets, target.clone(), &path)?;
+                if source.target != target {
+                    return Err(Error::InvalidData);
+                }
+                let image = if action == OpenAction::CopyImage { Some(image::decode(&read(port, &source, LIMIT, c)?, u32::MAX)?) } else { None };
+                c.check()?;
+                port.resource(source, action, line, image, c)?;
+                return Ok(Output::default());
+            }
+            Effect::DecodeImage { key, target, base, source, max_side } => {
+                let decode = || match source {
+                    ImageSource::Encoded { bytes, .. } => image::decode(&bytes, max_side),
+                    ImageSource::Remote(_) => Err(Error::Unsupported),
+                    ImageSource::Path(path) => {
+                        if path.starts_with("\\\\") || path.starts_with("//") {
+                            return Err(Error::InvalidData);
+                        }
+                        let info = stat(port, &target, path, Some(base), c)?;
+                        let bytes = read(port, &TargetPath { target, path: info.path.into() }, LIMIT, c)?;
+                        image::decode(&bytes, max_side)
+                    }
+                };
+                Update::Image { key, image: decode().map_err(|e| e.to_string()) }
+            }
+            Effect::SetProjectIcon { project, source } => {
+                let (icon, original) = if let Some(source) = source {
+                    let source = picked(&self.targets, Target::Local, source.to_str().ok_or(Error::InvalidData)?)?;
+                    let bytes = read(port, &source, 4 << 20, c)?;
+                    let image = match image::decode(&bytes, 128) {
+                        Ok(image) => image,
+                        Err(e) => return Ok(Update::ProjectIcon { project, icon: IconState::Corrupt(e.to_string()) }.into()),
+                    };
+                    (IconState::Ready(image), Some(bytes))
+                } else {
+                    (IconState::None, None)
+                };
+                return Ok(Output { update: Some(Update::ProjectIcon { project, icon }), icon: Some((project, original)) });
+            }
+            Effect::StorePastedImage { session, png } => {
+                let root = self.root.ok_or(Error::InvalidData)?;
+                if !png.starts_with(b"\x89PNG\r\n\x1a\n") {
+                    return Err(Error::InvalidData);
+                }
+                image::decode(&png, 1)?;
+                c.check()?;
+                let source = port.upload(&root, &format!("paste-{}.png", ConnectionId::fresh().0), png, c)?;
+                if source.target != root.target {
+                    return Err(Error::InvalidData);
+                }
+                Update::Attached { session, attachments: vec![attachment(source)] }
+            }
+            Effect::AttachFiles { session, paths } => {
+                let root = self.root.ok_or(Error::InvalidData)?;
+                let mut attachments = Vec::new();
+                for path in paths {
+                    c.check()?;
+                    let mut source = picked(&self.targets, Target::Local, path.to_str().ok_or(Error::InvalidData)?)?;
+                    if source.target != root.target {
+                        let bytes = read(port, &source, LIMIT, c)?;
+                        let name = source.path.rsplit(['\\', '/']).next().ok_or(Error::InvalidData)?;
+                        if matches!(name, "" | "." | "..") {
+                            return Err(Error::InvalidData);
+                        }
+                        source = port.upload(&root, name, bytes, c)?;
+                        if source.target != root.target {
+                            return Err(Error::InvalidData);
+                        }
+                    } else if stat(port, &source.target, source.path.to_string(), None, c)?.directory {
+                        return Err(Error::InvalidData);
+                    }
+                    attachments.push(attachment(source));
+                }
+                Update::Attached { session, attachments }
+            }
+            effect => port.read(effect, c)?,
+        };
+        Ok(update.into())
+    }
+}

@@ -1,0 +1,423 @@
+use super::*;
+use melro_host::proto::{Cleanup, HostErrorKind};
+
+const IDLE: Duration = Duration::from_secs(600);
+
+pub(super) struct Host {
+    pub generation: ConnectionId,
+    pub ready: bool,
+}
+
+pub(super) struct Process {
+    pub scope: QuotaScope,
+    pub adapter: Box<dyn Adapter>,
+    pub members: HashSet<SessionId>,
+    pub launched: bool,
+    pub executable: Option<String>,
+    pub setup: ProviderSetup,
+    pub urgent: VecDeque<Line>,
+    pub normal: VecDeque<Line>,
+    pub bytes: usize,
+    pub writing: Option<(Option<SessionId>, Option<NativeId>)>,
+    idle_since: Option<Instant>,
+}
+
+impl Engine {
+    pub(super) fn duplicate(&self, scope: &QuotaScope, session: SessionId, external: &NativeId) -> bool {
+        self.sessions.iter().any(|(id, s)| {
+            *id != session
+                && s.scope() == *scope
+                && (s.meta.external_id.as_ref() == Some(external) || s.binding.as_ref() == Some(external) || matches!(&s.open,Open::Resume(key) if key==external) || (scope.provider == ProviderKind::Claude && matches!(&s.open,Open::New{wanted} if wanted==external)))
+        })
+    }
+
+    pub(super) fn open(&mut self, mut meta: SessionMeta, mut open: Open) {
+        let id = meta.id;
+        if self.sessions.contains_key(&id) {
+            return;
+        }
+        let stored = self.saved.get(&id);
+        if let Some((saved, _)) = stored {
+            meta = saved.clone();
+        }
+        if let Some(external) = &meta.external_id {
+            open = Open::Resume(external.clone());
+        }
+        let scope = QuotaScope { provider: meta.provider, target: meta.root.target.clone() };
+        let key = match &open {
+            Open::Resume(key) => Some(key),
+            Open::New { wanted } if meta.provider == ProviderKind::Claude => Some(wanted),
+            _ => None,
+        };
+        if key.is_some_and(|key| self.duplicate(&scope, id, key)) {
+            self.failure(Some(id), self.local("Session is already open", "Сессия уже открыта"));
+            return;
+        }
+        let create = stored.is_none();
+        let resume = self.saved.remove(&id).map(|(_, r)| r).unwrap_or_default();
+        let slot = Session::new(meta.clone(), open, resume, self.now);
+        self.sessions.insert(id, slot);
+        if create {
+            self.write(Write::Create(meta));
+        }
+    }
+
+    pub(super) fn release(&mut self, id: SessionId) {
+        self.disconnect(id, DisconnectReason::Requested, String::new());
+        self.publish_one(id);
+        self.commit();
+        if let Some(s) = self.sessions.remove(&id) {
+            let resume = Resume { through: s.published, next_block: s.state.transcript().len() as u32, workers: s.state.workers().clone(), streams: s.streams.into_iter().collect() };
+            self.saved.insert(id, (s.meta, resume));
+        }
+    }
+
+    pub(super) fn reconnect(&mut self, id: SessionId) {
+        if let Some(slot) = self.sessions.get(&id) {
+            if slot.connection().is_some() || slot.failed || slot.binding.is_some() {
+                self.reject(id, None, RejectReason::Busy);
+                return;
+            }
+            self.start(slot.scope(), Some(id));
+        } else {
+            self.failure(Some(id), Error::InvalidData);
+        }
+    }
+
+    pub(super) fn setup(&mut self, target: Target) {
+        for provider in ProviderKind::ALL {
+            if !self.settings.enabled(provider) {
+                continue;
+            }
+            let scope = QuotaScope { provider, target: target.clone() };
+            if let Some(p) = self.processes.values().find(|p| p.scope == scope) {
+                let setup = p.setup.clone();
+                self.emit(Update::Setup { provider, target: target.clone(), setup });
+                self.refresh_scope(scope);
+            } else {
+                self.start(scope, None);
+            }
+        }
+    }
+
+    pub(super) fn connect(&mut self, target: Target) {
+        if self.hosts.contains_key(&target) {
+            return;
+        }
+        let generation = ConnectionId::fresh();
+        self.hosts.insert(target.clone(), Host { generation, ready: false });
+        self.emit(Update::Host { target: target.clone(), status: HostStatus::Connecting });
+        if let Err(e) = self.ports.host.send(HostCommand::Connect { target, generation }) {
+            self.lost(generation, DisconnectReason::TargetLost, e.to_string());
+        }
+    }
+
+    fn start(&mut self, scope: QuotaScope, session: Option<SessionId>) {
+        if self.closing.is_some() {
+            return;
+        }
+        let shared = self.processes.iter().find(|(_, p)| scope.provider == ProviderKind::Codex && p.scope == scope).map(|(c, _)| *c);
+        let conn = shared.unwrap_or_else(ConnectionId::fresh);
+        let spec = session.and_then(|id| {
+            self.sessions.get_mut(&id).map(|slot| {
+                slot.state.connecting(conn);
+                (id, slot.spec())
+            })
+        });
+        if shared.is_none() {
+            let adapter = match self.ports.adapters.create(conn, &scope, spec) {
+                Ok(adapter) if adapter.connection() == conn && adapter.provider() == scope.provider => adapter,
+                result => {
+                    let e = result.err().unwrap_or(Error::InvalidData);
+                    self.emit(Update::Setup { provider: scope.provider, target: scope.target, setup: ProviderSetup::Failed { reason: e.to_string() } });
+                    if let Some(id) = session {
+                        self.disconnect(id, DisconnectReason::ProtocolError, e.to_string());
+                    }
+                    return;
+                }
+            };
+            self.processes.insert(conn, Process { scope: scope.clone(), adapter, members: HashSet::new(), launched: false, executable: None, setup: ProviderSetup::Checking, urgent: VecDeque::new(), normal: VecDeque::new(), bytes: 0, writing: None, idle_since: None });
+            self.emit(Update::Setup { provider: scope.provider, target: scope.target.clone(), setup: ProviderSetup::Checking });
+        }
+        if let Some(id) = session {
+            if let Some(p) = self.processes.get_mut(&conn) {
+                p.members.insert(id);
+            }
+        }
+        self.connect(scope.target.clone());
+        if self.hosts.get(&scope.target).is_some_and(|h| h.ready) {
+            if let Some(id) = session {
+                if !self.check_target(id) {
+                    return;
+                }
+                if self.processes.get(&conn).is_some_and(|p| p.executable.is_some()) {
+                    self.attach(conn, id);
+                    return;
+                }
+            }
+            self.launch(conn);
+        }
+    }
+
+    fn check_target(&mut self, id: SessionId) -> bool {
+        let Some(s) = self.sessions.get(&id) else { return false };
+        let target = &s.meta.root.target;
+        let Some(facts) = self.facts.get(target) else { return false };
+        if let Err(error) = target.accepts(s.meta.facts.as_deref(), facts) {
+            self.disconnect(id, DisconnectReason::TargetMismatch, format!("{error:?}"));
+            return false;
+        }
+        true
+    }
+
+    pub(super) fn launch(&mut self, conn: ConnectionId) {
+        if self.closing.is_some() {
+            return;
+        }
+        let Some(p) = self.processes.get(&conn).filter(|p| !p.launched) else { return };
+        let Some(host) = self.hosts.get(&p.scope.target).filter(|h| h.ready) else { return };
+        let generation = host.generation;
+        let sessions: Vec<_> = p.members.iter().copied().collect();
+        for id in sessions {
+            if !self.check_target(id) {
+                continue;
+            }
+            if let Some(sub) = self.sessions.get_mut(&id).and_then(|s| s.validating.take()) {
+                self.submit(sub);
+            }
+            if let Some(slot) = self.sessions.get(&id).filter(|s| s.meta.provider == ProviderKind::Claude && !s.bound) {
+                match slot.open.clone() {
+                    Open::New { wanted } | Open::Resume(wanted) => {
+                        self.bind(id, wanted);
+                        return;
+                    }
+                    Open::Fork { .. } => {}
+                }
+            }
+        }
+        let Some(p) = self.processes.get_mut(&conn) else { return };
+        p.launched = true;
+        let launch = p.adapter.launch();
+        if let Err(e) = self.ports.host.send(HostCommand::Spawn { generation, connection: conn, launch }) {
+            self.stop(conn, DisconnectReason::ProcessExited, e.to_string());
+        }
+    }
+
+    fn attach(&mut self, conn: ConnectionId, id: SessionId) {
+        let Some(slot) = self.sessions.get(&id).filter(|s| s.connection() == Some(conn)) else { return };
+        let spec = slot.spec();
+        self.call(conn, |a, out| a.attach(id, spec, out));
+    }
+
+    pub(super) fn disconnect(&mut self, id: SessionId, reason: DisconnectReason, detail: String) {
+        let resumable = self.sessions.get(&id).is_some_and(|s| s.meta.external_id.is_some());
+        self.provider_disconnected(id, reason, detail, resumable);
+    }
+
+    pub(super) fn provider_disconnected(&mut self, id: SessionId, reason: DisconnectReason, detail: String, resumable: bool) {
+        let Some(conn) = self.sessions.get(&id).and_then(Session::connection) else { return };
+        self.mark_lost(id, conn, reason, detail, resumable);
+        if let Some(p) = self.processes.get_mut(&conn) {
+            p.members.remove(&id);
+            for queue in [&mut p.normal, &mut p.urgent] {
+                queue.retain(|line| {
+                    if line.session == Some(id) {
+                        p.bytes -= line.bytes.len();
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+            if p.members.is_empty() {
+                self.stop(conn, reason, String::new());
+            } else if p.executable.is_some() {
+                self.call(conn, |a, out| a.detach(id, out));
+            }
+        }
+    }
+
+    fn mark_lost(&mut self, id: SessionId, conn: ConnectionId, reason: DisconnectReason, detail: String, resumable: bool) {
+        let Some(slot) = self.sessions.get_mut(&id).filter(|s| s.connection() == Some(conn)) else { return };
+        slot.validating = None;
+        slot.pending = None;
+        slot.waiting = None;
+        if let Some(external) = &slot.meta.external_id {
+            slot.open = Open::Resume(external.clone());
+        }
+        slot.state.apply(SessionEvent { session: id, connection: conn, at_ms: self.ms, scope: Scope::Foreground, event: AgentEvent::Disconnected { reason, detail, resumable } });
+    }
+
+    pub(super) fn stop(&mut self, conn: ConnectionId, reason: DisconnectReason, detail: String) {
+        if self.processes.get(&conn).is_some_and(|p| p.launched) && self.closing.is_none() {
+            if let Err(e) = self.ports.host.send(HostCommand::Kill { connection: conn, grace: GRACE }) {
+                self.failure(None, e);
+            }
+        }
+        self.remove(conn, reason, detail);
+    }
+
+    fn remove(&mut self, conn: ConnectionId, reason: DisconnectReason, detail: String) {
+        let Some(process) = self.processes.remove(&conn) else { return };
+        for id in process.members {
+            let resumable = self.sessions.get(&id).is_some_and(|s| s.meta.external_id.is_some());
+            self.mark_lost(id, conn, reason, detail.clone(), resumable);
+        }
+        self.forget_refresh(conn, &process.scope);
+    }
+
+    pub(super) fn lost(&mut self, generation: ConnectionId, reason: DisconnectReason, detail: String) {
+        let Some(target) = self.hosts.iter().find(|(_, h)| h.generation == generation).map(|(t, _)| t.clone()) else { return };
+        self.hosts.remove(&target);
+        let ids: Vec<_> = self.processes.iter().filter(|(_, p)| p.scope.target == target).map(|(id, _)| *id).collect();
+        for id in ids {
+            self.remove(id, reason, detail.clone());
+        }
+        self.emit(Update::Host { target, status: if reason == DisconnectReason::Requested { HostStatus::Idle } else { HostStatus::Lost { reason: detail } } });
+    }
+
+    pub(super) fn lost_all(&mut self) {
+        if !self.hosts.is_empty() {
+            self.report.left_running = None;
+        }
+        let ids: Vec<_> = self.hosts.values().map(|h| h.generation).collect();
+        for id in ids {
+            self.lost(id, DisconnectReason::TargetLost, self.local("Host disconnected", "Связь с исполнителем потеряна"));
+        }
+    }
+
+    fn ready(&mut self, generation: ConnectionId, facts: TargetFacts) {
+        let Some((target, host)) = self.hosts.iter_mut().find(|(_, h)| h.generation == generation && !h.ready) else { return };
+        if let Err(e) = target.accepts(self.facts.get(target), &facts) {
+            self.lost(generation, DisconnectReason::TargetMismatch, format!("{e:?}"));
+            if let Err(e) = self.ports.host.send(HostCommand::Shutdown { generation, deadline: self.now }) {
+                self.failure(None, e);
+            }
+            return;
+        }
+        let target = target.clone();
+        host.ready = true;
+        if self.facts.insert(target.clone(), facts.clone()).is_none() {
+            self.write(Write::Facts { target: target.clone(), facts: facts.clone() });
+        }
+        self.emit(Update::Host { target: target.clone(), status: HostStatus::Ready(facts) });
+        let ids: Vec<_> = self.processes.iter().filter(|(_, p)| p.scope.target == target).map(|(id, _)| *id).collect();
+        for id in ids {
+            self.launch(id);
+        }
+    }
+
+    fn spawned(&mut self, conn: ConnectionId, executable: String) {
+        if self.closing.is_some() {
+            return;
+        }
+        let Some(p) = self.processes.get_mut(&conn).filter(|p| p.launched && p.executable.is_none()) else { return };
+        p.executable = Some(executable.clone());
+        p.setup = ProviderSetup::Ready { executable, version: None, models: Vec::new(), capabilities: Capabilities::default() };
+        let scope = p.scope.clone();
+        let sessions: Vec<_> = p.members.iter().copied().collect();
+        let setup = p.setup.clone();
+        self.emit(Update::Setup { target: scope.target.clone(), provider: scope.provider, setup });
+        let now = self.ms;
+        self.call(conn, |a, out| a.started(now, out));
+        for id in sessions {
+            self.attach(conn, id);
+        }
+        self.refresh_scope(scope);
+    }
+
+    fn cleanup(&mut self, cleanup: Cleanup) {
+        match cleanup {
+            Cleanup::Unknown => self.report.left_running = None,
+            Cleanup::Left(count) => self.report.left_running = self.report.left_running.map(|n| n.saturating_add(count)),
+            Cleanup::Complete => {}
+        }
+    }
+
+    pub(super) fn host_event(&mut self, event: HostEvent) {
+        match event {
+            HostEvent::Ready { generation, facts } => self.ready(generation, facts),
+            HostEvent::Lost { generation, reason } => {
+                if self.hosts.values().any(|h| h.generation == generation) {
+                    self.report.left_running = None;
+                }
+                self.lost(generation, DisconnectReason::TargetLost, reason);
+            }
+            HostEvent::Refused { generation, error } => {
+                let reason = if error.kind == HostErrorKind::TargetMismatch { DisconnectReason::TargetMismatch } else { DisconnectReason::TargetLost };
+                self.lost(generation, reason, error.message);
+            }
+            HostEvent::Spawned { connection, executable } => self.spawned(connection, executable),
+            HostEvent::SpawnFailed { connection, error } => {
+                let Some(p) = self.processes.get(&connection) else { return };
+                let (reason, setup) = match error.kind {
+                    HostErrorKind::NotFound => (DisconnectReason::ExecutableMissing, ProviderSetup::Missing { searched: error.message.clone() }),
+                    HostErrorKind::ForeignExecutable => (DisconnectReason::ExecutableMissing, ProviderSetup::Foreign { found: error.message.clone() }),
+                    HostErrorKind::TargetMismatch => (DisconnectReason::TargetMismatch, ProviderSetup::Failed { reason: error.message.clone() }),
+                    _ => (DisconnectReason::ProcessExited, ProviderSetup::Failed { reason: error.message.clone() }),
+                };
+                self.emit(Update::Setup { target: p.scope.target.clone(), provider: p.scope.provider, setup });
+                self.remove(connection, reason, error.message);
+            }
+            HostEvent::Line { connection, bytes } => {
+                let now = self.ms;
+                if self.processes.get(&connection).is_some_and(|p| p.executable.is_some()) {
+                    self.call(connection, |a, out| a.line(now, &bytes, out));
+                }
+            }
+            HostEvent::LineTooLong { connection } => self.stop(connection, DisconnectReason::ProtocolError, self.local("Provider line too long", "Слишком длинная строка провайдера")),
+            HostEvent::Written { connection, tag } => self.written(connection, tag),
+            HostEvent::Exited { connection, code, signal, stderr_tail, truncated, cleanup } => {
+                let Some(p) = self.processes.get_mut(&connection) else { return };
+                let mut out = Outbox::default();
+                p.adapter.exited(code, &stderr_tail, &mut out);
+                p.launched = false;
+                self.report.truncated |= truncated;
+                if self.closing.is_none() {
+                    self.cleanup(cleanup);
+                }
+                out.lines.clear();
+                self.route(connection, out);
+                let reason = if self.closing.is_some() { DisconnectReason::Requested } else { DisconnectReason::ProcessExited };
+                self.remove(connection, reason, format!("{code:?} / {signal:?} {stderr_tail}"));
+            }
+            HostEvent::Drained { generation, cleanup } => {
+                if self.hosts.values().any(|h| h.generation == generation) {
+                    self.cleanup(cleanup);
+                    self.lost(generation, DisconnectReason::Requested, String::new());
+                }
+            }
+        }
+    }
+
+    pub(super) fn idle_deadline(&self) -> Option<Instant> {
+        self.processes.values().filter_map(|p| p.idle_since.map(|s| s + IDLE)).min()
+    }
+
+    pub(super) fn idle(&mut self) {
+        let mut stop = Vec::new();
+        for (conn, p) in &mut self.processes {
+            if p.scope.provider != ProviderKind::Claude || p.executable.is_none() {
+                continue;
+            }
+            let quiet = p.writing.is_none()
+                && p.normal.is_empty()
+                && p.urgent.is_empty()
+                && p.adapter.is_idle()
+                && p.members.iter().all(|id| {
+                    self.sessions.get(id).is_some_and(|s| {
+                        let status = s.state.status();
+                        status.turn.is_none() && status.approvals.is_empty() && s.pending.is_none() && s.waiting.is_none() && s.state.workers().active().indicator().is_none()
+                    })
+                });
+            if !quiet {
+                p.idle_since = None;
+            } else if *p.idle_since.get_or_insert(self.now) + IDLE <= self.now {
+                stop.push(*conn);
+            }
+        }
+        for conn in stop {
+            self.stop(conn, DisconnectReason::Requested, String::new());
+        }
+    }
+}

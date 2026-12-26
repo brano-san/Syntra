@@ -1,0 +1,117 @@
+use super::*;
+use melro_core::transcript::Block;
+use melro_host::proto::{Cleanup, HostError, Reply, Request};
+use melro_providers::LaunchPlan;
+use melro_ui::effect::{DecodedImage, OpenAction};
+use melro_ui::model::TextPosition;
+use std::ops::Range;
+
+#[derive(Debug, Clone)]
+pub enum Error {
+    Busy,
+    Closed,
+    Cancelled,
+    TooLarge,
+    InvalidData,
+    Unsupported,
+    Host(HostError),
+    Service(String),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Host(error) => f.write_str(&error.message),
+            Self::Service(message) => f.write_str(message),
+            other => write!(f, "{other:?}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Default)]
+pub struct Startup {
+    pub snapshot: Snapshot,
+    pub highest_id: u64,
+    pub streams: HashMap<SessionId, Vec<(NativeId, u32)>>,
+    pub facts: HashMap<Target, TargetFacts>,
+}
+
+pub struct Ports {
+    pub host: Box<dyn HostPort>,
+    pub store: Box<dyn StorePort>,
+    pub adapters: Box<dyn AdapterFactory>,
+    pub work: Arc<dyn WorkPort>,
+    pub ui: Box<dyn UiSink>,
+}
+
+pub trait UiSink: Send {
+    fn push(&mut self, update: Update);
+    fn wake(&self);
+}
+
+pub trait AdapterFactory: Send {
+    fn create(&self, connection: ConnectionId, scope: &QuotaScope, session: Option<(SessionId, SessionSpec)>) -> Result<Box<dyn Adapter>>;
+}
+
+pub trait HostPort: Send {
+    fn send(&mut self, command: HostCommand) -> Result<()>;
+}
+
+pub enum HostCommand {
+    Connect { target: Target, generation: ConnectionId },
+    Spawn { generation: ConnectionId, connection: ConnectionId, launch: LaunchPlan },
+    Write { connection: ConnectionId, bytes: Vec<u8>, urgent: bool, tag: Option<NativeId> },
+    StdoutCredit(bool),
+    Kill { connection: ConnectionId, grace: Duration },
+    Shutdown { generation: ConnectionId, deadline: Instant },
+}
+
+pub enum HostEvent {
+    Ready { generation: ConnectionId, facts: TargetFacts },
+    Refused { generation: ConnectionId, error: HostError },
+    Lost { generation: ConnectionId, reason: String },
+    Spawned { connection: ConnectionId, executable: String },
+    SpawnFailed { connection: ConnectionId, error: HostError },
+    Line { connection: ConnectionId, bytes: Vec<u8> },
+    LineTooLong { connection: ConnectionId },
+    Written { connection: ConnectionId, tag: Option<NativeId> },
+    Exited { connection: ConnectionId, code: Option<i32>, signal: Option<i32>, stderr_tail: String, truncated: bool, cleanup: Cleanup },
+    Drained { generation: ConnectionId, cleanup: Cleanup },
+}
+
+pub trait StorePort: Send {
+    fn send(&mut self, ticket: u64, write: Write) -> Result<()>;
+}
+
+pub enum Write {
+    Commit(Vec<Batch>),
+    Submit { batch: Batch, draft_revision: u64 },
+    BindExternal { session: SessionId, external: NativeId, facts: TargetFacts },
+    Facts { target: Target, facts: TargetFacts },
+    Create(SessionMeta),
+    Save(Effect),
+    Icon { project: ProjectId, original: Option<Vec<u8>> },
+    Quota(QuotaCache),
+    Flush,
+}
+
+pub struct Ack {
+    pub ticket: u64,
+    pub result: Result<Vec<Update>>,
+}
+
+pub type CopyText = fn(&[Arc<Block>], TextPosition, TextPosition, &mut String);
+
+pub trait WorkPort: Send + Sync {
+    fn request(&self, target: &Target, request: Request, cancel: &Cancellation) -> Result<Reply>;
+    fn upload(&self, root: &TargetPath, name: &str, bytes: Vec<u8>, cancel: &Cancellation) -> Result<TargetPath>;
+    fn read(&self, effect: Effect, cancel: &Cancellation) -> Result<Update>;
+    fn page(&self, session: SessionId, stream: &Scope, range: Range<u32>, cancel: &Cancellation) -> Result<Vec<Arc<Block>>>;
+    fn copy_text(&self) -> CopyText;
+    fn resource(&self, source: TargetPath, action: OpenAction, line: Option<u32>, image: Option<DecodedImage>, cancel: &Cancellation) -> Result<()>;
+    fn open_url(&self, url: &str, cancel: &Cancellation) -> Result<()>;
+}

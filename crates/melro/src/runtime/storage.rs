@@ -1,0 +1,262 @@
+use super::*;
+
+const BATCH_LIMIT: usize = 4 << 20;
+const CREDIT_LIMIT: usize = 32 << 20;
+
+#[derive(Default)]
+pub(super) struct Storage {
+    pub due: Option<Instant>,
+    batches: Vec<Batch>,
+    buffered: usize,
+    published: HashMap<SessionId, u64>,
+    outstanding: usize,
+    paused: bool,
+    next: u64,
+    tickets: HashMap<u64, Receipt>,
+    reads: VecDeque<(SessionId, u64, Effect)>,
+    pub flushing: bool,
+    pub done: bool,
+    broken: bool,
+}
+
+enum Receipt {
+    Data { items: Vec<(SessionId, u64, usize)>, submit: bool },
+    Bind(SessionId, NativeId, TargetFacts),
+    Create(SessionId),
+    Flush,
+    Other,
+}
+
+impl Engine {
+    pub(super) fn publish(&mut self, force: bool) {
+        let mut dirty: Vec<_> = self.sessions.iter().filter(|(_, s)| s.state.has_changes() && (force || self.now >= s.next_frame || s.state.spooled_bytes() >= 256 << 10)).map(|(&id, _)| id).collect();
+        dirty.sort_unstable_by_key(|s| !self.visible.contains(s));
+        for id in dirty {
+            self.publish_one(id);
+        }
+    }
+
+    pub(super) fn publish_one(&mut self, id: SessionId) {
+        let Some(slot) = self.sessions.get_mut(&id) else { return };
+        let Some(batch) = slot.state.take_batch() else { return };
+        for change in batch.changes.iter() {
+            if let melro_core::session::Change::Block { stream: Scope::Worker(key), patch: melro_core::transcript::Patch::Put { block, .. } } = change {
+                let next = slot.streams.entry(key.clone()).or_default();
+                *next = (*next).max(block.id.0.saturating_add(1));
+            }
+        }
+        slot.published = batch.through;
+        slot.next_frame = self.now + FRAME;
+        let draft = slot.pending.as_mut().filter(|p| !p.submitted).map(|p| {
+            p.submitted = true;
+            p.through = batch.through;
+            p.submission.draft_revision
+        });
+        let failed = slot.failed;
+        self.emit(Update::Session(batch.clone()));
+        if failed {
+            return;
+        }
+        self.storage.published.insert(id, batch.through);
+        if let Some(draft_revision) = draft {
+            self.commit();
+            self.write(Write::Submit { batch, draft_revision });
+        } else {
+            self.storage.buffered += batch.weight();
+            self.storage.batches.push(batch);
+            self.storage.due.get_or_insert(self.now + FLUSH);
+            if self.storage.buffered >= BATCH_LIMIT || self.storage.batches.len() >= 256 {
+                self.commit();
+            }
+        }
+    }
+
+    pub(super) fn commit(&mut self) {
+        if self.storage.batches.is_empty() {
+            return;
+        }
+        self.storage.due = None;
+        self.storage.buffered = 0;
+        let batches = std::mem::take(&mut self.storage.batches);
+        self.write(Write::Commit(batches));
+    }
+
+    fn credit(&mut self) {
+        let pause = self.storage.outstanding > CREDIT_LIMIT;
+        if self.storage.paused != pause {
+            self.storage.paused = pause;
+            if let Err(e) = self.ports.host.send(HostCommand::StdoutCredit(!pause)) {
+                self.failure(None, e);
+                self.lost_all();
+            }
+        }
+    }
+
+    pub(super) fn write(&mut self, write: Write) {
+        let record = |b: &Batch| (b.session, b.through, b.weight());
+        let receipt = match &write {
+            Write::Commit(batches) => Receipt::Data { items: batches.iter().map(record).collect(), submit: false },
+            Write::Submit { batch, .. } => Receipt::Data { items: vec![record(batch)], submit: true },
+            Write::BindExternal { session, external, facts } => Receipt::Bind(*session, external.clone(), facts.clone()),
+            Write::Create(meta) => Receipt::Create(meta.id),
+            Write::Flush => Receipt::Flush,
+            _ => Receipt::Other,
+        };
+        if let Receipt::Data { items, .. } = &receipt {
+            for (_, _, bytes) in items {
+                self.storage.outstanding += bytes;
+            }
+        }
+        self.storage.next += 1;
+        let ticket = self.storage.next;
+        let result = if self.storage.tickets.len() >= 1024 { Err(Error::Busy) } else { self.ports.store.send(ticket, write) };
+        self.storage.tickets.insert(ticket, receipt);
+        if let Err(e) = result {
+            self.ack(Ack { ticket, result: Err(e) });
+        }
+        self.credit();
+    }
+
+    pub(super) fn store_lost(&mut self) {
+        let tickets: Vec<_> = self.storage.tickets.keys().copied().collect();
+        for ticket in tickets {
+            self.ack(Ack { ticket, result: Err(Error::Closed) });
+        }
+    }
+
+    pub(super) fn ack(&mut self, ack: Ack) {
+        let Some(receipt) = self.storage.tickets.remove(&ack.ticket) else { return };
+        let success = ack.result.is_ok();
+        match ack.result {
+            Ok(updates) => {
+                for update in updates {
+                    match &update {
+                        Update::SessionMeta(meta) => self.update_meta(meta),
+                        Update::Targets(targets) => self.targets.clone_from(targets),
+                        _ => {}
+                    }
+                    self.emit(update);
+                }
+            }
+            Err(e) => {
+                self.storage.broken = true;
+                self.failure(None, e);
+            }
+        }
+        match receipt {
+            Receipt::Data { items, submit } => {
+                for (id, through, bytes) in items {
+                    self.storage.outstanding -= bytes;
+                    if !success {
+                        self.store_failed(id);
+                        continue;
+                    }
+                    if self.storage.published.get(&id).is_some_and(|at| *at <= through) {
+                        self.storage.published.remove(&id);
+                    }
+                    if submit {
+                        if let Some(pending) = self.sessions.get_mut(&id).and_then(|s| s.pending.as_mut()).filter(|p| p.submitted && p.through == through) {
+                            pending.acknowledged = true;
+                            self.dispatch(id);
+                        }
+                    }
+                    let mut i = 0;
+                    while let Some((session, at, _)) = self.storage.reads.get(i) {
+                        if *session == id && *at <= through {
+                            if let Some((_, _, effect)) = self.storage.reads.remove(i) {
+                                self.job(effect);
+                            }
+                        } else {
+                            i += 1;
+                        }
+                    }
+                }
+                self.credit();
+            }
+            Receipt::Bind(id, external, facts) => {
+                if !success {
+                    self.store_failed(id);
+                    return;
+                }
+                if let Some((meta, _)) = self.saved.get_mut(&id) {
+                    meta.external_id = Some(external);
+                    meta.facts = Some(Arc::new(facts));
+                    return;
+                }
+                if let Some(slot) = self.sessions.get_mut(&id).filter(|s| s.binding.as_ref() == Some(&external) || (!s.bound && s.binding.is_none())) {
+                    slot.meta.external_id = Some(external.clone());
+                    slot.meta.facts = Some(Arc::new(facts));
+                    slot.binding = None;
+                    slot.bound = true;
+                    let conn = slot.connection();
+                    if conn.is_none() || slot.meta.provider == ProviderKind::Codex {
+                        slot.open = Open::Resume(external);
+                    }
+                    let meta = slot.meta.clone();
+                    self.emit(Update::SessionMeta(meta));
+                    if let Some(conn) = conn {
+                        self.launch(conn);
+                    }
+                    self.dispatch(id);
+                }
+            }
+            Receipt::Create(id) if !success => self.store_failed(id),
+            Receipt::Flush => {
+                self.storage.done = true;
+                self.report.store_flushed = success && !self.storage.broken;
+            }
+            _ => {}
+        }
+    }
+
+    fn update_meta(&mut self, meta: &SessionMeta) {
+        if let Some(slot) = self.sessions.get_mut(&meta.id) {
+            slot.meta.title.clone_from(&meta.title);
+            slot.meta.titled_by_user = meta.titled_by_user;
+            slot.meta.pinned = meta.pinned;
+            slot.meta.archived = meta.archived;
+            slot.meta.settings.clone_from(&meta.settings);
+        }
+    }
+
+    fn store_failed(&mut self, id: SessionId) {
+        self.storage.reads.retain(|(session, ..)| *session != id);
+        if let Some(slot) = self.sessions.get_mut(&id) {
+            slot.failed = true;
+            self.disconnect(id, DisconnectReason::ProtocolError, self.local("Session write failed", "Не удалось сохранить сессию"));
+        }
+    }
+
+    pub(super) fn after_commit(&mut self, id: SessionId, effect: Effect) {
+        if self.sessions.get(&id).is_some_and(|s| s.failed) {
+            self.failure(Some(id), Error::Closed);
+            return;
+        }
+        self.pool.supersede(&effect);
+        match &effect {
+            Effect::CopyRange { .. } => self.storage.reads.retain(|(_, _, e)| !matches!(e, Effect::CopyRange { .. })),
+            Effect::FindInSession { .. } => self.storage.reads.retain(|(session, _, e)| *session != id || !matches!(e, Effect::FindInSession { .. })),
+            _ => {}
+        }
+        if let Some(&through) = self.storage.published.get(&id) {
+            if self.storage.reads.len() >= 256 {
+                self.failure(Some(id), Error::Busy);
+                return;
+            }
+            self.storage.reads.push_back((id, through, effect));
+            self.commit();
+            return;
+        }
+        self.job(effect);
+    }
+
+    pub(super) fn bind(&mut self, id: SessionId, external: NativeId) {
+        let Some(slot) = self.sessions.get_mut(&id) else { return };
+        if slot.bound || slot.binding.is_some() {
+            return;
+        }
+        let Some(facts) = self.facts.get(&slot.meta.root.target).cloned() else { return };
+        slot.binding = Some(external.clone());
+        self.write(Write::BindExternal { session: id, external, facts });
+    }
+}
