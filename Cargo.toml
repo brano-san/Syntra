@@ -69,3 +69,9 @@ inherits = "release"
 debug = false
 strip = true
 lto = "fat"
+
+[profile.helper]
+inherits = "release"
+debug = false
+strip = true
+opt-level = "s"
