@@ -128,14 +128,8 @@ impl Application for Playground {
                 self.value.pop();
             }
             Event::Key { key: Key::Char('V'), pressed: true, mods, .. } if self.editing && mods.ctrl => {
-                #[cfg(melro_async_shell)]
                 cx.request_clipboard(1);
-                #[cfg(not(melro_async_shell))]
-                if let Some(text) = cx.clipboard_text() {
-                    self.value.push_str(&text);
-                }
             }
-            #[cfg(melro_async_shell)]
             Event::Clipboard { token: 1, content } if self.editing => {
                 if let Some(text) = content.text {
                     self.value.push_str(&text);

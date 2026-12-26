@@ -24,11 +24,8 @@ static LAST: AtomicU64 = AtomicU64::new(0);
 
 fn next_id() -> u64 {
     let millis = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
-    let floor = millis << SEQUENCE_BITS;
-    let step = |last: u64| Some(floor.max(last + 1));
-    match LAST.fetch_update(Ordering::Relaxed, Ordering::Relaxed, step) {
-        Ok(last) | Err(last) => floor.max(last + 1),
-    }
+    LAST.fetch_max((millis << SEQUENCE_BITS).saturating_sub(1), Ordering::Relaxed);
+    LAST.fetch_add(1, Ordering::Relaxed) + 1
 }
 
 pub fn allocate_above(highest_stored: u64) {

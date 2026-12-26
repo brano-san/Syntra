@@ -629,7 +629,6 @@ fn node_call(v: View, iface: &str, member: &str, args: &[Arg], act: &dyn Fn(Wind
             vec![V::Ref(v.hit(x, y))]
         }
 
-        #[cfg(melro_async_shell)]
         (COMPONENT, "ScrollTo" | "ScrollToPoint") => {
             act(v.win.id, Event::A11yReveal(n.id));
             vec![V::B(true)]

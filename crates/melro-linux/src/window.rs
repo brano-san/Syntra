@@ -9,10 +9,6 @@ use melro_gfx::shell::{Application, FrameInfo, Placement, Waker, WindowCx, Windo
 use melro_gfx::text::Gfx;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::path::Path;
-#[cfg(not(melro_async_shell))]
-use std::path::PathBuf;
-#[cfg(not(melro_async_shell))]
-use melro_gfx::shell::ClipboardImage;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -40,9 +36,6 @@ struct State {
     gfx: Gfx<LinuxText>,
     clipboard: Clipboard,
     parent: String,
-    #[cfg(not(melro_async_shell))]
-    wayland: bool,
-    #[cfg(melro_async_shell)]
     requests: crate::clipboard::Requests,
     next: Option<Instant>,
     visible: bool,
@@ -66,7 +59,7 @@ struct State {
     meta: bool,
 }
 impl State {
-    fn new(el: &dyn ActiveEventLoop, opts: &WindowOptions, #[cfg(melro_async_shell)] sender: crossbeam_channel::Sender<Event>) -> Result<Self, LinuxError> {
+    fn new(el: &dyn ActiveEventLoop, opts: &WindowOptions, sender: crossbeam_channel::Sender<Event>) -> Result<Self, LinuxError> {
         let mut attrs = WindowAttributes::default().with_title(&opts.title).with_visible(opts.visible).with_decorations(false).with_min_surface_size(LogicalSize::new(opts.min_width.max(1.), opts.min_height.max(1.)));
         attrs = match opts.placement {
             Some(p) => attrs.with_surface_size(PhysicalSize::new(p.width.max(1), p.height.max(1))).with_position(PhysicalPosition::new(p.x, p.y)).with_maximized(p.maximized),
@@ -89,9 +82,6 @@ impl State {
             gfx,
             clipboard: Clipboard::default(),
             parent,
-            #[cfg(not(melro_async_shell))]
-            wayland: _wayland,
-            #[cfg(melro_async_shell)]
             requests: crate::clipboard::Requests::new(el, sender),
             next: None,
             visible: opts.visible,
@@ -212,24 +202,12 @@ impl WindowCx for Cx<'_> {
     fn drag_threshold(&self) -> f32 {
         4. * self.state.window.scale_factor() as f32
     }
-    #[cfg(not(melro_async_shell))]
-    fn clipboard_text(&mut self) -> Option<String> {
-        String::from_utf8(self.state.clipboard.read(self.state.wayland, TypeHint::Plaintext)?).ok()
-    }
-    #[cfg(not(melro_async_shell))]
-    fn clipboard_image(&mut self) -> Option<ClipboardImage> {
-        let png = self.state.clipboard.read(self.state.wayland, TypeHint::Image { extension_hint: Some("png") })?;
-        Some(ClipboardImage { png })
-    }
-    #[cfg(melro_async_shell)]
     fn request_clipboard(&mut self, token: u64) {
         self.state.requests.request(token, self.el, &self.state.clipboard);
     }
-    #[cfg(melro_async_shell)]
     fn pick_files(&mut self, token: u64, title: &str, folders: bool) {
         self.state.requests.pick(token, &self.state.parent, title, folders, None);
     }
-    #[cfg(melro_async_shell)]
     fn pick_save(&mut self, token: u64, title: &str, name: &str) {
         self.state.requests.pick(token, &self.state.parent, title, false, Some(name));
     }
@@ -247,14 +225,6 @@ impl WindowCx for Cx<'_> {
     }
     fn reveal_path(&mut self, path: &Path) -> bool {
         atspi::reveal(path)
-    }
-    #[cfg(not(melro_async_shell))]
-    fn pick_files(&mut self, title: &str, folders: bool) -> Vec<PathBuf> {
-        atspi::pick(&self.state.parent, title, folders, None).unwrap_or_default()
-    }
-    #[cfg(not(melro_async_shell))]
-    fn pick_save(&mut self, title: &str, name: &str) -> Option<PathBuf> {
-        atspi::pick(&self.state.parent, title, false, Some(name))?.into_iter().next()
     }
     fn announce(&mut self, text: &str, urgent: bool) {
         atspi::announce(text, urgent);
@@ -278,7 +248,6 @@ impl Cx<'_> {
             }
         }
         let redraw = matches!(event, Event::Resized { .. } | Event::ScaleChanged(_) | Event::Focus(_) | Event::ThemeChanged { .. } | Event::Contrast(_) | Event::DeviceLost | Event::Visible(true) | Event::A11yFocus(_) | Event::A11yInvoke(_) | Event::A11ySetValue { .. });
-        #[cfg(melro_async_shell)]
         let redraw = redraw || matches!(event, Event::A11yReveal(_));
         app.event(event, self);
         if redraw {
@@ -444,10 +413,6 @@ impl Cx<'_> {
             WindowEvent::KeyboardInput { event, is_synthetic: false, .. } => {
                 let pressed = event.state == ElementState::Pressed;
                 let key = input::key(event.physical_key, input::layout_key(event.location, &event.logical_key, &event.key_without_modifiers));
-                #[cfg(not(melro_async_shell))]
-                if self.state.clipboard.key(self.el, key, mods, pressed) {
-                    return Ok(());
-                }
                 {
                     self.emit(app, Event::Key { key, mods, pressed, repeat: event.repeat });
                     if pressed && !self.state.meta && mods.ctrl == mods.alt {
@@ -520,15 +485,12 @@ impl Cx<'_> {
                 }
             }
             WindowEvent::DataTransferReceived { serial, value, .. } => {
-                #[cfg(melro_async_shell)]
                 if self.state.requests.receive(serial, &value) {
                     return Ok(());
                 }
                 for e in self.state.clipboard.received(serial, &*value).into_iter().flatten() {
                     self.emit(app, e);
                 }
-                #[cfg(not(melro_async_shell))]
-                self.state.clipboard.finish_read();
             }
             _ => {}
         }
@@ -546,7 +508,6 @@ struct Runner<A> {
     state: Option<State>,
     error: Option<LinuxError>,
     events: crossbeam_channel::Receiver<Event>,
-    #[cfg(melro_async_shell)]
     sender: crossbeam_channel::Sender<Event>,
     waker: Arc<Proxy>,
 }
@@ -558,12 +519,7 @@ impl<A: Application> ApplicationHandler for Runner<A> {
         if self.state.is_some() {
             return;
         }
-        match State::new(
-            el,
-            &self.opts,
-            #[cfg(melro_async_shell)]
-            self.sender.clone(),
-        ) {
+        match State::new(el, &self.opts, self.sender.clone()) {
             Ok(mut state) => {
                 state.frame_placement();
                 let mut cx = Cx { state: &mut state, el };
@@ -620,23 +576,15 @@ impl<A: Application> ApplicationHandler for Runner<A> {
             return;
         };
         let now = Instant::now();
-        #[cfg(melro_async_shell)]
         if state.requests.deadline().is_some_and(|t| t <= now) {
             state.requests.finish();
-        }
-        #[cfg(not(melro_async_shell))]
-        if state.clipboard.deadline().is_some_and(|t| t <= now) {
-            state.clipboard.cancel();
         }
         if state.drawable() && state.next.is_some_and(|t| t <= now) {
             state.next = None;
             Cx { state, el }.emit(&mut self.app, Event::Timer);
             state.redraw();
         }
-        #[cfg(melro_async_shell)]
         let deadline = state.requests.deadline();
-        #[cfg(not(melro_async_shell))]
-        let deadline = state.clipboard.deadline();
         let next = state.next.filter(|_| state.drawable()).into_iter().chain(deadline).min();
         el.set_control_flow(next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
@@ -646,7 +594,6 @@ pub fn run<A: Application>(app: A, options: WindowOptions) -> Result<(), LinuxEr
     let mut event_loop = EventLoop::new().map_err(window_error)?;
     let waker = Arc::new(Proxy(event_loop.create_proxy(), AtomicBool::new(false)));
     let (send, events) = crossbeam_channel::bounded(128);
-    #[cfg(melro_async_shell)]
     let sender = send.clone();
     let proxy = waker.clone();
     let _desktop = atspi::start(move |event| {
@@ -654,16 +601,7 @@ pub fn run<A: Application>(app: A, options: WindowOptions) -> Result<(), LinuxEr
             proxy.0.wake_up();
         }
     });
-    let mut runner = Runner {
-        app,
-        opts: options,
-        state: None,
-        error: None,
-        events,
-        #[cfg(melro_async_shell)]
-        sender,
-        waker,
-    };
+    let mut runner = Runner { app, opts: options, state: None, error: None, events, sender, waker };
     let result = event_loop.run_on_demand_ext().ok_or_else(|| window_error("Linux event loop unavailable"))?.run_app_on_demand(&mut runner);
     if runner.state.is_some() {
         runner.app.stop();

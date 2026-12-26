@@ -67,14 +67,8 @@ pub struct Rgba {
 fn prepare_frame(app: &mut impl Application, gfx: &mut Gfx<LinuxText>, info: FrameInfo) -> FrameOutcome {
     gfx.begin(Color::default());
     let outcome = app.frame(gfx, info);
-    #[cfg(melro_atlas_full)]
-    let full = gfx.atlas_full();
-    #[cfg(not(melro_atlas_full))]
-    let full = gfx.atlas_reset;
-    if full {
+    if gfx.atlas_full() {
         gfx.begin(Color::default());
-        #[cfg(not(melro_atlas_full))]
-        gfx.reset_atlas();
         return app.frame(gfx, info);
     }
     outcome
