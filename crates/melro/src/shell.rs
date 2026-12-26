@@ -1,6 +1,7 @@
 use crate::boot::{Boot, Outlets, begin};
 use crate::desktop::{Ask, save_copy};
 use crate::hosts::Hosts;
+use crate::locale;
 use crate::runtime::Runtime;
 use crossbeam_channel::{Receiver, unbounded};
 use melro_core::ids::SessionId;
@@ -37,6 +38,11 @@ pub struct Shell {
 impl Shell {
     pub fn new(russian_system: bool) -> Self {
         Self { app: App::new(russian_system), runtime: None, hosts: None, updates: None, asks: None, boot: None, waiting: VecDeque::new(), saving: None, visible: Default::default(), shown: true, hidden: false }
+    }
+
+    fn follow_clock(&mut self) {
+        let seconds = locale::utc_offset_seconds();
+        self.app.set_utc_offset(Duration::from_secs(seconds.unsigned_abs()), seconds < 0);
     }
 
     fn receive(&mut self, cx: &mut dyn WindowCx) {
@@ -129,6 +135,7 @@ impl Application for Shell {
         let (boot, boot_rx) = unbounded();
         self.updates = Some(updates_rx);
         self.asks = Some(asks_rx);
+        self.follow_clock();
         match begin(Outlets { updates, asks, boot, waker }) {
             Ok(()) => self.boot = Some(boot_rx),
             Err(error) => self.app.update(Update::Failure { session: None, message: error.to_string() }),
@@ -143,6 +150,9 @@ impl Application for Shell {
             },
             Event::Wake => self.receive(cx),
             other => {
+                if matches!(other, Event::Focus(true) | Event::Visible(true)) {
+                    self.follow_clock();
+                }
                 if let Event::Visible(shown) = other {
                     self.shown = shown;
                 }

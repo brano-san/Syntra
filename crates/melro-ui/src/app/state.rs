@@ -1,0 +1,484 @@
+use super::*;
+impl Chat {
+    pub(super) fn stored(s: StoredSession) -> Self {
+        let scope = s.view.stream.clone().map_or(Scope::Foreground, Scope::Worker);
+        Self {
+            persisted: true,
+            started: s.blocks > 0 || s.meta.external_id.is_some(),
+            opened: false,
+            meta: s.meta,
+            revision: s.revision,
+            blocks: s.blocks,
+            status: SessionStatus::default(),
+            workers: s.workers,
+            editor: Editor::from_draft(s.draft),
+            scope,
+            streams: HashMap::new(),
+            saved: s.view,
+            waiting: VecDeque::new(),
+            weight: 0,
+            answered: HashSet::new(),
+            interrupt: None,
+            pending: None,
+            recovery: false,
+        }
+    }
+    pub(super) fn show(&mut self, out: &mut Vec<Effect>) {
+        let id = self.meta.id;
+        if self.streams.contains_key(&self.scope) {
+            return;
+        }
+        let load = self.scope != Scope::Foreground || self.blocks != 0;
+        let mut state = self.saved.clone();
+        state.stream = match &self.scope {
+            Scope::Foreground => None,
+            Scope::Worker(n) => Some(n.clone()),
+        };
+        if state.stream != self.saved.stream {
+            state = ViewState { stream: state.stream, ..ViewState::default() }
+        }
+        self.streams.insert(self.scope.clone(), Stream::new(id, state, load));
+        if load {
+            out.push(Effect::LoadIndex { session: id, stream: self.scope.clone() })
+        }
+    }
+    pub(super) fn hide(&mut self, out: &mut Vec<Effect>) {
+        self.save_view(out);
+        for (_, mut s) in self.streams.drain() {
+            s.document.shed(0, 0..0);
+            s.view.release_layout()
+        }
+        while let Some(b) = self.waiting.pop_front() {
+            self.publish(b)
+        }
+        self.weight = 0;
+    }
+    fn save_view(&mut self, out: &mut Vec<Effect>) {
+        let Some(s) = self.current().filter(|s| !s.loading) else { return };
+        let mut state = s.view.state();
+        if self.scope == Scope::Foreground && s.view.following() {
+            state.read_until = self.blocks.checked_sub(1).map(BlockId)
+        } else if self.scope != Scope::Foreground {
+            state.read_until = self.saved.read_until
+        }
+        if state != self.saved {
+            self.saved = state;
+            if self.persisted {
+                out.push(Effect::SaveView { session: self.meta.id, at_revision: self.revision, view: self.saved.clone() })
+            }
+        }
+    }
+    pub(super) fn restore_message(&mut self) {
+        if let Some(p) = self.pending.take() {
+            let mut d = std::mem::take(&mut self.editor.draft);
+            if !d.text.is_empty() {
+                d.text.insert(0, '\n')
+            }
+            d.text.insert_str(0, &p.text);
+            d.cursor = d.text.len();
+            d.attachments.splice(..0, p.attachments);
+            self.editor = Editor::from_draft(d);
+            self.editor.changed();
+            self.recovery = false;
+        }
+    }
+    fn publish(&mut self, b: Batch) {
+        if b.through <= self.revision {
+            return;
+        }
+        for change in b.changes.iter() {
+            match change {
+                Change::Block { stream, patch } => {
+                    if *stream == Scope::Foreground {
+                        self.blocks = self.blocks.max(patch.block().0.saturating_add(1));
+                        self.started = true;
+                        if let Patch::Put { block, .. } = patch {
+                            self.meta.active_ms = self.meta.active_ms.max(block.at_ms);
+                            if let Body::User { key, .. } = &block.body {
+                                if self.pending.as_ref().is_some_and(|p| p.message == *key) {
+                                    self.pending = None;
+                                    self.recovery = false;
+                                }
+                            } else if matches!(block.body, Body::Notice { severity: Severity::Warning | Severity::Error, .. }) && self.pending.is_some() {
+                                self.recovery = true;
+                            }
+                        }
+                    }
+                    if let Some(s) = self.streams.get_mut(stream).filter(|s| s.through < b.through) {
+                        let applied = s.document.apply(patch.clone());
+                        s.view.sync(applied, &s.document);
+                    }
+                }
+                Change::Workers(w) => self.workers.clone_from(w),
+                Change::Status(st) => {
+                    self.status.clone_from(st);
+                    self.opened |= self.status.connection.is_some();
+                    self.answered.clear();
+                    if self.interrupt != self.live() {
+                        self.interrupt = None
+                    }
+                    if self.status.turn.is_some() {
+                        self.started = true
+                    }
+                }
+            }
+        }
+        self.revision = b.through;
+    }
+}
+impl App {
+    pub fn update(&mut self, u: Update) {
+        match u {
+            Update::ShutdownComplete { left_running } => {
+                self.done = true;
+                if let Some(n) = left_running.filter(|n| *n > 0) {
+                    self.error(format!("{} · {n}", self.lang().t(L::Running)))
+                }
+            }
+            Update::Copied { request, text } => {
+                if self.copy == Some(request) {
+                    self.copy = None;
+                    self.clipboard = Some(text)
+                }
+            }
+            u => {
+                let bytes = weight(&u);
+                while self.queue.len() >= 4096 || (!self.queue.is_empty() && self.queued_bytes + bytes > 32 << 20) {
+                    self.apply_next()
+                }
+                self.queued_bytes += bytes;
+                self.queue.push_back(u)
+            }
+        }
+    }
+    pub fn accepts_updates(&self) -> bool {
+        self.queue.len() < 4096 && self.queued_bytes < 32 << 20
+    }
+    fn apply_next(&mut self) {
+        if let Some(u) = self.queue.pop_front() {
+            self.queued_bytes = self.queued_bytes.saturating_sub(weight(&u));
+            self.apply(u)
+        }
+    }
+    pub(super) fn drain(&mut self) {
+        let start = Instant::now();
+        while !self.queue.is_empty() && start.elapsed() < Duration::from_millis(2) {
+            self.apply_next()
+        }
+    }
+    fn apply(&mut self, u: Update) {
+        self.refresh_docs |= !matches!(&u, Update::Quota(_) | Update::Setup { .. } | Update::Host { .. } | Update::SessionHits { .. } | Update::HistoryHits { .. });
+        match u {
+            Update::Loaded(s) => {
+                self.settings = s.settings;
+                self.settings.sidebar_width = if self.settings.sidebar_width.is_finite() { self.settings.sidebar_width.clamp(220., 420.) } else { Settings::default().sidebar_width };
+                self.settings.text_scale = if self.settings.text_scale.is_finite() { self.settings.text_scale.clamp(0.8, 1.5) } else { 1. };
+                self.layout = s.layout.unwrap_or_default();
+                self.fresh.clear();
+                self.chats = s.sessions.into_iter().map(|s| (s.meta.id, Chat::stored(s))).collect();
+                self.quota = s.quota;
+                self.projects = s.projects;
+                self.set_targets(s.targets);
+                self.ensure_tabs();
+                self.sidebar_dirty = true;
+            }
+            Update::Session(b) => {
+                let id = b.session;
+                if let Some(c) = self.chats.get_mut(&id) {
+                    if c.streams.values().any(|s| s.loading) {
+                        c.weight += b.weight();
+                        c.waiting.push_back(b);
+                        if c.weight > 16 << 20 || c.waiting.len() > 2048 {
+                            c.hide(&mut self.effects);
+                            c.show(&mut self.effects)
+                        }
+                    } else {
+                        c.publish(b)
+                    }
+                }
+            }
+            Update::SessionMeta(meta) => {
+                if let Some(c) = self.chats.get_mut(&meta.id) {
+                    if c.started && (c.meta.root != meta.root || c.meta.provider != meta.provider || c.meta.workspace != meta.workspace || c.meta.project != meta.project) {
+                        self.error(self.lang().t(L::Locked));
+                        return;
+                    }
+                    c.started |= meta.external_id.is_some();
+                    c.meta = meta;
+                    c.persisted = true;
+                } else {
+                    self.chats.insert(meta.id, Chat::stored(StoredSession { meta, revision: 0, blocks: 0, workers: Workers::default(), draft: Draft::default(), view: ViewState::default() }));
+                }
+                self.sidebar_dirty = true
+            }
+            Update::Index { session, stream, through, metas } => {
+                if let Some(c) = self.chats.get_mut(&session) {
+                    if let Some(s) = c.streams.get_mut(&stream).filter(|s| s.loading) {
+                        if through < c.revision {
+                            self.effects.push(Effect::LoadIndex { session, stream });
+                            return;
+                        }
+                        s.loading = false;
+                        s.through = through;
+                        if stream == Scope::Foreground {
+                            c.blocks = metas.len() as u32;
+                            c.started |= c.blocks != 0;
+                        }
+                        s.document = Document::new(metas);
+                        let held = std::mem::take(&mut c.waiting);
+                        c.weight = 0;
+                        for b in held.into_iter().rev() {
+                            self.queued_bytes += b.weight();
+                            self.queue.push_front(Update::Session(b))
+                        }
+                    }
+                }
+            }
+            Update::Blocks { session, stream, requested, blocks } => {
+                if let Some(s) = self.chats.get_mut(&session).and_then(|c| c.streams.get_mut(&stream)).filter(|s| !s.loading) {
+                    s.view.loaded(requested.clone());
+                    let ids: Vec<_> = blocks.iter().map(|b| b.id).collect();
+                    let current = s.document.supply(blocks);
+                    for id in ids {
+                        s.view.sync(Applied::Changed(id), &s.document)
+                    }
+                    if !current {
+                        if let Some(blocks) = s.document.missing(requested) {
+                            self.effects.push(Effect::LoadBlocks { session, stream, blocks })
+                        }
+                    }
+                }
+            }
+            Update::SessionHits { session, query, blocks, .. } => {
+                if self.popup.as_ref().is_some_and(|p| p.kind == Panel::Find(session) && p.editor.draft.text == query) {
+                    self.found.extend(blocks.into_iter().take(500usize.saturating_sub(self.found.len())))
+                }
+            }
+            Update::HistoryHits { query, hits, .. } => {
+                if self.popup.as_ref().is_some_and(|p| p.kind == Panel::Palette && p.editor.draft.text == query) {
+                    self.history.extend(hits.into_iter().take(200usize.saturating_sub(self.history.len())))
+                }
+            }
+            Update::Project(project) => {
+                self.projects.retain(|p| p.id != project.id);
+                self.projects.push(project);
+                self.sidebar_dirty = true;
+            }
+            Update::WorkspaceAdded { project, workspace } => {
+                if let Some(id) = self.folders.iter().position(|(p, _)| p.is_none_or(|p| p == project)).and_then(|i| self.folders.remove(i)).and_then(|(_, s)| s).filter(|id| self.chats.get(id).is_some_and(|c| !c.started)) {
+                    self.choose(id, Choice::Workspace(project, workspace))
+                }
+            }
+            Update::ProjectIcon { project, icon } => {
+                self.icons.remove(&project);
+                match icon {
+                    IconState::Ready(im) => {
+                        let key = token();
+                        self.icons.insert(project, key);
+                        self.images.push((key, im))
+                    }
+                    IconState::Missing => self.error(self.lang().t(L::IconError)),
+                    IconState::Corrupt(m) => self.error(m),
+                    IconState::None => {}
+                }
+            }
+            Update::Host { target, status } => {
+                self.hosts.insert(target, status);
+            }
+            Update::Targets(t) => self.set_targets(t),
+            Update::Setup { provider, target, setup } => {
+                self.setup.insert((provider, target), setup);
+            }
+            Update::Quota(q) => self.quota = q,
+            Update::Image { key, image } => {
+                self.image_info.retain(|i| i.key != key);
+                if self.image_info.len() >= 1024 {
+                    self.image_info.remove(0);
+                }
+                match image {
+                    Ok(im) => {
+                        self.image_info.push(doc::ImageInfo { key, width: im.original.0, height: im.original.1, error: None });
+                        self.images.push((key, im))
+                    }
+                    Err(reason) => self.image_info.push(doc::ImageInfo { key, width: 0, height: 0, error: Some(reason) }),
+                }
+            }
+            Update::Link { request, link } => {
+                if let Some(target) = self.links.remove(&request) {
+                    match link {
+                        ResolvedLink::Url(url) => self.effects.push(Effect::OpenUrl { url }),
+                        ResolvedLink::File { path, line, outside, .. } => {
+                            if outside {
+                                self.show(Panel::Link(target, path, line), Rect::default())
+                            } else {
+                                self.effects.push(Effect::OpenResource { target, path, line, action: OpenAction::Open })
+                            }
+                        }
+                        ResolvedLink::Missing { path } => self.error(format!("{} · {path}", self.lang().t(L::Missing))),
+                        ResolvedLink::Blocked { reason } => self.error(reason),
+                    }
+                }
+            }
+            Update::Attached { session, attachments } => {
+                if let Some(c) = self.chats.get_mut(&session) {
+                    if attachments.iter().any(|a| a.source.target != c.meta.root.target) {
+                        self.error(self.lang().t(L::WrongTarget));
+                        return;
+                    }
+                    c.editor.draft.attachments.extend(attachments);
+                    c.editor.changed()
+                }
+            }
+            Update::Failure { session, message } => {
+                if let Some(c) = session.and_then(|id| self.chats.get_mut(&id)) {
+                    if let Some(p) = &c.pending {
+                        if c.editor.draft.revision == p.draft_revision && c.editor.draft.text.is_empty() {
+                            c.restore_message()
+                        } else {
+                            c.recovery = true
+                        }
+                    }
+                    c.interrupt = None;
+                    if c.streams.values().any(|s| s.loading) {
+                        c.hide(&mut self.effects)
+                    }
+                }
+                self.error(message)
+            }
+            Update::Leaf { session, stream, block, leaf, revision, from, text, total } => {
+                if let Some(s) = self.chats.get_mut(&session).and_then(|c| c.streams.get_mut(&stream)) {
+                    s.leaves.push(doc::LeafPage { block, leaf, revision, from, text, total });
+                    while s.leaves.len() > 64 || s.leaves.iter().map(|p| p.text.len()).sum::<usize>() > 4 << 20 {
+                        s.leaves.remove(0);
+                    }
+                }
+            }
+            Update::Copied { .. } | Update::ShutdownComplete { .. } => {}
+        }
+    }
+    fn set_targets(&mut self, mut t: Vec<Target>) {
+        if !t.contains(&Target::Local) {
+            t.insert(0, Target::Local)
+        }
+        self.targets = t
+    }
+    pub(super) fn ensure_tabs(&mut self) {
+        if self.active().is_none() {
+            let _ = self.layout.open_tab(self.layout.focused(), 0);
+        }
+        let mut visible = HashSet::new();
+        for id in self.layout.focus_history().to_vec() {
+            if let Some(tab) = self.layout.pane(id).ok().and_then(|p| p.active) {
+                if self.session(tab).is_some_and(|s| !self.chats.contains_key(&s)) {
+                    let _ = self.layout.set_session(tab, None);
+                }
+                let session = self.session(tab).unwrap_or_else(|| self.blank(tab));
+                visible.insert(session);
+            }
+        }
+        self.fresh.retain(|tab, _| self.layout.tab(*tab).is_ok() || self.layout.closed().iter().any(|e| e.tab.id == *tab));
+        self.chats.retain(|id, c| {
+            if visible.contains(id) {
+                c.show(&mut self.effects)
+            } else if !c.streams.is_empty() {
+                c.hide(&mut self.effects)
+            }
+            c.persisted || self.fresh.values().any(|v| v == id)
+        });
+        self.rails.retain(|p, _| self.layout.pane(*p).is_ok())
+    }
+    fn blank(&mut self, tab: TabId) -> SessionId {
+        let id = SessionId::fresh();
+        let current = self.projects.iter().filter(|p| !p.archived).find_map(|p| p.workspaces.first().map(|w| (p, w)));
+        let meta = SessionMeta {
+            id,
+            project: current.map_or(ProjectId(0), |v| v.0.id),
+            workspace: current.map_or(WorkspaceId(0), |v| v.1.id),
+            root: current.map_or_else(|| TargetPath { target: Target::Local, path: "".into() }, |v| v.1.root.clone()),
+            provider: if self.settings.claude { ProviderKind::Claude } else { ProviderKind::Codex },
+            settings: ProviderSettings::default(),
+            external_id: None,
+            facts: None,
+            title: String::new(),
+            titled_by_user: false,
+            pinned: false,
+            archived: false,
+            created_ms: now_ms(),
+            active_ms: now_ms(),
+        };
+        let mut c = Chat::stored(StoredSession { meta, revision: 0, blocks: 0, workers: Workers::default(), draft: Draft::default(), view: ViewState::default() });
+        c.persisted = false;
+        self.chats.insert(id, c);
+        self.fresh.insert(tab, id);
+        id
+    }
+    pub(super) fn persist(&mut self, id: SessionId) -> bool {
+        let Some(c) = self.chats.get_mut(&id) else { return false };
+        if c.meta.root.path.is_empty() {
+            self.error(self.lang().t(L::Choose));
+            return false;
+        }
+        if c.persisted {
+            return true;
+        }
+        let Some(tab) = self.fresh.iter().find_map(|(tab, s)| (*s == id).then_some(*tab)) else { return false };
+        if self.layout.set_session(tab, Some(id)).is_err() {
+            return false;
+        }
+        self.fresh.remove(&tab);
+        c.persisted = true;
+        c.opened = true;
+        self.effects.push(Effect::OpenSession { meta: c.meta.clone(), open: Open::New { wanted: native() } });
+        self.sidebar_dirty = true;
+        self.save_layout();
+        true
+    }
+    pub(super) fn save_layout(&mut self) {
+        self.effects.retain(|e| !matches!(e, Effect::SaveLayout(_)));
+        self.effects.push(Effect::SaveLayout(self.layout.clone()))
+    }
+    pub(super) fn save_due(&mut self, now: Instant, force: bool) -> Option<Duration> {
+        let mut next = None;
+        let mut due = vec![];
+        for (&id, c) in &mut self.chats {
+            if let Some(t) = c.editor.due {
+                if force || t <= now {
+                    due.push(id);
+                    c.editor.due = None
+                } else {
+                    let d = t - now;
+                    next = Some(next.map_or(d, |n: Duration| n.min(d)))
+                }
+            }
+            if !c.streams.is_empty() {
+                c.save_view(&mut self.effects)
+            }
+        }
+        for id in due {
+            if self.persist(id) {
+                self.effects.push(Effect::SaveDraft { session: id, draft: self.chats[&id].editor.draft.clone() })
+            }
+        }
+        next
+    }
+    pub(super) fn budget(&mut self) {
+        let mut total = self.chats.values().flat_map(|c| c.streams.values()).map(|s| s.document.loaded_bytes()).sum::<usize>();
+        for s in self.chats.values_mut().flat_map(|c| c.streams.values_mut()) {
+            if total <= BODY_LIMIT {
+                break;
+            }
+            let before = s.document.loaded_bytes();
+            s.document.shed(before.saturating_sub(total - BODY_LIMIT), s.visible.clone());
+            total -= before - s.document.loaded_bytes()
+        }
+    }
+}
+fn weight(u: &Update) -> usize {
+    match u {
+        Update::Session(b) => b.weight(),
+        Update::Blocks { blocks, .. } => blocks.iter().map(|b| b.weight()).sum(),
+        Update::Image { image: Ok(i), .. } => i.rgba.len(),
+        Update::Index { metas, .. } => metas.len() * 12,
+        _ => size_of::<Update>(),
+    }
+}

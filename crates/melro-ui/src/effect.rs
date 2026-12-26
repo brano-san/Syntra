@@ -116,7 +116,7 @@ pub struct StoredSession {
 #[derive(Clone, Debug, PartialEq)]
 pub struct HistoryHit {
     pub session: SessionId,
-    pub block: BlockId,
+    pub block: Option<BlockId>,
     pub excerpt: String,
 }
 

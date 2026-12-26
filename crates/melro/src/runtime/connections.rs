@@ -22,6 +22,12 @@ pub(super) struct Process {
     idle_since: Option<Instant>,
 }
 
+impl Process {
+    fn unwritten(&self) -> HashSet<NativeId> {
+        self.normal.iter().chain(&self.urgent).filter_map(|line| line.message.clone()).collect()
+    }
+}
+
 impl Engine {
     pub(super) fn duplicate(&self, scope: &QuotaScope, session: SessionId, external: &NativeId) -> bool {
         self.sessions.iter().any(|(id, s)| {
@@ -216,7 +222,8 @@ impl Engine {
 
     pub(super) fn provider_disconnected(&mut self, id: SessionId, reason: DisconnectReason, detail: String, resumable: bool) {
         let Some(conn) = self.sessions.get(&id).and_then(Session::connection) else { return };
-        self.mark_lost(id, conn, reason, detail, resumable);
+        let unwritten = self.processes.get(&conn).map(Process::unwritten).unwrap_or_default();
+        self.mark_lost(id, conn, reason, detail, resumable, &unwritten);
         if let Some(p) = self.processes.get_mut(&conn) {
             p.members.remove(&id);
             for queue in [&mut p.normal, &mut p.urgent] {
@@ -237,11 +244,14 @@ impl Engine {
         }
     }
 
-    fn mark_lost(&mut self, id: SessionId, conn: ConnectionId, reason: DisconnectReason, detail: String, resumable: bool) {
+    fn mark_lost(&mut self, id: SessionId, conn: ConnectionId, reason: DisconnectReason, detail: String, resumable: bool, unwritten: &HashSet<NativeId>) {
         let Some(slot) = self.sessions.get_mut(&id).filter(|s| s.connection() == Some(conn)) else { return };
+        let unsent = slot.pending.take().map(|p| p.submission.message).or_else(|| slot.waiting.take().filter(|key| unwritten.contains(key)));
         slot.validating = None;
-        slot.pending = None;
         slot.waiting = None;
+        if let Some(message) = unsent {
+            slot.state.apply(SessionEvent { session: id, connection: conn, at_ms: self.ms, scope: Scope::Foreground, event: AgentEvent::CommandRejected { message: Some(message), reason: RejectReason::Refused, detail: None } });
+        }
         if let Some(external) = &slot.meta.external_id {
             slot.open = Open::Resume(external.clone());
         }
@@ -259,9 +269,10 @@ impl Engine {
 
     fn remove(&mut self, conn: ConnectionId, reason: DisconnectReason, detail: String) {
         let Some(process) = self.processes.remove(&conn) else { return };
+        let unwritten = process.unwritten();
         for id in process.members {
             let resumable = self.sessions.get(&id).is_some_and(|s| s.meta.external_id.is_some());
-            self.mark_lost(id, conn, reason, detail.clone(), resumable);
+            self.mark_lost(id, conn, reason, detail.clone(), resumable, &unwritten);
         }
         self.forget_refresh(conn, &process.scope);
     }

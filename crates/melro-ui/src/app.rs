@@ -1,0 +1,475 @@
+use crate::doc::{self, TranscriptView};
+use crate::editor::Editor;
+use crate::effect::*;
+use crate::hit::HitMap;
+use crate::model::*;
+use crate::strings::{Label as L, Lang};
+use crate::theme::{DARK, LIGHT};
+use crate::ui::{TextRole as Style, Ui};
+use melro_core::command::*;
+use melro_core::document::{Document, Applied};
+use melro_core::event::*;
+use melro_core::ids::*;
+use melro_core::layout::{Area, Axis, Destination, Divider, Layout, MinSize, Point, Side, Solved, Source, Strip, StripGeometry, TabDrag};
+use melro_core::quota::*;
+use melro_core::session::{Activity, Batch, Change, Link, SessionStatus};
+use melro_core::target::{Target, TargetPath};
+use melro_core::transcript::{BlockId, Body, Delivery, Patch};
+use melro_core::workers::{Workers, Indicator};
+use melro_gfx::a11y::{Node, Role, Tree};
+use melro_gfx::input::*;
+use melro_gfx::render::{Color, Rect};
+use melro_gfx::shell::{WindowCx, FrameInfo, FrameOutcome};
+use melro_gfx::text::{Gfx, TextBackend};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::ops::Range;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+mod state;
+mod actions;
+mod input;
+mod paint;
+mod menus;
+mod quota;
+#[cfg(test)]
+mod tests;
+
+const MIN: MinSize = MinSize { w: 260., h: 220. };
+const BODY_LIMIT: usize = 64 << 20;
+fn now_ms() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |t| t.as_millis() as i64)
+}
+fn token() -> u64 {
+    WindowId::fresh().0
+}
+fn native() -> NativeId {
+    let a = token();
+    let b = token();
+    format!("{:08x}-{:04x}-4{:03x}-8{:03x}-{:012x}", a >> 32, (a >> 16) & 65535, a & 4095, (b >> 48) & 4095, b & 0xffffffffffff).into()
+}
+fn rect(a: Area) -> Rect {
+    Rect::new(a.x, a.y, a.w, a.h)
+}
+fn area(r: Rect) -> Area {
+    Area { x: r.x, y: r.y, w: r.w, h: r.h }
+}
+fn overlap(a: Rect, b: Rect) -> Rect {
+    let (x, y) = (a.x.max(b.x), a.y.max(b.y));
+    Rect::new(x, y, (a.right().min(b.right()) - x).max(0.), (a.bottom().min(b.bottom()) - y).max(0.))
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum Region {
+    Title,
+    Sidebar,
+    Tabs,
+    Document,
+    Composer,
+    Menu,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum Field {
+    Composer(SessionId),
+    Dialog(u64),
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Setting {
+    Theme,
+    Language,
+    Enter,
+    Motion,
+    Provider(ProviderKind),
+    Size(i8),
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Selector {
+    Project,
+    Target,
+    Model,
+    Effort,
+    Permission,
+}
+#[derive(Clone, PartialEq, Debug)]
+enum Choice {
+    Workspace(ProjectId, WorkspaceId),
+    Model(ProviderKind, Option<String>),
+    Effort(Option<String>),
+    Permission(PermissionMode),
+}
+#[derive(Clone, Debug, PartialEq)]
+enum Panel {
+    Palette,
+    Find(SessionId),
+    Settings,
+    Chat(SessionId),
+    Project(ProjectId),
+    Rename(SessionId),
+    RenameProject(ProjectId),
+    Delete(SessionId),
+    DeleteProject(ProjectId),
+    Select(SessionId, Selector),
+    Workers(SessionId, Option<WorkerKind>),
+    Quota,
+    Edit(Field),
+    Confirm(SessionId, ConnectionId, WorkerKind, Vec<WorkerRun>),
+    Link(Target, String, Option<u32>),
+    Approval(SessionId, ApprovalId),
+}
+#[derive(Clone, Debug, PartialEq)]
+enum Action {
+    Window(HitArea),
+    Sidebar,
+    Back(bool),
+    New(PaneId),
+    Reopen,
+    Split(Side),
+    Tab(TabId),
+    Close(TabId),
+    ScrollTabs(PaneId, i8),
+    Focus(PaneId),
+    Divider(usize, Axis),
+    Resize,
+    Open(Panel),
+    Dismiss,
+    Disabled,
+    Archive,
+    Expand(ProjectId),
+    Reveal(SessionId, Option<BlockId>),
+    Add(Option<ProjectId>),
+    Icon(ProjectId, bool),
+    Pin(SessionId, bool),
+    ArchiveChat(SessionId, bool),
+    ArchiveProject(ProjectId, bool),
+    DeleteProject(ProjectId),
+    Delete(SessionId),
+    Save,
+    Pick(SessionId, Choice),
+    Setting(Setting),
+    Connect(Target),
+    Check(Target),
+    Refresh(ProviderKind, Target),
+    Reconnect(SessionId),
+    Reload(SessionId),
+    Recover(SessionId),
+    Field(Field),
+    Edit(Field, Key),
+    Attach(SessionId),
+    Remove(SessionId, usize),
+    Submit(SessionId, Option<(ConnectionId, NativeId)>),
+    Stop(SessionId, ConnectionId, NativeId),
+    Stream(SessionId, Option<NativeId>),
+    StopGroup(SessionId, ConnectionId, WorkerKind, Vec<WorkerRun>),
+    Doc(SessionId),
+    Latest(SessionId),
+    Answer(SessionId, ApprovalId, String),
+    Resource(Target, String, Option<u32>),
+}
+#[derive(Clone)]
+struct Item {
+    name: String,
+    action: Action,
+    detail: String,
+    value: Option<String>,
+    indent: usize,
+}
+impl Item {
+    fn new(name: impl Into<String>, action: Action) -> Self {
+        Self { name: name.into(), action, detail: String::new(), value: None, indent: 0 }
+    }
+    fn value(mut self, value: &str) -> Self {
+        self.value = Some(value.into());
+        self
+    }
+    fn help(mut self, help: impl Into<String>) -> Self {
+        self.detail = help.into();
+        self
+    }
+}
+struct Popup {
+    kind: Panel,
+    anchor: Rect,
+    field: u64,
+    editor: Editor,
+    entries: Vec<Item>,
+    selected: usize,
+    scroll: f32,
+}
+impl Popup {
+    fn editable(&self) -> bool {
+        matches!(self.kind, Panel::Palette | Panel::Find(_) | Panel::Rename(_) | Panel::RenameProject(_))
+    }
+}
+enum Request {
+    Clipboard(Field),
+    Files(SessionId),
+    Folder(Option<ProjectId>, Option<SessionId>),
+    Icon(ProjectId),
+}
+struct Drag {
+    tab: TabDrag,
+    origin: Action,
+    moving: bool,
+    dest: Option<Destination>,
+}
+enum Capture {
+    Drag(Drag),
+    Resize,
+    Divider(Divider),
+    Text(Field),
+    Doc(SessionId),
+}
+#[derive(Default)]
+struct Rail {
+    offset: f32,
+    max: f32,
+    shown: Option<TabId>,
+    tabs: Vec<Area>,
+    strip: Area,
+    body: Area,
+}
+#[derive(Default)]
+struct Surface {
+    hits: HitMap<usize>,
+    actions: Vec<(u64, Action, Region)>,
+    tree: Tree,
+    parent: u64,
+    region: Option<Region>,
+    clip: Option<Rect>,
+}
+impl Surface {
+    fn at(&self, x: f32, y: f32) -> Option<(Action, Rect, CursorIcon)> {
+        let hit = self.hits.at(x, y)?;
+        Some((self.actions.get(hit.action)?.1.clone(), hit.area, hit.cursor))
+    }
+}
+struct Stream {
+    draw: Vec<melro_gfx::render::Instance>,
+    leaves: Vec<doc::LeafPage>,
+    document: Document,
+    view: TranscriptView,
+    through: u64,
+    visible: Range<u32>,
+    bounds: Rect,
+    loading: bool,
+}
+impl Stream {
+    fn new(id: SessionId, state: ViewState, loading: bool) -> Self {
+        Self { draw: Vec::new(), leaves: vec![], view: TranscriptView::new(id, state), document: Document::default(), through: 0, visible: 0..0, bounds: Rect::default(), loading }
+    }
+}
+struct Chat {
+    meta: SessionMeta,
+    persisted: bool,
+    started: bool,
+    opened: bool,
+    revision: u64,
+    blocks: u32,
+    status: SessionStatus,
+    workers: Workers,
+    editor: Editor,
+    scope: Scope,
+    streams: HashMap<Scope, Stream>,
+    saved: ViewState,
+    waiting: VecDeque<Batch>,
+    weight: usize,
+    answered: HashSet<ApprovalId>,
+    interrupt: Option<(ConnectionId, NativeId)>,
+    pending: Option<Submission>,
+    recovery: bool,
+}
+impl Chat {
+    fn current(&self) -> Option<&Stream> {
+        self.streams.get(&self.scope)
+    }
+    fn current_mut(&mut self) -> Option<&mut Stream> {
+        self.streams.get_mut(&self.scope)
+    }
+    fn title(&self, l: Lang) -> &str {
+        if self.meta.title.trim().is_empty() {
+            l.t(L::New)
+        } else {
+            &self.meta.title
+        }
+    }
+    fn live(&self) -> Option<(ConnectionId, NativeId)> {
+        Some((self.status.connection?, self.status.turn.as_ref()?.id.clone()))
+    }
+    fn can_steer(&self) -> bool {
+        self.status.ready.as_ref().is_some_and(|r| r.capabilities.steer)
+    }
+    fn unread(&self) -> bool {
+        self.blocks > self.saved.read_until.map_or(0, |b| b.0.saturating_add(1))
+    }
+}
+pub struct App {
+    russian_system: bool,
+    dark: bool,
+    motion: bool,
+    settings: Settings,
+    layout: Layout,
+    solved: Solved,
+    space: Area,
+    scale: f32,
+    size: Rect,
+    projects: Vec<Project>,
+    chats: HashMap<SessionId, Chat>,
+    fresh: HashMap<TabId, SessionId>,
+    sidebar_rows: Vec<(ProjectId, Option<SessionId>)>,
+    sidebar_dirty: bool,
+    hosts: HashMap<Target, HostStatus>,
+    targets: Vec<Target>,
+    setup: HashMap<(ProviderKind, Target), ProviderSetup>,
+    quota: QuotaCache,
+    utc_offset_ms: i64,
+    icons: HashMap<ProjectId, u64>,
+    layout_budget: doc::LayoutBudget,
+    refresh_docs: bool,
+    doc_nodes: HashMap<u64, SessionId>,
+    image_info: Vec<doc::ImageInfo>,
+    images: Vec<(u64, DecodedImage)>,
+    links: HashMap<u64, Target>,
+    copy: Option<u64>,
+    clipboard: Option<Arc<str>>,
+    history: Vec<HistoryHit>,
+    found: Vec<BlockId>,
+    past: VecDeque<TabId>,
+    future: Vec<TabId>,
+    surface: Surface,
+    focus: Region,
+    focused: Option<Action>,
+    popup: Option<Popup>,
+    pointer: Option<(f32, f32)>,
+    capture: Option<Capture>,
+    hover: Option<Action>,
+    hover_id: Option<u64>,
+    hover_since: Instant,
+    rails: HashMap<PaneId, Rail>,
+    side_scroll: f32,
+    side_max: f32,
+    overlay: bool,
+    archive: bool,
+    drop: Option<SessionId>,
+    requests: HashMap<u64, Request>,
+    folders: VecDeque<(Option<ProjectId>, Option<SessionId>)>,
+    toast: Option<(String, Instant)>,
+    effects: Vec<Effect>,
+    queue: VecDeque<Update>,
+    queued_bytes: usize,
+    closing: bool,
+    done: bool,
+    quit: bool,
+}
+impl App {
+    pub fn new(russian_system: bool) -> Self {
+        debug_assert!(crate::strings::ALL.iter().all(|&key| !Lang(russian_system).t(key).is_empty()));
+        let mut app = Self {
+            russian_system,
+            dark: true,
+            motion: true,
+            settings: Settings::default(),
+            layout: Layout::new(),
+            solved: Solved::default(),
+            space: Area::default(),
+            scale: 1.,
+            size: Rect::default(),
+            projects: vec![],
+            chats: HashMap::new(),
+            fresh: HashMap::new(),
+            sidebar_rows: vec![],
+            sidebar_dirty: true,
+            hosts: HashMap::new(),
+            targets: vec![Target::Local],
+            setup: HashMap::new(),
+            quota: QuotaCache::default(),
+            utc_offset_ms: 0,
+            icons: HashMap::new(),
+            layout_budget: doc::LayoutBudget::default(),
+            refresh_docs: true,
+            doc_nodes: HashMap::new(),
+            image_info: vec![],
+            images: vec![],
+            links: HashMap::new(),
+            copy: None,
+            clipboard: None,
+            history: vec![],
+            found: vec![],
+            past: VecDeque::new(),
+            future: vec![],
+            surface: Surface::default(),
+            focus: Region::Composer,
+            focused: None,
+            popup: None,
+            pointer: None,
+            capture: None,
+            hover: None,
+            hover_id: None,
+            hover_since: Instant::now(),
+            rails: HashMap::new(),
+            side_scroll: 0.,
+            side_max: 0.,
+            overlay: false,
+            archive: false,
+            drop: None,
+            requests: HashMap::new(),
+            folders: VecDeque::new(),
+            toast: None,
+            effects: vec![],
+            queue: VecDeque::new(),
+            queued_bytes: 0,
+            closing: false,
+            done: false,
+            quit: false,
+        };
+        app.ensure_tabs();
+        app
+    }
+    fn lang(&self) -> Lang {
+        Lang(match self.settings.language {
+            Language::System => self.russian_system,
+            Language::Russian => true,
+            Language::English => false,
+        })
+    }
+    fn active(&self) -> Option<TabId> {
+        self.layout.pane(self.layout.focused()).ok()?.active
+    }
+    fn session(&self, tab: TabId) -> Option<SessionId> {
+        self.layout.tab(tab).ok()?.session.or_else(|| self.fresh.get(&tab).copied())
+    }
+    fn current(&self) -> Option<SessionId> {
+        self.session(self.active()?)
+    }
+    fn error(&mut self, message: impl Into<String>) {
+        self.toast = Some((message.into(), Instant::now() + Duration::from_secs(6)))
+    }
+    pub fn take_effects(&mut self) -> Vec<Effect> {
+        std::mem::take(&mut self.effects)
+    }
+    pub fn accessibility(&mut self) -> Option<Tree> {
+        Some(self.surface.tree.clone())
+    }
+    pub fn visible_sessions(&self) -> std::collections::HashSet<SessionId> {
+        self.solved.panes.iter().filter_map(|&(pane, _)| self.session(self.layout.pane(pane).ok()?.active?)).collect()
+    }
+    pub fn set_utc_offset(&mut self, offset: Duration, behind: bool) {
+        let ms = offset.as_millis() as i64;
+        self.utc_offset_ms = if behind { -ms } else { ms };
+    }
+    pub fn should_hide(&self) -> bool {
+        self.closing
+    }
+    pub fn shutdown_complete(&self) -> bool {
+        self.done
+    }
+    pub fn flush_window(&mut self, cx: &mut dyn WindowCx) {
+        if self.done && !self.quit {
+            self.quit = true;
+            cx.quit()
+        }
+        if let Some(text) = self.clipboard.take() {
+            if !cx.set_clipboard_text(&text) {
+                self.error(self.lang().t(L::Clipboard))
+            }
+        }
+    }
+}

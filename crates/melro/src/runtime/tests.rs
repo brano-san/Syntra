@@ -300,7 +300,7 @@ fn claude_binds_before_spawn_and_never_resends() {
     let next = e.sessions[&A].connection().unwrap();
     assert_ne!(conn, next);
     e.host_event(HostEvent::Spawned { connection: next, executable: "exe".into() });
-    assert_eq!(sent(&e, A), Delivery::Unconfirmed);
+    assert_eq!(sent(&e, A), Delivery::Rejected);
     assert!(log.lines().is_empty());
 }
 
@@ -562,11 +562,8 @@ fn png_jpeg_and_ico_scale_proportionally() {
 fn webp_first_frame() {
     let webp = [82, 73, 70, 70, 34, 0, 0, 0, 87, 69, 66, 80, 86, 80, 56, 32, 22, 0, 0, 0, 48, 1, 0, 157, 1, 42, 1, 0, 1, 0, 14, 192, 254, 37, 164, 0, 3, 112, 0, 0, 0, 0];
     let result = image::decode(&webp, 1);
-    if cfg!(windows) && std::env::var_os("MELRO_WEBP_DLL").is_none() && matches!(result, Err(Error::Unsupported)) {
-        assert!(image::decode(&webp[..8], 1).is_err());
-    } else {
-        assert_eq!(result.unwrap().original, (1, 1));
-    }
+    assert_eq!(result.unwrap().original, (1, 1));
+    assert!(image::decode(&webp[..8], 1).is_err());
 }
 
 #[test]
@@ -578,7 +575,7 @@ fn failed_submit_is_never_delivered() {
     e.ack(Ack { ticket, result: Err(Error::Service("disk full".into())) });
     ack(&mut e, ticket);
     assert!(log.lines().is_empty());
-    assert_eq!(sent(&e, A), Delivery::Unconfirmed);
+    assert_eq!(sent(&e, A), Delivery::Rejected);
     assert!(e.sessions[&A].failed);
 }
 

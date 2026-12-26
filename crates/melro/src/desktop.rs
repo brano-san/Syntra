@@ -102,7 +102,11 @@ impl Desktop {
 }
 
 fn opened(success: bool) -> Result<()> {
-    if success { Ok(()) } else { Err(Error::Service(phrase!("The system could not open it", "Система не смогла это открыть").into())) }
+    if success {
+        Ok(())
+    } else {
+        Err(Error::Service(phrase!("The system could not open it", "Система не смогла это открыть").into()))
+    }
 }
 
 impl WorkPort for Desktop {

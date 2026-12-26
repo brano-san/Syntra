@@ -170,7 +170,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
         match body {
             Body::User { text, attachments, delivery, .. } => {
                 let max = self.w * 0.85;
-                let width = if text.len() < 120 && attachments.is_empty() { (self.ui.measure(text, TextRole::Prose) + 2. * gap + 1.).max(self.px(124.)).min(max) } else { max };
+                let width = if text.len() < 120 && attachments.is_empty() { (self.ui.measure(text, TextRole::Prose) + 2. * gap + 1.).max(self.px(40.)).min(max) } else { max };
                 let x = self.w - width;
                 self.item(Rect::new(x, 0., width, 0.), Draw::Fill(p.input, self.px(12.)), None);
                 self.y = gap;
@@ -189,17 +189,18 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
                 }
                 self.y += gap;
                 self.scene.items[0].rect.h = self.y;
-                let (s, c) = match delivery {
-                    Delivery::Queued => (self.say("Queued", "В очереди"), p.secondary),
-                    Delivery::Sent => (self.say("Sent", "Отправлено"), p.secondary),
-                    Delivery::Accepted => (self.say("Accepted", "Принято"), p.secondary),
-                    Delivery::Rejected => (self.say("Rejected", "Отклонено"), p.red),
-                    Delivery::Unconfirmed => (self.say("Unconfirmed", "Не подтверждено"), p.amber),
+                let state = match delivery {
+                    Delivery::Queued => Some((self.say("Waiting to send", "Ожидает отправки"), p.secondary)),
+                    Delivery::Sent => Some((self.say("Sent", "Отправлено"), p.secondary)),
+                    Delivery::Accepted => None,
+                    Delivery::Rejected => Some((self.say("Not sent", "Не отправлено"), p.red)),
+                    Delivery::Unconfirmed => Some((self.say("Delivery unconfirmed", "Доставка не подтверждена"), p.amber)),
                 };
+                let Some((s, c)) = state else { return };
                 let w = self.ui.measure(s, TextRole::Caption) + 1.;
                 let h = self.px(22.);
                 self.label(Rect::new(self.w - w, self.y, w, h), s, TextRole::Caption, c);
-                if *delivery == Delivery::Unconfirmed {
+                if matches!(delivery, Delivery::Unconfirmed | Delivery::Rejected) {
                     let label = self.say("Send again", "Отправить снова");
                     let bw = self.ui.measure(label, TextRole::Caption) + self.px(16.);
                     if bw + w > self.w {

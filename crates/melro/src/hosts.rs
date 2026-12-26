@@ -149,9 +149,7 @@ impl Shared {
             Event::Line { process, bytes } => connection(process, false).map(|connection| HostEvent::Line { connection, bytes }),
             Event::LineTooLong { process } => connection(process, false).map(|connection| HostEvent::LineTooLong { connection }),
             Event::Written { process, tag } => connection(process, false).map(|connection| HostEvent::Written { connection, tag: Some(tag).filter(|tag| tag.as_str() != UNTAGGED) }),
-            Event::Exited { process, code, signal, stderr_tail, truncated, cleanup } => {
-                connection(process, true).map(|connection| HostEvent::Exited { connection, code, signal, stderr_tail: String::from_utf8_lossy(&stderr_tail).into_owned(), truncated, cleanup })
-            }
+            Event::Exited { process, code, signal, stderr_tail, truncated, cleanup } => connection(process, true).map(|connection| HostEvent::Exited { connection, code, signal, stderr_tail: String::from_utf8_lossy(&stderr_tail).into_owned(), truncated, cleanup }),
         };
         if let Some(event) = translated {
             self.emit(event);

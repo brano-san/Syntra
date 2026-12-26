@@ -108,14 +108,14 @@ fn check(file: &Path, _dirs: &[PathBuf], _cwd: &Path, _depth: u8) -> Result<Path
             let package = rel.split('/').take(if rel.starts_with('@') { 2 } else { 1 }).collect::<PathBuf>();
             let root = modules.join(&package);
             for p in [root.clone(), modules.join(format!("{}-win32-{arch}", package.display())), root.join(format!("node_modules/{}-win32-{arch}", package.display()))] {
-                candidates.extend([p.join(format!("{stem}.exe")), p.join(format!("bin/{stem}.exe")), p.join(format!("vendor/{triple}/{stem}/{stem}.exe"))]);
+                candidates.extend([p.join(format!("{stem}.exe")), p.join(format!("bin/{stem}.exe")), p.join(format!("vendor/{triple}/bin/{stem}.exe")), p.join(format!("vendor/{triple}/{stem}/{stem}.exe"))]);
             }
             if let Some(exe) = candidates.into_iter().find(|p| p.is_file()) {
                 return Ok(exe);
             }
         }
     }
-    Err(HostError::new(HostErrorKind::Unsupported, "native executable required"))
+    Err(HostError::new(HostErrorKind::Unsupported, format!("{} {}", file.display(), "does not lead to a native program")))
 }
 
 #[cfg(unix)]
