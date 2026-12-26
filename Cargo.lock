@@ -742,7 +742,6 @@ name = "melro-lab"
 version = "0.1.0"
 dependencies = [
  "melro-core",
- "melro-providers",
  "melro-store",
  "serde",
  "serde_json",

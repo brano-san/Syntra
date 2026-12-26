@@ -16,7 +16,15 @@ pub const MARKER: &str = "melro-lab.json";
 pub struct Seed {
     pub words: usize,
     pub sessions: usize,
+    #[serde(default = "one")]
+    pub large: usize,
 }
+
+fn one() -> usize {
+    1
+}
+
+const STYLES: [Style; 4] = [Style::Mixed, Style::Code, Style::Tools, Style::Prose];
 
 fn session(i: usize) -> SessionId {
     SessionId(100 + i as u64)
@@ -32,12 +40,12 @@ fn layout(count: usize) -> Result<Layout> {
     Layout::try_from(LayoutState { root: Some(Node::Split(Split { axis: Axis::Horizontal, children, weights: vec![0.25; 4] })), focused: Some(PaneId(20)), ..Default::default() }).map_err(Error::Layout)
 }
 
-fn populate(store: &Store, i: usize, words: usize) -> Result<()> {
+fn populate(store: &Store, i: usize, words: usize, style: Style) -> Result<()> {
     let session = session(i);
     let connection = ConnectionId(20_000 + i as u64);
     let mut state = SessionState::new(session, Default::default());
     state.connecting(connection);
-    let mut events = corpus(words, Style::Mixed, 42 + i as u64).enumerate().peekable();
+    let mut events = corpus(words, style, 42 + i as u64).enumerate().peekable();
     while events.peek().is_some() {
         for (n, event) in events.by_ref().take(2048) {
             if !state.apply(SessionEvent { session, connection, scope: Scope::Foreground, at_ms: START + n as i64, event }) {
@@ -96,7 +104,8 @@ impl Seed {
                     active_ms: START,
                 })?
                 .wait()?;
-            populate(&store, i, if i == 0 { self.words } else { self.words.min(1000) })?;
+            let large = i < self.large;
+            populate(&store, i, if large { self.words } else { self.words.min(1000) }, if large { STYLES[i % 4] } else { Style::Mixed })?;
         }
         store.save_layout(WindowId(1), layout(self.sessions)?)?.wait()?;
         store.save_settings(Settings { sidebar_open: false, language: Language::English, ..Default::default() })?.wait()?;

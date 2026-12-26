@@ -16,7 +16,7 @@ fn reproducible_layout_and_history() {
     let mut previous = None;
     for name in ["a", "b"] {
         let folder = path.join(name);
-        let seed = Seed { words: 3123, sessions: 24 };
+        let seed = Seed { words: 3123, sessions: 24, large: 1 };
         seed.create(&folder).unwrap();
         assert!(seed.create(&folder).is_err());
         let store = Store::open(folder.join("melro.db")).unwrap();
@@ -48,7 +48,7 @@ fn reproducible_layout_and_history() {
         }
         previous = Some(sample);
     }
-    assert!(Seed { words: 1, sessions: 3 }.create(&path.join("bad")).is_err());
+    assert!(Seed { words: 1, sessions: 3, large: 1 }.create(&path.join("bad")).is_err());
     assert!(!path.join("bad").exists());
     fs::remove_dir_all(path).unwrap();
 }

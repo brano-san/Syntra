@@ -20,9 +20,12 @@ use melro_ui::effect::{IconState, Snapshot, StoredSession, Update};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
+use std::time::{Duration, Instant};
 
 const DATA_VARIABLE: &str = "MELRO_DATA";
 const ICON_SIDE: u32 = 128;
+const HANDOVER: Duration = Duration::from_secs(12);
+const HANDOVER_STEP: Duration = Duration::from_millis(25);
 
 #[cfg(windows)]
 mod instance;
@@ -93,14 +96,26 @@ pub fn data_folder() -> Option<PathBuf> {
 }
 
 fn open_store(path: &Path) -> Result<(Store, Option<String>)> {
-    match Store::open(path) {
+    let deadline = Instant::now() + HANDOVER;
+    match attempt(path, deadline) {
         Err(melro_store::Error::Damaged(moved)) => {
             let notice = format!("{} {}", phrase!("The history was damaged and moved to", "История была повреждена и перемещена в"), moved.display());
             Ok((Store::open(path)?, Some(notice)))
         }
         #[cfg(windows)]
-        Err(melro_store::Error::Locked) if instance::activate(path) => Err(Error::Activated),
+        Err(melro_store::Error::Locked) => Err(Error::Activated),
         other => Ok((other?, None)),
+    }
+}
+
+fn attempt(path: &Path, deadline: Instant) -> melro_store::Result<Store> {
+    loop {
+        match Store::open(path) {
+            #[cfg(windows)]
+            Err(melro_store::Error::Locked) if instance::activate(path) => return Err(melro_store::Error::Locked),
+            Err(melro_store::Error::Locked) if Instant::now() < deadline => thread::sleep(HANDOVER_STEP),
+            other => return other,
+        }
     }
 }
 
