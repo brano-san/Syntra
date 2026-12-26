@@ -150,11 +150,63 @@ pub struct Settings {
     pub codex: bool,
     pub reduce_motion: bool,
     pub window_attention: bool,
+    pub appearance: Appearance,
+    pub git_stats: bool,
+    pub git_untracked: bool,
+    pub working: bool,
+    pub working_open: bool,
+    pub show_limits: bool,
+    pub reset_times: bool,
+    pub project_icons: bool,
+    pub always_close: bool,
+    pub restore_workspace: bool,
+    pub shortcuts: std::collections::BTreeMap<String, String>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { theme: ThemeChoice::System, language: Language::System, enter_sends: true, sidebar_open: true, sidebar_width: 285.0, text_scale: 1.0, claude: true, codex: true, reduce_motion: false, window_attention: true }
+        Self {
+            theme: ThemeChoice::System,
+            language: Language::System,
+            enter_sends: true,
+            sidebar_open: true,
+            sidebar_width: 276.0,
+            text_scale: 1.0,
+            claude: true,
+            codex: true,
+            reduce_motion: false,
+            window_attention: true,
+            appearance: Appearance::default(),
+            git_stats: true,
+            git_untracked: true,
+            working: true,
+            working_open: true,
+            show_limits: true,
+            reset_times: true,
+            project_icons: true,
+            always_close: false,
+            restore_workspace: true,
+            shortcuts: Default::default(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Appearance {
+    pub transparent: bool,
+    pub background: u8,
+    pub sidebar: u8,
+    pub conversation: u8,
+    pub accent: u8,
+    pub shimmer: bool,
+    pub compact: bool,
+    pub reading_font: u8,
+    pub line_height: u8,
+}
+impl Default for Appearance {
+    fn default() -> Self {
+        Self { transparent: false, background: 90, sidebar: 88, conversation: 92, accent: 0, shimmer: true, compact: false, reading_font: 0, line_height: 0 }
     }
 }
 

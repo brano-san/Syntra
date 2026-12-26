@@ -45,6 +45,33 @@ impl Drop for Temp {
 fn run<T>(ticket: Result<Ticket<T>>) -> T {
     ticket.unwrap().wait().unwrap()
 }
+#[test]
+fn old_settings_keep_preferences_and_new_controls_survive_reopening() {
+    let tmp = Temp::new();
+    drop(tmp.setup());
+    {
+        let db = rusqlite::Connection::open(tmp.path()).unwrap();
+        let data = br#"{"theme":"light","language":"russian","claude":false,"codex":true,"sidebar_open":false,"sidebar_width":317.0,"enter_sends":false,"text_scale":1.1,"window_attention":false,"reduce_motion":true}"#;
+        db.execute("INSERT OR REPLACE INTO settings VALUES(1,?)", [data.as_slice()]).unwrap();
+    }
+    let store = tmp.open();
+    let mut s = run(store.snapshot()).settings;
+    assert!(!s.claude && s.codex && !s.sidebar_open && !s.enter_sends && !s.window_attention && s.reduce_motion);
+    assert_eq!(s.sidebar_width, 317.);
+    assert_eq!(s.theme, syntra_core::records::ThemeChoice::Light);
+    assert!(s.git_stats && s.project_icons && s.shortcuts.is_empty() && !s.appearance.transparent);
+    s.appearance.transparent = true;
+    s.appearance.sidebar = 73;
+    s.appearance.reading_font = 2;
+    s.git_untracked = false;
+    s.shortcuts.insert("new".into(), "Ctrl+N".into());
+    run(store.save_settings(s.clone()));
+    drop(store);
+    let restored = run(tmp.open().snapshot());
+    assert_eq!(restored.settings, s);
+    assert_eq!(restored.sessions.len(), 1);
+}
+
 fn root() -> TargetPath {
     TargetPath { target: Target::Local, path: "dir".into() }
 }
