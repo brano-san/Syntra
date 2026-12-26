@@ -10,24 +10,24 @@ confirmed. The MIT license for the code does not grant rights to the artwork.
 
 ## Flit
 
-The Melro renderer incorporates code extracted from [Flit at commit 5640e533](https://github.com/brano-san/Flit/tree/5640e533), distributed under the MIT license. Both columns use paths relative to the repository root.
+The Syntra renderer incorporates code extracted from [Flit at commit 5640e533](https://github.com/brano-san/Flit/tree/5640e533), distributed under the MIT license. Both columns use paths relative to the repository root.
 
-| Melro target | Flit sources |
+| Syntra target | Flit sources |
 | --- | --- |
-| `crates/melro-gfx/src/render.rs` | `crates/flit-core/src/render.rs` |
-| `crates/melro-gfx/src/atlas.rs` | `crates/flit-core/src/atlas.rs` |
-| `crates/melro-gfx/src/text.rs` | `crates/flit-core/src/text.rs` |
-| `crates/melro-windows/build.rs` | `crates/flit-platform-windows/build.rs` |
-| `crates/melro-windows/shaders/ui.hlsl` | `crates/flit-platform-windows/shaders/ui.hlsl` |
-| `crates/melro-windows/src/d3d.rs` | `crates/flit-platform-windows/src/d3d.rs` |
-| `crates/melro-windows/src/dwrite.rs` | `crates/flit-platform-windows/src/dwrite.rs` |
-| `crates/melro-windows/src/threading.rs` | `crates/flit-platform-windows/src/threading.rs` |
-| `crates/melro-windows/src/window.rs` | `crates/flit-platform-windows/src/window.rs`, `crates/flit-platform-windows/src/window/messages.rs` |
-| `crates/melro-windows/src/window/messages.rs` | `crates/flit-platform-windows/src/window/messages.rs`, `crates/flit-platform-windows/src/window.rs` |
-| `crates/melro-windows/src/context.rs` | `crates/flit-platform-windows/src/window.rs` |
-| `crates/melro-windows/src/clipboard.rs` | `crates/flit-platform-windows/src/clipboard.rs` |
-| `crates/melro-windows/src/dragdrop.rs` | `crates/flit-platform-windows/src/dragdrop.rs` |
-| `crates/melro-windows/src/uia.rs` | `crates/flit-platform-windows/src/uia.rs` |
+| `crates/syntra-gfx/src/render.rs` | `crates/flit-core/src/render.rs` |
+| `crates/syntra-gfx/src/atlas.rs` | `crates/flit-core/src/atlas.rs` |
+| `crates/syntra-gfx/src/text.rs` | `crates/flit-core/src/text.rs` |
+| `crates/syntra-windows/build.rs` | `crates/flit-platform-windows/build.rs` |
+| `crates/syntra-windows/shaders/ui.hlsl` | `crates/flit-platform-windows/shaders/ui.hlsl` |
+| `crates/syntra-windows/src/d3d.rs` | `crates/flit-platform-windows/src/d3d.rs` |
+| `crates/syntra-windows/src/dwrite.rs` | `crates/flit-platform-windows/src/dwrite.rs` |
+| `crates/syntra-windows/src/threading.rs` | `crates/flit-platform-windows/src/threading.rs` |
+| `crates/syntra-windows/src/window.rs` | `crates/flit-platform-windows/src/window.rs`, `crates/flit-platform-windows/src/window/messages.rs` |
+| `crates/syntra-windows/src/window/messages.rs` | `crates/flit-platform-windows/src/window/messages.rs`, `crates/flit-platform-windows/src/window.rs` |
+| `crates/syntra-windows/src/context.rs` | `crates/flit-platform-windows/src/window.rs` |
+| `crates/syntra-windows/src/clipboard.rs` | `crates/flit-platform-windows/src/clipboard.rs` |
+| `crates/syntra-windows/src/dragdrop.rs` | `crates/flit-platform-windows/src/dragdrop.rs` |
+| `crates/syntra-windows/src/uia.rs` | `crates/flit-platform-windows/src/uia.rs` |
 
 ```
 MIT License
@@ -55,7 +55,7 @@ SOFTWARE.
 
 ## Icons
 
-`crates/melro-linux/assets/MelroIcons.ttf` is described in [its license file](crates/melro-linux/assets/LICENSE-MelroIcons.txt).
+`crates/syntra-linux/assets/SyntraIcons.ttf` is described in [its license file](crates/syntra-linux/assets/LICENSE-SyntraIcons.txt).
 
 ## Crates
 

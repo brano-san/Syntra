@@ -1,0 +1,243 @@
+mod claude;
+mod codex;
+mod wire;
+
+use std::{
+    io::{self, BufRead, Read, Write},
+    time::{Instant, Duration, SystemTime, UNIX_EPOCH},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
+    process::{Child, Command, Stdio},
+};
+use serde_json::{json, Value};
+use wire::send;
+
+pub enum Provider {
+    Claude,
+    Codex,
+}
+
+pub fn executable(provider: Provider) -> io::Result<()> {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    run(provider, &args.iter().map(String::as_str).collect::<Vec<_>>())
+}
+
+pub fn run(provider: Provider, args: &[&str]) -> io::Result<()> {
+    if args.contains(&"--version") {
+        return writeln!(
+            io::stdout().lock(),
+            "{}",
+            match provider {
+                Provider::Claude => "2.1.347 (Claude Code)",
+                Provider::Codex => "codex-cli 0.177.4",
+            }
+        );
+    }
+    if args == ["--lab-sleeper"] {
+        std::thread::park_timeout(Duration::from_secs(300));
+        return Ok(());
+    }
+    let mut driver: Box<dyn Driver> = match provider {
+        Provider::Claude => Box::new(claude::Claude::new(args)?),
+        Provider::Codex => Box::new(codex::Codex::new()?),
+    };
+    let (writer, reader) = mpsc::sync_channel(0);
+    let (resume, permit) = mpsc::sync_channel(0);
+    std::thread::Builder::new().name("lab-input".into()).spawn(move || {
+        let mut input = io::stdin().lock();
+        loop {
+            let mut line = String::new();
+            let result = match input.by_ref().take(32 * 1024 * 1024 + 1).read_line(&mut line) {
+                Ok(0) => break,
+                Ok(n) if n > 32 * 1024 * 1024 => Err(io::Error::new(io::ErrorKind::InvalidData, "oversize input")),
+                Ok(_) => serde_json::from_str::<Value>(&line).map_err(io::Error::from),
+                Err(e) => Err(e),
+            };
+            if writer.send(result).is_err() || permit.recv().is_err() {
+                break;
+            }
+        }
+    })?;
+    loop {
+        let input = if let Some(at) = driver.tick()? {
+            match reader.recv_timeout(at.saturating_duration_since(Instant::now())) {
+                Ok(line) => line,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) if at <= Instant::now() => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        } else {
+            let Ok(line) = reader.recv() else { break };
+            line
+        };
+        driver.input(input?)?;
+        if resume.send(()).is_err() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+trait Driver {
+    fn input(&mut self, v: Value) -> io::Result<()>;
+    fn tick(&mut self) -> io::Result<Option<Instant>>;
+}
+
+fn content(v: &Value) -> &str {
+    v.as_str().or_else(|| v.as_array()?.iter().find_map(|p| p["text"].as_str())).unwrap_or_default()
+}
+
+fn script(v: &Value) -> (&str, &str) {
+    let s = content(v).trim_start();
+    s.split_once(char::is_whitespace).map_or((s, ""), |(op, arg)| (op, arg.trim_start()))
+}
+
+fn millis() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
+}
+
+fn id() -> String {
+    static SERIAL: AtomicU64 = AtomicU64::new(0);
+    let num = SERIAL.fetch_add(1, Ordering::Relaxed);
+    let now = millis();
+    format!("{:08x}-{:04x}-7000-8000-{:04x}{:08x}", now >> 16, now & 65535, std::process::id() & 65535, num)
+}
+
+fn count(arg: &str) -> usize {
+    arg.trim().parse::<usize>().unwrap_or(1).min(10000)
+}
+
+fn quota(arg: &str) -> [u32; 2] {
+    let mut parts = arg.split_whitespace();
+    std::array::from_fn(|_| parts.next().and_then(|v| v.trim_end_matches('%').parse::<u32>().ok()).unwrap_or_default().min(100))
+}
+
+fn chunks(text: &str) -> impl Iterator<Item = &str> {
+    let mut rest = text;
+    std::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        let (piece, tail) = rest.split_at(rest.floor_char_boundary(20.min(rest.len())));
+        rest = tail;
+        Some(piece)
+    })
+}
+
+#[derive(Clone, Copy)]
+enum Step {
+    Tool,
+    Flood,
+}
+
+type Burst = std::iter::RepeatN<Step>;
+fn burst(op: &str, arg: &str) -> Burst {
+    if op == "flood" {
+        std::iter::repeat_n(Step::Flood, count(arg) * 16)
+    } else {
+        std::iter::repeat_n(Step::Tool, count(arg))
+    }
+}
+
+static FLOOD: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| "x".repeat(65536));
+
+struct Slow {
+    next: Instant,
+    end: Instant,
+    text: String,
+    interval: Option<Duration>,
+    replay: Option<(usize, usize)>,
+}
+impl Slow {
+    fn new(arg: &str) -> Self {
+        let now = Instant::now();
+        let seconds = arg.trim().parse::<f64>().ok().filter(|s| s.is_finite()).unwrap_or(5.).clamp(0., 86400.);
+        Self { next: now, end: now + Duration::from_secs_f64(seconds), text: String::new(), interval: None, replay: None }
+    }
+    fn paced(op: &str, arg: &str) -> Self {
+        if op == "slow" {
+            return Self::new(arg);
+        }
+        let now = Instant::now();
+        if op == "replay" {
+            let mut args = arg.split_whitespace().filter_map(|s| s.parse::<u64>().ok());
+            if let (Some(rate @ (500 | 5000)), Some(lane @ 0..24), Some(epoch)) = (args.next(), args.next(), args.next()) {
+                let origin = now + Duration::from_millis(epoch.saturating_sub(millis()).min(30000));
+                let step = Duration::from_micros(1_000_000 / rate);
+                let next = origin + step * lane as u32;
+                let end = origin + Duration::from_secs(if rate == 500 { 20 } else { 3 });
+                return Self { next, end, interval: Some(step * 24), text: String::new(), replay: Some((lane as usize, 0)) };
+            }
+        }
+        let interval = Duration::from_micros(if op == "burst" { 800 } else { 2000 });
+        Self { next: now, end: now + Duration::from_secs(3), text: String::new(), interval: Some(interval), replay: None }
+    }
+    fn finished(&self, now: Instant) -> bool {
+        self.end <= now && (self.interval.is_none() || self.next >= self.end)
+    }
+    fn advance(&mut self) -> std::borrow::Cow<'static, str> {
+        if let Some(interval) = self.interval {
+            self.next += interval;
+            if let Some((lane, n)) = &mut self.replay {
+                let piece = format!("{}c{lane:02}w{n:04}", if *n == 0 { "" } else { " " });
+                *n += 1;
+                self.text.push_str(&piece);
+                return piece.into();
+            }
+            let chunk = if self.text.is_empty() {
+                "start"
+            } else if self.next >= self.end {
+                " done"
+            } else {
+                " word"
+            };
+            self.text.push_str(chunk);
+            return chunk.into();
+        }
+        self.next = (Instant::now() + Duration::from_millis(200)).min(self.end);
+        let chunk = "streaming… ";
+        self.text.push_str(chunk);
+        chunk.into()
+    }
+}
+
+struct Sleeper(Child);
+impl Drop for Sleeper {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn child(slot: &mut Option<Sleeper>) -> io::Result<String> {
+    let exe = std::env::current_exe()?;
+    let mut command = Command::new(&exe);
+    if exe.file_stem().is_some_and(|s| s == "syntra-lab") {
+        command.arg("fake-claude");
+    }
+    let child = command.arg("--lab-sleeper").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
+    let text = format!("child pid {}", child.id());
+    *slot = Some(Sleeper(child));
+    Ok(text)
+}
+
+fn ignore() -> ! {
+    loop {
+        std::thread::park();
+    }
+}
+
+const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+const DIFF: &str = "@@ -1,2 +1,2 @@\n alpha\n-beta\n+gamma\n";
+const PLAN: &str = "1. Read sample.txt\n2. Replace beta with gamma\n3. Run tests";
+const MIXED: &str = "## Проверка\n\n| Stage | Result |\n|---|---|\n| Build | OK |\n\n```rust\nlet value = 42;\n```";
+const COMMAND: &str = "git --version";
+const OUTPUT: &str = "git version 2.50.0\n";
+const QUESTION: &str = "Which language?";
+const WORK_TIME: Duration = Duration::from_secs(3);
+
+fn options() -> Value {
+    json!([{"label":"English","description":"Use English"},{"label":"Русский","description":"Ответить по-русски"}])
+}

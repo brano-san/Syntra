@@ -1,0 +1,38 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod stage;
+
+use syntra_gfx::a11y::Role;
+use syntra_gfx::input::{Key, Mods};
+use stage::{Stage, has};
+
+fn say(stage: &mut Stage, text: &str) {
+    stage.click(Role::Edit, "");
+    stage.text(text);
+    stage.key(Key::Enter, Mods::default());
+}
+
+#[test]
+#[ignore = "talks to the signed-in Claude Code and Codex of this machine"]
+fn both_real_providers_answer() {
+    let folder = std::env::temp_dir().join(format!("syntra-live-{}", std::process::id()));
+    std::fs::create_dir_all(folder.join("Orchard")).unwrap();
+    // SAFETY: The single test starts here, before the app spawns its threads.
+    unsafe { std::env::set_var("SYNTRA_DATA", folder.join("data")) };
+    let mut stage = Stage::open(false, 1280, 800, 1.0);
+    stage.settle();
+    stage.click(Role::Button, "Add project");
+    stage.pick(vec![folder.join("Orchard")]);
+    stage.wait_text("Orchard");
+    for provider in ["Claude", "Codex"] {
+        if provider == "Codex" {
+            stage.click(Role::Button, "New chat");
+            stage.select(0, "Codex");
+        }
+        say(&mut stage, "Reply with exactly one word: pong");
+        stage.wait(provider, |tree| !has(tree, Role::Button, "Stop") && tree.nodes.iter().any(|node| node.role == Role::Text && node.name.trim().eq_ignore_ascii_case("pong")));
+        stage.settle();
+        stage.shot(&format!("live-{provider}"));
+    }
+    stage.close();
+    let _ = std::fs::remove_dir_all(folder);
+}

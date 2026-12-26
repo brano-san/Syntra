@@ -1,6 +1,6 @@
-# Melro — правила для разработчиков и агентов
+# Syntra — правила для разработчиков и агентов
 
-Melro — нативное настольное приложение на Rust для нескольких живых чатов Claude Code и Codex в одном окне. Начните с [docs/PROJECT.md](docs/PROJECT.md), затем [docs/architecture/architecture.md](docs/architecture/architecture.md) и [docs/STATUS.md](docs/STATUS.md).
+Syntra — нативное настольное приложение на Rust для нескольких живых чатов Claude Code и Codex в одном окне. Начните с [docs/PROJECT.md](docs/PROJECT.md), затем [docs/architecture/architecture.md](docs/architecture/architecture.md) и [docs/STATUS.md](docs/STATUS.md).
 
 ## Проверка изменений
 
@@ -22,7 +22,7 @@ cargo test --workspace
 
 ## Границы, которые нельзя нарушать
 
-- Состояние сессии меняет только `melro_core::session::SessionState` в потоке runtime. UI и хранилище применяют `Change`.
+- Состояние сессии меняет только `syntra_core::session::SessionState` в потоке runtime. UI и хранилище применяют `Change`.
 - UI-поток не читает файлы, не ждёт процессы и не обращается к SQLite.
 - Команда живому провайдеру всегда несёт `ConnectionId`, а прерывание — ещё и ход. Устаревшее отклоняется, не подменяется.
 - Ни одна команда и ни одно сообщение не повторяются автоматически.

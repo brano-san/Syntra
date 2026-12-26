@@ -1,0 +1,573 @@
+#![allow(clippy::unwrap_used, clippy::panic)]
+use syntra_host::{HostEvent, HostHandle, client, proto::*, frame};
+use crossbeam_channel::{bounded, Receiver};
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::time::{Duration};
+use std::fs;
+
+const WAIT: Duration = Duration::from_secs(10);
+
+fn child_path() -> PathBuf {
+    let helper = PathBuf::from(env!("CARGO_BIN_EXE_syntra-hostd"));
+    helper.parent().unwrap().join("examples").join(format!("child{}", std::env::consts::EXE_SUFFIX))
+}
+
+fn launch(args: &[&str]) -> Launch {
+    Launch { program: Program::Path(child_path().to_string_lossy().into()), args: args.iter().map(|s| s.to_string()).collect(), cwd: std::env::current_dir().unwrap().to_string_lossy().into(), env: Vec::new() }
+}
+
+fn start(pipes: bool) -> (HostHandle, Receiver<HostEvent>) {
+    let (tx, rx) = bounded(256);
+    let sink: client::Sink = Box::new(move |event| {
+        let _ = tx.send(event);
+    });
+    #[cfg(windows)]
+    let local = !pipes;
+    #[cfg(unix)]
+    let local = {
+        let _ = pipes;
+        false
+    };
+    let host = if local { syntra_host::local::start(sink) } else { client::spawned(env!("CARGO_BIN_EXE_syntra-hostd"), sink) }.unwrap();
+    assert!(matches!(next(&rx), HostEvent::Ready(_)));
+    (host, rx)
+}
+
+fn next(rx: &Receiver<HostEvent>) -> HostEvent {
+    match rx.recv_timeout(WAIT).unwrap() {
+        HostEvent::SpawnFailed { error, .. } | HostEvent::Lost { reason: error } | HostEvent::Refused(error) => panic!("{error:?}"),
+        e => e,
+    }
+}
+
+fn spawned(host: &HostHandle, rx: &Receiver<HostEvent>, launch: Launch) -> ProcessId {
+    let id = host.spawn(launch);
+    assert!(matches!(next(rx),HostEvent::Spawned{process,..} if process==id));
+    id
+}
+
+fn shutdown(host: &HostHandle, rx: &Receiver<HostEvent>) {
+    assert!(host.shutdown(Duration::from_millis(100)));
+    assert!(matches!(next(rx), HostEvent::Drained { cleanup: Cleanup::Complete }));
+}
+
+#[test]
+fn stdin_confirmation_priority_eof_exit_and_stderr() {
+    let (host, rx) = start(false);
+    let id = spawned(&host, &rx, launch(&["echo"]));
+    let bytes = vec![b'z'; (2 << 20) + 3];
+    assert!(host.ready_for(id));
+    assert!(host.write_line(id, bytes.clone(), false, Some("tag".into())));
+    assert!(!host.ready_for(id));
+    assert!(!host.write_line(id, vec![0], false, None));
+    assert!(host.write_line(id, b"urgent".to_vec(), true, None));
+    assert!(host.send(ToHost::CloseStdin { process: id }));
+    let mut written = false;
+    let mut lines = Vec::new();
+    loop {
+        match next(&rx) {
+            HostEvent::Written { process, tag } => {
+                assert_eq!(process, id);
+                assert_eq!(tag.as_str(), "tag");
+                assert!(!written);
+                written = true;
+            }
+            HostEvent::Line { bytes, .. } => lines.push(bytes),
+            HostEvent::Exited { code, signal, truncated, stderr_tail, cleanup, .. } => {
+                assert_eq!(code, Some(37));
+                assert_eq!(signal, None);
+                assert!(!truncated);
+                assert_eq!(cleanup, Cleanup::Complete);
+                assert_eq!(stderr_tail.len(), STDERR_WINDOW as usize);
+                assert!(stderr_tail.ends_with(b"tail"));
+                break;
+            }
+            _ => panic!("unexpected event"),
+        }
+    }
+    assert!(written);
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[2], b"last");
+    assert!(lines[..2].contains(&bytes) && lines[..2].contains(&b"urgent".to_vec()));
+    shutdown(&host, &rx);
+}
+
+#[test]
+fn stalled_consumer_does_not_block_control_or_other_cli() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_syntra-hostd")).arg("serve").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut writer = child.stdin.take().unwrap();
+    let mut reader = child.stdout.take().unwrap();
+    frame::handshake_client(&mut reader, &mut writer).unwrap();
+    let (tx, rx) = bounded(512);
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        while let Ok(msg) = frame::read_frame::<FromHost>(&mut reader, &mut buf) {
+            if tx.send(msg).is_err() {
+                break;
+            }
+        }
+    });
+    let recv = || rx.recv_timeout(WAIT).unwrap();
+    let mut send = |msg| frame::write_frame(&mut writer, &msg, &mut Vec::new()).unwrap();
+    assert!(matches!(recv(), FromHost::Welcome { .. }));
+    let a = ProcessId(1);
+    let b = ProcessId(2);
+    send(ToHost::Spawn { process: a, launch: launch(&["flood"]) });
+    let mut total = 0;
+    while total < STDOUT_WINDOW {
+        match recv() {
+            FromHost::Output { process, bytes, .. } => {
+                assert_eq!(process, a);
+                total += bytes.0.len() as u32;
+            }
+            FromHost::Spawned { .. } => {}
+            msg => panic!("{msg:?}"),
+        }
+    }
+    assert_eq!(total, STDOUT_WINDOW);
+    for _ in 0..4 {
+        send(ToHost::Stdin { process: a, bytes: Payload(vec![0; MAX_CHUNK]) });
+    }
+    send(ToHost::Spawn { process: b, launch: launch(&["arg", "привет"]) });
+    send(ToHost::Ping { nonce: 72 });
+    let (mut output, mut pong, mut exited) = (Vec::new(), false, false);
+    while !pong || !exited {
+        match recv() {
+            FromHost::Pong { nonce: 72 } => pong = true,
+            FromHost::Output { process, bytes, .. } => {
+                assert_eq!(process, b);
+                output.extend(bytes.0);
+            }
+            FromHost::Exited { process, code: Some(0), .. } => {
+                assert_eq!(process, b);
+                exited = true;
+            }
+            FromHost::Spawned { .. } | FromHost::StdinClosed { .. } | FromHost::StdinCredit { .. } => {}
+            msg => panic!("{msg:?}"),
+        }
+    }
+    assert_eq!(output, "привет\n".as_bytes());
+    send(ToHost::Kill { process: a, grace_ms: 5 });
+    loop {
+        match recv() {
+            FromHost::Exited { process, truncated, cleanup, .. } => {
+                assert_eq!(process, a);
+                assert!(truncated);
+                assert_eq!(cleanup, Cleanup::Complete);
+                break;
+            }
+            FromHost::StdinClosed { .. } | FromHost::StdinCredit { .. } => {}
+            msg => panic!("{msg:?}"),
+        }
+    }
+    send(ToHost::Goodbye { grace_ms: 0 });
+    assert_eq!(recv(), FromHost::Drained { cleanup: Cleanup::Complete });
+    assert!(child.wait().unwrap().success());
+}
+
+fn watched_tree() -> (Launch, impl FnOnce() -> TcpStream) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let (tx, accepted) = bounded(1);
+    std::thread::spawn(move || {
+        let _ = tx.send(listener.accept());
+    });
+    (launch(&["tree", &address.to_string()]), move || {
+        let (mut conn, _) = accepted.recv_timeout(WAIT).unwrap().unwrap();
+        conn.set_read_timeout(Some(WAIT)).unwrap();
+        let mut ready = [0];
+        conn.read_exact(&mut ready).unwrap();
+        assert_eq!(&ready, b"R");
+        conn
+    })
+}
+
+fn tree(host: &HostHandle, rx: &Receiver<HostEvent>) -> (ProcessId, TcpStream) {
+    let (launch, accept) = watched_tree();
+    (spawned(host, rx, launch), accept())
+}
+
+fn disconnected(mut conn: TcpStream) {
+    match conn.read(&mut [0]) {
+        Ok(0) => {}
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted) => {}
+        other => panic!("grandchild still alive {other:?}"),
+    }
+}
+
+#[test]
+fn isolated_grandchildren_and_drop() {
+    let (host, rx) = start(false);
+    let (a, first) = tree(&host, &rx);
+    let (_, mut second) = tree(&host, &rx);
+    assert!(host.send(ToHost::Kill { process: a, grace_ms: 10 }));
+    assert!(matches!(next(&rx),HostEvent::Exited{process,cleanup:Cleanup::Complete,..} if process==a));
+    disconnected(first);
+    second.write_all(b"X").unwrap();
+    let mut alive = [0];
+    second.read_exact(&mut alive).unwrap();
+    assert_eq!(&alive, b"X");
+    drop(host);
+    disconnected(second);
+}
+
+#[test]
+fn helper_eof_and_goodbye_clean_tree() {
+    for graceful in [true, false] {
+        let (host, rx) = start(true);
+        let (_, conn) = tree(&host, &rx);
+        if graceful {
+            host.shutdown(Duration::from_millis(10));
+            assert!(matches!(next(&rx), HostEvent::Exited { cleanup: Cleanup::Complete, .. }));
+            assert!(matches!(next(&rx), HostEvent::Drained { cleanup: Cleanup::Complete }));
+        }
+        drop(host);
+        disconnected(conn);
+    }
+}
+
+fn reply(rx: &Receiver<HostEvent>, id: RequestId) -> Result<Reply, HostError> {
+    match next(rx) {
+        HostEvent::Reply { id: got, result } => {
+            assert_eq!(got, id);
+            result
+        }
+        _ => panic!("expected reply"),
+    }
+}
+
+struct Temp(PathBuf);
+impl Temp {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("syntra {} Юникод {name}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn atomic_files_cancellation_and_unicode() {
+    let temp = Temp::new("files");
+    let base = temp.0.to_string_lossy().into_owned();
+    let path = temp.0.join("проект файл.txt").to_string_lossy().into_owned();
+    let (host, rx) = start(true);
+    let mut data = vec![42; MAX_CHUNK * 4 + 10];
+    data.extend_from_slice(b"tail");
+    let size = data.len() as u64;
+    assert_eq!(reply(&rx, host.upload(&path, data, true)), Ok(Reply::Written { path: path.clone() }));
+    assert_eq!(reply(&rx, host.upload(&path, vec![], true)).unwrap_err().kind, HostErrorKind::AlreadyExists);
+    let id = host.request(Request::Write { path: path.clone(), size, create_new: false });
+    assert!(host.send(ToHost::Upload { id, offset: 0, bytes: Payload(vec![1; 10]) }));
+    assert!(host.send(ToHost::Cancel { id }));
+    assert_eq!(reply(&rx, id).unwrap_err().kind, HostErrorKind::Cancelled);
+    let read = host.request(Request::Read { path: path.clone(), offset: size - 4, limit: 10 });
+    assert_eq!(reply(&rx, read), Ok(Reply::Bytes { bytes: Payload(b"tail".to_vec()), total: size }));
+    let stat = host.request(Request::Stat { path: "проект файл.txt".into(), base: Some(base.clone()) });
+    assert!(matches!(reply(&rx,stat),Ok(Reply::Stat(info)) if info.size==size));
+    for skip in [".git", "node_modules", "target"] {
+        fs::create_dir(temp.0.join(skip)).unwrap();
+        fs::write(temp.0.join(skip).join("файл"), b"").unwrap();
+    }
+    let search = host.request(Request::Search { root: base.clone(), query: "ФАЙЛ".into(), limit: 10 });
+    assert!(matches!(reply(&rx,search),Ok(Reply::Entries{entries,truncated:false}) if entries.len()==1));
+    let list = host.request(Request::List { path: base, after: None, limit: 1 });
+    assert!(matches!(reply(&rx,list),Ok(Reply::Entries{entries,truncated:true}) if entries.len()==1));
+    assert_eq!(fs::read_dir(&temp.0).unwrap().count(), 4);
+    shutdown(&host, &rx);
+}
+
+#[test]
+fn resolve_and_spawn_agree_without_shell_quoting() {
+    let temp = Temp::new("resolve");
+    let executable = temp.0.join(format!("про грамма{}", std::env::consts::EXE_SUFFIX));
+    fs::copy(child_path(), &executable).unwrap();
+    let (host, rx) = start(true);
+    let argument = "слово & | $HOME \" 你好";
+    let mut plan = launch(&["arg", argument]);
+    plan.cwd = temp.0.to_string_lossy().into();
+    plan.program = Program::Named("про грамма".into());
+    plan.env.push(("PATH".into(), Some(".".into())));
+    let result = reply(&rx, host.request(Request::Resolve { launch: plan.clone() })).unwrap();
+    let Reply::Resolved { executable, .. } = result else { panic!("wrong reply") };
+    let id = host.spawn(plan);
+    assert!(matches!(next(&rx),HostEvent::Spawned{process,executable:path,..} if process==id && path==executable));
+    assert!(matches!(next(&rx),HostEvent::Line{bytes,..} if bytes==argument.as_bytes()));
+    assert!(matches!(next(&rx), HostEvent::Exited { code: Some(0), truncated: false, .. }));
+    shutdown(&host, &rx);
+}
+
+#[test]
+fn probe_and_version() {
+    for arg in ["probe", "--version"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_syntra-hostd")).arg(arg).output().unwrap();
+        assert!(out.status.success());
+        assert!(out.stderr.is_empty());
+        if arg == "probe" {
+            let facts: syntra_core::target::TargetFacts = serde_json::from_slice(&out.stdout).unwrap();
+            assert!(facts.registration.is_none());
+            assert_eq!(facts.os, std::env::consts::OS);
+        } else {
+            assert!(String::from_utf8_lossy(&out.stdout).contains(env!("CARGO_PKG_VERSION")))
+        }
+    }
+}
+
+#[test]
+fn oversized_line_terminates_only_its_process() {
+    let (host, rx) = start(false);
+    let id = spawned(&host, &rx, launch(&["flood"]));
+    assert!(matches!(next(&rx),HostEvent::LineTooLong{process} if process==id));
+    assert!(matches!(next(&rx),HostEvent::Exited{process,cleanup:Cleanup::Complete,..} if process==id));
+    spawned(&host, &rx, launch(&["arg", "still alive"]));
+    assert!(matches!(next(&rx),HostEvent::Line{bytes,..} if bytes==b"still alive"));
+    assert!(matches!(next(&rx), HostEvent::Exited { code: Some(0), .. }));
+    shutdown(&host, &rx);
+}
+
+#[cfg(windows)]
+#[test]
+fn npm_shim_selects_native_binary() {
+    let temp = Temp::new("npm");
+    let arch = if cfg!(target_arch = "aarch64") { "arm64" } else { "x64" };
+    let triple = if arch == "arm64" { "aarch64-pc-windows-msvc" } else { "x86_64-pc-windows-msvc" };
+    let bin = temp.0.join(format!("node_modules/@openai/codex/node_modules/@openai/codex-win32-{arch}/vendor/{triple}/codex"));
+    fs::create_dir_all(&bin).unwrap();
+    fs::copy(child_path(), bin.join("codex.exe")).unwrap();
+    fs::write(temp.0.join("codex.cmd"), r#"@"%dp0%\node.exe" "%dp0%\node_modules\@openai\codex\bin\codex.js" %*"#).unwrap();
+    let (host, rx) = start(false);
+    let mut launch = launch(&["arg", "a & b"]);
+    launch.program = Program::Named("codex".into());
+    launch.env.push(("Path".into(), Some(temp.0.to_string_lossy().into())));
+    let id = host.spawn(launch);
+    assert!(matches!(next(&rx),HostEvent::Spawned{process,executable,..} if process==id && std::path::Path::new(&executable)==bin.join("codex.exe")));
+    assert!(matches!(next(&rx),HostEvent::Line{bytes,..} if bytes==b"a & b"));
+    assert!(matches!(next(&rx), HostEvent::Exited { code: Some(0), .. }));
+    shutdown(&host, &rx);
+}
+
+#[cfg(unix)]
+#[test]
+fn linux_npm_launch_and_diagnostics_take_precedence_over_windows_shims() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let temp = Temp::new("npm-linux");
+    let windows = temp.0.join("windows");
+    let bin = temp.0.join("bin");
+    let script = temp.0.join("lib/node_modules/@openai/codex/bin/codex.js");
+    fs::create_dir(&windows).unwrap();
+    fs::create_dir(&bin).unwrap();
+    fs::create_dir_all(script.parent().unwrap()).unwrap();
+    fs::write(windows.join("codex.cmd"), b"windows").unwrap();
+    let (host, rx) = start(true);
+    let mut plan = launch(&[]);
+    plan.program = Program::Named("codex".into());
+    plan.env.push(("PATH".into(), Some(std::env::join_paths([&windows, &bin]).unwrap().into_string().unwrap())));
+    let resolve = || reply(&rx, host.request(Request::Resolve { launch: plan.clone() }));
+    assert_eq!(resolve().unwrap_err().kind, HostErrorKind::ForeignExecutable);
+
+    fs::write(&script, b"#!/usr/bin/env node\n").unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    symlink(&script, bin.join("codex")).unwrap();
+    let missing = resolve().unwrap_err();
+    assert_eq!(missing.kind, HostErrorKind::NotFound);
+    assert!(missing.message.contains("node"));
+    fs::write(windows.join("codex"), b"MZ").unwrap();
+    assert_eq!(resolve().unwrap_err().kind, HostErrorKind::NotFound);
+    fs::write(windows.join("node.exe"), b"MZ").unwrap();
+    assert_eq!(resolve().unwrap_err().kind, HostErrorKind::ForeignExecutable);
+
+    symlink("/bin/echo", bin.join("node")).unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(resolve().unwrap_err().kind, HostErrorKind::PermissionDenied);
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let Reply::Resolved { executable, .. } = resolve().unwrap() else { panic!("wrong reply") };
+    assert_eq!(PathBuf::from(&executable), script.canonicalize().unwrap());
+    let process = host.spawn(plan);
+    assert!(matches!(next(&rx), HostEvent::Spawned { process: id, executable: path, .. } if id == process && path == executable));
+    assert!(matches!(next(&rx), HostEvent::Line { bytes, .. } if bytes == executable.as_bytes()));
+    assert!(matches!(next(&rx), HostEvent::Exited { code: Some(0), .. }));
+    shutdown(&host, &rx);
+}
+
+#[cfg(unix)]
+#[test]
+fn foreign_files_and_wrappers_are_rejected() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = Temp::new("foreign");
+    let (host, rx) = start(true);
+    let pe = temp.0.join("windows binary");
+    fs::write(&pe, b"MZ").unwrap();
+    let wrapper = temp.0.join("wrapper");
+    fs::write(&wrapper, format!("#!/bin/sh\nexec \"{}\" \"$@\"\n", pe.display())).unwrap();
+    for path in [pe, wrapper] {
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut launch = launch(&[]);
+        launch.program = Program::Path(path.to_string_lossy().into());
+        let error = reply(&rx, host.request(Request::Resolve { launch: launch.clone() })).unwrap_err();
+        assert_eq!(error.kind, HostErrorKind::ForeignExecutable);
+        host.spawn(launch);
+        assert!(matches!(rx.recv_timeout(WAIT).unwrap(), HostEvent::SpawnFailed { error: HostError { kind: HostErrorKind::ForeignExecutable, .. }, .. }));
+    }
+    shutdown(&host, &rx);
+}
+
+#[test]
+fn git_status_and_diff_in_new_repository() {
+    let temp = Temp::new("git");
+    fs::create_dir_all(temp.0.join(".git/refs/heads")).unwrap();
+    fs::create_dir_all(temp.0.join(".git/objects")).unwrap();
+    fs::write(temp.0.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    let file = "файл .txt";
+    fs::write(temp.0.join(file), "new\n").unwrap();
+    let path = temp.0.to_string_lossy().into_owned();
+    let (host, rx) = start(false);
+    let status = host.request(Request::GitStatus { path: path.clone(), limit: 5 });
+    assert!(matches!(reply(&rx,status),Ok(Reply::GitStatus(s)) if s.changed.len()==1 && s.changed[0].path==file));
+    let diff = host.request(Request::GitDiff { path, file: Some(file.into()), limit: 4096 });
+    assert!(matches!(reply(&rx,diff),Ok(Reply::Text{text,truncated:false}) if text.is_empty()));
+    shutdown(&host, &rx);
+}
+
+#[test]
+fn shared_deadline_reaps_grandchild_while_stdout_paused() {
+    for pipes in [true, false] {
+        let (host, rx) = start(pipes);
+        let (_, conn) = tree(&host, &rx);
+        assert!(host.pause_output(true));
+        spawned(&host, &rx, launch(&["flood"]));
+        let start = std::time::Instant::now();
+        assert!(host.shutdown(Duration::from_millis(1850)));
+        assert!(!host.shutdown(Duration::from_millis(1850)));
+        let mut exited = 0;
+        loop {
+            match rx.recv_deadline(start + Duration::from_secs(2)).unwrap() {
+                HostEvent::Exited { cleanup: Cleanup::Complete, .. } => exited += 1,
+                HostEvent::Drained { cleanup: Cleanup::Complete } => break,
+                _ => panic!("unexpected event during shutdown"),
+            }
+        }
+        assert_eq!(exited, 2);
+        disconnected(conn);
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+}
+
+#[test]
+fn stat_resolves_parent_before_outside_check() {
+    let temp = Temp::new("paths");
+    let base = temp.0.join("project");
+    fs::create_dir(&base).unwrap();
+    let sibling = temp.0.join("project file.txt");
+    fs::write(&sibling, b"hello").unwrap();
+    let (host, rx) = start(true);
+    let id = host.request(Request::Stat { base: Some(base.to_string_lossy().into()), path: "../project file.txt".into() });
+    let Reply::Stat(stat) = reply(&rx, id).unwrap() else { panic!() };
+    assert_eq!(fs::canonicalize(&stat.path).unwrap(), fs::canonicalize(&sibling).unwrap());
+    assert!(!stat.path.contains(".."));
+    let id = host.request(Request::Write { path: sibling.to_string_lossy().into(), size: (64 << 20) + 1, create_new: true });
+    assert_eq!(reply(&rx, id).unwrap_err().kind, HostErrorKind::TooLarge);
+    shutdown(&host, &rx);
+}
+
+#[cfg(windows)]
+#[test]
+fn killed_helper_closes_tree_and_fresh_helper_accepts_requests() {
+    use std::os::windows::process::CommandExt;
+    use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+    let mut helper = Command::new(env!("CARGO_BIN_EXE_syntra-hostd")).arg("serve").creation_flags(CREATE_NO_WINDOW.0).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut writer = helper.stdin.take().unwrap();
+    let mut reader = helper.stdout.take().unwrap();
+    frame::handshake_client(&mut reader, &mut writer).unwrap();
+    let mut buf = Vec::new();
+    assert!(matches!(frame::read_frame::<FromHost>(&mut reader, &mut buf).unwrap(), FromHost::Welcome { .. }));
+    let (launch, accept) = watched_tree();
+    frame::write_frame(&mut writer, &ToHost::Spawn { process: ProcessId(1), launch }, &mut buf).unwrap();
+    assert!(matches!(frame::read_frame::<FromHost>(&mut reader, &mut buf).unwrap(), FromHost::Spawned { process: ProcessId(1), .. }));
+    let socket = accept();
+    helper.kill().unwrap();
+    helper.wait().unwrap();
+    disconnected(socket);
+    assert!(frame::read_frame::<FromHost>(&mut reader, &mut buf).is_err());
+    let (host, rx) = start(true);
+    let id = host.request(Request::List { path: ".".into(), after: None, limit: 1 });
+    assert!(reply(&rx, id).is_ok());
+    shutdown(&host, &rx);
+}
+
+#[cfg(windows)]
+#[test]
+fn unread_local_output_does_not_prevent_goodbye_from_ending_the_process_tree() {
+    let (to_host, input) = bounded(4);
+    let (output, from_host) = bounded(0);
+    let (finished, result) = bounded(1);
+    std::thread::spawn(move || {
+        let _ = finished.send(syntra_host::server::serve_channels(input, output));
+    });
+    let limit = Duration::from_secs(2);
+    assert!(matches!(from_host.recv_timeout(limit).unwrap(), FromHost::Welcome { .. }));
+    let (launch, accept) = watched_tree();
+    to_host.send(ToHost::Spawn { process: ProcessId(1), launch }).unwrap();
+    assert!(matches!(from_host.recv_timeout(limit).unwrap(), FromHost::Spawned { .. }));
+    let socket = accept();
+    to_host.send(ToHost::Ping { nonce: 1 }).unwrap();
+    to_host.send(ToHost::Goodbye { grace_ms: 0 }).unwrap();
+    assert!(matches!(result.recv_timeout(limit).unwrap(), Err(frame::FrameError::Io(e)) if e.kind() == std::io::ErrorKind::TimedOut));
+    disconnected(socket);
+}
+
+fn flooding_hostd() -> (std::process::Child, std::process::ChildStdin, std::process::ChildStdout, TcpStream) {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_syntra-hostd")).arg("serve").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+    let mut writer = child.stdin.take().unwrap();
+    let mut reader = child.stdout.take().unwrap();
+    frame::handshake_client(&mut reader, &mut writer).unwrap();
+    let mut buf = Vec::new();
+    assert!(matches!(frame::read_frame::<FromHost>(&mut reader, &mut buf).unwrap(), FromHost::Welcome { .. }));
+    let (tree, accept) = watched_tree();
+    frame::write_frame(&mut writer, &ToHost::Spawn { process: ProcessId(2), launch: tree }, &mut buf).unwrap();
+    assert!(matches!(frame::read_frame::<FromHost>(&mut reader, &mut buf).unwrap(), FromHost::Spawned { .. }));
+    let socket = accept();
+    frame::write_frame(&mut writer, &ToHost::Spawn { process: ProcessId(1), launch: launch(&["flood"]) }, &mut buf).unwrap();
+    assert!(matches!(frame::read_frame::<FromHost>(&mut reader, &mut buf).unwrap(), FromHost::Spawned { .. }));
+    assert!(matches!(frame::read_frame::<FromHost>(&mut reader, &mut buf).unwrap(), FromHost::Output { .. }));
+    (child, writer, reader, socket)
+}
+
+#[test]
+fn hostd_slow_reader_keeps_the_connection() {
+    let (mut child, mut writer, mut reader, socket) = flooding_hostd();
+    let mut buf = Vec::new();
+    std::thread::sleep(Duration::from_millis(1250));
+    frame::write_frame(&mut writer, &ToHost::Ping { nonce: 17 }, &mut buf).unwrap();
+    loop {
+        match frame::read_frame::<FromHost>(&mut reader, &mut buf).unwrap() {
+            FromHost::Output { .. } => {}
+            FromHost::Pong { nonce: 17 } => break,
+            other => panic!("unexpected event {other:?}"),
+        }
+    }
+    frame::write_frame(&mut writer, &ToHost::Goodbye { grace_ms: 0 }, &mut buf).unwrap();
+    while !matches!(frame::read_frame::<FromHost>(&mut reader, &mut buf).unwrap(), FromHost::Drained { cleanup: Cleanup::Complete }) {}
+    assert!(child.wait().unwrap().success());
+    disconnected(socket);
+}
+
+#[test]
+fn hostd_stalled_pipe_does_not_hold_goodbye() {
+    let (mut child, mut writer, reader, socket) = flooding_hostd();
+    frame::write_frame(&mut writer, &ToHost::Goodbye { grace_ms: 0 }, &mut Vec::new()).unwrap();
+    let (tx, rx) = bounded(1);
+    std::thread::spawn(move || {
+        let _ = tx.send(child.wait());
+    });
+    let exit = rx.recv_timeout(Duration::from_millis(2400));
+    drop(reader);
+    assert!(!exit.unwrap().unwrap().success());
+    disconnected(socket);
+}

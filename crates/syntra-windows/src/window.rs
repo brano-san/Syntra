@@ -1,0 +1,568 @@
+mod messages;
+mod jobs;
+pub(crate) use jobs::Pick;
+use std::rc::Rc;
+use crate::{
+    context::{cursor, wide, Context},
+    D3dDevice, D3dRenderer, DWriteText, WindowsError, ATLAS,
+};
+use syntra_gfx::{shell::*, input::*, render::Color, text::Gfx};
+use std::{
+    cell::{Cell, RefCell},
+    collections::VecDeque,
+    sync::{
+        Arc,
+        mpsc::{sync_channel, Receiver, TryRecvError},
+    },
+    time::Instant,
+};
+use windows::Win32::{
+    Foundation::*,
+    Graphics::{Dwm::*, Gdi::*},
+    System::{Ole::*, LibraryLoader::*, Threading::*},
+    UI::{WindowsAndMessaging::*, HiDpi::*, Input::KeyboardAndMouse::*},
+};
+use windows::core::{Owned, PCWSTR, Result, BOOL};
+
+struct Wake(Owned<HANDLE>);
+// SAFETY: Event handles are process-wide and Arc keeps the handle alive during SetEvent.
+unsafe impl Send for Wake {}
+// SAFETY: SetEvent is thread safe and the owned handle is never mutated.
+unsafe impl Sync for Wake {}
+impl Wake {
+    fn new() -> Result<Arc<Self>> {
+        // SAFETY: Each successful creation transfers a new auto-reset event to Owned.
+        unsafe { Ok(Arc::new(Self(Owned::new(CreateEventW(None, false, false, None)?)))) }
+    }
+}
+impl Waker for Wake {
+    fn wake(&self) {
+        // SAFETY: The owned event remains live for this shared call.
+        unsafe {
+            let _ = SetEvent(*self.0);
+        }
+    }
+}
+
+pub struct Shared {
+    jobs: jobs::Jobs,
+    preferences: Cell<Option<Preferences>>,
+    pub hwnd: HWND,
+    pub dirty: Cell<bool>,
+    pub quit: Cell<bool>,
+    pub cursor: Cell<CursorIcon>,
+    queue: RefCell<VecDeque<Event>>,
+    overflow: Cell<bool>,
+    minimum: (f32, f32),
+    surrogate: Cell<Option<u16>>,
+    pub access: RefCell<Option<Rc<crate::uia::Access>>>,
+    ime: Cell<Option<syntra_gfx::render::Rect>>,
+}
+#[derive(Clone, Copy, PartialEq)]
+struct Preferences {
+    dark: bool,
+    contrast: bool,
+    reduced_motion: bool,
+}
+impl Preferences {
+    fn read() -> Self {
+        use windows::Win32::System::Registry::*;
+        use windows::Win32::UI::Accessibility::{HIGHCONTRASTW, HCF_HIGHCONTRASTON};
+        use windows::core::w;
+        let mut light = 1u32;
+        let mut bytes = size_of::<u32>() as u32;
+        let mut animation = BOOL(1);
+        let mut contrast = HIGHCONTRASTW { cbSize: size_of::<HIGHCONTRASTW>() as u32, ..Default::default() };
+        // SAFETY: Each settings query writes to a local buffer matching the requested type and size.
+        unsafe {
+            let dark = RegGetValueW(HKEY_CURRENT_USER, w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"), w!("AppsUseLightTheme"), RRF_RT_REG_DWORD, None, Some((&mut light as *mut u32).cast()), Some(&mut bytes)).is_ok() && light == 0;
+            let reduced_motion = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some((&mut animation as *mut BOOL).cast()), Default::default()).is_ok() && !animation.as_bool();
+            let contrast = SystemParametersInfoW(SPI_GETHIGHCONTRAST, contrast.cbSize, Some((&mut contrast as *mut HIGHCONTRASTW).cast()), Default::default()).is_ok() && contrast.dwFlags.0 & HCF_HIGHCONTRASTON.0 != 0;
+            Self { dark, contrast, reduced_motion }
+        }
+    }
+
+    fn events(self) -> [Event; 3] {
+        [Event::ThemeChanged { dark: self.dark }, Event::Contrast(self.contrast), Event::ReducedMotion(self.reduced_motion)]
+    }
+}
+
+impl Shared {
+    fn settings(&self) -> [Event; 3] {
+        let p = Preferences::read();
+        let old = self.preferences.replace(Some(p));
+        if old.is_none_or(|o| o.dark != p.dark) {
+            let dark = BOOL::from(p.dark);
+            // SAFETY: DWM reads exactly one BOOL for the live window.
+            unsafe {
+                let _ = DwmSetWindowAttribute(self.hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as _, size_of::<BOOL>() as u32);
+            }
+        }
+        if let Some(old) = old {
+            for (event, prev) in p.events().into_iter().zip(old.events()) {
+                if event != prev {
+                    self.send(event);
+                }
+            }
+        }
+        p.events()
+    }
+
+    pub(crate) fn send(&self, event: Event) {
+        let mut q = self.queue.borrow_mut();
+        if (matches!(event, Event::MouseMove { .. }) && matches!(q.back(), Some(Event::MouseMove { .. }))) || (matches!(event, Event::Files { phase: DropPhase::Over, .. }) && matches!(q.back(), Some(Event::Files { phase: DropPhase::Over, .. }))) {
+            q.pop_back();
+        }
+        if q.len() >= 4096 {
+            self.overflow.set(true);
+        } else {
+            q.push_back(event);
+        }
+    }
+}
+struct Host<A> {
+    state: Rc<Shared>,
+    app: RefCell<A>,
+}
+
+fn frame_thickness(dpi: u32) -> i32 {
+    // SAFETY: The DPI comes from the window and both indices are system metrics.
+    unsafe { GetSystemMetricsForDpi(SM_CXFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi) }
+}
+
+fn lparam_point(lp: LPARAM) -> POINT {
+    POINT { x: (lp.0 & 0xFFFF) as i16 as i32, y: ((lp.0 >> 16) & 0xFFFF) as i16 as i32 }
+}
+
+unsafe extern "system" fn procedure<A: Application>(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Host<A>;
+    let Some(host) = ptr.as_ref() else { return DefWindowProcW(hwnd, msg, wp, lp) };
+    let s = &host.state;
+    match msg {
+        WM_NCCALCSIZE if wp.0 != 0 => {
+            let p = lp.0 as *mut NCCALCSIZE_PARAMS;
+            let top = (*p).rgrc[0].top;
+            let r = DefWindowProcW(hwnd, msg, wp, lp);
+            (*p).rgrc[0].top = top + if IsZoomed(hwnd).as_bool() { frame_thickness(GetDpiForWindow(hwnd)) } else { 0 };
+            return r;
+        }
+        WM_NCHITTEST => {
+            let def = DefWindowProcW(hwnd, msg, wp, lp);
+            if def.0 as u32 != HTCLIENT {
+                return def;
+            }
+            let mut p = lparam_point(lp);
+            let _ = ScreenToClient(hwnd, &mut p);
+            if !IsZoomed(hwnd).as_bool() && p.y < frame_thickness(GetDpiForWindow(hwnd)) / 2 {
+                return LRESULT(HTTOP as isize);
+            }
+            let area = host.app.try_borrow().map_or(HitArea::Client, |app| app.hit_area(p.x as f32, p.y as f32));
+            return LRESULT(match area {
+                HitArea::Client => HTCLIENT,
+                HitArea::Caption => HTCAPTION,
+                HitArea::Close => HTCLOSE,
+                HitArea::Maximize => HTMAXBUTTON,
+                HitArea::Minimize => HTMINBUTTON,
+            } as isize);
+        }
+        WM_GETMINMAXINFO => {
+            let info = &mut *(lp.0 as *mut MINMAXINFO);
+            let k = GetDpiForWindow(hwnd) as f32 / 96.;
+            info.ptMinTrackSize = POINT { x: (s.minimum.0 * k).ceil() as i32, y: (s.minimum.1 * k).ceil() as i32 };
+            return LRESULT(0);
+        }
+        WM_DPICHANGED => {
+            s.send(Event::ScaleChanged((wp.0 & 65535) as f32 / 96.));
+            let r = &*(lp.0 as *const RECT);
+            let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+            return LRESULT(0);
+        }
+        WM_PAINT => {
+            let _ = ValidateRect(Some(hwnd), None);
+            s.dirty.set(true);
+            return LRESULT(0);
+        }
+        WM_ERASEBKGND => return LRESULT(1),
+        WM_SIZE => {
+            s.send(Event::Visible(wp.0 as u32 != SIZE_MINIMIZED));
+            s.send(Event::Resized { width: lp.0 as u32 & 65535, height: lp.0 as u32 >> 16 });
+        }
+        WM_SETCURSOR if lp.0 as u32 & 65535 == HTCLIENT => {
+            SetCursor(Some(cursor(s.cursor.get())));
+            return LRESULT(1);
+        }
+        WM_SETFOCUS | WM_KILLFOCUS => {
+            s.surrogate.set(None);
+            if msg == WM_KILLFOCUS {
+                s.send(Event::Preedit(Preedit::default()));
+            }
+            s.send(Event::Focus(msg == WM_SETFOCUS));
+        }
+        WM_SETTINGCHANGE | WM_THEMECHANGED | WM_SYSCOLORCHANGE if s.preferences.get().is_some() => {
+            s.settings();
+        }
+        WM_CLOSE => {
+            s.send(Event::CloseRequested);
+            return LRESULT(0);
+        }
+        WM_ENDSESSION if wp.0 != 0 => s.send(Event::SessionEnding),
+        WM_GETOBJECT if lp.0 as i32 == windows::Win32::UI::Accessibility::UiaRootObjectId => {
+            if s.access.borrow().is_none() {
+                if let Ok(mut app) = host.app.try_borrow_mut() {
+                    let access = app.accessibility().and_then(|tree| crate::uia::Access::new(hwnd, tree)).map(Rc::new);
+                    s.access.replace(access);
+                }
+            }
+            let access = s.access.borrow().clone();
+            if let Some(access) = access {
+                return access.object(wp, lp);
+            }
+        }
+        crate::uia::ACTION => {
+            if let Some(access) = s.access.borrow().as_ref() {
+                if let Some(event) = access.next_event() {
+                    s.send(event);
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_DESTROY => s.quit.set(true),
+        _ => {
+            if let Some(r) = messages::handle(s, hwnd, msg, wp, lp) {
+                return r;
+            }
+        }
+    }
+    DefWindowProcW(hwnd, msg, wp, lp)
+}
+
+struct Apartment;
+impl Drop for Apartment {
+    fn drop(&mut self) {
+        // SAFETY: OleInitialize succeeded on the current thread.
+        unsafe {
+            OleUninitialize();
+        }
+    }
+}
+
+struct Window {
+    hwnd: HWND,
+    instance: HINSTANCE,
+    class: Vec<u16>,
+}
+impl Drop for Window {
+    fn drop(&mut self) {
+        // SAFETY: The window is destroyed before its borrowed Host and class name leave scope.
+        unsafe {
+            SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
+            let _ = DestroyWindow(self.hwnd);
+            let _ = UnregisterClassW(PCWSTR(self.class.as_ptr()), Some(self.instance));
+        }
+    }
+}
+
+const INITIAL_ATLAS: u32 = 512;
+
+fn renderer(hwnd: HWND, size: (u32, u32), device: Result<D3dDevice>, atlas: u32) -> Result<D3dRenderer> {
+    device.and_then(|dev| D3dRenderer::new(&dev, hwnd, size, atlas)).or_else(|_| D3dRenderer::new(&D3dDevice::new(true)?, hwnd, size, atlas))
+}
+
+enum Acceleration {
+    Idle,
+    Starting(Receiver<Result<D3dDevice>>),
+    Done,
+}
+
+impl Acceleration {
+    fn start(&mut self, waker: Arc<Wake>) {
+        let (sender, receiver) = sync_channel(1);
+        let worker = std::thread::Builder::new().name("d3d-hardware".into()).spawn(move || {
+            if sender.send(D3dDevice::new(false)).is_ok() {
+                waker.wake();
+            }
+        });
+        *self = match worker {
+            Ok(_) => Self::Starting(receiver),
+            Err(error) => {
+                eprintln!("Syntra: could not start hardware rendering: {error}");
+                Self::Done
+            }
+        };
+    }
+
+    fn take_device(&mut self) -> Option<Result<D3dDevice>> {
+        let Self::Starting(receiver) = self else { return None };
+        let result = match receiver.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Disconnected) => Err(E_FAIL.into()),
+            Err(TryRecvError::Empty) => return None,
+        };
+        *self = Self::Done;
+        Some(result)
+    }
+}
+
+fn interactive(event: &Event) -> bool {
+    matches!(event, Event::MouseDown { .. } | Event::Wheel { .. } | Event::Key { pressed: true, .. } | Event::Text(_) | Event::Files { .. } | Event::A11yInvoke(_) | Event::A11ySetValue { .. })
+}
+
+pub fn run<A: Application>(app: A, options: WindowOptions) -> Result<()> {
+    run_when_ready(app, options, |_| true)
+}
+
+pub fn run_when_ready<A: Application>(app: A, options: WindowOptions, ready_to_show: fn(&A) -> bool) -> Result<()> {
+    let device = std::thread::Builder::new().name("d3d-init".into()).spawn(|| D3dDevice::new(true));
+    let fonts = std::thread::Builder::new().name("dwrite-init".into()).spawn(DWriteText::fonts);
+    // SAFETY: All window operations run on the owning STA and the Host address stays fixed until Window drops.
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        OleInitialize(None)?;
+        let _apartment = Apartment;
+        let jobs = jobs::Jobs::new()?;
+        let instance: HINSTANCE = GetModuleHandleW(None)?.into();
+        let class = wide(&format!("Syntra-{}", GetCurrentThreadId()));
+        let icon = |width, height| LoadImageW(Some(instance), PCWSTR(1 as _), IMAGE_ICON, GetSystemMetrics(width), GetSystemMetrics(height), LR_SHARED).map(|handle| HICON(handle.0)).unwrap_or_default();
+        let wc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(procedure::<A>),
+            style: CS_DBLCLKS,
+            hInstance: instance,
+            hIcon: icon(SM_CXICON, SM_CYICON),
+            hIconSm: icon(SM_CXSMICON, SM_CYSMICON),
+            lpszClassName: PCWSTR(class.as_ptr()),
+            ..Default::default()
+        };
+        if RegisterClassExW(&wc) == 0 {
+            return Err(WindowsError::from_thread());
+        }
+        let scale = GetDpiForSystem() as f32 / 96.;
+        let p = options.placement;
+        let created = CreateWindowExW(
+            WS_EX_NOREDIRECTIONBITMAP,
+            PCWSTR(class.as_ptr()),
+            PCWSTR(wide(&options.title).as_ptr()),
+            WS_OVERLAPPEDWINDOW,
+            p.map_or(CW_USEDEFAULT, |p| p.x),
+            p.map_or(CW_USEDEFAULT, |p| p.y),
+            p.map_or((options.width * scale) as i32, |p| p.width as i32),
+            p.map_or((options.height * scale) as i32, |p| p.height as i32),
+            None,
+            None,
+            Some(instance),
+            None,
+        );
+        let hwnd = match created {
+            Ok(h) => h,
+            Err(e) => {
+                let _ = UnregisterClassW(PCWSTR(class.as_ptr()), Some(instance));
+                return Err(e);
+            }
+        };
+        let host = Host {
+            app: RefCell::new(app),
+            state: Rc::new(Shared {
+                jobs,
+                preferences: Cell::default(),
+                surrogate: Cell::default(),
+                access: RefCell::default(),
+                ime: Cell::default(),
+                hwnd,
+                dirty: Cell::new(true),
+                quit: Cell::new(false),
+                cursor: Cell::default(),
+                queue: RefCell::default(),
+                overflow: Cell::new(false),
+                minimum: (options.min_width, options.min_height),
+            }),
+        };
+        let _window = Window { hwnd, instance, class };
+        let _drop = crate::dragdrop::Registration::new(&host.state)?;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&host as *const Host<A>) as isize);
+        SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED)?;
+        let waker = Wake::new()?;
+        host.app.borrow_mut().start(waker.clone(), &mut Context(&host.state));
+        for event in host.state.settings() {
+            host.app.borrow_mut().event(event, &mut Context(&host.state));
+        }
+        let text = match fonts {
+            Ok(worker) => worker.join().map_err(|_| WindowsError::from_hresult(E_FAIL)).and_then(|result| result).map(DWriteText::with_fonts),
+            Err(_) => DWriteText::new(),
+        };
+        let result = text.and_then(|text| message_loop(&host, &mut Gfx::new(text, INITIAL_ATLAS), device.ok(), &waker, options, ready_to_show));
+        host.state.jobs.close();
+        host.state.access.take();
+        host.app.borrow_mut().stop();
+        result
+    }
+}
+
+unsafe fn client_size(hwnd: HWND) -> Result<(u32, u32)> {
+    let mut r = RECT::default();
+    GetClientRect(hwnd, &mut r)?;
+    Ok((r.right.max(1) as u32, r.bottom.max(1) as u32))
+}
+
+fn needs_frame(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::Resized { .. } | Event::ScaleChanged(_) | Event::ThemeChanged { .. } | Event::Contrast(_) | Event::DeviceLost | Event::Visible(true) | Event::Focus(_) | Event::A11yFocus(_) | Event::A11yReveal(_) | Event::A11yInvoke(_) | Event::A11ySetValue { .. }
+    )
+}
+
+unsafe fn message_loop<A: Application>(host: &Host<A>, gfx: &mut Gfx<DWriteText>, mut device: Option<std::thread::JoinHandle<Result<D3dDevice>>>, waker: &Arc<Wake>, options: WindowOptions, ready_to_show: fn(&A) -> bool) -> Result<()> {
+    let state = &host.state;
+    let hwnd = state.hwnd;
+    let mut deadline: Option<Instant> = None;
+    let mut shown = false;
+    let mut gpu: Option<D3dRenderer> = None;
+    let mut acceleration = Acceleration::Idle;
+    let mut interacted = false;
+    let mut prepared = None;
+    let mut ready = false;
+    let mut recoveries = 0;
+    let mut retry_atlas = false;
+    while !state.quit.get() {
+        let mut msg = MSG::default();
+        for _ in 0..256 {
+            if !PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                break;
+            }
+            if msg.message == WM_QUIT {
+                return Ok(());
+            }
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        state.jobs.step(state);
+        if state.overflow.get() {
+            return Err(E_OUTOFMEMORY.into());
+        }
+        let active = !IsIconic(hwnd).as_bool();
+        if active && deadline.is_some_and(|t| t <= Instant::now()) {
+            deadline = None;
+            state.dirty.set(true);
+            state.send(Event::Timer);
+        }
+        loop {
+            let event = state.queue.borrow_mut().pop_front();
+            let Some(event) = event else {
+                break;
+            };
+            if needs_frame(&event) {
+                state.dirty.set(true);
+            }
+            interacted |= interactive(&event);
+            host.app.borrow_mut().event(event, &mut Context(state));
+            if state.quit.get() {
+                return Ok(());
+            }
+        }
+        if state.quit.get() {
+            break;
+        }
+        let active = !IsIconic(hwnd).as_bool();
+        if active && shown && prepared.is_none() {
+            if matches!(acceleration, Acceleration::Idle) && (interacted || host.app.borrow().prefers_hardware()) {
+                acceleration.start(waker.clone());
+            }
+            if let Some(result) = acceleration.take_device() {
+                let renderer = gpu.as_mut().ok_or(E_POINTER)?;
+                match result.and_then(|device| renderer.accelerate(device, gfx)) {
+                    Ok(()) => ready = false,
+                    Err(error) => eprintln!("Syntra: hardware rendering unavailable: {error}"),
+                }
+            }
+        }
+        if (gpu.is_none() || ready) && active && state.dirty.replace(false) {
+            prepared = None;
+            let (width, height) = client_size(hwnd)?;
+            gfx.begin(Color::default());
+            let info = FrameInfo { width: width as f32, height: height as f32, scale: GetDpiForWindow(hwnd) as f32 / 96., now: Instant::now(), maximized: IsZoomed(hwnd).as_bool(), focused: GetFocus() == hwnd };
+            let outcome = host.app.borrow_mut().frame(gfx, info);
+            deadline = outcome.next.and_then(|d| Instant::now().checked_add(d));
+            if gfx.atlas_full() && (!retry_atlas || gfx.atlas_size() < ATLAS) {
+                if gfx.atlas_size() < ATLAS {
+                    let size = (gfx.atlas_size() * 2).min(ATLAS);
+                    gfx.resize_atlas(size);
+                }
+                retry_atlas = true;
+                state.dirty.set(true);
+                continue;
+            }
+            retry_atlas = false;
+            if gpu.is_none() {
+                if !ready_to_show(&host.app.borrow()) {
+                    continue;
+                }
+                let initial = match device.take() {
+                    Some(worker) => worker.join().map_err(|_| WindowsError::from_hresult(E_FAIL))?,
+                    None => D3dDevice::new(true),
+                };
+                let create = |dev: D3dDevice| D3dRenderer::new(&dev, hwnd, (width, height), gfx.atlas_size());
+                gpu = Some(initial.and_then(create).or_else(|_| {
+                    acceleration = Acceleration::Done;
+                    D3dDevice::new(false).and_then(create)
+                })?);
+            }
+            let access = state.access.borrow().clone();
+            if let Some(access) = access {
+                if let Some(tree) = host.app.borrow_mut().accessibility() {
+                    access.update(tree);
+                }
+            }
+            if state.ime.replace(outcome.ime) != outcome.ime {
+                if let Some(a) = outcome.ime {
+                    messages::position(hwnd, a);
+                }
+            }
+            prepared = Some((width, height));
+        }
+        if let Some((width, height)) = prepared.filter(|_| ready && active) {
+            prepared = None;
+            ready = false;
+            let gpu = gpu.as_mut().ok_or(E_POINTER)?;
+            match gpu.resize(width, height).and_then(|_| gpu.draw(gfx)) {
+                Ok(()) => recoveries = 0,
+                Err(e) if gpu.lost(&e) && recoveries < 3 => {
+                    recoveries += 1;
+                    acceleration = Acceleration::Done;
+                    gpu.detach();
+                    *gpu = renderer(hwnd, (width, height), D3dDevice::new(false), gfx.atlas_size())?;
+                    gfx.device_lost();
+                    state.send(Event::DeviceLost);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+            if !shown && options.visible {
+                shown = true;
+                let _ = ShowWindow(hwnd, if options.placement.is_some_and(|p| p.maximized) { SW_MAXIMIZE } else { SW_SHOW });
+            }
+            continue;
+        }
+        let mut handles = [*waker.0, state.jobs.handle(), HANDLE::default()];
+        let mut count = 2;
+        if let Some(gpu) = gpu.as_ref().filter(|_| active && (state.dirty.get() || prepared.is_some()) && !ready) {
+            handles[2] = gpu.waitable().ok_or(E_POINTER)?;
+            count = 3;
+        }
+        let timeout = if state.jobs.copying() { 0 } else { deadline.filter(|_| active).map_or(INFINITE, |d| d.saturating_duration_since(Instant::now()).as_nanos().div_ceil(1_000_000).min((INFINITE - 1) as u128) as u32) };
+        let r = MsgWaitForMultipleObjectsEx(Some(&handles[..count]), timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        if r == WAIT_FAILED {
+            return Err(WindowsError::from_thread());
+        }
+        if r == WAIT_OBJECT_0 {
+            state.send(Event::Wake);
+        }
+        if r.0 == WAIT_OBJECT_0.0 + 1 {
+            state.jobs.receive(state);
+        }
+        if count == 3 && r.0 == WAIT_OBJECT_0.0 + 2 {
+            ready = true;
+        }
+    }
+    Ok(())
+}
+#[cfg(test)]
+mod tests;

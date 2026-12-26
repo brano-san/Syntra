@@ -678,22 +678,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
-name = "melro"
+name = "syntra"
 version = "0.1.0"
 dependencies = [
  "crossbeam-channel",
  "gif",
  "image-webp",
  "libc",
- "melro-core",
- "melro-gfx",
- "melro-host",
- "melro-lab",
- "melro-linux",
- "melro-providers",
- "melro-store",
- "melro-ui",
- "melro-windows",
+ "syntra-core",
+ "syntra-gfx",
+ "syntra-host",
+ "syntra-lab",
+ "syntra-linux",
+ "syntra-providers",
+ "syntra-store",
+ "syntra-ui",
+ "syntra-windows",
  "png",
  "serde",
  "serde_json",
@@ -702,7 +702,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "melro-core"
+name = "syntra-core"
 version = "0.1.0"
 dependencies = [
  "hashbrown 0.17.2",
@@ -712,7 +712,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "melro-gfx"
+name = "syntra-gfx"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
@@ -724,12 +724,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "melro-host"
+name = "syntra-host"
 version = "0.1.0"
 dependencies = [
  "crossbeam-channel",
  "libc",
- "melro-core",
+ "syntra-core",
  "memchr",
  "postcard",
  "serde",
@@ -738,17 +738,17 @@ dependencies = [
 ]
 
 [[package]]
-name = "melro-lab"
+name = "syntra-lab"
 version = "0.1.0"
 dependencies = [
- "melro-core",
- "melro-store",
+ "syntra-core",
+ "syntra-store",
  "serde",
  "serde_json",
 ]
 
 [[package]]
-name = "melro-linux"
+name = "syntra-linux"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
@@ -758,7 +758,7 @@ dependencies = [
  "harfrust",
  "libc",
  "libloading 0.9.1",
- "melro-gfx",
+ "syntra-gfx",
  "png",
  "raw-window-handle",
  "skrifa",
@@ -768,21 +768,21 @@ dependencies = [
 ]
 
 [[package]]
-name = "melro-providers"
+name = "syntra-providers"
 version = "0.1.0"
 dependencies = [
  "base64",
- "melro-core",
+ "syntra-core",
  "serde",
  "serde_json",
 ]
 
 [[package]]
-name = "melro-store"
+name = "syntra-store"
 version = "0.1.0"
 dependencies = [
  "crossbeam-channel",
- "melro-core",
+ "syntra-core",
  "postcard",
  "rusqlite",
  "serde",
@@ -790,12 +790,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "melro-ui"
+name = "syntra-ui"
 version = "0.1.0"
 dependencies = [
  "hashbrown 0.17.2",
- "melro-core",
- "melro-gfx",
+ "syntra-core",
+ "syntra-gfx",
  "pulldown-cmark",
  "serde",
  "serde_json",
@@ -804,10 +804,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "melro-windows"
+name = "syntra-windows"
 version = "0.1.0"
 dependencies = [
- "melro-gfx",
+ "syntra-gfx",
  "png",
  "unicode-bidi",
  "unicode-segmentation",

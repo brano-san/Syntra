@@ -1,0 +1,42 @@
+[package]
+name = "syntra"
+description = "Syntra desktop application"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[package.metadata.bundle]
+name = "Syntra"
+identifier = "io.github.brano-san.syntra"
+icon = ["../../assets/icon/syntra.icns"]
+
+[dependencies]
+syntra-core.workspace = true
+syntra-gfx.workspace = true
+syntra-ui.workspace = true
+syntra-host.workspace = true
+syntra-providers.workspace = true
+syntra-store.workspace = true
+crossbeam-channel.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+image-webp.workspace = true
+gif.workspace = true
+png.workspace = true
+zune-jpeg.workspace = true
+
+[dev-dependencies]
+syntra-lab = { path = "../../tools/syntra-lab" }
+
+[lints]
+workspace = true
+
+[target.'cfg(windows)'.dependencies]
+syntra-windows.workspace = true
+windows = { workspace = true, features = ["Win32_Foundation", "Win32_Globalization", "Win32_Security_Cryptography", "Win32_System_SystemInformation", "Win32_System_Time"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+syntra-linux.workspace = true
+libc.workspace = true

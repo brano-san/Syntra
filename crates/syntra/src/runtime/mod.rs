@@ -1,0 +1,505 @@
+pub mod ports;
+pub mod metrics;
+mod storage;
+mod queue;
+mod connections;
+mod files;
+mod routing;
+mod work;
+mod image;
+#[cfg(test)]
+mod tests;
+
+use crossbeam_channel::{bounded, Receiver, Sender};
+use syntra_core::command::{AgentCommand, CommandEnvelope, Open, RejectReason, SessionSpec};
+use syntra_core::event::*;
+use syntra_core::ids::{self, ConnectionId, SessionId, ProjectId, NativeId};
+use syntra_core::quota::{QuotaCache, QuotaScope};
+use syntra_core::session::{SessionState, Batch, Resume, Link};
+use syntra_core::target::{Target, TargetFacts, TargetPath};
+use syntra_providers::{Adapter, Outbox, Line};
+use syntra_ui::effect::{QueueAction, QueuePause, QueueView, Effect, Update, Snapshot, Submission};
+use syntra_ui::model::{SessionEdit, SessionMeta, Settings, Language, HostStatus, ProviderSetup};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::{Instant, Duration, SystemTime, UNIX_EPOCH};
+use std::thread::{self, JoinHandle};
+use ports::*;
+use connections::{Process, Host};
+use storage::Storage;
+pub use work::Cancellation;
+pub use image::decode as decode_image;
+
+const FRAME: Duration = Duration::from_millis(8);
+const BACKGROUND_TEXT_FRAME: Duration = Duration::from_millis(64);
+const FLUSH: Duration = Duration::from_millis(250);
+const GRACE: Duration = Duration::from_secs(2);
+const FLUSH_RESERVE: Duration = Duration::from_millis(100);
+const DRAIN_RESERVE: Duration = Duration::from_millis(50);
+
+#[derive(Clone)]
+pub struct Input {
+    pub host: Sender<HostEvent>,
+    pub store: Sender<Ack>,
+}
+
+enum Action {
+    Effect(Box<Effect>),
+    Visible(bool, HashSet<SessionId>),
+    CancelImage(u64),
+    Publish(Box<Update>),
+}
+
+pub struct Runtime {
+    actions: Sender<Action>,
+    finish: Sender<(Instant, VecDeque<Effect>)>,
+    wake: Arc<AtomicBool>,
+    stopping: AtomicBool,
+    worker: JoinHandle<ShutdownReport>,
+}
+
+#[derive(Debug, Default)]
+pub struct ShutdownReport {
+    pub left_running: Option<u32>,
+    pub store_flushed: bool,
+    pub truncated: bool,
+}
+
+impl Runtime {
+    pub fn spawn(startup: Startup, connect: impl FnOnce(Input) -> Ports) -> std::io::Result<Self> {
+        Self::try_spawn(startup, |input| Ok(connect(input)))
+    }
+
+    pub(crate) fn try_spawn(startup: Startup, connect: impl FnOnce(Input) -> std::io::Result<Ports>) -> std::io::Result<Self> {
+        ids::allocate_above(startup.highest_id);
+        let (actions, ui) = bounded(256);
+        let (finish, closing) = bounded(1);
+        let (host, events) = bounded(256);
+        let (store, acks) = bounded(256);
+        let ports = connect(Input { host, store })?;
+        let wake = Arc::new(AtomicBool::new(false));
+        let pool = work::Pool::new(ports.work.clone())?;
+        let pending = wake.clone();
+        let worker = thread::Builder::new().name("runtime".into()).spawn(move || Engine::new(startup, ports, pool, pending).run(ui, events, acks, closing))?;
+        Ok(Self { actions, finish, wake, worker, stopping: AtomicBool::new(false) })
+    }
+
+    fn send(&self, action: Action) -> Result<()> {
+        if self.stopping.load(Ordering::Acquire) {
+            return Err(Error::Closed);
+        }
+        self.actions.try_send(action).map_err(|e| if e.is_full() { Error::Busy } else { Error::Closed })?;
+        Ok(())
+    }
+
+    pub fn effect(&self, effect: Effect) -> Result<()> {
+        if matches!(effect, Effect::Shutdown) {
+            return self.finish(VecDeque::new());
+        }
+        self.send(Action::Effect(Box::new(effect)))
+    }
+
+    pub fn offer(&self, effect: Effect) -> Option<Effect> {
+        if self.stopping.load(Ordering::Acquire) {
+            return Some(effect);
+        }
+        if matches!(effect, Effect::Shutdown) {
+            return self.finish(VecDeque::new()).err().map(|_| effect);
+        }
+        match self.actions.try_send(Action::Effect(Box::new(effect))) {
+            Err(err) => match err.into_inner() {
+                Action::Effect(effect) => Some(*effect),
+                _ => None,
+            },
+            Ok(()) => None,
+        }
+    }
+
+    pub(crate) fn finish(&self, remaining: VecDeque<Effect>) -> Result<()> {
+        if self.stopping.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
+        self.finish.try_send((Instant::now() + GRACE - DRAIN_RESERVE, remaining)).map_err(|_| Error::Closed)
+    }
+
+    pub(crate) fn ended(&self) -> bool {
+        self.worker.is_finished()
+    }
+
+    pub fn visible(&self, window: bool, sessions: HashSet<SessionId>) -> Result<()> {
+        self.send(Action::Visible(window, sessions))
+    }
+
+    pub fn cancel_image(&self, key: u64) -> Result<()> {
+        self.send(Action::CancelImage(key))
+    }
+
+    pub fn publisher(&self) -> impl Fn(Update) + Send + Clone + 'static {
+        let actions = self.actions.clone();
+        move |update| {
+            let _ = actions.send(Action::Publish(Box::new(update)));
+        }
+    }
+
+    pub fn begin_drain(&self) {
+        self.wake.store(false, Ordering::Release);
+    }
+
+    pub fn join(self) -> thread::Result<ShutdownReport> {
+        if !self.stopping.load(Ordering::Acquire) {
+            let _ = self.finish(VecDeque::new());
+        }
+        self.worker.join()
+    }
+}
+
+struct Pending {
+    submission: Submission,
+    through: u64,
+    submitted: bool,
+    acknowledged: bool,
+}
+
+struct Session {
+    meta: SessionMeta,
+    open: Open,
+    state: SessionState,
+    pending: Option<Pending>,
+    waiting: Option<NativeId>,
+    permitted: Option<NativeId>,
+    next_frame: Instant,
+    text_only: bool,
+    streams: HashMap<NativeId, u32>,
+    messages: VecDeque<NativeId>,
+    published: u64,
+    bound: bool,
+    binding: Option<NativeId>,
+    failed: bool,
+}
+
+impl Session {
+    fn new(meta: SessionMeta, open: Open, resume: Resume, now: Instant) -> Self {
+        let through = resume.through;
+        let bound = meta.external_id.is_some() && meta.facts.is_some();
+        Self {
+            messages: VecDeque::new(),
+            streams: resume.streams.iter().cloned().collect(),
+            state: SessionState::new(meta.id, resume),
+            meta,
+            open,
+            pending: None,
+            waiting: None,
+            permitted: None,
+            next_frame: now,
+            text_only: false,
+            published: through,
+            bound,
+            binding: None,
+            failed: false,
+        }
+    }
+    fn spec(&self) -> SessionSpec {
+        SessionSpec { cwd: self.meta.root.clone(), settings: self.meta.settings.clone(), open: self.open.clone() }
+    }
+    fn scope(&self) -> QuotaScope {
+        QuotaScope { target: self.meta.root.target.clone(), provider: self.meta.provider }
+    }
+    fn connection(&self) -> Option<ConnectionId> {
+        self.state.status().connection
+    }
+    fn during(&self, turn: &NativeId) -> bool {
+        self.state.status().turn.as_ref().is_some_and(|t| t.id == *turn)
+    }
+}
+
+struct Engine {
+    ports: Ports,
+    wake: Arc<AtomicBool>,
+    now: Instant,
+    ms: i64,
+    visible: HashSet<SessionId>,
+    window: bool,
+    queues: HashMap<SessionId, queue::Queue>,
+    sessions: HashMap<SessionId, Session>,
+    saved: HashMap<SessionId, (SessionMeta, Resume)>,
+    targets: Vec<Target>,
+    facts: HashMap<Target, TargetFacts>,
+    hosts: HashMap<Target, Host>,
+    processes: HashMap<ConnectionId, Process>,
+    quota: QuotaCache,
+    refresh: HashMap<QuotaScope, routing::Refresh>,
+    settings: Settings,
+    russian_system: bool,
+    storage: Storage,
+    pool: work::Pool,
+    closing: Option<Instant>,
+    report: ShutdownReport,
+}
+
+fn unix_ms() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
+}
+
+impl Engine {
+    fn new(mut startup: Startup, ports: Ports, pool: work::Pool, wake: Arc<AtomicBool>) -> Self {
+        let mut snapshot = startup.snapshot;
+        let mut queues = HashMap::new();
+        for session in &mut snapshot.sessions {
+            if !session.draft.queued.is_empty() {
+                queues.insert(session.meta.id, queue::Queue::restored(std::mem::take(&mut session.draft.queued)));
+            }
+        }
+        let saved = snapshot
+            .sessions
+            .iter()
+            .map(|s| {
+                let id = s.meta.id;
+                let resume = Resume { through: s.revision, next_block: s.blocks, workers: s.workers.clone(), streams: startup.streams.remove(&id).unwrap_or_default() };
+                (id, (s.meta.clone(), resume))
+            })
+            .collect();
+        let mut engine = Self {
+            ports,
+            wake,
+            now: Instant::now(),
+            ms: unix_ms(),
+            visible: HashSet::new(),
+            window: false,
+            queues,
+            sessions: HashMap::new(),
+            saved,
+            targets: snapshot.targets.clone(),
+            facts: startup.facts,
+            hosts: HashMap::new(),
+            processes: HashMap::new(),
+            quota: snapshot.quota.clone(),
+            refresh: HashMap::new(),
+            settings: snapshot.settings.clone(),
+            russian_system: startup.russian_system,
+            storage: Storage::default(),
+            pool,
+            closing: None,
+            report: ShutdownReport { left_running: Some(0), ..Default::default() },
+        };
+        engine.emit(Update::Loaded(Box::new(snapshot)));
+        for id in engine.queues.keys().copied().collect::<Vec<_>>() {
+            engine.show_queue(id);
+        }
+        engine
+    }
+
+    fn emit(&mut self, update: Update) {
+        self.ports.ui.push(update);
+        if !self.wake.swap(true, Ordering::AcqRel) {
+            self.ports.ui.wake();
+        }
+    }
+
+    fn local(&self, text: &str) -> String {
+        let russian = match self.settings.language {
+            Language::System => self.russian_system,
+            Language::Russian => true,
+            Language::English => false,
+        };
+        syntra_core::phrase::pick(text, russian).into_owned()
+    }
+
+    fn failure(&mut self, session: Option<SessionId>, error: impl ToString) {
+        self.emit(Update::Failure { session, message: error.to_string() });
+    }
+
+    fn run(mut self, mut ui: Receiver<Action>, mut host: Receiver<HostEvent>, mut store: Receiver<Ack>, mut closing: Receiver<(Instant, VecDeque<Effect>)>) -> ShutdownReport {
+        let mut jobs = self.pool.results.clone();
+        let mut stopping = false;
+        loop {
+            self.clock();
+            self.tick();
+            if metrics::enabled() {
+                metrics::observe([ui.len(), host.len(), store.len(), jobs.len()], &self.storage, &self.pool);
+            }
+            if let Some(deadline) = self.closing {
+                if !stopping {
+                    ui = crossbeam_channel::never();
+                    closing = crossbeam_channel::never();
+                    jobs = crossbeam_channel::never();
+                    stopping = true;
+                }
+                if self.storage.done || self.now >= deadline {
+                    if !self.report.store_flushed {
+                        self.failure(None, self.local(syntra_core::phrase!("Store flush unconfirmed", "Сохранение не подтверждено")));
+                    }
+                    self.emit(Update::ShutdownComplete { left_running: self.report.left_running });
+                    return self.report;
+                }
+            }
+            let timer = self.deadline().map_or_else(crossbeam_channel::never, crossbeam_channel::at);
+            crossbeam_channel::select! {
+                recv(closing)->msg=>{
+                    closing=crossbeam_channel::never();
+                    if let Ok((deadline,remaining))=msg{
+                        self.clock();
+                        for action in ui.try_iter().take(256){
+                            if let Action::Effect(effect)=action {self.effect(*effect);}
+                        }
+                        for effect in remaining{self.effect(effect);}
+                        self.shutdown_by(deadline);
+                    }
+                },
+                recv(ui)->msg=>{
+                    self.clock();
+                    match msg{
+                        Ok(Action::Visible(window,sessions))=>{self.window=window;self.visible=sessions;}
+                        Ok(Action::CancelImage(key))=>self.pool.cancel_image(key),
+                        Ok(Action::Effect(effect))=>self.effect(*effect),
+                        Ok(Action::Publish(update))=>{
+                            if let Update::Targets(targets)=&*update{self.targets.clone_from(targets);}
+                            self.emit(*update);
+                        }
+                        Err(_)=>self.shutdown(),
+                    }
+                },
+                recv(store)->msg=>{self.clock();match msg{
+                    Ok(ack)=>self.ack(ack),
+                    Err(_)=>{store=crossbeam_channel::never();self.store_lost();}
+                }},
+                recv(jobs)->msg=>{self.clock();match msg{
+                    Ok(job)=>self.completed(job),
+                    Err(_)=>jobs=crossbeam_channel::never(),
+                }},
+                recv(host)->msg=>{self.clock();match msg{
+                    Ok(event)=>self.host_event(event),
+                    Err(_)=>{host=crossbeam_channel::never();self.lost_all();}
+                }},
+                recv(timer)->_=>{},
+            }
+        }
+    }
+
+    fn clock(&mut self) {
+        self.now = Instant::now();
+        self.ms = unix_ms();
+    }
+
+    fn frame_deadline(&self, id: SessionId, slot: &Session) -> Instant {
+        if slot.text_only && !self.visible.contains(&id) && slot.state.status().turn.is_some() {
+            slot.next_frame + (BACKGROUND_TEXT_FRAME - FRAME)
+        } else {
+            slot.next_frame
+        }
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        if let Some(end) = self.closing {
+            return Some(if self.storage.flushing { end } else { end - FLUSH_RESERVE });
+        }
+        let frames = self.sessions.iter().filter(|(_, s)| s.state.has_changes()).map(|(&id, s)| self.frame_deadline(id, s));
+        frames.chain(self.storage.due).chain(self.idle_deadline()).chain(self.quota_deadline()).min()
+    }
+
+    fn tick(&mut self) {
+        if let Some(end) = self.closing {
+            if !self.storage.flushing && (self.hosts.is_empty() || self.now >= end - FLUSH_RESERVE) {
+                if !self.hosts.is_empty() {
+                    self.report.left_running = None;
+                }
+                self.lost_all();
+                self.publish(true);
+                self.commit();
+                self.storage.flushing = true;
+                self.write(Write::Flush);
+            }
+            return;
+        }
+        self.publish(false);
+        if self.storage.due.is_some_and(|due| due <= self.now) {
+            self.commit();
+        }
+        self.idle();
+        self.quotas();
+    }
+
+    fn shutdown(&mut self) {
+        self.shutdown_by(self.now + GRACE);
+    }
+
+    fn shutdown_by(&mut self, deadline: Instant) {
+        if self.closing.is_some() {
+            return;
+        }
+        self.closing = Some(deadline);
+        self.pool.cancel_all();
+        let _ = self.ports.host.send(HostCommand::StdoutCredit(true));
+        self.publish(true);
+        self.commit();
+        let generations: Vec<_> = self.hosts.values().map(|h| h.generation).collect();
+        for generation in generations {
+            if let Err(e) = self.ports.host.send(HostCommand::Shutdown { generation, deadline: deadline - FLUSH_RESERVE - DRAIN_RESERVE }) {
+                self.report.left_running = None;
+                self.lost(generation, DisconnectReason::TargetLost, e.to_string());
+            }
+        }
+    }
+
+    fn effect(&mut self, effect: Effect) {
+        if self.closing.is_some() {
+            return;
+        }
+        match effect {
+            Effect::Shutdown => self.shutdown(),
+            Effect::OpenSession { ref meta, .. } if self.storage.deleting(meta.id) => {}
+            Effect::DeleteSession { session } | Effect::Queue { session, .. } | Effect::EditSession { session, .. } | Effect::SaveDraft { session, .. } | Effect::SavePendingDraft { session, .. } if self.storage.deleting(session) => {}
+            Effect::OpenSession { meta, open } => self.open(meta, open),
+            Effect::Reconnect { session } => self.reconnect(session),
+            Effect::ReleaseSession { session } => self.release(session),
+            Effect::DeleteSession { session } => {
+                self.release(session);
+                self.write(Write::Save(effect));
+            }
+            Effect::ConnectTarget { target } => self.connect(target),
+            Effect::RefreshSetup { target } => self.setup(target),
+            Effect::RefreshQuota { target, provider } => self.refresh_scope(QuotaScope { provider, target }),
+            Effect::Submit(sub) => self.direct_submit(sub),
+            Effect::Enqueue { session, item, during } => self.enqueue(session, item, during),
+            Effect::Queue { session, message, action } => self.queue_action(session, message, action),
+            Effect::EditSession { session, edit: SessionEdit::Queue(_) } => self.failure(Some(session), Error::InvalidData),
+            Effect::Agent(cmd) => self.command(cmd),
+            Effect::FileSuggestions { .. } => self.job(effect),
+            Effect::LoadIndex { session, .. } | Effect::LoadBlocks { session, .. } | Effect::LoadLeaf { session, .. } | Effect::CopyRange { session, .. } | Effect::FindInSession { session, .. } => self.after_commit(session, effect),
+            Effect::SearchHistory { .. } | Effect::DecodeImage { .. } | Effect::ResolveLink { .. } | Effect::OpenResource { .. } | Effect::OpenUrl { .. } | Effect::SetProjectIcon { .. } | Effect::StorePastedImage { .. } | Effect::AttachFiles { .. } => self.job(effect),
+            Effect::AddWorkspace { project, target, path } => match work::picked(&self.targets, target, &path) {
+                Ok(root) => self.write(Write::Save(Effect::AddWorkspace { project, target: root.target, path: root.path.to_string() })),
+                Err(e) => self.failure(None, e),
+            },
+            Effect::SaveSettings(ref settings) => {
+                self.settings = settings.clone();
+                self.write(Write::Save(effect));
+            }
+            Effect::SaveView { session, at_revision, view } => self.save_view(session, at_revision, view),
+            Effect::EditSession { session, ref edit } => {
+                if matches!(edit, SessionEdit::Archived(true)) {
+                    self.pause_queue(session, QueuePause::Archive);
+                } else if matches!(edit, SessionEdit::Settings(_)) {
+                    self.pause_queue(session, QueuePause::Settings);
+                }
+                if let Some(meta) = self.sessions.get_mut(&session).map(|s| &mut s.meta).or_else(|| self.saved.get_mut(&session).map(|(m, _)| m)) {
+                    match edit {
+                        SessionEdit::Title(title) => {
+                            meta.title.clone_from(title);
+                            meta.titled_by_user = true;
+                        }
+                        SessionEdit::SuggestedTitle(title) if !meta.titled_by_user => meta.title.clone_from(title),
+                        SessionEdit::SuggestedTitle(_) | SessionEdit::Queue(_) => {}
+                        SessionEdit::Archived(archived) => meta.archived = *archived,
+                        SessionEdit::Pinned(pinned) => meta.pinned = *pinned,
+                        SessionEdit::Settings(settings) => meta.settings.clone_from(settings),
+                    }
+                }
+                self.write(Write::Save(effect));
+            }
+            _ => self.write(Write::Save(effect)),
+        }
+    }
+}

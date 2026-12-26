@@ -1,0 +1,18 @@
+[package]
+name = "syntra-lab"
+default-run = "syntra-lab"
+publish = false
+description = "Corpus generator, provider replay fakes and benchmarks for Syntra"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+syntra-core.workspace = true
+syntra-store.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

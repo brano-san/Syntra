@@ -1,0 +1,20 @@
+[package]
+name = "syntra-ui"
+description = "Application state, views and accessibility tree"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+syntra-core.workspace = true
+syntra-gfx.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+hashbrown.workspace = true
+pulldown-cmark.workspace = true
+smallvec.workspace = true
+unicode-segmentation.workspace = true
+
+[lints]
+workspace = true

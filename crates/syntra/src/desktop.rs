@@ -1,0 +1,224 @@
+use crate::hosts::Hosts;
+use crate::library::Shelf;
+use crate::runtime::Cancellation;
+use crate::runtime::ports::{CopyText, Error, Result, WorkPort};
+use crossbeam_channel::Sender;
+use syntra_core::event::Scope;
+use syntra_core::ids::SessionId;
+use syntra_core::phrase;
+use syntra_core::target::{Target, TargetPath};
+use syntra_core::transcript::Block;
+use syntra_gfx::shell::Waker;
+use syntra_host::proto::{Reply, Request};
+use syntra_ui::effect::{DecodedImage, Effect, OpenAction, Update};
+use std::fs::File;
+use std::io::{Read, Write};
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+#[cfg(target_os = "linux")]
+use syntra_linux as platform;
+#[cfg(windows)]
+use syntra_windows as platform;
+
+const PASTE_FOLDER: &str = ".local/share/syntra/attachments";
+const READ_STEP: u32 = 512 << 10;
+const DOCUMENTS: &[&str] = &["png", "jpg", "jpeg", "webp", "gif", "bmp", "ico", "pdf", "txt", "md", "log", "csv", "json", "toml", "yaml", "yml", "xml", "rs", "c", "cpp", "h", "css"];
+
+pub enum Ask {
+    CopyPng(Vec<u8>),
+    SaveAs { source: TargetPath, name: String },
+}
+
+pub struct Desktop {
+    pub hosts: Hosts,
+    pub shelf: Shelf,
+    pub asks: Sender<Ask>,
+    pub waker: Arc<dyn Waker>,
+    pub attachments: PathBuf,
+    pub store: std::sync::Weak<syntra_store::Store>,
+}
+
+fn native_path(source: &TargetPath) -> Result<PathBuf> {
+    match &source.target {
+        Target::Local => Ok(PathBuf::from(source.path.as_ref())),
+        #[cfg(windows)]
+        Target::Wsl(wsl) => {
+            let name = syntra_host::wsl::resolve(&wsl.registration).ok_or(Error::TargetMismatch)?;
+            if name.contains(['/', '\\', ':']) || !source.path.starts_with('/') || source.path.contains(['\\', ':']) || source.path.split('/').any(|part| part == ".." || part.ends_with(['.', ' '])) {
+                return Err(Error::InvalidData);
+            }
+            Ok(PathBuf::from(format!(r"\\wsl.localhost\{}{}", name, source.path.replace('/', "\\"))))
+        }
+        #[cfg(not(windows))]
+        Target::Wsl(_) => Err(Error::Unsupported),
+    }
+}
+
+fn open_document(path: &Path) -> bool {
+    if !path.extension().and_then(|e| e.to_str()).is_some_and(|e| DOCUMENTS.iter().any(|known| known.eq_ignore_ascii_case(e))) {
+        return false;
+    }
+    let Ok(meta) = path.symlink_metadata() else { return false };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o111 != 0 {
+            return false;
+        }
+    }
+    let mut magic = [0u8; 4];
+    let Ok(n) = File::open(path).and_then(|mut file| file.read(&mut magic)) else { return false };
+    let header = &magic[..n];
+    !header.starts_with(b"MZ") && !header.starts_with(b"\x7fELF") && !header.starts_with(b"#!")
+}
+
+fn upload_name(name: &str) -> Result<String> {
+    if matches!(name, "" | "." | "..") || name.contains(['\\', '/', ':', '"']) || name.chars().any(char::is_control) || name.ends_with(['.', ' ']) {
+        return Err(Error::InvalidData);
+    }
+    let id = syntra_core::ids::NativeId::unique();
+    let mut short = name;
+    if name.len() > 180 {
+        short = &name[name.ceil_char_boundary(name.len() - 180)..];
+    }
+    Ok(format!("{}-{short}", id.as_str()))
+}
+
+fn encode_png(image: &DecodedImage) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let mut encoder = png::Encoder::new(&mut bytes, image.width, image.height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_compression(png::Compression::Fast);
+    let mut writer = encoder.write_header().map_err(|error| Error::Service(format!("{} ({error})", phrase!("PNG encoding failed", "Ошибка записи PNG"))))?;
+    writer.write_image_data(&image.rgba).map_err(|error| Error::Service(format!("{} ({error})", phrase!("PNG encoding failed", "Ошибка записи PNG"))))?;
+    writer.finish().map_err(|error| Error::Service(format!("{} ({error})", phrase!("PNG encoding failed", "Ошибка записи PNG"))))?;
+    Ok(bytes)
+}
+
+pub fn save_copy(hosts: &Hosts, source: &TargetPath, destination: &Path) -> Result<()> {
+    let service = Error::from;
+    let cancel = Cancellation::default();
+    let partial = destination.with_file_name(format!(".syntra-{}.part", syntra_core::ids::NativeId::unique().as_str()));
+    let mut file = File::create_new(&partial).map_err(service)?;
+    let mut expected = None;
+    let mut offset = 0;
+    let outcome = loop {
+        let reply = hosts.request(&source.target, Request::Read { path: source.path.to_string(), offset, limit: READ_STEP }, &cancel);
+        let (bytes, total) = match reply {
+            Ok(Reply::Bytes { bytes, total }) => (bytes.0, total),
+            Ok(_) => break Err(Error::InvalidData),
+            Err(error) => break Err(error),
+        };
+        if expected.replace(total).is_some_and(|size| size != total) || bytes.len() as u64 > total.saturating_sub(offset) {
+            break Err(Error::InvalidData);
+        }
+        if let Err(error) = file.write_all(&bytes) {
+            break Err(service(error));
+        }
+        offset += bytes.len() as u64;
+        if offset >= total || bytes.is_empty() {
+            break if offset == total { Ok(()) } else { Err(Error::InvalidData) };
+        }
+    };
+    let outcome = outcome.and_then(|()| file.sync_all().map_err(service));
+    drop(file);
+    let result = outcome.and_then(|()| std::fs::rename(&partial, destination).map_err(service));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&partial);
+    }
+    result
+}
+
+impl Desktop {
+    fn ask(&self, ask: Ask) -> Result<()> {
+        self.asks.try_send(ask).map_err(|e| if e.is_full() { Error::Busy } else { Error::Closed })?;
+        self.waker.wake();
+        Ok(())
+    }
+}
+
+fn opened(success: bool) -> Result<()> {
+    if success {
+        Ok(())
+    } else {
+        Err(Error::Service(phrase!("The system could not open it", "Система не смогла это открыть").into()))
+    }
+}
+
+impl WorkPort for Desktop {
+    fn request(&self, target: &Target, request: Request, cancel: &Cancellation) -> Result<Reply> {
+        self.hosts.request(target, request, cancel)
+    }
+
+    fn upload(&self, root: &TargetPath, name: &str, bytes: Vec<u8>, cancel: &Cancellation) -> Result<TargetPath> {
+        if bytes.len() > 64 << 20 {
+            return Err(Error::TooLarge);
+        }
+        let paste = root.target.is_local() && name == "paste.png";
+        let name = upload_name(name)?;
+        let path = if root.target.is_local() {
+            std::fs::create_dir_all(&self.attachments)?;
+            self.attachments.join(name).into_os_string().into_string().map_err(|_| Error::InvalidData)?
+        } else {
+            let home = self.hosts.home(&root.target)?;
+            if !home.starts_with('/') {
+                return Err(Error::InvalidData);
+            }
+            format!("{}/{PASTE_FOLDER}/{name}", home.trim_end_matches('/'))
+        };
+        match self.hosts.upload(&root.target, path, bytes, true, cancel)? {
+            Reply::Written { path } => {
+                if paste {
+                    let result = self.store.upgrade().ok_or(syntra_store::Error::Closed).and_then(|store| store.register_local_paste(PathBuf::from(&path))?.wait());
+                    if let Err(error) = result {
+                        std::fs::remove_file(&path)?;
+                        return Err(error.into());
+                    }
+                }
+                Ok(TargetPath { target: root.target.clone(), path: path.into() })
+            }
+            _ => Err(Error::InvalidData),
+        }
+    }
+
+    fn read(&self, effect: Effect, cancel: &Cancellation) -> Result<Update> {
+        cancel.check()?;
+        self.shelf.answer(effect)
+    }
+
+    fn page(&self, session: SessionId, stream: &Scope, range: Range<u32>, cancel: &Cancellation) -> Result<Vec<Arc<Block>>> {
+        cancel.check()?;
+        self.shelf.blocks(session, stream, range)
+    }
+
+    fn copy_text(&self) -> CopyText {
+        syntra_ui::transcript::copy::copy_text
+    }
+
+    fn resource(&self, source: TargetPath, action: OpenAction, _line: Option<u32>, image: Option<DecodedImage>, _cancel: &Cancellation) -> Result<()> {
+        let path = native_path(&source)?;
+        match action {
+            OpenAction::Open if open_document(&path) || path.is_dir() => opened(platform::open_path(&path)),
+            OpenAction::Open | OpenAction::Reveal => opened(platform::reveal_path(&path)),
+            OpenAction::Preview(_) => Err(Error::Unsupported),
+            OpenAction::CopyImage => self.ask(Ask::CopyPng(encode_png(&image.ok_or(Error::InvalidData)?)?)),
+            OpenAction::Save => {
+                let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+                self.ask(Ask::SaveAs { source, name })
+            }
+        }
+    }
+
+    fn open_url(&self, url: &str, _cancel: &Cancellation) -> Result<()> {
+        opened(platform::open_url(url))
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,1251 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+use super::*;
+mod queue;
+mod login;
+use syntra_core::ids::{ApprovalId, WorkspaceId};
+use syntra_core::transcript::{Body, Delivery, Block};
+use syntra_core::command::{Answers, ProviderSettings};
+use syntra_providers::{LaunchPlan, Sharing};
+use syntra_host::proto::{Cleanup, Reply, Request};
+use syntra_ui::effect::{DecodedImage, OpenAction};
+use syntra_ui::model::TextPosition;
+use std::ops::Range;
+use std::sync::Mutex;
+use std::sync::atomic::AtomicUsize;
+
+#[derive(Default)]
+struct Log {
+    host: Mutex<Vec<HostCommand>>,
+    store: Mutex<Vec<(u64, Write)>>,
+    ui: Mutex<Vec<Update>>,
+    commands: Mutex<Vec<(SessionId, AgentCommand)>>,
+    wakes: AtomicUsize,
+    refresh: AtomicUsize,
+    hold_refresh: AtomicBool,
+    pages: AtomicUsize,
+    reads: AtomicUsize,
+}
+
+impl HostPort for Arc<Log> {
+    fn send(&mut self, cmd: HostCommand) -> Result<()> {
+        self.host.lock().unwrap().push(cmd);
+        Ok(())
+    }
+}
+
+impl StorePort for Arc<Log> {
+    fn send(&mut self, ticket: u64, write: Write) -> Result<()> {
+        self.store.lock().unwrap().push((ticket, write));
+        Ok(())
+    }
+}
+
+impl UiSink for Arc<Log> {
+    fn push(&mut self, update: Update) {
+        self.ui.lock().unwrap().push(update);
+    }
+    fn wake(&self) {
+        self.wakes.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+impl WorkPort for Log {
+    fn request(&self, target: &Target, request: Request, _: &Cancellation) -> Result<Reply> {
+        match request {
+            Request::Stat { path, .. } if path == "alias.png" => Ok(Reply::Stat(syntra_host::proto::FileStat { path: "C:/Work/flower.png".into(), directory: false, size: 12, modified_ms: 0 })),
+            Request::Stat { path, base: None } => Ok(Reply::Stat(syntra_host::proto::FileStat { path: if path == "C:/Linked" { "C:/Work".into() } else { path }, directory: true, size: 0, modified_ms: 0 })),
+            Request::Read { path, .. } if path == "C:/Work/flower.png" => {
+                self.reads.fetch_add(1, Ordering::Relaxed);
+                Err(Error::Unsupported)
+            }
+            Request::Read { path, .. } if !target.is_local() && path == "/icon.gif" => Ok(Reply::Bytes { bytes: syntra_host::proto::Payload(GIF.to_vec()), total: GIF.len() as u64 }),
+            _ => Err(Error::Unsupported),
+        }
+    }
+    fn upload(&self, _: &TargetPath, _: &str, _: Vec<u8>, _: &Cancellation) -> Result<TargetPath> {
+        Err(Error::Unsupported)
+    }
+    fn read(&self, effect: Effect, _: &Cancellation) -> Result<Update> {
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        match effect {
+            Effect::LoadIndex { session, stream } => Ok(Update::Index { session, stream, through: 1, metas: Vec::new() }),
+            _ => Err(Error::Unsupported),
+        }
+    }
+    fn page(&self, _: SessionId, _: &Scope, range: Range<u32>, _: &Cancellation) -> Result<Vec<Arc<Block>>> {
+        self.pages.fetch_add(1, Ordering::Relaxed);
+        Ok(vec![Arc::new(Block { id: syntra_core::transcript::BlockId(range.start), revision: 0, at_ms: 0, body: Body::Boundary { compacted: false } })])
+    }
+    fn copy_text(&self) -> CopyText {
+        |blocks, _, _, out, russian, root| {
+            for b in blocks {
+                out.push_str(&format!("{root}/{}/{}\n", if russian { "ru" } else { "en" }, b.id.0));
+            }
+        }
+    }
+    fn resource(&self, _: TargetPath, _: OpenAction, _: Option<u32>, _: Option<DecodedImage>, _: &Cancellation) -> Result<()> {
+        Err(Error::Unsupported)
+    }
+    fn open_url(&self, _: &str, _: &Cancellation) -> Result<()> {
+        Err(Error::Unsupported)
+    }
+}
+
+struct Fake {
+    log: Arc<Log>,
+    id: ConnectionId,
+    provider: ProviderKind,
+}
+
+impl AdapterFactory for Arc<Log> {
+    fn create(&self, id: ConnectionId, scope: &QuotaScope, _: Option<(SessionId, SessionSpec)>) -> Result<Box<dyn Adapter>> {
+        Ok(Box::new(Fake { log: self.clone(), id, provider: scope.provider }))
+    }
+}
+
+impl Adapter for Fake {
+    fn provider(&self) -> ProviderKind {
+        self.provider
+    }
+    fn sharing(&self) -> Sharing {
+        if self.provider == ProviderKind::Codex {
+            Sharing::PerTarget
+        } else {
+            Sharing::PerSession
+        }
+    }
+    fn connection(&self) -> ConnectionId {
+        self.id
+    }
+    fn launch(&self) -> LaunchPlan {
+        LaunchPlan { program: "fake".into(), args: vec![], env: vec![], cwd: "/".into() }
+    }
+    fn started(&mut self, _: i64, _: &mut Outbox) {}
+    fn attach(&mut self, id: SessionId, spec: SessionSpec, out: &mut Outbox) {
+        let external_id = match spec.open {
+            Open::Resume(key) => key,
+            Open::New { wanted } if self.provider == ProviderKind::Claude => wanted,
+            _ => format!("thread-{}", id.0).into(),
+        };
+        out.emit(id, Scope::Foreground, AgentEvent::Ready(SessionReady { external_id, settings: spec.settings, cwd: "/".into(), executable: None, provider_version: None, capabilities: Capabilities { steer: true, interrupt: true, ..Default::default() } }));
+    }
+    fn detach(&mut self, _: SessionId, _: &mut Outbox) {}
+    fn command(&mut self, _: i64, id: SessionId, cmd: AgentCommand, out: &mut Outbox) {
+        self.log.commands.lock().unwrap().push((id, cmd.clone()));
+        match cmd {
+            AgentCommand::Send { message, .. } => out.write_message(id, message, None, b"send".to_vec()),
+            AgentCommand::Steer { message, turn, .. } => out.write_message(id, message, Some(turn), b"steer".to_vec()),
+            AgentCommand::Interrupt { turn } => out.write_urgent(id, Some(turn), b"stop".to_vec()),
+            _ => {}
+        }
+    }
+    fn refresh_account(&mut self, now: i64, out: &mut Outbox) {
+        self.log.refresh.fetch_add(1, Ordering::Relaxed);
+        if self.log.hold_refresh.load(Ordering::Acquire) {
+            return;
+        }
+        out.account.push(AgentEvent::Quota(QuotaObservation { account: None, plan: None, availability: QuotaAvailability::Reported, buckets: Vec::new(), coverage: QuotaCoverage::Full { asked_ms: now }, blocked: None }));
+    }
+    fn line(&mut self, _: i64, _: &[u8], _: &mut Outbox) {}
+    fn exited(&mut self, _: Option<i32>, _: &str, _: &mut Outbox) {}
+    fn is_idle(&self) -> bool {
+        true
+    }
+}
+
+fn ports(log: &Arc<Log>) -> Ports {
+    Ports { host: Box::new(log.clone()), store: Box::new(log.clone()), ui: Box::new(log.clone()), adapters: Box::new(log.clone()), work: log.clone() }
+}
+
+fn engine() -> (Engine, Arc<Log>) {
+    let log = Arc::new(Log::default());
+    let pool = work::Pool::new(log.clone()).unwrap();
+    (Engine::new(Startup::default(), ports(&log), pool, Arc::default()), log)
+}
+
+fn meta(id: SessionId, provider: ProviderKind) -> SessionMeta {
+    SessionMeta {
+        id,
+        provider,
+        root: TargetPath { target: Target::Local, path: "/".into() },
+        project: ProjectId(1),
+        workspace: WorkspaceId(1),
+        facts: None,
+        external_id: None,
+        title: "".into(),
+        titled_by_user: false,
+        settings: ProviderSettings::default(),
+        pinned: false,
+        archived: false,
+        created_ms: 0,
+        active_ms: 0,
+    }
+}
+
+fn open(e: &mut Engine, id: SessionId, provider: ProviderKind) {
+    e.effect(Effect::OpenSession { meta: meta(id, provider), open: Open::New { wanted: format!("wanted-{}", id.0).into() } });
+}
+
+fn submit(id: SessionId) -> Submission {
+    Submission { session: id, message: "msg".into(), draft_revision: 5, text: "hello".into(), attachments: Vec::new(), settings: Default::default(), steer: None }
+}
+
+fn facts() -> TargetFacts {
+    TargetFacts { os: "linux".into(), user: "user".into(), uid: Some(1), home: "/home".into(), distro: None, registration: None, helper_version: "1".into() }
+}
+
+fn ack(e: &mut Engine, ticket: u64) {
+    e.ack(Ack { ticket, result: Ok(Vec::new()) });
+}
+
+impl Log {
+    fn ticket(&self, which: impl Fn(&Write) -> bool) -> u64 {
+        self.store.lock().unwrap().iter().rev().find(|(_, w)| which(w)).unwrap().0
+    }
+
+    fn lines(&self) -> Vec<(ConnectionId, Vec<u8>)> {
+        self.host
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|cmd| match cmd {
+                HostCommand::Write { connection, bytes, .. } => Some((*connection, bytes.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+const A: SessionId = SessionId(1);
+const B: SessionId = SessionId(2);
+
+fn ready(e: &mut Engine) {
+    let generation = e.hosts[&Target::Local].generation;
+    e.host_event(HostEvent::Ready { generation, facts: facts() });
+}
+
+fn start(e: &mut Engine, log: &Log, id: SessionId, provider: ProviderKind) -> ConnectionId {
+    let first = e.hosts.is_empty();
+    open(e, id, provider);
+    e.effect(Effect::Reconnect { session: id });
+    let connection = e.sessions[&id].connection().unwrap();
+    if first {
+        ready(e);
+    }
+    let bind = || log.ticket(|w| matches!(w,Write::BindExternal{session,..} if *session==id));
+    if provider == ProviderKind::Claude {
+        ack(e, bind());
+    }
+    if e.processes[&connection].executable.is_none() {
+        e.host_event(HostEvent::Spawned { connection, executable: "cli".into() });
+    }
+    if provider == ProviderKind::Codex {
+        ack(e, bind());
+    }
+    connection
+}
+
+fn exit(e: &mut Engine, connection: ConnectionId) {
+    e.host_event(HostEvent::Exited { connection, code: Some(1), signal: None, stderr_tail: "failure".into(), truncated: false, cleanup: Cleanup::Complete });
+}
+
+fn event(e: &mut Engine, id: SessionId, event: AgentEvent) {
+    let mut out = Outbox::default();
+    out.emit(id, Scope::Foreground, event);
+    e.route(e.sessions[&id].connection().unwrap(), out);
+}
+
+fn advance(e: &mut Engine, ms: u64) {
+    e.now += Duration::from_millis(ms);
+    e.ms += ms as i64;
+    e.tick();
+}
+
+fn sent(e: &Engine, id: SessionId) -> Delivery {
+    e.sessions[&id].state.transcript().live().find_map(|b| if let Body::User { delivery, .. } = b.body { Some(delivery) } else { None }).unwrap()
+}
+
+#[test]
+fn durable_submit_and_external_binding_gate_both_orders() {
+    for submit_first in [true, false] {
+        let (mut e, log) = engine();
+        open(&mut e, A, ProviderKind::Codex);
+        assert!(log.host.lock().unwrap().is_empty());
+        e.effect(Effect::Submit(submit(A)));
+        let connection = e.sessions[&A].connection().unwrap();
+        ready(&mut e);
+        e.host_event(HostEvent::Spawned { connection, executable: "exe".into() });
+        let submit = log.ticket(|w| matches!(w, Write::Submit { draft_revision: 5, .. }));
+        let bind = log.ticket(|w| matches!(w,Write::BindExternal{external,..} if external.as_str()=="thread-1"));
+        let (first, second) = if submit_first { (submit, bind) } else { (bind, submit) };
+        ack(&mut e, first);
+        assert!(log.lines().is_empty());
+        ack(&mut e, second);
+        ack(&mut e, second);
+        assert_eq!(log.lines(), vec![(connection, b"send".to_vec())]);
+        assert_eq!(sent(&e, A), Delivery::Queued);
+        e.host_event(HostEvent::Written { connection, tag: Some("msg".into()) });
+        assert_eq!(sent(&e, A), Delivery::Sent);
+        let store = log.store.lock().unwrap();
+        let Write::Submit { batch, .. } = &store.iter().find(|(t, _)| *t == submit).unwrap().1 else { panic!() };
+        assert!(log.ui.lock().unwrap().iter().any(|u| matches!(u,Update::Session(b) if Arc::ptr_eq(&b.changes,&batch.changes))));
+    }
+}
+
+#[test]
+fn claude_binds_before_spawn_and_never_resends() {
+    let (mut e, log) = engine();
+    open(&mut e, A, ProviderKind::Claude);
+    e.effect(Effect::Submit(submit(A)));
+    ready(&mut e);
+    assert!(!log.host.lock().unwrap().iter().any(|c| matches!(c, HostCommand::Spawn { .. })));
+    ack(&mut e, log.ticket(|w| matches!(w,Write::BindExternal{external,..} if external.as_str()=="wanted-1")));
+    let conn = e.sessions[&A].connection().unwrap();
+    e.host_event(HostEvent::Spawned { connection: conn, executable: "exe".into() });
+    exit(&mut e, conn);
+    ack(&mut e, log.ticket(|w| matches!(w, Write::Submit { .. })));
+    e.effect(Effect::Reconnect { session: A });
+    let next = e.sessions[&A].connection().unwrap();
+    assert_ne!(conn, next);
+    e.host_event(HostEvent::Spawned { connection: next, executable: "exe".into() });
+    assert_eq!(sent(&e, A), Delivery::Rejected);
+    assert!(log.lines().is_empty());
+}
+
+#[test]
+fn stalled_claude_is_independent_and_crashes_are_scoped() {
+    let (mut e, log) = engine();
+    let a = start(&mut e, &log, A, ProviderKind::Claude);
+    let b = start(&mut e, &log, B, ProviderKind::Claude);
+    for id in [A, B] {
+        e.effect(Effect::Submit(submit(id)));
+        ack(&mut e, log.ticket(|w| matches!(w,Write::Submit{batch,..} if batch.session==id)));
+    }
+    assert_eq!(log.lines().len(), 2);
+    e.written(b, Some("msg".into()));
+    assert_eq!(sent(&e, B), Delivery::Sent);
+    exit(&mut e, a);
+    assert!(matches!(&e.sessions[&A].state.status().link,Link::Lost{detail,..} if detail.contains("failure")));
+    assert_eq!(e.sessions[&B].connection(), Some(b));
+}
+
+#[test]
+fn codex_exit_disconnects_all_members() {
+    let (mut e, log) = engine();
+    let a = start(&mut e, &log, A, ProviderKind::Codex);
+    assert_eq!(a, start(&mut e, &log, B, ProviderKind::Codex));
+    exit(&mut e, a);
+    assert!(e.sessions.values().all(|s| matches!(s.state.status().link, Link::Lost { reason: DisconnectReason::ProcessExited, .. })));
+}
+
+#[test]
+fn duplicate_resume_refused() {
+    let (mut e, log) = engine();
+    for id in [A, B] {
+        e.open(meta(id, ProviderKind::Codex), Open::Resume("thread".into()));
+    }
+    assert_eq!(e.sessions.len(), 1);
+    assert!(matches!(log.ui.lock().unwrap().last(), Some(Update::Failure { session: Some(B), .. })));
+}
+
+fn question(connection: ConnectionId) -> ApprovalRequest {
+    ApprovalRequest { id: ApprovalId { connection, serial: 1 }, operation: None, blocking: true, subject: ApprovalSubject::Questions(Vec::new()), reason: None, options: vec![ApprovalOption { id: "allow".into(), kind: ApprovalChoice::AllowOnce, detail: None }] }
+}
+
+#[test]
+fn old_unknown_and_answered_approval_never_reach_adapter() {
+    let (mut e, log) = engine();
+    let old = start(&mut e, &log, A, ProviderKind::Claude);
+    event(&mut e, A, AgentEvent::ApprovalRequested(question(old)));
+    exit(&mut e, old);
+    e.reconnect(A);
+    let new = e.sessions[&A].connection().unwrap();
+    e.host_event(HostEvent::Spawned { connection: new, executable: "cli".into() });
+    let answer = |connection, id| CommandEnvelope { connection, session: A, command: AgentCommand::ResolveApproval { id, option: "allow".into(), answers: Answers::default(), note: None } };
+    event(&mut e, A, AgentEvent::ApprovalRequested(question(new)));
+    e.command(answer(old, question(old).id));
+    e.command(answer(new, question(old).id));
+    e.command(answer(new, ApprovalId { connection: new, serial: 4 }));
+    assert!(log.commands.lock().unwrap().is_empty());
+    e.command(answer(new, question(new).id));
+    e.command(answer(new, question(new).id));
+    assert_eq!(log.commands.lock().unwrap().len(), 1);
+    event(&mut e, A, AgentEvent::ApprovalReplyFailed { id: question(new).id, retryable: true });
+    e.command(answer(new, question(new).id));
+    assert_eq!(log.commands.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn stale_interrupt_rechecked_between_whole_lines() {
+    let (mut e, log) = engine();
+    let connection = start(&mut e, &log, A, ProviderKind::Codex);
+    event(&mut e, A, AgentEvent::TurnStarted { turn: "old".into(), origin: TurnOrigin::Unknown });
+    let mut out = Outbox::default();
+    out.write(Some(A), b"first".to_vec());
+    out.write(Some(A), b"second".to_vec());
+    e.route(connection, out);
+    let stop = CommandEnvelope { session: A, connection, command: AgentCommand::Interrupt { turn: "old".into() } };
+    e.command(stop.clone());
+    event(&mut e, A, AgentEvent::TurnEnded { turn: "old".into(), outcome: TurnOutcome::Completed });
+    event(&mut e, A, AgentEvent::TurnStarted { turn: "new".into(), origin: TurnOrigin::Unknown });
+    e.command(stop);
+    assert_eq!(log.commands.lock().unwrap().len(), 1);
+    let mut out = Outbox::default();
+    out.write_urgent(A, None, b"urgent".to_vec());
+    e.route(connection, out);
+    assert_eq!(log.lines().len(), 1);
+    e.written(connection, None);
+    e.written(connection, None);
+    assert_eq!(log.lines(), vec![(connection, b"first".to_vec()), (connection, b"urgent".to_vec()), (connection, b"second".to_vec())]);
+    assert_eq!(e.sessions[&A].state.transcript().live().filter(|b| matches!(b.body, Body::Notice { .. })).count(), 2);
+}
+
+#[test]
+fn steering_waits_for_draft_commit() {
+    let (mut e, log) = engine();
+    let conn = start(&mut e, &log, A, ProviderKind::Codex);
+    event(&mut e, A, AgentEvent::TurnStarted { turn: "t".into(), origin: TurnOrigin::Unknown });
+    let mut sub = submit(A);
+    sub.steer = Some((conn, "t".into()));
+    e.submit(sub);
+    assert!(log.lines().is_empty());
+    ack(&mut e, log.ticket(|w| matches!(w, Write::Submit { .. })));
+    assert_eq!(log.lines()[0].1, b"steer");
+}
+
+#[test]
+fn idle_deadline_only_when_needed_and_wakes_coalesce() {
+    let (mut e, log) = engine();
+    assert!(e.deadline().is_none());
+    start(&mut e, &log, A, ProviderKind::Codex);
+    e.tick();
+    advance(&mut e, 250);
+    assert_eq!(log.wakes.load(Ordering::Relaxed), 1);
+    assert!(e.deadline().is_none());
+    assert_eq!(log.refresh.load(Ordering::Relaxed), 1);
+    e.effect(Effect::RefreshQuota { provider: ProviderKind::Codex, target: Target::Local });
+    assert_eq!(log.refresh.load(Ordering::Relaxed), 1);
+    e.window = true;
+    advance(&mut e, 300000);
+    assert_eq!(log.refresh.load(Ordering::Relaxed), 2);
+    e.window = false;
+    assert!(e.deadline().is_none());
+    let conn = start(&mut e, &log, B, ProviderKind::Claude);
+    e.tick();
+    advance(&mut e, 599999);
+    assert!(e.processes.contains_key(&conn));
+    advance(&mut e, 1);
+    assert!(!e.processes.contains_key(&conn));
+}
+
+#[test]
+fn visible_sessions_first_and_reads_wait_for_commit() {
+    let (mut e, log) = engine();
+    start(&mut e, &log, A, ProviderKind::Codex);
+    start(&mut e, &log, B, ProviderKind::Codex);
+    e.visible.insert(B);
+    e.tick();
+    event(&mut e, A, AgentEvent::TextDelta { key: "delta".into(), text: "x".into() });
+    advance(&mut e, 7);
+    let batches = || {
+        log.ui
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|u| match u {
+                Update::Session(b) => Some(b.session),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(batches(), [B, A]);
+    advance(&mut e, 1);
+    assert_eq!(batches(), [B, A, A]);
+    e.effect(Effect::LoadIndex { session: A, stream: Scope::Foreground });
+    assert_eq!(log.reads.load(Ordering::Relaxed), 0);
+    ack(&mut e, log.ticket(|w| matches!(w, Write::Commit(_))));
+    e.completed(e.pool.results.recv_timeout(GRACE).unwrap());
+    assert!(matches!(log.ui.lock().unwrap().last(), Some(Update::Index { .. })));
+}
+
+#[test]
+fn shutdown_ignoring_host_is_bounded_and_stops_work() {
+    let (mut e, log) = engine();
+    start(&mut e, &log, A, ProviderKind::Claude);
+    let start = e.now;
+    e.shutdown();
+    e.effect(Effect::Submit(submit(A)));
+    advance(&mut e, 1900);
+    let flush = log.ticket(|w| matches!(w, Write::Flush));
+    ack(&mut e, flush);
+    assert_eq!(e.report.left_running, None);
+    assert!(e.report.store_flushed);
+    assert!(e.now - start <= GRACE);
+    assert!(log.lines().is_empty());
+}
+
+#[test]
+fn shutdown_collects_survivors() {
+    let (mut e, log) = engine();
+    start(&mut e, &log, A, ProviderKind::Codex);
+    let generation = e.hosts[&Target::Local].generation;
+    e.shutdown();
+    e.host_event(HostEvent::Drained { generation, cleanup: Cleanup::Left(3) });
+    e.tick();
+    ack(&mut e, log.ticket(|w| matches!(w, Write::Flush)));
+    assert_eq!(e.report.left_running, Some(3));
+}
+
+#[test]
+fn copy_pages_only_latest_result_published() {
+    let (mut e, log) = engine();
+    let pos = |n| TextPosition { block: syntra_core::transcript::BlockId(n), leaf: Default::default(), byte: 0, after: false };
+    for request in [1, 2] {
+        e.effect(Effect::CopyRange { session: A, request, stream: Scope::Foreground, from: pos(3), to: pos(1), russian: request == 2, root: format!("/project-{request}").into() });
+    }
+    for _ in 0..2 {
+        e.completed(e.pool.results.recv_timeout(GRACE).unwrap());
+    }
+    assert!(log.pages.load(Ordering::Relaxed) >= 3);
+    let ui = log.ui.lock().unwrap();
+    assert_eq!(ui.iter().filter(|u| matches!(u, Update::Copied { .. })).count(), 1);
+    assert!(matches!(ui.last(),Some(Update::Copied{request:2,text}) if text.as_ref()=="/project-2/ru/1\n/project-2/ru/2\n/project-2/ru/3\n"));
+}
+
+const GIF: &[u8] = b"GIF89a\x01\0\x01\0\x80\0\0\xff\0\0\0\0\0,\0\0\0\0\x01\0\x01\0\0\x02\x02D\x01\0;";
+
+#[test]
+fn unc_paths_use_actual_registration_and_icon_keeps_bytes() {
+    let (mut e, log) = engine();
+    let target = Target::wsl("guid", "Ubuntu", "me");
+    e.targets.push(target.clone());
+    for unc in [r"\\wsl$\Ubuntu\home\me", r"\\wsl.localhost\ubuntu\home\me"] {
+        assert_eq!(work::picked(&e.targets, Target::Local, unc).unwrap(), TargetPath { target: target.clone(), path: "/home/me".into() });
+    }
+    assert!(work::picked(&e.targets, Target::Local, r"\\wsl$\Other\dir").is_err());
+    e.effect(Effect::SetProjectIcon { project: ProjectId(2), source: Some(r"\\wsl$\Ubuntu\icon.gif".into()) });
+    e.completed(e.pool.results.recv_timeout(GRACE).unwrap());
+    assert!(log.store.lock().unwrap().iter().any(|(_, w)| matches!(w,Write::Icon{original:Some(bytes),..} if bytes==GIF)));
+}
+
+#[test]
+fn first_frame_and_oversize() {
+    let decoded = image::decode(GIF, 32).unwrap();
+    assert_eq!(decoded.rgba, [255, 0, 0, 255]);
+    assert!(image::decode(GIF, 0).is_err());
+    assert!(image::decode(&GIF[..8], 32).is_err());
+}
+
+#[test]
+fn png_jpeg_and_ico_scale_proportionally() {
+    let png = [
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 4, 0, 0, 0, 2, 8, 6, 0, 0, 0, 127, 168, 125, 99, 0, 0, 0, 1, 115, 82, 71, 66, 0, 174, 206, 28, 233, 0, 0, 0, 4, 103, 65, 77, 65, 0, 0, 177, 143, 11, 252, 97, 5, 0, 0, 0, 9, 112, 72, 89, 115,
+        0, 0, 14, 195, 0, 0, 14, 195, 1, 199, 111, 168, 100, 0, 0, 0, 16, 73, 68, 65, 84, 24, 87, 99, 248, 207, 192, 240, 159, 1, 31, 0, 0, 62, 227, 1, 255, 110, 48, 249, 238, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+    ];
+    let jpeg = [
+        255, 216, 255, 224, 0, 16, 74, 70, 73, 70, 0, 1, 1, 1, 0, 96, 0, 96, 0, 0, 255, 219, 0, 67, 0, 3, 2, 2, 3, 2, 2, 3, 3, 3, 3, 4, 3, 3, 4, 5, 8, 5, 5, 4, 4, 5, 10, 7, 7, 6, 8, 12, 10, 12, 12, 11, 10, 11, 11, 13, 14, 18, 16, 13, 14, 17, 14, 11, 11, 16, 22, 16, 17,
+        19, 20, 21, 21, 21, 12, 15, 23, 24, 22, 20, 24, 18, 20, 21, 20, 255, 219, 0, 67, 1, 3, 4, 4, 5, 4, 5, 9, 5, 5, 9, 20, 13, 11, 13, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20,
+        20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 255, 192, 0, 17, 8, 0, 2, 0, 4, 3, 1, 34, 0, 2, 17, 1, 3, 17, 1, 255, 196, 0, 31, 0, 0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 255, 196, 0, 181, 16,
+        0, 2, 1, 3, 3, 2, 4, 3, 5, 5, 4, 4, 0, 0, 1, 125, 1, 2, 3, 0, 4, 17, 5, 18, 33, 49, 65, 6, 19, 81, 97, 7, 34, 113, 20, 50, 129, 145, 161, 8, 35, 66, 177, 193, 21, 82, 209, 240, 36, 51, 98, 114, 130, 9, 10, 22, 23, 24, 25, 26, 37, 38, 39, 40, 41, 42, 52, 53, 54,
+        55, 56, 57, 58, 67, 68, 69, 70, 71, 72, 73, 74, 83, 84, 85, 86, 87, 88, 89, 90, 99, 100, 101, 102, 103, 104, 105, 106, 115, 116, 117, 118, 119, 120, 121, 122, 131, 132, 133, 134, 135, 136, 137, 138, 146, 147, 148, 149, 150, 151, 152, 153, 154, 162, 163, 164,
+        165, 166, 167, 168, 169, 170, 178, 179, 180, 181, 182, 183, 184, 185, 186, 194, 195, 196, 197, 198, 199, 200, 201, 202, 210, 211, 212, 213, 214, 215, 216, 217, 218, 225, 226, 227, 228, 229, 230, 231, 232, 233, 234, 241, 242, 243, 244, 245, 246, 247, 248, 249,
+        250, 255, 196, 0, 31, 1, 0, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 255, 196, 0, 181, 17, 0, 2, 1, 2, 4, 4, 3, 4, 7, 5, 4, 4, 0, 1, 2, 119, 0, 1, 2, 3, 17, 4, 5, 33, 49, 6, 18, 65, 81, 7, 97, 113, 19, 34, 50, 129, 8,
+        20, 66, 145, 161, 177, 193, 9, 35, 51, 82, 240, 21, 98, 114, 209, 10, 22, 36, 52, 225, 37, 241, 23, 24, 25, 26, 38, 39, 40, 41, 42, 53, 54, 55, 56, 57, 58, 67, 68, 69, 70, 71, 72, 73, 74, 83, 84, 85, 86, 87, 88, 89, 90, 99, 100, 101, 102, 103, 104, 105, 106,
+        115, 116, 117, 118, 119, 120, 121, 122, 130, 131, 132, 133, 134, 135, 136, 137, 138, 146, 147, 148, 149, 150, 151, 152, 153, 154, 162, 163, 164, 165, 166, 167, 168, 169, 170, 178, 179, 180, 181, 182, 183, 184, 185, 186, 194, 195, 196, 197, 198, 199, 200, 201,
+        202, 210, 211, 212, 213, 214, 215, 216, 217, 218, 226, 227, 228, 229, 230, 231, 232, 233, 234, 242, 243, 244, 245, 246, 247, 248, 249, 250, 255, 218, 0, 12, 3, 1, 0, 2, 17, 3, 17, 0, 63, 0, 252, 173, 158, 121, 46, 102, 146, 105, 164, 105, 101, 145, 139, 188,
+        142, 196, 179, 49, 57, 36, 147, 212, 154, 40, 162, 179, 167, 240, 47, 67, 175, 23, 254, 241, 83, 252, 79, 243, 63, 255, 217,
+    ];
+    let mut ico = b"\0\0\x01\0\x01\0\x04\x02\0\0\x01\0\x20\0".to_vec();
+    ico.extend_from_slice(&(png.len() as u32).to_le_bytes());
+    ico.extend_from_slice(&22u32.to_le_bytes());
+    ico.extend_from_slice(&png);
+    for bytes in [png.as_slice(), jpeg.as_slice(), &ico] {
+        let decoded = image::decode(bytes, 2).unwrap();
+        assert_eq!(decoded.original, (4, 2));
+        assert_eq!((decoded.width, decoded.height, decoded.rgba.len()), (2, 1, 8));
+    }
+}
+
+#[test]
+fn webp_first_frame() {
+    let webp = [82, 73, 70, 70, 34, 0, 0, 0, 87, 69, 66, 80, 86, 80, 56, 32, 22, 0, 0, 0, 48, 1, 0, 157, 1, 42, 1, 0, 1, 0, 14, 192, 254, 37, 164, 0, 3, 112, 0, 0, 0, 0];
+    let result = image::decode(&webp, 1);
+    assert_eq!(result.unwrap().original, (1, 1));
+    assert!(image::decode(&webp[..8], 1).is_err());
+}
+
+#[test]
+fn failed_submit_is_never_delivered() {
+    let (mut e, log) = engine();
+    start(&mut e, &log, A, ProviderKind::Codex);
+    e.submit(submit(A));
+    let ticket = log.ticket(|w| matches!(w, Write::Submit { .. }));
+    e.ack(Ack { ticket, result: Err(Error::Service("disk full".into())) });
+    ack(&mut e, ticket);
+    assert!(log.lines().is_empty());
+    assert_eq!(sent(&e, A), Delivery::Rejected);
+    assert!(e.sessions[&A].failed);
+}
+
+#[test]
+fn outstanding_credit_pauses_and_resumes() {
+    use syntra_core::session::Change;
+    use syntra_core::transcript::{BlockId, Patch};
+    let (mut e, log) = engine();
+    let text: Arc<str> = "x".repeat(1 << 20).into();
+    let changes = (0..33).map(|n| Change::Block { stream: Scope::Foreground, patch: Patch::AppendText { block: BlockId(0), text: text.clone(), revision: n, at: u64::from(n) << 20, lines: 0 } }).collect();
+    e.write(Write::Commit(vec![Batch { session: A, from: 0, through: 33, changes: Arc::new(changes) }]));
+    let credit = || log.host.lock().unwrap().iter().filter_map(|cmd| if let HostCommand::StdoutCredit(on) = cmd { Some(*on) } else { None }).collect::<Vec<_>>();
+    assert_eq!(credit(), [false]);
+    ack(&mut e, log.ticket(|w| matches!(w, Write::Commit(_))));
+    assert_eq!(credit(), [false, true]);
+}
+
+#[test]
+fn bad_target_and_old_generation_cannot_spawn() {
+    let (mut e, log) = engine();
+    let mut m = meta(A, ProviderKind::Claude);
+    m.facts = Some(Arc::new(TargetFacts { home: "/other".into(), ..facts() }));
+    e.open(m, Open::Resume("stored".into()));
+    e.submit(submit(A));
+    e.host_event(HostEvent::Ready { generation: ConnectionId(0), facts: facts() });
+    assert_eq!(e.sessions[&A].state.status().link, Link::Connecting);
+    ready(&mut e);
+    assert!(matches!(e.sessions[&A].state.status().link, Link::Lost { reason: DisconnectReason::TargetMismatch, .. }));
+    assert!(!log.store.lock().unwrap().iter().any(|(_, w)| matches!(w, Write::Submit { .. })));
+    assert!(!log.host.lock().unwrap().iter().any(|c| matches!(c, HostCommand::Spawn { .. })));
+}
+
+#[test]
+fn refused_launch_does_not_replace_a_foreign_executable() {
+    let (mut e, log) = engine();
+    open(&mut e, A, ProviderKind::Codex);
+    e.reconnect(A);
+    ready(&mut e);
+    let connection = e.sessions[&A].connection().unwrap();
+    e.host_event(HostEvent::SpawnFailed { connection, error: syntra_host::proto::HostError { kind: syntra_host::proto::HostErrorKind::ForeignExecutable, message: "cli.exe".into() } });
+    advance(&mut e, 600000);
+    assert_eq!(log.host.lock().unwrap().iter().filter(|c| matches!(c, HostCommand::Spawn { .. })).count(), 1);
+    assert!(log.ui.lock().unwrap().iter().any(|u| matches!(u, Update::Setup { setup: ProviderSetup::Foreign { .. }, .. })));
+}
+
+#[test]
+fn real_runtime_thread_has_one_shared_timeout() {
+    struct Writer(Sender<Ack>);
+    impl StorePort for Writer {
+        fn send(&mut self, ticket: u64, _: Write) -> Result<()> {
+            self.0.try_send(Ack { ticket, result: Ok(Vec::new()) }).map_err(|_| Error::Busy)
+        }
+    }
+    let log = Arc::new(Log::default());
+    let mut host = None;
+    let runtime = Runtime::spawn(Startup::default(), |input| {
+        host = Some(input.host);
+        Ports { store: Box::new(Writer(input.store)), ..ports(&log) }
+    })
+    .unwrap();
+    for target in [Target::Local, Target::wsl("guid", "Ubuntu", "me")] {
+        runtime.effect(Effect::ConnectTarget { target }).unwrap();
+    }
+    let now = Instant::now();
+    runtime.effect(Effect::Shutdown).unwrap();
+    assert!(matches!(runtime.effect(Effect::Submit(submit(A))), Err(Error::Closed)));
+    let report = runtime.join().unwrap();
+    assert!(now.elapsed() <= GRACE);
+    assert!(report.store_flushed);
+    assert_eq!(report.left_running, None);
+    let deadlines: Vec<_> = log.host.lock().unwrap().iter().filter_map(|cmd| if let HostCommand::Shutdown { deadline, .. } = cmd { Some(*deadline) } else { None }).collect();
+    assert_eq!(deadlines.len(), 2);
+    assert_eq!(deadlines[0], deadlines[1]);
+    assert!(matches!(log.ui.lock().unwrap().last(), Some(Update::ShutdownComplete { left_running: None })));
+    drop(host);
+}
+
+#[test]
+fn signed_out_clears_quota_and_stops_pending_submission() {
+    let (mut e, log) = engine();
+    let conn = start(&mut e, &log, A, ProviderKind::Codex);
+    e.submit(submit(A));
+    event(&mut e, A, AgentEvent::Disconnected { reason: DisconnectReason::SignedOut, detail: "auth".into(), resumable: true });
+    ack(&mut e, log.ticket(|w| matches!(w, Write::Submit { .. })));
+    assert!(log.lines().is_empty());
+    assert!(!e.processes.contains_key(&conn));
+    assert_eq!(e.quota.entries()[0].availability, QuotaAvailability::SignedOut);
+    assert!(log.ui.lock().unwrap().iter().any(|u| matches!(u, Update::Setup { setup: ProviderSetup::SignedOut { .. }, .. })));
+}
+
+#[test]
+fn releasing_one_codex_session_keeps_shared_process() {
+    let (mut e, log) = engine();
+    let conn = start(&mut e, &log, A, ProviderKind::Codex);
+    start(&mut e, &log, B, ProviderKind::Codex);
+    e.effect(Effect::ReleaseSession { session: A });
+    assert_eq!(e.processes[&conn].members, HashSet::from([B]));
+    e.effect(Effect::ReleaseSession { session: B });
+    assert!(e.processes.is_empty());
+    assert_eq!(log.host.lock().unwrap().iter().filter(|cmd| matches!(cmd, HostCommand::Kill { .. })).count(), 1);
+}
+
+#[test]
+fn wsl_submission_waits_for_matching_identity() {
+    let (mut e, log) = engine();
+    let mut m = meta(A, ProviderKind::Codex);
+    m.root.target = Target::wsl("guid", "distro", "user");
+    let target = m.root.target.clone();
+    e.open(m, Open::New { wanted: "ignored".into() });
+    e.submit(submit(A));
+    let generation = e.hosts[&target].generation;
+    ack(&mut e, log.ticket(|w| matches!(w, Write::Save(Effect::EditSession { edit: SessionEdit::Queue(_), .. }))));
+    assert!(!log.store.lock().unwrap().iter().any(|(_, w)| matches!(w, Write::Submit { .. })));
+    e.host_event(HostEvent::Ready { generation, facts: TargetFacts { registration: Some("guid".into()), ..facts() } });
+    assert_eq!(sent(&e, A), Delivery::Queued);
+    assert!(log.store.lock().unwrap().iter().any(|(_, w)| matches!(w, Write::Submit { .. })));
+    assert!(log.lines().is_empty());
+}
+
+#[test]
+fn no_quota_overlap_across_two_claude_processes() {
+    let (mut e, log) = engine();
+    let c = start(&mut e, &log, A, ProviderKind::Claude);
+    start(&mut e, &log, B, ProviderKind::Claude);
+    let scope = e.sessions[&A].scope();
+    assert_eq!(log.refresh.load(Ordering::Relaxed), 1);
+    e.window = true;
+    log.hold_refresh.store(true, Ordering::Release);
+    advance(&mut e, 60001);
+    e.refresh_scope(scope.clone());
+    advance(&mut e, 300001);
+    e.refresh_scope(scope);
+    assert_eq!(log.refresh.load(Ordering::Relaxed), 2);
+    let generation = e.hosts[&Target::Local].generation;
+    e.host_event(HostEvent::Lost { generation, reason: "lost".into() });
+    advance(&mut e, 300001);
+    assert_eq!(log.refresh.load(Ordering::Relaxed), 2);
+    assert!(!e.processes.contains_key(&c));
+    assert!(e.sessions.values().all(|s| matches!(s.state.status().link, Link::Lost { reason: DisconnectReason::TargetLost, .. })));
+}
+
+#[test]
+fn unrelated_commit_cannot_acknowledge_a_submit() {
+    let (mut e, log) = engine();
+    start(&mut e, &log, A, ProviderKind::Codex);
+    e.submit(submit(A));
+    let ticket = log.ticket(|w| matches!(w, Write::Submit { .. }));
+    event(&mut e, A, AgentEvent::TextDelta { key: "delta".into(), text: "x".into() });
+    advance(&mut e, 8);
+    advance(&mut e, 250);
+    ack(&mut e, log.ticket(|w| matches!(w, Write::Commit(_))));
+    assert!(log.lines().is_empty());
+    ack(&mut e, ticket);
+    assert_eq!(log.lines().len(), 1);
+}
+
+#[test]
+fn ready_and_disconnect_in_one_reply_do_not_send() {
+    let (mut e, log) = engine();
+    let conn = start(&mut e, &log, A, ProviderKind::Claude);
+    let ready = e.sessions[&A].state.status().ready.clone().unwrap();
+    e.sessions.get_mut(&A).unwrap().state.connecting(conn);
+    e.submit(submit(A));
+    ack(&mut e, log.ticket(|w| matches!(w, Write::Submit { .. })));
+    let mut out = Outbox::default();
+    out.emit(A, Scope::Foreground, AgentEvent::Ready(ready));
+    out.emit(A, Scope::Foreground, AgentEvent::Disconnected { reason: DisconnectReason::ProtocolError, detail: "closed".into(), resumable: false });
+    e.route(conn, out);
+    assert!(matches!(e.sessions[&A].state.status().link, Link::Lost { resumable: false, .. }));
+    assert!(log.lines().is_empty());
+}
+
+#[test]
+fn rejects_extreme_dimensions_before_allocating_pixels() {
+    assert!(matches!(image::dimensions((u32::MAX, u32::MAX), 1), Err(Error::TooLarge)));
+    assert!(matches!(image::dimensions((4097, 4096), 64), Err(Error::TooLarge)));
+    assert_eq!(image::dimensions((4096, 4096), 64).unwrap(), (64, 64));
+    assert_eq!(image::dimensions((2, 1), 512).unwrap(), (2, 1));
+}
+
+#[test]
+fn failed_layout_does_not_invalidate_history_flush() {
+    let (mut e, log) = engine();
+    e.effect(Effect::SaveLayout(Default::default()));
+    e.ack(Ack { ticket: log.ticket(|w| matches!(w, Write::Save(_))), result: Err(Error::InvalidData) });
+    e.shutdown();
+    e.tick();
+    ack(&mut e, log.ticket(|w| matches!(w, Write::Flush)));
+    assert!(e.report.store_flushed);
+    assert!(log.ui.lock().unwrap().iter().any(|u| matches!(u, Update::Failure { .. })));
+}
+
+#[test]
+fn probe_has_no_session_and_cannot_outlive_deadline() {
+    let (mut e, log) = engine();
+    e.setup(Target::Local);
+    ready(&mut e);
+    assert!(e.sessions.is_empty());
+    let probes: Vec<_> = e.processes.keys().copied().collect();
+    assert!(!probes.is_empty());
+    for connection in probes {
+        e.host_event(HostEvent::Spawned { connection, executable: "probe".into() });
+    }
+    advance(&mut e, 31000);
+    assert!(e.processes.is_empty());
+    assert!(log.lines().is_empty());
+}
+
+#[test]
+fn deletion_while_submit_is_pending_never_writes_to_provider() {
+    let (mut e, log) = engine();
+    let conn = start(&mut e, &log, A, ProviderKind::Codex);
+    start(&mut e, &log, B, ProviderKind::Codex);
+    e.submit(submit(A));
+    let ticket = log.ticket(|w| matches!(w, Write::Submit { .. }));
+    e.effect(Effect::DeleteSession { session: A });
+    ack(&mut e, ticket);
+    e.host_event(HostEvent::Written { connection: conn, tag: Some("msg".into()) });
+    assert!(log.lines().is_empty());
+    ack(&mut e, log.ticket(|w| matches!(w, Write::Save(Effect::DeleteSession { session: A }))));
+    assert!(!e.sessions.contains_key(&A) && !e.saved.contains_key(&A));
+    assert_eq!(e.sessions[&B].connection(), Some(conn));
+    assert!(log.lines().is_empty());
+}
+
+#[test]
+fn provider_lines_require_a_single_durable_submit() {
+    let (mut e, log) = engine();
+    let conn = start(&mut e, &log, A, ProviderKind::Codex);
+    let inject = |e: &mut Engine| {
+        let mut out = Outbox::default();
+        out.write_message(A, "msg".into(), None, b"duplicate".to_vec());
+        e.route(conn, out);
+    };
+    e.submit(submit(A));
+    inject(&mut e);
+    assert!(log.lines().is_empty());
+    ack(&mut e, log.ticket(|w| matches!(w, Write::Submit { .. })));
+    e.written(conn, Some("msg".into()));
+    inject(&mut e);
+    assert_eq!(log.lines(), vec![(conn, b"send".to_vec())]);
+}
+
+#[test]
+fn detached_codex_sends_cleanup_without_stale_commands() {
+    let (mut e, log) = engine();
+    let conn = start(&mut e, &log, A, ProviderKind::Codex);
+    start(&mut e, &log, B, ProviderKind::Codex);
+    e.effect(Effect::DeleteSession { session: A });
+    let mut out = Outbox::default();
+    let unsubscribe = br#"{"id":7,"method":"thread/unsubscribe"}"#.to_vec();
+    out.write(Some(A), br#"{"id":6,"method":"thread/start"}"#.to_vec());
+    out.write(Some(A), unsubscribe.clone());
+    e.route(conn, out);
+    assert_eq!(log.lines(), vec![(conn, unsubscribe)]);
+}
+
+#[test]
+fn shutdown_bypasses_a_full_ui_queue_and_preserves_pending_writes() {
+    struct Sink(Sender<Update>);
+    impl UiSink for Sink {
+        fn push(&mut self, u: Update) {
+            let _ = self.0.send(u);
+        }
+        fn wake(&self) {}
+    }
+    struct Writer(Sender<Ack>, Arc<Log>);
+    impl StorePort for Writer {
+        fn send(&mut self, ticket: u64, write: Write) -> Result<()> {
+            self.1.store.lock().unwrap().push((ticket, write));
+            self.0.try_send(Ack { ticket, result: Ok(vec![]) }).map_err(|_| Error::Busy)
+        }
+    }
+    let log = Arc::new(Log::default());
+    let (tx, rx) = bounded(0);
+    let runtime = Runtime::spawn(Startup::default(), |input| Ports { store: Box::new(Writer(input.store, log.clone())), ui: Box::new(Sink(tx)), ..ports(&log) }).unwrap();
+    for _ in 0..256 {
+        runtime.visible(false, HashSet::new()).unwrap();
+    }
+    let effect = runtime.offer(Effect::SaveSettings(Settings::default())).unwrap();
+    let now = Instant::now();
+    runtime.finish(VecDeque::from([effect])).unwrap();
+    runtime.finish(VecDeque::new()).unwrap();
+    assert!(runtime.offer(Effect::Submit(submit(A))).is_some());
+    drop(rx);
+    assert!(runtime.join().unwrap().store_flushed);
+    assert!(now.elapsed() < GRACE);
+    let writes = log.store.lock().unwrap();
+    assert_eq!(writes.len(), 2);
+    assert!(matches!(writes[0].1, Write::Save(Effect::SaveSettings(_))));
+    assert!(matches!(writes[1].1, Write::Flush));
+}
+
+#[test]
+fn refused_connect_ends_waiting_file_operation_and_ignores_old_ready() {
+    let (mut e, log) = engine();
+    let target = Target::wsl("guid", "test", "user");
+    let mut session = meta(A, ProviderKind::Claude);
+    session.root.target = target.clone();
+    e.open(session, Open::New { wanted: "one".into() });
+    e.job(Effect::StorePastedImage { session: A, png: vec![0] });
+    let generation = e.hosts[&target].generation;
+    e.host_event(HostEvent::Refused { generation, error: syntra_host::proto::HostError { kind: syntra_host::proto::HostErrorKind::Unsupported, message: "missing helper".into() } });
+    e.connect(target.clone());
+    e.host_event(HostEvent::Ready { generation, facts: facts() });
+    assert!(!e.hosts[&target].ready);
+    assert!(log.ui.lock().unwrap().iter().any(|u| matches!(u, Update::Failure { .. })));
+}
+
+#[test]
+fn closing_with_a_busy_writer_has_a_hard_deadline() {
+    struct Busy(Sender<Ack>);
+    impl StorePort for Busy {
+        fn send(&mut self, _ticket: u64, _write: Write) -> Result<()> {
+            assert!(self.0.is_empty());
+            Ok(())
+        }
+    }
+    let log = Arc::new(Log::default());
+    let runtime = Runtime::spawn(Startup::default(), |input| Ports { store: Box::new(Busy(input.store)), ..ports(&log) }).unwrap();
+    let now = Instant::now();
+    runtime.effect(Effect::Shutdown).unwrap();
+    assert!(!runtime.join().unwrap().store_flushed);
+    assert!(now.elapsed() <= GRACE);
+}
+
+#[test]
+fn missing_wsl_helper_restores_unqueued_submission() {
+    let (mut e, log) = engine();
+    let mut m = meta(A, ProviderKind::Claude);
+    m.root.target = Target::wsl("guid", "Ubuntu", "me");
+    let target = m.root.target.clone();
+    e.open(m, Open::New { wanted: "one".into() });
+    e.submit(submit(A));
+    let generation = e.hosts[&target].generation;
+    e.host_event(HostEvent::Refused { generation, error: syntra_host::proto::HostError { kind: syntra_host::proto::HostErrorKind::Unsupported, message: "missing helper".into() } });
+    assert!(log.ui.lock().unwrap().iter().any(|u| matches!(u, Update::Failure { session: Some(A), .. })));
+    assert!(log.lines().is_empty());
+    assert!(!log.store.lock().unwrap().iter().any(|(_, w)| matches!(w, Write::Submit { .. })));
+}
+
+#[test]
+fn real_probes_only_initialize_without_opening_a_chat() {
+    let (mut e, log) = engine();
+    e.ports.adapters = Box::new(crate::boot::Adapters);
+    e.setup(Target::Local);
+    ready(&mut e);
+    let mut connections = Vec::new();
+    for cmd in log.host.lock().unwrap().iter() {
+        if let HostCommand::Spawn { connection, launch, .. } = cmd {
+            connections.push(*connection);
+            assert!(launch.cwd.is_empty());
+            match launch.program.as_str() {
+                "claude" => {
+                    assert!(launch.args.iter().any(|a| a == "--no-session-persistence"));
+                    assert!(!launch.args.iter().any(|a| a == "--session-id" || a == "--resume"));
+                }
+                "codex" => assert_eq!(launch.args, ["app-server"]),
+                _ => panic!(),
+            }
+        }
+    }
+    assert_eq!(connections.len(), 2);
+    for connection in connections {
+        e.host_event(HostEvent::Spawned { connection, executable: "probe".into() });
+    }
+    let lines = log.lines();
+    assert_eq!(lines.len(), 2);
+    for (_, bytes) in lines {
+        let rpc: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(rpc["method"] == "initialize" || rpc["request"]["subtype"] == "initialize");
+    }
+    assert!(e.sessions.is_empty());
+    assert!(!log.store.lock().unwrap().iter().any(|(_, w)| matches!(w, Write::Submit { .. } | Write::Create(_) | Write::BindExternal { .. })));
+}
+
+#[test]
+fn system_language_applies_to_provider_errors() {
+    let (mut e, log) = engine();
+    start(&mut e, &log, A, ProviderKind::Claude);
+    e.russian_system = true;
+    event(&mut e, A, AgentEvent::Notice { severity: Severity::Error, text: syntra_core::phrase!("Failure", "Ошибка").into(), detail: None });
+    assert!(e.sessions[&A].state.transcript().live().any(|b| matches!(&b.body,Body::Notice{text,..} if text=="Ошибка")));
+}
+
+#[test]
+fn failed_startup_never_starts_runtime() {
+    let result = Runtime::try_spawn(Startup::default(), |_| Err(std::io::Error::other("writer failed")));
+    assert!(result.is_err());
+}
+
+#[test]
+fn a_late_binding_keeps_the_title_suggested_meanwhile() {
+    let (mut e, log) = engine();
+    open(&mut e, A, ProviderKind::Claude);
+    e.effect(Effect::Submit(submit(A)));
+    ready(&mut e);
+    e.effect(Effect::EditSession { session: A, edit: SessionEdit::SuggestedTitle("hello".into()) });
+    ack(&mut e, log.ticket(|w| matches!(w, Write::BindExternal { .. })));
+    let titles: Vec<_> = log.ui.lock().unwrap().iter().filter_map(|u| if let Update::SessionMeta(meta) = u { Some(meta.title.clone()) } else { None }).collect();
+    assert_eq!(titles, ["hello"]);
+    e.effect(Effect::EditSession { session: A, edit: SessionEdit::Title("mine".into()) });
+    e.effect(Effect::EditSession { session: A, edit: SessionEdit::SuggestedTitle("late".into()) });
+    assert_eq!(e.sessions[&A].meta.title, "mine");
+}
+
+#[test]
+fn review_detached_codex_cannot_send_grants_or_answers() {
+    let (mut e, log) = engine();
+    let conn = start(&mut e, &log, A, ProviderKind::Codex);
+    start(&mut e, &log, B, ProviderKind::Codex);
+    e.release(A);
+    let mut out = Outbox::default();
+    out.write_urgent(A, None, br#"{"id":2,"result":{"permissions":{"network":{"enabled":true}},"scope":"session"}}"#.to_vec());
+    out.write_urgent(A, None, br#"{"id":3,"result":{"answers":{}}}"#.to_vec());
+    e.route(conn, out);
+    assert!(log.lines().is_empty());
+}
+
+#[test]
+fn review_same_message_key_on_shared_process_has_independent_delivery() {
+    let (mut e, log) = engine();
+    let conn = start(&mut e, &log, A, ProviderKind::Codex);
+    start(&mut e, &log, B, ProviderKind::Codex);
+    for id in [A, B] {
+        e.submit(submit(id));
+        e.publish_one(id);
+        ack(&mut e, log.ticket(|w| matches!(w, Write::Submit { .. })));
+    }
+    assert_eq!(log.lines().len(), 1);
+    exit(&mut e, conn);
+    assert_eq!(sent(&e, A), Delivery::Unconfirmed);
+    assert_eq!(sent(&e, B), Delivery::Rejected);
+}
+
+fn shared_codex() -> (Engine, Arc<Log>, ConnectionId) {
+    let (mut e, log) = engine();
+    let conn = start(&mut e, &log, A, ProviderKind::Codex);
+    let mut adapter = syntra_providers::codex::CodexAdapter::new(conn, Target::Local);
+    let mut init = Outbox::default();
+    adapter.attach(A, e.sessions[&A].spec(), &mut init);
+    adapter.started(0, &mut init);
+    adapter.line(1, br#"{"id":1,"result":{}}"#, &mut init);
+    adapter.line(2, br#"{"id":5,"result":{"thread":{"id":"thread-1"}}}"#, &mut init);
+    e.processes.get_mut(&conn).unwrap().adapter = Box::new(adapter);
+    (e, log, conn)
+}
+
+#[test]
+fn review_worker_reply_uses_its_own_turn() {
+    let (mut e, log, conn) = shared_codex();
+    e.call(conn, |a, out| {
+        a.line(3, br#"{"method":"thread/started","params":{"thread":{"id":"child","parentThreadId":"thread-1"}}}"#, out);
+        a.line(4, br#"{"id":"req","method":"item/commandExecution/requestApproval","params":{"threadId":"child","turnId":"work","itemId":"i","command":"date"}}"#, out);
+    });
+    let approval = &e.sessions[&A].state.status().approvals[0];
+    assert!(approval.worker.is_some());
+    e.command(CommandEnvelope { session: A, connection: conn, command: AgentCommand::ResolveApproval { id: approval.request.id, option: "decline".into(), answers: Answers::default(), note: None } });
+    assert!(log.lines().iter().any(|(_, bytes)| serde_json::from_slice::<serde_json::Value>(bytes).unwrap()["result"]["decision"] == "decline"));
+}
+
+#[test]
+fn review_stop_cannot_follow_reused_task_id_while_queued() {
+    let (mut e, log) = engine();
+    let conn = start(&mut e, &log, A, ProviderKind::Claude);
+    let mut adapter = syntra_providers::claude::ClaudeAdapter::new(conn, A, e.sessions[&A].spec());
+    adapter.started(0, &mut Outbox::default());
+    adapter.line(1, br#"{"type":"control_response","response":{"request_id":"init","subtype":"success","response":{}}}"#, &mut Outbox::default());
+    e.processes.get_mut(&conn).unwrap().adapter = Box::new(adapter);
+    e.call(conn, |a, out| {
+        out.write(Some(A), b"busy".to_vec());
+        a.line(2, br#"{"type":"system","subtype":"task_started","task_id":"x","task_type":"local_bash","run_id":"a"}"#, out);
+    });
+    e.command(CommandEnvelope { session: A, connection: conn, command: AgentCommand::StopWorkers { kind: WorkerKind::Task, confirmed: vec![syntra_core::command::WorkerRun { id: "x".into(), run: 1 }] } });
+    assert_eq!(e.processes[&conn].urgent.len(), 1);
+    e.call(conn, |a, out| a.line(3, br#"{"type":"system","subtype":"task_started","task_id":"x","task_type":"local_bash","run_id":"b"}"#, out));
+    e.written(conn, None);
+    assert_eq!(log.lines().len(), 1);
+}
+
+#[test]
+fn review_explicit_submit_after_host_loss_sends_once_after_new_commit() {
+    for provider in [ProviderKind::Claude, ProviderKind::Codex] {
+        let (mut e, log) = engine();
+        let old = start(&mut e, &log, A, provider);
+        let generation = e.hosts[&Target::Local].generation;
+        e.submit(submit(A));
+        let late = log.ticket(|w| matches!(w, Write::Submit { .. }));
+        e.host_event(HostEvent::Lost { generation, reason: "lost".into() });
+        e.submit(Submission { message: "new".into(), ..submit(A) });
+        let conn = e.sessions[&A].connection().unwrap();
+        assert_ne!(old, conn);
+        assert!(e.queues[&A].validating());
+        ack(&mut e, log.ticket(|w| matches!(w, Write::Save(Effect::EditSession { edit: SessionEdit::Queue(_), .. }))));
+        e.host_event(HostEvent::Ready { generation, facts: facts() });
+        ack(&mut e, late);
+        ready(&mut e);
+        e.publish_one(A);
+        let new = log.ticket(|w| matches!(w, Write::Submit { .. }));
+        assert_ne!(late, new);
+        e.host_event(HostEvent::Spawned { connection: conn, executable: "cli".into() });
+        assert!(log.lines().is_empty());
+        ack(&mut e, new);
+        ack(&mut e, new);
+        assert_eq!(log.lines(), vec![(conn, b"send".to_vec())]);
+        assert!(matches!(&log.commands.lock().unwrap()[0].1,AgentCommand::Send{message,..} if message.as_str()=="new"));
+    }
+}
+
+#[test]
+fn review_signed_out_initial_read_does_not_block_manual_refresh() {
+    let (mut e, log) = engine();
+    log.hold_refresh.store(true, Ordering::Release);
+    start(&mut e, &log, A, ProviderKind::Codex);
+    event(&mut e, A, AgentEvent::Quota(QuotaObservation { account: None, plan: None, availability: QuotaAvailability::SignedOut, buckets: Vec::new(), coverage: QuotaCoverage::Patch, blocked: None }));
+    advance(&mut e, 60001);
+    e.refresh_scope(e.sessions[&A].scope());
+    assert_eq!(log.refresh.load(Ordering::Acquire), 2);
+}
+
+#[test]
+fn review_uninitialized_claude_has_no_expired_quota_timer() {
+    let (mut e, log) = engine();
+    let old = start(&mut e, &log, A, ProviderKind::Claude);
+    exit(&mut e, old);
+    e.window = true;
+    advance(&mut e, 300001);
+    e.reconnect(A);
+    let conn = e.sessions[&A].connection().unwrap();
+    e.processes.get_mut(&conn).unwrap().executable = Some("cli".into());
+    e.quotas();
+    assert!(e.quota_deadline().is_none());
+}
+
+#[test]
+fn review_detaching_unsent_open_does_not_exhaust_shared_codex() {
+    let (mut e, log, conn) = shared_codex();
+    e.call(conn, |_, out| out.write(Some(A), b"busy".to_vec()));
+    open(&mut e, B, ProviderKind::Codex);
+    for _ in 0..1030 {
+        e.reconnect(B);
+        assert_eq!(e.processes[&conn].normal.len(), 1);
+        e.disconnect(B, DisconnectReason::Requested, String::new());
+        assert!(e.processes[&conn].normal.is_empty());
+    }
+    assert_eq!(log.lines().len(), 1);
+}
+
+#[test]
+fn review_cancelled_interrupt_no_longer_owns_an_rpc() {
+    let (mut e, _, conn) = shared_codex();
+    e.call(conn, |a, out| {
+        out.write(Some(A), b"busy".to_vec());
+        a.line(3, br#"{"method":"turn/started","params":{"threadId":"thread-1","turn":{"id":"old","status":"inProgress"}}}"#, out);
+    });
+    e.command(CommandEnvelope { session: A, connection: conn, command: AgentCommand::Interrupt { turn: "old".into() } });
+    assert_eq!(e.processes[&conn].urgent.len(), 1);
+    e.call(conn, |a, out| a.line(4, br#"{"method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"old","status":"completed"}}}"#, out));
+    e.written(conn, None);
+    let before = e.sessions[&A].state.revision();
+    e.call(conn, |a, out| a.line(5, br#"{"id":6,"error":{"message":"stale"}}"#, out));
+    assert_eq!(e.sessions[&A].state.revision(), before);
+}
+
+#[test]
+fn scrolling_coalesces_views_after_content_without_postponing_flush() {
+    let (mut e, log) = engine();
+    start(&mut e, &log, A, ProviderKind::Claude);
+    e.tick();
+    for (revision, block) in [(2, 1), (2, 2), (1, 3)] {
+        let view = syntra_ui::model::ViewState { read_until: Some(syntra_core::transcript::BlockId(block)), ..Default::default() };
+        e.effect(Effect::SaveView { session: A, at_revision: revision, view });
+        advance(&mut e, 80);
+    }
+    let views = || {
+        log.store
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(_, w)| match w {
+                Write::Save(Effect::SaveView { at_revision, view, .. }) => Some((*at_revision, view.read_until.unwrap().0)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert!(views().is_empty());
+    advance(&mut e, 10);
+    assert_eq!(views(), [(2, 2)]);
+    let writes = log.store.lock().unwrap();
+    assert!(matches!(writes.last().unwrap().1, Write::Save(Effect::SaveView { .. })));
+    assert!(writes.iter().any(|(_, w)| matches!(w, Write::Commit(_))));
+    drop(writes);
+    e.effect(Effect::SaveView { session: A, at_revision: 3, view: Default::default() });
+    e.shutdown();
+    assert!(matches!(log.store.lock().unwrap().last().unwrap().1, Write::Save(Effect::SaveView { at_revision: 3, .. })));
+}
+
+#[test]
+fn hidden_text_batches_flush_on_visibility_or_control_events() {
+    let (mut e, log) = engine();
+    start(&mut e, &log, A, ProviderKind::Claude);
+    event(&mut e, A, AgentEvent::TurnStarted { turn: "one".into(), origin: TurnOrigin::Unknown });
+    e.tick();
+    let delta = || AgentEvent::TextDelta { key: "answer".into(), text: "x".into() };
+    event(&mut e, A, delta());
+    advance(&mut e, 63);
+    assert!(e.sessions[&A].state.has_changes());
+    advance(&mut e, 1);
+    assert!(!e.sessions[&A].state.has_changes());
+    event(&mut e, A, delta());
+    e.visible.insert(A);
+    advance(&mut e, 8);
+    assert!(!e.sessions[&A].state.has_changes());
+    e.visible.clear();
+    event(&mut e, A, delta());
+    event(&mut e, A, AgentEvent::TurnEnded { turn: "one".into(), outcome: TurnOutcome::Completed });
+    advance(&mut e, 8);
+    assert!(!e.sessions[&A].state.has_changes());
+}
+
+#[cfg(windows)]
+#[test]
+fn auto_preview_respects_resolved_root() {
+    let (mut e, log) = engine();
+    e.job(Effect::DecodeImage { key: 1, target: Target::Local, base: "C:/Other".into(), source: ImageSource::Path("alias.png".into()), max_side: 128 });
+    e.completed(e.pool.results.recv_timeout(GRACE).unwrap());
+    assert_eq!(log.reads.load(Ordering::Relaxed), 0);
+}
+
+#[cfg(windows)]
+#[test]
+fn pictures_of_a_project_opened_through_a_link_are_still_inside_it() {
+    let (mut e, log) = engine();
+    e.job(Effect::DecodeImage { key: 1, target: Target::Local, base: "C:/Linked".into(), source: ImageSource::Path("alias.png".into()), max_side: 128 });
+    e.completed(e.pool.results.recv_timeout(GRACE).unwrap());
+    assert_eq!(log.reads.load(Ordering::Relaxed), 1);
+}
+
+#[cfg(windows)]
+#[test]
+fn case_is_not_proof_of_containment() {
+    let (mut e, log) = engine();
+    e.job(Effect::ResolveLink { request: 1, target: Target::Local, base: "C:/work".into(), link: "alias.png".into() });
+    e.completed(e.pool.results.recv_timeout(GRACE).unwrap());
+    assert!(log.ui.lock().unwrap().iter().any(|u| matches!(u, Update::Link { link: syntra_ui::effect::ResolvedLink::File { outside: true, .. }, .. })));
+}
+
+#[test]
+fn same_serial_is_scoped_to_the_chat_and_connection() {
+    let (mut e, log) = engine();
+    let ca = start(&mut e, &log, A, ProviderKind::Claude);
+    let cb = start(&mut e, &log, B, ProviderKind::Claude);
+    assert_ne!(ca, cb);
+    for (chat, conn) in [(A, ca), (B, cb)] {
+        event(&mut e, chat, AgentEvent::ApprovalRequested(question(conn)));
+    }
+    let answer = |session, connection, original| CommandEnvelope { session, connection, command: AgentCommand::ResolveApproval { id: question(original).id, option: "allow".into(), answers: Answers::default(), note: None } };
+    e.command(answer(B, cb, ca));
+    e.command(answer(B, ca, ca));
+    assert!(log.commands.lock().unwrap().is_empty());
+    e.command(answer(B, cb, cb));
+    e.command(answer(B, cb, cb));
+    e.command(answer(A, ca, ca));
+    assert_eq!(log.commands.lock().unwrap().iter().map(|(chat, _)| *chat).collect::<Vec<_>>(), vec![B, A]);
+}

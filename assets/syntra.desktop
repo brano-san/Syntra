@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Syntra
+Comment=Work with Claude Code and Codex chats in one window
+Comment[ru]=Работа с чатами Claude Code и Codex в одном окне
+Exec=syntra
+Icon=syntra
+Terminal=false
+Categories=Development;
+StartupWMClass=syntra

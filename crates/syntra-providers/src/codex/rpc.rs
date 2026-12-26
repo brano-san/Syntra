@@ -1,0 +1,344 @@
+use super::*;
+use syntra_core::phrase;
+use serde::{Deserialize, Serialize};
+use serde::de::{value::MapAccessDeserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use std::borrow::Cow;
+
+#[derive(Clone, Debug, Deserialize, Serialize, Hash, PartialEq, Eq)]
+#[serde(untagged)]
+pub(super) enum RpcId {
+    Int(i64),
+    Unsigned(u64),
+    Str(String),
+}
+
+#[derive(Deserialize)]
+struct Text<'a>(#[serde(borrow)] Cow<'a, str>);
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Params<'a> {
+    #[serde(borrow)]
+    thread_id: Option<Text<'a>>,
+    #[serde(borrow)]
+    turn_id: Option<Text<'a>>,
+    #[serde(borrow)]
+    item_id: Option<Text<'a>>,
+    #[serde(borrow)]
+    delta: Option<Text<'a>>,
+    #[serde(flatten)]
+    other: serde_json::Map<String, Value>,
+}
+
+impl Params<'_> {
+    fn value(self) -> Value {
+        let mut map = self.other;
+        for (name, value) in [("threadId", self.thread_id), ("turnId", self.turn_id), ("itemId", self.item_id), ("delta", self.delta)] {
+            if let Some(Text(text)) = value {
+                map.insert(name.into(), Value::String(text.into_owned()));
+            }
+        }
+        Value::Object(map)
+    }
+}
+
+fn parameters<'de: 'a, 'a, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Params<'a>, D::Error> {
+    struct Parameters;
+
+    impl<'de> Visitor<'de> for Parameters {
+        type Value = Params<'de>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("JSON-RPC parameters")
+        }
+
+        fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
+            Params::deserialize(MapAccessDeserializer::new(map))
+        }
+
+        fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<Self::Value, S::Error> {
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(Params::default())
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(Params::default())
+        }
+    }
+
+    deserializer.deserialize_any(Parameters)
+}
+
+#[derive(Deserialize)]
+struct Envelope<'a> {
+    id: Option<RpcId>,
+    #[serde(default, borrow)]
+    method: Cow<'a, str>,
+    #[serde(default, borrow, deserialize_with = "parameters")]
+    params: Params<'a>,
+    result: Option<Value>,
+    error: Option<Value>,
+}
+
+pub(super) enum Pending {
+    Initialize,
+    Models(Vec<ModelInfo>, u16),
+    Account,
+    Limits(i64),
+    Open(SessionId),
+    Detached(SessionId),
+    Unsubscribe(SessionId),
+    Latest(SessionId, NativeId),
+    Configure(SessionId, Box<AgentCommand>),
+    Start(SessionId, NativeId, ProviderSettings),
+    Steer(SessionId, NativeId, NativeId),
+    Interrupt(SessionId, NativeId),
+    Compact(SessionId),
+    List(SessionId, NativeId),
+    Stop(SessionId, NativeId, NativeId, u32),
+}
+
+impl Pending {
+    pub(super) fn session(&self) -> Option<SessionId> {
+        match self {
+            Self::Configure(id, _) | Self::Open(id) | Self::Unsubscribe(id) | Self::Latest(id, _) | Self::Start(id, ..) | Self::Steer(id, ..) | Self::Interrupt(id, _) | Self::Compact(id) | Self::List(id, _) | Self::Stop(id, ..) => Some(*id),
+            Self::Initialize | Self::Account | Self::Limits(_) | Self::Models(..) | Self::Detached(_) => None,
+        }
+    }
+}
+
+pub(super) fn encode(v: &Value) -> Vec<u8> {
+    let mut bytes = v.to_string().into_bytes();
+    bytes.push(b'\n');
+    bytes
+}
+
+pub(super) fn rpc_error(out: &mut Outbox, owner: Option<SessionId>, id: RpcId, code: i32) {
+    let message = match code {
+        -32601 => "Method not found",
+        -32602 => "Invalid params",
+        _ => "Request unavailable",
+    };
+    let bytes = encode(&json!({"id":id,"error":{"code":code,"message":message}}));
+    if let Some(session) = owner {
+        out.write_urgent(session, None, bytes)
+    } else {
+        out.write(None, bytes)
+    }
+}
+
+impl CodexAdapter {
+    pub(super) fn call(&mut self, p: Pending, method: &str, params: Value, out: &mut Outbox) {
+        if self.pending.len() >= MAX_PENDING {
+            self.failed(p, &json!({"message":phrase!("Codex RPC limit", "Превышен лимит запросов Codex")}), out);
+            return;
+        }
+        self.next_id += 1;
+        let mut envelope = json!({"id":self.next_id,"method":method});
+        envelope["params"] = params;
+        let bytes = encode(&envelope);
+        match &p {
+            Pending::Start(s, m, _) => out.write_message(*s, m.clone(), None, bytes),
+            Pending::Steer(s, m, t) => out.write_message(*s, m.clone(), Some(t.clone()), bytes),
+            Pending::Interrupt(s, t) => out.write_urgent(*s, Some(t.clone()), bytes),
+            Pending::Stop(s, _, id, run) => out.write_stop(*s, WorkerRun { id: id.clone(), run: *run }, bytes),
+            _ => out.write(p.session(), bytes),
+        }
+        if let Some(line) = out.lines.last_mut() {
+            line.rpc = Some(self.next_id);
+        }
+        self.pending.insert(self.next_id, p);
+    }
+
+    fn malformed(&mut self, out: &mut Outbox) {
+        self.diagnostics.malformed += 1;
+        if !self.warned_invalid_response {
+            self.warned_invalid_response = true;
+            self.broadcast(notice(Severity::Warning, phrase!("Invalid Codex response", "Повреждён ответ Codex")), out);
+        }
+    }
+
+    pub(super) fn receive(&mut self, now: i64, line: &[u8], out: &mut Outbox) {
+        let Ok(Envelope { id, method, params, result, error }) = serde_json::from_slice(line) else {
+            #[derive(Deserialize)]
+            struct Header {
+                id: RpcId,
+                method: String,
+            }
+            if let Ok(Header { id, method }) = serde_json::from_slice(line) {
+                let code = if super::approvals::supported(&method) {
+                    -32602
+                } else {
+                    self.diagnostics.unknown += 1;
+                    -32601
+                };
+                self.approvals.reject(out, None, id, code);
+            }
+            self.malformed(out);
+            return;
+        };
+        if method.is_empty() {
+            let Some(RpcId::Int(id)) = id else {
+                self.malformed(out);
+                return;
+            };
+            if result.is_some() == error.is_some() || result.as_ref().or(error.as_ref()).is_none_or(|value| !value.is_object()) {
+                self.malformed(out);
+                return;
+            }
+            let Some(p) = self.pending.remove(&id) else { return };
+            let account = matches!(p, Pending::Account | Pending::Limits(_));
+            if let Some(error) = error {
+                self.failed(p, &error, out)
+            } else if let Some(result) = result {
+                self.reply(now, p, result, out)
+            }
+            if account {
+                self.account_followup(now, out);
+            }
+            return;
+        }
+        if let Some(id) = id {
+            self.request(now, id, &method, params.value(), line.len(), out);
+            return;
+        }
+        if let (Some(Text(thread)), Some(Text(turn)), Some(Text(item)), Some(Text(delta))) = (&params.thread_id, &params.turn_id, &params.item_id, &params.delta) {
+            match method.as_ref() {
+                "item/agentMessage/delta" | "item/commandExecution/outputDelta" | "item/fileChange/outputDelta" | "item/reasoning/summaryTextDelta" => {
+                    if self.streams.get(thread.as_ref()).is_some_and(|s| s.unknown_turn) {
+                        self.begin(now, thread, turn, TurnOrigin::Unknown, out);
+                    }
+                    if let Some(stream) = self.streams.get_mut(thread.as_ref()) {
+                        stream.delta(&method, turn, item, delta, out);
+                        return;
+                    }
+                }
+                "item/reasoning/textDelta" | "item/plan/delta" => return,
+                _ => {
+                    self.diagnostics.unknown += 1;
+                    return;
+                }
+            }
+        }
+        match method.as_ref() {
+            "account/updated" | "account/rateLimits/updated" => self.account_update(now, &method, params.value(), out),
+            "skills/changed" | "remoteControl/status/changed" | "mcpServer/startupStatus/updated" | "turn/diff/updated" | "rawResponseItem/completed" | "rawResponse/completed" | "item/reasoning/textDelta" | "item/reasoning/summaryPartAdded" | "item/plan/delta" => {}
+            _ => self.notification(now, &method, params.value(), line.len(), out),
+        }
+    }
+
+    fn reply(&mut self, now: i64, p: Pending, result: Value, out: &mut Outbox) {
+        match p {
+            Pending::Initialize => {
+                self.phase = Phase::Ready;
+                out.write(None, encode(&json!({"method":"initialized"})));
+                self.call(Pending::Models(Vec::new(), 0), "model/list", json!({}), out);
+                self.read_account(now, out);
+                for id in self.sessions.keys().copied().collect::<Vec<_>>() {
+                    self.open(id, out);
+                }
+            }
+            Pending::Models(models, page) => self.models(models, page, &result, out),
+            Pending::Account => self.account_read(now, &result, out),
+            Pending::Limits(asked) => self.limits(asked, &result, out),
+            Pending::Open(id) => self.opened(now, id, &result, out),
+            Pending::Detached(id) => {
+                if let Some(thread) = string(&result["thread"], "id").filter(|id| !self.streams.contains_key(*id)) {
+                    self.unsubscribe(id, thread, out);
+                }
+            }
+            Pending::Latest(_, thread) => {
+                if self.streams.get(&thread.0).is_some_and(|s| s.unknown_turn) {
+                    if let Some(turn) = array(&result, "data").first().filter(|v| v["status"] == "inProgress").and_then(|v| string(v, "id")) {
+                        self.begin(now, thread.as_str(), turn, TurnOrigin::Unknown, out);
+                    }
+                }
+            }
+            Pending::Configure(session, command) => {
+                let Some(thread) = self.sessions.get(&session).and_then(|s| s.thread.clone()) else { return };
+                let Some(stream) = self.streams.get_mut(&thread.0) else { return };
+                let valid = stream.preparing.take().is_some();
+                if !valid || !result.is_object() {
+                    reject(out, session, message_key(&command), RejectReason::Refused, None);
+                    return;
+                }
+                if let AgentCommand::Send { settings, .. } = &*command {
+                    stream.settings = settings.clone();
+                    stream.route.emit(out, AgentEvent::SettingsApplied(settings.clone()));
+                }
+                self.dispatch(session, thread, *command, out);
+            }
+            Pending::Start(session, message, settings) => {
+                let Some(thread) = self.sessions.get(&session).and_then(|s| s.thread.clone()) else { return };
+                let Some(turn) = string(&result["turn"], "id").filter(|s| !s.is_empty()) else {
+                    self.malformed(out);
+                    self.disconnect(session, DisconnectReason::ProtocolError, "turn/start".into(), out);
+                    return;
+                };
+                let Some(stream) = self.streams.get_mut(&thread.0) else { return };
+                stream.settings = settings.clone();
+                let completed = stream.starting.take().filter(|s| s.message == message && stream.active.is_none()).and_then(|mut s| s.completions.remove(turn));
+                out.emit(session, Scope::Foreground, AgentEvent::SettingsApplied(settings));
+                if let Some(outcome) = completed {
+                    let turn = NativeId::from(turn);
+                    stream.route.emit(out, AgentEvent::TurnStarted { turn: turn.clone(), origin: TurnOrigin::User { message } });
+                    stream.route.emit(out, AgentEvent::TurnEnded { turn, outcome });
+                    self.list_terminals(thread.as_str(), out);
+                } else if stream.active.is_some() || stream.closed.iter().any(|id| id.as_str() == turn) {
+                    out.emit(session, Scope::Foreground, AgentEvent::MessageAccepted { key: message });
+                } else {
+                    self.begin(now, thread.as_str(), turn, TurnOrigin::User { message }, out);
+                }
+            }
+            Pending::List(_, thread) => self.terminal_page(now, thread, &result, out),
+            Pending::Stop(_, thread, process, run) => self.stopped(now, thread, process, run, result["terminated"] == true, out),
+            Pending::Steer(session, key, turn) => {
+                if string(&result, "turnId") == Some(turn.as_str()) {
+                    out.emit(session, Scope::Foreground, AgentEvent::MessageAccepted { key });
+                } else {
+                    self.disconnect(session, DisconnectReason::ProtocolError, "turn/steer".into(), out);
+                }
+            }
+            Pending::Interrupt(..) | Pending::Compact(_) | Pending::Unsubscribe(_) => {}
+        }
+    }
+
+    fn failed(&mut self, p: Pending, error: &Value, out: &mut Outbox) {
+        let message = string(error, "message").unwrap_or_default();
+        let unavailable = error["code"] == -32601 || message.contains("experimentalApi") || message.contains("Method not found");
+        let detail = field(error, "message").filter(|text| !self.approvals.secret_sent && !crate::credential(text)).unwrap_or_else(|| phrase!("Codex RPC error", "Ошибка RPC Codex").into());
+        match p {
+            Pending::Initialize => self.close(DisconnectReason::ProtocolError, detail, out),
+            Pending::Open(s) => self.disconnect(s, DisconnectReason::ProtocolError, detail, out),
+            Pending::Account | Pending::Limits(_) => self.account_error(p, error, out),
+            Pending::Models(..) => self.broadcast(notice(Severity::Warning, detail), out),
+            Pending::Configure(s, command) => {
+                if let Some(stream) = self.sessions.get(&s).and_then(|s| s.thread.as_ref()).and_then(|id| self.streams.get_mut(&id.0)) {
+                    stream.preparing = None;
+                }
+                reject(out, s, message_key(&command), RejectReason::Refused, Some(detail));
+            }
+            Pending::Compact(s) => {
+                if let Some(stream) = self.sessions.get(&s).and_then(|s| s.thread.as_ref()).and_then(|id| self.streams.get_mut(&id.0)) {
+                    stream.compacting = false;
+                }
+                reject(out, s, None, RejectReason::Refused, Some(detail));
+            }
+            Pending::Start(s, message, _) | Pending::Steer(s, message, _) => {
+                if let Some(stream) = self.sessions.get(&s).and_then(|s| s.thread.as_ref()).and_then(|id| self.streams.get_mut(&id.0)) {
+                    if stream.starting.as_ref().is_some_and(|start| start.message == message) {
+                        stream.starting = None;
+                    }
+                    stream.messages.retain(|m| m != &message);
+                }
+                reject(out, s, Some(message), RejectReason::Refused, Some(detail));
+            }
+            Pending::List(s, thread) | Pending::Stop(s, thread, _, _) => {
+                self.terminal_error(&thread, unavailable, out);
+                out.emit(s, Scope::Foreground, notice(Severity::Warning, detail));
+            }
+            Pending::Latest(s, _) | Pending::Interrupt(s, _) => reject(out, s, None, RejectReason::Refused, Some(detail)),
+            Pending::Detached(_) | Pending::Unsubscribe(_) => {}
+        }
+    }
+}

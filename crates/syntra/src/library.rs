@@ -1,0 +1,272 @@
+use crate::runtime::ports::{Ack, Error, Result, StorePort, Write};
+use crossbeam_channel::{Sender, bounded};
+use syntra_core::event::Scope;
+use syntra_core::ids::{ProjectId, SessionId, WindowId, WorkspaceId};
+use syntra_core::records::{Leaf, OperationField, Project, Workspace};
+use syntra_core::target::{Target, TargetPath};
+use syntra_core::transcript::{Block, Body};
+use syntra_store::{Reads, Store, Ticket};
+use syntra_ui::effect::{Effect, HistoryHit, Update};
+use std::collections::HashMap;
+use std::ops::Range;
+use std::sync::Arc;
+use std::thread;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const WINDOW: WindowId = WindowId(1);
+const HISTORY_LIMIT: u32 = 200;
+const SQLITE_CONSTRAINT_FOREIGNKEY: i32 = 787;
+
+enum After {
+    Nothing,
+    Meta(SessionId),
+    Updates(Vec<Update>),
+}
+
+pub struct Library {
+    writes: Sender<(u64, Write)>,
+}
+
+struct Writer {
+    store: Arc<Store>,
+    projects: HashMap<ProjectId, Project>,
+}
+
+impl From<syntra_store::Error> for Error {
+    fn from(error: syntra_store::Error) -> Self {
+        match error {
+            syntra_store::Error::Busy => Self::Busy,
+            syntra_store::Error::Closed => Self::Closed,
+            syntra_store::Error::Cancelled => Self::Cancelled,
+            syntra_store::Error::TooLarge => Self::TooLarge,
+            other => Self::Service(other.to_string()),
+        }
+    }
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_millis() as i64)
+}
+
+fn folder_name(target: &Target, path: &str) -> String {
+    let name = path.rsplit(['/', '\\']).find(|part| !part.is_empty()).unwrap_or(path);
+    match target {
+        Target::Wsl(wsl) if path == "/" => wsl.distro.to_string(),
+        _ => name.to_owned(),
+    }
+}
+
+impl Library {
+    pub fn new(store: Arc<Store>, projects: &[Project], acks: Sender<Ack>) -> std::io::Result<Self> {
+        let (writes, waiting) = bounded(1024);
+        let mut writer = Writer { store, projects: projects.iter().map(|project| (project.id, project.clone())).collect() };
+        thread::Builder::new().name("store-acks".into()).spawn(move || {
+            for (ticket, write) in waiting {
+                let closing = matches!(write, Write::Flush);
+                let result = writer.apply(write);
+                if closing {
+                    drop(writer);
+                    let _ = acks.send(Ack { ticket, result });
+                    break;
+                }
+                if acks.send(Ack { ticket, result }).is_err() {
+                    break;
+                }
+            }
+        })?;
+        Ok(Self { writes })
+    }
+}
+
+impl StorePort for Library {
+    fn send(&mut self, ticket: u64, write: Write) -> Result<()> {
+        self.writes.try_send((ticket, write)).map_err(|e| if e.is_full() { Error::Busy } else { Error::Closed })
+    }
+}
+
+impl Writer {
+    fn known(&self, project: Option<ProjectId>, root: &TargetPath) -> Option<(ProjectId, WorkspaceId)> {
+        let within = |candidate: &&Project| project.is_none_or(|id| candidate.id == id);
+        self.projects.values().filter(within).find_map(|known| known.workspaces.iter().find(|w| w.root == *root).map(|w| (known.id, w.id)))
+    }
+
+    fn add_workspace(&mut self, project: Option<ProjectId>, root: TargetPath) -> Result<(Option<Ticket<()>>, After)> {
+        if let Some((project, workspace)) = self.known(project, &root) {
+            let added = Update::WorkspaceAdded { project, workspace };
+            if let Some(mut restored) = self.projects.get(&project).filter(|p| p.archived).cloned() {
+                restored.archived = false;
+                return Ok((Some(self.store.edit_project(restored.clone())?), After::Updates(vec![Update::Project(restored), added])));
+            }
+            return Ok((None, After::Updates(vec![added])));
+        }
+        let workspace = Workspace { id: WorkspaceId::fresh(), root };
+        let added = workspace.id;
+        let (ticket, project) = match project {
+            Some(id) => {
+                let ticket = self.store.add_workspace(id, workspace.clone())?;
+                let mut known = self.projects.get(&id).cloned().ok_or(Error::InvalidData)?;
+                known.workspaces.push(workspace);
+                (ticket, known)
+            }
+            None => {
+                let order = self.projects.values().map(|known| known.order).max().unwrap_or_default() + 1;
+                let name = folder_name(&workspace.root.target, &workspace.root.path);
+                let project = Project { id: ProjectId::fresh(), name, workspaces: vec![workspace], icon_revision: 0, has_icon: false, collapsed: false, archived: false, order };
+                let ticket = self.store.create_project(project.clone())?;
+                (ticket, project)
+            }
+        };
+        let id = project.id;
+        Ok((Some(ticket), After::Updates(vec![Update::Project(project), Update::WorkspaceAdded { project: id, workspace: added }])))
+    }
+
+    fn save(&mut self, effect: Effect) -> Result<(Option<Ticket<()>>, After)> {
+        let ticket = match effect {
+            Effect::AddWorkspace { project, target, path } => return self.add_workspace(project, TargetPath { target, path: path.into() }),
+            Effect::EditSession { session, edit } => return Ok((Some(self.store.edit_session(session, edit)?), After::Meta(session))),
+            Effect::DeleteSession { session } => self.store.delete_session(session, now_ms())?,
+            Effect::SaveProject(mut project) => {
+                if let Some(known) = self.projects.get(&project.id) {
+                    project.icon_revision = known.icon_revision;
+                    project.has_icon = known.has_icon;
+                }
+                self.store.edit_project(project.clone())?.wait()?;
+                self.projects.insert(project.id, project);
+                return Ok((None, After::Nothing));
+            }
+            Effect::DeleteProject { project } => match self.store.delete_project(project)?.wait() {
+                Ok(()) => {
+                    self.projects.remove(&project);
+                    return Ok((None, After::Updates(vec![Update::ProjectDeleted(project)])));
+                }
+                Err(syntra_store::Error::Database(error)) if error.sqlite_error().is_some_and(|e| e.extended_code == SQLITE_CONSTRAINT_FOREIGNKEY) => {
+                    let mut retained = self.projects.get(&project).cloned().ok_or(Error::InvalidData)?;
+                    retained.archived = true;
+                    return Ok((Some(self.store.edit_project(retained.clone())?), After::Updates(vec![Update::Project(retained)])));
+                }
+                Err(e) => return Err(e.into()),
+            },
+            Effect::SaveDraft { session, draft } => self.store.save_draft(session, draft)?,
+            Effect::SaveView { session, at_revision, view } => self.store.save_view(session, at_revision, view)?,
+            Effect::SaveLayout(layout) => self.store.save_layout(WINDOW, layout)?,
+            Effect::SaveSettings(settings) => self.store.save_settings(settings)?,
+            _ => return Err(Error::Unsupported),
+        };
+        Ok((Some(ticket), After::Nothing))
+    }
+
+    fn icon(&mut self, project: ProjectId, original: Option<Vec<u8>>) -> Result<(Option<Ticket<()>>, After)> {
+        let mut known = self.projects.get(&project).cloned().ok_or(Error::InvalidData)?;
+        known.icon_revision = known.icon_revision.checked_add(1).ok_or(Error::TooLarge)?;
+        known.has_icon = original.is_some();
+        Ok((Some(self.store.set_icon(project, known.icon_revision, original)?), After::Updates(vec![Update::Project(known)])))
+    }
+}
+
+impl Writer {
+    fn apply(&mut self, write: Write) -> Result<Vec<Update>> {
+        let forgiving = matches!(&write, Write::Save(Effect::SaveDraft { .. } | Effect::SaveView { .. } | Effect::DeleteSession { .. }));
+        let (written, after) = match write {
+            Write::Commit(batches) => (Some(self.store.commit_buffered(batches)?), After::Nothing),
+            Write::Submit { batch, draft_revision } => (Some(self.store.submit(batch, draft_revision)?), After::Nothing),
+            Write::BindExternal { session, external, facts } => (Some(self.store.bind_external(session, external, facts)?), After::Nothing),
+            Write::Facts { target, facts } => (Some(self.store.contact(target, facts)?), After::Nothing),
+            Write::Create(meta) => (Some(self.store.create_session(meta)?), After::Nothing),
+            Write::Save(effect) => self.save(effect)?,
+            Write::Icon { project, original } => self.icon(project, original)?,
+            Write::Quota(quota) => (Some(self.store.save_quota(quota)?), After::Nothing),
+            Write::Flush => (Some(self.store.request_flush()?), After::Nothing),
+        };
+        if let Some(ticket) = written {
+            match ticket.wait() {
+                Err(syntra_store::Error::Missing | syntra_store::Error::Trashed) if forgiving => return Ok(Vec::new()),
+                result => result?,
+            }
+        }
+        Ok(match after {
+            After::Nothing => Vec::new(),
+            After::Meta(session) => vec![Update::SessionMeta(self.store.load(session)?.wait()?.meta)],
+            After::Updates(updates) => {
+                for update in &updates {
+                    if let Update::Project(project) = update {
+                        self.projects.insert(project.id, project.clone());
+                    }
+                }
+                updates
+            }
+        })
+    }
+}
+
+#[derive(Clone)]
+pub struct Shelf(Reads);
+
+impl Shelf {
+    pub fn new(store: &Store) -> Self {
+        Self((*store).clone())
+    }
+
+    fn whole(&self, session: SessionId, stream: &Scope, block: &Block, leaf: Leaf, total: u64) -> Result<Arc<str>> {
+        let page = self.0.read_leaf(session, stream.clone(), block.id, leaf, 0, total.min(syntra_store::PAGE_LIMIT as u64) as u32)?.wait()?;
+        Ok(page.text)
+    }
+
+    pub fn blocks(&self, session: SessionId, stream: &Scope, range: Range<u32>) -> Result<Vec<Arc<Block>>> {
+        let mut found = self.0.blocks(session, stream.clone(), range)?.wait()?;
+        for preview in found.previews {
+            let Leaf::Operation { index, field, part } = preview.leaf else { continue };
+            if field == OperationField::Output {
+                continue;
+            }
+            let Some(at) = found.blocks.iter().position(|block| block.id == preview.block) else { continue };
+            let text = self.whole(session, stream, &found.blocks[at], preview.leaf, preview.total)?;
+            let block = Arc::make_mut(&mut found.blocks[at]);
+            let Body::Work(group) = &mut block.body else { continue };
+            let Some(record) = group.operations.get_mut(index as usize).map(Arc::make_mut) else { continue };
+            match field {
+                OperationField::Input => record.operation.input = Some(text),
+                OperationField::Error => record.result.error = Some(text.to_string()),
+                OperationField::Diff => {
+                    if let Some(change) = record.result.changes.get_mut(part as usize) {
+                        change.diff = Some(text);
+                    }
+                }
+                OperationField::Title | OperationField::Output => {}
+            }
+        }
+        Ok(found.blocks)
+    }
+
+    pub fn answer(&self, effect: Effect) -> Result<Update> {
+        Ok(match effect {
+            Effect::LoadIndex { session, stream } => {
+                let index = self.0.index(session, stream.clone())?.wait()?;
+                Update::Index { session, stream, through: index.through, metas: index.metas }
+            }
+            Effect::LoadBlocks { session, stream, blocks: wanted } => {
+                let blocks = self.blocks(session, &stream, wanted.clone())?;
+                let end = blocks.last().map_or(wanted.end, |block| block.id.0 + 1);
+                Update::Blocks { session, stream, requested: wanted.start..end, blocks }
+            }
+            Effect::LoadLeaf { session, stream, block, leaf, from, limit } => {
+                let page = self.0.read_leaf(session, stream.clone(), block, leaf, from, limit)?.wait()?;
+                Update::Leaf { session, stream, block, leaf, revision: page.revision, from: page.from, text: page.text, total: page.total }
+            }
+            Effect::SearchHistory { query } => {
+                let hits = self.0.search(query.clone(), HISTORY_LIMIT)?.wait()?;
+                let complete = hits.len() < HISTORY_LIMIT as usize;
+                let hits = hits.into_iter().filter(|hit| hit.stream == Scope::Foreground).map(|hit| HistoryHit { session: hit.session, block: hit.block, excerpt: hit.excerpt }).collect();
+                Update::HistoryHits { query, hits, complete }
+            }
+            Effect::FindInSession { session, query } => {
+                let blocks = self.0.find(session, Scope::Foreground, query.clone())?.wait()?;
+                Update::SessionHits { session, query, blocks, complete: true }
+            }
+            _ => return Err(Error::Unsupported),
+        })
+    }
+
+    pub fn icon(&self, project: ProjectId) -> Result<Option<Vec<u8>>> {
+        Ok(self.0.icon(project)?.wait()?.map(|icon| icon.original))
+    }
+}

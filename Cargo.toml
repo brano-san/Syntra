@@ -1,24 +1,24 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "tools/melro-lab"]
-default-members = ["crates/melro"]
+members = ["crates/*", "tools/syntra-lab"]
+default-members = ["crates/syntra"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
 rust-version = "1.98"
-repository = "https://github.com/brano-san/melro"
+repository = "https://github.com/brano-san/syntra"
 
 [workspace.dependencies]
-melro-core = { path = "crates/melro-core" }
-melro-gfx = { path = "crates/melro-gfx" }
-melro-windows = { path = "crates/melro-windows" }
-melro-linux = { path = "crates/melro-linux" }
-melro-host = { path = "crates/melro-host" }
-melro-providers = { path = "crates/melro-providers" }
-melro-store = { path = "crates/melro-store" }
-melro-ui = { path = "crates/melro-ui" }
+syntra-core = { path = "crates/syntra-core" }
+syntra-gfx = { path = "crates/syntra-gfx" }
+syntra-windows = { path = "crates/syntra-windows" }
+syntra-linux = { path = "crates/syntra-linux" }
+syntra-host = { path = "crates/syntra-host" }
+syntra-providers = { path = "crates/syntra-providers" }
+syntra-store = { path = "crates/syntra-store" }
+syntra-ui = { path = "crates/syntra-ui" }
 
 base64 = "0.22"
 bytemuck = { version = "1.25", features = ["derive"] }

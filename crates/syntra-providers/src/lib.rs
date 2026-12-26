@@ -1,0 +1,110 @@
+pub mod claude;
+pub mod codex;
+
+use syntra_core::command::{AgentCommand, SessionSpec, WorkerRun};
+use syntra_core::event::{AgentEvent, ProviderKind, Scope};
+use syntra_core::ids::{ConnectionId, NativeId, SessionId};
+use std::fmt;
+
+fn hidden_text(value: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    match value {
+        Value::String(s) => s.contains(['\u{1e}', '\u{1f}']),
+        Value::Array(values) => values.iter().any(hidden_text),
+        Value::Object(fields) => fields.iter().any(|(key, value)| key.contains(['\u{1e}', '\u{1f}']) || hidden_text(value)),
+        _ => false,
+    }
+}
+
+fn credential(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    ["bearer ", "authorization", "cookie", "sk-", "password", "access_token", "refresh_token", "client_secret"].iter().any(|word| text.contains(word))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LaunchPlan {
+    pub program: String,
+    pub args: Vec<String>,
+    pub env: Vec<(String, Option<String>)>,
+    pub cwd: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sharing {
+    PerSession,
+    PerTarget,
+}
+
+#[derive(Debug, Default)]
+pub struct Outbox {
+    pub events: Vec<Routed>,
+    pub account: Vec<AgentEvent>,
+    pub lines: Vec<Line>,
+}
+
+#[derive(Debug)]
+pub struct Routed {
+    pub session: SessionId,
+    pub scope: Scope,
+    pub event: AgentEvent,
+}
+
+pub struct Line {
+    pub session: Option<SessionId>,
+    pub message: Option<NativeId>,
+    pub only_during: Option<NativeId>,
+    pub scope: Scope,
+    pub stop: Option<WorkerRun>,
+    rpc: Option<i64>,
+    pub urgent: bool,
+    pub bytes: Vec<u8>,
+}
+
+impl fmt::Debug for Line {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { session, message, only_during, urgent, bytes, .. } = self;
+        write!(f, "Line({session:?}, {message:?}, {only_during:?}, urgent: {urgent}, {} bytes)", bytes.len())
+    }
+}
+
+impl Outbox {
+    pub fn emit(&mut self, session: SessionId, scope: Scope, event: AgentEvent) {
+        self.events.push(Routed { session, scope, event });
+    }
+
+    pub fn write(&mut self, session: Option<SessionId>, bytes: Vec<u8>) {
+        self.lines.push(Line { session, message: None, only_during: None, scope: Scope::Foreground, stop: None, urgent: false, rpc: None, bytes });
+    }
+
+    pub fn write_message(&mut self, session: SessionId, message: NativeId, during: Option<NativeId>, bytes: Vec<u8>) {
+        self.lines.push(Line { session: Some(session), message: Some(message), only_during: during, scope: Scope::Foreground, stop: None, urgent: false, rpc: None, bytes });
+    }
+
+    pub fn write_urgent(&mut self, session: SessionId, during: Option<NativeId>, bytes: Vec<u8>) {
+        self.write_scoped(session, Scope::Foreground, during, bytes);
+    }
+
+    fn write_scoped(&mut self, session: SessionId, scope: Scope, during: Option<NativeId>, bytes: Vec<u8>) {
+        self.lines.push(Line { session: Some(session), message: None, only_during: during, scope, stop: None, urgent: true, rpc: None, bytes });
+    }
+
+    fn write_stop(&mut self, session: SessionId, stop: WorkerRun, bytes: Vec<u8>) {
+        self.lines.push(Line { session: Some(session), message: None, only_during: None, scope: Scope::Foreground, stop: Some(stop), urgent: true, rpc: None, bytes });
+    }
+}
+
+pub trait Adapter: Send {
+    fn provider(&self) -> ProviderKind;
+    fn sharing(&self) -> Sharing;
+    fn connection(&self) -> ConnectionId;
+    fn launch(&self) -> LaunchPlan;
+    fn started(&mut self, now_ms: i64, out: &mut Outbox);
+    fn attach(&mut self, session: SessionId, spec: SessionSpec, out: &mut Outbox);
+    fn detach(&mut self, session: SessionId, out: &mut Outbox);
+    fn discard(&mut self, _line: &Line) {}
+    fn command(&mut self, now_ms: i64, session: SessionId, command: AgentCommand, out: &mut Outbox);
+    fn refresh_account(&mut self, now_ms: i64, out: &mut Outbox);
+    fn line(&mut self, now_ms: i64, line: &[u8], out: &mut Outbox);
+    fn exited(&mut self, code: Option<i32>, stderr_tail: &str, out: &mut Outbox);
+    fn is_idle(&self) -> bool;
+}
