@@ -129,6 +129,7 @@ Refresh:"Refresh","Обновить";
 Used:"used","использовано";
 Left:"left","осталось";
 Reset:"reset","сброс";
+Resets:"resets","сброс";
 ResetsIn:"resets in","сброс через";
 Updated:"Updated","Обновлено";
 Ago:"ago","назад";
@@ -173,7 +174,7 @@ Discover:"Looking for the WSL distribution…","Поиск дистрибути�
 NoDistro:"WSL distribution unavailable","Дистрибутив WSL недоступен";
 Login:"Sign in on this target, then reconnect","Войдите в этой среде и переподключитесь";
 Setup:"Check installation","Проверить установку";
-Install:"Install the CLI on this target and add it to PATH","Установите CLI в этой среде и добавьте в PATH";
+Install:"The program is not installed here, or its folder is not in PATH","Программа здесь не установлена, или её папки нет в PATH";
 Foreign:"Install the Linux CLI inside WSL. Windows executable found","Установите Linux-версию CLI в WSL. Найден файл Windows";
 Missing:"Not found","Не найдено";
 Clipboard:"Clipboard unavailable","Буфер обмена недоступен";

@@ -255,7 +255,7 @@ impl App {
                     }
                     for m in e.ordered() {
                         let read = e.reading(m, now);
-                        let reset = m.bucket.resets_at_ms.map(|t| clock(t + self.utc_offset_ms, now + self.utc_offset_ms)).unwrap_or_else(|| "—".into());
+                        let reset = m.bucket.resets_at_ms.map(|t| format!("{} {}", l.t(L::Resets), clock(t + self.utc_offset_ms, now + self.utc_offset_ms))).unwrap_or_else(|| "—".into());
                         let detail = details(l, e, m, now, self.utc_offset_ms);
                         rows.push(Item::new(detail.lines().next().unwrap_or_default(), Action::Disabled).help(detail).decor(Decor::Meter { window: window(l, m), reading: read, reset }));
                     }

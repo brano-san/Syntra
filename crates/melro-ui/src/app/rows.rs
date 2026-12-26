@@ -59,7 +59,7 @@ impl Surface {
             }
             Decor::Meter { window, reading, reset } => {
                 let t = r.inset(10. * k, 0.);
-                let reset_w = (ui.measure("00.00 00:00", Style::Caption) + 6. * k).min(t.w * 0.38);
+                let reset_w = (ui.measure(&format!("{} 00.00 00:00", l.t(L::Resets)), Style::Caption) + 6. * k).min(t.w * 0.38);
                 let used_w = (ui.measure("◷100%", Style::Caption) + 12. * k).min(t.w * 0.25);
                 let window_w = (t.w * 0.22).min(100. * k);
                 let bar_x = t.x + window_w;
