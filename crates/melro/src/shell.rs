@@ -3,7 +3,9 @@ use crate::desktop::{Ask, save_copy};
 use crate::hosts::Hosts;
 use crate::locale;
 use crate::runtime::Runtime;
-use crossbeam_channel::{Receiver, unbounded};
+use crossbeam_channel::{Receiver, bounded};
+use crate::runtime::ports::Error;
+use std::time::Instant;
 use melro_core::ids::SessionId;
 use melro_core::target::TargetPath;
 use melro_gfx::a11y::Tree;
@@ -26,10 +28,16 @@ pub struct Shell {
     runtime: Option<Runtime>,
     hosts: Option<Hosts>,
     updates: Option<Receiver<Update>>,
+    finished: Option<Receiver<Option<u32>>>,
+    loaded: bool,
+    initialized: bool,
+    russian_system: bool,
+    russian: bool,
     asks: Option<Receiver<Ask>>,
     boot: Option<Receiver<Boot>>,
     waiting: VecDeque<Effect>,
     saving: Option<TargetPath>,
+    copying: Option<thread::JoinHandle<()>>,
     visible: (bool, HashSet<SessionId>),
     shown: bool,
     hidden: bool,
@@ -37,7 +45,51 @@ pub struct Shell {
 
 impl Shell {
     pub fn new(russian_system: bool) -> Self {
-        Self { app: App::new(russian_system), runtime: None, hosts: None, updates: None, asks: None, boot: None, waiting: VecDeque::new(), saving: None, visible: Default::default(), shown: true, hidden: false }
+        Self {
+            app: App::new(russian_system),
+            runtime: None,
+            hosts: None,
+            updates: None,
+            finished: None,
+            loaded: false,
+            initialized: false,
+            russian_system,
+            russian: russian_system,
+            asks: None,
+            boot: None,
+            waiting: VecDeque::new(),
+            saving: None,
+            copying: None,
+            visible: Default::default(),
+            shown: true,
+            hidden: false,
+        }
+    }
+
+    fn drain_updates(&mut self) -> bool {
+        let (Some(runtime), Some(updates)) = (&self.runtime, &self.updates) else { return false };
+        runtime.begin_drain();
+        let start = Instant::now();
+        let mut received = false;
+        while self.app.accepts_updates() && start.elapsed() < Duration::from_millis(2) {
+            let Ok(mut update) = updates.try_recv() else { break };
+            if let Update::Loaded(snapshot) = &update {
+                self.loaded = true;
+                self.russian = language(snapshot.settings.language, self.russian_system);
+            }
+            translate(&mut update, self.russian);
+            self.app.update(update);
+            received = true;
+        }
+        received || !updates.is_empty()
+    }
+
+    fn startup_event(&self, event: &Event) -> bool {
+        match event {
+            Event::MouseDown { x, y, .. } | Event::MouseUp { x, y, .. } => matches!(self.app.hit_area(*x, *y), HitArea::Close | HitArea::Minimize | HitArea::Maximize),
+            Event::CloseRequested | Event::SessionEnding | Event::Visible(_) | Event::ThemeChanged { .. } | Event::ScaleChanged(_) | Event::Resized { .. } | Event::Contrast(_) | Event::ReducedMotion(_) | Event::Focus(_) => true,
+            _ => false,
+        }
     }
 
     fn follow_clock(&mut self) {
@@ -52,22 +104,26 @@ impl Shell {
                 self.hosts = Some(hosts);
                 self.boot = None;
             }
+            #[cfg(windows)]
+            Some(Boot::Activated) => {
+                self.boot = None;
+                cx.quit();
+                return;
+            }
             Some(Boot::Failed(message)) => {
+                let message = melro_core::phrase::pick(&message, self.russian).into_owned();
                 self.app.update(Update::Failure { session: None, message });
                 self.boot = None;
                 cx.request_frame();
             }
             None => {}
         }
-        if let Some(runtime) = &self.runtime {
-            runtime.begin_drain();
+        if let Some(left_running) = self.finished.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.app.update(Update::ShutdownComplete { left_running });
+            return;
         }
-        if let Some(updates) = &self.updates {
-            while self.app.accepts_updates() {
-                let Ok(update) = updates.try_recv() else { break };
-                self.app.update(update);
-                cx.request_frame();
-            }
+        if self.drain_updates() {
+            cx.request_frame();
         }
         while let Some(ask) = self.asks.as_ref().and_then(|asks| asks.try_recv().ok()) {
             match ask {
@@ -75,6 +131,11 @@ impl Shell {
                     cx.set_clipboard_png(&png);
                 }
                 Ask::SaveAs { source, name } => {
+                    if self.saving.is_some() || self.copying.as_ref().is_some_and(|job| !job.is_finished()) {
+                        self.app.update(Update::Failure { session: None, message: melro_core::phrase::pick(&Error::Busy.to_string(), self.russian).into_owned() });
+                        cx.request_frame();
+                        continue;
+                    }
                     self.saving = Some(source);
                     cx.pick_save(SAVE_TOKEN, "Melro", &name);
                 }
@@ -92,20 +153,58 @@ impl Shell {
                 report(Update::Failure { session: None, message: error.to_string() });
             }
         });
-        if let Err(error) = started {
-            self.app.update(Update::Failure { session: None, message: error.to_string() });
+        match started {
+            Ok(job) => self.copying = Some(job),
+            Err(error) => self.app.update(Update::Failure { session: None, message: melro_core::phrase::pick(&Error::from(error).to_string(), self.russian).into_owned() }),
         }
     }
 
     fn deliver(&mut self) {
-        self.waiting.extend(self.app.take_effects());
+        let effects = self.app.take_effects();
+        if self.hidden {
+            return;
+        }
+        let closing = self.app.should_hide();
+        for effect in effects {
+            if let Effect::SaveSettings(settings) = &effect {
+                self.russian = language(settings.language, self.russian_system);
+            }
+            if matches!(effect, Effect::Shutdown) || (!self.initialized && matches!(effect, Effect::SaveLayout(_))) {
+                continue;
+            }
+            if self.waiting.len() >= 256 && !closing {
+                let session = match &effect {
+                    Effect::Submit(sub) => Some(sub.session),
+                    Effect::Agent(cmd) => Some(cmd.session),
+                    _ => None,
+                };
+                self.app.update(Update::Failure { session, message: melro_core::phrase::pick(&Error::Busy.to_string(), self.russian).into_owned() });
+                continue;
+            }
+            self.waiting.push_back(effect);
+        }
+        if closing {
+            self.asks = None;
+            self.boot = None;
+            let result = self.runtime.as_ref().map(|runtime| runtime.finish(std::mem::take(&mut self.waiting)));
+            self.updates = None;
+            if !matches!(result, Some(Ok(()))) {
+                self.app.update(Update::ShutdownComplete { left_running: if result.is_none() { Some(0) } else { None } });
+            }
+            return;
+        }
         let Some(runtime) = &self.runtime else {
-            if self.boot.is_none() && self.waiting.iter().any(|effect| matches!(effect, Effect::Shutdown)) {
+            if self.boot.is_none() {
                 self.waiting.clear();
-                self.app.update(Update::ShutdownComplete { left_running: Some(0) });
             }
             return;
         };
+        if runtime.ended() {
+            self.waiting.clear();
+            self.runtime = None;
+            self.app.update(Update::Failure { session: None, message: melro_core::phrase::pick(&Error::Closed.to_string(), self.russian).into_owned() });
+            return;
+        }
         while let Some(effect) = self.waiting.pop_front() {
             if let Some(refused) = runtime.offer(effect) {
                 self.waiting.push_front(refused);
@@ -130,15 +229,17 @@ impl Shell {
 
 impl Application for Shell {
     fn start(&mut self, waker: Arc<dyn Waker>, _cx: &mut dyn WindowCx) {
-        let (updates, updates_rx) = unbounded();
-        let (asks, asks_rx) = unbounded();
-        let (boot, boot_rx) = unbounded();
+        let (updates, updates_rx) = bounded(4);
+        let (asks, asks_rx) = bounded(2);
+        let (boot, boot_rx) = bounded(1);
+        let (finished, finished_rx) = bounded(1);
+        self.finished = Some(finished_rx);
         self.updates = Some(updates_rx);
         self.asks = Some(asks_rx);
         self.follow_clock();
-        match begin(Outlets { updates, asks, boot, waker }) {
+        match begin(Outlets { updates, finished, asks, boot, waker, russian_system: self.russian_system }) {
             Ok(()) => self.boot = Some(boot_rx),
-            Err(error) => self.app.update(Update::Failure { session: None, message: error.to_string() }),
+            Err(error) => self.app.update(Update::Failure { session: None, message: melro_core::phrase::pick(&Error::from(error).to_string(), self.russian).into_owned() }),
         }
     }
 
@@ -149,6 +250,7 @@ impl Application for Shell {
                 None => self.saving = None,
             },
             Event::Wake => self.receive(cx),
+            _ if !self.initialized && !self.startup_event(&event) => {}
             other => {
                 if matches!(other, Event::Focus(true) | Event::Visible(true)) {
                     self.follow_clock();
@@ -168,6 +270,10 @@ impl Application for Shell {
 
     fn frame<B: TextBackend>(&mut self, gfx: &mut Gfx<B>, info: FrameInfo) -> FrameOutcome {
         let mut outcome = self.app.frame(gfx, info);
+        self.initialized |= self.loaded;
+        if self.drain_updates() {
+            outcome.next = Some(Duration::ZERO);
+        }
         self.deliver();
         if !self.waiting.is_empty() && self.runtime.is_some() {
             outcome.next = Some(outcome.next.map_or(RETRY, |next| next.min(RETRY)));
@@ -181,7 +287,34 @@ impl Application for Shell {
 
     fn stop(&mut self) {
         if let Some(runtime) = &self.runtime {
-            let _ = runtime.effect(Effect::Shutdown);
+            let _ = runtime.finish(std::mem::take(&mut self.waiting));
+            self.updates = None;
         }
+    }
+}
+
+fn language(value: melro_ui::model::Language, system: bool) -> bool {
+    use melro_ui::model::Language;
+    match value {
+        Language::System => system,
+        Language::Russian => true,
+        Language::English => false,
+    }
+}
+
+fn translate(update: &mut Update, russian: bool) {
+    use melro_ui::effect::{IconState, ResolvedLink};
+    use melro_ui::model::{HostStatus, ProviderSetup};
+    let text = match update {
+        Update::Failure { message, .. }
+        | Update::Host { status: HostStatus::Lost { reason: message }, .. }
+        | Update::Setup { setup: ProviderSetup::Failed { reason: message } | ProviderSetup::Missing { searched: message }, .. }
+        | Update::ProjectIcon { icon: IconState::Corrupt(message), .. }
+        | Update::Link { link: ResolvedLink::Blocked { reason: message }, .. }
+        | Update::Image { image: Err(message), .. } => message,
+        _ => return,
+    };
+    if let std::borrow::Cow::Owned(chosen) = melro_core::phrase::pick(text, russian) {
+        *text = chosen;
     }
 }

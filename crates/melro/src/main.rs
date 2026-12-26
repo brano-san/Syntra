@@ -10,6 +10,10 @@ fn main() -> ExitCode {
     if let Some(code) = melro_host::program::run_if_asked() {
         return code;
     }
+    #[cfg(windows)]
+    if melro::activate_running() {
+        return ExitCode::SUCCESS;
+    }
     let options = WindowOptions { title: "Melro".into(), width: 1280.0, height: 800.0, min_width: 640.0, min_height: 480.0, placement: None, visible: true };
     let shell = Shell::new(locale::russian_system());
     #[cfg(windows)]

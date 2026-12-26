@@ -384,15 +384,18 @@ fn migrations_backup_newer_and_damage() {
     for version in 0..SCHEMA_VERSION {
         let tmp = Temp::new();
         let sql = rusqlite::Connection::open(tmp.path()).unwrap();
-        if version == 1 {
+        if version >= 1 {
             sql.execute_batch(include_str!("../src/schema.sql")).unwrap();
+        }
+        if version == 2 {
+            sql.execute_batch("CREATE TABLE quota_observations(id INTEGER PRIMARY KEY CHECK(id=1), data BLOB NOT NULL); UPDATE schema_version SET version=2;").unwrap();
         }
         sql.execute_batch("CREATE TABLE sample(n INTEGER);INSERT INTO sample VALUES(42);").unwrap();
         drop(sql);
         drop(tmp.open());
         let copy = rusqlite::Connection::open(tmp.0.join("db.backup.0")).unwrap();
         assert_eq!(copy.query_row("SELECT n FROM sample", [], |r| r.get::<_, i64>(0)).unwrap(), 42);
-        assert!(copy.prepare("SELECT data FROM quota_observations").is_err());
+        assert_eq!(copy.prepare("SELECT data FROM quota_observations").is_ok(), version == 2);
         let sql = rusqlite::Connection::open(tmp.path()).unwrap();
         assert_eq!(sql.query_row("SELECT version FROM schema_version", [], |r| r.get::<_, i64>(0)).unwrap(), SCHEMA_VERSION);
         sql.execute("UPDATE schema_version SET version=99", []).unwrap();
@@ -529,4 +532,59 @@ fn migration_rolls_back_without_overwriting_existing_data() {
     let sql = rusqlite::Connection::open(tmp.path()).unwrap();
     assert!(sql.prepare("SELECT version FROM schema_version").is_err());
     assert_eq!(sql.query_row("SELECT legacy FROM workspaces", [], |row| row.get::<_, String>(0)).unwrap(), "keep");
+}
+
+#[test]
+fn duplicate_message_after_restart_preserves_draft() {
+    let tmp = Temp::new();
+    let db = tmp.setup();
+    let mut s = state();
+    s.queue_message(10, "same".into(), "first".into(), vec![], false);
+    run(db.submit(s.take_batch().unwrap(), 1));
+    let through = s.revision();
+    drop(db);
+    let db = tmp.open();
+    let draft = Draft { revision: 2, text: "keep".into(), ..Default::default() };
+    run(db.save_draft(S, draft.clone()));
+    let mut s = SessionState::new(S, run(db.load(S)).resume());
+    s.queue_message(20, "same".into(), "second".into(), vec![], false);
+    assert!(matches!(db.submit(s.take_batch().unwrap(), 2).unwrap().wait(), Err(Error::DuplicateMessage)));
+    let record = run(db.load(S));
+    assert_eq!(record.revision, through);
+    assert_eq!(record.draft, draft);
+}
+
+#[test]
+fn busy_database_rejects_submission_without_clearing_draft() {
+    let tmp = Temp::new();
+    let db = tmp.setup();
+    let draft = Draft { revision: 2, text: "survives".into(), ..Default::default() };
+    run(db.save_draft(S, draft.clone()));
+    let locker = rusqlite::Connection::open(tmp.path()).unwrap();
+    locker.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let mut s = state();
+    s.queue_message(10, "locked".into(), "survives".into(), vec![], false);
+    let submit = db.submit_with(s.take_batch().unwrap(), 2, |_, _| panic!()).unwrap();
+    assert!(matches!(submit.result.recv_timeout(std::time::Duration::from_secs(2)), Ok(Err(Error::Database(_)))));
+    locker.execute_batch("ROLLBACK").unwrap();
+    let record = run(db.load(S));
+    assert_eq!(record.draft, draft);
+    assert_eq!(record.blocks, 0);
+}
+
+#[test]
+fn upgraded_history_also_blocks_preexisting_message_keys() {
+    let tmp = Temp::new();
+    let db = tmp.setup();
+    let mut s = state();
+    s.queue_message(10, "legacy".into(), "payload".into(), vec![], false);
+    run(db.submit(s.take_batch().unwrap(), 1));
+    drop(db);
+    let old = rusqlite::Connection::open(tmp.path()).unwrap();
+    old.execute_batch("DROP TABLE submissions;UPDATE schema_version SET version=2").unwrap();
+    drop(old);
+    let db = tmp.open();
+    let mut resumed = SessionState::new(S, run(db.load(S)).resume());
+    resumed.queue_message(12, "legacy".into(), "again".into(), vec![], false);
+    assert!(matches!(db.submit(resumed.take_batch().unwrap(), 2).unwrap().wait(), Err(Error::DuplicateMessage)));
 }

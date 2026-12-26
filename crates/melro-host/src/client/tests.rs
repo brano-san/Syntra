@@ -66,3 +66,43 @@ fn pending_requests_are_uncertain_on_eof() {
     assert!(matches!(seen.recv().unwrap(),HostEvent::Reply{id:got,result:Err(HostError{kind:HostErrorKind::OutcomeUnknown,..})} if got==id));
     assert!(matches!(seen.recv().unwrap(), HostEvent::Lost { .. }));
 }
+
+#[test]
+fn closing_without_welcome_bypasses_saturated_command_queue() {
+    let (tx, _commands) = bounded(1);
+    let (_responses, rx) = bounded(1);
+    let (events, seen) = bounded(2);
+    let host = connect(
+        Transport::channels(tx, rx),
+        Box::new(move |event| {
+            let _ = events.send(event);
+        }),
+        |_| Ok(()),
+    )
+    .unwrap();
+    for nonce in 0..128 {
+        assert!(host.send(ToHost::Ping { nonce }));
+    }
+    assert!(!host.send(ToHost::Ping { nonce: 128 }));
+    assert!(host.shutdown(Duration::from_secs(2)));
+    assert!(matches!(seen.recv_timeout(Duration::from_secs(1)), Ok(HostEvent::Drained { cleanup: Cleanup::Complete })));
+}
+
+#[test]
+fn shutdown_interrupts_blocked_transport() {
+    let (tx, _commands) = bounded(0);
+    let (responses, rx) = bounded(1);
+    let (events, seen) = bounded(2);
+    let host = connect(
+        Transport::channels(tx, rx),
+        Box::new(move |event| {
+            let _ = events.send(event);
+        }),
+        |_| Ok(()),
+    )
+    .unwrap();
+    responses.send(FromHost::Welcome { facts: crate::server::facts() }).unwrap();
+    assert!(matches!(seen.recv_timeout(Duration::from_secs(1)), Ok(HostEvent::Ready(_))));
+    assert!(host.shutdown(Duration::ZERO));
+    assert!(matches!(seen.recv_timeout(Duration::from_secs(2)), Ok(HostEvent::Lost { .. })));
+}

@@ -62,6 +62,7 @@ struct Write {
     bytes: usize,
     draft: Option<u64>,
     rejected: Option<Error>,
+    buffered: bool,
 }
 enum Command {
     Write(Write),
@@ -152,18 +153,21 @@ impl Store {
         self.bytes.load(Ordering::Acquire)
     }
     pub fn commit(&self, batches: Vec<Batch>, done: impl FnMut(SessionId, u64) + Send + 'static) -> Result<Ticket<()>> {
-        self.write(batches, None, Box::new(done))
+        self.write(batches, None, Box::new(done), false)
+    }
+    pub fn commit_buffered(&self, batches: Vec<Batch>) -> Result<Ticket<()>> {
+        self.write(batches, None, Box::new(|_, _| {}), true)
     }
     pub fn submit(&self, batch: Batch, draft_revision: u64) -> Result<Ticket<()>> {
         self.submit_with(batch, draft_revision, |_, _| {})
     }
     pub fn submit_with(&self, batch: Batch, draft_revision: u64, done: impl FnMut(SessionId, u64) + Send + 'static) -> Result<Ticket<()>> {
-        if !blocks::queued(&batch) {
+        if blocks::queued(&batch).is_none() {
             return Err(Error::InvalidPatch);
         }
-        self.write(vec![batch], Some(draft_revision), Box::new(done))
+        self.write(vec![batch], Some(draft_revision), Box::new(done), true)
     }
-    fn write(&self, batches: Vec<Batch>, draft: Option<u64>, ack: Ack) -> Result<Ticket<()>> {
+    fn write(&self, batches: Vec<Batch>, draft: Option<u64>, ack: Ack, buffered: bool) -> Result<Ticket<()>> {
         let bytes = batches.iter().map(|b| b.weight() + size_of::<Batch>()).sum::<usize>();
         let mut held = self.bytes.load(Ordering::Acquire);
         loop {
@@ -176,7 +180,7 @@ impl Store {
             }
         }
         let (done, t) = reply();
-        if let Err(e) = self.send(Command::Write(Write { batches, bytes, ack, done, draft, rejected: None })) {
+        if let Err(e) = self.send(Command::Write(Write { batches, bytes, ack, done, draft, buffered, rejected: None })) {
             self.bytes.fetch_sub(bytes, Ordering::AcqRel);
             return Err(e);
         }
@@ -293,8 +297,19 @@ fn persist(db: &mut Connection, writes: &mut [Write]) -> Result<()> {
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let mut accepted = HashMap::new();
     for w in writes.iter_mut() {
+        let submission = w.draft.and_then(|_| w.batches.first()).and_then(|b| blocks::queued(b).map(|key| (b.session.0, key)));
+        if let Some(params) = submission {
+            if tx.prepare_cached("SELECT 1 FROM submissions WHERE session=? AND message=?")?.exists(params)? {
+                w.rejected = Some(Error::DuplicateMessage);
+                continue;
+            }
+        }
         match validate(&tx, &w.batches, &mut accepted) {
-            Ok(()) => {}
+            Ok(()) => {
+                if let Some(params) = submission {
+                    tx.execute("INSERT INTO submissions VALUES(?,?)", params)?;
+                }
+            }
             Err(e @ (Error::Missing | Error::Trashed | Error::Revision { .. })) => w.rejected = Some(e),
             Err(e) => return Err(e),
         }
@@ -322,7 +337,7 @@ fn write_loop(db: &mut Connection, input: Receiver<Command>, pending: Arc<Atomic
                 while let Some(w) = writes.last() {
                     bytes += w.bytes;
                     count += w.batches.iter().map(|b| b.changes.len().max(1)).sum::<usize>().max(1);
-                    if w.draft.is_some() || bytes >= PAGE_LIMIT || count >= CAPACITY || Instant::now() >= deadline {
+                    if w.buffered || bytes >= PAGE_LIMIT || count >= CAPACITY || Instant::now() >= deadline {
                         break;
                     }
                     match input.recv_deadline(deadline) {

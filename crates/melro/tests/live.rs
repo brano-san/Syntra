@@ -2,7 +2,7 @@
 mod stage;
 
 use melro_gfx::a11y::Role;
-use melro_gfx::input::{Event, Key, Mods};
+use melro_gfx::input::{Key, Mods};
 use stage::{Stage, describe, shows};
 
 fn say(stage: &mut Stage, text: &str) {

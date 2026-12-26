@@ -12,7 +12,7 @@ use melro_gfx::shell::Waker;
 use melro_host::proto::{Reply, Request};
 use melro_ui::effect::{DecodedImage, Effect, OpenAction, Update};
 use std::fs::File;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -22,9 +22,9 @@ use melro_linux as platform;
 #[cfg(windows)]
 use melro_windows as platform;
 
-const PASTE_FOLDER: &str = ".melro/attachments";
+const PASTE_FOLDER: &str = ".local/share/melro/attachments";
 const READ_STEP: u32 = 512 << 10;
-const RUNNABLE: [&str; 24] = ["exe", "com", "scr", "pif", "bat", "cmd", "ps1", "psm1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "hta", "msi", "msp", "reg", "lnk", "url", "jar", "appref-ms", "desktop", "sh"];
+const DOCUMENTS: &[&str] = &["png", "jpg", "jpeg", "webp", "gif", "bmp", "ico", "pdf", "txt", "md", "log", "csv", "json", "toml", "yaml", "yml", "xml", "rs", "c", "cpp", "h", "css"];
 
 pub enum Ask {
     CopyPng(Vec<u8>),
@@ -39,15 +39,53 @@ pub struct Desktop {
     pub attachments: PathBuf,
 }
 
-fn native_path(source: &TargetPath) -> PathBuf {
+fn native_path(source: &TargetPath) -> Result<PathBuf> {
     match &source.target {
-        Target::Local => PathBuf::from(source.path.as_ref()),
-        Target::Wsl(wsl) => PathBuf::from(format!(r"\\wsl.localhost\{}{}", wsl.distro, source.path.replace('/', "\\"))),
+        Target::Local => Ok(PathBuf::from(source.path.as_ref())),
+        #[cfg(windows)]
+        Target::Wsl(wsl) => {
+            let name = melro_host::wsl::resolve(&wsl.registration).ok_or(Error::TargetMismatch)?;
+            if name.contains(['/', '\\', ':']) || !source.path.starts_with('/') || source.path.contains(['\\', ':']) || source.path.split('/').any(|part| part == ".." || part.ends_with(['.', ' '])) {
+                return Err(Error::InvalidData);
+            }
+            Ok(PathBuf::from(format!(r"\\wsl.localhost\{}{}", name, source.path.replace('/', "\\"))))
+        }
+        #[cfg(not(windows))]
+        Target::Wsl(_) => Err(Error::Unsupported),
     }
 }
 
-fn runnable(path: &Path) -> bool {
-    path.extension().and_then(|extension| extension.to_str()).is_some_and(|extension| RUNNABLE.iter().any(|known| extension.eq_ignore_ascii_case(known)))
+fn open_document(path: &Path) -> bool {
+    if !path.extension().and_then(|e| e.to_str()).is_some_and(|e| DOCUMENTS.iter().any(|known| known.eq_ignore_ascii_case(e))) {
+        return false;
+    }
+    let Ok(meta) = path.symlink_metadata() else { return false };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o111 != 0 {
+            return false;
+        }
+    }
+    let mut magic = [0u8; 4];
+    let Ok(n) = File::open(path).and_then(|mut file| file.read(&mut magic)) else { return false };
+    let header = &magic[..n];
+    !header.starts_with(b"MZ") && !header.starts_with(b"\x7fELF") && !header.starts_with(b"#!")
+}
+
+fn upload_name(name: &str) -> Result<String> {
+    if matches!(name, "" | "." | "..") || name.contains(['\\', '/', ':', '"']) || name.chars().any(char::is_control) || name.ends_with(['.', ' ']) {
+        return Err(Error::InvalidData);
+    }
+    let id = melro_core::ids::NativeId::unique();
+    let mut short = name;
+    if name.len() > 180 {
+        short = &name[name.ceil_char_boundary(name.len() - 180)..];
+    }
+    Ok(format!("{}-{short}", id.as_str()))
 }
 
 fn encode_png(image: &DecodedImage) -> Result<Vec<u8>> {
@@ -56,17 +94,18 @@ fn encode_png(image: &DecodedImage) -> Result<Vec<u8>> {
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_depth(png::BitDepth::Eight);
     encoder.set_compression(png::Compression::Fast);
-    let mut writer = encoder.write_header().map_err(|error| Error::Service(error.to_string()))?;
-    writer.write_image_data(&image.rgba).map_err(|error| Error::Service(error.to_string()))?;
-    writer.finish().map_err(|error| Error::Service(error.to_string()))?;
+    let mut writer = encoder.write_header().map_err(|error| Error::Service(format!("{} ({error})", phrase!("PNG encoding failed", "Ошибка записи PNG"))))?;
+    writer.write_image_data(&image.rgba).map_err(|error| Error::Service(format!("{} ({error})", phrase!("PNG encoding failed", "Ошибка записи PNG"))))?;
+    writer.finish().map_err(|error| Error::Service(format!("{} ({error})", phrase!("PNG encoding failed", "Ошибка записи PNG"))))?;
     Ok(bytes)
 }
 
 pub fn save_copy(hosts: &Hosts, source: &TargetPath, destination: &Path) -> Result<()> {
-    let service = |error: std::io::Error| Error::Service(error.to_string());
+    let service = Error::from;
     let cancel = Cancellation::default();
-    let partial = destination.with_added_extension("melro-part");
-    let mut file = File::create(&partial).map_err(service)?;
+    let partial = destination.with_file_name(format!(".melro-{}.part", melro_core::ids::NativeId::unique().as_str()));
+    let mut file = File::create_new(&partial).map_err(service)?;
+    let mut expected = None;
     let mut offset = 0;
     let outcome = loop {
         let reply = hosts.request(&source.target, Request::Read { path: source.path.to_string(), offset, limit: READ_STEP }, &cancel);
@@ -75,6 +114,9 @@ pub fn save_copy(hosts: &Hosts, source: &TargetPath, destination: &Path) -> Resu
             Ok(_) => break Err(Error::InvalidData),
             Err(error) => break Err(error),
         };
+        if expected.replace(total).is_some_and(|size| size != total) || bytes.len() as u64 > total.saturating_sub(offset) {
+            break Err(Error::InvalidData);
+        }
         if let Err(error) = file.write_all(&bytes) {
             break Err(service(error));
         }
@@ -83,19 +125,18 @@ pub fn save_copy(hosts: &Hosts, source: &TargetPath, destination: &Path) -> Resu
             break if offset == total { Ok(()) } else { Err(Error::InvalidData) };
         }
     };
+    let outcome = outcome.and_then(|()| file.sync_all().map_err(service));
     drop(file);
-    match outcome {
-        Ok(()) => std::fs::rename(&partial, destination).map_err(service),
-        Err(error) => {
-            let _ = std::fs::remove_file(&partial);
-            Err(error)
-        }
+    let result = outcome.and_then(|()| std::fs::rename(&partial, destination).map_err(service));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&partial);
     }
+    result
 }
 
 impl Desktop {
     fn ask(&self, ask: Ask) -> Result<()> {
-        self.asks.send(ask).map_err(|_| Error::Closed)?;
+        self.asks.try_send(ask).map_err(|e| if e.is_full() { Error::Busy } else { Error::Closed })?;
         self.waker.wake();
         Ok(())
     }
@@ -115,11 +156,19 @@ impl WorkPort for Desktop {
     }
 
     fn upload(&self, root: &TargetPath, name: &str, bytes: Vec<u8>, cancel: &Cancellation) -> Result<TargetPath> {
+        if bytes.len() > 64 << 20 {
+            return Err(Error::TooLarge);
+        }
+        let name = upload_name(name)?;
         let path = if root.target.is_local() {
-            std::fs::create_dir_all(&self.attachments).map_err(|error| Error::Service(error.to_string()))?;
-            self.attachments.join(name).to_string_lossy().into_owned()
+            std::fs::create_dir_all(&self.attachments)?;
+            self.attachments.join(name).into_os_string().into_string().map_err(|_| Error::InvalidData)?
         } else {
-            format!("{}/{PASTE_FOLDER}/{name}", root.path.trim_end_matches('/'))
+            let home = self.hosts.home(&root.target)?;
+            if !home.starts_with('/') {
+                return Err(Error::InvalidData);
+            }
+            format!("{}/{PASTE_FOLDER}/{name}", home.trim_end_matches('/'))
         };
         match self.hosts.upload(&root.target, path, bytes, true, cancel)? {
             Reply::Written { path } => Ok(TargetPath { target: root.target.clone(), path: path.into() }),
@@ -142,11 +191,10 @@ impl WorkPort for Desktop {
     }
 
     fn resource(&self, source: TargetPath, action: OpenAction, _line: Option<u32>, image: Option<DecodedImage>, _cancel: &Cancellation) -> Result<()> {
-        let path = native_path(&source);
+        let path = native_path(&source)?;
         match action {
-            OpenAction::Open if runnable(&path) => opened(platform::reveal_path(&path)),
-            OpenAction::Open => opened(platform::open_path(&path)),
-            OpenAction::Reveal => opened(platform::reveal_path(&path)),
+            OpenAction::Open if open_document(&path) || path.is_dir() => opened(platform::open_path(&path)),
+            OpenAction::Open | OpenAction::Reveal => opened(platform::reveal_path(&path)),
             OpenAction::CopyImage => self.ask(Ask::CopyPng(encode_png(&image.ok_or(Error::InvalidData)?)?)),
             OpenAction::Save => {
                 let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
@@ -159,3 +207,6 @@ impl WorkPort for Desktop {
         opened(platform::open_url(url))
     }
 }
+
+#[cfg(test)]
+mod tests;

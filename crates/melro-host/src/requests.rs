@@ -110,12 +110,21 @@ fn run(request: Request, stop: &AtomicBool, chunks: Receiver<(u64, Payload)>) ->
     let result = match request {
         Request::Resolve { mut launch } => Reply::Resolved { executable: resolve::prepare(&mut launch)?, version: None },
         Request::Stat { path, base } => {
-            let path = PathBuf::from(base.unwrap_or_default()).join(path);
+            let path = PathBuf::from(base.unwrap_or_default()).join(path).canonicalize()?;
             let meta = path.metadata()?;
             let modified_ms = meta.modified()?.duration_since(UNIX_EPOCH).map_or_else(|e| -(e.duration().as_millis() as i64), |d| d.as_millis() as i64);
-            Reply::Stat(FileStat { path: std::path::absolute(path)?.to_string_lossy().into(), directory: meta.is_dir(), size: meta.len(), modified_ms })
+            let path = path.into_os_string().into_string().map_err(|_| HostError::new(HostErrorKind::Unsupported, "non-Unicode path"))?;
+            #[cfg(windows)]
+            let path = match path.strip_prefix(r"\\?\") {
+                Some(plain) if plain.as_bytes().get(1) == Some(&b':') => plain.to_owned(),
+                _ => path,
+            };
+            Reply::Stat(FileStat { path, directory: meta.is_dir(), size: meta.len(), modified_ms })
         }
         Request::Read { path, offset, limit } => {
+            if !fs::metadata(&path)?.is_file() {
+                return Err(HostError::new(HostErrorKind::Unsupported, "not a regular file"));
+            }
             let mut file = File::open(path)?;
             let total = file.metadata()?.len();
             file.seek(SeekFrom::Start(offset))?;
@@ -151,6 +160,9 @@ impl Drop for Temporary {
 }
 
 fn publish(path: String, size: u64, create_new: bool, stop: &AtomicBool, chunks: Receiver<(u64, Payload)>) -> Result<Reply, HostError> {
+    if size > 64 << 20 {
+        return Err(HostError::new(HostErrorKind::TooLarge, "upload exceeds 64 MiB"));
+    }
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let temp = Path::new(&path).with_file_name(format!(".melro-{}-{}.tmp", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
     let mut options = OpenOptions::new();

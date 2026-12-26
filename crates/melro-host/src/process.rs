@@ -40,8 +40,21 @@ fn piped(cmd: &mut Command, quiet: bool) {
 }
 
 pub(crate) fn capture(exe: &str, launch: &Launch, limit: usize, timeout: Duration, cancel: &AtomicBool) -> Result<(Vec<u8>, bool), HostError> {
+    capture_with_input(exe, launch, limit, timeout, cancel, None)
+}
+
+pub(crate) fn capture_with_input(exe: &str, launch: &Launch, limit: usize, timeout: Duration, cancel: &AtomicBool, input: Option<Vec<u8>>) -> Result<(Vec<u8>, bool), HostError> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(HostError::cancelled());
+    }
     let mut tree = Tree::start(exe, launch, true)?;
-    drop(tree.child.stdin.take());
+    let mut stdin = tree.child.stdin.take().ok_or_else(|| io::Error::other("no stdin"))?;
+    let writer = if let Some(input) = input {
+        Some(std::thread::Builder::new().name("host-upload".into()).spawn(move || std::io::Write::write_all(&mut stdin, &input))?)
+    } else {
+        drop(stdin);
+        None
+    };
     let mut stdout = tree.child.stdout.take().ok_or_else(|| io::Error::other("no stdout"))?;
     let (tx, rx) = crossbeam_channel::bounded(1);
     std::thread::Builder::new().spawn(move || {
@@ -81,6 +94,9 @@ pub(crate) fn capture(exe: &str, launch: &Launch, limit: usize, timeout: Duratio
         if let (Some(exit), Some(_)) = (&status, &output) {
             if exit.code != Some(0) {
                 return Err(HostError::new(HostErrorKind::Io, "command failed"));
+            }
+            if let Some(writer) = writer {
+                writer.join().map_err(|_| io::Error::other("installer stopped"))??;
             }
             return Ok((output.unwrap_or_default(), false));
         }

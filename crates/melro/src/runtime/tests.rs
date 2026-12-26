@@ -754,3 +754,212 @@ fn rejects_extreme_dimensions_before_allocating_pixels() {
     assert_eq!(image::dimensions((4096, 4096), 64).unwrap(), (64, 64));
     assert_eq!(image::dimensions((2, 1), 512).unwrap(), (2, 1));
 }
+
+#[test]
+fn failed_layout_does_not_invalidate_history_flush() {
+    let (mut e, log) = engine();
+    e.effect(Effect::SaveLayout(Default::default()));
+    e.ack(Ack { ticket: log.ticket(|w| matches!(w, Write::Save(_))), result: Err(Error::InvalidData) });
+    e.shutdown();
+    e.tick();
+    ack(&mut e, log.ticket(|w| matches!(w, Write::Flush)));
+    assert!(e.report.store_flushed);
+    assert!(log.ui.lock().unwrap().iter().any(|u| matches!(u, Update::Failure { .. })));
+}
+
+#[test]
+fn probe_has_no_session_and_cannot_outlive_deadline() {
+    let (mut e, log) = engine();
+    e.setup(Target::Local);
+    ready(&mut e);
+    assert!(e.sessions.is_empty());
+    let probes: Vec<_> = e.processes.keys().copied().collect();
+    assert!(!probes.is_empty());
+    for connection in probes {
+        e.host_event(HostEvent::Spawned { connection, executable: "probe".into() });
+    }
+    advance(&mut e, 31000);
+    assert!(e.processes.is_empty());
+    assert!(log.lines().is_empty());
+}
+
+#[test]
+fn deletion_while_submit_is_pending_never_writes_to_provider() {
+    let (mut e, log) = engine();
+    let conn = start(&mut e, &log, A, ProviderKind::Codex);
+    start(&mut e, &log, B, ProviderKind::Codex);
+    e.submit(submit(A));
+    let ticket = log.ticket(|w| matches!(w, Write::Submit { .. }));
+    e.effect(Effect::DeleteSession { session: A });
+    ack(&mut e, ticket);
+    e.host_event(HostEvent::Written { connection: conn, tag: Some("msg".into()) });
+    assert!(!e.sessions.contains_key(&A) && !e.saved.contains_key(&A));
+    assert_eq!(e.sessions[&B].connection(), Some(conn));
+    assert!(log.lines().is_empty());
+}
+
+#[test]
+fn provider_lines_require_a_single_durable_submit() {
+    let (mut e, log) = engine();
+    let conn = start(&mut e, &log, A, ProviderKind::Codex);
+    let inject = |e: &mut Engine| {
+        let mut out = Outbox::default();
+        out.write_message(A, "msg".into(), None, b"duplicate".to_vec());
+        e.route(conn, out);
+    };
+    e.submit(submit(A));
+    inject(&mut e);
+    assert!(log.lines().is_empty());
+    ack(&mut e, log.ticket(|w| matches!(w, Write::Submit { .. })));
+    e.written(conn, Some("msg".into()));
+    inject(&mut e);
+    assert_eq!(log.lines(), vec![(conn, b"send".to_vec())]);
+}
+
+#[test]
+fn detached_codex_sends_cleanup_without_stale_commands() {
+    let (mut e, log) = engine();
+    let conn = start(&mut e, &log, A, ProviderKind::Codex);
+    start(&mut e, &log, B, ProviderKind::Codex);
+    e.effect(Effect::DeleteSession { session: A });
+    let mut out = Outbox::default();
+    let unsubscribe = br#"{"id":7,"method":"thread/unsubscribe"}"#.to_vec();
+    out.write(Some(A), br#"{"id":6,"method":"thread/start"}"#.to_vec());
+    out.write(Some(A), unsubscribe.clone());
+    e.route(conn, out);
+    assert_eq!(log.lines(), vec![(conn, unsubscribe)]);
+}
+
+#[test]
+fn shutdown_bypasses_a_full_ui_queue_and_preserves_pending_writes() {
+    struct Sink(Sender<Update>);
+    impl UiSink for Sink {
+        fn push(&mut self, u: Update) {
+            let _ = self.0.send(u);
+        }
+        fn wake(&self) {}
+    }
+    struct Writer(Sender<Ack>, Arc<Log>);
+    impl StorePort for Writer {
+        fn send(&mut self, ticket: u64, write: Write) -> Result<()> {
+            self.1.store.lock().unwrap().push((ticket, write));
+            self.0.try_send(Ack { ticket, result: Ok(vec![]) }).map_err(|_| Error::Busy)
+        }
+    }
+    let log = Arc::new(Log::default());
+    let (tx, rx) = bounded(0);
+    let runtime = Runtime::spawn(Startup::default(), |input| Ports { store: Box::new(Writer(input.store, log.clone())), ui: Box::new(Sink(tx)), ..ports(&log) }).unwrap();
+    for _ in 0..256 {
+        runtime.visible(false, HashSet::new()).unwrap();
+    }
+    let effect = runtime.offer(Effect::SaveSettings(Settings::default())).unwrap();
+    let now = Instant::now();
+    runtime.finish(VecDeque::from([effect])).unwrap();
+    runtime.finish(VecDeque::new()).unwrap();
+    assert!(runtime.offer(Effect::Submit(submit(A))).is_some());
+    drop(rx);
+    assert!(runtime.join().unwrap().store_flushed);
+    assert!(now.elapsed() < GRACE);
+    let writes = log.store.lock().unwrap();
+    assert_eq!(writes.len(), 2);
+    assert!(matches!(writes[0].1, Write::Save(Effect::SaveSettings(_))));
+    assert!(matches!(writes[1].1, Write::Flush));
+}
+
+#[test]
+fn refused_connect_ends_waiting_file_operation_and_ignores_old_ready() {
+    let (mut e, log) = engine();
+    let target = Target::wsl("guid", "test", "user");
+    let mut session = meta(A, ProviderKind::Claude);
+    session.root.target = target.clone();
+    e.open(session, Open::New { wanted: "one".into() });
+    e.job(Effect::StorePastedImage { session: A, png: vec![0] });
+    let generation = e.hosts[&target].generation;
+    e.host_event(HostEvent::Refused { generation, error: melro_host::proto::HostError { kind: melro_host::proto::HostErrorKind::Unsupported, message: "missing helper".into() } });
+    e.connect(target.clone());
+    e.host_event(HostEvent::Ready { generation, facts: facts() });
+    assert!(!e.hosts[&target].ready);
+    assert!(log.ui.lock().unwrap().iter().any(|u| matches!(u, Update::Failure { .. })));
+}
+
+#[test]
+fn closing_with_a_busy_writer_has_a_hard_deadline() {
+    struct Busy(Sender<Ack>);
+    impl StorePort for Busy {
+        fn send(&mut self, _ticket: u64, _write: Write) -> Result<()> {
+            assert!(self.0.is_empty());
+            Ok(())
+        }
+    }
+    let log = Arc::new(Log::default());
+    let runtime = Runtime::spawn(Startup::default(), |input| Ports { store: Box::new(Busy(input.store)), ..ports(&log) }).unwrap();
+    let now = Instant::now();
+    runtime.effect(Effect::Shutdown).unwrap();
+    assert!(!runtime.join().unwrap().store_flushed);
+    assert!(now.elapsed() <= GRACE);
+}
+
+#[test]
+fn missing_wsl_helper_restores_unqueued_submission() {
+    let (mut e, log) = engine();
+    let mut m = meta(A, ProviderKind::Claude);
+    m.root.target = Target::wsl("guid", "Ubuntu", "me");
+    let target = m.root.target.clone();
+    e.open(m, Open::New { wanted: "one".into() });
+    e.submit(submit(A));
+    let generation = e.hosts[&target].generation;
+    e.host_event(HostEvent::Refused { generation, error: melro_host::proto::HostError { kind: melro_host::proto::HostErrorKind::Unsupported, message: "missing helper".into() } });
+    assert!(log.ui.lock().unwrap().iter().any(|u| matches!(u, Update::Failure { session: Some(A), .. })));
+    assert!(log.lines().is_empty());
+    assert!(!log.store.lock().unwrap().iter().any(|(_, w)| matches!(w, Write::Submit { .. })));
+}
+
+#[test]
+fn real_probes_only_initialize_without_opening_a_chat() {
+    let (mut e, log) = engine();
+    e.ports.adapters = Box::new(crate::boot::Adapters);
+    e.setup(Target::Local);
+    ready(&mut e);
+    let mut connections = Vec::new();
+    for cmd in log.host.lock().unwrap().iter() {
+        if let HostCommand::Spawn { connection, launch, .. } = cmd {
+            connections.push(*connection);
+            assert!(launch.cwd.is_empty());
+            match launch.program.as_str() {
+                "claude" => {
+                    assert!(launch.args.iter().any(|a| a == "--no-session-persistence"));
+                    assert!(!launch.args.iter().any(|a| a == "--session-id" || a == "--resume"));
+                }
+                "codex" => assert_eq!(launch.args, ["app-server"]),
+                _ => panic!(),
+            }
+        }
+    }
+    assert_eq!(connections.len(), 2);
+    for connection in connections {
+        e.host_event(HostEvent::Spawned { connection, executable: "probe".into() });
+    }
+    let lines = log.lines();
+    assert_eq!(lines.len(), 2);
+    for (_, bytes) in lines {
+        let rpc: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(rpc["method"] == "initialize" || rpc["request"]["subtype"] == "initialize");
+    }
+    assert!(e.sessions.is_empty());
+    assert!(!log.store.lock().unwrap().iter().any(|(_, w)| matches!(w, Write::Submit { .. } | Write::Create(_) | Write::BindExternal { .. })));
+}
+
+#[test]
+fn system_language_applies_to_provider_errors() {
+    let (mut e, log) = engine();
+    start(&mut e, &log, A, ProviderKind::Claude);
+    e.russian_system = true;
+    event(&mut e, A, AgentEvent::Notice { severity: Severity::Error, text: melro_core::phrase!("Failure", "Ошибка").into(), detail: None });
+    assert!(e.sessions[&A].state.transcript().live().any(|b| matches!(&b.body,Body::Notice{text,..} if text=="Ошибка")));
+}
+
+#[test]
+fn failed_startup_never_starts_runtime() {
+    let result = Runtime::try_spawn(Startup::default(), |_| Err(std::io::Error::other("writer failed")));
+    assert!(result.is_err());
+}

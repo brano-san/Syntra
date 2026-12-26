@@ -51,6 +51,7 @@ enum Action {
 
 pub struct Runtime {
     actions: Sender<Action>,
+    finish: Sender<(Instant, VecDeque<Effect>)>,
     wake: Arc<AtomicBool>,
     stopping: AtomicBool,
     worker: JoinHandle<ShutdownReport>,
@@ -65,48 +66,63 @@ pub struct ShutdownReport {
 
 impl Runtime {
     pub fn spawn(startup: Startup, connect: impl FnOnce(Input) -> Ports) -> std::io::Result<Self> {
+        Self::try_spawn(startup, |input| Ok(connect(input)))
+    }
+
+    pub(crate) fn try_spawn(startup: Startup, connect: impl FnOnce(Input) -> std::io::Result<Ports>) -> std::io::Result<Self> {
         ids::allocate_above(startup.highest_id);
         let (actions, ui) = bounded(256);
+        let (finish, closing) = bounded(1);
         let (host, events) = bounded(256);
         let (store, acks) = bounded(256);
-        let ports = connect(Input { host, store });
+        let ports = connect(Input { host, store })?;
         let wake = Arc::new(AtomicBool::new(false));
         let pool = work::Pool::new(ports.work.clone())?;
         let pending = wake.clone();
-        let worker = thread::Builder::new().name("runtime".into()).spawn(move || Engine::new(startup, ports, pool, pending).run(ui, events, acks))?;
-        Ok(Self { actions, wake, worker, stopping: AtomicBool::new(false) })
+        let worker = thread::Builder::new().name("runtime".into()).spawn(move || Engine::new(startup, ports, pool, pending).run(ui, events, acks, closing))?;
+        Ok(Self { actions, finish, wake, worker, stopping: AtomicBool::new(false) })
     }
 
     fn send(&self, action: Action) -> Result<()> {
         if self.stopping.load(Ordering::Acquire) {
             return Err(Error::Closed);
         }
-        let stopping = matches!(&action,Action::Effect(effect) if matches!(effect.as_ref(),Effect::Shutdown));
         self.actions.try_send(action).map_err(|e| if e.is_full() { Error::Busy } else { Error::Closed })?;
-        if stopping {
-            self.stopping.store(true, Ordering::Release);
-        }
         Ok(())
     }
 
     pub fn effect(&self, effect: Effect) -> Result<()> {
+        if matches!(effect, Effect::Shutdown) {
+            return self.finish(VecDeque::new());
+        }
         self.send(Action::Effect(Box::new(effect)))
     }
 
     pub fn offer(&self, effect: Effect) -> Option<Effect> {
         if self.stopping.load(Ordering::Acquire) {
-            return None;
+            return Some(effect);
         }
-        let last = matches!(effect, Effect::Shutdown);
+        if matches!(effect, Effect::Shutdown) {
+            return self.finish(VecDeque::new()).err().map(|_| effect);
+        }
         match self.actions.try_send(Action::Effect(Box::new(effect))) {
-            Err(crossbeam_channel::TrySendError::Full(Action::Effect(refused))) => Some(*refused),
-            _ => {
-                if last {
-                    self.stopping.store(true, Ordering::Release);
-                }
-                None
-            }
+            Err(err) => match err.into_inner() {
+                Action::Effect(effect) => Some(*effect),
+                _ => None,
+            },
+            Ok(()) => None,
         }
+    }
+
+    pub(crate) fn finish(&self, remaining: VecDeque<Effect>) -> Result<()> {
+        if self.stopping.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
+        self.finish.try_send((Instant::now() + GRACE - DRAIN_RESERVE, remaining)).map_err(|_| Error::Closed)
+    }
+
+    pub(crate) fn ended(&self) -> bool {
+        self.worker.is_finished()
     }
 
     pub fn visible(&self, window: bool, sessions: HashSet<SessionId>) -> Result<()> {
@@ -129,7 +145,9 @@ impl Runtime {
     }
 
     pub fn join(self) -> thread::Result<ShutdownReport> {
-        drop(self.actions);
+        if !self.stopping.load(Ordering::Acquire) {
+            let _ = self.finish(VecDeque::new());
+        }
         self.worker.join()
     }
 }
@@ -148,6 +166,7 @@ struct Session {
     validating: Option<Submission>,
     pending: Option<Pending>,
     waiting: Option<NativeId>,
+    permitted: Option<NativeId>,
     next_frame: Instant,
     streams: HashMap<NativeId, u32>,
     messages: VecDeque<NativeId>,
@@ -161,7 +180,22 @@ impl Session {
     fn new(meta: SessionMeta, open: Open, resume: Resume, now: Instant) -> Self {
         let through = resume.through;
         let bound = meta.external_id.is_some() && meta.facts.is_some();
-        Self { messages: VecDeque::new(), streams: resume.streams.iter().cloned().collect(), state: SessionState::new(meta.id, resume), meta, open, validating: None, pending: None, waiting: None, next_frame: now, published: through, bound, binding: None, failed: false }
+        Self {
+            messages: VecDeque::new(),
+            streams: resume.streams.iter().cloned().collect(),
+            state: SessionState::new(meta.id, resume),
+            meta,
+            open,
+            validating: None,
+            pending: None,
+            waiting: None,
+            permitted: None,
+            next_frame: now,
+            published: through,
+            bound,
+            binding: None,
+            failed: false,
+        }
     }
     fn spec(&self) -> SessionSpec {
         SessionSpec { cwd: self.meta.root.clone(), settings: self.meta.settings.clone(), open: self.open.clone() }
@@ -193,6 +227,7 @@ struct Engine {
     quota: QuotaCache,
     refresh: HashMap<QuotaScope, routing::Refresh>,
     settings: Settings,
+    russian_system: bool,
     storage: Storage,
     pool: work::Pool,
     closing: Option<Instant>,
@@ -231,6 +266,7 @@ impl Engine {
             quota: snapshot.quota.clone(),
             refresh: HashMap::new(),
             settings: snapshot.settings.clone(),
+            russian_system: startup.russian_system,
             storage: Storage::default(),
             pool,
             closing: None,
@@ -247,15 +283,20 @@ impl Engine {
         }
     }
 
-    fn local(&self, en: &str, ru: &str) -> String {
-        if self.settings.language == Language::Russian { ru } else { en }.into()
+    fn local(&self, text: &str) -> String {
+        let russian = match self.settings.language {
+            Language::System => self.russian_system,
+            Language::Russian => true,
+            Language::English => false,
+        };
+        melro_core::phrase::pick(text, russian).into_owned()
     }
 
     fn failure(&mut self, session: Option<SessionId>, error: impl ToString) {
         self.emit(Update::Failure { session, message: error.to_string() });
     }
 
-    fn run(mut self, mut ui: Receiver<Action>, mut host: Receiver<HostEvent>, mut store: Receiver<Ack>) -> ShutdownReport {
+    fn run(mut self, mut ui: Receiver<Action>, mut host: Receiver<HostEvent>, mut store: Receiver<Ack>, mut closing: Receiver<(Instant, VecDeque<Effect>)>) -> ShutdownReport {
         let mut jobs = self.pool.results.clone();
         let mut stopping = false;
         loop {
@@ -264,19 +305,31 @@ impl Engine {
             if let Some(deadline) = self.closing {
                 if !stopping {
                     ui = crossbeam_channel::never();
+                    closing = crossbeam_channel::never();
                     jobs = crossbeam_channel::never();
                     stopping = true;
                 }
                 if self.storage.done || self.now >= deadline {
                     if !self.report.store_flushed {
-                        self.failure(None, self.local("Store flush unconfirmed", "Сохранение не подтверждено"));
+                        self.failure(None, self.local(melro_core::phrase!("Store flush unconfirmed", "Сохранение не подтверждено")));
                     }
                     self.emit(Update::ShutdownComplete { left_running: self.report.left_running });
                     return self.report;
                 }
             }
             let timer = self.deadline().map_or_else(crossbeam_channel::never, crossbeam_channel::at);
-            crossbeam_channel::select_biased! {
+            crossbeam_channel::select! {
+                recv(closing)->msg=>{
+                    closing=crossbeam_channel::never();
+                    if let Ok((deadline,remaining))=msg{
+                        self.clock();
+                        for action in ui.try_iter().take(256){
+                            if let Action::Effect(effect)=action {self.effect(*effect);}
+                        }
+                        for effect in remaining{self.effect(effect);}
+                        self.shutdown_by(deadline);
+                    }
+                },
                 recv(ui)->msg=>{
                     self.clock();
                     match msg{
@@ -343,12 +396,16 @@ impl Engine {
     }
 
     fn shutdown(&mut self) {
+        self.shutdown_by(self.now + GRACE);
+    }
+
+    fn shutdown_by(&mut self, deadline: Instant) {
         if self.closing.is_some() {
             return;
         }
-        let deadline = self.now + GRACE;
         self.closing = Some(deadline);
         self.pool.cancel_all();
+        let _ = self.ports.host.send(HostCommand::StdoutCredit(true));
         self.publish(true);
         self.commit();
         let generations: Vec<_> = self.hosts.values().map(|h| h.generation).collect();
@@ -370,6 +427,7 @@ impl Engine {
             Effect::Reconnect { session } => self.reconnect(session),
             Effect::ReleaseSession { session } => self.release(session),
             Effect::DeleteSession { session } => {
+                self.forget_jobs(session);
                 self.release(session);
                 self.saved.remove(&session);
                 self.write(Write::Save(effect));

@@ -1,4 +1,6 @@
 mod boot;
+#[cfg(windows)]
+pub use boot::activate_running;
 mod desktop;
 #[cfg(windows)]
 mod helper;

@@ -146,7 +146,7 @@ mod native {
 
     fn check(hr: i32) -> Result<()> {
         if hr < 0 {
-            Err(Error::Service(format!("WIC 0x{hr:08x}")))
+            Err(Error::Service(format!("{} (WIC 0x{hr:08x})", melro_core::phrase!("Could not decode image", "Не удалось прочитать изображение"))))
         } else {
             Ok(())
         }

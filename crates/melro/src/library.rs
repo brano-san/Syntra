@@ -1,5 +1,5 @@
 use crate::runtime::ports::{Ack, Error, Result, StorePort, Write};
-use crossbeam_channel::{Sender, unbounded};
+use crossbeam_channel::{Sender, bounded};
 use melro_core::event::Scope;
 use melro_core::ids::{ProjectId, SessionId, WindowId, WorkspaceId};
 use melro_core::records::{Leaf, OperationField, Project, Workspace};
@@ -22,17 +22,13 @@ enum After {
     Updates(Vec<Update>),
 }
 
-struct Receipt {
-    ticket: u64,
-    written: Option<Ticket<()>>,
-    forgiving: bool,
-    after: After,
+pub struct Library {
+    writes: Sender<(u64, Write)>,
 }
 
-pub struct Library {
+struct Writer {
     store: Arc<Store>,
     projects: HashMap<ProjectId, Project>,
-    receipts: Sender<Receipt>,
 }
 
 impl From<melro_store::Error> for Error {
@@ -59,37 +55,29 @@ fn folder_name(target: &Target, path: &str) -> String {
     }
 }
 
-impl Receipt {
-    fn settle(self, store: &Reads) -> Result<Vec<Update>> {
-        if let Some(written) = self.written {
-            match written.wait() {
-                Err(melro_store::Error::Missing | melro_store::Error::Trashed) if self.forgiving => return Ok(Vec::new()),
-                outcome => outcome?,
-            }
-        }
-        Ok(match self.after {
-            After::Nothing => Vec::new(),
-            After::Updates(updates) => updates,
-            After::Meta(session) => vec![Update::SessionMeta(store.load(session)?.wait()?.meta)],
-        })
-    }
-}
-
 impl Library {
     pub fn new(store: Arc<Store>, projects: &[Project], acks: Sender<Ack>) -> std::io::Result<Self> {
-        let (receipts, waiting) = unbounded::<Receipt>();
-        let reads = (**store).clone();
+        let (writes, waiting) = bounded(1024);
+        let mut writer = Writer { store, projects: projects.iter().map(|project| (project.id, project.clone())).collect() };
         thread::Builder::new().name("store-acks".into()).spawn(move || {
-            for receipt in waiting {
-                let ticket = receipt.ticket;
-                if acks.send(Ack { ticket, result: receipt.settle(&reads) }).is_err() {
+            for (ticket, write) in waiting {
+                let result = writer.apply(write);
+                if acks.send(Ack { ticket, result }).is_err() {
                     break;
                 }
             }
         })?;
-        Ok(Self { store, projects: projects.iter().map(|project| (project.id, project.clone())).collect(), receipts })
+        Ok(Self { writes })
     }
+}
 
+impl StorePort for Library {
+    fn send(&mut self, ticket: u64, write: Write) -> Result<()> {
+        self.writes.try_send((ticket, write)).map_err(|e| if e.is_full() { Error::Busy } else { Error::Closed })
+    }
+}
+
+impl Writer {
     fn known(&self, project: Option<ProjectId>, root: &TargetPath) -> Option<(ProjectId, WorkspaceId)> {
         let within = |candidate: &&Project| project.is_none_or(|id| candidate.id == id);
         self.projects.values().filter(within).find_map(|known| known.workspaces.iter().find(|w| w.root == *root).map(|w| (known.id, w.id)))
@@ -104,16 +92,15 @@ impl Library {
         let (ticket, project) = match project {
             Some(id) => {
                 let ticket = self.store.add_workspace(id, workspace.clone())?;
-                let known = self.projects.get_mut(&id).ok_or(Error::InvalidData)?;
+                let mut known = self.projects.get(&id).cloned().ok_or(Error::InvalidData)?;
                 known.workspaces.push(workspace);
-                (ticket, known.clone())
+                (ticket, known)
             }
             None => {
                 let order = self.projects.values().map(|known| known.order).max().unwrap_or_default() + 1;
                 let name = folder_name(&workspace.root.target, &workspace.root.path);
                 let project = Project { id: ProjectId::fresh(), name, workspaces: vec![workspace], icon_revision: 0, has_icon: false, collapsed: false, archived: false, order };
                 let ticket = self.store.create_project(project.clone())?;
-                self.projects.insert(project.id, project.clone());
                 (ticket, project)
             }
         };
@@ -131,12 +118,14 @@ impl Library {
                     project.icon_revision = known.icon_revision;
                     project.has_icon = known.has_icon;
                 }
-                self.projects.insert(project.id, project.clone());
-                self.store.edit_project(project)?
+                self.store.edit_project(project.clone())?.wait()?;
+                self.projects.insert(project.id, project);
+                return Ok((None, After::Nothing));
             }
             Effect::DeleteProject { project } => {
+                self.store.delete_project(project)?.wait()?;
                 self.projects.remove(&project);
-                self.store.delete_project(project)?
+                return Ok((None, After::Nothing));
             }
             Effect::SaveDraft { session, draft } => self.store.save_draft(session, draft)?,
             Effect::SaveView { session, at_revision, view } => self.store.save_view(session, at_revision, view)?,
@@ -148,19 +137,18 @@ impl Library {
     }
 
     fn icon(&mut self, project: ProjectId, original: Option<Vec<u8>>) -> Result<(Option<Ticket<()>>, After)> {
-        let known = self.projects.get_mut(&project).ok_or(Error::InvalidData)?;
-        known.icon_revision += 1;
+        let mut known = self.projects.get(&project).cloned().ok_or(Error::InvalidData)?;
+        known.icon_revision = known.icon_revision.checked_add(1).ok_or(Error::TooLarge)?;
         known.has_icon = original.is_some();
-        let known = known.clone();
         Ok((Some(self.store.set_icon(project, known.icon_revision, original)?), After::Updates(vec![Update::Project(known)])))
     }
 }
 
-impl StorePort for Library {
-    fn send(&mut self, ticket: u64, write: Write) -> Result<()> {
+impl Writer {
+    fn apply(&mut self, write: Write) -> Result<Vec<Update>> {
         let forgiving = matches!(&write, Write::Save(Effect::SaveDraft { .. } | Effect::SaveView { .. } | Effect::DeleteSession { .. }));
         let (written, after) = match write {
-            Write::Commit(batches) => (Some(self.store.commit(batches, |_, _| {})?), After::Nothing),
+            Write::Commit(batches) => (Some(self.store.commit_buffered(batches)?), After::Nothing),
             Write::Submit { batch, draft_revision } => (Some(self.store.submit(batch, draft_revision)?), After::Nothing),
             Write::BindExternal { session, external, facts } => (Some(self.store.bind_external(session, external, facts)?), After::Nothing),
             Write::Facts { target, facts } => (Some(self.store.contact(target, facts)?), After::Nothing),
@@ -170,7 +158,24 @@ impl StorePort for Library {
             Write::Quota(quota) => (Some(self.store.save_quota(quota)?), After::Nothing),
             Write::Flush => (Some(self.store.request_flush()?), After::Nothing),
         };
-        self.receipts.send(Receipt { ticket, written, forgiving, after }).map_err(|_| Error::Closed)
+        if let Some(ticket) = written {
+            match ticket.wait() {
+                Err(melro_store::Error::Missing | melro_store::Error::Trashed) if forgiving => return Ok(Vec::new()),
+                result => result?,
+            }
+        }
+        Ok(match after {
+            After::Nothing => Vec::new(),
+            After::Meta(session) => vec![Update::SessionMeta(self.store.load(session)?.wait()?.meta)],
+            After::Updates(updates) => {
+                for update in &updates {
+                    if let Update::Project(project) = update {
+                        self.projects.insert(project.id, project.clone());
+                    }
+                }
+                updates
+            }
+        })
     }
 }
 

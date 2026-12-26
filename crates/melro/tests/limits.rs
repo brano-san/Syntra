@@ -36,10 +36,8 @@ fn both_usage_windows() {
     let start = minute();
     s.say(0, "text first");
     s.answer("first");
-    for provider in ["Claude", "Codex"] {
-        let n = s.node(Role::Button, &format!("{provider} · Usage limits"));
-        assert_eq!(n.value.as_deref(), Some("No data yet"));
-    }
+    s.wait("Claude limits before any question about them", |t| nodes(t, Role::Button).iter().any(|n| n.name == "Claude · Usage limits" && shows(n, "11%")));
+    assert_eq!(s.node(Role::Button, "Codex · Usage limits").value.as_deref(), Some("No data yet"));
     s.shot("limits-unknown");
     for i in [0, 1] {
         s.say(i, "quota 70 35");

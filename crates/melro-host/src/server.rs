@@ -112,7 +112,7 @@ fn dispatch(input: Receiver<ToHost>, mut send: impl FnMut(FromHost) -> Result<()
                 Ok(ToHost::Request{id,request})=>if let Err(error)=pool.submit(id,request){let _=out.control.send(FromHost::Reply{id,result:Err(error)});},
                 Ok(ToHost::Cancel{id})=>pool.cancel(id),
                 Ok(ToHost::Upload{id,offset,bytes})=>pool.upload(id,offset,bytes),
-                Ok(ToHost::Goodbye{grace_ms})=>end=Some(deadline(grace_ms)),
+                Ok(ToHost::Goodbye{grace_ms})=>end=Some(deadline(grace_ms.saturating_sub(950))),
                 Err(_)=>{lost=true;end=Some(Instant::now());}
             },
             recv(loss)->_=>{lost=true;loss=never();end=Some(Instant::now());},
@@ -136,7 +136,7 @@ fn dispatch(input: Receiver<ToHost>, mut send: impl FnMut(FromHost) -> Result<()
                 child.stop(end)
             }
             shutdown = Some(end);
-            timeout = crossbeam_channel::at(end + Duration::from_secs(2));
+            timeout = crossbeam_channel::at(end + Duration::from_millis(900));
         }
     }
     drop(out);

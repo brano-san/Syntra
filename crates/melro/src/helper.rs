@@ -16,7 +16,7 @@ pub fn sha256() -> Result<String, HostError> {
     // SAFETY: The algorithm pseudo-handle needs no cleanup and both slices live through the call.
     let status = unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, bytes()?, &mut digest) };
     if status.is_err() {
-        return Err(missing("SHA-256 is unavailable"));
+        return Err(missing(melro_core::phrase!("SHA-256 is unavailable", "SHA-256 недоступен")));
     }
     Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect())
 }
