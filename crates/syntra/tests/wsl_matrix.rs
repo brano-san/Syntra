@@ -16,6 +16,7 @@ fn four_panes_two_providers_two_hosts() {
     let distro = &remote.distro;
     let mut s = shop.start(false, 1920, 1080, 1.0);
     s.click(Role::Button, "Settings");
+    s.click(Role::Tab, "Local and WSL");
     s.wait("the distribution", |t| t.nodes.iter().any(|n| shows(n, distro)));
     s.key(Key::Escape, Mods::NONE);
     s.click(Role::Button, "Add project");

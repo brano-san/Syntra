@@ -147,6 +147,10 @@ impl App {
                 self.history.clear();
                 p.scroll = 0.;
                 p.selected = 0;
+                if p.kind == Panel::Settings {
+                    self.settings_search();
+                    return;
+                }
                 let query = p.editor.draft.text.clone();
                 if query.is_empty() {
                     return;
@@ -243,6 +247,9 @@ impl App {
             Char(c) => Char(c.to_ascii_lowercase()),
             _ => k,
         };
+        if self.settings_key(k, m, repeat) {
+            return;
+        }
         if k == Escape {
             if self.capture.is_some() {
                 self.cancel(cx);
@@ -303,10 +310,6 @@ impl App {
                     return;
                 }
             }
-            if matches!(k, Left | Right) && p.entries.get(p.selected).is_some_and(|i| matches!(i.action, Action::Setting(Setting::Size(_)))) {
-                self.run(Action::Setting(Setting::Size(if k == Left { -1 } else { 1 })), Rect::default(), cx);
-                return;
-            }
             if matches!(k, Up | Down | Tab | PageDown | PageUp) && !p.entries.is_empty() {
                 let n = p.entries.len();
                 let back = k == Up || k == PageUp || k == Tab && m.shift;
@@ -334,6 +337,7 @@ impl App {
             }
             return;
         }
+        let Some((k, m)) = self.shortcut_keys(k, m) else { return };
         let old = self.active();
         let pane = self.layout.focused();
         let side = match k {
@@ -430,7 +434,7 @@ impl App {
                     }
                     return;
                 }
-                End => self.current().map(Action::Latest),
+                End if m == Mods::CTRL => self.current().map(Action::Latest),
                 Enter => self.current().and_then(|id| self.chats[&id].live().map(|t| Action::Submit(id, Some(t)))),
                 _ => None,
             };
@@ -491,6 +495,9 @@ impl App {
         }
     }
     fn cancel(&mut self, cx: &mut dyn WindowCx) {
+        if matches!(self.capture, Some(Capture::Slider(..))) {
+            self.save_settings()
+        }
         if let Some(Capture::Doc(id)) = self.capture.take() {
             self.doc_event(id, &Event::CaptureLost, cx);
         }
@@ -503,6 +510,9 @@ impl App {
         let mut effects = vec![];
         let context = doc::DocContext { root: &c.meta.root, status: &c.status, find: "", budget: &self.layout_budget, leaves: &s.leaves, images: &self.image_info };
         let response = s.view.event(e, s.bounds, &mut s.document, &context, &mut effects);
+        if response.redraw {
+            s.draw.clear()
+        }
         if let Some(b) = response.retry.and_then(|id| s.document.block(id)) {
             if let Body::User { delivery: Delivery::Unconfirmed, text, attachments, .. } = &b.body {
                 effects.push(Effect::Submit(Submission { session: id, message: native(), draft_revision: 0, text: text.clone(), attachments: attachments.clone(), settings: c.meta.settings.clone(), steer: None }))
@@ -545,7 +555,19 @@ impl App {
             self.popup = None;
             return;
         };
+        if clicks == 2 && button == MouseButton::Left && self.popup.is_none() {
+            if let Action::Focus(id) = a {
+                if self.rails.get(&id).is_some_and(|rail| rect(rail.strip).contains(x, y)) {
+                    self.run(Action::New(id), r, cx);
+                    return;
+                }
+            }
+        }
         if button == MouseButton::Right {
+            if let Action::Doc(id) = a {
+                self.doc_event(id, e, cx);
+                return;
+            }
             self.context(&a, Rect::new(x, y, 0., 0.));
             return;
         }
@@ -571,9 +593,16 @@ impl App {
                 tab.press(Point { x, y });
                 self.capture = Some(Capture::Drag(Drag { tab, origin: a, moving: false, dest: None }))
             }
+            Action::Setting(Setting::Slider(kind)) => {
+                self.adjust_slider(kind, r, x);
+                self.capture = Some(Capture::Slider(kind, r))
+            }
             Action::Resize => self.capture = Some(Capture::Resize),
             Action::Divider(i, _) => self.capture = self.solved.dividers.get(i).cloned().map(Capture::Divider),
             Action::Field(f) => {
+                if self.popup.as_ref().is_some_and(|p| p.kind == Panel::Settings) {
+                    self.settings_search()
+                }
                 self.focus_field(f);
                 if let Some(ed) = self.editor(f) {
                     ed.pointer(x, y, mods.shift, clicks);
@@ -617,6 +646,10 @@ impl App {
                 }
                 self.drag_target(p);
                 cx.set_cursor(CursorIcon::Grabbing)
+            }
+            Some(Capture::Slider(kind, r)) => {
+                let (kind, r) = (*kind, *r);
+                self.adjust_slider(kind, r, x)
             }
             Some(Capture::Resize) => self.settings.sidebar_width = (x / self.scale).clamp(220., 420.),
             Some(Capture::Divider(d)) => {
@@ -677,7 +710,7 @@ impl App {
                     self.run(d.origin, Rect::default(), cx)
                 }
             }
-            Some(Capture::Resize) => self.save_settings(),
+            Some(Capture::Resize | Capture::Slider(..)) => self.save_settings(),
             Some(Capture::Divider(_)) => self.save_layout(),
             Some(Capture::Doc(id)) => {
                 self.doc_event(id, e, cx);
@@ -692,7 +725,7 @@ impl App {
         if self.closing {
             return;
         }
-        self.refresh_docs |= !matches!(&e, Event::Wake | Event::Timer);
+        self.refresh_docs |= !matches!(&e, Event::Wake | Event::Timer | Event::MouseMove { .. } | Event::MouseLeave);
         let mut redraw = true;
         match e {
             Event::MouseMove { .. } => redraw = self.moved(&e, cx),
@@ -720,7 +753,14 @@ impl App {
                     self.side_scroll = (self.side_scroll + by).clamp(0., self.side_max)
                 } else if let Some(p) = self.pane_at(x, y) {
                     if self.rails.get(&p).is_some_and(|r| r.strip.contains(Point { x, y })) {
-                        self.scroll_tabs(p, by)
+                        if !precise && dy != 0. && self.layout.pane(p).is_ok_and(|pane| pane.tabs.len() > 1) {
+                            let old = self.active();
+                            if self.layout.focus(p).is_ok() && self.layout.cycle_tabs(if dy > 0. { -1 } else { 1 }).is_ok() {
+                                self.changed_layout(old)
+                            }
+                        } else {
+                            self.scroll_tabs(p, by)
+                        }
                     } else if let Some(id) = self.layout.pane(p).ok().and_then(|p| p.active).and_then(|t| self.session(t)) {
                         if let Some(c) = self.chats.get_mut(&id).filter(|c| c.outbox.contains(x, y)) {
                             c.outbox.scroll(by > 0.);
@@ -745,6 +785,7 @@ impl App {
             }
             Event::Key { key, mods, pressed: true, repeat } => self.key(key, mods, repeat, cx),
             Event::Key { .. } => redraw = false,
+            Event::Text(_) if self.ignore_settings_text() => {}
             Event::Text(s) => {
                 if let Some(f) = self.field() {
                     if !s.chars().all(char::is_control) {
@@ -852,7 +893,13 @@ impl App {
                 }
             }
             Event::Wake => redraw = !self.queue.is_empty() || self.toast.is_some(),
-            Event::Resized { .. } | Event::ScaleChanged(_) => self.popup = None,
+            Event::Resized { .. } | Event::ScaleChanged(_) => {
+                if let Some(p) = self.popup.as_mut().filter(|p| p.kind == Panel::Settings) {
+                    p.reveal = true;
+                } else {
+                    self.popup = None
+                }
+            }
             _ => {}
         }
         self.validate_suggestions();

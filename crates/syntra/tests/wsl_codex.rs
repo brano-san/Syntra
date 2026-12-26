@@ -23,6 +23,7 @@ fn codex_login_in_the_selected_distribution() {
     let mut s = Stage::open(false, 1600, 1080, 1.);
     s.wait("initial tab", |tree| has(tree, Role::Edit, ""));
     s.click(Role::Button, "Settings");
+    s.click(Role::Tab, "Local and WSL");
     let ready = s.wait("WSL installation", |tree| tree.nodes.iter().any(|n| n.name == "Check installation" && shows(n, &distro)));
     let check = ready.nodes.iter().find(|n| n.name == "Check installation" && shows(n, &distro)).unwrap();
     s.hit(check.bounds);

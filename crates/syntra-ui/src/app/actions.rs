@@ -314,33 +314,6 @@ impl App {
             self.changed_layout(old);
         }
     }
-    fn setting(&mut self, s: Setting) {
-        let v = &mut self.settings;
-        match s {
-            Setting::Theme => {
-                v.theme = match v.theme {
-                    ThemeChoice::System => ThemeChoice::Dark,
-                    ThemeChoice::Dark => ThemeChoice::Light,
-                    ThemeChoice::Light => ThemeChoice::System,
-                }
-            }
-            Setting::Language => {
-                v.language = match v.language {
-                    Language::System => Language::English,
-                    Language::English => Language::Russian,
-                    Language::Russian => Language::System,
-                }
-            }
-            Setting::Enter => v.enter_sends = !v.enter_sends,
-            Setting::Motion => v.reduce_motion = !v.reduce_motion,
-            Setting::WindowAttention => v.window_attention = !v.window_attention,
-            Setting::Provider(ProviderKind::Claude) => v.claude = !v.claude,
-            Setting::Provider(ProviderKind::Codex) => v.codex = !v.codex,
-            Setting::Size(d) => v.text_scale = (v.text_scale + d as f32 * 0.1).clamp(0.8, 1.5),
-        }
-        self.refresh_docs = true;
-        self.save_settings()
-    }
     pub(super) fn save_settings(&mut self) {
         self.effects.retain(|e| !matches!(e, Effect::SaveSettings(_)));
         self.effects.push(Effect::SaveSettings(self.settings.clone()))

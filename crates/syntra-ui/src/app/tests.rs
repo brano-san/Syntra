@@ -594,6 +594,9 @@ fn palette_and_settings_use_current_query_and_target() {
     key(&mut a, &mut c, Key::Enter, Mods::NONE);
     assert_eq!(a.popup.as_ref().unwrap().kind, Panel::Settings);
     frame(&mut a, 1280.);
+    let chat = a.surface.actions.iter().find(|(_, action, _)| *action == Action::Setting(Setting::Page(preferences::Page::Chat))).unwrap().0;
+    a.event(Event::A11yInvoke(chat), &mut c);
+    frame(&mut a, 1280.);
     let toggle = a.surface.actions.iter().find(|(_, action, _)| *action == Action::Setting(Setting::Enter)).unwrap().0;
     a.event(Event::A11yInvoke(toggle), &mut c);
     assert!(!a.settings.enter_sends);
@@ -623,6 +626,8 @@ fn large_paste_keeps_grapheme_and_revision() {
 #[test]
 fn quota_only_frame_reuses_visible_glyphs() {
     let mut a = scene(1);
+    a.settings.working = false;
+    a.settings.appearance.shimmer = false;
     let mut g = Gfx::new(TestText, 1024);
     let id = a.current().unwrap();
     a.frame(&mut g, info(1280., 720.));
@@ -747,6 +752,8 @@ fn localized_display_search_approval_diagnostics_and_copy() {
     a.setup.insert((ProviderKind::Claude, Target::Local), ProviderSetup::SignedOut { executable: text.into(), command: "claude auth login".into() });
     a.error(text);
     a.show(Panel::Settings, Rect::default());
+    a.setting(Setting::Page(preferences::Page::Hosts));
+    a.setting(Setting::Details(0));
     frame(&mut a, 1280.);
     let mut cx = Window::default();
     let copy = a.surface.tree.nodes.iter().find(|n| n.name == "claude auth login").unwrap().id;
@@ -754,6 +761,10 @@ fn localized_display_search_approval_diagnostics_and_copy() {
     assert_eq!(cx.copied, "claude auth login");
     for panel in [Panel::Settings, Panel::Approval(id, approval)] {
         a.show(panel, Rect::default());
+        if a.popup.as_ref().unwrap().kind == Panel::Settings {
+            a.setting(Setting::Page(preferences::Page::Hosts));
+            a.setting(Setting::Details(0));
+        }
         frame(&mut a, 1280.);
         let tree = a.accessibility().unwrap();
         let exposed = format!("{tree:?}");

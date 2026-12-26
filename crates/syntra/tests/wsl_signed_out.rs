@@ -32,6 +32,7 @@ fn real_programs_without_an_account_explain_the_next_step() {
     let mut s = Stage::open(false, 1366, 768, 1.0);
     s.wait("initial tab", |t| has(t, Role::Edit, ""));
     s.click(Role::Button, "Settings");
+    s.click(Role::Tab, "Local and WSL");
     let check = |tree: &Tree| tree.nodes.iter().find(|n| n.role == Role::MenuItem && n.name == "Check installation" && shows(n, &distro)).map(|n| n.bounds);
     let initial = settings(&mut s, |tree| check(tree).is_some());
     s.hit(check(&initial).unwrap());

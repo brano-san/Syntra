@@ -221,7 +221,7 @@ impl App {
         let k = ui.scale;
         let p = ui.palette;
         let desired = if let Some(pop) = &self.popup {
-            if pop.editable() {
+            if pop.editable() && (pop.kind != Panel::Settings || self.preferences.query) {
                 Some(Action::Field(Field::Dialog(pop.field)))
             } else {
                 pop.entries.get(pop.selected).map(|i| i.action.clone())
@@ -552,7 +552,7 @@ impl App {
         center(ui, ghost.inset(8. * k, 0.), &title, Style::Control, p.text)
     }
 }
-fn wrap_line<'a, B: TextBackend>(ui: &mut Ui<'_, B>, s: &'a str, width: f32, style: Style) -> (&'a str, &'a str) {
+pub(super) fn wrap_line<'a, B: TextBackend>(ui: &mut Ui<'_, B>, s: &'a str, width: f32, style: Style) -> (&'a str, &'a str) {
     use unicode_segmentation::UnicodeSegmentation;
     let line = s.lines().next().unwrap_or_default();
     if ui.measure(line, style) <= width {

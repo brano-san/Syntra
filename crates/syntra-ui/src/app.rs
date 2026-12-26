@@ -33,6 +33,8 @@ mod actions;
 mod input;
 mod suggestions;
 mod paint;
+mod preferences;
+use preferences::Setting;
 mod menus;
 mod quota;
 mod models;
@@ -77,16 +79,6 @@ enum Region {
 enum Field {
     Composer(SessionId),
     Dialog(u64),
-}
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Setting {
-    Theme,
-    Language,
-    Enter,
-    Motion,
-    WindowAttention,
-    Provider(ProviderKind),
-    Size(i8),
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Selector {
@@ -248,7 +240,7 @@ struct Popup {
 }
 impl Popup {
     fn editable(&self) -> bool {
-        matches!(self.kind, Panel::Palette | Panel::Find(_) | Panel::Rename(_) | Panel::RenameProject(_))
+        matches!(self.kind, Panel::Settings | Panel::Palette | Panel::Find(_) | Panel::Rename(_) | Panel::RenameProject(_))
     }
 }
 enum Request {
@@ -265,6 +257,7 @@ struct Drag {
 }
 enum Capture {
     Drag(Drag),
+    Slider(preferences::RangeKind, Rect),
     Resize,
     Divider(Divider),
     Text(Field),
@@ -382,6 +375,7 @@ pub struct App {
     fresh: HashMap<TabId, SessionId>,
     sidebar_rows: Vec<(ProjectId, Option<SessionId>)>,
     sidebar_dirty: bool,
+    preferences: preferences::State,
     attention: attention::Window,
     hosts: HashMap<Target, HostStatus>,
     targets: Vec<Target>,
@@ -456,6 +450,7 @@ impl App {
             fresh: HashMap::new(),
             sidebar_rows: vec![],
             sidebar_dirty: true,
+            preferences: preferences::State::default(),
             attention: attention::Window::default(),
             hosts: HashMap::new(),
             targets: vec![Target::Local],

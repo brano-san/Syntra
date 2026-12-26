@@ -1,0 +1,302 @@
+use super::*;
+use super::paint::center;
+use Action as A;
+mod catalog;
+mod controls;
+mod shortcuts;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(super) enum Page {
+    #[default]
+    General,
+    Appearance,
+    Chat,
+    Workspace,
+    Providers,
+    Hosts,
+    Usage,
+    Git,
+    Shortcuts,
+    About,
+}
+impl Page {
+    const ALL: [Self; 10] = [Self::General, Self::Appearance, Self::Chat, Self::Workspace, Self::Providers, Self::Hosts, Self::Usage, Self::Git, Self::Shortcuts, Self::About];
+    fn label(self, l: Lang) -> &'static str {
+        let (en, ru) = match self {
+            Self::General => ("General", "Общие"),
+            Self::Appearance => ("Appearance", "Внешний вид"),
+            Self::Chat => ("Chat", "Чат"),
+            Self::Workspace => ("Tabs and workspace", "Вкладки и панели"),
+            Self::Providers => ("Providers", "Провайдеры"),
+            Self::Hosts => ("Local and WSL", "Локально и WSL"),
+            Self::Usage => ("Usage and limits", "Лимиты"),
+            Self::Git => ("Git", "Git"),
+            Self::Shortcuts => ("Keyboard shortcuts", "Горячие клавиши"),
+            Self::About => ("About Syntra", "О Syntra"),
+        };
+        if l.0 {
+            ru
+        } else {
+            en
+        }
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Select {
+    Theme,
+    Language,
+    Font,
+    Line,
+    Accent,
+    Category,
+}
+impl Select {
+    fn options(self, l: Lang) -> Vec<&'static str> {
+        let t = |key| l.t(key);
+        match self {
+            Self::Theme => vec![t(L::System), t(L::Dark), t(L::Light)],
+            Self::Language => vec![t(L::System), t(L::English), t(L::Russian)],
+            Self::Font => {
+                if l.0 {
+                    vec!["Интерфейс", "С засечками", "Моноширинный"]
+                } else {
+                    vec!["Interface", "Serif", "Monospace"]
+                }
+            }
+            Self::Line => vec!["23", "24", "25", "26"],
+            Self::Accent => {
+                if l.0 {
+                    vec!["Медь", "Небо", "Мята", "Сирень"]
+                } else {
+                    vec!["Copper", "Sky", "Mint", "Lilac"]
+                }
+            }
+            Self::Category => Page::ALL.iter().map(|p| p.label(l)).collect(),
+        }
+    }
+    fn index(self, s: &Settings, page: Page) -> usize {
+        match self {
+            Self::Theme => s.theme as usize,
+            Self::Language => s.language as usize,
+            Self::Font => s.appearance.reading_font.min(2) as usize,
+            Self::Line => s.appearance.line_height.min(3) as usize,
+            Self::Accent => s.appearance.accent.min(3) as usize,
+            Self::Category => page as usize,
+        }
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum RangeKind {
+    Text,
+    Window,
+    Sidebar,
+    Chat,
+}
+impl RangeKind {
+    fn limits(self) -> (u8, u8, u8) {
+        if self == Self::Text {
+            (80, 150, 5)
+        } else {
+            (65, 100, 1)
+        }
+    }
+    fn read(self, v: &Settings) -> u8 {
+        let (min, max, _) = self.limits();
+        match self {
+            Self::Text => (v.text_scale * 100.).round() as u8,
+            Self::Window => v.appearance.background,
+            Self::Sidebar => v.appearance.sidebar,
+            Self::Chat => v.appearance.conversation,
+        }
+        .clamp(min, max)
+    }
+    fn ratio(self, v: &Settings) -> f32 {
+        let (min, max, _) = self.limits();
+        (self.read(v) - min) as f32 / (max - min) as f32
+    }
+    fn change(self, v: &mut Settings, pct: f32) {
+        let (min, max, step) = self.limits();
+        let value = (pct / step as f32).round() as u8;
+        let value = value.saturating_mul(step).clamp(min, max);
+        match self {
+            Self::Text => v.text_scale = value as f32 / 100.,
+            Self::Window => v.appearance.background = value,
+            Self::Sidebar => v.appearance.sidebar = value,
+            Self::Chat => v.appearance.conversation = value,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Setting {
+    Page(Page),
+    Menu(Select),
+    Pick(Select, usize),
+    Close,
+    Slider(RangeKind),
+    Step(RangeKind, i8),
+    Enter,
+    Restore,
+    Motion,
+    WindowAttention,
+    Provider(ProviderKind),
+    Transparent,
+    Compact,
+    Shimmer,
+    Icons,
+    AlwaysClose,
+    Working,
+    Stats,
+    Untracked,
+    Limits,
+    Countdown,
+    Details(usize),
+    Bind(usize),
+    Reset(usize),
+    Defaults,
+}
+#[derive(Default)]
+pub(super) struct State {
+    page: Page,
+    menu: Option<(Select, usize)>,
+    detail: Option<usize>,
+    keys: shortcuts::Capture,
+    pub(super) transparent: bool,
+    pub(super) query: bool,
+}
+impl App {
+    fn category(&mut self, page: Page) {
+        self.preferences = State { page, transparent: self.preferences.transparent, ..State::default() };
+        if let Some(p) = self.popup.as_mut() {
+            p.editor = Editor::from_draft(Draft::default());
+            p.selected = 0;
+            p.scroll = 0.;
+            p.reveal = true;
+            p.follow_check = false;
+            p.entries.clear();
+        }
+        self.refresh_choices();
+    }
+    pub(super) fn setting(&mut self, s: Setting) {
+        let state = &mut self.preferences;
+        let v = &mut self.settings;
+        state.keys = shortcuts::Capture::default();
+        state.menu = None;
+        state.query = false;
+        use Setting::*;
+        match s {
+            Close => return,
+            Page(p) => return self.category(p),
+            Menu(kind) => {
+                state.menu = Some((kind, kind.index(v, state.page)));
+                return;
+            }
+            Pick(Select::Category, i) => {
+                if let Some(&p) = self::Page::ALL.get(i) {
+                    self.category(p)
+                }
+                return;
+            }
+            Pick(Select::Theme, n) => {
+                v.theme = match n {
+                    1 => ThemeChoice::Dark,
+                    2 => ThemeChoice::Light,
+                    _ => ThemeChoice::System,
+                }
+            }
+            Pick(Select::Language, n) => {
+                v.language = match n {
+                    1 => Language::English,
+                    2 => Language::Russian,
+                    _ => Language::System,
+                }
+            }
+            Pick(Select::Font, n) => v.appearance.reading_font = n.min(2) as u8,
+            Pick(Select::Line, n) => v.appearance.line_height = n.min(3) as u8,
+            Pick(Select::Accent, n) => v.appearance.accent = n.min(3) as u8,
+            Slider(k) => return self.setting(Step(k, 1)),
+            Step(k, d) => k.change(v, k.read(v) as f32 + d as f32 * k.limits().2 as f32),
+            Enter => v.enter_sends = !v.enter_sends,
+            Restore => v.restore_workspace = !v.restore_workspace,
+            Motion => v.reduce_motion = !v.reduce_motion,
+            WindowAttention => v.window_attention = !v.window_attention,
+            Provider(ProviderKind::Claude) => v.claude = !v.claude,
+            Provider(ProviderKind::Codex) => v.codex = !v.codex,
+            Transparent if !state.transparent => return,
+            Transparent => v.appearance.transparent = !v.appearance.transparent,
+            Compact => v.appearance.compact = !v.appearance.compact,
+            Shimmer => v.appearance.shimmer = !v.appearance.shimmer,
+            Icons => v.project_icons = !v.project_icons,
+            AlwaysClose => v.always_close = !v.always_close,
+            Working => v.working = !v.working,
+            Stats => v.git_stats = !v.git_stats,
+            Untracked => v.git_untracked = !v.git_untracked,
+            Limits => v.show_limits = !v.show_limits,
+            Countdown => v.reset_times = !v.reset_times,
+            Details(i) => {
+                state.detail = (state.detail != Some(i)).then_some(i);
+                return;
+            }
+            Bind(_) | Reset(_) | Defaults => return self.binding_action(s),
+        }
+        self.refresh_docs = true;
+        self.save_settings()
+    }
+    pub(super) fn adjust_slider(&mut self, k: RangeKind, r: Rect, x: f32) {
+        let (min, max, _) = k.limits();
+        let fraction = ((x - r.x) / r.w.max(1.)).clamp(0., 1.);
+        k.change(&mut self.settings, min as f32 + fraction * (max - min) as f32);
+        self.refresh_docs |= k == RangeKind::Text;
+    }
+    pub(super) fn settings_key(&mut self, k: Key, m: Mods, repeat: bool) -> bool {
+        if !self.popup.as_ref().is_some_and(|p| p.kind == Panel::Settings) {
+            return false;
+        }
+        if self.capture_binding(k, m, repeat) {
+            return true;
+        }
+        let lang = self.lang();
+        if let Some((kind, selected)) = self.preferences.menu {
+            let n = kind.options(lang).len();
+            match k {
+                Key::Escape => self.preferences.menu = None,
+                Key::Up | Key::Left => self.preferences.menu = Some((kind, (selected + n - 1) % n)),
+                Key::Down | Key::Right | Key::Tab => self.preferences.menu = Some((kind, (selected + 1) % n)),
+                Key::Enter | Key::Space if !repeat => self.setting(Setting::Pick(kind, selected)),
+                _ => {}
+            }
+            return true;
+        }
+        if m.ctrl && matches!(k, Key::PageUp | Key::PageDown) {
+            let n = Page::ALL.len();
+            self.category(Page::ALL[(self.preferences.page as usize + if k == Key::PageUp { n - 1 } else { 1 }) % n]);
+            return true;
+        }
+        if let Some(p) = self.popup.as_mut() {
+            if m.ctrl && k == Key::Char('f') {
+                self.preferences.query = true;
+                p.editor.select_all();
+                return true;
+            }
+            if k == Key::Escape && !p.editor.draft.text.is_empty() {
+                self.category(self.preferences.page);
+                return true;
+            }
+            if matches!(k, Key::Up | Key::Down | Key::Tab | Key::PageDown | Key::PageUp) {
+                self.preferences.query = false;
+            }
+            if matches!(k, Key::Left | Key::Right) && !self.preferences.query {
+                if let Some(A::Setting(Setting::Slider(kind))) = p.entries.get(p.selected).map(|i| &i.action) {
+                    let kind = *kind;
+                    self.setting(Setting::Step(kind, if k == Key::Left { -1 } else { 1 }));
+                    return true;
+                }
+            }
+        }
+        false
+    }
+    pub(super) fn settings_search(&mut self) {
+        self.preferences.query = true;
+        self.preferences.menu = None;
+        self.preferences.keys = shortcuts::Capture::default()
+    }
+}

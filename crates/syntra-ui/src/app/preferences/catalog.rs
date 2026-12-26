@@ -1,0 +1,200 @@
+use super::*;
+
+impl App {
+    pub(in crate::app) fn settings_entries(&self, p: &Popup) -> Vec<Item> {
+        let query = p.editor.draft.text.trim().to_lowercase();
+        if query.is_empty() {
+            return self.options(self.preferences.page);
+        }
+        let mut items = Vec::new();
+        let l = self.lang();
+        let mut pages = Page::ALL;
+        pages.sort_by_key(|page| page.label(l).to_lowercase() != query);
+        for page in pages {
+            let category = page.label(l);
+            let start = items.len();
+            for item in self.options(page) {
+                let text = match item.action {
+                    A::Setting(Setting::Details(_)) => format!("{category} {}", item.value.as_deref().unwrap_or_default()),
+                    A::Setting(Setting::Provider(_)) | A::Connect(_) | A::Check(_) => format!("{category} {}", item.name),
+                    _ if page == Page::Hosts => format!("{category} {}", item.name),
+                    _ => format!("{category} {} {} {}", item.name, item.detail, item.value.as_deref().unwrap_or_default()),
+                }
+                .to_lowercase();
+                if query.split_whitespace().all(|word| text.contains(word)) {
+                    if items.len() == start {
+                        items.push(Item::new(category, A::Disabled).decor(Decor::Heading));
+                    }
+                    items.push(item)
+                }
+            }
+        }
+        if items.is_empty() {
+            items.push(Item::new(l.t(L::Empty), A::Disabled))
+        }
+        items
+    }
+    fn options(&self, page: Page) -> Vec<Item> {
+        let l = self.lang();
+        let t = |k| l.t(k);
+        let say = |en: &'static str, ru: &'static str| if l.0 { ru } else { en };
+        let v = &self.settings;
+        let look = &v.appearance;
+        let switch = |name: &str, hint: &str, on: bool, s: Setting| {
+            let mut item = Item::new(name, A::Setting(s)).help(hint).value(t(if on { L::On } else { L::Off }));
+            item.checked = Some(on);
+            item
+        };
+        let menu = |name: &str, hint: &str, kind: Select| Item::new(name, A::Setting(Setting::Menu(kind))).help(hint).value(kind.options(l)[kind.index(v, page)]);
+        let range = |name: &str, hint: &str, kind: RangeKind| Item::new(name, A::Setting(Setting::Slider(kind))).help(hint).value(&format!("{}%", kind.read(v)));
+        match page {
+            Page::General => vec![
+                menu(t(L::Language), say("Menus, actions and status messages", "Меню, команды и сообщения о состоянии"), Select::Language),
+                switch(say("Restore workspace", "Восстанавливать рабочее пространство"), say("Reopen tabs and splits on startup", "При запуске открывать вкладки и панели прошлого сеанса"), v.restore_workspace, Setting::Restore),
+                switch(t(L::WindowAttention), say("Completions, errors and requests for permission", "Завершение работы, ошибки и запросы разрешений"), v.window_attention, Setting::WindowAttention),
+                Item::new(Page::Shortcuts.label(l), A::Setting(Setting::Page(Page::Shortcuts))).value(say("Customize", "Настроить")).help(say("Change key bindings or restore the defaults", "Изменить сочетания или вернуть исходные")),
+            ],
+            Page::Appearance => {
+                let mut rows = vec![
+                    menu(t(L::Theme), say("Apply a light or dark palette", "Светлая, тёмная или как в системе"), Select::Theme),
+                    menu(say("Accent color", "Цвет акцента"), say("Primary actions and switches", "Основные действия и переключатели"), Select::Accent),
+                    range(t(L::TextSize), say("Scale controls and messages", "Размер текста интерфейса и сообщений"), RangeKind::Text),
+                    switch(say("Compact sidebar", "Компактная боковая панель"), say("Reduce spacing between chats", "Уменьшить расстояние между чатами"), look.compact, Setting::Compact),
+                    switch(t(L::Motion), say("Disable motion throughout the interface", "Отключить анимацию в интерфейсе"), v.reduce_motion, Setting::Motion),
+                    switch(say("Running chat highlight", "Подсветка активных чатов"), say("Move a soft highlight across the title", "Плавный блик на названии во время работы"), look.shimmer, Setting::Shimmer),
+                ];
+                if self.preferences.transparent {
+                    rows.push(switch(say("Transparent backgrounds", "Прозрачный фон"), say("Keep controls, images and text opaque", "Текст, изображения и элементы управления останутся непрозрачными"), look.transparent, Setting::Transparent));
+                    if look.transparent {
+                        rows.extend([
+                            range(say("Window opacity", "Непрозрачность окна"), say("Title bar and tab strip", "Заголовок и полоса вкладок"), RangeKind::Window),
+                            range(say("Sidebar opacity", "Непрозрачность панели"), say("Projects and chat list", "Список проектов и чатов"), RangeKind::Sidebar),
+                            range(say("Chat opacity", "Непрозрачность чата"), say("Conversation background", "Фон переписки"), RangeKind::Chat),
+                        ]);
+                    }
+                } else {
+                    rows.push(Item::new(say("Transparent backgrounds", "Прозрачный фон"), A::Disabled).help(say("Unavailable with the current window compositor", "Текущий оконный композитор не поддерживает прозрачность")))
+                }
+                rows
+            }
+            Page::Chat => vec![
+                Item::new(t(L::Enter), A::Setting(Setting::Enter)).value(if v.enter_sends { "Enter" } else { "Shift + Enter" }).help(if v.enter_sends {
+                    say("Shift + Enter inserts a line break", "Shift + Enter переносит строку")
+                } else {
+                    say("Enter inserts a line break", "Enter переносит строку")
+                }),
+                menu(say("Reading font", "Шрифт сообщений"), say("Text in the conversation", "Основной текст переписки"), Select::Font),
+                menu(say("Line height", "Высота строки"), say("At 100% text size", "При размере текста 100%"), Select::Line),
+            ],
+            Page::Workspace => vec![
+                switch(say("Project icons", "Значки проектов"), say("Use custom icons in the sidebar and tabs", "Значки проектов на панели и вкладках"), v.project_icons, Setting::Icons),
+                switch(say("Keep close buttons visible", "Всегда показывать кнопку закрытия"), say("Show a close button on every tab", "Кнопка закрытия на каждой вкладке"), v.always_close, Setting::AlwaysClose),
+                switch(say("Working chats", "Активные чаты"), say("Show running chats below projects", "Показывать активные чаты под списком проектов"), v.working, Setting::Working),
+            ],
+            Page::Providers => {
+                let mut rows = Vec::new();
+                for provider in ProviderKind::ALL {
+                    let summary = self
+                        .targets
+                        .iter()
+                        .map(|target| {
+                            let (status, _) = self.provider_summary(target, provider);
+                            format!("{} · {status}", l.target(target))
+                        })
+                        .collect::<Vec<_>>()
+                        .join("   ");
+                    rows.push(switch(provider.label(), &summary, v.enabled(provider), Setting::Provider(provider)));
+                }
+                rows.push(Item::new(Page::Hosts.label(l), A::Setting(Setting::Page(Page::Hosts))).help(say("Check installations and manage sign-in for each environment", "Проверить установку и вход отдельно для каждой среды")).value(say("Manage", "Управление")));
+                rows
+            }
+            Page::Hosts => self.environments(),
+            Page::Usage => vec![
+                switch(say("Usage limits", "Лимиты провайдеров"), say("Show available limits for the current environment", "Показывать доступные лимиты текущей среды"), v.show_limits, Setting::Limits),
+                switch(say("Reset time", "Время обновления"), say("Show when the allowance resets", "Показывать, когда обновится лимит"), v.reset_times, Setting::Countdown),
+            ],
+            Page::Git => vec![
+                switch(say("Project changes", "Изменения проектов"), say("Lines added and removed since HEAD in the active worktree", "Добавленные и удалённые строки относительно HEAD в текущем рабочем дереве"), v.git_stats, Setting::Stats),
+                switch(say("Include untracked files", "Учитывать неотслеживаемые файлы"), say("Count new files unless Git ignores them", "Учитывать новые файлы за исключением игнорируемых Git"), v.git_untracked, Setting::Untracked),
+            ],
+            Page::Shortcuts => self.shortcut_items(),
+            Page::About => vec![
+                Item::new("Syntra", A::Disabled).value(env!("CARGO_PKG_VERSION")).help(say("Native workspace for Claude Code and Codex", "Нативное приложение для Claude Code и Codex")),
+                Item::new(say("Graphics", "Графика"), A::Disabled).value(if cfg!(windows) { "Direct3D 11" } else { "OpenGL" }).help(if self.preferences.transparent {
+                    say("Native background composition available", "Доступен прозрачный фон")
+                } else {
+                    say("Opaque window", "Непрозрачное окно")
+                }),
+                Item::new(say("Session privacy", "Конфиденциальность сессий"), A::Disabled).help(say("Each environment uses its own CLI sign-in. Syntra never transfers credentials.", "Каждая среда использует вход через свой CLI. Syntra не переносит учётные данные.")),
+            ],
+        }
+    }
+
+    fn provider_summary(&self, target: &Target, provider: ProviderKind) -> (String, Option<String>) {
+        let t = |k| self.lang().t(k);
+        match self.setup.get(&(provider, target.clone())) {
+            Some(ProviderSetup::Ready { version, executable, .. }) => (version.as_ref().map_or_else(|| t(L::Ready).into(), |v| format!("{} · {v}", t(L::Ready))), Some(executable.clone())),
+            Some(ProviderSetup::SignedOut { executable, .. }) => (t(L::SignedOut).into(), Some(executable.clone())),
+            Some(ProviderSetup::Missing { searched }) => (t(L::Missing).into(), Some(searched.clone())),
+            Some(ProviderSetup::Foreign { found }) => (t(L::Foreign).into(), Some(found.clone())),
+            Some(ProviderSetup::Failed { reason }) => (t(L::Failed).into(), Some(reason.clone())),
+            Some(ProviderSetup::Checking) => (t(L::Checking).into(), None),
+            _ => (t(L::NoData).into(), None),
+        }
+    }
+
+    fn environments(&self) -> Vec<Item> {
+        let l = self.lang();
+        let t = |k| l.t(k);
+        let mut rows = Vec::new();
+        for (i, target) in self.targets.iter().enumerate() {
+            let host = self.hosts.get(target);
+            let open = self.preferences.detail == Some(i);
+            let (mut detail, advanced) = match host {
+                Some(HostStatus::Ready(f)) => (format!("{} · {}", t(L::Ready), f.os), Some(format!("{} · {} · {}", f.helper_version, f.user, f.home))),
+                Some(HostStatus::Lost { reason }) => (t(L::Idle).into(), Some(reason.clone())),
+                Some(HostStatus::Connecting) => (t(L::Connecting).into(), None),
+                _ => (t(L::Idle).into(), None),
+            };
+            let mut more = Vec::new();
+            if let Some(advanced) = advanced.filter(|_| open) {
+                more.push(Item::new(if l.0 { "Хост" } else { "Host" }, A::Disabled).help(advanced))
+            }
+            let mut check = L::Setup;
+            for provider in ProviderKind::ALL {
+                let (summary, diag) = self.provider_summary(target, provider);
+                detail.push_str(&format!("   {} · {summary}", provider.label()));
+                if let Some(diag) = diag.filter(|_| open) {
+                    more.push(Item::new(provider.label(), A::Disabled).help(diag).value(&summary));
+                }
+                match self.setup.get(&(provider, target.clone())) {
+                    Some(ProviderSetup::SignedOut { executable, command }) => {
+                        more.push(self.login_item(target, provider, executable, command));
+                        check = L::CheckLogin;
+                    }
+                    Some(ProviderSetup::Missing { .. } | ProviderSetup::Foreign { .. }) if open => {
+                        let cmd = match provider {
+                            ProviderKind::Claude => "npm install -g @anthropic-ai/claude-code@latest",
+                            ProviderKind::Codex => "npm install -g @openai/codex",
+                        };
+                        more.push(Item::new(cmd, A::CopyCommand(cmd.into())).value(t(L::Copy)).decor(Decor::Command));
+                    }
+                    _ => {}
+                }
+            }
+            let name = l.target(target);
+            rows.push(Item::new(&name, A::Setting(Setting::Details(i))).help(detail).value(match (open, l.0) {
+                (true, true) => "Скрыть",
+                (true, false) => "Hide details",
+                (false, true) => "Подробности",
+                (false, false) => "Details",
+            }));
+            rows.extend(more);
+            if !matches!(host, Some(HostStatus::Ready(_) | HostStatus::Connecting)) {
+                rows.push(Item::new(t(L::Connect), A::Connect(target.clone())).value(&name));
+            }
+            rows.push(Item::new(t(check), A::Check(target.clone())).value(&name));
+        }
+        rows
+    }
+}

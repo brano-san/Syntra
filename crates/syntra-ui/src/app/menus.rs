@@ -30,7 +30,7 @@ impl App {
         Some(format!("wsl.exe -d {distro} -u {user} --exec {path} {args}"))
     }
 
-    fn login_item(&self, target: &Target, provider: ProviderKind, executable: &str, command: &str) -> Item {
+    pub(super) fn login_item(&self, target: &Target, provider: ProviderKind, executable: &str, command: &str) -> Item {
         let l = self.lang();
         if target.is_local() {
             Item::new(command, A::CopyCommand(command.into())).value(l.t(L::Copy)).decor(Decor::Command)
@@ -43,6 +43,9 @@ impl App {
 
     pub(super) fn show(&mut self, kind: Panel, anchor: Rect) {
         self.links.clear();
+        if kind == Panel::Settings {
+            self.preferences = preferences::State::default();
+        }
         let anchor = if anchor == Rect::default() { self.surface.hits.iter().find(|h| matches!(&self.surface.actions[h.action].1, A::Open(panel) if *panel == kind)).map_or(anchor, |h| h.area) } else { anchor };
         let text = match kind {
             Panel::Rename(s) => self.chats.get(&s).map(|c| self.lang().pick(&c.meta.title).into_owned()),
@@ -108,33 +111,12 @@ impl App {
         let mut rows = vec![];
         match p.kind.clone() {
             Panel::Shortcuts => {
+                rows.extend(self.shortcut_help());
                 for (name, keys) in [
-                    (L::Shortcuts, "F1"),
-                    (L::NextAttention, "F8"),
-                    (L::New, "Ctrl+T"),
-                    (L::CloseTab, "Ctrl+W"),
-                    (L::Reopen, "Ctrl+Shift+T"),
-                    (L::CycleTabs, "Ctrl+Tab / Ctrl+Shift+Tab"),
-                    (L::JumpTab, "Ctrl+1…9"),
-                    (L::Reorder, "Ctrl+Shift+PgUp / PgDn"),
-                    (L::SplitRight, "Ctrl+D / Ctrl+\\"),
-                    (L::SplitDown, "Ctrl+Shift+D / Ctrl+Shift+\\"),
-                    (L::FocusPane, "Ctrl+Alt+← ↑ → ↓"),
-                    (L::MoveTab, "Ctrl+Shift+← ↑ → ↓"),
-                    (L::Back, "Alt+←"),
-                    (L::Forward, "Alt+→"),
-                    (L::Sidebar, "Ctrl+B"),
-                    (L::Search, "Ctrl+K"),
-                    (L::Find, "Ctrl+F"),
-                    (L::ChatActions, "Ctrl+Shift+K"),
-                    (L::ProjectActions, "Ctrl+Shift+P"),
                     (L::Context, "Shift+F10"),
                     (L::Regions, "F6 / Shift+F6"),
                     (L::Controls, "Tab / Shift+Tab"),
                     (L::ResizeKeys, "← ↑ → ↓"),
-                    (L::FocusComposer, "Ctrl+L"),
-                    (L::Latest, "Ctrl+End"),
-                    (L::Attach, "Ctrl+O"),
                     (L::Send, if self.settings.enter_sends { "Enter" } else { "Shift+Enter" }),
                     (L::NewLine, if self.settings.enter_sends { "Shift+Enter" } else { "Enter" }),
                     (L::Steer, "Ctrl+Enter"),
@@ -281,7 +263,7 @@ impl App {
                     rows.push(row(k, if enabled { A::Edit(f, Key::Char(key)) } else { A::Disabled }))
                 }
             }
-            Panel::Settings => return self.preferences(),
+            Panel::Settings => return self.settings_entries(p),
             Panel::Quota => return self.quotas(),
             Panel::Workers(id, expanded) => return self.workers(id, expanded),
             Panel::Confirm(id, conn, kind, runs) => {
@@ -358,88 +340,6 @@ impl App {
         }
         if rows.is_empty() {
             rows.push(row(L::Empty, A::Disabled))
-        }
-        rows
-    }
-    fn preferences(&self) -> Vec<Item> {
-        let l = self.lang();
-        let t = |k| l.t(k);
-        let v = &self.settings;
-        let switch = |v| t(if v { L::On } else { L::Off });
-        let setting = |k, value: &str, s| Item::new(t(k), A::Setting(s)).value(value);
-        let heading = |key| Item::new(t(key), A::Disabled).decor(Decor::Heading);
-        let mut rows = vec![
-            heading(L::Appearance),
-            setting(
-                L::Theme,
-                t(match v.theme {
-                    ThemeChoice::System => L::System,
-                    ThemeChoice::Dark => L::Dark,
-                    ThemeChoice::Light => L::Light,
-                }),
-                Setting::Theme,
-            ),
-            setting(
-                L::Language,
-                match v.language {
-                    Language::System => t(L::System),
-                    Language::English => t(L::English),
-                    Language::Russian => t(L::Russian),
-                },
-                Setting::Language,
-            ),
-            setting(L::Motion, switch(v.reduce_motion), Setting::Motion),
-            setting(L::TextSize, &format!("{:.0}%", v.text_scale * 100.), Setting::Size(1)),
-            Item::new(t(L::Shortcuts), A::Open(Panel::Shortcuts)).value("F1"),
-            heading(L::Messages),
-            setting(L::WindowAttention, switch(v.window_attention), Setting::WindowAttention),
-            setting(L::Enter, if v.enter_sends { "Enter" } else { "Shift + Enter" }, Setting::Enter),
-            heading(L::Providers),
-        ];
-        for provider in ProviderKind::ALL {
-            rows.push(Item::new(provider.label(), A::Setting(Setting::Provider(provider))).value(switch(v.enabled(provider))))
-        }
-        rows.push(heading(L::Computers));
-        let diagnostic = |name: String, value: String| Item::new(name, A::Disabled).value(&value).help(value).decor(Decor::Diagnostic);
-        for target in &self.targets {
-            let host = self.hosts.get(target);
-            let status = match host {
-                Some(HostStatus::Ready(f)) => format!("{} · {} · {} · {}", f.os, f.helper_version, f.user, f.home),
-                Some(HostStatus::Lost { reason }) => reason.clone(),
-                Some(HostStatus::Connecting) => t(L::Connecting).into(),
-                _ => t(L::Idle).into(),
-            };
-            rows.push(diagnostic(l.target(target), status));
-            let mut check = L::Setup;
-            for provider in ProviderKind::ALL {
-                let install = match provider {
-                    ProviderKind::Claude => "npm install -g @anthropic-ai/claude-code@latest",
-                    ProviderKind::Codex => "npm install -g @openai/codex",
-                };
-                let (status, command) = match self.setup.get(&(provider, target.clone())) {
-                    Some(ProviderSetup::Ready { executable, version, .. }) => (format!("{} · {executable}", version.as_deref().unwrap_or(t(L::Ready))), None),
-                    Some(ProviderSetup::SignedOut { executable, command }) => {
-                        rows.push(diagnostic(provider.label().into(), format!("{} · {executable}", t(L::SignedOut))));
-                        rows.push(self.login_item(target, provider, executable, command));
-                        check = L::CheckLogin;
-                        continue;
-                    }
-                    Some(ProviderSetup::Missing { searched }) => (format!("{} · {searched}", t(L::Missing)), Some(install)),
-                    Some(ProviderSetup::Foreign { found }) => (format!("{} · {found}", t(L::Foreign)), Some(install)),
-                    Some(ProviderSetup::Failed { reason }) => (reason.clone(), None),
-                    Some(ProviderSetup::Checking) => (t(L::Checking).into(), None),
-                    _ => (t(L::NoData).into(), None),
-                };
-                rows.push(diagnostic(provider.label().into(), status));
-                if let Some(cmd) = command.filter(|cmd| !cmd.is_empty()) {
-                    let command = l.pick(cmd);
-                    rows.push(Item::new(command.as_ref(), A::CopyCommand(command.to_string())).value(t(L::Copy)).decor(Decor::Command));
-                }
-            }
-            if !matches!(host, Some(HostStatus::Ready(_) | HostStatus::Connecting)) {
-                rows.push(Item::new(t(L::Connect), A::Connect(target.clone())).value(&l.target(target)))
-            }
-            rows.push(Item::new(t(check), A::Check(target.clone())).value(&l.target(target)));
         }
         rows
     }
@@ -529,6 +429,7 @@ impl App {
             return;
         };
         let l = self.lang();
+        self.preferences.transparent = ui.gfx.supports_transparency;
         let p = ui.palette;
         let k = ui.scale;
         if let Panel::Preview(key, ref source, line) = pop.kind {
@@ -559,13 +460,17 @@ impl App {
             pop.entries = next;
             pop.selected = pop.selected.min(pop.entries.len().saturating_sub(1));
         }
+        if pop.kind == Panel::Settings {
+            self.draw_settings(ui, &mut pop, ime);
+            self.popup = Some(pop);
+            return;
+        }
         let editable = pop.editable();
         let (title, width, center) = match pop.kind {
             Panel::Setup(_) => (L::Setup, 540., true),
             Panel::Shortcuts => (L::Shortcuts, 620., true),
             Panel::Palette => (L::Search, 580., true),
             Panel::Find(_) => (L::Find, 500., true),
-            Panel::Settings => (L::Settings, 620., true),
             Panel::Quota => (L::Quota, 560., false),
             Panel::Workers(..) => (L::Workers, 340., false),
             Panel::Confirm(..) => (L::ConfirmStop, 340., false),
@@ -690,16 +595,6 @@ impl App {
                 if checked {
                     ui.gfx.dl.check(Rect::new(rr.right() - 25. * k, rr.y + 8. * k, 14. * k, 14. * k), p.accent)
                 }
-            }
-            if matches!(item.action, A::Setting(Setting::Size(_))) {
-                let left = rr.right() - 114. * k;
-                ui.label(Rect::new(text.x, text.y, left - text.x, text.h), &item.name, Style::Control, color);
-                let minus = Rect::new(left, rr.y, 30. * k, line);
-                let plus = Rect::new(rr.right() - 34. * k, rr.y, 30. * k, line);
-                sf.button(ui, minus, A::Setting(Setting::Size(-1)), l.t(L::Decrease), "−");
-                super::paint::center(ui, Rect::new(minus.right(), rr.y, plus.x - minus.right(), line), item.value.as_deref().unwrap_or_default(), Style::Control, p.text);
-                sf.button(ui, plus, A::Setting(Setting::Size(1)), l.t(L::Increase), "＋");
-                continue;
             }
             if let Some(value) = &item.value {
                 let vw = ui.measure(value, Style::Control).min(text.w * 0.48);

@@ -31,6 +31,9 @@ fn wsl_sign_in_copies_only_the_selected_provider_command_and_keeps_the_draft() {
     assert_eq!(a.popup.as_ref().unwrap().kind, Panel::Setup(id));
     for (panel, cmd, path) in [(Panel::Setup(id), "claude auth login", "'/home/dev/cli tools/claude' auth login"), (Panel::Settings, "codex login", "'/home/dev/bin/codex' login")] {
         a.show(panel, Rect::default());
+        if a.popup.as_ref().unwrap().kind == Panel::Settings {
+            a.setting(Setting::Page(preferences::Page::Hosts));
+        }
         let mut gfx = Gfx::new(TestText, 1024);
         a.frame(&mut gfx, info(1280., 1080.));
         let item = a.surface.tree.nodes.iter().find(|n| n.role == Role::MenuItem && n.name == cmd).unwrap();
@@ -66,6 +69,8 @@ fn settings_follow_the_active_wsl_check_until_the_user_scrolls() {
         app.frame(gfx, info(1366., 768.));
     };
     a.show(Panel::Settings, Rect::default());
+    a.setting(Setting::Page(preferences::Page::Hosts));
+    a.setting(Setting::Details(1));
     draw(&mut a, &mut gfx);
     let check = a.surface.tree.nodes.iter().find(|n| n.name == "Check installation" && n.value.as_deref() == Some("WSL · dev@Ubuntu")).unwrap().id;
     a.event(Event::A11yInvoke(check), &mut cx);
@@ -77,9 +82,9 @@ fn settings_follow_the_active_wsl_check_until_the_user_scrolls() {
     draw(&mut a, &mut gfx);
     let row = a.surface.tree.nodes.iter().find(|n| n.name == "Check sign-in").unwrap();
     assert_eq!(row.selected, Some(true));
-    assert_eq!(row.bounds.h, 30.);
+    assert!(row.bounds.h >= 32.);
     assert!(a.popup.as_ref().unwrap().scroll > 0.);
-    a.event(Event::Wheel { x: 600., y: 680., dx: 0., dy: 3., precise: false, mods: Mods::NONE }, &mut cx);
+    a.event(Event::Wheel { x: 600., y: 680., dx: 0., dy: 20., precise: false, mods: Mods::NONE }, &mut cx);
     for setup in [ProviderSetup::Checking, ProviderSetup::SignedOut { executable: "/bin/codex".into(), command: "codex login".into() }] {
         a.update(Update::Setup { provider: ProviderKind::Codex, target: target.clone(), setup });
         draw(&mut a, &mut gfx);
@@ -96,6 +101,7 @@ fn wsl_sign_in_rejects_stale_destinations_and_unsafe_powershell_fragments() {
         signed_out(app, target, ProviderKind::Claude, path);
         app.drain();
         app.show(Panel::Settings, Rect::default());
+        app.setting(Setting::Page(preferences::Page::Hosts));
         app.popup.as_ref().unwrap().entries.iter().find(|i| matches!(i.action, Action::CopyCommand(_))).map(|i| i.action.clone())
     };
     assert!(show(&mut a, &target, "/bin/claude").is_none());
