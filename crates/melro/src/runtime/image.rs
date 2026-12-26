@@ -1,7 +1,16 @@
 use super::ports::{Error, Result};
+use melro_core::phrase;
 use melro_ui::effect::DecodedImage;
 
+mod ico;
+mod jpeg;
+mod raster;
+#[cfg(test)]
+mod tests;
+
 const LIMIT: usize = 64 << 20;
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
+type Size = (u32, u32);
 
 pub fn decode(bytes: &[u8], side: u32) -> Result<DecodedImage> {
     if bytes.len() > LIMIT {
@@ -10,28 +19,30 @@ pub fn decode(bytes: &[u8], side: u32) -> Result<DecodedImage> {
     if side == 0 {
         return Err(Error::InvalidData);
     }
-    let format = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        "png"
+    let (format, result) = if bytes.starts_with(PNG) {
+        ("PNG", raster::png(bytes, side))
     } else if bytes.starts_with(b"\xff\xd8\xff") {
-        "jpeg"
+        ("JPEG", jpeg::decode(bytes, side))
     } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        "gif"
+        ("GIF", raster::gif(bytes, side))
     } else if bytes.starts_with(b"\0\0\x01\0") {
-        "ico"
+        ("ICO", ico::decode(bytes, side))
     } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
-        return webp(bytes, side);
+        ("WebP", raster::webp(bytes, side))
     } else {
         return Err(Error::Unsupported);
     };
-    native::decode(bytes, side, format)
+    result.map_err(|error| match error {
+        Error::InvalidData => Error::Service(format!("{format} — {}", phrase!("The image is damaged or incomplete.", "Изображение повреждено или загружено не полностью."))),
+        other => other,
+    })
 }
 
 pub(super) fn dimensions((w, h): (u32, u32), side: u32) -> Result<(u32, u32)> {
     if w == 0 || h == 0 {
         return Err(Error::InvalidData);
     }
-    let pixels = u64::from(w) * u64::from(h);
-    if pixels > 64_000_000 || pixels * 4 > LIMIT as u64 {
+    if u64::from(w) * u64::from(h) > (LIMIT / 4) as u64 {
         return Err(Error::TooLarge);
     }
     let longest = w.max(h);
@@ -39,247 +50,46 @@ pub(super) fn dimensions((w, h): (u32, u32), side: u32) -> Result<(u32, u32)> {
     Ok((scale(w), scale(h)))
 }
 
-fn webp(bytes: &[u8], side: u32) -> Result<DecodedImage> {
-    let mut decoder = image_webp::WebPDecoder::new(std::io::Cursor::new(bytes)).map_err(|_| Error::InvalidData)?;
-    let original = decoder.dimensions();
+fn invalid<T>(_: T) -> Error {
+    Error::InvalidData
+}
+
+fn finish(mut rgba: Vec<u8>, source: Size, original: Size, side: u32) -> Result<DecodedImage> {
     let (width, height) = dimensions(original, side)?;
-    let mut pixels = vec![0; decoder.output_buffer_size().ok_or(Error::TooLarge)?];
-    decoder.read_image(&mut pixels).map_err(|_| Error::InvalidData)?;
-    let rgba = if decoder.has_alpha() { pixels } else { pixels.as_chunks::<3>().0.iter().flat_map(|&[r, g, b]| [r, g, b, 255]).collect() };
-    let rgba = if original == (width, height) { rgba } else { shrink(&rgba, original, (width, height)) };
+    let (w, h) = source;
+    if w < width || h < height || rgba.len() != w as usize * h as usize * 4 {
+        return Err(Error::InvalidData);
+    }
+    if source != (width, height) {
+        let pixels = rgba.as_chunks_mut::<4>().0;
+        for y in 0..height {
+            for x in 0..width {
+                let mut color = [0u64; 3];
+                let mut alpha = 0u64;
+                for (row, dy) in overlaps(y, h, height) {
+                    for (column, dx) in overlaps(x, w, width) {
+                        let pixel = pixels[row * w as usize + column];
+                        let weight = u64::from(pixel[3]) * dx * dy;
+                        for c in 0..3 {
+                            color[c] += u64::from(pixel[c]) * weight;
+                        }
+                        alpha += weight;
+                    }
+                }
+                let rgb = color.map(|v| ((v + alpha / 2) / alpha.max(1)) as u8);
+                let area = u64::from(w) * u64::from(h);
+                pixels[(y * width + x) as usize] = [rgb[0], rgb[1], rgb[2], ((alpha + area / 2) / area) as u8];
+            }
+        }
+        rgba.truncate((width * height * 4) as usize);
+        rgba.shrink_to_fit();
+    }
     Ok(DecodedImage { width, height, original, rgba })
 }
 
-fn shrink(source: &[u8], (from_width, from_height): (u32, u32), (width, height): (u32, u32)) -> Vec<u8> {
-    let span = |i: u32, from: u32, to: u32| {
-        let start = (u64::from(i) * u64::from(from) / u64::from(to)) as usize;
-        let end = ((u64::from(i) + 1) * u64::from(from) / u64::from(to)) as usize;
-        start..end.max(start + 1)
-    };
-    let mut out = Vec::with_capacity((width * height * 4) as usize);
-    for y in 0..height {
-        for x in 0..width {
-            let (mut color, mut alpha, mut count) = ([0u64; 3], 0u64, 0u64);
-            for row in span(y, from_height, height) {
-                for column in span(x, from_width, width) {
-                    let at = (row * from_width as usize + column) * 4;
-                    let weight = u64::from(source[at + 3]);
-                    for channel in 0..3 {
-                        color[channel] += u64::from(source[at + channel]) * weight;
-                    }
-                    alpha += weight;
-                    count += 1;
-                }
-            }
-            out.extend(color.map(|c| (c / alpha.max(1)) as u8));
-            out.push((alpha / count) as u8);
-        }
-    }
-    out
-}
-
-#[cfg(windows)]
-mod native {
-    use super::*;
-    use std::ffi::c_void;
-    use std::ptr::{null, null_mut};
-
-    type Ptr = *mut c_void;
-    #[repr(C)]
-    struct Guid(u32, u16, u16, [u8; 8]);
-    const FACTORY: Guid = Guid(0xcacaf262, 0x9370, 0x4615, [0xa1, 0x3b, 0x9f, 0x55, 0x39, 0xda, 0x4c, 0x0a]);
-    const IID: Guid = Guid(0xec5ec8a9, 0xc395, 0x4314, [0x9c, 0x77, 0x54, 0xd7, 0xa9, 0x35, 0xff, 0x70]);
-    const RGBA: Guid = Guid(0xf5c7ad2d, 0x6a8d, 0x43dd, [0xa7, 0xa8, 0xa2, 0x99, 0x35, 0x26, 0x1a, 0xe9]);
-
-    #[link(name = "ole32")]
-    unsafe extern "system" {
-        fn CoInitializeEx(reserved: Ptr, flags: u32) -> i32;
-        fn CoUninitialize();
-        fn CoCreateInstance(class: *const Guid, outer: Ptr, context: u32, iid: *const Guid, result: *mut Ptr) -> i32;
-    }
-    #[link(name = "shlwapi")]
-    unsafe extern "system" {
-        fn SHCreateMemStream(data: *const u8, len: u32) -> Ptr;
-    }
-    #[link(name = "windowscodecs")]
-    unsafe extern "system" {
-        fn WICConvertBitmapSource(format: *const Guid, source: Ptr, result: *mut Ptr) -> i32;
-    }
-
-    struct Apartment;
-    impl Drop for Apartment {
-        fn drop(&mut self) {
-            // SAFETY: Each successful initialization is balanced on this worker thread.
-            unsafe { CoUninitialize() }
-        }
-    }
-
-    struct Com(Ptr);
-    impl Com {
-        fn new(ptr: Ptr) -> Result<Self> {
-            if ptr.is_null() {
-                Err(Error::InvalidData)
-            } else {
-                Ok(Self(ptr))
-            }
-        }
-        fn create(f: impl FnOnce(*mut Ptr) -> i32) -> Result<Self> {
-            let mut ptr = null_mut();
-            check(f(&mut ptr))?;
-            Self::new(ptr)
-        }
-        unsafe fn slot(&self, index: usize) -> Ptr {
-            // SAFETY: The caller selects a method within the live interface's COM vtable.
-            unsafe { (*self.0.cast::<*const Ptr>()).add(index).read() }
-        }
-    }
-
-    impl Drop for Com {
-        fn drop(&mut self) {
-            // SAFETY: Slot two is IUnknown::Release and the wrapper owns one reference.
-            unsafe {
-                let release: unsafe extern "system" fn(Ptr) -> u32 = std::mem::transmute(self.slot(2));
-                release(self.0);
-            }
-        }
-    }
-
-    fn check(hr: i32) -> Result<()> {
-        if hr < 0 {
-            Err(Error::Service(format!("WIC 0x{hr:08x}")))
-        } else {
-            Ok(())
-        }
-    }
-
-    pub(super) fn decode(bytes: &[u8], side: u32, _format: &str) -> Result<DecodedImage> {
-        // SAFETY: COM pointers stay on this thread, WIC slots match their declared interfaces and CopyPixels receives the checked RGBA allocation.
-        unsafe {
-            check(CoInitializeEx(null_mut(), 0))?;
-            let _apartment = Apartment;
-            let factory = Com::create(|out| CoCreateInstance(&FACTORY, null_mut(), 1, &IID, out))?;
-            let stream = Com::new(SHCreateMemStream(bytes.as_ptr(), bytes.len() as u32))?;
-            let decoder_from_stream: unsafe extern "system" fn(Ptr, Ptr, *const Guid, u32, *mut Ptr) -> i32 = std::mem::transmute(factory.slot(4));
-            let decoder = Com::create(|out| decoder_from_stream(factory.0, stream.0, null(), 0, out))?;
-            let get_frame: unsafe extern "system" fn(Ptr, u32, *mut Ptr) -> i32 = std::mem::transmute(decoder.slot(13));
-            let frame = Com::create(|out| get_frame(decoder.0, 0, out))?;
-            let size: unsafe extern "system" fn(Ptr, *mut u32, *mut u32) -> i32 = std::mem::transmute(frame.slot(3));
-            let mut original = (0, 0);
-            check(size(frame.0, &mut original.0, &mut original.1))?;
-            let (width, height) = dimensions(original, side)?;
-            let source = if (width, height) == original {
-                frame
-            } else {
-                let scaler: unsafe extern "system" fn(Ptr, *mut Ptr) -> i32 = std::mem::transmute(factory.slot(11));
-                let scaled = Com::create(|out| scaler(factory.0, out))?;
-                let init: unsafe extern "system" fn(Ptr, Ptr, u32, u32, u32) -> i32 = std::mem::transmute(scaled.slot(8));
-                check(init(scaled.0, frame.0, width, height, 3))?;
-                scaled
-            };
-            let converted = Com::create(|out| WICConvertBitmapSource(&RGBA, source.0, out))?;
-            let copy: unsafe extern "system" fn(Ptr, Ptr, u32, u32, *mut u8) -> i32 = std::mem::transmute(converted.slot(7));
-            let mut rgba = vec![0; (width * height * 4) as usize];
-            check(copy(converted.0, null_mut(), width * 4, rgba.len() as u32, rgba.as_mut_ptr()))?;
-            Ok(DecodedImage { width, height, original, rgba })
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
-mod native {
-    use super::*;
-    use std::ffi::{c_void, c_char};
-    use std::ptr::null_mut;
-
-    type Ptr = *mut c_void;
-    #[link(name = "gdk_pixbuf-2.0")]
-    unsafe extern "C" {
-        fn gdk_pixbuf_loader_new_with_type(name: *const c_char, error: Ptr) -> Ptr;
-        fn gdk_pixbuf_loader_write(loader: Ptr, data: *const u8, len: usize, error: Ptr) -> i32;
-        fn gdk_pixbuf_loader_close(loader: Ptr, error: Ptr) -> i32;
-        fn gdk_pixbuf_loader_get_pixbuf(loader: Ptr) -> Ptr;
-        fn gdk_pixbuf_loader_set_size(loader: Ptr, width: i32, height: i32);
-        fn gdk_pixbuf_get_width(pixbuf: Ptr) -> i32;
-        fn gdk_pixbuf_get_height(pixbuf: Ptr) -> i32;
-        fn gdk_pixbuf_get_rowstride(pixbuf: Ptr) -> i32;
-        fn gdk_pixbuf_get_n_channels(pixbuf: Ptr) -> i32;
-        fn gdk_pixbuf_get_pixels(pixbuf: Ptr) -> *const u8;
-    }
-    #[link(name = "gobject-2.0")]
-    unsafe extern "C" {
-        fn g_signal_connect_data(object: Ptr, signal: *const c_char, callback: extern "C" fn(Ptr, i32, i32, Ptr), data: Ptr, destroy: Ptr, flags: i32) -> u64;
-        fn g_object_unref(object: Ptr);
-    }
-    struct Loader(Ptr);
-    impl Drop for Loader {
-        fn drop(&mut self) {
-            // SAFETY: Loader owns a non-null GObject reference.
-            unsafe { g_object_unref(self.0) }
-        }
-    }
-
-    struct Size {
-        original: (u32, u32),
-        side: u32,
-    }
-    extern "C" fn resize(loader: Ptr, w: i32, h: i32, data: Ptr) {
-        // SAFETY: Signal data points to the Size held by decode until the loader is released.
-        let size = unsafe { &mut *data.cast::<Size>() };
-        size.original = (w as u32, h as u32);
-        let (w, h) = dimensions(size.original, size.side).unwrap_or((1, 1));
-        // SAFETY: GdkPixbuf invokes this callback synchronously during size negotiation.
-        unsafe { gdk_pixbuf_loader_set_size(loader, w as i32, h as i32) }
-    }
-
-    pub(super) fn decode(bytes: &[u8], side: u32, format: &str) -> Result<DecodedImage> {
-        let name = match format {
-            "gif" => c"gif",
-            "jpeg" => c"jpeg",
-            "png" => c"png",
-            "ico" => c"ico",
-            _ => return Err(Error::Unsupported),
-        };
-        let mut size = Size { original: (0, 0), side };
-        // SAFETY: The loader is dropped before callback data, and its pixels are borrowed only while it is alive.
-        unsafe {
-            let raw = gdk_pixbuf_loader_new_with_type(name.as_ptr(), null_mut());
-            if raw.is_null() {
-                return Err(Error::Unsupported);
-            }
-            let loader = Loader(raw);
-            g_signal_connect_data(loader.0, c"size-prepared".as_ptr(), resize, (&raw mut size).cast(), null_mut(), 0);
-            let written = gdk_pixbuf_loader_write(raw, bytes.as_ptr(), bytes.len(), null_mut());
-            let closed = gdk_pixbuf_loader_close(raw, null_mut());
-            if written == 0 || closed == 0 {
-                return Err(Error::InvalidData);
-            }
-            let original = size.original;
-            let (width, height) = dimensions(original, side)?;
-            let bitmap = gdk_pixbuf_loader_get_pixbuf(raw);
-            if bitmap.is_null() {
-                return Err(Error::InvalidData);
-            }
-            let w = gdk_pixbuf_get_width(bitmap) as u32;
-            let h = gdk_pixbuf_get_height(bitmap) as u32;
-            dimensions((w, h), side)?;
-            let stride = gdk_pixbuf_get_rowstride(bitmap) as usize;
-            let channels = gdk_pixbuf_get_n_channels(bitmap) as usize;
-            let data = gdk_pixbuf_get_pixels(bitmap);
-            if data.is_null() || !matches!(channels, 3 | 4) || stride < w as usize * channels {
-                return Err(Error::InvalidData);
-            }
-            let mut rgba = Vec::with_capacity((width * height * 4) as usize);
-            for y in 0..height {
-                let row = data.add((y as usize * h as usize / height as usize) * stride);
-                for x in 0..width {
-                    let pixel = row.add(x as usize * w as usize / width as usize * channels);
-                    rgba.extend_from_slice(std::slice::from_raw_parts(pixel, channels));
-                    if channels == 3 {
-                        rgba.push(255);
-                    }
-                }
-            }
-            Ok(DecodedImage { width, height, original, rgba })
-        }
-    }
+fn overlaps(index: u32, from: u32, to: u32) -> impl Iterator<Item = (usize, u64)> {
+    let unit = u64::from(to);
+    let start = u64::from(index) * u64::from(from);
+    let end = start + u64::from(from);
+    (start / unit..end.div_ceil(unit)).map(move |i| (i as usize, end.min((i + 1) * unit) - start.max(i * unit)))
 }

@@ -23,6 +23,7 @@ melro-ui = { path = "crates/melro-ui" }
 base64 = "0.22"
 bytemuck = { version = "1.25", features = ["derive"] }
 crossbeam-channel = "0.5"
+gif = { version = "0.14.2", default-features = false, features = ["std"] }
 hashbrown = { version = "0.17", default-features = false, features = ["default-hasher", "inline-more"] }
 image-webp = "0.2"
 libc = "0.2"
@@ -39,6 +40,7 @@ unicode-bidi = "0.3"
 unicode-linebreak = "0.1"
 windows = "0.101"
 windows-core = "0.101"
+zune-jpeg = { version = "0.5.19", default-features = false, features = ["scaled"] }
 
 [workspace.lints.clippy]
 unwrap_used = "deny"
