@@ -168,6 +168,7 @@ const ELLIPSIS: &str = "…";
 
 pub struct Gfx<B: TextBackend> {
     pub text: B,
+    pub supports_transparency: bool,
     pub dl: DrawList,
     pub uploads: Uploads,
     atlas: Atlas,
@@ -188,6 +189,7 @@ impl<B: TextBackend> Gfx<B> {
     pub fn new(text: B, atlas_size: u32) -> Self {
         Self {
             text,
+            supports_transparency: true,
             dl: DrawList::default(),
             uploads: Uploads::default(),
             atlas: Atlas::new(atlas_size),

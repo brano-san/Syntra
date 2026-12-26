@@ -503,10 +503,17 @@ unsafe fn message_loop<A: Application>(host: &Host<A>, gfx: &mut Gfx<DWriteText>
                     None => D3dDevice::new(true),
                 };
                 let create = |dev: D3dDevice| D3dRenderer::new(&dev, hwnd, (width, height), gfx.atlas_size());
-                gpu = Some(initial.and_then(create).or_else(|_| {
+                let initial = initial.and_then(create).or_else(|_| {
                     acceleration = Acceleration::Done;
                     D3dDevice::new(false).and_then(create)
-                })?);
+                })?;
+                gfx.supports_transparency = initial.supports_transparency();
+                gpu = Some(initial);
+                if !gfx.supports_transparency {
+                    acceleration = Acceleration::Done;
+                    state.dirty.set(true);
+                    continue;
+                }
             }
             let access = state.access.borrow().clone();
             if let Some(access) = access {
@@ -532,6 +539,7 @@ unsafe fn message_loop<A: Application>(host: &Host<A>, gfx: &mut Gfx<DWriteText>
                     acceleration = Acceleration::Done;
                     gpu.detach();
                     *gpu = renderer(hwnd, (width, height), D3dDevice::new(false), gfx.atlas_size())?;
+                    gfx.supports_transparency = gpu.supports_transparency();
                     gfx.device_lost();
                     state.send(Event::DeviceLost);
                     continue;

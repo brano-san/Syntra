@@ -6,12 +6,14 @@ use raw_window_handle::{HasWindowHandle, HasDisplayHandle, RawWindowHandle};
 use std::num::NonZeroU32;
 use glow::HasContext;
 
+use glutin::api::egl::config::Config;
 use glutin::api::egl::context::PossiblyCurrentContext;
 use glutin::api::egl::device::Device;
 use glutin::api::egl::display::Display;
 use glutin::api::egl::surface::Surface;
 use glutin::config::{Api, ColorBufferType, ConfigSurfaceTypes, ConfigTemplateBuilder, GlConfig};
 use glutin::context::{ContextApi, ContextAttributesBuilder, Robustness, Version};
+use glutin::display::GetGlDisplay;
 use glutin::error::ErrorKind;
 use glutin::prelude::*;
 use glutin::surface::{SurfaceAttributesBuilder, SwapInterval, WindowSurface};
@@ -29,6 +31,20 @@ fn classify(e: glutin::error::Error) -> LinuxError {
 fn size(v: u32) -> NonZeroU32 {
     NonZeroU32::new(v).unwrap_or(NonZeroU32::MIN)
 }
+
+fn template() -> ConfigTemplateBuilder {
+    ConfigTemplateBuilder::new().with_alpha_size(0).with_depth_size(0).with_stencil_size(0).with_api(Api::GLES3)
+}
+
+fn choose(display: &Display, builder: ConfigTemplateBuilder, visual: Option<u32>) -> Result<Config, LinuxError> {
+    // SAFETY: Any native handle in the template belongs to this display and outlives selection.
+    unsafe { display.find_configs(builder.build()) }
+        .map_err(err)?
+        .filter(|c| c.color_buffer_type() == Some(ColorBufferType::Rgb { r_size: 8, g_size: 8, b_size: 8 }) && c.num_samples() <= 1)
+        .min_by_key(|c| (visual.is_some_and(|id| id != c.native_visual()), c.depth_size(), c.stencil_size(), c.alpha_size()))
+        .ok_or_else(|| err("no matching OpenGL ES 3 config"))
+}
+
 struct ResetStatus(unsafe extern "system" fn() -> u32);
 
 impl ResetStatus {
@@ -110,13 +126,19 @@ impl Drop for Renderer {
     }
 }
 impl Renderer {
-    pub fn window(win: &dyn Window) -> Result<Self, LinuxError> {
-        let display = win.display_handle().map_err(err)?.as_raw();
+    pub fn window(win: &dyn Window, alpha: bool) -> Result<Self, LinuxError> {
         let handle = win.window_handle().map_err(err)?.as_raw();
+        let display = win.display_handle().map_err(err)?.as_raw();
         // SAFETY: The event loop retains the display and drops its renderer before the native window.
         let display = unsafe { Display::new(display) }.map_err(err)?;
+        let builder = template().with_surface_type(ConfigSurfaceTypes::WINDOW);
+        let config = match (handle, alpha) {
+            (RawWindowHandle::Xlib(x), true) => choose(&display, builder.with_alpha_size(8), Some(x.visual_id as u32))?,
+            (_, true) => choose(&display, builder.with_alpha_size(8).with_transparency(true), None)?,
+            (_, false) => choose(&display, builder.compatible_with_native_window(handle), None)?,
+        };
         let dims = win.surface_size();
-        Self::create(display, Some(handle), dims.width.max(1), dims.height.max(1))
+        Self::create(config, Some(handle), dims.width.max(1), dims.height.max(1))
     }
 
     pub fn headless(w: u32, h: u32) -> Result<Self, LinuxError> {
@@ -128,7 +150,8 @@ impl Renderer {
         let mut failure = err("no EGL device");
         for device in devices {
             // SAFETY: The device came from this EGL implementation and requires no native display.
-            match unsafe { Display::with_device(&device, None) }.map_err(err).and_then(|d| Self::create(d, None, w, h)) {
+            let display = unsafe { Display::with_device(&device, None) }.map_err(err);
+            match display.and_then(|d| choose(&d, template().with_surface_type(ConfigSurfaceTypes::empty()), None)).and_then(|c| Self::create(c, None, w, h)) {
                 Ok(r) => return Ok(r),
                 Err(e) => failure = e,
             }
@@ -136,21 +159,10 @@ impl Renderer {
         Err(failure)
     }
 
-    fn create(display: Display, window: Option<RawWindowHandle>, w: u32, h: u32) -> Result<Self, LinuxError> {
-        let builder = ConfigTemplateBuilder::new().with_alpha_size(0).with_depth_size(0).with_stencil_size(0).with_api(Api::GLES3);
-        let template = match window {
-            Some(raw) => builder.with_surface_type(ConfigSurfaceTypes::WINDOW).compatible_with_native_window(raw),
-            None => builder.with_surface_type(ConfigSurfaceTypes::empty()),
-        }
-        .build();
+    fn create(config: Config, window: Option<RawWindowHandle>, w: u32, h: u32) -> Result<Self, LinuxError> {
+        let display = config.display();
         // SAFETY: The optional native window belongs to this display and outlives its surface.
         unsafe {
-            let config = display
-                .find_configs(template)
-                .map_err(err)?
-                .filter(|c| c.color_buffer_type() == Some(ColorBufferType::Rgb { r_size: 8, g_size: 8, b_size: 8 }) && c.num_samples() <= 1)
-                .min_by_key(|c| (c.alpha_size(), c.depth_size(), c.stencil_size()))
-                .ok_or_else(|| err("no matching OpenGL ES 3 config"))?;
             let attrs = |mode| ContextAttributesBuilder::new().with_context_api(ContextApi::Gles(Some(Version::new(3, 0)))).with_robustness(mode).build(window);
             let ctx = display.create_context(&config, &attrs(Robustness::RobustLoseContextOnReset)).or_else(|_| display.create_context(&config, &attrs(Robustness::NotRobust))).map_err(err)?;
             let (context, surface) = if let Some(raw) = window {
@@ -295,6 +307,14 @@ impl Renderer {
         for y in 0..height as usize / 2 {
             let (top, bottom) = pixels.split_at_mut((height as usize - 1 - y) * row);
             top[y * row..][..row].swap_with_slice(&mut bottom[..row]);
+        }
+        for [r, g, b, a] in pixels.as_chunks_mut::<4>().0 {
+            if *a != 0 && *a != 255 {
+                let alpha = u32::from(*a);
+                for channel in [r, g, b] {
+                    *channel = ((u32::from(*channel) * 255 + alpha / 2) / alpha).min(255) as u8;
+                }
+            }
         }
         Ok(Rgba { width, height, pixels })
     }

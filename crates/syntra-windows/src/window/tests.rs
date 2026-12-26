@@ -43,7 +43,8 @@ fn transfer_scene(gfx: &mut Gfx<DWriteText>) {
         render::Rect,
         text::{FontFamily, FontStyle},
     };
-    gfx.begin(Color::rgb(0x102030));
+    gfx.begin(Color::rgba(0x10203080));
+    gfx.dl.rect(Rect::new(220., 0., 20., 80.), Color::rgba(0xff000080));
     gfx.text(4., 32., "Текст 🙂", FontStyle::new(FontFamily::Ui, 24., false), Color::rgb(0xffffff), 210.);
     assert!(gfx.image(1, Rect::new(8., 48., 3., 2.)));
     assert!(gfx.image(2, Rect::new(20., 48., 30., 25.)));
@@ -62,6 +63,7 @@ fn assert_frame_preserved(before: &crate::Rgba, after: crate::Rgba, size: (u32, 
 fn exercise_transfer(hwnd: HWND, next: D3dDevice) -> Result<()> {
     let mut gfx = Gfx::new(DWriteText::new()?, INITIAL_ATLAS);
     let mut gpu = D3dRenderer::new(&D3dDevice::new(true)?, hwnd, (320, 200), INITIAL_ATLAS)?;
+    assert!(gpu.supports_transparency());
     let image = [0xff0000ff_u32, 0x00ff00ff, 0x0000ffff, 0x102030ff, 0xffff00ff, 0x00ffffff].into_iter().flat_map(u32::to_be_bytes).collect();
     gfx.textures.insert(1, 3, 2, image).unwrap();
     gfx.textures.insert(2, 1, 1, vec![48, 224, 112, 255]).unwrap();
@@ -75,7 +77,9 @@ fn exercise_transfer(hwnd: HWND, next: D3dDevice) -> Result<()> {
     let before = gpu.replay_presented_frame(&mut gfx)?;
     assert_eq!((before.width, before.height), (256, 96));
     let pixels = before.rgba.as_chunks::<4>().0;
-    assert_eq!(pixels[0], [16, 32, 48, 255]);
+    assert_eq!(pixels[0], [16, 32, 48, 128]);
+    assert_eq!(pixels[225], [175, 11, 16, 192]);
+    assert!(pixels[..256 * 40].contains(&[255; 4]));
     assert!(pixels[..256 * 40].iter().filter(|p| p[0] > 160 && p[2] > 160).count() > 80);
     assert!(pixels[..256 * 40].iter().any(|p| p[0] > 180 && p[2] < 100));
     assert_eq!(pixels[48 * 256 + 8], [255, 0, 0, 255]);
@@ -94,6 +98,7 @@ fn exercise_transfer(hwnd: HWND, next: D3dDevice) -> Result<()> {
     assert!(gpu.replay_presented_frame(&mut gfx)?.rgba == before.rgba);
 
     gpu.accelerate(next, &mut gfx)?;
+    assert!(gpu.supports_transparency());
     assert_ne!(gpu.waitable().unwrap(), old_wait);
     assert_frame_preserved(&before, gpu.replay_presented_frame(&mut gfx)?, (256, 96));
     for (width, height) in [(357, 151), (256, 96)] {
@@ -244,11 +249,15 @@ fn replaces_composition_and_reuploads_after_loss() -> Result<()> {
                 assert_eq!(gfx.device_lost(), &[27]);
                 assert!(gfx.textures.get(27).is_none());
             }
-            gfx.begin(Color::rgb(0x336699));
+            assert!(gpu.supports_transparency());
+            gfx.begin(Color::rgba(0x336699cc));
             gfx.textures.insert(27, 1, 1, vec![255; 4]).unwrap();
             gfx.image(27, syntra_gfx::render::Rect::new(0., 0., 40., 40.));
             gpu.resize(280, 160)?;
             gpu.draw(&mut gfx)?;
+            let frame = gpu.replay_presented_frame(&mut gfx)?;
+            assert_eq!(frame.rgba[279 * 4 + 3], 204);
+            assert_eq!(&frame.rgba[..4], &[255; 4]);
         }
         drop(gpu);
         DestroyWindow(hwnd)?;

@@ -53,7 +53,7 @@ impl Composition {
         // SAFETY: The host HWND remains valid for the lifetime of the composition target.
         unsafe {
             let device: IDCompositionDesktopDevice = DCompositionCreateDevice2(None::<&windows::core::IUnknown>)?;
-            let target = device.CreateTargetForHwnd(hwnd, false)?;
+            let target = device.CreateTargetForHwnd(hwnd, true)?;
             let visual = device.CreateVisual()?;
             target.SetRoot(&visual)?;
             Ok(Self { device, _target: target, visual })
@@ -81,11 +81,16 @@ pub struct D3dRenderer {
     size: (u32, u32),
 }
 
+enum WindowTarget {
+    Composite(Composition),
+    Opaque(HWND),
+}
+
 struct Presentation {
     waitable: Owned<HANDLE>,
     swap: IDXGISwapChain2,
     shown: bool,
-    composition: Composition,
+    target: WindowTarget,
 }
 
 fn texture(device: &ID3D11Device, (w, h): (u32, u32)) -> Result<(ID3D11Texture2D, ID3D11ShaderResourceView), WindowsError> {
@@ -281,6 +286,10 @@ impl D3dRenderer {
         self.present.as_ref().map(|p| *p.waitable)
     }
 
+    pub fn supports_transparency(&self) -> bool {
+        self.present.as_ref().is_none_or(|p| matches!(p.target, WindowTarget::Composite(_)))
+    }
+
     pub fn detach(&mut self) {
         self.present = None;
         self.rtv = None;
@@ -353,7 +362,9 @@ impl D3dRenderer {
             if let Some(present) = &mut self.present {
                 present.swap.Present(1, DXGI_PRESENT(0)).ok()?;
                 if !present.shown {
-                    present.composition.show(&present.swap)?;
+                    if let WindowTarget::Composite(composition) = &present.target {
+                        composition.show(&present.swap)?;
+                    }
                     present.shown = true;
                 }
             }
@@ -403,8 +414,8 @@ impl D3dRenderer {
     }
 
     pub fn accelerate<B: TextBackend>(&mut self, device: D3dDevice, gfx: &mut Gfx<B>) -> Result<(), WindowsError> {
-        let composition = self.present.as_ref().ok_or(E_POINTER)?.composition.clone();
-        let mut next = Self::windowed(&device, self.size, self.atlas_size, composition)?;
+        let WindowTarget::Composite(composition) = &self.present.as_ref().ok_or(E_POINTER)?.target else { return Err(E_INVALIDARG.into()) };
+        let mut next = Self::windowed(&device, self.size, self.atlas_size, WindowTarget::Composite(composition.clone()))?;
         self.transfer(&mut next)?;
         if let Err(error) = next.draw(gfx) {
             if let Some(previous) = &mut self.present {
@@ -465,10 +476,16 @@ fn offscreen_target(device: &ID3D11Device, (width, height): (u32, u32)) -> Resul
 
 impl D3dRenderer {
     pub fn new(dev: &D3dDevice, hwnd: HWND, size: (u32, u32), atlas_size: u32) -> Result<Self, WindowsError> {
-        Self::windowed(dev, size, atlas_size, Composition::new(hwnd)?)
+        Composition::new(hwnd).and_then(|composition| Self::windowed(dev, size, atlas_size, WindowTarget::Composite(composition))).or_else(|error| {
+            if device_lost(error.code()) {
+                return Err(error);
+            }
+            eprintln!("Syntra: DirectComposition unavailable, using opaque presentation: {error}");
+            Self::windowed(dev, size, atlas_size, WindowTarget::Opaque(hwnd))
+        })
     }
 
-    fn windowed(dev: &D3dDevice, (w, h): (u32, u32), atlas_size: u32, composition: Composition) -> Result<Self, WindowsError> {
+    fn windowed(dev: &D3dDevice, (w, h): (u32, u32), atlas_size: u32, target: WindowTarget) -> Result<Self, WindowsError> {
         let device = &dev.gpu.device;
         // SAFETY: The HWND outlives the swap chain and the wait handle is transferred to Owned.
         unsafe {
@@ -484,18 +501,29 @@ impl D3dRenderer {
                 BufferCount: 2,
                 Scaling: DXGI_SCALING_STRETCH,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
-                AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+                AlphaMode: match target {
+                    WindowTarget::Composite(_) => DXGI_ALPHA_MODE_PREMULTIPLIED,
+                    WindowTarget::Opaque(_) => DXGI_ALPHA_MODE_IGNORE,
+                },
                 Flags: SWAP_FLAGS.0 as u32,
                 ..Default::default()
             };
-            let swap: IDXGISwapChain2 = factory.CreateSwapChainForComposition(device, &desc, None)?.cast()?;
+            let swap: IDXGISwapChain2 = match target {
+                WindowTarget::Composite(_) => factory.CreateSwapChainForComposition(device, &desc, None)?,
+                WindowTarget::Opaque(hwnd) => {
+                    let swap = factory.CreateSwapChainForHwnd(device, hwnd, &desc, None, None)?;
+                    factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER)?;
+                    swap
+                }
+            }
+            .cast()?;
             swap.SetMaximumFrameLatency(1)?;
             let waitable = Owned::new(swap.GetFrameLatencyWaitableObject());
             if waitable.is_invalid() {
                 return Err(E_POINTER.into());
             }
 
-            let present = Presentation { waitable, swap, shown: false, composition };
+            let present = Presentation { waitable, swap, shown: false, target };
             Self::with_target(dev, (w.max(1), h.max(1)), atlas_size, Some(present), None)
         }
     }

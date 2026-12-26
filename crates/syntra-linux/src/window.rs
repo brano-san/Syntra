@@ -7,7 +7,8 @@ use crate::{
 use syntra_gfx::input::{CursorIcon, Event, MouseButton, Mods, DropPhase, HitArea, Preedit};
 use syntra_gfx::shell::{Application, FrameInfo, Placement, Waker, WindowCx, WindowOptions};
 use syntra_gfx::text::Gfx;
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle, HasDisplayHandle, RawDisplayHandle, DisplayHandle};
+use std::ffi::{c_void, c_ulong, c_uint, c_int, c_char, CString};
 use std::path::Path;
 use std::sync::{
     Arc,
@@ -25,6 +26,41 @@ use winit::platform::x11::WindowAttributesX11;
 use winit::window::{Window, WindowAttributes, WindowId, ImeEnableRequest, ImeRequest, ImeCapabilities, ImeRequestData, Theme, ResizeDirection};
 
 const APP_ID: &str = "syntra";
+
+library_api!(X11, "libX11.so.6", {
+    intern = c"XInternAtom": fn(*mut c_void, *const c_char, c_int) -> c_ulong;
+    owner = c"XGetSelectionOwner": fn(*mut c_void, c_ulong) -> c_ulong;
+    geometry = c"XGetGeometry": fn(*mut c_void, c_ulong, *mut c_ulong, *mut c_int, *mut c_int, *mut c_uint, *mut c_uint, *mut c_uint, *mut c_uint) -> c_int;
+});
+
+fn composited(handle: DisplayHandle<'_>) -> bool {
+    match handle.as_raw() {
+        RawDisplayHandle::Wayland(_) => true,
+        RawDisplayHandle::Xlib(x) => {
+            let (Some(display), Some(api), Ok(name)) = (x.display, X11::load(), CString::new(format!("_NET_WM_CM_S{}", x.screen))) else { return false };
+            // SAFETY: Winit owns the live Xlib connection and the NUL-terminated atom name is valid throughout the calls.
+            unsafe {
+                let selection = (api.intern)(display.as_ptr(), name.as_ptr(), 1);
+                selection != 0 && (api.owner)(display.as_ptr(), selection) != 0
+            }
+        }
+        _ => false,
+    }
+}
+
+fn alpha_visual(window: &dyn Window) -> bool {
+    let (Ok(display), Ok(handle)) = (window.display_handle(), window.window_handle()) else { return false };
+    match (display.as_raw(), handle.as_raw()) {
+        (RawDisplayHandle::Wayland(_), RawWindowHandle::Wayland(_)) => true,
+        (RawDisplayHandle::Xlib(d), RawWindowHandle::Xlib(w)) => {
+            let (Some(display), Some(api)) = (d.display, X11::load()) else { return false };
+            let (mut root, mut x, mut y, mut width, mut height, mut border, mut depth) = (0, 0, 0, 0, 0, 0, 0);
+            // SAFETY: The borrowed window owns both handles and the geometry fields are valid Xlib output slots.
+            unsafe { (api.geometry)(display.as_ptr(), w.window, &mut root, &mut x, &mut y, &mut width, &mut height, &mut border, &mut depth) != 0 && depth == 32 }
+        }
+        _ => false,
+    }
+}
 
 fn window_icon() -> Result<RgbaIcon, LinuxError> {
     let bytes = include_bytes!("../../../assets/icon/hicolor/128x128/apps/syntra.png");
@@ -47,6 +83,8 @@ impl Waker for Proxy {
 
 struct State {
     renderer: Option<Renderer>,
+    alpha: bool,
+    transparent: bool,
     window: Box<dyn Window>,
     gfx: Gfx<LinuxText>,
     clipboard: Clipboard,
@@ -75,8 +113,8 @@ struct State {
     meta: bool,
 }
 impl State {
-    fn new(el: &dyn ActiveEventLoop, opts: &WindowOptions, sender: crossbeam_channel::Sender<Event>) -> Result<Self, LinuxError> {
-        let mut attrs = WindowAttributes::default().with_title(&opts.title).with_visible(opts.visible).with_decorations(false).with_min_surface_size(LogicalSize::new(opts.min_width.max(1.), opts.min_height.max(1.)));
+    fn open(el: &dyn ActiveEventLoop, opts: &WindowOptions, alpha: bool) -> Result<(Box<dyn Window>, Renderer), LinuxError> {
+        let mut attrs = WindowAttributes::default().with_title(&opts.title).with_visible(opts.visible).with_decorations(false).with_transparent(alpha).with_min_surface_size(LogicalSize::new(opts.min_width.max(1.), opts.min_height.max(1.)));
         attrs = attrs.with_window_icon(Some(window_icon()?.into()));
         if el.is_wayland() {
             attrs = attrs.with_platform_attributes(Box::new(WindowAttributesWayland::default().with_name(APP_ID, APP_ID)));
@@ -88,18 +126,37 @@ impl State {
             None => attrs.with_surface_size(LogicalSize::new(opts.width.max(1.), opts.height.max(1.))),
         };
         let window = el.create_window(attrs).map_err(window_error)?;
-        let (parent, _wayland) = match window.window_handle().map_err(window_error)?.as_raw() {
-            RawWindowHandle::Xlib(h) => (format!("x11:{:x}", h.window), false),
-            RawWindowHandle::Xcb(h) => (format!("x11:{:x}", h.window.get()), false),
-            _ => (String::new(), true),
+        if alpha && !alpha_visual(&*window) {
+            return Err(window_error("no ARGB visual"));
+        }
+        let renderer = Renderer::window(&*window, alpha)?;
+        Ok((window, renderer))
+    }
+
+    fn new(el: &dyn ActiveEventLoop, opts: &WindowOptions, sender: crossbeam_channel::Sender<Event>) -> Result<Self, LinuxError> {
+        let mut alpha = el.display_handle().is_ok_and(composited);
+        let (window, renderer) = match Self::open(el, opts, alpha) {
+            Err(error) if alpha => {
+                eprintln!("Syntra: transparent EGL surface unavailable, using opaque presentation: {error}");
+                alpha = false;
+                Self::open(el, opts, false)?
+            }
+            result => result?,
         };
-        let renderer = Some(Renderer::window(&*window)?);
-        let gfx = Gfx::new(LinuxText::new()?, ATLAS);
+        let parent = match window.window_handle().map_err(window_error)?.as_raw() {
+            RawWindowHandle::Xlib(h) => format!("x11:{:x}", h.window),
+            RawWindowHandle::Xcb(h) => format!("x11:{:x}", h.window.get()),
+            _ => String::new(),
+        };
+        let mut gfx = Gfx::new(LinuxText::new()?, ATLAS);
+        gfx.supports_transparency = alpha;
         let focused = window.has_focus();
         let size = window.surface_size();
         let placement = opts.placement.unwrap_or(Placement { x: 0, y: 0, width: size.width, height: size.height, maximized: false });
         Ok(Self {
-            renderer,
+            renderer: Some(renderer),
+            transparent: alpha,
+            alpha,
             window,
             gfx,
             clipboard: Clipboard::default(),
@@ -307,6 +364,11 @@ impl Cx<'_> {
         let size = w.surface_size();
         let info = FrameInfo { width: size.width as f32, height: size.height as f32, scale: w.scale_factor() as f32, now: Instant::now(), maximized: w.is_maximized(), focused: state.focused };
         let outcome = crate::prepare_frame(app, &mut state.gfx, info);
+        let transparent = state.gfx.supports_transparency && state.gfx.dl.clear.0 >> 24 != 255;
+        if transparent != state.transparent {
+            w.set_transparent(transparent);
+            state.transparent = transparent;
+        }
         let renderer = state.renderer.as_mut().ok_or(LinuxError::DeviceLost)?;
         let result = renderer.draw(&mut state.gfx, size.width, size.height).and_then(|_| {
             if state.visible {
@@ -320,7 +382,7 @@ impl Cx<'_> {
             state.recovering = true;
             state.renderer = None;
             state.gfx.device_lost();
-            state.renderer = Some(Renderer::window(w)?);
+            state.renderer = Some(Renderer::window(w, state.alpha)?);
             self.emit(app, Event::DeviceLost);
             return Ok(());
         }
@@ -425,6 +487,9 @@ impl Cx<'_> {
                 self.emit(app, Event::Visible(self.state.visible && self.state.drawable()));
             }
             WindowEvent::Focused(focus) => {
+                if self.state.alpha {
+                    self.state.gfx.supports_transparency = self.el.display_handle().is_ok_and(composited);
+                }
                 self.state.focused = focus;
                 self.state.mods = Mods::NONE;
                 self.state.meta = false;
@@ -598,8 +663,8 @@ impl<A: Application> ApplicationHandler for Runner<A> {
             cx.emit(&mut self.app, Event::Wake);
         }
     }
-    fn window_event(&mut self, el: &dyn ActiveEventLoop, _: WindowId, event: WindowEvent) {
-        if let Some(state) = &mut self.state {
+    fn window_event(&mut self, el: &dyn ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        if let Some(state) = self.state.as_mut().filter(|s| s.window.id() == id) {
             let mut cx = Cx { state, el };
             if let Err(e) = cx.event(&mut self.app, event) {
                 self.error = Some(e);

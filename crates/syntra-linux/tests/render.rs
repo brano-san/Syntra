@@ -26,7 +26,9 @@ impl Application for Layers {
         self.0 += 1;
         assert_eq!((info.width, info.height, info.scale), (16., 12., 1.5));
         assert!(g.dl.instances.is_empty());
-        g.dl.clear = Color::rgb(0x000000);
+        assert!(g.supports_transparency);
+        g.dl.clear = Color::rgba(0x10203080);
+        g.dl.rect(Rect::new(8., 6., 8., 6.), Color::rgba(0xff000080));
         if self.0 == 1 {
             assert!(g.textures.insert(1, 1, 1, vec![255, 0, 0, 255]).is_ok());
             assert!(g.textures.insert(2, 1, 1, vec![0, 255, 0, 128]).is_ok());
@@ -57,7 +59,8 @@ fn surfaceless_order_clipping_alpha_and_top_down_readback() -> Result<(), LinuxE
     assert_eq!(px(3, 3), [0, 0, 255, 255]);
     assert_eq!(px(5, 3), [0, 128, 127, 255]);
     assert_eq!(px(8, 3), [255, 0, 0, 255]);
-    assert_eq!(px(1, 8), [0, 0, 0, 255]);
+    assert_eq!(px(1, 8), [16, 32, 48, 128]);
+    assert_eq!(px(9, 8), [175, 11, 16, 192]);
     Ok(())
 }
 #[test]
