@@ -378,7 +378,7 @@ impl<'d, B: TextBackend> Builder<'_, 'd, '_, B> {
             Scroll::Follow if self.follow_end => Some(count - 1),
             _ => None,
         };
-        let center = anchor.unwrap_or_else(|| (((self.window.start + self.window.end) * 0.5 - origin) / estimate) as usize).min(count - 1);
+        let center = anchor.unwrap_or((((self.window.start + self.window.end) * 0.5 - origin) / estimate) as usize).min(count - 1);
         let radius = ((self.window.end - self.window.start) / estimate).ceil() as usize + 1;
         let start = center.saturating_sub(radius);
         let end = (center + radius + 1).min(count);
