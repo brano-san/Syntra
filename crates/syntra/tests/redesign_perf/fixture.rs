@@ -88,6 +88,7 @@ pub(super) fn workspace(case: Case) -> (Scene, Vec<Update>) {
         for task in ["Address search", "Tile cache", "Prefix index", "Checkout flow", "Windows build", "Release notes", "Queue retries"] {
             let n = snapshot.sessions.len() + 1;
             let meta = SessionMeta {
+                history: Default::default(),
                 id: SessionId(n as u64),
                 project,
                 workspace,

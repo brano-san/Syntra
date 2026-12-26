@@ -285,7 +285,19 @@ impl Workshop {
         shop
     }
 
+    pub fn use_provider_defaults(&self) {
+        use syntra_core::event::ProviderKind;
+        use syntra_core::records::{DefaultModel, ProviderDefaults};
+        let data = self.0.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let store = syntra_store::Store::open(data.join("syntra.db")).unwrap();
+        let mut settings = store.snapshot().unwrap().wait().unwrap().settings;
+        settings.provider_defaults = ProviderKind::ALL.map(|p| (p, ProviderDefaults { model: DefaultModel::Provider, effort: None })).into();
+        store.save_settings(settings).unwrap().wait().unwrap();
+    }
+
     pub fn start(&self, russian: bool, width: u32, height: u32, scale: f32) -> Stage {
+        self.use_provider_defaults();
         let mut s = Stage::open(russian, width, height, scale);
         s.wait("initial tab", |t| has(t, Role::Edit, ""));
         self.add(&mut s, "Orchard");

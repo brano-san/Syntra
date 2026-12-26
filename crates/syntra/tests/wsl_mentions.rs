@@ -5,7 +5,7 @@ mod stage;
 mod wsl;
 
 use syntra_gfx::a11y::Role;
-use syntra_gfx::input::{Key, Mods};
+use syntra_gfx::input::{Key, Mods, MouseButton};
 use stage::*;
 
 #[test]
@@ -13,14 +13,21 @@ use stage::*;
 fn mentions_and_links_belong_to_the_linux_folder() {
     let remote = wsl::Project::new(
         "Orchard",
-        r#"
+        &format!(
+            r#"
 from pathlib import Path
+assert Path.home() == Path.cwd().parent
+logs = Path.home() / ".codex/sessions/2026/01/01"
+logs.mkdir(parents=True)
+(logs / "rollout-2026-01-01T10-00-00-12345678-1000-4000-8000-000000000001.jsonl").write_text({:?})
 Path(".gitignore").write_text("*.tmp\n")
 for file in ("src/Case/one.rs", "src/case/one.rs", "src/Мой файл.rs", "src/skip.tmp", "target/built.rs"):
     Path(file).parent.mkdir(parents=True, exist_ok=True)
     Path(file).touch()
-Path("src/main.rs").write_text("fn linux() {}\n")
+Path("src/main.rs").write_text("fn linux() {{}}\n")
 "#,
+            include_str!("../../syntra-providers/fixtures/codex/history.jsonl")
+        ),
     );
     let shop = Workshop::new();
     let mut s = shop.start(false, 1280, 720, 1.0);
@@ -49,9 +56,20 @@ Path("src/main.rs").write_text("fn linux() {}\n")
     s.wait("the link", |t| has(t, Role::Link, "source") && !has(t, Role::Button, "Stop"));
     s.click(Role::Link, "source");
     s.wait_text("Copy path");
-    s.click(Role::MenuItem, "Preview");
+    s.click(Role::MenuItem, "Open at line 1");
     s.wait_text("fn linux() {}");
     s.shot("wsl-preview");
+    s.key(Key::Escape, Mods::NONE);
+    let point = center(nodes(&s.tree(), Role::TreeItem).into_iter().find(|n| n.name.starts_with("Orchard") && n.name.contains(&remote.distro)).unwrap().bounds);
+    s.press(point, MouseButton::Right);
+    s.release(point, MouseButton::Right);
+    s.click(Role::MenuItem, "Import conversations");
+    s.click(Role::MenuItem, "Codex");
+    s.wait_text("**Hello**");
+    s.click(Role::MenuItem, "Select filtered");
+    s.shot("wsl-import");
+    s.click(Role::MenuItem, "Import selected");
+    s.wait_text("1 imported");
     s.key(Key::Escape, Mods::NONE);
     let processes = remote.processes(false);
     s.close();

@@ -32,7 +32,7 @@ fn preview_drop_paste_remove_and_copy() {
     s.key(Key::Escape, Mods::NONE);
     s.click(Role::Button, "Remove attachment · Мой");
     s.click(Role::Button, "Preview ·");
-    s.wait("zoom", |t| nodes(t, Role::Image).iter().any(|n| n.bounds.w > 400.));
+    s.wait("native-size gallery", |t| has(t, Role::Dialog, "Image viewer") && nodes(t, Role::Image).iter().any(|n| n.bounds.w == 32. && n.bounds.h == 16.));
     s.shot("audit-preview");
     s.key(Key::Escape, Mods::NONE);
     s.click(Role::Button, "Remove attachment");
@@ -51,7 +51,7 @@ fn preview_drop_paste_remove_and_copy() {
     assert!(s.desk.clipboard.as_deref().is_some_and(|s| s.replace('\\', "/").ends_with("/Orchard/src/main.rs")));
     s.click(Role::Link, "source");
     s.wait_text("Copy path");
-    s.click(Role::MenuItem, "Preview");
+    s.click(Role::MenuItem, "Open at line 8765");
     s.wait_text("Line 8765");
     s.shot("audit-line");
     s.key(Key::Escape, Mods::NONE);

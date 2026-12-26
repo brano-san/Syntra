@@ -103,7 +103,7 @@ fn screens_match_the_recorded_pictures() {
     check(&mut s, "new-chat", &mut failures);
     assert!(!s.shell.prefers_hardware());
     s.say(0, "mixed");
-    s.wait("answer", |t| has(t, Role::Button, "Copy") && count(t, Role::Button, "Stop") == 0);
+    s.wait("answer", |t| nodes(t, Role::Button).iter().any(|n| n.name == "Copy") && count(t, Role::Button, "Stop") == 0);
     check(&mut s, "one-chat", &mut failures);
     assert!(s.shell.prefers_hardware());
     s.key(Key::F(1), Mods::NONE);
@@ -118,7 +118,7 @@ fn screens_match_the_recorded_pictures() {
     s.select(1, "Codex");
     s.say(1, "mixed");
     s.say(2, "question");
-    s.wait("answers", |t| count(t, Role::Button, "Copy") >= 2 && count(t, Role::Button, "Stop") == 1 && has(t, Role::Button, "Answer"));
+    s.wait("answers", |t| nodes(t, Role::Button).iter().filter(|n| n.name == "Copy").count() >= 2 && count(t, Role::Button, "Stop") == 1 && has(t, Role::Button, "Answer"));
     check(&mut s, "four-panes", &mut failures);
     s.event(Event::ThemeChanged { dark: false });
     s.settle();

@@ -8,6 +8,7 @@ use syntra_gfx::input::*;
 #[ignore = "renders native settings, tabs, models and split panes with SYNTRA_SHOTS and fake providers"]
 fn review() {
     let shop = Workshop::new();
+    shop.use_provider_defaults();
     let mut s = Stage::open(false, 1280, 720, 1.);
     s.wait("initial tab", |t| has(t, Role::Edit, ""));
     s.event(Event::ThemeChanged { dark: true });

@@ -59,8 +59,8 @@ fn split_move_resize_reopen_without_dimming() {
         let tab = s.in_pane(i, Role::Tab, "").bounds;
         assert_eq!(s.sample(&frame, tab.x + 10., tab.y + 1.), [29, 29, 29, 255]);
         assert_eq!(s.sample(&frame, tab.x + 50., tab.y + 6.), [54, 54, 54, 255]);
-        let focus = s.sample(&frame, tab.x + 50., tab.y + 3.);
-        assert_eq!(focus, [163, 154, 146, 255]);
+        let selected_surface = s.sample(&frame, tab.x + 50., tab.y + 3.);
+        assert_eq!(selected_surface, [54, 54, 54, 255]);
         let greetings = nodes(&s.tree(), Role::Heading).iter().map(|n| s.crop(&frame, n.bounds)).collect::<Vec<_>>();
         assert_eq!(greetings.len(), 4);
         let pixels = greetings[i].as_chunks::<4>().0;

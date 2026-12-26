@@ -265,6 +265,7 @@ fn render(stage: &mut Stage, pages: Vec<Page>, ru: bool, dark: bool, name: &str,
         let session = SessionId::fresh();
         children.push(Node::Pane(Pane { id: PaneId(id), active: Some(TabId(id)), tabs: vec![Tab { id: TabId(id), session: Some(session), pinned: false }] }));
         let meta = SessionMeta {
+            history: Default::default(),
             id: session,
             project: ProjectId(1),
             workspace: WorkspaceId(1),

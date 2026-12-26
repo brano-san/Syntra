@@ -27,7 +27,7 @@ fn model_details_selection_and_draft_return_together() {
     let mut s = shop.start(false, 1280, 720, 1.);
     s.select(0, "Codex");
     s.say(0, "mixed");
-    s.wait("answer", |t| has(t, Role::Button, "Copy") && count(t, Role::Button, "Stop") == 0);
+    s.wait("answer", |t| nodes(t, Role::Button).iter().any(|n| n.name == "Copy") && count(t, Role::Button, "Stop") == 0);
     let effort = s.in_pane(0, Role::Button, "Effort ·");
     s.hit(effort.bounds);
     s.click(Role::MenuItem, "Low");
@@ -47,7 +47,7 @@ fn model_details_selection_and_draft_return_together() {
     assert!(labels.iter().any(|l| l.contains("Low")), "{labels:?}");
     s.shot("view-before");
     let mut s = s.restart(false, 1.);
-    s.wait("the chat returns", |t| has(t, Role::Button, "Copy"));
+    s.wait("the chat returns", |t| nodes(t, Role::Button).iter().any(|n| n.name == "Copy"));
     s.settle();
     s.shot("view-after");
     assert_eq!(selectors(&mut s), labels);

@@ -21,6 +21,7 @@ fn process(pid: u32) -> Option<u32> {
 #[test]
 fn closing_stalled_processes_reaps_both_families() {
     let shop = Workshop::new();
+    shop.use_provider_defaults();
     let mut s = Stage::open(false, 1366, 768, 1.);
     s.wait("first tab", |t| has(t, Role::Edit, ""));
     shop.add(&mut s, "Мой проект с пробелами");

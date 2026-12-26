@@ -36,7 +36,7 @@ fn providers_share_the_picker_and_only_explicitly_enable_fast_and_full_access() 
     s.key(Key::Enter, Mods::NONE);
     s.click(Role::Button, "Permissions · Ask");
     s.click(Role::MenuItem, "Full access");
-    s.click(Role::MenuItem, "Enable for this chat");
+    s.click(Role::Button, "Enable for this chat");
     s.node(Role::Button, "Permissions · Full access");
     s.say(0, "text ready");
     s.answer("ready");

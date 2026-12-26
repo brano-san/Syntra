@@ -50,14 +50,15 @@ fn editor_paste_in_either_direction() {
     open(&mut s);
     assert_eq!(count(&s.tree(), Role::MenuItem, "Copy"), 0);
     s.click(Role::MenuItem, "Copy message");
-    assert_eq!(s.desk.clipboard.take().as_deref(), Some(expected));
+    assert_eq!(s.desk.clipboard.take().as_deref(), Some(markdown));
     s.key(Key::F(10), Mods::SHIFT);
     s.click(Role::MenuItem, "Select all");
     s.ctrl('c');
     let all = s.desk.clipboard.take().unwrap();
     assert!(all.starts_with("text Start here") && all.ends_with(expected), "{all}");
     s.key(Key::Escape, Mods::NONE);
-    s.click(Role::Button, "Copy");
+    let code = nodes(&s.tree(), Role::Button).into_iter().find(|n| n.name == "Copy").unwrap().bounds;
+    s.hit(code);
     s.settle();
     assert_eq!(s.desk.clipboard.take().as_deref(), Some("let n = 10;\n    run(n);\n"));
     s.ctrl('l');

@@ -25,7 +25,7 @@ fn restore_workspace_and_reading_position() {
         s.answer(&text);
     }
     let list = s.in_pane(0, Role::List, "");
-    s.wheel(list.bounds, 5.);
+    s.wheel(list.bounds, 9.5);
     s.wait_text("Jump to latest");
     let anchor = s.node(Role::Text, "text orchard row 5");
     let tabs = nodes(&s.tree(), Role::Tab).iter().map(|n| (n.name.clone(), n.selected)).collect::<Vec<_>>();

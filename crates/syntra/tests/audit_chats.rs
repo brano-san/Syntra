@@ -52,14 +52,14 @@ fn manage_history_and_remove_project() {
     s.key(Key::Enter, Mods::NONE);
     assert!(has(&s.tree(), Role::TreeItem, "Oranges"));
     menu(&mut s, "Oranges", "Delete");
-    s.click(Role::MenuItem, "Confirm deletion");
+    s.click(Role::Button, "Delete chat");
     assert!(!has(&s.tree(), Role::TreeItem, "Oranges"));
     menu(&mut s, "Orchard", "Delete");
-    s.click(Role::MenuItem, "Confirm deletion");
+    s.click(Role::Button, "Confirm deletion");
     s.wait("removed", |t| !has(t, Role::TreeItem, "Orchard"));
     shop.add(&mut s, "Empty");
     menu(&mut s, "Empty", "Delete");
-    s.click(Role::MenuItem, "Confirm deletion");
+    s.click(Role::Button, "Confirm deletion");
     s.wait("empty removed", |t| !has(t, Role::TreeItem, "Empty"));
     assert!(shop.0.join("Empty/src/main.rs").exists());
     let mut s = s.restart(false, 1.);

@@ -221,6 +221,7 @@ fn render(with_question: bool) {
             let provider = if i == 1 { ProviderKind::Claude } else { ProviderKind::Codex };
             let model = if provider == ProviderKind::Claude { "Sonnet" } else { "GPT-5" };
             let meta = SessionMeta {
+                history: Default::default(),
                 id: session,
                 project,
                 workspace: ws,
@@ -230,7 +231,7 @@ fn render(with_question: bool) {
                 external_id: Some(NativeId::unique()),
                 title: title.into(),
                 titled_by_user: true,
-                settings: ProviderSettings { model: Some(model.into()), effort: Some("high".into()), permissions: if i == 1 { PermissionMode::AcceptEdits } else { PermissionMode::Ask }, fast: false },
+                settings: ProviderSettings { awaiting_catalog: false, model: Some(model.into()), effort: Some("high".into()), permissions: if i == 1 { PermissionMode::AcceptEdits } else { PermissionMode::Ask }, fast: false },
                 pinned: i == 0 && j == 0,
                 archived: false,
                 created_ms: 0,
