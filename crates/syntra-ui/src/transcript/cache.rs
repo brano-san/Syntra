@@ -113,6 +113,7 @@ pub(super) struct Cache {
     pub summary: Option<Rc<work::Summary>>,
     text: HashMap<u64, (u64, Rc<Laid>)>,
     pub lines: HashMap<(Leaf, usize), code::Index>,
+    pub tokens: crate::markdown::tokens::Tokens,
     pub pages: BTreeMap<usize, f32>,
     windows: HashMap<usize, (usize, Rc<Rich>)>,
 }
@@ -122,6 +123,7 @@ pub(super) struct Laid {
     pub rich: Rich,
     pub layout: TextLayout,
     pub spans: Vec<Span>,
+    pub formulas: Vec<math::Formula>,
 }
 
 pub(super) fn code_font<B: TextBackend>(ui: &Ui<'_, B>) -> syntra_gfx::text::FontStyle {
@@ -151,6 +153,7 @@ impl Cache {
     pub fn markdown(&mut self, src: &str) -> Rc<Markdown> {
         let md = self.md.get_or_insert_with(|| Rc::new(Markdown::default()));
         if self.length != src.len() {
+            let _span = syntra_gfx::diagnostics::span("markdown");
             if let Some(doc) = Rc::get_mut(md) {
                 doc.append(src)
             } else {
@@ -169,8 +172,9 @@ impl Cache {
         if self.windows.len() >= 32 {
             self.windows.clear()
         }
+        let _span = syntra_gfx::diagnostics::span("markdown.fragment");
         let s = &text[range.clone()];
-        let rich = Rc::new(if s.contains(['*', '_', '[', '`', '~', '<', '&', '\n', ':', '/', '.']) { Markdown::fragment(s, range.start).flatten(text) } else { Rich::plain(s, range.start) });
+        let rich = Rc::new(if s.contains(['$', '*', '_', '[', '`', '~', '<', '&', '\n', ':', '/', '.']) { Markdown::fragment(s, range.start).flatten(text) } else { Rich::plain(s, range.start) });
         self.windows.insert(range.start, (range.end, rich.clone()));
         rich
     }
@@ -181,8 +185,10 @@ impl Cache {
             + self.md.as_ref().map_or(0, |m| m.heap())
             + self.summary.as_ref().map_or(0, |s| s.weight())
             + self.text.capacity() * 32
+            + self.text.values().map(|(_, l)| l.formulas.capacity() * size_of::<math::Formula>() + l.formulas.iter().map(math::Formula::heap).sum::<usize>()).sum::<usize>()
             + self.text.values().map(|(_, l)| l.layout.heap_bytes() + l.rich.heap() + l.spans.capacity() * size_of::<Span>() + size_of::<Laid>() + 16).sum::<usize>()
             + self.lines.values().map(code::Index::weight).sum::<usize>()
+            + self.tokens.weight()
             + self.lines.capacity() * (size_of::<code::Index>() + 48)
             + self.pages.len() * 48
     }
@@ -191,8 +197,8 @@ impl Cache {
         let Format { role, width, color, wrap } = format;
         let key = hash((rich, width.to_bits(), color.0, ui.style(role), ui.line_height(role).to_bits(), ui.palette.dark, ui.russian, wrap));
         let format = hash((width.to_bits(), color.0, ui.style(role), ui.line_height(role).to_bits(), ui.palette.dark, ui.russian, wrap));
-        if self.growing && !self.text.contains_key(&key) {
-            let previous = self.text.iter().find_map(|(&k, (_, l))| (l.format == format && l.rich.origin() == rich.origin()).then_some(k));
+        if self.growing && !self.text.contains_key(&key) && !rich.runs.iter().any(|r| r.style.math.is_some()) {
+            let previous = self.text.iter().find_map(|(&k, (_, l))| (l.format == format && l.formulas.is_empty() && l.rich.origin() == rich.origin()).then_some(k));
             if let Some((_, mut cached)) = previous.and_then(|k| self.text.remove(&k)) {
                 let shared = cached.rich.shared_prefix(rich);
                 if let Some(l) = Rc::get_mut(&mut cached).and_then(|l| l.layout.resume(shared, &rich.text).then_some(l)) {
@@ -203,12 +209,19 @@ impl Cache {
             }
         }
         let (tick, cached) = self.text.entry(key).or_insert_with(|| {
+            let _span = syntra_gfx::diagnostics::span("layout.cache_miss");
             let tab = if role == TextRole::Code { (ui.gfx.measure("0", code_font(ui)) * 256.).round() / 64. } else { code_font(ui).px() * 2.4 };
-            let layout = TextLayout::new(width, ui.line_height(role), tab, wrap);
-            (self.tick, Rc::new(Laid { format, rich: rich.clone(), layout, spans: spans(ui, rich, role, color) }))
+            let (rich, formulas, height) = math::prepare(ui, rich, role, width);
+            let layout = TextLayout::new(width, height, tab, wrap);
+            let mut spans = spans(ui, &rich, role, color);
+            for formula in &formulas {
+                spans[formula.span].object_width = Some(formula.width());
+            }
+            (self.tick, Rc::new(Laid { format, rich, layout, spans, formulas }))
         });
         *tick = self.tick;
         if !cached.layout.is_complete() {
+            let _span = syntra_gfx::diagnostics::span("layout.shaping");
             if let Some(laid) = Rc::get_mut(cached) {
                 let before = laid.layout.processed_bytes();
                 while budget.is_none_or(LayoutBudget::available) {

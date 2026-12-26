@@ -100,6 +100,22 @@ impl<B: TextBackend> Ui<'_, B> {
         }
     }
 
+    pub fn animate(&mut self) {
+        self.wake_in(std::time::Duration::ZERO);
+    }
+
+    pub(crate) fn reading_column(&self, area: Rect) -> Rect {
+        let gutter = if area.w < 240. * self.scale {
+            6.
+        } else if area.w < 460. * self.scale {
+            12.
+        } else {
+            24.
+        } * self.scale;
+        let width = (area.w - 2. * gutter).clamp(1., 760. * self.scale);
+        Rect::new((area.x + (area.w - width) / 2.).round(), area.y, width, area.h)
+    }
+
     pub fn wake_in(&mut self, delay: std::time::Duration) {
         self.next_frame = Some(self.next_frame.map_or(delay, |known| known.min(delay)));
     }

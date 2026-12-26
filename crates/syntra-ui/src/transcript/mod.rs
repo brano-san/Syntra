@@ -1,15 +1,19 @@
 pub mod copy;
+pub mod pictures;
 mod heights;
+mod scroll;
 mod cache;
+mod math;
 mod scene;
 mod code;
 mod frame;
 mod input;
 mod work;
 mod cards;
-mod icons;
+mod messages;
+pub(crate) mod icons;
 
-use crate::effect::{Effect, OpenAction};
+use crate::effect::{Effect, GalleryImage, ImageLocation};
 use crate::markdown::{Markdown, Rich, Kind};
 use crate::model::{Expanded, Leaf, OperationField, Scroll, TextPosition, ViewState};
 use crate::ui::{Ui, TextRole};
@@ -122,6 +126,7 @@ pub struct Response {
     pub clipboard: Option<String>,
     pub pending: Option<u64>,
     pub retry: Option<BlockId>,
+    pub gallery: Option<GalleryImage>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -157,9 +162,6 @@ struct Interactions {
     hover: Option<u64>,
     hint: Option<(u64, Instant)>,
     keyboard: Option<Action>,
-    zoom: Option<scene::Picture>,
-    magnification: f32,
-    image_center: (f32, f32),
     pan: HashMap<Region, (f32, f32)>,
     diffs: HashSet<Region>,
     folded_files: HashSet<(BlockId, Leaf)>,
@@ -180,14 +182,10 @@ pub struct TranscriptView {
     count: usize,
     root: Arc<str>,
     russian: bool,
+    pub(crate) utc_offset_ms: i64,
     idle: Option<frame::Idle>,
     last_output: Option<Instant>,
-    pinned: bool,
-    end_visible: bool,
-    top: f64,
-    max: f64,
-    motion: f64,
-    last_tick: Option<Instant>,
+    scroll: scroll::Controller,
     requests: HashSet<u32>,
     queued: Option<Effect>,
     interact: Interactions,
@@ -204,14 +202,10 @@ impl TranscriptView {
             count: 0,
             root: "".into(),
             russian: false,
+            utc_offset_ms: 0,
             idle: None,
             last_output: None,
-            pinned: false,
-            end_visible: false,
-            top: 0.,
-            max: 0.,
-            motion: 0.,
-            last_tick: None,
+            scroll: scroll::Controller::default(),
             requests: HashSet::new(),
             queued: None,
             interact: Interactions::default(),
@@ -225,13 +219,12 @@ impl TranscriptView {
     pub fn sync(&mut self, applied: Applied, document: &Document) {
         self.idle = None;
         self.last_output = matches!(applied, Applied::Output { .. }).then(Instant::now);
-        if self.end_visible && !matches!(self.state.scroll, Scroll::Follow) && !matches!(applied, Applied::Nothing) {
-            self.jump_to_latest()
-        }
         self.count = document.len();
         match applied {
             Applied::Missing(id) | Applied::Appended(id) | Applied::Changed(id) => {
-                self.heights.invalidate(id.0 as usize, document.metas());
+                if (id.0 as usize) < self.heights.len() {
+                    self.scroll.invalidate(id);
+                }
                 self.requests.remove(&id.0);
                 cache::discard(self.id, id);
                 self.interact.loading.retain(|(b, ..)| *b != id);
@@ -243,7 +236,7 @@ impl TranscriptView {
                 }
             }
             Applied::Grown { block, from } => {
-                self.heights.invalidate(block.0 as usize, document.metas());
+                self.scroll.invalidate(block);
                 cache::grow(self.id, block, from);
             }
             Applied::Output { block, .. } => cache::discard(self.id, block),
@@ -260,7 +253,7 @@ impl TranscriptView {
         self.state.clone()
     }
     pub fn following(&self) -> bool {
-        self.end_visible || matches!(self.state.scroll, Scroll::Follow)
+        self.scroll.end_visible || matches!(self.state.scroll, Scroll::Follow)
     }
     pub fn unread_below(&self) -> usize {
         if self.following() {
@@ -272,36 +265,19 @@ impl TranscriptView {
     pub fn takes_text(&self) -> bool {
         self.interact.questions.editing().is_some()
     }
-    pub fn jump_to_latest(&mut self) {
-        self.motion = 0.;
-        self.idle = None;
-        self.pinned = false;
-        self.end_visible = false;
-        self.state.scroll = Scroll::Follow;
-        self.top = self.max;
-        self.state.read_until = self.count.checked_sub(1).map(|i| BlockId(i as u32));
-    }
-    pub fn reveal(&mut self, block: BlockId) {
-        self.motion = 0.;
-        self.idle = None;
-        self.pinned = false;
-        self.end_visible = false;
-        self.state.scroll = Scroll::Reading { at: first(block), offset: 0. };
-    }
-
     pub fn release_layout(&mut self) {
         self.idle = None;
         cache::release(self.id);
         self.heights = heights::Heights::default();
         self.metrics = [0.; 5];
         self.requests = HashSet::new();
-        self.motion = 0.;
+        self.scroll.clear_layout();
         let questions = std::mem::take(&mut self.interact.questions);
         self.interact = Interactions { questions, ..Interactions::default() };
     }
 
     pub fn heap_bytes(&self) -> usize {
-        self.idle.as_ref().map_or(0, frame::Idle::bytes) + self.heights.bytes() + cache::bytes(self.id) + self.interact.bytes() + self.state.expanded.capacity() * size_of::<Expanded>() + self.requests.capacity() * 8
+        self.idle.as_ref().map_or(0, frame::Idle::bytes) + self.heights.bytes() + self.scroll.bytes() + cache::bytes(self.id) + self.interact.bytes() + self.state.expanded.capacity() * size_of::<Expanded>() + self.requests.capacity() * 8
     }
 
     pub fn accessibility(&self, parent: u64, out: &mut Vec<Node>) {

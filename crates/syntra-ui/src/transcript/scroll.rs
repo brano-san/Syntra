@@ -1,0 +1,436 @@
+use super::*;
+use input::Drag;
+use scene::Bar;
+use syntra_gfx::diagnostics;
+
+#[derive(Default)]
+pub(super) struct Controller {
+    pub top: f64,
+    pub max: f64,
+    pub motion: f64,
+    pub last_tick: Option<Instant>,
+    pub pinned: bool,
+    pub end_visible: bool,
+    dirty: HashSet<u32>,
+    painted_top: f64,
+    area: Rect,
+    scale: f32,
+    pub sequence: u64,
+    revision: u64,
+    direction: f64,
+    pub settling: Option<(Rect, Instant)>,
+    pub local: Option<(BlockId, f64)>,
+}
+
+impl Controller {
+    pub fn invalidate(&mut self, block: BlockId) {
+        self.dirty.insert(block.0);
+    }
+
+    pub fn refresh(&mut self, heights: &mut heights::Heights, doc: &Document, rebuild: bool) {
+        if rebuild {
+            self.dirty = HashSet::new();
+            self.revision = self.revision.wrapping_add(1);
+        } else {
+            for id in self.dirty.drain() {
+                heights.invalidate(id as usize, doc.metas())
+            }
+            if self.dirty.capacity() > 4096 {
+                self.dirty = HashSet::new();
+            }
+        }
+    }
+
+    pub fn clear_layout(&mut self) {
+        self.motion = 0.;
+        self.direction = 0.;
+        self.last_tick = None;
+        self.end_visible = false;
+        self.dirty = HashSet::new();
+        self.settling = None;
+        self.scale = 0.;
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.dirty.capacity() * 8
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Input {
+    source: &'static str,
+    reason: &'static str,
+    delta: f64,
+    units: &'static str,
+}
+
+impl Input {
+    pub fn new(source: &'static str, reason: &'static str, delta: f64) -> Self {
+        Self { source, reason, delta, units: "logical_px" }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct BarDrag {
+    bar: Bar,
+    grab: f32,
+    pointer: f32,
+    pivot: Option<(f64, f64)>,
+}
+
+impl BarDrag {
+    fn travel(self) -> f32 {
+        if self.bar.horizontal {
+            self.bar.area.w - self.bar.thumb.w
+        } else {
+            self.bar.area.h - self.bar.thumb.h
+        }
+    }
+
+    fn fraction(self) -> f64 {
+        let start = if self.bar.horizontal { self.bar.area.x } else { self.bar.area.y };
+        let travel = self.travel();
+        if travel > 0. {
+            ((self.pointer as f64 - start as f64 - self.grab as f64) / travel as f64).clamp(0., 1.)
+        } else {
+            0.
+        }
+    }
+
+    fn target(self, fraction: f64, max: f64) -> f64 {
+        match self.pivot {
+            Some((at, y)) if fraction < at => y * fraction / at,
+            Some((at, y)) if fraction > at => y + (max - y) * (fraction - at) / (1. - at),
+            Some((_, y)) => y,
+            None => fraction * max,
+        }
+    }
+
+    fn thumb(self, area: Rect, mut thumb: Rect) -> Rect {
+        let f = self.fraction() as f32;
+        if self.bar.horizontal {
+            thumb.w = self.bar.thumb.w.min(area.w);
+            thumb.x = area.x + (area.w - thumb.w) * f;
+        } else {
+            thumb.h = self.bar.thumb.h.min(area.h);
+            thumb.y = area.y + (area.h - thumb.h) * f;
+        }
+        thumb
+    }
+}
+
+impl TranscriptView {
+    fn captured_bar(&self) -> Option<BarDrag> {
+        match self.interact.drag {
+            Some(Drag::Bar(drag)) => Some(drag),
+            _ => None,
+        }
+    }
+
+    fn main_bar(&self) -> Bar {
+        let Controller { top, max, area, scale, .. } = self.scroll;
+        let thumb = scene::thumb(area, false, top * scale as f64, max * scale as f64, scale);
+        let thumb = self.captured_bar().filter(|drag| drag.bar.region.is_none()).map_or(thumb, |drag| drag.thumb(area, thumb));
+        Bar { area, thumb, region: None, horizontal: false, max, position: top }
+    }
+
+    fn record(&self, input: Input, old: f64, requested: f64, applied: f64, nested: Option<Bar>) {
+        diagnostics::scroll(self.id, self.session.0, || {
+            let bar = nested.unwrap_or_else(|| self.main_bar());
+            let bounds = |r: Rect| [r.x, r.y, r.w, r.h];
+            let (anchor_block, anchor_byte, anchor_offset) = match self.state.scroll {
+                Scroll::Reading { at, offset } => (Some(at.block.0), at.byte, offset),
+                Scroll::Follow => (None, 0, 0.),
+            };
+            let document = self.heights.top(self.heights.len());
+            let measured = self.heights.measured_height();
+            let viewport = self.scroll.area.h as f64 / self.scroll.scale.max(0.01) as f64;
+            let correction = match input.reason {
+                "wheel.queue" => 0.,
+                _ if input.source == "layout" => applied - old,
+                _ => applied - requested,
+            };
+            let direction = if input.source == "layout" { self.scroll.direction } else { requested - old };
+            diagnostics::Scroll {
+                sequence: self.scroll.sequence,
+                source: input.source,
+                reason: input.reason,
+                delta: input.delta,
+                units: input.units,
+                captured: self.interact.drag.is_some(),
+                grab: self.captured_bar().map_or(0., |drag| drag.grab),
+                track: bounds(bar.area),
+                thumb: bounds(bar.thumb),
+                horizontal: bar.horizontal,
+                nested: bar.region.is_some(),
+                old,
+                requested,
+                applied,
+                viewport,
+                document,
+                estimated: (document - measured).max(0.),
+                measured,
+                anchor_block,
+                anchor_byte,
+                anchor_offset,
+                follow: matches!(self.state.scroll, Scroll::Follow),
+                revision: (self.scroll.revision << 32) | (self.heights.revision & u32::MAX as u64),
+                reversal: (applied - old).abs() > 0.01 && direction * (applied - old) < 0.,
+                reset: applied < 1. && old > viewport && (requested > 1. || input.source == "layout"),
+                large_correction: correction.abs() > viewport.max(1.) * 0.5,
+            }
+        });
+    }
+
+    fn commit(&mut self, anchor: Scroll, requested: f64, input: Input) {
+        let old = self.scroll.top;
+        let applied = requested.clamp(0., self.scroll.max);
+        self.state.scroll = anchor;
+        self.scroll.top = applied;
+        if input.source != "layout" {
+            self.scroll.direction = requested - old;
+            self.scroll.end_visible = false;
+            self.scroll.settling = None;
+            self.scroll.local = match anchor {
+                Scroll::Reading { at, .. } if (at.block.0 as usize) < self.heights.len() => Some((at.block, applied - self.heights.top(at.block.0 as usize))),
+                _ => None,
+            };
+            self.idle = None;
+        }
+        self.record(input, old, requested, applied, None);
+    }
+
+    pub(super) fn layout_position(&mut self, area: Rect, screen: f64, block: BlockId, local: f64) {
+        let mut max = (self.heights.top(self.heights.len()) - screen).max(0.);
+        let wanted = match self.state.scroll {
+            Scroll::Follow => max,
+            Scroll::Reading { .. } => self.heights.top(block.0 as usize) + local,
+        };
+        if self.scroll.pinned {
+            max = max.max(wanted)
+        }
+        let changed = self.scroll.max != max || self.scroll.area != area || self.scroll.scale != self.metrics[1];
+        self.scroll.area = area;
+        self.scroll.scale = self.metrics[1];
+        self.scroll.max = max;
+        self.scroll.local = Some((block, local));
+        if changed || wanted.clamp(0., max) != self.scroll.top {
+            if let Some(Drag::Bar(drag)) = &mut self.interact.drag {
+                if drag.bar.region.is_none() {
+                    drag.bar.area = area;
+                }
+            }
+            let reason = match self.state.scroll {
+                Scroll::Follow => "arrange.follow",
+                _ if self.scroll.pinned => "arrange.pin",
+                _ if self.captured_bar().is_some() => "arrange.drag",
+                _ => "arrange.anchor",
+            };
+            self.commit(self.state.scroll, wanted, Input::new("layout", reason, wanted - self.scroll.top));
+            if let Some(Drag::Bar(drag)) = &mut self.interact.drag {
+                if drag.bar.region.is_none() {
+                    drag.pivot = Some((drag.fraction(), self.scroll.top));
+                }
+            }
+        }
+        self.scroll.painted_top = self.scroll.top;
+        self.scroll.direction = 0.;
+    }
+
+    fn reading(&self, top: f64) -> Scroll {
+        let i = self.heights.at(top);
+        let block = BlockId(i as u32);
+        let scale = self.scroll.scale.max(0.01) as f64;
+        let y = self.scroll.area.y as f64 + (top - self.scroll.painted_top) * scale;
+        let fallback = Scroll::Reading { at: first(block), offset: top - self.heights.top(i) };
+        if top == 0. || y < self.scroll.area.y as f64 || y >= self.scroll.area.bottom() as f64 {
+            return fallback;
+        }
+        let distance = |t: &TextHit| (y - t.rect.bottom() as f64).max(t.rect.y as f64 - y).max(0.);
+        let nested =
+            |t: &TextHit| self.interact.bars.iter().any(|b| !b.horizontal && b.region.is_some_and(|(id, leaf, _)| id == t.block && leaf == t.leaf) && b.area.x < t.clip.right() && b.area.y < t.clip.bottom() && t.clip.x < b.area.right() && t.clip.y < b.area.bottom());
+        let Some(t) = self.interact.texts.iter().filter(|t| t.block == block && t.laid.rich.origin().is_some() && t.laid.layout.is_complete() && !nested(t)).min_by(|a, b| distance(a).total_cmp(&distance(b))) else {
+            return fallback;
+        };
+        let rich = &t.laid.rich;
+        let layout = &t.laid.layout;
+        let local = (y - t.rect.y as f64).clamp(0., t.rect.h as f64) as f32;
+        let (byte, _) = layout.hit(&rich.text, 0., local);
+        let Some(row) = layout.lines().get(layout.row_of(byte)) else { return fallback };
+        let source = rich.source(row.range.start, false);
+        if rich.visible(source) != row.range.start {
+            return fallback;
+        }
+        let mut at = pos(block, t.leaf, source as u64);
+        at.after = at == first(block);
+        let offset = (top - self.heights.top(i)) - (t.local_y + layout.caret(row.range.start, false).y) as f64 / scale;
+        Scroll::Reading { at, offset }
+    }
+
+    pub(super) fn refine_anchor(&mut self) {
+        if self.scroll.pinned || !matches!(self.state.scroll, Scroll::Reading { at, offset } if at == first(at.block) && offset > 0.) {
+            return;
+        }
+        let anchor = self.reading(self.scroll.top);
+        if let Scroll::Reading { at, .. } = anchor {
+            if at != first(at.block) {
+                self.commit(anchor, self.scroll.top, Input::new("layout", "arrange.refine", 0.))
+            }
+        }
+    }
+
+    pub(super) fn seek(&mut self, requested: f64, follow: bool, input: Input) {
+        if self.heights.len() == 0 || !requested.is_finite() {
+            return;
+        }
+        self.scroll.pinned = false;
+        let anchor = if follow && requested >= self.scroll.max {
+            self.scroll.motion = 0.;
+            self.state.read_until = self.count.checked_sub(1).map(|i| BlockId(i as u32));
+            Scroll::Follow
+        } else {
+            self.reading(requested.clamp(0., self.scroll.max))
+        };
+        self.commit(anchor, requested, input);
+    }
+
+    pub fn jump_to_latest(&mut self) {
+        self.scroll.motion = 0.;
+        self.scroll.pinned = false;
+        self.state.read_until = self.count.checked_sub(1).map(|i| BlockId(i as u32));
+        self.commit(Scroll::Follow, self.scroll.max, Input::new("action", "jump_to_latest", self.scroll.max - self.scroll.top))
+    }
+
+    pub fn reveal(&mut self, block: BlockId) {
+        self.scroll.motion = 0.;
+        self.scroll.pinned = false;
+        let target = self.heights.top(block.0 as usize);
+        self.commit(Scroll::Reading { at: first(block), offset: 0. }, target, Input::new("action", "reveal", target - self.scroll.top))
+    }
+
+    pub(super) fn pin_header(&mut self, block: BlockId) {
+        self.scroll.motion = 0.;
+        self.scroll.pinned = true;
+        let anchor = Scroll::Reading { at: first(block), offset: self.scroll.top - self.heights.top(block.0 as usize) };
+        self.commit(anchor, self.scroll.top, Input::new("action", "pin_header", 0.))
+    }
+
+    pub(super) fn begin_bar(&mut self, bar: Bar, x: f32, y: f32) {
+        let (pointer, start, size) = if bar.horizontal { (x, bar.thumb.x, bar.thumb.w) } else { (y, bar.thumb.y, bar.thumb.h) };
+        let inside = (start..start + size).contains(&pointer);
+        let grab = if inside { pointer - start } else { size / 2. };
+        let mut drag = BarDrag { bar, grab, pointer, pivot: None };
+        if drag.travel() <= 0. || bar.max <= 0. {
+            return;
+        }
+        if inside && bar.region.is_none() {
+            drag.pivot = Some((drag.fraction(), self.scroll.top));
+        }
+        self.scroll.settling = None;
+        self.interact.drag = Some(Drag::Bar(drag));
+        if inside {
+            self.record(Input::new("thumb", "grab", 0.), bar.position, bar.position, bar.position, bar.region.map(|_| bar));
+        } else {
+            self.place_bar(drag, Input { source: "track", reason: "center", delta: (pointer - start - grab) as f64, units: "physical_px" })
+        }
+    }
+
+    pub(super) fn drag_bar(&mut self, mut drag: BarDrag, x: f32, y: f32) {
+        let pointer = if drag.bar.horizontal { x } else { y };
+        if pointer == drag.pointer || !pointer.is_finite() {
+            return;
+        }
+        let delta = pointer as f64 - drag.pointer as f64;
+        drag.pointer = pointer;
+        self.interact.drag = Some(Drag::Bar(drag));
+        self.place_bar(drag, Input { source: "thumb", reason: "move", delta, units: "physical_px" });
+    }
+
+    fn place_bar(&mut self, drag: BarDrag, input: Input) {
+        if drag.travel() <= 0. {
+            return;
+        }
+        let fraction = drag.fraction();
+        if drag.bar.region.is_some() {
+            self.pan(drag.bar, fraction * drag.bar.max, input);
+        } else {
+            self.seek(drag.target(fraction, self.scroll.max), fraction == 1., input)
+        }
+    }
+
+    pub(super) fn finish_bar(&mut self, reason: &'static str) {
+        if let Some(drag) = self.captured_bar() {
+            let bar = if drag.bar.region.is_some() { drag.bar } else { self.main_bar() };
+            self.interact.drag = None;
+            if bar.region.is_none() {
+                self.scroll.settling = Some((bar.thumb, Instant::now()));
+            }
+            self.record(Input::new("thumb", reason, 0.), bar.position, bar.position, bar.position, Some(bar))
+        }
+    }
+
+    pub(super) fn render_bar<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>) {
+        if self.scroll.max <= 0. {
+            self.scroll.settling = None;
+            return;
+        }
+        let mut bar = self.main_bar();
+        if let Some((from, since)) = self.scroll.settling.take() {
+            let t = (ui.now.saturating_duration_since(since).as_secs_f32() / 0.12).min(1.);
+            if ui.animate && t < 1. && ((from.y - bar.thumb.y).abs() > 0.5 || (from.h - bar.thumb.h).abs() > 0.5) {
+                bar.thumb.y = from.y + (bar.thumb.y - from.y) * t;
+                bar.thumb.h = from.h + (bar.thumb.h - from.h) * t;
+                self.scroll.settling = Some((from, since));
+                ui.animate()
+            }
+        }
+        let active = self.captured_bar().is_some_and(|d| d.bar.region.is_none()) || ui.hovered(bar.thumb);
+        ui.gfx.dl.round_rect(bar.thumb, if active { ui.palette.secondary } else { ui.palette.track }, ui.px(3.));
+        self.interact.bars.push(bar);
+    }
+
+    fn pan(&mut self, bar: Bar, requested: f64, input: Input) -> bool {
+        let Some(key) = bar.region else { return false };
+        let current = self.interact.pan_position(key);
+        let pos = self.interact.pan.entry(key).or_insert(current);
+        let v = if bar.horizontal { &mut pos.0 } else { &mut pos.1 };
+        let old = *v;
+        let applied = requested.clamp(0., bar.max) as f32;
+        *v = applied;
+        if old != applied && !bar.horizontal && matches!(self.state.scroll, Scroll::Reading { at, .. } if at.block == key.0 && at.leaf == key.1 && at != first(at.block)) {
+            let top = self.scroll.top;
+            let anchor = Scroll::Reading { at: first(key.0), offset: top - self.heights.top(key.0 .0 as usize) };
+            self.commit(anchor, top, Input::new("layout", "nested.detach", 0.));
+        }
+        self.record(input, old as f64, requested, applied as f64, Some(bar));
+        old != applied
+    }
+
+    pub(super) fn wheel(&mut self, x: f32, y: f32, dx: f32, dy: f32, precise: bool) {
+        let source = if precise { "precision_wheel" } else { "wheel" };
+        if let Some(bar) = self.interact.bars.iter().find(|bar| bar.region.is_some() && bar.area.contains(x, y) && (if bar.horizontal { dx != 0. } else { dy != 0. })).copied() {
+            let delta = if bar.horizontal { dx } else { -dy };
+            let input = Input { source, reason: "nested.wheel", delta: delta as f64, units: "notches" };
+            let pos = bar.region.and_then(|key| self.interact.pan.get(&key)).map_or(bar.position, |&(px, py)| if bar.horizontal { px as f64 } else { py as f64 });
+            if self.pan(bar, pos + delta as f64 * 57. * self.metrics[1] as f64, input) {
+                self.scroll.motion = 0.;
+                return;
+            }
+        }
+        if dy == 0. || !dy.is_finite() {
+            return;
+        }
+        let delta = -dy as f64 * 66.;
+        let input = Input { source, reason: if precise { "wheel.direct" } else { "wheel.queue" }, delta: dy as f64, units: "notches" };
+        if delta * self.scroll.motion < 0. {
+            self.scroll.motion = 0.
+        }
+        if precise {
+            let pending = std::mem::take(&mut self.scroll.motion);
+            self.seek(self.scroll.top + pending + delta, dy < 0., input);
+        } else {
+            self.scroll.motion += delta;
+            self.record(input, self.scroll.top, self.scroll.top + self.scroll.motion, self.scroll.top, None)
+        }
+    }
+}

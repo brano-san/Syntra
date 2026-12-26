@@ -184,9 +184,10 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
         };
         let thin = width.min(height) < self.px(24.);
         let caption = !alt.is_empty() && (thin || path.as_deref() != Some(&alt)) && !matches!(alt.as_ref(), "Image" | "image" | "Изображение");
-        let pic = scene::Picture { key, path, alt: if alt.is_empty() { self.say("Image", "Изображение").into() } else { alt.to_string() } };
+        let image = pictures::image(self.block, self.context.root, index, image);
+        let pic = scene::Picture { key, image, alt: if alt.is_empty() { self.say("Image", "Изображение").into() } else { alt.to_string() } };
         let area = Rect::new(x, self.y, width.max(self.px(24.)).min(w), height.max(self.px(24.)));
-        self.item(area, Draw::Picture(pic.clone(), image, width, height), Some(Action::Picture(pic)));
+        self.item(area, Draw::Picture(pic.clone(), width, height), Some(Action::Picture(pic)));
         self.y += area.h + self.px(4.);
         if caption {
             let rect = Rect::new(x, self.y, w, self.ui.line_height(TextRole::Caption));
@@ -247,8 +248,8 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
                 let w = self.ui.measure(s, TextRole::Caption) + 1.;
                 let h = self.px(22.);
                 self.label(Rect::new(self.w - w, self.y, w, h), s, TextRole::Caption, c);
-                if matches!(delivery, Delivery::Unconfirmed) {
-                    let label = self.say("Send again", "Отправить снова");
+                if matches!(delivery, Delivery::Unconfirmed | Delivery::Rejected) {
+                    let label = if *delivery == Delivery::Rejected { self.say("Retry", "Повторить") } else { self.say("Send again", "Отправить снова") };
                     let bw = self.ui.measure(label, TextRole::Caption) + self.px(16.);
                     let left = if bw + w + gap > self.w {
                         self.y += h;
@@ -604,72 +605,5 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
             }
             self.y += height;
         }
-    }
-}
-
-impl TranscriptView {
-    pub(super) fn overlay<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, area: Rect, context: &DocContext) {
-        let Some(pic) = self.interact.zoom.clone() else { return };
-        let p = ui.palette;
-        let it = &mut self.interact;
-        it.hits.clear();
-        it.missing.clear();
-        it.texts.clear();
-        it.bars.clear();
-        it.nodes.clear();
-        let gap = ui.px(8.);
-        let h = ui.px(26.);
-        ui.gfx.dl.rect(area, p.background.alpha(245));
-        let buttons = [(OpenAction::Open, ui.say("Open", "Открыть")), (OpenAction::Reveal, ui.say("Reveal", "Показать в папке")), (OpenAction::Save, ui.say("Save", "Сохранить")), (OpenAction::CopyImage, ui.say("Copy", "Копировать"))];
-        let mut x = area.x + gap;
-        let mut y = area.y + gap;
-        let mut actions = vec![(Action::Close, ui.say("Close", "Закрыть"))];
-        if pic.path.is_some() {
-            actions.extend(buttons.into_iter().map(|(op, name)| (Action::Resource(op), name)))
-        }
-        for (i, (action, label)) in actions.into_iter().enumerate() {
-            let w = ui.measure(label, TextRole::Caption) + 2. * gap;
-            if x + w > area.right() {
-                x = area.x + gap;
-                y += h + gap
-            }
-            let rect = Rect::new(x, y, w, h);
-            ui.gfx.dl.round_rect(rect, p.hover, ui.px(5.));
-            ui.label(rect.inset(gap, 0.), label, TextRole::Caption, p.text);
-            let id = cache::hash((pic.key, i));
-            it.hits.push(Hit { rect, action, id });
-            let mut node = Node::new(id, None, Role::Button, label, rect);
-            node.focusable = true;
-            it.nodes.push(node);
-            x += w + gap;
-        }
-        for (step, glyph) in [(-1, icons::Glyph::ZoomOut), (1, icons::Glyph::ZoomIn)] {
-            if x + h > area.right() {
-                x = area.x + gap;
-                y += h + gap;
-            }
-            let rect = Rect::new(x, y, h, h);
-            let id = cache::hash((pic.key, "zoom", step));
-            let mut node = Node::new(id, None, Role::Button, glyph.label(ui.russian), rect);
-            node.focusable = true;
-            it.nodes.push(node);
-            it.hits.push(Hit { rect, action: Action::Zoom(step), id });
-            glyph.draw(ui, rect, p.text, true);
-            x += h;
-        }
-        y += h + gap;
-        let space = Rect::new(area.x + gap, y, area.w - 2. * gap, (area.bottom() - gap - y).max(1.));
-        let (w, h) = context.images.iter().rev().find(|v| v.key == pic.key).map_or((1., 1.), |v| (v.width.max(1) as f32, v.height.max(1) as f32));
-        let k = (space.w / w).min(space.h / h) * it.magnification.max(1.);
-        let align = |left: f32, size: f32, full: f32, center: f32| left + if size >= full { (size - full) * 0.5 } else { (size * 0.5 - center * full).clamp(size - full, 0.) };
-        let rect = Rect::new(align(space.x, space.w, w * k, it.image_center.0), align(space.y, space.h, h * k, it.image_center.1), w * k, h * k);
-        let first = ui.gfx.dl.instances.len();
-        if !ui.gfx.image(pic.key, rect) {
-            let message = context.images.iter().rev().find(|j| j.key == pic.key).and_then(|j| j.error.as_deref()).map_or_else(|| ui.say("Loading…", "Загрузка…"), |e| unavailable(ui, e));
-            ui.label(space, message, TextRole::Control, p.secondary);
-        }
-        ui.gfx.dl.confine(first, space);
-        it.hits.push(Hit { rect: space, action: Action::Close, id: pic.key });
-        it.nodes.push(Node::new(pic.key, None, Role::Image, pic.alt, rect));
     }
 }

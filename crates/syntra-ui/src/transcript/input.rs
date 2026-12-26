@@ -2,12 +2,12 @@ use super::*;
 use syntra_gfx::input::{Key, MouseButton};
 use unicode_segmentation::UnicodeSegmentation;
 use scene::Bar;
+use scroll::{BarDrag, Input};
 
 #[derive(Clone, Copy)]
 pub(super) enum Drag {
     Text { anchor: TextPosition, x: f32, y: f32 },
-    Image { x: f32, y: f32, rect: Rect },
-    Bar(Bar, f32),
+    Bar(BarDrag),
 }
 
 impl Interactions {
@@ -34,7 +34,7 @@ impl Interactions {
             CursorIcon::Default
         }
     }
-    fn pan_position(&self, key: Region) -> (f32, f32) {
+    pub(super) fn pan_position(&self, key: Region) -> (f32, f32) {
         let mut pan = (0., 0.);
         for b in self.bars.iter().filter(|b| b.region == Some(key)) {
             if b.horizontal {
@@ -82,8 +82,26 @@ impl Interactions {
 }
 
 impl TranscriptView {
+    pub(crate) fn picture_at(&self, x: f32, y: f32) -> bool {
+        self.interact.hit(x, y).is_some_and(|h| matches!(h.action, Action::Picture(_)))
+    }
+
     pub(crate) fn allows_text_menu(&self) -> bool {
-        self.count != 0 && self.interact.zoom.is_none()
+        self.count != 0
+    }
+
+    pub(crate) fn invocation(&self, e: &Event) -> Option<(u64, Rect)> {
+        let hit = match *e {
+            Event::MouseDown { x, y, .. } | Event::MouseUp { x, y, .. } => self.interact.hit(x, y),
+            Event::A11yInvoke(id) => self.interact.hits.iter().find(|h| h.id == id),
+            Event::Key { .. } => self.interact.hits.iter().find(|h| Some(&h.action) == self.interact.keyboard.as_ref()),
+            _ => None,
+        }?;
+        Some((hit.id, hit.rect))
+    }
+
+    pub(crate) fn still_visible(&self, key: u64) -> bool {
+        self.interact.hits.iter().any(|h| h.id == key && h.rect.h > 0. && h.rect.w > 0.)
     }
 
     pub(crate) fn message_at(&self, x: f32, y: f32, doc: &Document) -> Option<BlockId> {
@@ -97,7 +115,7 @@ impl TranscriptView {
         let mut r = Response { handled: true, redraw: true, ..Response::default() };
         let result = match command {
             TextCommand::Copy => self.copy(doc),
-            TextCommand::CopyMessage(block) => self.copy_range(doc, first(block), last(block)),
+            TextCommand::CopyMessage(block) => messages::original(doc, block),
             TextCommand::SelectAll => {
                 if !doc.is_empty() {
                     self.state.selection = Some((first(BlockId(0)), last(BlockId(doc.len() as u32 - 1))));
@@ -109,113 +127,34 @@ impl TranscriptView {
         r
     }
 
-    pub(super) fn scroll_to(&mut self, top: f64, area: Rect, follow: bool) {
-        if self.heights.len() == 0 {
-            return;
-        }
-        self.end_visible = false;
-        self.pinned = false;
-        if follow && top >= self.max {
-            self.jump_to_latest();
-            return;
-        }
-        let top = top.clamp(0., self.max);
-        let i = self.heights.at(top);
-        let block = BlockId(i as u32);
-        let scale = self.metrics[1].max(0.01) as f64;
-        let y = area.y + ((top - self.top) * scale) as f32;
-        let mut at = first(block);
-        let mut offset = top - self.heights.top(i);
-        if let Some(t) = self.interact.texts.iter().find(|t| t.block == block && t.rect.y <= y && t.rect.bottom() > y && t.clip.y <= y && t.clip.bottom() > y) {
-            let rich = &t.laid.rich;
-            let layout = &t.laid.layout;
-            let (byte, _) = layout.hit(&rich.text, 0., y - t.rect.y);
-            let line = layout.row_of(byte);
-            if let Some(row) = layout.lines().get(line) {
-                at = pos(block, t.leaf, rich.source(row.range.start, false) as u64);
-                offset = (y - t.rect.y - layout.caret(row.range.start, false).y) as f64 / scale;
-            }
-        }
-        self.top = top;
-        self.state.scroll = Scroll::Reading { at, offset };
-    }
-
     pub(super) fn tick<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, area: Rect) {
-        let dt = self.last_tick.replace(ui.now).map_or(0.016, |last| ui.now.saturating_duration_since(last).as_secs_f64().clamp(0.001, 0.04));
-        if self.motion != 0. {
-            let dy = if !ui.animate || self.motion.abs() < 0.5 { self.motion } else { self.motion * (1. - (-dt * 22.).exp()) };
-            self.motion -= dy;
-            let target = self.top + dy;
-            self.scroll_to(target, area, dy > 0.);
+        let dt = self.scroll.last_tick.replace(ui.now).map_or(0.016, |last| ui.now.saturating_duration_since(last).as_secs_f64().clamp(0.001, 0.04));
+        if self.scroll.motion != 0. {
+            let dy = if !ui.animate || self.scroll.motion.abs() < 0.5 { self.scroll.motion } else { self.scroll.motion * (1. - (-dt * 22.).exp()) };
+            self.scroll.motion -= dy;
+            let target = self.scroll.top + dy;
+            self.seek(target, dy > 0., Input::new("wheel", "tick.wheel", dy));
             if target <= 0. {
-                self.motion = 0.
+                self.scroll.motion = 0.
             }
-            if self.motion != 0. {
-                ui.wake_in(Duration::from_millis(8))
+            if self.scroll.motion != 0. {
+                ui.animate()
             }
         }
         if let Some(Drag::Text { anchor, x, y }) = self.interact.drag {
             let speed = (y - area.bottom()).max(0.) - (area.y - y).max(0.);
             if speed != 0. {
-                let target = self.top + speed.clamp(-90., 90.) as f64 * dt * 14.;
-                let old = self.top;
-                self.scroll_to(target, area, false);
-                if old != self.top {
+                let target = self.scroll.top + speed.clamp(-90., 90.) as f64 * dt * 14.;
+                let old = self.scroll.top;
+                self.seek(target, false, Input::new("selection", "tick.autoscroll", target - old));
+                if old != self.scroll.top {
                     if let Some((_, end)) = self.interact.spot(x, y, 1) {
                         self.state.selection = Some((anchor, end))
                     }
-                    ui.wake_in(Duration::from_millis(12));
+                    ui.animate();
                 }
             }
         }
-    }
-
-    fn drag_bar(&mut self, area: Rect, bar: Bar, x: f32, y: f32, grab: f32) {
-        let (position, len) = if bar.horizontal { (x - bar.area.x, bar.area.w - bar.thumb.w) } else { (y - bar.area.y, bar.area.h - bar.thumb.h) };
-        let value = ((position - grab) / len.max(1.)).clamp(0., 1.) as f64 * bar.max;
-        if let Some(region) = bar.region {
-            let pos = self.interact.pan_position(region);
-            let pan = self.interact.pan.entry(region).or_insert(pos);
-            if bar.horizontal {
-                pan.0 = value as f32
-            } else {
-                pan.1 = value as f32
-            }
-        } else {
-            self.scroll_to(value, area, true)
-        }
-    }
-
-    fn wheel(&mut self, area: Rect, x: f32, y: f32, dx: f32, dy: f32, precise: bool) {
-        if let Some(bar) = self.interact.bars.iter().find(|bar| bar.region.is_some() && bar.area.contains(x, y) && (if bar.horizontal { dx != 0. } else { dy != 0. })).copied() {
-            if let Some(key) = bar.region {
-                let current = self.interact.pan_position(key);
-                let pos = self.interact.pan.entry(key).or_insert(current);
-                let (v, delta) = if bar.horizontal { (&mut pos.0, dx) } else { (&mut pos.1, -dy) };
-                let new = (*v + delta * 57. * self.metrics[1]).clamp(0., bar.max as f32);
-                if *v != new {
-                    *v = new;
-                    return;
-                }
-            }
-        }
-        if precise {
-            self.motion = 0.;
-            self.scroll_to(self.top - dy as f64 * 66., area, dy < 0.);
-        } else {
-            let delta = -dy as f64 * 66.;
-            if delta * self.motion < 0. {
-                self.motion = 0.
-            }
-            self.motion += delta;
-        }
-    }
-
-    fn pin_header(&mut self, block: BlockId) {
-        self.motion = 0.;
-        self.pinned = true;
-        self.end_visible = false;
-        self.state.scroll = Scroll::Reading { at: first(block), offset: self.top - self.heights.top(block.0 as usize) };
     }
 
     fn activate(&mut self, a: Action, doc: &Document, ctx: &DocContext, out: &mut Vec<Effect>, r: &mut Response) {
@@ -270,23 +209,14 @@ impl TranscriptView {
                     r.clipboard = group.operations.get(index as usize).and_then(|op| op.operation.input.as_deref()).map(str::to_owned);
                 }
             }
+            Action::Timestamp(_) => {}
+            Action::CopyMessage(id) => self.complete(messages::original(doc, id), r, out),
             Action::Copy(from, to) => {
-                let copy = self.copy_range(doc, from, to);
+                let copy = messages::source(doc, from, to).unwrap_or_else(|| self.copy_range(doc, from, to));
                 self.complete(copy, r, out)
             }
             Action::Link(link, cwd) => out.push(Effect::ResolveLink { request: next(), target: ctx.root.target.clone(), base: cwd.unwrap_or_else(|| ctx.root.path.to_string()), link }),
-            Action::Picture(pic) => {
-                self.interact.zoom = Some(pic);
-                self.interact.magnification = 1.;
-                self.interact.image_center = (0.5, 0.5);
-            }
-            Action::Zoom(step) => self.zoom_image(step as f32, (0.5, 0.5)),
-            Action::Close => self.interact.zoom = None,
-            Action::Resource(action) => {
-                if let Some(path) = self.interact.zoom.as_ref().and_then(|pic| pic.path.clone()) {
-                    out.push(Effect::OpenResource { target: ctx.root.target.clone(), path: work::full(&path, &ctx.root.path), line: None, action })
-                }
-            }
+            Action::Picture(pic) => r.gallery = Some(pic.image),
             Action::Retry(id) => r.retry = Some(id),
             Action::Choice(id, q, i) => {
                 if let Some(block) = doc.block(id) {
@@ -306,15 +236,6 @@ impl TranscriptView {
         }
     }
 
-    fn zoom_image(&mut self, steps: f32, focus: (f32, f32)) {
-        let old = self.interact.magnification.max(1.);
-        let new = (old * 1.35_f32.powf(steps)).clamp(1., 12.);
-        let adjust = |center: f32, p: f32| (center + (p - 0.5) * (1. / old - 1. / new)).clamp(0.5 / new, 1. - 0.5 / new);
-        let (x, y) = self.interact.image_center;
-        self.interact.image_center = (adjust(x, focus.0), adjust(y, focus.1));
-        self.interact.magnification = new;
-    }
-
     fn complete(&mut self, result: CopyResult, r: &mut Response, out: &mut Vec<Effect>) {
         match result {
             CopyResult::Ready(text) => r.clipboard = Some(text),
@@ -330,7 +251,11 @@ impl TranscriptView {
 
     pub fn event(&mut self, event: &Event, area: Rect, doc: &mut Document, ctx: &DocContext, out: &mut Vec<Effect>) -> Response {
         self.idle = None;
+        self.scroll.sequence = self.scroll.sequence.wrapping_add(1);
         let mut r = Response::default();
+        if matches!(self.interact.drag, Some(Drag::Bar(_))) && matches!(event, Event::Wheel { .. } | Event::Key { key: Key::PageDown | Key::PageUp | Key::Home | Key::End, .. }) {
+            return Response { handled: true, ..r };
+        }
         if let Event::Key { key, mods, pressed: true, repeat } = *event {
             if !repeat && !mods.ctrl && !mods.shift {
                 let active = self.interact.questions.editing().or(match self.interact.keyboard {
@@ -357,7 +282,10 @@ impl TranscriptView {
             }
             let navigation = matches!(key, Key::Up | Key::Down | Key::Tab | Key::Left | Key::Right);
             if navigation && !mods.ctrl && !mods.alt {
-                let targets = self.interact.hits.iter().filter(|h| matches!(h.action, Action::Choice(..) | Action::Edit(..) | Action::Reply(..)) && h.rect.h > 0.);
+                let answering = self.interact.hits.iter().any(|h| matches!(h.action, Action::Choice(..) | Action::Edit(..) | Action::Reply(..)) && h.rect.h > 0.);
+                let targets = self.interact.hits.iter().filter(|h| {
+                    h.rect.h > 0. && if answering { matches!(h.action, Action::Choice(..) | Action::Edit(..) | Action::Reply(..)) } else { matches!(h.action, Action::Link(..) | Action::CopyMessage(_) | Action::Copy(..) | Action::Retry(_) | Action::CopyPath(_)) }
+                });
                 let count = targets.clone().count();
                 if count > 0 {
                     let current = targets.clone().position(|h| Some(&h.action) == self.interact.keyboard.as_ref());
@@ -394,9 +322,8 @@ impl TranscriptView {
             r.handled = true;
             return r;
         }
-        let zoom = self.interact.zoom.is_some();
         match *event {
-            Event::MouseDown { x, y, button: MouseButton::Right, .. } if area.contains(x, y) && !zoom => {
+            Event::MouseDown { x, y, button: MouseButton::Right, .. } if area.contains(x, y) => {
                 let Some(hit) = self.interact.hit(x, y) else {
                     return r;
                 };
@@ -408,42 +335,30 @@ impl TranscriptView {
                         };
                         Action::Link(path, None)
                     }
-                    Action::Picture(pic) if pic.path.is_some() => Action::Link(pic.path.clone().unwrap_or_default(), None),
+                    Action::Picture(pic) => match &pic.image.source {
+                        ImageSource::Path(path) => Action::Link(path.clone(), None),
+                        _ => return r,
+                    },
                     _ => return r,
                 };
                 self.activate(action, doc, ctx, out, &mut r);
             }
-            Event::Wheel { x, y, dy, .. } if area.contains(x, y) && zoom => {
-                let Some(rect) = self.interact.nodes.iter().find(|n| n.role == Role::Image).map(|n| n.bounds) else {
-                    return r;
-                };
-                let focus = ((x - rect.x) / rect.w.max(1.), (y - rect.y) / rect.h.max(1.));
-                self.zoom_image(dy.clamp(-2., 2.), focus);
-            }
             Event::MouseDown { x, y, button: MouseButton::Left, clicks, mods } if area.contains(x, y) => {
-                self.motion = 0.;
+                self.scroll.motion = 0.;
                 self.interact.hint = None;
                 self.interact.keyboard = None;
                 self.interact.questions.blur();
                 self.interact.drag = None;
                 self.interact.pressed = None;
                 if let Some(bar) = self.interact.bar(x, y) {
-                    let (from, len) = if bar.horizontal { (x - bar.thumb.x, bar.thumb.w) } else { (y - bar.thumb.y, bar.thumb.h) };
-                    let grab = if (0.0..len).contains(&from) { from } else { len / 2. };
-                    self.interact.drag = Some(Drag::Bar(bar, grab));
-                    self.drag_bar(area, bar, x, y, grab);
+                    self.begin_bar(bar, x, y);
                 } else {
                     let action = self.interact.hit(x, y).map(|h| h.action.clone());
-                    if zoom && self.interact.magnification > 1. && matches!(action, Some(Action::Close)) {
-                        if let Some(rect) = self.interact.nodes.iter().find(|n| n.role == Role::Image && n.bounds.contains(x, y)).map(|n| n.bounds) {
-                            self.interact.drag = Some(Drag::Image { x, y, rect });
-                        }
-                    }
                     let selectable = action.is_none() || matches!(action, Some(Action::Link(..) | Action::Expand(..)));
                     if clicks == 1 {
                         self.interact.pressed = action.map(|a| (a, x, y))
                     }
-                    if selectable && !zoom {
+                    if selectable {
                         if let Some((a, b)) = self.interact.spot(x, y, clicks) {
                             let anchor = if mods.shift { self.state.selection.map_or(a, |s| s.0) } else { a };
                             self.state.selection = Some((anchor, b));
@@ -461,13 +376,7 @@ impl TranscriptView {
                     self.interact.pressed = None;
                 }
                 match self.interact.drag {
-                    Some(Drag::Bar(bar, grab)) => self.drag_bar(area, bar, x, y, grab),
-                    Some(Drag::Image { x: from_x, y: from_y, rect }) => {
-                        let limit = 0.5 / self.interact.magnification.max(1.);
-                        let (cx, cy) = self.interact.image_center;
-                        self.interact.image_center = ((cx + (from_x - x) / rect.w.max(1.)).clamp(limit, 1. - limit), (cy + (from_y - y) / rect.h.max(1.)).clamp(limit, 1. - limit));
-                        self.interact.drag = Some(Drag::Image { x, y, rect });
-                    }
+                    Some(Drag::Bar(drag)) => self.drag_bar(drag, x, y),
                     Some(Drag::Text { anchor, .. }) => {
                         self.interact.drag = Some(Drag::Text { anchor, x, y });
                         if let Some((_, end)) = self.interact.spot(x, y, 1) {
@@ -484,6 +393,10 @@ impl TranscriptView {
                 }
             }
             Event::MouseUp { x, y, button: MouseButton::Left, .. } => {
+                if let Some(Drag::Bar(drag)) = self.interact.drag {
+                    self.drag_bar(drag, x, y);
+                    self.finish_bar("release")
+                }
                 if let Some(Drag::Text { anchor, .. }) = self.interact.drag.take() {
                     if let Some((_, end)) = self.interact.spot(x, y, 1) {
                         self.state.selection = Some((anchor, end));
@@ -495,7 +408,14 @@ impl TranscriptView {
                     }
                 }
             }
-            Event::Focus(false) | Event::CaptureLost => {
+            Event::Focus(false) | Event::CaptureLost | Event::Visible(false) | Event::Key { key: Key::Escape, pressed: true, .. } if self.interact.drag.is_some() => {
+                self.finish_bar("capture_lost");
+                self.interact.drag = None;
+                self.interact.pressed = None;
+                self.interact.keyboard = None;
+                self.interact.questions.blur()
+            }
+            Event::Focus(false) | Event::CaptureLost | Event::Visible(false) => {
                 self.interact.drag = None;
                 self.interact.pressed = None;
                 self.interact.keyboard = None;
@@ -507,19 +427,18 @@ impl TranscriptView {
                     return r;
                 }
             }
-            Event::Wheel { x, y, dx, dy, mods, precise } if area.contains(x, y) && !zoom => {
+            Event::Wheel { x, y, dx, dy, mods, precise } if area.contains(x, y) => {
                 let (dx, dy) = if mods.shift && dx == 0. { (-dy, 0.) } else { (dx, dy) };
-                self.wheel(area, x, y, dx, dy, precise)
+                self.wheel(x, y, dx, dy, precise)
             }
-            Event::Key { key: Key::Escape, pressed: true, .. } if zoom => self.interact.zoom = None,
-            Event::Key { key, mods, pressed: true, .. } if !zoom => {
-                self.motion = 0.;
+            Event::Key { key, mods, pressed: true, .. } => {
+                self.scroll.motion = 0.;
                 match key {
-                    Key::Home => self.scroll_to(0., area, false),
-                    Key::End => self.jump_to_latest(),
+                    Key::Home => self.seek(0., false, Input::new("keyboard", "home", -self.scroll.top)),
+                    Key::End => self.seek(self.scroll.max, true, Input::new("keyboard", "end", self.scroll.max - self.scroll.top)),
                     Key::PageUp | Key::PageDown => {
                         let dy = area.h as f64 / self.metrics[1].max(0.1) as f64 * 0.9 * if key == Key::PageUp { -1. } else { 1. };
-                        self.motion = dy;
+                        self.seek(self.scroll.top + dy, dy > 0., Input::new("keyboard", "page", dy));
                     }
                     Key::Char('A' | 'a') if mods.ctrl => return self.text_command(TextCommand::SelectAll, doc, out),
                     Key::Char('C' | 'c') | Key::Insert if mods.ctrl => return self.text_command(TextCommand::Copy, doc, out),
@@ -544,7 +463,7 @@ impl TranscriptView {
                     self.interact.keyboard = self.interact.hits.iter().find(|h| h.id == id).map(|h| h.action.clone());
                 }
                 let delta = (node.bounds.y - area.y) as f64 / self.metrics[1] as f64;
-                self.scroll_to(self.top + delta, area, false);
+                self.seek(self.scroll.top + delta, false, Input::new("accessibility", "reveal", delta));
             }
             _ => return r,
         }

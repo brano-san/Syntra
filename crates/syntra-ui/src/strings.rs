@@ -18,6 +18,9 @@ macro_rules! catalogue {
     }
 }
 catalogue! {
+Recover:"Recover conversation","Восстановить чат";
+RecoverySummary:"Review or type a summary","Проверьте или введите резюме";
+Import:"Import conversations","Импортировать чаты";
 QueueTitle:"Queue","Очередь";
 QueueContinue:"Continue","Продолжить";
 QueueRestart:"Paused · restart","Пауза · перезапуск";
@@ -84,8 +87,8 @@ Unpin:"Unpin","Открепить";
 Rename:"Rename","Переименовать";
 Delete:"Delete","Удалить";
 Cancel:"Cancel","Отмена";
-DeleteChatWarning:"This stops the chat and removes its history, draft and queue.","Чат остановится. История, черновик и очередь исчезнут.";
-DeleteChatCleanup:"Cleanup starts the next time you open Syntra.","При следующем запуске Syntra начнёт очистку данных.";
+DeleteChatWarning:"Syntra will stop this chat and delete its local history, draft and queued messages.","Syntra остановит чат и удалит локальную историю, черновик и очередь сообщений.";
+DeleteChatCleanup:"Provider history and project files will remain. Local cleanup starts on the next launch.","История у провайдера и файлы проекта останутся. Очистка начнётся при следующем запуске.";
 KeepFiles:"Your project files will stay in place.","Файлы проекта останутся на месте.";
 RemoveProject:"Remove project","Убрать проект";
 RemoveWarning:"This removes the project from Syntra.","Проект исчезнет из Syntra.";
@@ -124,14 +127,17 @@ Accept:"Accept edits","Правки";
 Plan:"Plan","План";
 Read:"Read only","Только чтение";
 Default:"Default","По умолчанию";
+ProviderDefault:"Provider default","Выбор провайдера";
+EnableProvider:"Enable a provider","Включить провайдера";
+ModelUnavailable:"Model or effort unavailable","Модель или усилие недоступны";
+ChooseModel:"Choose an available model or effort","Выберите доступную модель или усилие";
 DefaultModel:"Default model","Модель по умолчанию";
 DefaultEffort:"Recommended","Рекомендуемое";
 Full:"Full access","Полный доступ";
-FullWarning:"Commands and file changes will run without approval.","Команды и правки файлов без подтверждения.";
-FullScope:"The agent can access other folders and the network.","Агент получит доступ к другим папкам и сети.";
+FullWarning:"The agent can run commands, change files outside the project and access the network without asking.","Агент сможет без подтверждения выполнять команды, менять файлы вне проекта и обращаться к сети.";
+FullScope:"Host and project restrictions still apply.","Ограничения среды и проекта сохраняются.";
 EnableFull:"Enable for this chat","Включить для этого чата";
 FastUsage:"Fast · Higher usage","Fast · Повышенный расход";
-FastUnsupported:"Fast is unavailable for this model","Fast недоступен для этой модели";
 Pending:"Applies to the next message","Со следующего сообщения";
 Locked:"Fixed after the first message","После отправки изменить нельзя";
 Choose:"Choose a project folder first","Сначала выберите папку проекта";

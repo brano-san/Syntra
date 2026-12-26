@@ -1,4 +1,51 @@
 use super::*;
+
+#[test]
+fn syntax_cache_tracks_language_and_incoming_state_without_splitting_unicode() {
+    use syntax::Tone::*;
+    let mut tokens = tokens::Tokens::default();
+    for (name, code, expected) in [
+        ("rust", r#"#[derive(Debug)] fn имя(n: u32) { println!("🌐\n"); }"#, &[Attribute, Function, Type, Macro, Escape, Punctuation][..]),
+        ("python", "def measure(width: int): # ширина", &[Keyword, Function, Comment]),
+        ("typescript", "const value: string = greet(user.name)", &[Function, Type, Field]),
+        ("javascript", "return execute(false)", &[Function, Value]),
+        ("html", r#"<b class="notice">文本</b>"#, &[Keyword, Attribute, String]),
+        ("css", ".title { width: 10px; }", &[Number, Field]),
+        ("sql", "SELECT id FROM items WHERE visible = true", &[Keyword, Value]),
+        ("bash", "echo $HOME", &[Keyword, Field]),
+        ("powershell", "Get-Item $Path", &[Function, Field]),
+        ("json", r#"{"цвет":"\u0041", "on":true}"#, &[Field, Escape, Value]),
+        ("toml", "enabled = false", &[Field, Value]),
+        ("yaml", "name: 'документ'", &[Field, String]),
+        ("markdown", "# Заголовок", &[Keyword]),
+    ] {
+        let lang = syntax::language(name).unwrap();
+        let mut out = vec![];
+        tokens.line(lang, code, &mut None, &mut out);
+        for tone in expected {
+            assert!(out.iter().any(|e| e.2 == *tone), "{name} {tone:?} {out:?}");
+        }
+        let mut cached = vec![];
+        tokens.line(lang, code, &mut None, &mut cached);
+        assert_eq!(out, cached);
+        for (start, end, _) in out {
+            assert!(code.get(start as usize..end as usize).is_some());
+        }
+    }
+    let lang = syntax::language("rs").unwrap();
+    let mut state = None;
+    let mut out = vec![];
+    tokens.line(lang, "/*", &mut state, &mut out);
+    assert!(state.is_some());
+    out.clear();
+    tokens.line(lang, "process();", &mut state, &mut out);
+    assert_eq!(out[0].2, Comment);
+    out.clear();
+    tokens.line(lang, "process();", &mut None, &mut out);
+    assert_eq!(out[0].2, Function);
+    assert!(syntax::language("unknown-language").is_none());
+}
+
 use crate::transcript::copy::markdown_text;
 fn visible(doc: &Markdown, s: &str) -> String {
     let mut out = String::new();

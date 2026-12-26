@@ -73,6 +73,12 @@ impl TexturePool {
         self.trim(0);
     }
 
+    pub fn release(&mut self, key: u64) {
+        if !self.pinned.contains(&key) {
+            self.remove(key);
+        }
+    }
+
     fn remove(&mut self, key: u64) {
         if let Some(e) = self.entries.remove(&key) {
             self.used -= e.bytes;

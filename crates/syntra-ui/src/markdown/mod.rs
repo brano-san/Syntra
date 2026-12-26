@@ -1,4 +1,5 @@
 pub(crate) mod syntax;
+pub(crate) mod tokens;
 
 use pulldown_cmark::{BrokenLink, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use std::ops::Range;
@@ -11,6 +12,7 @@ pub(crate) struct Style {
     pub emphasis: bool,
     pub strike: bool,
     pub code: bool,
+    pub math: Option<bool>,
     pub link: Option<Arc<str>>,
 }
 
@@ -58,7 +60,7 @@ impl Rich {
         }
         let at = self.text.len();
         self.text.push_str(text);
-        if let Some(last) = self.runs.last_mut().filter(|r| r.source.end == source.start && r.source.len() == r.shown.len() && source.len() == text.len() && &r.style == style) {
+        if let Some(last) = self.runs.last_mut().filter(|r| style.math.is_none() && r.source.end == source.start && r.source.len() == r.shown.len() && source.len() == text.len() && &r.style == style) {
             last.source.end = source.end;
             last.shown.end = self.text.len();
         } else {
@@ -143,6 +145,7 @@ pub(crate) enum Kind {
     #[default]
     Prose,
     Heading(u8),
+    Formula,
     Cell {
         row: usize,
         column: usize,
@@ -162,6 +165,7 @@ pub(crate) struct Part {
     pub kind: Kind,
     pub quote: u8,
     pub depth: u8,
+    pub task: Option<bool>,
     pub rich: Rich,
 }
 
@@ -170,10 +174,8 @@ impl Part {
         if self.depth == 0 {
             return None;
         }
-        let (prefix, len) = if self.rich.text.starts_with("- [x] ") {
-            ("✓", 5)
-        } else if self.rich.text.starts_with("- [ ] ") {
-            ("□", 5)
+        let (prefix, len) = if let Some(done) = self.task {
+            (if done { "[x]" } else { "[ ]" }, 5)
         } else if self.rich.text.starts_with("- ") {
             ("•", 1)
         } else if let Some((number, _)) = self.rich.text.split_once(". ").filter(|(s, _)| s.parse::<u64>().is_ok()) {
@@ -183,7 +185,7 @@ impl Part {
         };
         let mut rich = Rich::default();
         let marker = self.rich.source(0, false)..self.rich.source(len, true);
-        rich.push(prefix, marker, &Style { tone: Some(if prefix == "✓" { syntax::Tone::Added } else { syntax::Tone::Comment }), ..Style::default() });
+        rich.push(prefix, marker, &Style { tone: Some(syntax::Tone::Comment), ..Style::default() });
         let symbol = rich;
         let mut rich = Rich::default();
         let len = len + 1;
@@ -253,6 +255,7 @@ pub(crate) struct Markdown {
 
 impl Markdown {
     pub fn parse(src: &str) -> Self {
+        let _parse = syntra_gfx::diagnostics::span("markdown");
         let mut doc = Self::default();
         doc.append(src);
         doc
@@ -339,7 +342,7 @@ impl Markdown {
             }
         }
         let mut start = self.tail;
-        let options = Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_GFM;
+        let options = Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_GFM | Options::ENABLE_MATH;
         if self.definitions.values().any(|(at, _)| *at >= start) || (!self.unresolved.is_empty() && src[start..].contains("]:")) {
             self.committed = 0;
             self.tail = 0;
@@ -485,6 +488,7 @@ impl Builder {
                 self.marker = Some((text, range.start..end));
             }
             TaskListMarker(done) => {
+                self.part.task = Some(done);
                 let start = self.marker.take().map_or(range.start, |(_, r)| r.start);
                 self.marker = Some((if done { "- [x] " } else { "- [ ] " }.into(), start..(range.end + 1).min(src.len())));
             }
@@ -548,6 +552,21 @@ impl Builder {
                         self.part.rich.push(&t, range.clone(), &Style::default());
                     }
                     content.end = range.end;
+                }
+            }
+            InlineMath(_) | DisplayMath(_) => {
+                self.marker();
+                let display = matches!(event, DisplayMath(_));
+                let source = &src[range.clone()];
+                let isolated = display && matches!(self.part.kind, Kind::Prose) && self.part.depth == 0 && self.lists.is_empty();
+                if isolated {
+                    self.finish(parts);
+                    self.part.kind = Kind::Formula;
+                }
+                let math = (isolated || !display && !matches!(self.part.kind, Kind::Cell { .. })).then_some(display);
+                self.part.rich.push(source, range, &Style { math, ..self.style.clone() });
+                if isolated {
+                    self.finish(parts);
                 }
             }
             Text(t) | Html(t) | InlineHtml(t) => {

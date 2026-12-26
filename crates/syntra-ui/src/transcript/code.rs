@@ -9,6 +9,12 @@ use unicode_segmentation::UnicodeSegmentation;
 pub(super) fn tone(p: Palette, tone: Option<Tone>, default: Color) -> Color {
     match tone {
         Some(Tone::Keyword) => p.blue,
+        Some(Tone::Type) => Color::rgb(if p.dark { 0x85d7ce } else { 0x006864 }),
+        Some(Tone::Function) => Color::rgb(if p.dark { 0xd6b4ff } else { 0x6a359b }),
+        Some(Tone::Attribute | Tone::Macro) => Color::rgb(if p.dark { 0xffb67d } else { 0x894307 }),
+        Some(Tone::Field) => Color::rgb(if p.dark { 0xadd7f7 } else { 0x125380 }),
+        Some(Tone::Value | Tone::Escape) => Color::rgb(if p.dark { 0xf6abc7 } else { 0x943159 }),
+        Some(Tone::Punctuation) => Color::rgb(if p.dark { 0xbcbcc4 } else { 0x555561 }),
         Some(Tone::String) => {
             if p.dark {
                 p.green
@@ -219,6 +225,30 @@ impl Index {
 
         Some(range)
     }
+    fn row_at(&mut self, text: &str, count: usize, byte: usize, budget: &LayoutBudget) -> Option<usize> {
+        if self.offsets.len() >= count || self.offsets.last().is_some_and(|&end| byte <= end as usize) {
+            return self.offsets.partition_point(|&start| start as usize <= byte).checked_sub(1);
+        }
+        if self.back.last().is_some_and(|&start| byte >= start as usize) {
+            return count.checked_sub(self.back.partition_point(|&end| end as usize > byte));
+        }
+        let mut rows = self.offsets.len().saturating_sub(1)..count.saturating_sub(self.back.len().saturating_sub(1));
+        let mut estimate = (byte as u64 * count as u64 / text.len() as u64) as usize;
+        while !rows.is_empty() {
+            let row = estimate.clamp(rows.start, rows.end - 1);
+            let range = self.line(text, count, row, budget)?;
+            if byte < range.start {
+                rows.end = row;
+            } else if byte >= range.end {
+                rows.start = row + 1;
+            } else {
+                return Some(row);
+            }
+            estimate = rows.start + rows.len() / 2;
+        }
+        None
+    }
+
     fn numbers(&mut self, text: &str, at: usize) -> DiffLines {
         const PAGE: usize = 128;
         if self.diff_lines.is_empty() {
@@ -362,7 +392,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
         for line in text.split_inclusive('\n') {
             tokens.clear();
             if let Some(s) = source {
-                syntax::highlight(s, line, &mut state, &mut tokens);
+                self.cache.tokens.line(s, line, &mut state, &mut tokens);
             }
             if tokens.is_empty() {
                 rich.push(line, offset..offset + line.len(), &Style::default());
@@ -418,6 +448,14 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
         let fold = fold && diff && count > 10;
         let open = self.interact.diffs.contains(&region);
         let visible_count = if fold && !open { 8 } else { count };
+        let anchor = match self.state.scroll {
+            Scroll::Reading { at, offset } if at.block == self.block.id && at.leaf == leaf && max_height.is_none() && (!fold || open) && (base..base + text.len()).contains(&(at.byte as usize)) => {
+                let row = index.row_at(text, count, at.byte as usize - base, self.context.budget);
+                self.stats.pending |= row.is_none();
+                row.map(|row| (row, offset))
+            }
+            _ => None,
+        };
         let full_h = visible_count as f32 * line_h + pad * 2.;
         let height = full_h.min(max_height.unwrap_or(f32::MAX));
         let max_y = full_h - height;
@@ -450,6 +488,13 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
                 a = ((self.window.start + viewport - top) / line_h) as usize;
                 b = (((self.window.end - viewport - top) / line_h).ceil() as usize).min(count);
             }
+        }
+        if let Some((row, offset)) = anchor {
+            let viewport = (self.window.end - self.window.start) / 3.;
+            let relative = row as f32 * line_h + (offset as f32 * self.ui.scale).clamp(-viewport, viewport);
+            let margin = if lines.is_some() { line_h } else { viewport * 0.5 };
+            a = (((relative - margin) / line_h) as usize).min(row);
+            b = (((relative + viewport + margin) / line_h).ceil() as usize).max(row + 1);
         }
         let syntax = syntax::language(language.split_whitespace().next().unwrap_or_default());
         let source = file.and_then(|path| path.rsplit_once('.')).and_then(|(_, ext)| syntax::language(ext));
@@ -491,7 +536,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
             let before = numbers;
             let number = if diff { numbers.advance(raw) } else { None };
             if let Some(s) = source.filter(|_| number.is_some() && column == 0 && line.starts_with(['+', '-', ' '])) {
-                syntax::highlight(s, &line[1..], &mut state, &mut tokens);
+                self.cache.tokens.line(s, &line[1..], &mut state, &mut tokens);
                 for (start, end, _) in &mut tokens {
                     *start += 1;
                     *end += 1;
@@ -506,7 +551,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
                 if diff {
                     state = None;
                 }
-                syntax::highlight(s, line, &mut state, &mut tokens)
+                self.cache.tokens.line(s, line, &mut state, &mut tokens)
             }
             if idx.states.len() > 1024 {
                 idx.states.clear()

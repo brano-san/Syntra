@@ -15,12 +15,13 @@ pub struct Span {
     pub underline: bool,
     pub strike: bool,
     pub background: Option<Color>,
+    pub object_width: Option<f32>,
     pub link: Option<u32>,
 }
 
 impl Span {
     pub fn new(range: Range<usize>, style: FontStyle, color: Color) -> Self {
-        Self { range, style, color, underline: false, strike: false, background: None, link: None }
+        Self { range, style, color, underline: false, strike: false, background: None, object_width: None, link: None }
     }
 }
 #[derive(Clone, Debug)]
@@ -233,6 +234,10 @@ impl TextLayout {
                 j += g.len();
             }
             let slice = &s[i..j];
+            if let Some(width) = self.span(spans, span).object_width {
+                self.add(gfx, text, spans, Unit { end: j, width, tab: false, allowed: true });
+                continue;
+            }
             let shaped = gfx.shape(slice, self.span(spans, span).style);
             for c in text::cells(slice, shaped) {
                 let end = i + c.end;
@@ -309,7 +314,10 @@ impl TextLayout {
     fn emit_run<B: TextBackend>(&mut self, gfx: &mut Gfx<B>, text: &str, spans: &[Span], range: Range<usize>, span: usize, rtl: bool) {
         let part = &text[range.clone()];
         let first = self.steps.len();
-        let width = if part == "\t" {
+        let width = if let Some(w) = self.span(spans, span).object_width {
+            self.steps.push(Step { end: range.end as u32, bytes: range.len() as u32, dx: w });
+            w
+        } else if part == "\t" {
             let w = self.tab(self.x);
             self.steps.push(Step { end: range.end as u32, bytes: 1, dx: w });
             w
@@ -505,7 +513,7 @@ impl TextLayout {
                 let metrics = gfx.metrics(span.style);
                 let baseline = top + (self.line_height + metrics.ascent - metrics.descent) * 0.5;
                 let part = &text[r.range.clone()];
-                if part != "\t" {
+                if span.object_width.is_none() && part != "\t" {
                     gfx.text(left, baseline, part, span.style, span.color, f32::INFINITY);
                 }
                 let thickness = (span.style.px() / 16.).max(1.);

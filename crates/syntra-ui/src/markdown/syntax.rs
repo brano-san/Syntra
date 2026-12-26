@@ -5,6 +5,14 @@ pub(crate) enum Tone {
     String,
     Comment,
     Number,
+    Type,
+    Function,
+    Macro,
+    Attribute,
+    Value,
+    Field,
+    Escape,
+    Punctuation,
     Added,
     Removed,
 }
@@ -267,7 +275,8 @@ pub(crate) static SYNTAXES: &[Syntax] = &[
     syn("TOML", &["toml", "lock"], HASH, &[], DQ_SQ, LITERALS),
     syn("YAML", &["yml", "yaml"], HASH, &[], DQ_SQ, LITERALS),
     Syntax { markup: true, ..syn("XML", &["xml", "html", "htm", "xhtml", "shtml", "svg", "xaml", "csproj", "vcxproj", "props", "targets", "plist", "resx", "config", "manifest", "nuspec", "xsd", "xsl"], &[], &[("<!--", "-->")], DQ_SQ, &[]) },
-    syn("CSS", &["css", "scss", "less"], &[], C_BLOCK, DQ_SQ, CSS),
+    Syntax { ident_extra: b"@-", ..syn("CSS", &["css", "scss", "less"], &[], C_BLOCK, DQ_SQ, CSS) },
+    syn("Markdown", &["md", "markdown", "mdx"], &[], &[("<!--", "-->")], b"`", &[]),
     Syntax { diff: true, ..syn("Diff", &["diff", "patch"], &[], &[], &[], &[]) },
 ];
 fn ident(c: u8, extra: &[u8]) -> bool {
@@ -328,6 +337,67 @@ fn string_end(b: &[u8], i: usize, q: u8) -> usize {
     b.len()
 }
 
+fn quoted(line: &str, mut start: usize, end: usize, tone: Tone, out: &mut Vec<(u32, u32, Tone)>) {
+    while let Some(offset) = line[start..end].find('\\') {
+        let a = start + offset;
+        push(out, start, a, tone);
+        let rest = &line[a + 1..end];
+        let count = match rest.as_bytes().first() {
+            Some(b'u') if rest.as_bytes().get(1..5).is_some_and(|s| s.iter().all(u8::is_ascii_hexdigit)) => 5,
+            Some(b'x') if rest.as_bytes().get(1..3).is_some_and(|s| s.iter().all(u8::is_ascii_hexdigit)) => 3,
+            _ => rest.chars().next().map_or(0, char::len_utf8),
+        };
+        start = a + 1 + count;
+        push(out, a, start, Tone::Escape);
+    }
+    push(out, start, end, tone);
+}
+
+fn identifier(s: &Syntax, word: &str, before: &str, after: &str, tag: bool) -> Tone {
+    let next = after.trim_start();
+    let prefix = before.trim_end();
+    if s.markup {
+        return if tag { Tone::Attribute } else { Tone::Plain };
+    }
+    if s.name == "Markdown" {
+        return if prefix.ends_with('[') {
+            Tone::Field
+        } else if before.trim_start().starts_with('#') {
+            Tone::Keyword
+        } else {
+            Tone::Plain
+        };
+    }
+    if prefix.ends_with('@') || prefix.ends_with("#[") || prefix.ends_with("#![") {
+        return Tone::Attribute;
+    }
+    if s.name == "Rust" && next.starts_with('!') && !next.starts_with("!=") {
+        return Tone::Macro;
+    }
+    if (next.starts_with(':') && !next.starts_with("::")) || s.name == "TOML" && next.starts_with('=') || prefix.ends_with('.') && !next.starts_with('(') {
+        return Tone::Field;
+    }
+    if matches!(word, "true" | "false" | "null" | "True" | "False" | "None" | "undefined" | "nil" | "NULL" | "NaN" | "Infinity" | "self" | "this") {
+        return Tone::Value;
+    }
+    if matches!(word, "i8" | "i16" | "i32" | "i64" | "i128" | "u8" | "u16" | "u32" | "u64" | "u128" | "f32" | "f64" | "usize" | "isize" | "str" | "int" | "float" | "bool" | "char" | "string" | "boolean" | "number" | "void" | "any" | "unknown") {
+        return Tone::Type;
+    }
+    if is_keyword(s, word) {
+        return Tone::Keyword;
+    }
+    if next.starts_with('(') || prefix.ends_with("fn") && before.ends_with(' ') || matches!(s.name, "Shell" | "PowerShell") && (prefix.is_empty() || prefix.ends_with('|')) && !word.starts_with('$') {
+        return Tone::Function;
+    }
+    if word.starts_with('$') {
+        return Tone::Field;
+    }
+    if word.as_bytes()[0].is_ascii_uppercase() {
+        return if word.len() > 1 && !word.bytes().any(|b| b.is_ascii_lowercase()) { Tone::Value } else { Tone::Type };
+    }
+    Tone::Plain
+}
+
 pub(crate) fn highlight(s: &Syntax, line: &str, state: &mut Option<u8>, out: &mut Vec<(u32, u32, Tone)>) {
     let b = line.as_bytes();
     if s.diff {
@@ -372,7 +442,7 @@ pub(crate) fn highlight(s: &Syntax, line: &str, state: &mut Option<u8>, out: &mu
             while j < b.len() && (ident(b[j], b"-:.")) {
                 j += 1;
             }
-            push(out, i, start, Tone::Plain);
+            push(out, i, start, Tone::Punctuation);
             push(out, start, j, Tone::Keyword);
             tag = true;
             i = j;
@@ -384,7 +454,8 @@ pub(crate) fn highlight(s: &Syntax, line: &str, state: &mut Option<u8>, out: &mu
         if s.quotes.contains(&c) && (!s.markup || tag) {
             let end = if c == b'\'' && s.char_quote { char_end(b, i) } else { string_end(b, i, c) };
             if end > i {
-                push(out, i, end, Tone::String);
+                let key = line[end..].trim_start().starts_with([':', '=']) && matches!(s.name, "JSON" | "YAML" | "TOML" | "JavaScript");
+                quoted(line, i, end, if key { Tone::Field } else { Tone::String }, out);
                 i = end;
                 continue;
             }
@@ -405,12 +476,23 @@ pub(crate) fn highlight(s: &Syntax, line: &str, state: &mut Option<u8>, out: &mu
                 j += 1;
             }
             let word = &line[i..j];
-            push(out, i, j, if !s.markup && is_keyword(s, word) { Tone::Keyword } else { Tone::Plain });
+            push(out, i, j, identifier(s, word, &line[..i], &line[j..], tag));
             i = j;
             continue;
         }
         let n = line[i..].chars().next().map_or(1, char::len_utf8);
-        push(out, i, i + n, Tone::Plain);
+        push(
+            out,
+            i,
+            i + n,
+            if s.name == "Markdown" && matches!(c, b'#' | b'>' | b'*' | b'_') {
+                Tone::Keyword
+            } else if c.is_ascii_punctuation() {
+                Tone::Punctuation
+            } else {
+                Tone::Plain
+            },
+        );
         i += n;
     }
 }

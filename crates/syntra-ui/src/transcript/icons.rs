@@ -1,8 +1,10 @@
 use super::*;
 
 #[derive(Clone, Copy)]
-pub(super) enum Glyph {
+pub(crate) enum Glyph {
     Copy,
+    CopyMessage,
+    SendAgain,
     CopyPath,
     CopyDiff,
     Open,
@@ -20,6 +22,8 @@ impl Glyph {
     pub fn label(self, russian: bool) -> &'static str {
         let (en, ru) = match self {
             Self::Copy => ("Copy", "Копировать"),
+            Self::CopyMessage => ("Copy message", "Копировать сообщение"),
+            Self::SendAgain => ("Send again", "Отправить снова"),
             Self::CopyPath => ("Copy path", "Копировать путь"),
             Self::CopyDiff => ("Copy diff", "Копировать изменения"),
             Self::Open => ("Open file", "Открыть файл"),
@@ -65,7 +69,11 @@ impl Glyph {
                 dl.polyline(&[(2., 8.), (13., 8.), (14.5, 9.5), (14.5, 11.), (13., 12.5), (7., 12.5)].map(point), stroke, color);
                 dl.chevron(point((7.5, 12.5)), 5. * k, 180., stroke, color);
             }
-            Self::Copy | Self::CopyDiff => {
+            Self::SendAgain => {
+                dl.polyline(&[(3., 6.), (5., 3.5), (9., 3.), (12., 4.5), (14., 8.), (12.5, 12.), (9., 14.), (5., 13.), (3., 11.)].map(point), stroke, color);
+                dl.polyline(&[(3., 2.), (3., 6.5), (7.5, 6.5)].map(point), stroke, color);
+            }
+            Self::CopyMessage | Self::Copy | Self::CopyDiff => {
                 dl.outline(rect(5., 5., 9., 10.), color, 2. * k, stroke);
                 dl.polyline(&[(3., 11.), (2., 11.), (2., 2.), (10., 2.), (10., 3.)].map(point), stroke, color);
                 if matches!(self, Self::CopyDiff) {

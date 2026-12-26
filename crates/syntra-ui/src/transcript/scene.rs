@@ -12,26 +12,26 @@ pub(super) enum Action {
     Page(BlockId, Leaf, u64),
     Link(String, Option<String>),
     Picture(Picture),
-    Zoom(i8),
-    Close,
-    Resource(OpenAction),
     Reply(BlockId, ApprovalId, usize),
     Choice(BlockId, usize, usize),
     Edit(BlockId, usize),
     CopyPath(String),
     RawInput(BlockId, u32),
     Copy(TextPosition, TextPosition),
+    CopyMessage(BlockId),
+    Timestamp(BlockId),
     Retry(BlockId),
 }
 
 #[derive(Clone, PartialEq)]
 pub(super) struct Picture {
     pub key: u64,
-    pub path: Option<String>,
+    pub image: GalleryImage,
     pub alt: String,
 }
 
 pub(super) struct TextHit {
+    pub local_y: f32,
     pub rect: Rect,
     pub clip: Rect,
     pub block: BlockId,
@@ -61,13 +61,15 @@ pub(super) enum Draw {
     Control(Rc<Laid>),
     Target(String, Option<String>, Option<bool>),
     Label(String, TextRole, Color),
+    Time(i64),
     Description(String),
     Fill(Color, f32),
     Border(Color, f32),
     Toggle(bool, Color),
+    Task(bool),
     Button(String, Color),
     Glyph(icons::Glyph, Color),
-    Picture(Picture, ImageSource, f32, f32),
+    Picture(Picture, f32, f32),
 }
 
 pub(super) struct Item {
@@ -176,6 +178,7 @@ impl<'d, B: TextBackend> Builder<'_, 'd, '_, B> {
             Body::Work(group) => self.work(group),
             body => self.card(body),
         }
+        self.message_actions();
         self.scene.height = self.y + self.px(gap(&self.block.body, self.before_work));
     }
 
@@ -205,16 +208,20 @@ impl<'d, B: TextBackend> Builder<'_, 'd, '_, B> {
                     i = end;
                     continue;
                 }
+                Kind::Formula => self.display_math(part, x),
                 Kind::Rule => {
                     self.y += self.px(3.);
                     self.item(self.rect(1.), Draw::Fill(p.border, 0.), None);
                     self.y += self.px(4.)
                 }
                 Kind::Image(url) => {
-                    let image = if url.starts_with("https://") || url.starts_with("http://") { ImageSource::Remote(url.to_string()) } else { ImageSource::Path(url.to_string()) };
+                    let image = pictures::markdown_source(url);
                     self.picture(image, &part.rich.text, x, self.w - x, i);
                 }
-                Kind::Code { language, content } if part.rich.text.is_empty() => self.fence(&text[content.clone()], content.start, language, None),
+                Kind::Code { language, content } if part.rich.text.is_empty() => {
+                    let _span = syntra_gfx::diagnostics::span("code.fence");
+                    self.fence(&text[content.clone()], content.start, language, None)
+                }
                 _ => {
                     let role = match part.kind {
                         Kind::Heading(n) => TextRole::Heading(n),
@@ -223,12 +230,24 @@ impl<'d, B: TextBackend> Builder<'_, 'd, '_, B> {
                     };
                     let color = if part.quote > 0 { p.secondary } else { p.text };
                     if let Some((marker, body)) = part.marker_display() {
-                        let indent = self.px(21.).max(self.ui.measure(&marker.text, role) + self.px(7.));
-                        self.text(&marker, role, p.secondary, x, indent, Leaf::Text);
-                        let marker_end = self.y;
-                        self.y = start;
-                        self.text(&body, role, color, x + indent, (self.w - x - indent).max(1.), Leaf::Text);
-                        self.y = self.y.max(marker_end);
+                        if let Some(done) = part.task {
+                            let size = (self.ui.style(role).px() * 0.9).round().min(self.ui.line_height(role));
+                            let indent = size + self.px(8.);
+                            let width = (self.w - x - indent).max(1.);
+                            let laid = self.cache.layout(self.ui, &body, Format { role, width, color, wrap: true }, None, self.stats);
+                            let line = laid.layout.caret(0, false).h;
+                            let height = laid.layout.height().max(line);
+                            self.item(Rect::new(x, self.y + ((line - size) * 0.5).round(), size, size), Draw::Task(done), None);
+                            self.item(Rect::new(x + indent, self.y, width, height), Draw::Text(Leaf::Text, laid), None);
+                            self.y += height;
+                        } else {
+                            let indent = self.px(21.).max(self.ui.measure(&marker.text, role) + self.px(7.));
+                            self.text(&marker, role, p.secondary, x, indent, Leaf::Text);
+                            let marker_end = self.y;
+                            self.y = start;
+                            self.text(&body, role, color, x + indent, (self.w - x - indent).max(1.), Leaf::Text);
+                            self.y = self.y.max(marker_end);
+                        }
                     } else {
                         self.text(&part.rich, role, color, x, self.w - x, Leaf::Text);
                     }
@@ -238,6 +257,34 @@ impl<'d, B: TextBackend> Builder<'_, 'd, '_, B> {
                 self.item(Rect::new(x - self.px(10.), start, self.px(2.), self.y - start), Draw::Fill(p.track, 1.), None)
             }
             i += 1;
+        }
+    }
+
+    fn display_math(&mut self, part: &Part, x: f32) {
+        let role = TextRole::Prose;
+        let color = self.ui.palette.text;
+        let button = self.px(28.);
+        let width = (self.w - x - 2. * button).max(1.);
+        let laid = self.cache.layout(self.ui, &part.rich, Format { role, width, color, wrap: true }, None, self.stats);
+        let Some(formula) = laid.formulas.first() else {
+            self.text(&part.rich, role, color, x, self.w - x, Leaf::Text);
+            return;
+        };
+        let start = part.rich.origin().unwrap_or_default();
+        let region = (self.block.id, Leaf::Text, start);
+        let total = formula.width();
+        let max = (total - width).max(0.);
+        let scroll = self.interact.pan.get(&region).map_or(0., |p| p.0.min(max));
+        let height = laid.layout.height().max(button);
+        let view = Rect::new(x + button, self.y, width, height);
+        let rect = Rect::new(view.x + (width - total).max(0.) * 0.5 - scroll, view.y, total, height);
+        self.scene.items.push(Item { rect, draw: Draw::Text(Leaf::Text, laid), clip: Some(view), action: None });
+        let at = |b| pos(self.block.id, Leaf::Text, b as u64);
+        self.icon(Rect::new(self.w - button, self.y + (height - button) * 0.5, button, button), icons::Glyph::Copy, Action::Copy(at(start), at(part.rich.source(part.rich.text.len(), true))));
+        self.y += height;
+        if max > 0. {
+            self.y += self.px(7.);
+            self.bar(Rect::new(view.x, view.y, width, self.y - view.y), Some(region), true, scroll as f64, max as f64);
         }
     }
 
@@ -387,8 +434,11 @@ impl<'d, B: TextBackend> Builder<'_, 'd, '_, B> {
 
 pub(super) fn thumb(area: Rect, horizontal: bool, pos: f64, max: f64, scale: f32) -> Rect {
     let len = if horizontal { area.w } else { area.h };
-    let size = (len * len / (len + max as f32)).round().max(20. * scale).min(len * 0.8);
-    let offset = ((len - size) as f64 * pos / max).round() as f32;
+    if len <= 0. || max <= 0. {
+        return Rect::default();
+    }
+    let size = (len * len / (len + max as f32)).round().max(20. * scale).min(len);
+    let offset = ((len - size) as f64 * pos / max).clamp(0., (len - size) as f64) as f32;
     if horizontal {
         Rect::new(area.x + offset, area.bottom() - 4. * scale, size, 4. * scale)
     } else {

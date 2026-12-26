@@ -145,14 +145,14 @@ fn fenwick() {
     let start = Instant::now();
     let mut h = heights::Heights::build(&metas, 500., 1.);
     eprintln!("100k height rebuild {:?}, {} bytes", start.elapsed(), h.bytes());
-    assert_eq!(h.bytes(), 1200000);
+    assert_eq!(h.bytes(), 1300000);
     h.set(1, 1111.25);
     for i in [0, 1, 2, 65535, 99999] {
         assert_eq!(h.at(h.top(i)), i)
     }
     let mut small = heights::Heights::build(&metas[..3], 500., 1.);
     small.extend(&metas[..15]);
-    assert_eq!(small.top(15), 34. * 15.);
+    assert_eq!(small.top(15), 68. * 15.);
 }
 
 #[test]
@@ -371,10 +371,10 @@ fn expand_stays_and_output_has_absolute_offsets() {
     t.frame();
     assert_eq!(t.out.len(), 1);
     assert!(matches!(t.out.last(),Some(Effect::LoadLeaf{leaf:l,from:0,limit:65536,..}) if *l==leaf));
-    let before = t.view.max;
+    let before = t.view.scroll.max;
     t.frame();
     t.frame();
-    assert_eq!(before, t.view.max);
+    assert_eq!(before, t.view.scroll.max);
 }
 
 #[test]
@@ -385,7 +385,7 @@ fn visible_end_restores_follow_after_resize() {
     t.event(key(Key::Home));
     t.frame();
     assert!(!t.view.following());
-    assert_eq!(t.view.top, 0.);
+    assert_eq!(t.view.scroll.top, 0.);
     let b = prose(100, "new");
     let applied = t.doc.apply(syntra_core::transcript::Patch::Put { meta: BlockMeta::of(&b), block: b });
     t.view.sync(applied, &t.doc);
@@ -393,8 +393,8 @@ fn visible_end_restores_follow_after_resize() {
     assert_eq!(t.view.unread_below(), 1);
     t.event(key(Key::PageDown));
     t.frame();
-    assert!((t.view.top - 360.).abs() < 1.0);
-    t.area.h = 5000.;
+    assert!((t.view.scroll.top - 360.).abs() < 1.0);
+    t.area.h = 8500.;
     t.frame();
     assert!(t.view.following());
     t.event(key(Key::End));
@@ -412,7 +412,7 @@ fn giant_middle_and_home() {
                 break;
             }
         }
-        assert_eq!(t.view.top, 0.);
+        assert_eq!(t.view.scroll.top, 0.);
         assert!(!t.view.interact.texts.is_empty());
         t.click(t.area.w - 5., t.area.h / 2., 1);
         for _ in 0..80 {
@@ -421,7 +421,7 @@ fn giant_middle_and_home() {
             }
         }
         let hits = &t.view.interact.texts;
-        assert!(!hits.is_empty(), "no hits at {} / {}", t.view.top, t.view.max);
+        assert!(!hits.is_empty(), "no hits at {} / {}", t.view.scroll.top, t.view.scroll.max);
         assert!(hits.iter().any(|hit| hit.laid.rich.source(0, false) > src.len() / 3));
     }
 }
@@ -472,31 +472,17 @@ fn language_tables_and_continuation() {
 }
 
 #[test]
-fn image_overlay_actions_and_loading() {
+fn opening_gallery_preserves_original_image_source() {
     let mut t = Test::new(vec![block(0, Body::Image { key: NativeId::from("a"), image: ImageSource::Path("/work/a.png".into()), alt: "Plot".into() })]);
     t.frame();
     t.frame();
     assert_eq!(t.out.len(), 1);
     assert!(matches!(t.out.first(), Some(Effect::DecodeImage { .. })));
     let id = t.action(|a| matches!(a, Action::Picture(..)));
-    t.event(Event::A11yInvoke(id));
-    t.frame();
-    let zoom = t.action(|a| matches!(a, Action::Zoom(1)));
-    t.event(Event::A11yInvoke(zoom));
-    t.frame();
-    assert!(t.view.interact.magnification > 1.);
-    t.event(Event::MouseDown { x: 300., y: 180., button: MouseButton::Left, clicks: 1, mods: Mods::NONE });
-    t.event(Event::MouseMove { x: 300., y: 151., mods: Mods::NONE });
-    t.event(Event::MouseUp { x: 300., y: 151., button: MouseButton::Left, mods: Mods::NONE });
-    assert!(t.view.interact.image_center.1 > 0.5);
-    t.event(Event::Wheel { x: 300., y: 180., dx: 0., dy: -2., precise: true, mods: Mods::NONE });
-    assert_eq!(t.view.interact.magnification, 1.);
-    t.frame();
-    let save = t.action(|a| matches!(a, Action::Resource(OpenAction::Save)));
-    t.event(Event::A11yInvoke(save));
-    assert!(matches!(t.out.last(),Some(Effect::OpenResource{path,action:OpenAction::Save,..}) if path=="/work/a.png"));
-    t.event(key(Key::Escape));
-    assert!(t.view.interact.zoom.is_none());
+    let image = t.event(Event::A11yInvoke(id)).gallery.unwrap();
+    assert_eq!(image.source, ImageSource::Path("/work/a.png".into()));
+    assert_eq!(image.location, ImageLocation { block: BlockId(0), index: 0 });
+    assert!(matches!(image.decode(1, u32::MAX), Effect::DecodeImage { max_side: u32::MAX, .. }));
 }
 
 #[test]
@@ -609,7 +595,7 @@ fn million_word_scroll_cost() {
     let mut times = Vec::new();
     for i in 0..1050 {
         let start = Instant::now();
-        t.view.scroll_to(t.view.top - 55., t.area, false);
+        t.view.seek(t.view.scroll.top - 55., false, scroll::Input::new("wheel", "benchmark", -55.));
         std::hint::black_box(t.frame());
         if i >= 50 {
             times.push(start.elapsed())
@@ -635,9 +621,12 @@ impl Test {
         self.view.interact.nodes.iter().any(|n| n.name.contains(s))
     }
     fn render_at(&mut self, scale: f32, dark: bool, ms: i64, motion: bool, images: &[ImageInfo]) -> (FrameStats, Option<Duration>) {
+        self.render_time(scale, dark, ms, motion, images, Instant::now())
+    }
+    fn render_time(&mut self, scale: f32, dark: bool, ms: i64, motion: bool, images: &[ImageInfo], now: Instant) -> (FrameStats, Option<Duration>) {
         let palette = if dark { DARK } else { LIGHT };
         self.gfx.begin(palette.background);
-        let mut ui = Ui { gfx: &mut self.gfx, palette, scale, text_scale: 1., now: Instant::now(), now_ms: ms, pointer: None, russian: self.ru, animate: motion, next_frame: None };
+        let mut ui = Ui { gfx: &mut self.gfx, palette, scale, text_scale: 1., now, now_ms: ms, pointer: None, russian: self.ru, animate: motion, next_frame: None };
         let ctx = DocContext { root: &self.root, status: &self.status, budget: &self.budget, find: &self.find, images, leaves: &[] };
         let stats = self.view.frame(&mut ui, self.area, &mut self.doc, &ctx, &mut self.out);
         (stats, ui.next_frame)
@@ -658,7 +647,7 @@ fn expand_collapse_at_end_keeps_header_and_hides_jump() {
     t.click(operation.x + 4., operation.y + 8., 1);
     t.frame();
     assert!(t.view.following());
-    t.area.h = 160.;
+    t.area.h = 220.;
     t.view.reveal(BlockId(0));
     t.frame();
     assert!(!t.view.following());
@@ -1045,11 +1034,11 @@ fn extreme_aspect_ratio_previews_have_reachable_targets() {
 }
 
 #[test]
-fn rejected_messages_do_not_offer_an_unsupported_retry() {
+fn rejected_messages_offer_explicit_retry() {
     let mut t = Test::new(vec![block(0, Body::User { key: "m".into(), text: "Save".into(), attachments: vec![], steering: false, delivery: Delivery::Rejected })]);
     t.frame();
     assert!(t.contains("Not sent"));
-    assert!(!t.view.interact.hits.iter().any(|h| matches!(h.action, Action::Retry(_))));
+    assert!(t.view.interact.hits.iter().any(|h| matches!(h.action, Action::Retry(_))));
 }
 
 #[test]
@@ -1071,9 +1060,11 @@ fn approval_scrollbar_aligns_with_inset_and_accounts_for_tabs() {
     let mut t = interactive(req);
     t.area.w = 440.;
     t.frame();
+    let area = t.area;
+    let inset = t.ui().reading_column(area).x + 10.;
     let bar = t.view.interact.bars.iter().find(|b| b.horizontal).unwrap();
-    assert_eq!(bar.area.x, 30.);
-    assert_eq!(bar.thumb.x, 30.);
+    assert_eq!(bar.area.x, inset);
+    assert_eq!(bar.thumb.x, inset);
     assert!(bar.max > 0.);
 }
 
@@ -1121,7 +1112,7 @@ fn transcript_text_contrast_meets_aa() {
         for fg in [p.text, p.secondary, p.amber, p.red, p.green, p.blue] {
             check(fg, p.background);
         }
-        for tone in [Tone::Comment, Tone::Number, Tone::Keyword, Tone::String] {
+        for tone in [Tone::Comment, Tone::Number, Tone::Keyword, Tone::String, Tone::Macro, Tone::Attribute, Tone::Value, Tone::Field, Tone::Type, Tone::Function, Tone::Escape, Tone::Punctuation] {
             check(code::tone(p, Some(tone), p.text), p.code)
         }
         let plus = over(p.added, p.code);
@@ -1140,7 +1131,7 @@ fn transcript_text_contrast_meets_aa() {
 #[test]
 fn keyboard_skips_offscreen_controls_and_duplicate_targets() {
     let mut t = Test::new(vec![prose(0, "```rust\nlet n = 1;\n```"), block(1, Body::Work(group(1))), prose(2, "[a link long enough to wrap across several lines in this narrow pane](docs/notes.md)")]);
-    t.area = Rect::new(0., 0., 210., 156.);
+    t.area = Rect::new(0., 0., 210., 186.);
     t.frame();
     let nodes = &t.view.interact.nodes;
     assert_eq!(nodes.iter().filter(|n| n.role == Role::Link && n.focusable).count(), 1);
@@ -1258,3 +1249,409 @@ fn background_commands_are_separate_from_foreground_work() {
     Arc::make_mut(&mut g.operations[2]).result.status = OperationStatus::Failed;
     assert_eq!(work::summary(&mut t.ui(), &g, 1600.), "Запущена 1 фоновая команда, отклонено 1");
 }
+
+fn replay_scroll(t: &mut Test, dy: f32, precise: bool) {
+    t.event(Event::Wheel { x: 30., y: 120., dx: 0., dy, precise, mods: Mods::NONE });
+}
+
+fn transcript_bar(t: &Test) -> scene::Bar {
+    t.view.interact.bars.iter().copied().find(|b| b.region.is_none()).unwrap()
+}
+
+#[test]
+fn replay_wheel_over_blank_code_line_does_not_reset_to_the_start() {
+    let source = format!("# Results\n\nRead [file](src/main.rs)\n\n~~~rust\n{}\n{}~~~", "let x = 0;\n".repeat(75), "let y = 1;\n".repeat(75));
+    let mut t = Test::new(vec![prose(0, &source)]);
+    t.frame();
+    t.event(key(Key::Home));
+    t.frame();
+    for _ in 0..250 {
+        let before = t.view.scroll.top;
+        replay_scroll(&mut t, -0.25, true);
+        let requested = t.view.scroll.top;
+        let anchor = t.view.state.scroll;
+        t.frame();
+        assert!((requested - t.view.scroll.top).abs() < 0.001, "wheel -0.25 before {before} requested {requested} anchor {anchor:?} applied {}", t.view.scroll.top);
+        if t.view.scroll.top == t.view.scroll.max {
+            break;
+        }
+    }
+    assert!(t.view.following());
+}
+
+#[test]
+fn replay_drag_during_stream_does_not_lose_the_grab_point() {
+    let mut t = Test::new((0..100).map(|i| prose(i, "item")).collect());
+    t.frame();
+    let b = transcript_bar(&t);
+    let x = b.thumb.x + 1.;
+    let grab = 6.;
+    assert!(t.event(Event::MouseDown { x, y: b.thumb.y + grab, clicks: 1, button: MouseButton::Left, mods: Mods::NONE }).capture);
+    let y = b.area.y + (b.area.h - b.thumb.h) * 0.5 + grab;
+    t.event(Event::MouseMove { x, y, mods: Mods::NONE });
+    t.frame();
+    let before = transcript_bar(&t);
+    let append = prose(100, &"Streaming output\n".repeat(1024));
+    let applied = t.doc.apply(syntra_core::transcript::Patch::Put { meta: BlockMeta::of(&append), block: append });
+    t.view.sync(applied, &t.doc);
+    t.frame();
+    let after = transcript_bar(&t);
+    assert!((after.thumb.y + grab - y).abs() < 0.01, "drag target {y} grab {grab} old thumb {} max {} new thumb {} max {}", before.thumb.y, before.max, after.thumb.y, after.max);
+    t.event(Event::MouseMove { x, y: y - 1., mods: Mods::NONE });
+    t.frame();
+    let moved = transcript_bar(&t);
+    assert!((0. ..=100.).contains(&(after.position - moved.position)), "before {} after {}", after.position, moved.position);
+    t.event(Event::MouseMove { x, y, mods: Mods::NONE });
+    t.event(Event::MouseUp { x, y, button: MouseButton::Left, mods: Mods::NONE });
+    let since = t.view.scroll.settling.unwrap().1;
+    t.render_time(1., true, 0, true, &[], since + Duration::from_millis(40));
+    let settling = transcript_bar(&t);
+    assert!((settling.position - after.position).abs() < 0.01);
+    assert!(settling.thumb.y < after.thumb.y);
+    let y = settling.thumb.y + grab;
+    assert!(t.event(Event::MouseDown { x, y, clicks: 1, button: MouseButton::Left, mods: Mods::NONE }).capture);
+    t.event(Event::MouseMove { x, y: y - 1., mods: Mods::NONE });
+    t.frame();
+    assert!((0. ..=100.).contains(&(settling.position - t.view.scroll.top)), "regrab before {} after {}", settling.position, t.view.scroll.top);
+}
+
+#[test]
+fn replay_drag_during_resize_and_dpi_change() {
+    let mut t = Test::new((0..100).map(|i| prose(i, "item")).collect());
+    t.frame();
+    let bar = transcript_bar(&t);
+    let x = bar.thumb.x + 1.;
+    let grab = 7.5;
+    let y = bar.area.y + grab + 0.5 * (bar.area.h - bar.thumb.h);
+    assert!(t.event(Event::MouseDown { x, y: bar.thumb.y + grab, clicks: 1, button: MouseButton::Left, mods: Mods::NONE }).capture);
+    t.event(Event::MouseMove { x, y, mods: Mods::NONE });
+    t.frame();
+    let anchor = t.view.state().scroll;
+    for (scale, offset, height) in [(1., 40., 720.), (1.25, 30., 960.), (1.75, 12., 830.), (1., 56., 650.)] {
+        t.area = Rect::new(0., offset, 720. * scale, height);
+        t.render_at(scale, true, 0, true, &[]);
+        let after = transcript_bar(&t);
+        assert_eq!(t.view.state().scroll, anchor);
+        assert!((after.thumb.y + grab - y).abs() < 0.01, "scale {scale} cursor {y} thumb {}", after.thumb.y + grab);
+    }
+    let top = t.view.scroll.top;
+    t.event(Event::MouseMove { x, y: y - 1., mods: Mods::NONE });
+    t.frame();
+    assert!((0. ..=100.).contains(&(top - t.view.scroll.top)));
+}
+
+#[test]
+fn replay_precise_batches_share_the_last_painted_origin() {
+    let source = format!("# Read\n\n{}\n\n<literal>\n\n{}", "word ".repeat(600), "tail ".repeat(400));
+    let mut t = Test::new(vec![prose(0, &source)]);
+    t.frame();
+    t.event(press(Key::Home));
+    t.frame();
+    for _ in 0..15 {
+        let start = t.view.scroll.top;
+        for _ in 0..20 {
+            replay_scroll(&mut t, -0.0375, true);
+        }
+        t.frame();
+        assert!((t.view.scroll.top - start - 49.5).abs() < 0.001, "before {start} after {}", t.view.scroll.top);
+        assert_eq!(t.view.scroll.motion, 0.);
+    }
+    let old = t.view.scroll.top;
+    t.event(Event::Wheel { x: 10., y: 80., dx: 4., dy: 0., precise: true, mods: Mods::NONE });
+    t.frame();
+    assert_eq!(t.view.scroll.top, old);
+}
+
+#[test]
+fn replay_mixed_wheel_events_keep_same_direction_remainder() {
+    let mut t = Test::new(vec![prose(0, &"word ".repeat(1200))]);
+    t.frame();
+    t.event(press(Key::Home));
+    t.frame();
+    for direction in [-1., 1.] {
+        let start = t.view.scroll.top;
+        replay_scroll(&mut t, direction * 0.25, true);
+        replay_scroll(&mut t, direction, false);
+        replay_scroll(&mut t, direction * 0.25, true);
+        t.frame();
+        assert_eq!(t.view.scroll.top, start - direction as f64 * 99.);
+        assert_eq!(t.view.scroll.motion, 0.);
+    }
+    replay_scroll(&mut t, -1., false);
+    replay_scroll(&mut t, 0.25, true);
+    t.frame();
+    assert_eq!(t.view.scroll.top, 0.);
+}
+
+#[test]
+fn replay_nested_output_wheel_moves_only_the_listing() {
+    let mut g = group(1);
+    let r = Arc::make_mut(&mut g.operations[0]);
+    r.operation.input = None;
+    r.output.text = "running tests and checks\n".repeat(90);
+    let mut t = Test::new(vec![block(0, Body::Work(g)), prose(1, &"word ".repeat(1200))]);
+    t.area.h = 560.;
+    t.view.state.expanded = [None, Some(0)].map(|operation| Expanded { block: BlockId(0), operation }).to_vec();
+    t.view.reveal(BlockId(0));
+    t.frame();
+    let nested = |t: &Test| *t.view.interact.bars.iter().find(|b| !b.horizontal && b.region.is_some()).unwrap();
+    let listing = nested(&t);
+    let offset = listing.area.y - t.area.y + 52.;
+    t.event(Event::Wheel { x: t.area.x + 1., y: t.area.y + 1., dx: 0., dy: -offset / 66., precise: true, mods: Mods::NONE });
+    t.frame();
+    let top = t.view.scroll.top;
+    assert!((top - offset as f64).abs() < 0.01);
+    let initial = nested(&t).position;
+    let direction = if initial > 20. { 1. } else { -1. };
+    for dy in [direction * 0.1, direction * -0.1] {
+        let before = nested(&t);
+        let x = before.area.x + 45.;
+        let y = before.area.y + 120.;
+        t.event(Event::Wheel { x, y, dx: 0., dy, precise: true, mods: Mods::NONE });
+        t.frame();
+        let after = nested(&t);
+        assert!((after.position - before.position + dy as f64 * 57.).abs() < 0.01);
+        assert!((t.view.scroll.top - top).abs() < 0.01, "outer {top} -> {} nested {} -> {}", t.view.scroll.top, before.position, after.position);
+    }
+    let before = nested(&t);
+    let x = before.thumb.x + 1.;
+    let y = before.thumb.y + 6.;
+    assert!(t.event(Event::MouseDown { x, y, clicks: 1, button: MouseButton::Left, mods: Mods::NONE }).capture);
+    t.event(Event::MouseMove { x, y: y - direction, mods: Mods::NONE });
+    t.frame();
+    let after = nested(&t);
+    assert_ne!(before.position, after.position);
+    assert!((t.view.scroll.top - top).abs() < 0.01);
+    t.event(Event::MouseUp { x, y: y - direction, button: MouseButton::Left, mods: Mods::NONE });
+    t.frame();
+    assert!((t.view.scroll.top - top).abs() < 0.01);
+}
+
+#[test]
+fn replay_drag_targets_outside_release_and_loss() {
+    for scale in [1., 1.25, 1.5, 1.75, 2.] {
+        let mut t = Test::new(vec![prose(0, &format!("~~~rust\n{}~~~", "fn demo() {}\n".repeat(900)))]);
+        t.area = Rect::new(47., 29., 600. * scale, 390. * scale);
+        t.render_at(scale, true, 0, false, &[]);
+        let bar = transcript_bar(&t);
+        let x = bar.thumb.x + 1.;
+        let grab = 3.125 * scale;
+        let y = bar.thumb.y + grab;
+        let start = t.view.scroll.top;
+        assert!(t.event(Event::MouseDown { x, y, clicks: 1, button: MouseButton::Left, mods: Mods::NONE }).capture);
+        assert_eq!(start, t.view.scroll.top);
+        for fraction in [0., 0.1, 0.5, 0.9, 1., 0.9, 0.5, 0.1, 0.] {
+            let y = bar.area.y + grab + fraction * (bar.area.h - bar.thumb.h);
+            t.event(Event::MouseMove { x: -250., y, mods: Mods::NONE });
+            t.render_at(scale, true, 0, false, &[]);
+            let after = transcript_bar(&t);
+            assert!((after.thumb.y + grab - y).abs() < 0.001);
+            assert!((after.position / after.max - fraction as f64).abs() < 0.0001);
+            assert!(!t.view.interact.texts.is_empty());
+            t.event(Event::MouseLeave);
+            t.event(press(Key::PageDown));
+            t.event(Event::Wheel { x, y, dx: 0., dy: 1., precise: false, mods: Mods::NONE });
+            t.render_at(scale, true, 0, false, &[]);
+            assert!((t.view.scroll.top - after.position).abs() < 1e-7);
+        }
+        t.event(Event::MouseUp { x: -5., y: bar.area.bottom() + 200., button: MouseButton::Left, mods: Mods::NONE });
+        t.render_at(scale, true, 0, false, &[]);
+        assert!(t.view.interact.drag.is_none());
+        assert_eq!(t.view.scroll.top, t.view.scroll.max);
+        assert!(matches!(t.view.state.scroll, Scroll::Follow));
+        for cancel in [Event::CaptureLost, Event::Focus(false), Event::Visible(false), press(Key::Escape)] {
+            let y = transcript_bar(&t).thumb.y + grab;
+            assert!(t.event(Event::MouseDown { x, y, clicks: 1, button: MouseButton::Left, mods: Mods::NONE }).capture);
+            t.event(cancel);
+            t.event(Event::MouseMove { x, y: 0., mods: Mods::NONE });
+            assert!(t.view.interact.drag.is_none());
+            assert_eq!(t.view.scroll.top, t.view.scroll.max);
+        }
+    }
+}
+
+#[test]
+fn replay_reading_anchor_survives_history_stream_dimensions_resize_and_restoration() {
+    let source = format!("![image](local.png)\n\n## Analysis\n\n{}\n\n{}", "Some text with [links](http://example.test) ".repeat(100), "Tail ".repeat(400));
+    let mut t = Test::new(vec![prose(0, &"Earlier ".repeat(600)), prose(1, &source), prose(2, "tail")]);
+    let first = t.doc.block(BlockId(0)).cloned().unwrap();
+    t.doc.shed(0, 1..3);
+    t.view.reveal(BlockId(1));
+    t.frame();
+    replay_scroll(&mut t, -4.25, true);
+    t.frame();
+    let anchor = t.view.state.scroll;
+    let Scroll::Reading { at, offset } = anchor else { panic!() };
+    assert!(at.byte > 0 && at.block == BlockId(1));
+    let image = t.out.iter().find_map(|e| if let Effect::DecodeImage { key, .. } = e { Some(*key) } else { None }).unwrap();
+    let images = [ImageInfo { key: image, width: 1200, height: 100, error: None }];
+    t.doc.supply([first]);
+    t.view.sync(Applied::Changed(BlockId(0)), &t.doc);
+    let next = prose(3, &"More text ".repeat(250));
+    let applied = t.doc.apply(syntra_core::transcript::Patch::Put { meta: BlockMeta::of(&next), block: next });
+    t.view.sync(applied, &t.doc);
+    for (width, scale) in [(600., 1.), (282., 1.25), (760., 1.5), (500., 1.75), (710., 2.), (600., 1.)] {
+        t.area = Rect::new(25., 34., width * scale, 450. * scale);
+        t.render_at(scale, false, 0, false, &images);
+        assert_eq!(t.view.state.scroll, anchor);
+        let hit = t.view.interact.texts.iter().find(|h| h.block == at.block && h.laid.rich.origin().is_some_and(|s| s <= at.byte as usize) && h.laid.rich.source(h.laid.rich.text.len(), true) > at.byte as usize).unwrap();
+        let y = hit.rect.y + hit.laid.layout.caret(hit.laid.rich.visible(at.byte as usize), at.after).y;
+        assert!(((y - t.area.y) as f64 / scale as f64 + offset).abs() < 0.01, "offset {offset} y {y} scale {scale}");
+        let state = t.view.state();
+        t.view = TranscriptView::new(t.view.session, state);
+    }
+}
+
+#[test]
+fn replay_missing_and_shrunk_history_keep_nearest_surviving_block() {
+    let blocks = (0..100).map(|i| prose(i, &format!("Row {i} {}", "test ".repeat(80)))).collect::<Vec<_>>();
+    let mut t = Test::new(blocks.clone());
+    t.view.reveal(BlockId(80));
+    t.frame();
+    replay_scroll(&mut t, -1.25, true);
+    t.frame();
+    let expected = t.view.state.scroll;
+    t.view.release_layout();
+    t.doc.shed(0, 0..0);
+    t.frame();
+    assert_eq!(t.view.state.scroll, expected);
+    t.doc.supply(blocks[70..90].iter().cloned());
+    t.view.loaded(70..90);
+    t.frame();
+    assert_eq!(t.view.state.scroll, expected);
+    t.doc = Document::new(vec![]);
+    t.frame();
+    assert_eq!(t.view.state.scroll, expected);
+    t.doc = Document::new(blocks[..79].iter().map(|b| BlockMeta::of(b)).collect());
+    t.doc.supply(blocks[..79].iter().cloned());
+    t.frame();
+    assert!(matches!(t.view.state.scroll, Scroll::Reading { at, .. } if at.block == BlockId(78)));
+    assert!(t.view.interact.texts.iter().any(|h| h.block == BlockId(78)));
+    assert!(t.view.scroll.top > 0.);
+}
+
+#[test]
+fn replay_visible_end_during_resize_does_not_opt_in_to_stream_follow() {
+    let mut t = Test::new((0..40).map(|i| prose(i, "item")).collect());
+    t.view.reveal(BlockId(18));
+    t.frame();
+    let reading = t.view.state.scroll;
+    t.area.h = 5000.;
+    t.frame();
+    let next = prose(40, &"New text ".repeat(850));
+    let applied = t.doc.apply(syntra_core::transcript::Patch::Put { meta: BlockMeta::of(&next), block: next });
+    t.view.sync(applied, &t.doc);
+    t.area.h = 400.;
+    t.frame();
+    assert_eq!(t.view.state.scroll, reading);
+    assert!(!t.view.following());
+    t.view.jump_to_latest();
+    t.frame();
+    assert!(t.view.following());
+}
+
+#[test]
+fn replay_fixed_mixed_content_sweeps_are_monotonic() {
+    let rich = "## Heading\n\n[link](a.rs) <span>literal</span> $E=mc^2$\n\n- [x] Done\n- [ ] Todo\n  - Nested\n\n| A | B |\n|---|---|\n| | 2 |\n| 3 | |\n\n~~~rust\nlet a = 1;\n\nlet b = 2;\n~~~\n\nМатематика\n\n$$\n\\sum_{k=1}^{n}k\n$$";
+    let mut t = Test::new((0..12).map(|i| if i % 4 == 3 { block(i, Body::Work(group(2))) } else { prose(i, rich) }).collect());
+    for id in [3, 7, 11] {
+        t.view.state.expanded.push(Expanded { block: BlockId(id), operation: None });
+        t.view.state.expanded.push(Expanded { block: BlockId(id), operation: Some(0) });
+    }
+    t.view.reveal(BlockId(0));
+    t.frame();
+    for (step, precise) in [(0.25, true), (3., false), (0.15, true), (6., false)] {
+        for down in [true, false] {
+            for _ in 0..2000 {
+                let previous = t.view.scroll.top;
+                replay_scroll(&mut t, if down { -step } else { step }, precise);
+                let stats = t.frame();
+                let top = t.view.scroll.top;
+                assert!(!stats.visible.is_empty() && !t.view.interact.texts.is_empty(), "blank at {top} / {}", t.view.scroll.max);
+                assert!(if down { top > previous || top == t.view.scroll.max } else { top < previous || top == 0. }, "down {down}, before {previous}, after {top}, {:?}", t.view.state.scroll);
+                if (down && top == t.view.scroll.max) || (!down && top == 0.) {
+                    break;
+                }
+            }
+            assert_eq!(t.view.scroll.top, if down { t.view.scroll.max } else { 0. });
+        }
+    }
+}
+
+#[test]
+fn task_and_math_fixture_preserves_source_and_has_equal_static_boxes() {
+    let source = r#"- [x] Заголовки разных уровней
+- [ ] Проверка отображения в харнесе
+
+8. Математические выражения
+
+Встроенная формула $E = mc^2$ и отдельный математический блок.
+
+$$
+\sum_{k=1}^{n} k = \frac{n(n+1)}{2}
+$$"#;
+    let mut t = Test::new(vec![prose(0, source)]);
+    t.frame();
+    let task = |label| t.view.interact.nodes.iter().find(|n| n.name == label).unwrap();
+    let (a, b) = (task("Completed"), task("Not completed"));
+    assert_eq!(a.bounds.h, b.bounds.h);
+    assert_eq!(a.bounds.w, b.bounds.w);
+    assert_eq!(a.bounds.x, b.bounds.x);
+    assert!(!a.focusable && !b.focusable);
+    let formulas: Vec<_> = t.view.interact.texts.iter().filter(|hit| !hit.laid.formulas.is_empty()).collect();
+    assert_eq!(formulas.len(), 2);
+    assert_eq!(formulas[0].laid.formulas[0].source, "$E = mc^2$");
+    assert!(formulas[1].rect.h > formulas[0].rect.h);
+    let mut out = String::new();
+    let start = source.find("$$").unwrap();
+    copy::markdown_text(&Markdown::parse(source), source, start as u64..source.len() as u64, &mut out);
+    assert_eq!(out, &source[start..]);
+    let offset = source.find("$E").unwrap();
+    let rich = &formulas[0].laid.rich;
+    let shown = rich.visible(offset);
+    assert_eq!(rich.source(shown, false), offset);
+    assert_eq!(rich.source(shown + 3, true), offset + "$E = mc^2$".len());
+    assert_eq!(formulas[0].laid.layout.selection(shown..shown + 3).len(), 1);
+    let mut md = Markdown::default();
+    for (i, c) in source.char_indices() {
+        md.append(&source[..i + c.len_utf8()]);
+    }
+    assert_eq!(md.parts, Markdown::parse(source).parts);
+}
+
+#[test]
+fn math_bounds_currency_escaping_and_code() {
+    let formulas = |src: &str| {
+        let mut t = Test::new(vec![prose(0, src)]);
+        t.frame();
+        t.view.interact.texts.iter().flat_map(|hit| &hit.laid.formulas).map(|f| f.source.clone()).collect::<Vec<_>>()
+    };
+    assert!(formulas(r"Cost $12.30 or $7 and \$x\$ and \(\$0\)").is_empty());
+    assert!(formulas(r"~ incomplete $x^2").is_empty());
+    assert!(formulas(r"$\frac{1}$ and $x^$ and $\input{private}$").is_empty());
+    assert!(formulas(r"\$a\$").is_empty());
+    assert!(formulas("~ \u{0060}$x$\u{0060}\n\n~~~rust\nlet n = \"$x$\";\n~~~").is_empty());
+    assert!(formulas(&format!("${}x{}$", "{".repeat(90), "}".repeat(90))).is_empty());
+    assert_eq!(formulas(r"$\sqrt[3]{x_2^3}$"), [r"$\sqrt[3]{x_2^3}$"]);
+    let mut t = Test::new(vec![prose(0, &format!("$${}z$$", "a+".repeat(70)))]);
+    t.area.w = 260.;
+    t.frame();
+    assert!(t.view.interact.bars.iter().any(|b| b.horizontal && b.max > 0.));
+}
+
+#[test]
+fn task_items_preserve_empty_nested_and_literal_markers() {
+    let source = "- [ ]\n- [x]\n- [ ]  \n- [X] Title\n  - [ ] Child\n- \\[x] intact";
+    let parts = Markdown::parse(source).parts;
+    let states: Vec<_> = parts.iter().filter_map(|p| p.task).collect();
+    assert_eq!(states, vec![false, true, false, true, false]);
+    let mut t = Test::new(vec![prose(0, source)]);
+    t.frame();
+    let boxes: Vec<_> = t.view.interact.nodes.iter().filter(|n| n.name == "Completed" || n.name == "Not completed").map(|n| n.bounds).collect();
+    assert_eq!(boxes.len(), 5);
+    assert!(boxes.windows(2).all(|pair| pair[0].bottom() <= pair[1].y));
+    assert!(boxes[4].x > boxes[3].x);
+}
+
+#[path = "fence/tests.rs"]
+mod fence;

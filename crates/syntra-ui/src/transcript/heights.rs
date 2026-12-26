@@ -5,6 +5,9 @@ use syntra_core::transcript::BlockKind;
 pub(super) struct Heights {
     values: Vec<f32>,
     tree: Vec<f64>,
+    measured: Vec<bool>,
+    measured_height: f64,
+    pub revision: u64,
     columns: u32,
     line: f32,
 }
@@ -21,6 +24,10 @@ impl Heights {
         let h = self;
         h.columns = (width / (7.5 * scale)).max(8.) as u32;
         h.line = 22. * scale;
+        h.measured.clear();
+        h.measured.resize(n, false);
+        h.measured_height = 0.;
+        h.revision = h.revision.wrapping_add(1);
         h.values.clear();
         h.values.reserve_exact(n);
         h.tree.clear();
@@ -42,14 +49,21 @@ impl Heights {
             BlockKind::Approval => 128.,
             BlockKind::Image => 180.,
             BlockKind::Boundary => 36.,
-            _ => meta.lines.max(meta.bytes.div_ceil(self.columns)).max(1) as f32 * self.line + if meta.kind == BlockKind::User { 48. } else { 12. },
+            _ => {
+                let chrome = match meta.kind {
+                    BlockKind::User => 78.,
+                    BlockKind::Assistant => 46.,
+                    _ => 12.,
+                };
+                meta.lines.max(meta.bytes.div_ceil(self.columns)).max(1) as f32 * self.line + chrome
+            }
         }
     }
 
     pub fn invalidate(&mut self, i: usize, metas: &[BlockMeta]) {
         if i < self.len() {
             if let Some(meta) = metas.get(i) {
-                self.set(i, self.estimate(*meta))
+                self.update(i, self.estimate(*meta), false)
             }
         }
     }
@@ -58,7 +72,7 @@ impl Heights {
         self.values.len()
     }
     pub fn bytes(&self) -> usize {
-        self.values.capacity() * 4 + self.tree.capacity() * 8
+        self.values.capacity() * 4 + self.tree.capacity() * 8 + self.measured.capacity()
     }
     pub fn extend(&mut self, metas: &[BlockMeta]) {
         for &meta in &metas[self.len()..] {
@@ -66,13 +80,29 @@ impl Heights {
             let height = self.estimate(meta);
             self.tree.push(self.top(i) - self.top(i & (i + 1)) + height as f64);
             self.values.push(height);
+            self.measured.push(false);
+            self.revision = self.revision.wrapping_add(1);
         }
     }
-    pub fn set(&mut self, mut i: usize, v: f32) {
+    pub fn measured_height(&self) -> f64 {
+        self.measured_height
+    }
+    pub fn set(&mut self, i: usize, v: f32) {
+        self.update(i, v, true)
+    }
+    pub fn update(&mut self, mut i: usize, v: f32, measured: bool) {
         let delta = v as f64 - self.values[i] as f64;
-        if delta == 0. {
+        if delta == 0. && self.measured[i] == measured {
             return;
         }
+        if self.measured[i] {
+            self.measured_height -= self.values[i] as f64;
+        }
+        if measured {
+            self.measured_height += v as f64;
+        }
+        self.measured[i] = measured;
+        self.revision = self.revision.wrapping_add(1);
         self.values[i] = v;
         while i < self.len() {
             self.tree[i] += delta;

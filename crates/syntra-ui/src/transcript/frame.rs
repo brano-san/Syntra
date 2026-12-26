@@ -42,7 +42,9 @@ impl Scene {
                     continue;
                 }
                 let byte = at.byte as usize;
-                if l.rich.source(0, false) <= byte && l.rich.source(l.rich.text.len(), true) >= byte {
+                let Some(start) = l.rich.origin() else { continue };
+                let end = l.rich.source(l.rich.text.len(), true);
+                if start <= byte && (byte < end || (byte == end && at.after)) && l.layout.is_complete() {
                     return Some(item.rect.y + l.layout.caret(l.rich.visible(byte), at.after).y);
                 }
             }
@@ -109,6 +111,18 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
         scene
     }
 
+    fn measure(&self, view: &mut TranscriptView, index: usize, scene: &Scene) -> f64 {
+        let height = scene.height as f64 / self.ui.scale as f64;
+        if self.doc.block(BlockId(index as u32)).is_some() {
+            if self.stats.pending {
+                view.heights.update(index, height as f32, false)
+            } else {
+                view.heights.set(index, height as f32)
+            }
+        }
+        height
+    }
+
     fn arrange(&mut self, view: &mut TranscriptView) -> Vec<Positioned> {
         let scale = self.ui.scale as f64;
         let screen = (self.area.h - self.ui.px(26.)).max(1.) as f64 / scale;
@@ -116,33 +130,42 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
             Scroll::Reading { at, offset } => (at.block.0 as usize, Some(at), offset),
             Scroll::Follow => (self.doc.len() - 1, None, 0.),
         };
-        let index = index.min(self.doc.len() - 1);
+        let (index, anchor, offset) = if index < self.doc.len() {
+            (index, anchor, offset)
+        } else {
+            let neighbor = self.doc.len() - 1;
+            let at = first(BlockId(neighbor as u32));
+            view.reveal(at.block);
+            (neighbor, Some(at), 0.)
+        };
         let h = &view.heights;
         let estimate = h.top(index + 1) - h.top(index);
         let guess = match anchor {
             None => estimate - screen,
-            Some(at) if at.byte == 0 && at.leaf == Leaf::Text => offset,
+            Some(at) if at == first(at.block) => offset,
             Some(at) => {
                 let bytes = self.doc.metas()[index].bytes.max(1);
-                if view.top >= h.top(index) && view.top < h.top(index + 1) && view.top > 0. {
-                    view.top - h.top(index)
+                if let Some((_, local)) = view.scroll.local.filter(|(block, _)| *block == at.block) {
+                    local
                 } else {
                     estimate * (at.byte as f64 / bytes as f64).min(1.) + offset
                 }
             }
         };
         let mut scene = self.compose(view, index, guess);
-        let height = scene.height as f64 / scale;
-        view.heights.set(index, height as f32);
-        let local = |scene: &Scene| match anchor {
-            None => height - screen,
-            Some(at) => scene.locate(at).map_or(guess, |y| y as f64 / scale + offset).clamp(-screen, height),
+        let local = |scene: &Scene| {
+            let height = scene.height as f64 / scale;
+            match anchor {
+                None => height - screen,
+                Some(at) => scene.locate(at).map_or(guess, |y| y as f64 / scale + offset).clamp(-screen, height),
+            }
         };
         let mut relative = local(&scene);
         if (relative - guess).abs() > screen && !self.stats.pending && (anchor.is_some() || self.doc.metas()[index].bytes <= 65536) {
             scene = self.compose(view, index, relative);
             relative = local(&scene);
         }
+        let height = self.measure(view, index, &scene);
         let mut list = vec![Positioned { index, scene, offset: -relative }];
         let mut bottom = height - relative;
         let mut top = -relative;
@@ -150,8 +173,7 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
         let mut prev = index;
         while next < self.doc.len() && bottom < 2. * screen {
             let scene = self.compose(view, next, -bottom);
-            let height = scene.height as f64 / scale;
-            view.heights.set(next, height as f32);
+            let height = self.measure(view, next, &scene);
             list.push(Positioned { index: next, scene, offset: bottom });
             bottom += height;
             next += 1;
@@ -165,26 +187,21 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
             if (height - top - correction - guess).abs() > screen && !self.stats.pending {
                 scene = self.compose(view, prev, height - top - correction);
             }
-            top -= height;
-            view.heights.set(prev, height as f32);
+            top -= self.measure(view, prev, &scene);
             list.push(Positioned { index: prev, scene, offset: top });
         }
-        view.max = (view.heights.top(self.doc.len()) - screen).max(0.);
         let wanted = view.heights.top(index) + relative;
-        if view.pinned {
-            view.max = view.max.max(wanted);
-        }
-        view.top = wanted.clamp(0., view.max);
+        view.layout_position(self.area, screen, BlockId(index as u32), relative);
         let last_gap = self.doc.block(BlockId((self.doc.len() - 1) as u32)).map_or(0., |b| scene::gap(&b.body, false));
         let tail = if view.working(self.doc, self.ctx.status).is_some() { self.ui.px(22.) } else { -self.ui.px(last_gap) };
-        let end = (view.heights.top(self.doc.len()) - view.top) * scale + tail as f64;
-        view.end_visible = next == self.doc.len() && end <= self.area.h as f64 + 0.5;
+        let end = (view.heights.top(self.doc.len()) - view.scroll.top) * scale + tail as f64;
+        view.scroll.end_visible = next == self.doc.len() && end <= self.area.h as f64 + 0.5;
         for b in &mut list {
-            b.offset += wanted - view.top
+            b.offset += wanted - view.scroll.top
         }
         list.sort_unstable_by_key(|b| b.index);
         self.stats.keep = prev as u32..next as u32;
-        self.stats.visible = view.heights.at(view.top) as u32..(view.heights.at(view.top + (self.area.h as f64 / scale - 0.01).max(0.)) + 1) as u32;
+        self.stats.visible = view.heights.at(view.scroll.top) as u32..(view.heights.at(view.scroll.top + (self.area.h as f64 / scale - 0.01).max(0.)) + 1) as u32;
         list
     }
 
@@ -260,6 +277,16 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
                         ui.gfx.dl.outline(rect, color, radius, 1.)
                     }
                 }
+                Draw::Task(done) => {
+                    name = if done { ui.say("Completed", "Выполнено") } else { ui.say("Not completed", "Не выполнено") }.into();
+                    if on {
+                        let color = if done { p.green } else { p.secondary };
+                        ui.gfx.dl.outline(rect, color, ui.px(3.), (rect.w / 10.).max(1.));
+                        if done {
+                            ui.gfx.dl.check(rect.inset(rect.w * 0.09, rect.h * 0.09), color);
+                        }
+                    }
+                }
                 Draw::Toggle(open, c) => {
                     expanded = Some(open);
                     role = Role::ToggleButton;
@@ -267,13 +294,24 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
                         ui.gfx.dl.chevron((rect.x + rect.w * 0.5, rect.y + rect.h * 0.5), ui.px(8.), if open { 90. } else { 0. }, ui.px(1.), c)
                     }
                 }
+                Draw::Time(ms) => {
+                    let (time, date) = messages::stamp(ms, view.utc_offset_ms, ui.russian);
+                    if on {
+                        ui.label(rect, &time, TextRole::Caption, p.secondary);
+                    }
+                    name = time;
+                    help = Some(date);
+                }
                 Draw::Label(s, font, color) => {
                     if on {
                         ui.label(rect, &s, font, color);
                     }
                     name = s;
                 }
-                Draw::Glyph(icon, color) => {
+                Draw::Glyph(icon, mut color) => {
+                    if matches!(icon, icons::Glyph::CopyMessage | icons::Glyph::SendAgain) && !ui.hovered(bounds) && view.interact.keyboard.as_ref() != action.as_ref() {
+                        color = p.decoration;
+                    }
                     if on {
                         icon.draw(ui, rect, color, action.is_some());
                     }
@@ -291,7 +329,7 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
                     role = Role::Button;
                     name = s;
                 }
-                Draw::Picture(pic, src, width, height) => {
+                Draw::Picture(pic, width, height) => {
                     role = Role::Image;
                     name = pic.alt.clone();
                     if on {
@@ -303,11 +341,7 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
                             ui.gfx.dl.outline(rect.inset(-radius, -radius), bg, 2. * radius, radius);
                         } else {
                             if view.interact.images.insert(pic.key) {
-                                let base = match (&src, self.doc.block(id).map(|b| &b.body)) {
-                                    (syntra_core::event::ImageSource::Path(path), Some(Body::User { attachments, .. })) if attachments.iter().any(|a| a.image && a.source.target == self.ctx.root.target && a.source.path.as_ref() == path) => path.clone(),
-                                    _ => self.ctx.root.path.to_string(),
-                                };
-                                self.out.push(Effect::DecodeImage { key: pic.key, target: self.ctx.root.target.clone(), base, source: src, max_side: 2048 });
+                                self.out.push(pic.image.decode(pic.key, 640));
                             }
                             ui.gfx.dl.round_rect(rect, p.code, ui.px(6.));
                             let size = ui.px(4.);
@@ -337,7 +371,19 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
                 }
                 Draw::Text(leaf, l) => {
                     let rich = &l.rich;
-                    name = rich.text.chars().take(2048).collect();
+                    if l.formulas.is_empty() {
+                        name = rich.text.chars().take(2048).collect();
+                    } else {
+                        let mut cursor = 0;
+                        for formula in &l.formulas {
+                            let shown = &rich.runs[formula.span].shown;
+                            name.push_str(&rich.text[cursor..shown.start]);
+                            name.push_str(&formula.source);
+                            cursor = shown.end;
+                        }
+                        name.push_str(&rich.text[cursor..]);
+                        name.truncate(name.floor_char_boundary(2048.min(name.len())));
+                    }
                     if l.spans.first().is_some_and(|s| s.style.bold && s.style.px() > ui.style(TextRole::Prose).px()) {
                         role = Role::Heading
                     }
@@ -388,6 +434,17 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
                             highlight(s, if p.dark { Color::rgb(0x324a65) } else { Color::rgb(0xc4d8ef) });
                         }
                         l.layout.draw(ui.gfx, &rich.text, &spans, rect.x, rect.y, start..end);
+                        for formula in &l.formulas {
+                            let span = &spans[formula.span];
+                            if span.range.end <= bytes.start || span.range.start >= bytes.end {
+                                continue;
+                            }
+                            if let Some(cell) = l.layout.selection(span.range.clone()).first() {
+                                let metrics = ui.gfx.metrics(span.style);
+                                let baseline = rect.y + cell.y + (height + metrics.ascent - metrics.descent) * 0.5;
+                                formula.draw(ui, rect.x + cell.x, baseline, span.color);
+                            }
+                        }
                         for run in rich.runs.iter().filter(|r| r.shown.start < bytes.end && r.shown.end > bytes.start) {
                             if let Some(url) = &run.style.link {
                                 let mut first_visible = true;
@@ -408,7 +465,7 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
                                 }
                             }
                         }
-                        view.interact.texts.push(TextHit { rect, clip, block: id, leaf, laid: l });
+                        view.interact.texts.push(TextHit { local_y: item.rect.y, rect, clip, block: id, leaf, laid: l });
                     }
                 }
             }
@@ -425,7 +482,7 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
                 selected_choice = Some(view.interact.code_options.contains(&(*region, *option)));
                 role = Role::ToggleButton;
             }
-            if action.is_some() && role == Role::Text {
+            if action.is_some() && role == Role::Text && !matches!(action, Some(Action::Timestamp(_))) {
                 role = if matches!(action, Some(Action::Edit(..))) { Role::Edit } else { Role::Button }
             }
             if let Some(Action::Link(path, _)) = &action {
@@ -440,7 +497,7 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
                 node.selected = selected_choice;
                 node.enabled = action.is_some() || !matches!(role, Role::Button);
                 node.expanded = expanded;
-                node.focusable = on && action.is_some() && !summary_area;
+                node.focusable = on && action.is_some() && !summary_area && !matches!(action, Some(Action::Timestamp(_)));
                 view.interact.nodes.push(node);
             }
             if let Some(action) = action.take() {
@@ -477,7 +534,7 @@ fn find(text: &str, query: &str) -> Vec<Range<usize>> {
 impl TranscriptView {
     fn working(&self, doc: &Document, status: &SessionStatus) -> Option<i64> {
         let turn = status.turn.as_ref()?;
-        if self.state.stream.is_some() || turn.interrupting || self.interact.zoom.is_some() || status.approvals.iter().any(|a| !a.answered) {
+        if self.state.stream.is_some() || turn.interrupting || status.approvals.iter().any(|a| !a.answered) {
             return None;
         }
         if let Some(i) = doc.len().checked_sub(1) {
@@ -533,14 +590,12 @@ impl TranscriptView {
             return FrameStats::default();
         }
         context.budget.begin(ui.now);
-        let pad = ui.px(if area.w < ui.px(420.) { 12. } else { 20. });
-        let w = (area.w - 2. * pad).max(1.).min(ui.px(760.));
-        let column = Rect::new((area.x + (area.w - w) / 2.).round(), area.y, w, area.h);
+        let column = ui.reading_column(area);
+        let w = column.w;
         let metrics = [w, ui.scale, ui.text_scale, ui.palette.reading_font as f32, ui.palette.line_height as f32];
         let working = self.working(doc, context.status);
         if doc.is_empty() {
             self.release_layout();
-            self.jump_to_latest();
             if let Some(start) = working {
                 self.progress(ui, column, area.y + ui.px(8.), start);
             }
@@ -558,7 +613,10 @@ impl TranscriptView {
                 return stats;
             }
         }
-        if self.metrics != metrics || self.russian != ui.russian || self.heights.len() > doc.len() {
+        self.tick(ui, area);
+        let rebuild = self.metrics != metrics || self.russian != ui.russian || self.heights.len() > doc.len();
+        self.scroll.refresh(&mut self.heights, doc, rebuild);
+        if rebuild {
             if self.heights.len() == 0 || self.metrics[1..] != metrics[1..] || self.russian != ui.russian || self.heights.len() > doc.len() {
                 self.heights = heights::Heights::build(doc.metas(), w / ui.scale, ui.text_scale);
                 cache::release(self.id);
@@ -568,12 +626,11 @@ impl TranscriptView {
             }
             self.metrics = metrics;
             self.russian = ui.russian;
-            self.pinned = false;
+            self.scroll.pinned = false;
         } else {
             self.heights.extend(doc.metas())
         }
         self.interact.questions.update(context.status);
-        self.tick(ui, area);
         let it = &mut self.interact;
         it.hits.clear();
         it.missing.clear();
@@ -603,8 +660,8 @@ impl TranscriptView {
                 }
             }
         }
-        if !self.end_visible && !self.pinned && matches!(self.state.scroll,Scroll::Reading{at,offset} if at.byte==0 && offset>0.) && !stats.pending {
-            self.scroll_to(self.top, area, false)
+        if !stats.pending {
+            self.refine_anchor()
         }
         doc.touch(stats.keep.clone());
         if self.following() {
@@ -612,17 +669,14 @@ impl TranscriptView {
         } else if stats.visible.end > 0 {
             self.state.read_until = self.state.read_until.max(Some(BlockId(stats.visible.end - 1)))
         }
-        if self.max > 0. {
-            let thumb = scene::thumb(area, false, self.top, self.max, ui.scale);
-            ui.gfx.dl.round_rect(thumb, if ui.hovered(thumb) { ui.palette.secondary } else { ui.palette.track }, ui.px(3.));
-            self.interact.bars.push(Bar { area, thumb, region: None, horizontal: false, max: self.max, position: self.top });
-        }
+        self.render_bar(ui);
         let last_hint = self.interact.hint.take();
         let mut pending_hint = false;
-        if self.interact.zoom.is_none() && self.interact.drag.is_none() && self.interact.pressed.is_none() {
+        if self.interact.drag.is_none() && self.interact.pressed.is_none() {
             if let Some((x, y)) = ui.pointer {
                 let hovered = self.interact.hits.iter().rev().find(|h| h.rect.contains(x, y));
                 let tip = hovered.and_then(|h| match &h.action {
+                    Action::Timestamp(_) | Action::CopyMessage(_) | Action::Retry(_) => self.interact.nodes.iter().find(|n| n.id == h.id)?.help.as_deref(),
                     Action::Link(path, _) => Some(self.interact.nodes.iter().find(|n| n.id == h.id).and_then(|n| n.help.as_deref()).unwrap_or(path.as_str())),
                     Action::Expand(Expanded { operation: Some(_), .. }) | Action::FoldFile(..) | Action::CodeOption(..) | Action::Copy(..) | Action::CopyPath(_) | Action::RawInput(..) => self.interact.nodes.iter().find(|n| n.id == h.id)?.help.as_deref(),
                     _ => None,
@@ -652,7 +706,6 @@ impl TranscriptView {
                 }
             }
         }
-        self.overlay(ui, area, context);
         if stats.pending {
             ui.wake_in(Duration::ZERO)
         }
@@ -661,12 +714,13 @@ impl TranscriptView {
         }
         ui.gfx.dl.confine(first, area);
         if let Some(start) = working {
-            let y = area.y + ((self.heights.top(doc.len()) - self.top) * ui.scale as f64) as f32;
+            let y = area.y + ((self.heights.top(doc.len()) - self.scroll.top) * ui.scale as f64) as f32;
             if y >= area.y && y < area.bottom() {
                 let instances = &ui.gfx.dl.instances[first..];
                 if !stats.pending
                     && !pending_hint
-                    && self.motion == 0.
+                    && self.scroll.motion == 0.
+                    && self.scroll.settling.is_none()
                     && self.interact.drag.is_none()
                     && self.interact.missing.is_empty()
                     && self.interact.loading.is_empty()
