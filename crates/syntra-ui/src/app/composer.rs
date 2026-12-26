@@ -1,0 +1,407 @@
+use super::*;
+use super::paint::{center, wrap_line};
+mod footer;
+pub(super) use footer::provider;
+impl App {
+    pub(super) fn body<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, id: SessionId, r: Rect, focused: bool, ime: &mut Option<Rect>) {
+        let folder = self.folder_status(id);
+        let Some(c) = self.chats.get_mut(&id) else { return };
+        let p = ui.palette;
+        let k = ui.scale;
+        let l = Lang(ui.russian);
+        let pad = if r.w < 240. * k {
+            6.
+        } else if r.w < 420. * k {
+            12.
+        } else {
+            20.
+        } * k;
+        let w = (r.w - 2. * pad).clamp(1., 760. * k);
+        let x = r.x + (r.w - w) * 0.5;
+
+        self.surface.region = Some(Region::Composer);
+        let new = !c.started;
+        let chip = if c.editor.draft.attachments.is_empty() { 0. } else { 42. * k };
+        let project = self.projects.iter().find(|p| p.id == c.meta.project).map_or(l.t(L::Project), |p| &p.name);
+        let branch = self.navigation.stats.get(&c.meta.root).filter(|_| self.settings.git_stats).map(|s| s.branch.as_str());
+        let toolbar = footer::Footer::new(ui, c, project, models::catalogue(&self.setup, &c.meta), branch, Rect::new(x, r.y, w, r.h));
+        let footer = toolbar.height(k);
+        let suggesting = self.suggestions.as_ref().is_some_and(|s| s.session == id);
+        let limits = self.settings.show_limits && (self.settings.claude || self.settings.codex);
+        let compact = r.h < 240. * k || self.settings.appearance.compact;
+        let strip = if limits {
+            if compact {
+                24. * k
+            } else {
+                36. * k
+            }
+        } else {
+            0.
+        };
+        let line = ui.line_height(Style::Prose);
+        let spacious = new && r.h >= footer + chip + strip + (if suggesting { 186. } else { 124. }) * k;
+        let live = c.live();
+        let sending = c.pending.is_some() || c.outbox.adding.is_some() || c.outbox.taking.is_some();
+        let filled = !sending && c.attaching == 0 && (!c.editor.draft.text.trim().is_empty() || chip > 0.);
+        let steer = live.is_some() && c.can_steer() && filled;
+        let padding = if spacious { 54. } else { 22. } * k;
+        let edit_width = (w - if spacious {
+            28.
+        } else if steer {
+            126.
+        } else {
+            86.
+        } * k)
+            .max(1.);
+        let minimum = if spacious { 112. * k } else { (line + padding).max(46. * k) };
+        let max_height = (r.h * 0.40).min(248. * k).min(r.h - footer - strip - chip - 68. * k).max(minimum);
+        let content = c.editor.content_height(ui, edit_width, max_height - padding);
+        let height = (content + padding).max(minimum) + chip;
+        let greeting = if spacious && r.h - height - footer - strip > 68. * k { 66. * k } else { 0. };
+        let available = (r.h - height - footer).max(0.);
+        let top = if new { r.y + ((available + greeting + strip) * 0.46).max(if suggesting { 70. * k } else { strip }).min(available) } else { r.bottom() - height - footer };
+        let input = Rect::new(x, top, w, height);
+        if greeting > 0. && !suggesting {
+            let rect = Rect::new(x, (top - strip - greeting).max(r.y), w, 44. * k);
+            let scale = ui.text_scale;
+            let natural = ui.measure(l.t(L::Greeting), Style::Greeting);
+            ui.text_scale *= ((w - 3. * k) / natural).clamp(0.55, 1.);
+            center(ui, rect, l.t(L::Greeting), Style::Greeting, p.text);
+            ui.text_scale = scale;
+            self.surface.tree.nodes.push(Node::new(id.0 ^ 0x2000000000000000, Some(self.surface.parent), Role::Heading, l.t(L::Greeting), rect));
+        }
+        let focus = focused && self.focus == Region::Composer && self.popup.is_none() && self.focused.as_ref().is_none_or(|a| matches!(a, Action::Field(_)));
+        ui.gfx.dl.round_rect(input, p.input, 14. * k);
+        ui.gfx.dl.outline(
+            input,
+            if self.drop == Some(id) {
+                p.accent
+            } else if focus {
+                p.focus.alpha(180)
+            } else {
+                p.outline
+            },
+            14. * k,
+            k,
+        );
+        if let Some(node) = self.surface.put(input, Action::Field(Field::Composer(id)), Role::Edit, l.t(L::Prompt)) {
+            node.value = Some(c.editor.draft.text[..c.editor.draft.text.floor_char_boundary(c.editor.draft.text.len().min(4096))].into())
+        }
+        let n = c.editor.draft.attachments.len();
+        if n > 0 {
+            let capacity = (((w - 16. * k) / (124. * k)) as usize).max(1);
+            let visible = if n > capacity { capacity.saturating_sub(1) } else { n };
+            let width = ((w - 16. * k) / n.min(capacity) as f32).min(200. * k);
+            let chip_rect = |i: usize| Rect::new(x + 8. * k + i as f32 * width, top + 6. * k, (width - 4. * k).max(1.), 34. * k);
+            for (i, a) in c.editor.draft.attachments.iter().take(visible).enumerate() {
+                let r = chip_rect(i);
+                ui.gfx.dl.round_rect(r, if ui.hovered(r) { p.hover } else { p.track }, 6. * k);
+                let name = resources::filename(&a.source.path);
+                let mut left = r.x + 6. * k;
+                if a.image {
+                    let key = if let Some(key) = self.thumbnails.get(&a.source) {
+                        *key
+                    } else {
+                        if self.thumbnails.len() >= 256 {
+                            self.thumbnails.clear()
+                        }
+                        let key = token();
+                        self.thumbnails.insert(a.source.clone(), key);
+                        self.effects.push(resources::decode(key, &a.source, 96));
+                        key
+                    };
+                    if let Some(size) = resources::fit(&self.image_info, key, Rect::new(r.x + 3. * k, r.y + 3. * k, 28. * k, 28. * k)) {
+                        if ui.gfx.image(key, size) {
+                            self.surface.tree.nodes.push(Node::new(key ^ id.0.rotate_left(20) ^ (i as u64) << 40, Some(self.surface.parent), Role::Image, name, size));
+                        } else {
+                            self.thumbnails.remove(&a.source);
+                            ui.wake_in(Duration::ZERO);
+                        }
+                    }
+                    left += 30. * k;
+                }
+                let remove = Rect::new(r.right() - 26. * k, r.y, 26. * k, r.h);
+                ui.label(Rect::new(left, r.y, (remove.x - left).max(1.), r.h), name, Style::Caption, p.text);
+                if let Some(node) = self.surface.put(Rect::new(r.x, r.y, (r.w - remove.w).max(1.), r.h), Action::Inspect(id, i, c.editor.draft.revision), Role::Button, &format!("{} · {name}", l.t(L::Preview))) {
+                    node.help = Some(a.source.path.to_string());
+                }
+                self.surface.button(ui, remove, Action::Remove(id, i, c.editor.draft.revision), &format!("{} · {name}", l.t(L::Remove)), "×");
+            }
+            if n > visible {
+                let r = chip_rect(visible);
+                ui.gfx.dl.round_rect(r, p.track, 6. * k);
+                let name = format!("{} · {}", l.t(L::Attachments), n);
+                self.surface.button(ui, r, Action::Open(Panel::Attachments(id)), &name, &name)
+            }
+        }
+        let bottom = input.bottom() - 38. * k;
+        let attach = Rect::new(x + 7. * k, bottom, 30. * k, 30. * k);
+        if ui.hovered(attach) && folder.is_none() {
+            ui.gfx.dl.circle(attach, p.track)
+        }
+        let color = if folder.is_some() { p.decoration } else { p.text };
+        for (dx, dy) in [(7., 14.1), (14.1, 7.)] {
+            ui.gfx.dl.round_rect(Rect::new(attach.x + dx * k, attach.y + dy * k, (30. - 2. * dx) * k, (30. - 2. * dy) * k), color, k)
+        }
+        self.surface.put(attach, if folder.is_some() { Action::Disabled } else { Action::Attach(id) }, Role::Button, l.t(L::Attach));
+        let edit = Rect::new(x + if spacious { 14. } else { 42. } * k, top + if spacious { 12. * k } else { (height - chip - content) * 0.5 } + chip, edit_width, height - padding - chip);
+        let hint = if let Some(status) = folder {
+            l.t(status)
+        } else if c.attaching > 0 {
+            l.t(L::Attaching)
+        } else if ui.measure(l.t(L::Prompt), Style::Prose) > edit.w {
+            l.t(L::ShortPrompt)
+        } else {
+            l.t(L::Prompt)
+        };
+        if let Some(caret) = c.editor.draw(ui, edit, focus, hint) {
+            *ime = Some(caret)
+        }
+        let send = Rect::new(input.right() - 38. * k, bottom, 30. * k, 30. * k);
+        let interrupting = c.interrupt.is_some() || c.status.turn.as_ref().is_some_and(|t| t.interrupting);
+        let generating = live.is_some();
+        let (a, hint) = if let Some((conn, turn)) = live {
+            if steer && !interrupting {
+                let b = Rect::new(send.x - 36. * k, bottom, 30. * k, 30. * k);
+                if ui.hovered(b) {
+                    ui.gfx.dl.circle(b, p.track)
+                }
+                let pt = |(x, y): (f32, f32)| (b.x + x * k, b.y + y * k);
+                ui.gfx.dl.polyline(&[(9., 21.), (21., 9.)].map(pt), 1.7 * k, p.text);
+                ui.gfx.dl.polyline(&[(11., 9.), (21., 9.), (21., 19.)].map(pt), 1.7 * k, p.text);
+                self.surface.put(b, Action::Submit(id, Some((conn, turn.clone()))), Role::Button, l.t(L::Steer));
+            }
+            if interrupting {
+                (Action::Disabled, L::Stop)
+            } else if c.status.ready.as_ref().is_some_and(|r| r.capabilities.interrupt) {
+                (Action::Stop(id, conn, turn), L::Stop)
+            } else {
+                (Action::Disabled, L::UnsupportedStop)
+            }
+        } else {
+            let hint = if let Some(status) = folder {
+                status
+            } else if c.attaching > 0 {
+                L::Attaching
+            } else if sending {
+                L::Waiting
+            } else if !self.settings.enabled(c.meta.provider) {
+                L::Disabled
+            } else if c.meta.root.path.is_empty() {
+                L::Choose
+            } else if !c.outbox.state.items.is_empty() {
+                L::QueueAdd
+            } else {
+                L::Send
+            };
+            (if folder.is_none() && filled && self.settings.enabled(c.meta.provider) { Action::Submit(id, None) } else { Action::Disabled }, hint)
+        };
+        let enabled = a != Action::Disabled;
+        let busy = if generating { interrupting } else { sending || c.attaching > 0 };
+        let failed = matches!(c.status.link, Link::Lost { .. }) && !generating;
+        let (fill, ink) = if !enabled {
+            (p.track, p.secondary)
+        } else if failed {
+            (p.red, p.on_accent)
+        } else if generating {
+            (p.text, p.background)
+        } else {
+            (p.accent, p.on_accent)
+        };
+        ui.gfx.dl.circle(send, fill);
+        if enabled && ui.hovered(send) {
+            ui.gfx.dl.ring(send, p.glow.alpha(100), 1.6 * k)
+        }
+        if busy {
+            for dx in [7., 13., 19.] {
+                ui.gfx.dl.circle(Rect::new(send.x + dx * k, send.y + 13. * k, 4. * k, 4. * k), ink)
+            }
+        } else if generating {
+            ui.gfx.dl.round_rect(send.inset(9.5 * k, 9.5 * k), ink, 1.5 * k)
+        } else {
+            ui.gfx.dl.round_rect(Rect::new(send.x + 14. * k, send.y + 8.5 * k, 2. * k, 14. * k), ink, k);
+            ui.gfx.dl.polyline(&[(8.5, 15.), (15., 8.5), (21.5, 15.)].map(|(x, y)| (send.x + x * k, send.y + y * k)), 2. * k, ink)
+        }
+        if let Some(node) = self.surface.put(send, a, Role::Button, l.t(hint)) {
+            if interrupting {
+                node.help = Some(ui.say("Stopping…", "Остановка…").into());
+            }
+        }
+        toolbar.draw(ui, &mut self.surface, self.popup.as_ref(), input);
+        let mut y = top;
+        if limits && top >= r.y + strip {
+            y -= strip;
+            quota::strip(ui, &mut self.surface, &self.quota, &self.settings, &c.meta.root.target, self.utc_offset_ms, Rect::new(x, y, w, strip - if compact { 2. * k } else { 6. * k }));
+        }
+        y = queue::draw(ui, &mut self.surface, c, Rect::new(x, r.y, w, y - r.y));
+        if new {
+            return;
+        }
+        y = workers::activity(ui, &mut self.surface, c, Rect::new(x, r.y, w, y - r.y));
+        let target = &c.meta.root.target;
+        let setup = self.setup.get(&(c.meta.provider, target.clone()));
+        let login = !target.is_local() && matches!(setup, Some(ProviderSetup::SignedOut { .. }));
+        if login || matches!(c.status.link, Link::Lost { .. }) {
+            let (lost, detail) = match &c.status.link {
+                Link::Lost { reason: DisconnectReason::SignedOut, .. } if matches!(setup, Some(ProviderSetup::Ready { .. })) => (None, ""),
+                Link::Lost { reason, detail, .. } => (Some(*reason), detail.as_str()),
+                _ => (None, ""),
+            };
+            let reason = l.pick(detail);
+            let mut msg = match setup {
+                Some(ProviderSetup::SignedOut { command, .. }) if login => {
+                    let current = self.targets.iter().find(|t| *t == target).unwrap_or(target);
+                    format!("{} · {} · {command}", l.t(L::SignedOut), l.target(current))
+                }
+                Some(ProviderSetup::SignedOut { command, .. }) => format!("{} · {command}.", l.t(L::Login)),
+                Some(ProviderSetup::Foreign { .. }) => l.t(L::Foreign).to_owned(),
+                Some(ProviderSetup::Missing { .. }) => l.t(L::Install).to_owned(),
+                _ => l
+                    .t(match lost {
+                        Some(DisconnectReason::SignedOut) => L::Login,
+                        Some(DisconnectReason::ExecutableMissing) => L::Install,
+                        _ => L::Disconnected,
+                    })
+                    .to_owned(),
+            };
+            if !reason.trim().is_empty() {
+                if !msg.ends_with(['.', '!', '?', '…']) {
+                    msg.push('.')
+                }
+                msg.push(' ');
+                msg.push_str(reason.trim());
+                if !msg.ends_with(['.', '!', '?', '…']) {
+                    msg.push('.')
+                }
+            }
+            let (action, label) = if login { (Action::Open(Panel::Setup(id)), l.t(L::SignIn)) } else { (Action::Reconnect(id), l.t(L::Reconnect)) };
+            let bw = (ui.measure(label, Style::Control) + 20. * k).min(w);
+            let stack = w - bw < 100. * k;
+            let mw = if stack { w } else { w - bw - 10. * k };
+            let notice_style = if compact { Style::Caption } else { Style::Control };
+            let line = ui.line_height(notice_style);
+            let (first, rest) = wrap_line(ui, &msg, mw, notice_style);
+            let text_h = if rest.is_empty() { line } else { line * 2. };
+            let bh = (line + 6. * k).max(26. * k);
+            let row_h = if stack { text_h + bh + 4. * k } else { text_h.max(bh) };
+            y -= row_h + 6. * k;
+            let alert = Rect::new(x, y + (if stack { 0. } else { (row_h - text_h) / 2. }), mw, text_h);
+            self.surface.put(alert, Action::Disabled, Role::Alert, &msg);
+            ui.label(Rect::new(x, alert.y, mw, line), first, notice_style, p.red);
+            if !rest.is_empty() {
+                ui.label(Rect::new(x, alert.y + line, mw, line), &rest.replace(['\n', '\r'], " "), notice_style, p.red);
+            }
+            let b = Rect::new(if stack { x } else { x + w - bw }, y + if stack { text_h + 4. * k } else { (row_h - bh) / 2. }, bw, bh);
+            ui.gfx.dl.round_rect(b, p.input, 6. * k);
+            ui.gfx.dl.outline(b, p.track, 6. * k, k);
+            self.surface.button(ui, b, action, label, label);
+        }
+        self.surface.region = Some(Region::Document);
+        let Some(s) = c.streams.get_mut(&c.scope) else {
+            self.surface.button(ui, Rect::new(x, r.y + 12. * k, w, 32. * k), Action::Reload(id), l.t(L::Reload), l.t(L::Reload));
+            return;
+        };
+        let doc = Rect::new(r.x, r.y + 8. * k, r.w, (y - r.y - 10. * k).max(0.));
+        let reuse = !self.refresh_docs && s.bounds == doc && !s.draw.is_empty();
+        s.bounds = doc;
+        let doc_node = self.surface.put(doc, Action::Doc(id), Role::List, &l.pick(if c.meta.title.is_empty() { l.t(L::Main) } else { &c.meta.title })).map(|n| n.id).unwrap_or(self.surface.parent);
+        let mut effects = vec![];
+        if s.loading {
+            center(ui, doc, l.t(L::Loading), Style::Control, p.secondary)
+        } else if doc.h > 0. {
+            if reuse {
+                ui.gfx.dl.instances.extend_from_slice(&s.draw);
+            } else {
+                let find = self.popup.as_ref().filter(|p| p.kind == Panel::Find(id)).map_or("", |p| p.editor.draft.text.as_str());
+                let context = doc::DocContext { root: &c.meta.root, status: &c.status, find, budget: &self.layout_budget, leaves: &s.leaves, images: &self.image_info };
+                let first = ui.gfx.dl.instances.len();
+                let previous = ui.next_frame.take();
+                let stats = s.view.frame(ui, doc, &mut s.document, &context, &mut effects);
+                let idle = ui.next_frame.is_none() && !stats.pending;
+                if let Some(delay) = previous {
+                    ui.wake_in(delay)
+                }
+                ui.gfx.dl.confine(first, doc);
+                if stats.pending {
+                    ui.wake_in(Duration::from_millis(8))
+                }
+                s.visible = stats.visible;
+                s.document.touch(stats.keep);
+                let instances = &ui.gfx.dl.instances[first..];
+                let cap = 32768 / self.solved.panes.len().max(1);
+                s.draw.clear();
+                if s.draw.capacity() > cap {
+                    s.draw = Vec::new()
+                }
+                if idle && instances.len() <= cap && !instances.iter().any(|i| i.texture_id().is_some()) {
+                    s.draw.reserve_exact(instances.len());
+                    s.draw.extend_from_slice(instances)
+                }
+            }
+            let start = self.surface.tree.nodes.len();
+            s.view.accessibility(doc_node, &mut self.surface.tree.nodes);
+            for node in &mut self.surface.tree.nodes[start..] {
+                for text in std::iter::once(&mut node.name).chain(node.value.iter_mut()).chain(node.help.iter_mut()) {
+                    if let std::borrow::Cow::Owned(chosen) = l.pick(text) {
+                        *text = chosen
+                    }
+                }
+                if node.focusable && node.enabled && matches!(node.role, Role::Button | Role::ToggleButton | Role::Link | Role::Edit) {
+                    self.surface.actions.push((node.id, Action::DocumentItem(id, node.id), Region::Document));
+                }
+                self.doc_nodes.insert(node.id, id);
+            }
+        }
+        let pending = c.status.approvals.iter().find(|a| !a.answered && !c.answered.contains(&a.request.id) && (!doc::INLINE_APPROVALS || c.scope != Scope::Foreground || !s.visible.contains(&a.block.0) || s.document.block(a.block).is_none()));
+        if let Some(a) = pending {
+            let row = Rect::new(x, y - 30. * k, w, 28. * k);
+            ui.gfx.dl.round_rect(row, p.input, 6. * k);
+            ui.gfx.dl.outline(row, p.amber, 6. * k, k);
+            let short = w < 440. * k;
+            let button = Rect::new(x, row.y, if short { w * 0.56 } else { 150. * k }, row.h);
+            self.surface.button(ui, button, Action::Reveal(id, Some(a.block)), l.t(L::Attention), l.t(L::Attention));
+            let rest = Rect::new(button.right(), row.y, w - button.w, row.h);
+            let choices = &a.request.options;
+            let summary = match &a.request.subject {
+                ApprovalSubject::Command { command, kind: CommandRequest::Run, extra, cwd: None } if extra.is_empty() && !command.contains(['\n', '\r']) => Some(l.pick(command)),
+                _ => None,
+            };
+            let option_width = choices.iter().map(|o| ui.measure(&l.option(o), Style::Control) + 24. * k).sum::<f32>();
+            if let Some(command) = summary.filter(|command| {
+                a.worker.is_none()
+                    && a.request.reason.is_none()
+                    && !choices.is_empty()
+                    && choices.iter().all(|o| o.detail.is_none() && matches!(o.kind, ApprovalChoice::AllowOnce | ApprovalChoice::Deny | ApprovalChoice::DenyAndStop | ApprovalChoice::AllowSession))
+                    && ui.measure(command, Style::Code) + option_width + 16. * k < rest.w
+            }) {
+                ui.label(Rect::new(rest.x, rest.y, rest.w - option_width, rest.h), &command, Style::Code, p.text);
+                let mut left = rest.right() - option_width;
+                for o in choices {
+                    let label = l.option(o);
+                    let width = ui.measure(&label, Style::Control) + 24. * k;
+                    self.surface.button(ui, Rect::new(left, row.y, width, row.h), Action::Answer(id, a.request.id, o.id.clone()), &format!("{label} · {command}"), &label);
+                    left += width
+                }
+            } else {
+                self.surface.button(ui, rest, Action::Open(Panel::Approval(id, a.request.id)), l.t(L::Review), l.t(L::Review));
+            }
+            y -= 30. * k;
+        }
+        if !s.view.following() && y - r.y >= 36. * k {
+            let jump = Rect::new(x + w - 36. * k, y - 36. * k, 32. * k, 32. * k);
+            ui.gfx.dl.circle(jump, p.input);
+            ui.gfx.dl.ring(jump, p.border, k);
+            ui.gfx.dl.round_rect(Rect::new(jump.x + 15.2 * k, jump.y + 9. * k, 1.6 * k, 14. * k), p.text, k);
+            ui.gfx.dl.polyline(&[(10., 17.), (16., 23.), (22., 17.)].map(|(x, y)| (jump.x + x * k, jump.y + y * k)), 1.6 * k, p.text);
+            let n = s.view.unread_below();
+            let label = format!("{} · {n}", l.t(L::Latest));
+            if n > 0 {
+                ui.label(Rect::new(jump.x - 36. * k, jump.y, 36. * k, jump.h), &n.to_string(), Style::Caption, p.blue);
+            }
+            self.surface.put(jump, Action::Latest(id), Role::Button, &label);
+        }
+        for e in effects {
+            self.route(e)
+        }
+    }
+}

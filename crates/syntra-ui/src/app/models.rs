@@ -18,18 +18,47 @@ fn find<'a>(models: &'a [ModelInfo], id: Option<&str>) -> Option<&'a ModelInfo> 
     })
 }
 
+fn selection<'a>(models: &'a [ModelInfo], id: Option<&str>) -> Option<&'a ModelInfo> {
+    match (models, id) {
+        ([only], None | Some("default")) => Some(only),
+        _ => find(models, id),
+    }
+}
+
 fn display_name(name: &str) -> String {
     let name = name.strip_prefix("Claude · ").or_else(|| name.strip_prefix("Codex · ")).or_else(|| name.strip_prefix("Claude ")).unwrap_or(name);
     if let Some(id) = name.strip_prefix("claude-") {
-        let terms: Vec<_> = id.split('-').collect();
-        if let [family, major, minor] = terms.as_slice() {
-            if major.parse::<u8>().is_ok() && minor.parse::<u8>().is_ok() {
-                let mut chars = family.chars();
-                if let Some(first) = chars.next() {
-                    return format!("{}{} {major}.{minor}", first.to_uppercase(), chars.as_str());
-                }
+        let mut terms: Vec<_> = id.split('-').collect();
+        if terms.last().is_some_and(|s| s.len() == 8 && s.bytes().all(|b| b.is_ascii_digit())) {
+            terms.pop();
+        }
+        let family = |v: &str| match v {
+            "opus" => Some("Opus"),
+            "haiku" => Some("Haiku"),
+            "sonnet" => Some("Sonnet"),
+            _ => None,
+        };
+        let model = match terms.as_slice() {
+            [family_id, major, minor] if family(family_id).is_some() => Some((family_id, *major, Some(*minor))),
+            [major, minor, family_id] => Some((family_id, *major, Some(*minor))),
+            [family_id, major] if family(family_id).is_some() => Some((family_id, *major, None)),
+            [major, family_id] => Some((family_id, *major, None)),
+            _ => None,
+        };
+        if let Some((family_id, major, minor)) = model {
+            if let Some(family) = family(family_id).filter(|_| major.parse::<u8>().is_ok() && minor.is_none_or(|m| m.parse::<u8>().is_ok())) {
+                return format!("{family} {major}{}", minor.map(|m| format!(".{m}")).unwrap_or_default());
             }
         }
+    }
+    if let Some(id) = name.strip_prefix("gpt-") {
+        let mut parts = id.split('-');
+        let mut s = format!("GPT-{}", parts.next().unwrap_or_default());
+        for part in parts {
+            s.push(' ');
+            s.push_str(if part == "codex" { "Codex" } else { part });
+        }
+        return s;
     }
     name.to_owned()
 }
@@ -41,7 +70,7 @@ fn label(l: Lang, model: &ModelInfo) -> String {
         if model.id == "default" {
             String::new()
         } else {
-            model.id.clone()
+            display_name(&model.id)
         }
     } else {
         display_name(name)
@@ -51,6 +80,8 @@ fn label(l: Lang, model: &ModelInfo) -> String {
 fn effort(l: Lang, id: &str) -> String {
     let s = l.pick(id);
     match s.as_ref() {
+        "none" if l.0 => "Без рассуждений".into(),
+        "minimal" if l.0 => "Минимальное".into(),
         "low" if l.0 => "Низкое".into(),
         "medium" if l.0 => "Среднее".into(),
         "high" if l.0 => "Высокое".into(),
@@ -64,7 +95,7 @@ fn effort(l: Lang, id: &str) -> String {
 }
 
 pub(super) fn names(l: Lang, models: &[ModelInfo], settings: &ProviderSettings) -> (String, String) {
-    let model = find(models, settings.model.as_deref());
+    let model = selection(models, settings.model.as_deref());
     let name = model.map(|m| label(l, m)).or_else(|| settings.model.as_deref().map(|s| display_name(&l.pick(s)))).filter(|s| !s.is_empty() && s != "default").unwrap_or_else(|| l.t(L::DefaultModel).into());
     let level = settings.effort.as_deref().filter(|s| *s != "default").or_else(|| model?.default_effort.as_deref()).filter(|s| *s != "default").map_or_else(|| l.t(L::DefaultEffort).into(), |s| effort(l, s));
     (name, level)
@@ -131,7 +162,7 @@ impl App {
                 add(label(l, model), Choice::Model(m.provider, Some(model.id.clone())), current == Some(&model.id), &model.description)
             }
         } else {
-            let model = find(models, next.model.as_deref());
+            let model = selection(models, next.model.as_deref());
             let base = model.and_then(|m| m.default_effort.as_deref()).filter(|s| *s != "default");
             let current = next.effort.as_deref();
             add(default(base.map(|s| effort(l, s)).unwrap_or_default()), Choice::Effort(None), current.is_none() || current == base || current == Some("default"), "");

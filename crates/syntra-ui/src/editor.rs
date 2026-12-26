@@ -254,6 +254,24 @@ impl Editor {
         self.scroll = (self.scroll + by).clamp(0., self.maximum);
         self.reveal = false
     }
+    pub fn content_height<B: TextBackend>(&self, ui: &mut Ui<'_, B>, width: f32, limit: f32) -> f32 {
+        let line = ui.line_height(TextRole::Prose);
+        if self.draft.text.is_empty() && self.preedit.text.is_empty() {
+            return line;
+        }
+        if self.draft.text.len() > 8192 || self.draft.text.lines().take(32).count() as f32 * line >= limit {
+            return limit;
+        }
+        let mut text = Cow::Borrowed(self.draft.text.as_str());
+        if !self.preedit.text.is_empty() {
+            text.to_mut().replace_range(self.selection(), &self.preedit.text);
+        }
+        let spans = [Span::new(0..text.len(), ui.style(TextRole::Prose), ui.palette.text)];
+        let mut p = Paragraph::new(&text, &spans, width.max(1.), line, line * 2., true);
+        p.layout(ui.gfx);
+        p.height().min(limit)
+    }
+
     pub fn draw<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, area: Rect, focus: bool, hint: &str) -> Option<Rect> {
         let role = TextRole::Prose;
         let composing = focus && !self.preedit.text.is_empty();

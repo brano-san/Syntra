@@ -3,6 +3,7 @@ use super::*;
 mod queue;
 mod login;
 mod redesign;
+mod composer_controls;
 use syntra_core::session::{SessionState, Resume};
 use syntra_gfx::testing::TestText;
 use syntra_gfx::shell::Placement;

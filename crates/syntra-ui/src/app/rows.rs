@@ -33,6 +33,12 @@ impl Surface {
         let name = item.name.as_str();
         let mut role = if enabled { Role::MenuItem } else { Role::Text };
         match &item.decor {
+            Decor::Plain if matches!(item.action, Action::Open(Panel::Workers(..))) => {
+                hot(r, ui);
+                let open = matches!(item.action, Action::Open(Panel::Workers(_, None)));
+                ui.gfx.dl.chevron((r.x + 13. * k, r.y + r.h / 2.), 8. * k, if open { 90. } else { 0. }, 1.3 * k, p.secondary);
+                ui.label(Rect::new(r.x + 26. * k, r.y, r.w - 32. * k, r.h), name, Style::Control, p.secondary);
+            }
             Decor::Plain => return false,
             Decor::Header(title) => {
                 let icon = matches!(item.action, Action::Refresh(..));
@@ -60,11 +66,17 @@ impl Surface {
             Decor::Meter { window, reading, reset } => {
                 let t = r.inset(10. * k, 0.);
                 let reset_w = (ui.measure(&format!("{} 00.00 00:00", l.t(L::Resets)), Style::Caption) + 6. * k).min(t.w * 0.38);
-                let used_w = (ui.measure("◷100%", Style::Caption) + 12. * k).min(t.w * 0.25);
+                let full = t.w > 440. * k * ui.text_scale;
+                let used_w = if full { ui.measure(&format!("◷100% · 100% {}", l.t(L::Left)), Style::Caption) + 14. * k } else { (ui.measure("◷100%", Style::Caption) + 12. * k).min(t.w * 0.25) };
                 let window_w = (t.w * 0.22).min(100. * k);
                 let bar_x = t.x + window_w;
                 let bar_w = t.w - window_w - used_w - reset_w;
-                let value = quota::percent(l, *reading);
+                let mut value = quota::percent(l, *reading);
+                if let Reading::Percent { used, .. } = reading {
+                    if full {
+                        value.push_str(&format!(" · {:.0}% {}", 100. - used, l.t(L::Left)));
+                    }
+                }
                 ui.label(Rect::new(t.x, t.y, window_w - 4. * k, t.h), window, Style::Control, p.text);
                 quota::bar(ui, Rect::new(bar_x, t.y + t.h / 2. - 2.5 * k, bar_w, 5. * k), *reading);
                 center(ui, Rect::new(bar_x + bar_w, t.y, used_w, t.h), &value, Style::Caption, p.text);
@@ -106,7 +118,17 @@ impl Surface {
                 ui.gfx.dl.circle(Rect::new(x - 3.5 * k, y - 3.5 * k, 7. * k, 7. * k), color);
                 let width = ui.measure(&elapsed, Style::Caption);
                 let time_x = r.right() - width - 26. * k;
-                ui.label(Rect::new(x + 11. * k, r.y, time_x - x - 18. * k, r.h), name, Style::Control, p.text);
+                let status = item.value.as_deref().unwrap_or_default();
+                let status_w = ui.measure(status, Style::Caption) + 14. * k;
+                let remaining = time_x - x - 18. * k;
+                let label_w = if remaining > status_w + 78. * k {
+                    ui.label(Rect::new(time_x - status_w, r.y, status_w, r.h), status, Style::Caption, p.secondary);
+                    remaining - status_w
+                } else {
+                    remaining
+                };
+                let short = middle(ui, name, label_w, Style::Control);
+                ui.label(Rect::new(x + 11. * k, r.y, label_w, r.h), &short, Style::Control, p.text);
                 ui.label(Rect::new(time_x, r.y, width + 1., r.h), &elapsed, Style::Caption, p.secondary);
                 ui.gfx.dl.chevron((r.right() - 11. * k, y), 7. * k, 0., 1.3 * k, p.secondary);
             }
@@ -147,7 +169,7 @@ impl Surface {
     }
 }
 
-fn middle<B: TextBackend>(ui: &mut Ui<'_, B>, s: &str, width: f32, style: Style) -> String {
+pub(super) fn middle<B: TextBackend>(ui: &mut Ui<'_, B>, s: &str, width: f32, style: Style) -> String {
     use unicode_segmentation::UnicodeSegmentation;
     if ui.measure(s, style) <= width {
         return s.to_owned();

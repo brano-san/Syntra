@@ -366,86 +366,6 @@ impl App {
         }
         rows
     }
-    fn workers(&self, id: SessionId, expanded: Option<WorkerKind>) -> Vec<Item> {
-        let mut rows = vec![];
-        let Some(c) = self.chats.get(&id) else { return rows };
-        let l = self.lang();
-        for kind in [WorkerKind::Agent, WorkerKind::Task] {
-            let agents = kind == WorkerKind::Agent;
-            let mut active: Vec<_> = c.workers.running(kind).collect();
-            let finished = c.workers.finished(kind).count();
-            if active.is_empty() && finished == 0 {
-                continue;
-            }
-            let header = format!("{} · {}", l.t(if agents { L::Agents } else { L::Background }), active.len());
-            let can_stop = c.status.connection.filter(|_| c.status.ready.as_ref().is_some_and(|r| r.capabilities.stop_worker));
-            let stop = can_stop.filter(|_| active.iter().all(|w| w.can_stop));
-            let group = if active.is_empty() {
-                Item::new("", A::Disabled)
-            } else {
-                let action = stop.map_or(A::Disabled, |conn| {
-                    let runs = active.iter().map(|w| WorkerRun { id: w.id.clone(), run: w.run }).collect();
-                    A::Open(Panel::Confirm(id, conn, kind, runs))
-                });
-                Item::new(l.t(if agents { L::StopAgents } else { L::StopTasks }), action).help(if stop.is_none() { l.t(L::Unsupported) } else { "" })
-            };
-            rows.push(group.decor(Decor::Header(header)));
-            active.sort_by_cached_key(|w| {
-                let mut path = vec![w.id.clone()];
-                let mut node = *w;
-                while let Some(parent) = node.parent.as_ref().and_then(|id| c.workers.get(id)) {
-                    if path.len() >= 16 {
-                        break;
-                    }
-                    path.push(parent.id.clone());
-                    node = parent
-                }
-                path.reverse();
-                path
-            });
-            let worker = |rows: &mut Vec<Item>, w: &Worker| {
-                let title = l.pick(if w.title.is_empty() { w.id.as_str() } else { &w.title });
-                let running = w.status == WorkerStatus::Running;
-                let stop = can_stop.filter(|_| running && w.can_stop);
-                let status = l.t(match w.status {
-                    WorkerStatus::Running => L::Running,
-                    WorkerStatus::Idle => L::WorkerIdle,
-                    WorkerStatus::Failed => L::Failed,
-                    WorkerStatus::Stopped => L::Stopped,
-                    WorkerStatus::Lost => L::Lost,
-                    WorkerStatus::Completed => L::Finished,
-                });
-                let mut help = format!("{title} · {status}");
-                if let Some(summary) = &w.summary {
-                    help.push('\n');
-                    help.push_str(summary)
-                }
-                if running && stop.is_none() {
-                    help.push('\n');
-                    help.push_str(l.t(L::Unsupported))
-                }
-                let mut item = Item::new(title.as_ref(), A::Stream(id, Some(w.id.clone()))).help(help).decor(Decor::Worker { state: w.status, started: w.started_ms, ended: w.ended_ms, stop: stop.is_some() });
-                item.indent = c.workers.depth(&w.id).min(8);
-                rows.push(item);
-                if let Some(conn) = stop {
-                    rows.push(Item::new(format!("{} · {title}", l.t(L::Stop)), A::StopGroup(id, conn, kind, vec![WorkerRun { id: w.id.clone(), run: w.run }])).decor(Decor::Stop))
-                }
-            };
-            for w in active {
-                worker(&mut rows, w)
-            }
-            if finished > 0 {
-                let open = expanded == Some(kind);
-                rows.push(Item::new(format!("{} {} · {finished}", if open { "⌄" } else { "›" }, l.t(L::Finished)), A::Open(Panel::Workers(id, (!open).then_some(kind)))));
-                if open {
-                    for w in c.workers.finished(kind) {
-                        worker(&mut rows, w)
-                    }
-                }
-            }
-        }
-        rows
-    }
     pub(super) fn draw_popup<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, ime: &mut Option<Rect>) {
         let Some(mut pop) = self.popup.take() else {
             self.preview_text = None;
@@ -497,7 +417,7 @@ impl App {
             Panel::Quota => (L::Quota, 560., false),
             Panel::Changes(_) => (L::GitChanges, 540., false),
             Panel::Working => (L::Running, 390., false),
-            Panel::Workers(..) => (L::Workers, 340., false),
+            Panel::Workers(..) => (L::Workers, 460., false),
             Panel::Confirm(..) => (L::ConfirmStop, 340., false),
             Panel::Approval(..) => (L::Review, 480., false),
             Panel::Rename(_) | Panel::RenameProject(_) => (L::Rename, 440., true),

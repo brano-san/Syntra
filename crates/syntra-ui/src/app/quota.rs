@@ -55,7 +55,18 @@ fn details(l: Lang, q: &QuotaEntry, m: &Measured, now: i64, offset: i64) -> Stri
         Reading::Unavailable => l.pick(reason(l, Some(q))).into_owned(),
         r => percent(l, r),
     };
-    let reset = m.bucket.resets_at_ms.map(|t| format!(" · {} {}", l.t(L::Reset), clock(t + offset, now + offset))).unwrap_or_default();
+    let reset = m
+        .bucket
+        .resets_at_ms
+        .map(|t| {
+            let exact = clock(t.saturating_add(offset), now.saturating_add(offset));
+            if t > now {
+                format!(" · {} {} · {exact}", l.t(L::ResetsIn), countdown(l, t, now))
+            } else {
+                format!(" · {} {exact}", l.t(L::Reset))
+            }
+        })
+        .unwrap_or_default();
     format!("{} · {value}{reset}\n{} · {} {} · {}", window(l, m), updated(l, m.at_ms, now), l.t(L::Source), q.scope.provider.label(), l.target(&q.scope.target))
 }
 fn updated(l: Lang, at: i64, now: i64) -> String {
@@ -89,6 +100,9 @@ pub(super) fn bar<B: TextBackend>(ui: &mut Ui<'_, B>, r: Rect, reading: Reading)
     }
 }
 
+fn countdown(l: Lang, reset: i64, now: i64) -> String {
+    duration(l, (reset.saturating_sub(now).saturating_add(59999) / 60000).clamp(0, i64::from(u32::MAX)) as u32)
+}
 struct Gauge {
     window: String,
     reading: Reading,
@@ -96,61 +110,88 @@ struct Gauge {
     reset: String,
     help: String,
 }
+
 struct Group {
     provider: ProviderKind,
     gauges: Vec<Gauge>,
     help: String,
 }
 
+#[derive(Clone, Copy)]
+struct Layout {
+    icons: bool,
+    clock: bool,
+    reset: bool,
+    windows: bool,
+    gap: f32,
+    bar: f32,
+}
+
 impl Group {
-    fn width<B: TextBackend>(&self, ui: &mut Ui<'_, B>, bar: f32) -> f32 {
+    fn width<B: TextBackend>(&self, ui: &mut Ui<'_, B>, layout: Layout) -> f32 {
         let k = ui.scale;
-        let mut w = ui.measure(self.provider.label(), Style::Caption) + 5. * k;
+        let mut w = ui.measure(self.provider.label(), Style::Control) + if layout.icons { 26. } else { 6. } * k;
         if self.gauges.is_empty() {
             return w + ui.measure("—", Style::Caption);
         }
         for (i, g) in self.gauges.iter().enumerate() {
             if i > 0 {
-                w += 10. * k
+                w += layout.gap;
             }
-            if !g.window.is_empty() {
-                w += ui.measure(&g.window, Style::Caption) + 3. * k
+            if layout.windows {
+                w += ui.measure(&g.window, Style::Caption) + 4. * k;
             }
-            w += bar + 3. * k + ui.measure(&g.value, Style::Caption);
-            if !g.reset.is_empty() {
-                w += 4. * k + ui.measure(&g.reset, Style::Caption)
+            w += layout.bar + 4. * k + ui.measure(&g.value, Style::Caption);
+            if layout.reset && !g.reset.is_empty() {
+                w += if layout.clock { 20. } else { 6. } * k + ui.measure(&g.reset, Style::Caption)
             }
         }
         w
     }
-    fn draw<B: TextBackend>(&self, ui: &mut Ui<'_, B>, row: Rect, bar_width: f32) {
+    fn draw<B: TextBackend>(&self, ui: &mut Ui<'_, B>, row: Rect, layout: Layout) {
         let k = ui.scale;
         let p = ui.palette;
-        let label = |ui: &mut Ui<'_, B>, x: f32, text: &str| ui.label(Rect::new(x, row.y, (row.right() - x + 1.).max(0.), row.h), text, Style::Caption, p.secondary);
-        let mut x = row.x + label(ui, row.x, self.provider.label()) + 5. * k;
+        let mut x = row.x;
+        let mid = row.y + row.h / 2.;
+        if layout.icons {
+            composer::provider(ui, self.provider, x + 7. * k, mid);
+            x += 20. * k;
+        }
+        let label = |ui: &mut Ui<'_, B>, x: f32, text: &str, role, color| ui.label(Rect::new(x, row.y, (row.right() - x + 1.).max(0.), row.h), text, role, color);
+        x += label(ui, x, self.provider.label(), Style::Control, p.text) + 6. * k;
         if self.gauges.is_empty() {
-            label(ui, x, "—");
+            label(ui, x, "—", Style::Caption, p.secondary);
         }
         for (i, g) in self.gauges.iter().enumerate() {
             if i > 0 {
-                x += 10. * k
+                x += layout.gap;
             }
-            if !g.window.is_empty() {
-                x += label(ui, x, &g.window) + 3. * k
+            if layout.windows {
+                x += label(ui, x, &g.window, Style::Caption, p.secondary) + 4. * k
             }
-            bar(ui, Rect::new(x, row.y + row.h / 2. - 2. * k, bar_width, 4. * k), g.reading);
-            x += bar_width + 3. * k;
-            x += label(ui, x, &g.value);
-            if !g.reset.is_empty() {
-                x += 4. * k + label(ui, x + 4. * k, &g.reset)
+            bar(ui, Rect::new(x, mid - 2. * k, layout.bar, 4. * k), g.reading);
+            x += layout.bar + 4. * k;
+            x += label(ui, x, &g.value, Style::Caption, p.text);
+            if layout.reset && !g.reset.is_empty() {
+                x += 6. * k;
+                if layout.clock {
+                    ui.gfx.dl.ring(Rect::new(x, mid - 5. * k, 10. * k, 10. * k), p.decoration, 1.1 * k);
+                    ui.gfx.dl.polyline(&[(x + 5. * k, mid - 2.5 * k), (x + 5. * k, mid), (x + 7. * k, mid + k)], 1.1 * k, p.decoration);
+                    x += 14. * k
+                }
+                x += label(ui, x, &g.reset, Style::Caption, p.secondary)
             }
         }
     }
 }
 
 pub(super) fn strip<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Surface, cache: &QuotaCache, settings: &Settings, target: &Target, offset: i64, r: Rect) {
+    if !settings.show_limits || !settings.claude && !settings.codex || r.w <= 0. {
+        return;
+    }
     let k = ui.scale;
     let l = Lang(ui.russian);
+    let p = ui.palette;
     let now = ui.now_ms;
     let mut groups = Vec::with_capacity(2);
     for provider in ProviderKind::ALL.into_iter().filter(|v| settings.enabled(*v)) {
@@ -160,71 +201,97 @@ pub(super) fn strip<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Surface, c
         if let Some(q) = q.filter(|q| !q.buckets.is_empty()) {
             for m in q.ordered().into_iter().take(2) {
                 let reading = q.reading(m, now);
-                let reset = m.bucket.resets_at_ms.filter(|t| *t > now).map(|t| duration(l, ((t.saturating_sub(now).saturating_add(59999)) / 60000) as u32)).unwrap_or_default();
+                let reset = m.bucket.resets_at_ms.filter(|t| *t > now).map(|t| countdown(l, t, now)).unwrap_or_default();
                 if !reset.is_empty() || matches!(reading, Reading::Percent { stale: false, .. }) {
                     ui.wake_in(Duration::from_millis((60000 - now.rem_euclid(60000)) as u64))
                 }
-                let reset = if reset.is_empty() { reset } else { format!("{} {reset}", l.t(L::ResetsIn)) };
-                let value = if matches!(reading, Reading::Threshold(_)) { "—".into() } else { percent(l, reading) };
-                gauges.push(Gauge { window: window(l, m), reading, value, reset, help: details(l, q, m, now, offset) });
+                let detail = details(l, q, m, now, offset);
+                if !help.is_empty() {
+                    help.push('\n')
+                }
+                help.push_str(&detail);
+                let value = match reading {
+                    Reading::Threshold(BucketStatus::Exhausted) => "!".into(),
+                    Reading::AwaitingReset => "↻".into(),
+                    _ => percent(l, reading),
+                };
+                gauges.push(Gauge { window: window(l, m), reading, value, reset, help: detail })
             }
         } else {
             help = l.pick(reason(l, q)).into_owned();
         }
-        groups.push(Group { provider, gauges, help });
+        groups.push(Group { provider, gauges, help })
     }
-    let scale = ui.text_scale;
-    ui.text_scale = scale.min(1.);
-    let gap = if r.w < 230. * k { 10. * k } else { 18. * k };
-    let mut length = 28. * k;
-    let total = |ui: &mut Ui<'_, B>, groups: &[Group], len| groups.iter().map(|g| g.width(ui, len)).sum::<f32>() + gap * groups.len().saturating_sub(1) as f32;
-    for keep in [1, 0] {
-        if total(ui, &groups, length) > r.w {
-            for g in groups.iter_mut().flat_map(|group| group.gauges.iter_mut().skip(keep)) {
-                g.reset.clear()
-            }
-        }
+    let old_scale = ui.text_scale;
+    ui.text_scale = ui.text_scale.min((r.h / (18. * k)).max(1.));
+    let pad = if r.w < 280. * k { 5. } else { 9. } * k;
+    let gap = if r.w < 280. * k { 12. } else { 22. } * k;
+    let available = (r.w - 2. * pad - gap * groups.len().saturating_sub(1) as f32).max(1.);
+    let total = |ui: &mut Ui<'_, B>, groups: &[Group], layout| groups.iter().map(|g| g.width(ui, layout)).sum::<f32>();
+    let mut layout = Layout { icons: true, clock: settings.reset_times, reset: settings.reset_times, windows: true, gap: 16. * k, bar: 24. * k };
+    if layout.clock && total(ui, &groups, layout) > available {
+        layout.clock = false;
+        layout.gap = 12. * k;
     }
-    if total(ui, &groups, length) > r.w {
+    if total(ui, &groups, layout) > available {
+        layout.reset = false;
+        layout.gap = 9. * k;
+        layout.bar = 18. * k;
+    }
+    if total(ui, &groups, layout) > available {
+        layout.icons = false;
+    }
+    if total(ui, &groups, layout) > available {
         for group in &mut groups {
-            group.gauges.sort_by(|a, b| {
-                let score = |r| if let Reading::Percent { used, .. } = r { used } else { -1. };
-                score(b.reading).total_cmp(&score(a.reading))
-            });
             group.gauges.truncate(1);
         }
-        let count = groups.iter().map(|g| g.gauges.len()).sum::<usize>().max(1) as f32;
-        length = ((r.w - total(ui, &groups, 0.)) / count).clamp(8. * k, length)
+        layout.icons = total(ui, &groups, Layout { icons: true, ..layout }) <= available
     }
-    if total(ui, &groups, length) > r.w + 0.1 {
-        for g in groups.iter_mut().flat_map(|group| &mut group.gauges) {
-            g.window.clear()
-        }
+    if total(ui, &groups, layout) > available {
+        layout.windows = false;
+        layout.bar = 12. * k;
+    }
+    if total(ui, &groups, layout) > available {
+        let base = total(ui, &groups, Layout { bar: 0., ..layout });
+        layout.bar = ((available - base) / groups.len() as f32).clamp(6. * k, 12. * k);
         for _ in 0..10 {
-            if total(ui, &groups, length) <= r.w {
+            if total(ui, &groups, layout) <= available {
                 break;
             }
             ui.text_scale *= 0.94;
         }
     }
-    let mut x = r.x;
-    for group in groups {
-        let row = Rect::new(x, r.y, group.width(ui, length), r.h);
-        group.draw(ui, row, length);
-        if let Some(n) = surface.put(row, Action::Open(Panel::Quota), Role::Button, &format!("{} · {}", group.provider.label(), l.t(L::Quota))) {
-            let mut help = group.help;
-            for gauge in group.gauges {
-                if !help.is_empty() {
-                    help.push('\n')
-                }
-                help.push_str(&gauge.help)
-            }
-            n.help = Some(help.clone());
-            n.value = Some(help)
+    let count = groups.iter().map(|group| group.gauges.len()).sum::<usize>().max(1);
+    layout.bar += ((available - total(ui, &groups, layout)).max(0.) / count as f32).min(24. * k);
+    let content = total(ui, &groups, layout);
+    let strip_w = (content + 2. * pad + gap * groups.len().saturating_sub(1) as f32).min(r.w);
+    let strip = Rect::new(r.x + (r.w - strip_w) * 0.5, r.y, strip_w, r.h);
+    ui.gfx.dl.round_rect(strip, p.sidebar, 8. * k);
+    ui.gfx.dl.outline(strip, p.border, 8. * k, k);
+    let mut x = strip.x + pad;
+    let mut left = strip.x;
+    let last = groups.len() - 1;
+    for (i, group) in groups.into_iter().enumerate() {
+        let row = Rect::new(x, r.y, group.width(ui, layout).min((strip.right() - x).max(0.)), r.h);
+        let right = if i == last { strip.right() } else { row.right() + gap / 2. };
+        let hit = Rect::new(left, r.y, right - left, r.h);
+        if ui.hovered(hit) {
+            ui.gfx.dl.round_rect(hit.inset(k, k), p.hover, 7. * k)
+        }
+        if i != last {
+            ui.gfx.dl.rect(Rect::new(right - k / 2., r.y + r.h * 0.20, k, r.h * 0.6), p.outline)
+        }
+        let start = ui.gfx.dl.instances.len();
+        group.draw(ui, row, layout);
+        ui.gfx.dl.confine(start, hit);
+        if let Some(n) = surface.put(hit, Action::Open(Panel::Quota), Role::Button, &format!("{} · {}", group.provider.label(), l.t(L::Quota))) {
+            n.value = Some(if group.gauges.is_empty() { group.help.clone() } else { group.gauges.iter().map(|g| g.help.as_str()).collect::<Vec<_>>().join("\n") });
+            n.help = Some(if group.gauges.is_empty() { format!("{} · {}\n{}", group.provider.label(), l.target(target), group.help) } else { group.help })
         }
         x = row.right() + gap;
+        left = right;
     }
-    ui.text_scale = scale;
+    ui.text_scale = old_scale;
 }
 
 impl App {
@@ -248,6 +315,18 @@ impl App {
                         title.push_str(s)
                     }
                 }
+                let state = match self.setup.get(&(provider, target.clone())) {
+                    Some(ProviderSetup::SignedOut { .. }) => Some(l.t(L::SignedOut)),
+                    _ if q.is_some_and(|e| e.availability == QuotaAvailability::SignedOut) => Some(l.t(L::SignedOut)),
+                    Some(ProviderSetup::Ready { .. }) if q.is_some_and(|e| matches!(e.availability, QuotaAvailability::Reported | QuotaAvailability::Unlimited)) => Some(if l.0 { "Вход выполнен" } else { "Signed in" }),
+                    Some(ProviderSetup::Ready { .. }) => Some(l.t(L::Ready)),
+                    Some(ProviderSetup::Checking) => Some(l.t(L::Checking)),
+                    _ => None,
+                };
+                if let Some(state) = state {
+                    title.push_str(" · ");
+                    title.push_str(state);
+                }
                 rows.push(Item::new(l.t(L::Refresh), Action::Refresh(provider, target.clone())).decor(Decor::Header(title)));
                 if let Some(e) = q.filter(|q| !q.buckets.is_empty()) {
                     if e.blocked == Some(true) {
@@ -255,7 +334,7 @@ impl App {
                     }
                     for m in e.ordered() {
                         let read = e.reading(m, now);
-                        let reset = m.bucket.resets_at_ms.map(|t| format!("{} {}", l.t(L::Resets), clock(t + self.utc_offset_ms, now + self.utc_offset_ms))).unwrap_or_else(|| "—".into());
+                        let reset = m.bucket.resets_at_ms.map(|t| format!("{} {}", l.t(L::Resets), clock(t.saturating_add(self.utc_offset_ms), now.saturating_add(self.utc_offset_ms)))).unwrap_or_else(|| "—".into());
                         let detail = details(l, e, m, now, self.utc_offset_ms);
                         rows.push(Item::new(detail.lines().next().unwrap_or_default(), Action::Disabled).help(detail).decor(Decor::Meter { window: window(l, m), reading: read, reset }));
                     }
