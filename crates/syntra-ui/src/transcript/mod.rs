@@ -7,6 +7,7 @@ mod frame;
 mod input;
 mod work;
 mod cards;
+mod icons;
 
 use crate::effect::{Effect, OpenAction};
 use crate::markdown::{Markdown, Rich, Kind};
@@ -147,10 +148,15 @@ struct Interactions {
     drag: Option<input::Drag>,
     pressed: Option<(Action, f32, f32)>,
     hover: Option<u64>,
+    hint: Option<(u64, Instant)>,
     keyboard: Option<Action>,
     zoom: Option<scene::Picture>,
+    magnification: f32,
+    image_center: (f32, f32),
     pan: HashMap<Region, (f32, f32)>,
     diffs: HashSet<Region>,
+    folded_files: HashSet<(BlockId, Leaf)>,
+    code_options: HashSet<(Region, code::OptionKind)>,
     more: HashSet<(BlockId, u32)>,
     pages: HashMap<(BlockId, Leaf), u64>,
     questions: cards::Questions,
@@ -163,7 +169,7 @@ pub struct TranscriptView {
     id: u64,
     state: ViewState,
     heights: heights::Heights,
-    metrics: [f32; 3],
+    metrics: [f32; 5],
     count: usize,
     root: Arc<str>,
     russian: bool,
@@ -187,7 +193,7 @@ impl TranscriptView {
             id: next(),
             state: view,
             heights: heights::Heights::default(),
-            metrics: [0.; 3],
+            metrics: [0.; 5],
             count: 0,
             root: "".into(),
             russian: false,
@@ -250,11 +256,7 @@ impl TranscriptView {
         self.end_visible || matches!(self.state.scroll, Scroll::Follow)
     }
     pub fn unread_below(&self) -> usize {
-        if self.following() {
-            0
-        } else {
-            self.count.saturating_sub(self.state.read_until.map_or(0, |b| b.0 as usize + 1))
-        }
+        if self.following() { 0 } else { self.count.saturating_sub(self.state.read_until.map_or(0, |b| b.0 as usize + 1)) }
     }
     pub fn takes_text(&self) -> bool {
         self.interact.questions.editing().is_some()
@@ -280,7 +282,7 @@ impl TranscriptView {
         self.idle = None;
         cache::release(self.id);
         self.heights = heights::Heights::default();
-        self.metrics = [0.; 3];
+        self.metrics = [0.; 5];
         self.requests = HashSet::new();
         self.motion = 0.;
         let questions = std::mem::take(&mut self.interact.questions);

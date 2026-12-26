@@ -87,11 +87,7 @@ impl Questions {
                 chosen.clear();
                 self.input.remove(&key);
             }
-            if chosen.contains(&index) {
-                chosen.retain(|i| *i != index)
-            } else {
-                chosen.push(index)
-            }
+            if chosen.contains(&index) { chosen.retain(|i| *i != index) } else { chosen.push(index) }
         } else if item.free_text {
             if !item.multiple {
                 chosen.clear()
@@ -202,7 +198,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
         let gap = self.px(10.);
         match body {
             Body::User { text, attachments, delivery, .. } => {
-                let max = self.w * 0.85;
+                let max = self.w * if self.w < self.px(340.) { 0.94 } else { 0.85 };
                 let width = if text.len() <= MEASURED_MESSAGE && attachments.is_empty() {
                     let mut widest = 0f32;
                     for line in text.lines() {
@@ -222,6 +218,9 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
                     self.plain(text, TextRole::Prose, p.text, x + gap, width - 2. * gap, 0)
                 }
                 for (i, a) in attachments.iter().enumerate() {
+                    if i == 0 && !text.is_empty() {
+                        self.y += self.px(6.);
+                    }
                     let path = a.source.path.to_string();
                     if a.image {
                         self.picture(ImageSource::Path(path.clone()), &path, x + gap, width - 2. * gap, i)
@@ -308,9 +307,16 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
                     Some(ApprovalResolution::Answered) => self.say("Answered", "Ответ отправлен"),
                     Some(ApprovalResolution::Withdrawn) => self.say("Withdrawn", "Запрос отозван"),
                     None if !enabled => self.say("Waiting for confirmation", "Ожидается подтверждение"),
-                    None => self.say("Decision needed", "Нужно решение"),
+                    None => match &request.subject {
+                        ApprovalSubject::Command { kind: CommandRequest::HumanOnly, .. } => self.say("Human approval required", "Нужно разрешение человека"),
+                        ApprovalSubject::Command { kind: CommandRequest::WriteStdin, .. } => self.say("Allow input to the command?", "Разрешить ввод в команду?"),
+                        ApprovalSubject::Command { .. } => self.say("Allow this command?", "Разрешить запуск команды?"),
+                        ApprovalSubject::Edit { .. } => self.say("Allow file changes?", "Разрешить изменение файлов?"),
+                        ApprovalSubject::Tool { .. } => self.say("Allow tool use?", "Разрешить вызов инструмента?"),
+                        ApprovalSubject::Questions(_) => self.say("Your input is needed", "Нужен ваш ответ"),
+                    },
                 };
-                let color = if enabled { p.amber } else { p.secondary };
+                let width = (self.w - 2. * gap).max(1.);
                 let toggle = Expanded { block, operation: None };
                 if resolution.is_some() {
                     let expanded = self.state.expanded.contains(&toggle);
@@ -331,21 +337,23 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
                         return;
                     }
                 } else {
-                    self.item(self.rect(0.), Draw::Border(color, gap), None);
+                    let sensitive = matches!(request.subject, ApprovalSubject::Command { kind: CommandRequest::HumanOnly, .. }) || matches!(&request.subject,ApprovalSubject::Edit { changes } if changes.iter().any(|change|change.kind==ChangeKind::Delete));
+                    let color = if !enabled || matches!(request.subject, ApprovalSubject::Questions(_)) {
+                        p.secondary
+                    } else if sensitive {
+                        p.red
+                    } else {
+                        p.amber
+                    };
+                    self.item(self.rect(0.), Draw::Border(if sensitive && enabled { p.red } else { p.outline }, gap), None);
                     self.y += gap;
                     let title = worker.as_ref().map_or_else(|| title.to_owned(), |w| format!("{title} · {}", w.as_str()));
-                    self.label(self.rect(22.).inset(gap, 0.), title, role, color);
-                    self.y += self.px(24.);
-                }
-                let width = self.w - 2. * gap;
-                if let ApprovalSubject::Command { kind, .. } = &request.subject {
-                    let label = match kind {
-                        CommandRequest::Run => self.say("Run command", "Запуск команды"),
-                        CommandRequest::WriteStdin => self.say("Write to stdin", "Запись в stdin"),
-                        CommandRequest::HumanOnly => self.say("Human approval only", "Только с разрешения человека"),
-                    };
-                    self.label(self.rect(20.).inset(gap, 0.), label, TextRole::Caption, p.secondary);
-                    self.y += self.px(20.);
+                    let icon = self.px(18.);
+                    let h = self.ui.line_height(TextRole::Strong);
+                    self.item(Rect::new(gap, self.y, icon, h), Draw::Glyph(icons::Glyph::Shield, color), None);
+                    let inset = icon + self.px(6.);
+                    self.descriptive_text(&title, TextRole::Strong, p.text, gap + inset, (width - inset).max(1.));
+                    self.y += self.px(6.);
                 }
                 if let ApprovalSubject::Questions(items) = &request.subject {
                     let mut offset = 0;
@@ -409,8 +417,20 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
                         self.y += self.px(4.);
                     }
                 } else if let ApprovalSubject::Command { command, cwd, extra, .. } = &request.subject {
-                    self.plain(command, TextRole::Code, p.text, gap, width, 0);
+                    let inset = self.px(8.);
+                    let start = self.y;
+                    let slot = self.scene.items.len();
+                    self.item(Rect::new(gap, start, width, 0.), Draw::Fill(p.code, self.px(6.)), None);
+                    self.y += inset;
+                    self.plain(command, TextRole::Code, p.text, gap + inset, (width - 2. * inset).max(1.), 0);
+                    self.y += inset;
+                    self.scene.items[slot].rect.h = self.y - start;
+                    self.y += self.px(5.);
                     let mut offset = command.len() + 1;
+                    if cwd.is_none() {
+                        let project = format!("{} · {}", self.say("Project", "Проект"), self.context.root.path);
+                        self.descriptive_text(&project, TextRole::Caption, p.secondary, gap, width);
+                    }
                     for line in cwd.iter().chain(extra) {
                         let text = pick(line, self.ui.russian);
                         self.plain(&text, TextRole::Caption, p.secondary, gap, width, offset);
@@ -421,8 +441,13 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
                 } else {
                     self.plain(&pick(&copy::approval_text(&request.subject), self.ui.russian), TextRole::Code, p.text, gap, width, 0)
                 }
+                if !matches!(request.subject, ApprovalSubject::Questions(_)) {
+                    let environment = Lang(self.ui.russian).target(&self.context.root.target);
+                    self.descriptive_text(&environment, TextRole::Caption, p.secondary, gap, width);
+                }
                 let repeated = |reason: &str| match &request.subject {
                     ApprovalSubject::Questions(items) => items.iter().any(|q| q.text == reason),
+                    ApprovalSubject::Command { command, .. } => command == reason,
                     ApprovalSubject::Edit { changes } => changes.iter().any(|c| c.path == reason || work::relative(&c.path, &self.context.root.path) == reason),
                     _ => false,
                 };
@@ -461,7 +486,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
             let first = self.scene.items.len();
             let bar_start = self.scene.bars.len();
             self.w = full - 2. * left;
-            self.listing(code::Listing { text: lines, leaf: Leaf::Text, base: offset, language: "diff", lines: None, max_height: Some(self.px(240.)), fold: false });
+            self.listing(code::Listing { text: lines, leaf: Leaf::Text, base: offset, language: "diff", file: Some(change.moved_to.as_ref().unwrap_or(&change.path)), lines: None, max_height: Some(self.px(240.)), fold: false });
             self.w = full;
             for bar in &mut self.scene.bars[bar_start..] {
                 bar.area.x += left;
@@ -485,57 +510,96 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
         self.y += h;
     }
 
+    fn descriptive_text(&mut self, text: &str, role: TextRole, color: Color, x: f32, width: f32) {
+        let y = self.y;
+        self.control_text(text, role, color, x, width);
+        self.item(Rect::new(x, y, width, self.y - y), Draw::Description(text.into()), None);
+    }
+
     fn options(&mut self, request: &ApprovalRequest) {
         let p = self.ui.palette;
         let block = self.block.id;
         let pad = self.px(10.);
         let gap = self.px(6.);
-        let mut left = pad;
-        let mut bottom = self.y + gap;
-        self.y = bottom;
-        let mut first = true;
         let shortcuts = matches!(request.subject, ApprovalSubject::Questions(_)) && (self.interact.questions.editing() == Some(block) || matches!(self.interact.keyboard,Some(Action::Choice(b,..)|Action::Edit(b,..)|Action::Reply(b,..)) if b==block));
-        for (i, opt) in request.options.iter().enumerate() {
-            let valid = !matches!((&opt.kind,&request.subject),(ApprovalChoice::Answer,ApprovalSubject::Questions(items)) if self.interact.questions.answers(block,items).is_none());
-            let quiet = matches!(opt.kind, ApprovalChoice::Deny | ApprovalChoice::DenyAndStop);
-            let primary = first && !quiet && valid;
-            first &= quiet;
-            let name = Lang(self.ui.russian).option(opt);
-            let role = TextRole::Control;
-            let hint = match opt.kind {
-                ApprovalChoice::Answer if shortcuts => "   Alt+A",
-                ApprovalChoice::Deny if shortcuts => "   Alt+D",
-                _ => "",
-            };
-            let display = format!("{name}{hint}");
-            let width = (self.ui.measure(&display, role).ceil() + 1. + 2. * pad).min(self.w - 2. * pad);
-            if left > pad && left + width > self.w - pad {
-                left = pad;
-                self.y = bottom + gap;
-            }
-            let color = if primary {
-                p.on_accent
-            } else if valid {
-                p.text
-            } else {
-                p.secondary
-            };
-            let l = self.cache.layout(self.ui, &Rich::plain(&display, 0), cache::Format { role, width: width - 2. * pad, color, wrap: true }, None, self.stats);
-            let rect = Rect::new(left, self.y, width, l.layout.height() + pad);
-            let bg = if primary {
-                p.accent
-            } else if quiet {
-                p.input
-            } else {
-                p.hover
-            };
-            self.item(rect, Draw::Fill(bg, self.px(6.)), None);
-            self.item(rect.inset(pad, pad / 2.), Draw::Control(l), None);
-            self.item(rect, Draw::Target(name, None, None), valid.then_some(Action::Reply(block, request.id, i)));
-            left = rect.right() + gap;
-            bottom = bottom.max(rect.bottom());
+        let role = TextRole::Control;
+        let available = (self.w - 2. * pad).max(1.);
+        let labels = request
+            .options
+            .iter()
+            .map(|opt| {
+                let name = Lang(self.ui.russian).option(opt);
+                let hint = match opt.kind {
+                    ApprovalChoice::Answer if shortcuts => "   Alt+A",
+                    ApprovalChoice::Deny if shortcuts => "   Alt+D",
+                    _ => "",
+                };
+                let display = format!("{name}{hint}");
+                let width = self.ui.measure(&display, role).ceil() + 1. + 2. * pad;
+                (name, display, width)
+            })
+            .collect::<Vec<_>>();
+        let count = labels.len();
+        if count == 0 {
+            return;
         }
-        self.y = bottom;
+        let natural = labels.iter().map(|(_, _, w)| *w).sum::<f32>() + gap * (count - 1) as f32;
+        let columns = if natural <= available {
+            count
+        } else if count > 2 && count.is_multiple_of(2) && available >= self.px(238.) {
+            2
+        } else {
+            1
+        };
+        let cell = ((available - gap * (columns - 1) as f32) / columns as f32).floor();
+        let primary = request.options.iter().position(|o| matches!(o.kind, ApprovalChoice::AllowOnce | ApprovalChoice::Answer | ApprovalChoice::Grant { whole_session: false, .. }));
+        self.y += pad;
+        for (row, entries) in labels.chunks(columns).enumerate() {
+            if row > 0 {
+                self.y += gap;
+            }
+            let mut cells = Vec::with_capacity(entries.len());
+            let mut height = self.px(32.);
+            for (column, (name, display, preferred)) in entries.iter().enumerate() {
+                let i = row * columns + column;
+                let opt = &request.options[i];
+                let valid = !matches!((&opt.kind,&request.subject),(ApprovalChoice::Answer,ApprovalSubject::Questions(items)) if self.interact.questions.answers(block,items).is_none());
+                let important = valid && primary == Some(i);
+                let width = if columns == count && natural <= available { *preferred } else { cell };
+                let color = if important {
+                    p.on_accent
+                } else if valid {
+                    p.text
+                } else {
+                    p.secondary
+                };
+                let layout = self.cache.layout(self.ui, &Rich::plain(display, 0), cache::Format { role, width: (width - 2. * pad).max(1.), color, wrap: true }, None, self.stats);
+                height = height.max(layout.layout.height() + pad);
+                let bg = if important {
+                    p.accent
+                } else if matches!(opt.kind, ApprovalChoice::Deny | ApprovalChoice::DenyAndStop) {
+                    p.code
+                } else {
+                    p.input
+                };
+                cells.push((name, width, layout, bg, valid.then_some(Action::Reply(block, request.id, i))));
+            }
+            let mut x = pad;
+            for (name, width, layout, bg, action) in cells {
+                let rect = Rect::new(x, self.y, width, height);
+                self.item(rect, Draw::Fill(bg, self.px(7.)), None);
+                if bg != p.accent {
+                    self.item(rect, Draw::Border(p.outline, self.px(7.)), None);
+                }
+                let widest = layout.layout.lines().iter().map(|line| line.width).fold(0., f32::max);
+                let dx = ((width - widest) * 0.5).floor().max(0.);
+                let dy = ((height - layout.layout.height()) * 0.5).floor();
+                self.item(rect.inset(dx, dy), Draw::Control(layout), None);
+                self.item(rect, Draw::Target(name.clone(), None, None), action);
+                x = rect.right() + gap;
+            }
+            self.y += height;
+        }
     }
 }
 
@@ -575,15 +639,32 @@ impl TranscriptView {
             it.nodes.push(node);
             x += w + gap;
         }
+        for (step, glyph) in [(-1, icons::Glyph::ZoomOut), (1, icons::Glyph::ZoomIn)] {
+            if x + h > area.right() {
+                x = area.x + gap;
+                y += h + gap;
+            }
+            let rect = Rect::new(x, y, h, h);
+            let id = cache::hash((pic.key, "zoom", step));
+            let mut node = Node::new(id, None, Role::Button, glyph.label(ui.russian), rect);
+            node.focusable = true;
+            it.nodes.push(node);
+            it.hits.push(Hit { rect, action: Action::Zoom(step), id });
+            glyph.draw(ui, rect, p.text, true);
+            x += h;
+        }
         y += h + gap;
         let space = Rect::new(area.x + gap, y, area.w - 2. * gap, (area.bottom() - gap - y).max(1.));
         let (w, h) = context.images.iter().rev().find(|v| v.key == pic.key).map_or((1., 1.), |v| (v.width.max(1) as f32, v.height.max(1) as f32));
-        let k = (space.w / w).min(space.h / h);
-        let rect = space.inset((space.w - w * k) / 2., (space.h - h * k) / 2.);
+        let k = (space.w / w).min(space.h / h) * it.magnification.max(1.);
+        let align = |left: f32, size: f32, full: f32, center: f32| left + if size >= full { (size - full) * 0.5 } else { (size * 0.5 - center * full).clamp(size - full, 0.) };
+        let rect = Rect::new(align(space.x, space.w, w * k, it.image_center.0), align(space.y, space.h, h * k, it.image_center.1), w * k, h * k);
+        let first = ui.gfx.dl.instances.len();
         if !ui.gfx.image(pic.key, rect) {
             let message = context.images.iter().rev().find(|j| j.key == pic.key).and_then(|j| j.error.as_deref()).map_or_else(|| ui.say("Loading…", "Загрузка…"), |e| unavailable(ui, e));
             ui.label(space, message, TextRole::Control, p.secondary);
         }
+        ui.gfx.dl.confine(first, space);
         it.hits.push(Hit { rect: space, action: Action::Close, id: pic.key });
         it.nodes.push(Node::new(pic.key, None, Role::Image, pic.alt, rect));
     }

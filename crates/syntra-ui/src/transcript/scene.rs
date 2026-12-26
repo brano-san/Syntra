@@ -7,9 +7,12 @@ pub(super) enum Action {
     Expand(Expanded),
     More(BlockId, u32),
     Diff(Region),
+    FoldFile(BlockId, Leaf),
+    CodeOption(Region, code::OptionKind),
     Page(BlockId, Leaf, u64),
     Link(String, Option<String>),
     Picture(Picture),
+    Zoom(i8),
     Close,
     Resource(OpenAction),
     Reply(BlockId, ApprovalId, usize),
@@ -58,10 +61,12 @@ pub(super) enum Draw {
     Control(Rc<Laid>),
     Target(String, Option<String>, Option<bool>),
     Label(String, TextRole, Color),
+    Description(String),
     Fill(Color, f32),
     Border(Color, f32),
     Toggle(bool, Color),
     Button(String, Color),
+    Glyph(icons::Glyph, Color),
     Picture(Picture, ImageSource, f32, f32),
 }
 
@@ -98,11 +103,7 @@ pub(super) struct Builder<'a, 'd, 'g, B: TextBackend> {
 }
 
 pub(super) fn gap(body: &Body, before_work: bool) -> f32 {
-    if before_work || matches!(body, Body::Work(_) | Body::Approval { resolution: Some(_), .. }) {
-        7.
-    } else {
-        16.
-    }
+    if before_work || matches!(body, Body::Work(_) | Body::Approval { resolution: Some(_), .. }) { 7. } else { 16. }
 }
 
 impl<'d, B: TextBackend> Builder<'_, 'd, '_, B> {
@@ -123,6 +124,9 @@ impl<'d, B: TextBackend> Builder<'_, 'd, '_, B> {
     }
     pub fn button(&mut self, rect: Rect, s: impl Into<String>, action: Action) {
         self.item(rect, Draw::Button(s.into(), self.ui.palette.text), Some(action))
+    }
+    pub fn icon(&mut self, rect: Rect, icon: icons::Glyph, action: Action) {
+        self.item(rect, Draw::Glyph(icon, self.ui.palette.secondary), Some(action))
     }
     pub fn text(&mut self, rich: &Rich, role: TextRole, c: Color, x: f32, w: f32, leaf: Leaf) {
         let laid = self.cache.layout(self.ui, rich, Format { role, width: w, color: c, wrap: true }, None, self.stats);
@@ -181,14 +185,14 @@ impl<'d, B: TextBackend> Builder<'_, 'd, '_, B> {
                 self.y += self.px(if matches!(prev.kind, Kind::Heading(_)) {
                     6.
                 } else if part.depth > 0 && prev.depth > 0 {
-                    3.
+                    4.
                 } else if matches!(part.kind, Kind::Heading(_)) {
                     18.
                 } else {
                     14.
                 })
             }
-            let x = self.px(12. * part.quote as f32 + 15. * part.depth.saturating_sub(1) as f32).min(self.w * 0.45);
+            let x = self.px(14. * part.quote as f32 + 21. * part.depth.saturating_sub(1) as f32).min(self.w * 0.45);
             let start = self.y;
             match &part.kind {
                 Kind::Cell { table, .. } => {
@@ -215,7 +219,7 @@ impl<'d, B: TextBackend> Builder<'_, 'd, '_, B> {
                     };
                     let color = if part.quote > 0 { p.secondary } else { p.text };
                     if let Some((marker, body)) = part.marker_display() {
-                        let indent = self.px(26.).max(self.ui.measure(&marker.text, role) + self.px(6.));
+                        let indent = self.px(21.).max(self.ui.measure(&marker.text, role) + self.px(7.));
                         self.text(&marker, role, p.secondary, x, indent, Leaf::Text);
                         let marker_end = self.y;
                         self.y = start;
@@ -237,7 +241,7 @@ impl<'d, B: TextBackend> Builder<'_, 'd, '_, B> {
         let mut widths = Vec::<f32>::new();
         let mut numeric = Vec::new();
         let role = TextRole::Control;
-        let pad = self.px(8.);
+        let pad = self.px(11.);
         let h = self.ui.line_height(role) + pad;
         for cell in cells {
             if let Kind::Cell { column, row, .. } = cell.kind {
@@ -247,7 +251,8 @@ impl<'d, B: TextBackend> Builder<'_, 'd, '_, B> {
                 }
                 let text = cell.rich.text.trim();
                 if row > 0 && !text.is_empty() {
-                    numeric[column] &= text.chars().any(|c| c.is_ascii_digit()) && text.chars().all(|c| c.is_ascii_digit() || c.is_whitespace() || "+-−,%.eE".contains(c));
+                    let value = text.trim_end_matches(char::is_alphabetic).trim_end();
+                    numeric[column] &= value.chars().any(|c| c.is_ascii_digit()) && value.chars().all(|c| c.is_ascii_digit() || c.is_whitespace() || "+-−,%.eE".contains(c));
                 }
                 let width = cell
                     .rich
@@ -284,7 +289,10 @@ impl<'d, B: TextBackend> Builder<'_, 'd, '_, B> {
             if row == 0 {
                 self.item(rect, Draw::Fill(self.ui.palette.input, 0.), None)
             }
-            self.item(rect, Draw::Border(self.ui.palette.border, 0.), None);
+            self.item(Rect::new(rect.x, rect.bottom() - 1., rect.w, 1.), Draw::Fill(self.ui.palette.border, 0.), None);
+            if column != 0 {
+                self.item(Rect::new(rect.x, rect.y, 1., rect.h), Draw::Fill(self.ui.palette.border, 0.), None);
+            }
             let layout = self.cache.layout(self.ui, &cell.rich, Format { role, width: w, color: self.ui.palette.text, wrap: false }, None, self.stats);
             let mut cell_rect = rect.inset(pad, pad / 2.);
             if numeric[column] {
@@ -298,7 +306,7 @@ impl<'d, B: TextBackend> Builder<'_, 'd, '_, B> {
                 item.clip = Some(Rect::new(0., rect.y, self.w, h))
             }
         }
-        self.item(Rect::new(0., self.y - 1., self.w, 1.), Draw::Fill(self.ui.palette.border, 0.), None);
+        self.item(Rect::new(0., y, self.w, self.y - y), Draw::Border(self.ui.palette.border, self.px(5.)), None);
         if max > 0. {
             self.y += self.px(6.);
             self.bar(Rect::new(0., y, self.w, self.y - y), Some(region), true, scroll as f64, max as f64);
@@ -377,9 +385,5 @@ pub(super) fn thumb(area: Rect, horizontal: bool, pos: f64, max: f64, scale: f32
     let len = if horizontal { area.w } else { area.h };
     let size = (len * len / (len + max as f32)).round().max(20. * scale).min(len * 0.8);
     let offset = ((len - size) as f64 * pos / max).round() as f32;
-    if horizontal {
-        Rect::new(area.x + offset, area.bottom() - 4. * scale, size, 4. * scale)
-    } else {
-        Rect::new(area.right() - 7. * scale, area.y + offset, 5. * scale, size)
-    }
+    if horizontal { Rect::new(area.x + offset, area.bottom() - 4. * scale, size, 4. * scale) } else { Rect::new(area.right() - 7. * scale, area.y + offset, 5. * scale, size) }
 }

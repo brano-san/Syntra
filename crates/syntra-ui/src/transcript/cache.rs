@@ -141,9 +141,7 @@ fn spans<B: TextBackend>(ui: &Ui<'_, B>, rich: &Rich, role: TextRole, color: Col
         .map(|r| {
             let font = run_font(ui, role, &r.style);
             let mut span = Span::new(r.shown.clone(), font, if r.style.link.is_some() { ui.palette.blue } else { code::tone(ui.palette, r.style.tone, color) });
-            span.underline = r.style.link.is_some();
             span.strike = r.style.strike;
-            span.background = r.style.code.then_some(ui.palette.input);
             span
         })
         .collect()

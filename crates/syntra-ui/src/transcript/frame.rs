@@ -124,11 +124,7 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
             Some(at) if at.byte == 0 && at.leaf == Leaf::Text => offset,
             Some(at) => {
                 let bytes = self.doc.metas()[index].bytes.max(1);
-                if view.top >= h.top(index) && view.top < h.top(index + 1) && view.top > 0. {
-                    view.top - h.top(index)
-                } else {
-                    estimate * (at.byte as f64 / bytes as f64).min(1.) + offset
-                }
+                if view.top >= h.top(index) && view.top < h.top(index + 1) && view.top > 0. { view.top - h.top(index) } else { estimate * (at.byte as f64 / bytes as f64).min(1.) + offset }
             }
         };
         let mut scene = self.compose(view, index, guess);
@@ -232,6 +228,7 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
             let shape = matches!(item.draw, Draw::Fill(..) | Draw::Border(..));
             let summary_area = matches!(item.draw, Draw::Area) && matches!(action, Some(Action::Expand(Expanded { operation: None, .. })));
             match item.draw {
+                Draw::Description(s) => name = s,
                 Draw::Area => {
                     if let Some(Action::Expand(e)) = &action {
                         if let (Some(index), Some(Body::Work(group))) = (e.operation, self.doc.block(id).map(|b| &b.body)) {
@@ -271,6 +268,16 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
                         ui.label(rect, &s, font, color);
                     }
                     name = s;
+                }
+                Draw::Glyph(icon, color) => {
+                    if on {
+                        icon.draw(ui, rect, color, action.is_some());
+                    }
+                    if action.is_some() {
+                        role = Role::Button;
+                        name = icon.label(ui.russian).into();
+                        help = Some(name.clone());
+                    }
                 }
                 Draw::Button(s, c) => {
                     if on {
@@ -343,6 +350,13 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
                             .filter(|r| !r.is_empty())
                             .map(|r| rich.visible(r.start as usize)..rich.visible(r.end as usize))
                             .filter(|r| r.start < bytes.end && r.end > bytes.start && !r.is_empty());
+                        for run in rich.runs.iter().filter(|r| r.style.code && r.shown.start < bytes.end && r.shown.end > bytes.start) {
+                            for cell in l.layout.selection(run.shown.start.max(bytes.start)..run.shown.end.min(bytes.end)) {
+                                let pad = ((cell.h - ui.line_height(TextRole::Code)) / 2.).max(0.);
+                                let area = shift(cell, rect.x, rect.y).inset(-ui.px(1.), pad);
+                                ui.gfx.dl.round_rect(area, p.input, ui.px(4.));
+                            }
+                        }
                         let mut spans = std::borrow::Cow::Borrowed(l.spans.as_slice());
                         let mut highlight = |r: Range<usize>, c| {
                             let r = r.start.max(bytes.start)..r.end.min(bytes.end);
@@ -379,6 +393,9 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
                                         continue;
                                     }
                                     let link_id = cache::hash((key, run.shown.start, k));
+                                    if ui.hovered(cell) {
+                                        ui.gfx.dl.rect(Rect::new(cell.x, cell.bottom() - ui.px(2.), cell.w, ui.px(1.)), p.blue);
+                                    }
                                     view.interact.hits.push(Hit { rect: cell, action: Action::Link(url.to_string(), cwd(leaf)), id: link_id });
                                     let mut node = Node::new(link_id, Some(parent), Role::Link, &rich.text[run.shown.clone()], cell);
                                     node.focusable = first_visible;
@@ -396,11 +413,19 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
                 expanded = Some(view.state.expanded.contains(e));
                 role = Role::ToggleButton;
             }
+            if let Some(Action::FoldFile(block, leaf)) = &action {
+                expanded = Some(!view.interact.folded_files.contains(&(*block, *leaf)));
+                role = Role::ToggleButton;
+            }
+            if let Some(Action::CodeOption(region, option)) = &action {
+                selected_choice = Some(view.interact.code_options.contains(&(*region, *option)));
+                role = Role::ToggleButton;
+            }
             if action.is_some() && role == Role::Text {
                 role = if matches!(action, Some(Action::Edit(..))) { Role::Edit } else { Role::Button }
             }
             if let Some(Action::Link(path, _)) = &action {
-                help = Some(path.clone());
+                help.get_or_insert_with(|| path.clone());
             }
             if !name.is_empty() || action.is_some() {
                 let mut node = Node::new(key, Some(parent), role, name, if on && action.is_some() { visible } else { rect });
@@ -507,7 +532,7 @@ impl TranscriptView {
         let pad = ui.px(if area.w < ui.px(420.) { 12. } else { 20. });
         let w = (area.w - 2. * pad).max(1.).min(ui.px(760.));
         let column = Rect::new((area.x + (area.w - w) / 2.).round(), area.y, w, area.h);
-        let metrics = [w, ui.scale, ui.text_scale];
+        let metrics = [w, ui.scale, ui.text_scale, ui.palette.reading_font as f32, ui.palette.line_height as f32];
         let working = self.working(doc, context.status);
         if doc.is_empty() {
             self.release_layout();
@@ -564,6 +589,8 @@ impl TranscriptView {
         self.interact.loading.retain(|(b, l, from, rev)| stats.keep.contains(&b.0) && context.page(*b, *l, *rev, *from).is_none());
         self.interact.pages.retain(|(b, _), _| stats.keep.contains(&b.0));
         self.interact.diffs.retain(|(b, ..)| stats.keep.contains(&b.0));
+        self.interact.folded_files.retain(|(b, _)| stats.keep.contains(&b.0));
+        self.interact.code_options.retain(|((b, ..), _)| stats.keep.contains(&b.0));
         self.interact.more.retain(|(b, _)| stats.keep.contains(&b.0));
         for (&(block, leaf), &from) in &self.interact.pages {
             if let Some(b) = doc.block(block) {
@@ -586,15 +613,26 @@ impl TranscriptView {
             ui.gfx.dl.round_rect(thumb, if ui.hovered(thumb) { ui.palette.secondary } else { ui.palette.track }, ui.px(3.));
             self.interact.bars.push(Bar { area, thumb, region: None, horizontal: false, max: self.max, position: self.top });
         }
-        if self.interact.zoom.is_none() {
+        let last_hint = self.interact.hint.take();
+        let mut pending_hint = false;
+        if self.interact.zoom.is_none() && self.interact.drag.is_none() && self.interact.pressed.is_none() {
             if let Some((x, y)) = ui.pointer {
                 let hovered = self.interact.hits.iter().rev().find(|h| h.rect.contains(x, y));
                 let tip = hovered.and_then(|h| match &h.action {
-                    Action::Link(path, _) => Some(path.as_str()),
-                    Action::Expand(Expanded { operation: Some(_), .. }) => self.interact.nodes.iter().find(|n| n.id == h.id)?.help.as_deref(),
+                    Action::Link(path, _) => Some(self.interact.nodes.iter().find(|n| n.id == h.id).and_then(|n| n.help.as_deref()).unwrap_or(path.as_str())),
+                    Action::Expand(Expanded { operation: Some(_), .. }) | Action::FoldFile(..) | Action::CodeOption(..) | Action::Copy(..) | Action::CopyPath(_) | Action::RawInput(..) => self.interact.nodes.iter().find(|n| n.id == h.id)?.help.as_deref(),
                     _ => None,
                 });
-                if let Some(path) = tip {
+                if let (Some(hit), Some(_)) = (hovered, tip) {
+                    let start = last_hint.filter(|(id, _)| *id == hit.id).map_or(ui.now, |(_, start)| start);
+                    self.interact.hint = Some((hit.id, start));
+                    let delay = Duration::from_millis(450).saturating_sub(ui.now.saturating_duration_since(start));
+                    if !delay.is_zero() {
+                        pending_hint = true;
+                        ui.wake_in(delay);
+                    }
+                }
+                if let Some(path) = tip.filter(|_| !pending_hint) {
                     let pad = ui.px(7.);
                     let role = TextRole::Caption;
                     let path = &path[..path.floor_char_boundary(path.len().min(4096))];
@@ -603,7 +641,7 @@ impl TranscriptView {
                     let mut text = crate::doc::Paragraph::new(path, &spans, (width - 2. * pad).max(1.), ui.line_height(role), 4. * pad, true);
                     text.layout(ui.gfx);
                     let height = (text.height() + pad).min(area.h);
-                    let y = if y + height + pad > area.bottom() { (y - height - pad).max(area.y) } else { y + pad };
+                    let y = if y - height - 2. * pad >= area.y { y - height - 2. * pad } else { (y + 2. * pad).min(area.bottom() - height) };
                     let tooltip = Rect::new(x.min(column.right() - width).max(column.x), y, width, height);
                     ui.gfx.dl.round_rect(tooltip, ui.palette.pressed, ui.px(5.));
                     text.draw(ui.gfx, tooltip.x + pad, tooltip.y + pad / 2., 0..text.lines().len(), tooltip);
@@ -623,6 +661,7 @@ impl TranscriptView {
             if y >= area.y && y < area.bottom() {
                 let instances = &ui.gfx.dl.instances[first..];
                 if !stats.pending
+                    && !pending_hint
                     && self.motion == 0.
                     && self.interact.drag.is_none()
                     && self.interact.missing.is_empty()

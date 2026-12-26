@@ -1,5 +1,6 @@
 use super::*;
 use code::Listing;
+use icons::Glyph;
 use syntra_core::phrase;
 use syntra_core::transcript::{WorkGroup, OperationRecord, WorkSummary, SummaryPart};
 
@@ -108,13 +109,16 @@ pub(super) struct Summary {
     cancelled: u32,
     unknown: u32,
     running: u32,
+    background_starts: u32,
+    background_finishes: u32,
+    background_running: bool,
 }
 
 impl Summary {
     fn new(g: &WorkGroup) -> Self {
         use OperationStatus::*;
         let mut summary = Self { totals: g.summary(), ..Self::default() };
-        if g.operations.iter().all(|r| r.result.status == Succeeded) {
+        if g.operations.iter().all(|r| r.result.status == Succeeded && !r.operation.background) {
             return summary;
         }
         for item in &mut summary.totals.parts {
@@ -122,6 +126,15 @@ impl Summary {
         }
         let mut edited = HashSet::new();
         for r in &g.operations {
+            if r.operation.background && r.operation.kind == OperationKind::Command && matches!(r.result.status, Running | Succeeded) {
+                if r.result.status == Succeeded && r.result.exit_code.is_some() {
+                    summary.background_finishes += 1;
+                } else {
+                    summary.background_starts += 1;
+                    summary.background_running |= r.result.status == Running;
+                }
+                continue;
+            }
             match r.result.status {
                 Succeeded => {
                     if let Some(item) = summary.totals.parts.iter_mut().find(|item| item.kind == r.operation.kind) {
@@ -146,13 +159,24 @@ impl Summary {
 }
 
 fn parts(g: &WorkGroup, summary: &Summary, ru: bool, root: &str) -> Vec<String> {
-    let Summary { ref totals, denied, cancelled, unknown, running } = *summary;
+    let Summary { ref totals, denied, cancelled, unknown, running, background_starts, background_finishes, .. } = *summary;
     let mut list = Vec::new();
     for item in &totals.parts {
         let n = item.count;
         if n > 0 {
             list.push(part(item.kind, n, ru))
         }
+    }
+    for (count, en, one, many) in [(background_starts, "started", "запущена", "запущено"), (background_finishes, "finished", "завершена", "завершено")] {
+        if count == 0 {
+            continue;
+        }
+        list.push(if ru {
+            let form = plural(count);
+            format!("{} {count} {}", if form == 0 { one } else { many }, ["фоновая команда", "фоновые команды", "фоновых команд"][form])
+        } else {
+            format!("{en} {count} background command{}", if count == 1 { "" } else { "s" })
+        })
     }
     for (count, en, rus) in [(unknown, "unknown", "без результата"), (cancelled, "cancelled", "отменено"), (denied, "denied", "отклонено")] {
         if count > 0 {
@@ -241,9 +265,15 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
         let summary = self.cache.summary.get_or_insert_with(|| Rc::new(Summary::new(group)));
         let parts = parts(group, summary, self.ui.russian, &self.context.root.path);
         let WorkSummary { added, removed, failed, .. } = summary.totals;
-        let active = summary.running > 0;
+        let active = summary.running > 0 || summary.background_running;
         let mut tail = Vec::new();
-        if added > 0 || removed > 0 {
+        let single = expanded
+            && match group.operations.as_slice() {
+                [op] if op.result.changes.len() == 1 => is_edit(op) || self.state.expanded.contains(&Expanded { block, operation: Some(0) }),
+                _ => false,
+            };
+        let show_counts = (added > 0 || removed > 0) && !single;
+        if show_counts {
             tail.push((format!("+{added}"), p.green));
             tail.push((format!("−{removed}"), p.red))
         }
@@ -259,7 +289,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
             x = self.px(12.);
         }
         let mut suffix = tail.iter().map(|(s, _)| self.ui.measure(s, role) + gap).sum::<f32>();
-        if (added > 0 || removed > 0) && suffix > self.w * 0.58 {
+        if show_counts && suffix > self.w * 0.58 {
             for (s, _) in tail.drain(..2) {
                 suffix -= self.ui.measure(&s, role) + gap
             }
@@ -289,7 +319,17 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
             let index = i as u32;
             let expand = Expanded { block, operation: Some(index) };
             let open = self.state.expanded.contains(&expand);
-            let area = self.rect(24.);
+            let single_file = is_edit(record) && record.result.changes.len() == 1;
+            if single_file {
+                let change = &record.result.changes[0];
+                let leaf = operation(index, OperationField::Diff, 0);
+                self.file_header(change, record.operation.cwd.as_deref(), leaf, Some((expand, record)));
+                if open {
+                    self.details(index, record, true);
+                }
+                continue;
+            }
+            let area = self.rect(26.);
             if area.bottom() > self.window.start && area.y < self.window.end {
                 let c = match record.result.status {
                     OperationStatus::Running => p.blue,
@@ -301,11 +341,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
                 let mut right = self.w - gap;
                 let duration = record.result.duration_ms.filter(|n| *n >= 1000).map(|n| {
                     let seconds = format!("{:.1}", n as f64 / 1000.);
-                    if self.ui.russian {
-                        format!("{} с", seconds.replace('.', ","))
-                    } else {
-                        format!("{seconds} s")
-                    }
+                    if self.ui.russian { format!("{} с", seconds.replace('.', ",")) } else { format!("{seconds} s") }
                 });
                 let status = match record.result.status {
                     OperationStatus::Denied => Some(self.say("Denied", "Отклонено").to_owned()),
@@ -334,25 +370,31 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
                 let x = self.px(36.);
                 let color = if matches!(record.result.status, OperationStatus::Failed | OperationStatus::Denied) { p.red } else { p.text };
                 let title = pick(&record.operation.title, self.ui.russian);
-                let title = short(relative(&title, &self.context.root.path), 512);
+                let title = if record.result.changes.len() > 1 && is_edit(record) {
+                    let n = record.result.changes.len();
+                    if self.ui.russian { format!("Файлы · {n}") } else { format!("Files · {n}") }
+                } else {
+                    short(relative(&title, &self.context.root.path), 512)
+                };
                 let l = self.cache.layout(self.ui, &Rich::plain(&title, 0), cache::Format { width: right - x, role, color, wrap: false }, None, self.stats);
                 self.item(Rect::new(x, self.y + (area.h - l.layout.height()) / 2., right - x, l.layout.height()), Draw::Text(operation(index, OperationField::Title, 0), l), None);
                 self.item(area, Draw::Area, Some(Action::Expand(expand)));
             }
             self.y += area.h;
             if open {
-                self.details(index, record)
+                self.details(index, record, false)
             }
         }
     }
 
-    fn details(&mut self, index: u32, record: &OperationRecord) {
+    fn details(&mut self, index: u32, record: &OperationRecord, single_file: bool) {
         use OperationField::*;
         let p = self.ui.palette;
         let block = self.block.id;
         let op = &record.operation;
         let gap = self.px(6.);
-        if op.input.is_some() {
+        let has_diff = is_edit(record) && record.result.changes.iter().any(|c| c.diff.is_some());
+        if op.input.is_some() && !has_diff {
             let shown = input(op, &self.context.root.path, self.ui.russian);
             self.field(&shown, operation(index, Input, 0), 0, if op.kind == OperationKind::Command { "sh" } else { "tool" });
         }
@@ -370,8 +412,8 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
             self.label(Rect::new(self.w - w, row.y, w, row.h), exit, TextRole::Caption, p.secondary);
             self.y += row.h;
         }
-        for path in op.paths.iter().filter(|path| !record.result.changes.iter().any(|change| change.path == **path)).take(6) {
-            self.path_row(path, op.cwd.as_deref(), None);
+        for path in op.paths.iter().filter(|path| !record.result.changes.iter().any(|change| change.path == **path || change.moved_to.as_ref() == Some(*path))).take(6) {
+            self.path_row(path, op.cwd.as_deref());
         }
         let output = &record.output;
         if output.end() > 0 {
@@ -380,15 +422,23 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
         let changes = &record.result.changes;
         let limit = if self.interact.more.contains(&(block, index)) { changes.len() } else { 6 };
         for (part, change) in changes.iter().take(limit).enumerate() {
-            let path = change.moved_to.as_ref().unwrap_or(&change.path);
-            self.path_row(path, op.cwd.as_deref(), Some(change));
+            let leaf = operation(index, Diff, part as u16);
+            if !single_file && !self.file_header(change, op.cwd.as_deref(), leaf, None) {
+                continue;
+            }
             if let Some(diff) = &change.diff {
-                self.y += self.px(3.);
-                self.field(diff, operation(index, Diff, part as u16), 0, "diff")
+                self.field(diff, leaf, 0, "diff");
+                self.y += self.px(4.);
             }
         }
         if changes.len() > limit {
             self.button(self.rect(24.), format!("{} {}", self.say("Show more", "Показать ещё"), changes.len() - limit), Action::More(block, index));
+            self.y += self.px(24.);
+        }
+        if has_diff && op.input.is_some() {
+            let name = self.say("Copy tool input", "Копировать входные данные");
+            let width = (self.ui.measure(name, TextRole::Caption) + self.px(16.)).min(self.w);
+            self.button(Rect::new(0., self.y, width, self.px(24.)), name, Action::RawInput(block, index));
             self.y += self.px(24.);
         }
         if let Some(err) = &record.result.error {
@@ -402,70 +452,113 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
         self.y += gap;
     }
 
-    fn path_row(&mut self, path: &str, cwd: Option<&str>, change: Option<&FileChange>) {
+    fn path_row(&mut self, path: &str, cwd: Option<&str>) {
         let root = &self.context.root.path;
         let path = full(path, cwd.unwrap_or(root));
-        let copy = self.say("Copy path", "Копировать путь");
-        let w = self.ui.measure(copy, TextRole::Caption) + self.px(16.);
-        let row = self.rect(24.);
-        let label = relative(&path, root);
+        let row = self.rect(26.);
+        let w = row.h;
+        let name = relative(&path, root);
+        self.item(Rect::new(0., self.y, (self.w - 2. * w).max(1.), row.h), Draw::Label(name.to_owned(), TextRole::Control, self.ui.palette.blue), Some(Action::Link(path.clone(), None)));
+        self.icon(Rect::new(self.w - 2. * w, self.y, w, w), Glyph::CopyPath, Action::CopyPath(path.clone()));
+        self.icon(Rect::new(self.w - w, self.y, w, w), Glyph::Menu, Action::Link(path, None));
+        self.y += row.h;
+    }
+
+    fn file_header(&mut self, change: &FileChange, cwd: Option<&str>, leaf: Leaf, unified: Option<(Expanded, &OperationRecord)>) -> bool {
+        let block = self.block.id;
+        let p = self.ui.palette;
+        let root = &self.context.root.path;
+        let name = change.moved_to.as_deref().unwrap_or(&change.path);
+        let path = full(name, cwd.unwrap_or(root));
+        let (action, open) = match unified {
+            Some((expand, _)) => (Some(Action::Expand(expand)), self.state.expanded.contains(&expand)),
+            None if change.diff.is_some() => (Some(Action::FoldFile(block, leaf)), !self.interact.folded_files.contains(&(block, leaf))),
+            None => (None, true),
+        };
+        let row = self.rect(28.);
         let gap = self.px(6.);
-        let counts = change.filter(|c| c.added > 0 || c.removed > 0).map(|c| {
-            [(format!("+{}", c.added), self.ui.palette.green), (format!("−{}", c.removed), self.ui.palette.red)].map(|(s, color)| {
-                let width = self.ui.measure(&s, TextRole::Caption) + gap;
-                (s, color, width)
-            })
+        let w = self.px(26.);
+        let label = relative(&path, root);
+        let title = if change.moved_to.is_some() { format!("{} → {label}", relative(&change.path, root)) } else { label.to_owned() };
+        let counts = [(format!("+{}", change.added), p.green), (format!("−{}", change.removed), p.red)].map(|(s, c)| {
+            let width = self.ui.measure(&s, TextRole::Caption).ceil() + gap;
+            (s, c, width)
         });
-        let suffix = counts.iter().flatten().map(|(_, _, w)| w).sum::<f32>();
-        let width = self.w - suffix - gap;
-        let stacked = width - w - gap < self.px(64.);
-        let room = if stacked { self.w } else { width - w - gap };
-        let name = if self.ui.measure(label, TextRole::Control) > room { label.rsplit(['/', '\\']).next().unwrap_or(label) } else { label };
-        let mut name = name.to_owned();
-        if let Some(c) = change.filter(|c| c.moved_to.is_some()) {
-            let moved = format!("{} → {name}", relative(&c.path, root));
-            if self.ui.measure(&moved, TextRole::Control) <= room {
-                name = moved
-            }
+        let suffix = counts.iter().map(|(_, _, width)| width).sum::<f32>();
+        let count = if change.diff.is_some() { 3. } else { 2. };
+        let buttons = self.w - count * w;
+        let mut x = if action.is_some() { self.px(16.) } else { gap };
+        let start = x + self.px(22.);
+        let stacked = buttons - suffix - start < self.px(68.);
+        let height = if stacked { row.h * 2. } else { row.h };
+        if self.y + height < self.window.start || self.y > self.window.end {
+            self.y += height;
+            return open;
         }
-        self.item(Rect::new(0., self.y, room, row.h), Draw::Label(name, TextRole::Control, self.ui.palette.blue), Some(Action::Link(path.clone(), None)));
+        let icon = if name.rsplit_once('.').is_some_and(|(_, ext)| crate::markdown::syntax::language(ext).is_some()) { Glyph::Source } else { Glyph::Document };
+        let color = match unified.map(|(_, r)| r.result.status) {
+            Some(OperationStatus::Failed | OperationStatus::Denied) => p.red,
+            Some(OperationStatus::Running) => p.blue,
+            Some(OperationStatus::Succeeded) => p.green,
+            _ => p.secondary,
+        };
+        let room = ((if stacked { self.w } else { buttons - suffix }) - start - gap).max(1.);
+        let short = if self.ui.measure(&title, TextRole::Control) <= room { title.clone() } else { label.rsplit(['/', '\\']).next().unwrap_or(label).to_owned() };
+        let header_width = if stacked { self.w } else { buttons };
+        let hit = Rect::new(0., self.y, header_width, row.h);
+        if action.is_some() {
+            self.item(Rect::new(0., self.y, x, row.h), Draw::Toggle(open, p.secondary), None);
+        }
+        self.item(Rect::new(x, self.y, self.px(16.), row.h), Draw::Glyph(icon, color), None);
+        self.label(Rect::new(start, self.y, room, row.h), short, TextRole::Control, p.text);
+        self.item(hit, Draw::Target(title, Some(path.clone()), None), action.or_else(|| Some(Action::Link(path.clone(), None))));
         if stacked {
             self.y += row.h;
         }
-        let mut x = if stacked { 0. } else { width + gap };
-        for (s, color, amount) in counts.into_iter().flatten() {
-            self.label(Rect::new(x, self.y, amount, row.h), s, TextRole::Caption, color);
-            x += amount;
+        x = if stacked { gap } else { buttons - suffix };
+        for (text, c, width) in counts {
+            self.label(Rect::new(x, self.y, width, row.h), text, TextRole::Caption, c);
+            x += width;
         }
-        let right = if stacked { self.w } else { width };
-        self.button(Rect::new(right - w, self.y, w, row.h), copy, Action::CopyPath(path));
+        let y = self.y;
+        let button = |n: f32| Rect::new(row.w - n * w, y, w, row.h);
+        if change.diff.is_some() {
+            self.icon(button(3.), Glyph::CopyDiff, Action::Copy(pos(block, leaf, 0), pos(block, leaf, u64::MAX)));
+        }
+        self.icon(button(2.), Glyph::CopyPath, Action::CopyPath(path.clone()));
+        self.icon(button(1.), Glyph::Open, Action::Link(path, None));
         self.y += row.h;
+        open
     }
 
     fn field(&mut self, text: &str, leaf: Leaf, base: u64, language: &str) {
         let p = self.ui.palette;
         let block = self.block.id;
-        let name = match leaf {
-            Leaf::Operation { field: OperationField::Input, .. } => self.say("Input", "Ввод"),
-            Leaf::Operation { field: OperationField::Diff, .. } => self.say("Changes", "Изменения"),
-            Leaf::Operation { field: OperationField::Error, .. } => self.say("Error", "Ошибка"),
-            _ => self.say("Output", "Вывод"),
-        };
-        let row = self.rect(24.);
-        self.label(row, name, TextRole::Caption, p.secondary);
-        let copy = self.say("Copy", "Копировать");
-        let w = self.ui.measure(copy, TextRole::Caption) + self.px(16.);
-        let action = match leaf {
-            Leaf::Operation { index, field: OperationField::Input, .. } if language == "tool" => Action::RawInput(block, index),
-            _ => Action::Copy(pos(block, leaf, 0), pos(block, leaf, u64::MAX)),
-        };
-        self.button(Rect::new(self.w - w, self.y, w, row.h), copy, action);
-        self.y += row.h;
+        if language != "diff" {
+            let name = match leaf {
+                Leaf::Operation { field: OperationField::Input, .. } if language == "sh" => self.say("Command", "Команда"),
+                Leaf::Operation { field: OperationField::Input, .. } => self.say("Input", "Ввод"),
+                Leaf::Operation { field: OperationField::Error, .. } => self.say("Error", "Ошибка"),
+                _ => self.say("Output", "Вывод"),
+            };
+            let row = self.rect(26.);
+            self.label(row, name, TextRole::Caption, p.secondary);
+            let action = match leaf {
+                Leaf::Operation { index, field: OperationField::Input, .. } if language == "tool" => Action::RawInput(block, index),
+                _ => Action::Copy(pos(block, leaf, 0), pos(block, leaf, u64::MAX)),
+            };
+            self.icon(Rect::new(self.w - row.h, self.y, row.h, row.h), Glyph::Copy, action);
+            self.y += row.h;
+        }
         let page = self.interact.pages.get(&(block, leaf)).copied();
         let loaded = page.and_then(|from| self.context.page(block, leaf, self.block.revision, from));
         let (shown, offset) = loaded.map_or((text, base), |p| (p.text.as_ref(), p.from));
         let content = if language == "diff" { copy::changed_lines(shown) } else { shown };
-        self.listing(Listing { text: content, leaf, base: offset as usize + shown.len() - content.len(), language, lines: None, max_height: Some(self.px(240.)), fold: true });
+        let file = match (&self.block.body, leaf) {
+            (Body::Work(group), Leaf::Operation { index, field: OperationField::Diff, part }) => group.operations.get(index as usize).and_then(|r| r.result.changes.get(part as usize)).map(|c| c.moved_to.as_deref().unwrap_or(&c.path)),
+            _ => None,
+        };
+        self.listing(Listing { text: content, leaf, base: offset as usize + shown.len() - content.len(), language, file, lines: None, max_height: Some(self.px(240.)), fold: true });
         let partial = match leaf {
             Leaf::Operation { field: OperationField::Output, .. } => base > 0,
             _ => (65533..=65536).contains(&text.len()),
@@ -491,6 +584,10 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
         }
         self.y += row.h;
     }
+}
+
+fn is_edit(record: &OperationRecord) -> bool {
+    matches!(record.operation.kind, OperationKind::Edit | OperationKind::Create | OperationKind::Delete)
 }
 
 #[cfg(test)]

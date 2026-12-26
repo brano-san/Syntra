@@ -6,6 +6,7 @@ use scene::Bar;
 #[derive(Clone, Copy)]
 pub(super) enum Drag {
     Text { anchor: TextPosition, x: f32, y: f32 },
+    Image { x: f32, y: f32, rect: Rect },
     Bar(Bar, f32),
 }
 
@@ -18,6 +19,8 @@ impl Interactions {
             + self.nodes.capacity() * size_of::<Node>()
             + self.nodes.iter().map(|n| n.name.capacity()).sum::<usize>()
             + self.pan.capacity() * size_of::<(Region, (f32, f32))>()
+            + self.code_options.capacity() * size_of::<(Region, code::OptionKind)>()
+            + self.folded_files.capacity() * size_of::<(BlockId, Leaf)>()
     }
     fn hit(&self, x: f32, y: f32) -> Option<&Hit> {
         self.hits.iter().rev().find(|h| h.rect.contains(x, y))
@@ -34,11 +37,7 @@ impl Interactions {
     fn pan_position(&self, key: Region) -> (f32, f32) {
         let mut pan = (0., 0.);
         for b in self.bars.iter().filter(|b| b.region == Some(key)) {
-            if b.horizontal {
-                pan.0 = b.position as f32
-            } else {
-                pan.1 = b.position as f32
-            }
+            if b.horizontal { pan.0 = b.position as f32 } else { pan.1 = b.position as f32 }
         }
         pan
     }
@@ -146,11 +145,7 @@ impl TranscriptView {
         if let Some(region) = bar.region {
             let pos = self.interact.pan_position(region);
             let pan = self.interact.pan.entry(region).or_insert(pos);
-            if bar.horizontal {
-                pan.0 = value as f32
-            } else {
-                pan.1 = value as f32
-            }
+            if bar.horizontal { pan.0 = value as f32 } else { pan.1 = value as f32 }
         } else {
             self.scroll_to(value, area, true)
         }
@@ -181,28 +176,38 @@ impl TranscriptView {
         }
     }
 
+    fn pin_header(&mut self, block: BlockId) {
+        self.motion = 0.;
+        self.pinned = true;
+        self.end_visible = false;
+        self.state.scroll = Scroll::Reading { at: first(block), offset: self.top - self.heights.top(block.0 as usize) };
+    }
+
     fn activate(&mut self, a: Action, doc: &Document, ctx: &DocContext, out: &mut Vec<Effect>, r: &mut Response) {
         match a {
             Action::Expand(e) => {
-                self.motion = 0.;
-                self.pinned = true;
-                self.end_visible = false;
-                self.state.scroll = Scroll::Reading { at: first(e.block), offset: self.top - self.heights.top(e.block.0 as usize) };
-                if self.state.expanded.contains(&e) {
-                    self.state.expanded.retain(|v| *v != e)
-                } else {
-                    self.state.expanded.push(e)
+                self.pin_header(e.block);
+                if self.state.expanded.contains(&e) { self.state.expanded.retain(|v| *v != e) } else { self.state.expanded.push(e) }
+            }
+            Action::FoldFile(block, leaf) => {
+                if !self.interact.folded_files.insert((block, leaf)) {
+                    self.interact.folded_files.remove(&(block, leaf));
                 }
+                self.pin_header(block);
+            }
+            Action::CodeOption(region, key) => {
+                if !self.interact.code_options.insert((region, key)) {
+                    self.interact.code_options.remove(&(region, key));
+                }
+                self.interact.pan.remove(&region);
+                self.pin_header(region.0);
             }
             Action::Diff(key) => {
                 if !self.interact.diffs.insert(key) {
                     self.interact.diffs.remove(&key);
                 }
                 self.interact.pan.remove(&key);
-                self.motion = 0.;
-                self.pinned = true;
-                self.end_visible = false;
-                self.state.scroll = Scroll::Reading { at: first(key.0), offset: self.top - self.heights.top(key.0 .0 as usize) };
+                self.pin_header(key.0);
             }
             Action::More(block, index) => {
                 self.interact.more.insert((block, index));
@@ -231,11 +236,16 @@ impl TranscriptView {
                 self.complete(copy, r, out)
             }
             Action::Link(link, cwd) => out.push(Effect::ResolveLink { request: next(), target: ctx.root.target.clone(), base: cwd.unwrap_or_else(|| ctx.root.path.to_string()), link }),
-            Action::Picture(pic) => self.interact.zoom = Some(pic),
+            Action::Picture(pic) => {
+                self.interact.zoom = Some(pic);
+                self.interact.magnification = 1.;
+                self.interact.image_center = (0.5, 0.5);
+            }
+            Action::Zoom(step) => self.zoom_image(step as f32, (0.5, 0.5)),
             Action::Close => self.interact.zoom = None,
             Action::Resource(action) => {
                 if let Some(path) = self.interact.zoom.as_ref().and_then(|pic| pic.path.clone()) {
-                    out.push(Effect::OpenResource { target: ctx.root.target.clone(), path, line: None, action })
+                    out.push(Effect::OpenResource { target: ctx.root.target.clone(), path: work::full(&path, &ctx.root.path), line: None, action })
                 }
             }
             Action::Retry(id) => r.retry = Some(id),
@@ -255,6 +265,15 @@ impl TranscriptView {
                 }
             }
         }
+    }
+
+    fn zoom_image(&mut self, steps: f32, focus: (f32, f32)) {
+        let old = self.interact.magnification.max(1.);
+        let new = (old * 1.35_f32.powf(steps)).clamp(1., 12.);
+        let adjust = |center: f32, p: f32| (center + (p - 0.5) * (1. / old - 1. / new)).clamp(0.5 / new, 1. - 0.5 / new);
+        let (x, y) = self.interact.image_center;
+        self.interact.image_center = (adjust(x, focus.0), adjust(y, focus.1));
+        self.interact.magnification = new;
     }
 
     fn complete(&mut self, result: CopyResult, r: &mut Response, out: &mut Vec<Effect>) {
@@ -338,8 +357,33 @@ impl TranscriptView {
         }
         let zoom = self.interact.zoom.is_some();
         match *event {
+            Event::MouseDown { x, y, button: MouseButton::Right, .. } if area.contains(x, y) && !zoom => {
+                let Some(hit) = self.interact.hit(x, y) else {
+                    return r;
+                };
+                let action = match &hit.action {
+                    a @ Action::Link(..) => a.clone(),
+                    Action::Expand(Expanded { operation: Some(_), .. }) | Action::FoldFile(..) => {
+                        let Some(path) = self.interact.nodes.iter().find(|n| n.id == hit.id).and_then(|n| n.help.clone()) else {
+                            return r;
+                        };
+                        Action::Link(path, None)
+                    }
+                    Action::Picture(pic) if pic.path.is_some() => Action::Link(pic.path.clone().unwrap_or_default(), None),
+                    _ => return r,
+                };
+                self.activate(action, doc, ctx, out, &mut r);
+            }
+            Event::Wheel { x, y, dy, .. } if area.contains(x, y) && zoom => {
+                let Some(rect) = self.interact.nodes.iter().find(|n| n.role == Role::Image).map(|n| n.bounds) else {
+                    return r;
+                };
+                let focus = ((x - rect.x) / rect.w.max(1.), (y - rect.y) / rect.h.max(1.));
+                self.zoom_image(dy.clamp(-2., 2.), focus);
+            }
             Event::MouseDown { x, y, button: MouseButton::Left, clicks, mods } if area.contains(x, y) => {
                 self.motion = 0.;
+                self.interact.hint = None;
                 self.interact.keyboard = None;
                 self.interact.questions.blur();
                 self.interact.drag = None;
@@ -351,6 +395,11 @@ impl TranscriptView {
                     self.drag_bar(area, bar, x, y, grab);
                 } else {
                     let action = self.interact.hit(x, y).map(|h| h.action.clone());
+                    if zoom && self.interact.magnification > 1. && matches!(action, Some(Action::Close)) {
+                        if let Some(rect) = self.interact.nodes.iter().find(|n| n.role == Role::Image && n.bounds.contains(x, y)).map(|n| n.bounds) {
+                            self.interact.drag = Some(Drag::Image { x, y, rect });
+                        }
+                    }
                     let selectable = action.is_none() || matches!(action, Some(Action::Link(..) | Action::Expand(..)));
                     if clicks == 1 {
                         self.interact.pressed = action.map(|a| (a, x, y))
@@ -374,6 +423,12 @@ impl TranscriptView {
                 }
                 match self.interact.drag {
                     Some(Drag::Bar(bar, grab)) => self.drag_bar(area, bar, x, y, grab),
+                    Some(Drag::Image { x: from_x, y: from_y, rect }) => {
+                        let limit = 0.5 / self.interact.magnification.max(1.);
+                        let (cx, cy) = self.interact.image_center;
+                        self.interact.image_center = ((cx + (from_x - x) / rect.w.max(1.)).clamp(limit, 1. - limit), (cy + (from_y - y) / rect.h.max(1.)).clamp(limit, 1. - limit));
+                        self.interact.drag = Some(Drag::Image { x, y, rect });
+                    }
                     Some(Drag::Text { anchor, .. }) => {
                         self.interact.drag = Some(Drag::Text { anchor, x, y });
                         if let Some((_, end)) = self.interact.spot(x, y, 1) {
@@ -404,6 +459,7 @@ impl TranscriptView {
                 self.interact.questions.blur()
             }
             Event::MouseLeave => {
+                self.interact.hint = None;
                 if self.interact.hover.take().is_none() {
                     return r;
                 }

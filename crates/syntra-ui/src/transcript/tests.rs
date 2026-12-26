@@ -230,6 +230,10 @@ fn hit_grapheme_and_link() {
     assert_eq!(t.view.copy(&mut t.doc), CopyResult::Ready("A👩‍💻B hello open".into()));
     t.click(rect.x + 11. * dx, y, 1);
     assert!(matches!(t.out.last(),Some(Effect::ResolveLink{link,..}) if link=="src/lib.rs:3:8"));
+    t.out.clear();
+    t.root.target = Target::wsl("id", "Ubuntu", "demo");
+    t.event(Event::MouseDown { x: rect.x + 11. * dx, y, button: MouseButton::Right, clicks: 1, mods: Mods::NONE });
+    assert!(matches!(t.out.as_slice(),[Effect::ResolveLink{target:Target::Wsl(_),link,base,..}] if link=="src/lib.rs:3:8" && base=="/work"));
 }
 
 #[test]
@@ -476,6 +480,17 @@ fn image_overlay_actions_and_loading() {
     assert!(matches!(t.out.first(), Some(Effect::DecodeImage { .. })));
     let id = t.action(|a| matches!(a, Action::Picture(..)));
     t.event(Event::A11yInvoke(id));
+    t.frame();
+    let zoom = t.action(|a| matches!(a, Action::Zoom(1)));
+    t.event(Event::A11yInvoke(zoom));
+    t.frame();
+    assert!(t.view.interact.magnification > 1.);
+    t.event(Event::MouseDown { x: 300., y: 180., button: MouseButton::Left, clicks: 1, mods: Mods::NONE });
+    t.event(Event::MouseMove { x: 300., y: 151., mods: Mods::NONE });
+    t.event(Event::MouseUp { x: 300., y: 151., button: MouseButton::Left, mods: Mods::NONE });
+    assert!(t.view.interact.image_center.1 > 0.5);
+    t.event(Event::Wheel { x: 300., y: 180., dx: 0., dy: -2., precise: true, mods: Mods::NONE });
+    assert_eq!(t.view.interact.magnification, 1.);
     t.frame();
     let save = t.action(|a| matches!(a, Action::Resource(OpenAction::Save)));
     t.event(Event::A11yInvoke(save));
@@ -1132,4 +1147,114 @@ fn keyboard_skips_offscreen_controls_and_duplicate_targets() {
     assert_eq!(nodes.iter().filter(|n| n.role == Role::ToggleButton && n.focusable).count(), 1);
     assert!(!nodes.iter().any(|n| n.name == "Copy" && n.focusable));
     assert!(nodes.iter().filter(|n| n.focusable && n.role != Role::ListItem).all(|n| n.bounds.y >= 0. && n.bounds.bottom() <= t.area.bottom()));
+}
+
+#[test]
+fn one_edit_keeps_one_header_and_the_raw_patch() {
+    let mut group = group(1);
+    let r = Arc::make_mut(&mut group.operations[0]);
+    let path = "/work/src/store.ts";
+    r.operation.kind = OperationKind::Edit;
+    r.operation.title = path.into();
+    r.operation.input = Some(r#"{"file":"/work/src/store.ts"}"#.into());
+    r.operation.paths.push(path.into());
+    r.output = OutputTail::default();
+    let diff = "--- a/src/store.ts\n+++ b/src/store.ts\n@@ -30 +30 @@\n-const n = 1;\n+const n = 2;";
+    r.result.changes.push(FileChange { path: path.into(), kind: ChangeKind::Modify, moved_to: None, added: 1, removed: 1, diff: Some(diff.into()) });
+    let mut t = Test::new(vec![block(0, Body::Work(group))]);
+    t.view.state.expanded = [None, Some(0)].map(|operation| Expanded { operation, block: BlockId(0) }).to_vec();
+    t.frame();
+    for s in ["src/store.ts", "+1", "−1"] {
+        assert_eq!(t.view.interact.nodes.iter().filter(|n| n.role == Role::Text && n.name == s).count(), 1);
+    }
+    assert!(!t.contains("Changes"));
+    let line = t.view.interact.texts.iter().find(|t| t.laid.rich.text.starts_with("+const")).unwrap();
+    assert!(line.laid.spans.iter().any(|span| span.color == DARK.blue));
+    let copy = t.action(|a| matches!(a, Action::Copy(..)));
+    assert_eq!(t.event(Event::A11yInvoke(copy)).clipboard.as_deref(), Some(diff));
+    let file = t.action(|a| matches!(a, Action::CopyPath(..)));
+    assert_eq!(t.event(Event::A11yInvoke(file)).clipboard.as_deref(), Some(path));
+}
+
+#[test]
+fn code_controls_reflow_only_the_requested_block() {
+    let code = "const longIdentifier = 123456789012345678901234567890;\nconst b = 2;";
+    let text = format!("~~~ts\n{code}\n~~~");
+    let mut t = Test::new(vec![prose(0, &text), prose(1, &text)]);
+    t.area = Rect::new(0., 0., 250., 600.);
+    t.frame();
+    let overflow = |t: &Test| t.view.interact.bars.iter().filter(|b| b.horizontal).count();
+    assert_eq!(overflow(&t), 2);
+    for mode in [code::OptionKind::Numbers, code::OptionKind::Wrap] {
+        let id = t.action(|a| matches!(a,Action::CodeOption((BlockId(0),..),kind) if *kind==mode));
+        t.event(Event::A11yInvoke(id));
+        t.frame();
+    }
+    assert_eq!(overflow(&t), 1);
+    let first = t.view.interact.texts.iter().find(|h| h.block == BlockId(0)).unwrap();
+    assert_eq!(first.laid.rich.text, code);
+    assert!(first.laid.layout.lines().len() > 2);
+    assert!(t.contains("Line numbers") && t.contains("Wrap long lines"));
+    assert_eq!(t.frame().layout_bytes, 0);
+}
+
+#[test]
+fn compact_approval_actions_and_environment() {
+    let mut req = pending();
+    req.options.insert(1, ApprovalOption { id: "session".into(), kind: ApprovalChoice::AllowSession, detail: None });
+    let mut t = interactive(req);
+    t.root.target = Target::wsl("id", "Ubuntu", "demo");
+    t.area = Rect::new(0., 0., 245., 640.);
+    for ru in [true, false] {
+        t.ru = ru;
+        t.frame();
+        let actions = t.view.interact.hits.iter().filter(|h| matches!(h.action, Action::Reply(..))).map(|h| h.rect).collect::<Vec<_>>();
+        assert_eq!(actions.len(), 3);
+        assert!(actions.windows(2).all(|w| w[0].x == w[1].x && w[0].w == w[1].w && w[0].bottom() < w[1].y));
+        assert!(t.contains("WSL · demo@Ubuntu") && t.contains("/work/syntra"));
+    }
+}
+
+#[test]
+fn text_preferences_invalidate_idle_frames() {
+    let mut t = Test::new(vec![prose(0, "Read this paragraph")]);
+    t.status.turn = Some(syntra_core::session::Turn { id: "t".into(), origin: TurnOrigin::Unknown, started_ms: 0, interrupting: false });
+    t.frame();
+    assert_eq!(t.frame().measured, 0);
+    for (font, extra) in [(1, 0), (1, 3), (2, 3)] {
+        let palette = crate::theme::Palette { reading_font: font, line_height: extra, ..DARK };
+        t.gfx.begin(palette.background);
+        let mut ui = Ui { gfx: &mut t.gfx, palette, scale: 1., text_scale: 1., now: Instant::now(), now_ms: 0, pointer: None, russian: false, animate: false, next_frame: None };
+        let ctx = DocContext { root: &t.root, status: &t.status, budget: &t.budget, find: "", images: &[], leaves: &[] };
+        let stats = t.view.frame(&mut ui, t.area, &mut t.doc, &ctx, &mut t.out);
+        assert!(stats.measured > 0);
+        let message = &t.view.interact.texts[0];
+        assert_eq!(message.rect.h, ui.line_height(TextRole::Prose));
+        assert_eq!(message.laid.spans[0].style, ui.style(TextRole::Prose));
+    }
+}
+
+#[test]
+fn background_commands_are_separate_from_foreground_work() {
+    let mut g = group(3);
+    Arc::make_mut(&mut g.operations[0]).operation.background = true;
+    let r = Arc::make_mut(&mut g.operations[1]);
+    r.operation.background = true;
+    r.result.status = OperationStatus::Running;
+    r.result.exit_code = None;
+    let mut t = Test::new(vec![]);
+    assert_eq!(work::summary(&mut t.ui(), &g, 1600.), "Ran 1 command, started 1 background command, finished 1 background command");
+    Arc::make_mut(&mut g.operations[0]).result.exit_code = None;
+    assert_eq!(work::summary(&mut t.ui(), &g, 1600.), "Ran 1 command, started 2 background commands");
+    Arc::make_mut(&mut g.operations[1]).result.status = OperationStatus::Succeeded;
+    Arc::make_mut(&mut g.operations[2]).operation.background = true;
+    Arc::make_mut(&mut g.operations[2]).result.exit_code = None;
+    assert_eq!(work::summary(&mut t.ui(), &g, 1600.), "Started 3 background commands");
+    t.ru = true;
+    assert_eq!(work::summary(&mut t.ui(), &g, 1600.), "Запущено 3 фоновые команды");
+    Arc::make_mut(&mut g.operations[2]).result.exit_code = Some(0);
+    assert_eq!(work::summary(&mut t.ui(), &g, 1600.), "Запущено 2 фоновые команды, завершена 1 фоновая команда");
+    Arc::make_mut(&mut g.operations[1]).result.status = OperationStatus::Denied;
+    Arc::make_mut(&mut g.operations[2]).result.status = OperationStatus::Failed;
+    assert_eq!(work::summary(&mut t.ui(), &g, 1600.), "Запущена 1 фоновая команда, отклонено 1");
 }

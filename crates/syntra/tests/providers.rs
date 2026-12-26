@@ -44,7 +44,10 @@ fn simultaneous_streams_and_rich_replies() {
     assert!(!has(&s.tree(), Role::Text, "git version"));
     s.click(Role::ToggleButton, "Edited");
     s.click(Role::ToggleButton, "sample.txt");
-    for line in ["Changes", "-beta", "+gamma"] {
+    assert_eq!(count(&s.tree(), Role::Text, "Changes"), 0);
+    assert_eq!(count(&s.tree(), Role::Button, "Copy diff"), 1);
+    assert_eq!(count(&s.tree(), Role::Text, "sample.txt"), 1);
+    for line in ["-beta", "+gamma"] {
         assert_eq!(count(&s.tree(), Role::Text, line), 1);
     }
     s.shot("diff");
