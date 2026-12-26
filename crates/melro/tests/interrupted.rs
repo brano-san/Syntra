@@ -5,7 +5,6 @@ use melro_gfx::a11y::Role;
 use stage::*;
 
 #[test]
-#[ignore = "Restart omits interruption notice"]
 fn restart_does_not_repeat_an_interrupted_turn() {
     let shop = Workshop::new();
     let mut s = shop.start(false, 1280, 720, 1.);

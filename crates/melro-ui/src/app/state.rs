@@ -275,19 +275,18 @@ impl App {
                     self.choose(id, Choice::Workspace(project, workspace))
                 }
             }
-            Update::ProjectIcon { project, icon } => {
-                self.icons.remove(&project);
-                match icon {
-                    IconState::Ready(im) => {
-                        let key = token();
-                        self.icons.insert(project, key);
-                        self.images.push((key, im))
-                    }
-                    IconState::Missing => self.error(self.lang().t(L::IconError)),
-                    IconState::Corrupt(m) => self.error(m),
-                    IconState::None => {}
+            Update::ProjectIcon { project, icon } => match icon {
+                IconState::Ready(im) => {
+                    let key = token();
+                    self.icons.insert(project, key);
+                    self.images.push((key, im))
                 }
-            }
+                IconState::Missing => self.error(self.lang().t(L::IconError)),
+                IconState::Corrupt(m) => self.error(m),
+                IconState::None => {
+                    self.icons.remove(&project);
+                }
+            },
             Update::Host { target, status } => {
                 self.hosts.insert(target, status);
             }

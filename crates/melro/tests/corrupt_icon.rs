@@ -7,7 +7,6 @@ use stage::*;
 use stage::icons::*;
 
 #[test]
-#[ignore = "Corrupt icon clears last good image until restart"]
 fn invalid_replacement_keeps_last_icon() {
     let shop = Workshop::new();
     let mut s = shop.start(false, 1366, 768, 1.);

@@ -1,6 +1,7 @@
 use crate::command::{Attachment, ProviderSettings};
 use crate::event::*;
 use crate::ids::{ApprovalId, ConnectionId, NativeId, SessionId};
+use crate::phrase;
 use crate::transcript::{BlockId, Delivery, Patch, Transcript};
 use crate::workers::Workers;
 use hashbrown::{HashMap, HashSet};
@@ -307,6 +308,9 @@ impl SessionState {
         if let TurnOutcome::Failed { message } = &outcome {
             stream.transcript.notice(at_ms, Severity::Error, message.clone(), None);
         }
+        if outcome == TurnOutcome::Interrupted {
+            stream.transcript.notice(at_ms, Severity::Info, phrase!("Stopped", "Остановлено").into(), None);
+        }
         let withdrawn: Vec<ApprovalId> = self.status.approvals.iter().filter(|pending| pending.worker == owner).map(|pending| pending.request.id).collect();
         for id in withdrawn {
             self.close_approval(id, ApprovalResolution::Withdrawn);
@@ -339,12 +343,19 @@ impl SessionState {
         self.status_dirty = true;
     }
 
+    pub fn note(&mut self, at_ms: i64, text: &str) {
+        self.main.transcript.notice(at_ms, Severity::Info, text.into(), None);
+    }
+
     fn disconnected(&mut self, at_ms: i64, reason: DisconnectReason, detail: String, resumable: bool) {
         for stream in self.streams.values_mut().chain([&mut self.main]) {
             stream.turn = None;
             stream.transcript.settle(OperationStatus::Unknown, Some(OperationStatus::Unknown));
             stream.transcript.begin_turn();
             stream.transcript.close();
+        }
+        if self.status.turn.is_some() {
+            self.note(at_ms, phrase!("Interrupted: the connection was lost", "Прервано: связь потеряна"));
         }
         self.workers_dirty |= self.workers.lose(at_ms, |_| true);
         let quiet = reason == DisconnectReason::Requested;

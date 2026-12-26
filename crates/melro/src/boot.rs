@@ -9,6 +9,7 @@ use melro_core::event::ProviderKind;
 use melro_core::ids::{ConnectionId, NativeId, SessionId};
 use melro_core::phrase;
 use melro_core::quota::QuotaScope;
+use melro_core::session::SessionState;
 use melro_core::target::{Target, TargetPath};
 use melro_gfx::shell::Waker;
 use melro_providers::Adapter;
@@ -103,6 +104,22 @@ fn open_store(path: &Path) -> Result<(Store, Option<String>)> {
     }
 }
 
+fn mark_interrupted(store: &Store, stored: &mut melro_store::Snapshot) -> Result<()> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_millis() as i64);
+    let mut batches = Vec::new();
+    for session in stored.sessions.iter_mut().filter(|session| session.interrupted) {
+        let mut state = SessionState::new(session.meta.id, session.resume());
+        state.note(now, phrase!("Interrupted when Melro closed. Nothing was sent again.", "Прервано закрытием Melro. Повторной отправки не было."));
+        session.revision = state.revision();
+        session.blocks += 1;
+        batches.extend(state.take_batch());
+    }
+    if !batches.is_empty() {
+        store.commit(batches, |_, _| {})?.wait()?;
+    }
+    Ok(())
+}
+
 fn local_snapshot(stored: melro_store::Snapshot) -> Startup {
     let facts = stored.targets.iter().cloned().collect();
     let mut startup = Startup { facts, ..Default::default() };
@@ -126,7 +143,9 @@ fn assemble(outlets: &Outlets) -> Result<(Runtime, Hosts)> {
     let (store, notice) = open_store(&database)?;
     let store = Arc::new(store);
     let shelf = Shelf::new(&store);
-    let mut startup = local_snapshot(store.snapshot()?.wait()?);
+    let mut stored = store.snapshot()?.wait()?;
+    mark_interrupted(&store, &mut stored)?;
+    let mut startup = local_snapshot(stored);
     startup.highest_id = store.highest_id;
     startup.russian_system = outlets.russian_system;
     let projects = startup.snapshot.projects.clone();

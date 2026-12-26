@@ -183,6 +183,7 @@ fn rows(t: &Transcript) -> Vec<String> {
                 "user".into()
             }
             Body::Approval { resolution, .. } => format!("{:?}", resolution.unwrap()),
+            Body::Notice { severity: Severity::Info, text, .. } => melro_core::phrase::pick(text, false).into_owned(),
             _ => panic!(),
         })
         .collect()
@@ -251,7 +252,7 @@ fn permission_interrupt_and_stop_recordings() {
     let Body::Work(group) = &r.state.transcript().live().nth(1).unwrap().body else { panic!() };
     assert_eq!(group.operations[0].result.status, OperationStatus::Denied);
     let r = replay(FIXTURES[3], 5, 2);
-    assert_eq!(rows(r.state.transcript()), ["user", "text"]);
+    assert_eq!(rows(r.state.transcript()), ["user", "text", "Stopped"]);
     assert_eq!(r.state.status().last_outcome, Some(TurnOutcome::Interrupted));
     assert!(matches!(&r.state.transcript().live().last().unwrap().body,Body::Assistant{text,..} if text=="# Rivers: The Long Argument"));
     let r = replay(FIXTURES[4], 5, 2);
