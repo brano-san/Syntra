@@ -1,0 +1,378 @@
+pub mod ports;
+mod storage;
+mod connections;
+mod routing;
+mod work;
+mod image;
+#[cfg(test)]
+mod tests;
+
+use crossbeam_channel::{bounded, Receiver, Sender};
+use melro_core::command::{AgentCommand, CommandEnvelope, Open, RejectReason, SessionSpec};
+use melro_core::event::*;
+use melro_core::ids::{self, ConnectionId, SessionId, ProjectId, NativeId};
+use melro_core::quota::{QuotaCache, QuotaScope};
+use melro_core::session::{SessionState, Batch, Resume, Link};
+use melro_core::target::{Target, TargetFacts, TargetPath};
+use melro_providers::{Adapter, Outbox, Line};
+use melro_ui::effect::{Effect, Update, Snapshot, Submission};
+use melro_ui::model::{SessionMeta, Settings, Language, HostStatus, ProviderSetup};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::{Instant, Duration, SystemTime, UNIX_EPOCH};
+use std::thread::{self, JoinHandle};
+use ports::*;
+use connections::{Process, Host};
+use storage::Storage;
+pub use work::Cancellation;
+
+const FRAME: Duration = Duration::from_millis(8);
+const FLUSH: Duration = Duration::from_millis(250);
+const GRACE: Duration = Duration::from_secs(2);
+const FLUSH_RESERVE: Duration = Duration::from_millis(100);
+const DRAIN_RESERVE: Duration = Duration::from_millis(50);
+
+#[derive(Clone)]
+pub struct Input {
+    pub host: Sender<HostEvent>,
+    pub store: Sender<Ack>,
+}
+
+enum Action {
+    Effect(Box<Effect>),
+    Visible(bool, HashSet<SessionId>),
+    CancelImage(u64),
+}
+
+pub struct Runtime {
+    actions: Sender<Action>,
+    wake: Arc<AtomicBool>,
+    stopping: AtomicBool,
+    worker: JoinHandle<ShutdownReport>,
+}
+
+#[derive(Debug, Default)]
+pub struct ShutdownReport {
+    pub left_running: Option<u32>,
+    pub store_flushed: bool,
+    pub truncated: bool,
+}
+
+impl Runtime {
+    pub fn spawn(startup: Startup, connect: impl FnOnce(Input) -> Ports) -> std::io::Result<Self> {
+        ids::allocate_above(startup.highest_id);
+        let (actions, ui) = bounded(256);
+        let (host, events) = bounded(256);
+        let (store, acks) = bounded(256);
+        let ports = connect(Input { host, store });
+        let wake = Arc::new(AtomicBool::new(false));
+        let pool = work::Pool::new(ports.work.clone())?;
+        let pending = wake.clone();
+        let worker = thread::Builder::new().name("runtime".into()).spawn(move || Engine::new(startup, ports, pool, pending).run(ui, events, acks))?;
+        Ok(Self { actions, wake, worker, stopping: AtomicBool::new(false) })
+    }
+
+    fn send(&self, action: Action) -> Result<()> {
+        if self.stopping.load(Ordering::Acquire) {
+            return Err(Error::Closed);
+        }
+        let stopping = matches!(&action,Action::Effect(effect) if matches!(effect.as_ref(),Effect::Shutdown));
+        self.actions.try_send(action).map_err(|e| if e.is_full() { Error::Busy } else { Error::Closed })?;
+        if stopping {
+            self.stopping.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    pub fn effect(&self, effect: Effect) -> Result<()> {
+        self.send(Action::Effect(Box::new(effect)))
+    }
+
+    pub fn visible(&self, window: bool, sessions: HashSet<SessionId>) -> Result<()> {
+        self.send(Action::Visible(window, sessions))
+    }
+
+    pub fn cancel_image(&self, key: u64) -> Result<()> {
+        self.send(Action::CancelImage(key))
+    }
+
+    pub fn begin_drain(&self) {
+        self.wake.store(false, Ordering::Release);
+    }
+
+    pub fn join(self) -> thread::Result<ShutdownReport> {
+        drop(self.actions);
+        self.worker.join()
+    }
+}
+
+struct Pending {
+    submission: Submission,
+    through: u64,
+    submitted: bool,
+    acknowledged: bool,
+}
+
+struct Session {
+    meta: SessionMeta,
+    open: Open,
+    state: SessionState,
+    validating: Option<Submission>,
+    pending: Option<Pending>,
+    waiting: Option<NativeId>,
+    next_frame: Instant,
+    streams: HashMap<NativeId, u32>,
+    messages: VecDeque<NativeId>,
+    published: u64,
+    bound: bool,
+    binding: Option<NativeId>,
+    failed: bool,
+}
+
+impl Session {
+    fn new(meta: SessionMeta, open: Open, resume: Resume, now: Instant) -> Self {
+        let through = resume.through;
+        let bound = meta.external_id.is_some() && meta.facts.is_some();
+        Self { messages: VecDeque::new(), streams: resume.streams.iter().cloned().collect(), state: SessionState::new(meta.id, resume), meta, open, validating: None, pending: None, waiting: None, next_frame: now, published: through, bound, binding: None, failed: false }
+    }
+    fn spec(&self) -> SessionSpec {
+        SessionSpec { cwd: self.meta.root.clone(), settings: self.meta.settings.clone(), open: self.open.clone() }
+    }
+    fn scope(&self) -> QuotaScope {
+        QuotaScope { target: self.meta.root.target.clone(), provider: self.meta.provider }
+    }
+    fn connection(&self) -> Option<ConnectionId> {
+        self.state.status().connection
+    }
+    fn during(&self, turn: &NativeId) -> bool {
+        self.state.status().turn.as_ref().is_some_and(|t| t.id == *turn)
+    }
+}
+
+struct Engine {
+    ports: Ports,
+    wake: Arc<AtomicBool>,
+    now: Instant,
+    ms: i64,
+    visible: HashSet<SessionId>,
+    window: bool,
+    sessions: HashMap<SessionId, Session>,
+    saved: HashMap<SessionId, (SessionMeta, Resume)>,
+    targets: Vec<Target>,
+    facts: HashMap<Target, TargetFacts>,
+    hosts: HashMap<Target, Host>,
+    processes: HashMap<ConnectionId, Process>,
+    quota: QuotaCache,
+    refresh: HashMap<QuotaScope, routing::Refresh>,
+    settings: Settings,
+    storage: Storage,
+    pool: work::Pool,
+    closing: Option<Instant>,
+    report: ShutdownReport,
+}
+
+fn unix_ms() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
+}
+
+impl Engine {
+    fn new(mut startup: Startup, ports: Ports, pool: work::Pool, wake: Arc<AtomicBool>) -> Self {
+        let snapshot = startup.snapshot;
+        let saved = snapshot
+            .sessions
+            .iter()
+            .map(|s| {
+                let id = s.meta.id;
+                let resume = Resume { through: s.revision, next_block: s.blocks, workers: s.workers.clone(), streams: startup.streams.remove(&id).unwrap_or_default() };
+                (id, (s.meta.clone(), resume))
+            })
+            .collect();
+        let mut engine = Self {
+            ports,
+            wake,
+            now: Instant::now(),
+            ms: unix_ms(),
+            visible: HashSet::new(),
+            window: false,
+            sessions: HashMap::new(),
+            saved,
+            targets: snapshot.targets.clone(),
+            facts: startup.facts,
+            hosts: HashMap::new(),
+            processes: HashMap::new(),
+            quota: snapshot.quota.clone(),
+            refresh: HashMap::new(),
+            settings: snapshot.settings.clone(),
+            storage: Storage::default(),
+            pool,
+            closing: None,
+            report: ShutdownReport { left_running: Some(0), ..Default::default() },
+        };
+        engine.emit(Update::Loaded(Box::new(snapshot)));
+        engine
+    }
+
+    fn emit(&mut self, update: Update) {
+        self.ports.ui.push(update);
+        if !self.wake.swap(true, Ordering::AcqRel) {
+            self.ports.ui.wake();
+        }
+    }
+
+    fn local(&self, en: &str, ru: &str) -> String {
+        if self.settings.language == Language::Russian { ru } else { en }.into()
+    }
+
+    fn failure(&mut self, session: Option<SessionId>, error: impl ToString) {
+        self.emit(Update::Failure { session, message: error.to_string() });
+    }
+
+    fn run(mut self, mut ui: Receiver<Action>, mut host: Receiver<HostEvent>, mut store: Receiver<Ack>) -> ShutdownReport {
+        let mut jobs = self.pool.results.clone();
+        let mut stopping = false;
+        loop {
+            self.clock();
+            self.tick();
+            if let Some(deadline) = self.closing {
+                if !stopping {
+                    ui = crossbeam_channel::never();
+                    jobs = crossbeam_channel::never();
+                    stopping = true;
+                }
+                if self.storage.done || self.now >= deadline {
+                    if !self.report.store_flushed {
+                        self.failure(None, self.local("Store flush unconfirmed", "Сохранение не подтверждено"));
+                    }
+                    self.emit(Update::ShutdownComplete { left_running: self.report.left_running });
+                    return self.report;
+                }
+            }
+            let timer = self.deadline().map_or_else(crossbeam_channel::never, crossbeam_channel::at);
+            crossbeam_channel::select_biased! {
+                recv(ui)->msg=>{
+                    self.clock();
+                    match msg{
+                        Ok(Action::Visible(window,sessions))=>{self.window=window;self.visible=sessions;}
+                        Ok(Action::CancelImage(key))=>self.pool.cancel_image(key),
+                        Ok(Action::Effect(effect))=>self.effect(*effect),
+                        Err(_)=>self.shutdown(),
+                    }
+                },
+                recv(store)->msg=>{self.clock();match msg{
+                    Ok(ack)=>self.ack(ack),
+                    Err(_)=>{store=crossbeam_channel::never();self.store_lost();}
+                }},
+                recv(jobs)->msg=>{self.clock();match msg{
+                    Ok(job)=>self.completed(job),
+                    Err(_)=>jobs=crossbeam_channel::never(),
+                }},
+                recv(host)->msg=>{self.clock();match msg{
+                    Ok(event)=>self.host_event(event),
+                    Err(_)=>{host=crossbeam_channel::never();self.lost_all();}
+                }},
+                recv(timer)->_=>{},
+            }
+        }
+    }
+
+    fn clock(&mut self) {
+        self.now = Instant::now();
+        self.ms = unix_ms();
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        if let Some(end) = self.closing {
+            return Some(if self.storage.flushing { end } else { end - FLUSH_RESERVE });
+        }
+        let frames = self.sessions.values().filter(|s| s.state.has_changes()).map(|s| s.next_frame);
+        frames.chain(self.storage.due).chain(self.idle_deadline()).chain(self.quota_deadline()).min()
+    }
+
+    fn tick(&mut self) {
+        if let Some(end) = self.closing {
+            if !self.storage.flushing && (self.hosts.is_empty() || self.now >= end - FLUSH_RESERVE) {
+                if !self.hosts.is_empty() {
+                    self.report.left_running = None;
+                }
+                self.lost_all();
+                self.publish(true);
+                self.commit();
+                self.storage.flushing = true;
+                self.write(Write::Flush);
+            }
+            return;
+        }
+        self.publish(false);
+        if self.storage.due.is_some_and(|due| due <= self.now) {
+            self.commit();
+        }
+        self.idle();
+        self.quotas();
+    }
+
+    fn shutdown(&mut self) {
+        if self.closing.is_some() {
+            return;
+        }
+        let deadline = self.now + GRACE;
+        self.closing = Some(deadline);
+        self.pool.cancel_all();
+        self.publish(true);
+        self.commit();
+        let generations: Vec<_> = self.hosts.values().map(|h| h.generation).collect();
+        for generation in generations {
+            if let Err(e) = self.ports.host.send(HostCommand::Shutdown { generation, deadline: deadline - FLUSH_RESERVE - DRAIN_RESERVE }) {
+                self.report.left_running = None;
+                self.lost(generation, DisconnectReason::TargetLost, e.to_string());
+            }
+        }
+    }
+
+    fn effect(&mut self, effect: Effect) {
+        if self.closing.is_some() {
+            return;
+        }
+        match effect {
+            Effect::Shutdown => self.shutdown(),
+            Effect::OpenSession { meta, open } => self.open(meta, open),
+            Effect::Reconnect { session } => self.reconnect(session),
+            Effect::ReleaseSession { session } => self.release(session),
+            Effect::DeleteSession { session } => {
+                self.release(session);
+                self.saved.remove(&session);
+                self.write(Write::Save(effect));
+            }
+            Effect::ConnectTarget { target } => self.connect(target),
+            Effect::RefreshSetup { target } => self.setup(target),
+            Effect::RefreshQuota { target, provider } => self.refresh_scope(QuotaScope { provider, target }),
+            Effect::Submit(sub) => self.submit(sub),
+            Effect::Agent(cmd) => self.command(cmd),
+            Effect::LoadIndex { session, .. } | Effect::LoadBlocks { session, .. } | Effect::LoadLeaf { session, .. } | Effect::CopyRange { session, .. } | Effect::FindInSession { session, .. } => self.after_commit(session, effect),
+            Effect::SearchHistory { .. } | Effect::DecodeImage { .. } | Effect::ResolveLink { .. } | Effect::OpenResource { .. } | Effect::OpenUrl { .. } | Effect::SetProjectIcon { .. } | Effect::StorePastedImage { .. } | Effect::AttachFiles { .. } => self.job(effect),
+            Effect::AddWorkspace { project, target, path } => match work::picked(&self.targets, target, &path) {
+                Ok(root) => self.write(Write::Save(Effect::AddWorkspace { project, target: root.target, path: root.path.to_string() })),
+                Err(e) => self.failure(None, e),
+            },
+            Effect::SaveSettings(ref settings) => {
+                self.settings = settings.clone();
+                self.write(Write::Save(effect));
+            }
+            Effect::SaveView { .. } => {
+                self.commit();
+                self.write(Write::Save(effect));
+            }
+            Effect::EditSession { session, ref edit } => {
+                if let melro_ui::model::SessionEdit::Settings(s) = edit {
+                    if let Some(slot) = self.sessions.get_mut(&session) {
+                        slot.meta.settings = s.clone();
+                    }
+                }
+                self.write(Write::Save(effect));
+            }
+            _ => self.write(Write::Save(effect)),
+        }
+    }
+}

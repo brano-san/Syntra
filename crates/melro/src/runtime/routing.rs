@@ -1,0 +1,372 @@
+use super::*;
+use melro_core::quota::{REFRESH_FLOOR_MS, REFRESH_IDLE_MS};
+use melro_core::transcript::Body;
+
+const FLOOR: Duration = Duration::from_millis(REFRESH_FLOOR_MS as u64);
+const IDLE: Duration = Duration::from_millis(REFRESH_IDLE_MS as u64);
+
+pub(super) struct Refresh {
+    last: Instant,
+    flight: Option<(ConnectionId, i64)>,
+}
+
+impl Engine {
+    fn apply(&mut self, id: SessionId, scope: Scope, event: AgentEvent) {
+        let Some(slot) = self.sessions.get_mut(&id) else { return };
+        if let Some(connection) = slot.connection() {
+            if scope == Scope::Foreground {
+                let key = match &event {
+                    AgentEvent::MessageAccepted { key } | AgentEvent::CommandRejected { message: Some(key), .. } | AgentEvent::TurnStarted { origin: TurnOrigin::User { message: key }, .. } => Some(key),
+                    _ => None,
+                };
+                if key.is_some() && key == slot.waiting.as_ref() {
+                    slot.waiting = None;
+                }
+            }
+            slot.state.apply(SessionEvent { connection, session: id, scope, event, at_ms: self.ms });
+        }
+    }
+
+    pub(super) fn reject(&mut self, id: SessionId, message: Option<NativeId>, reason: RejectReason) {
+        let (en, ru) = match reason {
+            RejectReason::StaleConnection => ("Connection changed", "Соединение изменилось"),
+            RejectReason::StaleTurn => ("Turn is no longer active", "Ход уже завершён"),
+            RejectReason::StaleApproval => ("Approval is no longer pending", "Запрос разрешения уже закрыт"),
+            RejectReason::StaleWorker => ("Worker is no longer running", "Работник уже завершил работу"),
+            RejectReason::Busy => ("Session is busy", "Сессия занята"),
+            RejectReason::Unsupported => ("Action is unsupported", "Действие не поддерживается"),
+            RejectReason::Refused => ("Command refused", "Команда отклонена"),
+        };
+        let detail = self.local(en, ru);
+        if self.sessions.get(&id).and_then(Session::connection).is_some() {
+            self.apply(id, Scope::Foreground, AgentEvent::CommandRejected { message, reason, detail: Some(detail) });
+        } else {
+            self.failure(Some(id), detail);
+        }
+    }
+
+    pub(super) fn submit(&mut self, sub: Submission) {
+        let id = sub.session;
+        let Some(s) = self.sessions.get(&id) else {
+            self.reject(id, None, RejectReason::Refused);
+            return;
+        };
+        let reason = if s.failed || s.messages.contains(&sub.message) || sub.attachments.iter().any(|a| a.source.target != s.meta.root.target) || s.state.transcript().live().any(|b| matches!(&b.body,Body::User{key,..} if key==&sub.message)) {
+            Some(RejectReason::Refused)
+        } else if s.validating.is_some() || s.pending.is_some() || s.waiting.is_some() {
+            Some(RejectReason::Busy)
+        } else if let Some((conn, turn)) = &sub.steer {
+            if Some(*conn) != s.connection() {
+                Some(RejectReason::StaleConnection)
+            } else if !s.during(turn) {
+                Some(RejectReason::StaleTurn)
+            } else if !s.state.status().ready.as_ref().is_some_and(|r| r.capabilities.steer) {
+                Some(RejectReason::Unsupported)
+            } else {
+                None
+            }
+        } else if s.state.status().turn.is_some() {
+            Some(RejectReason::Busy)
+        } else if matches!(s.state.status().link, Link::Lost { .. }) {
+            Some(RejectReason::StaleConnection)
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            self.reject(id, None, reason);
+            return;
+        }
+        let start = s.connection().is_none();
+        if let Some(s) = self.sessions.get_mut(&id) {
+            s.meta.settings = sub.settings.clone();
+        }
+        if start {
+            self.reconnect(id);
+        }
+        let Some(s) = self.sessions.get_mut(&id).filter(|s| s.connection().is_some()) else { return };
+        let target = &s.meta.root.target;
+        if (s.meta.facts.is_some() || self.facts.contains_key(target) || !target.is_local()) && !self.hosts.get(target).is_some_and(|h| h.ready) {
+            s.validating = Some(sub);
+            return;
+        }
+        if s.messages.len() == 4096 {
+            s.messages.pop_front();
+        }
+        s.messages.push_back(sub.message.clone());
+        let through = s.state.queue_message(self.ms, sub.message.clone(), sub.text.clone(), sub.attachments.clone(), sub.steer.is_some());
+        s.pending = Some(Pending { submission: sub, through, submitted: false, acknowledged: false });
+        if self.now >= s.next_frame {
+            self.publish_one(id);
+        }
+    }
+
+    pub(super) fn dispatch(&mut self, id: SessionId) {
+        if self.closing.is_some() {
+            return;
+        }
+        let Some(s) = self.sessions.get_mut(&id) else { return };
+        let Some(conn) = s.connection() else { return };
+        if !s.bound || s.failed || s.state.status().link != Link::Ready || !s.pending.as_ref().is_some_and(|p| p.acknowledged) {
+            return;
+        }
+        let Some(Pending { submission: Submission { steer, text, attachments, message, settings, .. }, .. }) = s.pending.take() else { return };
+        let command = if let Some((expected, turn)) = steer {
+            if expected != conn || !s.during(&turn) {
+                self.reject(id, Some(message), RejectReason::StaleTurn);
+                return;
+            }
+            AgentCommand::Steer { turn, message: message.clone(), text, attachments }
+        } else {
+            if s.state.status().turn.is_some() {
+                self.reject(id, Some(message), RejectReason::Busy);
+                return;
+            }
+            AgentCommand::Send { message: message.clone(), text, attachments, settings }
+        };
+        s.waiting = Some(message);
+        let now = self.ms;
+        self.call(conn, |a, out| a.command(now, id, command, out));
+    }
+
+    pub(super) fn command(&mut self, envelope: CommandEnvelope) {
+        let CommandEnvelope { session: id, connection, command } = envelope;
+        let Some(s) = self.sessions.get_mut(&id).filter(|s| s.connection() == Some(connection) && s.state.status().link == Link::Ready) else {
+            self.reject(id, None, RejectReason::StaleConnection);
+            return;
+        };
+        let reason = match &command {
+            AgentCommand::Send { .. } | AgentCommand::Steer { .. } => Some(RejectReason::Refused),
+            AgentCommand::Interrupt { turn } if !s.during(turn) => Some(RejectReason::StaleTurn),
+            AgentCommand::Interrupt { .. } if s.state.status().turn.as_ref().is_some_and(|t| t.interrupting) => Some(RejectReason::Busy),
+            AgentCommand::ResolveApproval { id, option, .. } if id.connection != connection || !s.state.status().approvals.iter().any(|p| p.request.id == *id && !p.answered && p.request.options.iter().any(|o| o.id == *option)) => Some(RejectReason::StaleApproval),
+            AgentCommand::StopWorkers { kind, confirmed } if confirmed.is_empty() || confirmed.iter().any(|r| !s.state.workers().is_running(r) || !s.state.workers().get(&r.id).is_some_and(|w| w.kind == *kind && w.can_stop)) => Some(RejectReason::StaleWorker),
+            AgentCommand::MessageWorker { worker, .. } if !s.state.workers().get(&worker.id).is_some_and(|w| w.run == worker.run && w.can_message) => Some(RejectReason::StaleWorker),
+            _ => None,
+        };
+        if let Some(reason) = reason {
+            self.reject(id, None, reason);
+            return;
+        }
+        let Some(p) = self.processes.get_mut(&connection) else { return };
+        let mut out = Outbox::default();
+        let reply = match &command {
+            AgentCommand::ResolveApproval { id, .. } => Some(*id),
+            _ => None,
+        };
+        let interrupt = match &command {
+            AgentCommand::Interrupt { turn } => Some(turn.clone()),
+            _ => None,
+        };
+        p.adapter.command(self.ms, id, command, &mut out);
+        if !out.events.iter().any(|r| r.session == id && matches!(r.event, AgentEvent::CommandRejected { .. })) {
+            if let Some(id) = reply {
+                s.state.answered(id);
+            }
+            if let Some(turn) = interrupt {
+                s.state.interrupting(&turn);
+            }
+        }
+        self.route(connection, out);
+    }
+
+    pub(super) fn call(&mut self, conn: ConnectionId, f: impl FnOnce(&mut dyn Adapter, &mut Outbox)) {
+        let Some(p) = self.processes.get_mut(&conn) else { return };
+        let mut out = Outbox::default();
+        f(p.adapter.as_mut(), &mut out);
+        self.route(conn, out);
+    }
+
+    pub(super) fn route(&mut self, conn: ConnectionId, out: Outbox) {
+        let mut attached = Vec::new();
+        for event in out.account {
+            self.account(conn, event);
+        }
+        for routed in out.events {
+            let id = routed.session;
+            if self.sessions.get(&id).and_then(Session::connection) != Some(conn) {
+                continue;
+            }
+            if routed.scope == Scope::Foreground {
+                match routed.event {
+                    AgentEvent::Ready(ready) => {
+                        self.attached(conn, id, ready);
+                        attached.push(id);
+                        continue;
+                    }
+                    AgentEvent::Disconnected { reason, detail, resumable } => {
+                        if reason == DisconnectReason::SignedOut {
+                            self.sign_out(conn);
+                        }
+                        self.provider_disconnected(id, reason, detail, resumable);
+                        continue;
+                    }
+                    AgentEvent::Quota(_) | AgentEvent::ModelsListed { .. } => {
+                        self.account(conn, routed.event);
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            self.apply(id, routed.scope, routed.event);
+        }
+        let Some(p) = self.processes.get_mut(&conn) else { return };
+        for line in out.lines {
+            if line.session.is_some_and(|s| !p.members.contains(&s)) && !p.members.is_empty() {
+                continue;
+            }
+            p.bytes += line.bytes.len();
+            if p.bytes > 64 << 20 || p.normal.len() + p.urgent.len() >= 1024 {
+                self.stop(conn, DisconnectReason::ProtocolError, self.local("Provider queue full", "Очередь провайдера заполнена"));
+                return;
+            }
+            if line.urgent {
+                p.urgent.push_back(line);
+            } else {
+                p.normal.push_back(line);
+            }
+        }
+        self.pump(conn);
+        for id in attached {
+            self.dispatch(id);
+        }
+    }
+
+    fn attached(&mut self, conn: ConnectionId, id: SessionId, ready: SessionReady) {
+        let Some(slot) = self.sessions.get(&id) else { return };
+        let scope = slot.scope();
+        let external = ready.external_id.clone();
+        if self.duplicate(&scope, id, &external) || slot.meta.external_id.as_ref().or(slot.binding.as_ref()).is_some_and(|k| k != &external) || matches!(&slot.open,Open::Resume(key) if *key!=external) {
+            self.disconnect(id, DisconnectReason::ProtocolError, self.local("External session conflict", "Конфликт внешней сессии"));
+            return;
+        }
+        if let Some(p) = self.processes.get_mut(&conn) {
+            if let ProviderSetup::Ready { version, capabilities, .. } = &mut p.setup {
+                *version = ready.provider_version.clone();
+                *capabilities = ready.capabilities;
+            }
+            let setup = p.setup.clone();
+            self.emit(Update::Setup { target: scope.target, provider: scope.provider, setup });
+        }
+        self.apply(id, Scope::Foreground, AgentEvent::Ready(ready));
+        self.bind(id, external);
+    }
+
+    fn pump(&mut self, conn: ConnectionId) {
+        if self.closing.is_some() {
+            return;
+        }
+        loop {
+            let Some(p) = self.processes.get_mut(&conn).filter(|p| p.writing.is_none() && p.launched && p.executable.is_some()) else { return };
+            let Some(line) = p.urgent.pop_front().or_else(|| p.normal.pop_front()) else { return };
+            p.bytes -= line.bytes.len();
+            if let Some(turn) = &line.only_during {
+                let Some(id) = line.session else { continue };
+                if !self.sessions.get(&id).is_some_and(|s| s.connection() == Some(conn) && s.during(turn)) {
+                    self.reject(id, line.message, RejectReason::StaleTurn);
+                    continue;
+                }
+            }
+            p.writing = Some((line.session, line.message.clone()));
+            if let Err(e) = self.ports.host.send(HostCommand::Write { connection: conn, bytes: line.bytes, urgent: line.urgent, tag: line.message }) {
+                self.stop(conn, DisconnectReason::ProcessExited, e.to_string());
+            }
+            return;
+        }
+    }
+
+    pub(super) fn written(&mut self, conn: ConnectionId, tag: Option<NativeId>) {
+        let Some(p) = self.processes.get_mut(&conn) else { return };
+        if !p.writing.as_ref().is_some_and(|(_, key)| *key == tag) {
+            return;
+        }
+        if let Some((Some(id), Some(key))) = p.writing.take() {
+            if self.sessions.get(&id).and_then(Session::connection) == Some(conn) {
+                self.apply(id, Scope::Foreground, AgentEvent::MessageSent { key });
+            }
+        }
+        self.pump(conn);
+    }
+
+    pub(super) fn refresh_scope(&mut self, scope: QuotaScope) {
+        if self.closing.is_some() || self.refresh.get(&scope).is_some_and(|r| r.flight.is_some() || self.now < r.last + FLOOR) {
+            return;
+        }
+        let Some((&conn, _)) = self.processes.iter().find(|(_, p)| p.scope == scope && p.executable.is_some()) else { return };
+        let now = self.ms;
+        self.refresh.insert(scope, Refresh { last: self.now, flight: Some((conn, now)) });
+        self.call(conn, |a, out| a.refresh_account(now, out));
+    }
+
+    pub(super) fn forget_refresh(&mut self, conn: ConnectionId, scope: &QuotaScope) {
+        if let Some(state) = self.refresh.get_mut(scope) {
+            if state.flight.is_some_and(|(id, _)| id == conn) {
+                state.flight = None;
+            }
+        }
+    }
+
+    fn timers(&self) -> impl Iterator<Item = (&QuotaScope, Instant)> {
+        self.refresh.iter().filter(|(scope, state)| self.window && state.flight.is_none() && self.processes.values().any(|p| p.scope == **scope && p.executable.is_some())).map(|(scope, state)| (scope, state.last + IDLE))
+    }
+    pub(super) fn quota_deadline(&self) -> Option<Instant> {
+        self.timers().map(|(_, at)| at).min()
+    }
+    pub(super) fn quotas(&mut self) {
+        let due: Vec<_> = self.timers().filter(|(_, at)| *at <= self.now).map(|(scope, _)| scope.clone()).collect();
+        for scope in due {
+            self.refresh_scope(scope);
+        }
+    }
+
+    fn sign_out(&mut self, conn: ConnectionId) {
+        self.account(conn, AgentEvent::Quota(QuotaObservation { account: None, plan: None, availability: QuotaAvailability::SignedOut, buckets: Vec::new(), coverage: QuotaCoverage::Patch, blocked: None }));
+    }
+
+    fn signed_out(&mut self, conn: ConnectionId) {
+        let Some(p) = self.processes.get_mut(&conn) else { return };
+        let command = match p.scope.provider {
+            ProviderKind::Claude => "claude auth login",
+            ProviderKind::Codex => "codex login",
+        };
+        p.setup = ProviderSetup::SignedOut { executable: p.executable.clone().unwrap_or_default(), command: command.into() };
+        let update = Update::Setup { target: p.scope.target.clone(), provider: p.scope.provider, setup: p.setup.clone() };
+        self.emit(update);
+    }
+
+    fn account(&mut self, conn: ConnectionId, event: AgentEvent) {
+        let Some(p) = self.processes.get_mut(&conn) else { return };
+        let scope = p.scope.clone();
+        match event {
+            AgentEvent::ModelsListed { models } => {
+                if let ProviderSetup::Ready { models: known, .. } = &mut p.setup {
+                    *known = models;
+                }
+                let setup = p.setup.clone();
+                self.emit(Update::Setup { provider: scope.provider, target: scope.target, setup });
+            }
+            AgentEvent::Quota(seen) => {
+                if let QuotaCoverage::Full { asked_ms } = seen.coverage {
+                    if let Some(state) = self.refresh.get_mut(&scope) {
+                        if state.flight == Some((conn, asked_ms)) {
+                            state.flight = None;
+                        }
+                    }
+                }
+                self.quota.observe(scope.clone(), self.ms, seen);
+                if self.quota.entry(&scope).is_some_and(|e| e.availability == QuotaAvailability::SignedOut) {
+                    self.signed_out(conn);
+                }
+                self.write(Write::Quota(self.quota.clone()));
+                self.emit(Update::Quota(self.quota.clone()));
+            }
+            AgentEvent::Disconnected { reason, detail, .. } => {
+                if reason == DisconnectReason::SignedOut {
+                    self.sign_out(conn);
+                }
+                self.stop(conn, reason, detail);
+            }
+            AgentEvent::Notice { text, .. } => self.failure(None, text),
+            _ => {}
+        }
+    }
+}
