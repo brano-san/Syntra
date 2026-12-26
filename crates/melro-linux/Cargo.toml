@@ -7,6 +7,17 @@ rust-version.workspace = true
 license.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+crossbeam-channel.workspace = true
+glow = "0.18"
+glutin = { version = "0.32", default-features = false, features = ["egl", "wayland", "x11"] }
+harfrust = "0.16"
+libc.workspace = true
+libloading = "0.9"
+raw-window-handle = "0.6"
+skrifa = { version = "0.50", default-features = false, features = ["std"] }
+swash = { version = "0.2.11", default-features = false, features = ["std", "render"] }
+unicode-bidi.workspace = true
+winit = { version = "=0.31.0-beta.5", default-features = false, features = ["wayland", "wayland-dlopen", "x11"] }
 melro-core.workspace = true
 melro-gfx.workspace = true
 bytemuck.workspace = true
