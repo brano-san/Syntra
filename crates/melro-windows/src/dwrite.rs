@@ -11,9 +11,25 @@ use windows::core::{w, Interface, PCWSTR};
 use windows::Win32::Graphics::DirectWrite::*;
 use windows_core::{implement, ComObject, IUnknown, Ref, BOOL};
 
+#[cfg(test)]
+mod tests;
+
+struct Face {
+    font: IDWriteFontFace,
+    color: bool,
+}
+
+impl Face {
+    fn new(font: IDWriteFontFace) -> Self {
+        // SAFETY: The face remains alive throughout the query, including the optional interface.
+        let color = font.cast::<IDWriteFontFace2>().map_or(true, |face| unsafe { face.IsColorFont().as_bool() });
+        Self { font, color }
+    }
+}
+
 #[derive(Default)]
 struct Shaping {
-    faces: Vec<IDWriteFontFace>,
+    faces: Vec<Face>,
     byte_of: Vec<u32>,
     first_char: Vec<u32>,
     glyphs: Vec<ShapedGlyph>,
@@ -54,13 +70,13 @@ impl IDWriteTextRenderer_Impl for Collector_Impl {
         let n = run.glyphCount as usize;
         let mut shaping = self.0.get()?.borrow_mut();
         let Shaping { faces, byte_of, first_char, glyphs, base_y } = &mut *shaping;
-        let font = match faces.iter().position(|f| f.as_raw() == face.as_raw()) {
+        let font = match faces.iter().position(|f| f.font.as_raw() == face.as_raw()) {
             Some(i) => i as u16,
             None => {
                 if faces.len() >= u16::MAX as usize {
                     return Err(windows::Win32::Foundation::E_OUTOFMEMORY.into());
                 }
-                faces.push(face.clone());
+                faces.push(Face::new(face.clone()));
                 (faces.len() - 1) as u16
             }
         };
@@ -337,10 +353,10 @@ impl TextBackend for DWriteText {
         let id = key.id;
         let advance = 0.0f32;
         let offset = DWRITE_GLYPH_OFFSET::default();
-        let run = DWRITE_GLYPH_RUN { fontFace: ManuallyDrop::new(Some(face.clone())), fontEmSize: key.size_q as f32 / 4.0, glyphCount: 1, glyphIndices: &id, glyphAdvances: &advance, glyphOffsets: &offset, isSideways: false.into(), bidiLevel: 0 };
+        let run = DWRITE_GLYPH_RUN { fontFace: ManuallyDrop::new(Some(face.font.clone())), fontEmSize: key.size_q as f32 / 4.0, glyphCount: 1, glyphIndices: &id, glyphAdvances: &advance, glyphOffsets: &offset, isSideways: false.into(), bidiLevel: 0 };
         out.color = false;
         out.lcd = false;
-        if self.color_glyph(&run, key, out).is_some() {
+        if face.color && self.color_glyph(&run, key, out).is_some() {
             drop(ManuallyDrop::into_inner(run.fontFace));
             return true;
         }

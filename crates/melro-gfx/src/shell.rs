@@ -70,6 +70,10 @@ pub trait WindowCx {
 }
 
 pub trait Application {
+    fn prefers_hardware(&self) -> bool {
+        true
+    }
+
     fn start(&mut self, waker: Arc<dyn Waker>, cx: &mut dyn WindowCx);
     fn event(&mut self, event: Event, cx: &mut dyn WindowCx);
     fn hit_area(&self, x: f32, y: f32) -> HitArea;

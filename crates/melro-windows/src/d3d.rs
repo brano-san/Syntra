@@ -38,6 +38,7 @@ pub struct D3dDevice {
     gpu: Gpu,
 }
 
+#[derive(Clone)]
 pub(crate) struct Composition {
     device: IDCompositionDesktopDevice,
     _target: IDCompositionTarget,
@@ -357,12 +358,11 @@ impl D3dRenderer {
         }
     }
 
-    pub fn capture(&self) -> Result<Rgba, WindowsError> {
-        // SAFETY: The mapped staging texture has four bytes per pixel and each row is read before Unmap.
+    fn read_texture<T>(&self, source: &ID3D11Texture2D, read: impl FnOnce(&D3D11_TEXTURE2D_DESC, &D3D11_MAPPED_SUBRESOURCE) -> T) -> Result<T, WindowsError> {
+        // SAFETY: Both textures belong to this context and read finishes before Unmap.
         unsafe {
-            let back: ID3D11Texture2D = com_output(self.rtv.as_ref())?.GetResource()?.cast()?;
             let mut desc = D3D11_TEXTURE2D_DESC::default();
-            back.GetDesc(&mut desc);
+            source.GetDesc(&mut desc);
             desc.Usage = D3D11_USAGE_STAGING;
             desc.BindFlags = 0;
             desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
@@ -370,25 +370,65 @@ impl D3dRenderer {
             let mut staging = None;
             self.dev.device.CreateTexture2D(&desc, None, Some(&mut staging))?;
             let staging = staging.ok_or_else(|| Error::from_hresult(E_POINTER))?;
-            self.dev.ctx.CopyResource(&staging, &back);
+            self.dev.ctx.CopyResource(&staging, source);
             let mut map = D3D11_MAPPED_SUBRESOURCE::default();
             self.dev.ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
-            let (w, h) = (desc.Width as usize, desc.Height as usize);
-            let mut raw = Vec::with_capacity(w * 4 * h);
-            for y in 0..h {
-                let row = std::slice::from_raw_parts((map.pData as *const u8).add(y * map.RowPitch as usize), w * 4);
-                for &[b, g, r, a] in row.as_chunks::<4>().0 {
-                    if a == 255 || a == 0 {
-                        raw.extend([r, g, b, a]);
-                    } else {
-                        let alpha = u32::from(a);
-                        let straight = |v: u8| ((u32::from(v) * 255 + alpha / 2) / alpha).min(255) as u8;
-                        raw.extend([straight(r), straight(g), straight(b), a]);
+            let result = read(&desc, &map);
+            self.dev.ctx.Unmap(&staging, 0);
+            Ok(result)
+        }
+    }
+
+    fn transfer(&self, next: &mut Self) -> Result<(), WindowsError> {
+        if self.atlas_size != next.atlas_size {
+            return Err(E_INVALIDARG.into());
+        }
+        // SAFETY: All source textures are single-level RGBA and the destinations have matching dimensions. UpdateSubresource copies before returning.
+        unsafe {
+            self.read_texture(&self.atlas, |_, map| next.dev.ctx.UpdateSubresource(&next.atlas, 0, None, map.pData, map.RowPitch, 0))?;
+            for (&id, view) in &self.textures {
+                let source = view.GetResource()?.cast::<ID3D11Texture2D>()?;
+                let view = self.read_texture(&source, |desc, map| -> Result<_, WindowsError> {
+                    let (tex, view) = texture(&next.dev.device, (desc.Width, desc.Height))?;
+                    next.dev.ctx.UpdateSubresource(&tex, 0, None, map.pData, map.RowPitch, 0);
+                    Ok(view)
+                })??;
+                next.textures.insert(id, view);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn accelerate<B: TextBackend>(&mut self, device: D3dDevice, gfx: &mut Gfx<B>) -> Result<(), WindowsError> {
+        let composition = self.present.as_ref().ok_or(E_POINTER)?.composition.clone();
+        let mut next = Self::windowed(&device, self.size, self.atlas_size, composition)?;
+        self.transfer(&mut next)?;
+        next.draw(gfx)?;
+        *self = next;
+        Ok(())
+    }
+
+    pub fn capture(&self) -> Result<Rgba, WindowsError> {
+        // SAFETY: The mapped render target has four bytes per pixel and each row is read before Unmap.
+        unsafe {
+            let back: ID3D11Texture2D = com_output(self.rtv.as_ref())?.GetResource()?.cast()?;
+            self.read_texture(&back, |desc, map| {
+                let (w, h) = (desc.Width as usize, desc.Height as usize);
+                let mut raw = Vec::with_capacity(w * 4 * h);
+                for y in 0..h {
+                    let row = std::slice::from_raw_parts((map.pData as *const u8).add(y * map.RowPitch as usize), w * 4);
+                    for &[b, g, r, a] in row.as_chunks::<4>().0 {
+                        if a == 255 || a == 0 {
+                            raw.extend([r, g, b, a]);
+                        } else {
+                            let alpha = u32::from(a);
+                            let straight = |v: u8| ((u32::from(v) * 255 + alpha / 2) / alpha).min(255) as u8;
+                            raw.extend([straight(r), straight(g), straight(b), a]);
+                        }
                     }
                 }
-            }
-            self.dev.ctx.Unmap(&staging, 0);
-            Ok(Rgba { width: desc.Width, height: desc.Height, rgba: raw })
+                Rgba { width: desc.Width, height: desc.Height, rgba: raw }
+            })
         }
     }
 }
@@ -416,7 +456,11 @@ fn offscreen_target(device: &ID3D11Device, (width, height): (u32, u32)) -> Resul
 }
 
 impl D3dRenderer {
-    pub fn new(dev: &D3dDevice, hwnd: HWND, (w, h): (u32, u32), atlas_size: u32) -> Result<Self, WindowsError> {
+    pub fn new(dev: &D3dDevice, hwnd: HWND, size: (u32, u32), atlas_size: u32) -> Result<Self, WindowsError> {
+        Self::windowed(dev, size, atlas_size, Composition::new(hwnd)?)
+    }
+
+    fn windowed(dev: &D3dDevice, (w, h): (u32, u32), atlas_size: u32, composition: Composition) -> Result<Self, WindowsError> {
         let device = &dev.gpu.device;
         // SAFETY: The HWND outlives the swap chain and the wait handle is transferred to Owned.
         unsafe {
@@ -443,7 +487,7 @@ impl D3dRenderer {
                 return Err(E_POINTER.into());
             }
 
-            let present = Presentation { waitable, swap, shown: false, composition: Composition::new(hwnd)? };
+            let present = Presentation { waitable, swap, shown: false, composition };
             Self::with_target(dev, (w.max(1), h.max(1)), atlas_size, Some(present), None)
         }
     }

@@ -10,7 +10,10 @@ use melro_gfx::{shell::*, input::*, render::Color, text::Gfx};
 use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
-    sync::Arc,
+    sync::{
+        Arc,
+        mpsc::{sync_channel, Receiver, TryRecvError},
+    },
     time::Instant,
 };
 use windows::Win32::{
@@ -265,12 +268,51 @@ fn renderer(hwnd: HWND, size: (u32, u32), device: Result<D3dDevice>, atlas: u32)
     device.and_then(|dev| D3dRenderer::new(&dev, hwnd, size, atlas)).or_else(|_| D3dRenderer::new(&D3dDevice::new(true)?, hwnd, size, atlas))
 }
 
+enum Acceleration {
+    Idle,
+    Starting(Receiver<Result<D3dDevice>>),
+    Done,
+}
+
+impl Acceleration {
+    fn start(&mut self, waker: Arc<Wake>) {
+        let (sender, receiver) = sync_channel(1);
+        let worker = std::thread::Builder::new().name("d3d-hardware".into()).spawn(move || {
+            if sender.send(D3dDevice::new(false)).is_ok() {
+                waker.wake();
+            }
+        });
+        *self = match worker {
+            Ok(_) => Self::Starting(receiver),
+            Err(error) => {
+                eprintln!("Melro: could not start hardware rendering: {error}");
+                Self::Done
+            }
+        };
+    }
+
+    fn take_device(&mut self) -> Option<Result<D3dDevice>> {
+        let Self::Starting(receiver) = self else { return None };
+        let result = match receiver.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Disconnected) => Err(E_FAIL.into()),
+            Err(TryRecvError::Empty) => return None,
+        };
+        *self = Self::Done;
+        Some(result)
+    }
+}
+
+fn interactive(event: &Event) -> bool {
+    matches!(event, Event::MouseDown { .. } | Event::Wheel { .. } | Event::Key { pressed: true, .. } | Event::Text(_) | Event::Files { .. } | Event::A11yInvoke(_) | Event::A11ySetValue { .. })
+}
+
 pub fn run<A: Application>(app: A, options: WindowOptions) -> Result<()> {
     run_when_ready(app, options, |_| true)
 }
 
 pub fn run_when_ready<A: Application>(app: A, options: WindowOptions, ready_to_show: fn(&A) -> bool) -> Result<()> {
-    let device = std::thread::Builder::new().name("d3d-init".into()).spawn(|| D3dDevice::new(false));
+    let device = std::thread::Builder::new().name("d3d-init".into()).spawn(|| D3dDevice::new(true));
     let fonts = std::thread::Builder::new().name("dwrite-init".into()).spawn(DWriteText::fonts);
     // SAFETY: All window operations run on the owning STA and the Host address stays fixed until Window drops.
     unsafe {
@@ -368,12 +410,14 @@ fn needs_frame(event: &Event) -> bool {
     )
 }
 
-unsafe fn message_loop<A: Application>(host: &Host<A>, gfx: &mut Gfx<DWriteText>, mut device: Option<std::thread::JoinHandle<Result<D3dDevice>>>, waker: &Wake, options: WindowOptions, ready_to_show: fn(&A) -> bool) -> Result<()> {
+unsafe fn message_loop<A: Application>(host: &Host<A>, gfx: &mut Gfx<DWriteText>, mut device: Option<std::thread::JoinHandle<Result<D3dDevice>>>, waker: &Arc<Wake>, options: WindowOptions, ready_to_show: fn(&A) -> bool) -> Result<()> {
     let state = &host.state;
     let hwnd = state.hwnd;
     let mut deadline: Option<Instant> = None;
     let mut shown = false;
     let mut gpu: Option<D3dRenderer> = None;
+    let mut acceleration = Acceleration::Idle;
+    let mut interacted = false;
     let mut prepared = None;
     let mut ready = false;
     let mut recoveries = 0;
@@ -408,6 +452,7 @@ unsafe fn message_loop<A: Application>(host: &Host<A>, gfx: &mut Gfx<DWriteText>
             if needs_frame(&event) {
                 state.dirty.set(true);
             }
+            interacted |= interactive(&event);
             host.app.borrow_mut().event(event, &mut Context(state));
             if state.quit.get() {
                 return Ok(());
@@ -417,6 +462,18 @@ unsafe fn message_loop<A: Application>(host: &Host<A>, gfx: &mut Gfx<DWriteText>
             break;
         }
         let active = !IsIconic(hwnd).as_bool();
+        if active && shown && prepared.is_none() {
+            if matches!(acceleration, Acceleration::Idle) && (interacted || host.app.borrow().prefers_hardware()) {
+                acceleration.start(waker.clone());
+            }
+            if let Some(result) = acceleration.take_device() {
+                let renderer = gpu.as_mut().ok_or(E_POINTER)?;
+                match result.and_then(|device| renderer.accelerate(device, gfx)) {
+                    Ok(()) => ready = false,
+                    Err(error) => eprintln!("Melro: hardware rendering unavailable: {error}"),
+                }
+            }
+        }
         if (gpu.is_none() || ready) && active && state.dirty.replace(false) {
             prepared = None;
             let (width, height) = client_size(hwnd)?;
@@ -440,9 +497,13 @@ unsafe fn message_loop<A: Application>(host: &Host<A>, gfx: &mut Gfx<DWriteText>
                 }
                 let initial = match device.take() {
                     Some(worker) => worker.join().map_err(|_| WindowsError::from_hresult(E_FAIL))?,
-                    None => D3dDevice::new(false),
+                    None => D3dDevice::new(true),
                 };
-                gpu = Some(renderer(hwnd, (width, height), initial, gfx.atlas_size())?);
+                let create = |dev: D3dDevice| D3dRenderer::new(&dev, hwnd, (width, height), gfx.atlas_size());
+                gpu = Some(initial.and_then(create).or_else(|_| {
+                    acceleration = Acceleration::Done;
+                    D3dDevice::new(false).and_then(create)
+                })?);
             }
             let access = state.access.borrow().clone();
             if let Some(access) = access {
@@ -465,6 +526,7 @@ unsafe fn message_loop<A: Application>(host: &Host<A>, gfx: &mut Gfx<DWriteText>
                 Ok(()) => recoveries = 0,
                 Err(e) if gpu.lost(&e) && recoveries < 3 => {
                     recoveries += 1;
+                    acceleration = Acceleration::Done;
                     gpu.detach();
                     *gpu = renderer(hwnd, (width, height), D3dDevice::new(false), gfx.atlas_size())?;
                     gfx.device_lost();

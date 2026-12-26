@@ -293,6 +293,10 @@ impl Shell {
 }
 
 impl Application for Shell {
+    fn prefers_hardware(&self) -> bool {
+        !self.visible.1.is_empty()
+    }
+
     fn start(&mut self, waker: Arc<dyn Waker>, _cx: &mut dyn WindowCx) {
         self.waker = Some(waker.clone());
         let (updates, updates_rx) = bounded(4);
