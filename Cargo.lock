@@ -759,6 +759,7 @@ dependencies = [
  "libc",
  "libloading 0.9.1",
  "melro-gfx",
+ "png",
  "raw-window-handle",
  "skrifa",
  "swash",

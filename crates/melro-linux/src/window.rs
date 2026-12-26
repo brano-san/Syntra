@@ -19,7 +19,22 @@ use winit::data_transfer::TypeHint;
 use winit::dpi::{LogicalSize, PhysicalSize, PhysicalPosition};
 use winit::event::{WindowEvent, ElementState, Ime, MouseScrollDelta};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+use winit::icon::RgbaIcon;
+use winit::platform::wayland::{ActiveEventLoopExtWayland, WindowAttributesWayland};
+use winit::platform::x11::WindowAttributesX11;
 use winit::window::{Window, WindowAttributes, WindowId, ImeEnableRequest, ImeRequest, ImeCapabilities, ImeRequestData, Theme, ResizeDirection};
+
+const APP_ID: &str = "melro";
+
+fn window_icon() -> Result<RgbaIcon, LinuxError> {
+    let bytes = include_bytes!("../../../assets/icon/hicolor/128x128/apps/melro.png");
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::ALPHA | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().map_err(window_error)?;
+    let mut rgba = vec![0; reader.output_buffer_size().ok_or(LinuxError::InvalidSize)?];
+    let frame = reader.next_frame(&mut rgba).map_err(window_error)?;
+    RgbaIcon::new(rgba, frame.width, frame.height).map_err(window_error)
+}
 
 struct Proxy(EventLoopProxy, AtomicBool);
 impl Waker for Proxy {
@@ -62,6 +77,12 @@ struct State {
 impl State {
     fn new(el: &dyn ActiveEventLoop, opts: &WindowOptions, sender: crossbeam_channel::Sender<Event>) -> Result<Self, LinuxError> {
         let mut attrs = WindowAttributes::default().with_title(&opts.title).with_visible(opts.visible).with_decorations(false).with_min_surface_size(LogicalSize::new(opts.min_width.max(1.), opts.min_height.max(1.)));
+        attrs = attrs.with_window_icon(Some(window_icon()?.into()));
+        if el.is_wayland() {
+            attrs = attrs.with_platform_attributes(Box::new(WindowAttributesWayland::default().with_name(APP_ID, APP_ID)));
+        } else {
+            attrs = attrs.with_platform_attributes(Box::new(WindowAttributesX11::default().with_name(APP_ID, APP_ID)));
+        }
         attrs = match opts.placement {
             Some(p) => attrs.with_surface_size(PhysicalSize::new(p.width.max(1), p.height.max(1))).with_position(PhysicalPosition::new(p.x, p.y)).with_maximized(p.maximized),
             None => attrs.with_surface_size(LogicalSize::new(opts.width.max(1.), opts.height.max(1.))),
@@ -626,3 +647,6 @@ pub fn run<A: Application>(app: A, options: WindowOptions) -> Result<(), LinuxEr
     }
     result.map_err(window_error)
 }
+
+#[cfg(test)]
+mod tests;

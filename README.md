@@ -1,41 +1,74 @@
 # Melro
 
-Нативное настольное приложение для работы с несколькими чатами Claude Code и Codex в одном окне. Написано на Rust, рисует через GPU-рендерер Flit, без встроенного браузера.
+<p align="center">
+  <a href="https://github.com/brano-san/melro">
+    <img src="assets/icon/hicolor/512x512/apps/melro.png" width="160" alt="Melro">
+  </a>
+</p>
 
-- **Панели и вкладки.** Делите окно, перетаскивайте вкладки между панелями. Все панели одинаково яркие, фокус показан тонкой линией.
-- **Local и WSL рядом.** У каждого чата своя цель: Windows, конкретный дистрибутив WSL или Linux. После первого сообщения она не меняется.
-- **Лента для чтения.** Ответы на первом месте, действия агента между ними свёрнуты в одну строку. История на миллион слов открывается сразу.
-- **Агенты и фоновые задачи.** Видно, сколько их работает, каждую можно остановить отдельно.
-- **Очередь сообщений.** Пишите следующее, пока агент отвечает. После остановки, сбоя или перезапуска очередь ждёт вашего решения.
-- **Внимание там, где нужно.** Вкладка, чат и проект отмечены, когда чат ждёт ответа, завершился или остановился с ошибкой. Свёрнутое окно подсвечивается на панели задач.
-- **Лимиты обоих провайдеров** показаны над полем ввода.
-- Английский и русский, тёмная и светлая тема, масштаб от 100 до 200%.
+<p align="center">
+  <a href=".github/workflows/ci.yml"><img src="https://img.shields.io/badge/CI-workflow-555?style=flat-square&logo=github" alt="CI workflow"></a>
+  <a href="docs/STATUS.md"><img src="https://img.shields.io/badge/Status-in%20development-0078d4?style=flat-square" alt="In development"></a>
+  <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-stable-orange?style=flat-square&logo=rust" alt="Rust stable"></a>
+  <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20Linux-blue?style=flat-square" alt="Windows and Linux">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="MIT license"></a>
+</p>
 
-## Что нужно
+## A native workspace for Claude Code and Codex
 
-- Windows 10 или 11 x64 либо Linux x64 с X11 или Wayland.
-- Установленный Claude Code или Codex, вход выполнен в нём самом. Melro не читает и не хранит учётные данные.
-- Для чатов в WSL — WSL 2, программы установлены и вход выполнен внутри дистрибутива.
+**[Melro](https://github.com/brano-san/melro) собирает чаты Claude Code и Codex в одном окне на Windows и Linux.** Разместите рядом несколько проектов, разделите окно на панели и перетаскивайте вкладки между ними. Пока один агент запускает тесты, в соседней панели можно читать ответ другого и проверять изменения в файлах.
 
-## Сборка
+В каждом чате видно, где работает агент, какую модель он использует и сколько осталось от лимита. Если нужна ваша помощь, метка появится на вкладке, у чата и у проекта. Нажмите `F8`, чтобы перейти к следующему такому чату.
 
-Нужен Rust 1.98 или новее. Для Windows также цель `x86_64-unknown-linux-musl`: помощник для WSL собирается вместе с программой и встраивается в неё.
+## Free, open source and private
+
+Melro хранит историю, черновики и раскладку локально в SQLite. Вход выполняется в самом Claude Code или Codex. Сообщения и вложения обрабатывает выбранная программа по правилам её провайдера. Для WSL нужен отдельный вход внутри дистрибутива.
+
+![Три чата Melro с разбором SQL-запроса, изменениями в коде и запросом на запуск команды в Ubuntu](assets/screenshots/melro_main.png)
+
+## Native performance on Windows & Linux
+
+* **Нативный интерфейс.** Melro написан на Rust и использует графический движок [Flit](https://github.com/brano-san/Flit). На Windows окно рисуется через Direct3D 11 и DirectWrite, на Linux через OpenGL ES под Wayland и X11. Доступны светлая и тёмная темы, русский и английский языки.
+* **Windows и WSL рядом.** Для каждого чата можно выбрать локальную папку или папку в конкретном дистрибутиве WSL 2. Поиск через `@`, ссылки на файлы и команды работают в среде этого чата. После первого сообщения она закрепляется.
+* **История длинных чатов.** Melro загружает текст по мере чтения. В [замерах на Windows](docs/PERFORMANCE.md) первый экран проиндексированной истории на миллион слов открывался за 16 мс по медиане и 28 мс по p95 в уже запущенном приложении.
+* **Код и действия агента.** Между ответами видна краткая сводка. Раскройте её, чтобы посмотреть изменения по строкам, вывод команд и прочитанные файлы. Отдельную фоновую задачу можно остановить, пока остальные продолжают работу.
+* **Очередь сообщений.** Пишите следующее сообщение, пока агент отвечает. После остановки, сбоя или перезапуска очередь ждёт вашего решения. В Codex можно уточнить текущую задачу через `Ctrl+Enter`.
+
+## Getting Melro
+
+Melro находится в разработке. [Состояние функций и проверок](docs/STATUS.md) приведено отдельно для Windows, WSL и Linux. Для работы установите Claude Code или Codex, выполните вход и убедитесь, что команда `claude` или `codex` доступна в нужной системе.
+
+### Compiling from source
+
+Для сборки из корня репозитория понадобится [Rust](https://rustup.rs/) 1.98 или новее.
+
+#### Windows (MSVC)
+
+На Windows 10 и 11 x64 установите средства сборки Visual Studio для C++ и Windows SDK. Первая команда добавляет цель для сборки помощника WSL, который встраивается в `melro.exe`.
 
 ```powershell
 rustup target add x86_64-unknown-linux-musl
-```
-
-```powershell
-cargo build --release -p melro
-```
-
-```powershell
+cargo build --release --locked -p melro
 .\target\release\melro.exe
 ```
 
-В Linux те же команды, кроме первой, файл — `target/release/melro`.
+#### Linux (Wayland / X11)
 
-## Клавиши
+```sh
+cargo build --release --locked -p melro
+sh scripts/install-linux.sh
+```
+
+[Скрипт установки](scripts/install-linux.sh) помещает программу в `~/.local/bin`, добавляет значок и пункт Melro в меню приложений. Для запуска без установки выполните `./target/release/melro`.
+
+### Первый запуск
+
+Нажмите «Добавить проект», выберите папку и откройте «Новый чат». Выберите провайдера и режим разрешений. Чтобы начать второй чат рядом, перетащите «Новый чат» к краю панели.
+
+База данных находится в `%LOCALAPPDATA%\Melro\melro.db` на Windows и в `~/.local/share/melro/melro.db` на Linux. Другую папку можно указать в `MELRO_DATA`.
+
+<details>
+<summary>Клавиши и команды</summary>
 
 | Действие | Клавиши |
 | --- | --- |
@@ -56,12 +89,14 @@ cargo build --release -p melro
 | Уточнение в идущий ход (Codex) | `Ctrl+Enter` |
 | Файл проекта, команда чата | `@`, `/` в поле ввода |
 
-## Где лежат данные
+</details>
 
-Чаты, черновики и раскладка — `%LOCALAPPDATA%\Melro\melro.db`, в Linux `~/.local/share/melro/melro.db`. Другую папку задаёт переменная `MELRO_DATA`.
+## Community and contributing
 
-## Документы
+* Сообщайте о проблемах в [GitHub Issues](https://github.com/brano-san/melro/issues). Укажите ОС, версию провайдера и шаги для воспроизведения. Перед отправкой удалите личные данные из примеров.
+* Перед изменениями прочитайте [описание проекта](docs/PROJECT.md), [архитектуру](docs/architecture/architecture.md) и [решения по реализации](docs/DECISIONS.md).
+* В [плане](docs/ROADMAP.md) собраны ближайшие задачи, в [списке ограничений](docs/KNOWN_ISSUES.md) отмечены известные проблемы.
 
-[Проект](docs/PROJECT.md) · [Состояние](docs/STATUS.md) · [План](docs/ROADMAP.md) · [Архитектура](docs/architecture/architecture.md) · [Решения](docs/DECISIONS.md) · [Ограничения](docs/KNOWN_ISSUES.md) · [Производительность](docs/PERFORMANCE.md)
+## License
 
-Лицензия MIT. Код Flit и других источников перечислен в [THIRD-PARTY.md](THIRD-PARTY.md).
+Код Melro распространяется по лицензии [MIT](LICENSE). Источники стороннего кода и сведения о правах на иллюстрацию значка приведены в [THIRD-PARTY.md](THIRD-PARTY.md).

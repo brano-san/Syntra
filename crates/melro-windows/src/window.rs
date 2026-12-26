@@ -280,8 +280,18 @@ pub fn run_when_ready<A: Application>(app: A, options: WindowOptions, ready_to_s
         let jobs = jobs::Jobs::new()?;
         let instance: HINSTANCE = GetModuleHandleW(None)?.into();
         let class = wide(&format!("Melro-{}", GetCurrentThreadId()));
-        let wc = WNDCLASSW { lpfnWndProc: Some(procedure::<A>), style: CS_DBLCLKS, hInstance: instance, lpszClassName: PCWSTR(class.as_ptr()), ..Default::default() };
-        if RegisterClassW(&wc) == 0 {
+        let icon = |width, height| LoadImageW(Some(instance), PCWSTR(1 as _), IMAGE_ICON, GetSystemMetrics(width), GetSystemMetrics(height), LR_SHARED).map(|handle| HICON(handle.0)).unwrap_or_default();
+        let wc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(procedure::<A>),
+            style: CS_DBLCLKS,
+            hInstance: instance,
+            hIcon: icon(SM_CXICON, SM_CYICON),
+            hIconSm: icon(SM_CXSMICON, SM_CYSMICON),
+            lpszClassName: PCWSTR(class.as_ptr()),
+            ..Default::default()
+        };
+        if RegisterClassExW(&wc) == 0 {
             return Err(WindowsError::from_thread());
         }
         let scale = GetDpiForSystem() as f32 / 96.;

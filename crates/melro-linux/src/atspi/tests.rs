@@ -15,14 +15,14 @@ fn rejects_cycles_and_duplicate_ids() {
 }
 
 #[test]
-fn maps_ids_to_paths_and_dispatches_actions() {
+fn maps_ids_to_paths_and_dispatches_actions() -> Result<(), &'static str> {
     let mut edit = node(100, Some(77), Role::Edit);
     edit.focusable = true;
     edit.value = Some("A漢🙂B".into());
     let mut disabled = node(13, Some(77), Role::Button);
     disabled.enabled = false;
     let tree = Tree { nodes: vec![edit, node(11, Some(77), Role::Button), node(77, None, Role::Window), disabled], focus: Some(100) };
-    let window = Win::build(tree, (10, 20)).unwrap();
+    let window = Win::build(tree, (10, 20)).ok_or("valid accessibility tree was rejected")?;
     let hub = Hub { windows: vec![window], events: Vec::new() };
     let events = RefCell::new(Vec::new());
     let mut app_id = 0;
@@ -37,6 +37,7 @@ fn maps_ids_to_paths_and_dispatches_actions() {
     assert_eq!(answer.call(&path(100), COMPONENT, "GrabFocus", &[]), Ok(vec![V::B(true)]));
     assert_eq!(answer.call(&path(100), EDITABLE, "SetTextContents", &[Arg::S("Привет".into())]), Ok(vec![V::B(true)]));
     assert_eq!(events.into_inner(), vec![Event::A11yInvoke(11), Event::A11yFocus(100), Event::A11ySetValue { id: 100, value: "Привет".into() }]);
+    Ok(())
 }
 
 #[test]

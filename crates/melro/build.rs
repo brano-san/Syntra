@@ -36,7 +36,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         println!("cargo:rustc-link-arg-bins=delayimp.lib");
         println!("cargo:rustc-link-arg-bins=/IGNORE:4199");
-        let icon = root.join("assets/melro.ico");
+        let icon = root.join("assets/icon/melro.ico");
         println!("cargo:rerun-if-changed={}", icon.display());
         let mut resources = icon_resources(&fs::read(&icon)?);
         version_resources(&mut resources);

@@ -7,6 +7,11 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[package.metadata.bundle]
+name = "Melro"
+identifier = "io.github.brano-san.melro"
+icon = ["../../assets/icon/melro.icns"]
+
 [dependencies]
 melro-core.workspace = true
 melro-gfx.workspace = true

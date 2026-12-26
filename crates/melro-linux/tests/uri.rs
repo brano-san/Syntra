@@ -4,11 +4,11 @@ mod uri;
 #[test]
 fn local_uri_roundtrip_preserves_arbitrary_bytes() {
     let path = b"/tmp/#folder/100% new \xff.txt";
-    let encoded = uri::encode(path).unwrap();
-    assert_eq!(encoded, "file:///tmp/%23folder/100%25%20new%20%FF.txt");
-    assert_eq!(uri::decode(&encoded).unwrap(), path);
-    assert_eq!(uri::decode("file://localhost/a+b").unwrap(), b"/a+b");
-    assert_eq!(uri::decode("file:/tmp/data").unwrap(), b"/tmp/data");
+    let encoded = "file:///tmp/%23folder/100%25%20new%20%FF.txt";
+    assert_eq!(uri::encode(path).as_deref(), Some(encoded));
+    assert_eq!(uri::decode(encoded).as_deref(), Some(path.as_slice()));
+    assert_eq!(uri::decode("file://localhost/a+b").as_deref(), Some(b"/a+b".as_slice()));
+    assert_eq!(uri::decode("file:/tmp/data").as_deref(), Some(b"/tmp/data".as_slice()));
     assert!(uri::encode(b"relative").is_none());
     assert!(uri::encode(b"/null\0").is_none());
 }
@@ -32,5 +32,5 @@ fn browser_scheme_must_be_http_or_https() {
 fn unix_paths_round_trip() {
     use std::os::unix::ffi::OsStrExt;
     let path = std::path::Path::new(std::ffi::OsStr::from_bytes(b"/tmp/Foo\xfa"));
-    assert_eq!(uri::local_path(&uri::file_uri(path).unwrap()).unwrap(), path);
+    assert_eq!(uri::file_uri(path).as_deref().and_then(uri::local_path).as_deref(), Some(path));
 }

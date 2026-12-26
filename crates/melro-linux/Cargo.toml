@@ -6,6 +6,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[[example]]
+name = "linux-playground"
+path = "examples/playground.rs"
+
 [target.'cfg(target_os = "linux")'.dependencies]
 crossbeam-channel.workspace = true
 glow = "0.18"
@@ -13,6 +17,7 @@ glutin = { version = "0.32", default-features = false, features = ["egl", "wayla
 harfrust = "0.16"
 libc.workspace = true
 libloading = "0.9"
+png.workspace = true
 raw-window-handle = "0.6"
 skrifa = { version = "0.50", default-features = false, features = ["std"] }
 swash = { version = "0.2.11", default-features = false, features = ["std", "render"] }

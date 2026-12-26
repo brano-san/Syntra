@@ -1,5 +1,13 @@
 # Third-party notices
 
+## Application icon
+
+The Windows ICO, Linux hicolor PNGs and macOS ICNS in `assets/icon` come from
+the owner-supplied `Happy-End-Icons.zip`. Its notes identify the source as the
+cover of [HAPPY END by zx724 & helmxnq](https://music.apple.com/us/album/happy-end-single/6803443910).
+The illustrator and permission to redistribute this artwork have not been
+confirmed. The MIT license for the code does not grant rights to the artwork.
+
 ## Flit
 
 The Melro renderer incorporates code extracted from [Flit at commit 5640e533](https://github.com/brano-san/Flit/tree/5640e533), distributed under the MIT license. Both columns use paths relative to the repository root.

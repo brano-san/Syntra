@@ -1,0 +1,208 @@
+#![cfg(windows)]
+#![allow(clippy::unwrap_used)]
+
+use melro_core::{
+    command::{PermissionMode, ProviderSettings},
+    event::*,
+    ids::*,
+    layout::{Axis, Layout, LayoutState, Node, Pane, Split, Tab},
+    quota::QuotaScope,
+    records::*,
+    session::{Batch, SessionState},
+    target::{Target, TargetPath},
+    transcript::Body,
+};
+use melro_gfx::{
+    a11y::{Role, Tree},
+    input::{Event, HitArea},
+    shell::{Application, FrameInfo, FrameOutcome, Waker, WindowCx},
+    text::{Gfx, TextBackend},
+};
+use melro_ui::{
+    App,
+    effect::{Snapshot, StoredSession, Update},
+};
+use std::{
+    fs,
+    path::Path,
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+struct Demo(App);
+
+const QUESTIONS: [&str; 3] = ["Почему поиск улиц тормозит на первых двух буквах?", "Убери двойную отправку заказа.", "Проверь установку пакета в Ubuntu."];
+
+impl Application for Demo {
+    fn start(&mut self, _: Arc<dyn Waker>, _: &mut dyn WindowCx) {}
+    fn stop(&mut self) {}
+    fn event(&mut self, event: Event, cx: &mut dyn WindowCx) {
+        self.0.event(event, cx)
+    }
+    fn hit_area(&self, x: f32, y: f32) -> HitArea {
+        self.0.hit_area(x, y)
+    }
+    fn accessibility(&mut self) -> Option<Tree> {
+        self.0.accessibility()
+    }
+    fn frame<B: TextBackend>(&mut self, gfx: &mut Gfx<B>, info: FrameInfo) -> FrameOutcome {
+        self.0.frame(gfx, info)
+    }
+}
+
+fn chat(index: usize, meta: &SessionMeta, now: i64) -> (Batch, ViewState) {
+    use AgentEvent::*;
+    use OperationKind::*;
+    let mut state = SessionState::new(meta.id, Default::default());
+    let connection = ConnectionId::fresh();
+    state.connecting(connection);
+    let mut emit = |event| {
+        assert!(state.apply(SessionEvent { session: meta.id, connection, scope: Scope::Foreground, at_ms: now - 24000, event }));
+    };
+    emit(Ready(SessionReady {
+        external_id: meta.external_id.clone().unwrap(),
+        cwd: meta.root.path.to_string(),
+        settings: meta.settings.clone(),
+        executable: None,
+        provider_version: None,
+        capabilities: Capabilities { interrupt: true, approvals: true, steer: meta.provider == ProviderKind::Codex, ..Default::default() },
+    }));
+    emit(UserMessage { key: "request".into(), text: QUESTIONS[index].into(), steering: false });
+    emit(TurnStarted { turn: "turn".into(), origin: TurnOrigin::User { message: "request".into() } });
+    let prose = |text: &str| TextFinished { key: NativeId::unique(), text: text.into() };
+    let action = |emit: &mut dyn FnMut(AgentEvent), kind, title: &str, changes: Vec<FileChange>| {
+        let key = NativeId::unique();
+        emit(OperationStarted { key: key.clone(), operation: Operation { kind, title: title.into(), input: None, cwd: None, paths: vec![], background: false } });
+        emit(OperationFinished { key, result: OperationResult { status: OperationStatus::Succeeded, changes, ..OperationResult::running() } });
+    };
+    match index {
+        0 => {
+            for path in ["src/search.rs", "src/index.rs", "db/schema.sql"] {
+                action(&mut emit, Read, path, vec![]);
+            }
+            action(&mut emit, Command, "cargo bench --bench search", vec![]);
+            emit(prose("## Поиск по префиксу\n\nНа запрос «ле» база читает все **240 тысяч адресов**. В начале шаблона стоит `%`, поэтому индекс не помогает.\n\nВ таблице — медиана 50 запусков.\n\n| Запрос | Было | Стало |\n|---|---:|---:|\n| ле | 184 мс | 12 мс |\n| лен | 126 мс | 7 мс |\n| лесная | 48 мс | 3 мс |\n\nДля подсказок достаточно начала названия.\n\n```sql\nSELECT name FROM streets\nWHERE name LIKE 'ле%'\nORDER BY name LIMIT 10;\n```\n\nПоиск по подстроке оставим для Enter."));
+        }
+        1 => {
+            emit(prose("Каждый клик запускает отдельный запрос."));
+            let diff = "@@ -31,3 +31,7 @@\n+let pending = false;\n async function submit() {\n-  await saveOrder();\n+  if (pending) return;\n+  pending = true;\n+  try { await saveOrder(); }\n+  finally { pending = false; }\n }";
+            let path = "src/checkout.ts";
+            action(&mut emit, Edit, path, vec![FileChange { kind: ChangeKind::Modify, path: path.into(), moved_to: None, added: 5, removed: 1, diff: Some(diff.into()) }]);
+            emit(prose("Повторные клики игнорируются до ответа сервера или ошибки сети."));
+            action(&mut emit, Command, "npm test -- checkout", vec![]);
+            emit(prose("### Проверил оба сценария\n\n- [x] Два клика отправляют один заказ.\n- [x] После ошибки можно повторить попытку."));
+        }
+        _ => {
+            emit(prose("Проверю пакет в контейнере. Системные файлы на машине не изменятся."));
+            emit(Plan {
+                key: "package".into(),
+                steps: [("Собрать пакет для amd64", PlanStatus::Done), ("Проверить файлы и зависимости", PlanStatus::Done), ("Установить пакет в Ubuntu 24.04", PlanStatus::Active)].into_iter().map(|(text, status)| PlanStep { text: text.into(), status }).collect(),
+            });
+            for cmd in ["cargo deb", "dpkg-deb --contents", "dpkg-deb --info"] {
+                action(&mut emit, Command, cmd, vec![]);
+            }
+            emit(prose("Пакет **Harbor 1.8.0** собран. В архиве есть бинарный файл, значок и ярлык для меню приложений.\n\nОсталось проверить запуск и удаление."));
+            emit(ApprovalRequested(ApprovalRequest {
+                id: ApprovalId { connection, serial: 1 },
+                operation: None,
+                subject: ApprovalSubject::Command { command: "./ci/smoke-linux.sh".into(), kind: CommandRequest::Run, cwd: Some(meta.root.path.to_string()), extra: vec![] },
+                reason: Some("Скрипт запустит временный контейнер и удалит его после проверки.".into()),
+                blocking: true,
+                options: [ApprovalChoice::AllowOnce, ApprovalChoice::AllowSession, ApprovalChoice::Deny].into_iter().enumerate().map(|(n, kind)| ApprovalOption { id: n.to_string(), kind, detail: None }).collect(),
+            }));
+        }
+    }
+    if index != 2 {
+        emit(TurnEnded { turn: "turn".into(), outcome: TurnOutcome::Completed });
+    }
+    let mut view = ViewState::default();
+    if index == 1 {
+        let block = state.transcript().live().find(|block| matches!(block.body, Body::Work(_))).unwrap().id;
+        view.expanded = [None, Some(0)].map(|operation| Expanded { block, operation }).to_vec();
+    }
+    (state.take_batch().unwrap(), view)
+}
+
+#[test]
+#[ignore = "renders the README screenshot with the native Windows renderer"]
+fn main_window() {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as i64;
+    let ubuntu = Target::wsl("demo", "Ubuntu", "dev");
+    let mut snapshot = Snapshot { targets: vec![Target::Local, ubuntu.clone()], settings: Settings { language: Language::Russian, theme: ThemeChoice::Dark, sidebar_width: 230., reduce_motion: true, ..Default::default() }, ..Default::default() };
+    for (i, target) in snapshot.targets.iter().enumerate() {
+        for (provider, used) in [(ProviderKind::Claude, 32.), (ProviderKind::Codex, 57.)] {
+            let scope = QuotaScope { provider, target: target.clone() };
+            let bucket = QuotaBucket { id: "5h".into(), name: None, window_minutes: Some(300), used_percent: Some(used - 11. * i as f32), status: BucketStatus::Normal, resets_at_ms: Some(now + 7200000) };
+            snapshot.quota.observe(scope, now, QuotaObservation { account: None, plan: None, availability: QuotaAvailability::Reported, buckets: vec![bucket], coverage: QuotaCoverage::Patch, blocked: Some(false) });
+        }
+    }
+    let mut children = Vec::new();
+    let mut updates = Vec::new();
+    let projects =
+        [("Atlas", ["Поиск по адресам", "Кэш тайлов", "Импорт треков", "Ночная карта"]), ("Relay", ["Отправка заказа", "Доставка писем", "История покупок", "Скидки и купоны"]), ("Harbor", ["Пакет для Linux", "Сборка Windows", "Значок приложения", "Заметки к выпуску"])];
+    for (i, (name, titles)) in projects.into_iter().enumerate() {
+        let id = (i + 1) as u64;
+        let project = ProjectId(id);
+        let ws = WorkspaceId(id);
+        let root = if i == 2 { TargetPath { target: ubuntu.clone(), path: "/work/harbor".into() } } else { TargetPath { target: Target::Local, path: format!("C:/work/{name}").into() } };
+        snapshot.projects.push(Project { id: project, name: name.into(), workspaces: vec![Workspace { id: ws, root: root.clone() }], icon_revision: 0, has_icon: false, collapsed: false, archived: false, order: id as i64 });
+        for (j, title) in titles.into_iter().enumerate() {
+            let session = SessionId::fresh();
+            let provider = if i == 1 { ProviderKind::Claude } else { ProviderKind::Codex };
+            let model = if provider == ProviderKind::Claude { "Sonnet" } else { "GPT-5" };
+            let meta = SessionMeta {
+                id: session,
+                project,
+                workspace: ws,
+                root: root.clone(),
+                provider,
+                facts: None,
+                external_id: Some(NativeId::unique()),
+                title: title.into(),
+                titled_by_user: true,
+                settings: ProviderSettings { model: Some(model.into()), effort: Some("high".into()), permissions: if i == 1 { PermissionMode::AcceptEdits } else { PermissionMode::Ask } },
+                pinned: i == 0 && j == 0,
+                archived: false,
+                created_ms: 0,
+                active_ms: now - j as i64 * 3600000,
+            };
+            let mut view = ViewState::default();
+            if j == 0 {
+                let tab = Tab { id: TabId(id), session: Some(session), pinned: false };
+                children.push(Node::Pane(Pane { id: PaneId(id), active: Some(tab.id), tabs: vec![tab] }));
+                let (batch, initial) = chat(i, &meta, now);
+                updates.push(Update::Session(batch));
+                view = initial;
+            }
+            snapshot.sessions.push(StoredSession { meta, view, revision: 0, blocks: 0, workers: Default::default(), draft: Default::default() });
+        }
+    }
+    let root = Node::Split(Split { axis: Axis::Horizontal, children, weights: vec![1. / 3.; 3] });
+    snapshot.layout = Some(Layout::try_from(LayoutState { root: Some(root), focused: Some(PaneId(1)), ..Default::default() }).unwrap());
+    let mut app = Demo(App::new(true));
+    app.0.update(Update::Loaded(Box::new(snapshot)));
+    let (width, height) = (1824, 1104);
+    let mut screen = melro_windows::Offscreen::new(width, height, 1.35, false).unwrap();
+    screen.prepare(&mut app);
+    for update in updates {
+        app.0.update(update);
+    }
+    let frame = screen.shot(&mut app).unwrap();
+    let tree = app.accessibility().unwrap();
+    let panes: Vec<_> = tree.nodes.iter().filter(|n| n.role == Role::List).collect();
+    assert_eq!(panes.len(), QUESTIONS.len());
+    for question in QUESTIONS {
+        let text = tree.nodes.iter().find(|n| n.name.contains(question)).unwrap().bounds;
+        assert!(panes.iter().any(|pane| pane.bounds.y <= text.y && pane.bounds.bottom() >= text.bottom() && pane.bounds.x <= text.x && pane.bounds.right() >= text.right()), "{question}");
+    }
+    for needle in ["Поиск по префиксу", "await saveOrder", "Разрешить"] {
+        assert!(tree.nodes.iter().any(|n| n.name.contains(needle)), "{needle}");
+    }
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/screenshots");
+    fs::create_dir_all(&directory).unwrap();
+    let file = fs::File::create(directory.join("melro_main.png")).unwrap();
+    let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), width, height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.write_header().unwrap().write_image_data(&frame.rgba).unwrap();
+}
