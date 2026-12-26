@@ -639,8 +639,8 @@ impl App {
         let height = if spacious { 112. * k + chip } else { (lines * ui.line_height(Style::Prose) + 20. * k + chip).clamp(min_height, (r.h * 0.4).max(min_height)) };
         let top = if new { r.y + ((r.h - height) * 0.46).min(r.h - height - footer).max(0.) } else { r.bottom() - height - footer };
         let input = Rect::new(x, top, w, height);
-        if new && top - r.y >= 44. * k {
-            let rect = Rect::new(x, (top - 62. * k).max(r.y), w, 44. * k);
+        if new && top - r.y >= 68. * k {
+            let rect = Rect::new(x, (top - 86. * k).max(r.y), w, 44. * k);
             let scale = ui.text_scale;
             let natural = ui.measure(l.t(L::Greeting), Style::Greeting);
             ui.text_scale *= ((w - 3. * k) / natural).clamp(0.55, 1.);
@@ -833,11 +833,14 @@ impl App {
                 }
             }
         }
+        let mut y = top - 24. * k;
+        if y < r.y {
+            return;
+        }
+        quota::strip(ui, &mut self.surface, &self.quota, &self.settings, &c.meta.root.target, self.utc_offset_ms, Rect::new(x, y, w, 22. * k));
         if new {
             return;
         }
-        let mut y = top - 24. * k;
-        quota::strip(ui, &mut self.surface, &self.quota, &self.settings, &c.meta.root.target, self.utc_offset_ms, Rect::new(x, y, w, 22. * k));
         if !c.workers.all().is_empty() {
             y -= 26. * k;
             let active = c.workers.active();

@@ -528,7 +528,7 @@ fn hover_idle_overlay_and_dialog_ownership() {
     let mut a = scene(0);
     let mut c = Window::default();
     let mut g = Gfx::new(TestText, 512);
-    assert!(a.frame(&mut g, info(1280., 720.)).next.is_none());
+    assert!(a.frame(&mut g, info(1280., 720.)).next.is_none_or(|wait| !wait.is_zero()));
     for x in [9., 11., 14.] {
         a.event(Event::MouseMove { x, y: 15., mods: Mods::NONE }, &mut c)
     }

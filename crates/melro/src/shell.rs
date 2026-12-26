@@ -7,13 +7,14 @@ use crossbeam_channel::{Receiver, bounded};
 use crate::runtime::ports::Error;
 use std::time::Instant;
 use melro_core::ids::SessionId;
-use melro_core::target::TargetPath;
+use melro_core::target::{Target, TargetPath};
 use melro_gfx::a11y::Tree;
 use melro_gfx::input::{Event, HitArea};
 use melro_gfx::shell::{Application, FrameInfo, FrameOutcome, Waker, WindowCx};
 use melro_gfx::text::{Gfx, TextBackend};
 use melro_ui::app::App;
 use melro_ui::effect::{Effect, Update};
+use melro_ui::model::HostStatus;
 use std::collections::{HashSet, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
@@ -23,6 +24,7 @@ use std::time::Duration;
 const SAVE_TOKEN: u64 = u64::MAX;
 const RETRY: Duration = Duration::from_millis(4);
 const SHOW_WITHIN: Duration = Duration::from_millis(500);
+const ASK_PROVIDERS_AFTER: Duration = Duration::from_millis(1200);
 
 pub struct Shell {
     app: App,
@@ -34,6 +36,8 @@ pub struct Shell {
     initial_reads: usize,
     ready_to_show: bool,
     began: Instant,
+    asked: HashSet<Target>,
+    local_due: Option<Instant>,
     initialized: bool,
     russian_system: bool,
     russian: bool,
@@ -59,6 +63,8 @@ impl Shell {
             initial_reads: 0,
             ready_to_show: !cfg!(windows),
             began: Instant::now(),
+            asked: HashSet::new(),
+            local_due: None,
             initialized: false,
             russian_system,
             russian: russian_system,
@@ -87,10 +93,16 @@ impl Shell {
             if let Update::Loaded(snapshot) = &update {
                 self.loaded = true;
                 self.app.hold(None);
+                self.local_due = Some(Instant::now() + ASK_PROVIDERS_AFTER);
                 self.russian = language(snapshot.settings.language, self.russian_system);
             }
             if matches!(update, Update::Index { .. } | Update::Blocks { .. } | Update::Failure { .. }) {
                 self.initial_reads = self.initial_reads.saturating_sub(1);
+            }
+            if let Update::Host { target, status: HostStatus::Ready(_) } = &update {
+                if !target.is_local() && self.asked.insert(target.clone()) {
+                    self.waiting.push_back(Effect::RefreshSetup { target: target.clone() });
+                }
             }
             translate(&mut update, self.russian);
             self.app.update(update);
@@ -301,6 +313,15 @@ impl Application for Shell {
         let mut outcome = self.app.frame(gfx, info);
         if let Some(left) = waiting.filter(|_| !self.loaded || !self.ready_to_show) {
             outcome.next = Some(outcome.next.map_or(left, |next| next.min(left)));
+        }
+        if let Some(due) = self.local_due {
+            let left = due.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                self.local_due = None;
+                self.waiting.push_back(Effect::RefreshSetup { target: Target::Local });
+            } else {
+                outcome.next = Some(outcome.next.map_or(left, |next| next.min(left)));
+            }
         }
         self.initialized |= self.loaded;
         if self.drain_updates() {
