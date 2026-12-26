@@ -348,7 +348,7 @@ pub struct Transcript {
     turn_plan: Option<BlockId>,
     dirty: BTreeMap<u32, Dirty>,
     spooled: usize,
-    closed: bool,
+    closed_through: u32,
 }
 
 const EARLY_LIMIT: usize = 64;
@@ -418,13 +418,15 @@ impl Transcript {
     }
 
     pub fn close(&mut self) {
-        self.closed = true;
+        self.closed_through = self.next;
+        self.open_work = None;
+        self.early.clear();
     }
 
     pub fn evict(&mut self, keep: usize, keep_bytes: usize) {
         let (mut blocks, mut bytes, mut gone) = (0, 0, Vec::new());
         for (id, block) in self.live.iter().rev() {
-            let correctable = !self.closed && block.is_correctable();
+            let correctable = *id >= self.closed_through && block.is_correctable();
             if !block.is_settled() || correctable || self.turn_plan == Some(block.id) || self.dirty.contains_key(id) {
                 continue;
             }

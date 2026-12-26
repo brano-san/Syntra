@@ -28,8 +28,8 @@ pub(super) struct Process {
 }
 
 impl Process {
-    fn unwritten(&self) -> HashSet<NativeId> {
-        self.normal.iter().chain(&self.urgent).filter_map(|line| line.message.clone()).collect()
+    fn unwritten(&self) -> HashSet<(SessionId, NativeId)> {
+        self.normal.iter().chain(&self.urgent).filter_map(|line| Some((line.session?, line.message.clone()?))).collect()
     }
 }
 
@@ -261,6 +261,7 @@ impl Engine {
             for queue in [&mut p.normal, &mut p.urgent] {
                 queue.retain(|line| {
                     if line.session == Some(id) {
+                        p.adapter.discard(line);
                         p.bytes -= line.bytes.len();
                         false
                     } else {
@@ -276,11 +277,11 @@ impl Engine {
         }
     }
 
-    fn mark_lost(&mut self, id: SessionId, conn: ConnectionId, reason: DisconnectReason, detail: String, resumable: bool, unwritten: &HashSet<NativeId>) {
+    fn mark_lost(&mut self, id: SessionId, conn: ConnectionId, reason: DisconnectReason, detail: String, resumable: bool, unwritten: &HashSet<(SessionId, NativeId)>) {
         let detail = self.local(&detail);
         let Some(slot) = self.sessions.get_mut(&id).filter(|s| s.connection() == Some(conn)) else { return };
         let validating = slot.validating.take().is_some();
-        let unsent = slot.pending.take().map(|p| p.submission.message).or_else(|| slot.waiting.take().filter(|key| unwritten.contains(key)));
+        let unsent = slot.pending.take().map(|p| p.submission.message).or_else(|| slot.waiting.take().filter(|key| unwritten.contains(&(id, key.clone()))));
         slot.waiting = None;
         slot.permitted = None;
         if let Some(message) = unsent {

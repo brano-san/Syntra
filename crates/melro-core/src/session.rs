@@ -174,6 +174,14 @@ impl SessionState {
         self.streams.get(worker).map(|stream| &stream.transcript)
     }
 
+    pub fn during(&self, scope: &Scope, turn: &NativeId) -> bool {
+        let stream = match scope {
+            Scope::Foreground => Some(&self.main),
+            Scope::Worker(id) => self.streams.get(id),
+        };
+        stream.and_then(|s| s.turn.as_ref()) == Some(turn)
+    }
+
     pub fn revision(&self) -> u64 {
         self.revision
     }
@@ -344,6 +352,7 @@ impl SessionState {
     }
 
     pub fn note(&mut self, at_ms: i64, text: &str) {
+        self.revision += 1;
         self.main.transcript.notice(at_ms, Severity::Info, text.into(), None);
     }
 

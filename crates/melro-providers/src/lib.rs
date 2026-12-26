@@ -1,10 +1,20 @@
 pub mod claude;
 pub mod codex;
 
-use melro_core::command::{AgentCommand, SessionSpec};
+use melro_core::command::{AgentCommand, SessionSpec, WorkerRun};
 use melro_core::event::{AgentEvent, ProviderKind, Scope};
 use melro_core::ids::{ConnectionId, NativeId, SessionId};
 use std::fmt;
+
+fn hidden_text(value: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    match value {
+        Value::String(s) => s.contains(['\u{1e}', '\u{1f}']),
+        Value::Array(values) => values.iter().any(hidden_text),
+        Value::Object(fields) => fields.iter().any(|(key, value)| key.contains(['\u{1e}', '\u{1f}']) || hidden_text(value)),
+        _ => false,
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LaunchPlan {
@@ -38,13 +48,16 @@ pub struct Line {
     pub session: Option<SessionId>,
     pub message: Option<NativeId>,
     pub only_during: Option<NativeId>,
+    pub scope: Scope,
+    pub stop: Option<WorkerRun>,
+    rpc: Option<i64>,
     pub urgent: bool,
     pub bytes: Vec<u8>,
 }
 
 impl fmt::Debug for Line {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { session, message, only_during, urgent, bytes } = self;
+        let Self { session, message, only_during, urgent, bytes, .. } = self;
         write!(f, "Line({session:?}, {message:?}, {only_during:?}, urgent: {urgent}, {} bytes)", bytes.len())
     }
 }
@@ -55,15 +68,23 @@ impl Outbox {
     }
 
     pub fn write(&mut self, session: Option<SessionId>, bytes: Vec<u8>) {
-        self.lines.push(Line { session, message: None, only_during: None, urgent: false, bytes });
+        self.lines.push(Line { session, message: None, only_during: None, scope: Scope::Foreground, stop: None, urgent: false, rpc: None, bytes });
     }
 
     pub fn write_message(&mut self, session: SessionId, message: NativeId, during: Option<NativeId>, bytes: Vec<u8>) {
-        self.lines.push(Line { session: Some(session), message: Some(message), only_during: during, urgent: false, bytes });
+        self.lines.push(Line { session: Some(session), message: Some(message), only_during: during, scope: Scope::Foreground, stop: None, urgent: false, rpc: None, bytes });
     }
 
     pub fn write_urgent(&mut self, session: SessionId, during: Option<NativeId>, bytes: Vec<u8>) {
-        self.lines.push(Line { session: Some(session), message: None, only_during: during, urgent: true, bytes });
+        self.write_scoped(session, Scope::Foreground, during, bytes);
+    }
+
+    fn write_scoped(&mut self, session: SessionId, scope: Scope, during: Option<NativeId>, bytes: Vec<u8>) {
+        self.lines.push(Line { session: Some(session), message: None, only_during: during, scope, stop: None, urgent: true, rpc: None, bytes });
+    }
+
+    fn write_stop(&mut self, session: SessionId, stop: WorkerRun, bytes: Vec<u8>) {
+        self.lines.push(Line { session: Some(session), message: None, only_during: None, scope: Scope::Foreground, stop: Some(stop), urgent: true, rpc: None, bytes });
     }
 }
 
@@ -75,6 +96,7 @@ pub trait Adapter: Send {
     fn started(&mut self, now_ms: i64, out: &mut Outbox);
     fn attach(&mut self, session: SessionId, spec: SessionSpec, out: &mut Outbox);
     fn detach(&mut self, session: SessionId, out: &mut Outbox);
+    fn discard(&mut self, _line: &Line) {}
     fn command(&mut self, now_ms: i64, session: SessionId, command: AgentCommand, out: &mut Outbox);
     fn refresh_account(&mut self, now_ms: i64, out: &mut Outbox);
     fn line(&mut self, now_ms: i64, line: &[u8], out: &mut Outbox);

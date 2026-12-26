@@ -322,6 +322,12 @@ impl Adapter for ClaudeAdapter {
         }
     }
 
+    fn discard(&mut self, line: &crate::Line) {
+        if let Some(run) = &line.stop {
+            self.requests.retain(|_, control| !matches!(control, Control::Stop(target) if target == run));
+        }
+    }
+
     fn command(&mut self, _: i64, session: SessionId, command: AgentCommand, out: &mut Outbox) {
         if session != self.session || self.closed {
             let message = match command {
@@ -411,9 +417,11 @@ impl Adapter for ClaudeAdapter {
     }
 
     fn exited(&mut self, code: Option<i32>, stderr_tail: &str, out: &mut Outbox) {
-        let s = stderr_tail.to_ascii_lowercase();
-        let private = ["@", "token", "key", "secret", "password", "bearer", "authorization", "cookie", "sk-", "credential"].iter().any(|word| s.contains(word));
-        let tail = if private || self.secret_sent { failure(stderr_tail) } else { &stderr_tail[stderr_tail.ceil_char_boundary(stderr_tail.len().saturating_sub(4096))..] };
+        let tail = match stderr_tail.trim() {
+            "" => "",
+            "fatal error" if !self.secret_sent => phrase!("fatal error", "критическая ошибка"),
+            _ => failure(stderr_tail),
+        };
         let code = code.map_or_else(|| "?".to_string(), |c| c.to_string());
         self.disconnect(out, stderr_tail, DisconnectReason::ProcessExited, format!("Claude Code ({code}) {tail}"))
     }

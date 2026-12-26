@@ -918,3 +918,101 @@ fn review_late_process_end_cannot_stop_new_item() {
     a.command(1, SID, AgentCommand::StopWorkers { kind: WorkerKind::Task, confirmed: vec![WorkerRun { id: "1".into(), run: 2 }] }, &mut o);
     assert_eq!(o.lines.len(), 1);
 }
+
+#[test]
+fn review_approval_preserves_program_flags_and_argument_boundaries() {
+    let (mut a, mut o) = ready();
+    let command = r#"'/project/tools/bash' -lc 'echo hello'"#;
+    let rule = json!(["/project/tools/bash", "-lc", "echo hello"]);
+    feed(&mut a, &mut o, json!({"method":"item/commandExecution/requestApproval","id":13,"params":{"threadId":"main","turnId":"t","itemId":"i","command":command,"availableDecisions":[{"acceptWithExecpolicyAmendment":{"execpolicy_amendment":rule}}]}}));
+    assert!(matches!(&approval(&o).subject, ApprovalSubject::Command{command:shown,..} if shown==command));
+    assert!(matches!(&approval(&o).options[0].kind, ApprovalChoice::AllowRule{rule:shown} if shown.contains("/project/tools/bash") && shown.contains("-lc")));
+}
+
+#[test]
+fn review_cannot_approve_partial_file_list() {
+    let (mut a, mut o) = ready();
+    feed(&mut a, &mut o, json!({"method":"item/fileChange/requestApproval","id":7,"params":{"threadId":"main","turnId":"t","itemId":"i","changes":[{"kind":{"type":"add"},"path":"one","diff":"visible"},{"kind":{"type":"add"},"diff":"missing path"}]}}));
+    assert!(!o.events.iter().any(|e| matches!(e.event, AgentEvent::ApprovalRequested(_))));
+    assert!(parse(&o.lines[0])["error"].is_object());
+}
+
+#[test]
+fn review_detached_thread_cannot_replay_old_requests_into_reopened_session() {
+    let (mut a, mut o) = ready();
+    a.attach(SessionId(2), new_chat(), &mut o);
+    a.detach(SID, &mut o);
+    feed(&mut a, &mut o, json!({"method":"item/commandExecution/requestApproval","id":13,"params":{"threadId":"main","turnId":"old","itemId":"i","command":"date"}}));
+    a.attach(SID, spec(Open::Resume("main".into())), &mut o);
+    let resume = parse(o.lines.last().unwrap());
+    feed(&mut a, &mut o, json!({"id":resume["id"],"result":{"thread":{"id":"main"}}}));
+    assert!(o.events.iter().any(|e| matches!(e.event, AgentEvent::Ready(_))));
+    assert!(!o.events.iter().any(|e| matches!(e.event, AgentEvent::ApprovalRequested(_))));
+    assert!(o.lines.iter().any(|l| parse(l)["id"] == 13 && parse(l)["error"].is_object()));
+}
+
+#[test]
+fn review_diagnostics_do_not_repeat_credentials_or_home_paths() {
+    let (mut a, mut o) = ready();
+    let sensitive = "Authorization: Bearer synthetic-value in /home/private-account/.config";
+    feed(&mut a, &mut o, json!({"method":"warning","params":{"message":"warning","details":sensitive}}));
+    feed(&mut a, &mut o, json!({"id":2,"error":{"message":sensitive}}));
+    feed(&mut a, &mut o, turn("main", "t", "inProgress"));
+    feed(&mut a, &mut o, json!({"method":"turn/completed","params":{"threadId":"main","turn":{"id":"t","status":"failed","error":{"message":sensitive}}}}));
+    assert!(!format!("{o:?}").contains("synthetic-value"));
+    assert!(!format!("{o:?}").contains("private-account"));
+}
+
+#[test]
+fn review_approval_cannot_hide_text_as_translation() {
+    let (mut a, mut o) = ready();
+    feed(&mut a, &mut o, json!({"method":"item/commandExecution/requestApproval","id":13,"params":{"threadId":"main","turnId":"t","itemId":"i","command":"date\u{1e}one\u{1f}two\u{1e}"}}));
+    assert!(!o.events.iter().any(|e| matches!(e.event, AgentEvent::ApprovalRequested(_))));
+}
+
+#[test]
+fn review_operation_error_cannot_echo_a_secret_answer() {
+    let (mut a, mut o) = ready();
+    feed(&mut a, &mut o, json!({"id":1,"method":"item/tool/requestUserInput","params":{"threadId":"main","turnId":"t","itemId":"i","questions":[{"id":"q","isSecret":true,"question":"Q"}]}}));
+    a.command(1, SID, answer(approval(&o).id, "answer", Answers(BTreeMap::from([("q".into(), vec!["private-value".into()])]))), &mut o);
+    feed(&mut a, &mut o, item("main", "t", true, json!({"type":"mcpToolCall","id":"op","error":{"message":"invalid private-value"}})));
+    assert!(!format!("{o:?}").contains("private-value"));
+}
+
+#[test]
+fn review_steer_reply_confirms_only_the_requested_turn_even_without_echo() {
+    for returned in ["t", "other"] {
+        let (mut a, mut o) = ready();
+        feed(&mut a, &mut o, turn("main", "t", "inProgress"));
+        a.command(1, SID, AgentCommand::Steer { turn: "t".into(), message: "m".into(), text: "edit".into(), attachments: vec![] }, &mut o);
+        let id = parse(&o.lines[0])["id"].clone();
+        feed(&mut a, &mut o, json!({"id":id,"result":{"turnId":returned}}));
+        if returned == "t" {
+            assert!(o.events.iter().any(|e| matches!(&e.event,AgentEvent::MessageAccepted{key} if key.as_str()=="m")));
+        } else {
+            assert!(o.events.iter().any(|e| matches!(e.event, AgentEvent::Disconnected { reason: DisconnectReason::ProtocolError, .. })));
+        }
+    }
+}
+
+#[test]
+fn review_unsolicited_turn_before_refused_start_does_not_confirm_message() {
+    let (mut a, mut o) = ready();
+    a.command(1, SID, send(), &mut o);
+    feed(&mut a, &mut o, json!({"id":6,"result":{}}));
+    assert_eq!(parse(o.lines.last().unwrap())["method"], "turn/start");
+    feed(&mut a, &mut o, turn("main", "unrelated", "inProgress"));
+    feed(&mut a, &mut o, json!({"id":7,"error":{"message":"busy"}}));
+    assert!(!o.events.iter().any(|e| matches!(e.event, AgentEvent::TurnStarted { origin: TurnOrigin::User { .. }, .. } | AgentEvent::MessageAccepted { .. })));
+}
+
+#[test]
+fn review_incomplete_cached_edit_cannot_grant_root_or_erase_known_history() {
+    let (mut a, mut o) = ready();
+    let changes = json!([{"path":"one","kind":{"type":"add"},"diff":"abc"},{"kind":{"type":"add"},"diff":"no path"}]);
+    feed(&mut a, &mut o, item("main", "t", false, json!({"type":"fileChange","id":"i","changes":changes})));
+    feed(&mut a, &mut o, json!({"id":20,"method":"item/fileChange/requestApproval","params":{"threadId":"main","turnId":"t","itemId":"i","grantRoot":"/work"}}));
+    assert!(!o.events.iter().any(|e| matches!(e.event, AgentEvent::ApprovalRequested(_))));
+    feed(&mut a, &mut o, item("main", "t", true, json!({"type":"fileChange","id":"i","changes":changes})));
+    assert!(o.events.iter().any(|e| matches!(&e.event,AgentEvent::OperationFinished{result,..} if result.changes.len()==1 && result.changes[0].path=="one")));
+}

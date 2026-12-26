@@ -55,6 +55,7 @@ pub struct CodexAdapter {
     pending: HashMap<i64, Pending>,
     sessions: BTreeMap<SessionId, Session>,
     streams: HashMap<Arc<str>, Stream>,
+    detached: VecDeque<Arc<str>>,
     buffered: VecDeque<threads::Deferred>,
     buffered_bytes: usize,
     approvals: approvals::Approvals,
@@ -100,6 +101,7 @@ impl CodexAdapter {
             pending: HashMap::new(),
             sessions: BTreeMap::new(),
             streams: HashMap::new(),
+            detached: VecDeque::new(),
             buffered: VecDeque::new(),
             buffered_bytes: 0,
             approvals: Default::default(),
@@ -125,7 +127,16 @@ impl CodexAdapter {
             for command in state.queued {
                 reject(out, session, message_key(&command), RejectReason::Refused, None);
             }
-            self.streams.retain(|_, stream| stream.route.session != session);
+            self.streams.retain(|thread, stream| {
+                if stream.route.session != session {
+                    return true;
+                }
+                if self.detached.len() == 4096 {
+                    self.detached.pop_front();
+                }
+                self.detached.push_back(thread.clone());
+                false
+            });
             self.approvals.detach(session, out);
             self.pending.retain(|_, p| p.session() != Some(session));
             out.emit(session, Scope::Foreground, AgentEvent::Disconnected { reason, detail, resumable });
@@ -193,6 +204,12 @@ impl Adapter for CodexAdapter {
         self.disconnect(session, DisconnectReason::Requested, String::new(), out);
         for thread in threads {
             self.unsubscribe(session, &thread, out);
+        }
+    }
+
+    fn discard(&mut self, line: &crate::Line) {
+        if let Some(rpc) = line.rpc {
+            self.pending.remove(&rpc);
         }
     }
 

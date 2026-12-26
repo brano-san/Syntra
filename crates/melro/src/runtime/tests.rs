@@ -963,3 +963,160 @@ fn failed_startup_never_starts_runtime() {
     let result = Runtime::try_spawn(Startup::default(), |_| Err(std::io::Error::other("writer failed")));
     assert!(result.is_err());
 }
+
+#[test]
+fn review_detached_codex_cannot_send_grants_or_answers() {
+    let (mut e, log) = engine();
+    let conn = start(&mut e, &log, A, ProviderKind::Codex);
+    start(&mut e, &log, B, ProviderKind::Codex);
+    e.release(A);
+    let mut out = Outbox::default();
+    out.write_urgent(A, None, br#"{"id":2,"result":{"permissions":{"network":{"enabled":true}},"scope":"session"}}"#.to_vec());
+    out.write_urgent(A, None, br#"{"id":3,"result":{"answers":{}}}"#.to_vec());
+    e.route(conn, out);
+    assert!(log.lines().is_empty());
+}
+
+#[test]
+fn review_same_message_key_on_shared_process_has_independent_delivery() {
+    let (mut e, log) = engine();
+    let conn = start(&mut e, &log, A, ProviderKind::Codex);
+    start(&mut e, &log, B, ProviderKind::Codex);
+    for id in [A, B] {
+        e.submit(submit(id));
+        e.publish_one(id);
+        ack(&mut e, log.ticket(|w| matches!(w, Write::Submit { .. })));
+    }
+    assert_eq!(log.lines().len(), 1);
+    exit(&mut e, conn);
+    assert_eq!(sent(&e, A), Delivery::Unconfirmed);
+    assert_eq!(sent(&e, B), Delivery::Rejected);
+}
+
+fn shared_codex() -> (Engine, Arc<Log>, ConnectionId) {
+    let (mut e, log) = engine();
+    let conn = start(&mut e, &log, A, ProviderKind::Codex);
+    let mut adapter = melro_providers::codex::CodexAdapter::new(conn, Target::Local);
+    let mut init = Outbox::default();
+    adapter.attach(A, e.sessions[&A].spec(), &mut init);
+    adapter.started(0, &mut init);
+    adapter.line(1, br#"{"id":1,"result":{}}"#, &mut init);
+    adapter.line(2, br#"{"id":5,"result":{"thread":{"id":"thread-1"}}}"#, &mut init);
+    e.processes.get_mut(&conn).unwrap().adapter = Box::new(adapter);
+    (e, log, conn)
+}
+
+#[test]
+fn review_worker_reply_uses_its_own_turn() {
+    let (mut e, log, conn) = shared_codex();
+    e.call(conn, |a, out| {
+        a.line(3, br#"{"method":"thread/started","params":{"thread":{"id":"child","parentThreadId":"thread-1"}}}"#, out);
+        a.line(4, br#"{"id":"req","method":"item/commandExecution/requestApproval","params":{"threadId":"child","turnId":"work","itemId":"i","command":"date"}}"#, out);
+    });
+    let approval = &e.sessions[&A].state.status().approvals[0];
+    assert!(approval.worker.is_some());
+    e.command(CommandEnvelope { session: A, connection: conn, command: AgentCommand::ResolveApproval { id: approval.request.id, option: "decline".into(), answers: Answers::default(), note: None } });
+    assert!(log.lines().iter().any(|(_, bytes)| serde_json::from_slice::<serde_json::Value>(bytes).unwrap()["result"]["decision"] == "decline"));
+}
+
+#[test]
+fn review_stop_cannot_follow_reused_task_id_while_queued() {
+    let (mut e, log) = engine();
+    let conn = start(&mut e, &log, A, ProviderKind::Claude);
+    let mut adapter = melro_providers::claude::ClaudeAdapter::new(conn, A, e.sessions[&A].spec());
+    adapter.started(0, &mut Outbox::default());
+    adapter.line(1, br#"{"type":"control_response","response":{"request_id":"init","subtype":"success","response":{}}}"#, &mut Outbox::default());
+    e.processes.get_mut(&conn).unwrap().adapter = Box::new(adapter);
+    e.call(conn, |a, out| {
+        out.write(Some(A), b"busy".to_vec());
+        a.line(2, br#"{"type":"system","subtype":"task_started","task_id":"x","task_type":"local_bash","run_id":"a"}"#, out);
+    });
+    e.command(CommandEnvelope { session: A, connection: conn, command: AgentCommand::StopWorkers { kind: WorkerKind::Task, confirmed: vec![melro_core::command::WorkerRun { id: "x".into(), run: 1 }] } });
+    assert_eq!(e.processes[&conn].urgent.len(), 1);
+    e.call(conn, |a, out| a.line(3, br#"{"type":"system","subtype":"task_started","task_id":"x","task_type":"local_bash","run_id":"b"}"#, out));
+    e.written(conn, None);
+    assert_eq!(log.lines().len(), 1);
+}
+
+#[test]
+fn review_explicit_submit_after_host_loss_sends_once_after_new_commit() {
+    for provider in [ProviderKind::Claude, ProviderKind::Codex] {
+        let (mut e, log) = engine();
+        let old = start(&mut e, &log, A, provider);
+        let generation = e.hosts[&Target::Local].generation;
+        e.submit(submit(A));
+        let late = log.ticket(|w| matches!(w, Write::Submit { .. }));
+        e.host_event(HostEvent::Lost { generation, reason: "lost".into() });
+        e.submit(Submission { message: "new".into(), ..submit(A) });
+        let conn = e.sessions[&A].connection().unwrap();
+        assert_ne!(old, conn);
+        assert!(e.sessions[&A].validating.is_some());
+        e.host_event(HostEvent::Ready { generation, facts: facts() });
+        ack(&mut e, late);
+        ready(&mut e);
+        e.publish_one(A);
+        let new = log.ticket(|w| matches!(w, Write::Submit { .. }));
+        assert_ne!(late, new);
+        e.host_event(HostEvent::Spawned { connection: conn, executable: "cli".into() });
+        assert!(log.lines().is_empty());
+        ack(&mut e, new);
+        ack(&mut e, new);
+        assert_eq!(log.lines(), vec![(conn, b"send".to_vec())]);
+        assert!(matches!(&log.commands.lock().unwrap()[0].1,AgentCommand::Send{message,..} if message.as_str()=="new"));
+    }
+}
+
+#[test]
+fn review_signed_out_initial_read_does_not_block_manual_refresh() {
+    let (mut e, log) = engine();
+    log.hold_refresh.store(true, Ordering::Release);
+    start(&mut e, &log, A, ProviderKind::Codex);
+    event(&mut e, A, AgentEvent::Quota(QuotaObservation { account: None, plan: None, availability: QuotaAvailability::SignedOut, buckets: Vec::new(), coverage: QuotaCoverage::Patch, blocked: None }));
+    advance(&mut e, 60001);
+    e.refresh_scope(e.sessions[&A].scope());
+    assert_eq!(log.refresh.load(Ordering::Acquire), 2);
+}
+
+#[test]
+fn review_uninitialized_claude_has_no_expired_quota_timer() {
+    let (mut e, log) = engine();
+    let old = start(&mut e, &log, A, ProviderKind::Claude);
+    exit(&mut e, old);
+    e.window = true;
+    advance(&mut e, 300001);
+    e.reconnect(A);
+    let conn = e.sessions[&A].connection().unwrap();
+    e.processes.get_mut(&conn).unwrap().executable = Some("cli".into());
+    e.quotas();
+    assert!(e.quota_deadline().is_none());
+}
+
+#[test]
+fn review_detaching_unsent_open_does_not_exhaust_shared_codex() {
+    let (mut e, log, conn) = shared_codex();
+    e.call(conn, |_, out| out.write(Some(A), b"busy".to_vec()));
+    open(&mut e, B, ProviderKind::Codex);
+    for _ in 0..1030 {
+        e.reconnect(B);
+        assert_eq!(e.processes[&conn].normal.len(), 1);
+        e.disconnect(B, DisconnectReason::Requested, String::new());
+        assert!(e.processes[&conn].normal.is_empty());
+    }
+    assert_eq!(log.lines().len(), 1);
+}
+
+#[test]
+fn review_cancelled_interrupt_no_longer_owns_an_rpc() {
+    let (mut e, _, conn) = shared_codex();
+    e.call(conn, |a, out| {
+        out.write(Some(A), b"busy".to_vec());
+        a.line(3, br#"{"method":"turn/started","params":{"threadId":"thread-1","turn":{"id":"old","status":"inProgress"}}}"#, out);
+    });
+    e.command(CommandEnvelope { session: A, connection: conn, command: AgentCommand::Interrupt { turn: "old".into() } });
+    assert_eq!(e.processes[&conn].urgent.len(), 1);
+    e.call(conn, |a, out| a.line(4, br#"{"method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"old","status":"completed"}}}"#, out));
+    e.written(conn, None);
+    let before = e.sessions[&A].state.revision();
+    e.call(conn, |a, out| a.line(5, br#"{"id":6,"error":{"message":"stale"}}"#, out));
+    assert_eq!(e.sessions[&A].state.revision(), before);
+}

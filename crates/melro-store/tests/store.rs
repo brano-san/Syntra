@@ -588,3 +588,127 @@ fn upgraded_history_also_blocks_preexisting_message_keys() {
     resumed.queue_message(12, "legacy".into(), "again".into(), vec![], false);
     assert!(matches!(db.submit(resumed.take_batch().unwrap(), 2).unwrap().wait(), Err(Error::DuplicateMessage)));
 }
+
+#[test]
+fn review_restart_notice_is_a_committable_batch() {
+    let tmp = Temp::new();
+    let db = tmp.setup();
+    let mut s = state();
+    event(&mut s, MAIN, AgentEvent::TurnStarted { turn: "old".into(), origin: TurnOrigin::Unknown });
+    commit(&db, &mut s);
+    drop(db);
+    let db = tmp.open();
+    let stored = run(db.load(S));
+    assert!(stored.interrupted);
+    let mut resumed = SessionState::new(S, stored.resume());
+    resumed.note(21, "Interrupted");
+    run(db.commit_buffered(vec![resumed.take_batch().unwrap()]));
+    assert_eq!(run(db.load(S)).revision, stored.revision + 1);
+    drop(db);
+    let db = tmp.open();
+    assert!(!run(db.load(S)).interrupted);
+    assert_eq!(run(db.load(S)).blocks, 1);
+}
+
+#[test]
+fn randomized_session_store_roundtrip() {
+    for seed in [17_u64, 0x5eed, 0x1234abcd, 0xdecafbad] {
+        let mut rng = seed;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let tmp = Temp::new();
+        let mut db = tmp.setup();
+        let worker = Scope::Worker("child".into());
+        let mut expected = [Vec::new(), Vec::new()];
+        for epoch in 0..4 {
+            let connection = ConnectionId(C.0 + epoch);
+            let mut s = SessionState::new(S, run(db.load(S)).resume());
+            s.connecting(connection);
+            let mut batches = Vec::new();
+            let turns = 16 + next() % 16;
+            let crash = next() % 2 == 0;
+            for step in 0..turns {
+                let key = NativeId::from(format!("user-{epoch}-{step}"));
+                let turn = NativeId::from(format!("turn-{epoch}-{step}"));
+                let unfinished = step + 1 == turns && crash;
+                let send = |s: &mut SessionState, scope, event| assert!(s.apply(SessionEvent { session: S, connection, scope, event, at_ms: 42 }));
+                s.queue_message(41, key.clone(), "question".into(), vec![], false);
+                let unconfirmed = unfinished && next() % 2 == 0;
+                if !unconfirmed {
+                    send(&mut s, MAIN, AgentEvent::TurnStarted { turn: turn.clone(), origin: TurnOrigin::User { message: key.clone() } });
+                }
+                expected[0].push(Body::User { key, text: "question".into(), attachments: vec![], steering: false, delivery: if unconfirmed { Delivery::Unconfirmed } else { Delivery::Accepted } });
+                if unconfirmed {
+                    break;
+                }
+                let keys = [NativeId::from(format!("text-{epoch}-{step}")), NativeId::from(format!("child-{epoch}-{step}"))];
+                let mut texts = [String::new(), String::new()];
+                for _ in 0..(24 + next() % 40) {
+                    let r = next();
+                    let i = (r % 2) as usize;
+                    let scope = if i == 0 { MAIN } else { worker.clone() };
+                    let key = keys[i].clone();
+                    match r % 11 {
+                        0 | 1 => {
+                            let before = s.revision();
+                            let stale = SessionEvent { session: if i == 0 { S } else { SessionId(9) }, connection: if i == 0 { ConnectionId(connection.0 - 1) } else { connection }, scope, event: AgentEvent::TextDelta { key, text: "stale".into() }, at_ms: 40 };
+                            assert!(!s.apply(stale));
+                            assert_eq!(s.revision(), before);
+                        }
+                        2 => {
+                            send(&mut s, MAIN, AgentEvent::TurnEnded { turn: "stale".into(), outcome: TurnOutcome::Completed });
+                            assert_eq!(s.status().turn.as_ref().unwrap().id, turn);
+                        }
+                        _ => {
+                            let chunk = ["ж", " 🌍", "a\n", "z"][((r >> 8) % 4) as usize];
+                            send(&mut s, scope, AgentEvent::TextDelta { key, text: chunk.into() });
+                            texts[i].push_str(chunk);
+                        }
+                    }
+                    if next() % 6 == 0 {
+                        batches.extend(s.take_batch());
+                    }
+                    if batches.len() >= 32 && next() % 4 == 0 {
+                        run(db.commit_buffered(std::mem::take(&mut batches)));
+                    }
+                }
+                for (i, key) in keys.into_iter().enumerate() {
+                    let scope = if i == 0 { MAIN } else { worker.clone() };
+                    if !unfinished {
+                        if next() % 3 == 0 {
+                            texts[i] = format!("snapshot {step}");
+                            send(&mut s, scope, AgentEvent::TextFinished { key: key.clone(), text: texts[i].clone().into() });
+                        } else {
+                            send(&mut s, scope, AgentEvent::TextClosed { key: key.clone() });
+                        }
+                    }
+                    expected[i].push(Body::Assistant { key, text: std::mem::take(&mut texts[i]), complete: true });
+                }
+                if !unfinished {
+                    send(&mut s, MAIN, AgentEvent::TurnEnded { turn, outcome: TurnOutcome::Completed });
+                }
+            }
+            batches.extend(s.take_batch());
+            let through = batches.last().unwrap().through;
+            run(db.commit_buffered(batches));
+            drop(db);
+            db = tmp.open();
+            let stored = run(db.load(S));
+            assert_eq!(stored.interrupted, crash, "seed {seed} epoch {epoch}");
+            assert_eq!(stored.revision, through);
+            for (i, scope) in [MAIN, worker.clone()].into_iter().enumerate() {
+                let page = run(db.blocks(S, scope, 0..u32::MAX));
+                assert_eq!(page.through, through);
+                assert_eq!(page.blocks.len(), expected[i].len());
+                for (index, (block, body)) in page.blocks.iter().zip(&expected[i]).enumerate() {
+                    assert_eq!(block.id, BlockId(index as u32));
+                    assert_eq!(&block.body, body, "seed {seed} epoch {epoch} stream {i} block {index}");
+                }
+            }
+        }
+    }
+}

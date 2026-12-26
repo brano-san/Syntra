@@ -426,3 +426,37 @@ fn stat_resolves_parent_before_outside_check() {
     assert_eq!(reply(&rx, id).unwrap_err().kind, HostErrorKind::TooLarge);
     shutdown(&host, &rx);
 }
+
+#[cfg(windows)]
+#[test]
+fn killed_helper_closes_tree_and_fresh_helper_accepts_requests() {
+    use std::os::windows::process::CommandExt;
+    use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+    let mut helper = Command::new(env!("CARGO_BIN_EXE_melro-hostd")).arg("serve").creation_flags(CREATE_NO_WINDOW.0).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut writer = helper.stdin.take().unwrap();
+    let mut reader = helper.stdout.take().unwrap();
+    frame::handshake_client(&mut reader, &mut writer).unwrap();
+    let mut buf = Vec::new();
+    assert!(matches!(frame::read_frame::<FromHost>(&mut reader, &mut buf).unwrap(), FromHost::Welcome { .. }));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let (tx, accepted) = bounded(1);
+    std::thread::spawn(move || {
+        let _ = tx.send(listener.accept());
+    });
+    frame::write_frame(&mut writer, &ToHost::Spawn { process: ProcessId(1), launch: launch(&["tree", &address.to_string()]) }, &mut buf).unwrap();
+    assert!(matches!(frame::read_frame::<FromHost>(&mut reader, &mut buf).unwrap(), FromHost::Spawned { process: ProcessId(1), .. }));
+    let (mut socket, _) = accepted.recv_timeout(WAIT).unwrap().unwrap();
+    socket.set_read_timeout(Some(WAIT)).unwrap();
+    let mut ready = [0];
+    socket.read_exact(&mut ready).unwrap();
+    assert_eq!(&ready, b"R");
+    helper.kill().unwrap();
+    helper.wait().unwrap();
+    disconnected(socket);
+    assert!(frame::read_frame::<FromHost>(&mut reader, &mut buf).is_err());
+    let (host, rx) = start(true);
+    let id = host.request(Request::List { path: ".".into(), after: None, limit: 1 });
+    assert!(reply(&rx, id).is_ok());
+    shutdown(&host, &rx);
+}

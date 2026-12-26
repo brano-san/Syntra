@@ -184,7 +184,11 @@ impl ClaudeAdapter {
             return;
         }
         let inline = f.is_backgrounded == Some(false) && f.task_type.is_some_and(|kind| worker_kind(kind) == WorkerKind::Task);
-        if inline && self.workers.rows.get(&id).is_none() && self.workers.inline.len() < LIMIT {
+        if inline && self.workers.rows.get(&id).is_none() && !self.workers.inline.contains(&id) {
+            if self.workers.inline.len() >= LIMIT {
+                self.overflow(out);
+                return;
+            }
             self.workers.inline.insert(id);
             return;
         }
@@ -280,6 +284,8 @@ impl ClaudeAdapter {
         let mut rows = Vec::new();
         for t in tasks {
             let Some(id) = t["task_id"].as_str().map(NativeId::from) else { continue };
+            self.workers.inline.remove(&id);
+            self.workers.foreground.remove(&id);
             let Some(mut row) = self.workers.row(now, id, t["run_id"].as_str(), t["task_type"].as_str()) else { return };
             if terminal(row.status) {
                 continue;

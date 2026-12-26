@@ -113,3 +113,20 @@ fn a_late_full_read_does_not_lift_a_newer_block() {
     cache.observe(scope(Target::Local), 4, QuotaObservation { blocked: Some(false), ..seen(Some("a"), full(2), vec![]) });
     assert_eq!(cache.entry(&scope(Target::Local)).unwrap().blocked, Some(true));
 }
+
+#[test]
+fn review_sparse_new_windows_cannot_accumulate_forever() {
+    let mut cache = QuotaCache::default();
+    let local = scope(Target::Local);
+    cache.observe(local.clone(), 1, seen(None, full(0), vec![bucket(300, Some(12.0), None)]));
+    for n in 2..=1024 {
+        let mut other = bucket(60, Some(1.0), None);
+        other.id = format!("extra-{n}");
+        other.name = Some(other.id.clone());
+        cache.observe(local.clone(), n, seen(None, QuotaCoverage::Patch, vec![other]));
+    }
+    let windows = &cache.entry(&local).unwrap().buckets;
+    assert!(windows.len() <= 64);
+    assert!(windows.iter().any(|w| w.bucket.id == "main"));
+    assert!(windows.iter().any(|w| w.bucket.id == "extra-1024"));
+}
