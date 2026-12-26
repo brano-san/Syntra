@@ -52,7 +52,7 @@ impl Generations {
 enum Action {
     Frame(ToHost),
     Line { process: ProcessId, line: Line },
-    Upload { id: RequestId, path: String, bytes: Vec<u8>, create_new: bool },
+    Upload { id: RequestId, frame: ToHost, bytes: Vec<u8> },
     Resume,
 }
 
@@ -126,6 +126,10 @@ static NEXT_PROCESS: AtomicU32 = AtomicU32::new(1);
 static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
+fn fits_frame(frame: &ToHost) -> bool {
+    postcard::experimental::serialized_size(frame).is_ok_and(|size| size <= MAX_FRAME)
+}
+
 impl HostHandle {
     pub fn generation(&self) -> u64 {
         self.0.shared.generation.load(Ordering::Acquire)
@@ -145,6 +149,9 @@ impl HostHandle {
         paused || self.0.tx.try_send(Action::Resume).is_ok()
     }
     pub fn send(&self, msg: ToHost) -> bool {
+        if !fits_frame(&msg) {
+            return false;
+        }
         let mut state = self.0.shared.lock();
         if state.closing || self.generation() == 0 {
             return false;
@@ -223,8 +230,9 @@ impl HostHandle {
     pub fn upload(&self, path: impl Into<String>, bytes: Vec<u8>, create_new: bool) -> RequestId {
         let id = RequestId(NEXT_REQUEST.fetch_add(1, Ordering::Relaxed));
         let size = bytes.len();
+        let frame = ToHost::Request { id, request: Request::Write { path: path.into(), size: size as u64, create_new } };
         let mut state = self.0.shared.lock();
-        if !state.closing && self.generation() != 0 && state.upload_bytes.saturating_add(size) <= 64 << 20 && state.requests.len() < 64 && self.0.tx.try_send(Action::Upload { id, path: path.into(), bytes, create_new }).is_ok() {
+        if !state.closing && self.generation() != 0 && state.upload_bytes.saturating_add(size) <= 64 << 20 && state.requests.len() < 64 && fits_frame(&frame) && self.0.tx.try_send(Action::Upload { id, frame, bytes }).is_ok() {
             state.requests.insert(id);
             state.upload_bytes += size;
         } else {

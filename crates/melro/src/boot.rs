@@ -104,7 +104,7 @@ fn open_store(path: &Path) -> Result<(Store, Option<String>)> {
                 return Ok((Store::open(path)?, Some(notice)));
             }
             #[cfg(windows)]
-            Err(melro_store::Error::Locked) if instance::activate(path) => return Err(Error::Activated),
+            Err(melro_store::Error::Locked) if instance::activate(path) || path.canonicalize().is_ok_and(|resolved| instance::activate(&resolved)) => return Err(Error::Activated),
             Err(melro_store::Error::Locked) if Instant::now() < deadline => thread::sleep(HANDOVER_STEP),
             other => return Ok((other?, None)),
         }

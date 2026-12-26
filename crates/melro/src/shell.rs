@@ -200,12 +200,25 @@ impl Shell {
                 continue;
             }
             if self.waiting.len() >= 256 && !closing {
+                let message = melro_core::phrase::pick(&Error::Busy.to_string(), self.russian).into_owned();
                 let session = match &effect {
                     Effect::Submit(sub) => Some(sub.session),
                     Effect::Agent(cmd) => Some(cmd.session),
+                    Effect::AttachFiles { session, .. } | Effect::StorePastedImage { session, .. } => {
+                        self.app.update(Update::Attached { session: *session, attachments: Vec::new() });
+                        None
+                    }
+                    Effect::DecodeImage { key, .. } => {
+                        self.app.update(Update::Image { key: *key, image: Err(message.clone()) });
+                        None
+                    }
+                    Effect::OpenResource { action: melro_ui::effect::OpenAction::Preview(key), .. } => {
+                        self.app.update(Update::Preview { key: *key, text: "".into(), truncated: false });
+                        None
+                    }
                     _ => None,
                 };
-                self.app.update(Update::Failure { session, message: melro_core::phrase::pick(&Error::Busy.to_string(), self.russian).into_owned() });
+                self.app.update(Update::Failure { session, message });
                 continue;
             }
             if !self.ready_to_show && matches!(effect, Effect::LoadIndex { .. } | Effect::LoadBlocks { .. }) {
