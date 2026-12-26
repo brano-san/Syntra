@@ -8,7 +8,7 @@ impl App {
         }
         let mut items = Vec::new();
         let l = self.lang();
-        let mut pages = Page::ALL;
+        let mut pages = Page::ALL.to_vec();
         pages.sort_by_key(|page| page.label(l).to_lowercase() != query);
         for page in pages {
             let category = page.label(l);
@@ -87,23 +87,8 @@ impl App {
                 switch(say("Keep close buttons visible", "Всегда показывать кнопку закрытия"), say("Show a close button on every tab", "Кнопка закрытия на каждой вкладке"), v.always_close, Setting::AlwaysClose),
                 switch(say("Working chats", "Активные чаты"), say("Show running chats below projects", "Показывать активные чаты под списком проектов"), v.working, Setting::Working),
             ],
-            Page::Providers => {
-                let mut rows = Vec::new();
-                for provider in ProviderKind::ALL {
-                    let summary = self
-                        .targets
-                        .iter()
-                        .map(|target| {
-                            let (status, _) = self.provider_summary(target, provider);
-                            format!("{} · {status}", l.target(target))
-                        })
-                        .collect::<Vec<_>>()
-                        .join("   ");
-                    rows.push(switch(provider.label(), &summary, v.enabled(provider), Setting::Provider(provider)));
-                }
-                rows.push(Item::new(Page::Hosts.label(l), A::Setting(Setting::Page(Page::Hosts))).help(say("Check installations and manage sign-in for each environment", "Проверить установку и вход отдельно для каждой среды")).value(say("Manage", "Управление")));
-                rows
-            }
+            Page::Providers => self.provider_rows(),
+            Page::Permissions => vec![self.access_item()],
             Page::Hosts => self.environments(),
             Page::Usage => vec![
                 switch(say("Usage limits", "Лимиты провайдеров"), say("Show available limits for the current environment", "Показывать доступные лимиты текущей среды"), v.show_limits, Setting::Limits),
@@ -122,6 +107,29 @@ impl App {
                 switch(say("Background task finished", "Фоновая задача завершена"), say("When a running task completes successfully", "При успешном завершении запущенной задачи"), v.notifications.tasks, Setting::NotifyWorker(WorkerKind::Task)),
             ],
             Page::Shortcuts => self.shortcut_items(),
+            Page::Diagnostics => {
+                use syntra_gfx::diagnostics::{self, Command, Status};
+                let active = diagnostics::active();
+                let action = |cmd| A::Setting(Setting::Diagnostics(cmd));
+                let state = match diagnostics::status() {
+                    Status::Idle => say("Local only", "Только здесь"),
+                    Status::Saving => say("Saving…", "Запись…"),
+                    Status::Saved => say("Saved", "Сохранено"),
+                    Status::Error => say("Check folder access", "Проверьте доступ"),
+                };
+                vec![
+                    Item::new(say("Warnings and errors", "Предупреждения и ошибки"), A::Disabled).help(say("Logs never include messages, paths or account data.", "Без сообщений, путей и данных учётных записей.")).value(state),
+                    switch(
+                        say("Performance trace", "Трассировка производительности"),
+                        if active { say("Stop capture", "Остановить запись") } else { say("Start capture · keep up to 15 seconds in memory", "Начать запись · до 15 секунд в памяти") },
+                        active,
+                        Setting::Diagnostics(if active { Command::Stop } else { Command::Start }),
+                    ),
+                    Item::new(say("Mark incident", "Отметить сбой"), if active { action(Command::Incident) } else { A::Disabled }).help(say("Save recent events and the next 3 seconds.", "Сохранить предыдущие события и следующие 3 секунды.")),
+                    Item::new(say("Export recent trace", "Экспортировать трассировку"), action(Command::Export)).help(say("Keep the last five reports in the log folder.", "В папке журналов остаются пять последних отчётов.")),
+                    Item::new(say("Open log folder", "Открыть папку журналов"), action(Command::Folder)).help(format!("{} {}", say("Dropped events", "Пропущено событий"), diagnostics::dropped())).value(l.t(L::Open)),
+                ]
+            }
             Page::About => vec![
                 Item::new("Syntra", A::Disabled).value(env!("CARGO_PKG_VERSION")).help(say("Native workspace for Claude Code and Codex", "Нативное приложение для Claude Code и Codex")),
                 Item::new(say("Graphics", "Графика"), A::Disabled).value(if cfg!(windows) { "Direct3D 11" } else { "OpenGL" }).help(if self.preferences.transparent {
@@ -134,7 +142,7 @@ impl App {
         }
     }
 
-    fn provider_summary(&self, target: &Target, provider: ProviderKind) -> (String, Option<String>) {
+    pub(super) fn provider_summary(&self, target: &Target, provider: ProviderKind) -> (String, Option<String>) {
         let t = |k| self.lang().t(k);
         match self.setup.get(&(provider, target.clone())) {
             Some(ProviderSetup::Ready { version, executable, .. }) => (version.as_ref().map_or_else(|| t(L::Ready).into(), |v| format!("{} · {v}", t(L::Ready))), Some(executable.clone())),
@@ -165,7 +173,7 @@ impl App {
                 more.push(Item::new(if l.0 { "Хост" } else { "Host" }, A::Disabled).help(advanced))
             }
             let mut check = L::Setup;
-            for provider in ProviderKind::ALL {
+            for provider in self.settings.enabled_providers() {
                 let (summary, diag) = self.provider_summary(target, provider);
                 detail.push_str(&format!("   {} · {summary}", provider.label()));
                 if let Some(diag) = diag.filter(|_| open) {
@@ -179,10 +187,7 @@ impl App {
                         check = L::CheckLogin;
                     }
                     Some(ProviderSetup::Missing { .. } | ProviderSetup::Foreign { .. }) if open => {
-                        let cmd = match provider {
-                            ProviderKind::Claude => "npm install -g @anthropic-ai/claude-code@latest",
-                            ProviderKind::Codex => "npm install -g @openai/codex",
-                        };
+                        let cmd = provider.install_command();
                         more.push(Item::new(cmd, A::CopyCommand(cmd.into())).value(t(L::Copy)).decor(Decor::Command));
                     }
                     _ => {}
@@ -201,7 +206,9 @@ impl App {
             if !matches!(host, Some(HostStatus::Ready(_) | HostStatus::Connecting)) {
                 rows.push(Item::new(t(L::Connect), A::Connect(target.clone())).value(&name));
             }
-            rows.push(Item::new(t(check), A::Check(target.clone())).value(&name));
+            if self.settings.preferred_provider().is_some() {
+                rows.push(Item::new(t(check), A::Check(target.clone())).value(&name));
+            }
         }
         rows
     }

@@ -31,11 +31,15 @@ enum Key {
     Git,
     Copy,
     History,
+    Import(u64, ProviderKind),
     FileSuggestions(u64),
     Find(SessionId),
     Icon(ProjectId),
     Image(u64),
+    GalleryIndex(u64),
+    GalleryPage(u64),
     Attach(SessionId),
+    CheckAttachments(u64),
     Preview(u64),
     Other,
 }
@@ -44,9 +48,14 @@ impl Key {
         match effect {
             Effect::WatchGit { .. } => Key::Git,
             Effect::CopyRange { .. } => Key::Copy,
+            Effect::CheckAttachments { request, .. } => Key::CheckAttachments(*request),
             Effect::SearchHistory { .. } => Key::History,
+            Effect::BrowseImport { request, provider, .. } => Key::Import(*request, *provider),
+            Effect::ImportOne { request, entry, .. } => Key::Import(*request, entry.provider),
             Effect::FileSuggestions { request, .. } => Key::FileSuggestions(*request),
             Effect::FindInSession { session, .. } => Key::Find(*session),
+            Effect::GalleryIndex { request, .. } => Key::GalleryIndex(*request),
+            Effect::GalleryPage { request, .. } => Key::GalleryPage(*request),
             Effect::DecodeImage { key, .. } => Key::Image(*key),
             Effect::SetProjectIcon { project, .. } => Key::Icon(*project),
             Effect::AttachFiles { session, .. } | Effect::StorePastedImage { session, .. } => Self::Attach(*session),
@@ -72,6 +81,7 @@ pub(super) struct Completed {
 
 #[derive(Default)]
 struct Output {
+    archive: Option<Box<import::Imported>>,
     git: Option<Box<Reply>>,
     update: Option<Update>,
     icon: Option<(ProjectId, Option<Vec<u8>>)>,
@@ -130,9 +140,29 @@ impl Pool {
             _ => {}
         }
     }
+    pub(super) fn cancel_gallery(&mut self, key: u64, close: bool) {
+        self.cancel_image(key);
+        for (kind, cancel, _) in self.pending.values() {
+            if matches!(kind, Key::GalleryPage(_)) || close && matches!(kind, Key::GalleryIndex(_)) {
+                cancel.cancel()
+            }
+        }
+        self.deferred.retain(|(_, effect, _)| !matches!(effect, Effect::DecodeImage { key: image, .. } if *image == key));
+    }
+
     pub fn cancel_image(&self, key: u64) {
         self.cancel(Key::Image(key));
     }
+    pub(super) fn cancel_import(&mut self, request: Option<u64>) {
+        let matches = |key| matches!(key, Key::Import(r, _) if request.is_none_or(|id| id == r));
+        self.deferred.retain(|(_, e, _)| !matches(Key::of(e)));
+        for (key, c, _) in self.pending.values() {
+            if matches(*key) {
+                c.cancel();
+            }
+        }
+    }
+
     pub fn cancel_all(&self) {
         for (_, c, _) in self.pending.values() {
             c.cancel();
@@ -146,7 +176,7 @@ impl Pool {
         }
         let bytes = match &effect {
             Effect::StorePastedImage { png, .. } => png.len(),
-            Effect::DecodeImage { source: ImageSource::Encoded { bytes, .. }, .. } => bytes.len(),
+            Effect::EmbeddedImage { bytes, .. } | Effect::DecodeImage { source: ImageSource::Encoded { bytes, .. }, .. } => bytes.len(),
             _ => 0,
         };
         if bytes + self.pending.values().map(|(_, _, b)| b).sum::<usize>() > LIMIT {
@@ -169,12 +199,27 @@ impl Pool {
 impl Engine {
     fn work_failed(&mut self, key: Key, error: Error) {
         match key {
+            Key::Import(request, _) => {
+                let message = match error {
+                    Error::TooLarge => syntra_core::phrase!("Archive exceeds safety limit", "Архив превышает лимит размера"),
+                    Error::InvalidData => syntra_core::phrase!("Invalid or changed archive", "Архив повреждён или изменился"),
+                    _ => syntra_core::phrase!("Cannot read this location. Check the target and permissions.", "Нет доступа к истории. Проверьте среду и права."),
+                };
+                self.emit(Update::ImportFailed { request, message: message.into() });
+                return;
+            }
             Key::FileSuggestions(request) => {
                 self.emit(Update::FileSuggestions { request, paths: None, truncated: false });
                 return;
             }
             Key::Attach(session) => self.emit(Update::Attached { session, attachments: Vec::new() }),
+            Key::CheckAttachments(request) => {
+                self.emit(Update::AttachmentsChecked { request, available: false });
+                return;
+            }
             Key::Preview(key) => self.emit(Update::Preview { key, text: "".into(), truncated: false }),
+            Key::GalleryIndex(request) => self.emit(Update::GalleryIndex { request, entries: None }),
+            Key::GalleryPage(request) => self.emit(Update::GalleryPage { request, pictures: Vec::new() }),
             Key::Image(key) => self.emit(Update::Image { key, image: Err(error.to_string()) }),
             _ => {}
         }
@@ -197,18 +242,30 @@ impl Engine {
             self.work_failed(key, Error::TooLarge);
             return;
         }
+        if let Key::Import(_, provider) = key {
+            if !self.settings.enabled(provider) {
+                self.work_failed(key, Error::Unsupported);
+                return;
+            }
+            self.pool.cancel_import(None);
+        }
         let root = match &effect {
+            Effect::BrowseImport { target, .. } => self.facts.get(target).map(|facts| TargetPath { target: target.clone(), path: facts.home.as_str().into() }),
+            Effect::ImportOne { entry, .. } => self.facts.get(&entry.file.target).map(|facts| TargetPath { target: entry.file.target.clone(), path: facts.home.as_str().into() }),
             Effect::StorePastedImage { session, .. } | Effect::AttachFiles { session, .. } => self.sessions.get(session).map(|s| s.meta.root.clone()).or_else(|| self.saved.get(session).map(|(m, _)| m.root.clone())),
             _ => None,
         };
         let needs_host = match &effect {
+            Effect::CheckAttachments { target, .. } => Some(target),
+            Effect::BrowseImport { target, .. } => Some(target),
+            Effect::ImportOne { entry, .. } => Some(&entry.file.target),
             Effect::FileSuggestions { root, .. } => Some(&root.target),
             Effect::StorePastedImage { .. } | Effect::AttachFiles { .. } => root.as_ref().map(|root| &root.target),
             Effect::OpenResource { target, .. } | Effect::ResolveLink { target, .. } => Some(target),
             Effect::DecodeImage { target, source: ImageSource::Path(_), .. } => Some(target),
             _ => None,
         };
-        let offline = |target: &Target| !target.is_local() && !self.hosts.get(target).is_some_and(|h| h.ready);
+        let offline = |target: &Target| (!target.is_local() || matches!(key, Key::Import(..))) && !self.hosts.get(target).is_some_and(|h| h.ready);
         let source = match &effect {
             Effect::AttachFiles { paths, .. } => paths.iter().filter_map(|path| picked(&self.targets, Target::Local, path.to_str()?).ok()).map(|p| p.target).find(offline),
             _ => None,
@@ -258,7 +315,10 @@ impl Engine {
             return;
         }
         match job.result {
-            Ok(Output { update, icon, .. }) => {
+            Ok(Output { update, icon, archive, .. }) => {
+                if let Some(archive) = archive {
+                    self.import_archive(*archive);
+                }
                 if let Some((project, original)) = icon {
                     self.write(Write::Icon { project, original });
                 }
@@ -340,6 +400,20 @@ fn device(part: &str) -> bool {
     let stem = part.split('.').next().unwrap_or_default().trim_end_matches(' ');
     ["CON", "NUL", "AUX", "PRN", "CONIN$", "CONOUT$"].iter().any(|name| stem.eq_ignore_ascii_case(name))
         || stem.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("COM") || p.eq_ignore_ascii_case("LPT")) && matches!(&stem[3..], "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")
+}
+
+fn image_bytes(port: &dyn WorkPort, target: &Target, base: &str, path: String, limit: usize, cancel: &Cancellation) -> Result<Vec<u8>> {
+    if !valid_path(target, &path) || !valid_path(target, base) {
+        return Err(Error::InvalidData);
+    }
+    let info = stat(port, target, path, Some(base.to_owned()), cancel)?;
+    if !valid_path(target, &info.path) || !inside(port, target, base, &info.path, cancel)? {
+        return Err(Error::InvalidData);
+    }
+    if info.directory || info.size > limit as u64 {
+        return Err(Error::TooLarge);
+    }
+    read(port, &TargetPath { target: target.clone(), path: info.path.into() }, limit, cancel)
 }
 
 fn inside(port: &dyn WorkPort, target: &Target, base: &str, path: &str, cancel: &Cancellation) -> Result<bool> {
@@ -469,6 +543,14 @@ impl Job {
     fn execute(self, port: &dyn WorkPort) -> Result<Output> {
         let c = &self.cancel;
         let update = match self.effect {
+            Effect::BrowseImport { request, provider, .. } => {
+                let listing = import::Roots::new(self.root.ok_or(Error::InvalidData)?, provider)?.scan(port, c)?;
+                Update::ImportListing { request, listing }
+            }
+            Effect::ImportOne { request, entry, project, workspace } => {
+                let archive = import::Roots::new(self.root.ok_or(Error::InvalidData)?, entry.provider)?.load(port, c, &entry)?;
+                return Ok(Output { archive: Some(Box::new(import::Imported { request, project, workspace, archive })), ..Output::default() });
+            }
             Effect::WatchGit { roots, include_untracked } => {
                 let target = self.targets.first().ok_or(Error::InvalidData)?;
                 let paths = roots.into_iter().map(|root| root.path.to_string()).zip(self.revisions).collect();
@@ -537,19 +619,71 @@ impl Job {
                 port.resource(source, action, line, image, c)?;
                 return Ok(Output::default());
             }
+            Effect::GalleryIndex { session, request, stream, blocks } => {
+                let mut entries = Vec::new();
+                let mut next = 0u32;
+                const ENTRY_LIMIT: usize = 1 << 18;
+                while next < blocks {
+                    c.check()?;
+                    let page = port.page(session, &stream, next..blocks.min(next.saturating_add(128)), c)?;
+                    if page.is_empty() {
+                        return Err(Error::InvalidData);
+                    }
+                    for block in page {
+                        c.check()?;
+                        if block.id.0 != next || next >= blocks {
+                            return Err(Error::InvalidData);
+                        }
+                        next += 1;
+                        syntra_ui::transcript::pictures::visit(&block, |location, _| {
+                            if entries.len() <= ENTRY_LIMIT {
+                                entries.push(location)
+                            }
+                        });
+                        if entries.len() > ENTRY_LIMIT {
+                            return Err(Error::TooLarge);
+                        }
+                    }
+                }
+                Update::GalleryIndex { request, entries: Some(entries) }
+            }
+            Effect::GalleryPage { session, request, stream, root, locations, prefetch } => {
+                let mut pictures = Vec::new();
+                for location in locations.into_iter().take(if prefetch { 2 } else { 1 }) {
+                    c.check()?;
+                    let id = location.block.0;
+                    let blocks = port.page(session, &stream, id..id.saturating_add(1), c)?;
+                    let Some(block) = blocks.first().filter(|b| b.id == location.block) else { continue };
+                    if let Some(mut pic) = syntra_ui::transcript::pictures::get(block, &root, location) {
+                        if prefetch {
+                            let budget = syntra_ui::effect::GalleryImage::NEIGHBOR_LIMIT;
+                            if pic.bytes() > budget {
+                                continue;
+                            }
+                            if let ImageSource::Path(path) = &pic.source {
+                                match image_bytes(port, &pic.root.target, &pic.root.path, path.clone(), budget - pic.bytes(), c) {
+                                    Ok(bytes) => pic.prefetched = Some(bytes.into()),
+                                    Err(Error::Cancelled) => return Err(Error::Cancelled),
+                                    Err(_) => {}
+                                }
+                            }
+                        }
+                        pictures.push(pic)
+                    }
+                }
+                Update::GalleryPage { request, pictures }
+            }
+            Effect::EmbeddedImage { bytes, action } => {
+                c.check()?;
+                port.embedded(image::decode(&bytes, u32::MAX)?, action, c)?;
+                return Ok(Output::default());
+            }
             Effect::DecodeImage { key, target, base, source, max_side } => {
                 let decode = || match source {
                     ImageSource::Encoded { bytes, .. } => image::decode(&bytes, max_side),
                     ImageSource::Remote(_) => Err(Error::Unsupported),
                     ImageSource::Path(path) => {
-                        if !valid_path(&target, &path) || !valid_path(&target, &base) {
-                            return Err(Error::InvalidData);
-                        }
-                        let info = stat(port, &target, path, Some(base.clone()), c)?;
-                        if !valid_path(&target, &info.path) || !inside(port, &target, &base, &info.path, c)? {
-                            return Err(Error::InvalidData);
-                        }
-                        let bytes = read(port, &TargetPath { target, path: info.path.into() }, LIMIT, c)?;
+                        let bytes = image_bytes(port, &target, &base, path, LIMIT, c)?;
                         image::decode(&bytes, max_side)
                     }
                 };
@@ -613,6 +747,22 @@ impl Job {
                     attachments.push(attachment(source));
                 }
                 Update::Attached { session, attachments }
+            }
+            Effect::CheckAttachments { request, target, files } => {
+                if files.len() > 64 {
+                    return Err(Error::TooLarge);
+                }
+                for file in files {
+                    c.check()?;
+                    if file.target != target || !valid_path(&target, &file.path) {
+                        return Err(Error::InvalidData);
+                    }
+                    let info = stat(port, &target, file.path.to_string(), None, c)?;
+                    if info.directory || info.size > LIMIT as u64 {
+                        return Err(Error::InvalidData);
+                    }
+                }
+                Update::AttachmentsChecked { request, available: true }
             }
             effect => port.read(effect, c)?,
         };

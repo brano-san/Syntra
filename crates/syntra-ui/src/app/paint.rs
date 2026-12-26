@@ -81,6 +81,7 @@ impl App {
     pub fn frame<B: TextBackend>(&mut self, gfx: &mut Gfx<B>, info: FrameInfo) -> FrameOutcome {
         let focused = self.attention.frame_focus(info.focused);
         self.drain();
+        self.usage_tick(info.now);
         let k = info.scale.max(0.5);
         self.scale = k;
         let (w, h) = (info.width, info.height);
@@ -127,6 +128,7 @@ impl App {
         gfx.begin(if alpha { Color::rgba(0) } else { p.background });
         self.refresh_docs |= gfx.atlas_reset;
         self.doc_nodes.clear();
+        self.gallery.prepare(gfx);
         for (key, image) in std::mem::take(&mut self.images) {
             if gfx.textures.insert(key, image.width, image.height, image.rgba).is_err() {
                 self.error(self.lang().t(L::IconError))
@@ -140,7 +142,7 @@ impl App {
             text_scale: self.settings.text_scale,
             now: info.now,
             now_ms: now_ms(),
-            pointer: self.pointer.filter(|_| self.popup.is_none()),
+            pointer: self.pointer.filter(|&(x, y)| self.popup.is_none() && !self.gallery.visible() && !self.copied.is_some_and(|(anchor, _)| anchor.contains(x, y))),
             russian: l.0,
             animate: self.motion && !self.settings.reduce_motion && !self.navigation.hidden,
             next_frame: None,
@@ -243,13 +245,27 @@ impl App {
         }
         ui.pointer = pointer;
         self.preview(&mut ui);
+        if self.popup.as_ref().is_some_and(|p| matches!(p.kind, Panel::Link(..))) && self.link_source.as_ref().is_some_and(|(id, scope, key)| self.chats.get(id).filter(|c| c.scope == *scope).and_then(|c| c.streams.get(scope)).is_none_or(|s| !s.view.still_visible(*key)))
+        {
+            self.popup = None;
+            self.link_source = None
+        }
         if let Some(field) = self.popup.as_ref().map(|p| p.field) {
             let first = ui.gfx.dl.instances.len();
             ui.pointer = self.pointer;
             self.draw_popup(&mut ui, &mut ime);
-            self.transitions.popup(&mut ui, field, first);
+            if !self.popup.as_ref().is_some_and(|p| p.confirmation() || matches!(p.kind, Panel::Select(_, Selector::Model | Selector::Effort))) {
+                self.transitions.popup(&mut ui, field, first);
+            }
         }
-        self.focus_and_tip(&mut ui);
+        if self.gallery.visible() {
+            ime = None;
+            ui.pointer = self.pointer;
+            self.draw_gallery(&mut ui, info.maximized);
+        } else {
+            self.focus_and_tip(&mut ui);
+            self.copy_notice(&mut ui);
+        }
         if let Some((msg, until)) = &self.toast {
             if *until > info.now {
                 let msg = &l.pick(msg);
@@ -294,6 +310,39 @@ impl App {
         self.refresh_docs = false;
         FrameOutcome { next: ui.next_frame, ime }
     }
+    fn copy_notice<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>) {
+        let Some((anchor, start)) = self.copied else { return };
+        let elapsed = ui.now.saturating_duration_since(start);
+        let duration = Duration::from_millis(1200);
+        if elapsed >= duration {
+            self.copied = None;
+            return;
+        }
+        let (p, k) = (ui.palette, ui.scale);
+        let label = self.lang().t(L::Copied);
+        let width = (ui.measure(label, Style::Caption) + 40. * k).min(self.size.w);
+        let x = (anchor.x + (anchor.w - width) / 2.).clamp(0., (self.size.w - width).max(0.));
+        let y = if anchor.y >= 40. * k { anchor.y - 36. * k } else { anchor.bottom() + 6. * k };
+        let r = Rect::new(x, y.min((self.size.h - 30. * k).max(0.)), width, 30. * k);
+        let t = if ui.animate { (elapsed.as_secs_f32() / 0.14).min(1.) } else { 1. };
+        ui.gfx.dl.shadow(r, p.shadow, 8. * k, 9. * k);
+        ui.gfx.dl.round_rect(r, p.input, 8. * k);
+        ui.gfx.dl.outline(r, p.border, 8. * k, k);
+        let size = (8. + 7. * t) * k;
+        if anchor.w <= 36. * k && anchor.h <= 36. * k && anchor.w.min(anchor.h) >= 16. * k {
+            let cx = anchor.x + anchor.w * 0.5;
+            let cy = anchor.y + anchor.h * 0.5;
+            ui.gfx.dl.round_rect(anchor, p.input, 5. * k);
+            ui.gfx.dl.check(Rect::new(cx - size * 0.5, cy - size * 0.5, size, size), p.green);
+        }
+        ui.gfx.dl.check(Rect::new(r.x + 16. * k - size / 2., r.y + 15. * k - size / 2., size, size), p.green);
+        ui.label(Rect::new(r.x + 29. * k, r.y, width - 32. * k, r.h), label, Style::Caption, p.text);
+        if t < 1. {
+            ui.animate()
+        } else {
+            ui.wake_in(duration - elapsed)
+        }
+    }
     fn focus_and_tip<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>) {
         let k = ui.scale;
         let p = ui.palette;
@@ -320,7 +369,7 @@ impl App {
         if matches!(a, Action::Dismiss | Action::Doc(_) | Action::Focus(_) | Action::Field(_) | Action::Divider(..) | Action::Resize) {
             return;
         }
-        if self.hover_id != Some(*id) {
+        if self.hover_id != Some(*id) || self.copied.is_some_and(|(anchor, _)| anchor.contains(x, y)) {
             return;
         }
         let Some(n) = self.surface.tree.nodes.iter().find(|n| n.id == *id) else { return };
@@ -412,7 +461,7 @@ impl App {
         self.surface.put(visible, Action::Disabled, Role::Pane, l.t(L::Projects));
         self.surface.clip(Some(interactive));
         for (hint, a, y) in [
-            (L::New, Action::New(self.layout.focused()), side.y + 8. * k),
+            if self.settings.preferred_provider().is_some() { (L::New, Action::New(self.layout.focused()), side.y + 8. * k) } else { (L::EnableProvider, Action::ManageProviders, side.y + 8. * k) },
             (L::Search, Action::Open(Panel::Palette), side.y + 40. * k),
             (L::Add, Action::Add(None), side.y + 72. * k),
             (L::Archive, Action::Archive, side.bottom() - 72. * k),
@@ -450,9 +499,14 @@ impl App {
             let (project, session) = self.sidebar_rows[i];
             let r = Rect::new(side.x + 8. * k, view.y + i as f32 * h - self.side_scroll, side.w - 16. * k, h);
             let sel = session.is_some() && session == self.current();
+            let context = matches!(self.popup.as_ref().map(|popup|&popup.kind), Some(Panel::Chat(id)) if session==Some(*id));
             let hover = if sel { Some(p.pressed) } else { self.surface.feedback.hover(ui, r, ui.hovered(r) && ui.hovered(view)) };
             if let Some(color) = hover {
                 ui.gfx.dl.round_rect(r, color, 6. * k)
+            }
+            if context {
+                ui.gfx.dl.round_rect(r, p.selected, 6. * k);
+                ui.gfx.dl.outline(r.inset(k, k), p.accent, 6. * k, k);
             }
             if let Some(c) = session.and_then(|id| self.chats.get(&id)) {
                 let title = c.title(l);
@@ -616,7 +670,7 @@ impl App {
             out.push((zone, Action::Open(Panel::Changes(root.clone())), format!("{} · {} +{} −{}", pr.name, self.lang().t(L::GitChanges), stats.additions, stats.deletions), detail));
             right = x;
         }
-        if ui.hovered(r) && !pr.archived && right - name.x > 54. * k {
+        if ui.hovered(r) && !pr.archived && self.settings.preferred_provider().is_some() && right - name.x > 54. * k {
             if let Some(w) = self.project_root(pr).and_then(|root| pr.workspaces.iter().find(|w| w.root == *root)) {
                 let rect = Rect::new(right - 21. * k, r.y + 2. * k, 22. * k, r.h - 4. * k);
                 if ui.hovered(rect) {
@@ -671,8 +725,8 @@ impl App {
         let (selection, end) = rail.animate(ui, pane, viewport, tw, dragging, &mut self.surface);
         if let Some(tile) = selection.map(|r| r.inset(2. * k, 3. * k)) {
             ui.gfx.dl.round_rect(tile, p.selected, 6. * k);
-            if self.layout.focused() == id {
-                ui.gfx.dl.outline(tile, p.focus, 6. * k, k);
+            if self.layout.focused() == id && self.solved.panes.len() > 1 {
+                ui.gfx.dl.round_rect(Rect::new(tile.x + 10. * k, tile.bottom() - 2. * k, (tile.w - 20. * k).clamp(0., 36. * k), 2. * k), p.accent, k);
             }
         }
         for (t, tab) in pane.tabs.iter().zip(self.rails[&id].tabs.iter().copied().map(rect)) {
@@ -725,7 +779,8 @@ impl App {
                 x += 24. * k
             }
         }
-        self.surface.button(ui, Rect::new(x, r.y, 36. * k, h), Action::New(id), l.t(L::New), "＋");
+        let (action, label) = if self.settings.preferred_provider().is_some() { (Action::New(id), L::New) } else { (Action::ManageProviders, L::EnableProvider) };
+        self.surface.button(ui, Rect::new(x, r.y, 36. * k, h), action, l.t(label), "＋");
         ui.gfx.dl.rect(Rect::new(r.x, r.y + h - k, r.w, k), p.border)
     }
     fn preview<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>) {
@@ -736,9 +791,18 @@ impl App {
             return;
         }
         let speed = self.drag_target(Point { x, y });
+        let Some(Capture::Drag(d)) = &mut self.capture else { return };
+        let dt = d.last_frame.replace(ui.now).map_or(0., |last| ui.now.saturating_duration_since(last).as_secs_f32().min(0.05));
         let Some(Capture::Drag(d)) = &self.capture else { return };
-        let title = if let Action::Tab(t) = d.origin { self.session(t).and_then(|id| self.chats.get(&id)).map(|c| c.title(self.lang())) } else { None }.unwrap_or(self.lang().t(L::New).into());
-        if !self.on_side(x, y) {
+        let title = if d.unavailable {
+            Some(ui.say("Cannot split here", "Разделение недоступно").into())
+        } else if let Action::Tab(t) = d.origin {
+            self.session(t).and_then(|id| self.chats.get(&id)).map(|c| c.title(self.lang()))
+        } else {
+            None
+        }
+        .unwrap_or(self.lang().t(L::New).into());
+        if !self.on_side(x, y) && !d.unavailable {
             match d.dest {
                 Some(Destination::Strip { pane, index }) => {
                     if let Some(rail) = self.rails.get_mut(&pane) {
@@ -750,9 +814,9 @@ impl App {
                         let pos = rail.tabs.get(index).map(|a| a.x).or_else(|| rail.tabs.last().map(|a| a.x + a.w)).unwrap_or(rail.strip.x);
                         ui.gfx.dl.rect(Rect::new(pos, rail.strip.y, 2. * k, rail.strip.h), p.accent);
                         let before = rail.offset;
-                        rail.offset = (rail.offset + speed * k / 60.).clamp(0., rail.max);
-                        if before != rail.offset {
-                            ui.wake_in(Duration::from_millis(16))
+                        rail.offset = (rail.offset + speed * k * dt).clamp(0., rail.max);
+                        if before != rail.offset || dt == 0. && speed != 0. {
+                            ui.animate()
                         }
                     }
                 }
@@ -784,7 +848,7 @@ impl App {
         let bottom = self.space.y + self.space.h - 34. * k;
         let ghost = Rect::new((x + 10. * k).min(right), (y + 12. * k).min(bottom), 160. * k, 30. * k);
         ui.gfx.dl.round_rect(ghost, p.pressed.alpha(220), 6. * k);
-        center(ui, ghost.inset(8. * k, 0.), &title, Style::Control, p.text)
+        center(ui, ghost.inset(8. * k, 0.), &title, Style::Control, if d.unavailable { p.red } else { p.text })
     }
 }
 pub(super) fn wrap_line<'a, B: TextBackend>(ui: &mut Ui<'_, B>, s: &'a str, width: f32, style: Style) -> (&'a str, &'a str) {
@@ -814,7 +878,7 @@ fn sidebar_icon<B: TextBackend>(ui: &mut Ui<'_, B>, icon: L, x: f32, y: f32) {
     let rect = |dx: f32, dy: f32, w: f32, h: f32| Rect::new(x + dx * k, y + dy * k, w * k, h * k);
     let dl = &mut ui.gfx.dl;
     match icon {
-        L::New => {
+        L::New | L::EnableProvider => {
             dl.round_rect(rect(-6., -0.7, 12., 1.4), color, k);
             dl.round_rect(rect(-0.7, -6., 1.4, 12.), color, k)
         }

@@ -13,6 +13,7 @@ const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
 type Size = (u32, u32);
 
 pub fn decode(bytes: &[u8], side: u32) -> Result<DecodedImage> {
+    let _decode = syntra_gfx::diagnostics::span("image_decode");
     if bytes.len() > LIMIT {
         return Err(Error::TooLarge);
     }

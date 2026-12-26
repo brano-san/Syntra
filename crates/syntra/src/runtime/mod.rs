@@ -1,6 +1,8 @@
 pub mod ports;
 pub mod metrics;
 mod storage;
+mod recovery;
+mod import;
 mod queue;
 mod connections;
 mod files;
@@ -168,6 +170,8 @@ struct Session {
     open: Open,
     state: SessionState,
     pending: Option<Pending>,
+    resuming: Option<Submission>,
+    replacing: bool,
     waiting: Option<NativeId>,
     permitted: Option<NativeId>,
     next_frame: Instant,
@@ -191,6 +195,8 @@ impl Session {
             meta,
             open,
             pending: None,
+            resuming: None,
+            replacing: false,
             waiting: None,
             permitted: None,
             next_frame: now,
@@ -231,6 +237,7 @@ struct Engine {
     processes: HashMap<ConnectionId, Process>,
     quota: QuotaCache,
     refresh: HashMap<QuotaScope, routing::Refresh>,
+    checks: HashMap<QuotaScope, (u64, Instant)>,
     settings: Settings,
     russian_system: bool,
     storage: Storage,
@@ -277,6 +284,7 @@ impl Engine {
             processes: HashMap::new(),
             quota: snapshot.quota.clone(),
             refresh: HashMap::new(),
+            checks: HashMap::new(),
             settings: snapshot.settings.clone(),
             russian_system: startup.russian_system,
             storage: Storage::default(),
@@ -450,11 +458,14 @@ impl Engine {
         }
         match effect {
             Effect::Shutdown => self.shutdown(),
+            Effect::BrowseImport { .. } | Effect::ImportOne { .. } => self.job(effect),
+            Effect::CancelImport { request } => self.pool.cancel_import(Some(request)),
             Effect::WatchGit { roots, include_untracked } => self.watch_git(roots, include_untracked),
             Effect::OpenSession { ref meta, .. } if self.storage.deleting(meta.id) => {}
             Effect::DeleteSession { session } | Effect::Queue { session, .. } | Effect::EditSession { session, .. } | Effect::SaveDraft { session, .. } | Effect::SavePendingDraft { session, .. } if self.storage.deleting(session) => {}
             Effect::OpenSession { meta, open } => self.open(meta, open),
             Effect::Reconnect { session } => self.reconnect(session),
+            Effect::Recover { session, restart } => self.recover(session, restart),
             Effect::ReleaseSession { session } => self.release(session),
             Effect::DeleteSession { session } => {
                 self.release(session);
@@ -462,21 +473,37 @@ impl Engine {
             }
             Effect::ConnectTarget { target } => self.connect(target),
             Effect::RefreshSetup { target } => self.setup(target),
-            Effect::RefreshQuota { target, provider } => self.refresh_scope(QuotaScope { provider, target }),
+            Effect::RefreshQuota { target, provider, request } => self.check_usage(QuotaScope { provider, target }, request),
             Effect::Submit(sub) => self.direct_submit(sub),
             Effect::Enqueue { session, item, during } => self.enqueue(session, item, during),
             Effect::Queue { session, message, action } => self.queue_action(session, message, action),
             Effect::EditSession { session, edit: SessionEdit::Queue(_) } => self.failure(Some(session), Error::InvalidData),
             Effect::Agent(cmd) => self.command(cmd),
-            Effect::FileSuggestions { .. } => self.job(effect),
-            Effect::LoadIndex { session, .. } | Effect::LoadBlocks { session, .. } | Effect::LoadLeaf { session, .. } | Effect::CopyRange { session, .. } | Effect::FindInSession { session, .. } => self.after_commit(session, effect),
+            Effect::CheckAttachments { .. } | Effect::FileSuggestions { .. } => self.job(effect),
+            Effect::CancelGallery { key, close } => {
+                self.pool.cancel_gallery(key, close);
+                self.storage.cancel_gallery(close);
+            }
+            Effect::EmbeddedImage { .. } => self.job(effect),
+            Effect::GalleryIndex { session, .. }
+            | Effect::GalleryPage { session, .. }
+            | Effect::LoadIndex { session, .. }
+            | Effect::LoadBlocks { session, .. }
+            | Effect::LoadLeaf { session, .. }
+            | Effect::CopyRange { session, .. }
+            | Effect::FindInSession { session, .. } => self.after_commit(session, effect),
             Effect::SearchHistory { .. } | Effect::DecodeImage { .. } | Effect::ResolveLink { .. } | Effect::OpenResource { .. } | Effect::OpenUrl { .. } | Effect::SetProjectIcon { .. } | Effect::StorePastedImage { .. } | Effect::AttachFiles { .. } => self.job(effect),
             Effect::AddWorkspace { project, target, path } => match work::picked(&self.targets, target, &path) {
                 Ok(root) => self.write(Write::Save(Effect::AddWorkspace { project, target: root.target, path: root.path.to_string() })),
                 Err(e) => self.failure(None, e),
             },
             Effect::SaveSettings(ref settings) => {
+                let disabled = self.settings.enabled_providers().any(|p| !settings.enabled(p));
                 self.settings = settings.clone();
+                if disabled {
+                    self.pool.cancel_import(None);
+                    self.stop_disabled();
+                }
                 self.write(Write::Save(effect));
             }
             Effect::SaveView { session, at_revision, view } => self.save_view(session, at_revision, view),

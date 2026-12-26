@@ -167,6 +167,8 @@ impl Writer {
     fn apply(&mut self, write: Write) -> Result<Vec<Update>> {
         let forgiving = matches!(&write, Write::Save(Effect::SaveDraft { .. } | Effect::SaveView { .. } | Effect::DeleteSession { .. }));
         let (written, after) = match write {
+            Write::Import { session, batches, .. } => (Some(self.store.import_session(session.meta, batches)?), After::Nothing),
+            Write::History { meta, expected, boundary } => (Some(self.store.set_history(*meta, expected, boundary)?), After::Nothing),
             Write::Commit(batches) => (Some(self.store.commit_buffered(batches)?), After::Nothing),
             Write::Submit { batch, draft_revision } => (Some(self.store.submit(batch, draft_revision)?), After::Nothing),
             Write::BindExternal { session, external, facts } => (Some(self.store.bind_external(session, external, facts)?), After::Nothing),
@@ -238,6 +240,7 @@ impl Shelf {
     }
 
     pub fn answer(&self, effect: Effect) -> Result<Update> {
+        let _read = syntra_gfx::diagnostics::span("storage");
         Ok(match effect {
             Effect::LoadIndex { session, stream } => {
                 let index = self.0.index(session, stream.clone())?.wait()?;

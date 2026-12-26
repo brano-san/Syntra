@@ -2,6 +2,8 @@
 use super::*;
 mod queue;
 mod login;
+mod providers;
+mod history;
 use syntra_core::ids::{ApprovalId, WorkspaceId};
 use syntra_core::transcript::{Body, Delivery, Block};
 use syntra_core::command::{Answers, ProviderSettings};
@@ -52,6 +54,9 @@ impl UiSink for Arc<Log> {
 
 impl WorkPort for Log {
     fn request(&self, target: &Target, request: Request, _: &Cancellation) -> Result<Reply> {
+        if matches!(target, Target::Wsl(wsl) if wsl.registration.as_ref() == "fixture-history") {
+            return history::reply(request);
+        }
         match request {
             Request::GitChanges { paths, .. } if target.is_local() => {
                 self.git.fetch_add(1, Ordering::Relaxed);
@@ -113,6 +118,9 @@ impl AdapterFactory for Arc<Log> {
 }
 
 impl Adapter for Fake {
+    fn history() -> syntra_providers::history::Capability {
+        syntra_providers::history::Capability::Unsupported { reason: "In-memory test adapter" }
+    }
     fn provider(&self) -> ProviderKind {
         self.provider
     }
@@ -174,6 +182,7 @@ fn engine() -> (Engine, Arc<Log>) {
 
 fn meta(id: SessionId, provider: ProviderKind) -> SessionMeta {
     SessionMeta {
+        history: Default::default(),
         id,
         provider,
         root: TargetPath { target: Target::Local, path: "/".into() },
@@ -457,11 +466,12 @@ fn idle_deadline_only_when_needed_and_wakes_coalesce() {
     assert_eq!(log.wakes.load(Ordering::Relaxed), 1);
     assert!(e.deadline().is_none());
     assert_eq!(log.refresh.load(Ordering::Relaxed), 1);
-    e.effect(Effect::RefreshQuota { provider: ProviderKind::Codex, target: Target::Local });
-    assert_eq!(log.refresh.load(Ordering::Relaxed), 1);
+    e.effect(Effect::RefreshQuota { provider: ProviderKind::Codex, target: Target::Local, request: 42 });
+    assert_eq!(log.refresh.load(Ordering::Relaxed), 2);
+    assert!(e.checks.is_empty());
     e.window = true;
     advance(&mut e, 300000);
-    assert_eq!(log.refresh.load(Ordering::Relaxed), 2);
+    assert_eq!(log.refresh.load(Ordering::Relaxed), 3);
     e.window = false;
     assert!(e.deadline().is_none());
     let conn = start(&mut e, &log, B, ProviderKind::Claude);
@@ -1356,4 +1366,87 @@ fn same_serial_is_scoped_to_the_chat_and_connection() {
     e.command(answer(B, cb, cb));
     e.command(answer(A, ca, ca));
     assert_eq!(log.commands.lock().unwrap().iter().map(|(chat, _)| *chat).collect::<Vec<_>>(), vec![B, A]);
+}
+
+#[test]
+fn resume_failure_does_not_journal_a_bubble_or_clear_the_draft() {
+    let (mut e, log) = engine();
+    let mut m = meta(A, ProviderKind::Codex);
+    m.external_id = Some("gone".into());
+    m.facts = Some(Arc::new(facts()));
+    e.open(m, Open::Resume("gone".into()));
+    e.effect(Effect::Submit(submit(A)));
+    ready(&mut e);
+    assert_eq!(e.sessions[&A].state.transcript().len(), 0);
+    assert!(!log.store.lock().unwrap().iter().any(|(_, w)| matches!(w, Write::Submit { .. } | Write::Save(Effect::EditSession { edit: SessionEdit::Queue(_), .. }))));
+    e.disconnect(A, DisconnectReason::ProtocolError, String::new());
+    assert!(log.lines().is_empty());
+}
+
+#[test]
+fn replacing_missing_thread_requires_manual_send_after_durable_ack() {
+    let (mut e, log) = engine();
+    let mut m = meta(A, ProviderKind::Codex);
+    m.external_id = Some("gone".into());
+    m.facts = Some(Arc::new(facts()));
+    Arc::make_mut(&mut m.history).issue = Some(DisconnectReason::MissingHistory);
+    e.open(m, Open::Resume("gone".into()));
+    e.effect(Effect::Reconnect { session: A });
+    assert!(e.sessions[&A].connection().is_none());
+    for _ in 0..2 {
+        e.effect(Effect::Recover { session: A, restart: true });
+    }
+    assert_eq!(e.processes.len(), 1);
+    let connection = e.sessions[&A].connection().unwrap();
+    ready(&mut e);
+    e.host_event(HostEvent::Spawned { connection, executable: "cli".into() });
+    assert_eq!(e.sessions[&A].meta.external_id, Some("gone".into()));
+    e.effect(Effect::Submit(submit(A)));
+    assert!(log.lines().is_empty());
+    let ticket = log.ticket(|w| matches!(w, Write::History { boundary: Some(_), .. }));
+    let published = || {
+        log.ui
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|u| match u {
+                Update::Session(b) if b.session == A => Some(b.through),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let before = published();
+    e.sessions.get_mut(&A).unwrap().state.note(1, "late notification");
+    e.publish_one(A);
+    assert_eq!(published(), before);
+    ack(&mut e, ticket);
+    let after = published();
+    assert_eq!(after.len(), before.len() + 2);
+    assert!(after.windows(2).all(|pair| pair[0] < pair[1]));
+    assert_eq!(e.sessions[&A].meta.external_id, Some("thread-1".into()));
+    assert!(e.sessions[&A].meta.history.issue.is_none());
+    assert!(log.lines().is_empty());
+    e.effect(Effect::Submit(submit(A)));
+    ack(&mut e, log.ticket(|w| matches!(w, Write::Submit { .. })));
+    assert_eq!(log.lines(), vec![(connection, b"send".to_vec())]);
+}
+
+#[test]
+fn changed_environment_never_classifies_an_unverified_history_as_deleted() {
+    let (mut e, _) = engine();
+    let mut m = meta(A, ProviderKind::Codex);
+    m.external_id = Some("gone".into());
+    m.facts = Some(Arc::new(facts()));
+    e.open(m, Open::Resume("gone".into()));
+    e.effect(Effect::Submit(submit(A)));
+    ready(&mut e);
+    e.disconnect(A, DisconnectReason::MissingHistory, String::new());
+    assert_eq!(e.sessions[&A].meta.history.issue, Some(DisconnectReason::HistoryUnverified));
+    assert_eq!(e.sessions[&A].state.transcript().len(), 0);
+    assert!(e.sessions[&A].resuming.is_none());
+}
+
+#[test]
+fn test_adapter_explicitly_declares_unsupported_history() {
+    assert!(matches!(Fake::history(),syntra_providers::history::Capability::Unsupported { reason } if !reason.is_empty()));
 }

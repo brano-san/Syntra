@@ -7,20 +7,48 @@ impl Popup {
     }
 }
 
-fn refresh<B: TextBackend>(ui: &mut Ui<'_, B>, r: Rect, color: Color) {
+fn refresh<B: TextBackend>(ui: &mut Ui<'_, B>, r: Rect, check: Option<quota::Check>) {
     let k = ui.scale;
     let x = r.x + r.w / 2.;
     let y = r.y + r.h / 2.;
+    let p = ui.palette;
+    let (angle, color) = match check {
+        Some(quota::Check::Done(since)) => {
+            let elapsed = ui.now.saturating_duration_since(since);
+            let t = if ui.animate { (elapsed.as_secs_f32() / 0.14).min(1.) } else { 1. };
+            if t < 1. {
+                ui.animate()
+            } else {
+                ui.wake_in(Duration::from_millis(1200).saturating_sub(elapsed))
+            }
+            let size = (10. + 6. * t) * k;
+            ui.gfx.dl.check(Rect::new(x - size / 2., y - size / 2., size, size), p.green);
+            return;
+        }
+        Some(quota::Check::Pending(_, since)) => {
+            let elapsed = ui.now.saturating_duration_since(since);
+            if !ui.animate {
+                ui.wake_in(Duration::from_secs(16).saturating_sub(elapsed));
+                center(ui, r, "…", Style::Strong, p.accent);
+                return;
+            }
+            ui.animate();
+            (elapsed.as_secs_f32() * 8., p.accent)
+        }
+        Some(quota::Check::Failed) => (0., p.amber),
+        None => (0., p.secondary),
+    };
     let arc: [_; 23] = std::array::from_fn(|i| {
-        let (s, c) = (0.2 + i as f32 * 0.24).sin_cos();
+        let (s, c) = (angle + 0.2 + i as f32 * 0.24).sin_cos();
         (x + c * 5.5 * k, y + s * 5.5 * k)
     });
     ui.gfx.dl.polyline(&arc, 1.35 * k, color);
-    ui.gfx.dl.polyline(&[(x + 5. * k, y - 7. * k), (x + 5. * k, y - 3. * k), (x + k, y - 3. * k)], 1.35 * k, color);
+    let (s, c) = angle.sin_cos();
+    ui.gfx.dl.polyline(&[(5., -7.), (5., -3.), (1., -3.)].map(|(a, b)| (x + (a * c - b * s) * k, y + (a * s + b * c) * k)), 1.35 * k, color);
 }
 
 impl Surface {
-    pub(super) fn row<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, mut r: Rect, item: &Item, selected: bool) -> bool {
+    pub(super) fn row<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, mut r: Rect, item: &Item, selected: bool, check: Option<quota::Check>) -> bool {
         let k = ui.scale;
         let l = Lang(ui.russian);
         let p = ui.palette;
@@ -49,8 +77,14 @@ impl Surface {
                 } else {
                     (ui.measure(name, Style::Caption) + 16. * k).min(r.w * 0.56)
                 };
-                let title_rect = Rect::new(r.x + 10. * k, r.y, r.w - width - 14. * k, r.h);
-                ui.label(title_rect, title, Style::Control, p.text);
+                let mut title_rect = Rect::new(r.x + 10. * k, r.y, r.w - width - 14. * k, r.h);
+                if let Action::Refresh(provider, _) = item.action {
+                    composer::provider(ui, provider, title_rect.x + 7. * k, r.y + r.h / 2.);
+                    title_rect.x += 22. * k;
+                    title_rect.w -= 22. * k;
+                }
+                let compact = middle(ui, title, title_rect.w, Style::Control);
+                ui.label(title_rect, &compact, Style::Control, p.text);
                 self.put(title_rect, Action::Disabled, Role::Heading, title);
                 if width == 0. {
                     return true;
@@ -58,7 +92,7 @@ impl Surface {
                 r = Rect::new(r.right() - width, r.y, width, r.h);
                 hot(r, ui);
                 if icon {
-                    refresh(ui, r, p.secondary)
+                    refresh(ui, r, check)
                 } else {
                     center(ui, r, name, Style::Caption, if enabled { p.red } else { p.secondary })
                 }

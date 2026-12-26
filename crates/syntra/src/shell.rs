@@ -7,7 +7,7 @@ use crossbeam_channel::{Receiver, Sender, bounded};
 use crate::runtime::ports::Error;
 use std::time::Instant;
 use syntra_core::ids::SessionId;
-use syntra_core::target::{Target, TargetPath};
+use syntra_core::target::Target;
 use syntra_gfx::a11y::Tree;
 use syntra_gfx::input::{Event, HitArea};
 use syntra_gfx::shell::{Application, FrameInfo, FrameOutcome, Waker, WindowCx};
@@ -45,7 +45,7 @@ pub struct Shell {
     loader: Option<std::io::Result<Sender<Outlets>>>,
     boot: Option<Receiver<Boot>>,
     waiting: VecDeque<Effect>,
-    saving: Option<TargetPath>,
+    saving: Option<crate::desktop::SaveSource>,
     copying: Option<thread::JoinHandle<()>>,
     visible: (bool, HashSet<SessionId>),
     shown: bool,
@@ -164,7 +164,11 @@ impl Shell {
         while let Some(ask) = self.asks.as_ref().and_then(|asks| asks.try_recv().ok()) {
             match ask {
                 Ask::CopyPng(png) => {
-                    cx.set_clipboard_png(&png);
+                    if !cx.set_clipboard_png(&png) {
+                        let message = if self.russian { "Не удалось скопировать изображение" } else { "Could not copy image" };
+                        self.app.update(Update::Failure { session: None, message: message.into() });
+                        cx.request_frame();
+                    }
                 }
                 Ask::SaveAs { source, name } => {
                     if self.saving.is_some() || self.copying.as_ref().is_some_and(|job| !job.is_finished()) {
@@ -211,6 +215,14 @@ impl Shell {
             if self.waiting.len() >= 256 && !closing {
                 let message = syntra_core::phrase::pick(&Error::Busy.to_string(), self.russian).into_owned();
                 let session = match &effect {
+                    Effect::CheckAttachments { request, .. } => {
+                        self.app.update(Update::AttachmentsChecked { request: *request, available: false });
+                        None
+                    }
+                    Effect::RefreshQuota { request, .. } => {
+                        self.app.update(Update::QuotaChecked { request: *request, success: false });
+                        None
+                    }
                     Effect::Submit(sub) => {
                         self.app.update(Update::SubmissionResult { session: sub.session, message: sub.message.clone(), stored: false });
                         Some(sub.session)
@@ -230,6 +242,14 @@ impl Shell {
                     Effect::Agent(cmd) => Some(cmd.session),
                     Effect::AttachFiles { session, .. } | Effect::StorePastedImage { session, .. } => {
                         self.app.update(Update::Attached { session: *session, attachments: Vec::new() });
+                        None
+                    }
+                    Effect::GalleryIndex { request, .. } => {
+                        self.app.update(Update::GalleryIndex { request: *request, entries: None });
+                        None
+                    }
+                    Effect::GalleryPage { request, .. } => {
+                        self.app.update(Update::GalleryPage { request: *request, pictures: vec![] });
                         None
                     }
                     Effect::DecodeImage { key, .. } => {
@@ -285,6 +305,11 @@ impl Shell {
     }
 
     fn settle(&mut self, cx: &mut dyn WindowCx) {
+        if let Some(folder) = syntra_gfx::diagnostics::take_folder() {
+            if !cx.open_path(folder) {
+                syntra_gfx::diagnostics::folder_failed()
+            }
+        }
         if self.app.drain_background() || !self.shown && self.runtime.is_some() && self.updates.as_ref().is_some_and(|rx| !rx.is_empty()) {
             if let Some(waker) = &self.waker {
                 waker.wake();
@@ -305,6 +330,7 @@ impl Application for Shell {
     }
 
     fn start(&mut self, waker: Arc<dyn Waker>, _cx: &mut dyn WindowCx) {
+        syntra_gfx::diagnostics::wake_with(waker.clone());
         self.waker = Some(waker.clone());
         let (updates, updates_rx) = bounded(4);
         let (asks, asks_rx) = bounded(2);

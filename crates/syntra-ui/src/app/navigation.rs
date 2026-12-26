@@ -216,10 +216,10 @@ pub(super) fn title<B: TextBackend>(nav: &mut Navigation, ui: &mut Ui<'_, B>, c:
                 glyph.color = mix(base, p.glow, v * v * (3. - 2. * v) * fade).0;
             }
         }
-        ui.wake_in(Duration::from_millis(25));
+        ui.animate();
     } else if active {
         ui.wake_in(Duration::from_secs_f32((2.1 - t).max(0.01)));
     } else {
-        ui.wake_in(Duration::from_millis(25));
+        ui.animate();
     }
 }

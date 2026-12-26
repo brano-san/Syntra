@@ -108,7 +108,14 @@ impl Engine {
     }
 
     pub(super) fn reconnect(&mut self, id: SessionId) {
+        if self.sessions.get(&id).is_some_and(|s| s.meta.history.issue.is_some()) {
+            return;
+        }
         if let Some(slot) = self.sessions.get(&id) {
+            if !self.settings.enabled(slot.meta.provider) || slot.meta.settings.awaiting_catalog {
+                self.reject(id, None, RejectReason::Refused);
+                return;
+            }
             if slot.connection().is_some() || slot.failed || slot.binding.is_some() {
                 self.reject(id, None, RejectReason::Busy);
                 return;
@@ -116,6 +123,17 @@ impl Engine {
             self.start(slot.scope(), Some(id));
         } else {
             self.failure(Some(id), Error::InvalidData);
+        }
+    }
+
+    pub(super) fn stop_disabled(&mut self) {
+        let probes: Vec<_> = self.processes.iter().filter(|(_, p)| !self.settings.enabled(p.scope.provider) && (p.probe_until.is_some() || !p.launched)).map(|(conn, _)| *conn).collect();
+        for conn in probes {
+            self.stop(conn, DisconnectReason::Requested, String::new());
+        }
+        let unsent: Vec<_> = self.sessions.iter().filter(|(_, s)| !self.settings.enabled(s.meta.provider) && (s.pending.is_some() || s.waiting.is_some() && s.state.status().turn.is_none())).map(|(id, _)| *id).collect();
+        for id in unsent {
+            self.cancel_unwritten(id);
         }
     }
 
@@ -151,8 +169,8 @@ impl Engine {
         }
     }
 
-    fn start(&mut self, scope: QuotaScope, session: Option<SessionId>) {
-        if self.closing.is_some() {
+    pub(super) fn start(&mut self, scope: QuotaScope, session: Option<SessionId>) {
+        if self.closing.is_some() || !self.settings.enabled(scope.provider) {
             return;
         }
         let shared = self.processes.iter().find(|(_, p)| scope.provider == ProviderKind::Codex && p.scope == scope).map(|(c, _)| *c);
@@ -307,8 +325,10 @@ impl Engine {
     }
 
     fn mark_lost(&mut self, id: SessionId, conn: ConnectionId, reason: DisconnectReason, detail: String, resumable: bool, unwritten: &HashSet<(SessionId, NativeId)>) {
+        let reason = self.history_lost(id, conn, reason);
         let detail = self.local(&detail);
         let Some(slot) = self.sessions.get_mut(&id).filter(|s| s.connection() == Some(conn)) else { return };
+        slot.replacing = false;
         let validating = self.queues.get(&id).is_some_and(queue::Queue::validating);
         let unsent = slot.pending.take().map(|p| p.submission.message).or_else(|| slot.waiting.take().filter(|key| unwritten.contains(&(id, key.clone()))));
         slot.waiting = None;

@@ -3,6 +3,7 @@ impl App {
     pub fn hit_area(&self, x: f32, y: f32) -> HitArea {
         match self.surface.at(x, y) {
             Some((Action::Window(h), ..)) => h,
+            _ if self.gallery.visible() => HitArea::Client,
             None if y >= 0. && y < 36. * self.scale => HitArea::Caption,
             _ => HitArea::Client,
         }
@@ -127,8 +128,17 @@ impl App {
         }
     }
     fn insert(&mut self, f: Field, text: &str, typing: bool) {
+        let summary = matches!(f,Field::Dialog(token) if self.popup.as_ref().is_some_and(|p| matches!(p.kind,Panel::Context(_)) && p.field==token));
         if let Some(e) = self.editor(f) {
-            if matches!(f, Field::Dialog(_)) {
+            if summary {
+                let limit = 65536usize.saturating_sub(e.draft.text.len() - e.selection().len());
+                if text.len() <= limit {
+                    e.insert(text, typing);
+                } else {
+                    self.error(syntra_core::phrase!("Summary exceeds 64 KiB", "Резюме больше 64 КиБ"));
+                    return;
+                }
+            } else if matches!(f, Field::Dialog(_)) {
                 let limit = 4096usize.saturating_sub(e.draft.text.len() - e.selection().len());
                 e.insert(&text[..text.floor_char_boundary(limit.min(text.len()))].replace(['\n', '\r'], " "), typing)
             } else {
@@ -147,6 +157,10 @@ impl App {
                 self.history.clear();
                 p.scroll = 0.;
                 p.selected = 0;
+                if p.kind == Panel::Import {
+                    self.importing.filter(p);
+                    return;
+                }
                 if p.kind == Panel::Settings {
                     self.settings_search();
                     return;
@@ -251,9 +265,13 @@ impl App {
             return;
         }
         if k == Escape {
+            self.links.clear();
             if self.capture.is_some() {
                 self.cancel(cx);
                 return;
+            }
+            if self.popup.as_ref().is_some_and(|p| p.kind == Panel::Import) {
+                self.close_import();
             }
             if self.popup.take().is_some() {
                 return;
@@ -320,13 +338,19 @@ impl App {
             }
             if let Panel::Select(id, Selector::Model | Selector::Effort) = p.kind {
                 if matches!(k, Left | Right) {
-                    self.switch_provider(id, if k == Left { ProviderKind::Claude } else { ProviderKind::Codex });
+                    let choice = if k == Left { self.settings.enabled_providers().next() } else { self.settings.enabled_providers().last() };
+                    if let Some(provider) = choice {
+                        self.switch_provider(id, provider);
+                    }
                     return;
                 }
             }
-            if matches!(k, Up | Down | Tab | PageDown | PageUp) && !p.entries.is_empty() {
+            if p.confirmation() && matches!(k, Left | Right | Tab | Up | Down) {
+                self.tabbed = true;
+            }
+            if (matches!(k, Up | Down | Tab | PageDown | PageUp) || p.confirmation() && matches!(k, Left | Right)) && !p.entries.is_empty() {
                 let n = p.entries.len();
-                let back = k == Up || k == PageUp || k == Tab && m.shift;
+                let back = matches!(k, Up | Left | PageUp) || k == Tab && m.shift;
                 let step = if matches!(k, PageUp | PageDown) { 8.min(n) } else { 1 };
                 for j in 0..n {
                     let jump = if j == 0 { step } else { 1 };
@@ -515,7 +539,8 @@ impl App {
             _ => None,
         };
         if let Some(p) = p {
-            self.show(p, r)
+            let anchor = if matches!(p, Panel::Chat(_)) && r != Rect::default() { self.surface.hits.iter().find(|h| self.surface.actions[h.action].1 == *a && h.area.contains(r.x, r.y)).map_or(r, |h| Rect::new(r.x, h.area.y, 0., h.area.h)) } else { r };
+            self.show(p, anchor)
         }
     }
     fn cancel(&mut self, cx: &mut dyn WindowCx) {
@@ -534,21 +559,48 @@ impl App {
         let mut effects = vec![];
         let context = doc::DocContext { root: &c.meta.root, status: &c.status, find: "", budget: &self.layout_budget, leaves: &s.leaves, images: &self.image_info };
         let local = motion::document_event(e, s.shift);
-        let response = s.view.event(local.as_ref().unwrap_or(e), s.bounds, &mut s.document, &context, &mut effects);
+        let hit = s.view.invocation(local.as_ref().unwrap_or(e)).map(|(key, mut rect)| {
+            rect.x += s.shift;
+            (key, rect)
+        });
+        let mut response = s.view.event(local.as_ref().unwrap_or(e), s.bounds, &mut s.document, &context, &mut effects);
+        let link = effects.iter().find_map(|effect| {
+            if let Effect::ResolveLink { request, .. } = effect {
+                let anchor = match *e {
+                    Event::MouseDown { x, y, .. } | Event::MouseUp { x, y, .. } => Rect::new(x, y, 1., 1.),
+                    _ => hit.map_or(Rect::default(), |(_, rect)| rect),
+                };
+                Some((*request, anchor, c.scope.clone()))
+            } else {
+                None
+            }
+        });
+        if response.clipboard.is_some() || response.pending.is_some() {
+            self.copy_anchor = hit.map(|(_, rect)| rect);
+        }
         if response.redraw {
             s.draw.clear()
         }
-        if let Some(b) = response.retry.and_then(|id| s.document.block(id)) {
-            if let Body::User { delivery: Delivery::Unconfirmed, text, attachments, .. } = &b.body {
-                effects.push(Effect::Submit(Submission { session: id, message: native(), draft_revision: 0, text: text.clone(), attachments: attachments.clone(), settings: c.meta.settings.clone(), steer: None }))
-            }
-        }
+        let retry = response.retry;
         if response.capture {
             self.capture = Some(Capture::Doc(id));
+        }
+        if let Some(picture) = response.gallery.take() {
+            let from = gallery::Conversation { session: id, stream: c.scope.clone(), root: c.meta.root.clone(), blocks: s.document.len() as u32 };
+            self.open_gallery(picture, Some(from));
         }
         cx.set_cursor(response.cursor);
         let redraw = response.redraw;
         self.doc_result(response, effects);
+        if let Some(block) = retry {
+            self.repeat_prompt(id, block, None)
+        }
+        if let Some((request, anchor, scope)) = link {
+            if let Some((_, r)) = self.links.get_mut(&request) {
+                *r = anchor;
+                self.link_source = hit.map(|(key, _)| (id, scope, key))
+            }
+        }
         redraw
     }
     pub(super) fn doc_result(&mut self, response: crate::transcript::Response, effects: Vec<Effect>) {
@@ -567,6 +619,8 @@ impl App {
         let Event::MouseDown { x, y, button, clicks, mods } = *e else { return };
         self.tabbed = false;
         self.pointer = Some((x, y));
+        self.links.clear();
+        self.copied = None;
         if matches!(button, MouseButton::Back | MouseButton::Forward) {
             self.run(Action::Back(button == MouseButton::Back), Rect::default(), cx);
             return;
@@ -583,6 +637,15 @@ impl App {
             self.popup = None;
             return;
         };
+        if let Action::Doc(id) = a {
+            if button == MouseButton::Left && self.chats.get(&id).and_then(Chat::current).is_some_and(|s| s.view.picture_at(x - s.shift, y)) {
+                self.doc_event(id, e, cx);
+                if self.capture.is_some() {
+                    cx.capture_pointer(true);
+                }
+                return;
+            }
+        }
         if clicks == 2 && button == MouseButton::Left && self.popup.is_none() {
             if let Action::Focus(id) = a {
                 if self.rails.get(&id).is_some_and(|rail| rect(rail.strip).contains(x, y)) {
@@ -620,7 +683,7 @@ impl App {
                 let source = if let Action::Tab(t) = a { Source::Existing(t) } else { Source::New };
                 let mut tab = TabDrag::new(source);
                 tab.press(Point { x, y });
-                self.capture = Some(Capture::Drag(Drag { tab, origin: a, moving: false, dest: None }))
+                self.capture = Some(Capture::Drag(Drag { tab, origin: a, moving: false, dest: None, unavailable: false, last_frame: None }))
             }
             Action::Setting(Setting::Slider(kind)) => {
                 self.adjust_slider(kind, r, x);
@@ -660,7 +723,17 @@ impl App {
         let strips: Vec<_> = self.rails.iter().map(|(&pane, r)| Strip { pane, area: r.strip, body: r.body, tabs: &r.tabs }).collect();
         let home = if let Action::Tab(t) = d.origin { self.layout.home(t) } else { None };
         let geometry = StripGeometry { strips: &strips, root_targets: &[], home };
-        d.dest = d.tab.target(p, &geometry);
+        d.dest = d.tab.target_scaled(p, &geometry, self.scale);
+        d.unavailable = match d.dest {
+            Some(Destination::Edge { pane, side }) => {
+                let sole = home == Some(pane) && self.layout.pane(pane).is_ok_and(|pane| pane.tabs.len() <= 1);
+                sole || self.solved.area(pane).is_none_or(|a| match side {
+                    Side::Left | Side::Right => a.w < 2. * MIN.w * self.scale + self.scale.round(),
+                    Side::Top | Side::Bottom => a.h < 2. * MIN.h * self.scale + self.scale.round(),
+                })
+            }
+            _ => false,
+        };
         geometry.auto_scroll_velocity(p)
     }
     fn moved(&mut self, e: &Event, cx: &mut dyn WindowCx) -> bool {
@@ -674,7 +747,7 @@ impl App {
                     return false;
                 }
                 self.drag_target(p);
-                cx.set_cursor(CursorIcon::Grabbing)
+                cx.set_cursor(if matches!(&self.capture,Some(Capture::Drag(d)) if d.unavailable) { CursorIcon::NotAllowed } else { CursorIcon::Grabbing })
             }
             Some(Capture::Slider(kind, r)) => {
                 let (kind, r) = (*kind, *r);
@@ -699,7 +772,7 @@ impl App {
                 let hit = self.surface.at(x, y);
                 cx.set_cursor(hit.as_ref().map_or(CursorIcon::Default, |h| h.2));
                 let a = hit.map(|h| h.0);
-                if let Some(p) = self.popup.as_mut() {
+                if let Some(p) = self.popup.as_mut().filter(|p| !p.confirmation()) {
                     if let Some(index) = p.entries.iter().position(|item| item.action != Action::Disabled && Some(&item.action) == a.as_ref()) {
                         p.selected = index
                     }
@@ -721,14 +794,14 @@ impl App {
     }
     fn up(&mut self, e: &Event, cx: &mut dyn WindowCx) {
         let Event::MouseUp { x, y, button: MouseButton::Left, .. } = *e else { return };
+        if matches!(&self.capture,Some(Capture::Drag(d)) if d.moving) {
+            self.drag_target(Point { x, y });
+        }
         match self.capture.take() {
             Some(Capture::Drag(mut d)) => {
                 let old = self.active();
                 if d.moving {
-                    let strips: Vec<_> = self.rails.iter().map(|(&pane, r)| Strip { pane, area: r.strip, body: r.body, tabs: &r.tabs }).collect();
-                    let home = if let Action::Tab(t) = d.origin { self.layout.home(t) } else { None };
-                    d.tab.target(Point { x, y }, &StripGeometry { strips: &strips, root_targets: &[], home });
-                    if !self.on_side(x, y) {
+                    if !self.on_side(x, y) && !d.unavailable {
                         if let Some(action) = d.tab.drop() {
                             if self.layout.apply_drop(action).is_ok() {
                                 self.changed_layout(old)
@@ -752,12 +825,17 @@ impl App {
         if let Event::Visible(visible) = &e {
             self.navigation.hidden = !visible;
             if !visible {
+                self.cancel(cx);
                 self.navigation.sleep(&mut self.effects);
             }
         }
         self.attention.event(&e);
         self.flush_window(cx);
         if self.closing {
+            return;
+        }
+        if self.gallery.visible() && self.gallery_event(&e, cx) {
+            cx.request_frame();
             return;
         }
         self.refresh_docs |= !matches!(&e, Event::Wake | Event::Timer | Event::MouseMove { .. } | Event::MouseLeave);
@@ -775,8 +853,16 @@ impl App {
                 redraw = self.hover.take().is_some()
             }
             Event::Wheel { x, y, dx, dy, precise, .. } => {
+                self.copied = None;
+                self.links.clear();
+                if self.popup.as_ref().is_some_and(|p| matches!(p.kind, Panel::Link(..)) && !self.surface.tree.nodes.iter().any(|n| n.id == p.field && n.bounds.contains(x, y))) {
+                    self.popup = None;
+                }
+                if matches!(self.capture, Some(Capture::Doc(_))) {
+                    return;
+                }
                 let by = -(if dy != 0. { dy } else { dx }) * if precise { 1. } else { 34. * self.scale };
-                if self.suggestion_wheel(x, y, by) {
+                if self.settings_wheel(by) || self.suggestion_wheel(x, y, by) {
                     cx.request_frame();
                 } else if let Some(p) = &mut self.popup {
                     if p.follow_check {
@@ -927,10 +1013,19 @@ impl App {
                     }
                 }
             }
-            Event::Wake => redraw = !self.queue.is_empty() || self.toast.is_some(),
+            Event::Wake => {
+                let settings = self.popup.as_ref().is_some_and(|p| p.kind == Panel::Settings);
+                if settings {
+                    self.refresh_choices()
+                }
+                redraw = settings || !self.queue.is_empty() || self.toast.is_some()
+            }
             Event::Resized { .. } | Event::ScaleChanged(_) => {
-                if let Some(p) = self.popup.as_mut().filter(|p| p.kind == Panel::Settings) {
+                if let Some(p) = self.popup.as_mut().filter(|p| p.kind == Panel::Settings || p.confirmation() || matches!(p.kind, Panel::Select(_, Selector::Model | Selector::Effort))) {
                     p.reveal = true;
+                    if matches!(p.kind, Panel::Select(..)) {
+                        p.anchor = Rect::default();
+                    }
                 } else {
                     self.popup = None
                 }

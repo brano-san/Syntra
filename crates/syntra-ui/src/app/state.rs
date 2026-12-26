@@ -4,6 +4,8 @@ impl Chat {
         let scope = s.view.stream.clone().map_or(Scope::Foreground, Scope::Worker);
         Self {
             persisted: true,
+            inherited_access: false,
+            inherited_model: false,
             started: s.blocks > 0 || s.meta.external_id.is_some(),
             opened: false,
             meta: s.meta,
@@ -206,6 +208,16 @@ impl App {
                     c.outbox.state = state;
                 }
             }
+            Update::ImportListing { request, listing } => self.import_listing(request, listing),
+            Update::ImportFailed { request, message } => self.import_failed(request, message),
+            Update::Imported { request, session, warnings } => {
+                let added = session.is_some();
+                if let Some(session) = session {
+                    self.chats.insert(session.meta.id, Chat::stored(*session));
+                    self.sidebar_dirty = true;
+                }
+                self.imported(request, added, warnings);
+            }
             Update::SubmissionResult { session, message, stored } => {
                 let hidden = self.deleting.contains_key(&session);
                 if let Some(c) = self.chat_for_update(session) {
@@ -272,6 +284,7 @@ impl App {
                     }
                     c.started |= meta.external_id.is_some();
                     if meta.external_id.is_some() {
+                        c.meta.history = meta.history;
                         c.meta.external_id = meta.external_id;
                         c.meta.facts = meta.facts;
                     }
@@ -367,10 +380,23 @@ impl App {
                 self.set_targets(t);
                 self.finish_discovery();
             }
+            Update::Setup { provider, .. } if !self.settings.enabled(provider) => {}
             Update::Setup { provider, target, setup } => {
+                if let ProviderSetup::Ready { models, .. } = &setup {
+                    for chat in self.chats.values_mut().filter(|c| !c.started && c.meta.provider == provider && c.meta.root.target == target) {
+                        if chat.meta.settings.resolve_model(provider, models) && chat.persisted {
+                            self.effects.push(Effect::EditSession { session: chat.meta.id, edit: SessionEdit::Settings(chat.meta.settings.clone()) });
+                        }
+                    }
+                }
                 self.setup.insert((provider, target), setup);
             }
             Update::Quota(q) => self.quota = q,
+            Update::AttachmentsChecked { request, available } => self.checked_prompt(request, available),
+            Update::QuotaChecked { request, success } => self.usage_checked(request, success),
+            Update::GalleryIndex { request, entries } => self.gallery.index(request, entries, &mut self.effects),
+            Update::GalleryPage { request, pictures } => self.gallery.page(request, pictures, &mut self.effects),
+            Update::Image { key, image } if self.gallery.owns(key) => self.gallery.receive(key, image),
             Update::Image { key, image } => {
                 self.image_info.retain(|i| i.key != key);
                 if self.image_info.len() >= 1024 {
@@ -385,9 +411,9 @@ impl App {
                 }
             }
             Update::Link { request, link } => {
-                if let Some(target) = self.links.remove(&request) {
+                if let Some((target, anchor)) = self.links.remove(&request) {
                     match link {
-                        ResolvedLink::Url(_) | ResolvedLink::File { .. } | ResolvedLink::Missing { .. } => self.show(Panel::Link(target, link), Rect::default()),
+                        ResolvedLink::Url(_) | ResolvedLink::File { .. } | ResolvedLink::Missing { .. } => self.show(Panel::Link(target, link), anchor),
                         ResolvedLink::Blocked { reason } => self.error(reason),
                     }
                 }
@@ -416,6 +442,7 @@ impl App {
                 }
             }
             Update::Failure { session, message } => {
+                syntra_gfx::diagnostics::warn(if session.is_some() { "session_failure" } else { "workspace_failure" });
                 if let Some(c) = session.and_then(|id| self.chats.get_mut(&id)) {
                     c.interrupt = None;
                     if c.streams.values().any(|s| s.loading) {
@@ -494,12 +521,14 @@ impl App {
                 Some((p, w))
             })
             .or_else(|| self.projects.iter().filter(|p| !p.archived).find_map(|p| p.workspaces.first().map(|w| (p, w))));
-        let meta = SessionMeta {
+        let provider = self.settings.preferred_provider().unwrap_or(self.settings.preferred);
+        let mut meta = SessionMeta {
+            history: Default::default(),
             id,
             project: current.map_or(ProjectId(0), |v| v.0.id),
             workspace: current.map_or(WorkspaceId(0), |v| v.1.id),
             root: current.map_or_else(|| TargetPath { target: Target::Local, path: "".into() }, |v| v.1.root.clone()),
-            provider: if self.settings.claude { ProviderKind::Claude } else { ProviderKind::Codex },
+            provider,
             settings: ProviderSettings::default(),
             external_id: None,
             facts: None,
@@ -510,8 +539,11 @@ impl App {
             created_ms: now_ms(),
             active_ms: now_ms(),
         };
+        meta.settings = self.settings.for_new_chat(provider, models::catalogue(&self.setup, &meta));
         let mut c = Chat::stored(StoredSession { meta, revision: 0, blocks: 0, workers: Workers::default(), draft: Draft::default(), view: ViewState::default() });
         c.persisted = false;
+        c.inherited_access = true;
+        c.inherited_model = true;
         self.chats.insert(id, c);
         self.fresh.insert(tab, id);
         id
@@ -589,6 +621,8 @@ fn weight(u: &Update) -> usize {
         Update::Session(b) => b.weight(),
         Update::ProviderCommands { names, .. } => names.iter().map(|name| name.capacity() + 24).sum(),
         Update::Blocks { blocks, .. } => blocks.iter().map(|b| b.weight()).sum(),
+        Update::GalleryIndex { entries: Some(entries), .. } => entries.capacity() * size_of::<ImageLocation>(),
+        Update::GalleryPage { pictures, .. } => pictures.iter().map(GalleryImage::bytes).sum(),
         Update::Image { image: Ok(i), .. } => i.rgba.len(),
         Update::Index { metas, .. } => metas.len() * 12,
         _ => size_of::<Update>(),

@@ -3,6 +3,8 @@ use super::paint::center;
 use Action as A;
 mod catalog;
 mod controls;
+mod providers;
+use providers::{FieldKind, Value};
 mod shortcuts;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -13,15 +15,17 @@ pub(super) enum Page {
     Chat,
     Workspace,
     Providers,
+    Permissions,
     Hosts,
     Usage,
     Git,
     Alerts,
     Shortcuts,
+    Diagnostics,
     About,
 }
 impl Page {
-    const ALL: [Self; 11] = [Self::General, Self::Appearance, Self::Chat, Self::Workspace, Self::Providers, Self::Hosts, Self::Usage, Self::Git, Self::Alerts, Self::Shortcuts, Self::About];
+    const ALL: &'static [Self] = &[Self::General, Self::Appearance, Self::Chat, Self::Workspace, Self::Providers, Self::Permissions, Self::Hosts, Self::Usage, Self::Git, Self::Alerts, Self::Shortcuts, Self::Diagnostics, Self::About];
     fn label(self, l: Lang) -> &'static str {
         let (en, ru) = match self {
             Self::General => ("General", "Общие"),
@@ -29,11 +33,13 @@ impl Page {
             Self::Chat => ("Chat", "Чат"),
             Self::Workspace => ("Tabs and workspace", "Вкладки и панели"),
             Self::Providers => ("Providers", "Провайдеры"),
+            Self::Permissions => ("Permissions", "Разрешения"),
             Self::Hosts => ("Local and WSL", "Локально и WSL"),
             Self::Usage => ("Usage and limits", "Лимиты"),
             Self::Git => ("Git", "Git"),
             Self::Alerts => ("Notifications", "Уведомления"),
             Self::Shortcuts => ("Keyboard shortcuts", "Горячие клавиши"),
+            Self::Diagnostics => ("Diagnostics", "Диагностика"),
             Self::About => ("About Syntra", "О Syntra"),
         };
         if l.0 {
@@ -52,6 +58,7 @@ pub(super) enum Select {
     Line,
     Accent,
     Category,
+    Provider(FieldKind),
 }
 impl Select {
     fn options(self, l: Lang) -> Vec<&'static str> {
@@ -75,6 +82,7 @@ impl Select {
                     vec!["Copper", "Sky", "Mint", "Lilac"]
                 }
             }
+            Self::Provider(_) => Vec::new(),
             Self::Category => Page::ALL.iter().map(|p| p.label(l)).collect(),
         }
     }
@@ -87,6 +95,7 @@ impl Select {
             Self::Line => s.appearance.line_height.min(3) as usize,
             Self::Accent => s.appearance.accent.min(3) as usize,
             Self::Category => page as usize,
+            Self::Provider(_) => 0,
         }
     }
 }
@@ -138,6 +147,7 @@ pub(super) enum Setting {
     Pick(Select, usize),
     Close,
     Slider(RangeKind),
+    Diagnostics(syntra_gfx::diagnostics::Command),
     Step(RangeKind, i8),
     NotifyReplies,
     NotifyErrors,
@@ -167,12 +177,15 @@ pub(super) struct State {
     page: Page,
     menu: Option<(Select, usize)>,
     detail: Option<usize>,
+    environment: Option<Target>,
+    choices: Vec<(String, Value)>,
+    selected: Option<usize>,
     keys: shortcuts::Capture,
     pub(super) transparent: bool,
     pub(super) query: bool,
 }
 impl App {
-    fn category(&mut self, page: Page) {
+    pub(super) fn category(&mut self, page: Page) {
         self.preferences = State { page, transparent: self.preferences.transparent, ..State::default() };
         if let Some(p) = self.popup.as_mut() {
             p.editor = Editor::from_draft(Draft::default());
@@ -185,6 +198,15 @@ impl App {
         self.refresh_choices();
     }
     pub(super) fn setting(&mut self, s: Setting) {
+        if let Setting::Menu(Select::Provider(field)) = s {
+            let (choices, current) = self.provider_choices(field);
+            let state = &mut self.preferences;
+            state.selected = choices.iter().position(|(_, v)| v == &current);
+            state.menu = (!choices.is_empty()).then_some((Select::Provider(field), state.selected.unwrap_or_default()));
+            state.choices = choices;
+            state.query = false;
+            return;
+        }
         let state = &mut self.preferences;
         let v = &mut self.settings;
         state.keys = shortcuts::Capture::default();
@@ -193,6 +215,13 @@ impl App {
         use Setting::*;
         match s {
             Close => return,
+            Diagnostics(command) => {
+                if !syntra_gfx::diagnostics::command(command) {
+                    self.error(if self.lang().0 { "Запись диагностики недоступна" } else { "Diagnostics unavailable" })
+                }
+                self.refresh_choices();
+                return;
+            }
             Page(p) => return self.category(p),
             Menu(kind) => {
                 state.menu = Some((kind, kind.index(v, state.page)));
@@ -204,6 +233,7 @@ impl App {
                 }
                 return;
             }
+            Pick(Select::Provider(field), i) => return self.pick_provider_default(field, i),
             Pick(Select::Theme, n) => {
                 v.theme = match n {
                     1 => ThemeChoice::Dark,
@@ -232,8 +262,7 @@ impl App {
             Restore => v.restore_workspace = !v.restore_workspace,
             Motion => v.reduce_motion = !v.reduce_motion,
             WindowAttention => v.window_attention = !v.window_attention,
-            Provider(ProviderKind::Claude) => v.claude = !v.claude,
-            Provider(ProviderKind::Codex) => v.codex = !v.codex,
+            Provider(provider) => return self.toggle_provider(provider),
             Transparent if !state.transparent => return,
             Transparent => v.appearance.transparent = !v.appearance.transparent,
             Compact => v.appearance.compact = !v.appearance.compact,
@@ -269,7 +298,14 @@ impl App {
         }
         let lang = self.lang();
         if let Some((kind, selected)) = self.preferences.menu {
-            let n = kind.options(lang).len();
+            let n = match kind {
+                Select::Provider(_) => self.preferences.choices.len(),
+                _ => kind.options(lang).len(),
+            };
+            if n == 0 {
+                self.preferences.menu = None;
+                return true;
+            }
             match k {
                 Key::Escape => self.preferences.menu = None,
                 Key::Up | Key::Left => self.preferences.menu = Some((kind, (selected + n - 1) % n)),

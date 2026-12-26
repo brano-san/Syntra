@@ -109,6 +109,8 @@ pub trait StorePort: Send {
 
 pub enum Write {
     Commit(Vec<Batch>),
+    Import { request: u64, session: Box<syntra_ui::effect::StoredSession>, batches: Vec<Batch>, warnings: u32 },
+    History { meta: Box<SessionMeta>, expected: Option<NativeId>, boundary: Option<Batch> },
     Submit { batch: Batch, draft_revision: u64 },
     BindExternal { session: SessionId, external: NativeId, facts: TargetFacts },
     Facts { target: Target, facts: TargetFacts },
@@ -132,6 +134,9 @@ pub trait WorkPort: Send + Sync {
     fn read(&self, effect: Effect, cancel: &Cancellation) -> Result<Update>;
     fn page(&self, session: SessionId, stream: &Scope, range: Range<u32>, cancel: &Cancellation) -> Result<Vec<Arc<Block>>>;
     fn copy_text(&self) -> CopyText;
+    fn embedded(&self, _: DecodedImage, _: OpenAction, _: &Cancellation) -> Result<()> {
+        Err(Error::Unsupported)
+    }
     fn resource(&self, source: TargetPath, action: OpenAction, line: Option<u32>, image: Option<DecodedImage>, cancel: &Cancellation) -> Result<()>;
     fn open_url(&self, url: &str, cancel: &Cancellation) -> Result<()>;
 }

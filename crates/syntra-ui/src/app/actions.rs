@@ -73,38 +73,60 @@ impl App {
         let mut settings = c.meta.settings.clone();
         let mut binding = c.meta.clone();
         let models = models::catalogue(&self.setup, &binding);
+        let mut inherited_model = c.inherited_model;
+        let mut inherited_access = c.inherited_access;
         match choice {
             Choice::Workspace(p, w) => {
                 let Some(ws) = self.projects.iter().find(|it| it.id == p).and_then(|it| it.workspaces.iter().find(|it| it.id == w)) else { return };
-                if binding.root != ws.root && settings.permissions == PermissionMode::Full {
+                if binding.root != ws.root && settings.permissions == PermissionMode::Full && (!inherited_access || self.settings.default_access != DefaultAccess::Full) {
                     settings.permissions = PermissionMode::Ask;
                 }
                 binding.project = p;
                 binding.workspace = w;
                 binding.root = ws.root.clone();
+                let available = models::catalogue(&self.setup, &binding);
+                if binding.root.target != c.meta.root.target && inherited_model {
+                    let defaults = self.settings.for_new_chat(binding.provider, available);
+                    settings.model = defaults.model;
+                    settings.awaiting_catalog = defaults.awaiting_catalog;
+                    settings.fast &= models::supports_fast(available, &settings);
+                } else {
+                    settings.resolve_model(binding.provider, available);
+                }
             }
             Choice::Model(provider, model) => {
-                if provider != binding.provider {
-                    settings = ProviderSettings::default();
-                    binding.provider = provider
+                if !self.settings.enabled(provider) {
+                    return;
                 }
+                let switching = provider != binding.provider;
+                binding.provider = provider;
                 let available = models::catalogue(&self.setup, &binding);
-                let model = if provider == ProviderKind::Codex { model.or_else(|| models::default_model(available)) } else { model };
-                if settings.model != model {
-                    settings.model = model;
-                    settings.effort = None;
-                    settings.fast &= models::supports_fast(available, &settings);
+                if switching {
+                    let access = settings.permissions;
+                    settings = self.settings.for_new_chat(provider, available);
+                    settings.permissions = provider.switched_access(access, inherited_access && self.settings.default_access == DefaultAccess::Full);
+                    inherited_model = true;
+                }
+                if !switching || model.is_some() {
+                    let model = if provider.pin_default() { model.or_else(|| models::default_model(available)) } else { model };
+                    if settings.model != model || settings.awaiting_catalog || !available.is_empty() && !settings.available(available) {
+                        settings.model = model;
+                        settings.awaiting_catalog = false;
+                        settings.effort = None;
+                        settings.fast &= models::supports_fast(available, &settings);
+                    }
+                    inherited_model = false;
                 }
             }
             Choice::Effort(v) => {
-                if binding.provider == ProviderKind::Codex && settings.model.is_none() {
+                if binding.provider.pin_default() && settings.model.is_none() && !settings.awaiting_catalog {
                     settings.model = c.next_settings(models).model;
                 }
                 settings.effort = v;
             }
             Choice::Fast(enabled) => {
                 let next = c.next_settings(models);
-                if binding.provider != ProviderKind::Codex || enabled && !models::supports_fast(models, &next) {
+                if enabled && (settings.awaiting_catalog || !models::supports_fast(models, &next)) {
                     return;
                 }
                 if enabled {
@@ -112,7 +134,13 @@ impl App {
                 }
                 settings.fast = enabled;
             }
-            Choice::Permission(v) => settings.permissions = v,
+            Choice::Permission(v) => {
+                if !binding.provider.supports_permission(v) {
+                    return;
+                }
+                settings.permissions = v;
+                inherited_access = false;
+            }
         }
         if binding != c.meta {
             if c.attaching > 0 {
@@ -141,6 +169,8 @@ impl App {
                 self.effects.push(Effect::SaveDraft { session: id, draft: c.editor.draft.clone() });
                 let mut next = Chat::stored(StoredSession { meta: binding, revision: 0, blocks: 0, workers: Workers::default(), draft: Draft::default(), view: ViewState::default() });
                 next.persisted = false;
+                next.inherited_access = inherited_access;
+                next.inherited_model = inherited_model;
                 next.editor = editor;
                 next.editor.due = Some(Instant::now());
                 self.chats.insert(new, next);
@@ -149,16 +179,30 @@ impl App {
                 self.ensure_tabs();
             } else {
                 c.meta = binding;
+                c.inherited_access = inherited_access;
+                c.inherited_model = inherited_model;
                 if !c.editor.draft.text.is_empty() {
                     c.editor.due = Some(Instant::now())
                 }
             }
-        } else if c.meta.settings != settings {
-            self.edit_meta(id, SessionEdit::Settings(settings))
+        } else {
+            c.inherited_access = inherited_access;
+            c.inherited_model = inherited_model;
+            if c.meta.settings != settings {
+                self.edit_meta(id, SessionEdit::Settings(settings))
+            }
         }
     }
     fn submit(&mut self, id: SessionId, steer: Option<(ConnectionId, NativeId)>) {
         let Some(c) = self.chats.get(&id) else { return };
+        if !self.settings.enabled(c.meta.provider) {
+            self.manage_providers();
+            return;
+        }
+        if c.meta.history.issue.is_some() {
+            self.show(Panel::Recover(id), Rect::default());
+            return;
+        }
         if c.attaching > 0 || self.requests.values().any(|r| matches!(r, Request::Clipboard(Field::Composer(s)) | Request::Files(s) if *s == id)) {
             self.error(self.lang().t(L::Attaching));
             return;
@@ -178,15 +222,15 @@ impl App {
         if c.editor.draft.text.trim().is_empty() && c.editor.draft.attachments.is_empty() {
             return;
         }
-        if !self.settings.enabled(c.meta.provider) {
-            self.error(self.lang().t(L::Disabled));
-            return;
-        }
         let setup = self.setup.get(&(c.meta.provider, c.meta.root.target.clone()));
         if c.live().is_none() && (matches!(setup, Some(ProviderSetup::SignedOut { .. })) || !matches!(c.status.link, Link::Ready) && matches!(setup, Some(ProviderSetup::Missing { .. } | ProviderSetup::Foreign { .. }))) {
             self.show(Panel::Setup(id), Rect::default());
             return;
         }
+        if !self.model_available(id) {
+            return;
+        }
+        let Some(c) = self.chats.get(&id) else { return };
         if c.pending.is_some() || c.outbox.adding.is_some() || c.outbox.taking.is_some() || !self.persist(id) {
             return;
         }
@@ -219,6 +263,9 @@ impl App {
         match effect {
             Effect::Agent(CommandEnvelope { session, connection, command }) => {
                 let Some(c) = self.chats.get_mut(&session).filter(|c| c.status.connection == Some(connection)) else { return };
+                if !self.settings.allows_command(c.meta.provider, &command) {
+                    return;
+                }
                 match &command {
                     AgentCommand::ResolveApproval { id, option, .. } => {
                         if id.connection != connection || !c.status.approvals.iter().any(|p| p.request.id == *id && !p.answered && p.request.options.iter().any(|o| o.id == *option)) || !c.answered.insert(*id) {
@@ -254,10 +301,15 @@ impl App {
             }
             Effect::ResolveLink { request, ref target, .. } => {
                 self.links.clear();
-                self.links.insert(request, target.clone());
+                self.link_source = None;
+                let anchor = self.pointer.map(|(x, y)| Rect::new(x, y, 1., 1.)).unwrap_or_default();
+                self.links.insert(request, (target.clone(), anchor));
                 self.effects.push(effect)
             }
             Effect::Submit(mut p) => {
+                if !self.model_available(p.session) {
+                    return;
+                }
                 if let Some(c) = self.chats.get_mut(&p.session).filter(|c| c.pending.is_none() && c.status.turn.is_none() && self.settings.enabled(c.meta.provider)) {
                     if !c.opened {
                         let open = c.meta.external_id.clone().map_or_else(|| Open::New { wanted: native() }, Open::Resume);
@@ -343,7 +395,14 @@ impl App {
         use Action as A;
         let old = self.active();
         let l = self.lang();
-        if matches!(a, A::CopyCommand(_) | A::Transcript(..)) && !self.popup.as_ref().is_some_and(|p| self.entries(p).iter().any(|i| i.action == a)) {
+        if matches!(a, A::CopyCommand(_) | A::Transcript(..) | A::Resend(..)) && !self.popup.as_ref().is_some_and(|p| self.entries(p).iter().any(|i| i.action == a)) {
+            return;
+        }
+        if matches!(a, A::New(_) | A::NewIn(..) | A::Split(_)) && self.settings.preferred_provider().is_none() {
+            self.manage_providers();
+            return;
+        }
+        if a == A::ConfirmDefaultAccess && !self.popup.as_ref().is_some_and(|p| p.kind == Panel::FullDefault && p.entries.iter().any(|i| i.action == a)) {
             return;
         }
         if let A::Pick(session, Choice::Permission(PermissionMode::Full)) = &a {
@@ -356,6 +415,17 @@ impl App {
         }
         if matches!(a, A::Resource(..) | A::Visit | A::CopyLocation) {
             self.resource_action(a, cx);
+            return;
+        }
+        if self.popup.as_ref().is_some_and(|p| p.kind == Panel::Import) && matches!(a, A::Dismiss) {
+            self.close_import();
+        }
+        if let A::Recover(id, restart) = a {
+            self.recover(id, restart);
+            return;
+        }
+        if let A::Include(id, block) = a {
+            self.include_in_summary(id, block);
             return;
         }
         let anchor = match (&a, self.popup.as_ref()) {
@@ -371,7 +441,7 @@ impl App {
                 }
             }
         }
-        if !matches!(a, A::CopyCommand(_) | A::Provider(..) | A::Setting(_) | A::Connect(_) | A::Check(_) | A::Refresh(..) | A::Field(_) | A::Save | A::Disabled) {
+        if !matches!(a, A::Import(_) | A::CopyCommand(_) | A::Provider(..) | A::Setting(_) | A::Connect(_) | A::Check(_) | A::Refresh(..) | A::Field(_) | A::Save | A::Disabled) {
             self.popup = None
         }
         match a {
@@ -561,6 +631,13 @@ impl App {
             }
             A::Provider(id, provider) => self.switch_provider(id, provider),
             A::Setting(s) => self.setting(s),
+            A::ManageProviders => self.manage_providers(),
+            A::ConfirmDefaultAccess => {
+                self.settings.default_access = DefaultAccess::Full;
+                self.save_settings();
+                self.show(Panel::Settings, Rect::default());
+                self.category(preferences::Page::Permissions);
+            }
             A::Connect(target) => self.effects.push(Effect::ConnectTarget { target }),
             A::CopyCommand(command) => {
                 if cx.set_clipboard_text(&command) {
@@ -570,7 +647,7 @@ impl App {
                 }
             }
             A::Check(target) => self.effects.push(Effect::RefreshSetup { target }),
-            A::Refresh(provider, target) => self.effects.push(Effect::RefreshQuota { provider, target }),
+            A::Refresh(provider, target) => self.request_usage(provider, target),
             A::Reload(id) => {
                 if let Some(c) = self.chats.get_mut(&id) {
                     c.show(&mut self.effects)
@@ -582,7 +659,14 @@ impl App {
                     c.outbox.scroll(down);
                 }
             }
-            A::Reconnect(session) => self.effects.push(Effect::Reconnect { session }),
+            A::Recover(..) | A::Include(..) => {}
+            A::OpenImport(project) => self.open_import(project),
+            A::Import(choice) => self.choose_import(choice),
+            A::Reconnect(session) => {
+                if self.model_available(session) {
+                    self.effects.push(Effect::Reconnect { session });
+                }
+            }
             A::Field(f) => self.focus_field(f),
             A::Edit(f, k) => self.edit_key(f, k, Mods::CTRL, cx),
             A::Attach(id) => {
@@ -614,7 +698,9 @@ impl App {
                     self.inspect_attachment(id, index)
                 }
             }
+            A::Resend(id, block, queue) => self.repeat_prompt(id, block, Some(queue)),
             A::Transcript(id, scope, command) => {
+                self.copy_anchor = Some(r);
                 if let Some(s) = self.chats.get_mut(&id).filter(|c| c.scope == scope).and_then(Chat::current_mut) {
                     let mut effects = vec![];
                     let result = s.view.text_command(command, &mut s.document, &mut effects);

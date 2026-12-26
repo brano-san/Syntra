@@ -314,6 +314,10 @@ impl App {
         items
     }
 
+    pub(in crate::app) fn close_hint(&self) -> String {
+        SHORTCUTS.iter().zip(bindings(&self.settings)).find_map(|(s, key)| (s.id == "close").then(|| key.label())).unwrap_or_default()
+    }
+
     pub(super) fn shortcut_items(&self) -> Vec<Item> {
         let l = self.lang();
         let capture = &self.preferences.keys;

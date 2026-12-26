@@ -26,9 +26,14 @@ const PASTE_FOLDER: &str = ".local/share/syntra/attachments";
 const READ_STEP: u32 = 512 << 10;
 const DOCUMENTS: &[&str] = &["png", "jpg", "jpeg", "webp", "gif", "bmp", "ico", "pdf", "txt", "md", "log", "csv", "json", "toml", "yaml", "yml", "xml", "rs", "c", "cpp", "h", "css"];
 
+pub enum SaveSource {
+    File(TargetPath),
+    Png(Vec<u8>),
+}
+
 pub enum Ask {
     CopyPng(Vec<u8>),
-    SaveAs { source: TargetPath, name: String },
+    SaveAs { source: SaveSource, name: String },
 }
 
 pub struct Desktop {
@@ -101,30 +106,33 @@ fn encode_png(image: &DecodedImage) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-pub fn save_copy(hosts: &Hosts, source: &TargetPath, destination: &Path) -> Result<()> {
+pub fn save_copy(hosts: &Hosts, source: &SaveSource, destination: &Path) -> Result<()> {
     let service = Error::from;
     let cancel = Cancellation::default();
     let partial = destination.with_file_name(format!(".syntra-{}.part", syntra_core::ids::NativeId::unique().as_str()));
     let mut file = File::create_new(&partial).map_err(service)?;
     let mut expected = None;
     let mut offset = 0;
-    let outcome = loop {
-        let reply = hosts.request(&source.target, Request::Read { path: source.path.to_string(), offset, limit: READ_STEP }, &cancel);
-        let (bytes, total) = match reply {
-            Ok(Reply::Bytes { bytes, total }) => (bytes.0, total),
-            Ok(_) => break Err(Error::InvalidData),
-            Err(error) => break Err(error),
-        };
-        if expected.replace(total).is_some_and(|size| size != total) || bytes.len() as u64 > total.saturating_sub(offset) {
-            break Err(Error::InvalidData);
-        }
-        if let Err(error) = file.write_all(&bytes) {
-            break Err(service(error));
-        }
-        offset += bytes.len() as u64;
-        if offset >= total || bytes.is_empty() {
-            break if offset == total { Ok(()) } else { Err(Error::InvalidData) };
-        }
+    let outcome = match source {
+        SaveSource::Png(bytes) => file.write_all(bytes).map_err(service),
+        SaveSource::File(source) => loop {
+            let reply = hosts.request(&source.target, Request::Read { path: source.path.to_string(), offset, limit: READ_STEP }, &cancel);
+            let (bytes, total) = match reply {
+                Ok(Reply::Bytes { bytes, total }) => (bytes.0, total),
+                Ok(_) => break Err(Error::InvalidData),
+                Err(error) => break Err(error),
+            };
+            if expected.replace(total).is_some_and(|size| size != total) || bytes.len() as u64 > total.saturating_sub(offset) {
+                break Err(Error::InvalidData);
+            }
+            if let Err(error) = file.write_all(&bytes) {
+                break Err(service(error));
+            }
+            offset += bytes.len() as u64;
+            if offset >= total || bytes.is_empty() {
+                break if offset == total { Ok(()) } else { Err(Error::InvalidData) };
+            }
+        },
     };
     let outcome = outcome.and_then(|()| file.sync_all().map_err(service));
     drop(file);
@@ -201,6 +209,16 @@ impl WorkPort for Desktop {
         syntra_ui::transcript::copy::copy_text
     }
 
+    fn embedded(&self, image: DecodedImage, action: OpenAction, cancel: &Cancellation) -> Result<()> {
+        let bytes = encode_png(&image)?;
+        cancel.check()?;
+        match action {
+            OpenAction::Save => self.ask(Ask::SaveAs { source: SaveSource::Png(bytes), name: "image.png".into() }),
+            OpenAction::CopyImage => self.ask(Ask::CopyPng(bytes)),
+            _ => Err(Error::Unsupported),
+        }
+    }
+
     fn resource(&self, source: TargetPath, action: OpenAction, _line: Option<u32>, image: Option<DecodedImage>, _cancel: &Cancellation) -> Result<()> {
         let path = native_path(&source)?;
         match action {
@@ -210,7 +228,7 @@ impl WorkPort for Desktop {
             OpenAction::CopyImage => self.ask(Ask::CopyPng(encode_png(&image.ok_or(Error::InvalidData)?)?)),
             OpenAction::Save => {
                 let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
-                self.ask(Ask::SaveAs { source, name })
+                self.ask(Ask::SaveAs { source: SaveSource::File(source), name })
             }
         }
     }

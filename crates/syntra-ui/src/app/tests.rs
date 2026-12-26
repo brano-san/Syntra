@@ -4,7 +4,12 @@ mod queue;
 mod login;
 mod redesign;
 mod motion;
+mod interactions;
 mod composer_controls;
+mod feedback;
+mod gallery;
+mod providers;
+mod history;
 use syntra_core::session::{SessionState, Resume};
 use syntra_gfx::testing::TestText;
 use syntra_gfx::shell::Placement;
@@ -16,6 +21,8 @@ struct Window {
     captured: bool,
     token: u64,
     copied: String,
+    clipboard_failed: bool,
+    announcement: String,
 }
 impl WindowCx for Window {
     fn hide(&mut self) {}
@@ -39,6 +46,9 @@ impl WindowCx for Window {
         self.token = t
     }
     fn set_clipboard_text(&mut self, text: &str) -> bool {
+        if self.clipboard_failed {
+            return false;
+        }
         self.copied = text.into();
         true
     }
@@ -60,7 +70,9 @@ impl WindowCx for Window {
     fn pick_save(&mut self, t: u64, _: &str, _: &str) {
         self.token = t
     }
-    fn announce(&mut self, _: &str, _: bool) {}
+    fn announce(&mut self, text: &str, _: bool) {
+        self.announcement = text.into();
+    }
     fn quit(&mut self) {
         self.quit += 1
     }
@@ -136,6 +148,7 @@ fn scene(index: usize) -> App {
         let provider = ProviderKind::ALL[(i / 2) % 2];
         let id = SessionId::fresh();
         let meta = SessionMeta {
+            history: Default::default(),
             id,
             project: project.id,
             workspace: w.id,
@@ -219,7 +232,12 @@ fn scene(index: usize) -> App {
         sessions,
         layout: Some(layout),
         quota: quotas(),
-        settings: Settings { sidebar_open: index != 3, theme: if index == 4 { ThemeChoice::Light } else { ThemeChoice::Dark }, ..Settings::default() },
+        settings: Settings {
+            provider_defaults: ProviderKind::ALL.map(|p| (p, ProviderDefaults { model: DefaultModel::Provider, effort: None })).into(),
+            sidebar_open: index != 3,
+            theme: if index == 4 { ThemeChoice::Light } else { ThemeChoice::Dark },
+            ..Settings::default()
+        },
         targets: vec![Target::Local, Target::wsl("guid", "Ubuntu", "dev")],
     })));
     for b in batches {
@@ -630,10 +648,10 @@ fn palette_and_settings_use_current_query_and_target() {
     key(&mut a, &mut c, Key::Enter, Mods::NONE);
     assert!(!a.settings.enter_sends);
     key(&mut a, &mut c, Key::Escape, Mods::NONE);
-    a.choose(id, Choice::Permission(PermissionMode::ReadOnly));
+    a.choose(id, Choice::Permission(PermissionMode::Plan));
     frame(&mut a, 1280.);
     assert!(a.surface.tree.nodes.iter().any(|n| n.help.as_ref().is_some_and(|s| s.contains(a.lang().t(L::Pending)))));
-    assert!(a.take_effects().iter().any(|e| matches!(e,Effect::EditSession{session,edit:SessionEdit::Settings(s)}if *session==id&&s.permissions==PermissionMode::ReadOnly)));
+    assert!(a.take_effects().iter().any(|e| matches!(e,Effect::EditSession{session,edit:SessionEdit::Settings(s)}if *session==id&&s.permissions==PermissionMode::Plan)));
 }
 #[test]
 fn large_paste_keeps_grapheme_and_revision() {
@@ -678,6 +696,7 @@ fn send_and_enter_request_project_without_spending_draft() {
         let mut a = App::new(false);
         let mut cx = Window::default();
         let id = a.current().unwrap();
+        a.choose(id, Choice::Model(ProviderKind::Claude, None));
         a.event(Event::Text("keep this".into()), &mut cx);
         a.save_due(Instant::now(), true);
         assert!(a.toast.is_none());
@@ -732,9 +751,9 @@ fn model_header_survives_scroll_switches_only_enabled_and_locks_at_submit() {
     frame(&mut a, 1200.);
     a.show(Panel::Select(id, Selector::Model), Rect::default());
     let rows = &a.popup.as_ref().unwrap().entries;
-    assert_eq!(rows[0].name, "Default · Opus 5.5");
+    assert_eq!(rows[0].name, "Provider default · Opus 5.5");
     assert_eq!(rows[0].checked, Some(true));
-    assert_eq!(rows.iter().filter(|i| i.name.contains("Default")).count(), 1);
+    assert_eq!(rows.iter().filter(|i| i.name.contains("Provider default")).count(), 1);
     assert!(rows.iter().all(|i| !i.name.contains("Claude") && !i.name.contains("GPT")));
     a.popup.as_mut().unwrap().scroll = 200.;
     a.popup.as_mut().unwrap().reveal = false;
@@ -749,7 +768,7 @@ fn model_header_survives_scroll_switches_only_enabled_and_locks_at_submit() {
     a.settings.codex = true;
     key(&mut a, &mut cx, Key::Right, Mods::NONE);
     assert_eq!(a.chats[&id].meta.provider, ProviderKind::Codex);
-    assert!(a.popup.as_ref().unwrap().entries.iter().all(|i| i.name.contains("GPT") || i.name == a.lang().t(L::FastUnsupported)));
+    assert!(a.popup.as_ref().unwrap().entries.iter().all(|i| i.name.contains("GPT")));
     a.show(Panel::Select(id, Selector::Effort), Rect::default());
     let rows = &a.popup.as_ref().unwrap().entries;
     assert_eq!(rows.len(), 2);
@@ -1089,10 +1108,7 @@ fn preview_is_requested_again_after_loss() {
     let source = TargetPath { target: Target::Local, path: "D:/Projects/flower.png".into() };
     a.chats.get_mut(&id).unwrap().editor.draft.attachments.push(Attachment { source, image: true, media_type: "image/png".into() });
     a.inspect_attachment(id, 0);
-    let key = match a.popup.as_ref().unwrap().kind {
-        Panel::Preview(k, ..) => k,
-        _ => panic!(),
-    };
+    let key = a.take_effects().iter().find_map(|e| if let Effect::DecodeImage { key, max_side: u32::MAX, .. } = e { Some(*key) } else { None }).unwrap();
     a.update(Update::Image { key, image: Ok(DecodedImage { width: 1, height: 1, original: (1, 1), rgba: vec![0; 4] }) });
     let mut g = frame(&mut a, 1280.);
     a.take_effects();

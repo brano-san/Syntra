@@ -1,4 +1,43 @@
 use super::*;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Check {
+    Pending(u64, Instant),
+    Done(Instant),
+    Failed,
+}
+
+fn public_label(s: &str) -> bool {
+    let s = s.trim();
+    let digits = s.chars().filter(|c| c.is_ascii_hexdigit()).count();
+    !s.is_empty() && s != "—" && s.chars().count() <= 24 && !s.contains(['@', '/', '\\']) && !s.chars().any(char::is_control) && digits < 16 && !s.starts_with("acct_") && !s.starts_with("user_")
+}
+
+fn usage_status(app: &App, scope: &QuotaScope, q: Option<&QuotaEntry>, l: Lang) -> &'static str {
+    let say = |en, ru| if l.0 { ru } else { en };
+    let setup = app.setup.get(&(scope.provider, scope.target.clone()));
+    let availability = q.map(|e| &e.availability);
+    if matches!(app.hosts.get(&scope.target), Some(HostStatus::Lost { .. } | HostStatus::Idle)) || (matches!(scope.target, Target::Wsl(_)) && !app.hosts.contains_key(&scope.target)) {
+        return say("Not connected", "Нет подключения");
+    }
+    if matches!(setup, Some(ProviderSetup::SignedOut { .. })) || matches!(availability, Some(QuotaAvailability::SignedOut)) {
+        return l.t(L::SignedOut);
+    }
+    if matches!(setup, Some(ProviderSetup::Checking)) || matches!(app.hosts.get(&scope.target), Some(HostStatus::Connecting)) {
+        return l.t(L::Checking);
+    }
+    if matches!(setup, Some(ProviderSetup::Missing { .. } | ProviderSetup::Failed { .. } | ProviderSetup::Foreign { .. })) || matches!(availability, Some(QuotaAvailability::Failed { .. } | QuotaAvailability::Unsupported)) {
+        return say("Unavailable", "Недоступно");
+    }
+    if matches!(availability, Some(QuotaAvailability::Unlimited)) {
+        return l.t(L::Unlimited);
+    }
+    if q.is_none_or(|q| q.buckets.is_empty()) {
+        return say("Check usage", "Проверить лимиты");
+    }
+    ""
+}
+
 pub(super) fn duration(l: Lang, m: u32) -> String {
     let (main, unit, tail, small) = if m >= 1440 {
         (m / 1440, L::Day, m % 1440 / 60, L::Hour)
@@ -18,7 +57,7 @@ fn window(l: Lang, m: &Measured) -> String {
 }
 pub(super) fn percent(l: Lang, reading: Reading) -> String {
     match reading {
-        Reading::Percent { used, stale } => format!("{}{used:.0}%", if stale { "◷" } else { "" }),
+        Reading::Percent { used, stale } => format!("{}{used:.0}%", if stale { "◷ " } else { "" }),
         Reading::AwaitingReset => l.t(L::Reset).into(),
         Reading::Threshold(BucketStatus::Exhausted) => l.t(L::Blocked).into(),
         _ => "—".into(),
@@ -191,6 +230,40 @@ impl Group {
 }
 
 impl App {
+    pub(super) fn request_usage(&mut self, provider: ProviderKind, target: Target) {
+        let now = Instant::now();
+        let scope = QuotaScope { provider, target: target.clone() };
+        if !self.settings.enabled(provider)
+            || self.checks.get(&scope).is_some_and(|s| match *s {
+                Check::Pending(_, since) => now.saturating_duration_since(since) < Duration::from_secs(16),
+                Check::Done(since) => now.saturating_duration_since(since) < Duration::from_millis(900),
+                Check::Failed => false,
+            })
+        {
+            return;
+        }
+        let request = token();
+        self.checks.insert(scope, Check::Pending(request, now));
+        self.effects.push(Effect::RefreshQuota { provider, target, request })
+    }
+    pub(super) fn usage_checked(&mut self, request: u64, success: bool) {
+        if let Some(check) = self.checks.values_mut().find(|s| matches!(s,Check::Pending(id,_) if *id==request)) {
+            *check = if success { Check::Done(Instant::now()) } else { Check::Failed }
+        }
+    }
+    pub(super) fn usage_tick(&mut self, now: Instant) {
+        self.checks.retain(|scope, check| {
+            if !self.settings.enabled(scope.provider) {
+                return false;
+            }
+            match *check {
+                Check::Pending(_, since) if now.saturating_duration_since(since) >= Duration::from_secs(16) => *check = Check::Failed,
+                Check::Done(since) if now.saturating_duration_since(since) >= Duration::from_millis(1200) => return false,
+                _ => {}
+            }
+            true
+        });
+    }
     fn quota_target(&self) -> &Target {
         self.current().and_then(|id| self.chats.get(&id)).map_or(&Target::Local, |c| &c.meta.root.target)
     }
@@ -199,7 +272,7 @@ impl App {
         let k = ui.scale;
         let settings = &self.settings;
         let title = ui.measure("Syntra", Style::Control);
-        if self.held.is_some() || !settings.show_limits || !settings.claude && !settings.codex || area.w < 48. * k {
+        if self.held.is_some() || !settings.show_limits || settings.enabled_providers().next().is_none() || area.w < 48. * k {
             if area.w >= title {
                 let x = ((self.size.w - title) * 0.5).clamp(area.x, (area.right() - title).max(area.x));
                 ui.label(Rect::new(x, area.y, title + k, area.h), "Syntra", Style::Control, ui.palette.secondary);
@@ -213,7 +286,7 @@ impl App {
         let p = ui.palette;
         let now = ui.now_ms;
         let mut groups = Vec::with_capacity(2);
-        for provider in ProviderKind::ALL.into_iter().filter(|v| settings.enabled(*v)) {
+        for provider in settings.enabled_providers() {
             let q = self.quota.entry(&QuotaScope { provider, target: target.clone() });
             let mut gauges = vec![];
             let mut help = String::new();
@@ -333,41 +406,92 @@ impl App {
             }
         }
         for target in targets {
-            for provider in ProviderKind::ALL.into_iter().filter(|v| self.settings.enabled(*v)) {
-                let q = self.quota.entry(&QuotaScope { provider, target: target.clone() });
+            for provider in self.settings.enabled_providers() {
+                let scope = QuotaScope { provider, target: target.clone() };
+                let q = self.quota.entry(&scope);
                 let mut title = format!("{} · {}", provider.label(), l.target(&target));
                 if let Some(e) = q {
-                    for s in [&e.account, &e.plan].into_iter().flatten().filter(|s| !s.trim().is_empty() && s.trim() != "—") {
+                    if let Some(alias) = e.plan.as_deref().filter(|v| public_label(v)).or_else(|| e.account.as_deref().filter(|v| public_label(v))) {
                         title.push_str(" · ");
-                        title.push_str(s)
+                        title.push_str(alias.trim());
                     }
                 }
-                let state = match self.setup.get(&(provider, target.clone())) {
-                    Some(ProviderSetup::SignedOut { .. }) => Some(l.t(L::SignedOut)),
-                    _ if q.is_some_and(|e| e.availability == QuotaAvailability::SignedOut) => Some(l.t(L::SignedOut)),
-                    Some(ProviderSetup::Ready { .. }) if q.is_some_and(|e| matches!(e.availability, QuotaAvailability::Reported | QuotaAvailability::Unlimited)) => Some(if l.0 { "Вход выполнен" } else { "Signed in" }),
-                    Some(ProviderSetup::Ready { .. }) => Some(l.t(L::Ready)),
-                    Some(ProviderSetup::Checking) => Some(l.t(L::Checking)),
-                    _ => None,
+                let check = self.checks.get(&scope).copied();
+                let failed = check == Some(Check::Failed) || matches!(q.map(|e| &e.availability), Some(QuotaAvailability::Failed { .. }));
+                let status = usage_status(self, &scope, q, l);
+                let label = match check {
+                    Some(Check::Pending(..)) => l.t(L::Checking),
+                    Some(Check::Done(_)) => {
+                        if l.0 {
+                            "Проверено"
+                        } else {
+                            "Checked"
+                        }
+                    }
+                    Some(Check::Failed) => {
+                        if l.0 {
+                            "Повторить"
+                        } else {
+                            "Retry"
+                        }
+                    }
+                    None => l.t(L::Refresh),
                 };
-                if let Some(state) = state {
-                    title.push_str(" · ");
-                    title.push_str(state);
-                }
-                rows.push(Item::new(l.t(L::Refresh), Action::Refresh(provider, target.clone())).decor(Decor::Header(title)));
+                rows.push(Item::new(l.t(L::Refresh), Action::Refresh(provider, target.clone())).help(label).decor(Decor::Header(title)));
                 if let Some(e) = q.filter(|q| !q.buckets.is_empty()) {
                     if e.blocked == Some(true) {
                         rows.push(Item::new(l.t(L::Blocked), Action::Disabled))
                     }
                     for m in e.ordered() {
-                        let read = e.reading(m, now);
+                        let read = match e.reading(m, now) {
+                            Reading::Percent { used, .. } if failed => Reading::Percent { used, stale: true },
+                            read => read,
+                        };
                         let reset = m.bucket.resets_at_ms.map(|t| format!("{} {}", l.t(L::Resets), clock(t.saturating_add(self.utc_offset_ms), now.saturating_add(self.utc_offset_ms)))).unwrap_or_else(|| "—".into());
                         let detail = details(l, e, m, now, self.utc_offset_ms);
                         rows.push(Item::new(detail.lines().next().unwrap_or_default(), Action::Disabled).help(detail).decor(Decor::Meter { window: window(l, m), reading: read, reset }));
                     }
-                    rows.push(Item::new(updated(l, e.observed_at_ms, now), Action::Disabled).decor(Decor::Footnote));
+                    let mut foot = updated(l, e.observed_at_ms, now);
+                    let stale = failed || e.buckets.iter().any(|m| matches!(e.reading(m, now), Reading::Percent { stale: true, .. }));
+                    let prefix = if failed {
+                        if l.0 {
+                            "Данные устарели. Повторите обновление"
+                        } else {
+                            "Stale data. Retry refresh"
+                        }
+                    } else if stale {
+                        if l.0 {
+                            "Устарело"
+                        } else {
+                            "Stale"
+                        }
+                    } else if check.is_some() {
+                        label
+                    } else {
+                        status
+                    };
+                    if !prefix.is_empty() {
+                        foot = format!("{prefix} · {foot}")
+                    }
+                    rows.push(Item::new(foot, Action::Disabled).decor(Decor::Footnote));
                 } else {
-                    rows.push(Item::new(reason(l, q), Action::Disabled))
+                    let hint = if matches!(check, Some(Check::Pending(..))) {
+                        label
+                    } else if failed && status.is_empty() {
+                        if l.0 {
+                            "Не удалось обновить"
+                        } else {
+                            "Could not refresh"
+                        }
+                    } else {
+                        status
+                    };
+                    let action = match self.hosts.get(&target) {
+                        Some(HostStatus::Lost { .. } | HostStatus::Idle) | None if matches!(target, Target::Wsl(_)) => Action::Connect(target.clone()),
+                        _ if matches!(self.setup.get(&(provider, target.clone())), Some(ProviderSetup::SignedOut { .. } | ProviderSetup::Missing { .. } | ProviderSetup::Foreign { .. })) => Action::ManageProviders,
+                        _ => Action::Refresh(provider, target.clone()),
+                    };
+                    rows.push(Item::new(hint, action))
                 }
             }
         }

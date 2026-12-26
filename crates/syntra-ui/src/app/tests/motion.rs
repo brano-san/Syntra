@@ -13,7 +13,7 @@ fn hits(a: &App, action: &Action) -> bool {
 }
 
 fn selection(g: &Gfx<TestText>) -> f32 {
-    g.dl.instances.iter().find(|i| i.color == DARK.focus.0 && i.rect[1] == 39. && i.rect[3] == 28.).unwrap().rect[0]
+    g.dl.instances.iter().find(|i| i.color == DARK.selected.0 && i.rect[1] == 39. && i.rect[3] == 28.).unwrap().rect[0]
 }
 
 #[test]

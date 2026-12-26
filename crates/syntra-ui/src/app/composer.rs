@@ -5,26 +5,20 @@ pub(super) use footer::provider;
 impl App {
     pub(super) fn body<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, id: SessionId, r: Rect, focused: bool, ime: &mut Option<Rect>) {
         let folder = self.folder_status(id);
-        let Some(c) = self.chats.get_mut(&id) else { return };
+        let Some(c) = self.chats.get(&id) else { return };
         let p = ui.palette;
         let k = ui.scale;
         let l = Lang(ui.russian);
-        let pad = if r.w < 240. * k {
-            6.
-        } else if r.w < 420. * k {
-            12.
-        } else {
-            20.
-        } * k;
-        let w = (r.w - 2. * pad).clamp(1., 760. * k);
-        let x = r.x + (r.w - w) * 0.5;
+        let column = ui.reading_column(r);
+        let (x, w) = (column.x, column.w);
 
         self.surface.region = Some(Region::Composer);
         let new = !c.started;
         let chip = if c.editor.draft.attachments.is_empty() { 0. } else { 42. * k };
         let project = self.projects.iter().find(|p| p.id == c.meta.project).map_or(l.t(L::Project), |p| &p.name);
         let branch = self.navigation.stats.get(&c.meta.root).filter(|_| self.settings.git_stats).map(|s| s.branch.as_str());
-        let toolbar = footer::Footer::new(ui, c, project, models::catalogue(&self.setup, &c.meta), branch, Rect::new(x, r.y, w, r.h));
+        let toolbar = footer::Footer::new(ui, self, c, project, branch, column);
+        let Some(c) = self.chats.get_mut(&id) else { return };
         let footer = toolbar.height(k);
         let suggesting = self.suggestions.as_ref().is_some_and(|s| s.session == id);
         let compact = r.h < 240. * k || self.settings.appearance.compact;
@@ -49,7 +43,7 @@ impl App {
         let height = (content + padding).max(minimum) + chip;
         let greeting = if spacious && r.h - height - footer > 68. * k { 66. * k } else { 0. };
         let available = (r.h - height - footer).max(0.);
-        let top = if new { r.y + ((available + greeting) * 0.46).max(if suggesting { 70. * k } else { 0. }).min(available) } else { r.bottom() - height - footer };
+        let top = if new { r.y + ((available + greeting) * 0.5).max(if suggesting { 70. * k } else { 0. }).min(available) } else { r.bottom() - height - footer };
         let input = Rect::new(x, top, w, height);
         if greeting > 0. && !suggesting {
             let rect = Rect::new(x, (top - greeting).max(r.y), w, 44. * k);
@@ -130,7 +124,7 @@ impl App {
             ui.gfx.dl.circle(attach, p.track)
         }
         let color = if folder.is_some() { p.decoration } else { p.text };
-        for (dx, dy) in [(7., 14.1), (14.1, 7.)] {
+        for (dx, dy) in [(8., 14.2), (14.2, 8.)] {
             ui.gfx.dl.round_rect(Rect::new(attach.x + dx * k, attach.y + dy * k, (30. - 2. * dx) * k, (30. - 2. * dy) * k), color, k)
         }
         self.surface.put(attach, if folder.is_some() { Action::Disabled } else { Action::Attach(id) }, Role::Button, l.t(L::Attach));
@@ -218,7 +212,7 @@ impl App {
             }
         }
         toolbar.draw(ui, &mut self.surface, self.popup.as_ref(), input);
-        let mut y = queue::draw(ui, &mut self.surface, c, Rect::new(x, r.y, w, top - r.y));
+        let mut y = queue::draw(ui, &mut self.surface, c, self.settings.enabled(c.meta.provider), Rect::new(x, r.y, w, top - r.y));
         if new {
             return;
         }
@@ -226,7 +220,8 @@ impl App {
         let target = &c.meta.root.target;
         let setup = self.setup.get(&(c.meta.provider, target.clone()));
         let login = !target.is_local() && matches!(setup, Some(ProviderSetup::SignedOut { .. }));
-        if login || matches!(c.status.link, Link::Lost { .. }) {
+        let recovery = c.meta.history.issue.filter(|_| c.status.connection.is_none() && self.settings.enabled(c.meta.provider));
+        if self.settings.enabled(c.meta.provider) && (recovery.is_some() || login || matches!(c.status.link, Link::Lost { .. })) {
             let (lost, detail) = match &c.status.link {
                 Link::Lost { reason: DisconnectReason::SignedOut, .. } if matches!(setup, Some(ProviderSetup::Ready { .. })) => (None, ""),
                 Link::Lost { reason, detail, .. } => (Some(*reason), detail.as_str()),
@@ -259,7 +254,14 @@ impl App {
                     msg.push('.')
                 }
             }
-            let (action, label) = if login { (Action::Open(Panel::Setup(id)), l.t(L::SignIn)) } else { (Action::Reconnect(id), l.t(L::Reconnect)) };
+            let (action, label) = if let Some(issue) = recovery {
+                msg = recovery::explanation(l, issue).to_owned();
+                (Action::Open(Panel::Recover(id)), l.t(L::Recover))
+            } else if login {
+                (Action::Open(Panel::Setup(id)), l.t(L::SignIn))
+            } else {
+                (Action::Reconnect(id), l.t(L::Reconnect))
+            };
             let bw = (ui.measure(label, Style::Control) + 20. * k).min(w);
             let stack = w - bw < 100. * k;
             let mw = if stack { w } else { w - bw - 10. * k };
@@ -305,6 +307,7 @@ impl App {
                 let previous = ui.next_frame.take();
                 let pointer = ui.pointer;
                 ui.pointer = pointer.filter(|&(x, y)| viewport.contains(x, y)).map(|(x, y)| (x - shift, y));
+                s.view.utc_offset_ms = self.utc_offset_ms;
                 let stats = s.view.frame(ui, doc, &mut s.document, &context, &mut effects);
                 ui.pointer = pointer;
                 let idle = ui.next_frame.is_none() && !stats.pending;
@@ -313,7 +316,7 @@ impl App {
                 }
                 ui.gfx.dl.confine(first, doc);
                 if stats.pending {
-                    ui.wake_in(Duration::from_millis(8))
+                    ui.animate()
                 }
                 s.visible = stats.visible;
                 s.document.touch(stats.keep);

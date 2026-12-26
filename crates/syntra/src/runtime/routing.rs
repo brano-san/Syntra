@@ -71,6 +71,11 @@ impl Engine {
             return;
         };
         let reason = if s.failed
+            || !self.settings.enabled(s.meta.provider)
+            || s.meta.settings.awaiting_catalog
+            || sub.settings.awaiting_catalog
+            || s.meta.settings.model.is_some() && sub.settings.model != s.meta.settings.model
+            || s.meta.settings.effort.as_deref().is_some_and(|e| e != "default") && sub.settings.effort != s.meta.settings.effort
             || s.meta.settings.permissions != sub.settings.permissions
             || s.meta.settings.fast != sub.settings.fast
             || s.messages.contains(&sub.message)
@@ -189,6 +194,7 @@ impl Engine {
             return;
         };
         let reason = match &command {
+            _ if !self.settings.allows_command(s.meta.provider, &command) => Some(RejectReason::Refused),
             AgentCommand::Send { .. } | AgentCommand::Steer { .. } => Some(RejectReason::Refused),
             AgentCommand::Interrupt { turn } if !s.during(turn) => Some(RejectReason::StaleTurn),
             AgentCommand::Interrupt { .. } if s.state.status().turn.as_ref().is_some_and(|t| t.interrupting) => Some(RejectReason::Busy),
@@ -320,13 +326,32 @@ impl Engine {
         let Some(slot) = self.sessions.get(&id) else { return };
         let scope = slot.scope();
         let external = ready.external_id.clone();
+        if slot.replacing {
+            if slot.binding.as_ref() == Some(&external) {
+                return;
+            }
+            if slot.binding.is_some() || self.duplicate(&scope, id, &external) || slot.meta.external_id.as_ref() == Some(&external) || slot.meta.history.previous.iter().any(|(key, _)| key == &external) {
+                self.disconnect(id, DisconnectReason::ProtocolError, self.local(syntra_core::phrase!("External session conflict", "Конфликт внешней сессии")));
+                return;
+            }
+            self.describe(conn, &ready);
+            self.replace_history(conn, id, ready);
+            return;
+        }
         if self.duplicate(&scope, id, &external) || slot.meta.external_id.as_ref().or(slot.binding.as_ref()).is_some_and(|k| k != &external) || matches!(&slot.open,Open::Resume(key) if *key!=external) {
             self.disconnect(id, DisconnectReason::ProtocolError, self.local(syntra_core::phrase!("External session conflict", "Конфликт внешней сессии")));
+            return;
+        }
+        if !self.history_ready(conn, id) {
+            self.disconnect(id, DisconnectReason::AccountMismatch, String::new());
             return;
         }
         self.describe(conn, &ready);
         self.apply(id, Scope::Foreground, AgentEvent::Ready(ready));
         self.bind(id, external);
+        if let Some(sub) = self.sessions.get_mut(&id).and_then(|s| s.resuming.take()) {
+            self.submit(sub);
+        }
     }
 
     fn describe(&mut self, conn: ConnectionId, ready: &SessionReady) {
@@ -354,6 +379,13 @@ impl Engine {
             let Some(p) = self.processes.get_mut(&conn).filter(|p| p.writing.is_none() && p.launched && p.executable.is_some()) else { return };
             let Some(line) = p.urgent.pop_front().or_else(|| p.normal.pop_front()) else { return };
             p.bytes -= line.bytes.len();
+            if line.message.is_some() && !self.settings.enabled(p.scope.provider) {
+                p.adapter.discard(&line);
+                if let Some(id) = line.session {
+                    self.reject(id, line.message, RejectReason::Refused);
+                }
+                continue;
+            }
             if line.message.is_some() && line.only_during.is_none() {
                 let Some(id) = line.session else {
                     p.adapter.discard(&line);
@@ -405,8 +437,31 @@ impl Engine {
         }
     }
 
+    pub(super) fn check_usage(&mut self, scope: QuotaScope, request: u64) {
+        if self.closing.is_some() || !self.settings.enabled(scope.provider) || self.checks.contains_key(&scope) {
+            self.emit(Update::QuotaChecked { request, success: false });
+            return;
+        }
+        self.checks.insert(scope.clone(), (request, self.now + Duration::from_secs(15)));
+        if self.refresh.get(&scope).is_some_and(|state| state.flight.is_some()) {
+            return;
+        }
+        self.refresh.remove(&scope);
+        if self.processes.values().any(|p| p.scope == scope && p.can_refresh()) {
+            self.refresh_scope(scope);
+        } else if !self.processes.values().any(|p| p.scope == scope && p.probe_until.is_some()) {
+            self.start(scope, None);
+        }
+    }
+
+    fn usage_done(&mut self, scope: &QuotaScope, success: bool) {
+        if let Some((request, _)) = self.checks.remove(scope) {
+            self.emit(Update::QuotaChecked { request, success });
+        }
+    }
+
     pub(super) fn refresh_scope(&mut self, scope: QuotaScope) {
-        if self.closing.is_some() || self.refresh.get(&scope).is_some_and(|r| r.flight.is_some() || self.now < r.last + FLOOR) {
+        if !self.settings.enabled(scope.provider) || self.closing.is_some() || self.refresh.get(&scope).is_some_and(|r| r.flight.is_some() || self.now < r.last + FLOOR) {
             return;
         }
         let Some((&conn, _)) = self.processes.iter().find(|(_, p)| p.scope == scope && p.can_refresh()) else { return };
@@ -419,17 +474,27 @@ impl Engine {
         if let Some(state) = self.refresh.get_mut(scope) {
             if state.flight.is_some_and(|(id, _)| id == conn) {
                 state.flight = None;
+                self.usage_done(scope, false);
+                return;
             }
+        }
+        if !self.processes.values().any(|p| &p.scope == scope && p.can_refresh()) {
+            self.usage_done(scope, false);
         }
     }
 
     fn timers(&self) -> impl Iterator<Item = (&QuotaScope, Instant)> {
-        self.refresh.iter().filter(|(scope, state)| self.window && state.flight.is_none() && self.processes.values().any(|p| p.scope == **scope && p.can_refresh())).map(|(scope, state)| (scope, state.last + IDLE))
+        self.refresh.iter().filter(|(scope, state)| self.window && self.settings.enabled(scope.provider) && state.flight.is_none() && self.processes.values().any(|p| p.scope == **scope && p.can_refresh())).map(|(scope, state)| (scope, state.last + IDLE))
     }
     pub(super) fn quota_deadline(&self) -> Option<Instant> {
-        self.timers().map(|(_, at)| at).min()
+        self.timers().map(|(_, at)| at).chain(self.checks.values().map(|(_, at)| *at)).min()
     }
     pub(super) fn quotas(&mut self) {
+        let expired: Vec<_> = self.checks.iter().filter(|(s, (_, at))| self.now >= *at || !self.settings.enabled(s.provider)).map(|(s, _)| s.clone()).collect();
+        for scope in expired {
+            self.usage_done(&scope, false);
+            self.refresh.remove(&scope);
+        }
         let due: Vec<_> = self.timers().filter(|(_, at)| *at <= self.now).map(|(scope, _)| scope.clone()).collect();
         for scope in due {
             self.refresh_scope(scope);
@@ -459,6 +524,8 @@ impl Engine {
             AgentEvent::Quota(seen) => {
                 let full = matches!(seen.coverage, QuotaCoverage::Full { .. });
                 let probing = p.probe_until.is_some();
+                let success = matches!(seen.availability, QuotaAvailability::Reported | QuotaAvailability::Unlimited);
+                let mut finished = false;
                 if seen.availability == QuotaAvailability::SignedOut {
                     self.forget_refresh(conn, &scope);
                 }
@@ -466,6 +533,9 @@ impl Engine {
                     let state = self.refresh.entry(scope.clone()).or_insert(Refresh { last: self.now, flight: None });
                     if state.flight == Some((conn, asked_ms)) || (scope.provider == ProviderKind::Codex && state.flight.is_some_and(|(id, at)| id == conn && at <= asked_ms)) {
                         state.flight = None;
+                        finished = true;
+                    } else if state.flight.is_some_and(|(_, at)| asked_ms < at) {
+                        return;
                     }
                 }
                 self.quota.observe(scope.clone(), self.ms, seen);
@@ -475,10 +545,13 @@ impl Engine {
                 if complete || signed_out || p.signed_out && full {
                     p.signed_out = signed_out;
                     let setup = if complete && !signed_out { p.setup.clone() } else { p.setup_status() };
-                    self.emit(Update::Setup { provider: scope.provider, target: scope.target, setup });
+                    self.emit(Update::Setup { provider: scope.provider, target: scope.target.clone(), setup });
                 }
                 self.write(Write::Quota(self.quota.clone()));
                 self.emit(Update::Quota(self.quota.clone()));
+                if finished || complete || signed_out {
+                    self.usage_done(&scope, success);
+                }
                 if complete {
                     self.stop(conn, DisconnectReason::Requested, String::new());
                 }

@@ -27,6 +27,10 @@ pub(super) struct Storage {
 }
 
 impl Storage {
+    pub(super) fn cancel_gallery(&mut self, close: bool) {
+        self.reads.retain(|(_, _, e)| !matches!(e, Effect::GalleryPage { .. }) && (!close || !matches!(e, Effect::GalleryIndex { .. })));
+    }
+
     pub(super) fn deleting(&self, session: SessionId) -> bool {
         self.deleting.contains_key(&session)
     }
@@ -50,6 +54,8 @@ struct SubmitReceipt {
 enum Receipt {
     Data { items: Vec<(SessionId, u64, usize)>, submit: Option<SubmitReceipt> },
     Bind(SessionId, NativeId, TargetFacts),
+    Import(u64, Box<syntra_ui::effect::StoredSession>, u32),
+    History(Box<SessionMeta>, Vec<Batch>),
     Create(SessionId),
     Delete(SessionId),
     Draft(SessionId),
@@ -85,9 +91,20 @@ impl Engine {
             p.submission.draft_revision
         });
         let failed = slot.failed;
+        let replacing = slot.binding.is_some() && slot.meta.history.issue.is_some();
         if draft.is_none() {
             if let Some(Receipt::Data { submit: Some(held), .. }) = self.storage.submitting.get(&id).and_then(|ticket| self.storage.tickets.get_mut(ticket)) {
                 held.updates.push(batch.clone());
+            } else if let Some(held) = replacing
+                .then(|| {
+                    self.storage.tickets.values_mut().find_map(|r| match r {
+                        Receipt::History(meta, batches) if meta.id == id && !batches.is_empty() => Some(batches),
+                        _ => None,
+                    })
+                })
+                .flatten()
+            {
+                held.push(batch.clone());
             } else {
                 self.emit(Update::Session(batch.clone()));
             }
@@ -174,6 +191,8 @@ impl Engine {
         }
         let record = |b: &Batch| (b.session, b.through, b.weight());
         let receipt = match &write {
+            Write::Import { request, session, warnings, .. } => Receipt::Import(*request, session.clone(), *warnings),
+            Write::History { meta, boundary, .. } => Receipt::History(meta.clone(), boundary.iter().cloned().collect()),
             Write::Commit(batches) => Receipt::Data { items: batches.iter().map(record).collect(), submit: None },
             Write::Submit { batch, .. } => Receipt::Data { items: vec![record(batch)], submit: self.sessions.get(&batch.session).and_then(|s| s.pending.as_ref()).map(|p| SubmitReceipt { message: p.submission.message.clone(), updates: vec![batch.clone()] }) },
             Write::BindExternal { session, external, facts } => Receipt::Bind(*session, external.clone(), facts.clone()),
@@ -259,9 +278,11 @@ impl Engine {
                     self.emit(update);
                 }
             }
+            Err(_) if matches!(receipt, Receipt::Import(..)) => {}
             Err(e) => {
-                self.storage.broken |= matches!(receipt, Receipt::Data { .. } | Receipt::Bind(..) | Receipt::Create(_) | Receipt::Draft(_) | Receipt::Delete(_));
+                self.storage.broken |= matches!(receipt, Receipt::History(..) | Receipt::Data { .. } | Receipt::Bind(..) | Receipt::Create(_) | Receipt::Draft(_) | Receipt::Delete(_));
                 let session = match &receipt {
+                    Receipt::History(meta, _) => Some(meta.id),
                     Receipt::Data { items, .. } if items.len() == 1 => Some(items[0].0),
                     Receipt::Queue(id, _) | Receipt::Create(id) | Receipt::Bind(id, ..) | Receipt::Draft(id) | Receipt::Delete(id) => Some(*id),
                     _ => None,
@@ -317,6 +338,27 @@ impl Engine {
                 }
                 self.credit();
             }
+            Receipt::Import(request, session, warnings) => {
+                if success {
+                    self.saved.insert(session.meta.id, (session.meta.clone(), Resume { through: session.revision, next_block: session.blocks, ..Default::default() }));
+                    self.emit(Update::Imported { request, session: Some(session), warnings });
+                } else {
+                    self.emit(Update::ImportFailed { request, message: syntra_core::phrase!("Could not save this conversation", "Не удалось сохранить чат").into() });
+                }
+            }
+            Receipt::History(meta, batches) => {
+                if !success {
+                    self.store_failed(meta.id);
+                } else {
+                    let mut updates = batches.into_iter();
+                    if let Some(batch) = updates.next() {
+                        self.history_bound(*meta, batch);
+                        for update in updates {
+                            self.emit(Update::Session(update));
+                        }
+                    }
+                }
+            }
             Receipt::Queue(id, edit) => self.queue_saved(id, edit, success),
             Receipt::Bind(id, external, facts) => {
                 if !success {
@@ -338,7 +380,11 @@ impl Engine {
                         slot.open = Open::Resume(external);
                     }
                     let meta = slot.meta.clone();
-                    self.emit(Update::SessionMeta(meta));
+                    if meta.history.account.is_some() {
+                        self.save_history(id);
+                    } else {
+                        self.emit(Update::SessionMeta(meta));
+                    }
                     if let Some(conn) = conn {
                         self.launch(conn);
                     }

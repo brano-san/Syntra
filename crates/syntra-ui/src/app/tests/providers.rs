@@ -1,0 +1,179 @@
+use super::*;
+use preferences::{Page, Select};
+use syntra_core::command::PermissionMode;
+
+fn discovery(kind: ProviderKind) -> ProviderSetup {
+    let mut setup = model_setup("Other");
+    if let ProviderSetup::Ready { models, .. } = &mut setup {
+        models[1].id = format!("verified-{}", kind.label());
+        models[1].label = kind.suggested_model().into();
+    }
+    setup
+}
+
+fn new_chat(a: &mut App, cx: &mut Window, p: ProviderKind) -> SessionId {
+    a.settings.provider_defaults.clear();
+    a.settings.preferred = p;
+    key(a, cx, Key::Char('t'), Mods::CTRL);
+    a.current().unwrap()
+}
+
+#[test]
+fn unavailable_suggestions_hold_drafts_until_explicit_choice_or_real_discovery() {
+    for kind in ProviderKind::ALL {
+        let mut a = scene(0);
+        let mut cx = Window::default();
+        let id = new_chat(&mut a, &mut cx, kind);
+        assert!(a.chats[&id].meta.settings.awaiting_catalog);
+        assert!(a.model_names(&a.chats[&id]).0.contains(kind.suggested_model()));
+        a.event(Event::Text("held".into()), &mut cx);
+        key(&mut a, &mut cx, Key::Enter, Mods::NONE);
+        assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Submit(_))));
+        assert_eq!(a.chats[&id].editor.draft.text, "held");
+        let setup = |target, setup| Update::Setup { provider: kind, target, setup };
+        a.update(setup(Target::wsl("guid", "Ubuntu", "dev"), discovery(kind)));
+        a.update(setup(Target::Local, model_setup("Other")));
+        frame(&mut a, 1280.);
+        assert!(a.chats[&id].meta.settings.awaiting_catalog);
+        a.choose(id, Choice::Model(kind, Some("id2".into())));
+        a.choose(id, Choice::Effort(Some("low".into())));
+        a.update(setup(Target::Local, discovery(kind)));
+        frame(&mut a, 1280.);
+        assert_eq!(a.chats[&id].meta.settings.model.as_deref(), Some("id2"));
+        assert_eq!(a.chats[&id].meta.settings.effort.as_deref(), Some("low"));
+        key(&mut a, &mut cx, Key::Escape, Mods::NONE);
+        let new = new_chat(&mut a, &mut cx, kind);
+        let settings = a.chats[&new].meta.settings.clone();
+        assert_eq!(settings.model, Some(format!("verified-{}", kind.label())));
+        assert_eq!(settings.effort.as_deref(), Some("high"));
+        a.event(Event::Text("once".into()), &mut cx);
+        key(&mut a, &mut cx, Key::Enter, Mods::NONE);
+        assert!(a.take_effects().iter().any(|e| matches!(e, Effect::Submit(s) if s.session == new && s.settings == settings)));
+    }
+}
+
+#[test]
+fn discovery_rejects_lookalikes_ambiguous_names_and_unsupported_effort() {
+    for kind in ProviderKind::ALL {
+        let ProviderSetup::Ready { mut models, .. } = discovery(kind) else { panic!() };
+        models[2].label = format!("{} Mini", kind.suggested_model());
+        assert_eq!(kind.suggestion(&models), Some(&models[1]));
+        models[1].efforts = vec!["low".into()];
+        models[1].default_effort = None;
+        assert!(!Settings::default().for_new_chat(kind, &models).available(&models));
+        models[2].label = kind.suggested_model().into();
+        assert!(kind.suggestion(&models).is_none());
+    }
+}
+
+#[test]
+fn stable_model_tabs_scroll_and_async_status() {
+    let mut a = scene(0);
+    let id = a.current().unwrap();
+    let mut cx = Window::default();
+    a.setup.insert((ProviderKind::Claude, Target::Local), model_setup("Opus"));
+    frame(&mut a, 1280.);
+    a.show(Panel::Select(id, Selector::Model), Rect::default());
+    let bounds = |a: &App| {
+        let menu = a.surface.tree.nodes.iter().find(|n| n.role == Role::Menu).unwrap();
+        let tab = |name| a.surface.tree.nodes.iter().find(|n| n.role == Role::MenuItem && n.name == name).unwrap().bounds;
+        (menu.bounds, tab("Claude"), tab("Codex"))
+    };
+    frame(&mut a, 1280.);
+    let original = bounds(&a);
+    a.popup.as_mut().unwrap().scroll = 66.;
+    a.update(Update::Setup { provider: ProviderKind::Claude, target: Target::Local, setup: ProviderSetup::Checking });
+    frame(&mut a, 1280.);
+    assert_eq!(bounds(&a), original);
+    a.update(Update::Setup { provider: ProviderKind::Claude, target: Target::Local, setup: model_setup("Opus") });
+    frame(&mut a, 1280.);
+    assert_eq!(a.popup.as_ref().unwrap().scroll, 66.);
+    for i in 0..20 {
+        let setup = match i % 3 {
+            0 => ProviderSetup::Checking,
+            1 => ProviderSetup::Failed { reason: "fixture".into() },
+            _ => ProviderSetup::Missing { searched: "test".into() },
+        };
+        a.setup.insert((ProviderKind::Codex, Target::Local), setup);
+        key(&mut a, &mut cx, if i % 2 == 0 { Key::Right } else { Key::Left }, Mods::NONE);
+        frame(&mut a, 1280.);
+        assert_eq!(bounds(&a), original);
+        assert_eq!(a.popup.as_ref().unwrap().scroll, if i % 2 == 0 { 0. } else { 66. });
+    }
+}
+
+#[test]
+fn disabling_preferred_preserves_running_work_and_reenabling_restores_preference() {
+    let mut a = scene(1);
+    let mut cx = Window::default();
+    let id = a.current().unwrap();
+    let (conn, turn) = a.chats[&id].live().unwrap();
+    a.setting(Setting::Provider(ProviderKind::Claude));
+    assert_eq!(a.settings.preferred_provider(), Some(ProviderKind::Codex));
+    a.run(Action::Stop(id, conn, turn), Rect::default(), &mut cx);
+    assert!(a.take_effects().iter().any(|effect| matches!(effect, Effect::Agent(CommandEnvelope { command: AgentCommand::Interrupt { .. }, .. }))));
+    a.setting(Setting::Provider(ProviderKind::Codex));
+    let before = a.current();
+    key(&mut a, &mut cx, Key::Char('t'), Mods::CTRL);
+    assert_eq!(a.current(), before);
+    assert_eq!(a.popup.as_ref().unwrap().kind, Panel::Settings);
+    assert!(!a.popup.as_ref().unwrap().entries.iter().any(|item| matches!(item.action, Action::OpenImport(_))));
+    a.setting(Setting::Provider(ProviderKind::Claude));
+    assert_eq!(a.settings.preferred_provider(), Some(ProviderKind::Claude));
+    assert!(a.take_effects().iter().any(|e| matches!(e, Effect::RefreshSetup { target: Target::Local })));
+}
+
+#[test]
+fn default_access_is_explicit_scoped_and_reversible() {
+    let mut a = scene(1);
+    let mut cx = Window::default();
+    let prior = a.current().unwrap();
+    a.run(Action::ConfirmDefaultAccess, Rect::default(), &mut cx);
+    assert_eq!(a.settings.default_access, DefaultAccess::Ask);
+    a.show(Panel::Settings, Rect::default());
+    a.category(Page::Permissions);
+    let Action::Setting(Setting::Menu(field @ Select::Provider(_))) = a.popup.as_ref().unwrap().entries[0].action else { panic!() };
+    a.setting(Setting::Menu(field));
+    a.setting(Setting::Pick(field, 3));
+    frame(&mut a, 520.);
+    let pop = a.popup.as_ref().unwrap();
+    assert_eq!(pop.kind, Panel::FullDefault);
+    assert_eq!(pop.entries[pop.selected].action, Action::Dismiss);
+    let confirm = button(&a, &Action::ConfirmDefaultAccess);
+    a.event(Event::MouseMove { x: confirm.x + 8., y: confirm.y + 8., mods: Mods::NONE }, &mut cx);
+    key(&mut a, &mut cx, Key::Enter, Mods::NONE);
+    assert_eq!(a.settings.default_access, DefaultAccess::Ask);
+    a.show(Panel::Settings, Rect::default());
+    a.category(Page::Permissions);
+    a.setting(Setting::Menu(field));
+    a.setting(Setting::Pick(field, 3));
+    a.run(Action::ConfirmDefaultAccess, Rect::default(), &mut cx);
+    assert_eq!(a.settings.default_access, DefaultAccess::Full);
+    assert_eq!(a.chats[&prior].meta.settings.permissions, PermissionMode::Ask);
+    key(&mut a, &mut cx, Key::Escape, Mods::NONE);
+    a.run(Action::NewIn(ProjectId(1), WorkspaceId(11)), Rect::default(), &mut cx);
+    let wsl = a.current().unwrap();
+    assert_eq!(a.chats[&wsl].meta.settings.permissions, PermissionMode::Full);
+    assert!(!a.chats[&wsl].meta.root.target.is_local());
+    a.show(Panel::Settings, Rect::default());
+    a.category(Page::Permissions);
+    a.setting(Setting::Menu(field));
+    a.setting(Setting::Pick(field, 0));
+    key(&mut a, &mut cx, Key::Escape, Mods::NONE);
+    a.run(Action::Split(Side::Right), Rect::default(), &mut cx);
+    assert_eq!(a.chats[&a.current().unwrap()].meta.settings.permissions, PermissionMode::Ask);
+}
+
+#[test]
+fn switching_disabled_provider_does_not_elevate_an_existing_chat() {
+    let mut a = scene(0);
+    let mut cx = Window::default();
+    let id = new_chat(&mut a, &mut cx, ProviderKind::Codex);
+    a.choose(id, Choice::Permission(PermissionMode::ReadOnly));
+    a.settings.default_access = DefaultAccess::Full;
+    a.setting(Setting::Provider(ProviderKind::Codex));
+    assert_eq!(a.chats[&id].meta.provider, ProviderKind::Claude);
+    assert_eq!(a.chats[&id].meta.settings.permissions, PermissionMode::Plan);
+    a.update(Update::Setup { provider: ProviderKind::Codex, target: Target::Local, setup: discovery(ProviderKind::Codex) });
+    assert!(a.chats[&id].meta.settings.awaiting_catalog);
+}

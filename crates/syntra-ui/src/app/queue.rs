@@ -53,11 +53,11 @@ impl Chat {
         if !stored && self.outbox.taking.as_ref().is_some_and(|(item, _)| item.message == message) {
             self.outbox.taking = None;
         } else if self.outbox.adding.as_ref().is_some_and(|item| item.message == message) {
-            if let Some(item) = self.outbox.adding.take().filter(|_| stored) {
+            if let Some(item) = self.outbox.adding.take().filter(|item| stored && item.draft.revision != 0) {
                 self.editor.recorded(item.draft.revision, &item.draft.text, &item.draft.attachments);
             }
         } else if self.pending.as_ref().is_some_and(|p| p.message == message) {
-            if let Some(p) = self.pending.take().filter(|_| stored) {
+            if let Some(p) = self.pending.take().filter(|p| stored && p.draft_revision != 0) {
                 self.queued = Some((message, p.draft_revision));
                 self.editor.recorded(p.draft_revision, &p.text, &p.attachments);
             }
@@ -102,6 +102,9 @@ impl App {
             }
             c.outbox.taking = Some((item.clone(), revision));
         }
+        if action == QueueAction::Continue && !self.settings.enabled(c.meta.provider) {
+            return;
+        }
         if action == QueueAction::Continue && !c.opened {
             let open = c.meta.external_id.clone().map_or_else(|| Open::New { wanted: NativeId::unique() }, Open::Resume);
             self.effects.push(Effect::OpenSession { meta: c.meta.clone(), open });
@@ -130,7 +133,7 @@ fn heading(pause: Option<QueuePause>) -> L {
     }
 }
 
-pub(super) fn draw<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Surface, c: &mut Chat, r: Rect) -> f32 {
+pub(super) fn draw<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Surface, c: &mut Chat, enabled: bool, r: Rect) -> f32 {
     let q = &mut c.outbox;
     let count = q.state.items.len();
     if count == 0 {
@@ -147,7 +150,7 @@ pub(super) fn draw<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Surface, c:
     let y = r.bottom() - h - 4. * k;
     q.area = Rect::new(r.x, y, r.w, h);
     let mut end = r.right();
-    if q.state.pause.is_some() && !c.meta.archived && c.status.turn.is_none() && c.status.approvals.is_empty() && !q.state.busy {
+    if enabled && q.state.pause.is_some() && !c.meta.archived && c.status.turn.is_none() && c.status.approvals.is_empty() && !q.state.busy {
         let name = l.t(L::QueueContinue);
         let width = (ui.measure(name, Style::Control) + 14. * k).min(r.w * 0.43);
         end -= width;

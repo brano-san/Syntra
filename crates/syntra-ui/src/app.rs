@@ -28,6 +28,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod queue;
+mod resend;
+mod recovery;
+mod import;
 mod state;
 mod attention;
 mod actions;
@@ -40,11 +43,13 @@ mod workers;
 mod preferences;
 use preferences::Setting;
 mod menus;
+mod confirmation;
 mod quota;
 mod models;
 mod motion;
 mod rows;
 mod resources;
+mod gallery;
 #[cfg(test)]
 mod tests;
 
@@ -106,6 +111,9 @@ enum Panel {
     Palette,
     Shortcuts,
     Setup(SessionId),
+    Recover(SessionId),
+    Context(SessionId),
+    Import,
     Find(SessionId),
     Settings,
     Changes(TargetPath),
@@ -118,10 +126,12 @@ enum Panel {
     DeleteProject(ProjectId),
     Select(SessionId, Selector),
     FullAccess(SessionId),
+    FullDefault,
     Workers(SessionId, Option<WorkerKind>),
     Quota,
     Edit(Field),
     Transcript(SessionId, Scope, Option<BlockId>),
+    Resend(SessionId, BlockId, bool),
     Confirm(SessionId, ConnectionId, WorkerKind, Vec<WorkerRun>),
     Link(Target, ResolvedLink),
     Attachments(SessionId),
@@ -166,11 +176,17 @@ enum Action {
     Pick(SessionId, Choice),
     Provider(SessionId, ProviderKind),
     Setting(Setting),
+    ManageProviders,
+    ConfirmDefaultAccess,
     Connect(Target),
     Check(Target),
     CopyCommand(String),
     Refresh(ProviderKind, Target),
     Reconnect(SessionId),
+    OpenImport(Option<ProjectId>),
+    Import(import::Choice),
+    Recover(SessionId, bool),
+    Include(SessionId, BlockId),
     Reload(SessionId),
     Queue(SessionId, NativeId, QueueAction),
     ScrollQueue(SessionId, bool),
@@ -185,6 +201,7 @@ enum Action {
     StopGroup(SessionId, ConnectionId, WorkerKind, Vec<WorkerRun>),
     Doc(SessionId),
     Transcript(SessionId, Scope, TextCommand),
+    Resend(SessionId, BlockId, bool),
     DocumentItem(SessionId, u64),
     Latest(SessionId),
     Answer(SessionId, ApprovalId, String),
@@ -253,10 +270,11 @@ struct Popup {
     reveal: bool,
     follow_check: bool,
     workers_changed: bool,
+    provider_scroll: HashMap<ProviderKind, f32>,
 }
 impl Popup {
     fn editable(&self) -> bool {
-        matches!(self.kind, Panel::Settings | Panel::Palette | Panel::Find(_) | Panel::Rename(_) | Panel::RenameProject(_))
+        matches!(self.kind, Panel::Import | Panel::Context(_) | Panel::Settings | Panel::Palette | Panel::Find(_) | Panel::Rename(_) | Panel::RenameProject(_))
     }
 }
 enum Request {
@@ -270,6 +288,8 @@ struct Drag {
     origin: Action,
     moving: bool,
     dest: Option<Destination>,
+    unavailable: bool,
+    last_frame: Option<Instant>,
 }
 enum Capture {
     Drag(Drag),
@@ -324,6 +344,8 @@ impl Stream {
 struct Chat {
     meta: SessionMeta,
     persisted: bool,
+    inherited_access: bool,
+    inherited_model: bool,
     started: bool,
     opened: bool,
     revision: u64,
@@ -395,20 +417,27 @@ pub struct App {
     sidebar_rows: Vec<(ProjectId, Option<SessionId>)>,
     sidebar_dirty: bool,
     navigation: navigation::Navigation,
+    importing: import::State,
     preferences: preferences::State,
     attention: attention::Window,
     hosts: HashMap<Target, HostStatus>,
     targets: Vec<Target>,
     setup: HashMap<(ProviderKind, Target), ProviderSetup>,
     quota: QuotaCache,
+    checks: HashMap<QuotaScope, quota::Check>,
     utc_offset_ms: i64,
     icons: HashMap<ProjectId, u64>,
     layout_budget: doc::LayoutBudget,
     refresh_docs: bool,
     doc_nodes: HashMap<u64, SessionId>,
+    gallery: gallery::Gallery,
     image_info: Vec<doc::ImageInfo>,
     images: Vec<(u64, DecodedImage)>,
-    links: HashMap<u64, Target>,
+    links: HashMap<u64, (Target, Rect)>,
+    link_source: Option<(SessionId, Scope, u64)>,
+    copy_anchor: Option<Rect>,
+    copied: Option<(Rect, Instant)>,
+    resend: resend::State,
     thumbnails: HashMap<TargetPath, u64>,
     preview_text: Option<(u64, Arc<str>, bool)>,
     copy: Option<u64>,
@@ -472,20 +501,27 @@ impl App {
             sidebar_rows: vec![],
             sidebar_dirty: true,
             navigation: navigation::Navigation::default(),
+            importing: import::State::default(),
             preferences: preferences::State::default(),
             attention: attention::Window::default(),
             hosts: HashMap::new(),
             targets: vec![Target::Local],
             setup: HashMap::new(),
             quota: QuotaCache::default(),
+            checks: HashMap::new(),
             utc_offset_ms: 0,
             icons: HashMap::new(),
             layout_budget: doc::LayoutBudget::default(),
             refresh_docs: true,
             doc_nodes: HashMap::new(),
+            gallery: gallery::Gallery::default(),
             image_info: vec![],
             images: vec![],
             links: HashMap::new(),
+            link_source: None,
+            copy_anchor: None,
+            copied: None,
+            resend: resend::State::default(),
             thumbnails: HashMap::new(),
             preview_text: None,
             copy: None,
@@ -583,7 +619,13 @@ impl App {
             cx.quit()
         }
         if let Some(text) = self.clipboard.take() {
-            if !cx.set_clipboard_text(&text) {
+            let anchor = self.copy_anchor.take();
+            if cx.set_clipboard_text(&text) {
+                self.copied = anchor.map(|rect| (rect, Instant::now()));
+                cx.announce(self.lang().t(L::Copied), false);
+                cx.request_frame()
+            } else {
+                self.copied = None;
                 self.error(self.lang().t(L::Clipboard))
             }
         }

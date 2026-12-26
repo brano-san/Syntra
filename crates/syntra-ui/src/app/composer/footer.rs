@@ -130,13 +130,14 @@ fn width(controls: &[Control]) -> f32 {
 }
 
 impl Footer {
-    pub(super) fn new<B: TextBackend>(ui: &mut Ui<'_, B>, c: &Chat, project: &str, models: &[ModelInfo], branch: Option<&str>, r: Rect) -> Self {
+    pub(super) fn new<B: TextBackend>(ui: &mut Ui<'_, B>, app: &App, c: &Chat, project: &str, branch: Option<&str>, r: Rect) -> Self {
+        let models = models::catalogue(&app.setup, &c.meta);
         let l = Lang(ui.russian);
         let k = ui.scale;
         let id = c.meta.id;
         let applied = c.applied();
         let next = c.next_settings(models);
-        let (model, effort) = models::names(l, models, &next);
+        let (model, effort) = app.model_names(c);
         let running = c.status.turn.as_ref().map(|_| models::names(l, models, applied));
         let pending = |current: fn(&(String, String)) -> &String, next: &String| running.as_ref().map(current).filter(|s| *s != next).map(String::as_str);
         let target = l.target(&c.meta.root.target);
@@ -161,8 +162,13 @@ impl Footer {
         let mut right = vec![
             select(Selector::Model, Icon::Model(c.meta.provider), L::Model, if model == l.t(L::DefaultModel) { c.meta.provider.label().into() } else { model.clone() }, &model, pending(|n| &n.0, &model)),
             select(Selector::Effort, Icon::Effort, L::Effort, effort.clone(), &effort, pending(|n| &n.1, &effort)),
-            select(Selector::Permission, Icon::Shield(next.permissions == PermissionMode::Full), L::Permissions, permission.into(), permission, (running.is_some() && applied.permissions != next.permissions).then_some(l.permission(applied.permissions))),
+            select(Selector::Permission, Icon::Shield(next.permissions == PermissionMode::Full), L::Permissions, permission.into(), permission, (applied.permissions != next.permissions).then_some(l.permission(applied.permissions))),
         ];
+        if !app.settings.enabled(c.meta.provider) {
+            let enable = ui.say("Enable a provider", "Включить провайдера");
+            let name = if c.started { format!("{} · {enable}", c.meta.provider.label()) } else { enable.to_owned() };
+            right = vec![Control { icon: None, label: name.clone(), name, action: Action::ManageProviders, help: Some(enable.into()), width: 0. }];
+        }
         for control in left.iter_mut().chain(&mut right) {
             control.measure(ui, (r.w * 0.55).min(210. * k))
         }
@@ -179,7 +185,7 @@ impl Footer {
                 }
             }
         }
-        if split && width(&right) > r.w {
+        if split && right.len() == 3 && width(&right) > r.w {
             if effort == l.t(L::ExtraHigh) {
                 right[1].label = l.t(L::ExtraHighShort).into()
             }
@@ -196,6 +202,9 @@ impl Footer {
                 if width(&right) <= r.w {
                     break;
                 }
+                if matches!(right[i].icon, Some(Icon::Shield(_))) {
+                    continue;
+                }
                 right[i].icon = None;
                 right[i].measure(ui, r.w * 0.48);
             }
@@ -207,7 +216,7 @@ impl Footer {
                 left.push(item)
             }
         }
-        let line = if r.h <= 210. * k { ui.line_height(Style::Control) + 3. * k } else { (ui.line_height(Style::Control) + 7. * k).max(27. * k) };
+        let line = if r.h <= 210. * k { ui.line_height(Style::Control) + 3. * k } else { (ui.line_height(Style::Control) + 8. * k).max(28. * k) };
         Self { left, right, split, line }
     }
 

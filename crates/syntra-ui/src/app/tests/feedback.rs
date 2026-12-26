@@ -1,0 +1,317 @@
+use super::*;
+use syntra_core::document::BlockMeta;
+use syntra_core::transcript::Block;
+
+const PROMPT: &str = "  **Проверь** `пример`  \n";
+const CODE: &str = "    println!(\"**Привет** &amp; $x$\");  \n\tlet n = 1;\n";
+
+fn attachment() -> Attachment {
+    Attachment { source: TargetPath { target: Target::Local, path: "D:/Projects/Syntra/file.txt".into() }, media_type: "text/plain".into(), image: false }
+}
+
+fn markdown() -> String {
+    format!("**Ответ** [link](https://example.org)\n\n```rust\n{CODE}```\n")
+}
+
+fn conversation(delivery: Delivery, attachments: Vec<Attachment>, busy: bool) -> (App, SessionId) {
+    let mut a = scene(1);
+    let id = a.current().unwrap();
+    let chat = a.chats.get_mut(&id).unwrap();
+    if !busy {
+        chat.status.turn = None;
+    }
+    let blocks = [
+        Arc::new(Block { id: BlockId(0), revision: 1, at_ms: 1_709_251_140_000, body: Body::User { key: "original".into(), text: PROMPT.into(), attachments, steering: false, delivery } }),
+        Arc::new(Block { id: BlockId(1), revision: 1, at_ms: 1_709_251_200_000, body: Body::Assistant { key: "reply".into(), text: markdown(), complete: true } }),
+    ];
+    let mut doc = Document::new(blocks.iter().map(|b| BlockMeta::of(b)).collect());
+    doc.supply(blocks);
+    chat.current_mut().unwrap().document = doc;
+    chat.meta.settings.permissions = PermissionMode::Plan;
+    chat.editor.insert(&format!("{PROMPT}draft"), true);
+    chat.editor.draft.attachments.push(attachment());
+    (a, id)
+}
+
+fn control(a: &App, name: &str) -> Node {
+    a.surface.tree.nodes.iter().find(|n| n.name == name && n.focusable && a.doc_nodes.contains_key(&n.id)).unwrap().clone()
+}
+
+#[test]
+fn message_and_code_copy_keep_the_original_bytes_and_report_only_successful_writes() {
+    for (language, message, code, copied) in [(Language::Russian, "Копировать сообщение", "Копировать", "Скопировано"), (Language::English, "Copy message", "Copy", "Copied")] {
+        let (mut a, _) = conversation(Delivery::Accepted, vec![], false);
+        a.settings.language = language;
+        let mut cx = Window::default();
+        let mut gfx = frame(&mut a, 1280.);
+        let messages: Vec<_> = a.surface.tree.nodes.iter().filter(|n| n.name == message && n.focusable).cloned().collect();
+        assert_eq!(messages.len(), 2);
+        let source = control(&a, code);
+        let markdown = markdown();
+        for (button, expected) in [(&messages[0], PROMPT), (&messages[1], markdown.as_str()), (&source, CODE)] {
+            a.event(Event::A11yInvoke(button.id), &mut cx);
+            assert_eq!(cx.copied, expected);
+            assert_eq!(cx.announcement, copied);
+            assert_eq!(a.copied.unwrap().0, button.bounds);
+        }
+        let (_, start) = a.copied.unwrap();
+        for elapsed in [1199, 1200] {
+            a.frame(&mut gfx, FrameInfo { now: start + Duration::from_millis(elapsed), ..info(1280., 720.) });
+            assert_eq!(a.copied.is_some(), elapsed < 1200);
+        }
+        a.event(Event::A11yInvoke(source.id), &mut cx);
+        assert!(a.copied.is_some());
+        cx.clipboard_failed = true;
+        cx.announcement.clear();
+        a.event(Event::A11yInvoke(messages[0].id), &mut cx);
+        assert!(a.copied.is_none());
+        assert_eq!(cx.copied, CODE);
+        assert!(cx.announcement.is_empty());
+        assert_eq!(a.toast.as_ref().unwrap().0, a.lang().t(L::Clipboard));
+    }
+}
+
+#[test]
+fn keyboard_message_actions_keep_their_geometry_and_local_feedback() {
+    let (mut a, id) = conversation(Delivery::Accepted, vec![], false);
+    let mut cx = Window::default();
+    frame(&mut a, 1280.);
+    let copy = control(&a, "Копировать сообщение").bounds;
+    let resend = control(&a, "Отправить снова").bounds;
+    a.focused = Some(Action::Doc(id));
+    a.focus = Region::Document;
+    key(&mut a, &mut cx, Key::Down, Mods::NONE);
+    key(&mut a, &mut cx, Key::Enter, Mods::NONE);
+    assert_eq!(cx.copied, PROMPT);
+    assert_eq!(a.copied.unwrap().0, copy);
+    key(&mut a, &mut cx, Key::Down, Mods::NONE);
+    frame(&mut a, 1280.);
+    assert_eq!(control(&a, "Копировать сообщение").bounds, copy);
+    assert_eq!(control(&a, "Отправить снова").bounds, resend);
+    a.take_effects();
+    key(&mut a, &mut cx, Key::Enter, Mods::NONE);
+    assert!(matches!(a.take_effects().as_slice(), [Effect::Submit(_)]));
+}
+
+#[test]
+fn failed_link_copy_clears_previous_path_feedback() {
+    let (mut a, _) = conversation(Delivery::Accepted, vec![], false);
+    let mut cx = Window::default();
+    frame(&mut a, 1280.);
+    let path = "D:/Projects/Syntra/file.txt";
+    for (link, failed) in [(ResolvedLink::Missing { path: path.into() }, false), (ResolvedLink::Url("https://example.org".into()), true)] {
+        a.show(Panel::Link(Target::Local, link), Rect::new(530., 300., 1., 1.));
+        frame(&mut a, 1280.);
+        let area = button(&a, &Action::CopyLocation);
+        cx.clipboard_failed = failed;
+        cx.announcement.clear();
+        a.run(Action::CopyLocation, area, &mut cx);
+        assert_eq!(cx.copied, path);
+        assert_eq!(a.copied.map(|(rect, _)| rect), (!failed).then_some(area));
+        assert_eq!(cx.announcement.is_empty(), failed);
+    }
+}
+
+#[test]
+fn times_show_local_day_and_zone_only_for_dated_prompts_and_finished_answers() {
+    for (language, behind, expected) in
+        [(Language::English, true, [("20:29", "2024-02-29 · 20:29 UTC-03:30"), ("20:30", "2024-02-29 · 20:30 UTC-03:30")]), (Language::Russian, false, [("03:29", "01.03.2024 · 03:29 UTC+03:30"), ("03:30", "01.03.2024 · 03:30 UTC+03:30")])]
+    {
+        let (mut a, id) = conversation(Delivery::Accepted, vec![], false);
+        a.settings.language = language;
+        a.set_utc_offset(Duration::from_secs(3 * 3600 + 30 * 60), behind);
+        let doc = &mut a.chats.get_mut(&id).unwrap().current_mut().unwrap().document;
+        for (index, time, complete) in [(2, 0, true), (3, 1_709_251_300_000, false)] {
+            let block = Arc::new(Block { id: BlockId(index), revision: 1, at_ms: time, body: Body::Assistant { key: index.to_string().into(), text: "more".into(), complete } });
+            doc.apply(Patch::Put { meta: BlockMeta::of(&block), block });
+        }
+        frame(&mut a, 1280.);
+        let timestamps: Vec<_> = a
+            .surface
+            .tree
+            .nodes
+            .iter()
+            .filter_map(|n| {
+                let help = n.help.as_deref().filter(|h| h.contains(" UTC"))?;
+                Some((n.name.as_str(), help))
+            })
+            .collect();
+        assert_eq!(timestamps, expected);
+    }
+}
+
+fn assert_draft(a: &App, id: SessionId, draft: &Draft) {
+    let chat = &a.chats[&id];
+    assert_eq!(&chat.editor.draft, draft);
+    assert!(matches!(chat.save_draft(), Effect::SaveDraft { draft: saved, .. } if &saved == draft));
+    let block = chat.current().unwrap().document.block(BlockId(0)).unwrap();
+    assert!(matches!(&block.body, Body::User { key, text, .. } if key.as_str() == "original" && text.as_ref() == PROMPT));
+}
+
+#[test]
+fn send_again_and_retry_make_one_fresh_submission_without_touching_the_draft() {
+    for (delivery, name) in [(Delivery::Accepted, "Отправить снова"), (Delivery::Rejected, "Повторить")] {
+        let (mut a, id) = conversation(delivery, vec![], false);
+        let draft = a.chats[&id].editor.draft.clone();
+        let mut cx = Window::default();
+        frame(&mut a, 1280.);
+        let button = control(&a, name);
+        a.take_effects();
+        for _ in 0..2 {
+            a.event(Event::A11yInvoke(button.id), &mut cx);
+        }
+        let effects = a.take_effects();
+        let [Effect::Submit(sub)] = effects.as_slice() else { panic!() };
+        assert_eq!(sub.session, id);
+        assert_ne!(sub.message.as_str(), "original");
+        assert_eq!(sub.text.as_ref(), PROMPT);
+        assert!(sub.attachments.is_empty() && sub.steer.is_none());
+        assert_eq!(sub.settings, a.chats[&id].meta.settings);
+        assert_eq!(sub.draft_revision, 0);
+        assert_draft(&a, id, &draft);
+        a.update(Update::SubmissionResult { session: id, message: sub.message.clone(), stored: true });
+        a.drain();
+        assert!(a.chats[&id].pending.is_none());
+        assert_draft(&a, id, &draft);
+    }
+}
+
+#[test]
+fn rejected_resend_does_not_restore_history_into_an_empty_editor() {
+    let (mut a, id) = conversation(Delivery::Accepted, vec![], false);
+    a.chats.get_mut(&id).unwrap().editor = Editor::default();
+    a.repeat_prompt(id, BlockId(0), None);
+    let effects = a.take_effects();
+    let [Effect::Submit(sub)] = effects.as_slice() else { panic!() };
+    a.update(Update::SubmissionResult { session: id, message: sub.message.clone(), stored: true });
+    let block = Arc::new(Block { id: BlockId(2), revision: 1, at_ms: 1_709_251_300_000, body: Body::User { key: sub.message.clone(), text: sub.text.clone(), attachments: vec![], steering: false, delivery: Delivery::Rejected } });
+    let patch = Patch::Put { meta: BlockMeta::of(&block), block };
+    let from = a.chats[&id].revision;
+    a.update(Update::Session(Batch { session: id, from, through: from + 1, changes: Arc::new(vec![Change::Block { stream: Scope::Foreground, patch }]) }));
+    a.drain();
+    assert!(matches!(&a.chats[&id].current().unwrap().document.block(BlockId(2)).unwrap().body, Body::User { delivery: Delivery::Rejected, .. }));
+    assert_draft(&a, id, &Draft::default());
+}
+
+#[test]
+fn busy_resend_requires_confirmation_and_never_queues_the_editor_contents() {
+    let (mut a, id) = conversation(Delivery::Accepted, vec![], true);
+    let draft = a.chats[&id].editor.draft.clone();
+    let mut cx = Window::default();
+    a.repeat_prompt(id, BlockId(0), None);
+    assert!(a.take_effects().is_empty());
+    assert_eq!(a.popup.as_ref().unwrap().kind, Panel::Resend(id, BlockId(0), true));
+    let confirm = Action::Resend(id, BlockId(0), true);
+    a.run(Action::Dismiss, Rect::default(), &mut cx);
+    a.run(confirm.clone(), Rect::default(), &mut cx);
+    assert!(a.take_effects().is_empty());
+    a.repeat_prompt(id, BlockId(0), None);
+    for _ in 0..2 {
+        a.run(confirm.clone(), Rect::default(), &mut cx);
+    }
+    let effects = a.take_effects();
+    let [Effect::Enqueue { session, item, during }] = effects.as_slice() else { panic!() };
+    assert_eq!(*session, id);
+    assert_eq!(*during, a.chats[&id].live());
+    assert!(during.is_some());
+    assert_eq!(item.draft.text, PROMPT);
+    assert!(item.draft.attachments.is_empty());
+    assert_eq!(item.draft.revision, 0);
+    assert_draft(&a, id, &draft);
+    a.update(Update::SubmissionResult { session: id, message: item.message.clone(), stored: true });
+    a.drain();
+    assert!(a.chats[&id].outbox.adding.is_none());
+    assert_draft(&a, id, &draft);
+}
+
+fn check_request(a: &mut App, id: SessionId, busy: bool) -> u64 {
+    a.repeat_prompt(id, BlockId(0), None);
+    if busy {
+        a.run(Action::Resend(id, BlockId(0), true), Rect::default(), &mut Window::default());
+    }
+    a.repeat_prompt(id, BlockId(0), None);
+    let effects = a.take_effects();
+    let [Effect::CheckAttachments { request, target, files }] = effects.as_slice() else { panic!() };
+    assert_eq!(target, &Target::Local);
+    assert_eq!(files, &[attachment().source]);
+    *request
+}
+
+#[test]
+fn attachment_checks_are_bound_to_one_request_and_never_resubmit_after_a_failure() {
+    for available in [true, false] {
+        let (mut a, id) = conversation(Delivery::Accepted, vec![attachment()], false);
+        let request = check_request(&mut a, id, false);
+        a.chats.get_mut(&id).unwrap().editor.insert("extra", true);
+        let draft = a.chats[&id].editor.draft.clone();
+        a.update(Update::AttachmentsChecked { request: request + 1, available: true });
+        a.drain();
+        assert!(a.take_effects().is_empty());
+        a.update(Update::AttachmentsChecked { request, available });
+        a.update(Update::AttachmentsChecked { request, available: true });
+        a.drain();
+        let effects = a.take_effects();
+        if available {
+            let [Effect::Submit(sub)] = effects.as_slice() else { panic!() };
+            assert_eq!(sub.attachments, [attachment()]);
+            assert_eq!(sub.text.as_ref(), PROMPT);
+        } else {
+            assert!(effects.is_empty());
+            assert!(a.toast.as_ref().unwrap().0.contains("Вложение недоступно"));
+        }
+        assert_draft(&a, id, &draft);
+    }
+}
+
+#[test]
+fn resend_revalidates_the_session_after_attachment_checks() {
+    for (busy, change) in [(false, "connection"), (false, "host"), (true, "turn"), (true, "model"), (true, "setup"), (true, "permissions")] {
+        let (mut a, id) = conversation(Delivery::Accepted, vec![attachment()], busy);
+        let draft = a.chats[&id].editor.draft.clone();
+        let request = check_request(&mut a, id, busy);
+        let chat = a.chats.get_mut(&id).unwrap();
+        let scope = (chat.meta.provider, Target::Local);
+        match change {
+            "connection" => chat.status.connection = Some(ConnectionId::fresh()),
+            "host" => chat.meta.root.target = Target::wsl("guid", "Ubuntu", "dev"),
+            "turn" => chat.status.turn.as_mut().unwrap().id = "different".into(),
+            "model" => {
+                a.setup.insert(scope, model_setup("Other"));
+            }
+            "setup" => {
+                a.setup.insert(scope, ProviderSetup::Missing { searched: "fixture".into() });
+            }
+            "permissions" => chat.meta.settings.permissions = PermissionMode::Full,
+            _ => unreachable!(),
+        }
+        a.update(Update::AttachmentsChecked { request, available: true });
+        a.drain();
+        assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Submit(_) | Effect::Enqueue { .. })), "{change}");
+        assert_draft(&a, id, &draft);
+    }
+}
+
+#[test]
+fn unavailable_targets_and_unsettled_prompts_cannot_be_resent() {
+    let (mut a, id) = conversation(Delivery::Accepted, vec![attachment()], false);
+    let chat = a.chats.get_mut(&id).unwrap();
+    chat.meta.provider = ProviderKind::Claude;
+    chat.meta.settings.permissions = PermissionMode::ReadOnly;
+    a.repeat_prompt(id, BlockId(0), None);
+    assert!(a.take_effects().is_empty());
+    assert_eq!(a.popup.as_ref().unwrap().kind, Panel::Select(id, Selector::Permission));
+    let mut file = attachment();
+    file.source.target = Target::wsl("guid", "Ubuntu", "dev");
+    for (delivery, attachments) in [(Delivery::Accepted, vec![file]), (Delivery::Queued, vec![]), (Delivery::Sent, vec![])] {
+        let (mut a, id) = conversation(delivery, attachments, false);
+        a.repeat_prompt(id, BlockId(0), None);
+        a.repeat_prompt(id, BlockId(1), None);
+        assert!(a.take_effects().is_empty());
+    }
+    let (mut a, id) = conversation(Delivery::Unconfirmed, vec![], false);
+    a.repeat_prompt(id, BlockId(0), None);
+    assert!(a.take_effects().is_empty());
+    assert_eq!(a.popup.as_ref().unwrap().kind, Panel::Resend(id, BlockId(0), false));
+    a.run(Action::Resend(id, BlockId(0), false), Rect::default(), &mut Window::default());
+    assert!(matches!(a.take_effects().as_slice(), [Effect::Submit(_)]));
+}

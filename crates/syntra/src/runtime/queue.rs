@@ -58,6 +58,7 @@ impl Engine {
     }
 
     pub(super) fn pause_queue(&mut self, id: SessionId, why: QueuePause) {
+        self.abort_resume(id);
         if matches!(why, QueuePause::Settings | QueuePause::Archive | QueuePause::Stop) {
             self.cancel_unwritten(id);
         }
@@ -76,13 +77,34 @@ impl Engine {
 
     pub(super) fn direct_submit(&mut self, sub: Submission) {
         let id = sub.session;
-        if self.sessions.get(&id).is_none_or(|s| s.meta.archived || (sub.steer.is_none() && (!s.state.status().approvals.is_empty() || self.queues.contains_key(&id)))) {
+        if self
+            .sessions
+            .get(&id)
+            .is_none_or(|s| !self.settings.enabled(s.meta.provider) || s.meta.settings.awaiting_catalog || sub.settings.awaiting_catalog || s.meta.archived || (sub.steer.is_none() && (!s.state.status().approvals.is_empty() || self.queues.contains_key(&id))))
+        {
             self.submit_result(id, sub.message, false);
             self.failure(Some(id), Error::Busy);
             return;
         }
-        if sub.draft_revision != 0 && self.sessions.get(&id).is_some_and(|s| s.state.status().link == Link::Ready) {
+        if self.sessions.get(&id).is_some_and(|s| s.resuming.is_some() || s.replacing || s.meta.history.issue.is_some()) {
+            self.submit_result(id, sub.message, false);
+            return;
+        }
+        let resume = self.sessions.get(&id).is_some_and(|s| s.meta.external_id.is_some() && s.state.status().link != Link::Ready && sub.steer.is_none());
+        if sub.draft_revision != 0 && (resume || self.sessions.get(&id).is_some_and(|s| s.state.status().link == Link::Ready)) {
             self.write(Write::Save(Effect::SaveDraft { session: id, draft: Draft { revision: sub.draft_revision, text: sub.text.to_string(), cursor: sub.text.len(), attachments: sub.attachments.clone(), ..Default::default() } }));
+        }
+        if resume {
+            if let Some(s) = self.sessions.get_mut(&id) {
+                s.resuming = Some(sub);
+                if s.connection().is_none() {
+                    self.reconnect(id);
+                }
+                if self.sessions.get(&id).is_none_or(|s| s.connection().is_none()) {
+                    self.abort_resume(id);
+                }
+            }
+            return;
         }
         let message = sub.message.clone();
         self.submit(sub);
@@ -107,17 +129,18 @@ impl Engine {
     pub(super) fn enqueue(&mut self, id: SessionId, item: Arc<QueueItem>, during: Option<(ConnectionId, NativeId)>) {
         let q = self.queues.get(&id);
         let d = &item.draft;
-        let error = if self.sessions.get(&id).is_none_or(|s| s.failed || s.meta.archived || s.messages.contains(&item.message) || d.attachments.iter().any(|a| a.source.target != s.meta.root.target))
-            || q.is_some_and(|q| q.busy() || q.items.iter().any(|i| i.message == item.message))
-        {
-            Some(syntra_core::phrase!("Cannot queue this message now", "Сейчас нельзя добавить сообщение в очередь"))
-        } else if q.is_some_and(|q| q.items.len() >= MAX_QUEUE_ITEMS) {
-            Some(syntra_core::phrase!("Queue full (32 messages)", "Очередь заполнена (32 сообщения)"))
-        } else if d.text.len() + q.into_iter().flat_map(|q| &q.items).map(|i| i.draft.text.len()).sum::<usize>() > MAX_QUEUE_TEXT {
-            Some(syntra_core::phrase!("Queue text exceeds 1 MiB", "В очереди больше 1 МиБ текста"))
-        } else {
-            None
-        };
+        let error =
+            if self.sessions.get(&id).is_none_or(|s| !self.settings.enabled(s.meta.provider) || s.meta.settings.awaiting_catalog || s.failed || s.meta.archived || s.messages.contains(&item.message) || d.attachments.iter().any(|a| a.source.target != s.meta.root.target))
+                || q.is_some_and(|q| q.busy() || q.items.iter().any(|i| i.message == item.message))
+            {
+                Some(syntra_core::phrase!("Cannot queue this message now", "Сейчас нельзя добавить сообщение в очередь"))
+            } else if q.is_some_and(|q| q.items.len() >= MAX_QUEUE_ITEMS) {
+                Some(syntra_core::phrase!("Queue full (32 messages)", "Очередь заполнена (32 сообщения)"))
+            } else if d.text.len() + q.into_iter().flat_map(|q| &q.items).map(|i| i.draft.text.len()).sum::<usize>() > MAX_QUEUE_TEXT {
+                Some(syntra_core::phrase!("Queue text exceeds 1 MiB", "В очереди больше 1 МиБ текста"))
+            } else {
+                None
+            };
         if let Some(reason) = error {
             self.submit_result(id, item.message.clone(), false);
             self.failure(Some(id), reason);
@@ -173,7 +196,17 @@ impl Engine {
             QueueAction::Continue => {
                 if index != 0
                     || !matches!(q.gate, Gate::Paused(_))
-                    || self.sessions.get(&id).is_none_or(|s| s.failed || s.meta.archived || !self.settings.enabled(s.meta.provider) || s.state.status().turn.is_some() || !s.state.status().approvals.is_empty() || s.pending.is_some() || s.waiting.is_some())
+                    || self.sessions.get(&id).is_none_or(|s| {
+                        s.failed
+                            || s.meta.archived
+                            || !self.settings.enabled(s.meta.provider)
+                            || s.state.status().turn.is_some()
+                            || !s.state.status().approvals.is_empty()
+                            || s.pending.is_some()
+                            || s.waiting.is_some()
+                            || s.resuming.is_some()
+                            || s.meta.history.issue.is_some()
+                    })
                 {
                     self.failure(Some(id), Error::Busy);
                     return;

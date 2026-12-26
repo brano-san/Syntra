@@ -35,9 +35,14 @@ impl App {
         }
     }
     fn preview_file(&mut self, source: TargetPath, line: Option<u32>) {
-        let key = token();
         self.preview_text = None;
-        self.effects.push(if image_path(&source.path) { decode(key, &source, 2048) } else { Effect::OpenResource { target: source.target.clone(), path: source.path.to_string(), line: None, action: OpenAction::Preview(key) } });
+        if image_path(&source.path) {
+            let picture = GalleryImage { location: ImageLocation { block: BlockId(0), index: 0 }, source: ImageSource::Path(source.path.to_string()), root: source, prefetched: None };
+            self.open_gallery(picture, None);
+            return;
+        }
+        let key = token();
+        self.effects.push(Effect::OpenResource { target: source.target.clone(), path: source.path.to_string(), line: None, action: OpenAction::Preview(key) });
         self.show(Panel::Preview(key, source, line), Rect::default());
     }
     pub(super) fn resource_entries(&self, target: &Target, link: &ResolvedLink) -> Vec<Item> {
@@ -65,7 +70,16 @@ impl App {
                 rows.push(Item::new(&name, Action::Disabled).help(path));
                 rows.push(row(L::CopyPath, Action::CopyLocation));
                 if !directory {
-                    rows.push(row(L::Preview, Action::Resource(OpenAction::Preview(0))))
+                    let label = if let Some(line) = line.filter(|_| !image_path(path)) {
+                        if l.0 {
+                            format!("Открыть на строке {line}")
+                        } else {
+                            format!("Open at line {line}")
+                        }
+                    } else {
+                        l.t(L::Preview).into()
+                    };
+                    rows.push(Item::new(label, Action::Resource(OpenAction::Preview(0))))
                 }
                 rows.push(row(L::Open, Action::Resource(OpenAction::Open)));
                 rows.push(row(L::Reveal, Action::Resource(OpenAction::Reveal)));
@@ -81,14 +95,17 @@ impl App {
         rows
     }
     pub(super) fn resource_action(&mut self, a: Action, cx: &mut dyn WindowCx) {
+        let anchor = self.surface.hits.iter().find(|h| self.surface.actions[h.action].1 == a).map(|h| h.area);
         let Some(Panel::Link(target, link)) = self.popup.take().map(|p| p.kind) else { return };
         match (a, link) {
             (Action::CopyLocation, ResolvedLink::Url(path) | ResolvedLink::File { path, .. } | ResolvedLink::Missing { path }) => {
                 self.copy = None;
                 self.clipboard = None;
                 if cx.set_clipboard_text(&path) {
+                    self.copied = anchor.map(|rect| (rect, Instant::now()));
                     cx.announce(self.lang().t(L::Copied), false)
                 } else {
+                    self.copied = None;
                     self.error(self.lang().t(L::Clipboard))
                 }
             }

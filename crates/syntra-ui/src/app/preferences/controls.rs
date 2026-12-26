@@ -95,7 +95,7 @@ impl App {
         } else {
             let start = field.bottom() + 17. * k;
             let step = ((r.bottom() - start - 12. * k) / Page::ALL.len() as f32).min(39. * k * large);
-            for (i, category) in Page::ALL.into_iter().enumerate() {
+            for (i, category) in Page::ALL.iter().copied().enumerate() {
                 let row = Rect::new(r.x + 12. * k, start + i as f32 * step, nav - 24. * k, step - 3. * k);
                 let label = category.label(l);
                 let current = category == page && !filter;
@@ -158,20 +158,29 @@ impl App {
 
     fn draw_choices<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, a: Rect, kind: Select, selected: usize) {
         let (k, p) = (ui.scale, ui.palette);
-        let options = kind.options(self.lang());
-        let index = kind.index(&self.settings, self.preferences.page);
+        let (options, index) = match kind {
+            Select::Provider(_) => (self.preferences.choices.iter().map(|(label, _)| label.as_str()).collect(), self.preferences.selected.unwrap_or(usize::MAX)),
+            _ => (kind.options(self.lang()), kind.index(&self.settings, self.preferences.page)),
+        };
         let sf = &mut self.surface;
         sf.hits.set_layer(4);
         sf.put(self.size, A::Setting(Setting::Close), Role::Pane, ui.say("Close list", "Закрыть список"));
-        let step = (34. * k * ui.text_scale.max(1.)).min((self.size.h - 26. * k) / options.len() as f32);
-        let h = step * options.len() as f32 + 8. * k;
+        let step = 34. * k * ui.text_scale.max(1.);
+        let count = (((self.size.h - 26. * k) / step).max(1.) as usize).min(options.len()).min(14);
+        let start = selected.saturating_sub(count / 2).min(options.len().saturating_sub(count));
+        let h = step * count as f32 + 8. * k;
         let y = if a.bottom() + h + 8. * k <= self.size.h { a.bottom() + 4. * k } else { (a.y - h - 4. * k).max(4. * k) };
         let b = Rect::new(a.x, y, a.w, h);
         ui.gfx.dl.shadow(b, p.shadow, 8. * k, 10. * k);
         ui.gfx.dl.round_rect(b, p.raised, 8. * k);
         ui.gfx.dl.outline(b, p.outline, 8. * k, k);
-        for (i, value) in options.iter().enumerate() {
-            let row = Rect::new(b.x + 4. * k, b.y + 4. * k + step * i as f32, b.w - 8. * k, step);
+        if count < options.len() {
+            let travel = h - 8. * k;
+            let unit = travel / options.len() as f32;
+            ui.gfx.dl.round_rect(Rect::new(b.right() - 6. * k, b.y + 4. * k + start as f32 * unit, 3. * k, (count as f32 * unit).max(4. * k)), p.outline, k);
+        }
+        for (i, value) in options.iter().enumerate().skip(start).take(count) {
+            let row = Rect::new(b.x + 4. * k, b.y + 4. * k + step * (i - start) as f32, b.w - 8. * k, step);
             if i == selected || ui.hovered(row) {
                 ui.gfx.dl.round_rect(row, p.selected, 5. * k)
             }

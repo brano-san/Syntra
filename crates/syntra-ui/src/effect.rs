@@ -16,17 +16,22 @@ use crate::model::{Draft, HostStatus, Leaf, Project, ProviderSetup, SessionEdit,
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
+    BrowseImport { request: u64, provider: ProviderKind, target: Target },
+    ImportOne { request: u64, entry: Arc<syntra_core::history::Preview>, project: ProjectId, workspace: syntra_core::records::Workspace },
+    CancelImport { request: u64 },
     WatchGit { roots: Vec<TargetPath>, include_untracked: bool },
     OpenSession { meta: SessionMeta, open: Open },
     Submit(Submission),
+    CheckAttachments { request: u64, target: Target, files: Vec<TargetPath> },
     Enqueue { session: SessionId, item: Arc<syntra_core::records::QueueItem>, during: Option<(ConnectionId, NativeId)> },
     Queue { session: SessionId, message: NativeId, action: QueueAction },
     Agent(CommandEnvelope),
     Reconnect { session: SessionId },
+    Recover { session: SessionId, restart: bool },
     ReleaseSession { session: SessionId },
     ConnectTarget { target: Target },
     RefreshSetup { target: Target },
-    RefreshQuota { provider: ProviderKind, target: Target },
+    RefreshQuota { provider: ProviderKind, target: Target, request: u64 },
     LoadIndex { session: SessionId, stream: Scope },
     LoadBlocks { session: SessionId, stream: Scope, blocks: Range<u32> },
     LoadLeaf { session: SessionId, stream: Scope, block: BlockId, leaf: Leaf, from: u64, limit: u32 },
@@ -45,6 +50,10 @@ pub enum Effect {
     SaveView { session: SessionId, at_revision: u64, view: ViewState },
     SaveLayout(Layout),
     SaveSettings(Settings),
+    GalleryIndex { session: SessionId, request: u64, stream: Scope, blocks: u32 },
+    GalleryPage { session: SessionId, request: u64, stream: Scope, root: TargetPath, locations: Vec<ImageLocation>, prefetch: bool },
+    CancelGallery { key: u64, close: bool },
+    EmbeddedImage { bytes: Arc<[u8]>, action: OpenAction },
     DecodeImage { key: u64, target: Target, base: String, source: ImageSource, max_side: u32 },
     ResolveLink { request: u64, target: Target, base: String, link: String },
     OpenResource { target: Target, path: String, line: Option<u32>, action: OpenAction },
@@ -76,9 +85,13 @@ pub enum OpenAction {
 
 #[derive(Clone, Debug)]
 pub enum Update {
+    ImportListing { request: u64, listing: syntra_core::history::Listing },
+    ImportFailed { request: u64, message: String },
+    Imported { request: u64, session: Option<Box<StoredSession>>, warnings: u32 },
     Git { root: TargetPath, stats: Option<Arc<syntra_core::git::GitStats>> },
     Queue { session: SessionId, state: QueueView },
     SubmissionResult { session: SessionId, message: NativeId, stored: bool },
+    AttachmentsChecked { request: u64, available: bool },
     DeleteResult { session: SessionId, deleted: bool },
     Taken { session: SessionId, draft: Draft },
     Loaded(Box<Snapshot>),
@@ -100,6 +113,9 @@ pub enum Update {
     Targets(Vec<Target>),
     Setup { provider: ProviderKind, target: Target, setup: ProviderSetup },
     Quota(QuotaCache),
+    QuotaChecked { request: u64, success: bool },
+    GalleryIndex { request: u64, entries: Option<Vec<ImageLocation>> },
+    GalleryPage { request: u64, pictures: Vec<GalleryImage> },
     Image { key: u64, image: Result<DecodedImage, String> },
     Link { request: u64, link: ResolvedLink },
     Preview { key: u64, text: Arc<str>, truncated: bool },
@@ -133,6 +149,20 @@ pub struct HistoryHit {
     pub session: SessionId,
     pub block: Option<BlockId>,
     pub excerpt: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ImageLocation {
+    pub block: BlockId,
+    pub index: usize,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GalleryImage {
+    pub location: ImageLocation,
+    pub root: TargetPath,
+    pub source: ImageSource,
+    pub prefetched: Option<Arc<[u8]>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

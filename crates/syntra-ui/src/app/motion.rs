@@ -1,7 +1,6 @@
 use super::*;
 use syntra_core::layout::Pane;
 
-const FRAME: Duration = Duration::from_millis(16);
 const SIDEBAR: u64 = 185;
 const TABS: u64 = 155;
 const SELECTION: u64 = 135;
@@ -14,7 +13,7 @@ fn progress<B: TextBackend>(ui: &mut Ui<'_, B>, since: Instant, ms: u64) -> f32 
     if !ui.animate || elapsed >= span {
         return 1.;
     }
-    ui.wake_in(FRAME.min(span - elapsed));
+    ui.animate();
     1. - (1. - elapsed.as_secs_f32() / span.as_secs_f32()).powi(3)
 }
 

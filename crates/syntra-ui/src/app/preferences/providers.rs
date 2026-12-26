@@ -1,0 +1,195 @@
+use super::*;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(in crate::app) enum FieldKind {
+    Preferred,
+    Environment,
+    Access,
+    Model(ProviderKind),
+    Effort(ProviderKind),
+}
+
+#[derive(Clone, PartialEq)]
+pub(super) enum Value {
+    Preferred(ProviderKind),
+    Environment(Target),
+    Access(DefaultAccess),
+    Model(DefaultModel),
+    Effort(Option<String>),
+}
+
+fn picker(field: FieldKind, name: impl Into<String>, value: &str, detail: impl Into<String>) -> Item {
+    Item::new(name, A::Setting(Setting::Menu(Select::Provider(field)))).value(value).help(detail)
+}
+
+impl App {
+    fn settings_target(&self) -> Target {
+        self.preferences.environment.clone().filter(|t| self.targets.contains(t)).or_else(|| self.current().and_then(|id| self.chats.get(&id)).map(|c| c.meta.root.target.clone())).unwrap_or(Target::Local)
+    }
+
+    fn settings_models(&self, provider: ProviderKind) -> &[ModelInfo] {
+        match self.setup.get(&(provider, self.settings_target())) {
+            Some(ProviderSetup::Ready { models, .. }) => models,
+            _ => &[],
+        }
+    }
+
+    pub(super) fn provider_choices(&self, field: FieldKind) -> (Vec<(String, Value)>, Value) {
+        let l = self.lang();
+        let mut choices = Vec::new();
+        let current = match field {
+            FieldKind::Preferred => {
+                choices.extend(self.settings.enabled_providers().map(|p| (p.label().into(), Value::Preferred(p))));
+                Value::Preferred(self.settings.preferred_provider().unwrap_or(self.settings.preferred))
+            }
+            FieldKind::Environment => {
+                choices.extend(self.targets.iter().map(|t| (l.target(t), Value::Environment(t.clone()))));
+                Value::Environment(self.settings_target())
+            }
+            FieldKind::Access => {
+                choices.extend([DefaultAccess::Ask, DefaultAccess::AcceptEdits, DefaultAccess::Plan, DefaultAccess::Full].map(|mode| (l.permission(mode.into()).into(), Value::Access(mode))));
+                Value::Access(self.settings.default_access)
+            }
+            FieldKind::Model(p) => {
+                let catalogue = self.settings_models(p);
+                choices.push((l.t(L::ProviderDefault).into(), Value::Model(DefaultModel::Provider)));
+                let suggested = p.suggestion(catalogue);
+                choices.extend(catalogue.iter().filter(|model| !model.id.is_empty() && model.id != "default").map(|model| {
+                    let preference = if Some(model) == suggested && matches!(self.settings.defaults(p).model, DefaultModel::Suggested) { DefaultModel::Suggested } else { DefaultModel::Id(model.id.clone()) };
+                    (models::label(l, model), Value::Model(preference))
+                }));
+                Value::Model(self.settings.defaults(p).model)
+            }
+            FieldKind::Effort(p) => {
+                let catalogue = self.settings_models(p);
+                let current = self.settings.for_new_chat(p, catalogue);
+                choices.push((l.t(L::DefaultEffort).into(), Value::Effort(None)));
+                if let Some(model) = models::selection(catalogue, current.model.as_deref()).filter(|_| !current.awaiting_catalog) {
+                    for level in model.efforts.iter().chain(model.default_effort.iter()).filter(|s| !s.is_empty() && *s != "default") {
+                        let value = Value::Effort(Some(level.clone()));
+                        if !choices.iter().any(|(_, v)| v == &value) {
+                            choices.push((models::effort(l, level), value));
+                        }
+                    }
+                }
+                Value::Effort(current.effort)
+            }
+        };
+        (choices, current)
+    }
+
+    pub(super) fn pick_provider_default(&mut self, field: FieldKind, index: usize) {
+        let Some((_, value)) = self.preferences.choices.get(index).cloned() else { return };
+        self.preferences.choices.clear();
+        if !self.provider_choices(field).0.iter().any(|(_, v)| v == &value) {
+            self.error(self.lang().t(L::ModelUnavailable));
+            return;
+        }
+        match (field, value) {
+            (FieldKind::Environment, Value::Environment(target)) => {
+                self.preferences.environment = Some(target);
+                return;
+            }
+            (FieldKind::Preferred, Value::Preferred(provider)) => self.settings.preferred = provider,
+            (FieldKind::Model(p), Value::Model(model)) => {
+                self.settings.provider_defaults.entry(p).or_default().model = model;
+                let catalogue = self.settings_models(p);
+                if !self.settings.for_new_chat(p, catalogue).available(catalogue) {
+                    self.settings.provider_defaults.entry(p).or_default().effort = None;
+                }
+            }
+            (FieldKind::Effort(p), Value::Effort(effort)) => self.settings.provider_defaults.entry(p).or_default().effort = effort,
+            (FieldKind::Access, Value::Access(DefaultAccess::Full)) if self.settings.default_access != DefaultAccess::Full => return self.show(Panel::FullDefault, Rect::default()),
+            (FieldKind::Access, Value::Access(mode)) => self.settings.default_access = mode,
+            _ => return,
+        }
+        self.save_settings();
+    }
+
+    pub(super) fn toggle_provider(&mut self, provider: ProviderKind) {
+        self.settings.toggle_provider(provider);
+        self.save_settings();
+        self.suggestions = None;
+        if self.settings.enabled(provider) {
+            for target in self.targets.iter().filter(|t| t.is_local() || matches!(self.hosts.get(t), Some(HostStatus::Ready(_)))) {
+                self.effects.push(Effect::RefreshSetup { target: target.clone() });
+            }
+        }
+        if let Some(fallback) = self.settings.preferred_provider() {
+            for c in self.chats.values_mut().filter(|c| !c.persisted && !self.settings.enabled(c.meta.provider) && c.attaching == 0 && c.editor.draft.text.is_empty() && c.editor.draft.attachments.is_empty()) {
+                let access = fallback.switched_access(c.meta.settings.permissions, c.inherited_access && self.settings.default_access == DefaultAccess::Full);
+                c.meta.provider = fallback;
+                c.meta.settings = self.settings.for_new_chat(fallback, models::catalogue(&self.setup, &c.meta));
+                c.meta.settings.permissions = access;
+                c.inherited_model = true;
+            }
+        }
+    }
+
+    pub(super) fn access_item(&self) -> Item {
+        let l = self.lang();
+        let name = if l.0 { "Доступ для новых чатов" } else { "Default access for new chats" };
+        let detail = if l.0 {
+            "Открытые и импортированные чаты сохраняют свои разрешения. Полный доступ можно отменить здесь."
+        } else {
+            "Existing and imported chats keep their permissions. Change this setting to turn off full access."
+        };
+        picker(FieldKind::Access, name, l.permission(self.settings.default_access.into()), detail)
+    }
+
+    pub(super) fn provider_rows(&self) -> Vec<Item> {
+        let l = self.lang();
+        let say = |en: &'static str, ru: &'static str| if l.0 { ru } else { en };
+        let target = self.settings_target();
+        let mut rows = Vec::new();
+        let preferred = self.settings.preferred_provider();
+        if let Some(p) = preferred {
+            let hint =
+                if p == self.settings.preferred { say("Used when opening a new chat", "При создании нового чата") } else { say("Used while the preferred provider is disabled", "Пока основной провайдер выключен") };
+            rows.push(picker(FieldKind::Preferred, say("Preferred provider", "Основной провайдер"), p.label(), hint));
+        } else {
+            rows.push(Item::new(l.t(L::EnableProvider), A::Disabled).decor(Decor::Heading));
+        }
+        if self.targets.len() > 1 {
+            rows.push(picker(FieldKind::Environment, say("Check availability in", "Проверить доступность в среде"), &l.target(&target), say("Model and effort defaults apply across environments", "Выбранные модель и усилие общие для всех сред")));
+        }
+        for p in ProviderKind::ALL {
+            let on = self.settings.enabled(p);
+            let status = if on { self.provider_summary(&target, p).0 } else { l.t(L::Off).into() };
+            let name = p.display_name();
+            let mut item = Item::new(name, A::Setting(Setting::Provider(p))).help(format!("{} · {status}", l.target(&target))).value(l.t(if on { L::On } else { L::Off }));
+            item.checked = Some(on);
+            rows.push(item);
+            if !on {
+                continue;
+            }
+            let catalogue = self.settings_models(p);
+            let current = self.settings.for_new_chat(p, catalogue);
+            let (mut model, level) = models::names(l, catalogue, &current);
+            if current.model.is_none() {
+                model = if current.awaiting_catalog { p.suggested_model().into() } else { l.t(L::ProviderDefault).into() };
+            }
+            let hint = if current.awaiting_catalog { say("Unavailable here. Choose a model or check sign-in.", "Недоступна. Выберите модель или проверьте вход.") } else { "" };
+            rows.push(picker(FieldKind::Model(p), format!("{} · {}", p.label(), l.t(L::DefaultModel)), &model, hint));
+            let hint = if !current.awaiting_catalog && !current.available(catalogue) { l.t(L::ChooseModel) } else { "" };
+            rows.push(picker(FieldKind::Effort(p), format!("{} · {}", p.label(), l.t(L::Effort)), if current.effort.is_some() { &level } else { l.t(L::DefaultEffort) }, hint));
+        }
+        if preferred.is_some() {
+            rows.push(Item::new(say("Import conversations", "Импортировать чаты"), A::OpenImport(None)).value(say("Import", "Импорт")));
+        }
+        rows.push(Item::new(Page::Hosts.label(l), A::Setting(Setting::Page(Page::Hosts))).help(say("Check installations and manage sign-in for each environment", "Проверить установку и вход отдельно для каждой среды")).value(say("Manage", "Управление")));
+        rows
+    }
+
+    pub(in crate::app) fn settings_wheel(&mut self, by: f32) -> bool {
+        if !self.popup.as_ref().is_some_and(|p| p.kind == Panel::Settings) {
+            return false;
+        }
+        let Some((kind, n)) = self.preferences.menu else { return false };
+        let key = if by < 0. { Key::Up } else { Key::Down };
+        if n > 0 || by > 0. {
+            self.settings_key(key, Mods::NONE, false);
+        }
+        self.preferences.menu.is_some_and(|(active, _)| active == kind)
+    }
+}

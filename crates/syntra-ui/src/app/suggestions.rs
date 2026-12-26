@@ -77,7 +77,7 @@ impl App {
         let end = draft.cursor;
         let root = &chat.meta.root;
         let mut previous = self.suggestions.take().filter(|s| s.session == session && &s.root == root);
-        if !chat.editor.selection().is_empty() {
+        if !self.settings.enabled(chat.meta.provider) || !chat.editor.selection().is_empty() {
             return;
         }
         let prefix = &draft.text[..end];
