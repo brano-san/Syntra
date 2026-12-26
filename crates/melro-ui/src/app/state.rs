@@ -11,6 +11,7 @@ impl Chat {
             blocks: s.blocks,
             status: SessionStatus::default(),
             notice: attention::Notice::default(),
+            chosen: models::Chosen::default(),
             commands: None,
             workers: s.workers,
             editor: Editor::from_draft(s.draft),
@@ -135,6 +136,9 @@ impl Chat {
                 Change::Workers(w) => self.workers.clone_from(w),
                 Change::Status(st) => {
                     notify |= self.notice.status(&self.status, st);
+                    if self.status.applied != st.applied {
+                        self.chosen = models::Chosen::default();
+                    }
                     self.status.clone_from(st);
                     self.opened |= self.status.connection.is_some();
                     self.answered.clear();

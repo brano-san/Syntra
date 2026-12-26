@@ -71,6 +71,7 @@ impl App {
         let Some(c) = self.chats.get_mut(&id) else { return };
         let mut settings = c.meta.settings.clone();
         let mut binding = c.meta.clone();
+        c.chosen.note(&choice);
         match choice {
             Choice::Workspace(p, w) => {
                 let Some(ws) = self.projects.iter().find(|it| it.id == p).and_then(|it| it.workspaces.iter().find(|it| it.id == w)) else { return };

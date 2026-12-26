@@ -705,7 +705,9 @@ fn model_header_survives_scroll_switches_only_enabled_and_locks_at_submit() {
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0].name, "Default · High");
     assert_eq!(rows[1].name, "Low");
-    a.chats.get_mut(&id).unwrap().status.applied = Some(ProviderSettings { effort: Some("xhigh".into()), ..ProviderSettings::default() });
+    let chat = a.chats.get_mut(&id).unwrap();
+    chat.status.applied = Some(ProviderSettings { effort: Some("xhigh".into()), ..ProviderSettings::default() });
+    chat.chosen = Default::default();
     a.refresh_choices();
     let applied = a.popup.as_ref().unwrap().entries.iter().find(|i| i.checked == Some(true)).unwrap();
     assert_eq!(applied.name, "Extra high");
@@ -719,7 +721,7 @@ fn model_header_survives_scroll_switches_only_enabled_and_locks_at_submit() {
     a.chats.get_mut(&id).unwrap().status.applied = Some(ProviderSettings::default());
     a.choose(id, Choice::Model(ProviderKind::Codex, Some("id3".into())));
     frame(&mut a, 1200.);
-    assert!(a.surface.tree.nodes.iter().any(|n| n.name == "Model · Codex · GPT" && n.help.as_deref().is_some_and(|s| s.contains("next message") && s.contains("GPT v3"))));
+    assert!(a.surface.tree.nodes.iter().any(|n| n.name == "Model · Codex · GPT v3"));
 }
 
 #[test]

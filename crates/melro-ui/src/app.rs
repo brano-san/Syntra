@@ -315,6 +315,7 @@ struct Chat {
     blocks: u32,
     status: SessionStatus,
     notice: attention::Notice,
+    chosen: models::Chosen,
     commands: Option<(ConnectionId, Vec<String>)>,
     workers: Workers,
     editor: Editor,

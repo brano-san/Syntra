@@ -787,20 +787,21 @@ impl App {
         ui.gfx.dl.circle(send, if enabled { p.accent } else { p.track });
         center(ui, send, glyph, Style::Strong, if enabled { p.on_accent } else { p.secondary });
         self.surface.put(send, a, Role::Button, l.t(hint));
-        let settings = &c.meta.settings;
         let project = self.projects.iter().find(|p| p.id == c.meta.project).map_or(l.t(L::Project), |p| &p.name);
         let models = models::catalogue(&self.setup, &c.meta);
         let target = l.target(&c.meta.root.target);
         let applied = c.applied();
-        let (model, effort) = models::names(l, models, applied);
-        let (next_model, next_effort) = models::names(l, models, settings);
+        let next = c.next_settings();
+        let (model, effort) = models::names(l, models, &next);
+        let running = c.status.turn.as_ref().map(|_| models::names(l, models, applied));
+        let differs = |now: fn(&(String, String)) -> &String, next: &String| running.as_ref().map(now).filter(|v| *v != next).map(String::as_str);
         let mut pos = x;
         let mut values = [
             (Selector::Project, L::Project, project, None),
             (Selector::Target, L::Target, &target, None),
-            (Selector::Model, L::Model, model.as_str(), (model != next_model).then_some(next_model.as_str())),
-            (Selector::Effort, L::Effort, effort.as_str(), (effort != next_effort).then_some(next_effort.as_str())),
-            (Selector::Permission, L::Permissions, l.permission(applied.permissions), (applied.permissions != settings.permissions).then_some(l.permission(settings.permissions))),
+            (Selector::Model, L::Model, model.as_str(), differs(|n| &n.0, &model)),
+            (Selector::Effort, L::Effort, effort.as_str(), differs(|n| &n.1, &effort)),
+            (Selector::Permission, L::Permissions, l.permission(next.permissions), (running.is_some() && applied.permissions != next.permissions).then_some(l.permission(applied.permissions))),
         ];
         let compact = w < 475. * k;
         if split {
@@ -817,7 +818,7 @@ impl App {
             Selector::Effort if tiny && value == l.t(L::ExtraHigh) => l.t(L::ExtraHighShort),
             Selector::Model if value == l.t(L::DefaultModel) => c.meta.provider.label(),
             Selector::Effort if value == l.t(L::DefaultEffort) => l.t(hint),
-            Selector::Permission if tiny && applied.permissions == PermissionMode::Ask => l.t(L::ShortAsk),
+            Selector::Permission if tiny && next.permissions == PermissionMode::Ask => l.t(L::ShortAsk),
             _ => value,
         });
         let widths = std::array::from_fn::<_, 5, _>(|i| {
@@ -854,8 +855,8 @@ impl App {
             }
             let name = if sel == Selector::Model { format!("{} · {} · {value}", l.t(hint), c.meta.provider.label()) } else { format!("{} · {value}", l.t(hint)) };
             if let Some(n) = self.surface.put(zone, if locked { Action::Disabled } else { Action::Open(Panel::Select(id, sel)) }, Role::Button, &name) {
-                if let Some(next) = pending {
-                    n.help = Some(format!("{name}\n{} · {next}", l.t(L::Pending)))
+                if let Some(now) = pending {
+                    n.help = Some(format!("{name}\n{}\n{} · {now}", l.t(L::Pending), l.t(L::Applied)))
                 } else if locked {
                     n.help = Some(format!("{name} · {}", l.t(L::Locked)))
                 }

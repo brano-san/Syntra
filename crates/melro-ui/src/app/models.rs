@@ -70,7 +70,26 @@ pub(super) fn names(l: Lang, models: &[ModelInfo], settings: &ProviderSettings) 
     (name, level)
 }
 
+#[derive(Clone, Copy, Default)]
+pub(super) struct Chosen {
+    model: bool,
+    effort: bool,
+}
+
+impl Chosen {
+    pub(super) fn note(&mut self, choice: &Choice) {
+        self.model |= matches!(choice, Choice::Model(..));
+        self.effort |= matches!(choice, Choice::Model(..) | Choice::Effort(_));
+    }
+}
+
 impl Chat {
+    pub(super) fn next_settings(&self) -> ProviderSettings {
+        let (next, applied) = (&self.meta.settings, self.applied());
+        let keep = |next: &Option<String>, applied: &Option<String>, chosen: bool| next.clone().or_else(|| applied.clone().filter(|_| !chosen));
+        ProviderSettings { model: keep(&next.model, &applied.model, self.chosen.model), effort: keep(&next.effort, &applied.effort, self.chosen.effort), permissions: next.permissions }
+    }
+
     pub(super) fn applied(&self) -> &ProviderSettings {
         self.status.applied.as_ref().or_else(|| self.status.ready.as_ref().map(|r| &r.settings)).unwrap_or(&self.meta.settings)
     }
@@ -88,13 +107,13 @@ impl App {
             item.checked = Some(checked);
             rows.push(item)
         };
-        let applied = c.applied();
+        let next = c.next_settings();
         if !self.settings.enabled(m.provider) {
             rows.push(Item::new(l.t(L::Disabled), Action::Disabled));
             return rows;
         }
         if selector == Selector::Model {
-            let current = applied.model.as_deref();
+            let current = next.model.as_deref();
             let first = find(models, None);
             add(default(first.map(|v| label(l, v)).unwrap_or_default()), Choice::Model(m.provider, None), current.is_none() || current == Some("default") || find(models, current).is_some_and(is_default), first.map_or("", |v| &v.description));
             for model in models.iter().filter(|v| !is_default(v)) {
@@ -103,7 +122,7 @@ impl App {
         } else {
             let model = find(models, m.settings.model.as_deref());
             let base = model.and_then(|m| m.default_effort.as_deref()).filter(|s| *s != "default");
-            let current = applied.effort.as_deref();
+            let current = next.effort.as_deref();
             add(default(base.map(|s| effort(l, s)).unwrap_or_default()), Choice::Effort(None), current.is_none() || current == base || current == Some("default"), "");
             if let Some(model) = model {
                 for level in model.efforts.iter().filter(|s| !s.eq_ignore_ascii_case("default") && Some(s.as_str()) != base) {
@@ -112,7 +131,7 @@ impl App {
             }
         }
         if !rows.iter().any(|i| i.checked == Some(true)) {
-            let (model, level) = names(l, models, applied);
+            let (model, level) = names(l, models, &next);
             let name = if selector == Selector::Model { model } else { level };
             let mut item = Item::new(name, Action::Disabled).help(l.t(L::Applied));
             item.checked = Some(true);

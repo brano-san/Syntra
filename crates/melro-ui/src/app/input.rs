@@ -171,6 +171,11 @@ impl App {
             if m.ctrl && matches!(k, Key::Char('c' | 'x') | Key::Insert) {
                 let r = e.selection();
                 if r.is_empty() {
+                    if let Field::Composer(id) = f {
+                        if k != Key::Char('x') {
+                            self.doc_event(id, &Event::Key { key: Key::Char('c'), mods: Mods::CTRL, pressed: true, repeat: false }, cx);
+                        }
+                    }
                     return;
                 }
                 if !cx.set_clipboard_text(&e.draft.text[r]) {
