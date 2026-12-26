@@ -18,6 +18,26 @@ macro_rules! catalogue {
     }
 }
 catalogue! {
+QueueTitle:"Queue","Очередь";
+QueueContinue:"Continue","Продолжить";
+QueueRestart:"Paused · restart","Пауза · перезапуск";
+QueueStop:"Paused · stopped","Пауза · остановка";
+QueueError:"Paused · error","Пауза · ошибка";
+QueueReject:"Paused · rejected","Пауза · отказ";
+QueueLost:"Paused · offline","Пауза · нет связи";
+QueueSettings:"Paused · settings","Пауза · настройки";
+QueueArchive:"Paused · archived","Пауза · архив";
+QueueApproval:"Paused · approval","Пауза · разрешение";
+QueueStorage:"Paused · save failed","Пауза · сбой записи";
+QueueChanged:"Paused · turn changed","Пауза · смена хода";
+QueueUp:"Move up","Выше";
+QueueDown:"Move down","Ниже";
+QueueEdit:"Edit queued message","Изменить сообщение";
+QueueRemove:"Remove from queue","Убрать из очереди";
+QueueEarlier:"Earlier messages","Выше по очереди";
+QueueLater:"Later messages","Ниже по очереди";
+QueueEmpty:"Clear the composer before editing a queued message","Освободите поле ввода для правки сообщения";
+QueueAdd:"Add to queue","В очередь";
 SlashExpired:"This command is no longer available","Команда больше недоступна";
 SlashCommands:"Chat commands","Команды чата";
 SlashHelp:"Tab  Choose    Esc  Keep as text","Tab  Выбрать    Esc  Оставить текст";
@@ -209,7 +229,6 @@ Open:"Open","Открыть";
 Outside:"Open outside the project?","Открыть за пределами проекта?";
 Loading:"Loading history…","Загрузка истории…";
 Reload:"Load history again","Загрузить историю снова";
-Recover:"Return message to draft","Вернуть сообщение в черновик";
 Waiting:"Waiting for delivery","Ожидание доставки";
 UnsupportedStop:"This provider cannot interrupt the current turn","Провайдер не поддерживает остановку этого хода";
 }

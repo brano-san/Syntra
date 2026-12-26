@@ -32,6 +32,7 @@ impl Surface {
             }
             Action::Field(f) => f.hash(&mut hasher),
             Action::Doc(id) | Action::Attach(id) => id.hash(&mut hasher),
+            Action::Queue(id, message, action) => (id, message, action).hash(&mut hasher),
             Action::Submit(id, steer) => (id, steer).hash(&mut hasher),
             Action::Stop(id, conn, turn) => (id, conn, turn).hash(&mut hasher),
             Action::Remove(id, i, revision) | Action::Inspect(id, i, revision) => (id, i, revision).hash(&mut hasher),
@@ -743,7 +744,7 @@ impl App {
         let bottom = input.bottom() - 37. * k;
         self.surface.button(ui, Rect::new(x + 7. * k, bottom, 30. * k, 30. * k), if folder.is_some() { Action::Disabled } else { Action::Attach(id) }, l.t(L::Attach), "＋");
         let live = c.live();
-        let filled = c.attaching == 0 && (!c.editor.draft.text.trim().is_empty() || n > 0);
+        let filled = c.pending.is_none() && c.outbox.adding.is_none() && c.attaching == 0 && (!c.editor.draft.text.trim().is_empty() || n > 0);
         let steer = live.is_some() && c.can_steer() && filled;
         let edit = if spacious { Rect::new(x + 14. * k, top + 12. * k + chip, w - 28. * k, height - 54. * k - chip) } else { Rect::new(x + 42. * k, top + 10. * k + chip, (w - if steer { 126. * k } else { 86. * k }).max(1.), height - 20. * k - chip) };
         let hint = if let Some(status) = folder {
@@ -775,8 +776,10 @@ impl App {
                     status
                 } else if c.attaching > 0 {
                     L::Attaching
-                } else if c.pending.is_some() {
+                } else if c.pending.is_some() || c.outbox.adding.is_some() {
                     L::Waiting
+                } else if !c.outbox.state.items.is_empty() {
+                    L::QueueAdd
                 } else {
                     L::Send
                 },
@@ -862,7 +865,7 @@ impl App {
                 }
             }
         }
-        let mut y = top - 24. * k;
+        let mut y = queue::draw(ui, &mut self.surface, c, Rect::new(x, r.y, w, top - r.y)) - 24. * k;
         if y < r.y {
             return;
         }
@@ -897,10 +900,6 @@ impl App {
             if c.scope != Scope::Foreground {
                 self.surface.button(ui, Rect::new(button.right(), y, (w - button.w).max(0.), 26. * k), Action::Stream(id, None), l.t(L::Main), l.t(L::Main))
             }
-        }
-        if c.recovery {
-            y -= 28. * k;
-            self.surface.button(ui, Rect::new(x, y, w, 26. * k), Action::Recover(id), l.t(L::Recover), l.t(L::Recover))
         }
         if let Link::Lost { detail, reason: lost, .. } = &c.status.link {
             let reason = l.pick(detail);

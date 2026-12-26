@@ -23,7 +23,7 @@ impl Chat {
             answered: HashSet::new(),
             interrupt: None,
             pending: None,
-            recovery: false,
+            outbox: queue::PanelState::default(),
             attaching: 0,
             queued: None,
         }
@@ -73,20 +73,6 @@ impl Chat {
             }
         }
     }
-    pub(super) fn restore_message(&mut self) {
-        if let Some(p) = self.pending.take() {
-            let mut d = std::mem::take(&mut self.editor.draft);
-            if !d.text.is_empty() {
-                d.text.insert(0, '\n')
-            }
-            d.text.insert_str(0, &p.text);
-            d.cursor = d.text.len();
-            d.attachments.splice(..0, p.attachments);
-            self.editor = Editor::from_draft(d);
-            self.editor.changed();
-            self.recovery = false;
-        }
-    }
     fn publish(&mut self, b: Batch) -> bool {
         if b.through <= self.revision {
             return false;
@@ -105,10 +91,6 @@ impl Chat {
                                     self.notice.fail();
                                     notify = true;
                                 }
-                                if self.pending.as_ref().is_some_and(|p| p.message == *key) {
-                                    self.queued = self.pending.take().map(|p| (key.clone(), p.draft_revision));
-                                    self.recovery = false;
-                                }
                                 if self.queued.as_ref().is_some_and(|(k, _)| k == key) && !matches!(delivery, Delivery::Queued | Delivery::Sent) {
                                     let d = &mut self.editor.draft;
                                     let setup_failed =
@@ -123,8 +105,6 @@ impl Chat {
                                     }
                                     self.queued = None;
                                 }
-                            } else if matches!(block.body, Body::Notice { severity: Severity::Warning | Severity::Error, .. }) && self.pending.is_some() {
-                                self.recovery = true;
                             }
                         }
                     }
@@ -214,6 +194,27 @@ impl App {
                 self.set_targets(s.targets);
                 self.ensure_tabs();
                 self.sidebar_dirty = true;
+            }
+            Update::Queue { session, state } => {
+                if let Some(c) = self.chats.get_mut(&session) {
+                    c.started |= !state.items.is_empty();
+                    c.outbox.state = state;
+                }
+            }
+            Update::SubmissionResult { session, message, stored } => {
+                if let Some(c) = self.chats.get_mut(&session) {
+                    c.submission_result(message, stored);
+                    if !stored {
+                        c.notice.fail();
+                        self.sidebar_dirty = true;
+                        self.attention.notify();
+                    }
+                }
+            }
+            Update::Taken { session, draft } => {
+                if let Some(c) = self.chats.get_mut(&session) {
+                    c.take_draft(draft);
+                }
             }
             Update::Session(b) => {
                 let id = b.session;
@@ -396,16 +397,6 @@ impl App {
             }
             Update::Failure { session, message } => {
                 if let Some(c) = session.and_then(|id| self.chats.get_mut(&id)) {
-                    if let Some(p) = &c.pending {
-                        c.notice.fail();
-                        self.sidebar_dirty = true;
-                        self.attention.notify();
-                        if c.editor.draft.revision == p.draft_revision && c.editor.draft.text.is_empty() {
-                            c.restore_message()
-                        } else {
-                            c.recovery = true
-                        }
-                    }
                     c.interrupt = None;
                     if c.streams.values().any(|s| s.loading) {
                         c.hide(&mut self.effects)
@@ -572,6 +563,8 @@ impl App {
 fn weight(u: &Update) -> usize {
     match u {
         Update::FileSuggestions { paths: Some(paths), .. } => paths.iter().map(|p| p.capacity() + 24).sum(),
+        Update::Queue { state, .. } => state.items.iter().map(|i| i.draft.text.len()).sum(),
+        Update::Taken { draft, .. } => draft.text.len(),
         Update::Session(b) => b.weight(),
         Update::ProviderCommands { names, .. } => names.iter().map(|name| name.capacity() + 24).sum(),
         Update::Blocks { blocks, .. } => blocks.iter().map(|b| b.weight()).sum(),

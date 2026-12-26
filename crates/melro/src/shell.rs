@@ -204,7 +204,14 @@ impl Shell {
             if self.waiting.len() >= 256 && !closing {
                 let message = melro_core::phrase::pick(&Error::Busy.to_string(), self.russian).into_owned();
                 let session = match &effect {
-                    Effect::Submit(sub) => Some(sub.session),
+                    Effect::Submit(sub) => {
+                        self.app.update(Update::SubmissionResult { session: sub.session, message: sub.message.clone(), stored: false });
+                        Some(sub.session)
+                    }
+                    Effect::Enqueue { session, item, .. } => {
+                        self.app.update(Update::SubmissionResult { session: *session, message: item.message.clone(), stored: false });
+                        Some(*session)
+                    }
                     Effect::Agent(cmd) => Some(cmd.session),
                     Effect::AttachFiles { session, .. } | Effect::StorePastedImage { session, .. } => {
                         self.app.update(Update::Attached { session: *session, attachments: Vec::new() });

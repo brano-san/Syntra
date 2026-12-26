@@ -1,6 +1,7 @@
 mod schema;
 mod model;
 mod catalog;
+mod queue;
 mod blocks;
 mod search;
 mod service;

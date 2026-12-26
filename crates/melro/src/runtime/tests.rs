@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use super::*;
+mod queue;
 use melro_core::ids::{ApprovalId, WorkspaceId};
 use melro_core::transcript::{Body, Delivery, Block};
 use melro_core::command::{Answers, ProviderSettings};
@@ -693,6 +694,7 @@ fn wsl_submission_waits_for_matching_identity() {
     e.open(m, Open::New { wanted: "ignored".into() });
     e.submit(submit(A));
     let generation = e.hosts[&target].generation;
+    ack(&mut e, log.ticket(|w| matches!(w, Write::Save(Effect::EditSession { edit: SessionEdit::Queue(_), .. }))));
     assert!(!log.store.lock().unwrap().iter().any(|(_, w)| matches!(w, Write::Submit { .. })));
     e.host_event(HostEvent::Ready { generation, facts: TargetFacts { registration: Some("guid".into()), ..facts() } });
     assert_eq!(sent(&e, A), Delivery::Queued);
@@ -1071,7 +1073,8 @@ fn review_explicit_submit_after_host_loss_sends_once_after_new_commit() {
         e.submit(Submission { message: "new".into(), ..submit(A) });
         let conn = e.sessions[&A].connection().unwrap();
         assert_ne!(old, conn);
-        assert!(e.sessions[&A].validating.is_some());
+        assert!(e.queues[&A].validating());
+        ack(&mut e, log.ticket(|w| matches!(w, Write::Save(Effect::EditSession { edit: SessionEdit::Queue(_), .. }))));
         e.host_event(HostEvent::Ready { generation, facts: facts() });
         ack(&mut e, late);
         ready(&mut e);

@@ -49,10 +49,31 @@ pub enum SessionEdit {
     Pinned(bool),
     Archived(bool),
     Settings(ProviderSettings),
+    Queue(QueueEdit),
+}
+
+pub const MAX_QUEUE_ITEMS: usize = 32;
+pub const MAX_QUEUE_TEXT: usize = 1 << 20;
+pub type MessageId = NativeId;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct QueueItem {
+    pub message: MessageId,
+    pub draft: Draft,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum QueueEdit {
+    Add(Arc<QueueItem>),
+    Remove(MessageId),
+    Move { message: MessageId, up: bool },
+    Take { message: MessageId, revision: u64 },
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Draft {
+    #[serde(skip)]
+    pub queued: Vec<Arc<QueueItem>>,
     pub revision: u64,
     pub text: String,
     pub attachments: Vec<Attachment>,

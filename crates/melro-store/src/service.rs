@@ -73,7 +73,7 @@ struct Write {
 }
 enum Command {
     Write(Write),
-    Action(Action, Sender<Result<()>>),
+    Action(Action, Sender<Result<()>>, bool),
     Flush(Sender<Result<()>>),
 }
 pub struct Store {
@@ -152,8 +152,11 @@ impl Store {
         enqueue(self.writer.as_ref().ok_or(Error::Closed)?, c)
     }
     fn action(&self, apply: impl FnOnce(&Connection) -> Result<()> + Send + 'static) -> Result<Ticket<()>> {
+        self.transaction(false, apply)
+    }
+    fn transaction(&self, durable: bool, apply: impl FnOnce(&Connection) -> Result<()> + Send + 'static) -> Result<Ticket<()>> {
         let (tx, t) = reply();
-        self.send(Command::Action(Box::new(apply), tx))?;
+        self.send(Command::Action(Box::new(apply), tx, durable))?;
         Ok(t)
     }
     pub fn pending_bytes(&self) -> usize {
@@ -240,10 +243,10 @@ impl Store {
         self.action(move |db| catalog::contact(db, &target, &facts))
     }
     pub fn edit_session(&self, s: SessionId, edit: SessionEdit) -> Result<Ticket<()>> {
-        self.action(move |db| catalog::edit(db, s, edit))
+        self.transaction(matches!(edit, SessionEdit::Queue(_)), move |db| catalog::edit(db, s, edit))
     }
     pub fn save_draft(&self, s: SessionId, d: Draft) -> Result<Ticket<()>> {
-        self.action(move |db| catalog::draft(db, s, d, false))
+        self.transaction(true, move |db| catalog::draft(db, s, d, false))
     }
     pub fn save_view(&self, s: SessionId, at_revision: u64, v: ViewState) -> Result<Ticket<()>> {
         self.action(move |db| catalog::view(db, s, at_revision, v))
@@ -266,6 +269,7 @@ impl Store {
     pub fn delete_session(&self, s: SessionId, now_ms: i64) -> Result<Ticket<()>> {
         self.action(move |db| {
             revision(db, s)?;
+            db.execute("DELETE FROM message_queue WHERE session=?", [s.0])?;
             db.execute("UPDATE sessions SET deleted_ms=? WHERE id=?", (now_ms, s.0))?;
             Ok(())
         })
@@ -328,7 +332,9 @@ fn persist(db: &mut Connection, writes: &mut [Write]) -> Result<()> {
     blocks::apply(&tx, valid.clone().flat_map(|w| &w.batches))?;
     for w in valid {
         if let (Some(revision), Some(batch)) = (w.draft, w.batches.first()) {
-            catalog::draft(&tx, batch.session, Draft { revision, ..Default::default() }, true)?;
+            if !queue::consume(&tx, batch)? {
+                catalog::draft(&tx, batch.session, Draft { revision, ..Default::default() }, true)?;
+            }
         }
     }
     tx.commit()?;
@@ -374,8 +380,9 @@ fn write_loop(db: &mut Connection, input: Receiver<Command>, pending: Arc<Atomic
                     let _ = w.done.send(result);
                 }
             }
-            Command::Action(action, done) => {
+            Command::Action(action, done, durable) => {
                 let result = (|| {
+                    db.pragma_update(None, "synchronous", if durable { "FULL" } else { "NORMAL" })?;
                     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
                     action(&tx)?;
                     tx.commit()?;

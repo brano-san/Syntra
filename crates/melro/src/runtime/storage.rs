@@ -10,6 +10,7 @@ pub(super) struct Storage {
     views: HashMap<SessionId, (u64, melro_ui::model::ViewState)>,
     buffered: usize,
     published: HashMap<SessionId, u64>,
+    submitting: HashMap<SessionId, u64>,
     outstanding: usize,
     paused: bool,
     next: u64,
@@ -26,10 +27,16 @@ impl Storage {
     }
 }
 
+struct SubmitReceipt {
+    message: NativeId,
+    updates: Vec<Batch>,
+}
+
 enum Receipt {
-    Data { items: Vec<(SessionId, u64, usize)>, submit: bool },
+    Data { items: Vec<(SessionId, u64, usize)>, submit: Option<SubmitReceipt> },
     Bind(SessionId, NativeId, TargetFacts),
     Create(SessionId),
+    Queue(SessionId, melro_core::records::QueueEdit),
     Flush,
     Other,
 }
@@ -61,7 +68,13 @@ impl Engine {
             p.submission.draft_revision
         });
         let failed = slot.failed;
-        self.emit(Update::Session(batch.clone()));
+        if draft.is_none() {
+            if let Some(Receipt::Data { submit: Some(held), .. }) = self.storage.submitting.get(&id).and_then(|ticket| self.storage.tickets.get_mut(ticket)) {
+                held.updates.push(batch.clone());
+            } else {
+                self.emit(Update::Session(batch.clone()));
+            }
+        }
         if failed {
             return;
         }
@@ -116,10 +129,11 @@ impl Engine {
     pub(super) fn write(&mut self, write: Write) {
         let record = |b: &Batch| (b.session, b.through, b.weight());
         let receipt = match &write {
-            Write::Commit(batches) => Receipt::Data { items: batches.iter().map(record).collect(), submit: false },
-            Write::Submit { batch, .. } => Receipt::Data { items: vec![record(batch)], submit: true },
+            Write::Commit(batches) => Receipt::Data { items: batches.iter().map(record).collect(), submit: None },
+            Write::Submit { batch, .. } => Receipt::Data { items: vec![record(batch)], submit: self.sessions.get(&batch.session).and_then(|s| s.pending.as_ref()).map(|p| SubmitReceipt { message: p.submission.message.clone(), updates: vec![batch.clone()] }) },
             Write::BindExternal { session, external, facts } => Receipt::Bind(*session, external.clone(), facts.clone()),
             Write::Create(meta) => Receipt::Create(meta.id),
+            Write::Save(Effect::EditSession { session, edit: SessionEdit::Queue(edit) }) => Receipt::Queue(*session, edit.clone()),
             Write::Flush => Receipt::Flush,
             _ => Receipt::Other,
         };
@@ -130,6 +144,9 @@ impl Engine {
         }
         self.storage.next += 1;
         let ticket = self.storage.next;
+        if let Write::Submit { batch, .. } = &write {
+            self.storage.submitting.insert(batch.session, ticket);
+        }
         let result = if self.storage.tickets.len() >= 1024 { Err(Error::Busy) } else { self.ports.store.send(ticket, write) };
         self.storage.tickets.insert(ticket, receipt);
         if let Err(e) = result {
@@ -150,7 +167,7 @@ impl Engine {
         let success = ack.result.is_ok();
         match ack.result {
             Ok(updates) => {
-                for update in updates {
+                for update in updates.into_iter().filter(|_| !matches!(receipt, Receipt::Queue(..))) {
                     match &update {
                         Update::SessionMeta(meta) => self.update_meta(meta),
                         Update::Targets(targets) => self.targets.clone_from(targets),
@@ -163,7 +180,7 @@ impl Engine {
                 self.storage.broken |= matches!(receipt, Receipt::Data { .. } | Receipt::Bind(..) | Receipt::Create(_));
                 let session = match &receipt {
                     Receipt::Data { items, .. } if items.len() == 1 => Some(items[0].0),
-                    Receipt::Create(id) | Receipt::Bind(id, ..) => Some(*id),
+                    Receipt::Queue(id, _) | Receipt::Create(id) | Receipt::Bind(id, ..) => Some(*id),
                     _ => None,
                 };
                 self.failure(session, e);
@@ -173,17 +190,27 @@ impl Engine {
             Receipt::Data { items, submit } => {
                 for (id, through, bytes) in items {
                     self.storage.outstanding -= bytes;
+                    if self.storage.submitting.get(&id) == Some(&ack.ticket) {
+                        self.storage.submitting.remove(&id);
+                    }
                     if !success {
+                        if let Some(held) = &submit {
+                            self.submitted(id, held.message.clone(), false);
+                        }
                         self.store_failed(id);
                         continue;
                     }
                     if self.storage.published.get(&id).is_some_and(|at| *at <= through) {
                         self.storage.published.remove(&id);
                     }
-                    if submit {
+                    if let Some(held) = &submit {
                         if let Some(pending) = self.sessions.get_mut(&id).and_then(|s| s.pending.as_mut()).filter(|p| p.submitted && p.through == through) {
                             pending.acknowledged = true;
                             self.dispatch(id);
+                        }
+                        self.submitted(id, held.message.clone(), true);
+                        for batch in &held.updates {
+                            self.emit(Update::Session(batch.clone()));
                         }
                     }
                     let mut i = 0;
@@ -199,6 +226,7 @@ impl Engine {
                 }
                 self.credit();
             }
+            Receipt::Queue(id, edit) => self.queue_saved(id, edit, success),
             Receipt::Bind(id, external, facts) => {
                 if !success {
                     self.store_failed(id);
@@ -224,6 +252,7 @@ impl Engine {
                         self.launch(conn);
                     }
                     self.dispatch(id);
+                    self.drive_queue(id);
                 }
             }
             Receipt::Create(id) if !success => self.store_failed(id),

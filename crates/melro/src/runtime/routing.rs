@@ -27,6 +27,7 @@ impl Engine {
             AgentEvent::CommandRejected { detail: Some(detail), .. } => localize(detail),
             _ => {}
         }
+        self.queue_event(id, &scope, &event);
         let Some(slot) = self.sessions.get_mut(&id) else { return };
         if let Some(connection) = slot.connection() {
             if scope == Scope::Foreground {
@@ -71,7 +72,7 @@ impl Engine {
         };
         let reason = if s.failed || s.messages.contains(&sub.message) || sub.attachments.iter().any(|a| a.source.target != s.meta.root.target) || s.state.transcript().live().any(|b| matches!(&b.body,Body::User{key,..} if key==&sub.message)) {
             Some(RejectReason::Refused)
-        } else if s.validating.is_some() || s.pending.is_some() || s.waiting.is_some() {
+        } else if s.pending.is_some() || s.waiting.is_some() {
             Some(RejectReason::Busy)
         } else if let Some((conn, turn)) = &sub.steer {
             if Some(*conn) != s.connection() {
@@ -89,6 +90,7 @@ impl Engine {
             None
         };
         if let Some(reason) = reason {
+            self.submitted(id, sub.message, false);
             self.reject(id, None, reason);
             return;
         }
@@ -102,7 +104,9 @@ impl Engine {
         let Some(s) = self.sessions.get_mut(&id).filter(|s| s.connection().is_some()) else { return };
         let target = &s.meta.root.target;
         if (s.meta.facts.is_some() || self.facts.contains_key(target) || !target.is_local()) && !self.hosts.get(target).is_some_and(|h| h.ready) {
-            s.validating = Some(sub);
+            if let Some(conn) = s.connection() {
+                self.journal_target(sub, conn);
+            }
             return;
         }
         if s.messages.len() == 4096 {
@@ -111,9 +115,7 @@ impl Engine {
         s.messages.push_back(sub.message.clone());
         let through = s.state.queue_message(self.ms, sub.message.clone(), sub.text.clone(), sub.attachments.clone(), sub.steer.is_some());
         s.pending = Some(Pending { submission: sub, through, submitted: false, acknowledged: false });
-        if self.now >= s.next_frame {
-            self.publish_one(id);
-        }
+        self.publish_one(id);
     }
 
     pub(super) fn dispatch(&mut self, id: SessionId) {
@@ -133,7 +135,7 @@ impl Engine {
             }
             AgentCommand::Steer { turn, message: message.clone(), text, attachments }
         } else {
-            if s.state.status().turn.is_some() {
+            if s.state.status().turn.is_some() || !s.state.status().approvals.is_empty() || s.meta.archived || self.queues.get(&id).is_some_and(|q| q.blocks(&message, conn)) {
                 self.reject(id, Some(message), RejectReason::Busy);
                 return;
             }
@@ -181,6 +183,7 @@ impl Engine {
             }
             if let Some(turn) = interrupt {
                 s.state.interrupting(&turn);
+                self.pause_queue(id, QueuePause::Stop);
             }
         }
         self.route(connection, out);
@@ -234,6 +237,9 @@ impl Engine {
                     _ => {}
                 }
             }
+            if matches!(routed.event, AgentEvent::TurnEnded { .. } | AgentEvent::MessageAccepted { .. }) {
+                attached.push(id);
+            }
             self.apply(id, routed.scope, routed.event);
         }
         let Some(p) = self.processes.get_mut(&conn) else { return };
@@ -271,6 +277,7 @@ impl Engine {
         self.pump(conn);
         for id in attached {
             self.dispatch(id);
+            self.drive_queue(id);
         }
     }
 
@@ -310,6 +317,17 @@ impl Engine {
             let Some(p) = self.processes.get_mut(&conn).filter(|p| p.writing.is_none() && p.launched && p.executable.is_some()) else { return };
             let Some(line) = p.urgent.pop_front().or_else(|| p.normal.pop_front()) else { return };
             p.bytes -= line.bytes.len();
+            if line.message.is_some() && line.only_during.is_none() {
+                let Some(id) = line.session else {
+                    p.adapter.discard(&line);
+                    continue;
+                };
+                if !self.sessions.get(&id).is_some_and(|s| s.connection() == Some(conn) && s.state.status().turn.is_none() && s.state.status().approvals.is_empty() && !s.meta.archived && self.settings.enabled(s.meta.provider)) {
+                    p.adapter.discard(&line);
+                    self.reject(id, line.message, RejectReason::Busy);
+                    continue;
+                }
+            }
             if let Some(run) = &line.stop {
                 let Some(id) = line.session else { continue };
                 if !self.sessions.get(&id).is_some_and(|s| s.connection() == Some(conn) && s.state.workers().is_running(run) && s.state.workers().get(&run.id).is_some_and(|w| w.can_stop)) {

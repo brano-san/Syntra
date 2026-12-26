@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use super::*;
+mod queue;
 use melro_core::session::{SessionState, Resume};
 use melro_gfx::testing::TestText;
 use melro_gfx::shell::Placement;
@@ -435,7 +436,13 @@ fn no_auto_replay_and_shutdown_once() {
     let id = a.current().unwrap();
     a.event(Event::Text("fix".into()), &mut c);
     key(&mut a, &mut c, Key::Enter, Mods::NONE);
-    assert!(a.take_effects().is_empty());
+    let effects = a.take_effects();
+    let [Effect::Enqueue { item, .. }] = effects.as_slice() else { panic!() };
+    assert_eq!(a.chats[&id].editor.draft.text, "fix");
+    a.update(Update::SubmissionResult { session: id, message: item.message.clone(), stored: true });
+    a.drain();
+    assert!(a.chats[&id].editor.draft.text.is_empty());
+    a.event(Event::Text("steer".into()), &mut c);
     key(&mut a, &mut c, Key::Enter, Mods::CTRL);
     assert!(matches!(&a.take_effects()[..],[Effect::Submit(Submission{session,steer:Some(_),..})] if *session==id));
     for _ in 0..2 {

@@ -1,6 +1,7 @@
 pub mod ports;
 pub mod metrics;
 mod storage;
+mod queue;
 mod connections;
 mod files;
 mod routing;
@@ -17,7 +18,7 @@ use melro_core::quota::{QuotaCache, QuotaScope};
 use melro_core::session::{SessionState, Batch, Resume, Link};
 use melro_core::target::{Target, TargetFacts, TargetPath};
 use melro_providers::{Adapter, Outbox, Line};
-use melro_ui::effect::{Effect, Update, Snapshot, Submission};
+use melro_ui::effect::{QueueAction, QueuePause, QueueView, Effect, Update, Snapshot, Submission};
 use melro_ui::model::{SessionEdit, SessionMeta, Settings, Language, HostStatus, ProviderSetup};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{
@@ -166,7 +167,6 @@ struct Session {
     meta: SessionMeta,
     open: Open,
     state: SessionState,
-    validating: Option<Submission>,
     pending: Option<Pending>,
     waiting: Option<NativeId>,
     permitted: Option<NativeId>,
@@ -190,7 +190,6 @@ impl Session {
             state: SessionState::new(meta.id, resume),
             meta,
             open,
-            validating: None,
             pending: None,
             waiting: None,
             permitted: None,
@@ -223,6 +222,7 @@ struct Engine {
     ms: i64,
     visible: HashSet<SessionId>,
     window: bool,
+    queues: HashMap<SessionId, queue::Queue>,
     sessions: HashMap<SessionId, Session>,
     saved: HashMap<SessionId, (SessionMeta, Resume)>,
     targets: Vec<Target>,
@@ -245,7 +245,13 @@ fn unix_ms() -> i64 {
 
 impl Engine {
     fn new(mut startup: Startup, ports: Ports, pool: work::Pool, wake: Arc<AtomicBool>) -> Self {
-        let snapshot = startup.snapshot;
+        let mut snapshot = startup.snapshot;
+        let mut queues = HashMap::new();
+        for session in &mut snapshot.sessions {
+            if !session.draft.queued.is_empty() {
+                queues.insert(session.meta.id, queue::Queue::restored(std::mem::take(&mut session.draft.queued)));
+            }
+        }
         let saved = snapshot
             .sessions
             .iter()
@@ -262,6 +268,7 @@ impl Engine {
             ms: unix_ms(),
             visible: HashSet::new(),
             window: false,
+            queues,
             sessions: HashMap::new(),
             saved,
             targets: snapshot.targets.clone(),
@@ -278,6 +285,9 @@ impl Engine {
             report: ShutdownReport { left_running: Some(0), ..Default::default() },
         };
         engine.emit(Update::Loaded(Box::new(snapshot)));
+        for id in engine.queues.keys().copied().collect::<Vec<_>>() {
+            engine.show_queue(id);
+        }
         engine
     }
 
@@ -446,12 +456,16 @@ impl Engine {
                 self.forget_jobs(session);
                 self.release(session);
                 self.saved.remove(&session);
+                self.queues.remove(&session);
                 self.write(Write::Save(effect));
             }
             Effect::ConnectTarget { target } => self.connect(target),
             Effect::RefreshSetup { target } => self.setup(target),
             Effect::RefreshQuota { target, provider } => self.refresh_scope(QuotaScope { provider, target }),
-            Effect::Submit(sub) => self.submit(sub),
+            Effect::Submit(sub) => self.direct_submit(sub),
+            Effect::Enqueue { session, item, during } => self.enqueue(session, item, during),
+            Effect::Queue { session, message, action } => self.queue_action(session, message, action),
+            Effect::EditSession { session, edit: SessionEdit::Queue(_) } => self.failure(Some(session), Error::InvalidData),
             Effect::Agent(cmd) => self.command(cmd),
             Effect::FileSuggestions { .. } => self.job(effect),
             Effect::LoadIndex { session, .. } | Effect::LoadBlocks { session, .. } | Effect::LoadLeaf { session, .. } | Effect::CopyRange { session, .. } | Effect::FindInSession { session, .. } => self.after_commit(session, effect),
@@ -466,15 +480,19 @@ impl Engine {
             }
             Effect::SaveView { session, at_revision, view } => self.save_view(session, at_revision, view),
             Effect::EditSession { session, ref edit } => {
-                if let Some(slot) = self.sessions.get_mut(&session) {
-                    let meta = &mut slot.meta;
+                if matches!(edit, SessionEdit::Archived(true)) {
+                    self.pause_queue(session, QueuePause::Archive);
+                } else if matches!(edit, SessionEdit::Settings(_)) {
+                    self.pause_queue(session, QueuePause::Settings);
+                }
+                if let Some(meta) = self.sessions.get_mut(&session).map(|s| &mut s.meta).or_else(|| self.saved.get_mut(&session).map(|(m, _)| m)) {
                     match edit {
                         SessionEdit::Title(title) => {
                             meta.title.clone_from(title);
                             meta.titled_by_user = true;
                         }
                         SessionEdit::SuggestedTitle(title) if !meta.titled_by_user => meta.title.clone_from(title),
-                        SessionEdit::SuggestedTitle(_) => {}
+                        SessionEdit::SuggestedTitle(_) | SessionEdit::Queue(_) => {}
                         SessionEdit::Archived(archived) => meta.archived = *archived,
                         SessionEdit::Pinned(pinned) => meta.pinned = *pinned,
                         SessionEdit::Settings(settings) => meta.settings.clone_from(settings),

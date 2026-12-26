@@ -57,6 +57,18 @@ impl Editor {
         draft.cursor = floor(&draft.text, draft.cursor);
         Self { anchor: draft.cursor, draft, reveal: true, ..Self::default() }
     }
+    pub fn recorded(&mut self, revision: u64, text: &str, attachments: &[melro_core::command::Attachment]) {
+        if self.draft.revision == revision {
+            *self = Self::from_draft(Draft { revision, ..Default::default() });
+        } else if revision != 0 && self.draft.text.starts_with(text) && self.draft.attachments.starts_with(attachments) {
+            let mut next = std::mem::take(&mut self.draft);
+            next.text.drain(..text.len());
+            next.cursor = next.cursor.saturating_sub(text.len());
+            next.attachments.drain(..attachments.len());
+            *self = Self::from_draft(next);
+            self.changed();
+        }
+    }
     pub fn changed(&mut self) {
         self.draft.revision = self.draft.revision.saturating_add(1);
         self.due.get_or_insert_with(|| Instant::now() + Duration::from_millis(350));
