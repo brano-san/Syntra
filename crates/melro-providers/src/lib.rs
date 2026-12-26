@@ -1,4 +1,6 @@
 pub mod claude;
+pub mod codex;
+
 use melro_core::command::{AgentCommand, SessionSpec};
 use melro_core::event::{AgentEvent, ProviderKind, Scope};
 use melro_core::ids::{ConnectionId, NativeId, SessionId};

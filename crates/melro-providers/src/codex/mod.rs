@@ -1,0 +1,235 @@
+mod account;
+mod approvals;
+mod items;
+mod rpc;
+mod threads;
+mod workers;
+
+#[cfg(test)]
+mod tests;
+
+use crate::{Adapter, LaunchPlan, Outbox, Sharing};
+use melro_core::command::*;
+use melro_core::event::*;
+use melro_core::ids::{ApprovalId, ConnectionId, NativeId, SessionId};
+use melro_core::target::Target;
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::Arc;
+use rpc::{Pending, RpcId};
+use threads::{Route, Stream};
+
+const MAX_PENDING: usize = 1024;
+const MAX_INPUT: usize = 256 << 10;
+const MAX_BUFFER: usize = 512 << 10;
+
+#[derive(Default, Clone, Copy, Debug)]
+pub struct Diagnostics {
+    pub unknown: u64,
+    pub deprecated: u64,
+    pub malformed: u64,
+    pub dropped: u64,
+}
+
+#[derive(Default, PartialEq)]
+enum Phase {
+    #[default]
+    Initial,
+    Initializing,
+    Ready,
+    Closed,
+}
+
+struct Session {
+    spec: SessionSpec,
+    thread: Option<NativeId>,
+    queued: VecDeque<AgentCommand>,
+}
+
+pub struct CodexAdapter {
+    connection: ConnectionId,
+    target: Target,
+    phase: Phase,
+    next_id: i64,
+    pending: HashMap<i64, Pending>,
+    sessions: BTreeMap<SessionId, Session>,
+    streams: HashMap<Arc<str>, Stream>,
+    buffered: VecDeque<threads::Deferred>,
+    buffered_bytes: usize,
+    approvals: approvals::Approvals,
+    account: account::Account,
+    terminals_unavailable: bool,
+    diagnostics: Diagnostics,
+}
+
+fn string<'a>(value: &'a Value, field: &str) -> Option<&'a str> {
+    value.get(field)?.as_str()
+}
+
+fn field(value: &Value, name: &str) -> Option<String> {
+    string(value, name).map(str::to_owned)
+}
+
+fn array<'a>(value: &'a Value, name: &str) -> &'a [Value] {
+    value[name].as_array().map_or(&[], Vec::as_slice)
+}
+
+fn notice(severity: Severity, text: impl Into<String>) -> AgentEvent {
+    AgentEvent::Notice { severity, text: text.into(), detail: None }
+}
+
+fn reject(out: &mut Outbox, session: SessionId, message: Option<NativeId>, reason: RejectReason, detail: Option<String>) {
+    out.emit(session, Scope::Foreground, AgentEvent::CommandRejected { message, reason, detail });
+}
+
+fn message_key(command: &AgentCommand) -> Option<NativeId> {
+    match command {
+        AgentCommand::Send { message, .. } | AgentCommand::Steer { message, .. } => Some(message.clone()),
+        _ => None,
+    }
+}
+
+impl CodexAdapter {
+    pub fn new(connection: ConnectionId, target: Target) -> Self {
+        Self {
+            connection,
+            target,
+            phase: Phase::Initial,
+            next_id: 0,
+            pending: HashMap::new(),
+            sessions: BTreeMap::new(),
+            streams: HashMap::new(),
+            buffered: VecDeque::new(),
+            buffered_bytes: 0,
+            approvals: Default::default(),
+            account: Default::default(),
+            terminals_unavailable: false,
+            diagnostics: Default::default(),
+        }
+    }
+
+    pub fn diagnostics(&self) -> Diagnostics {
+        self.diagnostics
+    }
+
+    fn broadcast(&self, event: AgentEvent, out: &mut Outbox) {
+        for &id in self.sessions.keys() {
+            out.emit(id, Scope::Foreground, event.clone());
+        }
+    }
+
+    fn disconnect(&mut self, session: SessionId, reason: DisconnectReason, detail: String, out: &mut Outbox) {
+        if let Some(state) = self.sessions.remove(&session) {
+            let resumable = state.thread.is_some() || matches!(state.spec.open, Open::Resume(_));
+            self.streams.retain(|_, stream| stream.route.session != session);
+            self.approvals.detach(session, out);
+            self.pending.retain(|_, p| p.session() != Some(session));
+            out.emit(session, Scope::Foreground, AgentEvent::Disconnected { reason, detail, resumable });
+        }
+    }
+
+    fn close(&mut self, reason: DisconnectReason, detail: String, out: &mut Outbox) {
+        self.phase = Phase::Closed;
+        self.pending.clear();
+        self.buffered.clear();
+        self.buffered_bytes = 0;
+        self.approvals = Default::default();
+        self.account = Default::default();
+        while let Some(&session) = self.sessions.keys().next() {
+            self.disconnect(session, reason, detail.clone(), out);
+        }
+    }
+}
+
+impl Adapter for CodexAdapter {
+    fn provider(&self) -> ProviderKind {
+        ProviderKind::Codex
+    }
+    fn sharing(&self) -> Sharing {
+        Sharing::PerTarget
+    }
+    fn connection(&self) -> ConnectionId {
+        self.connection
+    }
+    fn launch(&self) -> LaunchPlan {
+        LaunchPlan { program: "codex".into(), args: vec!["app-server".into()], env: Vec::new(), cwd: self.sessions.values().next().map_or_else(|| ".".into(), |s| s.spec.cwd.path.to_string()) }
+    }
+
+    fn started(&mut self, _now_ms: i64, out: &mut Outbox) {
+        if self.phase != Phase::Initial {
+            return;
+        }
+        self.phase = Phase::Initializing;
+        self.call(Pending::Initialize, "initialize", json!({"clientInfo":{"name":"melro","title":"Melro","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}}), out);
+    }
+
+    fn attach(&mut self, session: SessionId, spec: SessionSpec, out: &mut Outbox) {
+        if self.sessions.contains_key(&session) {
+            reject(out, session, None, RejectReason::Busy, None);
+            return;
+        }
+        if spec.cwd.target != self.target || self.phase == Phase::Closed {
+            let reason = if self.phase == Phase::Closed { DisconnectReason::ProcessExited } else { DisconnectReason::TargetMismatch };
+            out.emit(session, Scope::Foreground, AgentEvent::Disconnected { reason, detail: String::new(), resumable: matches!(spec.open, Open::Resume(_)) });
+            return;
+        }
+        self.sessions.insert(session, Session { spec, thread: None, queued: VecDeque::new() });
+        if self.phase == Phase::Ready {
+            self.open(session, out);
+        }
+    }
+
+    fn detach(&mut self, session: SessionId, out: &mut Outbox) {
+        let threads: Vec<_> = self.streams.iter().filter(|(_, s)| s.route.session == session).map(|(id, _)| id.clone()).collect();
+        for p in self.pending.values_mut() {
+            if matches!(p,Pending::Open(id) if *id==session) {
+                *p = Pending::Detached(session);
+            }
+        }
+        self.disconnect(session, DisconnectReason::Requested, String::new(), out);
+        for thread in threads {
+            self.unsubscribe(session, &thread, out);
+        }
+    }
+
+    fn command(&mut self, _now_ms: i64, session: SessionId, command: AgentCommand, out: &mut Outbox) {
+        let Some(state) = self.sessions.get_mut(&session) else {
+            reject(out, session, message_key(&command), RejectReason::StaleConnection, None);
+            return;
+        };
+        let Some(thread) = state.thread.clone() else {
+            if state.queued.len() >= 16 {
+                reject(out, session, message_key(&command), RejectReason::Busy, None);
+            } else {
+                state.queued.push_back(command);
+            }
+            return;
+        };
+        self.dispatch(session, thread, command, out);
+    }
+
+    fn refresh_account(&mut self, now_ms: i64, out: &mut Outbox) {
+        if self.phase == Phase::Ready {
+            self.read_account(now_ms, out);
+        }
+    }
+
+    fn line(&mut self, now_ms: i64, line: &[u8], out: &mut Outbox) {
+        if self.phase != Phase::Closed {
+            let count = self.streams.len();
+            self.receive(now_ms, line, out);
+            if self.streams.len() > count && !self.buffered.is_empty() {
+                self.replay(out);
+            }
+        }
+    }
+
+    fn exited(&mut self, code: Option<i32>, _stderr_tail: &str, out: &mut Outbox) {
+        let detail = code.map_or_else(|| "codex app-server".to_owned(), |code| format!("codex app-server ({code})"));
+        self.close(DisconnectReason::ProcessExited, detail, out);
+    }
+
+    fn is_idle(&self) -> bool {
+        self.sessions.is_empty()
+    }
+}
