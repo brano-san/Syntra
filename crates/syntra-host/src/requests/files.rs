@@ -52,7 +52,7 @@ impl Cache {
     }
 }
 
-fn linked(meta: &fs::Metadata) -> bool {
+pub(super) fn linked(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;

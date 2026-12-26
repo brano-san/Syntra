@@ -1,0 +1,197 @@
+use super::*;
+use std::path::Path;
+use syntra_core::git::GitStats;
+
+fn git(root: &Path, args: &[&str]) {
+    let output = Command::new("git").current_dir(root).args(["-c", "core.hooksPath=/dev/null", "-c", "user.name=Syntra", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false"]).args(args).output().unwrap();
+    assert!(output.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&output.stderr));
+}
+
+struct Probe {
+    host: HostHandle,
+    rx: Receiver<HostEvent>,
+}
+
+impl Probe {
+    fn new() -> Self {
+        let (host, rx) = start(true);
+        Self { host, rx }
+    }
+
+    fn poll(&self, path: &Path, revision: Option<u64>, include_untracked: bool) -> Reply {
+        let paths = vec![(path.to_str().unwrap().to_owned(), revision)];
+        let req = self.host.request(Request::GitChanges { paths, include_untracked });
+        reply(&self.rx, req).unwrap()
+    }
+
+    fn result(&self, root: &Path, known: Option<u64>, untracked: bool) -> (u64, GitStats) {
+        let deadline = std::time::Instant::now() + WAIT;
+        loop {
+            match self.poll(root, known, untracked) {
+                Reply::GitChanges { index: 0, revision, stats: Some(stats) } => return (revision, stats),
+                Reply::GitIdle if std::time::Instant::now() < deadline => std::thread::sleep(Duration::from_millis(100)),
+                other => panic!("missing Git stats: {other:?}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn git_counts_follow_worktree_and_do_not_mutate_index() {
+    let sandbox = Temp::new("watch");
+    let root = &sandbox.0;
+    let probe = Probe::new();
+    assert!(matches!(probe.poll(root, None, true), Reply::GitChanges { stats: None, .. }));
+    git(root, &["init", "-b", "main"]);
+    fs::create_dir(root.join("src")).unwrap();
+    fs::write(root.join(".gitignore"), "*.ignore\n").unwrap();
+    fs::write(root.join("src/файл 1"), "a\nb\nc\n").unwrap();
+    fs::write(root.join("old"), "old\n").unwrap();
+    fs::write(root.join("gone"), "d\ne").unwrap();
+    git(root, &["add", "."]);
+    fs::write(root.join("stuff.ignore"), "private\n").unwrap();
+    fs::write(root.join("new"), "a\nb").unwrap();
+    fs::write(root.join("binary"), b"a\0b\n").unwrap();
+    let (version, stats) = probe.result(root, None, true);
+    assert_eq!((stats.additions, stats.deletions, stats.changed, stats.staged, stats.untracked), (9, 0, 6, 4, 2));
+    assert_eq!(stats.branch, "main");
+    assert_eq!(stats.baseline, None);
+    assert!(!stats.partial);
+    assert!(stats.files.iter().any(|f| f.path == "binary" && f.binary));
+    assert_eq!(probe.poll(root, Some(version), true), Reply::GitIdle);
+    git(root, &["commit", "-m", "baseline"]);
+    fs::write(root.join("src/файл 1"), "a\nb\nc\nd\ne\n").unwrap();
+    git(root, &["add", "src"]);
+    fs::write(root.join("src/файл 1"), "a\nb\nz\n").unwrap();
+    git(root, &["mv", "old", "new name"]);
+    fs::remove_file(root.join("gone")).unwrap();
+    let index = fs::read(root.join(".git/index")).unwrap();
+    let (version, stats) = probe.result(&root.join("src"), Some(version), true);
+    assert_eq!((stats.additions, stats.deletions, stats.changed, stats.staged, stats.unstaged, stats.untracked), (3, 3, 5, 2, 2, 2), "{stats:?}");
+    assert!(stats.files.iter().any(|f| f.path == "new name" && f.additions == 0 && f.deletions == 0));
+    assert!(stats.baseline.is_some());
+    assert_eq!(fs::read(root.join(".git/index")).unwrap(), index);
+    let (version, stats) = probe.result(root, Some(version), false);
+    assert_eq!((stats.additions, stats.deletions, stats.untracked), (1, 3, 0));
+    fs::write(root.join("src/файл 1"), "a\nb\nz\nnext\n").unwrap();
+    let (version, stats) = probe.result(root, Some(version), false);
+    assert_eq!((stats.additions, stats.deletions), (2, 3));
+    git(root, &["commit", "-am", "changes"]);
+    git(root, &["checkout", "-b", "feature"]);
+    let (_, stats) = probe.result(root, Some(version), false);
+    assert_eq!(stats.branch, "feature");
+    assert_eq!((stats.additions, stats.deletions, stats.changed), (0, 0, 0));
+    shutdown(&probe.host, &probe.rx);
+}
+
+#[test]
+fn git_worktrees_nested_repos_and_batch_cache_are_separate() {
+    let sandbox = Temp::new("trees");
+    let root = sandbox.0.join("main");
+    let linked = sandbox.0.join("linked");
+    let nested = root.join("nested");
+    fs::create_dir(&root).unwrap();
+    git(&root, &["init", "-b", "main"]);
+    fs::write(root.join("a"), "hello\n").unwrap();
+    git(&root, &["add", "a"]);
+    git(&root, &["commit", "-m", "base"]);
+    git(&root, &["worktree", "add", "-b", "second", linked.to_str().unwrap()]);
+    git(&root, &["init", "-b", "third", "nested"]);
+    fs::write(nested.join("b"), "one\ntwo\n").unwrap();
+    fs::write(linked.join("a"), "hello\nworld\n").unwrap();
+    let probe = Probe::new();
+    let mut paths: Vec<_> = [&root, &linked, &nested].into_iter().map(|p| (p.to_str().unwrap().to_owned(), None)).collect();
+    for (i, (branch, added)) in [("main", 0), ("second", 1), ("third", 2)].into_iter().enumerate() {
+        let req = probe.host.request(Request::GitChanges { paths: paths.clone(), include_untracked: true });
+        let Reply::GitChanges { index, revision, stats: Some(stats) } = reply(&probe.rx, req).unwrap() else { panic!("no stats") };
+        assert_eq!(index as usize, i);
+        assert_eq!(stats.branch, branch);
+        assert_eq!(stats.additions, added);
+        paths[i].1 = Some(revision);
+    }
+    let req = probe.host.request(Request::GitChanges { paths, include_untracked: true });
+    assert_eq!(reply(&probe.rx, req).unwrap(), Reply::GitIdle);
+    shutdown(&probe.host, &probe.rx);
+}
+
+#[test]
+#[ignore = "creates a temporary 10000-file repository and measures host latency"]
+fn git_large_worktree_bursts() {
+    use std::time::Instant;
+    let sandbox = Temp::new("performance");
+    let root = &sandbox.0;
+    git(root, &["init", "-b", "main"]);
+    for i in 0..100 {
+        let dir = root.join(i.to_string());
+        fs::create_dir(&dir).unwrap();
+        for j in 0..100 {
+            fs::write(dir.join(j.to_string()), "base\n").unwrap();
+        }
+    }
+    git(root, &["add", "."]);
+    git(root, &["commit", "-m", "baseline"]);
+    let probe = Probe::new();
+    let start = Instant::now();
+    let (mut version, stats) = probe.result(root, None, true);
+    assert_eq!(stats.changed, 0);
+    println!("10000 files initial {:?}", start.elapsed());
+    let start = Instant::now();
+    for _ in 0..100 {
+        assert_eq!(probe.poll(root, Some(version), true), Reply::GitIdle);
+    }
+    println!("100 cached probes average {:?}", start.elapsed() / 100);
+    let mut samples = Vec::new();
+    for burst in 0..10 {
+        for j in 0..25 {
+            fs::write(root.join(format!("{burst}/{j}")), "base\nadditional\n").unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(750));
+        let start = Instant::now();
+        let (revision, stats) = probe.result(root, Some(version), true);
+        samples.push(start.elapsed());
+        version = revision;
+        assert_eq!(stats.additions, (burst + 1) * 25);
+        assert!(stats.files.len() <= 128);
+    }
+    samples.sort();
+    println!("10 bursts x 25 edits, host work only, p50 {:?} p95 {:?}", samples[4], samples[9]);
+    shutdown(&probe.host, &probe.rx);
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "requires SYNTRA_WSL and SYNTRA_HELPER for an existing Linux helper"]
+fn git_wsl_updates_use_linux_host() {
+    use std::io::{BufRead, BufReader};
+    use syntra_host::wsl;
+    use syntra_core::target::WslTarget;
+    let distro = std::env::var("SYNTRA_WSL").unwrap();
+    let helper = std::env::var("SYNTRA_HELPER").unwrap();
+    let found = wsl::list().unwrap().into_iter().find(|d| d.name == distro).unwrap();
+    let target = WslTarget { registration: found.registration.into(), user: wsl::default_user(&distro).unwrap().into(), distro: distro.as_str().into() };
+    let (tx, rx) = bounded(64);
+    let host = wsl::start(&target, &helper, Box::new(move |event| drop(tx.send(event)))).unwrap();
+    assert!(matches!(next(&rx), HostEvent::Ready(facts) if facts.os=="linux" && facts.registration.as_deref()==Some(&*target.registration)));
+    let probe = Probe { host, rx };
+    let setup = r#"import pathlib, subprocess, sys, tempfile
+with tempfile.TemporaryDirectory(prefix='syntra-git-') as root:
+    subprocess.run(['git', 'init', '-q', '-b', 'linux-only', root], check=True)
+    file = pathlib.Path(root) / 'new file'
+    file.write_text('a\nb\n')
+    print(root, flush=True)
+    if sys.stdin.readline():
+        file.write_text('a\nb\nc\n')
+        sys.stdin.readline()"#;
+    let mut fixture = Command::new("wsl.exe").args(["-d", &distro, "--exec", "python3", "-c", setup]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let path = BufReader::new(fixture.stdout.take().unwrap()).lines().next().unwrap().unwrap();
+    let root = Path::new(&path);
+    let (version, stats) = probe.result(root, None, true);
+    assert_eq!(stats.worktree, path);
+    assert_eq!(stats.branch, "linux-only");
+    assert_eq!(stats.additions, 2);
+    fixture.stdin.as_mut().unwrap().write_all(b"edit\n").unwrap();
+    let (_, stats) = probe.result(root, Some(version), true);
+    assert_eq!(stats.additions, 3);
+    shutdown(&probe.host, &probe.rx);
+    assert!(fixture.wait().unwrap().success());
+}

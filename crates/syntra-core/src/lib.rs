@@ -1,6 +1,7 @@
 pub mod command;
 pub mod document;
 pub mod event;
+pub mod git;
 pub mod ids;
 pub mod layout;
 pub mod phrase;

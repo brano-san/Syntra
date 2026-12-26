@@ -2,18 +2,20 @@ use super::*;
 use crate::frame::{self, FrameError};
 use std::process::{Child, Command, Stdio};
 use std::io;
+use std::sync::atomic::AtomicU16;
 
 pub(crate) struct Transport {
     pub tx: Sender<ToHost>,
     pub rx: Receiver<FromHost>,
     pub errors: Receiver<HostError>,
+    pub version: Arc<AtomicU16>,
     child: Option<Child>,
 }
 
 impl Transport {
     #[cfg(any(windows, test))]
     pub fn channels(tx: Sender<ToHost>, rx: Receiver<FromHost>) -> Self {
-        Self { tx, rx, errors: crossbeam_channel::never(), child: None }
+        Self { tx, rx, errors: crossbeam_channel::never(), version: Arc::new(AtomicU16::new(NEWEST_VERSION)), child: None }
     }
 
     pub fn spawn(mut command: Command) -> Result<Self, HostError> {
@@ -30,13 +32,18 @@ impl Transport {
         let (input, rx) = bounded(32);
         let (failed, errors) = bounded(1);
         let fail = failed.clone();
-        let transport = Self { tx, rx, errors, child: Some(child) };
+        let negotiated = Arc::new(AtomicU16::new(0));
+        let transport = Self { tx, rx, errors, version: negotiated.clone(), child: Some(child) };
         thread::Builder::new().name("host-transport".into()).spawn(move || {
-            if let Err(e) = frame::handshake_client(&mut stdout, &mut stdin) {
-                let kind = if matches!(e, FrameError::Version | FrameError::Magic) { HostErrorKind::Unsupported } else { HostErrorKind::Io };
-                let _ = failed.try_send(HostError::new(kind, e.to_string()));
-                return;
-            }
+            let version = match frame::handshake_client(&mut stdout, &mut stdin) {
+                Ok(version) => version,
+                Err(e) => {
+                    let kind = if matches!(e, FrameError::Version | FrameError::Magic) { HostErrorKind::Unsupported } else { HostErrorKind::Io };
+                    let _ = failed.try_send(HostError::new(kind, e.to_string()));
+                    return;
+                }
+            };
+            negotiated.store(version, Ordering::Release);
             let writer = thread::Builder::new().name("host-command".into()).spawn(move || {
                 let mut buf = Vec::new();
                 for msg in output {

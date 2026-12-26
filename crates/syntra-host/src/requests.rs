@@ -15,6 +15,7 @@ const RESPONSE: usize = MAX_FRAME - 4096;
 const MAX_ENTRIES: usize = 8192;
 
 mod files;
+mod changes;
 
 struct Task {
     id: RequestId,
@@ -40,12 +41,14 @@ impl Pool {
         let (tasks, rx) = bounded::<Task>(32);
         let (uploads, uploads_rx) = bounded::<Task>(2);
         let files = Arc::new(files::Cache::default());
+        let changes = Arc::new(changes::Cache::default());
         for rx in [rx.clone(), rx, uploads_rx.clone(), uploads_rx] {
             let files = files.clone();
+            let changes = changes.clone();
             let tx = tx.clone();
             std::thread::Builder::new().name("host-request".into()).spawn(move || {
                 for task in rx {
-                    let result = run(task.request, &task.stop, task.chunks, &files);
+                    let result = run(task.request, &task.stop, task.chunks, &files, &changes);
                     if tx.send((task.id, result)).is_err() {
                         break;
                     }
@@ -109,7 +112,7 @@ fn check(stop: &AtomicBool) -> Result<(), HostError> {
     }
 }
 
-fn run(request: Request, stop: &AtomicBool, chunks: Receiver<(u64, Payload)>, files: &files::Cache) -> Result<Reply, HostError> {
+fn run(request: Request, stop: &AtomicBool, chunks: Receiver<(u64, Payload)>, files: &files::Cache, changes: &changes::Cache) -> Result<Reply, HostError> {
     check(stop)?;
     let result = match request {
         Request::Resolve { mut launch } => Reply::Resolved { executable: resolve::prepare(&mut launch)?, version: None },
@@ -141,6 +144,7 @@ fn run(request: Request, stop: &AtomicBool, chunks: Receiver<(u64, Payload)>, fi
         Request::Search { root, query, limit } => search(&root, &query, limit, stop)?,
         Request::FileSuggestions { root, query, refresh } => files.search(root, query, refresh, stop)?,
         Request::GitStatus { path, limit } => git_status(path, limit, stop)?,
+        Request::GitChanges { paths, include_untracked } => changes.poll(paths, include_untracked, stop)?,
         Request::GitDiff { path, file, limit } => {
             let mut args = vec!["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--"];
             if let Some(f) = &file {

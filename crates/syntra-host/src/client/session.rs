@@ -178,6 +178,9 @@ impl Session {
                 self.message(msg)?;
             } else if Some(index) == command {
                 match op.recv(&commands) {
+                    Ok(Action::Frame(ToHost::Request { id, request: Request::GitChanges { .. } })) if transport.version.load(Ordering::Acquire) < 2 => {
+                        self.message(FromHost::Reply { id, result: Err(HostError::new(HostErrorKind::Unsupported, "Git counters require host protocol 2")) })?;
+                    }
                     Ok(action) => self.action(action),
                     Err(_) => commands = never(),
                 }
