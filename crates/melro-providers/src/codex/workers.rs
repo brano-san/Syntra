@@ -7,6 +7,7 @@ const MAX_WORKERS: usize = 1024;
 #[derive(Default)]
 pub(super) struct Terminals {
     tasks: HashMap<NativeId, Worker>,
+    identities: HashMap<NativeId, (NativeId, u32)>,
     pages: Option<Pages>,
     ended: VecDeque<NativeId>,
 }
@@ -14,6 +15,7 @@ pub(super) struct Terminals {
 #[derive(Default)]
 struct Pages {
     workers: HashMap<NativeId, Worker>,
+    items: HashMap<NativeId, NativeId>,
     cursors: HashSet<String>,
     dirty: bool,
 }
@@ -22,6 +24,10 @@ fn worker(id: NativeId, kind: WorkerKind, title: String, route: &Route, now: i64
     let parent = match &route.scope {
         Scope::Foreground => None,
         Scope::Worker(id) => Some(id.clone()),
+    };
+    let id = match (kind, &parent) {
+        (WorkerKind::Task, Some(thread)) => NativeId::from(format!("terminal/{}:{}/{}", thread.as_str().len(), thread.as_str(), id.as_str())),
+        _ => id,
     };
     Worker { id, run: 1, kind, parent, operation: None, title, role: None, status: WorkerStatus::Running, started_ms: Some(now), ended_ms: None, summary: None, output_path: None, can_stop: false, can_message: false }
 }
@@ -108,22 +114,23 @@ impl Terminals {
         }
     }
 
-    pub(super) fn command_done(&mut self, item: &items::Item, result: OperationStatus, now: i64, live: bool, route: &Route, out: &mut Outbox) {
-        if live {
+    pub(super) fn command_done(&mut self, id: &str, item: &items::Item, result: &OperationResult, now: i64, route: &Route, out: &mut Outbox) -> bool {
+        if item.process.is_some() && result.exit_code.is_none() && result.status == OperationStatus::Succeeded {
             self.provisional(item, now, route, out);
-            return;
+            return true;
         }
-        let status = match result {
+        let status = match result.status {
             OperationStatus::Succeeded => WorkerStatus::Completed,
             OperationStatus::Failed => WorkerStatus::Failed,
             _ => WorkerStatus::Stopped,
         };
-        if let Some(process) = &item.process {
+        if let Some(process) = item.process.as_ref().filter(|p| self.identities.get(*p).is_none_or(|(current, _)| current.as_str() == id)) {
             self.finish(process.clone(), status, now, route, out);
         }
         if self.tasks.contains_key(&item.key) {
             self.finish(item.key.clone(), status, now, route, out);
         }
+        false
     }
 }
 
@@ -137,7 +144,7 @@ impl CodexAdapter {
                 return None;
             }
             let key = NativeId::from(id);
-            let mut child = Stream::new(Route { session, scope: Scope::Worker(key.clone()) }, ProviderSettings::default());
+            let mut child = Stream::new(self.connection, id, Route { session, scope: Scope::Worker(key.clone()) }, ProviderSettings::default());
             child.agent = Some(worker(key.clone(), WorkerKind::Agent, id.into(), owner, now));
             self.streams.insert(key.0, child);
         }
@@ -219,8 +226,20 @@ impl CodexAdapter {
             self.list_terminals(thread.as_str(), out);
             return;
         }
+        let invalid = || notice(Severity::Warning, phrase!("Incomplete terminal list", "Неполный список терминалов"));
+        if !v["data"].is_array() || !(v["nextCursor"].is_null() || v["nextCursor"].is_string()) {
+            stream.route.emit(out, invalid());
+            return;
+        }
         for terminal in array(v, "data") {
-            let Some(id) = string(terminal, "processId").map(NativeId::from) else { continue };
+            let (Some(id), Some(item_id)) = (string(terminal, "processId").filter(|s| !s.is_empty()).map(NativeId::from), string(terminal, "itemId").filter(|s| !s.is_empty())) else {
+                stream.route.emit(out, invalid());
+                return;
+            };
+            if pages.items.len() >= MAX_WORKERS || pages.items.insert(id.clone(), item_id.into()).is_some() {
+                stream.route.emit(out, invalid());
+                return;
+            }
             let item = string(terminal, "itemId").and_then(|id| stream.items.get(id));
             if item.is_some_and(|item| item.command.as_ref().is_some_and(|c| !c.background)) {
                 continue;
@@ -241,7 +260,23 @@ impl CodexAdapter {
             self.call(Pending::List(session, thread), "thread/backgroundTerminals/list", params, out);
             return;
         }
-        pages.workers.retain(|id, _| !stream.terminals.ended.contains(id));
+        let terminals = &mut stream.terminals;
+        pages.workers.retain(|id, w| {
+            let Some(item) = pages.items.remove(id) else { return false };
+            if let Some((old, run)) = terminals.identities.get_mut(id) {
+                if *old != item {
+                    *run = run.saturating_add(1);
+                    *old = item;
+                    terminals.ended.retain(|v| v != id);
+                }
+                w.run = *run;
+            } else if terminals.identities.len() < MAX_WORKERS * 4 {
+                terminals.identities.insert(id.clone(), (item, 1));
+            } else {
+                w.can_stop = false;
+            }
+            !terminals.ended.contains(id)
+        });
         stream.terminals.tasks = pages.workers;
         let workers = self.streams.values().filter(|s| s.route.session == session).flat_map(|s| s.terminals.tasks.values().cloned()).collect();
         out.emit(session, Scope::Foreground, AgentEvent::WorkersRunning { kind: Some(WorkerKind::Task), workers });
@@ -266,16 +301,16 @@ impl CodexAdapter {
     pub(super) fn stop_workers(&mut self, session: SessionId, kind: WorkerKind, confirmed: Vec<WorkerRun>, out: &mut Outbox) {
         let mut stopped = false;
         for WorkerRun { id, run } in confirmed {
-            if kind != WorkerKind::Task || run != 1 || self.pending.values().any(|p| matches!(p,Pending::Stop(s,_,process) if *s==session && *process==id)) {
+            if kind != WorkerKind::Task {
                 continue;
             }
-            let mut owners = self.streams.iter().filter(|(_, s)| s.route.session == session && s.terminals.tasks.get(&id).is_some_and(|w| w.can_stop && w.status == WorkerStatus::Running));
-            let Some((thread, _)) = owners.next() else { continue };
-            if owners.next().is_some() {
+            let mut owners = self.streams.iter().filter(|(_, stream)| stream.route.session == session).flat_map(|(thread, stream)| stream.terminals.tasks.iter().map(move |(process, task)| (thread, process, task))).filter(|(_, _, task)| task.id == id);
+            let Some((thread, process, task)) = owners.next() else { continue };
+            if owners.next().is_some() || !task.can_stop || task.run != run || task.status != WorkerStatus::Running || self.pending.values().any(|p| matches!(p,Pending::Stop(s,t,p,_) if *s==session && &t.0==thread && p==process)) {
                 continue;
             }
-            let params = json!({"threadId":thread,"processId":id});
-            self.call(Pending::Stop(session, NativeId(thread.clone()), id), "thread/backgroundTerminals/terminate", params, out);
+            let params = json!({"threadId":thread,"processId":process});
+            self.call(Pending::Stop(session, NativeId(thread.clone()), process.clone(), run), "thread/backgroundTerminals/terminate", params, out);
             stopped = true;
         }
         if !stopped {
@@ -283,8 +318,11 @@ impl CodexAdapter {
         }
     }
 
-    pub(super) fn stopped(&mut self, now: i64, thread: NativeId, id: NativeId, terminated: bool, out: &mut Outbox) {
+    pub(super) fn stopped(&mut self, now: i64, thread: NativeId, id: NativeId, run: u32, terminated: bool, out: &mut Outbox) {
         let Some(stream) = self.streams.get_mut(&thread.0) else { return };
+        if stream.terminals.tasks.get(&id).is_none_or(|task| task.run != run) {
+            return;
+        }
         if terminated {
             stream.terminals.finish(id, WorkerStatus::Stopped, now, &stream.route, out);
         } else {

@@ -486,7 +486,7 @@ impl Claude {
                 self.complete(i, true)?;
                 json!({})
             }
-            "set_max_thinking_tokens" | "set_effort" => json!({}),
+            "set_max_thinking_tokens" | "apply_flag_settings" => json!({}),
             _ => return control_error(request, "unknown request"),
         };
         success(request, response)

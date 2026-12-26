@@ -3,7 +3,7 @@ use melro_core::phrase;
 use base64::{engine::general_purpose::STANDARD, Engine};
 
 const CODEX_OUTPUT_CAP: usize = 1 << 20;
-const TRUNCATED: &str = phrase!("\n[… truncated", "обрезано …]");
+pub(super) const TRUNCATED: &str = phrase!("\n[… truncated …]", "\n[… обрезано …]");
 
 pub(super) fn capped(s: &str, limit: usize) -> String {
     if s.len() <= limit {
@@ -15,6 +15,7 @@ pub(super) fn capped(s: &str, limit: usize) -> String {
 
 #[derive(Default)]
 pub(super) struct Items {
+    namespace: String,
     turns: HashMap<Arc<str>, HashMap<String, Item>>,
     latest: HashMap<String, NativeId>,
     count: usize,
@@ -33,6 +34,16 @@ pub(super) struct Item {
 }
 
 impl Items {
+    pub fn new(connection: ConnectionId, thread: &str) -> Self {
+        Self { namespace: format!("x{}/{}:{thread}", connection.0, thread.len()), ..Default::default() }
+    }
+    pub fn key(&self, turn: &str, id: Option<&str>) -> NativeId {
+        let prefix = &self.namespace;
+        match id {
+            Some(id) => format!("{prefix}/{}:{turn}/{id}", turn.len()).into(),
+            None => format!("{prefix}/{}:{turn}:plan", turn.len()).into(),
+        }
+    }
     pub fn get(&self, id: &str) -> Option<&Item> {
         self.lookup(self.latest.get(id)?.as_str(), id)
     }
@@ -48,9 +59,10 @@ impl Items {
                 return None;
             }
             self.count += 1;
+            let key = self.key(turn, Some(id));
             let turn = NativeId::from(turn);
             self.latest.insert(id.into(), turn.clone());
-            self.turns.entry(turn.0.clone()).or_default().insert(id.into(), Item { key: format!("{}/{id}", turn.as_str()).into(), started: false, finished: false, command: None, process: None, changes: Vec::new(), output_len: 0, summary: String::new() });
+            self.turns.entry(turn.0.clone()).or_default().insert(id.into(), Item { key, started: false, finished: false, command: None, process: None, changes: Vec::new(), output_len: 0, summary: String::new() });
         }
         self.turns.get_mut(turn)?.get_mut(id)
     }
@@ -75,7 +87,7 @@ impl Items {
 
 impl Stream {
     pub(super) fn delta(&mut self, method: &str, turn: &str, id: &str, delta: &str, out: &mut Outbox) {
-        if delta.is_empty() {
+        if delta.is_empty() || id.is_empty() || turn.is_empty() {
             return;
         }
         let Some(item) = self.items.entry(turn, id) else { return };
@@ -86,6 +98,22 @@ impl Stream {
         let event = match method {
             "item/agentMessage/delta" => AgentEvent::TextDelta { key, text: delta.into() },
             "item/commandExecution/outputDelta" | "item/fileChange/outputDelta" => {
+                if !item.started {
+                    item.started = true;
+                    let command = method == "item/commandExecution/outputDelta";
+                    let operation = Operation {
+                        kind: if command { OperationKind::Command } else { OperationKind::Edit },
+                        title: if command { phrase!("Command", "Команда") } else { phrase!("File change", "Изменение файла") }.into(),
+                        input: None,
+                        cwd: None,
+                        paths: Vec::new(),
+                        background: false,
+                    };
+                    if command {
+                        item.command = Some(operation.clone());
+                    }
+                    self.route.emit(out, AgentEvent::OperationStarted { key: key.clone(), operation });
+                }
                 item.output_len = item.output_len.saturating_add(delta.len());
                 AgentEvent::OperationOutput { key, chunk: delta.into() }
             }
@@ -114,9 +142,11 @@ impl CodexAdapter {
             self.diagnostics.dropped += 1;
             return;
         };
-        if item.finished || (!done && item.started) {
+        let early = item.started && item.output_len > 0 && item.command.as_ref().is_some_and(|op| op.input.is_none());
+        if item.finished || (!done && item.started && !early) {
             return;
         }
+        let operation_key = item.key.clone();
         let started = item.started;
         item.started = true;
         item.finished = done;
@@ -163,7 +193,7 @@ impl CodexAdapter {
                     route.emit(out, notice(Severity::Warning, phrase!("Image unavailable", "Изображение недоступно")));
                 }
             }
-            "contextCompaction" if done => route.emit(out, AgentEvent::HistoryBoundary { compacted: true }),
+            "contextCompaction" if done => stream.compacted(turn, out),
             "collabAgentToolCall" | "subAgentActivity" | "commandExecution" | "fileChange" | "mcpToolCall" | "dynamicToolCall" | "webSearch" => {
                 agents = matches!(kind, "collabAgentToolCall" | "subAgentActivity");
                 if kind == "fileChange" && !array(v, "changes").is_empty() {
@@ -173,20 +203,19 @@ impl CodexAdapter {
                 if kind == "commandExecution" {
                     op.background = item.command.as_ref().is_some_and(|op| op.background);
                     item.process = string(v, "processId").map(NativeId::from).or(item.process.take());
-                    if !started {
+                    if !started || early {
                         item.command = Some(op.clone());
                     }
                 }
                 if !started {
                     route.emit(out, AgentEvent::OperationStarted { key: key.clone(), operation: op });
-                } else if kind == "fileChange" || kind == "webSearch" {
+                } else if early || kind == "fileChange" || kind == "webSearch" {
                     route.emit(out, AgentEvent::OperationUpdated { key: key.clone(), operation: op });
                 }
                 if done {
                     let result = result(v, item);
                     if kind == "commandExecution" {
-                        list = item.process.is_some() && result.exit_code.is_none() && result.status == OperationStatus::Succeeded;
-                        stream.terminals.command_done(item, result.status, now, list, &route, out);
+                        list = stream.terminals.command_done(id, item, &result, now, &route, out);
                         item.command = None;
                     }
                     route.emit(out, AgentEvent::OperationFinished { key: key.clone(), result });
@@ -199,7 +228,7 @@ impl CodexAdapter {
             stream.items.finish(id, turn);
         }
         if agents {
-            self.collaboration(now, thread, v, format!("{turn}/{id}").into(), out);
+            self.collaboration(now, thread, v, operation_key, out);
         }
         if list {
             self.list_terminals(thread, out);

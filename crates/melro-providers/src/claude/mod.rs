@@ -68,6 +68,7 @@ struct Pending {
 enum Control {
     Init,
     Model(Option<String>),
+    Effort(Option<String>),
     Mode(PermissionMode),
     Usage(i64),
     Interrupt(NativeId),
@@ -78,6 +79,7 @@ enum Control {
 struct Stream {
     turn: Option<NativeId>,
     messages: HashMap<NativeId, wire::Message>,
+    snapshots: VecDeque<NativeId>,
     current: Option<NativeId>,
     tasks: Vec<(String, PlanStep)>,
 }
@@ -93,6 +95,8 @@ pub struct ClaudeAdapter {
     started: bool,
     closed: bool,
     signed_out: bool,
+    secret_sent: bool,
+    result_index: Option<u64>,
     account: Option<String>,
     plan: Option<String>,
     quota_read: bool,
@@ -140,6 +144,8 @@ impl ClaudeAdapter {
             started: false,
             closed: false,
             signed_out: false,
+            secret_sent: false,
+            result_index: None,
             account: None,
             plan: None,
             quota_read: false,
@@ -180,7 +186,14 @@ impl ClaudeAdapter {
     }
 
     fn busy(&self) -> bool {
-        self.turn(&Scope::Foreground).is_some() || self.pending.is_some() || self.sent.is_some() || self.compacting
+        self.turn(&Scope::Foreground).is_some() || self.pending.is_some() || self.sent.is_some() || self.compacting || self.requests.values().any(|r| matches!(r, Control::Model(_) | Control::Effort(_) | Control::Mode(_)))
+    }
+
+    fn invalid_response(&mut self, out: &mut Outbox) {
+        if !self.malformed {
+            self.malformed = true;
+            self.emit(out, AgentEvent::Notice { severity: Severity::Warning, text: phrase!("Invalid Claude Code response", "Некорректный ответ Claude Code").into(), detail: None });
+        }
     }
 
     fn overflow(&mut self, out: &mut Outbox) {
@@ -206,13 +219,28 @@ impl ClaudeAdapter {
     }
 }
 
+fn operation_key(connection: ConnectionId, id: &str) -> NativeId {
+    format!("c{}/op/{id}", connection.0).into()
+}
+
 fn user_line(text: &str) -> Vec<u8> {
     encode(json!({"type":"user","message":{"role":"user","content":text},"session_id":"","parent_tool_use_id":null}))
 }
 
 fn signed_out(error: &str) -> bool {
     let s = error.to_ascii_lowercase();
-    ["not logged in", "not_logged_in", "signed out", "signed_out", "authentication_failed", "authentication_error", "invalid api key", "please run /login", "unauthorized", "401"].iter().any(|k| s.contains(k))
+    s.lines().any(|line| {
+        let line = line.trim();
+        matches!(line, "401" | "unauthorized")
+            || ["not logged in", "not_logged_in", "signed out", "signed_out", "authentication_failed", "authentication_error", "invalid api key", "please run /login", "http 401", "http/1.1 401", "http/2 401", "api error: 401", "status code 401", "401 unauthorized"]
+                .iter()
+                .any(|term| {
+                    line.match_indices(term).any(|(i, matched)| {
+                        let boundary = |c: char| c.is_whitespace() || ":,;!()[]{}'\"".contains(c);
+                        line[..i].chars().next_back().is_none_or(boundary) && line[i + matched.len()..].chars().next().is_none_or(|c| boundary(c) || c == '.')
+                    })
+                })
+    })
 }
 
 fn failure(error: &str) -> &'static str {
@@ -308,8 +336,6 @@ impl Adapter for ClaudeAdapter {
             AgentCommand::Send { message, text, attachments, settings } => {
                 if self.busy() {
                     self.reject(out, Some(message), RejectReason::Busy, None)
-                } else if settings.effort != self.applied.effort {
-                    self.reject(out, Some(message), RejectReason::Unsupported, Some(phrase!("Changing effort requires restart with --resume", "Для смены усилия перезапустите с --resume")))
                 } else if settings.permissions == PermissionMode::ReadOnly {
                     self.reject(out, Some(message), RejectReason::Unsupported, Some(phrase!("Read-only mode unavailable", "Режим только для чтения недоступен")))
                 } else if attachments.iter().any(|a| a.source.target != self.spec.cwd.target || a.source.path.contains(['\n', '\r', '"'])) {
@@ -367,19 +393,27 @@ impl Adapter for ClaudeAdapter {
             return;
         }
         match serde_json::from_slice(line) {
-            Ok(frame) => self.receive(now, frame, out),
-            Err(_) if !self.malformed => {
-                self.malformed = true;
-                self.emit(out, AgentEvent::Notice { severity: Severity::Warning, text: phrase!("Invalid Claude Code response", "Некорректный ответ Claude Code").into(), detail: None })
+            Ok(frame) => self.receive(now, frame, line.len(), out),
+            Err(_) => {
+                #[derive(serde::Deserialize)]
+                struct Header {
+                    r#type: String,
+                    request_id: Value,
+                }
+                if let Ok(header) = serde_json::from_slice::<Header>(line) {
+                    if header.r#type == "control_request" {
+                        self.request(Scope::Foreground, header.request_id, Value::Null, line.len(), out);
+                    }
+                }
+                self.invalid_response(out);
             }
-            Err(_) => {}
         }
     }
 
     fn exited(&mut self, code: Option<i32>, stderr_tail: &str, out: &mut Outbox) {
         let s = stderr_tail.to_ascii_lowercase();
         let private = ["@", "token", "key", "secret", "password", "bearer", "authorization", "cookie", "sk-", "credential"].iter().any(|word| s.contains(word));
-        let tail = if private { failure(stderr_tail) } else { &stderr_tail[stderr_tail.ceil_char_boundary(stderr_tail.len().saturating_sub(4096))..] };
+        let tail = if private || self.secret_sent { failure(stderr_tail) } else { &stderr_tail[stderr_tail.ceil_char_boundary(stderr_tail.len().saturating_sub(4096))..] };
         let code = code.map_or_else(|| "?".to_string(), |c| c.to_string());
         self.disconnect(out, stderr_tail, DisconnectReason::ProcessExited, format!("Claude Code ({code}) {tail}"))
     }

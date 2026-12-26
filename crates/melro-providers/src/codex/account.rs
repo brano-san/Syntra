@@ -4,6 +4,7 @@ use super::*;
 pub(super) struct Account {
     id: Option<String>,
     plan: Option<String>,
+    published: bool,
     signed_out: bool,
     stale: bool,
     refresh_pending: bool,
@@ -33,7 +34,7 @@ fn quota(value: &Value, coverage: QuotaCoverage) -> QuotaObservation {
             blocked = Some(reached || blocked == Some(true));
         }
         for window in [&snapshot["primary"], &snapshot["secondary"]].into_iter().filter(|v| v.is_object()) {
-            let used_percent = window["usedPercent"].as_f64().map(|v| v.clamp(0., 100.) as f32);
+            let used_percent = window["usedPercent"].as_f64().filter(|v| (0.0..=100.0).contains(v)).map(|v| v as f32);
             buckets.push(QuotaBucket {
                 id: id.to_owned(),
                 name: (id != "codex").then(|| string(snapshot, "limitName").unwrap_or(id).to_owned()),
@@ -128,6 +129,7 @@ impl CodexAdapter {
         }
         observation.account = self.account.id.clone();
         observation.plan = observation.plan.or_else(|| self.account.plan.clone());
+        self.account.published = true;
         out.account.push(AgentEvent::Quota(observation));
         for mut patch in self.account.patches.drain(..) {
             patch.account = self.account.id.clone();
@@ -142,7 +144,12 @@ impl CodexAdapter {
             } else {
                 let same_owner = value["reason"] == "workspaceRoutingReady";
                 if !same_owner {
+                    let reset = self.account.published;
                     self.account = Account { stale: true, refresh_pending: true, ..Default::default() };
+                    if reset {
+                        let owner = format!("pending:{}:{}", self.connection.0, self.next_id);
+                        out.account.push(AgentEvent::Quota(QuotaObservation { account: Some(owner), plan: field(&value, "planType"), ..quota(&Value::Null, QuotaCoverage::Patch) }));
+                    }
                 }
                 self.account.plan = field(&value, "planType");
                 if same_owner {
@@ -161,6 +168,7 @@ impl CodexAdapter {
                 }
                 self.account.patches.push_back(observed);
             } else {
+                self.account.published = true;
                 out.account.push(AgentEvent::Quota(observed));
             }
         }

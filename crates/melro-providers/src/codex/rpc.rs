@@ -8,6 +8,7 @@ use std::borrow::Cow;
 #[serde(untagged)]
 pub(super) enum RpcId {
     Int(i64),
+    Unsigned(u64),
     Str(String),
 }
 
@@ -88,18 +89,19 @@ pub(super) enum Pending {
     Detached(SessionId),
     Unsubscribe(SessionId),
     Latest(SessionId, NativeId),
+    Configure(SessionId, Box<AgentCommand>),
     Start(SessionId, NativeId, ProviderSettings),
     Steer(SessionId, NativeId, NativeId),
     Interrupt(SessionId, NativeId),
     Compact(SessionId),
     List(SessionId, NativeId),
-    Stop(SessionId, NativeId, NativeId),
+    Stop(SessionId, NativeId, NativeId, u32),
 }
 
 impl Pending {
     pub(super) fn session(&self) -> Option<SessionId> {
         match self {
-            Self::Open(id) | Self::Unsubscribe(id) | Self::Latest(id, _) | Self::Start(id, ..) | Self::Steer(id, ..) | Self::Interrupt(id, _) | Self::Compact(id) | Self::List(id, _) | Self::Stop(id, ..) => Some(*id),
+            Self::Configure(id, _) | Self::Open(id) | Self::Unsubscribe(id) | Self::Latest(id, _) | Self::Start(id, ..) | Self::Steer(id, ..) | Self::Interrupt(id, _) | Self::Compact(id) | Self::List(id, _) | Self::Stop(id, ..) => Some(*id),
             Self::Initialize | Self::Account | Self::Limits(_) | Self::Models(..) | Self::Detached(_) => None,
         }
     }
@@ -154,6 +156,20 @@ impl CodexAdapter {
 
     pub(super) fn receive(&mut self, now: i64, line: &[u8], out: &mut Outbox) {
         let Ok(Envelope { id, method, params, result, error }) = serde_json::from_slice(line) else {
+            #[derive(Deserialize)]
+            struct Header {
+                id: RpcId,
+                method: String,
+            }
+            if let Ok(Header { id, method }) = serde_json::from_slice(line) {
+                let code = if super::approvals::supported(&method) {
+                    -32602
+                } else {
+                    self.diagnostics.unknown += 1;
+                    -32601
+                };
+                self.approvals.reject(out, None, id, code);
+            }
             self.malformed(out);
             return;
         };
@@ -162,15 +178,16 @@ impl CodexAdapter {
                 self.malformed(out);
                 return;
             };
+            if result.is_some() == error.is_some() || result.as_ref().or(error.as_ref()).is_none_or(|value| !value.is_object()) {
+                self.malformed(out);
+                return;
+            }
             let Some(p) = self.pending.remove(&id) else { return };
             let account = matches!(p, Pending::Account | Pending::Limits(_));
             if let Some(error) = error {
                 self.failed(p, &error, out)
             } else if let Some(result) = result {
                 self.reply(now, p, result, out)
-            } else {
-                self.malformed(out);
-                self.failed(p, &Value::Null, out)
             }
             if account {
                 self.account_followup(now, out);
@@ -178,12 +195,7 @@ impl CodexAdapter {
             return;
         }
         if let Some(id) = id {
-            if let (Some(Text(thread)), Some(Text(turn))) = (&params.thread_id, &params.turn_id) {
-                if self.streams.get(thread.as_ref()).is_some_and(|s| s.unknown_turn) {
-                    self.begin(now, thread, turn, TurnOrigin::Unknown, out);
-                }
-            }
-            self.request(id, &method, params.value(), line.len(), out);
+            self.request(now, id, &method, params.value(), line.len(), out);
             return;
         }
         if let (Some(Text(thread)), Some(Text(turn)), Some(Text(item)), Some(Text(delta))) = (&params.thread_id, &params.turn_id, &params.item_id, &params.delta) {
@@ -238,6 +250,20 @@ impl CodexAdapter {
                     }
                 }
             }
+            Pending::Configure(session, command) => {
+                let Some(thread) = self.sessions.get(&session).and_then(|s| s.thread.clone()) else { return };
+                let Some(stream) = self.streams.get_mut(&thread.0) else { return };
+                let valid = stream.preparing.take().is_some();
+                if !valid || !result.is_object() {
+                    reject(out, session, message_key(&command), RejectReason::Refused, None);
+                    return;
+                }
+                if let AgentCommand::Send { settings, .. } = &*command {
+                    stream.settings = settings.clone();
+                    stream.route.emit(out, AgentEvent::SettingsApplied(settings.clone()));
+                }
+                self.dispatch(session, thread, *command, out);
+            }
             Pending::Start(session, message, settings) => {
                 let Some(thread) = self.sessions.get(&session).and_then(|s| s.thread.clone()) else { return };
                 let Some(turn) = string(&result["turn"], "id").filter(|s| !s.is_empty()) else {
@@ -253,19 +279,31 @@ impl CodexAdapter {
                 self.begin(now, thread.as_str(), turn, TurnOrigin::User { message }, out);
             }
             Pending::List(_, thread) => self.terminal_page(now, thread, &result, out),
-            Pending::Stop(_, thread, process) => self.stopped(now, thread, process, result["terminated"] == true, out),
+            Pending::Stop(_, thread, process, run) => self.stopped(now, thread, process, run, result["terminated"] == true, out),
             Pending::Steer(..) | Pending::Interrupt(..) | Pending::Compact(_) | Pending::Unsubscribe(_) => {}
         }
     }
 
     fn failed(&mut self, p: Pending, error: &Value, out: &mut Outbox) {
-        let detail = field(error, "message").unwrap_or_else(|| phrase!("Codex RPC error", "Ошибка RPC Codex").into());
+        let detail = (!self.approvals.secret_sent).then(|| field(error, "message")).flatten().unwrap_or_else(|| phrase!("Codex RPC error", "Ошибка RPC Codex").into());
         let unavailable = error["code"] == -32601 || detail.contains("experimentalApi") || detail.contains("Method not found");
         match p {
             Pending::Initialize => self.close(DisconnectReason::ProtocolError, detail, out),
             Pending::Open(s) => self.disconnect(s, DisconnectReason::ProtocolError, detail, out),
             Pending::Account | Pending::Limits(_) => self.account_error(p, error, out),
             Pending::Models(..) => self.broadcast(notice(Severity::Warning, detail), out),
+            Pending::Configure(s, command) => {
+                if let Some(stream) = self.sessions.get(&s).and_then(|s| s.thread.as_ref()).and_then(|id| self.streams.get_mut(&id.0)) {
+                    stream.preparing = None;
+                }
+                reject(out, s, message_key(&command), RejectReason::Refused, Some(detail));
+            }
+            Pending::Compact(s) => {
+                if let Some(stream) = self.sessions.get(&s).and_then(|s| s.thread.as_ref()).and_then(|id| self.streams.get_mut(&id.0)) {
+                    stream.compacting = false;
+                }
+                reject(out, s, None, RejectReason::Refused, Some(detail));
+            }
             Pending::Start(s, message, _) | Pending::Steer(s, message, _) => {
                 if let Some(stream) = self.sessions.get(&s).and_then(|s| s.thread.as_ref()).and_then(|id| self.streams.get_mut(&id.0)) {
                     if stream.starting.as_ref() == Some(&message) {
@@ -275,11 +313,11 @@ impl CodexAdapter {
                 }
                 reject(out, s, Some(message), RejectReason::Refused, Some(detail));
             }
-            Pending::List(s, thread) | Pending::Stop(s, thread, _) => {
+            Pending::List(s, thread) | Pending::Stop(s, thread, _, _) => {
                 self.terminal_error(&thread, unavailable, out);
                 out.emit(s, Scope::Foreground, notice(Severity::Warning, detail));
             }
-            Pending::Latest(s, _) | Pending::Compact(s) | Pending::Interrupt(s, _) => reject(out, s, None, RejectReason::Refused, Some(detail)),
+            Pending::Latest(s, _) | Pending::Interrupt(s, _) => reject(out, s, None, RejectReason::Refused, Some(detail)),
             Pending::Detached(_) | Pending::Unsubscribe(_) => {}
         }
     }

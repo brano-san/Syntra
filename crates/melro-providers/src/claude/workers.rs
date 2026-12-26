@@ -15,9 +15,10 @@ impl Registry {
         self.rows.active().indicator().is_some()
     }
 
-    pub fn scope(&self, parent: Option<&str>, agent: Option<&str>) -> Scope {
+    pub fn scope(&self, connection: ConnectionId, parent: Option<&str>, agent: Option<&str>) -> Scope {
         if let Some(parent) = parent {
-            if let Some(w) = self.rows.all().iter().rev().find(|w| w.operation.as_ref().is_some_and(|op| op.as_str() == parent)) {
+            let key = operation_key(connection, parent);
+            if let Some(w) = self.rows.all().iter().rev().find(|w| w.operation.as_ref() == Some(&key)) {
                 return Scope::Worker(w.id.clone());
             }
             return Scope::Worker(agent.unwrap_or(parent).into());
@@ -131,7 +132,7 @@ impl ClaudeAdapter {
         if let Scope::Worker(id) = scope {
             w.parent = Some(id.clone());
         }
-        w.operation = Some(key.clone());
+        w.operation = Some(operation_key(self.connection, key.as_str()));
         w.title = title;
         w.role = role;
         w.can_stop = false;
@@ -151,6 +152,9 @@ impl ClaudeAdapter {
 
     fn upsert(&mut self, w: Worker, out: &mut Outbox) {
         let scope = Scope::Worker(w.id.clone());
+        if self.workers.rows.get(&w.id).is_some_and(|old| old.run < w.run) {
+            self.end(&scope, TurnOutcome::Unknown, out);
+        }
         if self.workers.rows.upsert(w.clone()) {
             self.emit(out, AgentEvent::WorkerUpserted(w.clone()));
             if terminal(w.status) {
@@ -179,22 +183,25 @@ impl ClaudeAdapter {
             return;
         }
         let Some(mut w) = self.workers.row(now, id.clone(), f.run_id, f.task_type) else { return };
-        if let Some(op) = f.tool_use_id.map(NativeId::from) {
+        if let Some(raw) = f.tool_use_id {
+            let op = operation_key(self.connection, raw);
             if let Some(call) = self.calls.get(&op) {
                 if let Scope::Worker(worker) = &call.scope {
                     w.parent = Some(worker.clone())
                 }
             }
-            if op != id && self.workers.foreground.remove(&op) {
-                if let Some(mut old) = self.workers.rows.get(&op).cloned() {
+            let previous = NativeId::from(raw);
+            if previous != id && self.workers.foreground.remove(&previous) {
+                if let Some(mut old) = self.workers.rows.get(&previous).cloned() {
                     old.status = WorkerStatus::Lost;
                     old.ended_ms = Some(now);
                     self.upsert(old, out);
+                    self.end(&Scope::Worker(previous), TurnOutcome::Unknown, out);
                 }
             }
             w.operation = Some(op);
         }
-        if let Scope::Worker(parent) = self.workers.scope(f.parent_tool_use_id, None) {
+        if let Scope::Worker(parent) = self.workers.scope(self.connection, f.parent_tool_use_id, None) {
             if parent != id {
                 w.parent = Some(parent)
             }
@@ -213,6 +220,9 @@ impl ClaudeAdapter {
         }
         if let Some(start) = f.start_time {
             w.started_ms = Some(start)
+        }
+        if f.is_backgrounded == Some(true) {
+            self.workers.foreground.remove(&id);
         }
         if f.is_backgrounded == Some(false) {
             self.workers.foreground.insert(id.clone());
@@ -269,9 +279,9 @@ impl ClaudeAdapter {
             }
             row.started_ms = t["start_time"].as_i64().or(row.started_ms);
             if let Some(op) = t["tool_use_id"].as_str() {
-                row.operation = Some(op.into())
+                row.operation = Some(operation_key(self.connection, op))
             }
-            if let Scope::Worker(parent) = self.workers.scope(t["parent_tool_use_id"].as_str(), None) {
+            if let Scope::Worker(parent) = self.workers.scope(self.connection, t["parent_tool_use_id"].as_str(), None) {
                 row.parent = Some(parent)
             }
             rows.push(row);
@@ -281,7 +291,7 @@ impl ClaudeAdapter {
                 rows.push(w.clone())
             }
         }
-        let gone: Vec<_> = self.workers.rows.all().iter().filter(|w| w.status == WorkerStatus::Running && !rows.iter().any(|r| r.id == w.id)).map(|w| w.id.clone()).collect();
+        let gone: Vec<_> = self.workers.rows.all().iter().filter(|w| w.status == WorkerStatus::Running && !rows.iter().any(|r| r.id == w.id && r.run == w.run)).map(|w| w.id.clone()).collect();
         self.workers.rows.reconcile(None, rows.clone(), now);
         self.requests.retain(|_, r| !matches!(r,Control::Stop(target) if !self.workers.rows.is_running(target)));
         self.workers.trim();

@@ -121,6 +121,9 @@ impl CodexAdapter {
     fn disconnect(&mut self, session: SessionId, reason: DisconnectReason, detail: String, out: &mut Outbox) {
         if let Some(state) = self.sessions.remove(&session) {
             let resumable = state.thread.is_some() || matches!(state.spec.open, Open::Resume(_));
+            for command in state.queued {
+                reject(out, session, message_key(&command), RejectReason::Refused, None);
+            }
             self.streams.retain(|_, stream| stream.route.session != session);
             self.approvals.detach(session, out);
             self.pending.retain(|_, p| p.session() != Some(session));
@@ -198,7 +201,7 @@ impl Adapter for CodexAdapter {
             return;
         };
         let Some(thread) = state.thread.clone() else {
-            if state.queued.len() >= 16 {
+            if !matches!(command, AgentCommand::Send { .. }) || !state.queued.is_empty() {
                 reject(out, session, message_key(&command), RejectReason::Busy, None);
             } else {
                 state.queued.push_back(command);

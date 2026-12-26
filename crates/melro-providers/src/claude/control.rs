@@ -25,6 +25,8 @@ impl ClaudeAdapter {
         let desired = &pending.settings;
         if desired.model != self.applied.model {
             self.control(out, Control::Model(desired.model.clone()), json!({"subtype":"set_model","model":desired.model.as_deref().unwrap_or("default")}));
+        } else if desired.effort != self.applied.effort {
+            self.control(out, Control::Effort(desired.effort.clone()), json!({"subtype":"apply_flag_settings","settings":{"effortLevel":desired.effort}}));
         } else if self.mode_unconfirmed || desired.permissions != self.applied.permissions {
             self.control(out, Control::Mode(desired.permissions), json!({"subtype":"set_permission_mode","mode":mode(desired.permissions)}));
         } else {
@@ -82,9 +84,19 @@ impl ClaudeAdapter {
     }
 
     pub(super) fn response(&mut self, r: &Value, out: &mut Outbox) {
+        if !matches!(string(r, "subtype"), "error" | "success") || !r["request_id"].is_string() {
+            self.invalid_response(out);
+            return;
+        }
         let Some(control) = self.requests.remove(string(r, "request_id")) else { return };
-        let success = r["subtype"] == "success";
         let data = &r["response"];
+        let consistent = match &control {
+            Control::Mode(mode) => data.get("mode").or_else(|| data.get("current_permission_mode")).is_none_or(|v| v.as_str().and_then(permission) == Some(*mode)),
+            Control::Effort(effort) => data.get("effort").is_none_or(|v| v == &json!(effort)),
+            Control::Model(Some(model)) => data.get("model").is_none_or(|v| v == model),
+            _ => true,
+        };
+        let success = r["subtype"] == "success" && consistent;
         let error = string(r, "error");
         let reason = failure(error);
         match control {
@@ -96,14 +108,24 @@ impl ClaudeAdapter {
                 self.disconnect(out, error, DisconnectReason::ProtocolError, reason.into());
             }
             Control::Usage(asked) => self.usage(asked, success, data, error, out),
-            Control::Model(_) | Control::Mode(_) if !success => {
+            Control::Model(_) | Control::Effort(_) | Control::Mode(_) if !success => {
+                if !consistent {
+                    if let Some(model) = data["model"].as_str() {
+                        self.applied.model = Some(model.into());
+                    }
+                    if let Some(effort) = data.get("effort") {
+                        self.applied.effort = effort.as_str().map(str::to_owned);
+                    }
+                    self.mode_unconfirmed = true;
+                }
                 if let Some(p) = self.pending.take() {
                     self.reject(out, Some(p.key), RejectReason::Refused, Some(reason))
                 }
             }
-            Control::Model(_) | Control::Mode(_) => {
+            Control::Model(_) | Control::Effort(_) | Control::Mode(_) => {
                 match control {
                     Control::Model(model) => self.applied.model = model,
+                    Control::Effort(effort) => self.applied.effort = effort,
                     Control::Mode(p) => {
                         self.applied.permissions = p;
                         self.mode_unconfirmed = false;
