@@ -46,10 +46,10 @@ fn cli_matches_public_iterator_and_reduces_without_missing_patches() {
                 }
                 _ => {}
             }
-            assert!(state.apply(SessionEvent { session: SessionId(1), connection: ConnectionId(2), sequence: i as u64 + 1, at_ms: i as i64, scope: Scope::Foreground, event }));
-            for change in state.take_changes() {
+            assert!(state.apply(SessionEvent { session: SessionId(1), connection: ConnectionId(2), at_ms: i as i64, scope: Scope::Foreground, event }));
+            for change in state.take_batch().iter().flat_map(|batch| batch.changes.iter()) {
                 if let Change::Block { patch, .. } = change {
-                    assert!(!matches!(doc.apply(patch), Applied::Missing(_)));
+                    assert!(!matches!(doc.apply(patch.clone()), Applied::Missing(_)));
                 }
             }
         }

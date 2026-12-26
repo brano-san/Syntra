@@ -44,7 +44,7 @@ fn measure<T>(name: &'static str, units: usize, mut prepare: impl FnMut() -> T, 
 fn core() -> Vec<Metric> {
     let session = SessionId(1);
     let connection = ConnectionId(1);
-    let events: Vec<_> = corpus(600, Style::Mixed, 13).enumerate().map(|(i, event)| SessionEvent { session, connection, sequence: i as u64 + 1, at_ms: i as i64, scope: Scope::Foreground, event }).collect();
+    let events: Vec<_> = corpus(600, Style::Mixed, 13).enumerate().map(|(i, event)| SessionEvent { session, connection, at_ms: i as i64, scope: Scope::Foreground, event }).collect();
     let new_session = || {
         let mut state = SessionState::new(session, Default::default());
         state.connecting(connection);
@@ -64,9 +64,9 @@ fn core() -> Vec<Metric> {
     let mut patches = vec![];
     for event in events {
         state.apply(event);
-        for change in state.take_changes() {
+        for change in state.take_batch().iter().flat_map(|batch| batch.changes.iter()) {
             if let Change::Block { patch, .. } = change {
-                patches.push(patch);
+                patches.push(patch.clone());
             }
         }
     }
@@ -82,12 +82,12 @@ fn core() -> Vec<Metric> {
     );
     let mut state = new_session();
     for (i, event) in corpus(6000, Style::Mixed, 23).enumerate() {
-        state.apply(SessionEvent { session, connection, sequence: i as u64 + 1, at_ms: i as i64, scope: Scope::Foreground, event });
+        state.apply(SessionEvent { session, connection, at_ms: i as i64, scope: Scope::Foreground, event });
     }
-    let blocks = state.take_changes();
+    let blocks = state.take_batch().map(|batch| batch.changes).unwrap_or_default();
     let load = || {
         let mut doc = Document::default();
-        for change in &blocks {
+        for change in blocks.iter() {
             if let Change::Block { patch, .. } = change {
                 doc.apply(patch.clone());
             }
