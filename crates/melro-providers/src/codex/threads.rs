@@ -28,6 +28,9 @@ pub(super) struct Stream {
     pub active: Option<NativeId>,
     pub starting: Option<NativeId>,
     pub unknown_turn: bool,
+    pub compacting: bool,
+    last_boundary: Option<NativeId>,
+    pub preparing: Option<ProviderSettings>,
     pub closed: VecDeque<NativeId>,
     pub messages: VecDeque<NativeId>,
     pub items: items::Items,
@@ -37,12 +40,43 @@ pub(super) struct Stream {
 }
 
 impl Stream {
-    pub fn new(route: Route, settings: ProviderSettings) -> Self {
-        Self { route, settings, active: None, starting: None, unknown_turn: false, closed: Default::default(), messages: Default::default(), items: Default::default(), agent: None, after_replay: None, terminals: Default::default() }
+    pub fn new(connection: ConnectionId, thread: &str, route: Route, settings: ProviderSettings) -> Self {
+        Self {
+            route,
+            settings,
+            compacting: false,
+            last_boundary: None,
+            preparing: None,
+            active: None,
+            starting: None,
+            unknown_turn: false,
+            closed: Default::default(),
+            messages: Default::default(),
+            items: items::Items::new(connection, thread),
+            agent: None,
+            after_replay: None,
+            terminals: Default::default(),
+        }
+    }
+
+    pub(super) fn compacted(&mut self, turn: &str, out: &mut Outbox) {
+        if self.last_boundary.as_ref().is_some_and(|id| id.as_str() == turn) {
+            return;
+        }
+        self.last_boundary = Some(turn.into());
+        self.compacting = false;
+        self.route.emit(out, AgentEvent::HistoryBoundary { compacted: true });
+    }
+
+    fn remember_end(&mut self, turn: NativeId) {
+        if self.closed.len() >= 256 {
+            self.closed.pop_front();
+        }
+        self.closed.push_back(turn);
     }
 
     fn busy(&self) -> bool {
-        self.active.is_some() || self.unknown_turn || self.starting.is_some()
+        self.preparing.is_some() || self.compacting || self.active.is_some() || self.unknown_turn || self.starting.is_some()
     }
 }
 
@@ -56,11 +90,14 @@ fn policies(mode: PermissionMode) -> (&'static str, &'static str) {
 
 fn applied(value: &Value, wanted: &ProviderSettings) -> Option<ProviderSettings> {
     let sandbox = value.get("sandboxPolicy").unwrap_or(&value["sandbox"]);
+    if sandbox["networkAccess"] == true || !array(sandbox, "writableRoots").is_empty() {
+        return None;
+    }
     let permissions = match string(sandbox, "type").or_else(|| sandbox.as_str()) {
         Some("readOnly" | "read-only") if wanted.permissions == PermissionMode::Plan => PermissionMode::Plan,
         Some("readOnly" | "read-only") => PermissionMode::ReadOnly,
         Some("workspaceWrite" | "workspace-write") if value["approvalPolicy"] == "on-request" => PermissionMode::AcceptEdits,
-        Some("workspaceWrite" | "workspace-write") => PermissionMode::Ask,
+        Some("workspaceWrite" | "workspace-write") if value["approvalPolicy"].is_null() || value["approvalPolicy"] == "untrusted" => PermissionMode::Ask,
         None if sandbox.is_null() => wanted.permissions,
         _ => return None,
     };
@@ -111,12 +148,13 @@ impl CodexAdapter {
         }
         let external_id = NativeId::from(id);
         state.thread = Some(external_id.clone());
-        let Some(settings) = applied(result, &state.spec.settings) else {
+        let initial = ProviderSettings { effort: None, ..state.spec.settings.clone() };
+        let Some(settings) = applied(result, &initial) else {
             self.disconnect(session, DisconnectReason::ProtocolError, phrase!("Unsupported sandbox", "Неподдерживаемая изоляция").into(), out);
             self.unsubscribe(session, id, out);
             return;
         };
-        let mut stream = Stream::new(Route { session, scope: Scope::Foreground }, settings.clone());
+        let mut stream = Stream::new(self.connection, id, Route { session, scope: Scope::Foreground }, settings.clone());
         let active = thread["status"]["type"] == "active";
         stream.unknown_turn = active;
         stream.route.emit(
@@ -147,15 +185,31 @@ impl CodexAdapter {
 
     pub(super) fn dispatch(&mut self, session: SessionId, thread: NativeId, command: AgentCommand, out: &mut Outbox) {
         let Some(stream) = self.streams.get(&thread.0) else { return };
-        let busy = stream.busy() || self.pending.values().any(|p| matches!(p,Pending::Compact(s) if *s==session));
+        let busy = stream.busy() || self.pending.values().any(|p| matches!(p,Pending::Compact(s)|Pending::Configure(s,_) if *s==session));
         match command {
             AgentCommand::Send { message, .. } if busy => reject(out, session, Some(message), RejectReason::Busy, None),
             AgentCommand::Interrupt { ref turn } | AgentCommand::Steer { ref turn, .. } if stream.active.as_ref() != Some(turn) => reject(out, session, message_key(&command), RejectReason::StaleTurn, None),
-            AgentCommand::Send { message, text, attachments, settings } => {
+            AgentCommand::Send { message, text, attachments, mut settings } => {
+                if attachments.iter().any(|a| a.source.target != self.target) || stream.messages.contains(&message) {
+                    reject(out, session, Some(message), RejectReason::Refused, None);
+                    return;
+                }
+                settings.model = settings.model.or_else(|| stream.settings.model.clone());
+                settings.effort = settings.effort.or_else(|| stream.settings.effort.clone());
                 let (policy, sandbox) = policies(settings.permissions);
                 let sandbox = if sandbox == "read-only" { json!({"type":"readOnly","networkAccess":false}) } else { json!({"type":"workspaceWrite","writableRoots":[],"networkAccess":false,"excludeTmpdirEnvVar":false,"excludeSlashTmp":false}) };
                 let params = json!({"model":settings.model,"effort":settings.effort,"approvalPolicy":policy,"sandboxPolicy":sandbox});
-                self.send(thread, Pending::Start(session, message, settings), params, &text, attachments, out);
+                if settings != stream.settings {
+                    if let Some(stream) = self.streams.get_mut(&thread.0) {
+                        stream.preparing = Some(settings.clone());
+                    }
+                    let mut params = params;
+                    params["threadId"] = json!(thread);
+                    let command = AgentCommand::Send { message, text, attachments, settings };
+                    self.call(Pending::Configure(session, Box::new(command)), "thread/settings/update", params, out);
+                } else {
+                    self.send(thread, Pending::Start(session, message, settings), params, &text, attachments, out);
+                }
             }
             AgentCommand::Steer { turn, message, text, attachments } => {
                 self.send(thread, Pending::Steer(session, message, turn), json!({}), &text, attachments, out);
@@ -168,7 +222,12 @@ impl CodexAdapter {
             AgentCommand::StopWorkers { kind, confirmed } => self.stop_workers(session, kind, confirmed, out),
             AgentCommand::MessageWorker { .. } => reject(out, session, None, RejectReason::Unsupported, None),
             AgentCommand::Compact if busy => reject(out, session, None, RejectReason::Busy, None),
-            AgentCommand::Compact => self.call(Pending::Compact(session), "thread/compact/start", json!({"threadId":thread}), out),
+            AgentCommand::Compact => {
+                if let Some(stream) = self.streams.get_mut(&thread.0) {
+                    stream.compacting = true;
+                }
+                self.call(Pending::Compact(session), "thread/compact/start", json!({"threadId":thread}), out)
+            }
         }
     }
 
@@ -186,7 +245,7 @@ impl CodexAdapter {
             reject(out, stream.route.session, Some(message.clone()), RejectReason::Refused, None);
             return;
         }
-        if stream.messages.len() >= 256 || stream.messages.contains(message) {
+        if stream.messages.contains(message) {
             reject(out, stream.route.session, Some(message.clone()), RejectReason::Busy, None);
             return;
         }
@@ -201,6 +260,9 @@ impl CodexAdapter {
         if matches!(p, Pending::Start(..)) {
             stream.starting = Some(message.clone());
         }
+        if stream.messages.len() >= 256 {
+            stream.messages.pop_front();
+        }
         stream.messages.push_back(message.clone());
         self.call(p, method, params, out);
     }
@@ -212,32 +274,38 @@ impl CodexAdapter {
         }
         let turn = NativeId::from(id);
         stream.unknown_turn = false;
+        stream.compacting = false;
+        stream.preparing = None;
         stream.active = Some(turn.clone());
         stream.agent_started(now, out);
         stream.route.emit(out, AgentEvent::TurnStarted { turn, origin });
     }
 
     fn end(&mut self, now: i64, thread: &str, value: &Value, out: &mut Outbox) {
-        let Some(id) = string(value, "id") else { return };
+        let Some(id) = string(value, "id").filter(|s| !s.is_empty()) else { return };
+        if value["status"] == "inProgress" {
+            return;
+        }
         let Some(stream) = self.streams.get_mut(thread) else { return };
         if stream.unknown_turn && !stream.closed.iter().any(|v| v.as_str() == id) {
             self.begin(now, thread, id, TurnOrigin::Unknown, out);
         }
         let Some(stream) = self.streams.get_mut(thread) else { return };
         if stream.active.as_ref().map(NativeId::as_str) != Some(id) {
+            if !stream.closed.iter().any(|old| old.as_str() == id) {
+                stream.remember_end(id.into());
+            }
             return;
         }
         let Some(turn) = stream.active.take() else { return };
         let outcome = match string(value, "status") {
             Some("completed") => TurnOutcome::Completed,
             Some("interrupted") => TurnOutcome::Interrupted,
+            Some("failed") if self.approvals.secret_sent => TurnOutcome::Failed { message: phrase!("Codex error", "Ошибка Codex").into() },
             Some("failed") => TurnOutcome::Failed { message: field(&value["error"], "message").unwrap_or_else(|| phrase!("Codex error", "Ошибка Codex").into()) },
             _ => TurnOutcome::Unknown,
         };
-        stream.closed.push_back(turn.clone());
-        if stream.closed.len() > 256 {
-            stream.closed.pop_front();
-        }
+        stream.remember_end(turn.clone());
         stream.background(now, &turn, out);
         self.approvals.end(thread, &turn, out);
         stream.agent_ended(now, &outcome, out);
@@ -250,7 +318,7 @@ impl CodexAdapter {
             let Some(v) = self.buffered.remove(index) else { break };
             self.buffered_bytes -= v.size;
             if let Some(id) = v.rpc {
-                self.request(id, &v.method, v.params, v.size, out);
+                self.request(v.now, id, &v.method, v.params, v.size, out);
             } else {
                 self.notification(v.now, &v.method, v.params, v.size, out);
             }
@@ -266,7 +334,7 @@ impl CodexAdapter {
         if v.size > MAX_BUFFER {
             self.diagnostics.dropped += 1;
             if let Some(id) = v.rpc {
-                rpc::rpc_error(out, None, id, -32000);
+                self.approvals.reject(out, None, id, -32000);
             }
             return;
         }
@@ -283,12 +351,40 @@ impl CodexAdapter {
     }
 
     pub(super) fn notification(&mut self, now: i64, method: &str, params: Value, size: usize, out: &mut Outbox) {
+        if !matches!(
+            method,
+            "thread/started"
+                | "turn/started"
+                | "turn/completed"
+                | "thread/status/changed"
+                | "thread/settings/updated"
+                | "thread/tokenUsage/updated"
+                | "turn/plan/updated"
+                | "item/started"
+                | "item/completed"
+                | "item/fileChange/patchUpdated"
+                | "serverRequest/resolved"
+                | "thread/compacted"
+                | "error"
+                | "warning"
+                | "guardianWarning"
+                | "configWarning"
+                | "deprecationNotice"
+                | "thread/closed"
+                | "item/agentMessage/delta"
+                | "item/commandExecution/outputDelta"
+                | "item/fileChange/outputDelta"
+                | "item/reasoning/summaryTextDelta"
+        ) {
+            self.diagnostics.unknown += 1;
+            return;
+        }
         let thread_data = &params["thread"];
         let parent = string(thread_data, "parentThreadId").or_else(|| string(&thread_data["source"]["subAgent"]["thread_spawn"], "parent_thread_id"));
         let target = if method == "thread/started" { parent.or_else(|| string(thread_data, "id")) } else { string(&params, "threadId") };
         if target.is_none() && matches!(method, "warning" | "configWarning" | "deprecationNotice" | "guardianWarning" | "error") {
             self.diagnostics.deprecated += u64::from(method == "deprecationNotice");
-            self.broadcast(warning(&params, method), out);
+            self.broadcast(warning(&params, method, self.approvals.secret_sent), out);
             return;
         }
         let Some(thread) = target else {
@@ -306,7 +402,8 @@ impl CodexAdapter {
             "thread/started" => {}
             "turn/started" => {
                 if let Some(id) = string(&params["turn"], "id") {
-                    self.begin(now, thread, id, TurnOrigin::Unknown, out);
+                    let origin = stream.starting.clone().map_or(TurnOrigin::Unknown, |message| TurnOrigin::User { message });
+                    self.begin(now, thread, id, origin, out);
                 }
             }
             "turn/completed" => self.end(now, thread, &params["turn"], out),
@@ -328,7 +425,10 @@ impl CodexAdapter {
                 _ => {}
             },
             "thread/settings/updated" => {
-                if let Some(settings) = applied(&params["threadSettings"], &stream.settings) {
+                if let Some(settings) = applied(&params["threadSettings"], stream.preparing.as_ref().unwrap_or(&stream.settings)) {
+                    if stream.preparing.as_ref().is_some_and(|wanted| wanted != &settings) {
+                        stream.preparing = None;
+                    }
                     stream.settings = settings.clone();
                     route.emit(out, AgentEvent::SettingsApplied(settings));
                 } else if route.scope == Scope::Foreground {
@@ -356,7 +456,7 @@ impl CodexAdapter {
                         })
                     })
                     .collect();
-                route.emit(out, AgentEvent::Plan { key: format!("{turn}/plan").into(), steps });
+                route.emit(out, AgentEvent::Plan { key: stream.items.key(turn, None), steps });
             }
             "item/started" | "item/completed" => {
                 if stream.unknown_turn {
@@ -368,22 +468,32 @@ impl CodexAdapter {
             "serverRequest/resolved" => self.approvals.resolved(thread, &params, out),
             "thread/compacted" => {
                 self.diagnostics.deprecated += 1;
-                route.emit(out, AgentEvent::HistoryBoundary { compacted: true });
+                stream.compacted(turn, out);
             }
             "error" | "warning" | "guardianWarning" | "configWarning" | "deprecationNotice" => {
                 self.diagnostics.deprecated += u64::from(method == "deprecationNotice");
-                route.emit(out, warning(&params, method));
+                route.emit(out, warning(&params, method, self.approvals.secret_sent));
             }
             "thread/closed" if route.scope == Scope::Foreground => self.disconnect(route.session, DisconnectReason::ProcessExited, "thread/closed".into(), out),
-            "thread/closed" => stream.agent_status(now, WorkerStatus::Lost, out),
+            "thread/closed" => {
+                self.approvals.close_thread(thread, out);
+                if let Some(turn) = stream.active.take() {
+                    stream.remember_end(turn.clone());
+                    route.emit(out, AgentEvent::TurnEnded { turn, outcome: TurnOutcome::Unknown });
+                }
+                stream.agent_status(now, WorkerStatus::Lost, out)
+            }
             _ if params["delta"].is_string() => stream.delta(method, turn, string(&params, "itemId").unwrap_or_default(), string(&params, "delta").unwrap_or_default(), out),
             _ => self.diagnostics.unknown += 1,
         }
     }
 }
 
-fn warning(v: &Value, method: &str) -> AgentEvent {
+fn warning(v: &Value, method: &str, redacted: bool) -> AgentEvent {
     let severity = if method == "error" && v["willRetry"] != true { Severity::Error } else { Severity::Warning };
+    if redacted {
+        return notice(severity, phrase!("Codex diagnostic hidden after confidential input", "Диагностика Codex скрыта после ввода секретных данных"));
+    }
     let text = field(v, "message").or_else(|| field(v, "summary")).or_else(|| field(&v["error"], "message")).unwrap_or_else(|| method.into());
     AgentEvent::Notice { severity, text, detail: field(v, "details") }
 }

@@ -2,6 +2,7 @@ use super::*;
 use melro_core::phrase;
 
 struct Prompt {
+    fingerprint: u64,
     exits_plan: bool,
     rpc: Value,
     scope: Scope,
@@ -37,7 +38,7 @@ fn questions(input: &Value) -> Vec<Question> {
         .filter_map(|q| {
             let text = q["question"].as_str()?;
             let choices = items(&q["options"]).iter().map(|o| QuestionChoice { label: string(o, "label").into(), description: string(o, "description").into() }).collect();
-            Some(Question { id: text.into(), header: string(q, "header").into(), text: text.into(), choices, multiple: q["multiSelect"] == true, free_text: q["allowFreeText"] != false, secret: q["secret"] == true })
+            Some(Question { id: text.into(), header: string(q, "header").into(), text: text.into(), choices, multiple: q["multiSelect"] == true, free_text: q["allowFreeText"] != false, secret: q["secret"] == true || q["isSecret"] == true })
         })
         .collect()
 }
@@ -61,11 +62,11 @@ fn extra(request: &Value, input: &Value) -> Vec<String> {
                         "write" => phrase!("Write", "Запись"),
                         _ => key,
                     };
-                    list.push(format!("{label} {}", capped(&value.to_string(), 2048)));
+                    list.push(format!("{label} {}", value));
                 }
             } else {
                 for value in items(permissions) {
-                    list.push(capped(value.as_str().unwrap_or(&value.to_string()), 2048))
+                    list.push(value.to_string())
                 }
             }
         }
@@ -82,7 +83,7 @@ fn subject(name: &str, input: &Value, request: &Value, cwd: &str) -> ApprovalSub
         "Edit" => ApprovalSubject::Edit { changes: vec![tools::proposed(path, string(input, "old_string"), string(input, "new_string"), ChangeKind::Modify)] },
         "Write" => ApprovalSubject::Edit { changes: vec![tools::proposed(path, "", string(input, "content"), ChangeKind::Add)] },
         "AskUserQuestion" => ApprovalSubject::Questions(questions(input)),
-        "ExitPlanMode" => ApprovalSubject::Tool { name: name.into(), input: capped(string(input, "plan"), FIELD_BYTES) },
+        "ExitPlanMode" if input.as_object().is_some_and(|o| o.len() == 1 && input["plan"].is_string()) => ApprovalSubject::Tool { name: name.into(), input: string(input, "plan").into() },
         _ => ApprovalSubject::Tool { name: name.into(), input: tools::capped_input(input) },
     }
 }
@@ -90,6 +91,15 @@ fn subject(name: &str, input: &Value, request: &Value, cwd: &str) -> ApprovalSub
 fn suggestion(v: &Value, name: &str) -> Option<(ApprovalChoice, String)> {
     let destination = v["destination"].as_str()?;
     if !matches!(destination, "session" | "userSettings" | "projectSettings" | "localSettings") {
+        return None;
+    }
+    let fields = match string(v, "type") {
+        "setMode" => &["type", "destination", "mode"][..],
+        "addRules" => &["type", "destination", "behavior", "rules"],
+        "addDirectories" => &["type", "destination", "directories"],
+        _ => return None,
+    };
+    if v.as_object()?.keys().any(|k| !fields.contains(&k.as_str())) {
         return None;
     }
     match string(v, "type") {
@@ -106,7 +116,13 @@ fn suggestion(v: &Value, name: &str) -> Option<(ApprovalChoice, String)> {
             let labels = rules
                 .iter()
                 .map(|rule| {
-                    let tool = rule["toolName"].as_str()?;
+                    if rule.as_object()?.keys().any(|k| !matches!(k.as_str(), "ruleContent" | "toolName")) || !(rule["ruleContent"].is_null() || rule["ruleContent"].is_string()) {
+                        return None;
+                    }
+                    let tool = rule["toolName"].as_str()?.trim();
+                    if tool.is_empty() || tool != rule["toolName"] {
+                        return None;
+                    }
                     Some(match rule["ruleContent"].as_str() {
                         Some(content) => format!("{tool}({content})"),
                         None => tool.into(),
@@ -148,11 +164,32 @@ fn options(request: &Value, name: &str, serial: u32) -> Vec<Choice> {
 }
 
 impl ClaudeAdapter {
-    pub(super) fn request(&mut self, scope: Scope, rpc: Value, mut request: Value, out: &mut Outbox) {
-        if !(rpc.is_string() || rpc.is_number()) || self.approvals.seen.contains(&rpc.to_string()) {
+    fn request_error(&self, rpc: Value, out: &mut Outbox) {
+        out.write_urgent(
+            self.session,
+            None,
+            encode(json!({"type":"control_response","response":{"request_id":rpc,"subtype":"error","error":"Melro cannot show this request in full (invalid, unsupported or too large), so it was not approved. Split large writes into smaller edits."}})),
+        );
+    }
+
+    pub(super) fn request(&mut self, scope: Scope, rpc: Value, mut request: Value, size: usize, out: &mut Outbox) {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hash = DefaultHasher::new();
+        (&scope, &request).hash(&mut hash);
+        let fingerprint = hash.finish();
+        if self.approvals.seen.contains(&rpc.to_string()) {
+            if self.approvals.active.values().any(|p| p.rpc == rpc && p.fingerprint != fingerprint) {
+                self.cancel(rpc.clone(), out);
+                self.request_error(rpc, out);
+            }
+            return;
+        }
+        if !(rpc.is_string() || rpc.is_i64() || rpc.is_u64()) {
+            self.request_error(rpc, out);
             return;
         }
         if self.approvals.seen.len() >= 65536 || self.approvals.active.len() >= 256 || rpc.as_str().is_some_and(|id| id.len() > 1024) {
+            self.request_error(rpc, out);
             self.overflow(out);
             return;
         }
@@ -162,7 +199,17 @@ impl ClaudeAdapter {
             out.write_urgent(self.session, None, encode(json!({"type":"control_response","response":{"request_id":rpc,"subtype":"error","error":"Unsupported control request"}})));
             return;
         }
-        let operation = request["tool_use_id"].as_str().map(NativeId::from);
+        let input = &request["input"];
+        let name = string(&request, "tool_name");
+        if size > FIELD_BYTES
+            || matches!(name, "Bash" | "PowerShell" | "Powershell") && string(input, "command").trim().is_empty()
+            || matches!(name, "Edit" | "Write") && (string(input, "file_path").is_empty() || size > FIELD_BYTES / 3)
+            || name == "AskUserQuestion" && (questions(input).is_empty() || questions(input).len() != items(&input["questions"]).len())
+        {
+            self.request_error(rpc, out);
+            return;
+        }
+        let operation = request["tool_use_id"].as_str().map(|id| operation_key(self.connection, id));
         let call = operation.as_ref().and_then(|op| self.calls.get(op));
         if call.is_some_and(|c| c.ended) {
             out.write_urgent(self.session, None, encode(json!({"type":"control_response","response":{"request_id":rpc,"subtype":"error","error":"Turn ended"}})));
@@ -170,7 +217,7 @@ impl ClaudeAdapter {
         }
         let scope = match call {
             Some(c) => c.scope.clone(),
-            None if scope == Scope::Foreground => self.workers.scope(request["parent_tool_use_id"].as_str(), request["agent_id"].as_str()),
+            None if scope == Scope::Foreground => self.workers.scope(self.connection, request["parent_tool_use_id"].as_str(), request["agent_id"].as_str()),
             None => scope,
         };
         self.begin(&scope, out);
@@ -186,13 +233,26 @@ impl ClaudeAdapter {
                 out.emit(self.session, scope.clone(), AgentEvent::PlanProposed { key, text: capped(text, FIELD_BYTES).into() });
             }
         }
-        let reason = request["decision_reason"].as_str().or(request["description"].as_str()).map(|s| capped(s, 4096));
+        let mut reason = request["decision_reason"].as_str().or(request["description"].as_str()).map(|s| capped(s, 4096));
+        if !matches!(&subject, ApprovalSubject::Command { .. }) {
+            let mut context = extra(&request, &input);
+            if !context.is_empty() {
+                context.extend(reason);
+                reason = Some(context.join("\n"));
+            }
+        }
+        if name == "Edit" && input["replace_all"] == true {
+            reason = Some(format!("{}\n{}", phrase!("Replace all occurrences", "Заменить все вхождения"), reason.unwrap_or_default()));
+        }
         let options = choices.iter().map(|c| c.option.clone()).collect();
-        self.approvals.active.insert(id, Prompt { exits_plan: name == "ExitPlanMode", rpc, scope: scope.clone(), operation: operation.clone(), input, choices });
+        self.approvals.active.insert(id, Prompt { fingerprint, exits_plan: name == "ExitPlanMode", rpc, scope: scope.clone(), operation: operation.clone(), input, choices });
         out.emit(self.session, scope, AgentEvent::ApprovalRequested(ApprovalRequest { id, operation, blocking: true, subject, reason, options }));
     }
 
     pub(super) fn cancel(&mut self, rpc: Value, out: &mut Outbox) {
+        if self.approvals.seen.len() < 65536 && rpc.as_str().is_none_or(|s| s.len() <= 1024) {
+            self.approvals.seen.insert(rpc.to_string());
+        }
         if let Some(id) = self.approvals.active.iter().find(|(_, p)| p.rpc == rpc).map(|(id, _)| *id) {
             if let Some(prompt) = self.approvals.active.remove(&id) {
                 out.emit(self.session, prompt.scope, AgentEvent::ApprovalResolved { id, resolution: ApprovalResolution::Withdrawn });
@@ -206,7 +266,7 @@ impl ClaudeAdapter {
             return;
         };
         let Some(index) = p.choices.iter().position(|c| c.option.id == option) else {
-            self.emit(out, AgentEvent::ApprovalReplyFailed { id, retryable: true });
+            out.emit(self.session, p.scope.clone(), AgentEvent::ApprovalReplyFailed { id, retryable: true });
             self.approvals.active.insert(id, p);
             self.reject(out, None, RejectReason::StaleApproval, None);
             return;
@@ -229,10 +289,11 @@ impl ClaudeAdapter {
                 for q in questions(&p.input) {
                     let Some(values) = answers.0.get(&q.id).filter(|v| !v.is_empty() && (q.multiple || v.len() == 1) && (q.free_text || v.iter().all(|s| q.choices.iter().any(|o| o.label == *s)))) else {
                         p.choices.push(choice);
+                        out.emit(self.session, p.scope.clone(), AgentEvent::ApprovalReplyFailed { id, retryable: true });
                         self.approvals.active.insert(id, p);
-                        self.emit(out, AgentEvent::ApprovalReplyFailed { id, retryable: true });
                         return;
                     };
+                    self.secret_sent |= q.secret;
                     mapped.insert(q.text, values.join(", ").into());
                 }
                 p.input["answers"] = Value::Object(mapped);

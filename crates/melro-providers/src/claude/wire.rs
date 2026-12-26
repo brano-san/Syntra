@@ -44,6 +44,7 @@ pub(super) struct Frame<'a> {
     is_error: bool,
     errors: Value,
     result: Option<String>,
+    result_index: Option<u64>,
     api_error_status: Option<u16>,
     error: Value,
 }
@@ -82,10 +83,11 @@ struct Block {
     kind: String,
     tool: Option<NativeId>,
     key: NativeId,
+    stopped: bool,
 }
 
 impl ClaudeAdapter {
-    pub(super) fn receive(&mut self, now: i64, f: Frame<'_>, out: &mut Outbox) {
+    pub(super) fn receive(&mut self, now: i64, f: Frame<'_>, size: usize, out: &mut Outbox) {
         if let Some(uuid) = f.uuid {
             let id = NativeId::from(uuid);
             if !self.uuids.insert(id.clone()) {
@@ -98,14 +100,14 @@ impl ClaudeAdapter {
                 }
             }
         }
-        let scope = self.workers.scope(f.parent_tool_use_id, f.agent_id);
+        let scope = self.workers.scope(self.connection, f.parent_tool_use_id, f.agent_id);
         if self.streams.len() >= LIMIT && !self.streams.contains_key(&scope) {
             self.overflow(out);
             return;
         }
         match f.kind {
             "control_response" => self.response(&f.response, out),
-            "control_request" => self.request(scope, f.request_id, f.request, out),
+            "control_request" => self.request(scope, f.request_id, f.request, size, out),
             "control_cancel_request" => self.cancel(f.request_id, out),
             "rate_limit_event" => {
                 if !self.signed_out {
@@ -166,6 +168,9 @@ impl ClaudeAdapter {
             Scope::Worker(id) => TurnOrigin::Worker { id: id.clone() },
             Scope::Foreground => {
                 self.compacting = false;
+                if let Some(pending) = self.pending.take() {
+                    self.reject(out, Some(pending.key), RejectReason::Busy, None);
+                }
                 if let Some(message) = self.sent.take() {
                     self.notification = None;
                     self.emit(out, AgentEvent::MessageAccepted { key: message.clone() });
@@ -185,11 +190,12 @@ impl ClaudeAdapter {
         let Some(stream) = self.streams.get_mut(scope) else { return };
         let Some(turn) = stream.turn.take() else { return };
         for msg in stream.messages.values() {
-            for block in msg.open.values().filter(|b| b.kind == "text") {
+            for block in msg.open.values().filter(|b| b.kind == "text" && !b.stopped) {
                 out.emit(self.session, scope.clone(), AgentEvent::TextClosed { key: block.key.clone() })
             }
         }
         stream.messages.clear();
+        stream.snapshots.clear();
         stream.current = None;
         if scope == &Scope::Foreground {
             self.interrupt = None;
@@ -210,12 +216,15 @@ impl ClaudeAdapter {
         if matches!(e.kind, "ping" | "message_delta") {
             return;
         }
+        if matches!(e.kind, "content_block_stop" | "message_stop") && self.turn(&scope).is_none() {
+            return;
+        }
         self.begin(&scope, out);
         let stream = self.streams.entry(scope.clone()).or_default();
         let Some(id) = api.or(e.message.id).map(|id| stream.current.as_ref().filter(|v| v.as_str() == id).cloned().unwrap_or_else(|| id.into())).or_else(|| stream.current.clone()) else { return };
         if e.kind == "message_stop" {
             if let Some(message) = stream.messages.remove(&id) {
-                for b in message.open.into_values().filter(|b| b.kind == "text") {
+                for b in message.open.into_values().filter(|b| b.kind == "text" && !b.stopped) {
                     out.emit(self.session, scope.clone(), AgentEvent::TextClosed { key: b.key })
                 }
             }
@@ -237,19 +246,24 @@ impl ClaudeAdapter {
             return;
         }
         let index = e.index;
+        if index < msg.next && (msg.open.get(&index).is_none_or(|b| b.stopped) || e.kind == "content_block_start") {
+            return;
+        }
+        let Some(turn) = &stream.turn else { return };
+        let connection = self.connection.0;
         match e.kind {
             "content_block_start" => {
                 let b = e.content_block;
-                let key = NativeId::from(format!("{}#{index}", id.as_str()));
+                let key = NativeId::from(format!("c{connection}/{}/{}#{index}", turn.as_str(), id.as_str()));
                 msg.next = msg.next.max(index.saturating_add(1));
                 if b.kind == "text" && !b.text.is_empty() {
                     out.emit(self.session, scope, AgentEvent::TextDelta { key: key.clone(), text: b.text.as_ref().into() })
                 }
-                msg.open.insert(index, Block { kind: b.kind.into(), tool: b.id.map(NativeId::from), key });
+                msg.open.insert(index, Block { stopped: false, kind: b.kind.into(), tool: b.id.map(NativeId::from), key });
             }
             "content_block_delta" => match e.delta.kind {
                 "text_delta" => {
-                    let key = msg.open.entry(index).or_insert_with(|| Block { kind: "text".into(), tool: None, key: format!("{}#{index}", id.as_str()).into() }).key.clone();
+                    let key = msg.open.entry(index).or_insert_with(|| Block { stopped: false, kind: "text".into(), tool: None, key: format!("c{connection}/{}/{}#{index}", turn.as_str(), id.as_str()).into() }).key.clone();
                     msg.next = msg.next.max(index.saturating_add(1));
                     if !e.delta.text.is_empty() {
                         out.emit(self.session, scope, AgentEvent::TextDelta { key, text: e.delta.text.as_ref().into() })
@@ -259,8 +273,9 @@ impl ClaudeAdapter {
                 _ => self.unknown += 1,
             },
             "content_block_stop" => {
-                if let Some(b) = msg.open.remove(&index).filter(|b| b.kind == "text") {
-                    out.emit(self.session, scope, AgentEvent::TextClosed { key: b.key })
+                if let Some(b) = msg.open.get_mut(&index).filter(|b| b.kind == "text" && !b.stopped) {
+                    b.stopped = true;
+                    out.emit(self.session, scope, AgentEvent::TextClosed { key: b.key.clone() })
                 }
             }
             _ => {}
@@ -269,8 +284,20 @@ impl ClaudeAdapter {
 
     fn block(&mut self, now: i64, scope: &Scope, id: &str, b: &Value, out: &mut Outbox) {
         let kind = string(b, "type");
-        let messages = &mut self.streams.entry(scope.clone()).or_default().messages;
+        let stream = self.streams.entry(scope.clone()).or_default();
+        let Some(turn) = &stream.turn else { return };
+        let messages = &mut stream.messages;
         let id = NativeId::from(id);
+        if !messages.contains_key(&id) {
+            if stream.snapshots.len() >= 256 {
+                if let Some(old) = stream.snapshots.pop_front() {
+                    if messages.get(&old).is_some_and(|m| m.open.is_empty()) && stream.current.as_ref() != Some(&old) {
+                        messages.remove(&old);
+                    }
+                }
+            }
+            stream.snapshots.push_back(id.clone());
+        }
         if messages.len() >= LIMIT && !messages.contains_key(&id) {
             self.overflow(out);
             return;
@@ -282,7 +309,7 @@ impl ClaudeAdapter {
         } else {
             let i = msg.next;
             msg.next = msg.next.saturating_add(1);
-            format!("{}#{i}", id.as_str()).into()
+            format!("c{}/{}/{}#{i}", self.connection.0, turn.as_str(), id.as_str()).into()
         };
         let event = match kind {
             "text" => AgentEvent::TextFinished { key, text: string(b, "text").into() },
@@ -306,6 +333,14 @@ impl ClaudeAdapter {
     }
 
     fn result(&mut self, now: i64, scope: Scope, f: &Frame<'_>, out: &mut Outbox) {
+        if scope == Scope::Foreground {
+            if let Some(index) = f.result_index {
+                if self.result_index.is_some_and(|last| last >= index) {
+                    return;
+                }
+                self.result_index = Some(index);
+            }
+        }
         self.begin(&scope, out);
         let usage = items(&f.usage["iterations"]).last().unwrap_or(&f.usage);
         let keys = ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens"];

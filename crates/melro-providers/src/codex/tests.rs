@@ -82,7 +82,7 @@ fn replay(chunk: usize, repeat: bool) -> Vec<Body> {
     assert!(buf.is_empty());
     assert_eq!(a.diagnostics().malformed, 0);
     assert_eq!(o.events.iter().filter(|r| matches!(r.event, AgentEvent::ApprovalRequested(_))).count(), 3);
-    assert!(o.events.iter().any(|r| matches!(&r.event,AgentEvent::TextDelta{key,..} if key.as_str()=="t/i1")));
+    assert!(o.events.iter().any(|r| matches!(&r.event,AgentEvent::TextDelta{key,..} if key.as_str()=="x7/4:main/1:t/i1")));
     let state = apply(o);
     assert_eq!(state.status().context.unwrap().used_tokens, 15722);
     assert_eq!(state.status().approvals.len(), 1);
@@ -123,7 +123,10 @@ fn handshake_and_send_wait_for_thread_and_match_client() {
     assert_eq!(calls.iter().map(|v| v["method"].as_str().unwrap()).collect::<Vec<_>>(), ["initialize", "initialized", "model/list", "account/read", "account/rateLimits/read", "thread/start"]);
     assert_eq!(calls[5]["params"], json!({"model":null,"cwd":"/project","approvalPolicy":"untrusted","sandbox":"workspace-write","ephemeral":false}));
     feed(&mut a, &mut o, json!({"id":5,"result":{"thread":{"id":"main"}}}));
-    let line = &o.lines[6];
+    assert_eq!(parse(&o.lines[6])["method"], "thread/settings/update");
+    assert!(o.lines[6].message.is_none());
+    feed(&mut a, &mut o, json!({"id":6,"result":{}}));
+    let line = &o.lines[7];
     assert_eq!(line.message, Some("client".into()));
     let params = &parse(line)["params"];
     assert_eq!(params["clientUserMessageId"], "client");
@@ -133,7 +136,7 @@ fn handshake_and_send_wait_for_thread_and_match_client() {
     assert_eq!(params["sandboxPolicy"]["type"], "workspaceWrite");
     a.command(90, SID, send(), &mut o);
     assert!(matches!(o.events.last().unwrap().event, AgentEvent::CommandRejected { reason: RejectReason::Busy, .. }));
-    feed(&mut a, &mut o, json!({"id":6,"result":{"turn":{"id":"a","status":"inProgress"}}}));
+    feed(&mut a, &mut o, json!({"id":7,"result":{"turn":{"id":"a","status":"inProgress"}}}));
     feed(&mut a, &mut o, turn("main", "a", "inProgress"));
     feed(&mut a, &mut o, item("main", "a", false, json!({"type":"userMessage","clientId":"client","id":"u"})));
     assert!(matches!(&o.events.last().unwrap().event,AgentEvent::MessageAccepted{key} if key.as_str()=="client"));
@@ -498,7 +501,7 @@ fn late_completion_and_reused_item_ids_stay_in_their_turns() {
         feed(&mut a, &mut o, item("main", turn_id, done, json!({"id":"i","type":"agentMessage","text":text})));
     }
     let finished = o.events.iter().filter_map(|r| if let AgentEvent::TextFinished { key, text } = &r.event { Some((key.as_str(), &**text)) } else { None }).collect::<Vec<_>>();
-    assert_eq!(finished, [("a/i", "first"), ("b/i", "second")]);
+    assert_eq!(finished, [("x7/4:main/1:a/i", "first"), ("x7/4:main/1:b/i", "second")]);
 }
 
 #[test]
@@ -527,4 +530,375 @@ fn detached_before_open_and_unexpected_sandbox_never_send_queued_text() {
         assert!(!o.lines.iter().any(|line| line.message.is_some()));
         assert!(a.is_idle());
     }
+}
+
+#[test]
+fn review_settings_refusal_precedes_input() {
+    let (mut a, mut o) = ready();
+    a.command(1, SID, send(), &mut o);
+    let request = parse(&o.lines[0]);
+    assert_eq!(request["method"], "thread/settings/update");
+    assert!(request["params"].get("input").is_none());
+    feed(&mut a, &mut o, json!({"id":request["id"],"error":{"message":"unsupported"}}));
+    assert!(o.lines.iter().all(|l| l.message.is_none()));
+    assert!(matches!(&o.events.last().unwrap().event,AgentEvent::CommandRejected{message:Some(k),..} if k.as_str()=="client"));
+}
+
+#[test]
+fn review_compact_ack_is_not_completion() {
+    let (mut a, mut o) = ready();
+    a.command(1, SID, AgentCommand::Compact, &mut o);
+    feed(&mut a, &mut o, json!({"id":6,"result":{}}));
+    a.command(1, SID, send(), &mut o);
+    assert_eq!(o.lines.len(), 1);
+    feed(&mut a, &mut o, turn("main", "compact", "inProgress"));
+    feed(&mut a, &mut o, item("main", "compact", true, json!({"type":"contextCompaction","id":"c"})));
+    feed(&mut a, &mut o, turn("main", "compact", "completed"));
+    o.lines.clear();
+    a.command(1, SID, send(), &mut o);
+    assert_eq!(o.lines.len(), 1);
+}
+
+#[test]
+fn review_orphaned_approval_cannot_be_answered_after_end() {
+    let (mut a, mut o) = ready();
+    feed(&mut a, &mut o, json!({"id":"req","method":"item/commandExecution/requestApproval","params":{"threadId":"main","turnId":"t","itemId":"i","command":"echo"}}));
+    let id = approval(&o).id;
+    feed(&mut a, &mut o, turn("main", "t", "completed"));
+    o.lines.clear();
+    a.command(1, SID, answer(id, "accept", Default::default()), &mut o);
+    assert!(o.lines.is_empty());
+}
+
+#[test]
+fn review_permissions_must_match_visible_scope() {
+    for profile in [json!({"network":{"enabled":true,"other":true}}), json!({"fileSystem":{"read":["/a"],"entries":[{"access":"write","path":{"type":"path","path":"/b","another":"/c"}}]}})] {
+        let (mut a, mut o) = ready();
+        feed(&mut a, &mut o, json!({"id":1,"method":"item/permissions/requestApproval","params":{"threadId":"main","turnId":"t","itemId":"i","permissions":profile}}));
+        assert!(o.lines.iter().any(|l| parse(l)["error"].is_object()));
+    }
+    let (mut a, mut o) = ready();
+    feed(&mut a, &mut o, json!({"id":2,"method":"item/fileChange/requestApproval","params":{"threadId":"main","turnId":"t","itemId":"f","grantRoot":"/work"}}));
+    assert!(approval(&o).reason.as_deref().is_some_and(|s| s.contains("session") && s.contains("/work")));
+    assert!(!approval(&o).options.iter().any(|o| o.kind == ApprovalChoice::AllowOnce));
+}
+
+#[test]
+fn review_decisions_cannot_smuggle_extra_fields() {
+    let (mut a, mut o) = ready();
+    let network = json!({"applyNetworkPolicyAmendment":{"network_policy_amendment":{"action":"allow","host":"test.example"}}});
+    feed(
+        &mut a,
+        &mut o,
+        json!({"id":1,"method":"item/commandExecution/requestApproval","params":{"threadId":"main","turnId":"t","itemId":"i","command":"echo","availableDecisions":[network,{"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["echo",false]}},{"applyNetworkPolicyAmendment":{"network_policy_amendment":{"action":"unknown","host":"example"}}}]}}),
+    );
+    assert_eq!(approval(&o).options.len(), 1);
+    a.command(1, SID, answer(approval(&o).id, "network", Default::default()), &mut o);
+    assert_eq!(parse(&o.lines[0])["result"]["decision"], network);
+}
+
+#[test]
+fn review_secret_echo_never_enters_notices() {
+    let (mut a, mut o) = ready();
+    feed(&mut a, &mut o, json!({"id":1,"method":"item/tool/requestUserInput","params":{"threadId":"main","turnId":"t","itemId":"i","questions":[{"id":"q","isSecret":true,"question":"Q"}]}}));
+    a.command(1, SID, answer(approval(&o).id, "answer", Answers(BTreeMap::from([("q".into(), vec!["private-value".into()])]))), &mut o);
+    feed(&mut a, &mut o, json!({"method":"warning","params":{"threadId":"main","message":"echo private-value","details":"private-value"}}));
+    assert!(!format!("{o:?}").contains("private-value"));
+}
+
+#[test]
+fn review_unknown_rpc_with_unexpected_params_and_unknown_thread() {
+    let (mut a, mut o) = ready();
+    feed(&mut a, &mut o, json!({"method":"future","id":"abc","params":{"threadId":123}}));
+    assert_eq!(parse(&o.lines[0])["id"], "abc");
+    feed(&mut a, &mut o, json!({"method":"unknown","params":{"threadId":"unseen"}}));
+    assert_eq!(a.diagnostics.unknown, 2);
+}
+
+#[test]
+fn review_codex_keys_survive_resume_and_separate_threads() {
+    let key = |n, thread: &str, t: &str, i: &str| {
+        let mut a = CodexAdapter::new(ConnectionId(n), Target::Local);
+        let mut o = Outbox::default();
+        a.attach(SID, spec(Open::Resume(thread.into())), &mut o);
+        a.opened(0, SID, &json!({"thread":{"id":thread}}), &mut o);
+        feed(&mut a, &mut o, item(thread, t, true, json!({"id":i,"type":"agentMessage","text":"ok"})));
+        let AgentEvent::TextFinished { key, .. } = &o.events.last().unwrap().event else { panic!() };
+        key.clone()
+    };
+    let k = key(1, "main", "a", "b/c");
+    assert_ne!(k, key(2, "main", "a", "b/c"));
+    assert_ne!(k, key(1, "other", "a", "b/c"));
+    assert_ne!(k, key(1, "main", "a/b", "c"));
+}
+
+#[test]
+fn review_malformed_terminal_page_cannot_clear_roster() {
+    let (mut a, mut o) = ready();
+    for (id, page) in [(6, json!({"data":[{"itemId":"a","processId":"1","command":"ok"}]})), (7, json!({"data":[{"command":"broken"}]}))] {
+        a.refresh_terminals(SID, &mut o);
+        feed(&mut a, &mut o, json!({"id":id,"result":page}));
+    }
+    assert_eq!(o.events.iter().filter(|r| matches!(r.event, AgentEvent::WorkersRunning { .. })).count(), 1);
+}
+
+#[test]
+fn review_reused_terminal_id_invalidates_confirmation() {
+    let (mut a, mut o) = ready();
+    for (id, key) in [(6, "old"), (7, "new")] {
+        a.refresh_terminals(SID, &mut o);
+        feed(&mut a, &mut o, json!({"id":id,"result":{"data":[{"itemId":key,"processId":"1","command":"cmd"}]}}));
+    }
+    a.command(1, SID, AgentCommand::StopWorkers { kind: WorkerKind::Task, confirmed: vec![WorkerRun { id: "1".into(), run: 1 }] }, &mut o);
+    assert_eq!(o.lines.len(), 2);
+}
+
+#[test]
+fn review_bad_percent_and_account_change() {
+    let (mut a, mut o) = ready();
+    feed(&mut a, &mut o, json!({"id":3,"result":{"account":{"type":"chatgpt"}}}));
+    feed(&mut a, &mut o, json!({"id":4,"result":{"accountId":"A","rateLimits":{"primary":{"usedPercent":-1},"secondary":{"usedPercent":123}}}}));
+    assert!(matches!(&o.account[0],AgentEvent::Quota(q) if q.buckets.iter().all(|b|b.used_percent.is_none())));
+    feed(&mut a, &mut o, json!({"method":"account/updated","params":{"authMode":"chatgpt"}}));
+    assert!(matches!(&o.account[1],AgentEvent::Quota(q) if q.account.as_deref()!=Some("A") && q.buckets.is_empty()));
+}
+
+#[test]
+fn review_delta_before_start_preserves_output() {
+    let (mut a, mut o) = ready();
+    feed(&mut a, &mut o, json!({"method":"item/commandExecution/outputDelta","params":{"threadId":"main","turnId":"t","itemId":"i","delta":"early"}}));
+    feed(&mut a, &mut o, item("main", "t", true, json!({"type":"commandExecution","id":"i","command":"cmd","aggregatedOutput":null})));
+    let state = apply(o);
+    assert!(state.transcript().live().any(|b| matches!(&b.body,Body::Work(g) if g.operations[0].output.text=="early")));
+}
+
+#[test]
+fn review_codex_100000_operations() {
+    let (mut a, mut o) = ready();
+    for i in 0..100_000 {
+        let v = json!({"id":i.to_string(),"type":"commandExecution","command":"date","status":"completed","exitCode":0});
+        a.item(0, "main", "t", &v, false, &mut o);
+        a.item(1, "main", "t", &v, true, &mut o);
+        assert!(matches!(o.events.last().map(|r| &r.event), Some(AgentEvent::OperationFinished { .. })));
+        o.events.clear();
+    }
+    assert_eq!(a.diagnostics.dropped, 0);
+    assert!(a.streams["main"].items.lookup("t", "0").is_none());
+    assert!(a.streams["main"].items.lookup("t", "99999").is_some());
+}
+
+#[test]
+fn review_end_without_observed_start_rejects_late_grant() {
+    let (mut a, mut o) = ready();
+    feed(&mut a, &mut o, turn("main", "old", "completed"));
+    feed(&mut a, &mut o, json!({"id":10,"method":"item/commandExecution/requestApproval","params":{"threadId":"main","turnId":"old","itemId":"i","command":"cmd"}}));
+    assert!(!o.events.iter().any(|r| matches!(r.event, AgentEvent::ApprovalRequested(_))));
+}
+
+#[test]
+fn review_approval_without_active_turn_cannot_outlive_child() {
+    let (mut a, mut o) = ready();
+    feed(&mut a, &mut o, json!({"method":"thread/started","params":{"thread":{"id":"child","parentThreadId":"main"}}}));
+    feed(&mut a, &mut o, json!({"id":1,"method":"mcpServer/elicitation/request","params":{"threadId":"child","turnId":null,"mode":"url","serverName":"server","message":"sign in","url":"https://example.test"}}));
+    let key = approval(&o).id;
+    feed(&mut a, &mut o, turn("child", "work", "inProgress"));
+    feed(&mut a, &mut o, turn("child", "work", "completed"));
+    o.lines.clear();
+    a.command(1, SID, answer(key, "accept", Default::default()), &mut o);
+    assert!(o.lines.is_empty());
+}
+
+#[test]
+fn review_message_tracking_survives_missing_client_echoes() {
+    let (mut a, mut o) = ready();
+    for i in 0..300 {
+        o.lines.clear();
+        let id = i.to_string();
+        a.command(1, SID, AgentCommand::Send { message: id.clone().into(), text: "message".into(), attachments: vec![], settings: Default::default() }, &mut o);
+        assert_eq!(o.lines.len(), 1);
+        let rpc = parse(&o.lines[0]);
+        feed(&mut a, &mut o, json!({"id":rpc["id"],"result":{"turn":{"id":id}}}));
+        feed(&mut a, &mut o, turn("main", &id, "completed"));
+    }
+}
+
+#[test]
+fn review_conflicting_rpc_method_withdraws_prompt_once() {
+    let (mut a, mut o) = ready();
+    feed(&mut a, &mut o, json!({"method":"item/commandExecution/requestApproval","params":{"threadId":"main","turnId":"t","itemId":"i","command":"date"},"id":"same"}));
+    let id = approval(&o).id;
+    feed(&mut a, &mut o, json!({"method":"future","params":{},"id":"same"}));
+    a.command(1, SID, answer(id, "accept", Default::default()), &mut o);
+    assert_eq!(o.lines.len(), 1);
+    assert!(parse(&o.lines[0])["error"].is_object());
+}
+
+#[test]
+fn review_contradictory_settings_do_not_release_message() {
+    let (mut a, mut o) = ready();
+    a.command(1, SID, send(), &mut o);
+    feed(&mut a, &mut o, json!({"method":"thread/settings/updated","params":{"threadId":"main","threadSettings":{"model":"other","effort":"high","sandboxPolicy":{"type":"readOnly"},"approvalPolicy":"never"}}}));
+    feed(&mut a, &mut o, json!({"id":6,"result":{}}));
+    assert!(o.lines.iter().all(|l| l.message.is_none()));
+    assert!(matches!(o.events.last().unwrap().event, AgentEvent::CommandRejected { message: Some(_), .. }));
+}
+
+#[test]
+fn review_settings_ack_cannot_release_an_interrupted_send() {
+    let (mut a, mut o) = ready();
+    a.command(1, SID, send(), &mut o);
+    feed(&mut a, &mut o, turn("main", "worker", "inProgress"));
+    feed(&mut a, &mut o, turn("main", "worker", "completed"));
+    a.command(2, SID, send(), &mut o);
+    feed(&mut a, &mut o, json!({"id":6,"result":{}}));
+    assert!(o.lines.iter().all(|l| l.message.is_none()));
+}
+
+#[test]
+fn review_child_thread_reuse_does_not_redirect_a_stop() {
+    let (mut a, mut o) = ready();
+    feed(&mut a, &mut o, json!({"method":"thread/started","params":{"thread":{"id":"child","parentThreadId":"main"}}}));
+    for round in 0..2 {
+        o.lines.clear();
+        a.refresh_terminals(SID, &mut o);
+        for rpc in o.lines.iter().map(parse).collect::<Vec<_>>() {
+            let main = rpc["params"]["threadId"] == "main";
+            let data = if main == (round == 0) { json!([{"itemId":"cmd","processId":"42","command":"date"}]) } else { json!([]) };
+            feed(&mut a, &mut o, json!({"id":rpc["id"],"result":{"data":data}}));
+        }
+    }
+    o.lines.clear();
+    a.command(1, SID, AgentCommand::StopWorkers { kind: WorkerKind::Task, confirmed: vec![WorkerRun { id: "42".into(), run: 1 }] }, &mut o);
+    assert!(o.lines.is_empty());
+    let AgentEvent::WorkersRunning { workers, .. } = &o.events.iter().rev().find(|r| matches!(r.event, AgentEvent::WorkersRunning { .. })).unwrap().event else { panic!() };
+    let confirmed = vec![WorkerRun { id: workers[0].id.clone(), run: workers[0].run }];
+    a.command(2, SID, AgentCommand::StopWorkers { kind: WorkerKind::Task, confirmed }, &mut o);
+    assert_eq!(parse(&o.lines[0])["params"], json!({"threadId":"child","processId":"42"}));
+}
+
+#[test]
+fn review_edit_with_truncated_diff_is_not_approved() {
+    let (mut a, mut o) = ready();
+    feed(&mut a, &mut o, item("main", "t", false, json!({"type":"fileChange","id":"i","changes":[{"path":"file","kind":{"type":"add"},"diff":"x".repeat(MAX_INPUT+1)}]})));
+    feed(&mut a, &mut o, json!({"method":"item/fileChange/requestApproval","params":{"threadId":"main","turnId":"t","itemId":"i"},"id":1}));
+    assert!(o.lines.iter().any(|l| parse(l)["error"].is_object()));
+}
+
+#[test]
+fn review_approval_fallback_uses_operation_cwd() {
+    let (mut a, mut o) = ready();
+    feed(&mut a, &mut o, item("main", "t", false, json!({"type":"commandExecution","id":"i","command":"date","cwd":"elsewhere"})));
+    feed(&mut a, &mut o, json!({"method":"item/commandExecution/requestApproval","params":{"threadId":"main","turnId":"t","itemId":"i"},"id":1}));
+    assert!(matches!(&approval(&o).subject,ApprovalSubject::Command{cwd:Some(path),..} if path=="elsewhere"));
+}
+
+#[test]
+fn review_offer_matrix_preserves_wire_decisions() {
+    let rules = json!({"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["git","status"]}});
+    let deny = json!({"applyNetworkPolicyAmendment":{"network_policy_amendment":{"host":"example.test","action":"deny"}}});
+    for (method, params, expected) in [
+        ("item/commandExecution/requestApproval", json!({"command":"date","availableDecisions":["accept","acceptForSession",rules,deny,"decline","cancel"]}), json!(["accept", "acceptForSession", rules, deny, "decline", "cancel"])),
+        ("item/fileChange/requestApproval", json!({"changes":[{"path":"file","kind":{"type":"add"},"diff":"x"}]}), json!(["accept", "acceptForSession", "decline", "cancel"])),
+        ("item/fileChange/requestApproval", json!({"grantRoot":"/work"}), json!(["acceptForSession", "decline", "cancel"])),
+    ] {
+        let mut params = params;
+        params["threadId"] = json!("main");
+        params["turnId"] = json!("t");
+        params["itemId"] = json!("i");
+        for (index, decision) in expected.as_array().unwrap().iter().enumerate() {
+            let (mut a, mut o) = ready();
+            feed(&mut a, &mut o, json!({"method":method,"id":u64::MAX,"params":params}));
+            let q = approval(&o);
+            assert_eq!(q.options.len(), expected.as_array().unwrap().len());
+            a.command(1, SID, answer(q.id, &q.options[index].id, Default::default()), &mut o);
+            assert_eq!(parse(&o.lines[0]), json!({"id":u64::MAX,"result":{"decision":decision}}));
+        }
+    }
+}
+
+#[test]
+fn review_grant_and_elicitation_wire_shapes() {
+    let profile = json!({"network":{"enabled":true},"fileSystem":{"read":["/a"],"write":["/b"]}});
+    for (option, want) in [("turn", json!({"scope":"turn","permissions":profile})), ("session", json!({"scope":"session","permissions":profile})), ("decline", json!({"scope":"turn","permissions":{}}))] {
+        let (mut a, mut o) = ready();
+        feed(&mut a, &mut o, json!({"id":"p","method":"item/permissions/requestApproval","params":{"threadId":"main","turnId":"t","itemId":"i","permissions":profile}}));
+        a.command(1, SID, answer(approval(&o).id, option, Default::default()), &mut o);
+        assert_eq!(parse(&o.lines[0]), json!({"id":"p","result":want}));
+    }
+    for action in ["accept", "decline", "cancel"] {
+        let (mut a, mut o) = ready();
+        feed(&mut a, &mut o, json!({"method":"mcpServer/elicitation/request","id":"e","params":{"threadId":"main","turnId":null,"mode":"url","serverName":"server","message":"sign in","url":"https://example.test"}}));
+        a.command(1, SID, answer(approval(&o).id, action, Default::default()), &mut o);
+        assert_eq!(parse(&o.lines[0]), json!({"id":"e","result":{"action":action,"content":null,"_meta":null}}));
+    }
+}
+
+#[test]
+fn review_form_rejects_non_offered_answer() {
+    let (mut a, mut o) = ready();
+    feed(&mut a, &mut o, json!({"method":"mcpServer/elicitation/request","id":"e","params":{"threadId":"main","mode":"form","requestedSchema":{"properties":{"fruit":{"type":"string","enum":["apple","pear"]}},"required":["fruit"]}}}));
+    let id = approval(&o).id;
+    for fruit in ["wrong", "apple"] {
+        a.command(1, SID, answer(id, "answer", Answers(BTreeMap::from([("fruit".into(), vec![fruit.into()])]))), &mut o);
+    }
+    assert_eq!(parse(&o.lines[0])["result"]["content"], json!({"fruit":"apple"}));
+}
+
+#[test]
+fn review_effort_missing_from_open_response_needs_confirmation() {
+    let mut spec = new_chat();
+    spec.settings.effort = Some("low".into());
+    let (mut a, mut o) = initialized(spec.clone());
+    feed(&mut a, &mut o, json!({"id":5,"result":{"thread":{"id":"main"}}}));
+    a.command(1, SID, AgentCommand::Send { message: "m".into(), settings: spec.settings, text: "test".into(), attachments: vec![] }, &mut o);
+    assert_eq!(parse(o.lines.last().unwrap())["method"], "thread/settings/update");
+}
+
+#[test]
+fn review_malformed_partial_reply_does_not_consume_pending_init() {
+    let mut a = CodexAdapter::new(CONN, Target::Local);
+    let mut o = Outbox::default();
+    a.attach(SID, new_chat(), &mut o);
+    a.started(1, &mut o);
+    feed(&mut a, &mut o, json!({"id":1}));
+    feed(&mut a, &mut o, json!({"id":1,"result":{}}));
+    assert_eq!(parse(o.lines.last().unwrap())["method"], "thread/start");
+}
+
+#[test]
+fn review_sparse_patch_during_owner_refresh_uses_new_account() {
+    let (mut a, mut o) = ready();
+    feed(&mut a, &mut o, json!({"id":3,"result":{"account":{"type":"chatgpt"}}}));
+    feed(&mut a, &mut o, json!({"id":4,"result":{"accountId":"A","rateLimits":{"primary":{"usedPercent":11}}}}));
+    feed(&mut a, &mut o, json!({"method":"account/updated","params":{"authMode":"chatgpt"}}));
+    feed(&mut a, &mut o, json!({"method":"account/rateLimits/updated","params":{"rateLimits":{"primary":{"usedPercent":88}}}}));
+    feed(&mut a, &mut o, json!({"id":6,"result":{"account":{"type":"chatgpt"}}}));
+    feed(&mut a, &mut o, json!({"id":7,"result":{"accountId":"B","rateLimits":{"primary":{"usedPercent":22}}}}));
+    assert!(matches!(o.account.last(),Some(AgentEvent::Quota(q)) if q.account.as_deref()==Some("B") && q.buckets[0].used_percent==Some(88.)));
+}
+
+#[test]
+fn review_compaction_without_turn_and_dual_boundaries() {
+    let (mut a, mut o) = ready();
+    a.command(1, SID, AgentCommand::Compact, &mut o);
+    feed(&mut a, &mut o, json!({"id":6,"result":{}}));
+    feed(&mut a, &mut o, item("main", "compact", true, json!({"type":"contextCompaction","id":"c"})));
+    feed(&mut a, &mut o, json!({"method":"thread/compacted","params":{"threadId":"main","turnId":"compact"}}));
+    assert_eq!(o.events.iter().filter(|e| matches!(e.event, AgentEvent::HistoryBoundary { .. })).count(), 1);
+    o.lines.clear();
+    a.command(1, SID, send(), &mut o);
+    assert_eq!(o.lines.len(), 1);
+}
+
+#[test]
+fn review_late_process_end_cannot_stop_new_item() {
+    let (mut a, mut o) = ready();
+    for (id, key) in [(6, "old"), (7, "new")] {
+        a.refresh_terminals(SID, &mut o);
+        feed(&mut a, &mut o, json!({"id":id,"result":{"data":[{"itemId":key,"processId":"1","command":"cmd"}]}}));
+    }
+    feed(&mut a, &mut o, item("main", "t", true, json!({"type":"commandExecution","id":"old","command":"date","processId":"1","exitCode":0})));
+    o.lines.clear();
+    a.command(1, SID, AgentCommand::StopWorkers { kind: WorkerKind::Task, confirmed: vec![WorkerRun { id: "1".into(), run: 2 }] }, &mut o);
+    assert_eq!(o.lines.len(), 1);
 }

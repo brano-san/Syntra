@@ -120,7 +120,9 @@ impl ClaudeAdapter {
         } else {
             QuotaAvailability::Reported
         };
-        self.observe(out, coverage, availability, windows(&data["rate_limits"]), data["blocked"].as_bool())
+        let available = availability == QuotaAvailability::Reported;
+        let buckets = if available { windows(&data["rate_limits"]) } else { Vec::new() };
+        self.observe(out, coverage, availability, buckets, available.then(|| data["blocked"].as_bool()).flatten())
     }
 
     pub(super) fn rate(&self, data: &Value, out: &mut Outbox) {

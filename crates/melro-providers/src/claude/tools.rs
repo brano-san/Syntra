@@ -98,7 +98,11 @@ impl ClaudeAdapter {
     }
 
     pub(super) fn tool(&mut self, now: i64, scope: &Scope, b: &Value, out: &mut Outbox) {
-        let Some(key) = b["id"].as_str().map(NativeId::from) else { return };
+        let Some(raw) = b["id"].as_str() else { return };
+        let key = operation_key(self.connection, raw);
+        if raw.is_empty() {
+            return;
+        }
         if self.calls.contains_key(&key) {
             return;
         }
@@ -113,7 +117,7 @@ impl ClaudeAdapter {
         if !is_plan(name) {
             let op = operation(name, input, path);
             if op.kind == OperationKind::SpawnAgent && !op.background {
-                self.foreground_agent(now, scope, key.clone(), op.title.clone(), input["subagent_type"].as_str().map(str::to_owned), out)
+                self.foreground_agent(now, scope, raw.into(), op.title.clone(), input["subagent_type"].as_str().map(str::to_owned), out)
             }
             out.emit(self.session, scope.clone(), AgentEvent::OperationStarted { key: key.clone(), operation: op });
         } else if name == "ExitPlanMode" {
@@ -169,7 +173,8 @@ impl ClaudeAdapter {
     }
 
     pub(super) fn tool_result(&mut self, now: i64, scope: &Scope, b: &Value, data: &Value, meta: &Value, out: &mut Outbox) {
-        let Some(key) = b["tool_use_id"].as_str().map(NativeId::from) else { return };
+        let Some(raw) = b["tool_use_id"].as_str() else { return };
+        let key = operation_key(self.connection, raw);
         let call = self.calls.remove(&key);
         let scope = call.as_ref().map_or(scope, |c| &c.scope);
         let failed = b["is_error"] == true;
@@ -199,7 +204,7 @@ impl ClaudeAdapter {
             }
             return;
         }
-        let denied = call.as_ref().is_some_and(|c| c.denied) || items(meta).iter().any(|m| m["id"] == key.as_str() && matches!(string(&m["permission_decision"], "decision"), "reject" | "deny"));
+        let denied = call.as_ref().is_some_and(|c| c.denied) || items(meta).iter().any(|m| m["id"] == raw && matches!(string(&m["permission_decision"], "decision"), "reject" | "deny"));
         let exit_code = data["exitCode"].as_i64().or(data["exit_code"].as_i64()).and_then(|n| i32::try_from(n).ok());
         let status = if denied {
             OperationStatus::Denied
@@ -214,7 +219,7 @@ impl ClaudeAdapter {
         let content = &b["content"];
         for (i, part) in items(content).iter().enumerate() {
             if part["type"] == "image" {
-                self.image(scope, format!("{}#{i}", key.as_str()).into(), part, out)
+                self.image(scope, format!("c{}/image/{i}/{raw}", self.connection.0).into(), part, out)
             } else if let Some(s) = part["text"].as_str() {
                 append(text.to_mut(), s)
             }
@@ -237,7 +242,7 @@ impl ClaudeAdapter {
         }
         let error = if status != OperationStatus::Succeeded && !text.is_empty() { Some(capped(if stderr.is_empty() { &text } else { stderr }, 4096)) } else { None };
         let incomplete = data["truncated"] == true || data["isTruncated"] == true || data["persistedOutputPath"].is_string() || data["file"]["numLines"].as_u64().zip(data["file"]["totalLines"].as_u64()).is_some_and(|(n, total)| n < total);
-        let output = if text.is_empty() {
+        let output = if text.is_empty() && (!content.is_string() || incomplete) {
             None
         } else if incomplete {
             out.emit(self.session, scope.clone(), AgentEvent::OperationOutput { key: key.clone(), chunk: text.as_ref().into() });

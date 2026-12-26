@@ -334,7 +334,11 @@ fn settings_are_confirmed_one_by_one_and_refusal_never_sends() {
     assert!(matches!(&refusal.events[0].event,AgentEvent::CommandRejected{message:Some(k),..} if k.as_str()=="m"));
     assert!(reply(&mut a, &mode["request_id"], json!({})).lines.is_empty());
     settings.effort = Some("high".into());
-    rejected(&cmd(&mut a, send("n", settings.clone())), RejectReason::Unsupported);
+    let effort = cmd(&mut a, send("n", settings.clone()));
+    let wire = parsed(&effort.lines[0]);
+    assert_eq!(wire["request"]["subtype"], "apply_flag_settings");
+    let refusal = input(&mut a, json!({"type":"control_response","response":{"request_id":wire["request_id"],"subtype":"error","error":"unsupported"}}));
+    rejected(&refusal, RejectReason::Refused);
     settings.effort = None;
     let out = cmd(&mut a, send("p", settings));
     let out = reply(&mut a, &parsed(&out.lines[0])["request_id"], json!({}));
@@ -359,9 +363,9 @@ fn stale_turn_interrupt_ack_and_text_after_ack() {
     let ack = reply(&mut a, &parsed(&out.lines[0])["request_id"], json!({}));
     assert!(ack.events.is_empty());
     let out = input(&mut a, json!({"type":"stream_event","api_message_id":"m","event":{"type":"content_block_delta","index":4,"delta":{"type":"text_delta","text":"ещё"}}}));
-    assert!(matches!(&out.events[0].event,AgentEvent::TextDelta{key,text} if key.as_str()=="m#4" && &**text=="ещё"));
+    assert!(matches!(&out.events[0].event,AgentEvent::TextDelta{key,text} if key.as_str()=="c12/t1/m#4" && &**text=="ещё"));
     let out = input(&mut a, json!({"type":"result","terminal_reason":"aborted_streaming","is_error":true}));
-    assert!(matches!(&out.events[0].event,AgentEvent::TextClosed{key} if key.as_str()=="m#4"));
+    assert!(matches!(&out.events[0].event,AgentEvent::TextClosed{key} if key.as_str()=="c12/t1/m#4"));
     assert!(matches!(&out.events[1].event, AgentEvent::TurnEnded { outcome: TurnOutcome::Interrupted, .. }));
     assert!(a.is_idle())
 }
@@ -541,11 +545,11 @@ fn no_partials_late_result_replaces_only_its_original_operation() {
     }
     assert_eq!(rows(state.transcript()), ["text", "Read", "text", "text"]);
     let mut rows = state.transcript().live();
-    assert!(matches!(&rows.next().unwrap().body,Body::Assistant{key,..} if key.as_str()=="id#0"));
+    assert!(matches!(&rows.next().unwrap().body,Body::Assistant{key,..} if key.as_str()=="c12/t1/id#0"));
     let Body::Work(w) = &rows.next().unwrap().body else { panic!() };
     assert_eq!(w.operations[0].output.text, "late");
     assert_eq!(w.operations[0].result.status, OperationStatus::Succeeded);
-    assert!(matches!(&rows.next().unwrap().body,Body::Assistant{key,..} if key.as_str()=="id#2"));
+    assert!(matches!(&rows.next().unwrap().body,Body::Assistant{key,..} if key.as_str()=="c12/t1/id#2"));
 }
 
 #[test]
@@ -643,7 +647,7 @@ fn same_type_blocks_and_final_snapshot_are_matched_without_delta_replay() {
         }
     }
     let texts: Vec<_> = state.transcript().live().filter_map(|b| if let Body::Assistant { key, text, complete: true } = &b.body { Some((key.as_str(), text.as_str())) } else { None }).collect();
-    assert_eq!(texts, [("m#1", "first"), ("m#3", "second")]);
+    assert_eq!(texts, [("c12/t1/m#1", "first"), ("c12/t1/m#3", "second")]);
 }
 
 #[test]
@@ -661,4 +665,224 @@ fn mode_suggestion_does_not_silently_change_the_next_message() {
     assert_eq!(line["request"], json!({"subtype":"set_permission_mode","mode":"default"}));
     let ok = reply(&mut a, &line["request_id"], json!({}));
     assert_eq!(ok.lines[0].message, Some("m".into()));
+}
+
+#[test]
+fn review_changed_prompt_and_cancel_before_request() {
+    let mut a = initialized();
+    let first = input(&mut a, ask(json!(1), "Bash", json!({"command":"one"})));
+    let allow = answer(prompt(&first), ApprovalChoice::AllowOnce);
+    let conflict = input(&mut a, ask(json!(1), "Bash", json!({"command":"two"})));
+    assert!(cmd(&mut a, allow).lines.is_empty());
+    assert_eq!(parsed(&conflict.lines[0])["response"]["subtype"], "error");
+    input(&mut a, json!({"type":"control_cancel_request","request_id":"1"}));
+    assert!(input(&mut a, ask(json!("1"), "Bash", json!({"command":"three"}))).events.is_empty());
+}
+
+#[test]
+fn review_no_hidden_permission_updates_or_truncated_grants() {
+    let mut a = initialized();
+    let mut req = ask(json!(1), "Bash", json!({"command":"test"}));
+    req["request"]["permission_suggestions"] = json!([{"type":"setMode","destination":"session","mode":"acceptEdits","rules":[{"toolName":"Other"}]}]);
+    let out = input(&mut a, req);
+    assert_eq!(prompt(&out).options.len(), 3);
+    let out = input(&mut a, ask(json!(2), "Bash", json!({"command":"x".repeat(FIELD_BYTES+1)})));
+    assert_eq!(parsed(&out.lines[0])["response"]["subtype"], "error");
+    let out = input(&mut a, ask(json!(3), "Edit", json!({"file_path":"file","old_string":"a","new_string":"b","replace_all":true})));
+    assert!(prompt(&out).reason.as_deref().is_some_and(|s| s.contains("Replace all")));
+}
+
+#[test]
+fn review_secret_does_not_escape_on_exit() {
+    let mut a = initialized();
+    let out = input(&mut a, ask(json!("secret"), "AskUserQuestion", json!({"questions":[{"question":"Q","secret":true}]})));
+    let mut c = answer(prompt(&out), ApprovalChoice::Answer);
+    if let AgentCommand::ResolveApproval { answers, .. } = &mut c {
+        answers.0.insert("Q".into(), vec!["private-value".into()]);
+    }
+    let mut out = cmd(&mut a, c);
+    a.exited(Some(1), "invalid answer private-value", &mut out);
+    assert!(!format!("{out:?}").contains("private-value"));
+}
+
+#[test]
+fn review_auth_requires_context() {
+    for s in ["path /tmp/401/file", "localhost:401", "port 40112", "unauthorized path /etc", "C:/signed_out/data"] {
+        assert!(!signed_out(s), "{s}");
+    }
+    for s in ["401", "HTTP 401 Unauthorized", "API Error: 401", "authentication_error", "Please run /login"] {
+        assert!(signed_out(s), "{s}");
+    }
+}
+
+#[test]
+fn review_late_result_does_not_end_another_turn() {
+    let mut a = initialized();
+    input(&mut a, json!({"type":"result","result_index":0,"subtype":"success"}));
+    input(&mut a, json!({"type":"system","subtype":"init"}));
+    let old = input(&mut a, json!({"type":"result","result_index":0,"subtype":"success","uuid":"another"}));
+    assert!(old.events.is_empty());
+    rejected(&cmd(&mut a, send("busy", Default::default())), RejectReason::Busy);
+}
+
+#[test]
+fn review_stop_before_empty_snapshot_and_late_delta() {
+    let mut a = initialized();
+    let delta = json!({"type":"stream_event","api_message_id":"m","event":{"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":"draft"}}});
+    let out = input(&mut a, delta.clone());
+    let AgentEvent::TextDelta { key, .. } = &out.events.last().unwrap().event else { panic!() };
+    input(&mut a, json!({"type":"stream_event","api_message_id":"m","event":{"type":"content_block_stop","index":2}}));
+    let final_text = input(&mut a, assistant("m", json!([{"type":"text","text":""}])));
+    assert!(matches!(&final_text.events[0].event,AgentEvent::TextFinished{key:k,text} if k==key && text.is_empty()));
+    assert!(input(&mut a, delta).events.is_empty());
+}
+
+#[test]
+fn review_claude_block_keys_survive_resume() {
+    let keys = |n| {
+        let mut a = ClaudeAdapter::new(ConnectionId(n), SESSION, SessionSpec { open: Open::Resume("session".into()), ..spec() });
+        let out = input(&mut a, assistant("m", json!([{"type":"text","text":"hello"},tool("op","Bash",json!({"command":"echo"}))])));
+        out.events
+            .into_iter()
+            .filter_map(|r| match r.event {
+                AgentEvent::TextFinished { key, .. } | AgentEvent::OperationStarted { key, .. } => Some(key),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let first = keys(1);
+    assert_eq!(first.len(), 2);
+    assert!(keys(2).iter().all(|k| !first.contains(k)));
+}
+
+#[test]
+fn review_new_worker_run_retires_old_prompt() {
+    let mut a = initialized();
+    let start = |run| json!({"type":"system","subtype":"task_started","task_id":"a","task_type":"local_agent","run_id":run});
+    input(&mut a, start("old"));
+    let mut q = ask(json!("child"), "Bash", json!({"command":"date"}));
+    q["request"]["agent_id"] = json!("a");
+    let out = input(&mut a, q);
+    let allow = answer(prompt(&out), ApprovalChoice::AllowOnce);
+    input(&mut a, start("new"));
+    assert!(cmd(&mut a, allow).lines.is_empty());
+}
+
+#[test]
+fn review_unavailable_quota_has_no_numbers() {
+    let mut a = initialized();
+    let mut o = Outbox::default();
+    a.refresh_account(0, &mut o);
+    let out = reply(&mut a, &parsed(&o.lines[0])["request_id"], json!({"rate_limits_available":false,"rate_limits":{"five_hour":{"utilization":83}}}));
+    assert!(matches!(&out.account[0],AgentEvent::Quota(q) if q.buckets.is_empty()));
+}
+
+#[test]
+fn review_claude_100000_operations() {
+    let mut a = initialized();
+    for i in 0..100_000 {
+        let id = i.to_string();
+        let out = input(&mut a, assistant(&id, json!([tool(&id, "Bash", json!({"command":"date"}))])));
+        assert!(matches!(out.events.last().map(|r| &r.event), Some(AgentEvent::OperationStarted { .. })), "operation {i}");
+        let out = input(&mut a, result(&id, json!("ok"), Value::Null));
+        assert!(matches!(out.events.last().map(|r| &r.event), Some(AgentEvent::OperationFinished { .. })));
+    }
+    assert!(a.calls.is_empty());
+    assert!(a.streams[&Scope::Foreground].messages.len() <= LIMIT);
+}
+
+#[test]
+fn review_foreground_worker_replaced_by_task_loses_old_scope() {
+    let mut a = initialized();
+    input(&mut a, assistant("m", json!([tool("parent", "Agent", json!({}))])));
+    let mut child = assistant("child", json!([{"type":"text","text":"hi"}]));
+    child["parent_tool_use_id"] = "parent".into();
+    input(&mut a, child);
+    input(&mut a, json!({"type":"system","subtype":"task_started","task_id":"a","tool_use_id":"parent","run_id":"new","task_type":"local_agent","is_backgrounded":true}));
+    input(&mut a, json!({"type":"system","subtype":"task_notification","task_id":"a","status":"completed","run_id":"new"}));
+    input(&mut a, json!({"type":"result","subtype":"success"}));
+    assert!(a.is_idle());
+}
+
+#[test]
+fn review_unknown_control_survives_unrelated_malformed_fields() {
+    let mut a = initialized();
+    let out = input(&mut a, json!({"type":"control_request","request_id":"r","request":{"subtype":"future"},"status":true,"event":null}));
+    assert_eq!(parsed(&out.lines[0])["response"]["request_id"], "r");
+}
+
+#[test]
+fn review_wrong_permission_ack_is_a_refusal() {
+    let mut a = initialized();
+    let o = cmd(&mut a, send("m", ProviderSettings { permissions: PermissionMode::Plan, ..Default::default() }));
+    let o = reply(&mut a, &parsed(&o.lines[0])["request_id"], json!({"mode":"acceptEdits"}));
+    assert!(o.lines.is_empty());
+    rejected(&o, RejectReason::Refused);
+}
+
+#[test]
+fn review_background_turn_invalidates_send_awaiting_settings() {
+    let mut a = initialized();
+    let o = cmd(&mut a, send("m", ProviderSettings { model: Some("opus".into()), ..Default::default() }));
+    input(&mut a, json!({"type":"system","subtype":"init"}));
+    input(&mut a, json!({"type":"result","subtype":"success"}));
+    let ack = reply(&mut a, &parsed(&o.lines[0])["request_id"], json!({}));
+    assert!(ack.lines.is_empty());
+}
+
+#[test]
+fn review_exit_plan_displays_requested_access() {
+    let mut a = initialized();
+    let out = input(&mut a, ask(json!(1), "ExitPlanMode", json!({"plan":"change","allowedPrompts":[{"tool":"Bash","prompt":"run checks"}]})));
+    assert!(matches!(&prompt(&out).subject,ApprovalSubject::Tool{input,..} if input.contains("run checks")));
+}
+
+#[test]
+fn review_claude_offer_matrix_sends_one_exact_update() {
+    let updates = json!([{"type":"addRules","destination":"session","rules":[{"toolName":"Bash"}],"behavior":"allow"},{"type":"addDirectories","directories":["work"],"destination":"projectSettings"},{"type":"setMode","mode":"acceptEdits","destination":"session"}]);
+    for index in 0..6 {
+        let mut a = initialized();
+        let mut req = ask(json!("17"), "Bash", json!({"command":"date"}));
+        req["request"]["permission_suggestions"] = updates.clone();
+        let out = input(&mut a, req);
+        let q = prompt(&out);
+        assert_eq!(q.options.len(), 6);
+        let reply = cmd(&mut a, answer(q, q.options[index].kind.clone()));
+        let wire = parsed(&reply.lines[0]);
+        assert_eq!(wire["response"]["request_id"], "17");
+        let body = &wire["response"]["response"];
+        match index {
+            0 => assert_eq!(body, &json!({"behavior":"allow","updatedInput":{"command":"date"}})),
+            1..=3 => assert_eq!(body, &json!({"behavior":"allow","updatedInput":{"command":"date"},"updatedPermissions":[updates[index-1]]})),
+            _ => {
+                assert_eq!(body["behavior"], "deny");
+                assert_eq!(body["interrupt"] == true, index == 5);
+            }
+        }
+    }
+}
+
+#[test]
+fn review_malformed_control_response_does_not_disconnect() {
+    let mut a = adapter();
+    let mut out = Outbox::default();
+    a.started(1, &mut out);
+    input(&mut a, json!({"type":"control_response","response":{"request_id":"init"}}));
+    let out = reply(&mut a, &json!("init"), json!({}));
+    assert!(matches!(out.events.first().map(|r| &r.event), Some(AgentEvent::Ready(_))));
+}
+
+#[test]
+fn review_effort_change_waits_for_control_success() {
+    let mut a = initialized();
+    let settings = ProviderSettings { effort: Some("high".into()), ..Default::default() };
+    let out = cmd(&mut a, send("m", settings.clone()));
+    let wire = parsed(&out.lines[0]);
+    assert_eq!(wire["request"], json!({"subtype":"apply_flag_settings","settings":{"effortLevel":"high"}}));
+    let refusal = input(&mut a, json!({"type":"control_response","response":{"request_id":wire["request_id"],"subtype":"error","error":"unsupported"}}));
+    rejected(&refusal, RejectReason::Refused);
+    assert!(refusal.lines.is_empty());
+    let next = cmd(&mut a, send("n", settings));
+    let ok = reply(&mut a, &parsed(&next.lines[0])["request_id"], json!({}));
+    assert_eq!(ok.lines[0].message, Some("n".into()));
 }
