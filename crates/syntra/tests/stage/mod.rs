@@ -445,7 +445,7 @@ pub fn count(t: &Tree, role: Role, name: &str) -> usize {
 
 impl Stage {
     pub fn answer(&mut self, answer: &str) {
-        self.wait(answer, |t| count(t, Role::Text, answer) > 0 && !has(t, Role::Button, "Stop"));
+        self.wait(answer, |t| count(t, Role::Text, answer) > 0 && !has(t, Role::Button, "Stop") && count(t, Role::Button, "Остановить") == 0);
     }
 
     pub fn sample(&self, pixels: &[u8], x: f32, y: f32) -> [u8; 4] {
