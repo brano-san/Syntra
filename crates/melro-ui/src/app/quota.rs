@@ -1,18 +1,22 @@
 use super::*;
-fn duration(l: Lang, m: u32) -> String {
-    if m >= 1440 && m.is_multiple_of(1440) {
-        format!("{}{}", m / 1440, l.t(L::Day))
+pub(super) fn duration(l: Lang, m: u32) -> String {
+    let (main, unit, tail, small) = if m >= 1440 {
+        (m / 1440, L::Day, m % 1440 / 60, L::Hour)
     } else if m >= 60 {
-        let tail = if m.is_multiple_of(60) { String::new() } else { format!("{}{}", m % 60, l.t(L::Minute)) };
-        format!("{}{}{tail}", m / 60, l.t(L::Hour))
+        (m / 60, L::Hour, m % 60, L::Minute)
     } else {
-        format!("{m}{}", l.t(L::Minute))
+        return format!("{m}{}", l.t(L::Minute));
+    };
+    let mut s = format!("{main}{}", l.t(unit));
+    if tail != 0 {
+        s.push_str(&format!(" {tail}{}", l.t(small)))
     }
+    s
 }
 fn window(l: Lang, m: &Measured) -> String {
-    m.bucket.window_minutes.map(|v| duration(l, v)).or_else(|| m.bucket.name.clone()).unwrap_or_else(|| m.bucket.id.clone())
+    m.bucket.window_minutes.map(|v| duration(l, v)).unwrap_or_else(|| l.pick(m.bucket.name.as_deref().unwrap_or(&m.bucket.id)).into_owned())
 }
-fn percent(l: Lang, reading: Reading) -> String {
+pub(super) fn percent(l: Lang, reading: Reading) -> String {
     match reading {
         Reading::Percent { used, stale } => format!("{}{used:.0}%", if stale { "◷" } else { "" }),
         Reading::AwaitingReset => l.t(L::Reset).into(),
@@ -48,129 +52,215 @@ fn clock(at_ms: i64, now_ms: i64) -> String {
 fn details(l: Lang, q: &QuotaEntry, m: &Measured, now: i64, offset: i64) -> String {
     let value = match q.reading(m, now) {
         Reading::Percent { used, .. } => format!("{} {used:.0}%, {} {:.0}%", l.t(L::Used), l.t(L::Left), 100. - used),
-        Reading::Unavailable => reason(l, Some(q)).into(),
+        Reading::Unavailable => l.pick(reason(l, Some(q))).into_owned(),
         r => percent(l, r),
     };
     let reset = m.bucket.resets_at_ms.map(|t| format!(" · {} {}", l.t(L::Reset), clock(t + offset, now + offset))).unwrap_or_default();
-    let ago = now.saturating_sub(m.at_ms).max(0) / 60000;
-    format!("{} · {value}{reset}\n{} {ago} {} {} · {} {} · {}", window(l, m), l.t(L::Updated), l.t(L::Minute), l.t(L::Ago), l.t(L::Source), q.scope.provider.label(), l.target(&q.scope.target))
+    format!("{} · {value}{reset}\n{} · {} {} · {}", window(l, m), updated(l, m.at_ms, now), l.t(L::Source), q.scope.provider.label(), l.target(&q.scope.target))
 }
-pub(super) fn selected(q: &QuotaEntry, width: f32) -> Vec<&Measured> {
-    let mut list = q.ordered();
-    if width < 400. {
-        list.sort_by(|a, b| b.bucket.used_percent.unwrap_or(-1.).total_cmp(&a.bucket.used_percent.unwrap_or(-1.)));
-        list.truncate(1)
-    } else {
-        list.truncate(2)
-    }
-    list
+fn updated(l: Lang, at: i64, now: i64) -> String {
+    let minutes = now.saturating_sub(at).max(0) / 60000;
+    let ago = match (l.0, minutes) {
+        (true, 0) => "только что".into(),
+        (false, 0) => "just now".into(),
+        (true, 1..60) => format!("{minutes} мин назад"),
+        (false, 1..60) => format!("{minutes} min ago"),
+        _ => format!("{} {}", duration(l, minutes.min(i64::from(u32::MAX)) as u32), l.t(L::Ago)),
+    };
+    format!("{} {ago}", l.t(L::Updated))
 }
-pub(super) fn strip<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Surface, cache: &QuotaCache, settings: &Settings, target: &Target, offset: i64, r: Rect) {
+
+pub(super) fn bar<B: TextBackend>(ui: &mut Ui<'_, B>, r: Rect, reading: Reading) {
     let p = ui.palette;
+    ui.gfx.dl.round_rect(r, p.track, r.h / 2.);
+    if let Reading::Percent { used, stale } = reading {
+        let color = if stale {
+            p.secondary
+        } else if used >= 90. {
+            p.red
+        } else if used >= 70. {
+            p.amber
+        } else {
+            p.green
+        };
+        if used > 0. {
+            ui.gfx.dl.round_rect(Rect::new(r.x, r.y, r.w * used / 100., r.h), color, r.h / 2.)
+        }
+    }
+}
+
+struct Gauge {
+    window: String,
+    reading: Reading,
+    value: String,
+    reset: String,
+    help: String,
+}
+struct Group {
+    provider: ProviderKind,
+    gauges: Vec<Gauge>,
+    help: String,
+}
+
+impl Group {
+    fn width<B: TextBackend>(&self, ui: &mut Ui<'_, B>, bar: f32) -> f32 {
+        let k = ui.scale;
+        let mut w = ui.measure(self.provider.label(), Style::Caption) + 5. * k;
+        if self.gauges.is_empty() {
+            return w + ui.measure("—", Style::Caption);
+        }
+        for (i, g) in self.gauges.iter().enumerate() {
+            if i > 0 {
+                w += 10. * k
+            }
+            if !g.window.is_empty() {
+                w += ui.measure(&g.window, Style::Caption) + 3. * k
+            }
+            w += bar + 3. * k + ui.measure(&g.value, Style::Caption);
+            if !g.reset.is_empty() {
+                w += 4. * k + ui.measure(&g.reset, Style::Caption)
+            }
+        }
+        w
+    }
+    fn draw<B: TextBackend>(&self, ui: &mut Ui<'_, B>, row: Rect, bar_width: f32) {
+        let k = ui.scale;
+        let p = ui.palette;
+        let label = |ui: &mut Ui<'_, B>, x: f32, text: &str| ui.label(Rect::new(x, row.y, (row.right() - x + 1.).max(0.), row.h), text, Style::Caption, p.secondary);
+        let mut x = row.x + label(ui, row.x, self.provider.label()) + 5. * k;
+        if self.gauges.is_empty() {
+            label(ui, x, "—");
+        }
+        for (i, g) in self.gauges.iter().enumerate() {
+            if i > 0 {
+                x += 10. * k
+            }
+            if !g.window.is_empty() {
+                x += label(ui, x, &g.window) + 3. * k
+            }
+            bar(ui, Rect::new(x, row.y + row.h / 2. - 2. * k, bar_width, 4. * k), g.reading);
+            x += bar_width + 3. * k;
+            x += label(ui, x, &g.value);
+            if !g.reset.is_empty() {
+                x += 4. * k + label(ui, x + 4. * k, &g.reset)
+            }
+        }
+    }
+}
+
+pub(super) fn strip<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Surface, cache: &QuotaCache, settings: &Settings, target: &Target, offset: i64, r: Rect) {
     let k = ui.scale;
     let l = Lang(ui.russian);
-    let now = ui.now_ms.div_euclid(60000) * 60000;
-    let enabled = ProviderKind::ALL.into_iter().filter(|v| settings.enabled(*v));
-    let width = r.w / enabled.clone().count().max(1) as f32;
-    let logical = r.w / k;
-    let time = logical >= 560.;
-    let scale = ui.text_scale;
-    ui.text_scale = scale.min(1.);
-    for (i, provider) in enabled.enumerate() {
-        let row = Rect::new(r.x + i as f32 * width, r.y, width, r.h);
-        let first = ui.gfx.dl.instances.len();
-        let scope = QuotaScope { provider, target: target.clone() };
-        let q = cache.entry(&scope);
-        let name = provider.label();
-        let short = width < 116. * k;
-        let label = if short { &name[..2] } else { name };
-        let mut x = row.x + ui.label(row, label, Style::Caption, p.secondary) + 5. * k;
-        let mut help = vec![];
+    let now = ui.now_ms;
+    let mut groups = Vec::with_capacity(2);
+    for provider in ProviderKind::ALL.into_iter().filter(|v| settings.enabled(*v)) {
+        let q = cache.entry(&QuotaScope { provider, target: target.clone() });
+        let mut gauges = vec![];
+        let mut help = String::new();
         if let Some(q) = q.filter(|q| !q.buckets.is_empty()) {
-            let buckets = selected(q, logical);
-            let slot = (row.right() - x) / buckets.len() as f32;
-            for m in buckets {
-                let read = q.reading(m, now);
-                let end = x + slot;
-                let value = percent(l, read);
-                let window = window(l, m);
-                let countdown = m.bucket.resets_at_ms.filter(|t| *t > now && time).map(|t| duration(l, ((t - now) / 60000) as u32));
-                let color = match read {
-                    Reading::Percent { stale: true, .. } => p.secondary,
-                    Reading::Percent { used, .. } if used >= 90. => p.red,
-                    Reading::Percent { used, .. } if used >= 70. => p.amber,
-                    _ => p.green,
-                };
-                let kept = ui.text_scale;
-                let total = ui.measure(&window, Style::Caption) + ui.measure(&value, Style::Caption) + countdown.as_deref().map_or(0., |s| ui.measure(s, Style::Caption) + 3. * k);
-                let ratio = ((slot - 36. * k) / total.max(1.)).clamp(0.7, 1.);
-                ui.text_scale *= ratio;
-                let bar_w = (slot - total * ratio - 9. * k).clamp(8. * k, 28. * k);
-                x += ui.label(Rect::new(x, r.y, slot, r.h), &window, Style::Caption, p.secondary) + 3. * k;
-                let bar = Rect::new(x, r.y + 9. * k, bar_w, 4. * k);
-                ui.gfx.dl.round_rect(bar, p.track, 2. * k);
-                if let Reading::Percent { used, .. } = read {
-                    ui.gfx.dl.round_rect(Rect::new(x, bar.y, bar.w * used / 100., bar.h), color, 2. * k)
+            for m in q.ordered().into_iter().take(2) {
+                let reading = q.reading(m, now);
+                let reset = m.bucket.resets_at_ms.filter(|t| *t > now).map(|t| duration(l, ((t.saturating_sub(now).saturating_add(59999)) / 60000) as u32)).unwrap_or_default();
+                if !reset.is_empty() || matches!(reading, Reading::Percent { stale: false, .. }) {
+                    ui.wake_in(Duration::from_millis((60000 - now.rem_euclid(60000)) as u64))
                 }
-                x += bar.w + 3. * k;
-                x += ui.label(Rect::new(x, r.y, end - x, r.h), &value, Style::Caption, p.secondary) + 3. * k;
-                if let Some(time) = countdown {
-                    ui.label(Rect::new(x, r.y, end - x, r.h), &time, Style::Caption, p.secondary);
-                }
-                help.push(details(l, q, m, now, offset));
-                ui.text_scale = kept;
-                x = end;
-                if m.bucket.resets_at_ms.is_some_and(|t| t > now) || matches!(read, Reading::Percent { stale: false, .. }) {
-                    ui.wake_in(Duration::from_millis((60000 - ui.now_ms.rem_euclid(60000)) as u64))
-                }
+                let value = if matches!(reading, Reading::Threshold(_)) { "—".into() } else { percent(l, reading) };
+                gauges.push(Gauge { window: window(l, m), reading, value, reset, help: details(l, q, m, now, offset) });
             }
         } else {
-            ui.label(Rect::new(x, r.y, row.right() - x, r.h), "—", Style::Caption, p.secondary);
-            help.push(reason(l, q).into())
+            help = l.pick(reason(l, q)).into_owned();
         }
-        ui.gfx.dl.confine(first, row);
-        if let Some(n) = surface.put(row, Action::Open(Panel::Quota), Role::Button, &format!("{name} · {}", l.t(L::Quota))) {
-            n.help = Some(help.join("\n"));
-            n.value = n.help.clone()
+        groups.push(Group { provider, gauges, help });
+    }
+    let scale = ui.text_scale;
+    ui.text_scale = scale.min(1.);
+    let gap = if r.w < 230. * k { 10. * k } else { 18. * k };
+    let mut length = 28. * k;
+    let total = |ui: &mut Ui<'_, B>, groups: &[Group], len| groups.iter().map(|g| g.width(ui, len)).sum::<f32>() + gap * groups.len().saturating_sub(1) as f32;
+    if total(ui, &groups, length) > r.w {
+        for g in groups.iter_mut().flat_map(|group| &mut group.gauges) {
+            g.reset.clear()
         }
     }
-    ui.text_scale = scale
+    if total(ui, &groups, length) > r.w {
+        for group in &mut groups {
+            group.gauges.sort_by(|a, b| {
+                let score = |r| if let Reading::Percent { used, .. } = r { used } else { -1. };
+                score(b.reading).total_cmp(&score(a.reading))
+            });
+            group.gauges.truncate(1);
+        }
+        let count = groups.iter().map(|g| g.gauges.len()).sum::<usize>().max(1) as f32;
+        length = ((r.w - total(ui, &groups, 0.)) / count).clamp(8. * k, length)
+    }
+    if total(ui, &groups, length) > r.w + 0.1 {
+        for g in groups.iter_mut().flat_map(|group| &mut group.gauges) {
+            g.window.clear()
+        }
+        for _ in 0..10 {
+            if total(ui, &groups, length) <= r.w {
+                break;
+            }
+            ui.text_scale *= 0.94;
+        }
+    }
+    let mut x = r.x;
+    for group in groups {
+        let row = Rect::new(x, r.y, group.width(ui, length), r.h);
+        group.draw(ui, row, length);
+        if let Some(n) = surface.put(row, Action::Open(Panel::Quota), Role::Button, &format!("{} · {}", group.provider.label(), l.t(L::Quota))) {
+            let mut help = group.help;
+            for gauge in group.gauges {
+                if !help.is_empty() {
+                    help.push('\n')
+                }
+                help.push_str(&gauge.help)
+            }
+            n.help = Some(help.clone());
+            n.value = Some(help)
+        }
+        x = row.right() + gap;
+    }
+    ui.text_scale = scale;
 }
+
 impl App {
     pub(super) fn quotas(&self) -> Vec<Item> {
         let mut rows = vec![];
         let l = self.lang();
         let now = now_ms();
-        let mut scopes = vec![];
-        for target in &self.targets {
-            for provider in ProviderKind::ALL.into_iter().filter(|v| self.settings.enabled(*v)) {
-                scopes.push(QuotaScope { provider, target: target.clone() })
-            }
-        }
+        let mut targets = self.targets.clone();
         for e in self.quota.entries() {
-            if !scopes.contains(&e.scope) {
-                scopes.push(e.scope.clone())
+            if !targets.contains(&e.scope.target) {
+                targets.push(e.scope.target.clone())
             }
         }
-        for scope in scopes {
-            let q = self.quota.entry(&scope);
-            let provider = scope.provider;
-            let target = scope.target;
-            let name = format!("{} · {} · {} {}", provider.label(), l.target(&target), q.and_then(|e| e.account.as_deref()).unwrap_or("—"), q.and_then(|e| e.plan.as_deref()).unwrap_or(""));
-            rows.push(Item::new(name, Action::Disabled));
-            if let Some(e) = q.filter(|e| !e.buckets.is_empty()) {
-                if e.blocked == Some(true) {
-                    rows.push(Item::new(l.t(L::Blocked), Action::Disabled))
+        for target in targets {
+            for provider in ProviderKind::ALL.into_iter().filter(|v| self.settings.enabled(*v)) {
+                let q = self.quota.entry(&QuotaScope { provider, target: target.clone() });
+                let mut title = format!("{} · {}", provider.label(), l.target(&target));
+                if let Some(e) = q {
+                    for s in [&e.account, &e.plan].into_iter().flatten().filter(|s| !s.trim().is_empty() && s.trim() != "—") {
+                        title.push_str(" · ");
+                        title.push_str(s)
+                    }
                 }
-                for m in e.ordered() {
-                    let detail = details(l, e, m, now, self.utc_offset_ms);
-                    let name = detail.lines().next().unwrap_or_default();
-                    rows.push(Item::new(name, Action::Disabled).help(detail))
+                rows.push(Item::new(l.t(L::Refresh), Action::Refresh(provider, target.clone())).decor(Decor::Header(title)));
+                if let Some(e) = q.filter(|q| !q.buckets.is_empty()) {
+                    if e.blocked == Some(true) {
+                        rows.push(Item::new(l.t(L::Blocked), Action::Disabled))
+                    }
+                    for m in e.ordered() {
+                        let read = e.reading(m, now);
+                        let reset = m.bucket.resets_at_ms.map(|t| clock(t + self.utc_offset_ms, now + self.utc_offset_ms)).unwrap_or_else(|| "—".into());
+                        let detail = details(l, e, m, now, self.utc_offset_ms);
+                        rows.push(Item::new(detail.lines().next().unwrap_or_default(), Action::Disabled).help(detail).decor(Decor::Meter { window: window(l, m), reading: read, reset }));
+                    }
+                    rows.push(Item::new(updated(l, e.observed_at_ms, now), Action::Disabled).decor(Decor::Footnote));
+                } else {
+                    rows.push(Item::new(reason(l, q), Action::Disabled))
                 }
-            } else {
-                rows.push(Item::new(reason(l, q), Action::Disabled))
             }
-            rows.push(Item::new(l.t(L::Refresh), Action::Refresh(provider, target)))
         }
         rows
     }

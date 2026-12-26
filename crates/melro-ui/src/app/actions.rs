@@ -70,8 +70,10 @@ impl App {
                     settings = ProviderSettings::default();
                     binding.provider = provider
                 }
-                settings.model = model;
-                settings.effort = None
+                if settings.model != model {
+                    settings.model = model;
+                    settings.effort = None
+                }
             }
             Choice::Effort(v) => settings.effort = v,
             Choice::Permission(v) => settings.permissions = v,
@@ -117,6 +119,11 @@ impl App {
     fn submit(&mut self, id: SessionId, steer: Option<(ConnectionId, NativeId)>) {
         let Some(c) = self.chats.get(&id) else { return };
         if c.pending.is_some() || c.status.turn.is_some() != steer.is_some() || steer.is_some() && (!c.can_steer() || steer != c.live()) {
+            return;
+        }
+        if c.meta.root.path.is_empty() {
+            self.focus_field(Field::Composer(id));
+            self.show(Panel::Select(id, Selector::Project), Rect::default());
             return;
         }
         if c.editor.draft.text.trim().is_empty() && c.editor.draft.attachments.is_empty() {
@@ -263,6 +270,7 @@ impl App {
             Setting::Provider(ProviderKind::Codex) => v.codex = !v.codex,
             Setting::Size(d) => v.text_scale = (v.text_scale + d as f32 * 0.1).clamp(0.8, 1.5),
         }
+        self.refresh_docs = true;
         self.save_settings()
     }
     pub(super) fn save_settings(&mut self) {
@@ -284,7 +292,11 @@ impl App {
         if matches!(a, A::StopGroup(..) | A::Delete(_) | A::DeleteProject(_) | A::Resource(..)) && !self.popup.as_ref().is_some_and(|p| p.entries.iter().any(|i| i.action == a)) {
             return;
         }
-        if !matches!(a, A::Setting(_) | A::Connect(_) | A::Check(_) | A::Refresh(..) | A::Field(_) | A::Save | A::Disabled) {
+        let anchor = match (&a, self.popup.as_ref()) {
+            (A::Open(Panel::Workers(..) | Panel::Confirm(..)), Some(p)) if matches!(p.kind, Panel::Workers(..)) => p.anchor,
+            _ => r,
+        };
+        if !matches!(a, A::CopyCommand(_) | A::Provider(..) | A::Setting(_) | A::Connect(_) | A::Check(_) | A::Refresh(..) | A::Field(_) | A::Save | A::Disabled) {
             self.popup = None
         }
         match a {
@@ -332,7 +344,7 @@ impl App {
                     self.changed_layout(old)
                 }
             }
-            A::Open(p) => self.show(p, r),
+            A::Open(p) => self.show(p, anchor),
             A::Archive => {
                 self.archive = !self.archive;
                 self.sidebar_dirty = true
@@ -382,9 +394,20 @@ impl App {
                     }
                 }
             }
-            A::Pick(id, c) => self.choose(id, c),
+            A::Pick(id, c) => {
+                self.focus_field(Field::Composer(id));
+                self.choose(id, c);
+            }
+            A::Provider(id, provider) => self.switch_provider(id, provider),
             A::Setting(s) => self.setting(s),
             A::Connect(target) => self.effects.push(Effect::ConnectTarget { target }),
+            A::CopyCommand(command) => {
+                if cx.set_clipboard_text(&command) {
+                    cx.announce(l.t(L::Copied), false)
+                } else {
+                    self.error(l.t(L::Clipboard))
+                }
+            }
             A::Check(target) => self.effects.push(Effect::RefreshSetup { target }),
             A::Refresh(provider, target) => self.effects.push(Effect::RefreshQuota { provider, target }),
             A::Reload(id) => {

@@ -138,7 +138,10 @@ impl App {
             Update::Copied { request, text } => {
                 if self.copy == Some(request) {
                     self.copy = None;
-                    self.clipboard = Some(text)
+                    self.clipboard = Some(match self.lang().pick(&text) {
+                        std::borrow::Cow::Borrowed(_) => text,
+                        std::borrow::Cow::Owned(value) => value.into(),
+                    })
                 }
             }
             u => {
@@ -184,6 +187,9 @@ impl App {
             }
             Update::Session(b) => {
                 let id = b.session;
+                if let Some(p) = self.popup.as_mut().filter(|p| matches!(p.kind,Panel::Workers(s,_) if id==s)) {
+                    p.workers_changed |= b.changes.iter().any(|change| matches!(change, Change::Workers(_) | Change::Status(_)));
+                }
                 if let Some(c) = self.chats.get_mut(&id) {
                     if c.streams.values().any(|s| s.loading) {
                         c.weight += b.weight();
@@ -455,7 +461,7 @@ impl App {
             }
         }
         for id in due {
-            if self.persist(id) {
+            if !self.chats[&id].meta.root.path.is_empty() && self.persist(id) {
                 self.effects.push(Effect::SaveDraft { session: id, draft: self.chats[&id].editor.draft.clone() })
             }
         }

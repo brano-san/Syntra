@@ -202,6 +202,12 @@ impl App {
             self.refresh_choices()
         }
         if let Some(p) = self.popup.as_mut() {
+            if let Panel::Select(id, Selector::Model | Selector::Effort) = p.kind {
+                if matches!(k, Left | Right) {
+                    self.switch_provider(id, if k == Left { ProviderKind::Claude } else { ProviderKind::Codex });
+                    return;
+                }
+            }
             if matches!(k, Left | Right) && p.entries.get(p.selected).is_some_and(|i| matches!(i.action, Action::Setting(Setting::Size(_)))) {
                 self.run(Action::Setting(Setting::Size(if k == Left { -1 } else { 1 })), Rect::default(), cx);
                 return;
@@ -217,9 +223,7 @@ impl App {
                         break;
                     }
                 }
-                let h = 30. * self.scale;
-                let y = p.selected as f32 * h;
-                p.scroll = p.scroll.min(y).max(y + h - (self.size.h - 160. * self.scale).clamp(h, 360. * self.scale));
+                p.reveal = true;
                 return;
             }
             if k == Enter || k == Space && !p.editable() {

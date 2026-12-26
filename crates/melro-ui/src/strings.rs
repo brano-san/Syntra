@@ -49,6 +49,8 @@ Resize:"Resize","Изменить размер";
 Prev:"Previous tabs","Предыдущие вкладки";
 More:"More tabs","Следующие вкладки";
 Greeting:"How can I help?","Чем могу помочь?";
+ShortPrompt:"Message…","Текст…";
+ShortAsk:"Ask","Запрос";
 Prompt:"Write a message…","Напишите сообщение…";
 Attach:"Attach files","Прикрепить файлы";
 Remove:"Remove attachment","Убрать вложение";
@@ -58,6 +60,10 @@ Steer:"Steer","Уточнить";
 Project:"Project","Проект";
 Target:"Target","Среда";
 Local:"Local","Локально";
+LocalShort:"PC","ПК";
+ExtraHigh:"Extra high","Очень высокое";
+ExtraHighShort:"Extra high","Оч. высокое";
+Applied:"Currently applied","Применено сейчас";
 Model:"Model","Модель";
 Effort:"Effort","Усилие";
 Permissions:"Permissions","Разрешения";
@@ -66,12 +72,17 @@ Accept:"Accept edits","Правки";
 Plan:"Plan","План";
 Read:"Read only","Только чтение";
 Default:"Default","По умолчанию";
+DefaultModel:"Default model","Модель по умолчанию";
+DefaultEffort:"Default effort","Усилие по умолчанию";
 Pending:"Applies to the next message","Со следующего сообщения";
 Locked:"Fixed after the first message","После отправки изменить нельзя";
 Choose:"Choose a project folder first","Сначала выберите папку проекта";
 WrongTarget:"Attachment belongs to another target","Вложение из другой среды";
 Disabled:"Provider disabled in settings","Провайдер выключен в настройках";
 Unsupported:"Provider does not support this action","Провайдер не поддерживает это действие";
+WorkerIdle:"Idle","Ожидает";
+Lost:"Connection lost","Связь прервана";
+Stopped:"Stopped","Остановлено";
 Running:"Running","В работе";
 Unread:"Unread","Не прочитано";
 Attention:"Needs a decision","Нужно решение";
@@ -118,6 +129,10 @@ TextSize:"Text size","Размер текста";
 Increase:"Increase text size","Увеличить текст";
 Decrease:"Decrease text size","Уменьшить текст";
 Enter:"Send with","Отправка";
+Appearance:"Appearance","Внешний вид";
+Messages:"Messages","Сообщения";
+Computers:"Computers","Компьютеры";
+Copied:"Copied","Скопировано";
 Providers:"Providers","Провайдеры";
 On:"On","Вкл";
 Off:"Off","Выкл";
@@ -125,6 +140,8 @@ Motion:"Reduce motion","Уменьшить движение";
 Diagnostics:"Target diagnostics","Диагностика среды";
 Connect:"Connect","Подключить";
 Reconnect:"Reconnect","Переподключиться";
+Ready:"Ready","Готово";
+Disconnected:"Connection lost.","Соединение прервано.";
 Idle:"Not connected","Нет подключения";
 Connecting:"Connecting…","Подключение…";
 Checking:"Checking…","Проверка…";
@@ -164,6 +181,9 @@ Boundary:"History boundary","Граница истории";
 }
 use Label::*;
 impl Lang {
+    pub fn pick(self, text: &str) -> std::borrow::Cow<'_, str> {
+        melro_core::phrase::pick(text, self.0)
+    }
     pub fn count(self, k: WorkerKind, n: usize) -> String {
         let forms = match (self.0, k) {
             (false, WorkerKind::Agent) => ["agent", "agents", "agents"],
@@ -183,10 +203,11 @@ impl Lang {
         format!("{n} {}", forms[i])
     }
     pub fn target(self, target: &Target) -> String {
-        match target {
+        let label = match target {
             Target::Local => self.t(Local).into(),
             Target::Wsl(w) => format!("WSL · {}@{}", w.user, w.distro),
-        }
+        };
+        self.pick(&label).into_owned()
     }
     pub fn permission(self, p: PermissionMode) -> &'static str {
         self.t(match p {
@@ -198,7 +219,7 @@ impl Lang {
     }
     pub fn option(self, o: &ApprovalChoice) -> String {
         use ApprovalChoice as A;
-        match o {
+        let label = match o {
             A::AllowRule { rule } => format!("{} · {rule}", self.t(Rule)),
             A::AllowMode { mode, destination } => format!("{} · {mode} · {destination}", self.t(Mode)),
             A::Grant { access, whole_session } => format!("{} · {access}", self.t(if *whole_session { Session } else { Allow })),
@@ -211,6 +232,7 @@ impl Lang {
                     _ => Answer,
                 })
                 .to_owned(),
-        }
+        };
+        self.pick(&label).into_owned()
     }
 }

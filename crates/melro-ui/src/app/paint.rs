@@ -155,13 +155,14 @@ impl App {
         self.focus_and_tip(&mut ui);
         if let Some((msg, until)) = &self.toast {
             if *until > info.now {
+                let msg = &l.pick(msg);
                 let rw = (ui.measure(msg, Style::Control) + 32. * k).min(w - 16. * k);
                 let r = Rect::new((w - rw) / 2., h - 62. * k, rw, 38. * k);
                 ui.gfx.dl.shadow(r, p.shadow, 8. * k, 12. * k);
                 ui.gfx.dl.round_rect(r, p.input, 8. * k);
                 ui.gfx.dl.outline(r, p.red, 8. * k, k);
                 center(&mut ui, r.inset(8. * k, 0.), msg, Style::Control, p.text);
-                self.surface.tree.nodes.push(Node::new(3, Some(1), Role::Alert, msg, r));
+                self.surface.tree.nodes.push(Node::new(3, Some(1), Role::Alert, msg.as_ref(), r));
                 ui.wake_in(*until - info.now)
             } else {
                 self.toast = None
@@ -203,6 +204,9 @@ impl App {
         if matches!(a, Action::Dismiss | Action::Doc(_) | Action::Focus(_) | Action::Field(_) | Action::Divider(..) | Action::Resize) {
             return;
         }
+        if self.hover_id != Some(*id) {
+            return;
+        }
         let Some(n) = self.surface.tree.nodes.iter().find(|n| n.id == *id) else { return };
         let delay = Duration::from_millis(550);
         let elapsed = ui.now.saturating_duration_since(self.hover_since);
@@ -211,11 +215,20 @@ impl App {
             return;
         }
         let msg = n.help.as_deref().unwrap_or(&n.name);
-        let lines = msg.lines().take(8);
+        let mut wrapped = Vec::new();
+        for line in msg.lines().take(8) {
+            let mut rest = line;
+            while !rest.is_empty() && wrapped.len() < 8 {
+                let (head, tail) = wrap_line(ui, rest, self.size.w - 30. * k, Style::Control);
+                wrapped.push(head);
+                rest = tail
+            }
+        }
+        let lines = wrapped.iter().copied();
         let w = (lines.clone().map(|s| ui.measure(s, Style::Control)).fold(0., f32::max) + 20. * k).min(self.size.w - 8. * k);
         let line = ui.line_height(Style::Control);
         let h = lines.clone().count() as f32 * line + 12. * k;
-        let r = Rect::new(x.min(self.size.w - w - 4. * k), if y > h + 8. * k { y - h - 8. * k } else { y + 22. * k }, w, h);
+        let r = Rect::new(x.min(self.size.w - w - 4. * k), if y > h + 8. * k { y - h - 8. * k } else { (y + 22. * k).min(self.size.h - h - 4. * k) }, w, h);
         ui.gfx.dl.shadow(r, p.shadow, 6. * k, 10. * k);
         ui.gfx.dl.round_rect(r, p.input, 6. * k);
         ui.gfx.dl.outline(r, p.border, 6. * k, k);
@@ -274,23 +287,27 @@ impl App {
         self.surface.hits.set_layer(1);
         self.surface.group(Role::Tree, l.t(L::Projects), side, Region::Sidebar, 2);
         self.surface.put(side, Action::Disabled, Role::Pane, l.t(L::Projects));
-        for (hint, label, a, y) in [
-            (L::New, "＋", Action::New(self.layout.focused()), side.y + 8. * k),
-            (L::Search, "⌕", Action::Open(Panel::Palette), side.y + 40. * k),
-            (L::Add, "⊞", Action::Add(None), side.y + 72. * k),
-            (L::Archive, "▤", Action::Archive, side.bottom() - 72. * k),
-            (L::Settings, "⚙", Action::Open(Panel::Settings), side.bottom() - 40. * k),
+        for (hint, a, y) in [
+            (L::New, Action::New(self.layout.focused()), side.y + 8. * k),
+            (L::Search, Action::Open(Panel::Palette), side.y + 40. * k),
+            (L::Add, Action::Add(None), side.y + 72. * k),
+            (L::Archive, Action::Archive, side.bottom() - 72. * k),
+            (L::Settings, Action::Open(Panel::Settings), side.bottom() - 40. * k),
         ] {
             let r = Rect::new(8. * k, y, side.w - 16. * k, 32. * k);
             if ui.hovered(r) || a == Action::Archive && self.archive {
                 ui.gfx.dl.round_rect(r, p.hover, 6. * k)
             }
-            center(ui, Rect::new(r.x, y, 32. * k, r.h), label, Style::Strong, if hint == L::New { p.accent } else { p.secondary });
+            sidebar_icon(ui, hint, r.x + 16. * k, y + 16. * k);
             ui.label(Rect::new(r.x + 36. * k, y, r.w - 40. * k, r.h), l.t(hint), Style::Control, p.text);
             self.surface.put(r, a, Role::Button, l.t(hint));
         }
-        let view = Rect::new(0., side.y + 140. * k, side.w, (side.h - 218. * k).max(0.));
-        ui.label(Rect::new(18. * k, view.y - 30. * k, side.w - 36. * k, 26. * k), l.t(if self.archive { L::Archive } else { L::Projects }), Style::Caption, p.secondary);
+        let short = side.h < 246. * k;
+        let offset = if short { 104. } else { 140. } * k;
+        let view = Rect::new(0., side.y + offset, side.w, (side.h - offset - 72. * k).max(0.));
+        if !short {
+            ui.label(Rect::new(18. * k, view.y - 30. * k, side.w - 36. * k, 26. * k), l.t(if self.archive { L::Archive } else { L::Projects }), Style::Caption, p.secondary);
+        }
         let h = 28. * k;
         self.side_max = (self.sidebar_rows.len() as f32 * h - view.h).max(0.);
         self.side_scroll = self.side_scroll.min(self.side_max);
@@ -308,11 +325,11 @@ impl App {
                 if c.meta.pinned {
                     center(ui, Rect::new(17. * k, r.y, 16. * k, h), "◆", Style::Caption, p.secondary)
                 }
-                ui.label(Rect::new(44. * k, r.y, side.w - 80. * k, h), title, Style::Control, p.text);
+                ui.label(Rect::new(44. * k, r.y, side.w - 80. * k, h), &title, Style::Control, p.text);
                 let mark = mark(ui, c, r.right() - 14. * k, r.y + h * 0.5);
-                if let Some(n) = self.surface.put(r, Action::Reveal(id, None), Role::TreeItem, title) {
+                if let Some(n) = self.surface.put(r, Action::Reveal(id, None), Role::TreeItem, &title) {
                     n.selected = Some(sel);
-                    n.help = mark.map(|m| format!("{title} · {}", l.t(m)))
+                    n.help = Some(mark.map_or_else(|| title.to_string(), |m| format!("{title} · {}", l.t(m))))
                 }
             } else if let Some(pr) = self.projects.iter().find(|pr| pr.id == project) {
                 ui.gfx.dl.chevron((20. * k, r.y + 14. * k), 8. * k, if pr.collapsed { 0. } else { 90. }, 1.3 * k, p.secondary);
@@ -341,12 +358,12 @@ impl App {
         ui.gfx.dl.rect(strip, p.sidebar);
         self.surface.group(Role::TabList, l.t(L::Tabs), strip, Region::Tabs, id.0 ^ 0x4000000000000000);
         let count = pane.tabs.len().max(1) as f32;
-        let over = count * 96. * k > r.w - 36. * k;
+        let over = count * 128. * k > r.w - 36. * k;
         let room = (r.w - if over { 84. * k } else { 36. * k }).max(1.);
-        let tw = (room / count).clamp(96. * k, 220. * k);
+        let tw = (room / count).clamp(128. * k, 220. * k).min(room);
         let rail = self.rails.entry(id).or_default();
         rail.max = (count * tw - room).max(0.);
-        if pane.active != rail.shown {
+        if pane.active != rail.shown || rail.strip.w != strip.w {
             if let Some(i) = pane.tabs.iter().position(|t| Some(t.id) == pane.active) {
                 let x = i as f32 * tw;
                 rail.offset = rail.offset.min(x).max(x + tw - room)
@@ -378,11 +395,13 @@ impl App {
                 ui.gfx.dl.rect(Rect::new(tab.x, tab.y, tab.w, 2. * k), p.accent)
             }
             let chat = self.session(t.id).and_then(|id| self.chats.get(&id));
-            let title = chat.map_or(l.t(L::New), |c| c.title(l));
+            let title = chat.map_or(l.t(L::New).into(), |c| c.title(l));
             let mut x = tab.x + 10. * k;
             if let Some(c) = chat.filter(|c| c.meta.project.0 != 0) {
-                self.icon(ui, c.meta.project, Rect::new(x, r.y + 9. * k, 16. * k, 16. * k));
-                x += 22. * k
+                if tab.w >= 115. * k {
+                    self.icon(ui, c.meta.project, Rect::new(x, r.y + 9. * k, 16. * k, 16. * k));
+                    x += 22. * k
+                }
             }
             let close = active || hot;
             let mut end = tab.right() - if close { 27. * k } else { 8. * k };
@@ -390,10 +409,10 @@ impl App {
             if status.is_some() {
                 end -= 14. * k
             }
-            ui.label(Rect::new(x, r.y, (end - x).max(0.), h), title, Style::Control, p.text);
-            if let Some(n) = self.surface.put(tab, Action::Tab(t.id), Role::Tab, title) {
+            ui.label(Rect::new(x, r.y, (end - x).max(0.), h), &title, Style::Control, p.text);
+            if let Some(n) = self.surface.put(tab, Action::Tab(t.id), Role::Tab, &title) {
                 n.selected = Some(active);
-                n.help = status.map(|m| format!("{title} · {}", l.t(m)))
+                n.help = Some(status.map_or_else(|| title.to_string(), |m| format!("{title} · {}", l.t(m))))
             }
             if close {
                 self.surface.button(ui, Rect::new(tab.right() - 24. * k, r.y + 7. * k, 20. * k, 20. * k), Action::Close(t.id), l.t(L::CloseTab), "×")
@@ -420,7 +439,7 @@ impl App {
         }
         let speed = self.drag_target(Point { x, y });
         let Some(Capture::Drag(d)) = &self.capture else { return };
-        let title = if let Action::Tab(t) = d.origin { self.session(t).and_then(|id| self.chats.get(&id)).map(|c| c.title(self.lang())) } else { None }.unwrap_or(self.lang().t(L::New));
+        let title = if let Action::Tab(t) = d.origin { self.session(t).and_then(|id| self.chats.get(&id)).map(|c| c.title(self.lang())) } else { None }.unwrap_or(self.lang().t(L::New).into());
         if !self.on_side(x, y) {
             match d.dest {
                 Some(Destination::Strip { pane, index }) => {
@@ -460,7 +479,66 @@ impl App {
         }
         let ghost = Rect::new(x + 10. * k, y + 12. * k, 160. * k, 30. * k);
         ui.gfx.dl.round_rect(ghost, p.pressed.alpha(220), 6. * k);
-        center(ui, ghost.inset(8. * k, 0.), title, Style::Control, p.text)
+        center(ui, ghost.inset(8. * k, 0.), &title, Style::Control, p.text)
+    }
+}
+fn wrap_line<'a, B: TextBackend>(ui: &mut Ui<'_, B>, s: &'a str, width: f32, style: Style) -> (&'a str, &'a str) {
+    use unicode_segmentation::UnicodeSegmentation;
+    let line = s.lines().next().unwrap_or_default();
+    if ui.measure(line, style) <= width {
+        return (line, s[line.len()..].trim_start());
+    }
+    let at = ui.gfx.hit(line, ui.style(style), width).min(line.len());
+    let mut end = line.floor_char_boundary(at);
+    while end > 0 && ui.measure(&line[..end], style) > width {
+        end = line[..end].grapheme_indices(true).next_back().map_or(0, |(i, _)| i)
+    }
+    if let Some(at) = line[..end].rfind(char::is_whitespace).filter(|at| *at > 0) {
+        end = at
+    }
+    if end == 0 {
+        end = line.graphemes(true).next().map_or(0, str::len)
+    }
+    (&line[..end], s[end..].trim_start())
+}
+
+fn sidebar_icon<B: TextBackend>(ui: &mut Ui<'_, B>, icon: L, x: f32, y: f32) {
+    let k = ui.scale;
+    let color = if icon == L::New { ui.palette.accent } else { ui.palette.secondary };
+    let stroke = 1.35 * k;
+    let rect = |dx: f32, dy: f32, w: f32, h: f32| Rect::new(x + dx * k, y + dy * k, w * k, h * k);
+    let dl = &mut ui.gfx.dl;
+    match icon {
+        L::New => {
+            dl.round_rect(rect(-6., -0.7, 12., 1.4), color, k);
+            dl.round_rect(rect(-0.7, -6., 1.4, 12.), color, k)
+        }
+        L::Search => {
+            dl.ring(rect(-7., -7., 11., 11.), color, stroke);
+            dl.polyline(&[(x + 2.25 * k, y + 2.25 * k), (x + 6. * k, y + 6. * k)], stroke, color)
+        }
+        L::Add => {
+            for dx in [-6.5, 1.] {
+                for dy in [-6.5, 1.] {
+                    dl.outline(rect(dx, dy, 5.5, 5.5), color, 1.5 * k, stroke)
+                }
+            }
+        }
+        L::Archive => {
+            dl.outline(rect(-6., -3., 12., 9.), color, 1.5 * k, stroke);
+            dl.outline(rect(-7., -6., 14., 4.), color, k, stroke);
+            dl.round_rect(rect(-2., 0., 4., 1.4), color, k)
+        }
+        L::Settings => {
+            let outline: [_; 33] = std::array::from_fn(|i| {
+                let (s, c) = ((i as f32 - 0.5) * std::f32::consts::TAU / 32.).sin_cos();
+                let radius = k * if i % 4 < 2 { 7. } else { 5.6 };
+                (x + c * radius, y + s * radius)
+            });
+            dl.polyline(&outline, stroke, color);
+            dl.ring(rect(-2.8, -2.8, 5.6, 5.6), color, stroke)
+        }
+        _ => {}
     }
 }
 fn mark<B: TextBackend>(ui: &mut Ui<'_, B>, c: &Chat, x: f32, y: f32) -> Option<L> {
@@ -469,10 +547,20 @@ fn mark<B: TextBackend>(ui: &mut Ui<'_, B>, c: &Chat, x: f32, y: f32) -> Option<
     let (label, color) = match c.status.activity() {
         Activity::NeedsAnswer => (L::Attention, p.amber),
         Activity::Running => (L::Running, p.green),
+        Activity::Quiet if matches!(c.status.link, Link::Lost { .. }) || matches!(c.status.last_outcome, Some(TurnOutcome::Failed { .. })) => (L::Failed, p.red),
         Activity::Quiet if c.unread() => (L::Unread, p.blue),
         _ => return None,
     };
-    ui.gfx.dl.circle(Rect::new(x - 3.5 * k, y - 3.5 * k, 7. * k, 7. * k), color);
+    let r = Rect::new(x - 4. * k, y - 4. * k, 8. * k, 8. * k);
+    match label {
+        L::Attention => ui.gfx.dl.polyline(&[(x, y - 4. * k), (x + 4. * k, y), (x, y + 4. * k), (x - 4. * k, y), (x, y - 4. * k)], 1.5 * k, color),
+        L::Failed => {
+            ui.gfx.dl.polyline(&[(r.x, r.y), (r.right(), r.bottom())], 1.6 * k, color);
+            ui.gfx.dl.polyline(&[(r.right(), r.y), (r.x, r.bottom())], 1.6 * k, color)
+        }
+        L::Running => ui.gfx.dl.ring(r, color, 1.8 * k),
+        _ => ui.gfx.dl.circle(r.inset(k / 2., k / 2.), color),
+    }
     Some(label)
 }
 impl App {
@@ -481,7 +569,13 @@ impl App {
         let p = ui.palette;
         let k = ui.scale;
         let l = Lang(ui.russian);
-        let pad = if r.w < 420. * k { 12. } else { 20. } * k;
+        let pad = if r.w < 240. * k {
+            6.
+        } else if r.w < 420. * k {
+            12.
+        } else {
+            20.
+        } * k;
         let w = (r.w - 2. * pad).clamp(1., 760. * k);
         let x = r.x + (r.w - w) * 0.5;
 
@@ -489,12 +583,20 @@ impl App {
         let new = !c.started;
         let chip = if c.editor.draft.attachments.is_empty() { 0. } else { 28. * k };
         let lines = c.editor.draft.text.split('\n').take(50).map(|s| (s.chars().take(4096).count() as f32 * 7. * k * ui.text_scale / (w - 96. * k).max(1.)).ceil().max(1.)).sum::<f32>();
-        let height = if new { 112. * k + chip } else { (lines * ui.line_height(Style::Prose) + 20. * k + chip).max(44. * k).min((r.h * 0.4).max(44. * k)) };
-        let top = if new { r.y + ((r.h - height) * 0.46).max(0.) } else { r.bottom() - height - 34. * k };
+        let split = w < (if l.0 { 475. } else { 335. }) * k && (new || r.h >= 218. * k);
+        let footer = if split { 60. } else { 34. } * k;
+        let spacious = new && r.h >= footer + chip + 140. * k;
+        let min_height = (ui.line_height(Style::Prose) + 20. * k).max(44. * k) + chip;
+        let height = if spacious { 112. * k + chip } else { (lines * ui.line_height(Style::Prose) + 20. * k + chip).clamp(min_height, (r.h * 0.4).max(min_height)) };
+        let top = if new { r.y + ((r.h - height) * 0.46).min(r.h - height - footer).max(0.) } else { r.bottom() - height - footer };
         let input = Rect::new(x, top, w, height);
-        if new {
-            let rect = Rect::new(x, top - 62. * k, w, 44. * k);
+        if new && top - r.y >= 44. * k {
+            let rect = Rect::new(x, (top - 62. * k).max(r.y), w, 44. * k);
+            let scale = ui.text_scale;
+            let natural = ui.measure(l.t(L::Greeting), Style::Greeting);
+            ui.text_scale *= ((w - 3. * k) / natural).clamp(0.55, 1.);
             center(ui, rect, l.t(L::Greeting), Style::Greeting, p.text);
+            ui.text_scale = scale;
             self.surface.tree.nodes.push(Node::new(id.0 ^ 0x2000000000000000, Some(self.surface.parent), Role::Heading, l.t(L::Greeting), rect));
         }
         let focus = focused && self.focus == Region::Composer && self.popup.is_none() && self.focused.as_ref().is_none_or(|a| matches!(a, Action::Field(_)));
@@ -529,8 +631,9 @@ impl App {
         let live = c.live();
         let filled = !c.editor.draft.text.trim().is_empty() || n > 0;
         let steer = live.is_some() && c.can_steer() && filled;
-        let edit = if new { Rect::new(x + 14. * k, top + 12. * k + chip, w - 28. * k, height - 54. * k - chip) } else { Rect::new(x + 42. * k, top + 10. * k + chip, (w - if steer { 126. * k } else { 86. * k }).max(1.), height - 20. * k - chip) };
-        if let Some(caret) = c.editor.draw(ui, edit, focus, l.t(L::Prompt)) {
+        let edit = if spacious { Rect::new(x + 14. * k, top + 12. * k + chip, w - 28. * k, height - 54. * k - chip) } else { Rect::new(x + 42. * k, top + 10. * k + chip, (w - if steer { 126. * k } else { 86. * k }).max(1.), height - 20. * k - chip) };
+        let hint = if ui.measure(l.t(L::Prompt), Style::Prose) > edit.w { l.t(L::ShortPrompt) } else { l.t(L::Prompt) };
+        if let Some(caret) = c.editor.draw(ui, edit, focus, hint) {
             *ime = Some(caret)
         }
         let send = Rect::new(input.right() - 38. * k, bottom, 30. * k, 30. * k);
@@ -544,7 +647,7 @@ impl App {
                 (Action::Disabled, L::UnsupportedStop, "■")
             }
         } else {
-            (if filled && c.pending.is_none() { Action::Submit(id, None) } else { Action::Disabled }, if c.pending.is_some() { L::Waiting } else { L::Send }, "↑")
+            (if (filled || c.meta.root.path.is_empty()) && c.pending.is_none() { Action::Submit(id, None) } else { Action::Disabled }, if c.pending.is_some() { L::Waiting } else { L::Send }, "↑")
         };
         let enabled = a != Action::Disabled;
         ui.gfx.dl.circle(send, if enabled { p.accent } else { p.track });
@@ -552,52 +655,72 @@ impl App {
         self.surface.put(send, a, Role::Button, l.t(hint));
         let settings = &c.meta.settings;
         let project = self.projects.iter().find(|p| p.id == c.meta.project).map_or(l.t(L::Project), |p| &p.name);
-        let model = settings.model.as_deref().unwrap_or(c.meta.provider.label());
+        let models = models::catalogue(&self.setup, &c.meta);
         let target = l.target(&c.meta.root.target);
-        let default_settings = ProviderSettings::default();
-        let applied = c.status.applied.as_ref().unwrap_or(&default_settings);
+        let applied = c.applied();
+        let (model, effort) = models::names(l, models, applied);
+        let (next_model, next_effort) = models::names(l, models, settings);
         let mut pos = x;
-        let values = [
-            (Selector::Project, L::Project, project, false),
-            (Selector::Target, L::Target, &target, false),
-            (Selector::Model, L::Model, model, applied.model != settings.model),
-            (Selector::Effort, L::Effort, settings.effort.as_deref().unwrap_or(l.t(L::Effort)), applied.effort != settings.effort),
-            (Selector::Permission, L::Permissions, l.permission(settings.permissions), applied.permissions != settings.permissions),
+        let mut values = [
+            (Selector::Project, L::Project, project, None),
+            (Selector::Target, L::Target, &target, None),
+            (Selector::Model, L::Model, model.as_str(), (model != next_model).then_some(next_model.as_str())),
+            (Selector::Effort, L::Effort, effort.as_str(), (effort != next_effort).then_some(next_effort.as_str())),
+            (Selector::Permission, L::Permissions, l.permission(applied.permissions), (applied.permissions != settings.permissions).then_some(l.permission(settings.permissions))),
         ];
-        let compact = w < 360. * k;
-        let widths = values.map(|(sel, _, s, _)| {
-            let text = if compact && sel == Selector::Target && !c.meta.root.target.is_local() { "WSL" } else { s };
-            let locked = c.started && matches!(sel, Selector::Project | Selector::Target);
-            ui.measure(text, Style::Caption).min(w * 0.25)
+        let compact = w < 475. * k;
+        if split {
+            values[2..].rotate_right(1)
+        }
+        let first = if split { 3 } else { values.len() };
+        let tiny = w < 220. * k;
+        let short = if l.0 { w < 285. * k || !split && compact } else { w < 192. * k || !split && w < 335. * k };
+        let shown = values.map(|(sel, hint, value, _)| match sel {
+            Selector::Target if compact && !c.meta.root.target.is_local() => "WSL",
+            Selector::Target if tiny && new => l.t(L::LocalShort),
+            Selector::Effort if tiny && value == l.t(L::ExtraHigh) => l.t(L::ExtraHighShort),
+            Selector::Model | Selector::Effort if short && (value == l.t(L::DefaultModel) || value == l.t(L::DefaultEffort)) => l.t(hint),
+            Selector::Permission if tiny && applied.permissions == PermissionMode::Ask => l.t(L::ShortAsk),
+            _ => value,
+        });
+        let widths = std::array::from_fn::<_, 5, _>(|i| {
+            let locked = c.started && matches!(values[i].0, Selector::Project | Selector::Target);
+            ui.measure(shown[i], Style::Caption).min(w * if split { 0.58 } else { 0.33 })
                 + if compact && locked {
-                    8. * k
+                    7. * k
                 } else if compact {
-                    14. * k
+                    17. * k
                 } else {
                     24. * k
                 }
         });
-        let sum = widths.iter().sum::<f32>();
-        for ((sel, hint, value, pending), width) in values.into_iter().zip(widths) {
+        let mut sum = widths[..first].iter().sum::<f32>();
+        let mut row_y = input.bottom() + 2. * k;
+        for (i, ((sel, hint, value, pending), width)) in values.into_iter().zip(widths).enumerate() {
+            if i == first {
+                sum = widths[first..].iter().sum();
+                pos = x;
+                row_y += 26. * k;
+            }
             let width = if w < sum { w * width / sum } else { width };
-            let zone = Rect::new(pos, input.bottom() + 2. * k, width, 28. * k);
+            let zone = Rect::new(pos, row_y, width, 26. * k);
             pos += width;
             let locked = c.started && matches!(sel, Selector::Project | Selector::Target);
             if ui.hovered(zone) {
                 ui.gfx.dl.round_rect(zone, p.hover, 5. * k)
             }
             let text = zone.inset(if compact { 2. * k } else { 5. * k }, 0.);
-            let shown = if compact && sel == Selector::Target && !c.meta.root.target.is_local() { "WSL" } else { value };
+            let shown = shown[i];
             ui.label(Rect::new(text.x, text.y, (text.w - if locked { 0. } else { 9. * k }).max(1.), text.h), shown, Style::Caption, p.secondary);
-            if pending {
-                ui.gfx.dl.circle(Rect::new(zone.right() - 9. * k, zone.y + 11. * k, 5. * k, 5. * k), p.amber)
-            } else if !locked {
+            if !locked {
                 ui.gfx.dl.chevron((zone.right() - 8. * k, zone.y + 14. * k), 6. * k, 90., k, p.secondary)
             }
             let name = if sel == Selector::Model { format!("{} · {} · {value}", l.t(hint), c.meta.provider.label()) } else { format!("{} · {value}", l.t(hint)) };
             if let Some(n) = self.surface.put(zone, if locked { Action::Disabled } else { Action::Open(Panel::Select(id, sel)) }, Role::Button, &name) {
-                if pending || locked {
-                    n.help = Some(format!("{name} · {}", l.t(if locked { L::Locked } else { L::Pending })))
+                if let Some(next) = pending {
+                    n.help = Some(format!("{name}\n{} · {next}", l.t(L::Pending)))
+                } else if locked {
+                    n.help = Some(format!("{name} · {}", l.t(L::Locked)))
                 }
             }
         }
@@ -621,7 +744,12 @@ impl App {
             if ui.hovered(button) {
                 ui.gfx.dl.round_rect(button, p.hover, 5. * k)
             }
-            ui.gfx.dl.circle(Rect::new(x + 4. * k, y + 9. * k, 8. * k, 8. * k), if active.indicator().is_some() { p.green } else { p.decoration });
+            let dot = Rect::new(x + 4. * k, y + 9. * k, 8. * k, 8. * k);
+            if active.indicator().is_some() {
+                ui.gfx.dl.circle(dot, p.green)
+            } else {
+                ui.gfx.dl.ring(dot, p.decoration, k)
+            }
             ui.label(Rect::new(x + 19. * k, y, button.w - 30. * k, button.h), label, Style::Control, p.secondary);
             ui.gfx.dl.chevron((button.right() - 7. * k, y + 13. * k), 7. * k, -90., k, p.secondary);
             self.surface.put(button, Action::Open(Panel::Workers(id, None)), Role::Button, &name);
@@ -634,12 +762,35 @@ impl App {
             self.surface.button(ui, Rect::new(x, y, w, 26. * k), Action::Recover(id), l.t(L::Recover), l.t(L::Recover))
         }
         if let Link::Lost { detail, .. } = &c.status.link {
-            y -= 28. * k;
-            let row = Rect::new(x, y, w, 26. * k);
-            if let Some(n) = self.surface.put(row, Action::Reconnect(id), Role::Button, l.t(L::Reconnect)) {
-                n.help = Some(detail.clone())
+            let reason = l.pick(detail);
+            let mut msg = l.t(L::Disconnected).to_owned();
+            if !reason.trim().is_empty() {
+                msg.push(' ');
+                msg.push_str(reason.trim());
+                if !msg.ends_with(['.', '!', '?', '…']) {
+                    msg.push('.')
+                }
             }
-            ui.label(row, &format!("{} · {detail}", l.t(L::Reconnect)), Style::Control, p.red);
+            let label = l.t(L::Reconnect);
+            let bw = (ui.measure(label, Style::Control) + 20. * k).min(w);
+            let stack = w - bw < 100. * k;
+            let mw = if stack { w } else { w - bw - 10. * k };
+            let line = ui.line_height(Style::Control);
+            let (first, rest) = wrap_line(ui, &msg, mw, Style::Control);
+            let text_h = if rest.is_empty() { line } else { line * 2. };
+            let bh = (line + 6. * k).max(26. * k);
+            let row_h = if stack { text_h + bh + 4. * k } else { text_h.max(bh) };
+            y -= row_h + 6. * k;
+            let alert = Rect::new(x, y + (if stack { 0. } else { (row_h - text_h) / 2. }), mw, text_h);
+            self.surface.put(alert, Action::Disabled, Role::Alert, &msg);
+            ui.label(Rect::new(x, alert.y, mw, line), first, Style::Control, p.red);
+            if !rest.is_empty() {
+                ui.label(Rect::new(x, alert.y + line, mw, line), &rest.replace(['\n', '\r'], " "), Style::Control, p.red);
+            }
+            let b = Rect::new(if stack { x } else { x + w - bw }, y + if stack { text_h + 4. * k } else { (row_h - bh) / 2. }, bw, bh);
+            ui.gfx.dl.round_rect(b, p.input, 6. * k);
+            ui.gfx.dl.outline(b, p.track, 6. * k, k);
+            self.surface.button(ui, b, Action::Reconnect(id), label, label);
         }
         self.surface.region = Some(Region::Document);
         let Some(s) = c.streams.get_mut(&c.scope) else {
@@ -649,7 +800,7 @@ impl App {
         let doc = Rect::new(r.x, r.y + 8. * k, r.w, (y - r.y - 10. * k).max(0.));
         let reuse = !self.refresh_docs && s.bounds == doc && !s.draw.is_empty();
         s.bounds = doc;
-        let doc_node = self.surface.put(doc, Action::Doc(id), Role::List, if c.meta.title.is_empty() { l.t(L::Main) } else { &c.meta.title }).map(|n| n.id).unwrap_or(self.surface.parent);
+        let doc_node = self.surface.put(doc, Action::Doc(id), Role::List, &l.pick(if c.meta.title.is_empty() { l.t(L::Main) } else { &c.meta.title })).map(|n| n.id).unwrap_or(self.surface.parent);
         let mut effects = vec![];
         if s.loading {
             center(ui, doc, l.t(L::Loading), Style::Control, p.secondary)
@@ -685,7 +836,12 @@ impl App {
             }
             let start = self.surface.tree.nodes.len();
             s.view.accessibility(doc_node, &mut self.surface.tree.nodes);
-            for node in &self.surface.tree.nodes[start..] {
+            for node in &mut self.surface.tree.nodes[start..] {
+                for text in std::iter::once(&mut node.name).chain(node.value.iter_mut()).chain(node.help.iter_mut()) {
+                    if let std::borrow::Cow::Owned(chosen) = l.pick(text) {
+                        *text = chosen
+                    }
+                }
                 self.doc_nodes.insert(node.id, id);
             }
         }
@@ -700,7 +856,7 @@ impl App {
             let rest = Rect::new(button.right(), row.y, w - button.w, row.h);
             let choices = &a.request.options;
             let summary = match &a.request.subject {
-                ApprovalSubject::Command { command, kind: CommandRequest::Run, extra, cwd: None } if extra.is_empty() && !command.contains(['\n', '\r']) => Some(command),
+                ApprovalSubject::Command { command, kind: CommandRequest::Run, extra, cwd: None } if extra.is_empty() && !command.contains(['\n', '\r']) => Some(l.pick(command)),
                 _ => None,
             };
             let option_width = choices.iter().map(|o| ui.measure(&l.option(&o.kind), Style::Control) + 24. * k).sum::<f32>();
@@ -711,7 +867,7 @@ impl App {
                     && choices.iter().all(|o| o.detail.is_none() && matches!(o.kind, ApprovalChoice::AllowOnce | ApprovalChoice::Deny | ApprovalChoice::DenyAndStop | ApprovalChoice::AllowSession))
                     && ui.measure(command, Style::Code) + option_width + 16. * k < rest.w
             }) {
-                ui.label(Rect::new(rest.x, rest.y, rest.w - option_width, rest.h), command, Style::Code, p.text);
+                ui.label(Rect::new(rest.x, rest.y, rest.w - option_width, rest.h), &command, Style::Code, p.text);
                 let mut left = rest.right() - option_width;
                 for o in choices {
                     let label = l.option(&o.kind);
@@ -724,7 +880,7 @@ impl App {
             }
             y -= 30. * k;
         }
-        if !s.view.following() {
+        if !s.view.following() && y - r.y >= 36. * k {
             let jump = Rect::new(x + w - 36. * k, y - 36. * k, 32. * k, 32. * k);
             ui.gfx.dl.circle(jump, p.input);
             ui.gfx.dl.ring(jump, p.border, k);

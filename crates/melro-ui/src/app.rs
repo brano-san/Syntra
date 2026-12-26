@@ -32,6 +32,8 @@ mod input;
 mod paint;
 mod menus;
 mod quota;
+mod models;
+mod rows;
 #[cfg(test)]
 mod tests;
 
@@ -144,9 +146,11 @@ enum Action {
     Delete(SessionId),
     Save,
     Pick(SessionId, Choice),
+    Provider(SessionId, ProviderKind),
     Setting(Setting),
     Connect(Target),
     Check(Target),
+    CopyCommand(String),
     Refresh(ProviderKind, Target),
     Reconnect(SessionId),
     Reload(SessionId),
@@ -164,6 +168,28 @@ enum Action {
     Answer(SessionId, ApprovalId, String),
     Resource(Target, String, Option<u32>),
 }
+#[derive(Clone, Default)]
+enum Decor {
+    #[default]
+    Plain,
+    Header(String),
+    Meter {
+        window: String,
+        reading: Reading,
+        reset: String,
+    },
+    Footnote,
+    Worker {
+        state: WorkerStatus,
+        started: Option<i64>,
+        ended: Option<i64>,
+        stop: bool,
+    },
+    Stop,
+    Heading,
+    Diagnostic,
+    Command,
+}
 #[derive(Clone)]
 struct Item {
     name: String,
@@ -171,10 +197,16 @@ struct Item {
     detail: String,
     value: Option<String>,
     indent: usize,
+    checked: Option<bool>,
+    decor: Decor,
 }
 impl Item {
     fn new(name: impl Into<String>, action: Action) -> Self {
-        Self { name: name.into(), action, detail: String::new(), value: None, indent: 0 }
+        Self { name: name.into(), action, detail: String::new(), value: None, indent: 0, checked: None, decor: Decor::Plain }
+    }
+    fn decor(mut self, decor: Decor) -> Self {
+        self.decor = decor;
+        self
     }
     fn value(mut self, value: &str) -> Self {
         self.value = Some(value.into());
@@ -193,6 +225,8 @@ struct Popup {
     entries: Vec<Item>,
     selected: usize,
     scroll: f32,
+    reveal: bool,
+    workers_changed: bool,
 }
 impl Popup {
     fn editable(&self) -> bool {
@@ -284,11 +318,11 @@ impl Chat {
     fn current_mut(&mut self) -> Option<&mut Stream> {
         self.streams.get_mut(&self.scope)
     }
-    fn title(&self, l: Lang) -> &str {
+    fn title(&self, l: Lang) -> std::borrow::Cow<'_, str> {
         if self.meta.title.trim().is_empty() {
-            l.t(L::New)
+            l.t(L::New).into()
         } else {
-            &self.meta.title
+            l.pick(&self.meta.title)
         }
     }
     fn live(&self) -> Option<(ConnectionId, NativeId)> {
