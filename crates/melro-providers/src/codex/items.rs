@@ -250,6 +250,9 @@ fn image(v: &Value) -> Option<ImageSource> {
 }
 
 pub(super) fn clean(command: &str) -> String {
+    if let Some(script) = shell::script(command) {
+        return capped(script.text.trim(), 512);
+    }
     let command = command.trim();
     let split = if let Some(rest) = command.strip_prefix('"') { rest.split_once('"') } else { command.split_once(char::is_whitespace) };
     if let Some((path, args)) = split {

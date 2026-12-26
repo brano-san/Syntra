@@ -382,6 +382,19 @@ fn sparse_during_account_swap_cannot_resurrect_old_owner() {
 }
 
 #[test]
+fn wrapped_commands_show_the_script_and_its_shell() {
+    let wrapped = r#""C:\\Windows\\System32\\powershell.exe" -Command "Test-Path .\\notes.txt; echo \"a b\"""#;
+    let script = super::shell::script(wrapped).unwrap();
+    assert_eq!((script.shell.as_str(), script.text.as_str()), ("powershell.exe", r#"Test-Path .\notes.txt; echo "a b""#));
+    assert_eq!(super::items::clean(wrapped), script.text);
+    assert_eq!(super::shell::script("bash -lc 'ls -la'").unwrap().text, "ls -la");
+    for visible in ["powershell -NoProfile -Command ls", "bash -lc 'open", "git status now", "sudo bash -c"] {
+        assert!(super::shell::script(visible).is_none(), "{visible}");
+    }
+    assert_eq!(super::shell::joined(&["git".into(), "commit".into(), "a b".into()]), "git commit \"a b\"");
+}
+
+#[test]
 fn retry_summary_images_plan_and_mcp_tool() {
     let (mut a, mut o) = ready();
     feed(&mut a, &mut o, turn("main", "a", "inProgress"));

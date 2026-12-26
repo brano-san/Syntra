@@ -75,7 +75,8 @@ impl Options {
                         if args.is_empty() || args.iter().any(|a| !a.is_string()) || args[0] == "" || !fields(decision, &["acceptWithExecpolicyAmendment"]) || !fields(&decision["acceptWithExecpolicyAmendment"], &["execpolicy_amendment"]) {
                             continue;
                         }
-                        let rule = rule.to_string();
+                        let words: Vec<String> = args.iter().filter_map(Value::as_str).map(str::to_owned).collect();
+                        let rule = shell::from_words(words.clone()).map_or_else(|| shell::joined(&words), |script| format!("{}: {}", script.shell, script.text));
                         ("rule", ApprovalChoice::AllowRule { rule }, ApprovalResolution::Allowed)
                     } else if let (Some(mode), Some(destination)) = (field(network, "action"), field(network, "host")) {
                         if !matches!(mode.as_str(), "allow" | "deny")
@@ -119,6 +120,13 @@ impl Options {
                 if command.len() > MAX_INPUT || command.ends_with(items::TRUNCATED) || (command.trim().is_empty() && extra.is_empty()) {
                     return None;
                 }
+                let command = match shell::script(&command) {
+                    Some(script) => {
+                        extra.insert(0, format!("{} {}", phrase!("Shell:", "Оболочка:"), script.shell));
+                        script.text
+                    }
+                    None => command,
+                };
                 ApprovalSubject::Command { command, cwd, kind, extra }
             }
             "item/fileChange/requestApproval" => {

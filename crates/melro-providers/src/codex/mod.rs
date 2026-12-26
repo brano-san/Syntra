@@ -2,6 +2,7 @@ mod account;
 mod approvals;
 mod items;
 mod rpc;
+mod shell;
 mod threads;
 mod workers;
 
