@@ -15,6 +15,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const WINDOW: WindowId = WindowId(1);
 const HISTORY_LIMIT: u32 = 200;
+const SQLITE_CONSTRAINT_FOREIGNKEY: i32 = 787;
 
 enum After {
     Nothing,
@@ -61,7 +62,13 @@ impl Library {
         let mut writer = Writer { store, projects: projects.iter().map(|project| (project.id, project.clone())).collect() };
         thread::Builder::new().name("store-acks".into()).spawn(move || {
             for (ticket, write) in waiting {
+                let closing = matches!(write, Write::Flush);
                 let result = writer.apply(write);
+                if closing {
+                    drop(writer);
+                    let _ = acks.send(Ack { ticket, result });
+                    break;
+                }
                 if acks.send(Ack { ticket, result }).is_err() {
                     break;
                 }
@@ -85,7 +92,12 @@ impl Writer {
 
     fn add_workspace(&mut self, project: Option<ProjectId>, root: TargetPath) -> Result<(Option<Ticket<()>>, After)> {
         if let Some((project, workspace)) = self.known(project, &root) {
-            return Ok((None, After::Updates(vec![Update::WorkspaceAdded { project, workspace }])));
+            let added = Update::WorkspaceAdded { project, workspace };
+            if let Some(mut restored) = self.projects.get(&project).filter(|p| p.archived).cloned() {
+                restored.archived = false;
+                return Ok((Some(self.store.edit_project(restored.clone())?), After::Updates(vec![Update::Project(restored), added])));
+            }
+            return Ok((None, After::Updates(vec![added])));
         }
         let workspace = Workspace { id: WorkspaceId::fresh(), root };
         let added = workspace.id;
@@ -122,11 +134,18 @@ impl Writer {
                 self.projects.insert(project.id, project);
                 return Ok((None, After::Nothing));
             }
-            Effect::DeleteProject { project } => {
-                self.store.delete_project(project)?.wait()?;
-                self.projects.remove(&project);
-                return Ok((None, After::Nothing));
-            }
+            Effect::DeleteProject { project } => match self.store.delete_project(project)?.wait() {
+                Ok(()) => {
+                    self.projects.remove(&project);
+                    return Ok((None, After::Updates(vec![Update::ProjectDeleted(project)])));
+                }
+                Err(melro_store::Error::Database(error)) if error.sqlite_error().is_some_and(|e| e.extended_code == SQLITE_CONSTRAINT_FOREIGNKEY) => {
+                    let mut retained = self.projects.get(&project).cloned().ok_or(Error::InvalidData)?;
+                    retained.archived = true;
+                    return Ok((Some(self.store.edit_project(retained.clone())?), After::Updates(vec![Update::Project(retained)])));
+                }
+                Err(e) => return Err(e.into()),
+            },
             Effect::SaveDraft { session, draft } => self.store.save_draft(session, draft)?,
             Effect::SaveView { session, at_revision, view } => self.store.save_view(session, at_revision, view)?,
             Effect::SaveLayout(layout) => self.store.save_layout(WINDOW, layout)?,

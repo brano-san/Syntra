@@ -4,7 +4,7 @@ use melro_core::event::{ImageSource, ProviderKind, Scope};
 use melro_core::ids::{ConnectionId, NativeId, ProjectId, SessionId, WorkspaceId};
 use melro_core::layout::Layout;
 use melro_core::quota::QuotaCache;
-use melro_core::target::Target;
+use melro_core::target::{Target, TargetPath};
 use melro_core::session::Batch;
 use melro_core::transcript::{Block, BlockId};
 use melro_core::workers::Workers;
@@ -66,6 +66,7 @@ pub enum OpenAction {
     Reveal,
     Save,
     CopyImage,
+    Preview(u64),
 }
 
 #[derive(Clone, Debug)]
@@ -80,6 +81,7 @@ pub enum Update {
     HistoryHits { query: String, hits: Vec<HistoryHit>, complete: bool },
     SessionHits { session: SessionId, query: String, blocks: Vec<BlockId>, complete: bool },
     Project(Project),
+    ProjectDeleted(ProjectId),
     WorkspaceAdded { project: ProjectId, workspace: WorkspaceId },
     ProjectIcon { project: ProjectId, icon: IconState },
     Host { target: Target, status: HostStatus },
@@ -88,6 +90,7 @@ pub enum Update {
     Quota(QuotaCache),
     Image { key: u64, image: Result<DecodedImage, String> },
     Link { request: u64, link: ResolvedLink },
+    Preview { key: u64, text: Arc<str>, truncated: bool },
     Attached { session: SessionId, attachments: Vec<Attachment> },
     Failure { session: Option<SessionId>, message: String },
     ShutdownComplete { left_running: Option<u32> },
@@ -142,4 +145,47 @@ pub enum ResolvedLink {
     File { path: String, line: Option<u32>, column: Option<u32>, directory: bool, outside: bool },
     Missing { path: String },
     Blocked { reason: String },
+}
+
+#[derive(Debug, PartialEq)]
+pub enum PickError {
+    Invalid,
+    UnknownDistro(String),
+}
+
+pub fn picked_path(targets: &[Target], target: Target, path: &str) -> Result<TargetPath, PickError> {
+    let slash = path.replace('\\', "/");
+    let unc = if slash.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("//?/UNC/")) { slash.get(8..) } else { slash.strip_prefix("//") };
+    if let Some(unc) = unc {
+        let mut parts = unc.split('/');
+        let server = parts.next().unwrap_or_default();
+        if server.eq_ignore_ascii_case("wsl.localhost") || server.eq_ignore_ascii_case("wsl$") {
+            let name = parts.next().ok_or(PickError::Invalid)?;
+            let mut matching = targets.iter().filter(|t| matches!(t,Target::Wsl(w) if w.distro.eq_ignore_ascii_case(name)));
+            let first = matching.next().ok_or_else(|| PickError::UnknownDistro(name.into()))?;
+            let found = if matches!(&target,Target::Wsl(w) if w.distro.eq_ignore_ascii_case(name)) && targets.contains(&target) {
+                target
+            } else if matching.next().is_none() {
+                first.clone()
+            } else {
+                return Err(PickError::Invalid);
+            };
+            let mut path = String::new();
+            for entry in parts.filter(|s| !s.is_empty() && *s != ".") {
+                if entry == ".." {
+                    return Err(PickError::Invalid);
+                }
+                path.push('/');
+                path.push_str(entry);
+            }
+            if path.is_empty() {
+                path.push('/');
+            }
+            return Ok(TargetPath { target: found, path: path.into() });
+        }
+    }
+    if unc.is_some() || !target.is_local() && !path.starts_with('/') {
+        return Err(PickError::Invalid);
+    }
+    Ok(TargetPath { target, path: path.into() })
 }

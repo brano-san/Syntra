@@ -21,6 +21,8 @@ impl Chat {
             interrupt: None,
             pending: None,
             recovery: false,
+            attaching: 0,
+            queued: None,
         }
     }
     pub(super) fn show(&mut self, out: &mut Vec<Effect>) {
@@ -94,10 +96,24 @@ impl Chat {
                         self.started = true;
                         if let Patch::Put { block, .. } = patch {
                             self.meta.active_ms = self.meta.active_ms.max(block.at_ms);
-                            if let Body::User { key, .. } = &block.body {
+                            if let Body::User { key, delivery, text, attachments, .. } = &block.body {
                                 if self.pending.as_ref().is_some_and(|p| p.message == *key) {
-                                    self.pending = None;
+                                    self.queued = self.pending.take().map(|p| (key.clone(), p.draft_revision));
                                     self.recovery = false;
+                                }
+                                if self.queued.as_ref().is_some_and(|(k, _)| k == key) && !matches!(delivery, Delivery::Queued | Delivery::Sent) {
+                                    let d = &mut self.editor.draft;
+                                    let setup_failed =
+                                        *delivery == Delivery::Unconfirmed && b.changes.iter().any(|change| matches!(change,Change::Status(status) if matches!(status.link,Link::Lost{reason:DisconnectReason::SignedOut | DisconnectReason::ExecutableMissing,..})));
+                                    if (*delivery == Delivery::Rejected || setup_failed) && self.queued.as_ref().is_some_and(|(_, r)| *r == d.revision) && d.text.is_empty() && d.attachments.is_empty() {
+                                        d.text.push_str(text);
+                                        d.cursor = d.text.len();
+                                        d.attachments.clone_from(attachments);
+                                        self.editor = Editor::from_draft(std::mem::take(d));
+                                        self.editor.changed();
+                                        self.editor.due = Some(Instant::now());
+                                    }
+                                    self.queued = None;
                                 }
                             } else if matches!(block.body, Body::Notice { severity: Severity::Warning | Severity::Error, .. }) && self.pending.is_some() {
                                 self.recovery = true;
@@ -265,14 +281,25 @@ impl App {
                     self.history.extend(hits.into_iter().take(200usize.saturating_sub(self.history.len())))
                 }
             }
+            Update::ProjectDeleted(project) => {
+                self.projects.retain(|p| p.id != project);
+                self.icons.remove(&project);
+                self.sidebar_dirty = true;
+            }
             Update::Project(project) => {
                 self.projects.retain(|p| p.id != project.id);
                 self.projects.push(project);
                 self.sidebar_dirty = true;
             }
             Update::WorkspaceAdded { project, workspace } => {
-                if let Some(id) = self.folders.iter().position(|(p, _)| p.is_none_or(|p| p == project)).and_then(|i| self.folders.remove(i)).and_then(|(_, s)| s).filter(|id| self.chats.get(id).is_some_and(|c| !c.started)) {
-                    self.choose(id, Choice::Workspace(project, workspace))
+                let root = self.projects.iter().find(|p| p.id == project).and_then(|p| p.workspaces.iter().find(|w| w.id == workspace)).map(|w| &w.root);
+                let pending = self.folders.iter().position(|f| f.project.is_none_or(|p| p == project) && root == Some(&f.root));
+                if let Some(PendingFolder { project: parent, session, .. }) = pending.and_then(|i| self.folders.remove(i)) {
+                    if let Some(id) = session.filter(|id| self.chats.get(id).is_some_and(|c| !c.started)) {
+                        self.choose(id, Choice::Workspace(project, workspace));
+                    } else if parent.is_none() && session.is_none() {
+                        self.new_in(project, workspace);
+                    }
                 }
             }
             Update::ProjectIcon { project, icon } => match icon {
@@ -290,7 +317,10 @@ impl App {
             Update::Host { target, status } => {
                 self.hosts.insert(target, status);
             }
-            Update::Targets(t) => self.set_targets(t),
+            Update::Targets(t) => {
+                self.set_targets(t);
+                self.finish_discovery();
+            }
             Update::Setup { provider, target, setup } => {
                 self.setup.insert((provider, target), setup);
             }
@@ -311,23 +341,28 @@ impl App {
             Update::Link { request, link } => {
                 if let Some(target) = self.links.remove(&request) {
                     match link {
-                        ResolvedLink::Url(url) => self.effects.push(Effect::OpenUrl { url }),
-                        ResolvedLink::File { path, line, outside, .. } => {
-                            if outside {
-                                self.show(Panel::Link(target, path, line), Rect::default())
-                            } else {
-                                self.effects.push(Effect::OpenResource { target, path, line, action: OpenAction::Open })
-                            }
-                        }
-                        ResolvedLink::Missing { path } => self.error(format!("{} · {path}", self.lang().t(L::Missing))),
+                        ResolvedLink::Url(_) | ResolvedLink::File { .. } | ResolvedLink::Missing { .. } => self.show(Panel::Link(target, link), Rect::default()),
                         ResolvedLink::Blocked { reason } => self.error(reason),
                     }
                 }
             }
+            Update::Preview { key, text, truncated } => {
+                if self.popup.as_ref().is_some_and(|p| matches!(p.kind,Panel::Preview(id,_,_) if id==key)) {
+                    self.preview_text = Some((key, text, truncated));
+                }
+            }
             Update::Attached { session, attachments } => {
                 if let Some(c) = self.chats.get_mut(&session) {
+                    c.attaching = c.attaching.saturating_sub(1);
+                    if attachments.is_empty() {
+                        return;
+                    }
                     if attachments.iter().any(|a| a.source.target != c.meta.root.target) {
                         self.error(self.lang().t(L::WrongTarget));
+                        return;
+                    }
+                    if c.editor.draft.attachments.len() + attachments.len() > 64 {
+                        self.error(self.lang().t(L::TooMany));
                         return;
                     }
                     c.editor.draft.attachments.extend(attachments);
@@ -381,7 +416,7 @@ impl App {
                 if self.session(tab).is_some_and(|s| !self.chats.contains_key(&s)) {
                     let _ = self.layout.set_session(tab, None);
                 }
-                let session = self.session(tab).unwrap_or_else(|| self.blank(tab));
+                let session = self.session(tab).unwrap_or_else(|| self.blank(tab, previous));
                 visible.insert(session);
             }
         }
@@ -409,9 +444,16 @@ impl App {
         });
         self.rails.retain(|p, _| self.layout.pane(*p).is_ok())
     }
-    fn blank(&mut self, tab: TabId) -> SessionId {
+    fn blank(&mut self, tab: TabId, previous: Option<SessionId>) -> SessionId {
         let id = SessionId::fresh();
-        let current = self.projects.iter().filter(|p| !p.archived).find_map(|p| p.workspaces.first().map(|w| (p, w)));
+        let current = previous
+            .and_then(|id| self.chats.get(&id))
+            .and_then(|chat| {
+                let p = self.projects.iter().find(|p| p.id == chat.meta.project && !p.archived)?;
+                let w = p.workspaces.iter().find(|w| w.id == chat.meta.workspace)?;
+                Some((p, w))
+            })
+            .or_else(|| self.projects.iter().filter(|p| !p.archived).find_map(|p| p.workspaces.first().map(|w| (p, w))));
         let meta = SessionMeta {
             id,
             project: current.map_or(ProjectId(0), |v| v.0.id),

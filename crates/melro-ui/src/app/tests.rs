@@ -513,7 +513,7 @@ fn hover_idle_overlay_and_dialog_ownership() {
     a.run(Action::Add(None), Rect::default(), &mut c);
     let t = c.token;
     key(&mut a, &mut c, Key::Char('t'), Mods::CTRL);
-    a.event(Event::Picked { token: t, paths: vec!["D:/Temp/demo".into()] }, &mut c);
+    a.event(Event::Picked { token: t, paths: vec!["D:/Projects/Atlas".into()] }, &mut c);
     a.update(Update::WorkspaceAdded { project: ProjectId(2), workspace: WorkspaceId(2) });
     a.drain();
     assert_eq!(a.chats[&old].meta.project, ProjectId(2));
@@ -801,4 +801,115 @@ fn reconnect_notice_wraps_above_quota_and_invokes_once() {
     let mut cx = Window::default();
     a.event(Event::MouseDown { x: reconnect.x + 2., y: reconnect.y + 2., button: MouseButton::Left, clicks: 1, mods: Mods::NONE }, &mut cx);
     assert!(matches!(&a.take_effects()[..],[Effect::Reconnect{session}] if *session==id));
+}
+
+#[test]
+fn workspace_waits_for_discovery_once_and_keeps_original_tab() {
+    for server in ["wsl.localhost", "WSL$"] {
+        let mut a = App::new(false);
+        a.discovery = Some(Instant::now() + Duration::from_secs(30));
+        let id = a.current().unwrap();
+        let mut cx = Window::default();
+        a.run(Action::Add(None), Rect::default(), &mut cx);
+        let path = format!(r"\\{server}\debian\home\dev\Мой проект");
+        a.event(Event::Picked { token: cx.token, paths: vec![path.clone().into()] }, &mut cx);
+        frame(&mut a, 1280.);
+        assert!(a.take_effects().is_empty());
+        key(&mut a, &mut cx, Key::Char('t'), Mods::CTRL);
+        let other = a.current().unwrap();
+        a.take_effects();
+        let target = Target::wsl("guid", "Debian", "dev");
+        for _ in 0..2 {
+            a.update(Update::Targets(vec![Target::Local, target.clone()]));
+            frame(&mut a, 1280.);
+        }
+        assert_eq!(a.take_effects(), vec![Effect::AddWorkspace { project: None, target: target.clone(), path: "/home/dev/Мой проект".into() }]);
+        let wrong = project(42, "Мой проект");
+        a.update(Update::Project(wrong));
+        a.update(Update::WorkspaceAdded { project: ProjectId(42), workspace: WorkspaceId(42) });
+        a.drain();
+        assert!(a.chats[&id].meta.root.path.is_empty());
+        a.run(Action::Submit(id, None), Rect::default(), &mut cx);
+        assert!(a.take_effects().is_empty());
+        assert_eq!(a.toast.as_ref().unwrap().0, a.lang().t(L::OpeningFolder));
+        let mut pr = project(41, "Мой проект");
+        pr.workspaces.remove(0);
+        pr.workspaces[0].root.target = target.clone();
+        let workspace = pr.workspaces[0].id;
+        a.update(Update::Project(pr));
+        a.update(Update::WorkspaceAdded { project: ProjectId(41), workspace });
+        frame(&mut a, 1280.);
+        assert_eq!(a.chats[&id].meta.root.target, target);
+        assert!(a.chats[&other].meta.root.path.is_empty());
+    }
+}
+
+#[test]
+fn stale_folder_ack_cannot_replace_the_current_project() {
+    let mut a = scene(0);
+    let mut cx = Window::default();
+    let id = a.current().unwrap();
+    a.run(Action::Add(None), Rect::default(), &mut cx);
+    a.event(Event::Picked { token: cx.token, paths: vec!["D:/Projects/Atlas".into()] }, &mut cx);
+    a.folders.front_mut().unwrap().deadline = Instant::now();
+    frame(&mut a, 1280.);
+    assert!(a.folder_status(id).is_none());
+    a.update(Update::WorkspaceAdded { project: ProjectId(2), workspace: WorkspaceId(2) });
+    a.drain();
+    assert_eq!(a.chats[&id].meta.project, ProjectId(1));
+}
+
+#[test]
+fn no_local_fallback_when_discovery_expires() {
+    let mut a = App::new(false);
+    let mut cx = Window::default();
+    a.discovery = Some(Instant::now());
+    a.run(Action::Add(None), Rect::default(), &mut cx);
+    a.event(Event::Picked { token: cx.token, paths: vec![r"\\wsl.localhost\Absent\home".into()] }, &mut cx);
+    frame(&mut a, 1280.);
+    assert!(a.waiting_folders.is_empty() && a.take_effects().is_empty());
+    assert!(a.toast.as_ref().unwrap().0.contains("Absent"));
+}
+
+#[test]
+fn signed_out_explains_login_and_keeps_the_unconfirmed_message() {
+    let mut a = scene(0);
+    let id = a.current().unwrap();
+    let mut cx = Window::default();
+    a.event(Event::Text("keep my draft".into()), &mut cx);
+    key(&mut a, &mut cx, Key::Enter, Mods::NONE);
+    let sub = a.take_effects().into_iter().find_map(|e| if let Effect::Submit(s) = e { Some(s) } else { None }).unwrap();
+    let mut state = SessionState::new(id, Resume::default());
+    let connection = ConnectionId::fresh();
+    state.connecting(connection);
+    state.queue_message(0, sub.message, sub.text, vec![], false);
+    state.apply(SessionEvent { session: id, connection, at_ms: 1, scope: Scope::Foreground, event: AgentEvent::Disconnected { reason: DisconnectReason::SignedOut, detail: "auth".into(), resumable: true } });
+    a.update(Update::Setup { provider: ProviderKind::Claude, target: Target::Local, setup: ProviderSetup::SignedOut { executable: "claude".into(), command: "claude auth login".into() } });
+    a.update(Update::Session(state.take_batch().unwrap()));
+    frame(&mut a, 1280.);
+    assert!(a.surface.tree.nodes.iter().any(|n| n.role == Role::Alert && n.name.contains("claude auth login")));
+    assert_eq!(a.chats[&id].editor.draft.text, "keep my draft");
+    key(&mut a, &mut cx, Key::Enter, Mods::NONE);
+    assert_eq!(a.popup.as_ref().unwrap().kind, Panel::Setup(id));
+    assert_eq!(a.chats[&id].editor.draft.text, "keep my draft");
+    assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Submit(_))));
+}
+
+#[test]
+fn outside_file_only_opens_after_a_deliberate_choice() {
+    let mut a = scene(0);
+    let mut cx = Window::default();
+    for action in [OpenAction::Open, OpenAction::Reveal, OpenAction::CopyImage, OpenAction::Save] {
+        let target = Target::wsl("guid", "Debian", "dev");
+        let path = "/outside/a.png".to_owned();
+        a.route(Effect::ResolveLink { request: 7, target: target.clone(), base: "/workspace".into(), link: path.clone() });
+        a.take_effects();
+        a.update(Update::Link { request: 7, link: ResolvedLink::File { path: path.clone(), line: Some(4), column: Some(3), directory: false, outside: true } });
+        frame(&mut a, 1280.);
+        assert!(a.take_effects().is_empty());
+        assert!(a.surface.tree.nodes.iter().any(|n| n.name == a.lang().t(L::Outside)));
+        a.run(Action::Resource(action), Rect::default(), &mut cx);
+        a.run(Action::Resource(action), Rect::default(), &mut cx);
+        assert_eq!(a.take_effects(), vec![Effect::OpenResource { target, path, line: Some(4), action }]);
+    }
 }

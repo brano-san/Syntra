@@ -59,9 +59,18 @@ impl Editor {
     }
     pub fn changed(&mut self) {
         self.draft.revision = self.draft.revision.saturating_add(1);
-        self.due = Some(Instant::now() + Duration::from_millis(350));
+        self.due.get_or_insert_with(|| Instant::now() + Duration::from_millis(350));
         self.reveal = true;
         self.stops.clear();
+    }
+    pub fn can_edit(&self, key: char) -> bool {
+        match key {
+            'z' => !self.undo.is_empty(),
+            'y' => !self.redo.is_empty(),
+            'c' | 'x' => !self.selection().is_empty(),
+            'a' => !self.draft.text.is_empty(),
+            _ => true,
+        }
     }
     pub fn selection(&self) -> Range<usize> {
         let c = self.draft.cursor;

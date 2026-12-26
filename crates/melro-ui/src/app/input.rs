@@ -16,18 +16,74 @@ impl App {
         self.requests.insert(t, req);
         Some(t)
     }
+    pub(super) fn finish_discovery(&mut self) {
+        self.discovery = None;
+        if self.toast.as_ref().is_some_and(|(m, _)| m == self.lang().t(L::Discover)) {
+            self.toast = None
+        }
+        for (project, session, path) in std::mem::take(&mut self.waiting_folders) {
+            self.add_folder(project, session, path);
+        }
+    }
+    fn add_folder(&mut self, project: Option<ProjectId>, session: Option<SessionId>, path: String) {
+        if self.folders.len() + self.waiting_folders.len() >= 64 {
+            self.error(self.lang().t(L::Failed));
+            return;
+        }
+        let root = match picked_path(&self.targets, Target::Local, &path) {
+            Ok(root) => root,
+            Err(PickError::UnknownDistro(name)) => {
+                if self.discovery.is_some() {
+                    self.waiting_folders.push((project, session, path));
+                    self.error(self.lang().t(L::Discover));
+                } else {
+                    self.error(format!("{} · {name}", self.lang().t(L::NoDistro)));
+                }
+                return;
+            }
+            Err(PickError::Invalid) => {
+                self.error(self.lang().t(L::Failed));
+                return;
+            }
+        };
+        self.effects.push(Effect::AddWorkspace { project, target: root.target.clone(), path: root.path.to_string() });
+        self.folders.push_back(PendingFolder { project, session, root, deadline: Instant::now() + Duration::from_secs(30) });
+    }
+    pub(super) fn folder_status(&self, id: SessionId) -> Option<L> {
+        if self.waiting_folders.iter().any(|(_, s, _)| *s == Some(id)) {
+            Some(L::Discover)
+        } else if self.folders.iter().any(|f| f.session == Some(id)) {
+            Some(L::OpeningFolder)
+        } else {
+            None
+        }
+    }
+    fn attach(&mut self, id: SessionId, effect: Effect) {
+        if let Some(status) = self.folder_status(id) {
+            self.error(self.lang().t(status));
+            return;
+        }
+        if let Some(chat) = self.chats.get_mut(&id) {
+            if chat.attaching >= 64 {
+                self.error(self.lang().t(L::TooMany));
+                return;
+            }
+            chat.attaching += 1;
+            self.effects.push(effect);
+        }
+    }
     fn clipboard(&mut self, token: u64, c: ClipboardContent) {
         let Some(Request::Clipboard(f)) = self.requests.remove(&token) else { return };
         if let Field::Composer(id) = f {
             if let Some(png) = c.png {
                 if self.persist(id) {
-                    self.effects.push(Effect::StorePastedImage { session: id, png })
+                    self.attach(id, Effect::StorePastedImage { session: id, png })
                 }
                 return;
             }
             if !c.files.is_empty() {
                 if self.persist(id) {
-                    self.effects.push(Effect::AttachFiles { session: id, paths: c.files })
+                    self.attach(id, Effect::AttachFiles { session: id, paths: c.files })
                 }
                 return;
             }
@@ -137,26 +193,31 @@ impl App {
         if choices.is_empty() {
             return;
         }
-        let cur = choices.iter().position(|(_, a, _)| Some(a) == self.focused.as_ref() || self.focused.is_none() && matches!(a,Action::Field(f) if Some(*f)==self.field())).unwrap_or(0);
+        let cur = choices
+            .iter()
+            .position(|(id, a, _)| Some(*id) == self.focus_node && Some(a) == self.focused.as_ref())
+            .or_else(|| choices.iter().position(|(_, a, _)| Some(a) == self.focused.as_ref() || self.focused.is_none() && matches!(a,Action::Field(f) if Some(*f)==self.field())))
+            .unwrap_or(0);
         let mut last = None;
         for step in 1..=choices.len() {
             let n = choices.len();
             let i = if back { (cur + n - step) % n } else { (cur + step) % n };
-            let (_, a, r) = choices[i];
+            let (id, a, r) = choices[i];
             if regions && *r == self.focus {
                 continue;
             }
             if regions && back {
-                if last.is_some_and(|(_, prev)| prev != *r) {
+                if last.is_some_and(|(_, _, prev)| prev != *r) {
                     break;
                 }
-                last = Some((a, *r))
+                last = Some((*id, a, *r))
             } else {
-                last = Some((a, *r));
+                last = Some((*id, a, *r));
                 break;
             }
         }
-        if let Some((a, r)) = last {
+        if let Some((id, a, r)) = last {
+            self.focus_node = Some(id);
             let a = a.clone();
             self.focus = r;
             self.focused = Some(a.clone());
@@ -202,6 +263,29 @@ impl App {
             self.refresh_choices()
         }
         if let Some(p) = self.popup.as_mut() {
+            if p.kind == Panel::Shortcuts && matches!(k, Up | Down | Home | End | PageUp | PageDown | Tab) {
+                let step = if matches!(k, PageUp | PageDown) { 8 } else { 1 };
+                let max = p.entries.len().saturating_sub(1);
+                p.selected = match k {
+                    Home => 0,
+                    End => max,
+                    Up | PageUp => p.selected.saturating_sub(step),
+                    Tab if m.shift => p.selected.saturating_sub(1),
+                    _ => (p.selected + step).min(max),
+                };
+                p.reveal = true;
+                return;
+            }
+            if matches!(p.kind, Panel::Preview(..)) && matches!(k, Up | Down | PageUp | PageDown | Home | End) {
+                let step = if matches!(k, Up | Down) { 24. * self.scale } else { self.size.h * 0.65 };
+                p.scroll = match k {
+                    Home => 0.,
+                    End => f32::MAX,
+                    Up | PageUp => (p.scroll - step).max(0.),
+                    _ => p.scroll + step,
+                };
+                return;
+            }
             if let Panel::Select(id, Selector::Model | Selector::Effort) = p.kind {
                 if matches!(k, Left | Right) {
                     self.switch_provider(id, if k == Left { ProviderKind::Claude } else { ProviderKind::Codex });
@@ -248,7 +332,46 @@ impl App {
             Down => Some(Side::Bottom),
             _ => None,
         };
+        if k == F(1) {
+            self.show(Panel::Shortcuts, Rect::default());
+            return;
+        }
+        if m.alt && !m.ctrl && matches!(k, Left | Right) {
+            self.run(Action::Back(k == Left), Rect::default(), cx);
+            return;
+        }
+        if !m.ctrl && side.is_some() {
+            let delta = if matches!(k, Left | Up) { -16. } else { 16. };
+            match self.focused {
+                Some(Action::Resize) => {
+                    self.settings.sidebar_width = (self.settings.sidebar_width + delta).clamp(220., 420.);
+                    self.save_settings();
+                    return;
+                }
+                Some(Action::Divider(i, _)) => {
+                    if let Some(d) = self.solved.dividers.get(i) {
+                        let _ = self.layout.resize_divider(&d.path, d.index, delta * self.scale, self.space, MinSize { w: MIN.w * self.scale, h: MIN.h * self.scale }, self.scale);
+                        self.save_layout()
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
         if m.ctrl {
+            if m.shift && matches!(k, PageUp | PageDown) {
+                if let Some(tab) = old {
+                    if let Ok(p) = self.layout.pane(pane) {
+                        if let Some(i) = p.tabs.iter().position(|t| t.id == tab) {
+                            let index = if k == PageUp { i.saturating_sub(1) } else { (i + 2).min(p.tabs.len()) };
+                            if self.layout.move_tab(tab, Destination::Strip { pane, index }).is_ok() {
+                                self.changed_layout(old)
+                            }
+                        }
+                    }
+                }
+                return;
+            }
             if let Some(side) = side.filter(|_| m.alt || m.shift) {
                 if m.alt {
                     if self.layout.move_focus(side, &self.solved).is_ok() {
@@ -270,10 +393,13 @@ impl App {
                 Char('t') => Some(if m.shift { Action::Reopen } else { Action::New(pane) }),
                 Char('w') => old.map(Action::Close),
                 Char('b') => Some(Action::Sidebar),
+                Char('k') if m.shift => self.current().filter(|id| self.chats[id].persisted).map(|id| Action::Open(Panel::Chat(id))),
+                Char('p') if m.shift => self.current().map(|id| self.chats[&id].meta.project).filter(|id| id.0 != 0).map(|id| Action::Open(Panel::Project(id))),
+                Char('o') => self.current().map(Action::Attach),
                 Char('k') => Some(Action::Open(Panel::Palette)),
                 Char('f') => self.current().map(|s| Action::Open(Panel::Find(s))),
                 Char('l') => self.current().map(|s| Action::Field(Field::Composer(s))),
-                Char('\\') | Char('|') => Some(Action::Split(if m.shift { Side::Bottom } else { Side::Right })),
+                Char('\\') | Char('|') | Char('d') => Some(Action::Split(if m.shift { Side::Bottom } else { Side::Right })),
                 Char(n @ '1'..='9') => {
                     if self.layout.jump_to_tab(n as usize - '1' as usize).is_ok() {
                         self.changed_layout(old)
@@ -324,7 +450,7 @@ impl App {
             } else {
                 self.edit_key(f, k, m, cx)
             }
-        } else if matches!(k, Space | Enter) && self.focused.is_some() && !repeat {
+        } else if matches!(k, Space | Enter) && self.focused.is_some() && !matches!(self.focused, Some(Action::Doc(_))) && !repeat {
             if let Some(a) = self.focused.clone() {
                 self.run(a, Rect::default(), cx)
             }
@@ -579,7 +705,8 @@ impl App {
             Event::CaptureLost | Event::Focus(false) => {
                 self.cancel(cx);
                 if matches!(e, Event::Focus(false)) {
-                    self.popup = None
+                    self.popup = None;
+                    self.save_due(Instant::now(), true);
                 }
             }
             Event::Key { key, mods, pressed: true, repeat } => self.key(key, mods, repeat, cx),
@@ -603,11 +730,11 @@ impl App {
                 }
             }
             Event::Files { x, y, phase, paths } => {
-                self.drop = self.pane_at(x, y).and_then(|p| self.layout.pane(p).ok()?.active).and_then(|t| self.session(t));
+                self.drop = self.pane_at(x, y).filter(|_| self.popup.is_none() && !self.on_side(x, y)).and_then(|p| self.layout.pane(p).ok()?.active).and_then(|t| self.session(t));
                 if phase == DropPhase::Drop {
                     if let Some(id) = self.drop.take() {
                         if self.persist(id) {
-                            self.effects.push(Effect::AttachFiles { session: id, paths })
+                            self.attach(id, Effect::AttachFiles { session: id, paths })
                         }
                     }
                 }
@@ -619,14 +746,8 @@ impl App {
             Event::Picked { token, paths } => {
                 if let Some(path) = paths.first() {
                     match self.requests.remove(&token) {
-                        Some(Request::Folder(project, session)) => {
-                            if self.folders.len() >= 64 {
-                                self.folders.pop_front();
-                            }
-                            self.folders.push_back((project, session));
-                            self.effects.push(Effect::AddWorkspace { project, target: Target::Local, path: path.to_string_lossy().into_owned() })
-                        }
-                        Some(Request::Files(session)) => self.effects.push(Effect::AttachFiles { session, paths }),
+                        Some(Request::Folder(project, session)) => self.add_folder(project, session, path.to_string_lossy().into_owned()),
+                        Some(Request::Files(session)) => self.attach(session, Effect::AttachFiles { session, paths }),
                         Some(Request::Icon(project)) => self.effects.push(Effect::SetProjectIcon { project, source: Some(path.clone()) }),
                         _ => {}
                     }
@@ -635,7 +756,7 @@ impl App {
                 }
             }
             Event::A11yFocus(id) | Event::A11yInvoke(id) | Event::A11yReveal(id) | Event::A11ySetValue { id, .. } => {
-                if let Some((_, a, r)) = self.surface.actions.iter().find(|v| v.0 == id).cloned() {
+                if let Some((_, a, r)) = self.surface.actions.iter().find(|v| v.0 == id && !matches!(v.1, Action::DocumentItem(..))).cloned() {
                     if self.popup.is_some() && r != Region::Menu {
                         return;
                     }
@@ -660,7 +781,7 @@ impl App {
                             }
                         }
                     }
-                } else if let Some(session) = self.doc_nodes.get(&id).copied() {
+                } else if let Some(session) = self.doc_nodes.get(&id).copied().filter(|_| self.popup.is_none()) {
                     self.focus_session(session);
                     self.focus = Region::Document;
                     self.focused = None;
@@ -672,6 +793,7 @@ impl App {
             Event::ReducedMotion(value) => self.motion = !value,
             Event::DeviceLost => {
                 self.image_info.clear();
+                self.thumbnails.clear();
                 for c in self.chats.values_mut() {
                     if let Some(s) = c.current_mut() {
                         s.view.release_layout()
