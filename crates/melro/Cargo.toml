@@ -1,0 +1,27 @@
+[package]
+name = "melro"
+description = "Melro desktop application"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+melro-core.workspace = true
+melro-gfx.workspace = true
+melro-ui.workspace = true
+melro-host.workspace = true
+melro-providers.workspace = true
+melro-store.workspace = true
+crossbeam-channel.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true
+
+[target.'cfg(windows)'.dependencies]
+melro-windows.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+melro-linux.workspace = true

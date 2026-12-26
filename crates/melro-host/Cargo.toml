@@ -1,0 +1,16 @@
+[package]
+name = "melro-host"
+description = "Execution host protocol, server and clients for local and WSL targets"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+melro-core.workspace = true
+serde.workspace = true
+postcard.workspace = true
+crossbeam-channel.workspace = true
+
+[lints]
+workspace = true

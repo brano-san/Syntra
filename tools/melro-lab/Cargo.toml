@@ -1,0 +1,16 @@
+[package]
+name = "melro-lab"
+description = "Corpus generator, provider replay fakes and benchmarks for Melro"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+melro-core.workspace = true
+melro-providers.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

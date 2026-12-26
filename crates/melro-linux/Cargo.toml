@@ -1,0 +1,15 @@
+[package]
+name = "melro-linux"
+description = "Native linux window, renderer, text and system integration"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+melro-core.workspace = true
+melro-gfx.workspace = true
+bytemuck.workspace = true
+
+[lints]
+workspace = true

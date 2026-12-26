@@ -1,0 +1,20 @@
+[package]
+name = "melro-ui"
+description = "Application state, views and accessibility tree"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+melro-core.workspace = true
+melro-gfx.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+hashbrown.workspace = true
+pulldown-cmark.workspace = true
+smallvec.workspace = true
+unicode-segmentation.workspace = true
+
+[lints]
+workspace = true

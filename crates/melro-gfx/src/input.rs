@@ -1,0 +1,111 @@
+use std::path::PathBuf;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MouseButton {
+    Left,
+    Right,
+    Middle,
+    Back,
+    Forward,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub struct Mods {
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+}
+
+impl Mods {
+    pub const NONE: Self = Self { ctrl: false, shift: false, alt: false };
+    pub const CTRL: Self = Self { ctrl: true, shift: false, alt: false };
+    pub const SHIFT: Self = Self { ctrl: false, shift: true, alt: false };
+    pub const CTRL_SHIFT: Self = Self { ctrl: true, shift: true, alt: false };
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Key {
+    Up,
+    Down,
+    Left,
+    Right,
+    PageUp,
+    PageDown,
+    Home,
+    End,
+    Enter,
+    Escape,
+    Backspace,
+    Delete,
+    Insert,
+    Tab,
+    Space,
+    F(u8),
+    Char(char),
+    Apps,
+    Other,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Preedit {
+    pub text: String,
+    pub cursor: Option<usize>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DropPhase {
+    Over,
+    Drop,
+    Leave,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Event {
+    Resized { width: u32, height: u32 },
+    ScaleChanged(f32),
+    MouseMove { x: f32, y: f32, mods: Mods },
+    MouseDown { x: f32, y: f32, button: MouseButton, clicks: u8, mods: Mods },
+    MouseUp { x: f32, y: f32, button: MouseButton, mods: Mods },
+    Wheel { x: f32, y: f32, dx: f32, dy: f32, precise: bool, mods: Mods },
+    MouseLeave,
+    CaptureLost,
+    Key { key: Key, mods: Mods, pressed: bool, repeat: bool },
+    Text(String),
+    Preedit(Preedit),
+    Files { x: f32, y: f32, phase: DropPhase, paths: Vec<PathBuf> },
+    Focus(bool),
+    Visible(bool),
+    ThemeChanged { dark: bool },
+    Contrast(bool),
+    ReducedMotion(bool),
+    A11yInvoke(u64),
+    A11yFocus(u64),
+    A11ySetValue { id: u64, value: String },
+    DeviceLost,
+    CloseRequested,
+    SessionEnding,
+    Timer,
+    Wake,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum CursorIcon {
+    #[default]
+    Default,
+    Text,
+    Hand,
+    ResizeHorizontal,
+    ResizeVertical,
+    Grabbing,
+    NotAllowed,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum HitArea {
+    #[default]
+    Client,
+    Caption,
+    Minimize,
+    Maximize,
+    Close,
+}

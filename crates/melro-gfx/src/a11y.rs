@@ -1,0 +1,54 @@
+use crate::render::Rect;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    Window,
+    Pane,
+    TabList,
+    Tab,
+    Tree,
+    TreeItem,
+    Button,
+    ToggleButton,
+    Text,
+    Heading,
+    Edit,
+    List,
+    ListItem,
+    Menu,
+    MenuItem,
+    Dialog,
+    ProgressBar,
+    Image,
+    Link,
+    Splitter,
+    Status,
+    Alert,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Node {
+    pub id: u64,
+    pub parent: Option<u64>,
+    pub role: Role,
+    pub name: String,
+    pub value: Option<String>,
+    pub help: Option<String>,
+    pub bounds: Rect,
+    pub focusable: bool,
+    pub enabled: bool,
+    pub selected: Option<bool>,
+    pub expanded: Option<bool>,
+}
+
+impl Node {
+    pub fn new(id: u64, parent: Option<u64>, role: Role, name: impl Into<String>, bounds: Rect) -> Self {
+        Self { id, parent, role, name: name.into(), value: None, help: None, bounds, focusable: false, enabled: true, selected: None, expanded: None }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Tree {
+    pub nodes: Vec<Node>,
+    pub focus: Option<u64>,
+}
