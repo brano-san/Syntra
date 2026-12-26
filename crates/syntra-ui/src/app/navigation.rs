@@ -15,15 +15,15 @@ pub(super) struct Navigation {
 }
 
 impl Chat {
-    pub(super) fn work_activity(&self)->Activity {
-        match self.status.activity(){
-            Activity::Quiet if self.workers.all().iter().any(|w|w.status==WorkerStatus::Running)=>Activity::Running,
-            state=>state
+    pub(super) fn work_activity(&self) -> Activity {
+        match self.status.activity() {
+            Activity::Quiet if self.workers.all().iter().any(|w| w.status == WorkerStatus::Running) => Activity::Running,
+            state => state,
         }
     }
 
-    pub(super) fn work_start(&self)->Option<i64>{
-        self.status.turn.as_ref().map(|turn|turn.started_ms).or_else(||self.workers.all().iter().filter(|w|w.status==WorkerStatus::Running).filter_map(|w|w.started_ms).min())
+    pub(super) fn work_start(&self) -> Option<i64> {
+        self.status.turn.as_ref().map(|turn| turn.started_ms).or_else(|| self.workers.all().iter().filter(|w| w.status == WorkerStatus::Running).filter_map(|w| w.started_ms).min())
     }
 }
 impl Navigation {
@@ -134,8 +134,8 @@ impl App {
     }
     pub(super) fn working_detail(&self, c: &Chat, project: &Project, now: i64) -> String {
         let waiting = c.work_activity() == Activity::NeedsAnswer;
-        let (display,_)=models::names(self.lang(),models::catalogue(&self.setup,&c.meta), c.applied());
-        let model=if display==self.lang().t(L::DefaultModel){c.meta.provider.label()}else{&display};
+        let (display, _) = models::names(self.lang(), models::catalogue(&self.setup, &c.meta), c.applied());
+        let model = if display == self.lang().t(L::DefaultModel) { c.meta.provider.label() } else { &display };
         let state = if waiting {
             self.lang().t(L::Attention).into()
         } else {

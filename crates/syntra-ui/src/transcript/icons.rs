@@ -30,7 +30,11 @@ impl Glyph {
             Self::Wrap => ("Wrap long lines", "Переносить длинные строки"),
             _ => ("", ""),
         };
-        if russian { ru } else { en }
+        if russian {
+            ru
+        } else {
+            en
+        }
     }
 
     pub fn draw<B: TextBackend>(self, ui: &mut Ui<'_, B>, r: Rect, c: Color, button: bool) {

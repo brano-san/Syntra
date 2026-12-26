@@ -87,7 +87,11 @@ impl Questions {
                 chosen.clear();
                 self.input.remove(&key);
             }
-            if chosen.contains(&index) { chosen.retain(|i| *i != index) } else { chosen.push(index) }
+            if chosen.contains(&index) {
+                chosen.retain(|i| *i != index)
+            } else {
+                chosen.push(index)
+            }
         } else if item.free_text {
             if !item.multiple {
                 chosen.clear()

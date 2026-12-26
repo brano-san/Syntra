@@ -341,7 +341,11 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
                 let mut right = self.w - gap;
                 let duration = record.result.duration_ms.filter(|n| *n >= 1000).map(|n| {
                     let seconds = format!("{:.1}", n as f64 / 1000.);
-                    if self.ui.russian { format!("{} с", seconds.replace('.', ",")) } else { format!("{seconds} s") }
+                    if self.ui.russian {
+                        format!("{} с", seconds.replace('.', ","))
+                    } else {
+                        format!("{seconds} s")
+                    }
                 });
                 let status = match record.result.status {
                     OperationStatus::Denied => Some(self.say("Denied", "Отклонено").to_owned()),
@@ -372,7 +376,11 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
                 let title = pick(&record.operation.title, self.ui.russian);
                 let title = if record.result.changes.len() > 1 && is_edit(record) {
                     let n = record.result.changes.len();
-                    if self.ui.russian { format!("Файлы · {n}") } else { format!("Files · {n}") }
+                    if self.ui.russian {
+                        format!("Файлы · {n}")
+                    } else {
+                        format!("Files · {n}")
+                    }
                 } else {
                     short(relative(&title, &self.context.root.path), 512)
                 };

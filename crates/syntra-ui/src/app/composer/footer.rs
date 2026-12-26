@@ -180,12 +180,14 @@ impl Footer {
                 right[2].label = l.t(L::ShortAsk).into()
             }
             for ctrl in &mut right {
-                ctrl.measure(ui,r.w*0.48);
+                ctrl.measure(ui, r.w * 0.48);
             }
-            for i in (0..right.len()).rev(){
-                if width(&right)<=r.w{break}
-                right[i].icon=None;
-                right[i].measure(ui,r.w*0.48);
+            for i in (0..right.len()).rev() {
+                if width(&right) <= r.w {
+                    break;
+                }
+                right[i].icon = None;
+                right[i].measure(ui, r.w * 0.48);
             }
         }
         if let Some(name) = branch.filter(|name| !name.is_empty()) {

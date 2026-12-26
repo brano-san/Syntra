@@ -124,7 +124,11 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
             Some(at) if at.byte == 0 && at.leaf == Leaf::Text => offset,
             Some(at) => {
                 let bytes = self.doc.metas()[index].bytes.max(1);
-                if view.top >= h.top(index) && view.top < h.top(index + 1) && view.top > 0. { view.top - h.top(index) } else { estimate * (at.byte as f64 / bytes as f64).min(1.) + offset }
+                if view.top >= h.top(index) && view.top < h.top(index + 1) && view.top > 0. {
+                    view.top - h.top(index)
+                } else {
+                    estimate * (at.byte as f64 / bytes as f64).min(1.) + offset
+                }
             }
         };
         let mut scene = self.compose(view, index, guess);

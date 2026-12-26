@@ -37,7 +37,11 @@ impl Interactions {
     fn pan_position(&self, key: Region) -> (f32, f32) {
         let mut pan = (0., 0.);
         for b in self.bars.iter().filter(|b| b.region == Some(key)) {
-            if b.horizontal { pan.0 = b.position as f32 } else { pan.1 = b.position as f32 }
+            if b.horizontal {
+                pan.0 = b.position as f32
+            } else {
+                pan.1 = b.position as f32
+            }
         }
         pan
     }
@@ -145,7 +149,11 @@ impl TranscriptView {
         if let Some(region) = bar.region {
             let pos = self.interact.pan_position(region);
             let pan = self.interact.pan.entry(region).or_insert(pos);
-            if bar.horizontal { pan.0 = value as f32 } else { pan.1 = value as f32 }
+            if bar.horizontal {
+                pan.0 = value as f32
+            } else {
+                pan.1 = value as f32
+            }
         } else {
             self.scroll_to(value, area, true)
         }
@@ -187,7 +195,11 @@ impl TranscriptView {
         match a {
             Action::Expand(e) => {
                 self.pin_header(e.block);
-                if self.state.expanded.contains(&e) { self.state.expanded.retain(|v| *v != e) } else { self.state.expanded.push(e) }
+                if self.state.expanded.contains(&e) {
+                    self.state.expanded.retain(|v| *v != e)
+                } else {
+                    self.state.expanded.push(e)
+                }
             }
             Action::FoldFile(block, leaf) => {
                 if !self.interact.folded_files.insert((block, leaf)) {

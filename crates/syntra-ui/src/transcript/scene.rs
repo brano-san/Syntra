@@ -103,7 +103,11 @@ pub(super) struct Builder<'a, 'd, 'g, B: TextBackend> {
 }
 
 pub(super) fn gap(body: &Body, before_work: bool) -> f32 {
-    if before_work || matches!(body, Body::Work(_) | Body::Approval { resolution: Some(_), .. }) { 7. } else { 16. }
+    if before_work || matches!(body, Body::Work(_) | Body::Approval { resolution: Some(_), .. }) {
+        7.
+    } else {
+        16.
+    }
 }
 
 impl<'d, B: TextBackend> Builder<'_, 'd, '_, B> {
@@ -385,5 +389,9 @@ pub(super) fn thumb(area: Rect, horizontal: bool, pos: f64, max: f64, scale: f32
     let len = if horizontal { area.w } else { area.h };
     let size = (len * len / (len + max as f32)).round().max(20. * scale).min(len * 0.8);
     let offset = ((len - size) as f64 * pos / max).round() as f32;
-    if horizontal { Rect::new(area.x + offset, area.bottom() - 4. * scale, size, 4. * scale) } else { Rect::new(area.right() - 7. * scale, area.y + offset, 5. * scale, size) }
+    if horizontal {
+        Rect::new(area.x + offset, area.bottom() - 4. * scale, size, 4. * scale)
+    } else {
+        Rect::new(area.right() - 7. * scale, area.y + offset, 5. * scale, size)
+    }
 }

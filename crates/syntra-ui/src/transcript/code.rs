@@ -515,7 +515,11 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
             let start = base + range.start + column;
             let mut rich = Rich::default();
             if tokens.is_empty() {
-                if matches!(leaf, Leaf::Operation { field: OperationField::Output | OperationField::Error, .. }) { rich.inline(line, start..start + line.len(), &Style::default()) } else { rich = Rich::plain(line, start) }
+                if matches!(leaf, Leaf::Operation { field: OperationField::Output | OperationField::Error, .. }) {
+                    rich.inline(line, start..start + line.len(), &Style::default())
+                } else {
+                    rich = Rich::plain(line, start)
+                }
             }
             for &(l, r, tone) in &tokens {
                 let (l, r) = (l as usize, r as usize);
