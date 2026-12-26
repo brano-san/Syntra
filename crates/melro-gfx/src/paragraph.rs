@@ -53,9 +53,7 @@ struct Unit {
     tab: bool,
 }
 
-pub struct Paragraph<'a> {
-    text: &'a str,
-    spans: &'a [Span],
+pub struct TextLayout {
     fallback: Span,
     width: f32,
     line_height: f32,
@@ -79,27 +77,14 @@ fn hard(g: &str) -> bool {
     matches!(g, "\n" | "\r" | "\r\n" | "\u{b}" | "\u{c}" | "\u{85}" | "\u{2028}" | "\u{2029}")
 }
 
-pub struct Layout<'p, 'a, B: TextBackend> {
-    paragraph: &'p mut Paragraph<'a>,
-    gfx: &'p mut Gfx<B>,
-}
-
-impl<B: TextBackend> Layout<'_, '_, B> {
-    pub fn layout_step(&mut self, max_bytes: usize) -> bool {
-        self.paragraph.layout_step(self.gfx, max_bytes)
-    }
-}
-
-impl<'a> Paragraph<'a> {
-    pub fn new(text: &'a str, spans: &'a [Span], width: f32, line_height: f32, tab_width: f32, wrap: bool) -> Self {
+impl TextLayout {
+    pub fn new(width: f32, line_height: f32, tab_width: f32, wrap: bool) -> Self {
         Self {
-            text,
-            spans,
             width: width.max(0.),
             line_height: line_height.max(1.),
             tab_width: tab_width.max(1.),
             wrap,
-            fallback: Span::new(0..text.len(), FontStyle::new(FontFamily::Ui, 14., false), Color::rgb(0)),
+            fallback: Span::new(0..usize::MAX, FontStyle::new(FontFamily::Ui, 14., false), Color::rgb(0)),
             lines: Vec::new(),
             runs: Vec::new(),
             steps: Vec::new(),
@@ -131,40 +116,35 @@ impl<'a> Paragraph<'a> {
         self.complete
     }
 
-    fn span(&self, i: usize) -> &Span {
-        self.spans.get(i).unwrap_or(&self.fallback)
+    pub fn heap_bytes(&self) -> usize {
+        self.lines.capacity() * size_of::<Line>() + self.runs.capacity() * size_of::<Run>() + self.steps.capacity() * size_of::<Step>() + self.pending.capacity() * size_of::<Unit>()
     }
-    fn style_at(&self, i: usize) -> usize {
-        let k = self.spans.partition_point(|s| s.range.end <= i);
-        if self.spans.get(k).is_some_and(|s| s.range.contains(&i)) {
+
+    fn span<'a>(&'a self, spans: &'a [Span], i: usize) -> &'a Span {
+        spans.get(i).unwrap_or(&self.fallback)
+    }
+    fn style_at(spans: &[Span], i: usize) -> usize {
+        let k = spans.partition_point(|s| s.range.end <= i);
+        if spans.get(k).is_some_and(|s| s.range.contains(&i)) {
             k
         } else {
-            self.spans.len()
+            spans.len()
         }
     }
     fn tab(&self, x: f32) -> f32 {
         self.tab_width - x.rem_euclid(self.tab_width)
     }
 
-    pub fn layout<B: TextBackend>(&mut self, gfx: &mut Gfx<B>) {
-        let mut layout = self.resume(gfx);
-        while !layout.layout_step(8192) {}
-    }
-
-    pub fn resume<'p, B: TextBackend>(&'p mut self, gfx: &'p mut Gfx<B>) -> Layout<'p, 'a, B> {
-        Layout { paragraph: self, gfx }
-    }
-
-    pub fn layout_step<B: TextBackend>(&mut self, gfx: &mut Gfx<B>, max_bytes: usize) -> bool {
+    pub fn step<B: TextBackend>(&mut self, gfx: &mut Gfx<B>, text: &str, spans: &[Span], max_bytes: usize) -> bool {
         if self.complete || max_bytes == 0 {
             return self.complete;
         }
-        let goal = self.cursor.saturating_add(max_bytes).min(self.text.len());
+        let goal = self.cursor.saturating_add(max_bytes).min(text.len());
         while self.cursor < goal {
             let from = self.cursor;
             let limit = (from + 2048).min(goal);
             let mut end = from;
-            for g in self.text[from..].graphemes(true) {
+            for g in text[from..].graphemes(true) {
                 if end > from && end + g.len() > limit {
                     break;
                 }
@@ -174,28 +154,28 @@ impl<'a> Paragraph<'a> {
                 }
             }
             if self.wrap {
-                self.measure_chunk(gfx, from, end);
+                self.measure_chunk(gfx, text, spans, from, end);
             } else {
-                for (i, g) in self.text[from..end].grapheme_indices(true) {
+                for (i, g) in text[from..end].grapheme_indices(true) {
                     let a = from + i;
                     if hard(g) {
-                        self.finish(gfx, a, a + g.len());
+                        self.finish(gfx, text, spans, a, a + g.len());
                     } else if a + g.len() - self.fragment >= 4096 {
-                        self.emit(gfx, a + g.len());
+                        self.emit(gfx, text, spans, a + g.len());
                     }
                 }
             }
             self.cursor = end;
         }
-        if self.cursor == self.text.len() {
-            self.finish(gfx, self.cursor, self.cursor);
+        if self.cursor == text.len() {
+            self.finish(gfx, text, spans, self.cursor, self.cursor);
             self.complete = true;
         }
         self.complete
     }
 
-    fn measure_chunk<B: TextBackend>(&mut self, gfx: &mut Gfx<B>, from: usize, end: usize) {
-        let s = self.text;
+    fn measure_chunk<B: TextBackend>(&mut self, gfx: &mut Gfx<B>, text: &str, spans: &[Span], from: usize, end: usize) {
+        let s = text;
         let look = s.ceil_char_boundary(from.saturating_sub(256));
         let next = s[end..].chars().next().map_or(end, |c| end + c.len_utf8());
         let mut breaks = linebreaks(&s[look..next]).map(|(i, _)| i + look).peekable();
@@ -203,35 +183,35 @@ impl<'a> Paragraph<'a> {
         while let Some((i, g)) = indices.next() {
             let i = from + i;
             if hard(g) {
-                self.finish(gfx, i, i + g.len());
+                self.finish(gfx, text, spans, i, i + g.len());
                 continue;
             }
             if g == "\t" {
-                self.add(gfx, Unit { end: i + 1, width: 0., tab: true, allowed: true });
+                self.add(gfx, text, spans, Unit { end: i + 1, width: 0., tab: true, allowed: true });
                 continue;
             }
-            let span = self.style_at(i);
+            let span = Self::style_at(spans, i);
             let mut j = i + g.len();
             while let Some(&(offset, g)) = indices.peek() {
-                if hard(g) || g == "\t" || self.style_at(from + offset) != span {
+                if hard(g) || g == "\t" || Self::style_at(spans, from + offset) != span {
                     break;
                 }
                 indices.next();
                 j += g.len();
             }
             let slice = &s[i..j];
-            let shaped = gfx.shape(slice, self.span(span).style);
+            let shaped = gfx.shape(slice, self.span(spans, span).style);
             for c in text::cells(slice, shaped) {
                 let end = i + c.end;
                 while breaks.peek().is_some_and(|&b| b < end) {
                     breaks.next();
                 }
-                self.add(gfx, Unit { end, width: c.width(), tab: false, allowed: breaks.peek() == Some(&end) });
+                self.add(gfx, text, spans, Unit { end, width: c.width(), tab: false, allowed: breaks.peek() == Some(&end) });
             }
         }
     }
 
-    fn add<B: TextBackend>(&mut self, gfx: &mut Gfx<B>, mut unit: Unit) {
+    fn add<B: TextBackend>(&mut self, gfx: &mut Gfx<B>, text: &str, spans: &[Span], mut unit: Unit) {
         loop {
             let x = self.x + self.pending_width;
             if unit.tab {
@@ -249,7 +229,7 @@ impl<'a> Paragraph<'a> {
             let count = if self.last_break == 0 { self.pending.len() } else { self.last_break };
             let end = self.pending[count - 1].end;
             self.pending.drain(..count);
-            self.emit(gfx, end);
+            self.emit(gfx, text, spans, end);
             self.end_line(end, end);
             self.pending_width = 0.;
             self.last_break = 0;
@@ -270,15 +250,15 @@ impl<'a> Paragraph<'a> {
         let end = unit.end;
         self.pending.push(unit);
         if end - self.fragment >= 4096 {
-            self.emit(gfx, end);
+            self.emit(gfx, text, spans, end);
             self.pending.clear();
             self.pending_width = 0.;
             self.last_break = 0;
         }
     }
 
-    fn finish<B: TextBackend>(&mut self, gfx: &mut Gfx<B>, end: usize, next: usize) {
-        self.emit(gfx, end);
+    fn finish<B: TextBackend>(&mut self, gfx: &mut Gfx<B>, text: &str, spans: &[Span], end: usize, next: usize) {
+        self.emit(gfx, text, spans, end);
         self.end_line(end, next);
         self.pending.clear();
         self.pending_width = 0.;
@@ -293,13 +273,13 @@ impl<'a> Paragraph<'a> {
         self.fragment = next;
     }
 
-    fn emit<B: TextBackend>(&mut self, gfx: &mut Gfx<B>, end: usize) {
+    fn emit<B: TextBackend>(&mut self, gfx: &mut Gfx<B>, text: &str, spans: &[Span], end: usize) {
         let start = self.fragment;
         if start >= end {
             return;
         }
         self.fragment = end;
-        let s = &self.text[start..end];
+        let s = &text[start..end];
         let info = BidiInfo::new(s, None);
         for p in &info.paragraphs {
             let (levels, visual) = info.visual_runs(p, p.range.clone());
@@ -309,11 +289,11 @@ impl<'a> Paragraph<'a> {
                 let mut it = s[v.clone()].grapheme_indices(true).peekable();
                 while let Some((offset, g)) = it.next() {
                     let a = start + v.start + offset;
-                    let span = self.style_at(a);
+                    let span = Self::style_at(spans, a);
                     let mut b = a + g.len();
                     if g != "\t" {
                         while let Some(&(j, g)) = it.peek() {
-                            if g == "\t" || span != self.style_at(start + v.start + j) {
+                            if g == "\t" || span != Self::style_at(spans, start + v.start + j) {
                                 break;
                             }
                             it.next();
@@ -326,14 +306,14 @@ impl<'a> Paragraph<'a> {
                     pieces.reverse();
                 }
                 for (range, span) in pieces {
-                    let part = &self.text[range.clone()];
+                    let part = &text[range.clone()];
                     let first = self.steps.len();
                     let width = if part == "\t" {
                         let w = self.tab(self.x);
                         self.steps.push(Step { end: range.end as u32, bytes: 1, dx: w });
                         w
                     } else {
-                        let shaped = gfx.shape(part, self.span(span).style);
+                        let shaped = gfx.shape(part, self.span(spans, span).style);
                         for c in text::cells(part, shaped) {
                             let step = Step { end: (range.start + c.end) as u32, bytes: (c.end - c.start) as u32, dx: c.width() };
                             if let Some(last) = self.steps[first..].last_mut().filter(|l| l.dx == step.dx && l.bytes == step.bytes) {
@@ -372,36 +352,46 @@ impl<'a> Paragraph<'a> {
         }
     }
 
-    pub fn hit(&self, x: f32, y: f32) -> usize {
+    pub fn hit(&self, text: &str, x: f32, y: f32) -> (usize, bool) {
         let Some(line) = self.lines.get(((y / self.line_height) as usize).min(self.lines.len().saturating_sub(1))) else {
-            return 0;
+            return (0, false);
         };
         let runs = &self.runs[line.runs.clone()];
         let i = runs.partition_point(|r| r.x + r.width <= x).min(runs.len().saturating_sub(1));
         let Some(run) = runs.get(i) else {
-            return line.range.start;
+            return (line.range.start, false);
         };
-        let mut best = (run.range.start, f32::INFINITY);
+        let mut best = (run.range.start, false);
+        let mut distance = f32::INFINITY;
         self.stops(run, |range, a, b| {
-            for (p, i) in [(a, range.start), (b, range.end)] {
-                if (p - x).abs() < best.1 {
-                    best = (i, (p - x).abs());
+            for (p, i) in [(a, (range.start, false)), (b, (range.end, true))] {
+                if (p - x).abs() < distance {
+                    distance = (p - x).abs();
+                    best = i;
                 }
             }
             false
         });
-        best.0
+        (text.floor_char_boundary(best.0), best.1)
     }
 
-    pub fn caret(&self, byte: usize) -> Rect {
-        let i = self.lines.partition_point(|l| l.range.start <= byte).saturating_sub(1);
+    pub fn row_of(&self, byte: usize) -> usize {
+        self.lines.partition_point(|l| l.range.start <= byte).saturating_sub(1)
+    }
+
+    pub fn caret(&self, byte: usize, after: bool) -> Rect {
+        let mut i = self.row_of(byte);
+        if after && i > 0 && self.lines[i - 1].range.end == byte {
+            i -= 1;
+        }
         let mut x = 0.;
         if let Some(line) = self.lines.get(i) {
             for run in &self.runs[line.runs.clone()] {
-                if run.range.contains(&byte) || byte >= line.range.end && run.range.end == line.range.end {
+                let probe = if after && byte > line.range.start { byte - 1 } else { byte };
+                if run.range.contains(&probe) || byte >= line.range.end && run.range.end == line.range.end {
                     self.stops(run, |r, a, b| {
                         x = if byte >= r.end { b } else { a };
-                        byte < r.end
+                        probe < r.end
                     });
                     break;
                 }
@@ -410,7 +400,7 @@ impl<'a> Paragraph<'a> {
         Rect::new(x, i as f32 * self.line_height, 1., self.line_height)
     }
 
-    pub fn selection_rects(&self, range: Range<usize>) -> Vec<Rect> {
+    pub fn selection(&self, range: Range<usize>) -> Vec<Rect> {
         let mut rects: Vec<Rect> = Vec::new();
         if range.is_empty() {
             return rects;
@@ -446,17 +436,17 @@ impl<'a> Paragraph<'a> {
         rects
     }
 
-    pub fn link_at(&self, x: f32, y: f32) -> Option<u32> {
+    pub fn link_at(&self, spans: &[Span], x: f32, y: f32) -> Option<u32> {
         if y < 0. {
             return None;
         }
         let line = self.lines.get((y / self.line_height) as usize)?;
         let run = self.runs[line.runs.clone()].iter().find(|r| r.x <= x && x < r.x + r.width)?;
-        self.span(run.span).link
+        self.span(spans, run.span).link
     }
 
-    pub fn draw<B: TextBackend>(&self, gfx: &mut Gfx<B>, x: f32, y: f32, lines: Range<usize>, clip: Rect) {
-        let first = gfx.dl.instances.len();
+    pub fn draw<B: TextBackend>(&self, gfx: &mut Gfx<B>, text: &str, spans: &[Span], x: f32, y: f32, lines: Range<usize>) {
+        let clip = gfx.dl.clip_bounds();
         let start = lines.start.max(((clip.y - y) / self.line_height).floor() as usize);
         let end = lines.end.min(self.lines.len()).min(((clip.bottom() - y) / self.line_height).ceil() as usize);
         for i in start..end {
@@ -465,14 +455,14 @@ impl<'a> Paragraph<'a> {
             let runs = &self.runs[line.runs.clone()];
             let start = runs.partition_point(|r| x + r.x + r.width <= clip.x);
             for r in runs[start..].iter().take_while(|r| x + r.x < clip.right()) {
-                let span = self.span(r.span);
+                let span = self.span(spans, r.span);
                 let left = x + r.x;
                 if let Some(bg) = span.background {
                     gfx.dl.rect(Rect::new(left, top, r.width, self.line_height), bg);
                 }
                 let metrics = gfx.metrics(span.style);
                 let baseline = top + (self.line_height + metrics.ascent - metrics.descent) * 0.5;
-                let part = &self.text[r.range.clone()];
+                let part = &text[r.range.clone()];
                 if part != "\t" {
                     gfx.text(left, baseline, part, span.style, span.color, f32::INFINITY);
                 }
@@ -485,6 +475,5 @@ impl<'a> Paragraph<'a> {
                 }
             }
         }
-        gfx.dl.confine(first, clip);
     }
 }

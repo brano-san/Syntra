@@ -154,3 +154,18 @@ fn primitives_and_clip() {
     assert_eq!(pixel(21, 16), [0; 4]);
     assert_ne!(pixel(4, 4), [255; 4]);
 }
+
+#[test]
+fn oversized_shape_displaces_cache_and_counts_until_released() {
+    let mut g = Gfx::new(TestText, 128);
+    let style = FontStyle::new(FontFamily::Ui, 10., false);
+    g.set_cache_budget(1024);
+    g.measure("short", style);
+    let bytes = g.shape(&"x".repeat(256), style).glyphs.capacity() * size_of::<ShapedGlyph>();
+    assert!(bytes > 1024);
+    assert_eq!(g.cache_bytes(), bytes);
+    g.set_cache_budget(1024);
+    assert_eq!(g.cache_bytes(), 0);
+    g.measure(&"x".repeat(256), style);
+    assert_eq!(g.cache_bytes(), 0);
+}

@@ -3,7 +3,7 @@ use melro_gfx::{
     text::{Gfx, TextBackend, FontStyle, FontFamily},
     input::*,
     shell::*,
-    paragraph::{Paragraph, Span},
+    paragraph::{TextLayout, Span},
     a11y::{Node, Role, Tree},
 };
 use unicode_segmentation::UnicodeSegmentation;
@@ -19,44 +19,9 @@ const SKY: u64 = 11;
 const CODE: &str = "fn horizon(t: f32) -> f32 {\n    let wave = t.sin();\n    0.5 + wave * 0.2\n}\n\nlet light = horizon(0.8);";
 const CAPTION: [HitArea; 3] = [HitArea::Close, HitArea::Maximize, HitArea::Minimize];
 
-fn landscape() -> Vec<u8> {
-    let mut pixels = Vec::with_capacity(640 * 480 * 4);
-    let mix = |a: [f32; 3], b: [f32; 3], t: f32| -> [f32; 3] { std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t.clamp(0., 1.)) };
-    let mut noise = 7u32;
-    for row in 0..480 {
-        for col in 0..640 {
-            let (x, y) = (col as f32 / 640., row as f32 / 480.);
-            noise = noise.wrapping_mul(1664525).wrapping_add(1013904223);
-            let grain = (noise >> 24) as f32 / 255. - 0.5;
-            let sun = ((x - 0.64) * 1.333).hypot(y - 0.31);
-            let mut c = mix([91., 145., 159.], [255., 181., 116.], y * 1.9);
-            c = mix(c, [255., 248., 185.], (0.22 - sun).max(0.) * 2.);
-            if sun < 0.097 {
-                c = [255., 244., 192.];
-            }
-            for (i, color) in [[152., 112., 124.], [89., 100., 131.], [45., 87., 111.], [16., 63., 76.]].into_iter().enumerate() {
-                let n = i as f32;
-                let ridge = 0.39 + n * 0.085 + 0.12 * (x * 6. + n * 1.8).sin() + 0.031 * (x * 25. + n * 7.).cos() + 0.014 * (x * 57.).sin() + 0.004 * (x * 183.).cos();
-                if y >= ridge {
-                    c = color;
-                }
-            }
-            if y > 0.72 {
-                c = mix([193., 173., 151.], [26., 82., 104.], (y - 0.72) * 3.);
-                let ripple = (y * 365. + x * 14.).sin();
-                if (x - 0.64 + 0.032 * ripple).abs() < 0.08 && ripple + grain > 0.1 {
-                    c = [255., 207., 132.];
-                }
-                if y > 0.80 + x * 0.44 + 0.011 * (x * 87.).cos() || y > 0.85 + (1. - x) * 0.82 {
-                    c = [10., 46., 58.];
-                }
-            }
-            pixels.extend(c.map(|v| (v + grain * 12.) as u8));
-            pixels.push(255);
-        }
-    }
-    pixels
-}
+#[path = "landscape.rs"]
+mod art;
+use art::landscape;
 
 #[derive(Default)]
 pub struct Playground {
@@ -104,7 +69,11 @@ impl Application for Playground {
                 if self.dragging {
                     self.motion = Some((x, y));
                 }
+                if self.dragging {
+                    cx.request_frame();
+                }
                 cx.set_cursor(if self.body.contains(x, y) || self.input.contains(x, y) { CursorIcon::Text } else { CursorIcon::Default });
+                return;
             }
             Event::MouseUp { x, y, .. } => {
                 if self.dragging {
@@ -125,8 +94,9 @@ impl Application for Playground {
             Event::Preedit(p) if self.editing => self.preedit = p.text,
             Event::A11yFocus(3) => self.editing = true,
             Event::A11ySetValue { id: 3, value } => self.value = value,
-            _ => {}
+            _ => return,
         }
+        cx.request_frame();
     }
     fn hit_area(&self, x: f32, y: f32) -> HitArea {
         if y >= 42. * self.scale || self.scale == 0. {
@@ -171,10 +141,10 @@ impl Application for Playground {
         }
         let top = 154. * k;
         let spans = [Span::new(0..BODY.len(), ui(16., false), INK)];
-        let mut p = Paragraph::new(BODY, &spans, inner, 23. * k, 48. * k, true);
-        p.layout(g);
+        let mut p = TextLayout::new(inner, 23. * k, 48. * k, true);
+        while !p.step(g, BODY, &spans, 8192) {}
         self.body = Rect::new(x(0), top, inner, p.height().min(h - top));
-        let hit = |(px, py)| p.hit(px - x(0), py - top);
+        let hit = |(px, py)| p.hit(BODY, px - x(0), py - top).0;
         if let Some(pos) = self.press.take() {
             let i = hit(pos);
             self.selection = (i, i);
@@ -182,12 +152,14 @@ impl Application for Playground {
         if let Some(pos) = self.motion.take() {
             self.selection.1 = hit(pos);
         }
-        for mut r in p.selection_rects(self.range()) {
+        for mut r in p.selection(self.range()) {
             r.x += x(0);
             r.y += top;
             g.dl.rect(r, Color::rgb(0xb9e8d8));
         }
-        p.draw(g, x(0), top, 0..p.lines().len(), self.body);
+        g.dl.set_clip(Some(self.body));
+        p.draw(g, BODY, &spans, x(0), top, 0..p.lines().len());
+        g.dl.set_clip(None);
         let code = Rect::new(x(1), top, inner, 190. * k);
         g.dl.round_rect(code, Color::rgb(0x16333d), 11. * k);
         let mut code_spans = vec![];
@@ -203,9 +175,11 @@ impl Application for Playground {
             start = end;
         }
         let area = code.inset(13. * k, 15. * k);
-        let mut rust = Paragraph::new(CODE, &code_spans, area.w, 22. * k, 32. * k, true);
-        rust.layout(g);
-        rust.draw(g, area.x, area.y, 0..rust.lines().len(), area);
+        let mut rust = TextLayout::new(area.w, 22. * k, 32. * k, true);
+        while !rust.step(g, CODE, &code_spans, 8192) {}
+        g.dl.set_clip(Some(area));
+        rust.draw(g, CODE, &code_spans, area.x, area.y, 0..rust.lines().len());
+        g.dl.set_clip(None);
         if g.textures.get(SKY).is_none() && g.textures.insert(SKY, 640, 480, landscape()).is_err() {
             g.text(x(2), top + 20. * k, "Texture budget exceeded", ui(14., false), INK, inner);
         }

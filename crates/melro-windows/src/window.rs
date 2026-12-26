@@ -1,4 +1,6 @@
 mod messages;
+mod jobs;
+pub(crate) use jobs::Pick;
 use std::rc::Rc;
 use crate::{
     context::{cursor, wide, Context},
@@ -24,6 +26,12 @@ struct Wake(Owned<HANDLE>);
 unsafe impl Send for Wake {}
 // SAFETY: SetEvent is thread safe and the owned handle is never mutated.
 unsafe impl Sync for Wake {}
+impl Wake {
+    fn new() -> Result<Arc<Self>> {
+        // SAFETY: Each successful creation transfers a new auto-reset event to Owned.
+        unsafe { Ok(Arc::new(Self(Owned::new(CreateEventW(None, false, false, None)?)))) }
+    }
+}
 impl Waker for Wake {
     fn wake(&self) {
         // SAFETY: The owned event remains live for this shared call.
@@ -34,6 +42,8 @@ impl Waker for Wake {
 }
 
 pub struct Shared {
+    jobs: jobs::Jobs,
+    preferences: Cell<Option<Preferences>>,
     pub hwnd: HWND,
     pub dirty: Cell<bool>,
     pub quit: Cell<bool>,
@@ -45,8 +55,14 @@ pub struct Shared {
     pub access: RefCell<Option<Rc<crate::uia::Access>>>,
     ime: Cell<Option<melro_gfx::render::Rect>>,
 }
-impl Shared {
-    fn settings(&self) {
+#[derive(Clone, Copy, PartialEq)]
+struct Preferences {
+    dark: bool,
+    contrast: bool,
+    reduced_motion: bool,
+}
+impl Preferences {
+    fn read() -> Self {
         use windows::Win32::System::Registry::*;
         use windows::Win32::UI::Accessibility::{HIGHCONTRASTW, HCF_HIGHCONTRASTON};
         use windows::core::w;
@@ -56,16 +72,37 @@ impl Shared {
         let mut contrast = HIGHCONTRASTW { cbSize: size_of::<HIGHCONTRASTW>() as u32, ..Default::default() };
         // SAFETY: Each settings query writes to a local buffer matching the requested type and size.
         unsafe {
-            if RegGetValueW(HKEY_CURRENT_USER, w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"), w!("AppsUseLightTheme"), RRF_RT_REG_DWORD, None, Some((&mut light as *mut u32).cast()), Some(&mut bytes)).is_ok() {
-                self.send(Event::ThemeChanged { dark: light == 0 });
-            }
-            if SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some((&mut animation as *mut BOOL).cast()), Default::default()).is_ok() {
-                self.send(Event::ReducedMotion(!animation.as_bool()));
-            }
-            if SystemParametersInfoW(SPI_GETHIGHCONTRAST, contrast.cbSize, Some((&mut contrast as *mut HIGHCONTRASTW).cast()), Default::default()).is_ok() {
-                self.send(Event::Contrast(contrast.dwFlags.0 & HCF_HIGHCONTRASTON.0 != 0));
+            let dark = RegGetValueW(HKEY_CURRENT_USER, w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"), w!("AppsUseLightTheme"), RRF_RT_REG_DWORD, None, Some((&mut light as *mut u32).cast()), Some(&mut bytes)).is_ok() && light == 0;
+            let reduced_motion = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some((&mut animation as *mut BOOL).cast()), Default::default()).is_ok() && !animation.as_bool();
+            let contrast = SystemParametersInfoW(SPI_GETHIGHCONTRAST, contrast.cbSize, Some((&mut contrast as *mut HIGHCONTRASTW).cast()), Default::default()).is_ok() && contrast.dwFlags.0 & HCF_HIGHCONTRASTON.0 != 0;
+            Self { dark, contrast, reduced_motion }
+        }
+    }
+
+    fn events(self) -> [Event; 3] {
+        [Event::ThemeChanged { dark: self.dark }, Event::Contrast(self.contrast), Event::ReducedMotion(self.reduced_motion)]
+    }
+}
+
+impl Shared {
+    fn settings(&self) -> [Event; 3] {
+        let p = Preferences::read();
+        let old = self.preferences.replace(Some(p));
+        if old.is_none_or(|o| o.dark != p.dark) {
+            let dark = BOOL::from(p.dark);
+            // SAFETY: DWM reads exactly one BOOL for the live window.
+            unsafe {
+                let _ = DwmSetWindowAttribute(self.hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as _, size_of::<BOOL>() as u32);
             }
         }
+        if let Some(old) = old {
+            for (event, prev) in p.events().into_iter().zip(old.events()) {
+                if event != prev {
+                    self.send(event);
+                }
+            }
+        }
+        p.events()
     }
 
     pub(crate) fn send(&self, event: Event) {
@@ -155,7 +192,9 @@ unsafe extern "system" fn procedure<A: Application>(hwnd: HWND, msg: u32, wp: WP
             s.surrogate.set(None);
             s.send(Event::Focus(msg == WM_SETFOCUS));
         }
-        WM_SETTINGCHANGE | WM_THEMECHANGED | WM_SYSCOLORCHANGE => s.settings(),
+        WM_SETTINGCHANGE | WM_THEMECHANGED | WM_SYSCOLORCHANGE if s.preferences.get().is_some() => {
+            s.settings();
+        }
         WM_CLOSE => {
             s.send(Event::CloseRequested);
             return LRESULT(0);
@@ -228,6 +267,7 @@ pub fn run<A: Application>(app: A, options: WindowOptions) -> Result<()> {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         OleInitialize(None)?;
         let _apartment = Apartment;
+        let jobs = jobs::Jobs::new()?;
         let instance: HINSTANCE = GetModuleHandleW(None)?.into();
         let class = wide(&format!("Melro-{}", GetCurrentThreadId()));
         let wc = WNDCLASSW { lpfnWndProc: Some(procedure::<A>), style: CS_DBLCLKS, hInstance: instance, lpszClassName: PCWSTR(class.as_ptr()), ..Default::default() };
@@ -260,6 +300,8 @@ pub fn run<A: Application>(app: A, options: WindowOptions) -> Result<()> {
         let host = Host {
             app: RefCell::new(app),
             state: Rc::new(Shared {
+                jobs,
+                preferences: Cell::default(),
                 surrogate: Cell::default(),
                 access: RefCell::default(),
                 ime: Cell::default(),
@@ -276,13 +318,15 @@ pub fn run<A: Application>(app: A, options: WindowOptions) -> Result<()> {
         let _drop = crate::dragdrop::Registration::new(&host.state)?;
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&host as *const Host<A>) as isize);
         SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED)?;
-        let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &BOOL(1) as *const _ as _, 4);
-        let waker = Arc::new(Wake(Owned::new(CreateEventW(None, false, false, None)?)));
+        let waker = Wake::new()?;
         let mut gfx = Gfx::new(DWriteText::new()?, ATLAS);
         let mut gpu = renderer(hwnd, client_size(hwnd)?)?;
         host.app.borrow_mut().start(waker.clone(), &mut Context(&host.state));
-        host.state.settings();
+        for event in host.state.settings() {
+            host.app.borrow_mut().event(event, &mut Context(&host.state));
+        }
         let result = message_loop(&host, &mut gfx, &mut gpu, &waker, options);
+        host.state.jobs.close();
         host.state.access.take();
         host.app.borrow_mut().stop();
         result
@@ -293,6 +337,13 @@ unsafe fn client_size(hwnd: HWND) -> Result<(u32, u32)> {
     let mut r = RECT::default();
     GetClientRect(hwnd, &mut r)?;
     Ok((r.right.max(1) as u32, r.bottom.max(1) as u32))
+}
+
+fn needs_frame(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::Resized { .. } | Event::ScaleChanged(_) | Event::ThemeChanged { .. } | Event::Contrast(_) | Event::DeviceLost | Event::Visible(true) | Event::Focus(_) | Event::A11yFocus(_) | Event::A11yReveal(_) | Event::A11yInvoke(_) | Event::A11ySetValue { .. }
+    )
 }
 
 unsafe fn message_loop<A: Application>(host: &Host<A>, gfx: &mut Gfx<DWriteText>, gpu: &mut D3dRenderer, waker: &Wake, options: WindowOptions) -> Result<()> {
@@ -315,12 +366,14 @@ unsafe fn message_loop<A: Application>(host: &Host<A>, gfx: &mut Gfx<DWriteText>
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        state.jobs.step(state);
         if state.overflow.get() {
             return Err(E_OUTOFMEMORY.into());
         }
         let active = !IsIconic(hwnd).as_bool();
         if active && deadline.is_some_and(|t| t <= Instant::now()) {
             deadline = None;
+            state.dirty.set(true);
             state.send(Event::Timer);
         }
         loop {
@@ -328,8 +381,10 @@ unsafe fn message_loop<A: Application>(host: &Host<A>, gfx: &mut Gfx<DWriteText>
             let Some(event) = event else {
                 break;
             };
+            if needs_frame(&event) {
+                state.dirty.set(true);
+            }
             host.app.borrow_mut().event(event, &mut Context(state));
-            state.dirty.set(true);
             if state.quit.get() {
                 return Ok(());
             }
@@ -380,9 +435,9 @@ unsafe fn message_loop<A: Application>(host: &Host<A>, gfx: &mut Gfx<DWriteText>
             }
             continue;
         }
-        let handles = [*waker.0, gpu.waitable().ok_or(E_POINTER)?];
-        let count = if active && state.dirty.get() && !ready { 2 } else { 1 };
-        let timeout = deadline.filter(|_| active).map_or(INFINITE, |d| d.saturating_duration_since(Instant::now()).as_nanos().div_ceil(1_000_000).min((INFINITE - 1) as u128) as u32);
+        let handles = [*waker.0, state.jobs.handle(), gpu.waitable().ok_or(E_POINTER)?];
+        let count = if active && state.dirty.get() && !ready { 3 } else { 2 };
+        let timeout = if state.jobs.copying() { 0 } else { deadline.filter(|_| active).map_or(INFINITE, |d| d.saturating_duration_since(Instant::now()).as_nanos().div_ceil(1_000_000).min((INFINITE - 1) as u128) as u32) };
         let r = MsgWaitForMultipleObjectsEx(Some(&handles[..count]), timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
         if r == WAIT_FAILED {
             return Err(WindowsError::from_thread());
@@ -390,7 +445,10 @@ unsafe fn message_loop<A: Application>(host: &Host<A>, gfx: &mut Gfx<DWriteText>
         if r == WAIT_OBJECT_0 {
             state.send(Event::Wake);
         }
-        if count == 2 && r.0 == WAIT_OBJECT_0.0 + 1 {
+        if r.0 == WAIT_OBJECT_0.0 + 1 {
+            state.jobs.receive(state);
+        }
+        if count == 3 && r.0 == WAIT_OBJECT_0.0 + 2 {
             ready = true;
         }
     }

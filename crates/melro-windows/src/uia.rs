@@ -7,25 +7,41 @@ use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM, LRESULT, E_FAIL, E
 use windows::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
 use windows::Win32::System::Com::SAFEARRAY;
 use windows::Win32::System::Ole::{SafeArrayCreateVector, SafeArrayPutElement};
-use windows::Win32::System::Variant::{VARIANT, VT_I4, VT_UNKNOWN};
+use windows::Win32::System::Variant::{InitVariantFromDoubleArray, VARIANT, VT_I4, VT_UNKNOWN};
 use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 use windows_core::{implement, Error, IUnknown, IUnknownImpl, Interface, Result, BOOL, BSTR, HRESULT, PCWSTR};
 
 pub(crate) const ACTION: u32 = WM_APP + 4;
-trait TreeQuery {
-    fn find(&self, id: u64) -> Option<usize>;
-    fn sibling(&self, k: usize, step: isize) -> Option<u64>;
+#[derive(Default)]
+struct View {
+    tree: Tree,
+    by_id: HashMap<u64, usize>,
+    children: HashMap<u64, Vec<u64>>,
 }
-impl TreeQuery for Tree {
-    fn find(&self, id: u64) -> Option<usize> {
-        self.nodes.iter().position(|n| n.id == id)
+
+impl View {
+    fn new(tree: Tree) -> Self {
+        let mut by_id = HashMap::with_capacity(tree.nodes.len());
+        let mut children = HashMap::<u64, Vec<u64>>::new();
+        for (i, n) in tree.nodes.iter().enumerate() {
+            by_id.insert(n.id, i);
+            if let Some(parent) = n.parent {
+                children.entry(parent).or_default().push(n.id);
+            }
+        }
+        Self { tree, by_id, children }
     }
-    fn sibling(&self, k: usize, step: isize) -> Option<u64> {
-        let parent = self.nodes[k].parent;
-        if step > 0 { self.nodes[k + 1..].iter().find(|n| n.parent == parent) } else { self.nodes[..k].iter().rev().find(|n| n.parent == parent) }.map(|n| n.id)
+
+    fn node(&self, id: u64) -> Option<&Node> {
+        self.by_id.get(&id).map(|&i| &self.tree.nodes[i])
+    }
+
+    fn children(&self, id: u64) -> &[u64] {
+        self.children.get(&id).map_or(&[], Vec::as_slice)
     }
 }
+
 fn selectable(role: Role) -> bool {
     matches!(role, Role::Tab | Role::TreeItem | Role::ListItem)
 }
@@ -36,7 +52,7 @@ pub(crate) struct Hub {
     hwnd: isize,
     root: u64,
     actions: Mutex<VecDeque<Event>>,
-    tree: Mutex<Tree>,
+    tree: Mutex<Arc<View>>,
 }
 
 pub(crate) struct Access {
@@ -47,7 +63,7 @@ pub(crate) struct Access {
 impl Access {
     pub fn new(hwnd: HWND, tree: Tree) -> Option<Self> {
         let id = tree.nodes.iter().find(|n| n.parent.is_none())?.id;
-        let hub = Arc::new(Hub { hwnd: hwnd.0 as isize, root: id, actions: Mutex::default(), tree: Mutex::new(tree) });
+        let hub = Arc::new(Hub { hwnd: hwnd.0 as isize, root: id, actions: Mutex::default(), tree: Mutex::new(Arc::new(View::new(tree))) });
         let root = Element { hub: hub.clone(), id }.into();
         Some(Self { hub, root })
     }
@@ -60,47 +76,43 @@ impl Access {
         self.hub.actions.lock().unwrap_or_else(|e| e.into_inner()).pop_front()
     }
     pub fn update(&self, tree: Tree) {
-        let mut cur = self.hub.tree.lock().unwrap_or_else(|e| e.into_inner());
-        let old = std::mem::replace(&mut *cur, tree);
-        let focused = cur.focus;
-        let reshaped = old.nodes.len() != cur.nodes.len() || old.nodes.iter().zip(&cur.nodes).any(|(a, b)| a.id != b.id || a.parent != b.parent);
-        let picked = cur.nodes.iter().find(|n| n.selected == Some(true) && selectable(n.role) && !old.find(n.id).is_some_and(|k| old.nodes[k].selected == Some(true))).map(|n| n.id);
-        let announcement = cur.nodes.iter().find(|n| matches!(n.role, Role::Status | Role::Alert) && old.find(n.id).is_none_or(|k| old.nodes[k].name != n.name || old.nodes[k].value != n.value)).map(|n| n.id);
-        let changes = changed_properties(&old, &cur);
-        drop(cur);
-        if reshaped {
-            // SAFETY: The provider is live and a null runtime ID has zero length.
+        if self.hub.tree.lock().unwrap_or_else(|e| e.into_inner()).tree == tree {
+            return;
+        }
+        let current = Arc::new(View::new(tree));
+        let old = std::mem::replace(&mut *self.hub.tree.lock().unwrap_or_else(|e| e.into_inner()), current.clone());
+        changes(&old, &current, |id, change| {
+            let provider: IRawElementProviderSimple = if id == self.hub.root { self.root.clone() } else { Element { hub: self.hub.clone(), id }.into() };
+            // SAFETY: Notifications hold the provider and variants alive and run outside the tree lock.
             unsafe {
-                let _ = UiaRaiseStructureChangedEvent(&self.root, StructureChangeType_ChildrenInvalidated, std::ptr::null_mut(), 0);
+                match change {
+                    Change::Structure => {
+                        let _ = UiaRaiseStructureChangedEvent(&provider, StructureChangeType_ChildrenInvalidated, std::ptr::null_mut(), 0);
+                    }
+                    Change::Event(event) => {
+                        let _ = UiaRaiseAutomationEvent(&provider, event);
+                    }
+                    Change::Property(property, before, after) => {
+                        let _ = UiaRaiseAutomationPropertyChangedEvent(&provider, property, &before, &after);
+                    }
+                    Change::Bounds(before, after) => {
+                        let mut origin = POINT::default();
+                        if ClientToScreen(HWND(self.hub.hwnd as _), &mut origin).as_bool() {
+                            let rect = |r: melro_gfx::render::Rect| InitVariantFromDoubleArray(&[origin.x as f64 + r.x.trunc() as f64, origin.y as f64 + r.y.trunc() as f64, r.w as f64, r.h as f64]);
+                            if let (Ok(a), Ok(b)) = (rect(before), rect(after)) {
+                                let _ = UiaRaiseAutomationPropertyChangedEvent(&provider, UIA_BoundingRectanglePropertyId, &a, &b);
+                            }
+                        }
+                    }
+                }
             }
-        }
-        if focused.is_some() && focused != old.focus {
-            self.raise(focused, UIA_AutomationFocusChangedEventId);
-        }
-        self.raise(picked, UIA_SelectionItem_ElementSelectedEventId);
-        self.raise(announcement, UIA_LiveRegionChangedEventId);
-        for (id, property, before, after) in changes {
-            let el: IRawElementProviderSimple = Element { hub: self.hub.clone(), id }.into();
-            // SAFETY: Both variants and the element remain live for the notification.
-            unsafe {
-                let _ = UiaRaiseAutomationPropertyChangedEvent(&el, property, &before, &after);
-            }
-        }
-    }
-
-    fn raise(&self, id: Option<u64>, event: UIA_EVENT_ID) {
-        let Some(id) = id else { return };
-        let el: IRawElementProviderSimple = Element { hub: self.hub.clone(), id }.into();
-        // SAFETY: The element owns its hub for the duration of the event.
-        unsafe {
-            let _ = UiaRaiseAutomationEvent(&el, event);
-        }
+        });
     }
 }
 
 impl Drop for Access {
     fn drop(&mut self) {
-        self.hub.tree.lock().unwrap_or_else(|e| e.into_inner()).nodes.clear();
+        *self.hub.tree.lock().unwrap_or_else(|e| e.into_inner()) = Arc::default();
         // SAFETY: The provider is disconnected before destroying its HWND.
         unsafe {
             let _ = UiaDisconnectProvider(&self.root);
@@ -108,22 +120,72 @@ impl Drop for Access {
     }
 }
 
-fn changed_properties(old: &Tree, new: &Tree) -> Vec<(u64, UIA_PROPERTY_ID, VARIANT, VARIANT)> {
-    let before: HashMap<_, _> = old.nodes.iter().map(|n| (n.id, n)).collect();
-    let change = |n: &Node| {
-        let o = before.get(&n.id).filter(|o| o.role == n.role)?;
-        let (property, was, is) = match n.role {
-            Role::ToggleButton if o.selected != n.selected => (UIA_ToggleToggleStatePropertyId, int(toggle_state(o.selected.unwrap_or(false)).0), int(toggle_state(n.selected.unwrap_or(false)).0)),
-            Role::Edit if o.value != n.value => (UIA_ValueValuePropertyId, text(o.value.as_deref().unwrap_or_default()), text(n.value.as_deref().unwrap_or_default())),
-            _ if o.expanded != n.expanded => (UIA_ExpandCollapseExpandCollapseStatePropertyId, int(expansion_state(o.expanded).0), int(expansion_state(n.expanded).0)),
-            _ => return None,
-        };
-        Some((n.id, property, was, is))
-    };
-    new.nodes.iter().filter_map(change).collect()
+enum Change {
+    Structure,
+    Event(UIA_EVENT_ID),
+    Property(UIA_PROPERTY_ID, VARIANT, VARIANT),
+    Bounds(melro_gfx::render::Rect, melro_gfx::render::Rect),
 }
 
-#[implement(IRawElementProviderSimple, IRawElementProviderFragment, IRawElementProviderFragmentRoot, IInvokeProvider, ISelectionProvider, ISelectionItemProvider, IToggleProvider, IExpandCollapseProvider, IValueProvider)]
+fn changes(old: &View, new: &View, mut notify: impl FnMut(u64, Change)) {
+    for n in &new.tree.nodes {
+        let prev = old.node(n.id);
+        if prev.is_some() && old.children(n.id) != new.children(n.id) {
+            notify(n.id, Change::Structure);
+        }
+        let focused = new.tree.focus == Some(n.id);
+        let was_focused = old.tree.focus == Some(n.id);
+        if focused && !was_focused {
+            notify(n.id, Change::Event(UIA_AutomationFocusChangedEventId));
+        }
+        let selected = n.selected.unwrap_or(false);
+        if selectable(n.role) && selected && !prev.is_some_and(|p| p.selected == Some(true)) {
+            notify(n.id, Change::Event(UIA_SelectionItem_ElementSelectedEventId));
+        }
+        if matches!(n.role, Role::Status | Role::Alert) && prev.is_none_or(|o| o.name != n.name || o.value != n.value) {
+            notify(n.id, Change::Event(UIA_LiveRegionChangedEventId));
+        }
+        let Some(o) = prev else { continue };
+        if o.bounds != n.bounds && n.parent.is_some() {
+            notify(n.id, Change::Bounds(o.bounds, n.bounds));
+        }
+        let mut property = |id, a, b| notify(n.id, Change::Property(id, a, b));
+        if was_focused != focused {
+            property(UIA_HasKeyboardFocusPropertyId, flag(was_focused), flag(focused));
+        }
+        if control_type(o.role) != control_type(n.role) {
+            property(UIA_ControlTypePropertyId, int(control_type(o.role).0), int(control_type(n.role).0));
+        }
+        if o.name != n.name {
+            property(UIA_NamePropertyId, text(&o.name), text(&n.name));
+        }
+        for (id, a, b) in [(UIA_HelpTextPropertyId, &o.help, &n.help), (UIA_ValueValuePropertyId, &o.value, &n.value)] {
+            let (a, b) = (a.as_deref().unwrap_or_default(), b.as_deref().unwrap_or_default());
+            if a != b {
+                property(id, text(a), text(b));
+            }
+        }
+        if o.enabled != n.enabled {
+            property(UIA_IsEnabledPropertyId, flag(o.enabled), flag(n.enabled));
+        }
+        if o.focusable != n.focusable {
+            property(UIA_IsKeyboardFocusablePropertyId, flag(o.focusable), flag(n.focusable));
+        }
+        if o.expanded != n.expanded {
+            property(UIA_ExpandCollapseExpandCollapseStatePropertyId, int(expansion_state(o.expanded).0), int(expansion_state(n.expanded).0));
+        }
+        let was_selected = o.selected.unwrap_or(false);
+        if was_selected != selected {
+            if n.role == Role::ToggleButton {
+                property(UIA_ToggleToggleStatePropertyId, int(toggle_state(was_selected).0), int(toggle_state(selected).0));
+            } else if selectable(n.role) {
+                property(UIA_SelectionItemIsSelectedPropertyId, flag(was_selected), flag(selected));
+            }
+        }
+    }
+}
+
+#[implement(IRawElementProviderSimple, IRawElementProviderFragment, IRawElementProviderFragmentRoot, IInvokeProvider, IScrollItemProvider, ISelectionProvider, ISelectionItemProvider, IToggleProvider, IExpandCollapseProvider, IValueProvider)]
 struct Element {
     hub: Arc<Hub>,
     id: u64,
@@ -179,8 +241,8 @@ impl Element {
 
     fn with<T>(&self, f: impl FnOnce(&Tree, usize) -> T) -> Result<T> {
         let tree = self.hub.tree.lock().unwrap_or_else(|e| e.into_inner());
-        let k = tree.find(self.id).ok_or_else(gone)?;
-        Ok(f(&tree, k))
+        let k = *tree.by_id.get(&self.id).ok_or_else(gone)?;
+        Ok(f(&tree.tree, k))
     }
 
     fn other(&self, id: Option<u64>) -> Result<IRawElementProviderFragment> {
@@ -228,6 +290,7 @@ impl IRawElementProviderSimple_Impl for Element_Impl {
         let (role, level) = self.with(|t, k| (t.nodes[k].role, t.nodes[k].expanded))?;
         let me = self.to_object();
         match pattern {
+            id if id == UIA_ScrollItemPatternId && matches!(role, Role::ListItem | Role::TreeItem) => me.to_interface::<IScrollItemProvider>().cast(),
             id if id == UIA_InvokePatternId && Element::invokable(role) => me.to_interface::<IInvokeProvider>().cast(),
             id if id == UIA_SelectionPatternId && container(role) => me.to_interface::<ISelectionProvider>().cast(),
             id if id == UIA_ValuePatternId && role == Role::Edit => me.to_interface::<IValueProvider>().cast(),
@@ -273,17 +336,22 @@ impl IRawElementProviderSimple_Impl for Element_Impl {
 
 impl IRawElementProviderFragment_Impl for Element_Impl {
     fn Navigate(&self, dir: NavigateDirection) -> Result<IRawElementProviderFragment> {
-        let to = self.with(|t, k| {
-            let n = &t.nodes[k];
-            match dir {
-                id if id == NavigateDirection_Parent => n.parent,
-                id if id == NavigateDirection_NextSibling => t.sibling(k, 1),
-                id if id == NavigateDirection_PreviousSibling => t.sibling(k, -1),
-                id if id == NavigateDirection_FirstChild => t.nodes.iter().find(|c| c.parent == Some(n.id)).map(|c| c.id),
-                id if id == NavigateDirection_LastChild => t.nodes.iter().rev().find(|c| c.parent == Some(n.id)).map(|c| c.id),
-                _ => None,
-            }
-        })?;
+        let view = self.hub.tree.lock().unwrap_or_else(|e| e.into_inner());
+        let n = view.node(self.id).ok_or_else(gone)?;
+        let sibling = |step: isize| {
+            let siblings = view.children(n.parent?);
+            let i = siblings.iter().position(|&id| id == self.id)?;
+            siblings.get(i.checked_add_signed(step)?).copied()
+        };
+        let to = match dir {
+            id if id == NavigateDirection_Parent => n.parent,
+            id if id == NavigateDirection_NextSibling => sibling(1),
+            id if id == NavigateDirection_PreviousSibling => sibling(-1),
+            id if id == NavigateDirection_FirstChild => view.children(self.id).first().copied(),
+            id if id == NavigateDirection_LastChild => view.children(self.id).last().copied(),
+            _ => None,
+        };
+        drop(view);
         self.other(to)
     }
 
@@ -339,16 +407,22 @@ impl IRawElementProviderFragmentRoot_Impl for Element_Impl {
             let _ = ScreenToClient(self.hwnd(), &mut p);
         }
         let tree = self.hub.tree.lock().unwrap_or_else(|e| e.into_inner());
-        let id = tree.nodes.iter().rev().find(|n| n.bounds.contains(p.x as f32, p.y as f32)).map_or(self.hub.root, |n| n.id);
+        let id = tree.tree.nodes.iter().rev().find(|n| n.bounds.contains(p.x as f32, p.y as f32)).map_or(self.hub.root, |n| n.id);
         drop(tree);
         self.other(Some(id))
     }
 
     fn GetFocus(&self) -> Result<IRawElementProviderFragment> {
         let tree = self.hub.tree.lock().unwrap_or_else(|e| e.into_inner());
-        let id = tree.focus;
+        let id = tree.tree.focus;
         drop(tree);
         self.other(id)
+    }
+}
+
+impl IScrollItemProvider_Impl for Element_Impl {
+    fn ScrollIntoView(&self) -> Result<()> {
+        self.post(Event::A11yReveal(self.id))
     }
 }
 

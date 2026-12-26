@@ -101,6 +101,11 @@ impl DrawList {
         self.clip = NO_CLIP;
     }
 
+    pub(crate) fn clip_bounds(&self) -> Rect {
+        let [x, y, right, bottom] = self.clip;
+        Rect::new(x, y, right - x, bottom - y)
+    }
+
     pub fn set_clip(&mut self, r: Option<Rect>) {
         self.clip = r.map_or(NO_CLIP, |r| [r.x, r.y, r.right(), r.bottom()]);
     }
