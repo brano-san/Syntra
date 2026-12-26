@@ -1,6 +1,8 @@
 #![cfg(windows)]
 #![allow(clippy::unwrap_used)]
 
+mod stage;
+use syntra_core::git::{GitFile, GitStats};
 use syntra_core::{
     command::{PermissionMode, ProviderSettings},
     event::*,
@@ -14,22 +16,22 @@ use syntra_core::{
 };
 use syntra_gfx::{
     a11y::{Role, Tree},
-    input::{Event, HitArea},
+    input::{Event, HitArea, Key, Mods},
     shell::{Application, FrameInfo, FrameOutcome, Waker, WindowCx},
     text::{Gfx, TextBackend},
 };
 use syntra_ui::{
     App,
-    effect::{Snapshot, StoredSession, Update},
+    effect::{DecodedImage, IconState, Snapshot, StoredSession, Update},
 };
 use std::{
     fs,
     path::Path,
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-struct Demo(App);
+struct Demo(App, Instant);
 
 const QUESTIONS: [&str; 3] = ["Почему поиск улиц тормозит на первых двух буквах?", "Убери двойную отправку заказа.", "Проверь установку пакета в Ubuntu."];
 
@@ -46,7 +48,8 @@ impl Application for Demo {
         self.0.accessibility()
     }
     fn frame<B: TextBackend>(&mut self, gfx: &mut Gfx<B>, info: FrameInfo) -> FrameOutcome {
-        self.0.frame(gfx, info)
+        gfx.supports_transparency = true;
+        self.0.frame(gfx, FrameInfo { now: self.1, ..info })
     }
 }
 
@@ -112,8 +115,25 @@ fn chat(index: usize, meta: &SessionMeta, now: i64) -> (Batch, ViewState) {
             }));
         }
     }
-    if index != 2 {
-        emit(TurnEnded { turn: "turn".into(), outcome: TurnOutcome::Completed });
+    if index == 0 {
+        for (kind, title) in [(WorkerKind::Agent, "План запроса PostgreSQL"), (WorkerKind::Task, "cargo bench --bench search")] {
+            emit(WorkerUpserted(Worker {
+                id: NativeId::unique(),
+                run: 1,
+                kind,
+                parent: None,
+                operation: None,
+                title: title.into(),
+                role: None,
+                status: WorkerStatus::Running,
+                started_ms: Some(now - 24000),
+                ended_ms: None,
+                summary: None,
+                output_path: None,
+                can_stop: false,
+                can_message: false,
+            }));
+        }
     }
     let mut view = ViewState::default();
     if index == 1 {
@@ -128,7 +148,7 @@ fn chat(index: usize, meta: &SessionMeta, now: i64) -> (Batch, ViewState) {
 fn main_window() {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as i64;
     let ubuntu = Target::wsl("demo", "Ubuntu", "dev");
-    let mut snapshot = Snapshot { targets: vec![Target::Local, ubuntu.clone()], settings: Settings { language: Language::Russian, theme: ThemeChoice::Dark, sidebar_width: 230., reduce_motion: true, ..Default::default() }, ..Default::default() };
+    let mut snapshot = Snapshot { targets: vec![Target::Local, ubuntu.clone()], settings: Settings { language: Language::Russian, theme: ThemeChoice::Dark, sidebar_width: 272., reduce_motion: false, ..Default::default() }, ..Default::default() };
     for (i, target) in snapshot.targets.iter().enumerate() {
         for (provider, used) in [(ProviderKind::Claude, 32.), (ProviderKind::Codex, 57.)] {
             let scope = QuotaScope { provider, target: target.clone() };
@@ -145,9 +165,33 @@ fn main_window() {
         let project = ProjectId(id);
         let ws = WorkspaceId(id);
         let root = if i == 2 { TargetPath { target: ubuntu.clone(), path: "/work/harbor".into() } } else { TargetPath { target: Target::Local, path: format!("C:/work/{name}").into() } };
-        snapshot.projects.push(Project { id: project, name: name.into(), workspaces: vec![Workspace { id: ws, root: root.clone() }], icon_revision: 0, has_icon: false, collapsed: false, archived: false, order: id as i64 });
+        let (additions, deletions, file) = [(28, 9, "src/index.rs"), (5, 1, "src/checkout.ts"), (12, 3, "ci/smoke-linux.sh")][i];
+        let files = vec![GitFile { path: file.into(), status: "M".into(), additions, deletions, binary: false }];
+        let stats = GitStats { additions, deletions, changed: 1, unstaged: 1, worktree: root.path.to_string(), branch: ["perf/index", "fix/submit", "linux"][i].into(), baseline: Some("HEAD".into()), files, ..GitStats::default() };
+        updates.push(Update::Git { root: root.clone(), stats: Some(Arc::new(stats)) });
+        let mut rgba = Vec::new();
+        for y in 0..32i32 {
+            for x in 0..32i32 {
+                let (u, v) = (x - 16, y - 16);
+                let mark = match i {
+                    0 => (u.abs() + v.abs() <= 10 && u.abs() + v.abs() >= 7) || u.abs() + v.abs() < 3,
+                    1 => (u - 4).abs() + v.abs() < 6 || (u + 5).abs() + v.abs() < 6,
+                    _ => v.abs() < 2 && u.abs() < 11 || u.abs() < 2 && v.abs() < 11 || v > 3 && v < 9 && u.abs() < 10,
+                };
+                let pixel = if u * u + v * v > 225 {
+                    [0, 0, 0, 0]
+                } else if mark {
+                    [29, 32, 36, 255]
+                } else {
+                    [[134, 206, 171, 255], [234, 164, 119, 255], [155, 179, 241, 255]][i]
+                };
+                rgba.extend_from_slice(&pixel);
+            }
+        }
+        updates.push(Update::ProjectIcon { project, icon: IconState::Ready(DecodedImage { width: 32, height: 32, original: (32, 32), rgba }) });
+        snapshot.projects.push(Project { id: project, name: name.into(), workspaces: vec![Workspace { id: ws, root: root.clone() }], icon_revision: 0, has_icon: true, collapsed: false, archived: false, order: id as i64 });
         for (j, title) in titles.into_iter().enumerate() {
-            let session = SessionId::fresh();
+            let session = SessionId(1 + (i * 4 + j) as u64);
             let provider = if i == 1 { ProviderKind::Claude } else { ProviderKind::Codex };
             let model = if provider == ProviderKind::Claude { "Sonnet" } else { "GPT-5" };
             let meta = SessionMeta {
@@ -179,15 +223,28 @@ fn main_window() {
     }
     let root = Node::Split(Split { axis: Axis::Horizontal, children, weights: vec![1. / 3.; 3] });
     snapshot.layout = Some(Layout::try_from(LayoutState { root: Some(root), focused: Some(PaneId(1)), ..Default::default() }).unwrap());
-    let mut app = Demo(App::new(true));
+    let start = Instant::now();
+    let mut app = Demo(App::new(true), start);
     app.0.update(Update::Loaded(Box::new(snapshot)));
-    let (width, height) = (1824, 1104);
-    let mut screen = syntra_windows::Offscreen::new(width, height, 1.35, false).unwrap();
+    let (width, height) = (1920, 1080);
+    let mut screen = syntra_windows::Offscreen::new(width, height, 1.25, false).unwrap();
     screen.prepare(&mut app);
     for update in updates {
         app.0.update(update);
     }
+    screen.prepare(&mut app);
+    app.1 = start + Duration::from_millis(450);
     let frame = screen.shot(&mut app).unwrap();
+    let output = std::env::var_os("SYNTRA_REVIEW");
+    if let Some(dir) = output.as_ref().map(Path::new) {
+        fs::create_dir_all(dir).unwrap();
+        stage::png(fs::File::create(dir.join("workspace.png")).unwrap(), width, height, &frame.rgba);
+        for ms in [0, 275, 550, 825, 1100, 1375, 1650, 1925, 2100] {
+            app.1 = start + Duration::from_millis(ms);
+            let shot = screen.shot(&mut app).unwrap();
+            stage::png(fs::File::create(dir.join(format!("title-{ms:04}.png"))).unwrap(), width, height, &shot.rgba);
+        }
+    }
     let tree = app.accessibility().unwrap();
     let panes: Vec<_> = tree.nodes.iter().filter(|n| n.role == Role::List).collect();
     assert_eq!(panes.len(), QUESTIONS.len());
@@ -197,6 +254,39 @@ fn main_window() {
     }
     for needle in ["Поиск по префиксу", "await saveOrder", "Разрешить"] {
         assert!(tree.nodes.iter().any(|n| n.name.contains(needle)), "{needle}");
+    }
+    if let Some(dir) = output.as_ref().map(Path::new) {
+        let mut desk = stage::Desk::default();
+        let invoke = |app: &mut Demo, desk: &mut stage::Desk, role: Role, name: &str| {
+            let tree = app.accessibility().unwrap();
+            let node = tree.nodes.iter().find(|n| n.role == role && n.name.contains(name));
+            assert!(node.is_some(), "{name}");
+            app.event(Event::A11yInvoke(node.unwrap().id), desk);
+        };
+        for (button, file, expected) in [("+28 ", "git-details", "src/index.rs"), ("1 агент ·", "worker-details", "План запроса PostgreSQL"), ("Настройки", "settings-ru", "Внешний вид")] {
+            screen.prepare(&mut app);
+            invoke(&mut app, &mut desk, Role::Button, button);
+            let shot = screen.shot(&mut app).unwrap();
+            let tree = app.accessibility().unwrap();
+            assert!(tree.nodes.iter().any(|n| n.name.contains(expected)), "{file}");
+            stage::png(fs::File::create(dir.join(format!("{file}.png"))).unwrap(), width, height, &shot.rgba);
+            if file == "settings-ru" {
+                invoke(&mut app, &mut desk, Role::Tab, "Внешний вид");
+                screen.prepare(&mut app);
+                let scroll = Event::Wheel { x: 900., y: 640., dx: 0., dy: -14., precise: false, mods: Mods::NONE };
+                app.event(scroll.clone(), &mut desk);
+                screen.prepare(&mut app);
+                invoke(&mut app, &mut desk, Role::MenuItem, "Прозрачный фон");
+                screen.prepare(&mut app);
+                app.event(scroll, &mut desk);
+                let shot = screen.shot(&mut app).unwrap();
+                let tree = app.accessibility().unwrap();
+                assert_eq!(tree.nodes.iter().filter(|n| n.name.contains("Непрозрачность")).count(), 3);
+                stage::png(fs::File::create(dir.join("settings-alpha.png")).unwrap(), width, height, &shot.rgba);
+            }
+            app.event(Event::Key { key: Key::Escape, mods: Mods::NONE, pressed: true, repeat: false }, &mut desk);
+        }
+        return;
     }
     let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/screenshots");
     fs::create_dir_all(&directory).unwrap();

@@ -103,6 +103,27 @@ fn shimmer_changes_glyphs_only_and_sleeps_when_hidden_or_reduced() {
 }
 
 #[test]
+fn background_work_keeps_a_chat_active_and_approval_takes_priority() {
+    let mut a = scene(1);
+    let id = a.current().unwrap();
+    a.chats.get_mut(&id).unwrap().status.turn = None;
+    frame(&mut a, 1280.);
+    assert_eq!(a.navigation.working, vec![id]);
+    assert!(a.navigation.waves.contains_key(&id));
+    a.chats.get_mut(&id).unwrap().workers = Workers::default();
+    a.sidebar_dirty = true;
+    frame(&mut a, 1280.);
+    assert!(a.navigation.working.is_empty());
+
+    let mut a = scene(3);
+    a.settings.sidebar_open = true;
+    frame(&mut a, 1680.);
+    let waiting = a.navigation.working[0];
+    assert_eq!(a.chats[&waiting].work_activity(), Activity::NeedsAnswer);
+    assert!(!a.navigation.waves.contains_key(&waiting));
+}
+
+#[test]
 fn git_updates_do_not_move_on_hover_and_unsubscribe_with_the_sidebar() {
     let mut a = scene(0);
     let mut cx = Window::default();
