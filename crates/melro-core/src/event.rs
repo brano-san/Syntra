@@ -1,0 +1,356 @@
+use crate::ids::{NativeId, SessionId};
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderKind {
+    Claude,
+    Codex,
+}
+
+impl ProviderKind {
+    pub const ALL: [Self; 2] = [Self::Claude, Self::Codex];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Claude => "Claude",
+            Self::Codex => "Codex",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SessionEvent {
+    pub session: SessionId,
+    pub generation: u32,
+    pub sequence: u64,
+    pub at_ms: i64,
+    pub event: AgentEvent,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum AgentEvent {
+    Ready(SessionReady),
+    TurnStarted { turn: NativeId },
+    TurnEnded { turn: NativeId, outcome: TurnOutcome },
+    UserMessage { key: NativeId, text: Arc<str>, steering: bool },
+    TextStarted { key: NativeId, scope: Scope },
+    TextDelta { key: NativeId, scope: Scope, text: Arc<str> },
+    TextFinished { key: NativeId, scope: Scope, text: Arc<str> },
+    ReasoningSummary { key: NativeId, scope: Scope, text: Arc<str> },
+    OperationStarted { key: NativeId, scope: Scope, operation: Operation },
+    OperationUpdated { key: NativeId, scope: Scope, operation: Operation },
+    OperationOutput { key: NativeId, scope: Scope, chunk: Arc<str> },
+    OperationFinished { key: NativeId, scope: Scope, result: OperationResult },
+    Plan { key: NativeId, steps: Vec<PlanStep> },
+    Image { key: NativeId, scope: Scope, image: ImageSource, alt: String },
+    ApprovalRequested(ApprovalRequest),
+    ApprovalResolved { id: NativeId, resolution: ApprovalResolution },
+    WorkerUpserted(Worker),
+    WorkersRunning { ids: Vec<NativeId> },
+    Context(ContextUsage),
+    ModelsListed { models: Vec<ModelInfo> },
+    Quota(QuotaObservation),
+    Notice { severity: Severity, text: String, detail: Option<String> },
+    HistoryBoundary { compacted: bool },
+    Disconnected { reason: DisconnectReason, detail: String, resumable: bool },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Scope {
+    #[default]
+    Foreground,
+    Worker(NativeId),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SessionReady {
+    pub external_id: NativeId,
+    pub model: Option<String>,
+    pub cwd: String,
+    pub executable: Option<String>,
+    pub provider_version: Option<String>,
+    pub capabilities: Capabilities,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Capabilities {
+    pub steer: bool,
+    pub interrupt: bool,
+    pub resume: bool,
+    pub fork: bool,
+    pub approvals: bool,
+    pub stop_worker: bool,
+    pub message_worker: bool,
+    pub set_model: bool,
+    pub set_effort: bool,
+    pub quota_read: bool,
+    pub images: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnOutcome {
+    Completed,
+    Interrupted,
+    Failed { message: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Operation {
+    pub kind: OperationKind,
+    pub title: String,
+    pub input: Option<Arc<str>>,
+    pub cwd: Option<String>,
+    pub paths: Vec<String>,
+    pub background: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OperationKind {
+    Command,
+    Read,
+    Search,
+    List,
+    Edit,
+    Create,
+    Delete,
+    WebSearch,
+    WebFetch,
+    SpawnAgent,
+    AgentMessage,
+    TaskControl,
+    Tool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OperationResult {
+    pub status: OperationStatus,
+    pub exit_code: Option<i32>,
+    pub duration_ms: Option<u64>,
+    pub output: Option<Arc<str>>,
+    pub changes: Vec<FileChange>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OperationStatus {
+    Running,
+    Succeeded,
+    Failed,
+    Denied,
+    Cancelled,
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FileChange {
+    pub path: String,
+    pub moved_to: Option<String>,
+    pub kind: ChangeKind,
+    pub added: u32,
+    pub removed: u32,
+    pub diff: Option<Arc<str>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangeKind {
+    Add,
+    Modify,
+    Delete,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanStep {
+    pub text: String,
+    pub status: PlanStatus,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanStatus {
+    Pending,
+    Active,
+    Done,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageSource {
+    Path(String),
+    Encoded { media_type: String, bytes: Arc<[u8]> },
+    Remote(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ApprovalRequest {
+    pub id: NativeId,
+    pub operation: Option<NativeId>,
+    pub scope: Scope,
+    pub subject: ApprovalSubject,
+    pub reason: Option<String>,
+    pub options: Vec<ApprovalOption>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalSubject {
+    Command { command: String, cwd: Option<String> },
+    Edit { changes: Vec<FileChange> },
+    Tool { name: String, input: String },
+    Questions(Vec<Question>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Question {
+    pub id: String,
+    pub header: String,
+    pub text: String,
+    pub choices: Vec<QuestionChoice>,
+    pub multiple: bool,
+    pub free_text: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionChoice {
+    pub label: String,
+    pub description: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalOption {
+    pub id: String,
+    pub kind: ApprovalChoice,
+    pub detail: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalChoice {
+    AllowOnce,
+    AllowSession,
+    Deny,
+    DenyAndStop,
+    Answer,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalResolution {
+    Allowed,
+    Denied,
+    Answered,
+    Withdrawn,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Worker {
+    pub id: NativeId,
+    pub kind: WorkerKind,
+    pub parent: Option<NativeId>,
+    pub operation: Option<NativeId>,
+    pub title: String,
+    pub role: Option<String>,
+    pub status: WorkerStatus,
+    pub started_ms: Option<i64>,
+    pub ended_ms: Option<i64>,
+    pub summary: Option<String>,
+    pub output_path: Option<String>,
+    pub can_stop: bool,
+    pub can_message: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerKind {
+    Agent,
+    Task,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerStatus {
+    Running,
+    Idle,
+    Completed,
+    Failed,
+    Stopped,
+    Lost,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextUsage {
+    pub used_tokens: u64,
+    pub window_tokens: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelInfo {
+    pub id: String,
+    pub label: String,
+    pub description: String,
+    pub efforts: Vec<String>,
+    pub default_effort: Option<String>,
+    pub is_default: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct QuotaObservation {
+    pub account: Option<String>,
+    pub plan: Option<String>,
+    pub availability: QuotaAvailability,
+    pub buckets: Vec<QuotaBucket>,
+    pub partial: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaAvailability {
+    Reported,
+    Unlimited,
+    SignedOut,
+    Unsupported,
+    Failed { reason: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct QuotaBucket {
+    pub id: String,
+    pub name: Option<String>,
+    pub window_minutes: Option<u32>,
+    pub used_percent: Option<f32>,
+    pub status: BucketStatus,
+    pub resets_at: Option<i64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BucketStatus {
+    Normal,
+    Warning,
+    Exhausted,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Severity {
+    Info,
+    Warning,
+    Error,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DisconnectReason {
+    Requested,
+    ExecutableMissing,
+    SignedOut,
+    ProcessExited,
+    TargetLost,
+    ProtocolError,
+}
