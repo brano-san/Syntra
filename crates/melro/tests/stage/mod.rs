@@ -94,7 +94,7 @@ pub struct Stage {
     pub screen: platform::Offscreen,
     wakes: Receiver<()>,
     shots: Option<PathBuf>,
-    size: (u32, u32),
+    pub size: (u32, u32),
 }
 
 pub const PATIENCE: Duration = Duration::from_secs(10);
