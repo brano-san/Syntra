@@ -250,3 +250,9 @@ fn native_dialogs_on_one_sta_keep_painting_and_reject_second_request() {
     let scene = PickScene { title: format!("Melro dialog test {}", std::process::id()), next: 1, busy_answer: false, visible_frames: 0, worker: None, deadline: Instant::now() + std::time::Duration::from_secs(10) };
     run(scene, WindowOptions { title: "Dialog owner".into(), width: 300., height: 120., min_width: 10., min_height: 10., placement: None, visible: false }).unwrap();
 }
+
+#[test]
+fn punctuation_used_by_shortcuts_has_a_key() {
+    let typed = [VK_OEM_5, VK_OEM_102, VK_OEM_2, VK_OEM_COMMA].map(|vk| messages::map_key(vk.0));
+    assert_eq!(typed, ['\\', '\\', '/', ','].map(Key::Char));
+}

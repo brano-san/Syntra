@@ -6,6 +6,9 @@ fn shortcuts_follow_latin_layout_or_fall_back_to_physical_key() {
     assert_eq!(key(key_v, &WinitKey::Character("м".into())), Key::Char('V'));
     assert_eq!(key(key_v, &WinitKey::Character("b".into())), Key::Char('B'));
     assert_eq!(key(key_v, &WinitKey::Named(NamedKey::Enter)), Key::Enter);
+    for text in ["\\", "|", "ё"] {
+        assert_eq!(key(PhysicalKey::Code(KeyCode::Backslash), &WinitKey::Character(text.into())), Key::Char('\\'));
+    }
 }
 
 #[test]

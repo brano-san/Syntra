@@ -131,6 +131,8 @@ fn key_at_us_position(code: KeyCode) -> Key {
         KeyCode::Period => Key::Char('.'),
         KeyCode::Equal => Key::Char('='),
         KeyCode::Minus => Key::Char('-'),
+        KeyCode::Backslash | KeyCode::IntlBackslash => Key::Char('\\'),
+        KeyCode::Slash => Key::Char('/'),
         _ => Key::Other,
     }
 }

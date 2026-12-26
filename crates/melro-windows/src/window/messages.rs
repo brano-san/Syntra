@@ -8,7 +8,7 @@ fn mods() -> Mods {
     Mods { ctrl: down(VK_CONTROL), shift: down(VK_SHIFT), alt: down(VK_MENU) }
 }
 
-fn map_key(vk: u16) -> Key {
+pub(super) fn map_key(vk: u16) -> Key {
     let vk = VIRTUAL_KEY(vk);
     match vk {
         VK_UP => Key::Up,
@@ -33,6 +33,8 @@ fn map_key(vk: u16) -> Key {
         VK_OEM_PERIOD => Key::Char('.'),
         VK_OEM_PLUS => Key::Char('='),
         VK_OEM_MINUS => Key::Char('-'),
+        VK_OEM_5 | VK_OEM_102 => Key::Char('\\'),
+        VK_OEM_2 => Key::Char('/'),
 
         _ if (VK_F1.0..=VK_F24.0).contains(&vk.0) => Key::F((vk.0 - VK_F1.0 + 1) as u8),
         _ if (VK_NUMPAD0.0..=VK_NUMPAD9.0).contains(&vk.0) => Key::Char((b'0' + (vk.0 - VK_NUMPAD0.0) as u8) as char),
