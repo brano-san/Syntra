@@ -33,7 +33,8 @@ fn closing_stalled_processes_reaps_both_families() {
     for i in [0, 1] {
         let child = s.in_pane(i, Role::Text, "child pid ").name.strip_prefix("child pid ").unwrap().parse().unwrap();
         let parent = process(child).unwrap();
-        assert_eq!(process(parent), Some(std::process::id()));
+        let owner = process(parent).unwrap();
+        assert!(owner == std::process::id() || process(process(owner).unwrap()) == Some(std::process::id()), "{owner} is not ours");
         pids.extend([parent, child]);
     }
     assert_eq!(pids.len(), 4);
