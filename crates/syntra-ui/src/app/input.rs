@@ -281,6 +281,20 @@ impl App {
             self.refresh_choices()
         }
         if let Some(p) = self.popup.as_mut() {
+            if let Panel::Transcript(id, scope, _) = &p.kind {
+                if m.ctrl && !repeat {
+                    let command = match k {
+                        Char('c') | Insert => Some(TextCommand::Copy),
+                        Char('a') => Some(TextCommand::SelectAll),
+                        _ => None,
+                    };
+                    if let Some(command) = command {
+                        let action = Action::Transcript(*id, scope.clone(), command);
+                        self.run(action, Rect::default(), cx);
+                        return;
+                    }
+                }
+            }
             if p.kind == Panel::Shortcuts && matches!(k, Up | Down | Home | End | PageUp | PageDown | Tab) {
                 let step = if matches!(k, PageUp | PageDown) { 8 } else { 1 };
                 let max = p.entries.len().saturating_sub(1);
@@ -488,6 +502,16 @@ impl App {
             Action::Reveal(id, _) | Action::Working(id) => Some(Panel::Chat(*id)),
             Action::Expand(p) => Some(Panel::Project(*p)),
             Action::Field(f) => Some(Panel::Edit(*f)),
+            Action::Doc(id) => {
+                let Some(c) = self.chats.get(id) else { return };
+                let Some(s) = c.current().filter(|s| s.view.allows_text_menu()) else { return };
+                let block = s.view.message_at(r.x - s.shift, r.y, &s.document);
+                let panel = Panel::Transcript(*id, c.scope.clone(), block);
+                self.focus_session(*id);
+                self.focus = Region::Document;
+                self.focused = Some(Action::Doc(*id));
+                Some(panel)
+            }
             _ => None,
         };
         if let Some(p) = p {
@@ -519,6 +543,15 @@ impl App {
                 effects.push(Effect::Submit(Submission { session: id, message: native(), draft_revision: 0, text: text.clone(), attachments: attachments.clone(), settings: c.meta.settings.clone(), steer: None }))
             }
         }
+        if response.capture {
+            self.capture = Some(Capture::Doc(id));
+        }
+        cx.set_cursor(response.cursor);
+        let redraw = response.redraw;
+        self.doc_result(response, effects);
+        redraw
+    }
+    pub(super) fn doc_result(&mut self, response: crate::transcript::Response, effects: Vec<Effect>) {
         for e in effects {
             self.route(e)
         }
@@ -529,12 +562,6 @@ impl App {
         if let Some(t) = response.pending {
             self.copy = Some(t)
         }
-        if response.capture {
-            self.capture = Some(Capture::Doc(id));
-            cx.capture_pointer(true)
-        }
-        cx.set_cursor(response.cursor);
-        response.redraw
     }
     fn down(&mut self, e: &Event, cx: &mut dyn WindowCx) {
         let Event::MouseDown { x, y, button, clicks, mods } = *e else { return };
@@ -566,8 +593,9 @@ impl App {
         }
         if button == MouseButton::Right {
             if let Action::Doc(id) = a {
-                self.doc_event(id, e, cx);
-                return;
+                if self.doc_event(id, e, cx) {
+                    return;
+                }
             }
             self.context(&a, Rect::new(x, y, 0., 0.));
             return;

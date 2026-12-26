@@ -3,7 +3,7 @@ mod stage;
 use stage::*;
 use syntra_gfx::{
     a11y::Role,
-    input::{ClipboardContent, Key, Mods},
+    input::{ClipboardContent, Event, Key, Mods, MouseButton},
 };
 
 #[test]
@@ -28,6 +28,35 @@ fn editor_paste_in_either_direction() {
         assert_eq!(s.desk.clipboard.take().as_deref(), Some(expected));
     }
     s.shot("clipboard-selection");
+    let first_line = (a.right() - 3., start.1);
+    s.press(start, MouseButton::Left);
+    assert!(s.desk.captured);
+    s.release(first_line, MouseButton::Left);
+    assert!(!s.desk.captured);
+    s.ctrl('c');
+    assert_eq!(s.desk.clipboard.take().as_deref(), Some("Start here"));
+    let open = |s: &mut Stage| {
+        s.press(start, MouseButton::Right);
+        s.release(start, MouseButton::Right);
+    };
+    s.event(Event::ReducedMotion(true));
+    open(&mut s);
+    assert_eq!(count(&s.tree(), Role::Menu, "Context menu"), 1);
+    assert_eq!(count(&s.tree(), Role::MenuItem, "Copy"), 1);
+    s.shot("clipboard-menu");
+    s.click(Role::MenuItem, "Copy");
+    assert_eq!(s.desk.clipboard.take().as_deref(), Some("Start here"));
+    s.key(Key::Escape, Mods::NONE);
+    open(&mut s);
+    assert_eq!(count(&s.tree(), Role::MenuItem, "Copy"), 0);
+    s.click(Role::MenuItem, "Copy message");
+    assert_eq!(s.desk.clipboard.take().as_deref(), Some(expected));
+    s.key(Key::F(10), Mods::SHIFT);
+    s.click(Role::MenuItem, "Select all");
+    s.ctrl('c');
+    let all = s.desk.clipboard.take().unwrap();
+    assert!(all.starts_with("text Start here") && all.ends_with(expected), "{all}");
+    s.key(Key::Escape, Mods::NONE);
     s.click(Role::Button, "Copy");
     s.settle();
     assert_eq!(s.desk.clipboard.take().as_deref(), Some("let n = 10;\n    run(n);\n"));

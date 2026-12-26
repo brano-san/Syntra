@@ -4,6 +4,7 @@ use crate::effect::*;
 use crate::hit::HitMap;
 use crate::model::*;
 use crate::strings::{Label as L, Lang};
+use crate::transcript::TextCommand;
 use crate::theme::{DARK, LIGHT};
 use crate::ui::{TextRole as Style, Ui};
 use syntra_core::command::*;
@@ -118,6 +119,7 @@ enum Panel {
     Workers(SessionId, Option<WorkerKind>),
     Quota,
     Edit(Field),
+    Transcript(SessionId, Scope, Option<BlockId>),
     Confirm(SessionId, ConnectionId, WorkerKind, Vec<WorkerRun>),
     Link(Target, ResolvedLink),
     Attachments(SessionId),
@@ -180,6 +182,7 @@ enum Action {
     Stream(SessionId, Option<NativeId>),
     StopGroup(SessionId, ConnectionId, WorkerKind, Vec<WorkerRun>),
     Doc(SessionId),
+    Transcript(SessionId, Scope, TextCommand),
     DocumentItem(SessionId, u64),
     Latest(SessionId),
     Answer(SessionId, ApprovalId, String),

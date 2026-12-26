@@ -387,6 +387,31 @@ fn quotas_by_width_and_focus_colors() {
     }
 }
 #[test]
+fn copy_message_and_selection_follow_the_clicked_pane() {
+    let mut a = scene(2);
+    let mut cx = Window::default();
+    frame(&mut a, 1630.);
+    let other = a.solved.panes.iter().find(|(pane, _)| *pane != a.layout.focused()).unwrap();
+    let session = a.session(a.layout.pane(other.0).unwrap().active.unwrap()).unwrap();
+    let user = a.surface.tree.nodes.iter().find(|n| n.role == Role::Text && rect(other.1).contains(n.bounds.x, n.bounds.y) && n.name.starts_with("Как устроено")).unwrap();
+    let text = user.name.clone();
+    let (x, y) = (user.bounds.x + 3., user.bounds.y + 8.);
+    a.event(Event::MouseDown { x, y, button: MouseButton::Right, clicks: 1, mods: Mods::NONE }, &mut cx);
+    frame(&mut a, 1630.);
+    assert_eq!(a.current(), Some(session));
+    assert!(a.surface.tree.nodes.iter().any(|n| n.role == Role::MenuItem && n.name == "Копировать сообщение"));
+    key(&mut a, &mut cx, Key::Enter, Mods::NONE);
+    assert_eq!(cx.copied, text);
+    frame(&mut a, 1630.);
+    a.event(Event::MouseDown { x, y, button: MouseButton::Left, clicks: 2, mods: Mods::NONE }, &mut cx);
+    a.event(Event::MouseUp { x, y, button: MouseButton::Left, mods: Mods::NONE }, &mut cx);
+    key(&mut a, &mut cx, Key::Apps, Mods::NONE);
+    key(&mut a, &mut cx, Key::Char('C'), Mods::CTRL);
+    assert_eq!(cx.copied, "Как");
+    assert!(a.popup.is_none());
+}
+
+#[test]
 fn draft_and_target_paste_follow_requester() {
     let mut a = scene(1);
     let mut c = Window::default();

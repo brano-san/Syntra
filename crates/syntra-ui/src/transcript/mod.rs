@@ -131,6 +131,13 @@ pub enum CopyResult {
     Pending(u64),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum TextCommand {
+    Copy,
+    CopyMessage(BlockId),
+    SelectAll,
+}
+
 fn next() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
@@ -304,9 +311,13 @@ impl TranscriptView {
         }));
     }
 
+    pub(crate) fn selection(&self) -> Option<(TextPosition, TextPosition)> {
+        self.state.selection.filter(|(a, b)| (a.block, a.leaf, a.byte) != (b.block, b.leaf, b.byte))
+    }
+
     pub fn copy(&mut self, document: &mut Document) -> CopyResult {
         self.queued = None;
-        let Some((a, b)) = self.state.selection else { return CopyResult::Empty };
+        let Some((a, b)) = self.selection() else { return CopyResult::Empty };
         self.copy_range(document, a.min(b), a.max(b))
     }
 

@@ -278,6 +278,16 @@ impl App {
                     }
                 }
             }
+            Panel::Transcript(id, scope, block) => {
+                if let Some(s) = self.chats.get(&id).filter(|c| c.scope == scope).and_then(Chat::current) {
+                    let command = |cmd| A::Transcript(id, scope.clone(), cmd);
+                    rows.push(row(L::Copy, if s.view.selection().is_some() { command(TextCommand::Copy) } else { A::Disabled }).value("Ctrl+C"));
+                    if let Some(block) = block {
+                        rows.push(Item::new(if l.0 { "Копировать сообщение" } else { "Copy message" }, command(TextCommand::CopyMessage(block))));
+                    }
+                    rows.push(row(L::All, command(TextCommand::SelectAll)).value("Ctrl+A"));
+                }
+            }
             Panel::Edit(f) => {
                 for (k, key) in [(L::Undo, 'z'), (L::Redo, 'y'), (L::Cut, 'x'), (L::Copy, 'c'), (L::Paste, 'v'), (L::All, 'a')] {
                     let enabled = matches!(f,Field::Composer(id) if self.chats.get(&id).is_some_and(|c|c.editor.can_edit(key)));
@@ -415,6 +425,7 @@ impl App {
             Panel::Palette => (L::Search, 580., true),
             Panel::Find(_) => (L::Find, 500., true),
             Panel::Quota => (L::Quota, 560., false),
+            Panel::Transcript(..) => (L::Context, 240., false),
             Panel::Changes(_) => (L::GitChanges, 540., false),
             Panel::Working => (L::Running, 390., false),
             Panel::Workers(..) => (L::Workers, 460., false),

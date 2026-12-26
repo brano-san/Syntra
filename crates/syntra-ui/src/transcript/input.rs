@@ -82,6 +82,33 @@ impl Interactions {
 }
 
 impl TranscriptView {
+    pub(crate) fn allows_text_menu(&self) -> bool {
+        self.count != 0 && self.interact.zoom.is_none()
+    }
+
+    pub(crate) fn message_at(&self, x: f32, y: f32, doc: &Document) -> Option<BlockId> {
+        let text = self.interact.texts.iter().rev().find(|t| t.rect.contains(x, y) && t.clip.contains(x, y))?;
+        let block = doc.block(text.block)?;
+        matches!(block.body, Body::User { .. } | Body::Assistant { .. }).then_some(text.block)
+    }
+
+    pub(crate) fn text_command(&mut self, command: TextCommand, doc: &mut Document, out: &mut Vec<Effect>) -> Response {
+        self.idle = None;
+        let mut r = Response { handled: true, redraw: true, ..Response::default() };
+        let result = match command {
+            TextCommand::Copy => self.copy(doc),
+            TextCommand::CopyMessage(block) => self.copy_range(doc, first(block), last(block)),
+            TextCommand::SelectAll => {
+                if !doc.is_empty() {
+                    self.state.selection = Some((first(BlockId(0)), last(BlockId(doc.len() as u32 - 1))));
+                }
+                return r;
+            }
+        };
+        self.complete(result, &mut r, out);
+        r
+    }
+
     pub(super) fn scroll_to(&mut self, top: f64, area: Rect, follow: bool) {
         if self.heights.len() == 0 {
             return;
@@ -457,9 +484,13 @@ impl TranscriptView {
                 }
             }
             Event::MouseUp { x, y, button: MouseButton::Left, .. } => {
-                self.interact.drag = None;
-                if let Some((a, ..)) = self.interact.pressed.take() {
-                    if self.interact.hit(x, y).is_some_and(|hit| hit.action == a) {
+                if let Some(Drag::Text { anchor, .. }) = self.interact.drag.take() {
+                    if let Some((_, end)) = self.interact.spot(x, y, 1) {
+                        self.state.selection = Some((anchor, end));
+                    }
+                }
+                if let Some((a, sx, sy)) = self.interact.pressed.take() {
+                    if (x - sx).hypot(y - sy) <= 4. * self.metrics[1] && self.interact.hit(x, y).is_some_and(|hit| hit.action == a) {
                         self.activate(a, doc, ctx, out, &mut r)
                     }
                 }
@@ -490,11 +521,8 @@ impl TranscriptView {
                         let dy = area.h as f64 / self.metrics[1].max(0.1) as f64 * 0.9 * if key == Key::PageUp { -1. } else { 1. };
                         self.motion = dy;
                     }
-                    Key::Char('A' | 'a') if mods.ctrl && !doc.is_empty() => self.state.selection = Some((first(BlockId(0)), last(BlockId(doc.len() as u32 - 1)))),
-                    Key::Char('C' | 'c') | Key::Insert if mods.ctrl => {
-                        let result = self.copy(doc);
-                        self.complete(result, &mut r, out)
-                    }
+                    Key::Char('A' | 'a') if mods.ctrl => return self.text_command(TextCommand::SelectAll, doc, out),
+                    Key::Char('C' | 'c') | Key::Insert if mods.ctrl => return self.text_command(TextCommand::Copy, doc, out),
                     Key::Escape => self.state.selection = None,
                     _ => return r,
                 }

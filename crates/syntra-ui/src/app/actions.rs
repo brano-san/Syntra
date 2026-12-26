@@ -330,7 +330,7 @@ impl App {
         use Action as A;
         let old = self.active();
         let l = self.lang();
-        if matches!(a, A::CopyCommand(_)) && !self.popup.as_ref().is_some_and(|p| self.entries(p).iter().any(|i| i.action == a)) {
+        if matches!(a, A::CopyCommand(_) | A::Transcript(..)) && !self.popup.as_ref().is_some_and(|p| self.entries(p).iter().any(|i| i.action == a)) {
             return;
         }
         if matches!(a, A::StopGroup(..) | A::Delete(_) | A::DeleteProject(_) | A::Resource(..) | A::CopyLocation | A::Visit) && !self.popup.as_ref().is_some_and(|p| p.entries.iter().any(|i| i.action == a)) {
@@ -594,6 +594,14 @@ impl App {
             A::Inspect(id, index, revision) => {
                 if self.chats.get(&id).is_some_and(|c| c.editor.draft.revision == revision) {
                     self.inspect_attachment(id, index)
+                }
+            }
+            A::Transcript(id, scope, command) => {
+                if let Some(s) = self.chats.get_mut(&id).filter(|c| c.scope == scope).and_then(Chat::current_mut) {
+                    let mut effects = vec![];
+                    let result = s.view.text_command(command, &mut s.document, &mut effects);
+                    s.draw.clear();
+                    self.doc_result(result, effects);
                 }
             }
             A::DocumentItem(id, node) => {
