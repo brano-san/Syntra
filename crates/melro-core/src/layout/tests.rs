@@ -28,6 +28,20 @@ fn widths(l: &Layout, bounds: Area) -> Vec<f32> {
 }
 
 #[test]
+fn an_even_row_stays_even_and_a_resized_one_keeps_its_neighbours() {
+    let (mut l, _, _) = one();
+    for _ in 1..4 {
+        l.split_with_new(l.focused(), Side::Right).unwrap();
+    }
+    let Node::Split(split) = l.root() else { panic!() };
+    assert_eq!(split.weights, [0.25; 4]);
+    l.set_weights(&[], &[0.4, 0.2, 0.2, 0.2]).unwrap();
+    l.split_with_new(l.focused(), Side::Right).unwrap();
+    let Node::Split(split) = l.root() else { panic!() };
+    assert_eq!(split.weights, [0.4, 0.2, 0.2, 0.1, 0.1]);
+}
+
+#[test]
 fn four_panes_push_subsequent_neighbours_in_both_directions() {
     let mut l = row(4);
     let bounds = area(806.0, 400.0);

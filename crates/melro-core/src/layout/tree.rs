@@ -74,6 +74,14 @@ impl Node {
         }
     }
 
+    fn parent_of(&mut self, pane: PaneId) -> Option<&mut Split> {
+        let Self::Split(split) = self else { return None };
+        if split.children.iter().any(|child| matches!(child, Self::Pane(p) if p.id == pane)) {
+            return Some(split);
+        }
+        split.children.iter_mut().find_map(|child| child.parent_of(pane))
+    }
+
     pub(super) fn split_mut(&mut self, path: &[usize]) -> Result<&mut Split, LayoutError> {
         let Self::Split(s) = self else { return Err(LayoutError::InvalidPath) };
         match path.split_first() {
@@ -86,6 +94,12 @@ impl Node {
 impl Split {
     fn valid(&self, weights: &[f32]) -> bool {
         self.children.len() == weights.len() && weights.iter().all(|w| w.is_finite() && *w > 0.0)
+    }
+
+    fn is_even(&self) -> bool {
+        const TOLERANCE: f32 = 0.01;
+        let share = 1.0 / self.children.len().max(1) as f32;
+        self.weights.iter().all(|weight| (weight - share).abs() <= share * TOLERANCE)
     }
 
     fn equalise(&mut self) {
@@ -155,6 +169,14 @@ impl Layout {
         while self.pane(id).is_ok() || self.closed.iter().any(|entry| entry.pane == id) {
             id = PaneId::fresh();
         }
+        let row = match target {
+            Some(pane) => self.root.parent_of(pane),
+            None => match &mut self.root {
+                Node::Split(split) => Some(split),
+                Node::Pane(_) => None,
+            },
+        };
+        let even = row.is_some_and(|split| split.axis == side.axis() && split.is_even());
         let node = match target {
             Some(pane) => self.root.leaf_mut(pane).ok_or(LayoutError::UnknownPane(pane))?,
             None => &mut self.root,
@@ -165,6 +187,11 @@ impl Layout {
             s.children = if side.before() { vec![pane, old] } else { vec![old, pane] };
         }
         self.root.compact();
+        if even {
+            if let Some(split) = self.root.parent_of(id) {
+                split.equalise();
+            }
+        }
         self.focus(id)
     }
 
