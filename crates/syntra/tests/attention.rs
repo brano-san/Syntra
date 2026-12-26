@@ -26,7 +26,7 @@ fn background_priority_focus_and_restart() {
     s.key(Key::F(1), Mods::NONE);
     assert_eq!(s.node(Role::Text, "Next chat needing attention").value.as_deref(), Some("F8"));
     s.key(Key::Escape, Mods::NONE);
-    for (title, state) in [("text Ready", "Finished"), ("fail", "Failed"), ("approve", "Needs a decision")] {
+    for (title, state) in [("text Ready", "Finished"), ("fail", "Failed"), ("approve", "Needs approval")] {
         s.text(title);
         s.event(Event::Key { key: Key::Enter, mods: Mods::NONE, pressed: true, repeat: false });
         s.event(Event::Focus(false));
@@ -45,6 +45,7 @@ fn background_priority_focus_and_restart() {
     assert!(!has(&s.tree(), Role::TreeItem, "approve"));
     s.key(Key::F(8), Mods::NONE);
     s.wait_text("Allow once");
+    s.node(Role::Tab, "approve · Needs approval");
     s.node(Role::TreeItem, "Orchard · Needs a decision");
     s.click(Role::Button, "Allow once");
     s.answer("approved");
@@ -77,15 +78,17 @@ fn background_priority_focus_and_restart() {
     s.say(3, "question");
     marked(&mut s, "text Tests passed", "Finished");
     marked(&mut s, "fail", "Failed");
-    marked(&mut s, "question", "Needs a decision");
+    marked(&mut s, "question", "Needs an answer");
+    s.node(Role::Button, "question · Needs an answer");
     themes(&mut s, "four-panes");
     s.resize(1280, 720, 1.);
     themes(&mut s, "four-panes-1280x720");
     s.event(Event::Focus(true));
-    s.wait("all visible panes acknowledged", |t| !has(t, Role::Tab, " · Finished") && !has(t, Role::Tab, " · Failed") && has(t, Role::Tab, "question · Needs a decision"));
+    s.wait("all visible panes acknowledged", |t| !has(t, Role::Tab, " · Finished") && !has(t, Role::Tab, " · Failed") && has(t, Role::Tab, "question · Needs an answer"));
     s.key(Key::F(8), Mods::NONE);
     s.settle();
     s.text("typed next to the question");
+    s.node(Role::Tab, "question · Needs an answer");
     let edit = s.in_pane(3, Role::Edit, "");
     assert!(shows(&edit, "typed next to the question"), "{edit:?}");
     s.ctrl('a');
@@ -98,7 +101,7 @@ fn background_priority_focus_and_restart() {
     s.wait_text("Before restart");
     assert!(!has(&s.tree(), Role::TreeItem, " · Завершено"));
     assert!(!has(&s.tree(), Role::Tab, " · Ошибка"));
-    assert!(!has(&s.tree(), Role::Tab, " · Нужно решение"));
+    assert!(!has(&s.tree(), Role::Tab, " · Нужен ответ"));
     s.click(Role::Button, "Настройки");
     assert_eq!(s.node(Role::MenuItem, "Подсвечивать окно").value.as_deref(), Some("Выкл"));
     s.close();

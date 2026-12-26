@@ -129,6 +129,17 @@ impl Window {
 }
 
 impl Chat {
+    pub(super) fn pending_label(&self) -> Option<L> {
+        let mut label = None;
+        for item in self.status.approvals.iter().filter(|item| !item.answered) {
+            if matches!(item.request.subject, ApprovalSubject::Questions(_)) {
+                return Some(L::NeedsReply);
+            }
+            label = Some(L::NeedsPermission);
+        }
+        label
+    }
+
     fn waits_for_answer(&self) -> bool {
         self.status.activity() == Activity::NeedsAnswer
     }

@@ -53,7 +53,7 @@ impl Application for Demo {
     }
 }
 
-fn chat(index: usize, meta: &SessionMeta, now: i64) -> (Batch, ViewState) {
+fn chat(index: usize, meta: &SessionMeta, now: i64, with_question: bool) -> (Batch, ViewState) {
     use AgentEvent::*;
     use OperationKind::*;
     let mut state = SessionState::new(meta.id, Default::default());
@@ -93,7 +93,26 @@ fn chat(index: usize, meta: &SessionMeta, now: i64) -> (Batch, ViewState) {
             action(&mut emit, Edit, path, vec![FileChange { kind: ChangeKind::Modify, path: path.into(), moved_to: None, added: 5, removed: 1, diff: Some(diff.into()) }]);
             emit(prose("Повторные клики игнорируются до ответа сервера или ошибки сети."));
             action(&mut emit, Command, "npm test -- checkout", vec![]);
-            emit(prose("### Проверил оба сценария\n\n- [x] Два клика отправляют один заказ.\n- [x] После ошибки можно повторить попытку."));
+            if with_question {
+                emit(ApprovalRequested(ApprovalRequest {
+                    id: ApprovalId { connection, serial: 1 },
+                    operation: None,
+                    subject: ApprovalSubject::Questions(vec![Question {
+                        id: "label".into(),
+                        header: "Кнопка заказа".into(),
+                        text: "Что показывать на кнопке, пока заказ отправляется?".into(),
+                        choices: ["Отправляем…", "Оставить текущую надпись"].map(|label| QuestionChoice { label: label.into(), description: String::new() }).to_vec(),
+                        multiple: false,
+                        free_text: true,
+                        secret: false,
+                    }]),
+                    reason: None,
+                    blocking: true,
+                    options: vec![ApprovalOption { id: "answer".into(), kind: ApprovalChoice::Answer, detail: None }],
+                }));
+            } else {
+                emit(prose("### Проверил оба сценария\n\n- [x] Два клика отправляют один заказ.\n- [x] После ошибки можно повторить попытку."));
+            }
         }
         _ => {
             emit(prose("Проверю пакет в контейнере. Системные файлы на машине не изменятся."));
@@ -146,6 +165,13 @@ fn chat(index: usize, meta: &SessionMeta, now: i64) -> (Batch, ViewState) {
 #[test]
 #[ignore = "renders the README screenshot with the native Windows renderer"]
 fn main_window() {
+    render(false);
+    if std::env::var_os("SYNTRA_REVIEW").is_some() {
+        render(true);
+    }
+}
+
+fn render(with_question: bool) {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as i64;
     let ubuntu = Target::wsl("demo", "Ubuntu", "dev");
     let mut snapshot = Snapshot { targets: vec![Target::Local, ubuntu.clone()], settings: Settings { language: Language::Russian, theme: ThemeChoice::Dark, sidebar_width: 272., reduce_motion: false, ..Default::default() }, ..Default::default() };
@@ -214,7 +240,7 @@ fn main_window() {
             if j == 0 {
                 let tab = Tab { id: TabId(id), session: Some(session), pinned: false };
                 children.push(Node::Pane(Pane { id: PaneId(id), active: Some(tab.id), tabs: vec![tab] }));
-                let (batch, initial) = chat(i, &meta, now);
+                let (batch, initial) = chat(i, &meta, now, with_question);
                 updates.push(Update::Session(batch));
                 view = initial;
             }
@@ -238,6 +264,16 @@ fn main_window() {
     let output = std::env::var_os("SYNTRA_REVIEW");
     if let Some(dir) = output.as_ref().map(Path::new) {
         fs::create_dir_all(dir).unwrap();
+        if with_question {
+            let tree = app.accessibility().unwrap();
+            for name in ["Отправка заказа · Нужен ответ", "Пакет для Linux · Нужно разрешение"] {
+                for role in [Role::Tab, Role::TreeItem, Role::Button] {
+                    assert!(tree.nodes.iter().any(|n| n.role == role && n.name == name), "{name} {role:?}");
+                }
+            }
+            stage::png(fs::File::create(dir.join("question-tabs.png")).unwrap(), width, height, &frame.rgba);
+            return;
+        }
         stage::png(fs::File::create(dir.join("workspace.png")).unwrap(), width, height, &frame.rgba);
         for ms in [0, 275, 550, 825, 1100, 1375, 1650, 1925, 2100] {
             app.1 = start + Duration::from_millis(ms);

@@ -422,14 +422,15 @@ impl App {
                 if c.meta.pinned {
                     center(ui, Rect::new(17. * k, r.y, 16. * k, h), "◆", Style::Caption, p.secondary)
                 }
-                let label = Rect::new(42. * k, r.y, side.w - 78. * k, h);
+                let mut label = Rect::new(42. * k, r.y, side.w - 60. * k, h);
+                let state = chat_label(c);
+                reserve_status(ui, &mut label, state);
                 if r.y < view.bottom() && r.bottom() > view.y {
                     navigation::title(&mut self.navigation, ui, c, label, &title, self.settings.appearance.shimmer);
                 }
-                let mark = mark(ui, chat_label(c), r.right() - 14. * k, r.y + h * 0.5);
                 if let Some(n) = self.surface.put(r, Action::Reveal(id, None), Role::TreeItem, &title) {
                     n.selected = Some(sel);
-                    describe_mark(n, l, mark);
+                    describe_mark(n, l, state);
                 }
             } else if let Some(pr) = self.projects.iter().find(|pr| pr.id == project) {
                 ui.gfx.dl.chevron((20. * k, r.y + 14. * k), 8. * k, if pr.collapsed { 0. } else { 90. }, 1.3 * k, p.secondary);
@@ -508,8 +509,18 @@ impl App {
                 ui.wake_in(Duration::from_millis(60_000 - ms % 60_000));
             }
             ui.label(Rect::new(r.x + 34. * k, r.y + 2. * k, r.w - 60. * k, 21. * k), &title, Style::Control, p.text);
-            ui.label(Rect::new(r.x + 34. * k, r.y + 22. * k, r.w - 40. * k, 19. * k), &detail, Style::Caption, p.secondary);
-            let state = mark(ui, chat_label(c), r.right() - 14. * k, r.y + 13. * k);
+            let line = Rect::new(r.x + 34. * k, r.y + 22. * k, r.w - 40. * k, 19. * k);
+            let state = chat_label(c);
+            if let Some(label) = c.pending_label() {
+                let status = Lang(ui.russian).t(label);
+                let w = prompt_label(ui, line, label, status);
+                if w + 35. * k < line.w {
+                    ui.label(Rect::new(line.x + w + 7. * k, line.y, line.w - w - 7. * k, line.h), &project.name, Style::Caption, p.secondary);
+                }
+            } else {
+                ui.label(line, &detail, Style::Caption, p.secondary);
+                mark(ui, state, r.right() - 14. * k, r.y + 13. * k);
+            }
             if let Some(n) = self.surface.put(r, Action::Working(*id), Role::Button, &title) {
                 describe_mark(n, Lang(ui.russian), state);
                 detail.push_str(&format!(" · {} · {}", c.meta.provider.label(), Lang(ui.russian).target(&c.meta.root.target)));
@@ -589,7 +600,9 @@ impl App {
         let count = pane.tabs.len().max(1) as f32;
         let over = count * 128. * k > r.w - 36. * k;
         let room = (r.w - if over { 84. * k } else { 36. * k }).max(1.);
-        let tw = (room / count).clamp(128. * k, 220. * k).min(room);
+        let single_prompt = matches!(pane.tabs.as_slice(), [t] if self.session(t.id).and_then(|id| self.chats.get(&id)).and_then(Chat::pending_label).is_some());
+        let cap = if single_prompt { 308. } else { 220. };
+        let tw = (room / count).clamp(128. * k, cap * k).min(room);
         let rail = self.rails.entry(id).or_default();
         rail.max = (count * tw - room).max(0.);
         if pane.active != rail.shown || rail.strip.w != strip.w {
@@ -638,12 +651,10 @@ impl App {
                 x += 14. * k;
             }
             let close = active || hot || self.settings.always_close;
-            let mut end = tab.right() - 27. * k;
-            let status = mark(ui, chat.and_then(chat_label), end - 5. * k, tab.y + h * 0.5);
-            if status.is_some() {
-                end -= 14. * k
-            }
-            ui.label(Rect::new(x, r.y, (end - x).max(0.), h), &title, Style::Control, p.text);
+            let status = chat.and_then(chat_label);
+            let mut label = Rect::new(x, r.y, (tab.right() - 27. * k - x).max(0.), h);
+            reserve_status(ui, &mut label, status);
+            ui.label(label, &title, Style::Control, p.text);
             if let Some(n) = self.surface.put(tab, Action::Tab(t.id), Role::Tab, &title) {
                 n.selected = Some(active);
                 describe_mark(n, l, status);
@@ -792,7 +803,44 @@ fn describe_mark(node: &mut Node, l: Lang, state: Option<L>) {
 }
 
 fn chat_label(c: &Chat) -> Option<L> {
-    c.mark().map(attention::Mark::label).or_else(|| (c.work_activity() == Activity::Running).then_some(L::Running))
+    c.pending_label().or_else(|| c.notice.mark().map(attention::Mark::label)).or_else(|| (c.work_activity() == Activity::Running).then_some(L::Running))
+}
+
+fn reserve_status<B: TextBackend>(ui: &mut Ui<'_, B>, title: &mut Rect, state: Option<L>) {
+    let k = ui.scale;
+    let Some(label) = state else { return };
+    if matches!(label, L::NeedsReply | L::NeedsPermission) {
+        let full = Lang(ui.russian).t(label);
+        let short = if label == L::NeedsReply { ui.say("Question", "Вопрос") } else { ui.say("Approval", "Разрешение") };
+        let reserve = if title.w >= 202. * k { 100. } else { 58. };
+        let room = title.w - reserve * k * ui.text_scale.max(1.);
+        let (text, width) = [full, short].into_iter().map(|t| (t, ui.measure(t, Style::Caption) + 19. * k)).find(|(_, w)| *w <= room).unwrap_or(("", 14. * k));
+        prompt_label(ui, Rect::new(title.right() - width, title.y, width, title.h), label, text);
+        title.w = (title.w - width - 7. * k).max(0.);
+    } else {
+        mark(ui, state, title.right() - 5. * k, title.y + title.h * 0.5);
+        title.w = (title.w - 14. * k).max(0.);
+    }
+}
+
+fn prompt_label<B: TextBackend>(ui: &mut Ui<'_, B>, r: Rect, label: L, text: &str) -> f32 {
+    let k = ui.scale;
+    let amber = ui.palette.amber;
+    let cy = r.y + r.h * 0.5;
+    let ring = Rect::new(r.x, cy - 7. * k, 14. * k, 14. * k);
+    ui.gfx.dl.ring(ring, amber, 1.35 * k);
+    let x = ring.x + 7. * k;
+    if label == L::NeedsReply {
+        let points = [(-2., -2.), (-1.6, -3.), (-0.4, -3.6), (1., -3.5), (2., -2.6), (2., -1.3), (0., 0.4), (0., 1.3)].map(|(dx, dy)| (x + dx * k, cy + dy * k));
+        ui.gfx.dl.polyline(&points, 1.35 * k, amber);
+    } else {
+        ui.gfx.dl.round_rect(Rect::new(x - 0.8 * k, cy - 4. * k, 1.6 * k, 5.4 * k), amber, 0.8 * k);
+    }
+    ui.gfx.dl.circle(Rect::new(x - k, cy + 2.4 * k, 2. * k, 2. * k), amber);
+    if text.is_empty() {
+        return ring.w;
+    }
+    18. * k + ui.label(Rect::new(r.x + 18. * k, r.y, (r.w - 18. * k).max(0.), r.h), text, Style::Caption, amber)
 }
 
 fn mark<B: TextBackend>(ui: &mut Ui<'_, B>, label: Option<L>, x: f32, y: f32) -> Option<L> {

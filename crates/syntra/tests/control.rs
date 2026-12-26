@@ -25,9 +25,11 @@ fn approval_and_recovery() {
     s.wait_text("Which language");
     s.click(Role::Edit, "Your answer");
     s.text("Italian");
+    s.node(Role::Tab, " · Needs an answer");
     s.shot("question");
     s.click(Role::Button, "Answer");
     s.wait("free response received", |t| nodes(t, Role::Text).iter().any(|n| n.name.starts_with("Answered:") && shows(n, "Italian")) && !has(t, Role::Button, "Stop"));
+    assert!(!has(&s.tree(), Role::Tab, " · Needs an answer"));
     s.say(1, "slow 20");
     s.wait_text("streaming");
     let field = s.in_pane(1, Role::Edit, "Write");

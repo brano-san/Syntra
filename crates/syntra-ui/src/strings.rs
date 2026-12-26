@@ -141,6 +141,8 @@ WindowAttention:"Highlight the window for chat updates","Подсвечиват�
 ChatFinished:"Finished","Завершено";
 ChatFailed:"Failed","Ошибка";
 Attention:"Needs a decision","Нужно решение";
+NeedsReply:"Needs an answer","Нужен ответ";
+NeedsPermission:"Needs approval","Нужно разрешение";
 Review:"Review request","Проверить запрос";
 Latest:"Jump to latest","К последнему";
 Workers:"Workers","Работники";

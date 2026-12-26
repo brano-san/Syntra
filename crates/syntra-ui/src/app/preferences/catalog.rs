@@ -117,7 +117,7 @@ impl App {
                 switch(t(L::WindowAttention), say("Only when Syntra is in the background. Chat indicators stay visible.", "Только когда Syntra в фоне. Метки в чатах остаются видны."), v.window_attention, Setting::WindowAttention),
                 switch(say("Reply finished", "Ответ готов"), say("The main conversation has finished a turn", "Завершён ход в основном чате"), v.notifications.replies, Setting::NotifyReplies),
                 switch(say("Errors", "Ошибки"), say("Failed replies, delivery issues and lost connections", "Сбой ответа, отправки или соединения"), v.notifications.errors, Setting::NotifyErrors),
-                switch(say("Approval required", "Нужно разрешение"), say("A new action needs your decision", "Новое действие требует вашего решения"), v.notifications.approvals, Setting::NotifyApprovals),
+                switch(say("Answer or approval required", "Нужен ответ или разрешение"), say("The agent asks a question or requests permission", "Агент задал вопрос или запросил разрешение"), v.notifications.approvals, Setting::NotifyApprovals),
                 switch(say("Subagent finished", "Подагент завершил работу"), say("When the provider confirms completion", "Когда провайдер подтвердит завершение"), v.notifications.agents, Setting::NotifyWorker(WorkerKind::Agent)),
                 switch(say("Background task finished", "Фоновая задача завершена"), say("When a running task completes successfully", "При успешном завершении запущенной задачи"), v.notifications.tasks, Setting::NotifyWorker(WorkerKind::Task)),
             ],

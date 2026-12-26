@@ -133,11 +133,10 @@ impl App {
             .collect()
     }
     pub(super) fn working_detail(&self, c: &Chat, project: &Project, now: i64) -> String {
-        let waiting = c.work_activity() == Activity::NeedsAnswer;
         let (display, _) = models::names(self.lang(), models::catalogue(&self.setup, &c.meta), c.applied());
         let model = if display == self.lang().t(L::DefaultModel) { c.meta.provider.label() } else { &display };
-        let state = if waiting {
-            self.lang().t(L::Attention).into()
+        let state = if let Some(label) = c.pending_label() {
+            self.lang().t(label).into()
         } else {
             let seconds = c.work_start().map_or(0, |started| now.saturating_sub(started).max(0) / 1000);
             if seconds < 60 {
