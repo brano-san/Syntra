@@ -1,0 +1,378 @@
+use super::*;
+use crossbeam_channel::{never, Select};
+use lines::Lines;
+
+const PERIOD: Duration = Duration::from_secs(5);
+
+struct Heartbeat {
+    last: Instant,
+    next: Instant,
+    nonce: u64,
+    waiting: Option<u64>,
+    missed: u8,
+}
+
+impl Heartbeat {
+    fn new(now: Instant) -> Self {
+        Self { last: now, next: now + PERIOD, nonce: 0, waiting: None, missed: 0 }
+    }
+    fn tick(&mut self, now: Instant, shared: &Shared) -> Result<Option<ToHost>, HostError> {
+        if now.duration_since(self.last) > PERIOD * 2 {
+            self.missed = 0;
+            self.waiting = None;
+            shared.suspended.store(true, Ordering::Release);
+            self.next = now;
+        }
+        self.last = now;
+        if now < self.next {
+            return Ok(None);
+        }
+        self.next = now + PERIOD;
+        if self.waiting.is_some() {
+            self.missed += 1;
+        }
+        if self.missed >= 3 {
+            return Err(HostError::new(HostErrorKind::Io, "host heartbeat timed out"));
+        }
+        self.nonce = self.nonce.wrapping_add(1);
+        self.waiting = Some(self.nonce);
+        Ok(Some(ToHost::Ping { nonce: self.nonce }))
+    }
+    fn pong(&mut self, nonce: u64, shared: &Shared) {
+        if self.waiting == Some(nonce) {
+            self.waiting = None;
+            self.missed = 0;
+            if shared.suspended.swap(false, Ordering::AcqRel) {
+                shared.wake()
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct Input {
+    lines: VecDeque<Line>,
+    close: bool,
+    killed: bool,
+    returned: [u32; 2],
+}
+
+struct Upload {
+    id: RequestId,
+    bytes: Vec<u8>,
+    offset: usize,
+}
+
+struct Session {
+    shared: Arc<Shared>,
+    inputs: HashMap<ProcessId, Input>,
+    rotation: VecDeque<ProcessId>,
+    lines: Lines,
+    pending: VecDeque<ToHost>,
+    uploads: VecDeque<Upload>,
+    heartbeat: Heartbeat,
+    closing: bool,
+}
+
+fn lost() -> HostError {
+    HostError::new(HostErrorKind::Io, "host disconnected")
+}
+
+pub(super) fn run(shared: Arc<Shared>, transport: Transport, commands: Receiver<Action>, stop: Receiver<()>, verify: impl FnOnce(&mut TargetFacts) -> Result<(), HostError>) {
+    let mut session = Session { shared: shared.clone(), inputs: HashMap::new(), rotation: VecDeque::new(), lines: Lines::default(), pending: VecDeque::new(), uploads: VecDeque::new(), heartbeat: Heartbeat::new(Instant::now()), closing: false };
+    let handshake = crossbeam_channel::select! {
+        recv(transport.rx)->msg=>match msg{
+            Ok(FromHost::Welcome{mut facts})=>verify(&mut facts).map(|_|facts),
+            _=>Err(transport.errors.try_recv().unwrap_or_else(|_|lost())),
+        },
+        recv(stop)->_=>Err(HostError::cancelled()),
+        default(Duration::from_secs(15))=>Err(HostError::new(HostErrorKind::Io,"host handshake timed out")),
+    };
+    let event = match handshake {
+        Ok(facts) => {
+            shared.emit(HostEvent::Ready(facts));
+            match session.drive(&transport, commands, stop) {
+                Ok(cleanup) => HostEvent::Drained { cleanup },
+                Err(reason) => HostEvent::Lost { reason: transport.errors.try_recv().unwrap_or(reason) },
+            }
+        }
+        Err(reason) => HostEvent::Refused(reason),
+    };
+    let (requests, spawning) = {
+        let mut state = shared.lock();
+        state.closing = true;
+        state.inputs.clear();
+        (std::mem::take(&mut state.requests), std::mem::take(&mut state.spawning))
+    };
+    let unknown = || HostError::new(HostErrorKind::OutcomeUnknown, "connection closed before reply");
+    for id in requests {
+        shared.emit(HostEvent::Reply { id, result: Err(unknown()) })
+    }
+    for process in spawning {
+        shared.emit(HostEvent::SpawnFailed { process, error: unknown() })
+    }
+    shared.emit(event);
+    shared.generation.store(0, Ordering::Release);
+}
+
+impl Session {
+    fn drive(&mut self, transport: &Transport, mut commands: Receiver<Action>, mut stop: Receiver<()>) -> Result<Cleanup, HostError> {
+        let mut deadline = None;
+        loop {
+            if self.shared.generation.load(Ordering::Acquire) == 0 {
+                return Err(lost());
+            }
+            let active = !self.inputs.is_empty() && !self.closing;
+            if active {
+                if let Some(ping) = self.heartbeat.tick(Instant::now(), &self.shared)? {
+                    self.pending.push_front(ping);
+                }
+            }
+            if self.pending.is_empty() && !self.closing {
+                if let Some(msg) = self.next() {
+                    self.pending.push_back(msg)
+                }
+            }
+            let mut select = Select::new();
+            let cancel = select.recv(&stop);
+            let receive = (self.pending.len() < 128).then(|| select.recv(&transport.rx));
+            let command = (!self.closing && self.pending.len() < 64).then(|| select.recv(&commands));
+            let suspended = self.shared.suspended.load(Ordering::Acquire);
+            let position = self.pending.iter().position(|msg| !suspended || matches!(msg, ToHost::Ping { .. } | ToHost::Goodbye { .. } | ToHost::Cancel { .. } | ToHost::Kill { .. }));
+            let sending = position.map(|_| select.send(&transport.tx));
+            let until = if active { Some(self.heartbeat.next) } else { deadline };
+            let op = if let Some(time) = until {
+                match select.select_deadline(time) {
+                    Ok(op) => op,
+                    Err(_) if active => continue,
+                    Err(_) => return Err(lost()),
+                }
+            } else {
+                select.select()
+            };
+            let index = op.index();
+            if index == cancel {
+                if op.recv(&stop).is_ok() {
+                    return Err(lost());
+                }
+                stop = never();
+            } else if Some(index) == receive {
+                let msg = op.recv(&transport.rx).map_err(|_| lost())?;
+                if let FromHost::Drained { cleanup } = msg {
+                    return Ok(cleanup);
+                }
+                self.message(msg)?;
+            } else if Some(index) == command {
+                match op.recv(&commands) {
+                    Ok(action) => self.action(action),
+                    Err(_) => commands = never(),
+                }
+            } else if Some(index) == sending {
+                let frame = position.and_then(|i| self.pending.remove(i)).ok_or_else(lost)?;
+                if let ToHost::Goodbye { grace_ms } = frame {
+                    self.pending.clear();
+                    deadline = Some(Instant::now() + Duration::from_millis(grace_ms as u64) + Duration::from_secs(4))
+                }
+                op.send(&transport.tx, frame).map_err(|_| lost())?;
+            }
+        }
+    }
+
+    fn action(&mut self, action: Action) {
+        match action {
+            Action::Frame(ToHost::CloseStdin { process }) => {
+                if let Some(slot) = self.shared.lock().inputs.get_mut(&process) {
+                    slot.closed = true;
+                }
+                if let Some(input) = self.inputs.get_mut(&process) {
+                    input.close = true;
+                } else {
+                    self.pending.push_back(ToHost::CloseStdin { process });
+                }
+            }
+            Action::Frame(frame) => {
+                if let ToHost::Kill { process, .. } = frame {
+                    if let Some(input) = self.inputs.get_mut(&process) {
+                        input.killed = true;
+                    }
+                }
+                if let ToHost::Cancel { id } = frame {
+                    self.remove_upload(id)
+                }
+                if matches!(frame, ToHost::Goodbye { .. }) {
+                    self.closing = true;
+                }
+                self.pending.push_back(frame);
+            }
+            Action::Line { process, line } => {
+                if let Some(input) = self.inputs.get_mut(&process) {
+                    if line.urgent && input.lines.front().is_some_and(|p| p.sent == 0) {
+                        input.lines.push_front(line)
+                    } else {
+                        input.lines.push_back(line)
+                    }
+                }
+            }
+            Action::Upload { id, path, bytes, create_new } => {
+                self.pending.push_back(ToHost::Request { id, request: Request::Write { path, size: bytes.len() as u64, create_new } });
+                if !bytes.is_empty() {
+                    self.uploads.push_back(Upload { id, bytes, offset: 0 });
+                }
+            }
+            Action::Resume => {}
+        }
+    }
+
+    fn remove_upload(&mut self, id: RequestId) {
+        if let Some(index) = self.uploads.iter().position(|u| u.id == id) {
+            if let Some(u) = self.uploads.remove(index) {
+                self.shared.lock().upload_bytes -= u.bytes.len();
+            }
+        }
+    }
+
+    fn next(&mut self) -> Option<ToHost> {
+        if self.shared.suspended.load(Ordering::Acquire) {
+            return None;
+        }
+        let paused = self.shared.paused.load(Ordering::Acquire);
+        for _ in 0..self.rotation.len() {
+            let process = self.rotation.pop_front()?;
+            self.rotation.push_back(process);
+            let input = self.inputs.get_mut(&process)?;
+            if !paused {
+                for (i, pipe) in [Pipe::Stdout, Pipe::Stderr].into_iter().enumerate() {
+                    let bytes = std::mem::take(&mut input.returned[i]);
+                    if bytes != 0 {
+                        return Some(ToHost::Credit { process, pipe, bytes });
+                    }
+                }
+            }
+            if input.killed {
+                continue;
+            }
+            if let Some(line) = input.lines.front_mut() {
+                let size = (line.bytes.len() - line.sent).min(MAX_CHUNK).min(STDIN_WINDOW as usize - (line.sent - line.written));
+                if size > 0 {
+                    let bytes = Payload(line.bytes[line.sent..line.sent + size].to_vec());
+                    line.sent += size;
+                    return Some(ToHost::Stdin { process, bytes });
+                }
+            } else if std::mem::take(&mut input.close) {
+                return Some(ToHost::CloseStdin { process });
+            }
+        }
+        let upload = self.uploads.front_mut()?;
+        let offset = upload.offset;
+        let end = (offset + MAX_CHUNK).min(upload.bytes.len());
+        let id = upload.id;
+        let bytes = Payload(upload.bytes[offset..end].to_vec());
+        upload.offset = end;
+        if end == upload.bytes.len() {
+            self.remove_upload(id)
+        }
+        Some(ToHost::Upload { id, offset: offset as u64, bytes })
+    }
+
+    fn message(&mut self, msg: FromHost) -> Result<(), HostError> {
+        let shared = &self.shared;
+        match msg {
+            FromHost::Welcome { .. } | FromHost::Drained { .. } => return Err(lost()),
+            FromHost::Spawned { process, os_pid, executable, cwd } => {
+                {
+                    let mut state = shared.lock();
+                    if !state.spawning.remove(&process) {
+                        return Err(lost());
+                    }
+                    state.inputs.insert(process, Slots::default());
+                }
+                if self.inputs.is_empty() {
+                    let now = Instant::now();
+                    self.heartbeat.last = now;
+                    self.heartbeat.next = now + PERIOD;
+                }
+                self.inputs.insert(process, Input::default());
+                self.rotation.push_back(process);
+                self.lines.open(process);
+                shared.emit(HostEvent::Spawned { process, os_pid, executable, cwd });
+            }
+            FromHost::SpawnFailed { process, error } => {
+                shared.lock().spawning.remove(&process);
+                shared.emit(HostEvent::SpawnFailed { process, error });
+            }
+            FromHost::Output { process, pipe, bytes } => {
+                if bytes.0.len() > MAX_CHUNK {
+                    return Err(lost());
+                }
+                let input = self.inputs.get_mut(&process).ok_or_else(lost)?;
+                let credit = &mut input.returned[usize::from(pipe == Pipe::Stderr)];
+                *credit = credit.saturating_add(bytes.0.len() as u32);
+                self.lines.output(process, pipe, &bytes.0, |event| {
+                    if let HostEvent::LineTooLong { process } = event {
+                        if let Some(slot) = shared.lock().inputs.get_mut(&process) {
+                            slot.closed = true;
+                        }
+                        if let Some(input) = self.inputs.get_mut(&process) {
+                            input.killed = true;
+                        }
+                        self.pending.push_front(ToHost::Kill { process, grace_ms: 0 });
+                    }
+                    shared.emit(event)
+                });
+            }
+            FromHost::StdinCredit { process, bytes } => {
+                let Some(input) = self.inputs.get_mut(&process) else { return Ok(()) };
+                if let Some(line) = input.lines.front_mut() {
+                    if bytes as usize > line.sent - line.written {
+                        return Err(lost());
+                    }
+                    line.written += bytes as usize;
+                    if line.written == line.bytes.len() {
+                        if let Some(line) = input.lines.pop_front() {
+                            if let Some(slot) = shared.lock().inputs.get_mut(&process) {
+                                slot.busy[line.urgent as usize] = false;
+                            }
+                            if let Some(tag) = line.tag {
+                                shared.emit(HostEvent::Written { process, tag })
+                            } else {
+                                shared.wake()
+                            }
+                        }
+                    }
+                }
+            }
+            FromHost::StdinClosed { process, .. } => {
+                if let Some(slot) = shared.lock().inputs.get_mut(&process) {
+                    slot.closed = true;
+                }
+                if let Some(input) = self.inputs.get_mut(&process) {
+                    input.lines.clear();
+                }
+                shared.wake();
+            }
+            FromHost::Exited { process, code, signal, truncated, cleanup } => {
+                shared.lock().inputs.remove(&process);
+                self.inputs.remove(&process);
+                self.rotation.retain(|p| *p != process);
+                if self.inputs.is_empty() {
+                    self.heartbeat.waiting = None;
+                    self.heartbeat.missed = 0;
+                    shared.suspended.store(false, Ordering::Release);
+                }
+                let stderr_tail = self.lines.finish(process, truncated, |event| shared.emit(event));
+                shared.emit(HostEvent::Exited { process, code, signal, stderr_tail, truncated, cleanup });
+            }
+            FromHost::Pong { nonce } => self.heartbeat.pong(nonce, shared),
+            FromHost::Reply { id, result } => {
+                self.remove_upload(id);
+                if self.shared.lock().requests.remove(&id) {
+                    self.shared.emit(HostEvent::Reply { id, result });
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;
