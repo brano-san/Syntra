@@ -22,6 +22,7 @@ use std::time::Duration;
 
 const SAVE_TOKEN: u64 = u64::MAX;
 const RETRY: Duration = Duration::from_millis(4);
+const SHOW_WITHIN: Duration = Duration::from_millis(500);
 
 pub struct Shell {
     app: App,
@@ -32,6 +33,7 @@ pub struct Shell {
     loaded: bool,
     initial_reads: usize,
     ready_to_show: bool,
+    began: Instant,
     initialized: bool,
     russian_system: bool,
     russian: bool,
@@ -56,6 +58,7 @@ impl Shell {
             loaded: false,
             initial_reads: 0,
             ready_to_show: !cfg!(windows),
+            began: Instant::now(),
             initialized: false,
             russian_system,
             russian: russian_system,
@@ -83,6 +86,7 @@ impl Shell {
             let Ok(mut update) = updates.try_recv() else { break };
             if let Update::Loaded(snapshot) = &update {
                 self.loaded = true;
+                self.app.hold(None);
                 self.russian = language(snapshot.settings.language, self.russian_system);
             }
             if matches!(update, Update::Index { .. } | Update::Blocks { .. } | Update::Failure { .. }) {
@@ -123,7 +127,7 @@ impl Shell {
             }
             Some(Boot::Failed(message)) => {
                 let message = melro_core::phrase::pick(&message, self.russian).into_owned();
-                self.app.update(Update::Failure { session: None, message });
+                self.app.hold(Some(message));
                 self.boot = None;
                 cx.request_frame();
             }
@@ -251,9 +255,11 @@ impl Application for Shell {
         self.updates = Some(updates_rx);
         self.asks = Some(asks_rx);
         self.follow_clock();
+        self.began = Instant::now();
+        self.app.hold(Some(String::new()));
         match begin(Outlets { updates, finished, asks, boot, waker, russian_system: self.russian_system }) {
             Ok(()) => self.boot = Some(boot_rx),
-            Err(error) => self.app.update(Update::Failure { session: None, message: melro_core::phrase::pick(&Error::from(error).to_string(), self.russian).into_owned() }),
+            Err(error) => self.app.hold(Some(melro_core::phrase::pick(&Error::from(error).to_string(), self.russian).into_owned())),
         }
     }
 
@@ -283,10 +289,19 @@ impl Application for Shell {
     }
 
     fn frame<B: TextBackend>(&mut self, gfx: &mut Gfx<B>, info: FrameInfo) -> FrameOutcome {
-        if !self.ready_to_show && !self.loaded && (self.boot.is_some() || self.runtime.is_some()) {
-            return FrameOutcome::default();
+        let waiting = SHOW_WITHIN.checked_sub(self.began.elapsed()).filter(|left| !left.is_zero());
+        if !self.loaded && (self.boot.is_some() || self.runtime.is_some()) {
+            if waiting.is_some() && !self.ready_to_show {
+                return FrameOutcome { next: waiting, ..Default::default() };
+            }
+            if waiting.is_none() {
+                self.app.hold(Some(melro_core::phrase::pick(melro_core::phrase!("Opening your chats…", "Открываю ваши чаты…"), self.russian).into_owned()));
+            }
         }
         let mut outcome = self.app.frame(gfx, info);
+        if let Some(left) = waiting.filter(|_| !self.loaded || !self.ready_to_show) {
+            outcome.next = Some(outcome.next.map_or(left, |next| next.min(left)));
+        }
         self.initialized |= self.loaded;
         if self.drain_updates() {
             outcome.next = Some(Duration::ZERO);
@@ -295,7 +310,7 @@ impl Application for Shell {
         if !self.waiting.is_empty() && self.runtime.is_some() {
             outcome.next = Some(outcome.next.map_or(RETRY, |next| next.min(RETRY)));
         }
-        if self.runtime.is_none() || (self.initial_reads == 0 && outcome.next != Some(Duration::ZERO)) {
+        if self.runtime.is_none() || waiting.is_none() || (self.initial_reads == 0 && outcome.next != Some(Duration::ZERO)) {
             self.ready_to_show = true;
         }
         outcome

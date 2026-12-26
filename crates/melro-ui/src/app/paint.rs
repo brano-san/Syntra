@@ -118,6 +118,15 @@ impl App {
             let r = Rect::new(w - (i + 1) as f32 * 46. * k, 0., 46. * k, bar);
             surface.button(&mut ui, r, Action::Window(hit), l.t(hint), label)
         }
+        if let Some(message) = &self.held {
+            let message = l.pick(message);
+            let area = Rect::new(0., bar, w, (h - bar).max(0.));
+            if !message.is_empty() {
+                center(&mut ui, area.inset(24. * k, 0.), &message, Style::Control, p.secondary);
+                self.surface.tree.nodes.push(Node::new(3, Some(1), Role::Alert, message.as_ref(), area));
+            }
+            return FrameOutcome { next: ui.next_frame, ime: None };
+        }
         for i in 0..self.solved.panes.len() {
             let (id, area) = self.solved.panes[i];
             let r = rect(area);

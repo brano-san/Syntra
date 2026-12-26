@@ -97,24 +97,16 @@ pub fn data_folder() -> Option<PathBuf> {
 
 fn open_store(path: &Path) -> Result<(Store, Option<String>)> {
     let deadline = Instant::now() + HANDOVER;
-    match attempt(path, deadline) {
-        Err(melro_store::Error::Damaged(moved)) => {
-            let notice = format!("{} {}", phrase!("The history was damaged and moved to", "История была повреждена и перемещена в"), moved.display());
-            Ok((Store::open(path)?, Some(notice)))
-        }
-        #[cfg(windows)]
-        Err(melro_store::Error::Locked) => Err(Error::Activated),
-        other => Ok((other?, None)),
-    }
-}
-
-fn attempt(path: &Path, deadline: Instant) -> melro_store::Result<Store> {
     loop {
         match Store::open(path) {
+            Err(melro_store::Error::Damaged(moved)) => {
+                let notice = format!("{} {}", phrase!("The history was damaged and moved to", "История была повреждена и перемещена в"), moved.display());
+                return Ok((Store::open(path)?, Some(notice)));
+            }
             #[cfg(windows)]
-            Err(melro_store::Error::Locked) if instance::activate(path) => return Err(melro_store::Error::Locked),
+            Err(melro_store::Error::Locked) if instance::activate(path) => return Err(Error::Activated),
             Err(melro_store::Error::Locked) if Instant::now() < deadline => thread::sleep(HANDOVER_STEP),
-            other => return other,
+            other => return Ok((other?, None)),
         }
     }
 }

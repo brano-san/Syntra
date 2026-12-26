@@ -387,6 +387,7 @@ pub struct App {
     requests: HashMap<u64, Request>,
     folders: VecDeque<(Option<ProjectId>, Option<SessionId>)>,
     toast: Option<(String, Instant)>,
+    held: Option<String>,
     effects: Vec<Effect>,
     queue: VecDeque<Update>,
     queued_bytes: usize,
@@ -449,6 +450,7 @@ impl App {
             requests: HashMap::new(),
             folders: VecDeque::new(),
             toast: None,
+            held: None,
             effects: vec![],
             queue: VecDeque::new(),
             queued_bytes: 0,
@@ -477,6 +479,9 @@ impl App {
     }
     fn error(&mut self, message: impl Into<String>) {
         self.toast = Some((message.into(), Instant::now() + Duration::from_secs(6)))
+    }
+    pub fn hold(&mut self, message: Option<String>) {
+        self.held = message
     }
     pub fn take_effects(&mut self) -> Vec<Effect> {
         std::mem::take(&mut self.effects)

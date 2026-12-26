@@ -39,7 +39,7 @@ unsafe extern "system" fn visit(hwnd: HWND, data: LPARAM) -> BOOL {
     // SAFETY: EnumWindows runs synchronously on the caller's desktop and data points to the caller's live Search.
     unsafe {
         let search = &mut *(data.0 as *mut Search);
-        if GetPropW(hwnd, PCWSTR(search.name.as_ptr())).0 != hwnd.0 {
+        if GetPropW(hwnd, PCWSTR(search.name.as_ptr())).0 != hwnd.0 || !IsWindowVisible(hwnd).as_bool() {
             return true.into();
         }
         let mut pid = 0;
