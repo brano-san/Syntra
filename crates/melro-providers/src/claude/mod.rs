@@ -1,4 +1,5 @@
 use crate::{Adapter, LaunchPlan, Outbox, Sharing};
+use melro_core::phrase;
 use melro_core::command::*;
 use melro_core::event::*;
 use melro_core::ids::{ApprovalId, ConnectionId, NativeId, SessionId};
@@ -17,7 +18,7 @@ mod tests;
 
 const LIMIT: usize = 4096;
 const FIELD_BYTES: usize = 256 << 10;
-const TRUNCATED: &str = "\n[truncated / обрезано]";
+const TRUNCATED: &str = concat!("\n[", phrase!("truncated", "обрезано"), "]");
 
 fn capped(s: &str, limit: usize) -> String {
     if s.len() <= limit {
@@ -183,7 +184,7 @@ impl ClaudeAdapter {
     }
 
     fn overflow(&mut self, out: &mut Outbox) {
-        self.disconnect(out, "", DisconnectReason::ProtocolError, "Claude protocol state limit exceeded / Превышен лимит состояния протокола Claude".into());
+        self.disconnect(out, "", DisconnectReason::ProtocolError, phrase!("Claude protocol state limit exceeded", "Превышен лимит состояния протокола Claude").into());
     }
 
     fn disconnect(&mut self, out: &mut Outbox, error: &str, mut reason: DisconnectReason, detail: String) {
@@ -217,13 +218,13 @@ fn signed_out(error: &str) -> bool {
 fn failure(error: &str) -> &'static str {
     let s = error.to_ascii_lowercase();
     if signed_out(&s) {
-        "Sign in to Claude Code / Войдите в Claude Code"
+        phrase!("Sign in to Claude Code", "Войдите в Claude Code")
     } else if s.contains("limit") || s.contains("429") {
-        "Claude limit reached / Лимит Claude исчерпан"
+        phrase!("Claude limit reached", "Лимит Claude исчерпан")
     } else if s.contains("model") || s.contains("not_found") {
-        "Model unavailable / Модель недоступна"
+        phrase!("Model unavailable", "Модель недоступна")
     } else {
-        "Claude Code request failed / Ошибка запроса Claude Code"
+        phrase!("Claude Code request failed", "Ошибка запроса Claude Code")
     }
 }
 
@@ -308,11 +309,11 @@ impl Adapter for ClaudeAdapter {
                 if self.busy() {
                     self.reject(out, Some(message), RejectReason::Busy, None)
                 } else if settings.effort != self.applied.effort {
-                    self.reject(out, Some(message), RejectReason::Unsupported, Some("Changing effort requires restart with --resume / Для смены усилия перезапустите с --resume"))
+                    self.reject(out, Some(message), RejectReason::Unsupported, Some(phrase!("Changing effort requires restart with --resume", "Для смены усилия перезапустите с --resume")))
                 } else if settings.permissions == PermissionMode::ReadOnly {
-                    self.reject(out, Some(message), RejectReason::Unsupported, Some("Read-only mode unavailable / Режим только для чтения недоступен"))
+                    self.reject(out, Some(message), RejectReason::Unsupported, Some(phrase!("Read-only mode unavailable", "Режим только для чтения недоступен")))
                 } else if attachments.iter().any(|a| a.source.target != self.spec.cwd.target || a.source.path.contains(['\n', '\r', '"'])) {
-                    self.reject(out, Some(message), RejectReason::Unsupported, Some("Invalid attachment path / Недопустимый путь вложения"))
+                    self.reject(out, Some(message), RejectReason::Unsupported, Some(phrase!("Invalid attachment path", "Недопустимый путь вложения")))
                 } else {
                     let text = if attachments.is_empty() {
                         text
@@ -369,7 +370,7 @@ impl Adapter for ClaudeAdapter {
             Ok(frame) => self.receive(now, frame, out),
             Err(_) if !self.malformed => {
                 self.malformed = true;
-                self.emit(out, AgentEvent::Notice { severity: Severity::Warning, text: "Invalid Claude Code response / Некорректный ответ Claude Code".into(), detail: None })
+                self.emit(out, AgentEvent::Notice { severity: Severity::Warning, text: phrase!("Invalid Claude Code response", "Некорректный ответ Claude Code").into(), detail: None })
             }
             Err(_) => {}
         }

@@ -1,4 +1,5 @@
 use super::*;
+use melro_core::phrase;
 
 struct Prompt {
     exits_plan: bool,
@@ -44,20 +45,20 @@ fn questions(input: &Value) -> Vec<Question> {
 fn extra(request: &Value, input: &Value) -> Vec<String> {
     let mut list = Vec::new();
     if input["dangerouslyDisableSandbox"] == true {
-        list.push("Run outside sandbox / Запуск вне песочницы".into())
+        list.push(phrase!("Run outside sandbox", "Запуск вне песочницы").into())
     }
     if let Some(path) = request["blocked_path"].as_str() {
-        list.push(format!("Access path / Доступ к пути {path}"))
+        list.push(format!("{} {path}", phrase!("Access path", "Доступ к пути")))
     }
     for obj in [request, input] {
         for permissions in [&obj["additional_permissions"], &obj["additionalPermissions"], &obj["permissions"]] {
             if let Some(entries) = permissions.as_object() {
                 for (key, value) in entries {
                     let label = match key.as_str() {
-                        "network" => "Network access / Доступ к сети",
-                        "fileSystem" | "file_system" => "File access / Доступ к файлам",
-                        "read" => "Read / Чтение",
-                        "write" => "Write / Запись",
+                        "network" => phrase!("Network access", "Доступ к сети"),
+                        "fileSystem" | "file_system" => phrase!("File access", "Доступ к файлам"),
+                        "read" => phrase!("Read", "Чтение"),
+                        "write" => phrase!("Write", "Запись"),
                         _ => key,
                     };
                     list.push(format!("{label} {}", capped(&value.to_string(), 2048)));
@@ -118,7 +119,7 @@ fn suggestion(v: &Value, name: &str) -> Option<(ApprovalChoice, String)> {
         }
         "addDirectories" if !items(&v["directories"]).is_empty() => {
             let dirs = items(&v["directories"]).iter().map(Value::as_str).collect::<Option<Vec<_>>>()?.join(", ");
-            let rule = format!("Directories / Каталоги {dirs}");
+            let rule = format!("{} {dirs}", phrase!("Directories", "Каталоги"));
             Some((ApprovalChoice::AllowRule { rule: rule.clone() }, format!("{rule} ({destination})")))
         }
         _ => None,

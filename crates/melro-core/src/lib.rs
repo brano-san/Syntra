@@ -3,6 +3,7 @@ pub mod document;
 pub mod event;
 pub mod ids;
 pub mod layout;
+pub mod phrase;
 pub mod quota;
 pub mod records;
 pub mod session;
