@@ -83,10 +83,19 @@ fn check_edit(cwd: &str, edit: AgentEdit, action: EditAction, stop: &AtomicBool)
     let bytes = git.complete(&["cat-file", "blob", &id]).ok()?;
     let Some((after, lines)) = patch::replay(std::str::from_utf8(&bytes).ok()?, &edit) else { return Some(EditResult::Conflict) };
     let write = matches!(action, EditAction::Decide(EditDecision::Reject, _));
-    let mut guard = guard::Guard::acquire(root.join(&path), write)?;
-    let Some((identity, modified_ns)) = guard.verify(after.as_bytes()) else { return Some(EditResult::Conflict) };
+    let target = root.join(&path);
+    let mut snapshot = guard::Guard::acquire(target.clone(), false)?;
+    let Some((identity, modified_ns)) = snapshot.verify(after.as_bytes()) else { return Some(EditResult::Conflict) };
+    drop(snapshot);
     let version = EditVersion { path, head: edit.head, blob: id, identity, modified_ns };
-    if blob(&git, &version.head, &version.path).as_ref() != Some(&version.blob) || guard.verify(after.as_bytes()) != Some((identity, modified_ns)) || stop.load(Ordering::Acquire) {
+    if blob(&git, &version.head, &version.path).as_ref() != Some(&version.blob) || stop.load(Ordering::Acquire) {
+        return Some(EditResult::Conflict);
+    }
+    // A background Git scan can break a Linux write lease just by reading.
+    // Finish the Git subprocesses first, then reopen and revalidate under the
+    // exclusive guard immediately before the decision.
+    let mut guard = guard::Guard::acquire(target, write)?;
+    if guard.verify(after.as_bytes()) != Some((identity, modified_ns)) || stop.load(Ordering::Acquire) {
         return Some(EditResult::Conflict);
     }
     Some(match action {
