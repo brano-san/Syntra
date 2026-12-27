@@ -608,6 +608,18 @@ fn migrations_backup_newer_and_damage() {
     assert!(!tmp.path().exists());
     drop(tmp.open());
 }
+
+#[test]
+fn failed_open_releases_profile_before_the_caller_can_retry() {
+    let tmp = Temp::new();
+    for _ in 0..16 {
+        fs::write(tmp.path(), b"broken sqlite").unwrap();
+        assert!(matches!(Store::open(tmp.path()), Err(Error::Damaged(_))));
+        let lock = fs::File::options().read(true).write(true).open(tmp.0.join("db.lock")).unwrap();
+        lock.try_lock().unwrap();
+    }
+}
+
 #[test]
 fn bounded_pages_and_idempotent_put() {
     let tmp = Temp::new();

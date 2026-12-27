@@ -128,7 +128,13 @@ impl Store {
                 }
             }
         })?;
-        let highest_id = opened.wait()?;
+        let highest_id = match opened.wait() {
+            Ok(id) => id,
+            Err(error) => {
+                let _ = write.join();
+                return Err(error);
+            }
+        };
         syntra_core::ids::allocate_above(highest_id);
         let (screen, front) = bounded(64);
         let (background, back) = bounded(32);
@@ -146,8 +152,21 @@ impl Store {
                     let _ = ready.send(Err(e));
                 }
             }
-        })?;
-        opened.wait()?;
+        });
+        let read = match read {
+            Ok(thread) => thread,
+            Err(error) => {
+                drop(writer);
+                let _ = write.join();
+                return Err(error.into());
+            }
+        };
+        if let Err(error) = opened.wait() {
+            drop(writer);
+            let _ = read.join();
+            let _ = write.join();
+            return Err(error);
+        }
         let reader = Reads { screen, background, view: None, active: Arc::default() };
         Ok(Self { highest_id, writer: Some(writer), reader, stop, bytes, threads: vec![write, read] })
     }
