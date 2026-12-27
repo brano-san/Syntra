@@ -1,6 +1,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 use super::*;
 use serde_json::{json, Value};
+use std::path::PathBuf;
+use base64::{engine::general_purpose::STANDARD, Engine};
+use ring::signature::{Ed25519KeyPair, KeyPair};
 
 fn response() -> Value {
     let name = format!("syntra-0.10.0-x86_64-{PLATFORM}");
@@ -20,7 +23,7 @@ fn offer() -> Offer {
 
 #[test]
 fn only_a_newer_stable_release_is_offered() {
-    assert_eq!(offer().release, Release { version: "0.10.0".into(), notes: "Details\n- New release.".into() });
+    assert_eq!(offer().release, Release { version: "0.10.0".into(), notes: String::new() });
     for current in ["0.10.0", "0.11.0", "1.0.0"] {
         assert!(select(current, response().to_string().as_bytes()).unwrap().is_none());
     }
@@ -67,9 +70,9 @@ fn commit_and_redirect_must_belong_to_this_release() {
     tag["object"]["type"] = json!("tree");
     assert!(source_commit("v1.0.0", tag.to_string().as_bytes()).is_err());
     let base = format!("https://release-assets.githubusercontent.com/github-production-release-asset/{REPOSITORY_ID}/file");
-    assert!(redirect_config(base.as_bytes()).is_ok());
+    assert!(network::redirect(&base).is_ok());
     for url in [base.replace("https:", "http:"), base.replace(".com/", ".com.example/"), base.replace(&REPOSITORY_ID.to_string(), "42"), format!("{base}\"\nurl = file:///private")] {
-        assert!(redirect_config(url.as_bytes()).is_err());
+        assert!(network::redirect(&url).is_err());
     }
 }
 
@@ -110,42 +113,109 @@ fn cancellation_and_existing_destinations_never_delete_user_files() {
     fs::remove_file(dest).unwrap();
 }
 
-#[test]
-#[ignore = "fetches the signed public Syntra release over HTTPS and requires a current system gh"]
-fn verify_published_package() {
-    let cancel = AtomicBool::new(false);
-    let offer = check("0.0.0", &cancel).expect("GitHub metadata").expect("published release");
-    assert!(check(&offer.release.version, &cancel).unwrap().is_none());
-    let dest = target("published");
-    let mut phases = Vec::new();
-    let digest = download(&offer, &dest, &cancel, &mut |p| phases.push(p)).expect("download and verify the tag, signed digest, archive, architecture and version");
-    let bytes = fs::read(&dest).unwrap();
-    fs::remove_file(&dest).unwrap();
-    assert_eq!(digest, <[u8; 32]>::from(Sha256::digest(&bytes)));
-    assert!(matches!(phases.last(), Some(Phase::Verifying)));
-    assert!(phases.contains(&Phase::Downloading { received: offer.size, total: offer.size }));
-    assert!(!dest.with_extension("verify").exists());
-    assert_eq!(stage_binary(&bytes, &dest, "0.0.0", &cancel), Err(Failure::Invalid));
-    assert!(!dest.exists());
-    let scratch = Scratch::new(&dest).unwrap();
-    let archive = fetch(&offer, &cancel, &mut |_| {}).unwrap();
-    check_archive(&offer, &archive).unwrap();
-    write_new(&scratch.0.join("archive"), &archive, false).unwrap();
-    let proofs: Proofs = decode(&metadata(&format!("attestations/sha256:{}", offer.digest), &cancel).unwrap()).unwrap();
-    let mut bundle = proofs.attestations.into_iter().find(|p| p.repository_id == REPOSITORY_ID).unwrap().bundle;
-    let signature = &mut bundle["dsseEnvelope"]["signatures"][0]["sig"];
-    let valid = signature.as_str().unwrap();
-    let first = if valid.starts_with('A') { "B" } else { "A" };
-    *signature = json!(format!("{first}{}", &valid[1..]));
-    assert_eq!(attest(&offer, &scratch.0, &serde_json::to_vec(&bundle).unwrap(), &cancel), Err(Failure::Signature));
+fn payload() -> Value {
+    let offer = offer();
+    let archives = ["windows.zip", "linux.tar.gz"].map(|platform| {
+        json!({
+            "name":format!("syntra-0.10.0-x86_64-{platform}"),"size":offer.size,"sha256":offer.digest
+        })
+    });
+    json!({"schema":"syntra-update-v1","repository":REPO,"version":"0.10.0","commit":offer.commit,"notes":"Signed notes.\r\n","archives":archives})
+}
+
+fn signed(key: &Ed25519KeyPair, value: &Value) -> Vec<u8> {
+    let data = serde_json::to_vec(value).unwrap();
+    let signature = key.sign(&data);
+    serde_json::to_vec(&json!({"payload":STANDARD.encode(&data),"signature":STANDARD.encode(signature.as_ref())})).unwrap()
 }
 
 #[test]
-fn cancel_during_output_and_reject_oversized_responses() {
-    let binary = std::env::current_exe().unwrap();
-    let mut list = clean(&binary).unwrap();
-    list.arg("--list");
+fn signed_manifest_binds_repository_commit_notes_version_and_both_packages() {
+    let key = Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
+    let public = STANDARD.encode(key.public_key().as_ref());
+    let bytes = signed(&key, &payload());
+    let verified = manifest::authenticate(offer(), &bytes, &public).unwrap();
+    assert_eq!(verified.release.notes, "Signed notes.");
+    assert_eq!(STANDARD.decode(manifest::KEY.trim()).unwrap().len(), 32);
+    assert_eq!(manifest::authenticate(offer(), &bytes, manifest::KEY).unwrap_err(), Failure::Signature);
+    let mut envelope: Value = serde_json::from_slice(&bytes).unwrap();
+    for field in ["signature", "payload"] {
+        let old = envelope[field].clone();
+        let mut bad = STANDARD.decode(old.as_str().unwrap()).unwrap();
+        bad[0] ^= 1;
+        envelope[field] = json!(STANDARD.encode(bad));
+        assert_eq!(manifest::authenticate(offer(), &serde_json::to_vec(&envelope).unwrap(), &public).unwrap_err(), Failure::Signature);
+        envelope[field] = old;
+    }
+    for (field, value) in [("schema", "other"), ("repository", "other/syntra"), ("version", "0.1.0"), ("commit", &"b".repeat(64))] {
+        let mut wrong = payload();
+        wrong[field] = json!(value);
+        assert!(manifest::authenticate(offer(), &signed(&key, &wrong), &public).is_err());
+    }
+    for (field, value) in [("name", json!("syntra.exe")), ("size", json!(4)), ("sha256", json!("0".repeat(64)))] {
+        let mut wrong = payload();
+        wrong["archives"][if cfg!(windows) { 0 } else { 1 }][field] = value;
+        assert!(manifest::authenticate(offer(), &signed(&key, &wrong), &public).is_err());
+    }
+    assert!(manifest::authenticate(offer(), &bytes[..bytes.len() - 3], &public).is_err());
+}
+
+#[test]
+fn cancellation_and_size_limits_apply_to_streaming_and_decompression() {
+    let bytes = vec![42; 65536];
     let cancel = AtomicBool::new(false);
-    assert_eq!(run(&mut list, &[], 4, &cancel, Failure::Io, |_| {}), Err(Failure::Invalid));
-    assert_eq!(run(&mut list, &[], MAX_METADATA, &cancel, Failure::Io, |_| cancel.store(true, Ordering::Release)), Err(Failure::Network));
+    assert_eq!(bounded(bytes.as_slice(), 100, &cancel, Failure::Network, &mut |_| {}), Err(Failure::Invalid));
+    assert_eq!(bounded(bytes.as_slice(), MAX_ARCHIVE, &cancel, Failure::Network, &mut |_| cancel.store(true, Ordering::Release)), Err(Failure::Network));
+    cancel.store(false, Ordering::Release);
+    assert!(extract(&offer(), &bytes, &cancel).is_err());
+    assert!(read_binary(bytes.as_slice(), &cancel).is_err());
+}
+
+fn exercise(offer: &Offer, archive: &[u8]) {
+    let cancel = AtomicBool::new(false);
+    check_archive(offer, archive).unwrap();
+    let bytes = extract(offer, archive, &cancel).unwrap();
+    let dest = target("published");
+    let digest = stage_binary(&bytes, &dest, &offer.release.version, &cancel).unwrap();
+    assert_eq!(digest, <[u8; 32]>::from(Sha256::digest(fs::read(&dest).unwrap())));
+    fs::remove_file(&dest).unwrap();
+    assert_eq!(stage_binary(&bytes, &dest, "0.0.0", &cancel), Err(Failure::Invalid));
+    assert!(!dest.exists());
+}
+
+#[test]
+#[ignore = "uses the public GitHub release over HTTPS"]
+fn verify_published_package() {
+    let cancel = AtomicBool::new(false);
+    let latest = metadata("releases/latest", &cancel).unwrap();
+    let mut offer = select("0.0.0", &latest).unwrap().unwrap();
+    assert!(check(&offer.release.version, &cancel).unwrap().is_none());
+    if offer.release.version == "0.1.0" {
+        let expected = if cfg!(windows) { "6969866563d821ba2c928ebe319c0dcdab90fc4f4e4f1c85df0ad7f7523d4c6f" } else { "b14c23b2f5c9f6d205a74855f633ddc92ad68fec55ba6f34a9b1457045884c7b" };
+        assert_eq!(offer.digest, expected);
+    } else {
+        offer = check("0.1.0", &cancel).unwrap().unwrap();
+    }
+    let mut progress = 0;
+    let archive = network::asset(&offer.release.version, &offer.archive, offer.size, &cancel, &mut |size| progress = size).unwrap();
+    assert_eq!(progress, offer.size);
+    exercise(&offer, &archive);
+}
+
+#[test]
+#[ignore = "requires a private release fixture generated with the workflow signer"]
+fn verify_workflow_fixture() {
+    let root = PathBuf::from(std::env::var_os("SYNTRA_TEST_SIGNED_DIR").unwrap());
+    let data = fs::read(root.join("release.json")).unwrap();
+    let mut offer = select("0.0.0", &data).unwrap().unwrap();
+    offer.commit = fs::read_to_string(root.join("commit")).unwrap().trim().into();
+    let envelope = fs::read(root.join("packages/latest.json")).unwrap();
+    let public = fs::read_to_string(root.join("assets/update.pub")).unwrap();
+    let verified = manifest::authenticate(offer.clone(), &envelope, &public).unwrap();
+    assert!(!verified.release.notes.is_empty());
+    assert!(manifest::authenticate(offer, &envelope, manifest::KEY).is_err());
+    let mut bytes = fs::read(root.join("packages").join(&verified.archive)).unwrap();
+    exercise(&verified, &bytes);
+    bytes[10] ^= 1;
+    assert_eq!(check_archive(&verified, &bytes), Err(Failure::Invalid));
 }

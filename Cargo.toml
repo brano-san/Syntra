@@ -23,6 +23,12 @@ syntra-ui = { path = "crates/syntra-ui" }
 base64 = "0.22"
 bytemuck = { version = "1.25", features = ["derive"] }
 crossbeam-channel = "0.5"
+flate2 = "1.1"
+ring = "0.17"
+rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
+tar = { version = "0.4", default-features = false }
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+zip = { version = "9.10", default-features = false, features = ["deflate-flate2"] }
 gif = { version = "0.14.2", default-features = false, features = ["std"] }
 hashbrown = { version = "0.17", default-features = false, features = ["default-hasher", "inline-more"] }
 image-webp = "0.2"

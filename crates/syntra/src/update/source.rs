@@ -1,11 +1,13 @@
+mod manifest;
+mod network;
 mod process;
 
-use process::{clean, run, tool};
+use network::metadata;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::io::{Read, Write};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use syntra_core::update::{Failure, Phase, Release};
 
@@ -31,7 +33,6 @@ struct Latest {
     html_url: String,
     draft: bool,
     prerelease: bool,
-    body: Option<String>,
     assets: Vec<Asset>,
 }
 
@@ -102,8 +103,7 @@ fn select(current: &str, data: &[u8]) -> Result<Option<Offer>, Failure> {
         return Err(Failure::Invalid);
     }
     let digest = asset.digest.as_deref().and_then(|v| v.strip_prefix("sha256:")).filter(|v| valid_digest(v)).ok_or(Failure::Invalid)?;
-    let notes = latest.body.unwrap_or_default().trim().chars().filter(|c| !c.is_control() || matches!(c, '\t' | '\n')).take(32768).collect();
-    Ok(Some(Offer { release: Release { version: next.into(), notes }, archive, size: asset.size, digest: digest.into(), commit: String::new() }))
+    Ok(Some(Offer { release: Release { version: next.into(), notes: String::new() }, archive, size: asset.size, digest: digest.into(), commit: String::new() }))
 }
 
 fn source_commit(tag: &str, data: &[u8]) -> Result<String, Failure> {
@@ -122,18 +122,6 @@ fn cancelled(cancel: &AtomicBool) -> Result<(), Failure> {
     }
 }
 
-fn curl(size: u64, seconds: u32) -> Result<std::process::Command, Failure> {
-    let mut cmd = tool("curl")?;
-    cmd.args(["--disable", "--silent", "--fail", "--globoff", "--proto", "=https", "--connect-timeout", "8", "--max-time"]).arg(seconds.to_string()).arg("--max-filesize").arg(size.to_string());
-    Ok(cmd)
-}
-
-fn metadata(path: &str, cancel: &AtomicBool) -> Result<Vec<u8>, Failure> {
-    let mut cmd = curl(MAX_METADATA, 20)?;
-    cmd.args(["--header", "Accept: application/vnd.github+json", "--url"]).arg(format!("https://api.github.com/repos/{REPO}/{path}"));
-    run(&mut cmd, &[], MAX_METADATA, cancel, Failure::Network, |_| {})
-}
-
 pub(super) fn check(current: &str, cancel: &AtomicBool) -> Result<Option<Offer>, Failure> {
     cancelled(cancel)?;
     if !cfg!(all(target_arch = "x86_64", any(windows, target_os = "linux"))) {
@@ -142,105 +130,25 @@ pub(super) fn check(current: &str, cancel: &AtomicBool) -> Result<Option<Offer>,
     let Some(mut offer) = select(current, &metadata("releases/latest", cancel)?)? else { return Ok(None) };
     let tag = format!("v{}", offer.release.version);
     offer.commit = source_commit(&tag, &metadata(&format!("git/ref/tags/{tag}"), cancel)?)?;
-    Ok(Some(offer))
+    let envelope = network::asset(&offer.release.version, "latest.json", MAX_METADATA, cancel, &mut |_| {})?;
+    manifest::authenticate(offer, &envelope, manifest::KEY).map(Some)
 }
 
-fn redirect_config(response: &[u8]) -> Result<String, Failure> {
-    let url = std::str::from_utf8(response).map_err(|_| Failure::Invalid)?;
-    let prefix = format!("https://release-assets.githubusercontent.com/github-production-release-asset/{REPOSITORY_ID}/");
-    if !url.starts_with(&prefix) || !url.bytes().all(|b| b.is_ascii_graphic() && !matches!(b, b'"' | b'\\' | b'#')) {
-        return Err(Failure::Invalid);
-    }
-    Ok(format!("url = \"{url}\"\n"))
-}
-
-fn fetch(offer: &Offer, cancel: &AtomicBool, progress: &mut dyn FnMut(Phase)) -> Result<Vec<u8>, Failure> {
-    let mut head = curl(MAX_ARCHIVE, 20)?;
-    let sink = if cfg!(windows) { "NUL" } else { "/dev/null" };
-    head.args(["--head", "--output", sink, "--write-out", "%{redirect_url}", "--url"]).arg(format!("https://github.com/{REPO}/releases/download/v{}/{}", offer.release.version, offer.archive));
-    let redirect = redirect_config(&run(&mut head, &[], 16384, cancel, Failure::Network, |_| {})?)?;
-    let mut cmd = curl(offer.size, 80)?;
-    cmd.args(["--config", "-"]);
-    run(&mut cmd, redirect.as_bytes(), offer.size, cancel, Failure::Network, |received| progress(Phase::Downloading { received, total: offer.size }))
-}
-
-#[derive(Deserialize)]
-struct Proofs {
-    attestations: Vec<Proof>,
-}
-
-#[derive(Deserialize)]
-struct Proof {
-    repository_id: u64,
-    bundle: serde_json::Value,
-}
-
-fn verify(offer: &Offer, bytes: &[u8], folder: &Path, cancel: &AtomicBool) -> Result<(), Failure> {
-    let proof: Proofs = decode(&metadata(&format!("attestations/sha256:{:x}", Sha256::digest(bytes)), cancel)?)?;
-    let mut bundle = Vec::new();
-    for entry in proof.attestations {
-        if entry.repository_id == REPOSITORY_ID && entry.bundle.is_object() {
-            serde_json::to_writer(&mut bundle, &entry.bundle).map_err(|_| Failure::Invalid)?;
-            bundle.push(b'\n');
+fn bounded(mut reader: impl Read, limit: u64, cancel: &AtomicBool, error: Failure, progress: &mut dyn FnMut(u64)) -> Result<Vec<u8>, Failure> {
+    let mut bytes = Vec::new();
+    let mut buf = [0; 32768];
+    loop {
+        cancelled(cancel)?;
+        let n = reader.read(&mut buf).map_err(|_| error)?;
+        if n == 0 {
+            return Ok(bytes);
         }
-    }
-    if bundle.is_empty() {
-        return Err(Failure::Signature);
-    }
-    attest(offer, folder, &bundle, cancel)
-}
-
-fn attest(offer: &Offer, folder: &Path, bundle: &[u8], cancel: &AtomicBool) -> Result<(), Failure> {
-    let archive = folder.join("archive");
-    let proof = folder.join("proof.jsonl");
-    write_new(&proof, bundle, false)?;
-    let mut cmd = tool("gh")?;
-    cmd.env("GH_CONFIG_DIR", folder)
-        .env("HOME", folder)
-        .env("USERPROFILE", folder)
-        .env("GH_PROMPT_DISABLED", "1")
-        .env("GH_NO_UPDATE_NOTIFIER", "1")
-        .args(["attestation", "verify"])
-        .arg(&archive)
-        .arg("--bundle")
-        .arg(&proof)
-        .args(["--hostname", "github.com", "--repo", REPO, "--deny-self-hosted-runners", "--signer-workflow", "brano-san/syntra/.github/workflows/ci.yml", "--source-ref"])
-        .arg(format!("refs/tags/v{}", offer.release.version))
-        .arg("--source-digest")
-        .arg(&offer.commit)
-        .args(["--format", "json", "--jq", "[.[].verificationResult.statement.subject[]]"]);
-    let output = run(&mut cmd, &[], MAX_METADATA, cancel, Failure::Signature, |_| {})?;
-    let subjects: Vec<serde_json::Value> = decode(&output)?;
-    if !subjects.iter().any(|subject| subject["name"] == offer.archive && subject["digest"]["sha256"] == offer.digest) {
-        return Err(Failure::Signature);
-    }
-    Ok(())
-}
-
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn new(destination: &Path) -> Result<Self, Failure> {
-        if !destination.is_absolute() {
-            return Err(Failure::Io);
+        if (bytes.len() + n) as u64 > limit {
+            return Err(Failure::Invalid);
         }
-        let folder = destination.with_extension("verify");
-        let create = fs::DirBuilder::new();
-        #[cfg(target_os = "linux")]
-        let mut create = create;
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            create.mode(0o700);
-        }
-        create.create(&folder).map_err(|_| Failure::Io)?;
-        Ok(Self(folder))
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        bytes.try_reserve(n).map_err(|_| Failure::Io)?;
+        bytes.extend_from_slice(&buf[..n]);
+        progress(bytes.len() as u64);
     }
 }
 
@@ -277,14 +185,37 @@ fn matches_machine(bytes: &[u8], windows: bool) -> bool {
     }
 }
 
-fn extract(offer: &Offer, archive: &Path, cancel: &AtomicBool) -> Result<Vec<u8>, Failure> {
-    let mut cmd = tool("tar")?;
-    if cfg!(windows) {
-        cmd.arg("-xOf").arg(archive).arg("syntra.exe");
-    } else {
-        cmd.arg("-xzOf").arg(archive).arg(format!("syntra-{}-x86_64-linux/bin/syntra", offer.release.version));
+#[cfg(windows)]
+fn extract(_offer: &Offer, archive: &[u8], cancel: &AtomicBool) -> Result<Vec<u8>, Failure> {
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(archive)).map_err(|_| Failure::Invalid)?;
+    let entry = zip.by_name("syntra.exe").map_err(|_| Failure::Invalid)?;
+    if !entry.is_file() || entry.encrypted() {
+        return Err(Failure::Invalid);
     }
-    let bytes = run(&mut cmd, &[], MAX_BINARY, cancel, Failure::Invalid, |_| {})?;
+    read_binary(entry, cancel)
+}
+
+#[cfg(target_os = "linux")]
+fn extract(offer: &Offer, archive: &[u8], cancel: &AtomicBool) -> Result<Vec<u8>, Failure> {
+    let name = format!("syntra-{}-x86_64-linux/bin/syntra", offer.release.version);
+    let decoder = flate2::read::GzDecoder::new(archive).take(MAX_BINARY + (16 << 20));
+    let mut tar = tar::Archive::new(decoder);
+    let mut binary = None;
+    for entry in tar.entries().map_err(|_| Failure::Invalid)? {
+        cancelled(cancel)?;
+        let entry = entry.map_err(|_| Failure::Invalid)?;
+        if entry.path_bytes().as_ref() == name.as_bytes() {
+            if binary.is_some() || !entry.header().entry_type().is_file() {
+                return Err(Failure::Invalid);
+            }
+            binary = Some(read_binary(entry, cancel)?);
+        }
+    }
+    binary.ok_or(Failure::Invalid)
+}
+
+fn read_binary(reader: impl Read, cancel: &AtomicBool) -> Result<Vec<u8>, Failure> {
+    let bytes = bounded(reader, MAX_BINARY, cancel, Failure::Invalid, &mut |_| {})?;
     if !matches_machine(&bytes, cfg!(windows)) {
         return Err(Failure::Invalid);
     }
@@ -303,9 +234,7 @@ fn stage_binary(bytes: &[u8], destination: &Path, expected: &str, cancel: &Atomi
     let digest: [u8; 32] = Sha256::digest(bytes).into();
     write_new(destination, bytes, true)?;
     let result = (|| {
-        let mut cmd = clean(destination)?;
-        cmd.arg("--version");
-        let version = run(&mut cmd, &[], 256, cancel, Failure::Invalid, |_| {})?;
+        let version = process::version(destination, cancel)?;
         let reported = std::str::from_utf8(&version).map_err(|_| Failure::Invalid)?;
         if reported.trim_end_matches(['\r', '\n']) != format!("Syntra {expected}") {
             return Err(Failure::Invalid);
@@ -324,22 +253,16 @@ pub(super) fn download(offer: &Offer, destination: &Path, cancel: &AtomicBool, p
     if offer.archive != format!("syntra-{}-x86_64-{PLATFORM}", offer.release.version) || !valid_digest(&offer.commit) || !valid_digest(&offer.digest) || !(1..=MAX_ARCHIVE).contains(&offer.size) {
         return Err(Failure::Invalid);
     }
-    let scratch = Scratch::new(destination)?;
+    if !destination.is_absolute() {
+        return Err(Failure::Io);
+    }
     progress(Phase::Downloading { received: 0, total: offer.size });
-    let bytes = fetch(offer, cancel, progress)?;
+    let bytes = network::asset(&offer.release.version, &offer.archive, offer.size, cancel, &mut |received| progress(Phase::Downloading { received, total: offer.size }))?;
     cancelled(cancel)?;
     progress(Phase::Verifying);
     check_archive(offer, &bytes)?;
-    let archive = scratch.0.join("archive");
-    write_new(&archive, &bytes, false)?;
-    #[cfg(windows)]
-    let _locked = {
-        use std::os::windows::fs::OpenOptionsExt;
-        fs::OpenOptions::new().read(true).share_mode(1).open(&archive).map_err(|_| Failure::Io)?
-    };
-    verify(offer, &bytes, &scratch.0, cancel)?;
+    let binary = extract(offer, &bytes, cancel)?;
     drop(bytes);
-    let binary = extract(offer, &archive, cancel)?;
     stage_binary(&binary, destination, &offer.release.version, cancel)
 }
 

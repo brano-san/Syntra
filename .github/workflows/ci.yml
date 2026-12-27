@@ -91,6 +91,15 @@ jobs:
       - run: bash .github/release/check.sh
         env:
           GH_TOKEN: ${{ github.token }}
+      - name: Sign Syntra update manifest
+        run: node .github/release/manifest.mjs sign
+        env:
+          SYNTRA_UPDATE_KEY: ${{ secrets.SYNTRA_UPDATE_KEY }}
+      - name: Verify the signed package list
+        run: |
+          node .github/release/manifest.mjs verify
+          cd packages
+          sha256sum latest.json >> SHA256SUMS
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
         with:
           subject-checksums: packages/SHA256SUMS
