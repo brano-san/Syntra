@@ -14,8 +14,38 @@ use std::sync::Arc;
 
 use crate::model::{Draft, HostStatus, Leaf, Project, ProviderSetup, SessionEdit, SessionMeta, Settings, TextPosition, ViewState};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PhoneRequest {
+    Networks,
+    Listen(std::net::Ipv4Addr),
+    Confirm(u64),
+    Revoke,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum PhoneStatus {
+    #[default]
+    Off,
+    Starting,
+    Networks(Vec<std::net::Ipv4Addr>),
+    Pairing {
+        address: std::net::SocketAddrV4,
+        width: usize,
+        modules: Arc<[bool]>,
+    },
+    Verify {
+        peer: std::net::Ipv4Addr,
+        code: u32,
+        request: u64,
+    },
+    Linked(std::net::Ipv4Addr),
+    Expired,
+    Failed,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
+    Phone(PhoneRequest),
     OpenDot { connection: ConnectionId, root: TargetPath, rows: u16, cols: u16 },
     DotInput { connection: ConnectionId, input: crate::dot::Input },
     ResizeDot { connection: ConnectionId, rows: u16, cols: u16 },
@@ -110,6 +140,7 @@ pub enum OpenAction {
 
 #[derive(Clone, Debug)]
 pub enum Update {
+    Phone(PhoneStatus),
     Dot { connection: ConnectionId, state: crate::dot::State },
     PromptSuggestion { session: SessionId, connection: ConnectionId, turn: NativeId, text: String },
     RestartChecked(Result<(), syntra_core::update::Failure>),

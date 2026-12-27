@@ -239,6 +239,7 @@ impl App {
         );
         match u {
             Update::Git { root, stats } => self.navigation.update(root, stats),
+            Update::Phone(state) => self.phone = state,
             Update::Dot { connection, state } => self.dot_update(connection, state),
             Update::Utility { request, result, .. } => self.utility_result(request, result),
             Update::FileSuggestions { request, paths, truncated } => self.file_results(request, paths, truncated),

@@ -52,6 +52,7 @@ impl App {
                 menu(t(L::Language), say("Menus, actions and status messages", "Меню, команды и сообщения о состоянии"), Select::Language),
                 switch(say("Restore workspace", "Восстанавливать рабочее пространство"), say("Reopen tabs and splits on startup", "При запуске открывать вкладки и панели прошлого сеанса"), v.restore_workspace, Setting::Restore),
                 switch(t(L::WindowAttention), say("Choose events under Notifications", "Выберите события в разделе «Уведомления»"), v.window_attention, Setting::WindowAttention),
+                Item::new(t(L::Phone), A::Open(Panel::Phone)).value(self.phone_label()).help(say("Read-only status on Android over a private network", "Только чтение статусов на Android по локальной сети")),
                 Item::new(Page::Shortcuts.label(l), A::Setting(Setting::Page(Page::Shortcuts))).value(say("Customize", "Настроить")).help(say("Change key bindings or restore the defaults", "Изменить сочетания или вернуть исходные")),
             ],
             Page::Appearance => {

@@ -356,6 +356,7 @@ impl App {
             Panel::Working => return self.working_items(),
             Panel::SharedFolder(review) => return self.shared_folder_items(review),
             Panel::Settings => return self.settings_entries(p),
+            Panel::Phone => return self.phone_items(),
             Panel::Quota => return std::iter::once(self.usage_header()).chain(self.quotas()).collect(),
             Panel::Workers(id, expanded) => return self.workers(id, expanded),
             Panel::Confirm(id, conn, kind, runs) => {
@@ -551,6 +552,7 @@ impl App {
             Panel::Shortcuts => (L::Shortcuts, 620., true),
             Panel::Palette => (L::Search, 580., true),
             Panel::Find(_) => (L::Find, 500., true),
+            Panel::Phone => (L::Phone, 490., true),
             Panel::Quota => (L::Quota, 560., false),
             Panel::Transcript(..) => (L::Context, 240., false),
             Panel::Resend(..) => (L::Review, 460., true),
@@ -572,6 +574,7 @@ impl App {
         };
         let history_field = matches!(pop.kind, Panel::Import | Panel::Context(_));
         let filter_height = if pop.kind == Panel::Palette { 32. * k } else { 0. };
+        let qr_size = if pop.kind == Panel::Phone && matches!(self.phone, PhoneStatus::Pairing { .. }) { (self.size.h - 178. * k).clamp(0., 320. * k).min((width - 28. * k).max(0.)) } else { 0. };
         let header = if history_field {
             if pop.kind == Panel::Import {
                 88. * k
@@ -583,7 +586,7 @@ impl App {
         } else if editable {
             54. * k + filter_height
         } else if center || matches!(pop.kind, Panel::Quota | Panel::Approval(..)) {
-            42. * k
+            42. * k + qr_size
         } else {
             6. * k
         };
@@ -694,7 +697,8 @@ impl App {
             }
             sf.button(ui, Rect::new(r.right() - 36. * k, r.y + 6. * k, 30. * k, 30. * k), A::Dismiss, l.t(L::Close), "×")
         } else if header > 10. * k {
-            ui.label(Rect::new(r.x + 16. * k, r.y, r.w - 52. * k, header), l.t(title), Style::Strong, p.text);
+            phone::draw(ui, &self.phone, Rect::new(r.x + (r.w - qr_size) * 0.5, r.y + 42. * k, qr_size, qr_size));
+            ui.label(Rect::new(r.x + 16. * k, r.y, r.w - 52. * k, header - qr_size), l.t(title), Style::Strong, p.text);
             sf.button(ui, Rect::new(r.right() - 36. * k, r.y + 6. * k, 30. * k, 30. * k), A::Dismiss, l.t(L::Close), "×")
         }
         let viewport = Rect::new(r.x + 6. * k, r.y + header, r.w - 12. * k, h - header - 6. * k);

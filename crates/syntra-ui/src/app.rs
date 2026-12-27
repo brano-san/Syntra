@@ -29,6 +29,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod queue;
 mod resend;
+mod phone;
 mod recovery;
 mod fork;
 mod import;
@@ -122,6 +123,7 @@ enum Choice {
 }
 #[derive(Clone, Debug, PartialEq)]
 enum Panel {
+    Phone,
     Utility(Arc<utility::Dialog>),
     ClaudeSlash(Arc<claude_slash::Review>),
     ClaudeExtra(SessionId, claude_extra::View),
@@ -160,6 +162,7 @@ enum Panel {
 }
 #[derive(Clone, Debug, PartialEq)]
 enum Action {
+    Phone(PhoneRequest),
     ApplySandbox(SessionId, ConnectionId, bool),
     RunUtility(u64),
     SelectPrompt(u64, String),
@@ -493,6 +496,7 @@ pub struct App {
     checks: HashMap<QuotaScope, quota::Check>,
     usage_batch: Option<quota::Progress>,
     resets: quota::Reminders,
+    phone: PhoneStatus,
     utc_offset_ms: i64,
     icons: HashMap<ProjectId, u64>,
     layout_budget: doc::LayoutBudget,
@@ -589,6 +593,7 @@ impl App {
             checks: HashMap::new(),
             usage_batch: None,
             resets: quota::Reminders::default(),
+            phone: PhoneStatus::Off,
             utc_offset_ms: 0,
             icons: HashMap::new(),
             layout_budget: doc::LayoutBudget::default(),

@@ -49,6 +49,7 @@ impl Surface {
             Action::FoldWorkGroup(group) => group.hash(&mut hasher),
             Action::Queue(id, message, action) => (id, message, action).hash(&mut hasher),
             Action::Submit(id, steer) => (id, steer).hash(&mut hasher),
+            Action::Phone(request) => request.hash(&mut hasher),
             Action::SendShared(review) => review.hash(&mut hasher),
             Action::Stop(id, conn, turn) => (id, conn, turn).hash(&mut hasher),
             Action::Remove(id, i, revision) | Action::Inspect(id, i, revision) => (id, i, revision).hash(&mut hasher),

@@ -18,6 +18,7 @@ macro_rules! catalogue {
     }
 }
 catalogue! {
+Phone:"Phone summary","Сводка на телефоне";
 ForkChat:"Fork conversation","Создать ветку чата";
 BranchChat:"Fork with a name [name]","Создать ветку чата [название]";
 BackgroundChat:"Fork in the background [prompt]","Создать фоновую ветку [запрос]";

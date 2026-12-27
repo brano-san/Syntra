@@ -537,7 +537,7 @@ impl App {
                 }
             }
         }
-        if !matches!(a, A::Filter(_) | A::RunCodex(..) | A::Import(_) | A::CopyCommand(_) | A::Provider(..) | A::Setting(_) | A::Connect(_) | A::Check(_) | A::Refresh(..) | A::RefreshGroup(_) | A::QuotaReminder(..) | A::Field(_) | A::Save | A::Disabled) {
+        if !matches!(a, A::Phone(_) | A::Filter(_) | A::RunCodex(..) | A::Import(_) | A::CopyCommand(_) | A::Provider(..) | A::Setting(_) | A::Connect(_) | A::Check(_) | A::Refresh(..) | A::RefreshGroup(_) | A::QuotaReminder(..) | A::Field(_) | A::Save | A::Disabled) {
             self.popup = None
         }
         match a {
@@ -751,6 +751,7 @@ impl App {
                 self.choose(id, c);
             }
             A::Provider(id, provider) => self.switch_provider(id, provider),
+            A::Phone(request) => self.phone_request(request),
             A::Setting(s) => self.setting(s),
             A::ManageProviders => self.manage_providers(),
             A::ConfirmDefaultAccess => {

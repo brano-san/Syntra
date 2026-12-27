@@ -7,6 +7,7 @@ mod import;
 mod queue;
 mod side;
 mod dot;
+mod phone;
 mod connections;
 mod files;
 mod routing;
@@ -246,6 +247,7 @@ struct Engine {
     hosts: HashMap<Target, Host>,
     sides: HashMap<ConnectionId, side::Call>,
     dot: Option<dot::Panel>,
+    phone: Option<phone::Panel>,
     processes: HashMap<ConnectionId, Process>,
     quota: QuotaCache,
     refresh: HashMap<QuotaScope, usage::Refresh>,
@@ -296,6 +298,7 @@ impl Engine {
             hosts: HashMap::new(),
             sides: HashMap::new(),
             dot: None,
+            phone: None,
             processes: HashMap::new(),
             quota: snapshot.quota.clone(),
             refresh: HashMap::new(),
@@ -420,7 +423,15 @@ impl Engine {
             return Some(if self.storage.flushing { end } else { end - FLUSH_RESERVE });
         }
         let frames = self.sessions.iter().filter(|(_, s)| s.state.has_changes()).map(|(&id, s)| self.frame_deadline(id, s));
-        frames.chain(self.sides.values().map(|s| s.deadline)).chain(self.dot.as_ref().and_then(dot::Panel::deadline)).chain(self.storage.due).chain(self.idle_deadline()).chain(self.quota_deadline()).chain(self.git_deadline()).min()
+        frames
+            .chain(self.phone.as_ref().map(|p| p.next))
+            .chain(self.sides.values().map(|s| s.deadline))
+            .chain(self.dot.as_ref().and_then(dot::Panel::deadline))
+            .chain(self.storage.due)
+            .chain(self.idle_deadline())
+            .chain(self.quota_deadline())
+            .chain(self.git_deadline())
+            .min()
     }
 
     fn tick(&mut self) {
@@ -440,6 +451,7 @@ impl Engine {
         }
         self.publish(false);
         self.tick_dot();
+        self.tick_phone();
         if self.storage.due.is_some_and(|due| due <= self.now) {
             self.commit();
         }
@@ -457,6 +469,7 @@ impl Engine {
             return;
         }
         self.closing = Some(deadline);
+        self.phone = None;
         self.stop_dot();
         self.pool.cancel_all();
         let _ = self.ports.host.send(HostCommand::StdoutCredit(true));
@@ -476,6 +489,7 @@ impl Engine {
             return;
         }
         match effect {
+            Effect::Phone(request) => self.phone(request),
             Effect::OpenDot { connection, root, rows, cols } => self.open_dot(connection, root, rows, cols),
             Effect::DotInput { connection, input } => self.dot_input(connection, input),
             Effect::ResizeDot { connection, rows, cols } => self.resize_dot(connection, rows, cols),
