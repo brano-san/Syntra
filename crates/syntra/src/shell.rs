@@ -8,6 +8,7 @@ use crate::runtime::ports::Error;
 use std::time::Instant;
 use syntra_core::ids::SessionId;
 use syntra_core::target::Target;
+use syntra_core::update::{Failure, Phase, Request, Status};
 use syntra_gfx::a11y::Tree;
 use syntra_gfx::input::{Event, HitArea};
 use syntra_gfx::shell::{Application, FrameInfo, FrameOutcome, Waker, WindowCx};
@@ -28,6 +29,7 @@ const ASK_PROVIDERS_AFTER: Duration = Duration::from_millis(1200);
 
 pub struct Shell {
     app: App,
+    updater: Option<crate::update::Port>,
     runtime: Option<Runtime>,
     hosts: Option<Hosts>,
     updates: Option<Receiver<Update>>,
@@ -57,6 +59,7 @@ impl Shell {
     pub fn new(russian_system: bool) -> Self {
         Self {
             app: App::new(russian_system),
+            updater: None,
             runtime: None,
             hosts: None,
             updates: None,
@@ -81,6 +84,19 @@ impl Shell {
             hidden: false,
             waker: None,
         }
+    }
+
+    pub fn with_updates(mut self, port: crate::update::Port) -> Self {
+        if std::env::var_os("SYNTRA_RESTARTED_FROM").is_some() {
+            self.app.restore_after_update();
+        }
+        self.updater = Some(port);
+        self
+    }
+
+    pub fn without_updates(mut self, error: Failure) -> Self {
+        self.app.update_status(Status { phase: Phase::Failed(error), ..Status::default() });
+        self
     }
 
     pub fn preload(mut self) -> Self {
@@ -112,6 +128,18 @@ impl Shell {
                 if !target.is_local() && self.asked.insert(target.clone()) {
                     self.waiting.push_back(Effect::RefreshSetup { target: target.clone() });
                 }
+            }
+            if let Update::RestartChecked(result) = update {
+                if let Some(port) = &mut self.updater {
+                    let busy = self.app.update_busy() || !self.waiting.is_empty() || self.saving.is_some() || self.copying.as_ref().is_some_and(|job| !job.is_finished());
+                    port.checked(result, busy);
+                    self.app.update_status(port.status.clone());
+                    if let Some(waker) = &self.waker {
+                        waker.wake();
+                    }
+                }
+                received = true;
+                continue;
             }
             translate(&mut update, self.russian);
             self.app.update(update);
@@ -161,6 +189,23 @@ impl Shell {
         if self.drain_updates() {
             cx.request_frame();
         }
+        if let Some(port) = &mut self.updater {
+            if port.receive() {
+                self.app.update_status(port.status.clone());
+                cx.request_frame();
+            }
+            if port.restarting && !self.hidden {
+                if self.app.update_busy() || self.asks.as_ref().is_some_and(|rx| !rx.is_empty()) || self.updates.as_ref().is_some_and(|rx| !rx.is_empty()) {
+                    port.restarting = false;
+                    port.status.phase = Phase::Deferred;
+                    self.app.update_status(port.status.clone());
+                    cx.request_frame();
+                } else {
+                    self.app.event(Event::CloseRequested, cx);
+                    return;
+                }
+            }
+        }
         while let Some(ask) = self.asks.as_ref().and_then(|asks| asks.try_recv().ok()) {
             match ask {
                 Ask::CopyPng(png) => {
@@ -204,8 +249,28 @@ impl Shell {
         if self.hidden {
             return;
         }
+        if self.initialized {
+            if let (Some(port), Some(waker)) = (&mut self.updater, &self.waker) {
+                port.configure(self.app.auto_updates(), waker);
+            }
+        }
         let closing = self.app.should_hide();
         for effect in effects {
+            if let Effect::Update(request) = effect {
+                let Some(port) = &mut self.updater else {
+                    self.app.update_status(Status { phase: Phase::Failed(Failure::Io), ..Status::default() });
+                    continue;
+                };
+                if request != Request::Restart {
+                    port.request(request);
+                    continue;
+                }
+                let busy = closing || self.waiting.len() >= 256 || self.runtime.is_none() || self.app.update_busy() || self.saving.is_some() || self.copying.as_ref().is_some_and(|job| !job.is_finished());
+                if !port.prepare_restart(busy) {
+                    self.app.update_status(port.status.clone());
+                    continue;
+                }
+            }
             if let Effect::SaveSettings(settings) = &effect {
                 self.russian = language(settings.language, self.russian_system);
             }
@@ -351,6 +416,16 @@ impl Application for Shell {
     }
 
     fn event(&mut self, event: Event, cx: &mut dyn WindowCx) {
+        if !self.hidden
+            && matches!(
+                event,
+                Event::MouseDown { .. } | Event::Key { pressed: true, .. } | Event::Text(_) | Event::Preedit(_) | Event::Clipboard { .. } | Event::Picked { .. } | Event::Files { .. } | Event::Dictated { .. } | Event::A11yInvoke(_) | Event::A11ySetValue { .. }
+            )
+        {
+            if let Some(port) = &mut self.updater {
+                port.interrupt_restart();
+            }
+        }
         match event {
             Event::Picked { token: SAVE_TOKEN, paths } => match paths.first() {
                 Some(path) => self.save(path),
@@ -422,6 +497,13 @@ impl Application for Shell {
     }
 
     fn stop(&mut self) {
+        if let Some(port) = self.updater.take() {
+            if port.restarting && self.app.shutdown_complete() {
+                if let Some(runtime) = self.runtime.take() {
+                    port.shutdown(runtime);
+                }
+            }
+        }
         if let Some(runtime) = &self.runtime {
             let _ = runtime.finish(std::mem::take(&mut self.waiting));
             self.updates = None;

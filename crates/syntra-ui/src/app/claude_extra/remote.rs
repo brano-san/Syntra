@@ -14,6 +14,12 @@ pub(in crate::app) struct RemoteResult {
     success: Option<bool>,
 }
 
+impl RemoteResult {
+    pub(in crate::app) fn waiting(&self, connection: Option<ConnectionId>) -> bool {
+        self.success.is_none() && Some(self.op.connection) == connection
+    }
+}
+
 impl App {
     fn remote_op(&self, c: &Chat, enabled: bool) -> Option<Remote> {
         if self.closing || c.scope != Scope::Foreground || c.meta.provider != ProviderKind::Claude || !self.settings.enabled(c.meta.provider) || c.status.link != Link::Ready || c.status.ready.as_ref()?.capabilities.remote_control_available != Some(true) {

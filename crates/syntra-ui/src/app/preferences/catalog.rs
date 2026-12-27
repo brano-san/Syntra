@@ -132,15 +132,21 @@ impl App {
                     Item::new(say("Open log folder", "Открыть папку журналов"), action(Command::Folder)).help(format!("{} {}", say("Dropped events", "Пропущено событий"), diagnostics::dropped())).value(l.t(L::Open)),
                 ]
             }
-            Page::About => vec![
-                Item::new("Syntra", A::Disabled).value(env!("CARGO_PKG_VERSION")).help(say("Native workspace for Claude Code and Codex", "Нативное приложение для Claude Code и Codex")),
-                Item::new(say("Graphics", "Графика"), A::Disabled).value(if cfg!(windows) { "Direct3D 11" } else { "OpenGL" }).help(if self.preferences.transparent {
-                    say("Native background composition available", "Доступен прозрачный фон")
-                } else {
-                    say("Opaque window", "Непрозрачное окно")
-                }),
-                Item::new(say("Session privacy", "Конфиденциальность сессий"), A::Disabled).help(say("Each environment uses its own CLI sign-in. Syntra never transfers credentials.", "Каждая среда использует вход через свой CLI. Syntra не переносит учётные данные.")),
-            ],
+            Page::About => {
+                let mut rows = vec![Item::new("Syntra", A::Disabled).value(env!("CARGO_PKG_VERSION")).help(say("Native workspace for Claude Code and Codex", "Нативное приложение для Claude Code и Codex"))];
+                rows.extend(self.update_rows());
+                rows.extend([
+                    Item::new(say("Application details", "Сведения о приложении"), A::Disabled).decor(Decor::Heading),
+                    Item::new(say("Graphics", "Графика"), A::Disabled).value(if cfg!(windows) { "Direct3D 11" } else { "OpenGL" }).help(if self.preferences.transparent {
+                        say("Native background composition available", "Доступен прозрачный фон")
+                    } else {
+                        say("Opaque window", "Непрозрачное окно")
+                    }),
+                    Item::new(say("Session privacy", "Конфиденциальность сессий"), A::Disabled)
+                        .help(say("Each environment uses its own CLI sign-in. Syntra never transfers credentials.", "Каждая среда использует вход через свой CLI. Syntra не переносит учётные данные.")),
+                ]);
+                rows
+            }
         }
     }
 

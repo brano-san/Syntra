@@ -6,6 +6,7 @@ mod controls;
 mod providers;
 use providers::{FieldKind, Value};
 mod shortcuts;
+mod updates;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub(super) enum Page {
@@ -172,6 +173,9 @@ pub(super) enum Setting {
     Untracked,
     Limits,
     AutoRefresh,
+    AutoUpdates,
+    Notes(usize),
+    Update(syntra_core::update::Request),
     Countdown,
     Details(usize),
     Bind(usize),
@@ -183,6 +187,7 @@ pub(super) struct State {
     page: Page,
     menu: Option<(Select, usize)>,
     detail: Option<usize>,
+    notes: usize,
     environment: Option<Target>,
     choices: Vec<(String, Value)>,
     selected: Option<usize>,
@@ -286,6 +291,13 @@ impl App {
             Untracked => v.git_untracked = !v.git_untracked,
             Limits => v.show_limits = !v.show_limits,
             AutoRefresh => v.auto_refresh = !v.auto_refresh,
+            Notes(offset) => {
+                state.notes = offset;
+                return;
+            }
+            AutoUpdates if self.updates.managed => return,
+            AutoUpdates => v.auto_updates = !v.auto_updates,
+            Update(request) => return self.request_update(request),
             Pick(Select::RefreshInterval, n) => {
                 v.auto_refresh = n != 0;
                 if let Some(minutes) = n.checked_sub(1).and_then(|i| Settings::REFRESH_INTERVALS.get(i)) {

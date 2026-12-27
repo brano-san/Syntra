@@ -33,6 +33,10 @@ pub(super) enum Choice {
 }
 
 impl State {
+    pub(super) fn blocks_restart(&self) -> bool {
+        self.request.is_some() || self.current.is_some()
+    }
+
     pub(super) fn filter(&mut self, popup: &Popup) {
         self.page = 0;
         let q = popup.editor.draft.text.trim().to_lowercase();

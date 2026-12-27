@@ -1,0 +1,216 @@
+use super::*;
+use syntra_core::update::{Failure, Phase, Request as UpdateRequest, Status};
+
+impl Chat {
+    fn running(&self) -> bool {
+        self.status.activity() != Activity::Quiet
+            || self.status.link == Link::Connecting
+            || self.workers.active() != Default::default()
+            || self.pending.is_some()
+            || self.queued.is_some()
+            || self.outbox.state.busy
+            || (self.outbox.state.pause.is_none() && !self.outbox.state.items.is_empty())
+            || self.outbox.adding.is_some()
+            || self.outbox.taking.is_some()
+            || self.outbox.awaiting_slash
+            || self.interrupt.is_some()
+            || self.fork_revision.is_some()
+            || self.attaching > 0
+            || self.saving_settings > 0
+            || !self.waiting.is_empty()
+            || (self.status.link == Link::Ready && (self.command_result.as_ref().is_some_and(|r| r.waiting(self.status.connection)) || self.remote_command.as_ref().is_some_and(|r| r.waiting(self.status.connection))))
+    }
+    fn unsaved(&self) -> bool {
+        let draft = &self.editor.draft;
+        !self.editor.preedit.text.is_empty() || self.streams.values().any(|s| s.view.takes_text()) || ((!self.persisted && self.editor.due.is_none() || self.meta.root.path.is_empty()) && (!draft.text.is_empty() || !draft.attachments.is_empty()))
+    }
+}
+
+impl App {
+    pub fn restore_after_update(&mut self) {
+        self.restore_after_update = true;
+    }
+
+    pub fn update_status(&mut self, status: Status) {
+        if self.updates.release != status.release {
+            self.preferences.notes = 0;
+        }
+        self.updates = status;
+    }
+
+    pub(in crate::app) fn update_available(&self) -> bool {
+        matches!(self.updates.phase, Phase::Available | Phase::Ready | Phase::Deferred | Phase::Failed(Failure::Save))
+    }
+
+    pub fn auto_updates(&self) -> bool {
+        !self.updates.managed && self.settings.auto_updates
+    }
+
+    pub fn update_busy(&self) -> bool {
+        self.restart_blocker().is_some()
+    }
+
+    fn restart_blocker(&self) -> Option<&'static str> {
+        let l = self.lang();
+        if self.closing
+            || self.done
+            || self.dictation.is_some()
+            || !self.deleting.is_empty()
+            || !self.requests.is_empty()
+            || !self.waiting_folders.is_empty()
+            || !self.folders.is_empty()
+            || self.importing.blocks_restart()
+            || self.utilities.blocks_restart()
+            || self.resend.blocks_restart()
+            || self.queue.iter().any(|u| matches!(u, Update::Session(_) | Update::Queue { .. } | Update::Loaded(_)))
+            || self.chats.values().any(Chat::running)
+        {
+            return Some(if l.0 { "Дождитесь завершения работы агентов, команд и других операций." } else { "Wait for agents, commands and other operations to finish." });
+        }
+        if self.sides.values().chain(self.parked.values()).any(side::Thread::blocks_restart) {
+            return Some(if l.0 { "Завершите запросы и сохраните или очистите текст в боковых чатах." } else { "Finish requests and save or clear drafts in side chats." });
+        }
+        if self.chats.values().any(Chat::unsaved) || self.popup.as_ref().is_some_and(|p| p.kind != Panel::Settings && !p.editor.draft.text.is_empty()) {
+            return Some(if l.0 { "Завершите ввод и выберите папку для несохранённых черновиков." } else { "Finish editing and choose a folder for unsaved drafts." });
+        }
+        None
+    }
+
+    pub(super) fn request_update(&mut self, request: UpdateRequest) {
+        if self.closing || self.done || !self.popup.as_ref().is_some_and(|p| p.kind == Panel::Settings) || self.effects.iter().any(|e| matches!(e, Effect::Update(_))) || !self.update_rows().iter().any(|i| i.action == A::Setting(Setting::Update(request))) {
+            return;
+        }
+        if request == UpdateRequest::Restart {
+            if self.updates.phase == Phase::Failed(Failure::Save) {
+                for c in self.chats.values_mut().filter(|c| c.persisted && c.editor.draft.revision > 0 && c.pending.is_none()) {
+                    c.editor.due = Some(Instant::now());
+                }
+            }
+            self.save_due(Instant::now(), true);
+            self.save_layout();
+            self.save_settings();
+        }
+        self.effects.push(Effect::Update(request));
+    }
+
+    pub(super) fn update_rows(&self) -> Vec<Item> {
+        let l = self.lang();
+        let say = |en: &'static str, ru: &'static str| if l.0 { ru } else { en };
+        let request = |r| A::Setting(Setting::Update(r));
+        let status = &self.updates;
+        let mut rows = vec![Item::new(say("Updates", "Обновления"), A::Disabled).decor(Decor::Heading)];
+        if status.managed {
+            rows.push(Item::new(say("Managed installation", "Установка через пакетный менеджер"), A::Disabled).help(say("Use your package manager to update Syntra.", "Обновляйте Syntra через пакетный менеджер.")));
+        } else {
+            let on = self.auto_updates();
+            let mut toggle = Item::new(say("Check for updates automatically", "Проверять обновления автоматически"), A::Setting(Setting::AutoUpdates))
+                .help(say("Check daily. Downloads start only on request.", "Проверять раз в день. Скачивать только по запросу."))
+                .value(l.t(if on { L::On } else { L::Off }));
+            toggle.checked = Some(on);
+            rows.push(toggle);
+        }
+        let last = status.checked.map_or_else(
+            || say("Never checked", "Проверок ещё не было").to_owned(),
+            |t| {
+                let ms = i64::try_from(t.saturating_mul(1000)).unwrap_or(i64::MAX);
+                let date = crate::transcript::stamp(ms, self.utc_offset_ms, l.0).1;
+                format!("{} · {date}", say("Last checked", "Последняя проверка"))
+            },
+        );
+        let check = request(UpdateRequest::Check);
+        let button = say("Check now", "Проверить");
+        let row = match status.phase {
+            Phase::Checking => Item::new(say("Checking for updates…", "Поиск обновлений…"), A::Disabled),
+            Phase::Current => Item::new(say("Syntra is up to date", "Установлена последняя версия"), check).value(button),
+            Phase::Failed(err) if err != Failure::Save => Item::new(failure(err, l), check).value(say("Retry", "Повторить")),
+            Phase::Idle | Phase::Available => Item::new(say("Check for updates", "Проверка обновлений"), check).value(button),
+            _ => Item::new(say("Update check", "Проверка обновлений"), A::Disabled),
+        };
+        rows.push(row.help(last));
+
+        if let Some(release) = &status.release {
+            let name = format!("Syntra {}", release.version);
+            let row = match status.phase {
+                Phase::Available if status.managed => Item::new(format!("{} · {name}", say("Available", "Доступно")), A::Disabled),
+                Phase::Available => Item::new(format!("{} · {name}", say("Available", "Доступно")), request(UpdateRequest::Download)).value(say("Download", "Скачать")),
+                Phase::Downloading { received, total } if !status.managed => Item::new(format!("{} · {name}", say("Downloading", "Загрузка")), request(UpdateRequest::Cancel)).help(progress(received, total, l)).value(say("Cancel", "Отменить")),
+                Phase::Verifying if !status.managed => Item::new(format!("{} · {name}", say("Verifying signature", "Проверка подписи")), A::Disabled),
+                Phase::Ready | Phase::Deferred | Phase::Failed(Failure::Save) if !status.managed => {
+                    let busy = self.restart_blocker();
+                    let retry = status.phase == Phase::Failed(Failure::Save);
+                    let title = if retry {
+                        failure(Failure::Save, l)
+                    } else if busy.is_some() || status.phase == Phase::Deferred {
+                        say("Restart deferred", "Перезапуск отложен")
+                    } else {
+                        say("Ready to install", "Готово к установке")
+                    };
+                    let action = if busy.is_some() { A::Disabled } else { request(UpdateRequest::Restart) };
+                    Item::new(format!("{title} · {name}"), action)
+                        .value(if retry { say("Retry restart", "Повторить перезапуск") } else { say("Restart and install", "Перезапустить") })
+                        .help(busy.unwrap_or(say("Syntra will save drafts and reopen your workspace.", "Syntra сохранит черновики и откроет рабочее пространство после перезапуска.")))
+                }
+                _ => return rows,
+            };
+            rows.push(row);
+            let text = release.notes.trim();
+            if !text.is_empty() {
+                let start = self.preferences.notes;
+                let page = text.get(start..).unwrap_or(text);
+                let end = page.char_indices().nth(640).map_or(page.len(), |(i, _)| i);
+                let cut = if let Some((line, _)) = page[..end].match_indices('\n').nth(8) {
+                    line + 1
+                } else if end < page.len() {
+                    page[..end].rfind(char::is_whitespace).filter(|i| *i > end / 2).unwrap_or(end)
+                } else {
+                    end
+                };
+                let title = say("Release notes", "Что нового");
+                let notes = if cut < page.len() {
+                    Item::new(title, A::Setting(Setting::Notes(start + cut))).value(say("Next page", "Далее"))
+                } else if start > 0 {
+                    Item::new(title, A::Setting(Setting::Notes(0))).value(say("First page", "К началу"))
+                } else {
+                    Item::new(title, A::Disabled)
+                };
+                rows.push(notes.help(page[..cut].trim()).decor(Decor::Footnote));
+            }
+        }
+        rows
+    }
+}
+
+fn progress(received: u64, total: u64, lang: Lang) -> String {
+    let unit = if lang.0 { "МБ" } else { "MB" };
+    let mb = |bytes| bytes as f64 / 1_000_000.;
+    let value = if total > 0 {
+        let pct = (100 * u128::from(received) / u128::from(total)).min(100);
+        format!("{pct}% · {:.1} / {:.1} {unit}", mb(received), mb(total))
+    } else {
+        format!("{:.1} {unit}", mb(received))
+    };
+    if lang.0 {
+        value.replace('.', ",")
+    } else {
+        value
+    }
+}
+
+fn failure(error: Failure, l: Lang) -> &'static str {
+    let (en, ru) = match error {
+        Failure::Network => ("Could not reach the update server", "Нет связи с сервером обновлений"),
+        Failure::Invalid => ("Invalid update data", "Некорректные данные обновления"),
+        Failure::Signature => ("Signature check failed. Installation blocked.", "Подпись не подтверждена. Установка заблокирована."),
+        Failure::Verifier => ("Signature verification unavailable", "Проверка подписи недоступна"),
+        Failure::Unsupported => ("Updates unavailable on this system", "Обновления недоступны на этой системе"),
+        Failure::Io => ("Could not save update files", "Не удалось записать файлы обновления"),
+        Failure::Busy => ("Another Syntra window is busy", "Другое окно Syntra занято"),
+        Failure::Restart => ("Could not restart Syntra", "Не удалось перезапустить Syntra"),
+        Failure::Save => ("Could not save workspace", "Не удалось сохранить рабочее пространство"),
+    };
+    if l.0 {
+        ru
+    } else {
+        en
+    }
+}

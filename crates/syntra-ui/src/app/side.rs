@@ -48,6 +48,10 @@ pub(super) struct Thread {
     revision: u32,
 }
 impl Thread {
+    pub(super) fn blocks_restart(&self) -> bool {
+        self.pending.is_some() || !self.editor.preedit.text.is_empty() || !self.editor.draft.text.is_empty() || !self.editor.draft.attachments.is_empty()
+    }
+
     fn new(chat: &Chat, profile: QuotaProfile) -> Self {
         Self {
             profile,

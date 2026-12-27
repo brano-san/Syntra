@@ -25,7 +25,19 @@ fn main() -> ExitCode {
     if trace {
         diagnostics::command(diagnostics::Command::Start);
     }
-    let shell = Shell::new(locale::russian_system()).preload();
+    let (shell, updater) = match syntra::update::Updater::start() {
+        Ok((updater, port)) => (Shell::new(locale::russian_system()).with_updates(port), Some(updater)),
+        Err(syntra_core::update::Failure::Restart) => return ExitCode::SUCCESS,
+        Err(syntra_core::update::Failure::Busy) => {
+            eprintln!("Syntra: update in progress");
+            return ExitCode::FAILURE;
+        }
+        Err(error) => {
+            diagnostics::warn("updater_unavailable");
+            (Shell::new(locale::russian_system()).without_updates(error), None)
+        }
+    };
+    let shell = shell.preload();
     #[cfg(windows)]
     let outcome = syntra_windows::run_when_ready(shell, options, Shell::ready_to_show);
     #[cfg(target_os = "linux")]
@@ -38,6 +50,12 @@ fn main() -> ExitCode {
     }
     if let Some(recorder) = recorder {
         recorder.finish()
+    }
+    if let Some(updater) = updater {
+        if let Err(error) = updater.finish(outcome.is_ok()) {
+            eprintln!("Syntra: update failed ({error:?})");
+            return ExitCode::FAILURE;
+        }
     }
     match outcome {
         Ok(()) => ExitCode::SUCCESS,

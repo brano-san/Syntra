@@ -70,6 +70,7 @@ pub struct Runtime {
 pub struct ShutdownReport {
     pub left_running: Option<u32>,
     pub store_flushed: bool,
+    pub workspace_saved: bool,
     pub truncated: bool,
 }
 
@@ -468,6 +469,12 @@ impl Engine {
         match effect {
             Effect::SideAsk { session, parent, request, prompt, profile, codex } => self.ask_side(session, parent, request, &prompt, profile, codex),
             Effect::SideCancel { session, request } => self.cancel_side(session, request),
+            Effect::Update(syntra_core::update::Request::Restart) => {
+                self.publish(true);
+                self.commit();
+                self.write(Write::Checkpoint);
+            }
+            Effect::Update(_) => self.failure(None, Error::Unsupported),
             Effect::Shutdown => self.shutdown(),
             Effect::BrowseImport { .. } | Effect::ImportOne { .. } => self.job(effect),
             Effect::CancelImport { request } => self.pool.cancel_import(Some(request)),

@@ -13,6 +13,7 @@ mod work;
 mod activity;
 mod cards;
 mod messages;
+pub(crate) use messages::stamp;
 pub(crate) mod icons;
 
 use crate::effect::{Effect, GalleryImage, ImageLocation};

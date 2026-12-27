@@ -7,6 +7,7 @@ mod redesign;
 mod motion;
 mod interactions;
 mod usage;
+mod updates;
 mod composer_controls;
 mod worker_overlay;
 mod child_inspector;

@@ -17,7 +17,7 @@ pub(super) fn source(doc: &Document, from: TextPosition, to: TextPosition) -> Op
     Some(CopyResult::Ready(text.get(from.byte as usize..to.byte as usize)?.to_owned()))
 }
 
-pub(super) fn stamp(ms: i64, offset: i64, ru: bool) -> (String, String) {
+pub(crate) fn stamp(ms: i64, offset: i64, ru: bool) -> (String, String) {
     let local = ms.saturating_add(offset);
     let minutes = local.div_euclid(60_000).rem_euclid(1440);
     let time = format!("{:02}:{:02}", minutes / 60, minutes % 60);

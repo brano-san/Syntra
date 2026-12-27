@@ -178,7 +178,7 @@ impl Writer {
             Write::Save(effect) => self.save(effect)?,
             Write::Icon { project, original } => self.icon(project, original)?,
             Write::Quota(quota) => (Some(self.store.save_quota(quota)?), After::Nothing),
-            Write::Flush => (Some(self.store.request_flush()?), After::Nothing),
+            Write::Checkpoint | Write::Flush => (Some(self.store.request_flush()?), After::Nothing),
         };
         if let Some(ticket) = written {
             match ticket.wait() {

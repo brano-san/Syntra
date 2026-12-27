@@ -1,0 +1,360 @@
+mod install;
+mod source;
+
+use crate::runtime::Runtime;
+use crossbeam_channel::{bounded, Receiver, RecvTimeoutError, Sender};
+use install::Installation;
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use syntra_core::update::{Failure, Phase, Request, Status};
+use syntra_gfx::shell::Waker;
+
+const STARTUP_DELAY: Duration = Duration::from_secs(30);
+const DAILY: u64 = 86400;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Automatic,
+    Manual,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct Schedule {
+    checked: Option<u64>,
+    failures: u8,
+}
+
+fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
+}
+
+impl Schedule {
+    fn read(path: &Path) -> Self {
+        fs::File::open(path).ok().and_then(|f| serde_json::from_reader::<_, Self>(f.take(512)).ok()).filter(|s| s.checked.is_none_or(|t| t <= now())).unwrap_or_default()
+    }
+
+    fn save(&self, path: &Path) -> std::io::Result<()> {
+        let temp = path.with_extension(format!("{}.tmp", std::process::id()));
+        let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
+        let result = (|| {
+            serde_json::to_writer(&mut file, self)?;
+            file.flush()?;
+            drop(file);
+            fs::rename(&temp, path)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(temp);
+        }
+        result
+    }
+
+    fn delay(&self, at: u64) -> Duration {
+        let interval = match self.failures {
+            0 => DAILY,
+            n => (900u64 << (n - 1).min(7)).min(DAILY),
+        };
+        Duration::from_secs(self.checked.map_or(0, |t| interval.saturating_sub(at.saturating_sub(t))))
+    }
+
+    fn record(&mut self, at: u64, ok: bool) {
+        self.checked = Some(at);
+        self.failures = if ok { 0 } else { self.failures.saturating_add(1) };
+    }
+}
+
+#[derive(Default)]
+struct Control {
+    automatic: AtomicBool,
+    active: Mutex<Option<(Mode, Arc<AtomicBool>)>>,
+    stopped: AtomicBool,
+}
+
+impl Control {
+    fn begin(&self, mode: Mode) -> Option<Arc<AtomicBool>> {
+        let mut active = self.active.lock().ok()?;
+        if active.is_some() || self.stopped.load(SeqCst) || mode == Mode::Automatic && !self.automatic.load(SeqCst) {
+            return None;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        *active = Some((mode, cancel.clone()));
+        Some(cancel)
+    }
+
+    fn finish(&self) {
+        if let Ok(mut active) = self.active.lock() {
+            *active = None;
+        }
+    }
+
+    fn cancel(&self, automatic_only: bool) {
+        if let Ok(active) = self.active.lock() {
+            if let Some((mode, cancel)) = active.as_ref() {
+                if !automatic_only || *mode == Mode::Automatic {
+                    cancel.store(true, SeqCst);
+                }
+            }
+        }
+    }
+
+    fn configure(&self, on: bool) {
+        self.automatic.store(on, SeqCst);
+        if !on {
+            self.cancel(true);
+        }
+    }
+}
+
+enum Task {
+    Connect(Arc<dyn Waker>),
+    Configure,
+    Run(Request, Arc<AtomicBool>),
+}
+
+struct Candidate(PathBuf);
+
+impl Drop for Candidate {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+pub struct Updater {
+    control: Arc<Control>,
+    worker: JoinHandle<Option<(Installation, Candidate)>>,
+    exit: Receiver<Runtime>,
+}
+
+pub struct Port {
+    control: Arc<Control>,
+    requests: Sender<Task>,
+    events: Receiver<Status>,
+    exit: Sender<Runtime>,
+    pub(crate) status: Status,
+    checking_exit: bool,
+    interrupted: bool,
+    pub(crate) restarting: bool,
+    enabled: Option<bool>,
+}
+
+impl Port {
+    pub(crate) fn configure(&mut self, on: bool, waker: &Arc<dyn Waker>) {
+        if self.enabled == Some(on) {
+            return;
+        }
+        self.control.configure(on);
+        let task = if self.enabled.replace(on).is_none() { Task::Connect(waker.clone()) } else { Task::Configure };
+        let _ = self.requests.try_send(task);
+    }
+
+    pub(crate) fn receive(&mut self) -> bool {
+        let Ok(next) = self.events.try_recv() else { return false };
+        self.status = next;
+        true
+    }
+
+    pub(crate) fn request(&mut self, request: Request) {
+        if self.checking_exit || self.restarting {
+            return;
+        }
+        match request {
+            Request::Cancel => self.control.cancel(false),
+            Request::Restart => {}
+            _ => {
+                let Some(cancel) = self.control.begin(Mode::Manual) else { return };
+                if self.requests.try_send(Task::Run(request, cancel)).is_err() {
+                    self.control.finish();
+                    self.status.phase = Phase::Failed(Failure::Busy);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn prepare_restart(&mut self, busy: bool) -> bool {
+        if self.checking_exit || self.restarting || !matches!(self.status.phase, Phase::Ready | Phase::Deferred | Phase::Failed(Failure::Save)) {
+            return false;
+        }
+        if busy {
+            self.status.phase = Phase::Deferred;
+            return false;
+        }
+        self.interrupted = false;
+        self.checking_exit = true;
+        true
+    }
+
+    pub(crate) fn interrupt_restart(&mut self) {
+        if self.checking_exit {
+            self.interrupted = true;
+        }
+        if self.restarting {
+            self.restarting = false;
+            self.status.phase = Phase::Deferred;
+        }
+    }
+
+    pub(crate) fn checked(&mut self, result: Result<(), Failure>, busy: bool) {
+        if !std::mem::take(&mut self.checking_exit) {
+            return;
+        }
+        match result {
+            Err(Failure::Busy) => self.status.phase = Phase::Deferred,
+            Err(error) => self.status.phase = Phase::Failed(error),
+            Ok(()) if busy || self.interrupted => self.status.phase = Phase::Deferred,
+            Ok(()) => self.restarting = true,
+        }
+    }
+
+    pub(crate) fn shutdown(&self, runtime: Runtime) {
+        let _ = self.exit.try_send(runtime);
+    }
+}
+
+impl Updater {
+    pub fn start() -> Result<(Self, Port), Failure> {
+        let install = Installation::open()?;
+        let control = Arc::new(Control::default());
+        let (requests, rx) = bounded(4);
+        let (tx, events) = bounded(1);
+        let (exit, finished) = bounded(1);
+        let worker = Worker { control: control.clone(), rx, tx, stale: events.clone() };
+        let worker = thread::Builder::new().name("syntra-updates".into()).spawn(move || worker.run(install)).map_err(|_| Failure::Io)?;
+        let port = Port { control: control.clone(), requests, events, exit, status: Status::default(), checking_exit: false, interrupted: false, restarting: false, enabled: None };
+        Ok((Self { worker, control, exit: finished }, port))
+    }
+
+    pub fn finish(self, window_ok: bool) -> Result<(), Failure> {
+        self.control.stopped.store(true, SeqCst);
+        self.control.cancel(false);
+        let staged = self.worker.join().map_err(|_| Failure::Io)?;
+        let Ok(runtime) = self.exit.try_recv() else { return Ok(()) };
+        let report = runtime.join().map_err(|_| Failure::Save)?;
+        if !window_ok || !report.workspace_saved || !report.store_flushed || report.truncated || report.left_running != Some(0) {
+            return Err(Failure::Save);
+        }
+        let (installation, file) = staged.ok_or(Failure::Invalid)?;
+        installation.restart(&file.0)
+    }
+}
+
+struct Worker {
+    control: Arc<Control>,
+    rx: Receiver<Task>,
+    tx: Sender<Status>,
+    stale: Receiver<Status>,
+}
+
+impl Worker {
+    fn notify(&self, status: &Status, waker: &dyn Waker) {
+        let _ = self.stale.try_recv();
+        if self.tx.try_send(status.clone()).is_ok() {
+            waker.wake();
+        }
+    }
+
+    fn run(self, install: Installation) -> Option<(Installation, Candidate)> {
+        let Ok(Task::Connect(waker)) = self.rx.recv() else { return None };
+        let mut status = Status::default();
+        install.confirm();
+        status.managed = install.managed();
+        let path = crate::data_folder().map(|dir| dir.join("update-check.json"));
+        let mut schedule = path.as_deref().map(Schedule::read).unwrap_or_default();
+        status.checked = schedule.checked;
+        if std::env::var_os("SYNTRA_UPDATE_FAILED").is_some() {
+            status.phase = Phase::Failed(Failure::Restart);
+        }
+        let mut next = Instant::now() + schedule.delay(now()).max(STARTUP_DELAY);
+        let mut offer = None;
+        let mut staged = None;
+        self.notify(&status, waker.as_ref());
+        while !self.control.stopped.load(SeqCst) {
+            let auto = self.control.automatic.load(SeqCst) && !status.managed && staged.is_none();
+            let task = if auto { self.rx.recv_timeout(next.saturating_duration_since(Instant::now())) } else { self.rx.recv().map_err(|_| RecvTimeoutError::Disconnected) };
+            let (request, cancel) = match task {
+                Ok(Task::Run(request, cancel)) => (request, cancel),
+                Ok(_) => continue,
+                Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => {
+                    let Some(cancel) = self.control.begin(Mode::Automatic) else { continue };
+                    (Request::Check, cancel)
+                }
+            };
+            if request == Request::Check && staged.is_none() {
+                let previous = status.phase;
+                status.phase = Phase::Checking;
+                self.notify(&status, waker.as_ref());
+                let result = source::check(env!("CARGO_PKG_VERSION"), &cancel);
+                if cancel.load(SeqCst) {
+                    status.phase = previous;
+                    next = Instant::now() + STARTUP_DELAY;
+                } else {
+                    schedule.record(now(), result.is_ok());
+                    if let Some(path) = &path {
+                        if schedule.save(path).is_err() {
+                            syntra_gfx::diagnostics::warn("update_schedule_write");
+                        }
+                    }
+                    status.checked = schedule.checked;
+                    next = Instant::now() + schedule.delay(now());
+                    status.phase = match result {
+                        Ok(Some(found)) => {
+                            status.release = Some(found.release.clone());
+                            offer = Some(found);
+                            Phase::Available
+                        }
+                        Ok(None) => {
+                            offer = None;
+                            status.release = None;
+                            Phase::Current
+                        }
+                        Err(error) => {
+                            offer = None;
+                            status.release = None;
+                            Phase::Failed(error)
+                        }
+                    };
+                }
+            } else if request == Request::Download && !status.managed && staged.is_none() {
+                if let Some(found) = &offer {
+                    let mut last = None;
+                    let result = stage(&install, found, &cancel, &mut |phase| {
+                        if !matches!(phase, Phase::Downloading { .. }) || last.is_none_or(|at: Instant| at.elapsed() >= Duration::from_millis(80)) {
+                            last = Some(Instant::now());
+                            status.phase = phase;
+                            self.notify(&status, waker.as_ref());
+                        }
+                    });
+                    status.phase = if cancel.load(SeqCst) {
+                        Phase::Available
+                    } else {
+                        match result {
+                            Ok(file) => {
+                                staged = Some(file);
+                                Phase::Ready
+                            }
+                            Err(error) => Phase::Failed(error),
+                        }
+                    };
+                }
+            }
+            self.control.finish();
+            self.notify(&status, waker.as_ref());
+        }
+        staged.map(|file| (install, file))
+    }
+}
+
+fn stage(install: &Installation, offer: &source::Offer, cancel: &AtomicBool, progress: &mut dyn FnMut(Phase)) -> Result<Candidate, Failure> {
+    let path = install.candidate()?;
+    let hash = source::download(offer, &path, cancel, progress)?;
+    let file = Candidate(path);
+    install.seal(&file.0, hash)?;
+    Ok(file)
+}
+
+#[cfg(test)]
+mod tests;

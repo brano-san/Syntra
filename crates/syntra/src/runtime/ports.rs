@@ -119,6 +119,7 @@ pub enum Write {
     Save(Effect),
     Icon { project: ProjectId, original: Option<Vec<u8>> },
     Quota(QuotaCache),
+    Checkpoint,
     Flush,
 }
 

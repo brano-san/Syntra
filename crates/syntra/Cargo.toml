@@ -22,6 +22,7 @@ syntra-store.workspace = true
 crossbeam-channel.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 image-webp.workspace = true
 gif.workspace = true
 png.workspace = true
@@ -35,7 +36,7 @@ workspace = true
 
 [target.'cfg(windows)'.dependencies]
 syntra-windows.workspace = true
-windows = { workspace = true, features = ["Win32_Foundation", "Win32_Globalization", "Win32_Security_Cryptography", "Win32_System_SystemInformation", "Win32_System_Time"] }
+windows = { workspace = true, features = ["Win32_Foundation", "Win32_Globalization", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_SystemInformation", "Win32_System_Time"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 syntra-linux.workspace = true

@@ -218,11 +218,13 @@ impl App {
             Update::Utility { request, result, .. } => self.utility_result(request, result),
             Update::FileSuggestions { request, paths, truncated } => self.file_results(request, paths, truncated),
             Update::SideReply { session, request, text, done, failed } => self.side_reply(session, request, text, done, failed),
+            Update::RestartChecked(_) => {}
             Update::Loaded(s) => {
                 self.settings = s.settings;
                 self.settings.sidebar_width = if self.settings.sidebar_width.is_finite() { self.settings.sidebar_width.clamp(220., 420.) } else { Settings::default().sidebar_width };
                 self.settings.text_scale = if self.settings.text_scale.is_finite() { self.settings.text_scale.clamp(0.8, 1.5) } else { 1. };
-                self.layout = s.layout.filter(|_| self.settings.restore_workspace).unwrap_or_default();
+                let restore = std::mem::take(&mut self.restore_after_update);
+                self.layout = s.layout.filter(|_| restore || self.settings.restore_workspace).unwrap_or_default();
                 self.fresh.clear();
                 self.deleting.clear();
                 self.chats = s.sessions.into_iter().map(|s| (s.meta.id, Chat::stored(s))).collect();

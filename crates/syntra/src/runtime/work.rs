@@ -105,6 +105,10 @@ pub(super) struct Pool {
 }
 
 impl Pool {
+    pub(super) fn blocks_restart(&self) -> bool {
+        self.pending.values().any(|(key, _, _)| matches!(key, Key::Import(..) | Key::Utility(_) | Key::Icon(_) | Key::Attach(_) | Key::CheckAttachments(_) | Key::Other)) || !self.deferred.is_empty()
+    }
+
     pub(super) fn depths(&self) -> [usize; 4] {
         [self.jobs.len(), self.deferred.len(), self.pending.values().map(|(_, _, b)| b).sum(), self.deferred.iter().map(|(_, _, b)| b).sum()]
     }

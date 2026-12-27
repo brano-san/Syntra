@@ -549,6 +549,41 @@ fn git_watches_coalesce_cancel_and_never_start_offline_wsl() {
 }
 
 #[test]
+fn update_checkpoint_is_ordered_after_saved_work_and_does_not_close_the_store() {
+    let (mut e, log) = engine();
+    e.effect(Effect::SaveSettings(e.settings.clone()));
+    e.effect(Effect::Update(syntra_core::update::Request::Restart));
+    let settings = log.ticket(|w| matches!(w, Write::Save(Effect::SaveSettings(_))));
+    let checkpoint = log.ticket(|w| matches!(w, Write::Checkpoint));
+    assert!(settings < checkpoint);
+    ack(&mut e, settings);
+    assert!(!log.ui.lock().unwrap().iter().any(|u| matches!(u, Update::RestartChecked(_))));
+    ack(&mut e, checkpoint);
+    assert!(matches!(log.ui.lock().unwrap().last(), Some(Update::RestartChecked(Ok(())))));
+    assert!(!e.storage.done && e.closing.is_none());
+}
+
+#[test]
+fn update_checkpoint_defers_commands_and_rejects_unsaved_work() {
+    for busy in [true, false] {
+        let (mut e, log) = engine();
+        if busy {
+            start(&mut e, &log, A, ProviderKind::Claude);
+            e.effect(Effect::Submit(submit(A)));
+        } else {
+            e.effect(Effect::SaveLayout(Default::default()));
+            let ticket = log.ticket(|w| matches!(w, Write::Save(Effect::SaveLayout(_))));
+            e.ack(Ack { ticket, result: Err(Error::Closed) });
+        }
+        e.effect(Effect::Update(syntra_core::update::Request::Restart));
+        ack(&mut e, log.ticket(|w| matches!(w, Write::Checkpoint)));
+        let failure = if busy { syntra_core::update::Failure::Busy } else { syntra_core::update::Failure::Save };
+        assert!(matches!(log.ui.lock().unwrap().last(),Some(Update::RestartChecked(Err(found))) if *found==failure));
+        assert!(!e.storage.done && e.closing.is_none());
+    }
+}
+
+#[test]
 fn shutdown_ignoring_host_is_bounded_and_stops_work() {
     let (mut e, log) = engine();
     start(&mut e, &log, A, ProviderKind::Claude);
@@ -853,6 +888,7 @@ fn failed_layout_does_not_invalidate_history_flush() {
     e.tick();
     ack(&mut e, log.ticket(|w| matches!(w, Write::Flush)));
     assert!(e.report.store_flushed);
+    assert!(!e.report.workspace_saved);
     assert!(log.ui.lock().unwrap().iter().any(|u| matches!(u, Update::Failure { .. })));
 }
 

@@ -79,6 +79,12 @@ fn lines(rows: &mut Vec<Item>, text: &str) {
         }
     }
 }
+impl State {
+    pub(super) fn blocks_restart(&self) -> bool {
+        !self.pending.is_empty()
+    }
+}
+
 impl App {
     pub(super) fn select_prompt(&mut self, key: u64, name: &str) {
         let Some(p) = self.popup.as_ref().filter(|p| p.field == key) else { return };

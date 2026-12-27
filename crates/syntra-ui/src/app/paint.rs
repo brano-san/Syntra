@@ -531,7 +531,15 @@ impl App {
             }
             sidebar_icon(ui, hint, r.x + 16. * k, y + 16. * k);
             ui.label(Rect::new(r.x + 36. * k, y, r.w - 40. * k, r.h), l.t(hint), Style::Control, p.text);
-            self.surface.put(r, a, Role::Button, l.t(hint));
+            let available = hint == L::Settings && self.update_available();
+            if available {
+                ui.gfx.dl.circle(Rect::new(r.right() - 18. * k, r.y + r.h / 2. - 3. * k, 6. * k, 6. * k), p.accent);
+            }
+            if let Some(node) = self.surface.put(r, a, Role::Button, l.t(hint)) {
+                if available {
+                    node.help = Some(ui.say("Update available in About Syntra", "Доступно обновление в разделе «О Syntra»").into());
+                }
+            }
         }
         let work_height = self.working_section(ui, side);
         let short = side.h < 246. * k;

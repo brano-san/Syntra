@@ -12,4 +12,5 @@ pub mod records;
 pub mod session;
 pub mod target;
 pub mod transcript;
+pub mod update;
 pub mod workers;

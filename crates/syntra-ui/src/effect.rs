@@ -16,6 +16,7 @@ use crate::model::{Draft, HostStatus, Leaf, Project, ProviderSetup, SessionEdit,
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
+    Update(syntra_core::update::Request),
     Utility { request: u64, root: TargetPath, provider: ProviderKind, profile: syntra_core::quota::QuotaProfile, operation: syntra_core::command::Utility },
     ForkSession(Box<ForkRequest>),
     SandboxClaude { session: SessionId, connection: ConnectionId, enforce: bool },
@@ -104,6 +105,7 @@ pub enum OpenAction {
 
 #[derive(Clone, Debug)]
 pub enum Update {
+    RestartChecked(Result<(), syntra_core::update::Failure>),
     Utility { request: u64, result: Option<Arc<str>>, logout: Option<syntra_core::quota::QuotaScope> },
     Forked { parent: SessionId, revision: u64, created: Option<Box<StoredSession>>, background: bool, prompt: Option<Box<Submission>> },
     SideReply { session: SessionId, request: u64, text: String, done: bool, failed: bool },

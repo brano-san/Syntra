@@ -20,6 +20,12 @@ pub(super) struct State {
     last: Option<(SessionId, BlockId, Instant)>,
 }
 
+impl State {
+    pub(super) fn blocks_restart(&self) -> bool {
+        self.checking.is_some()
+    }
+}
+
 impl App {
     pub(super) fn repeat_prompt(&mut self, id: SessionId, block: BlockId, confirmed: Option<bool>) {
         let Some(chat) = self.chats.get(&id) else { return };

@@ -36,6 +36,12 @@ pub(in crate::app) struct CodexResult {
     state: State,
 }
 
+impl CodexResult {
+    pub(in crate::app) fn waiting(&self, connection: Option<ConnectionId>) -> bool {
+        matches!(self.state, State::Waiting) && Some(self.connection) == connection
+    }
+}
+
 fn profile(app: &App, c: &Chat) -> QuotaProfile {
     app.quota.profile(&QuotaScope { provider: c.meta.provider, target: c.meta.root.target.clone() })
 }

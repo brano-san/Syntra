@@ -1,5 +1,6 @@
 use super::*;
 use crate::app::paint::wrap_line;
+use syntra_core::update::{Phase, Request as UpdateRequest};
 
 struct Card<'a> {
     name: Vec<&'a str>,
@@ -9,9 +10,9 @@ struct Card<'a> {
     height: f32,
     stack: bool,
 }
-fn wrap<'a, B: TextBackend>(ui: &mut Ui<'_, B>, mut value: &'a str, w: f32, style: Style) -> Vec<&'a str> {
+fn wrap<'a, B: TextBackend>(ui: &mut Ui<'_, B>, mut value: &'a str, w: f32, style: Style, limit: usize) -> Vec<&'a str> {
     let mut result = Vec::new();
-    while !value.is_empty() && result.len() < 4 {
+    while !value.is_empty() && result.len() < limit {
         let (head, rest) = wrap_line(ui, value, w, style);
         result.push(head);
         value = rest;
@@ -31,8 +32,8 @@ fn geometry<'a, B: TextBackend>(ui: &mut Ui<'_, B>, item: &'a Item, width: f32, 
     let stack = width < 420. * k * large && control > 90.;
     let control = (control * k * large).min(width * if stack { 0.94 } else { 0.45 }).round();
     let w = (width - 32. * k - if item.name == "Syntra" { 52. * k } else { 0. } - if !stack && control > 0. { control + 18. * k } else { 0. }).max(40. * k);
-    let name = wrap(ui, if matches!(item.action, A::Connect(_) | A::Check(_)) { item.value.as_deref().unwrap_or_default() } else { &item.name }, w, Style::Control);
-    let hint = wrap(ui, &item.detail, w, Style::Caption);
+    let name = wrap(ui, if matches!(item.action, A::Connect(_) | A::Check(_)) { item.value.as_deref().unwrap_or_default() } else { &item.name }, w, Style::Control, 4);
+    let hint = wrap(ui, &item.detail, w, Style::Caption, if matches!(item.decor, Decor::Footnote) { 640 } else { 4 });
     let content = ui.line_height(Style::Control) * name.len() as f32 + ui.line_height(Style::Caption) * hint.len() as f32;
     let height = if matches!(item.decor, Decor::Heading) {
         34. * k * large
@@ -57,6 +58,7 @@ impl App {
         let x = r.x + nav + pad;
         let width = (w - nav - 2. * pad).max(0.);
         let page = self.preferences.page;
+        let update_available = self.update_available();
         let sf = &mut self.surface;
         sf.hits.set_layer(3);
         sf.group(Role::Dialog, l.t(L::Settings), r, Region::Menu, pop.field);
@@ -103,7 +105,14 @@ impl App {
                     ui.gfx.dl.round_rect(row, if current { p.selected } else { p.hover }, 7. * k)
                 }
                 ui.label(row.inset(11. * k, 0.), label, Style::Control, if current { p.text } else { p.secondary });
+                let available = category == Page::About && update_available;
+                if available {
+                    ui.gfx.dl.circle(Rect::new(row.right() - 18. * k, row.y + row.h / 2. - 3. * k, 6. * k, 6. * k), p.accent);
+                }
                 if let Some(n) = sf.put(row, A::Setting(Setting::Page(category)), Role::Tab, label) {
+                    if available {
+                        n.help = Some(ui.say("Update available", "Доступно обновление").into());
+                    }
                     n.selected = Some(current);
                 }
             }
@@ -134,6 +143,17 @@ impl App {
             }
             let active = i == pop.selected && !self.preferences.query;
             let anchor = draw_card(ui, sf, row, card, item, active, &self.settings);
+            if let (A::Setting(Setting::Update(UpdateRequest::Cancel)), Phase::Downloading { received, total }) = (&item.action, self.updates.phase) {
+                let bar = Rect::new(row.x + 16. * k, row.bottom() - 7. * k, (row.w - 32. * k).max(0.), 3. * k);
+                ui.gfx.dl.round_rect(bar, p.track, 1.5 * k);
+                if total > 0 {
+                    let done = (received as f64 / total as f64).min(1.) as f32;
+                    ui.gfx.dl.round_rect(Rect { w: bar.w * done, ..bar }, p.accent, 1.5 * k);
+                }
+                if let Some(node) = sf.put(bar, A::Disabled, Role::ProgressBar, &item.name) {
+                    node.value = Some(item.detail.clone());
+                }
+            }
             if let A::Setting(Setting::Menu(kind)) = item.action {
                 if self.preferences.menu.is_some_and(|(key, _)| key == kind) {
                     menu_anchor = Some(anchor)

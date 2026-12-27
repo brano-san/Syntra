@@ -11,3 +11,4 @@ mod library;
 pub mod runtime;
 pub mod shell;
 mod targets;
+pub mod update;

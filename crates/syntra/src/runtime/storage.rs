@@ -26,9 +26,16 @@ pub(super) struct Storage {
     pub flushing: bool,
     pub done: bool,
     broken: bool,
+    failed_drafts: HashSet<SessionId>,
+    failed_settings: bool,
+    failed_layout: bool,
 }
 
 impl Storage {
+    fn saved(&self) -> bool {
+        !self.broken && !self.failed_layout && !self.failed_settings && self.failed_drafts.is_empty()
+    }
+
     pub(super) fn cancel_gallery(&mut self, close: bool) {
         self.reads.retain(|(_, _, e)| !matches!(e, Effect::GalleryPage { .. }) && (!close || !matches!(e, Effect::GalleryIndex { .. })));
     }
@@ -71,6 +78,9 @@ enum Receipt {
     Delete(SessionId),
     Draft(SessionId),
     Queue(SessionId, syntra_core::records::QueueEdit),
+    Checkpoint,
+    Preferences,
+    Layout,
     Flush,
     Other,
 }
@@ -223,6 +233,9 @@ impl Engine {
                 state.latest = self.storage.next + 1;
                 Receipt::Settings(*session, settings.clone())
             }
+            Write::Checkpoint => Receipt::Checkpoint,
+            Write::Save(Effect::SaveSettings(_)) => Receipt::Preferences,
+            Write::Save(Effect::SaveLayout(_)) => Receipt::Layout,
             Write::Flush => Receipt::Flush,
             _ => Receipt::Other,
         };
@@ -263,6 +276,21 @@ impl Engine {
     pub(super) fn ack(&mut self, ack: Ack) {
         let Some(receipt) = self.storage.tickets.remove(&ack.ticket) else { return };
         let success = ack.result.is_ok();
+        match &receipt {
+            Receipt::Preferences => self.storage.failed_settings = !success,
+            Receipt::Layout => self.storage.failed_layout = !success,
+            Receipt::Draft(id) if !success => {
+                if self.storage.failed_drafts.len() >= 1024 {
+                    self.storage.broken = true;
+                } else {
+                    self.storage.failed_drafts.insert(*id);
+                }
+            }
+            Receipt::Draft(id) | Receipt::Delete(id) if success => {
+                self.storage.failed_drafts.remove(id);
+            }
+            _ => {}
+        }
         let changed = match &receipt {
             Receipt::Data { items, submit: Some(_) } => items.first().map(|x| x.0),
             Receipt::Queue(id, _) => Some(*id),
@@ -300,7 +328,7 @@ impl Engine {
             }
             Err(_) if matches!(receipt, Receipt::Import(..)) => {}
             Err(e) => {
-                self.storage.broken |= matches!(receipt, Receipt::History(..) | Receipt::Data { .. } | Receipt::Bind(..) | Receipt::Create(_) | Receipt::Draft(_) | Receipt::Delete(_));
+                self.storage.broken |= matches!(receipt, Receipt::History(..) | Receipt::Data { .. } | Receipt::Bind(..) | Receipt::Create(_) | Receipt::Delete(_));
                 let session = match &receipt {
                     Receipt::History(meta, _) => Some(meta.id),
                     Receipt::Fork { parent, .. } => Some(*parent),
@@ -447,9 +475,29 @@ impl Engine {
                 self.emit(Update::DeleteResult { session, deleted: success });
                 self.resume_flush();
             }
+            Receipt::Checkpoint => {
+                use syntra_core::update::Failure;
+                let busy = !self.sides.is_empty()
+                    || self.pool.blocks_restart()
+                    || !self.storage.deleting.is_empty()
+                    || !self.storage.submitting.is_empty()
+                    || self.sessions.values().any(|session| {
+                        let status = session.state.status();
+                        session.pending.is_some() || session.waiting.is_some() || session.resuming.is_some() || session.replacing || status.turn.is_some() || !status.approvals.is_empty()
+                    });
+                let result = if !success || !self.storage.saved() {
+                    Err(Failure::Save)
+                } else if busy {
+                    Err(Failure::Busy)
+                } else {
+                    Ok(())
+                };
+                self.emit(Update::RestartChecked(result));
+            }
             Receipt::Flush => {
                 self.storage.done = true;
-                self.report.store_flushed = success && !self.storage.broken;
+                self.report.store_flushed = success && !self.storage.broken && self.storage.failed_drafts.is_empty();
+                self.report.workspace_saved = success && self.storage.saved();
             }
             _ => {}
         }

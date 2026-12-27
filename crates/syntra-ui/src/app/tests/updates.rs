@@ -1,0 +1,180 @@
+use super::*;
+use preferences::Page;
+use syntra_core::update::{Failure, Phase, Release, Request as UpdateRequest, Status};
+
+fn about(a: &mut App, phase: Phase) {
+    a.show(Panel::Settings, Rect::default());
+    a.category(Page::About);
+    a.update_status(Status { managed: false, checked: Some(0), phase, release: Some(Release { version: "1.0.0".into(), notes: "Release details".into() }) });
+}
+
+fn request(a: &mut App, r: UpdateRequest) -> Vec<Effect> {
+    a.setting(Setting::Update(r));
+    a.take_effects()
+}
+
+#[test]
+fn old_preferences_default_to_checks_and_opt_out_round_trips() {
+    let v: Settings = serde_json::from_str("{}").unwrap();
+    assert!(v.auto_updates);
+    let mut a = scene(0);
+    about(&mut a, Phase::Idle);
+    assert!(a.auto_updates());
+    a.setting(Setting::AutoUpdates);
+    assert!(!a.auto_updates());
+    let saved = a.take_effects();
+    let Effect::SaveSettings(saved) = saved.last().unwrap() else { panic!() };
+    let restored: Settings = serde_json::from_slice(&serde_json::to_vec(saved).unwrap()).unwrap();
+    assert!(!restored.auto_updates);
+    assert!(matches!(request(&mut a, UpdateRequest::Check).as_slice(), [Effect::Update(UpdateRequest::Check)]));
+}
+
+#[test]
+fn managed_checks_show_release_notes_and_forbid_replacement() {
+    let mut a = scene(0);
+    about(&mut a, Phase::Available);
+    a.updates.managed = true;
+    frame(&mut a, 1200.);
+    assert!(!a.auto_updates());
+    assert!(a.surface.tree.nodes.iter().any(|n| n.name == "Release notes" && n.help.as_deref() == Some("Release details")));
+    assert!(!a.popup.as_ref().unwrap().entries.iter().any(|i| i.action == Action::Setting(Setting::AutoUpdates)));
+    a.take_effects();
+    a.setting(Setting::AutoUpdates);
+    assert!(request(&mut a, UpdateRequest::Download).is_empty());
+    assert!(matches!(request(&mut a, UpdateRequest::Check).as_slice(), [Effect::Update(UpdateRequest::Check)]));
+    a.updates.phase = Phase::Ready;
+    assert!(request(&mut a, UpdateRequest::Restart).is_empty());
+}
+
+#[test]
+fn progress_and_dates_render_in_both_languages_and_at_multiple_scales() {
+    for (ru, k, w) in [(true, 1., 1200.), (false, 1.25, 1200.), (true, 1.5, 500.), (false, 2., 480.)] {
+        let mut a = App::new(ru);
+        about(&mut a, Phase::Downloading { received: 3_000_000, total: 8_000_000 });
+        a.set_utc_offset(Duration::from_secs(3 * 60 * 60), false);
+        let mut gfx = Gfx::new(TestText, 1024);
+        a.frame(&mut gfx, FrameInfo { scale: k, ..info(w * k, 850. * k) });
+        let progress = a.surface.tree.nodes.iter().find(|n| n.role == Role::ProgressBar).unwrap();
+        assert_eq!(progress.value.as_deref(), Some(if ru { "37% · 3,0 / 8,0 МБ" } else { "37% · 3.0 / 8.0 MB" }));
+        assert!(progress.bounds.right() <= w * k);
+        assert!(a.surface.tree.nodes.iter().any(|n| n.help.as_deref().is_some_and(|s| s.contains(if ru { "01.01.1970 · 03:00" } else { "1970-01-01 · 03:00" }))));
+        button(&a, &Action::Setting(Setting::Update(UpdateRequest::Cancel)));
+        a.take_effects();
+        assert!(request(&mut a, UpdateRequest::Download).is_empty());
+        assert!(matches!(request(&mut a, UpdateRequest::Cancel).as_slice(), [Effect::Update(UpdateRequest::Cancel)]));
+    }
+}
+
+#[test]
+fn long_notes_page_on_character_boundaries_and_reset_for_new_release() {
+    let mut a = scene(0);
+    about(&mut a, Phase::Available);
+    let mut status = a.updates.clone();
+    status.release.as_mut().unwrap().notes = format!("{}\n{}", "я".repeat(650), "Заметка\n".repeat(14));
+    a.update_status(status);
+    frame(&mut a, 1200.);
+    let notes = |a: &App| a.popup.as_ref().unwrap().entries.iter().find(|i| i.name == "Release notes").unwrap().clone();
+    assert_eq!(notes(&a).detail, "я".repeat(640));
+    let mut pages = 0;
+    loop {
+        let Action::Setting(Setting::Notes(offset)) = notes(&a).action else { panic!() };
+        a.setting(Setting::Notes(offset));
+        frame(&mut a, 1200.);
+        pages += 1;
+        if offset == 0 {
+            break;
+        }
+        assert!(pages < 5);
+    }
+    assert_eq!(pages, 3);
+    assert_eq!(notes(&a).detail, "я".repeat(640));
+    a.setting(Setting::Notes(1280));
+    a.update_status(Status { phase: Phase::Available, release: Some(Release { version: "1.0.1".into(), notes: "New content".into() }), ..Default::default() });
+    frame(&mut a, 1200.);
+    assert_eq!(notes(&a).detail, "New content");
+    assert_eq!(notes(&a).action, Action::Disabled);
+}
+
+#[test]
+fn invalid_actions_rejected_and_retry_checks_again() {
+    let mut a = scene(0);
+    about(&mut a, Phase::Available);
+    a.setting(Setting::Update(UpdateRequest::Download));
+    assert!(matches!(request(&mut a, UpdateRequest::Download).as_slice(), [Effect::Update(UpdateRequest::Download)]));
+    for phase in [Phase::Checking, Phase::Verifying] {
+        a.updates.phase = phase;
+        for r in [UpdateRequest::Check, UpdateRequest::Cancel, UpdateRequest::Download, UpdateRequest::Restart] {
+            assert!(request(&mut a, r).is_empty());
+        }
+    }
+    for failure in [Failure::Signature, Failure::Verifier, Failure::Network, Failure::Invalid, Failure::Unsupported, Failure::Io, Failure::Busy, Failure::Restart] {
+        a.updates.phase = Phase::Failed(failure);
+        assert!(request(&mut a, UpdateRequest::Restart).is_empty());
+        assert!(matches!(request(&mut a, UpdateRequest::Check).as_slice(), [Effect::Update(UpdateRequest::Check)]));
+    }
+}
+
+#[test]
+fn restart_defers_for_agents_hidden_chats_and_unsaved_editors() {
+    let mut active = scene(1);
+    about(&mut active, Phase::Ready);
+    assert!(active.update_busy());
+    assert!(request(&mut active, UpdateRequest::Restart).is_empty());
+    for c in active.chats.values_mut() {
+        c.status = SessionStatus::default();
+    }
+    assert!(active.update_busy());
+    let mut a = scene(0);
+    assert!(!a.update_busy());
+    let id = a.current().unwrap();
+    let other = *a.chats.keys().find(|&&k| k != id).unwrap();
+    a.chats.get_mut(&other).unwrap().outbox.state.busy = true;
+    assert!(a.update_busy());
+    a.chats.get_mut(&other).unwrap().outbox.state.busy = false;
+    assert!(a.open_side(id, ""));
+    let side = a.sides.get_mut(&id).unwrap();
+    side.editor.insert("pending", false);
+    side.visible = false;
+    assert!(a.update_busy());
+    a.sides.clear();
+    let c = a.chats.get_mut(&id).unwrap();
+    c.meta.root.path = Default::default();
+    c.editor.insert("no project", false);
+    assert!(a.update_busy());
+    about(&mut a, Phase::Deferred);
+    assert!(!request(&mut a, UpdateRequest::Restart).iter().any(|e| matches!(e, Effect::Update(_))));
+}
+
+#[test]
+fn restart_saves_drafts_layout_and_preferences_before_preflight_and_retries_failed_writes() {
+    let mut a = scene(0);
+    about(&mut a, Phase::Ready);
+    let id = a.chats.values().find(|c| c.persisted).unwrap().meta.id;
+    a.chats.get_mut(&id).unwrap().editor.insert("draft", false);
+    for phase in [Phase::Ready, Phase::Failed(Failure::Save)] {
+        a.updates.phase = phase;
+        assert!(!a.update_busy());
+        let effects = request(&mut a, UpdateRequest::Restart);
+        assert!(effects.iter().any(|e| matches!(e,Effect::SaveDraft {session,draft} if *session==id && draft.text=="draft")));
+        assert!(matches!(effects.as_slice(), [.., Effect::SaveLayout(_), Effect::SaveSettings(_), Effect::Update(UpdateRequest::Restart)]));
+        assert!(a.chats[&id].editor.due.is_none());
+    }
+}
+
+#[test]
+fn updater_restores_workspace_once_without_changing_user_preference() {
+    let mut app = App::new(false);
+    let mut layout = Layout::new();
+    let pane = layout.focused();
+    layout.open_tab(pane, 0).unwrap();
+    layout.open_tab(pane, 1).unwrap();
+    let snap = Snapshot { settings: Settings { restore_workspace: false, ..Default::default() }, layout: Some(layout), ..Default::default() };
+    app.restore_after_update();
+    app.update(Update::Loaded(Box::new(snap.clone())));
+    app.drain();
+    assert_eq!(app.layout.pane(pane).unwrap().tabs.len(), 2);
+    assert!(!app.settings.restore_workspace);
+    app.update(Update::Loaded(Box::new(snap)));
+    app.drain();
+    assert_ne!(app.layout.focused(), pane);
+}
