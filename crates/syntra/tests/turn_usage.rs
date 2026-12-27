@@ -21,9 +21,12 @@ fn usage_popup_for_each_provider_is_available_from_the_saved_turn_in_both_langua
                 s.event(Event::ReducedMotion(true));
                 s.wait_text("Checking the project");
                 s.resize(435, 510, 1.);
+                let viewport = s.node(Role::List, "mixed").bounds;
+                s.wheel(viewport, 500.);
             }
             let r = s.node(Role::Text, "Checking the project").bounds;
             let position = (r.x + 12., r.y + r.h / 2.);
+            assert!(nodes(&s.tree(), Role::List).iter().any(|list| list.bounds.contains(position.0, position.1)));
             s.press(position, MouseButton::Right);
             s.release(position, MouseButton::Right);
             s.click(Role::MenuItem, if ru { "Расход за ход" } else { "Token usage for this turn" });

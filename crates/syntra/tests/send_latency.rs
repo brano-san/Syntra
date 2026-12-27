@@ -5,15 +5,31 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use syntra_gfx::a11y::Role;
 use syntra_gfx::input::{Event, Key, Mods};
 
-fn send(s: &mut Stage, round: usize, typing: Duration) -> [u128; 4] {
+#[derive(Clone, Copy)]
+enum Input {
+    Type(u64),
+    Paste(u64),
+}
+
+fn send(s: &mut Stage, round: usize, input: Input) -> [u128; 4] {
     let name = format!("probe{round}");
     let prompt = format!("lab-receipt {name}");
     let prefix = format!("received {name} ");
-    s.click(Role::Edit, "Write");
-    s.text(&prompt);
-    let deadline = Instant::now() + typing;
+    let delay = match input {
+        Input::Type(ms) => {
+            s.click(Role::Edit, "Write");
+            s.text(&prompt);
+            ms
+        }
+        Input::Paste(ms) => ms,
+    };
+    let deadline = Instant::now() + Duration::from_millis(delay);
     while Instant::now() < deadline {
         s.step(Duration::from_millis(12));
+    }
+    if matches!(input, Input::Paste(_)) {
+        s.click(Role::Edit, "Write");
+        s.paste(syntra_gfx::input::ClipboardContent { text: Some(prompt.clone()), ..Default::default() });
     }
     let mut cleared = None;
     let mut printed = None;
@@ -61,7 +77,7 @@ fn send_latency() {
         s.select(0, provider);
         let mut rows = Vec::new();
         for n in 0..=20 {
-            let row = send(&mut s, n, Duration::ZERO);
+            let row = send(&mut s, n, Input::Type(0));
             if n == 0 {
                 println!("{provider} first [frame, clear, show, provider] us {row:?}");
             } else {
@@ -72,12 +88,16 @@ fn send_latency() {
             rows.sort_unstable_by_key(|row| row[index]);
             println!("{provider} {label} us p50={} p95={} max={}", rows[9][index], rows[18][index], rows[19][index]);
         }
-        for (i, delay) in [0, 650, 650, 650, 650, 650].into_iter().enumerate() {
+        for (i, input) in [Input::Type(0), Input::Type(650), Input::Type(650), Input::Type(650), Input::Type(650), Input::Type(650), Input::Paste(0), Input::Paste(300)].into_iter().enumerate() {
             s = s.restart(false, 1.);
             s.event(Event::ReducedMotion(true));
             s.wait("restored history", |t| has(t, Role::Text, "received probe20 "));
-            let row = send(&mut s, 21 + i, Duration::from_millis(delay));
-            println!("{provider} resume typing={delay}ms [frame, clear, show, provider] us {row:?}");
+            let row = send(&mut s, 21 + i, input);
+            let (phase, delay) = match input {
+                Input::Type(ms) => ("typing", ms),
+                Input::Paste(ms) => ("before-paste", ms),
+            };
+            println!("{provider} resume {phase}={delay}ms [frame, clear, show, provider] us {row:?}");
         }
     }
     s.close();

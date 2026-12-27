@@ -1104,6 +1104,25 @@ fn enter_journals_unsaved_text_before_validation() {
 }
 
 #[test]
+fn paste_and_enter_in_one_frame_submit_the_complete_text_once() {
+    let mut a = scene(0);
+    let mut cx = Window::default();
+    a.event(Event::Text("prefix ".into()), &mut cx);
+    key(&mut a, &mut cx, Key::Char('v'), Mods::CTRL);
+    let content = ClipboardContent { text: Some("Привет 🙂".into()), ..Default::default() };
+    a.event(Event::Clipboard { token: cx.token, content }, &mut cx);
+    assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Submit(_))));
+    key(&mut a, &mut cx, Key::Enter, Mods::NONE);
+    let effects = a.take_effects();
+    let mut sent = effects.iter().filter_map(|e| match e {
+        Effect::Submit(s) => Some(s.text.as_ref()),
+        _ => None,
+    });
+    assert_eq!(sent.next(), Some("prefix Привет 🙂"));
+    assert_eq!(sent.next(), None);
+}
+
+#[test]
 fn paste_precedes_send() {
     let mut a = scene(0);
     let mut cx = Window::default();
