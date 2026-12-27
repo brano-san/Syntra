@@ -1575,6 +1575,35 @@ fn stale_catalogue_after_account_switch_is_discarded() {
 }
 
 #[test]
+fn turn_usage_computes_deltas_within_each_turn_and_ignores_duplicates_and_stale_events() {
+    let (mut a, mut o) = ready();
+    let usage = |id, base, i, n| json!({"method":"thread/tokenUsage/updated","params":{"threadId":"main","turnId":id,"tokenUsage":{"total":{"inputTokens":base,"outputTokens":n},"last":{"inputTokens":i,"outputTokens":5}}}});
+    feed(&mut a, &mut o, turn("main", "first", "inProgress"));
+    feed(&mut a, &mut o, usage("first", 380, 80, 54));
+    feed(&mut a, &mut o, usage("first", 380, 80, 54));
+    feed(&mut a, &mut o, usage("wrong", 700, 320, 99));
+    feed(&mut a, &mut o, usage("first", 480, 100, 59));
+    feed(&mut a, &mut o, turn("main", "first", "completed"));
+    feed(&mut a, &mut o, turn("main", "next", "inProgress"));
+    feed(&mut a, &mut o, usage("first", 1050, 50, 82));
+    feed(&mut a, &mut o, usage("next", 493, 13, 64));
+    feed(&mut a, &mut o, turn("main", "next", "completed"));
+    feed(&mut a, &mut o, turn("main", "reset", "inProgress"));
+    feed(&mut a, &mut o, usage("reset", 508, 15, 69));
+    feed(&mut a, &mut o, usage("reset", 0, 15, 74));
+    feed(&mut a, &mut o, turn("main", "reset", "completed"));
+    let readings = o
+        .events
+        .iter()
+        .filter_map(|e| match &e.event {
+            AgentEvent::TurnUsage { turn, usage } => Some((turn.as_str(), usage.input, usage.output, usage.partial)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(readings, [("first", Some(180), Some(10), false), ("next", Some(13), Some(5), false), ("reset", None, Some(10), true)]);
+}
+
+#[test]
 fn context_accepts_only_the_current_turn_and_model_without_session_totals() {
     let (mut a, mut o) = ready();
     feed(&mut a, &mut o, turn("main", "current", "inProgress"));

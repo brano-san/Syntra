@@ -118,6 +118,8 @@ pub struct TurnRecord {
     pub first: u32,
     pub end: u32,
     pub completed: bool,
+    #[serde(default)]
+    pub usage: Option<TurnUsage>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -185,6 +187,7 @@ pub struct SessionState {
     turn_start: u32,
     recorded_end: u32,
     finished: Vec<TurnRecord>,
+    usage: Option<TurnUsage>,
     closed_approvals: HashSet<ApprovalId>,
     unwritten_replies: HashSet<ApprovalId>,
     flushed: u64,
@@ -213,6 +216,7 @@ impl SessionState {
             turn_start: 0,
             recorded_end: resume.next_block,
             finished: vec![],
+            usage: None,
             closed_approvals: HashSet::new(),
             unwritten_replies: HashSet::new(),
             flushed: resume.through,
@@ -351,6 +355,11 @@ impl SessionState {
                 }
                 self.main.transcript.operation_finished(at_ms, &key, result);
             }
+            AgentEvent::TurnUsage { turn, usage } => {
+                if foreground && self.main.turn.as_ref() == Some(&turn) {
+                    self.usage = Some(usage);
+                }
+            }
             AgentEvent::TurnStarted { turn, origin } => self.turn_started(at_ms, scope, turn, origin),
             AgentEvent::TurnEnded { turn, outcome } => self.turn_ended(at_ms, scope, &turn, outcome),
             AgentEvent::ApprovalRequested(request) => self.approval_requested(at_ms, scope, request),
@@ -449,6 +458,7 @@ impl SessionState {
             if let TurnOrigin::User { message } = &origin {
                 self.main.transcript.delivered(message, Delivery::Accepted);
             }
+            self.usage = None;
             self.first_turn_block = self.main.transcript.len();
             self.turn_start = match &origin {
                 TurnOrigin::User { message } => self.main.transcript.message_id(message).map(|id| id.0),
@@ -493,7 +503,7 @@ impl SessionState {
             let end = self.main.transcript.len() as u32;
             if end > self.turn_start {
                 self.recorded_end = end;
-                self.finished.push(TurnRecord { turn: turn.clone(), source: self.status.ready.as_ref().map(|r| r.external_id.clone()), first: self.turn_start, end, completed: outcome == TurnOutcome::Completed });
+                self.finished.push(TurnRecord { usage: self.usage.take(), turn: turn.clone(), source: self.status.ready.as_ref().map(|r| r.external_id.clone()), first: self.turn_start, end, completed: outcome == TurnOutcome::Completed });
             }
             self.status.turn = None;
             self.status.last_finished_turn = Some(turn.clone());

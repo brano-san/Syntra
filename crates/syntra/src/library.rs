@@ -244,6 +244,7 @@ impl Shelf {
     pub fn answer(&self, effect: Effect) -> Result<Update> {
         let _read = syntra_gfx::diagnostics::span("storage");
         Ok(match effect {
+            Effect::LoadTurnUsage { session, block, request } => Update::TurnUsage { request, usage: self.0.usage(session, block)?.wait()? },
             Effect::InspectTurn { session, block, request, native, russian } => {
                 let preview = self.0.turn(session, block, native, russian)?.wait()?;
                 Update::TurnDetails { request, preview: preview.map(Box::new) }

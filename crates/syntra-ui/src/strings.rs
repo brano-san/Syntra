@@ -19,6 +19,7 @@ macro_rules! catalogue {
 }
 catalogue! {
 Phone:"Phone summary","Сводка на телефоне";
+TurnUsage:"Token usage for this turn","Расход за ход";
 ForkAt:"Fork after this turn…","Ветка после этого хода…";
 ForkChat:"Fork conversation","Создать ветку чата";
 BranchChat:"Fork with a name [name]","Создать ветку чата [название]";

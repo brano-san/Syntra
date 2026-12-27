@@ -68,6 +68,9 @@ impl App {
         self.found.clear();
         let context = self.context_review(&kind);
         let mut popup = Popup { kind, anchor, field: token(), context, filters: Default::default(), editor, entries: vec![], selected: 0, scroll: 0., reveal: true, follow_check: false, workers_changed: false, provider_scroll: HashMap::new() };
+        if let Panel::TurnUsage(session, block, turn_usage::Report::Loading) = popup.kind {
+            self.effects.push(Effect::LoadTurnUsage { session, block, request: popup.field });
+        }
         if let Panel::Turn(review) = &popup.kind {
             self.effects.push(Effect::InspectTurn { session: review.id, block: review.block, request: popup.field, native: review.native, russian: self.lang().0 });
         }
@@ -135,6 +138,7 @@ impl App {
         match p.kind.clone() {
             Panel::Utility(d) => return self.utility_rows(&d, p),
             Panel::Turn(r) => return self.turn_rows(&r, p),
+            Panel::TurnUsage(id, block, report) => return self.turn_usage_rows(id, block, report),
             Panel::ClaudeSlash(review) => return review.rows(l, p.field),
             Panel::ClaudeExtra(id, view) => return self.claude_entries(id, view, p.field),
             Panel::CodexExtra(id, kind) => return self.codex_extra_items(id, kind),
@@ -365,14 +369,19 @@ impl App {
                 if let Some(s) = self.chats.get(&id).filter(|c| c.scope == scope).and_then(Chat::current) {
                     let command = |cmd| A::Transcript(id, scope.clone(), cmd);
                     rows.push(row(L::Copy, if s.view.selection().is_some() { command(TextCommand::Copy) } else { A::Disabled }).value("Ctrl+C"));
+                    if scope == Scope::Foreground {
+                        rows.push(row(L::Quote, quote.map_or(A::Disabled, |q| command(TextCommand::Quote(q)))));
+                    }
                     if let Some(block) = block {
                         rows.push(Item::new(if l.0 { "Копировать сообщение" } else { "Copy message" }, command(TextCommand::CopyMessage(block))));
                     }
                     if scope == Scope::Foreground {
+                        if let Some(block) = block {
+                            rows.push(row(L::TurnUsage, A::Open(Panel::TurnUsage(id, block, turn_usage::Report::Loading))));
+                        }
                         if let Some(review) = block.and_then(|b| self.review_turn(id, b)) {
                             rows.push(row(L::ForkAt, A::Open(Panel::Turn(Arc::new(review)))));
                         }
-                        rows.push(row(L::Quote, quote.map_or(A::Disabled, |q| command(TextCommand::Quote(q)))));
                         rows.extend(self.transfer_item(id));
                         rows.extend(self.comparison_item(id));
                     }
@@ -581,6 +590,7 @@ impl App {
             Panel::Context(_) => (L::RecoverySummary, 620., true),
             Panel::Transfer(_) => (L::TransferContext, 620., true),
             Panel::Turn(_) => (L::ForkAt, 620., true),
+            Panel::TurnUsage(..) => (L::TurnUsage, 470., true),
             Panel::Compare(..) => (L::CompareHistory, 680., true),
             Panel::Setup(_) => (L::Setup, 540., true),
             Panel::ClaudeExtra(_, view) => (view.label(), 560., true),

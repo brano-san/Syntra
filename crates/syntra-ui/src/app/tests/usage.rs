@@ -23,6 +23,28 @@ fn calls(a: &mut App) -> Vec<(ProviderKind, Target, u64)> {
 }
 
 #[test]
+fn turn_usage_ignores_stale_replies_formats_complete_api_estimates_and_marks_missing_data() {
+    for (provider, partial, priced) in [(ProviderKind::Claude, false, true), (ProviderKind::Claude, true, false), (ProviderKind::Codex, false, false)] {
+        let mut a = scene(1);
+        let id = a.current().unwrap();
+        a.settings.language = Language::Russian;
+        a.chats.get_mut(&id).unwrap().meta.provider = provider;
+        let usage = TurnUsage { input: Some(1_234_567), output: (!partial).then_some(20), cached_input: Some(500), cache_write: Some(10), api_list_usd_micros: Some(1234), partial };
+        a.show(Panel::TurnUsage(id, BlockId(1), turn_usage::Report::Loading), Rect::default());
+        let request = a.popup.as_ref().unwrap().field;
+        a.update(Update::TurnUsage { request: request + 1, usage: None });
+        a.update(Update::TurnUsage { request, usage: Some(usage) });
+        a.update(Update::TurnUsage { request, usage: None });
+        frame(&mut a, 410.);
+        let rows = &a.popup.as_ref().unwrap().entries;
+        assert!(rows.iter().any(|i| i.value.as_deref() == Some("1\u{202f}234\u{202f}567")));
+        assert_eq!(rows.iter().any(|i| i.value.as_deref() == Some("0,001234 USD")), priced);
+        assert_eq!(rows.iter().any(|i| i.value.as_deref() == Some("—")), partial);
+        assert_eq!(rows.iter().any(|i| i.name.contains("недоступна")), partial);
+    }
+}
+
+#[test]
 fn usage_clicks_join_only_requested_rows_and_keep_partial_results() {
     let mut a = scene(0);
     let mut cx = Window::default();
