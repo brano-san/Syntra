@@ -40,6 +40,10 @@ fn codex_display_and_presets_work_inside_the_chat() {
     s.say(0, "/voice");
     s.shot("codex-voice");
     s.key(Key::Escape, Mods::NONE);
+    if !cfg!(windows) {
+        assert_eq!(s.node(Role::Edit, "Write").value.as_deref(), Some("/voice"));
+        s.ctrl('a');
+    }
     s.say(0, "/presets save check Check tests");
     s.wait("presets", |t| has(t, Role::MenuItem, "check"));
     s.shot("codex-presets");

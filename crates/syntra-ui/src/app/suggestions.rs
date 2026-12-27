@@ -149,8 +149,32 @@ impl App {
             self.manage_providers();
             return true;
         }
+        if chat.meta.provider == ProviderKind::Codex && lower == "setup-default-sandbox" && (!cfg!(windows) || !chat.meta.root.target.is_local()) {
+            self.error(if l.0 { "Проверка песочницы доступна только для локального Codex в Windows." } else { "The sandbox check requires local Codex on Windows." });
+            return true;
+        }
+        if lower == "compact" && args.trim().is_empty() {
+            if command.is_none() {
+                self.error(if l.0 { "Текущее подключение не поддерживает сжатие контекста." } else { "The current connection does not support context compaction." });
+                return true;
+            }
+            if chat.live().is_some()
+                || !chat.status.approvals.is_empty()
+                || chat.pending.is_some()
+                || chat.meta.archived
+                || chat.outbox.state.busy
+                || !chat.outbox.state.items.is_empty()
+                || chat.outbox.adding.is_some()
+                || chat.outbox.taking.is_some()
+                || chat.attaching != 0
+                || !chat.editor.draft.attachments.is_empty()
+            {
+                self.error(if l.0 { "Для сжатия нужен свободный чат без очереди и вложений." } else { "Compaction requires an idle chat with no queued messages or attachments." });
+                return true;
+            }
+        }
         if let Some(slash::Command::Provider(connection, name)) = &command {
-            if chat.live().is_none() && name == "compact" && args.trim().is_empty() && chat.pending.is_none() && chat.editor.draft.attachments.is_empty() {
+            if name == "compact" && args.trim().is_empty() {
                 let connection = *connection;
                 self.route(Effect::Agent(CommandEnvelope { session: id, connection, command: AgentCommand::Compact }));
                 if let Some(c) = self.chats.get_mut(&id) {

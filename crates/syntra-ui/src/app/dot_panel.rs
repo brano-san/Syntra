@@ -12,11 +12,27 @@ pub(super) struct Panel {
     button: Option<MouseButton>,
     preedit: String,
     opening: Option<Opening>,
+    refusal: Option<L>,
+    pub(super) restore_command: Option<(SessionId, u64, String)>,
 }
 
 enum Opening {
     Prompt(Instant),
     Command(Instant),
+    Submitted(Instant),
+}
+
+fn refused(frame: &dot::Frame) -> Option<L> {
+    let text = frame.plain_text();
+    if !text.contains("› Ask Codex to do anything") || !text.contains(">_ OpenAI Codex (v") {
+        return None;
+    }
+    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.contains("Sign in with ChatGPT to open your Dot") {
+        return Some(L::DotSignIn);
+    }
+    let (_, reason) = normalized.rsplit_once("Could not open your Dot: ")?;
+    Some(if ["The room belongs to another viewer", "The viewer is missing from the room", "Dot conversation requires a matching local ChatGPT login"].iter().any(|message| reason.starts_with(message)) { L::DotWrongOwner } else { L::DotDenied })
 }
 
 impl App {
@@ -68,7 +84,7 @@ impl App {
         self.links.clear();
         self.hover = None;
         let opening = Some(Opening::Prompt(Instant::now() + Duration::from_secs(40)));
-        self.dot = Some(Panel { connection: ConnectionId::fresh(), root, state: None, dimensions: None, area: Rect::default(), paste: None, button: None, preedit: String::new(), opening });
+        self.dot = Some(Panel { connection: ConnectionId::fresh(), root, state: None, dimensions: None, area: Rect::default(), paste: None, button: None, preedit: String::new(), opening, refusal: None, restore_command: None });
         true
     }
 
@@ -90,7 +106,7 @@ impl App {
         }
     }
 
-    pub(super) fn dot_update(&mut self, connection: ConnectionId, state: State) {
+    pub(super) fn dot_update(&mut self, connection: ConnectionId, mut state: State) {
         let Some(panel) = self.dot.as_mut().filter(|p| p.connection == connection && !matches!(p.state, Some(State::Error | State::Unavailable))) else { return };
         if matches!(state, State::Closed) {
             self.dot = None;
@@ -103,13 +119,32 @@ impl App {
                         frame.text("/dot")
                     }
                     Some(Opening::Command(end)) if Instant::now() <= end && frame.selected_dot_command() => {
-                        panel.opening = None;
+                        panel.opening = Some(Opening::Submitted(Instant::now() + Duration::from_secs(40)));
                         frame.key(Key::Enter, Mods::NONE)
+                    }
+                    Some(Opening::Submitted(end)) if Instant::now() <= end => {
+                        if let Some(reason) = refused(frame) {
+                            panel.refusal = Some(reason);
+                            state = State::Unavailable;
+                            panel.opening = None;
+                            panel.dimensions = None;
+                            panel.paste = None;
+                            panel.preedit.clear();
+                            self.effects.push(Effect::CloseDot { connection });
+                        }
+                        None
                     }
                     _ => None,
                 };
                 if let Some(input) = input {
                     self.effects.push(Effect::DotInput { connection, input });
+                }
+            }
+            if matches!(state, State::Error | State::Unavailable) {
+                if let Some((id, revision, command)) = panel.restore_command.take() {
+                    if let Some(c) = self.chats.get_mut(&id).filter(|c| c.editor.draft.revision == revision && c.editor.draft.text.is_empty() && c.meta.root.target == panel.root.target && c.meta.provider == ProviderKind::Codex) {
+                        c.editor.insert(&command, false);
+                    }
                 }
             }
             panel.state = Some(state);
@@ -118,7 +153,7 @@ impl App {
 
     pub(super) fn dot_event(&mut self, event: &Event, cx: &mut dyn WindowCx) -> bool {
         let Some(panel) = &mut self.dot else { return false };
-        if matches!(event, Event::Key { pressed: true, .. } | Event::Text(_) | Event::MouseDown { .. } | Event::Preedit(_) | Event::Focus(false) | Event::Visible(false) | Event::Wheel { .. }) {
+        if !matches!(panel.opening, Some(Opening::Submitted(_))) && matches!(event, Event::Key { pressed: true, .. } | Event::Text(_) | Event::MouseDown { .. } | Event::Preedit(_) | Event::Focus(false) | Event::Visible(false) | Event::Wheel { .. }) {
             panel.opening = None;
         }
         let connection = panel.connection;
@@ -206,7 +241,7 @@ impl App {
         let panel = self.dot.as_mut()?;
         let connection = panel.connection;
         let (p, k, w) = (ui.palette, ui.scale, self.size.w);
-        let title = l.t(L::CodexDot);
+        let title = l.t(if panel.refusal.is_some() { L::DotNotOpened } else { L::CodexDot });
         let id = (1 << 60) ^ connection.0;
         let bar = 36. * k;
         let inset = 14. * k;
@@ -255,7 +290,7 @@ impl App {
                 }
                 return cursor;
             }
-            Some(State::Unavailable) => L::DotUnavailable,
+            Some(State::Unavailable) => panel.refusal.unwrap_or(L::DotUnavailable),
             Some(State::Error | State::Closed) => L::DotError,
             None => L::DotOpening,
         };
@@ -304,7 +339,7 @@ impl Panel {
         let ratio = ((available - 2. * gap) / total).clamp(0., 1.);
         let widths = widths.map(|w| w * ratio);
         let row_width = widths.iter().sum::<f32>() + 2. * gap;
-        let hint = l.t(L::DotHint);
+        let hint = l.t(if self.refusal.is_some() { L::DotReturn } else { L::DotHint });
         let line = ui.line_height(Style::Caption);
         let inline = ui.measure(hint, Style::Caption) + row_width + 2. * gap <= available;
         let mut lines = Vec::new();

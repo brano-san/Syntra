@@ -30,6 +30,19 @@ fn detects_only_the_ready_empty_codex_composer() {
 }
 
 #[test]
+fn dot_launch_accepts_the_signed_in_banner_above_the_version_header() {
+    let mut term = Terminal::new(24, 80);
+    term.process("\x1b[2;1H  Startup banner\x1b[10;1H  >_ OpenAI Codex (v0.177.4)\x1b[21;1H› Ask Codex to do anything\x1b[24;1H  ← for agents · ? for shortcuts\x1b[21;3H".as_bytes());
+    assert!(frame(&term).empty_codex_prompt());
+    term.process("\x1b[21;1H› /dot\x1b[K\x1b[19;1H› /dot  open your Dot conversation\x1b[21;7H".as_bytes());
+    assert!(frame(&term).selected_dot_command());
+    for edit in ["\x1b[10;1H\x1b[K", "\x1b[10;1H  >_ OpenAI Codex (version)\x1b[K", "\x1b[10;1H  >_ OpenAI Codex (v0.177.4) extra", "\x1b[10;1H\x1b[K\x1b[18;1H  >_ OpenAI Codex (v0.177.4)"] {
+        term.process(format!("{edit}\x1b[21;7H").as_bytes());
+        assert!(!frame(&term).selected_dot_command());
+    }
+}
+
+#[test]
 fn terminal_reassembles_partial_sequences_and_bounds_responses() {
     let mut term = Terminal::new(5, 25);
     for b in "Привет界\x1b[3;4H\x1b[6".bytes() {
