@@ -26,10 +26,16 @@ fn separate_review_keeps_the_source_transcript_and_survives_restart() {
     assert_eq!(count(&s.tree(), Role::Text, "Review complete"), 0);
     assert_eq!(s.node(Role::Edit, "Write").value.as_deref(), Some(""));
     s.close();
-    let mut s = shop.start(false, 960, 680, 1.);
-    s.click(Role::Tab, "text parent only");
+    // Reopen the stored layout without adding the project a second time.
+    // The review title also contains the name of the source tab.
+    let mut s = Stage::open(false, 960, 680, 1.);
+    s.event(Event::ReducedMotion(true));
+    s.wait("restored tabs", |t| count(t, Role::Tab, "text parent only") == 1 && count(t, Role::Tab, "Review · text parent only") == 1);
+    let source_tab = |s: &mut Stage| s.tree().nodes.into_iter().find(|n| n.role == Role::Tab && n.name == "text parent only").unwrap().bounds;
+    let bounds = source_tab(&mut s);
+    s.hit(bounds);
     s.wait("source restored", |t| count(t, Role::Text, "parent only") == 1);
-    let source = center(s.node(Role::Tab, "text parent only").bounds);
+    let source = center(source_tab(&mut s));
     s.press(source, MouseButton::Right);
     s.release(source, MouseButton::Right);
     s.wait_text("Open code review");
