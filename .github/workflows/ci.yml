@@ -57,17 +57,20 @@ jobs:
       - name: Install window system and font packages
         run: |
           sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends xvfb xauth weston libegl1 libgl1-mesa-dri libfontconfig1 fontconfig fonts-dejavu-core fonts-noto-color-emoji libxkbcommon-x11-0 libwayland-client0
+          sudo apt-get install --yes --no-install-recommends dpkg-dev desktop-file-utils xvfb xauth weston libegl1 libgl1-mesa-dri libfontconfig1 fontconfig fonts-dejavu-core fonts-noto-color-emoji libxkbcommon-x11-0 libwayland-client0
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo build --locked -p syntra -p syntra-lab --bins
       - run: xvfb-run --auto-servernum cargo test --workspace --locked -- --test-threads=2
       - name: Build the static WSL helper
         run: cargo build --profile dist --locked -p syntra-host --bin syntra-hostd --target x86_64-unknown-linux-musl
       - run: bash scripts/package-linux.sh
+      - run: bash scripts/package-deb.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: linux
-          path: target/packages/syntra-*-x86_64-linux.tar.gz
+          path: |
+            target/packages/syntra-*-x86_64-linux.tar.gz
+            target/packages/syntra_*_amd64.deb
           if-no-files-found: error
 
   release:

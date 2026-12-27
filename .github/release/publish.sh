@@ -2,7 +2,7 @@ set -euo pipefail
 tag=$GITHUB_REF_NAME
 version=${tag#v}
 cd packages
-assets=("syntra-$version-x86_64-windows.zip" "syntra-$version-x86_64-linux.tar.gz" latest.json SHA256SUMS)
+assets=("syntra-$version-x86_64-windows.zip" "syntra-$version-x86_64-linux.tar.gz" "syntra_${version}_amd64.deb" latest.json SHA256SUMS)
 sha256sum --strict -c SHA256SUMS
 gh release create "$tag" --verify-tag --draft --title "Syntra $version" --notes-file "../docs/releases/$version.md" "${assets[@]}"
 gh release download "$tag" --dir staged

@@ -10,4 +10,4 @@ existing=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --
 if grep -Fxq "$GITHUB_REF_NAME" <<<"$existing"; then exit 1; fi
 if [[ $version == 0.1.0 ]]; then [[ -z $existing ]]; fi
 cd packages
-sha256sum "syntra-$version-x86_64-windows.zip" "syntra-$version-x86_64-linux.tar.gz" > SHA256SUMS
+sha256sum "syntra-$version-x86_64-windows.zip" "syntra-$version-x86_64-linux.tar.gz" "syntra_${version}_amd64.deb" > SHA256SUMS
