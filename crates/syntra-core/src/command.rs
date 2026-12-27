@@ -169,7 +169,13 @@ pub struct SessionSpec {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Open {
-    New { wanted: NativeId },
+    New {
+        wanted: NativeId,
+    },
     Resume(NativeId),
-    Fork { source: NativeId },
+    Fork {
+        source: NativeId,
+        #[serde(default)]
+        last_turn: Option<NativeId>,
+    },
 }

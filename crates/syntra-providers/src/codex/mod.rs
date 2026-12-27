@@ -9,6 +9,7 @@ mod slash;
 mod shell;
 mod skills;
 mod threads;
+mod usage;
 mod workers;
 
 #[cfg(test)]
@@ -76,7 +77,7 @@ pub struct CodexAdapter {
     account: account::Account,
     owner_epoch: u64,
     terminals_unavailable: bool,
-    separate_review: bool,
+    supports_177: bool,
     diagnostics: Diagnostics,
     warned_invalid_response: bool,
 }
@@ -126,7 +127,7 @@ impl CodexAdapter {
             account: Default::default(),
             owner_epoch: 0,
             terminals_unavailable: false,
-            separate_review: false,
+            supports_177: false,
             diagnostics: Default::default(),
             warned_invalid_response: false,
         }
@@ -222,8 +223,15 @@ impl Adapter for CodexAdapter {
     }
 
     fn detach(&mut self, session: SessionId, out: &mut Outbox) {
-        let threads: Vec<_> = self.streams.iter().filter(|(_, s)| s.route.session == session).map(|(id, _)| id.clone()).collect();
+        let mut threads: Vec<_> = self.streams.iter().filter(|(_, s)| s.route.session == session).map(|(id, _)| id.clone()).collect();
         for p in self.pending.values_mut() {
+            if let Pending::CheckFork(id, _, result) = p {
+                if *id == session {
+                    if let Some(thread) = string(&result["thread"], "id") {
+                        threads.push(thread.into());
+                    }
+                }
+            }
             if matches!(p,Pending::Open(id) if *id==session) {
                 *p = Pending::Detached(session);
             }

@@ -45,7 +45,9 @@ pub(super) fn redirect(url: &str) -> Result<&str, Failure> {
 }
 
 pub(super) fn asset(version: &str, name: &str, max: u64, cancel: &AtomicBool, progress: &mut dyn FnMut(u64)) -> Result<Vec<u8>, Failure> {
-    let client = agent(if max <= MAX_METADATA { 20 } else { 80 });
+    // A release can take several minutes over a slow connection. Keep the
+    // short per-read deadline and cancellation checks even for large archives.
+    let client = agent(if max <= MAX_METADATA { 20 } else { 15 * 60 });
     let url = format!("https://github.com/{REPO}/releases/download/v{version}/{name}");
     let response = get(&client, &url, cancel)?;
     if !matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {

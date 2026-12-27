@@ -2,6 +2,7 @@ use super::*;
 use syntra_host::proto::{Request, Reply, HostErrorKind};
 use syntra_ui::effect::{IconState, OpenAction, ResolvedLink};
 use syntra_core::command::Attachment;
+use syntra_core::git::{AgentEdit, EditAction, EditResult, GitData};
 use std::path::Path;
 
 const LIMIT: usize = 64 << 20;
@@ -30,10 +31,14 @@ impl Cancellation {
 enum Key {
     Git,
     ReadGit(u64),
+    Edit(SessionId, u64),
     Copy,
     History,
     Import(u64, ProviderKind),
     Compare(u64),
+    Export(u64),
+    InspectTurn(u64),
+    TurnUsage(u64),
     Utility(u64),
     FileSuggestions(u64),
     Find(SessionId),
@@ -51,11 +56,15 @@ impl Key {
         match effect {
             Effect::WatchGit { .. } => Key::Git,
             Effect::ReadGit { request, .. } => Key::ReadGit(*request),
+            Effect::ReviewEdit { request, session, .. } => Key::Edit(*session, *request),
             Effect::CopyRange { .. } => Key::Copy,
             Effect::CheckAttachments { request, .. } => Key::CheckAttachments(*request),
             Effect::SearchHistory { .. } => Key::History,
             Effect::BrowseImport { request, provider, .. } => Key::Import(*request, *provider),
             Effect::CompareHistory { request, .. } => Key::Compare(*request),
+            Effect::ExportChat { request, .. } => Key::Export(*request),
+            Effect::InspectTurn { request, .. } => Key::InspectTurn(*request),
+            Effect::LoadTurnUsage { request, .. } => Key::TurnUsage(*request),
             Effect::ImportOne { request, entry, .. } => Key::Import(*request, entry.provider),
             Effect::Utility { request, .. } => Key::Utility(*request),
             Effect::FileSuggestions { request, .. } => Key::FileSuggestions(*request),
@@ -71,10 +80,15 @@ impl Key {
     }
 }
 
+enum Check {
+    History(Box<import::Check>),
+    Edit(Box<AgentEdit>),
+}
+
 struct Job {
     id: u64,
     revisions: Vec<Option<u64>>,
-    comparison: Option<Box<import::Check>>,
+    check: Option<Check>,
     effect: Effect,
     root: Option<TargetPath>,
     targets: Arc<[Target]>,
@@ -88,6 +102,7 @@ pub(super) struct Completed {
 
 #[derive(Default)]
 struct Output {
+    edit: Option<(SessionId, ConnectionId, NativeId, String)>,
     archive: Option<Box<import::Imported>>,
     comparison: Option<(Box<import::Check>, syntra_core::history::ComparisonResult)>,
     git: Option<Box<Reply>>,
@@ -112,7 +127,7 @@ pub(super) struct Pool {
 
 impl Pool {
     pub(super) fn blocks_restart(&self) -> bool {
-        self.pending.values().any(|(key, _, _)| matches!(key, Key::Import(..) | Key::Utility(_) | Key::Icon(_) | Key::Attach(_) | Key::CheckAttachments(_) | Key::Other)) || !self.deferred.is_empty()
+        self.pending.values().any(|(key, _, _)| matches!(key, Key::Import(..) | Key::Export(_) | Key::Edit(..) | Key::Utility(_) | Key::Icon(_) | Key::Attach(_) | Key::CheckAttachments(_) | Key::Other)) || !self.deferred.is_empty()
     }
 
     pub(super) fn depths(&self) -> [usize; 4] {
@@ -165,6 +180,10 @@ impl Pool {
     pub fn cancel_image(&self, key: u64) {
         self.cancel(Key::Image(key));
     }
+    pub(super) fn cancel_export(&self, request: u64) {
+        self.cancel(Key::Export(request));
+    }
+
     pub(super) fn cancel_import(&mut self, request: Option<u64>) {
         let matches = |key| matches!(key, Key::Import(r, _) | Key::Compare(r) if request.is_none_or(|id| id == r));
         self.deferred.retain(|(_, e, _)| !matches(Key::of(e)));
@@ -185,12 +204,13 @@ impl Pool {
         self.queue_with_check(effect, root, targets, None)
     }
 
-    fn queue_with_check(&mut self, effect: Effect, root: Option<TargetPath>, targets: &[Target], comparison: Option<Box<import::Check>>) -> Result<()> {
+    fn queue_with_check(&mut self, effect: Effect, root: Option<TargetPath>, targets: &[Target], check: Option<Check>) -> Result<()> {
         let key = Key::of(&effect);
         if !matches!(key, Key::Other | Key::Attach(_)) {
             self.cancel(key);
         }
         let bytes = match &effect {
+            Effect::ReviewEdit { .. } => 160 << 10,
             Effect::StorePastedImage { png, .. } => png.len(),
             Effect::EmbeddedImage { bytes, .. } | Effect::DecodeImage { source: ImageSource::Encoded { bytes, .. }, .. } => bytes.len(),
             _ => 0,
@@ -205,7 +225,7 @@ impl Pool {
             Effect::WatchGit { roots, .. } => roots.iter().map(|root| self.git.known.get(root).copied()).collect(),
             _ => Vec::new(),
         };
-        let job = Job { id, effect, root, targets: targets.into(), cancel: cancel.clone(), revisions, comparison };
+        let job = Job { id, effect, root, targets: targets.into(), cancel: cancel.clone(), revisions, check };
         self.jobs.try_send(job).map_err(|_| Error::Busy)?;
         self.pending.insert(id, (key, cancel, bytes));
         Ok(())
@@ -215,10 +235,18 @@ impl Pool {
 impl Engine {
     fn work_failed(&mut self, key: Key, error: Error) {
         match key {
-            Key::ReadGit(request) => {
+            Key::ReadGit(request) | Key::Edit(_, request) => {
                 self.emit(Update::GitData { request, data: None });
                 return;
             }
+            Key::Export(request) => {
+                use syntra_ui::effect::ExportResult;
+                let result = if matches!(error, Error::Cancelled) { ExportResult::Cancelled } else { ExportResult::Failed };
+                self.emit(Update::Exported { request, result });
+                return;
+            }
+            Key::InspectTurn(request) => self.emit(Update::TurnDetails { request, preview: None }),
+            Key::TurnUsage(request) => self.emit(Update::TurnUsage { request, usage: None }),
             Key::Compare(request) => {
                 use syntra_core::history::ComparisonIssue;
                 let issue = if matches!(error, Error::Closed) { ComparisonIssue::Offline } else { ComparisonIssue::Unreadable };
@@ -260,6 +288,29 @@ impl Engine {
         if self.closing.is_some() {
             return;
         }
+        if let Effect::ReviewEdit { session, connection, turn, path, action, .. } = &effect {
+            let checked = self.sessions.get_mut(session).and_then(|s| {
+                if s.failed || s.pending.is_some() || s.waiting.is_some() || s.meta.archived || self.pool.pending.values().any(|(key, _, _)| matches!(key, Key::Edit(id, _) if id == session)) {
+                    return None;
+                }
+                let edit = s.state.agent_edit(*connection, turn, path)?;
+                let previous = s.edit_preview.take();
+                if let EditAction::Decide(_, version) = action {
+                    if !previous.is_some_and(|(c, t, p, v)| c == *connection && t == *turn && p == *path && v == **version) {
+                        return None;
+                    }
+                }
+                Some((s.meta.root.clone(), Check::Edit(Box::new(edit))))
+            });
+            let Some((root, check)) = checked else {
+                self.work_failed(key, Error::InvalidData);
+                return;
+            };
+            if let Err(e) = self.pool.queue_with_check(effect, Some(root), &[], Some(check)) {
+                self.work_failed(key, e);
+            }
+            return;
+        }
         if let Effect::CompareHistory { request, session, profile } = effect {
             self.pool.cancel_import(None);
             let meta = self.sessions.get(&session).map(|s| &s.meta).or_else(|| self.saved.get(&session).map(|s| &s.0));
@@ -274,7 +325,7 @@ impl Engine {
             }
             match self.history_check(request, session, profile) {
                 Ok(check) => {
-                    if let Err(e) = self.pool.queue_with_check(effect, None, &[], Some(check)) {
+                    if let Err(e) = self.pool.queue_with_check(effect, None, &[], Some(Check::History(check))) {
                         self.work_failed(key, e);
                     }
                 }
@@ -367,7 +418,7 @@ impl Engine {
 
     pub(super) fn completed(&mut self, job: Completed) {
         let Some((key, cancel, _)) = self.pool.pending.remove(&job.id) else { return };
-        if cancel.check().is_err() {
+        if cancel.check().is_err() && !matches!(key, Key::Export(_)) {
             return;
         }
         if key == Key::Git {
@@ -375,7 +426,19 @@ impl Engine {
             return;
         }
         match job.result {
-            Ok(Output { update, icon, archive, comparison, .. }) => {
+            Ok(Output { update, icon, archive, comparison, edit, .. }) => {
+                if let (Some((id, connection, turn, path)), Some(Update::GitData { data: Some(GitData::Edit(result)), .. })) = (edit, &update) {
+                    if let Some(s) = self.sessions.get_mut(&id).filter(|s| s.connection() == Some(connection) && s.state.status().last_finished_turn.as_ref() == Some(&turn)) {
+                        match &**result {
+                            EditResult::Preview { version, .. } => s.edit_preview = Some((connection, turn, path, version.clone())),
+                            EditResult::Decided(choice) => {
+                                s.state.reviewed(connection, &turn, &path, *choice);
+                                self.publish_one(id);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 if let Some((check, result)) = comparison {
                     self.finish_comparison(*check, result);
                 }
@@ -400,7 +463,7 @@ impl Engine {
                     self.emit(update);
                 }
             }
-            Err(Error::Cancelled) if !matches!(key, Key::FileSuggestions(_) | Key::Utility(_) | Key::ReadGit(_)) => {}
+            Err(Error::Cancelled) if !matches!(key, Key::Export(_) | Key::Edit(..) | Key::FileSuggestions(_) | Key::Utility(_) | Key::ReadGit(_)) => {}
             Err(e) => self.work_failed(key, e),
         }
     }
@@ -506,7 +569,7 @@ fn within(target: &Target, root: &str, path: &str) -> bool {
     root.starts_with('/') && (path == base || path.strip_prefix(base).is_some_and(|tail| tail.starts_with('/')))
 }
 
-fn valid_path(target: &Target, path: &str) -> bool {
+pub(crate) fn valid_path(target: &Target, path: &str) -> bool {
     if path.is_empty() || path.chars().any(char::is_control) || ["\\\\", "//", "/\\", "\\/"].iter().any(|p| path.starts_with(p)) {
         return false;
     }
@@ -615,7 +678,7 @@ impl Job {
         let c = &self.cancel;
         let update = match self.effect {
             Effect::CompareHistory { .. } => {
-                let check = self.comparison.ok_or(Error::InvalidData)?;
+                let Some(Check::History(check)) = self.check else { return Err(Error::InvalidData) };
                 let result = check.compare(port, c);
                 return Ok(Output { comparison: Some((check, result)), ..Output::default() });
             }
@@ -663,6 +726,23 @@ impl Job {
             Effect::ReadGit { request, root, query } => {
                 let Reply::GitData(data) = port.request(&root.target, Request::ReadGit { cwd: root.path.to_string(), query }, c)? else { return Err(Error::InvalidData) };
                 Update::GitData { request, data: Some(data) }
+            }
+            Effect::ReviewEdit { request, session, connection, turn, path, action } => {
+                let root = self.root.ok_or(Error::InvalidData)?;
+                let Some(Check::Edit(edit)) = self.check else { return Err(Error::InvalidData) };
+                let reply = port.request(&root.target, Request::ReviewEdit { cwd: root.path.to_string(), edit, action: action.clone() }, c)?;
+                let Reply::GitData(GitData::Edit(result)) = reply else { return Err(Error::InvalidData) };
+                let valid = match (&action, &*result) {
+                    (EditAction::Preview, EditResult::Preview { lines, .. }) => !lines.is_empty() && lines.len() <= 1024,
+                    (EditAction::Decide(choice, _), EditResult::Decided(actual)) => choice == actual,
+                    (_, EditResult::Conflict | EditResult::Unavailable | EditResult::Unknown) => true,
+                    _ => false,
+                };
+                if !valid {
+                    return Err(Error::InvalidData);
+                }
+                let update = Update::GitData { request, data: Some(GitData::Edit(result)) };
+                return Ok(Output { update: Some(update), edit: Some((session, connection, turn, path)), ..Output::default() });
             }
             Effect::Utility { request, root, operation, .. } => {
                 let logout = if let syntra_core::command::Utility::Logout(provider) = &operation { Some(QuotaScope { provider: *provider, target: root.target.clone() }) } else { None };

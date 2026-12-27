@@ -515,6 +515,10 @@ impl App {
             self.include_in_summary(field, block, revision);
             return;
         }
+        if let A::CreateBranch(field, revision) = a {
+            self.create_branch(field, revision);
+            return;
+        }
         if let A::AddContext(field, revision) = a {
             self.add_context(field, revision);
             return;
@@ -616,6 +620,14 @@ impl App {
                 self.changed_layout(old)
             }
             A::NewIn(project, workspace) => self.new_in(project, workspace),
+            A::ZoomPane(id) => {
+                if self.layout.focus_history().len() > 1 && self.layout.pane(id).is_ok() {
+                    if self.layout.focused() != id && self.layout.focus(id).is_ok() {
+                        self.changed_layout(old);
+                    }
+                    self.zoomed = (self.zoomed != Some(id)).then_some(id);
+                }
+            }
             A::Split(side) => {
                 let _ = self.layout.split_with_new(self.layout.focused(), side);
                 self.changed_layout(old)
@@ -691,12 +703,23 @@ impl App {
             }
             A::Filter(choice) => self.palette_filter(choice),
             A::FoldWorkGroup(group) => self.navigation.toggle_group(group),
+            A::InspectWorker(id, run) => {
+                if self.chats.get(&id).and_then(|chat| chat.workers.get(&run.id)).is_some_and(|worker| worker.run == run.run) {
+                    self.reveal(id, None);
+                    self.changed_layout(old);
+                    if self.current() == Some(id) {
+                        self.stream(id, Some(run.id));
+                        self.focus = Region::Document;
+                    }
+                }
+            }
             A::Working(id) => {
                 let Some(chat) = self.chats.get(&id) else { return };
                 if chat.mark().is_some() {
                     self.reveal_attention(id, chat.pending_request().map(|(_, block)| block));
                 } else {
                     self.reveal(id, None);
+                    self.stream(id, None);
                 }
                 self.changed_layout(old)
             }
@@ -782,6 +805,12 @@ impl App {
             A::ProjectModel(id, rule, save) => self.set_project_model(id, rule, save),
             A::Provider(id, provider) => self.switch_provider(id, provider),
             A::Phone(request) => self.phone_request(request),
+            A::PickExport(id) => self.pick_export(id, cx),
+            A::CancelExport(key) => {
+                if self.exporting.is_some_and(|(_, active, _)| active == key) {
+                    self.effects.push(Effect::CancelExport(key));
+                }
+            }
             A::Setting(s) => self.setting(s),
             A::ManageProviders => self.manage_providers(),
             A::ConfirmDefaultAccess => {
@@ -814,7 +843,7 @@ impl App {
                     c.outbox.scroll(down);
                 }
             }
-            A::Recover(..) | A::Include(..) | A::AddContext(..) | A::Diagnose(..) | A::SelectPrompt(..) | A::RunUtility(_) | A::RunClaude(_) | A::RunRemote(_) | A::Worktree(..) | A::Diff(..) => {}
+            A::CreateBranch(..) | A::Recover(..) | A::Include(..) | A::AddContext(..) | A::Diagnose(..) | A::SelectPrompt(..) | A::RunUtility(_) | A::RunClaude(_) | A::RunRemote(_) | A::Worktree(..) | A::Diff(..) => {}
             A::OpenImport(project) => self.open_import(project),
             A::Import(choice) => self.choose_import(choice),
             A::Reconnect(session) => {

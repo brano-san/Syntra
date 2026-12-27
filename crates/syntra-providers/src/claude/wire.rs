@@ -46,6 +46,7 @@ pub(super) struct Frame<'a> {
     slash_commands: Value,
     commands: Value,
     usage: Value,
+    model_usage_since_last_result: Value,
     #[serde(rename = "modelUsage")]
     models: Value,
     terminal_reason: Option<&'a str>,
@@ -92,6 +93,43 @@ struct Block {
     tool: Option<NativeId>,
     key: NativeId,
     stopped: bool,
+}
+
+fn listed_micros(models: &Value, usage: &Value) -> Option<u64> {
+    let keys = [("inputTokens", "input_tokens"), ("outputTokens", "output_tokens"), ("cacheReadInputTokens", "cache_read_input_tokens"), ("cacheCreationInputTokens", "cache_creation_input_tokens")];
+    let mut totals = [0_u64; 4];
+    let models = models.as_object().filter(|m| !m.is_empty())?;
+    let amount = models.iter().try_fold(0_f64, |sum, (name, model)| {
+        if name.trim().is_empty() || model["provider"] != "firstParty" || model["costBasis"] != "list" {
+            return None;
+        }
+        for ((key, _), total) in keys.iter().zip(&mut totals) {
+            *total = total.checked_add(model[*key].as_u64()?)?;
+        }
+        let price = model["costUSD"].as_f64().filter(|v| v.is_finite() && *v >= 0.)?;
+        Some(sum + price)
+    })?;
+    if keys.iter().zip(totals).any(|((_, key), n)| usage[*key].as_u64() != Some(n)) {
+        return None;
+    }
+    let micros = (amount * 1_000_000.).round();
+    (micros.is_finite() && micros >= 1. && micros < u64::MAX as f64).then_some(micros as u64)
+}
+
+fn result_usage(frame: &Frame<'_>, metered: bool) -> Option<TurnUsage> {
+    let usage = &frame.usage;
+    let input = usage["input_tokens"].as_u64();
+    let output = usage["output_tokens"].as_u64();
+    let cached_input = usage["cache_read_input_tokens"].as_u64();
+    let cache_write = usage["cache_creation_input_tokens"].as_u64();
+    let cache = |name: &str| usage.get(name).map_or(Some(0), Value::as_u64);
+    let input = input.and_then(|n| n.checked_add(cache("cache_read_input_tokens")?)).and_then(|n| n.checked_add(cache("cache_creation_input_tokens")?));
+    if input.is_none() && output.is_none() {
+        return None;
+    }
+    let partial = input.is_none() || output.is_none();
+    let api_list_usd_micros = if metered && !partial { listed_micros(&frame.model_usage_since_last_result, usage) } else { None };
+    Some(TurnUsage { input, output, cached_input, cache_write, api_list_usd_micros, partial })
 }
 
 fn message_tokens(usage: &Value) -> Option<u64> {
@@ -439,6 +477,11 @@ impl ClaudeAdapter {
         }
         self.begin(&scope, out);
         if let Some(stream) = self.streams.get(&scope) {
+            if scope == Scope::Foreground && f.session_id.is_none_or(|id| id == self.external.as_str()) {
+                if let (Some(turn), Some(usage)) = (stream.turn.as_ref(), result_usage(f, self.metered_api && self.plan.is_none() && !self.signed_out)) {
+                    self.emit(out, AgentEvent::TurnUsage { turn: turn.clone(), usage });
+                }
+            }
             let used = if stream.compacted { stream.assistant_tokens } else { items(&f.usage["iterations"]).last().and_then(message_tokens).or(stream.assistant_tokens) };
             if let Some(used_tokens) = used {
                 let model = stream.model.as_deref().or_else(|| self.applied.model.as_deref().filter(|s| *s != "default"));

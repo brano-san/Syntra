@@ -146,6 +146,7 @@ impl Chat {
                         s.view.sync(applied, &s.document);
                     }
                 }
+                Change::Turn(_) => {}
                 Change::Workers(w) => {
                     notify |= attention::worker_completed(&self.workers, w, prefs);
                     self.workers.clone_from(w);
@@ -240,6 +241,7 @@ impl App {
         );
         match u {
             Update::Phone(state) => self.phone = state,
+            Update::Exported { request, result } => self.finish_export(request, result),
             Update::Git { root, stats } => {
                 if stats.is_some() {
                     self.check_diff_quotes(&root);
@@ -291,6 +293,8 @@ impl App {
             }
             Update::ImportListing { request, listing } => self.import_listing(request, listing),
             Update::Compared { request, result } => self.compared(request, result),
+            Update::TurnDetails { request, preview } => self.turn_details(request, preview),
+            Update::TurnUsage { request, usage } => self.turn_usage(request, usage),
             Update::ImportFailed { request, message } => self.import_failed(request, message),
             Update::Imported { request, session, warnings } => {
                 let added = session.is_some();
@@ -324,7 +328,7 @@ impl App {
                     pending.chat.publish(b, self.settings.notifications, self.navigation.stats.get(&pending.chat.meta.root));
                     return;
                 }
-                if let Some(p) = self.popup.as_mut().filter(|p| matches!(p.kind,Panel::Workers(s,_) if id==s)) {
+                if let Some(p) = self.popup.as_mut().filter(|p| matches!(p.kind,Panel::Workers(s,_) if id==s) || matches!(p.kind, Panel::AllWorkers { .. })) {
                     p.workers_changed |= b.changes.iter().any(|change| matches!(change, Change::Workers(_) | Change::Status(_)));
                 }
                 if let Some(c) = self.chats.get_mut(&id) {
@@ -639,6 +643,7 @@ impl App {
         self.switch_tabs(None)
     }
     pub(super) fn switch_tabs(&mut self, previous: Option<SessionId>) {
+        self.zoomed = self.zoomed.filter(|&id| self.layout.focused() == id && self.layout.focus_history().len() > 1);
         if self.active().is_none() {
             let _ = self.layout.open_tab(self.layout.focused(), 0);
         }
@@ -781,6 +786,7 @@ impl App {
 fn weight(u: &Update) -> usize {
     match u {
         Update::Forked { created, prompt, .. } => created.as_ref().map_or(0, |s| s.draft.text.capacity()) + prompt.as_ref().map_or(0, |s| s.text.len()),
+        Update::TurnDetails { preview: Some(p), .. } => p.context.capacity() + p.label.capacity(),
         Update::SideReply { text, .. } | Update::PromptSuggestion { text, .. } => text.capacity(),
         Update::Compared { result: Ok(report), .. } => report.messages.iter().map(|message| message.text.capacity() + 32).sum(),
         Update::Dot { state: crate::dot::State::Frame(frame), .. } => frame.bytes(),

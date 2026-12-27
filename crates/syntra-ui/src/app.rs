@@ -32,8 +32,10 @@ mod resend;
 mod phone;
 mod recovery;
 mod transfer;
+mod export;
 mod comparison;
 mod fork;
+mod turn_usage;
 mod import;
 mod state;
 mod attention;
@@ -139,6 +141,9 @@ enum Panel {
     Recover(SessionId),
     Context(SessionId),
     Transfer(SessionId),
+    Export(SessionId),
+    Turn(Arc<fork::Review>),
+    TurnUsage(SessionId, BlockId, turn_usage::Report),
     Compare(SessionId, QuotaProfile),
     Import,
     Find(SessionId),
@@ -147,6 +152,7 @@ enum Panel {
     Worktrees(Arc<worktrees::Browser>),
     Diff(Arc<diff::Review>),
     Working,
+    AllWorkers { finished: bool, page: usize },
     SharedFolder(Arc<shared_folder::Review>),
     Chat(SessionId),
     Project(ProjectId),
@@ -171,8 +177,11 @@ enum Panel {
 #[derive(Clone, Debug, PartialEq)]
 enum Action {
     Phone(PhoneRequest),
+    PickExport(SessionId),
+    CancelExport(u64),
     ProjectModel(SessionId, Arc<ProjectModel>, bool),
     ApplySandbox(SessionId, ConnectionId, bool),
+    CreateBranch(u64, u64),
     RunUtility(u64),
     SelectPrompt(u64, String),
     RunClaude(u64),
@@ -185,6 +194,7 @@ enum Action {
     Reopen,
     NextAttention,
     Split(Side),
+    ZoomPane(PaneId),
     Tab(TabId),
     Close(TabId),
     ScrollTabs(PaneId, i8),
@@ -198,6 +208,7 @@ enum Action {
     Expand(ProjectId),
     Reveal(SessionId, Option<BlockId>),
     Working(SessionId),
+    InspectWorker(SessionId, WorkerRun),
     OpenBeside(SessionId, Side),
     InspectChange(TargetPath, String),
     Worktree(u64, worktrees::Step),
@@ -335,10 +346,13 @@ struct Popup {
 }
 impl Popup {
     fn editable(&self) -> bool {
-        matches!(&self.kind,Panel::Utility(d) if d.input) || matches!(self.kind, Panel::Import | Panel::Context(_) | Panel::Transfer(_) | Panel::Settings | Panel::Palette | Panel::Find(_) | Panel::Rename(_) | Panel::RenameProject(_))
+        matches!(&self.kind,Panel::Turn(r) if r.editable())
+            || matches!(&self.kind,Panel::Utility(d) if d.input)
+            || matches!(self.kind, Panel::Import | Panel::Context(_) | Panel::Transfer(_) | Panel::Settings | Panel::Palette | Panel::Find(_) | Panel::Rename(_) | Panel::RenameProject(_))
     }
 }
 enum Request {
+    Export(ExportChat),
     Clipboard(Field),
     Files(SessionId),
     Folder(Option<ProjectId>, Option<SessionId>),
@@ -486,6 +500,7 @@ pub struct App {
     updates: syntra_core::update::Status,
     restore_after_update: bool,
     layout: Layout,
+    zoomed: Option<PaneId>,
     solved: Solved,
     space: Area,
     scale: f32,
@@ -511,6 +526,7 @@ pub struct App {
     usage_batch: Option<quota::Progress>,
     resets: quota::Reminders,
     phone: PhoneStatus,
+    exporting: Option<(SessionId, u64, u64)>,
     utc_offset_ms: i64,
     icons: HashMap<ProjectId, u64>,
     layout_budget: doc::LayoutBudget,
@@ -584,6 +600,7 @@ impl App {
             updates: syntra_core::update::Status::default(),
             restore_after_update: false,
             layout: Layout::new(),
+            zoomed: None,
             solved: Solved::default(),
             space: Area::default(),
             scale: 1.,
@@ -609,6 +626,7 @@ impl App {
             usage_batch: None,
             resets: quota::Reminders::default(),
             phone: PhoneStatus::Off,
+            exporting: None,
             utc_offset_ms: 0,
             icons: HashMap::new(),
             layout_budget: doc::LayoutBudget::default(),

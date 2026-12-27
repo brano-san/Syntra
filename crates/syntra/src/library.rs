@@ -13,6 +13,8 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod export;
+
 pub const WINDOW: WindowId = WindowId(1);
 const HISTORY_LIMIT: u32 = 200;
 const SQLITE_CONSTRAINT_FOREIGNKEY: i32 = 787;
@@ -244,6 +246,11 @@ impl Shelf {
     pub fn answer(&self, effect: Effect) -> Result<Update> {
         let _read = syntra_gfx::diagnostics::span("storage");
         Ok(match effect {
+            Effect::LoadTurnUsage { session, block, request } => Update::TurnUsage { request, usage: self.0.usage(session, block)?.wait()? },
+            Effect::InspectTurn { session, block, request, native, russian } => {
+                let preview = self.0.turn(session, block, native, russian)?.wait()?;
+                Update::TurnDetails { request, preview: preview.map(Box::new) }
+            }
             Effect::LoadIndex { session, stream } => {
                 let index = self.0.index(session, stream.clone())?.wait()?;
                 Update::Index { session, stream, through: index.through, metas: index.metas }

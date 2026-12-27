@@ -107,12 +107,16 @@ fn title(db: &Connection, m: &SessionMeta) -> Result<()> {
     db.execute("INSERT INTO history(rowid,text) VALUES(-?,?)", (m.id.0, &m.title))?;
     Ok(())
 }
-fn metadata(db: &Connection, id: SessionId) -> Result<SessionMeta> {
+pub(crate) fn metadata(db: &Connection, id: SessionId) -> Result<SessionMeta> {
     revision(db, id)?;
     from_record(&db.prepare_cached("SELECT meta FROM sessions WHERE id=?")?.query_row([id.0], |r| r.get::<_, Vec<u8>>(0))?)
 }
 pub fn fork(db: &Connection, parent: SessionId, child: SessionMeta) -> Result<()> {
     let source = metadata(db, parent)?;
+    let mut settings = source.settings.clone();
+    if child.history.branch.is_some() && matches!(settings.permissions, syntra_core::command::PermissionMode::Full | syntra_core::command::PermissionMode::AcceptEdits) {
+        settings.permissions = syntra_core::command::PermissionMode::Ask;
+    }
     if source.external_id.is_none()
         || source.external_id != child.history.forked_from
         || child.external_id.is_some()
@@ -123,7 +127,7 @@ pub fn fork(db: &Connection, parent: SessionId, child: SessionMeta) -> Result<()
         || source.history.account != child.history.account
         || source.history.issue.is_some()
         || source.facts != child.facts
-        || source.settings != child.settings
+        || settings != child.settings
         || source.archived
     {
         return Err(Error::InvalidPatch);
@@ -272,7 +276,7 @@ pub fn snapshot(db: &Connection) -> Result<Snapshot> {
 
 pub fn history(db: &Connection, meta: SessionMeta, expected: Option<NativeId>) -> Result<()> {
     let mut m = metadata(db, meta.id)?;
-    if m.external_id != expected || m.provider != meta.provider || meta.root != m.root || m.history.forked_from != meta.history.forked_from || m.history.source != meta.history.source {
+    if m.external_id != expected || m.provider != meta.provider || meta.root != m.root || m.history.forked_from != meta.history.forked_from || m.history.branch != meta.history.branch || m.history.source != meta.history.source {
         return Err(Error::AlreadyBound);
     }
     if let Some(facts) = meta.facts {

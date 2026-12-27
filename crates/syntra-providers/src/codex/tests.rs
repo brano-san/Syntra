@@ -289,12 +289,49 @@ fn active_resume_fork_and_interrupt_race() {
     assert_eq!(steer["params"]["expectedTurnId"], "b");
     feed(&mut a, &mut o, json!({"id":steer["id"],"error":{"message":"late"}}));
     assert_eq!(lines + 1, o.lines.len());
-    a.attach(SessionId(2), spec(Open::Fork { source: "main".into() }), &mut o);
+    a.attach(SessionId(2), spec(Open::Fork { source: "main".into(), last_turn: None }), &mut o);
     let fork = parse(o.lines.last().unwrap());
     assert_eq!(fork["method"], "thread/fork");
     assert_eq!(fork["params"]["excludeTurns"], true);
     a.detach(SID, &mut o);
     assert_eq!(parse(o.lines.last().unwrap())["method"], "thread/unsubscribe");
+}
+
+#[test]
+fn fork_at_turn_verifies_new_thread_before_releasing_queued_command() {
+    for version in ["0.177.4", "0.177.3"] {
+        for latest in ["chosen", "too-late"] {
+            let mut a = CodexAdapter::new(CONN, Target::Local);
+            let mut o = Outbox::default();
+            a.attach(SID, spec(Open::Fork { source: "source".into(), last_turn: Some("chosen".into()) }), &mut o);
+            a.started(10, &mut o);
+            a.command(10, SID, send(), &mut o);
+            feed(&mut a, &mut o, json!({"id":1,"result":{"userAgent":format!("codex-cli/{version}")}}));
+            if version == "0.177.3" {
+                assert!(o.lines.iter().all(|l| parse(l)["method"] != "thread/fork"));
+                assert!(o.events.iter().any(|r| matches!(r.event, AgentEvent::Disconnected { .. })));
+                continue;
+            }
+            let fork = parse(o.lines.last().unwrap());
+            assert_eq!(fork["params"]["threadId"], "source");
+            assert_eq!(fork["params"]["lastTurnId"], "chosen");
+            assert_eq!(fork["params"]["excludeTurns"], true);
+            feed(&mut a, &mut o, json!({"id":fork["id"],"result":{"thread":{"id":"new","forkedFromId":"source"}}}));
+            let check = parse(o.lines.last().unwrap());
+            assert_eq!(check["method"], "thread/turns/list");
+            assert_eq!(check["params"]["threadId"], "new");
+            assert!(o.events.is_empty());
+            feed(&mut a, &mut o, json!({"id":check["id"],"result":{"data":[{"id":latest,"status":"completed"}]}}));
+            let valid = latest == "chosen";
+            let last = parse(o.lines.last().unwrap());
+            if last["method"] == "thread/settings/update" {
+                assert!(valid);
+                feed(&mut a, &mut o, json!({"id":last["id"],"result":{}}));
+            }
+            assert_eq!(o.events.iter().any(|r| matches!(r.event, AgentEvent::Ready(_))), valid);
+            assert_eq!(o.lines.iter().any(|l| parse(l)["method"] == "turn/start"), valid);
+        }
+    }
 }
 
 #[test]
@@ -1535,6 +1572,35 @@ fn stale_catalogue_after_account_switch_is_discarded() {
     let list = o.lines.iter().map(parse).find(|rpc| rpc["method"] == "model/list").unwrap();
     feed(&mut a, &mut o, json!({"id":list["id"],"result":{"data":[{"id":"new","additionalSpeedTiers":["priority"]}]}}));
     assert!(matches!(o.account.last(),Some(AgentEvent::ModelsListed{models}) if models.len()==1 && models[0].id=="new" && models[0].supports_fast));
+}
+
+#[test]
+fn turn_usage_computes_deltas_within_each_turn_and_ignores_duplicates_and_stale_events() {
+    let (mut a, mut o) = ready();
+    let usage = |id, base, i, n| json!({"method":"thread/tokenUsage/updated","params":{"threadId":"main","turnId":id,"tokenUsage":{"total":{"inputTokens":base,"outputTokens":n},"last":{"inputTokens":i,"outputTokens":5}}}});
+    feed(&mut a, &mut o, turn("main", "first", "inProgress"));
+    feed(&mut a, &mut o, usage("first", 380, 80, 54));
+    feed(&mut a, &mut o, usage("first", 380, 80, 54));
+    feed(&mut a, &mut o, usage("wrong", 700, 320, 99));
+    feed(&mut a, &mut o, usage("first", 480, 100, 59));
+    feed(&mut a, &mut o, turn("main", "first", "completed"));
+    feed(&mut a, &mut o, turn("main", "next", "inProgress"));
+    feed(&mut a, &mut o, usage("first", 1050, 50, 82));
+    feed(&mut a, &mut o, usage("next", 493, 13, 64));
+    feed(&mut a, &mut o, turn("main", "next", "completed"));
+    feed(&mut a, &mut o, turn("main", "reset", "inProgress"));
+    feed(&mut a, &mut o, usage("reset", 508, 15, 69));
+    feed(&mut a, &mut o, usage("reset", 0, 15, 74));
+    feed(&mut a, &mut o, turn("main", "reset", "completed"));
+    let readings = o
+        .events
+        .iter()
+        .filter_map(|e| match &e.event {
+            AgentEvent::TurnUsage { turn, usage } => Some((turn.as_str(), usage.input, usage.output, usage.partial)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(readings, [("first", Some(180), Some(10), false), ("next", Some(13), Some(5), false), ("reset", None, Some(10), true)]);
 }
 
 #[test]

@@ -323,12 +323,33 @@ pub enum Language {
 pub struct SessionHistory {
     pub review: Option<ReviewOrigin>,
     pub forked_from: Option<NativeId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch: Option<BranchPoint>,
     pub account: Option<u64>,
     pub issue: Option<crate::event::DisconnectReason>,
     pub previous: Vec<(NativeId, Option<u64>)>,
     pub source: Option<HistorySource>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub import_stamp: Option<ImportStamp>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BranchPoint {
+    pub parent: SessionId,
+    pub turn: NativeId,
+    pub through: u32,
+    pub messages: u32,
+    pub native: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TurnPreview {
+    pub point: BranchPoint,
+    pub ordinal: u32,
+    pub label: String,
+    pub context: String,
+    pub included: u32,
+    pub completed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

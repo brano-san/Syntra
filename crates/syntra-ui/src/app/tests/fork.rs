@@ -23,6 +23,53 @@ fn idle(provider: ProviderKind) -> App {
 }
 
 #[test]
+fn branch_review_revalidates_source_ignores_stale_replies_and_never_resubmits() {
+    for changed in [false, true] {
+        let mut a = idle(ProviderKind::Claude);
+        let mut cx = Window::default();
+        let parent = a.current().unwrap();
+        frame(&mut a, 440.);
+        let review = a.review_turn(parent, BlockId(0)).unwrap();
+        a.show(Panel::Turn(Arc::new(review)), Rect::default());
+        let field = a.popup.as_ref().unwrap().field;
+        let point = BranchPoint { parent, turn: "t1".into(), through: 2, messages: 2, native: false };
+        let preview = TurnPreview { point: point.clone(), ordinal: 1, label: "answer".into(), context: "safe context".into(), included: 2, completed: true };
+        a.update(Update::TurnDetails { request: field + 1, preview: Some(Box::new(preview.clone())) });
+        a.drain();
+        assert!(a.popup.as_ref().unwrap().editor.draft.text.is_empty());
+        a.update(Update::TurnDetails { request: field, preview: Some(Box::new(preview)) });
+        a.drain();
+        a.event(Event::Text("!".into()), &mut cx);
+        a.refresh_choices();
+        let action = a.popup.as_ref().unwrap().entries.iter().find(|i| matches!(i.action, Action::CreateBranch(..))).unwrap().action.clone();
+        let original = a.chats[&parent].editor.draft.clone();
+        if changed {
+            a.chats.get_mut(&parent).unwrap().meta.external_id = Some("other".into())
+        }
+        a.take_effects();
+        a.run(action.clone(), Rect::default(), &mut cx);
+        a.run(action, Rect::default(), &mut cx);
+        let effects = a.take_effects();
+        if changed {
+            assert!(effects.is_empty());
+            continue;
+        }
+        let [Effect::ForkSession(r)] = &effects[..] else { panic!("{effects:?}") };
+        assert_eq!(r.prompt, "safe context!");
+        let id = SessionId::fresh();
+        let mut meta = a.chats[&parent].meta.clone();
+        meta.id = id;
+        meta.external_id = None;
+        Arc::make_mut(&mut meta.history).branch = Some(point);
+        let session = StoredSession { meta, blocks: 2, revision: 0, workers: Default::default(), draft: Draft { text: r.prompt.clone(), ..Default::default() }, view: Default::default() };
+        a.forked(parent, r.revision, Some(Box::new(session)), false, None);
+        assert_eq!(a.layout.focus_history().len(), 2);
+        assert_eq!(a.chats[&parent].editor.draft, original);
+        assert!(a.take_effects().iter().all(|effect| !matches!(effect, Effect::Submit(_) | Effect::Agent(_) | Effect::Enqueue { .. } | Effect::Reconnect { .. })));
+    }
+}
+
+#[test]
 fn fork_commands_wait_for_storage_and_only_background_preserves_focus() {
     for (provider, command, name, prompt, background) in [
         (ProviderKind::Codex, "/fork", "", "", false),

@@ -10,8 +10,15 @@ pub(super) struct Monitor {
     roots: Vec<TargetPath>,
     untracked: bool,
     pub(super) known: HashMap<TargetPath, u64>,
+    latest: HashMap<TargetPath, Arc<syntra_core::git::GitStats>>,
     due: HashMap<Target, Instant>,
     active: Option<(Target, Vec<TargetPath>)>,
+}
+
+impl Pool {
+    pub(in crate::runtime) fn git_base(&self, root: &TargetPath) -> Option<Arc<syntra_core::git::GitStats>> {
+        self.git.latest.get(root).cloned()
+    }
 }
 
 impl Engine {
@@ -25,6 +32,7 @@ impl Engine {
         let git = &mut self.pool.git;
         git.active = None;
         git.known.retain(|root, _| unique.contains(root) && git.untracked == include_untracked);
+        git.latest.retain(|root, _| git.known.contains_key(root));
         for root in git.roots.iter().chain(&roots) {
             if root.target.is_local() || self.hosts.get(&root.target).is_some_and(|host| host.ready) {
                 git.due.insert(root.target.clone(), self.now + COALESCE);
@@ -49,6 +57,7 @@ impl Engine {
             git.due.remove(target);
             let offline: Vec<_> = git.known.keys().filter(|root| root.target == *target).cloned().collect();
             git.known.retain(|root, _| root.target != *target);
+            git.latest.retain(|root, _| root.target != *target);
             for root in offline {
                 self.emit(Update::Git { root, stats: None });
             }
@@ -90,7 +99,13 @@ impl Engine {
                 let root = roots[index as usize].clone();
                 git.known.insert(root.clone(), revision);
                 git.due.insert(target, self.now + Duration::from_millis(20));
-                self.emit(Update::Git { root, stats: stats.map(Arc::new) });
+                let stats = stats.map(Arc::new);
+                if let Some(stats) = &stats {
+                    git.latest.insert(root.clone(), stats.clone());
+                } else {
+                    git.latest.remove(&root);
+                }
+                self.emit(Update::Git { root, stats });
             }
             Some(Reply::GitIdle) => {
                 git.due.insert(target, self.now + POLL);
@@ -98,6 +113,7 @@ impl Engine {
             _ => {
                 git.due.insert(target, self.now + BACKOFF);
                 let stale: Vec<_> = roots.into_iter().filter(|root| git.known.remove(root).is_some()).collect();
+                git.latest.retain(|root, _| git.known.contains_key(root));
                 for root in stale {
                     self.emit(Update::Git { root, stats: None });
                 }

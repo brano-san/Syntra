@@ -68,12 +68,19 @@ impl App {
         self.found.clear();
         let context = self.context_review(&kind);
         let mut popup = Popup { kind, anchor, field: token(), context, filters: Default::default(), editor, entries: vec![], selected: 0, scroll: 0., reveal: true, follow_check: false, workers_changed: false, provider_scroll: HashMap::new() };
+        if let Panel::TurnUsage(session, block, turn_usage::Report::Loading) = popup.kind {
+            self.effects.push(Effect::LoadTurnUsage { session, block, request: popup.field });
+        }
+        if let Panel::Turn(review) = &popup.kind {
+            self.effects.push(Effect::InspectTurn { session: review.id, block: review.block, request: popup.field, native: review.native, russian: self.lang().0 });
+        }
         if matches!(popup.kind, Panel::Compare(..)) {
             self.begin_comparison(&mut popup);
         }
         self.expand_finished(&mut popup, None);
         popup.entries = self.entries(&popup);
-        popup.selected = popup.entries.iter().position(|v| matches!(v.action, A::Stream(..)) || v.checked == Some(true) && v.action != A::Disabled).or_else(|| popup.entries.iter().position(|v| v.action != A::Disabled)).unwrap_or_default();
+        popup.selected =
+            popup.entries.iter().position(|v| matches!(v.action, A::Stream(..) | A::InspectWorker(..) | A::Working(_)) || v.checked == Some(true) && v.action != A::Disabled).or_else(|| popup.entries.iter().position(|v| v.action != A::Disabled)).unwrap_or_default();
         if matches!(popup.kind, Panel::Select(_, Selector::Effort)) && !popup.entries.iter().any(|i| i.checked == Some(true)) {
             popup.selected = popup.entries.iter().position(|i| matches!(i.action, A::Open(Panel::Select(_, Selector::Model)))).unwrap_or_default();
         }
@@ -131,6 +138,8 @@ impl App {
         let mut rows = vec![];
         match p.kind.clone() {
             Panel::Utility(d) => return self.utility_rows(&d, p),
+            Panel::Turn(r) => return self.turn_rows(&r, p),
+            Panel::TurnUsage(id, block, report) => return self.turn_usage_rows(id, block, report),
             Panel::ClaudeSlash(review) => return review.rows(l, p.field),
             Panel::ClaudeExtra(id, view) => return self.claude_entries(id, view, p.field),
             Panel::CodexExtra(id, kind) => return self.codex_extra_items(id, kind),
@@ -164,6 +173,7 @@ impl App {
                 rows.push(Item::new(label, A::Resend(id, block, queue)));
             }
             Panel::Recover(id) | Panel::Context(id) | Panel::Transfer(id) => return self.recovery_entries(id, p),
+            Panel::Export(id) => return self.export_choices(id),
             Panel::Compare(..) => return vec![row(L::Close, A::Dismiss)],
             Panel::Shortcuts => {
                 rows.extend(self.shortcut_help());
@@ -205,6 +215,7 @@ impl App {
                             row(L::SplitDown, A::Split(Side::Bottom)),
                             row(L::Reopen, A::Reopen),
                             row(L::NextAttention, if self.next_attention().is_some() { A::NextAttention } else { A::Disabled }).value("F8"),
+                            row(L::AllWorkers, A::Open(Panel::AllWorkers { finished: false, page: 0 })),
                         ]
                         .into_iter()
                         .filter(|v| !matches!(v.action, A::Split(_)) || self.settings.preferred_provider().is_some())
@@ -297,7 +308,17 @@ impl App {
                         rows.extend([Item::new(if l.0 { "Открыть справа" } else { "Open to the right" }, A::OpenBeside(id, Side::Right)), Item::new(if l.0 { "Открыть снизу" } else { "Open below" }, A::OpenBeside(id, Side::Bottom))]);
                     }
                     rows.push(Item::new(if l.0 { "Открыть папку проекта" } else { "Open project folder" }, A::ProjectFolder(c.meta.root.clone())).help(c.meta.root.path.as_ref()));
+                    if let Some((owner, _, _)) = self.exporting {
+                        rows.push(row(L::Exporting, A::Open(Panel::Export(owner))));
+                    } else if c.persisted && c.blocks > 0 {
+                        rows.push(row(L::SaveChat, A::Open(Panel::Export(id))));
+                    }
                     rows.extend(self.transfer_item(id));
+                    if let Some(point) = c.meta.history.branch.as_ref() {
+                        if let Some(parent) = self.chats.get(&point.parent).filter(|p| p.meta.root == c.meta.root && p.meta.provider == c.meta.provider && p.blocks >= point.through) {
+                            rows.push(Item::new(if l.0 { "К месту ветвления" } else { "Show fork point" }, A::Reveal(point.parent, point.through.checked_sub(1).map(BlockId))).value(&parent.title(l)));
+                        }
+                    }
                     rows.extend(self.review_links(c));
                     rows.extend(self.comparison_item(id));
                     rows.extend(self.dot_item(id));
@@ -356,11 +377,19 @@ impl App {
                 if let Some(s) = self.chats.get(&id).filter(|c| c.scope == scope).and_then(Chat::current) {
                     let command = |cmd| A::Transcript(id, scope.clone(), cmd);
                     rows.push(row(L::Copy, if s.view.selection().is_some() { command(TextCommand::Copy) } else { A::Disabled }).value("Ctrl+C"));
+                    if scope == Scope::Foreground {
+                        rows.push(row(L::Quote, quote.map_or(A::Disabled, |q| command(TextCommand::Quote(q)))));
+                    }
                     if let Some(block) = block {
                         rows.push(Item::new(if l.0 { "Копировать сообщение" } else { "Copy message" }, command(TextCommand::CopyMessage(block))));
                     }
                     if scope == Scope::Foreground {
-                        rows.push(row(L::Quote, quote.map_or(A::Disabled, |q| command(TextCommand::Quote(q)))));
+                        if let Some(block) = block {
+                            rows.push(row(L::TurnUsage, A::Open(Panel::TurnUsage(id, block, turn_usage::Report::Loading))));
+                        }
+                        if let Some(review) = block.and_then(|b| self.review_turn(id, b)) {
+                            rows.push(row(L::ForkAt, A::Open(Panel::Turn(Arc::new(review)))));
+                        }
                         rows.extend(self.transfer_item(id));
                         rows.extend(self.comparison_item(id));
                     }
@@ -376,12 +405,16 @@ impl App {
             Panel::Changes(root) => {
                 if let Some(id) = self.diff_chat(&root) {
                     rows.push(row(L::DiscussLine, A::Diff(p.field, diff::Step::Browse(id))).value(&l.target(&root.target)));
+                    if let Some(action) = self.edit_review_item(id, p.field) {
+                        rows.push(action);
+                    }
                 }
                 rows.extend(self.change_items(&root));
             }
             Panel::Diff(view) => return view.rows(self, p.field),
             Panel::Worktrees(view) => return view.rows(self, p.field),
             Panel::Working => return self.working_items(),
+            Panel::AllWorkers { finished, page } => return self.all_workers(finished, page),
             Panel::SharedFolder(review) => return self.shared_folder_items(review),
             Panel::Settings => return self.settings_entries(p),
             Panel::Phone => return self.phone_items(),
@@ -508,15 +541,19 @@ impl App {
                 .iter()
                 .position(|i| Some(&i.action) == previous)
                 .or_else(|| {
-                    let A::StopGroup(_, _, _, runs) = previous? else { return None };
-                    next.iter().position(|i| matches!(&i.action,A::Stream(_, Some(worker)) if runs.first().is_some_and(|run|run.id==*worker)))
+                    let A::StopGroup(owner, _, _, runs) = previous? else { return None };
+                    next.iter().position(|i| match &i.action {
+                        A::Stream(session, Some(worker)) => owner == session && runs.first().is_some_and(|run| run.id == *worker),
+                        A::InspectWorker(session, run) => owner == session && runs.first() == Some(run),
+                        _ => false,
+                    })
                 })
-                .or_else(|| next.iter().position(|i| matches!(i.action, A::Stream(..))))
+                .or_else(|| next.iter().position(|i| matches!(i.action, A::Stream(..) | A::InspectWorker(..))))
                 .unwrap_or_default();
             pop.reveal |= pop.entries.get(pop.selected).is_none_or(|i| Some(&i.action) != previous);
             pop.entries = next;
             pop.workers_changed = false;
-        } else if !refreshing && !matches!(pop.kind, Panel::Workers(..)) && !matches!(&pop.kind, Panel::Diff(view) if view.valid(self)) {
+        } else if !refreshing && !matches!(pop.kind, Panel::Workers(..) | Panel::AllWorkers { .. }) && !matches!(&pop.kind, Panel::Diff(view) if view.valid(self)) {
             let next = self.entries(&pop);
             if matches!(pop.kind, Panel::Working | Panel::Palette | Panel::Quota | Panel::Settings | Panel::Setup(_) | Panel::Select(_, Selector::Model | Selector::Effort)) {
                 if let Some(previous) = pop.entries.get(pop.selected).map(|i| &i.action).filter(|a| **a != A::Disabled) {
@@ -565,9 +602,12 @@ impl App {
             Panel::Utility(ref d) => (d.title, 560., true),
             Panel::Import => (L::Import, 680., true),
             Panel::Recover(_) => (L::Recover, 560., true),
+            Panel::Export(_) => (L::SaveChat, 520., true),
             Panel::Context(_) if pop.context.as_ref().is_some_and(recovery::Review::imported) => (L::ImportContext, 620., true),
             Panel::Context(_) => (L::RecoverySummary, 620., true),
             Panel::Transfer(_) => (L::TransferContext, 620., true),
+            Panel::Turn(_) => (L::ForkAt, 620., true),
+            Panel::TurnUsage(..) => (L::TurnUsage, 470., true),
             Panel::Compare(..) => (L::CompareHistory, 680., true),
             Panel::Setup(_) => (L::Setup, 540., true),
             Panel::ClaudeExtra(_, view) => (view.label(), 560., true),
@@ -593,8 +633,9 @@ impl App {
             Panel::Resend(..) => (L::Review, 460., true),
             Panel::Changes(_) => (L::GitChanges, 540., false),
             Panel::Worktrees(_) => (L::GitWorktrees, 620., true),
-            Panel::Diff(_) => (L::DiscussLine, 760., true),
+            Panel::Diff(ref view) => (view.title(), 760., true),
             Panel::Working => (L::Running, 460., false),
+            Panel::AllWorkers { .. } => (L::AllWorkers, 590., true),
             Panel::SharedFolder(_) => (L::Project, 460., false),
             Panel::Approval(..) => (L::Review, 480., false),
             Panel::Rename(_) | Panel::RenameProject(_) => (L::Rename, 440., true),
@@ -605,11 +646,14 @@ impl App {
             _ => (L::Settings, 240., false),
         };
         let width = (width * k).min((self.size.w - 16. * k).max(1.));
+        if pop.reveal && matches!(&pop.kind, Panel::Diff(view) if view.title() == L::ReviewEdits) {
+            self.wrap_edit_rows(ui, &mut pop, width);
+        }
         let providers = match pop.kind {
             Panel::Select(id, Selector::Model | Selector::Effort) => self.chats.get(&id),
             _ => None,
         };
-        let history_field = matches!(pop.kind, Panel::Import | Panel::Context(_) | Panel::Transfer(_));
+        let history_field = editable && matches!(pop.kind, Panel::Import | Panel::Context(_) | Panel::Transfer(_) | Panel::Turn(_));
         let filter_height = if pop.kind == Panel::Palette { 32. * k } else { 0. };
         let qr_size = if pop.kind == Panel::Phone && matches!(self.phone, PhoneStatus::Pairing { .. }) { (self.size.h - 178. * k).clamp(0., 320. * k).min((width - 28. * k).max(0.)) } else { 0. };
         let header = if history_field {
@@ -776,7 +820,7 @@ impl App {
                 ui.gfx.dl.rect(Rect::new(rr.x + 10. * k, rr.y, rr.w - 20. * k, k), p.border);
             }
             let enabled = item.action != A::Disabled;
-            if matches!(item.action, A::Import(import::Choice::Import) | A::Recover(_, true) | A::AddContext(..) | A::Worktree(_, worktrees::Step::Connect) | A::Diff(_, diff::Step::Insert)) {
+            if matches!(item.action, A::Import(import::Choice::Import) | A::Recover(_, true) | A::AddContext(..) | A::CreateBranch(..) | A::Worktree(_, worktrees::Step::Connect) | A::Diff(_, diff::Step::Insert)) {
                 let button = rr.inset(6. * k, 1. * k);
                 let label = if let Some(value) = &item.value { format!("{} · {value}", item.name) } else { item.name.clone() };
                 let width = (ui.measure(&label, Style::Control) + 32. * k).min(button.w);
@@ -807,7 +851,7 @@ impl App {
                 p.secondary
             } else if matches!(item.action, A::Pick(_, Choice::Permission(PermissionMode::Full))) {
                 p.amber
-            } else if matches!(item.action, A::Open(Panel::Delete(_)) | A::Delete(_) | A::DeleteProject(_) | A::StopGroup(..)) {
+            } else if matches!(item.action, A::Open(Panel::Delete(_)) | A::Delete(_) | A::DeleteProject(_) | A::StopGroup(..) | A::Diff(_, diff::Step::ConfirmReject)) {
                 p.red
             } else {
                 p.text

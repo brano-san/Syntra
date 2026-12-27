@@ -162,3 +162,66 @@ fn closed_diff_or_changed_draft_cannot_receive_a_late_quote() {
         assert!(a.take_effects().is_empty());
     }
 }
+
+#[test]
+fn file_review_is_bound_to_the_turn_popup_and_displayed_version() {
+    use syntra_core::git::{EditAction, EditDecision, EditResult, EditVersion};
+    for language in [Language::Russian, Language::English] {
+        let mut a = scene(1);
+        a.settings.language = language;
+        let id = a.current().unwrap();
+        let chat = &a.chats[&id];
+        let root = chat.meta.root.clone();
+        let connection = ConnectionId::fresh();
+        let mut state = SessionState::new(id, Resume { through: chat.revision, next_block: chat.blocks, ..Default::default() });
+        state.connecting(connection);
+        let event = |event| SessionEvent { session: id, scope: Scope::Foreground, connection, event, at_ms: 0 };
+        state.apply(event(AgentEvent::TurnStarted { turn: "previous".into(), origin: TurnOrigin::Unknown }));
+        let head = "a".repeat(40);
+        state.capture_git(Arc::new(GitStats { baseline: Some(head.clone()), worktree: root.path.to_string(), ..Default::default() }));
+        let path = "a.rs".to_owned();
+        let operation = Operation { kind: OperationKind::Edit, title: "edit".into(), input: None, cwd: None, paths: vec![path.clone()], background: false };
+        state.apply(event(AgentEvent::OperationStarted { key: "operation".into(), operation }));
+        let change = FileChange { path: path.clone(), moved_to: None, kind: ChangeKind::Modify, added: 1, removed: 1, diff: Some("@@ -1 +1 @@\n-a\n+b\n".into()) };
+        let result = OperationResult { status: OperationStatus::Succeeded, changes: vec![change], ..OperationResult::running() };
+        state.apply(event(AgentEvent::OperationFinished { key: "operation".into(), result }));
+        state.apply(event(AgentEvent::TurnEnded { turn: "previous".into(), outcome: TurnOutcome::Completed }));
+        a.update(Update::Session(state.take_batch().unwrap()));
+        frame(&mut a, 400.);
+        a.show(Panel::Changes(root.clone()), Rect::default());
+        a.take_effects();
+        choose(&mut a, Step::Edits(id));
+        choose(&mut a, Step::Edit(0));
+        let request = match a.take_effects().as_slice() {
+            [Effect::ReviewEdit { session, connection: owner, request, path: file, action: EditAction::Preview, .. }] if *session == id && *owner == connection && file == &path => *request,
+            other => panic!("{other:?}"),
+        };
+        let version = EditVersion { path, head, blob: "b".repeat(40), identity: [1, 2], modified_ns: 7 };
+        let long = format!("+{}   конец", "файл ".repeat(120));
+        let lines = vec!["-a".into(), long.clone()];
+        reply(&mut a, request, Some(GitData::Edit(Box::new(EditResult::Preview { version: version.clone(), lines }))));
+        frame(&mut a, 360.);
+        let popup = a.popup.as_ref().unwrap();
+        let wrapped: String = popup.entries.iter().filter(|row| matches!(row.decor, Decor::DiffLine) && row.name.starts_with('+')).map(|row| row.name.strip_prefix("+↳ ").unwrap_or(&row.name)).collect();
+        assert_eq!(wrapped, long);
+        let accept = Action::Diff(popup.field, Step::Accept);
+        choose(&mut a, Step::Reject);
+        a.run(accept, Rect::default(), &mut Window::default());
+        assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::ReviewEdit { .. })));
+        let p = a.popup.as_ref().unwrap();
+        let confirm = Action::Diff(p.field, Step::ConfirmReject);
+        assert_eq!(p.entries[p.selected].action, Action::Diff(p.field, Step::Back));
+        assert!(p.entries.iter().any(|i| i.action == confirm && i.name == if language == Language::Russian { "Подтвердить отклонение" } else { "Confirm rejection" }));
+        if language == Language::Russian {
+            state.apply(event(AgentEvent::TurnStarted { turn: "new".into(), origin: TurnOrigin::Unknown }));
+            a.update(Update::Session(state.take_batch().unwrap()));
+            a.drain();
+            a.run(confirm, Rect::default(), &mut Window::default());
+            assert!(a.take_effects().is_empty());
+        } else {
+            choose(&mut a, Step::ConfirmReject);
+            a.run(confirm, Rect::default(), &mut Window::default());
+            assert!(matches!(a.take_effects().as_slice(), [Effect::ReviewEdit { action: EditAction::Decide(EditDecision::Reject, expected), .. }] if **expected == version));
+        }
+    }
+}

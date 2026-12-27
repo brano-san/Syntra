@@ -329,6 +329,14 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
                     role = Role::Button;
                     name = s;
                 }
+                Draw::Diagram(graph) => {
+                    role = Role::Image;
+                    name = ui.say("Mermaid flowchart", "Блок-схема Mermaid").into();
+                    help = Some(graph.source.clone());
+                    if on {
+                        graph.draw(ui, rect);
+                    }
+                }
                 Draw::Picture(pic, width, height) => {
                     role = Role::Image;
                     name = pic.alt.clone();

@@ -23,7 +23,7 @@ impl<'a> Git<'a> {
         let mut launch = Launch {
             program: Program::Named(if cfg!(windows) { "git.exe" } else { "git" }.into()),
             cwd: cwd.into(),
-            args: ["--no-pager", "--literal-pathspecs", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "maintenance.auto=false", "-c", "submodule.recurse=false"].map(str::to_owned).into(),
+            args: ["--no-pager", "--literal-pathspecs", "--no-replace-objects", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "maintenance.auto=false", "-c", "submodule.recurse=false"].map(str::to_owned).into(),
             env: [
                 "GIT_DIR",
                 "GIT_WORK_TREE",
@@ -205,7 +205,7 @@ pub(super) fn read(root: &Path, include_untracked: bool, stop: &AtomicBool) -> R
         if let Some(oid) = record.strip_prefix(b"# branch.oid ") {
             if matches!(oid.len(), 40 | 64) && oid.iter().all(u8::is_ascii_hexdigit) {
                 baseline = std::str::from_utf8(oid).ok();
-                stats.baseline = baseline.map(|hash| hash[..10].to_owned());
+                stats.baseline = baseline.map(str::to_owned);
             }
             continue;
         }

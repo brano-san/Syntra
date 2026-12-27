@@ -43,8 +43,27 @@ pub enum PhoneStatus {
     Failed,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ExportChat {
+    pub session: SessionId,
+    pub revision: u64,
+    pub blocks: u32,
+    pub russian: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ExportResult {
+    Saved(u32),
+    Incomplete,
+    Exists,
+    Cancelled,
+    Failed,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
+    ExportChat { request: u64, chat: ExportChat, path: PathBuf },
+    CancelExport(u64),
     Phone(PhoneRequest),
     OpenDot { connection: ConnectionId, root: TargetPath, rows: u16, cols: u16 },
     DotInput { connection: ConnectionId, input: crate::dot::Input },
@@ -53,6 +72,8 @@ pub enum Effect {
     SuggestPrompt { session: SessionId, connection: ConnectionId, turn: NativeId },
     Update(syntra_core::update::Request),
     Utility { request: u64, root: TargetPath, provider: ProviderKind, profile: syntra_core::quota::QuotaProfile, operation: syntra_core::command::Utility },
+    LoadTurnUsage { session: SessionId, block: BlockId, request: u64 },
+    InspectTurn { session: SessionId, block: BlockId, request: u64, native: bool, russian: bool },
     ForkSession(Box<ForkRequest>),
     ReviewSession { parent: SessionId, connection: ConnectionId, request: u64, source: NativeId, profile: syntra_core::quota::QuotaProfile },
     SandboxClaude { session: SessionId, connection: ConnectionId, enforce: bool },
@@ -65,6 +86,7 @@ pub enum Effect {
     CancelImport { request: u64 },
     WatchGit { roots: Vec<TargetPath>, include_untracked: bool },
     ReadGit { request: u64, root: TargetPath, query: syntra_core::git::GitQuery },
+    ReviewEdit { request: u64, session: SessionId, connection: ConnectionId, turn: NativeId, path: String, action: syntra_core::git::EditAction },
     OpenSession { meta: SessionMeta, open: Open },
     Submit(Submission),
     ClaudeSlash { connection: ConnectionId, submission: Submission },
@@ -111,6 +133,7 @@ pub enum Effect {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ForkRequest {
+    pub branch: Option<syntra_core::records::BranchPoint>,
     pub parent: SessionId,
     pub source: NativeId,
     pub connection: Option<ConnectionId>,
@@ -143,11 +166,14 @@ pub enum OpenAction {
 
 #[derive(Clone, Debug)]
 pub enum Update {
+    Exported { request: u64, result: ExportResult },
     Phone(PhoneStatus),
     Dot { connection: ConnectionId, state: crate::dot::State },
     PromptSuggestion { session: SessionId, connection: ConnectionId, turn: NativeId, text: String },
     RestartChecked(Result<(), syntra_core::update::Failure>),
     Utility { request: u64, result: Option<Arc<str>>, logout: Option<syntra_core::quota::QuotaScope> },
+    TurnUsage { request: u64, usage: Option<syntra_core::event::TurnUsage> },
+    TurnDetails { request: u64, preview: Option<Box<syntra_core::records::TurnPreview>> },
     Forked { parent: SessionId, revision: u64, created: Option<Box<StoredSession>>, background: bool, prompt: Option<Box<Submission>> },
     SideReply { session: SessionId, request: u64, text: String, done: bool, failed: bool },
     ImportListing { request: u64, listing: syntra_core::history::Listing },

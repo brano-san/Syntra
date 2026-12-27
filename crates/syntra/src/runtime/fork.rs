@@ -2,6 +2,14 @@ use super::*;
 use syntra_core::records::{Draft, SessionHistory, MAX_QUEUE_TEXT};
 use syntra_ui::effect::{ForkRequest, StoredSession};
 
+pub(super) fn opening(meta: &SessionMeta, source: NativeId) -> Open {
+    match meta.history.branch.as_ref() {
+        Some(point) if !point.native => Open::New { wanted: NativeId::unique() },
+        Some(point) => Open::Fork { source, last_turn: Some(point.turn.clone()) },
+        None => Open::Fork { source, last_turn: None },
+    }
+}
+
 pub(super) fn idle(s: &Session) -> bool {
     !s.failed && !s.replacing && s.pending.is_none() && s.waiting.is_none() && s.binding.is_none() && s.resuming.is_none() && s.state.status().turn.is_none() && s.state.status().approvals.is_empty()
 }
@@ -51,7 +59,55 @@ impl Engine {
     }
 
     pub(super) fn fork_session(&mut self, request: ForkRequest) {
-        let ForkRequest { parent, connection, revision, source, settings, name, prompt, background } = request;
+        let ForkRequest { parent, connection, revision, source, settings, name, prompt, background, branch } = request;
+        if let Some(point) = branch {
+            let original = if let Some(s) = self.sessions.get(&parent) {
+                (s.connection() == connection && !s.failed && !s.replacing && (!point.native || s.state.status().ready.as_ref().is_some_and(|r| r.capabilities.fork_at_turn && r.external_id == source))).then_some((&s.meta, s.state.transcript().len() as u32))
+            } else {
+                self.saved.get(&parent).filter(|_| connection.is_none() && !point.native).map(|(m, r)| (m, r.next_block))
+            };
+            let Some((original, _)) = original.filter(|(m, len)| {
+                point.parent == parent
+                    && point.through <= *len
+                    && point.messages > 0
+                    && point.messages <= point.through
+                    && m.external_id.as_ref() == Some(&source)
+                    && m.settings == settings
+                    && !m.archived
+                    && m.history.issue.is_none()
+                    && self.settings.enabled(m.provider)
+                    && !self.storage.deleting(parent)
+                    && !background
+                    && name.is_empty()
+                    && (!point.native || m.provider == ProviderKind::Codex && prompt.is_empty() && connection.is_some())
+                    && prompt.len() <= 64 << 10
+                    && !prompt.contains(['\0', '\u{1e}', '\u{1f}'])
+                    && !prompt.trim_start().starts_with('/')
+            }) else {
+                self.finish_fork(parent, connection, revision, background, None);
+                self.failure(Some(parent), syntra_core::phrase!("The source chat changed.", "Исходный чат изменился."));
+                return;
+            };
+            let mut settings = settings;
+            if matches!(settings.permissions, syntra_core::command::PermissionMode::Full | syntra_core::command::PermissionMode::AcceptEdits) {
+                settings.permissions = syntra_core::command::PermissionMode::Ask;
+            }
+            let blocks = point.messages;
+            let meta = SessionMeta {
+                id: SessionId::fresh(),
+                settings,
+                external_id: None,
+                pinned: false,
+                titled_by_user: true,
+                title: format!("{} · {}", self.local(syntra_core::phrase!("Fork", "Ветка")), original.title.chars().take(80).collect::<String>()),
+                created_ms: self.ms,
+                active_ms: self.ms,
+                history: Arc::new(SessionHistory { forked_from: Some(source), branch: Some(point), account: original.history.account, ..Default::default() }),
+                ..original.clone()
+            };
+            self.store_fork((parent, connection, revision), background, meta, blocks, prompt);
+            return;
+        }
         let Some((original, blocks)) = self.fork_parent(parent, connection, &source).filter(|(m, _)| {
             m.settings == settings
                 && (m.provider == ProviderKind::Claude || name.is_empty() && prompt.is_empty() && !background)
@@ -83,6 +139,11 @@ impl Engine {
             active_ms: self.ms,
             ..original.clone()
         };
+        self.store_fork((parent, connection, revision), background, meta, blocks, prompt);
+    }
+
+    fn store_fork(&mut self, source: (SessionId, Option<ConnectionId>, u64), background: bool, meta: SessionMeta, blocks: u32, prompt: String) {
+        let (parent, connection, revision) = source;
         let draft = Draft { revision: 1, cursor: prompt.len(), text: prompt, ..Default::default() };
         let session = Box::new(StoredSession { meta, revision: 0, blocks, workers: Default::default(), draft, view: Default::default() });
         self.publish_one(parent);
@@ -99,9 +160,13 @@ impl Engine {
         let id = session.meta.id;
         let valid = self.closing.is_none() && self.fork_parent(parent, connection, &source).is_some_and(|(m, blocks)| m.settings == session.meta.settings && blocks == session.blocks);
         let resume = Resume { next_block: session.blocks, ..Default::default() };
-        let mut child = Session::new(session.meta.clone(), Open::Fork { source }, resume, self.now);
+        let mut child = Session::new(session.meta.clone(), opening(&session.meta, source), resume, self.now);
         child.enforce_sandbox = self.sessions.get(&parent).is_some_and(|s| s.enforce_sandbox);
         self.sessions.insert(id, child);
+        if session.meta.history.branch.is_some() {
+            self.emit(Update::Forked { parent, revision, created: Some(session), background: false, prompt: None });
+            return;
+        }
         let prompt = (valid && !session.draft.text.is_empty())
             .then(|| Box::new(Submission { session: id, message: NativeId::unique(), draft_revision: session.draft.revision, text: session.draft.text.as_str().into(), attachments: vec![], settings: session.meta.settings.clone(), steer: None }));
         self.emit(Update::Forked { parent, revision, created: Some(session), background, prompt: prompt.clone() });

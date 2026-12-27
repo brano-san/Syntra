@@ -267,8 +267,15 @@ impl App {
         rows
     }
 
+    pub(super) fn has_working_workers(&self) -> bool {
+        self.navigation.working.iter().any(|id| self.chats.get(id).is_some_and(|chat| !chat.workers.all().is_empty()))
+    }
+
     pub(super) fn working_items(&self) -> Vec<Item> {
         let mut rows = Vec::new();
+        if self.has_working_workers() {
+            rows.push(Item::new(self.lang().t(L::AllWorkers), Action::Open(Panel::AllWorkers { finished: false, page: 0 })).value("›"));
+        }
         let now = now_ms();
         let mut remaining = 128;
         for (group, ids) in self.navigation.work_groups() {
@@ -319,7 +326,7 @@ impl App {
 }
 
 pub(super) fn stats_detail(stats: &GitStats, ru: bool) -> String {
-    let base = stats.baseline.as_deref().unwrap_or(if ru { "без коммитов" } else { "no commits" });
+    let base = stats.baseline.as_deref().map(|base| base.get(..10).unwrap_or(base)).unwrap_or(if ru { "без коммитов" } else { "no commits" });
     let branch = if stats.branch.is_empty() { "HEAD" } else { &stats.branch };
     let (a, d, f, s, u, n) = (stats.additions, stats.deletions, stats.changed, stats.staged, stats.unstaged, stats.untracked);
     let partial = if !stats.partial {

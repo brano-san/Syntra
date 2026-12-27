@@ -143,7 +143,7 @@ impl App {
         }
     }
     fn insert(&mut self, f: Field, text: &str, typing: bool) {
-        let summary = matches!(f,Field::Dialog(token) if self.popup.as_ref().is_some_and(|p| matches!(p.kind,Panel::Context(_) | Panel::Transfer(_)) && p.field==token));
+        let summary = matches!(f,Field::Dialog(token) if self.popup.as_ref().is_some_and(|p| matches!(p.kind,Panel::Context(_) | Panel::Transfer(_) | Panel::Turn(_)) && p.field==token));
         if let Some(e) = self.editor(f) {
             if summary {
                 let limit = recovery::CONTEXT_LIMIT.saturating_sub(e.draft.text.len() - e.selection().len());
@@ -307,6 +307,12 @@ impl App {
                 }
             }
         }
+        if self.popup.is_none() && self.shortcut_keys(k, m) == Some((Char('m'), Mods::CTRL_SHIFT)) {
+            if !repeat && self.capture.is_none() {
+                self.run(Action::ZoomPane(self.layout.focused()), Rect::default(), cx);
+            }
+            return;
+        }
         if self.popup.is_none() && self.shortcut_keys(k, m) == Some((Char('b'), Mods::CTRL_SHIFT)) {
             if let Some(id) = self.current().filter(|_| !repeat) {
                 self.open_side(id, "");
@@ -468,7 +474,7 @@ impl App {
                 p.reveal = true;
                 return;
             }
-            if k == Enter && matches!(p.kind, Panel::Context(_) | Panel::Transfer(_)) {
+            if k == Enter && matches!(p.kind, Panel::Context(_) | Panel::Transfer(_) | Panel::Turn(_)) {
                 if !p.editor.preedit.text.is_empty() {
                     return;
                 }
@@ -549,6 +555,10 @@ impl App {
                 return;
             }
             if let Some(side) = side.filter(|_| m.alt || m.shift) {
+                if self.zoomed.take().is_some() {
+                    let k = self.scale;
+                    self.layout.solve_into(self.space, MinSize { w: MIN.w * k, h: MIN.h * k }, k, &mut self.solved);
+                }
                 if m.alt {
                     if self.layout.move_focus(side, &self.solved).is_ok() {
                         self.changed_layout(old)
@@ -651,7 +661,14 @@ impl App {
             Action::Doc(id) => {
                 let Some(c) = self.chats.get(id) else { return };
                 let Some(s) = c.current().filter(|s| s.view.allows_text_menu()) else { return };
-                let block = s.view.message_at(r.x - s.shift, r.y, &s.document);
+                let block = if r == Rect::default() {
+                    s.view.selection().map(|(_, b)| b.block).or_else(|| {
+                        let end = s.visible.end.min(c.blocks);
+                        (s.visible.start..end).rev().find_map(|n| s.document.block(BlockId(n)).filter(|b| matches!(b.body, Body::User { .. } | Body::Assistant { .. })).map(|b| b.id))
+                    })
+                } else {
+                    s.view.message_at(r.x - s.shift, r.y, &s.document)
+                };
                 let quote = if c.scope == Scope::Foreground { s.view.quote_request(&s.document, c.editor.draft.revision) } else { None };
                 let panel = Panel::Transcript(*id, c.scope.clone(), block, quote);
                 self.focus_session(*id);
@@ -924,7 +941,15 @@ impl App {
     }
     pub(super) fn drag_target(&mut self, p: Point) -> f32 {
         let Some(Capture::Drag(d)) = &mut self.capture else { return 0. };
-        let strips: Vec<_> = self.rails.iter().map(|(&pane, r)| Strip { pane, area: r.strip, body: r.body, tabs: &r.tabs }).collect();
+        let strips: Vec<_> = self
+            .solved
+            .panes
+            .iter()
+            .filter_map(|&(pane, _)| {
+                let r = self.rails.get(&pane)?;
+                Some(Strip { pane, area: r.strip, body: r.body, tabs: &r.tabs })
+            })
+            .collect();
         let home = if let Action::Tab(t) = d.origin { self.layout.home(t) } else { None };
         let geometry = StripGeometry { strips: &strips, root_targets: &[], home };
         d.dest = d.tab.target_scaled(p, &geometry, self.scale);
@@ -1116,7 +1141,7 @@ impl App {
                         p.follow_check = false;
                         p.reveal = false;
                     }
-                    if matches!(p.kind, Panel::Compare(..)) || matches!(p.kind, Panel::Context(_) | Panel::Transfer(_)) && matches!(self.surface.at(x, y), Some((Action::Field(Field::Dialog(token)), ..)) if token == p.field) {
+                    if matches!(p.kind, Panel::Compare(..)) || matches!(p.kind, Panel::Context(_) | Panel::Transfer(_) | Panel::Turn(_)) && matches!(self.surface.at(x, y), Some((Action::Field(Field::Dialog(token)), ..)) if token == p.field) {
                         p.editor.scroll(by)
                     } else {
                         p.scroll = (p.scroll + by).max(0.)
@@ -1213,6 +1238,7 @@ impl App {
                 if let Some(path) = paths.first() {
                     match self.requests.remove(&token) {
                         Some(Request::Folder(project, session)) => self.add_folder(project, session, path.to_string_lossy().into_owned()),
+                        Some(Request::Export(chat)) => self.start_export(token, chat, path.clone()),
                         Some(Request::Files(session)) => self.attach(session, Effect::AttachFiles { session, paths }),
                         Some(Request::Icon(project)) => self.effects.push(Effect::SetProjectIcon { project, source: Some(path.clone()) }),
                         _ => {}
@@ -1251,7 +1277,7 @@ impl App {
                             }
                         }
                         _ => {
-                            if let Some(pop) = self.popup.as_mut().filter(|p| matches!(p.kind, Panel::Select(_, Selector::Model | Selector::Effort) | Panel::Workers(..))) {
+                            if let Some(pop) = self.popup.as_mut().filter(|p| matches!(p.kind, Panel::Select(_, Selector::Model | Selector::Effort) | Panel::Workers(..) | Panel::AllWorkers { .. })) {
                                 if let Some(index) = pop.entries.iter().position(|i| i.action == a && a != Action::Disabled) {
                                     pop.selected = index;
                                     pop.reveal = true;
@@ -1303,7 +1329,11 @@ impl App {
                 redraw = settings || !self.queue.is_empty() || self.toast.is_some()
             }
             Event::Resized { .. } | Event::ScaleChanged(_) => {
-                if let Some(p) = self.popup.as_mut().filter(|p| p.kind == Panel::Settings || p.confirmation() || matches!(p.kind, Panel::Compare(..) | Panel::Workers(..) | Panel::Diff(_) | Panel::Worktrees(_) | Panel::Select(_, Selector::Model | Selector::Effort))) {
+                if let Some(p) = self
+                    .popup
+                    .as_mut()
+                    .filter(|p| p.kind == Panel::Settings || p.confirmation() || matches!(p.kind, Panel::Compare(..) | Panel::Workers(..) | Panel::AllWorkers { .. } | Panel::Diff(_) | Panel::Worktrees(_) | Panel::Select(_, Selector::Model | Selector::Effort)))
+                {
                     p.reveal = true;
                     if matches!(p.kind, Panel::Select(..)) {
                         p.anchor = Rect::default();

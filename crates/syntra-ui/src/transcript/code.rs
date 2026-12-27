@@ -336,6 +336,7 @@ impl DiffLines {
 pub(super) enum OptionKind {
     Numbers,
     Wrap,
+    Source,
 }
 
 pub(super) struct Listing<'a> {
@@ -358,8 +359,19 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
         let region = (self.block.id, Leaf::Text, base);
         let mut right = self.w - w;
         let mut wrap = false;
-        if !matches!(lang, "diff" | "patch") {
+        let graph = if lang.eq_ignore_ascii_case("mermaid") && lines.is_none() { self.cache.diagram(self.ui, base, text) } else { None };
+        let source = self.interact.code_options.contains(&(region, OptionKind::Source));
+        if graph.is_some() {
+            let label = if source { self.say("Diagram", "Схема") } else { self.say("Source", "Исходник") };
+            let width = (self.ui.measure(label, TextRole::Caption) + self.px(16.)).min(right.max(0.));
+            right -= width;
+            self.button(Rect::new(right, self.y, width, w), label, Action::CodeOption(region, OptionKind::Source));
+        }
+        if !matches!(lang, "diff" | "patch") && (graph.is_none() || source) {
             for (option, icon) in [(OptionKind::Numbers, icons::Glyph::Numbers), (OptionKind::Wrap, icons::Glyph::Wrap)] {
+                if graph.is_some() && right < w + self.px(48.) {
+                    break;
+                }
                 if option == OptionKind::Wrap && (text.len() > 16384 || lines.is_some()) {
                     continue;
                 }
@@ -374,6 +386,20 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
         let at = |b| pos(self.block.id, Leaf::Text, b as u64);
         self.icon(Rect::new(self.w - w, self.y, w, header.h), icons::Glyph::Copy, Action::Copy(at(base), at(base + text.len())));
         self.y = header.bottom();
+        if let Some(graph) = graph.filter(|_| !source) {
+            let viewport = Rect::new(0., self.y, self.w, graph.height);
+            let max = (graph.width - viewport.w).max(0.);
+            let pan = self.interact.pan.get(&region).map_or(0., |p| p.0.min(max));
+            let rect = Rect::new((self.w - graph.width).max(0.) * 0.5 - pan, self.y, graph.width, graph.height);
+            self.item(viewport, Draw::Fill(p.code, 0.), None);
+            self.scene.items.push(Item { rect, draw: Draw::Diagram(graph), action: None, clip: Some(viewport) });
+            self.y = viewport.bottom();
+            if max > 0. {
+                self.y += self.px(7.);
+                self.bar(Rect::new(0., viewport.y, self.w, self.y - viewport.y), Some(region), true, pan as f64, max as f64);
+            }
+            return;
+        }
         if wrap {
             self.wrapped_code(text, base, lang, self.interact.code_options.contains(&(region, OptionKind::Numbers)));
             return;

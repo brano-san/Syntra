@@ -159,6 +159,20 @@ pub enum AgentEvent {
         operation: Option<NativeId>,
     },
     ContextUnavailable,
+    TurnUsage {
+        turn: NativeId,
+        usage: TurnUsage,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnUsage {
+    pub input: Option<u64>,
+    pub output: Option<u64>,
+    pub cached_input: Option<u64>,
+    pub cache_write: Option<u64>,
+    pub api_list_usd_micros: Option<u64>,
+    pub partial: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -196,6 +210,8 @@ pub struct Capabilities {
     pub fork: bool,
     #[serde(default)]
     pub separate_review: bool,
+    #[serde(default)]
+    pub fork_at_turn: bool,
     pub approvals: bool,
     pub stop_worker: bool,
     pub message_worker: bool,

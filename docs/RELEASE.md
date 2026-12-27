@@ -51,7 +51,7 @@ cargo test --workspace --locked -- --test-threads=2
 ./scripts/package-windows.ps1
 ```
 
-На Linux x86-64, включая отдельный каталог сборки в WSL, выполните
+Для сборки Debian-пакета нужны `dpkg-dev` и `desktop-file-utils`. На Linux x86-64, включая отдельный каталог сборки в WSL, выполните
 
 ```bash
 export CARGO_BUILD_JOBS=8
@@ -61,6 +61,7 @@ cargo build --locked -p syntra -p syntra-lab --bins
 xvfb-run -a cargo test --workspace --locked -- --test-threads=2
 cargo build --profile dist --locked -p syntra-host --bin syntra-hostd --target x86_64-unknown-linux-musl
 bash scripts/package-linux.sh
+bash scripts/package-deb.sh
 ```
 
 Архивы в `$CARGO_TARGET_DIR/packages` (обычно `target/packages`). Распакуйте каждый, проверьте на новом `SYNTRA_DATA` и на копии закрытого тестового профиля. Откройте настройки, смените модель, отправьте сообщение тестовому провайдеру, откройте агента, оставьте черновик, перезапустите и проверьте вкладки, историю и черновик. Отдельно проверьте WSL. Не упаковывайте профили и журналы.
@@ -70,23 +71,24 @@ bash scripts/package-linux.sh
 Проверьте владельца `brano-san/syntra`, отсутствие одноимённых тега и выпуска, включая черновики, и весь diff относительно удалённого master. После локальных проверок отправьте проверенный коммит обычной перемоткой master и дождитесь успеха CI. В примере замените версию. Не переносите существующий тег.
 
 ```bash
-tag=v0.1.0
+tag=vX.Y.Z
 git fetch origin master
 git diff --check origin/master...HEAD
 git push origin HEAD:refs/heads/master
 gh run list --commit "$(git rev-parse HEAD)"
 gh run watch RUN_ID --exit-status
-git tag "$tag" HEAD
+git tag --no-sign "$tag" HEAD
+test "$(git cat-file -t "refs/tags/$tag")" = commit
 git push origin "refs/tags/$tag"
 gh run list --branch "$tag"
 gh run watch TAG_RUN_ID --exit-status
 gh release view "$tag"
-test "$(gh api "repos/brano-san/syntra/commits/$tag" --jq .sha)" = "$(git rev-parse HEAD)"
+test "$(gh api "repos/brano-san/syntra/git/ref/tags/$tag" --jq 'select(.object.type == "commit") | .object.sha')" = "$(git rev-parse HEAD)"
 gh release download "$tag" --dir verified
 (cd verified && sha256sum -c SHA256SUMS)
-for archive in verified/syntra-*; do
+for archive in verified/syntra-* verified/syntra_*_amd64.deb verified/latest.json; do
   gh attestation verify "$archive" -R brano-san/syntra --signer-workflow brano-san/syntra/.github/workflows/ci.yml --source-ref "refs/tags/$tag" --source-digest "$(git rev-parse HEAD)"
 done
 ```
 
-Оба задания CI проверяют и собирают архивы. Только тег запускает `release`. Скрипт проверяет версию, репозиторий и коммит. Actions выпускает аттестацию происхождения для обоих архивов и подписанного манифеста. Сертификат Authenticode не настроен. После побайтовой проверки загруженных из черновика файлов задание публикует его. Если черновик уже существует, остановитесь и проверьте его вручную. Не перезаписывайте файлы. Повторите запуск из скачанных архивов.
+Оба задания CI проверяют и собирают архивы. Только тег запускает `release`. Скрипт проверяет версию, репозиторий и прямую ссылку тега на коммит. Аннотированные и подписанные теги несовместимы с клиентами 0.1.1 и 0.1.2. Actions выпускает аттестацию происхождения для обоих архивов, пакета Debian и подписанного манифеста. Сертификат Authenticode не настроен. После побайтовой проверки загруженных из черновика файлов задание публикует его. Если черновик уже существует, остановитесь и проверьте его вручную. Не перезаписывайте файлы. Повторите запуск из скачанных архивов.

@@ -314,7 +314,7 @@ fn launch_plans_and_init_gate() {
     s.open = Open::Resume("source".into());
     let resume = ClaudeAdapter::new(CONNECTION, SESSION, s.clone());
     assert!(resume.launch().args.ends_with(&["--resume".to_owned(), "source".to_owned()]));
-    s.open = Open::Fork { source: "source".into() };
+    s.open = Open::Fork { source: "source".into(), last_turn: None };
     let fork = ClaudeAdapter::new(CONNECTION, SESSION, s);
     assert!(fork.launch().args.windows(3).any(|w| w == ["--resume", "source", "--fork-session"]));
     assert_ne!(fork.external.as_str(), "source");
@@ -1247,6 +1247,31 @@ fn effort_rejection_reports_last_accepted_and_does_not_send_text() {
 }
 
 #[test]
+fn turn_usage_uses_result_not_session_or_context_and_only_prices_metered_api() {
+    for (provider, subscription, source, basis, input_count, price) in [
+        ("firstParty", None, "ANTHROPIC_API_KEY", "list", 10, Some(1234)),
+        ("firstParty", None, "ANTHROPIC_API_KEY", "list", 19, None),
+        ("firstParty", Some("pro"), "ANTHROPIC_API_KEY", "list", 10, None),
+        ("firstParty", None, "unknown", "list", 10, None),
+        ("firstParty", None, "ANTHROPIC_API_KEY", "unknown", 10, None),
+        ("proxy", None, "ANTHROPIC_API_KEY", "list", 10, None),
+    ] {
+        let mut a = adapter();
+        a.started(0, &mut Outbox::default());
+        reply(&mut a, &json!("init"), json!({"account":{"apiProvider":provider,"subscriptionType":subscription,"tokenSource":"none","apiKeySource":source}}));
+        let result = json!({"type":"result","subtype":"success","result_index":4,
+        "usage":{"input_tokens":10,"cache_read_input_tokens":3,"cache_creation_input_tokens":5,"output_tokens":4,"iterations":[{"input_tokens":2,"output_tokens":1}]},
+        "modelUsage":{"m":{"inputTokens":8500,"costUSD":4.0}},"total_cost_usd":33.0,
+        "model_usage_since_last_result":{"m":{"provider":"firstParty","costBasis":basis,"costUSD":0.001234,"inputTokens":input_count,"cacheReadInputTokens":3,"cacheCreationInputTokens":5,"outputTokens":4}}});
+        let out = input(&mut a, result.clone());
+        let Some(AgentEvent::TurnUsage { usage, turn }) = out.events.iter().map(|e| &e.event).find(|e| matches!(e, AgentEvent::TurnUsage { .. })) else { panic!() };
+        assert_eq!(*usage, TurnUsage { input: Some(18), output: Some(4), cached_input: Some(3), cache_write: Some(5), api_list_usd_micros: price, partial: false });
+        assert!(out.events.iter().any(|e| matches!(&e.event,AgentEvent::TurnEnded{turn:id,..} if id==turn)));
+        assert!(input(&mut a, result).events.is_empty());
+    }
+}
+
+#[test]
 fn context_uses_the_last_message_and_only_an_unambiguous_model_window() {
     let mut a = initialized();
     let models = json!({"a":{"contextWindow":100}, "b":{"contextWindow":200,"canonicalModel":"current"}});
@@ -1298,10 +1323,10 @@ fn turn_files_use_successful_structured_edits_not_claude_input_paths() {
     let mut a = initialized();
     let mut state = SessionState::new(SESSION, Default::default());
     state.connecting(CONNECTION);
-    for (id, failed, path) in [("a", false, "confirmed"), ("b", true, "failed")] {
+    for (id, failed, path) in [("a", false, "confirmed"), ("b", true, "failed"), ("c", false, "manual")] {
         for v in [
             json!({"type":"assistant","message":{"id":id,"content":[{"type":"tool_use","id":id,"name":"Edit","input":{"file_path":"requested"}}]}}),
-            json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":id,"is_error":failed}]},"tool_use_result":{"filePath":path,"structuredPatch":[{"oldStart":1,"oldLines":1,"newStart":1,"newLines":1,"lines":["-a","+b"]}]}}),
+            json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":id,"is_error":failed}]},"tool_use_result":{"filePath":path,"userModified":path == "manual","structuredPatch":[{"oldStart":1,"oldLines":1,"newStart":1,"newLines":1,"lines":["-a","+b"]}]}}),
         ] {
             for event in input(&mut a, v).events {
                 state.apply(SessionEvent { session: event.session, connection: CONNECTION, at_ms: 1, scope: event.scope, event: event.event });

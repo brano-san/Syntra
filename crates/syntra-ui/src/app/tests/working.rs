@@ -148,3 +148,68 @@ fn completed_group_folds_and_the_popup_tracks_the_selected_session_across_change
     assert_eq!(a.navigation.working, vec![error]);
     assert_eq!(a.chats[&done].notice.mark(), None);
 }
+
+#[test]
+fn project_workers_route_duplicate_ids_to_the_right_owner_and_reject_stale_runs() {
+    let mut a = scene(2);
+    let mut cx = Window::default();
+    let owner = a.current().unwrap();
+    let other = a.chats.values().find(|c| c.meta.id != owner && c.live().is_some()).unwrap().meta.id;
+    let task = worker("test", "cargo clippy", WorkerKind::Task, None);
+    let chat = a.chats.get_mut(&other).unwrap();
+    chat.meta.project = ProjectId(2);
+    chat.workers = Workers::restore(vec![task.clone()]);
+    let conn = chat.status.connection.unwrap();
+    let panel = Panel::AllWorkers { finished: false, page: 0 };
+    a.show(panel.clone(), Rect::default());
+    frame(&mut a, 1280.);
+    let entries = &a.popup.as_ref().unwrap().entries;
+    assert_eq!(entries.iter().filter(|r| matches!(r.decor, Decor::Heading)).map(|r| r.name.as_str()).collect::<Vec<_>>(), ["Syntra", "Atlas"]);
+    assert_eq!(entries.iter().filter(|r| r.name == "Задача · cargo clippy").count(), 2);
+    let run = WorkerRun { id: task.id.clone(), run: task.run };
+    let stop = Action::StopGroup(other, conn, WorkerKind::Task, vec![run.clone()]);
+    a.take_effects();
+    click(&mut a, &mut cx, stop.clone());
+    assert_eq!(a.current(), Some(owner));
+    assert!(matches!(&a.take_effects()[..], [Effect::Agent(CommandEnvelope { session, connection, command: AgentCommand::StopWorkers { kind: WorkerKind::Task, confirmed } })] if *session == other && *connection == conn && confirmed == &[run]));
+    a.show(panel, Rect::default());
+    frame(&mut a, 1280.);
+    let stale = a.surface.actions.iter().find(|(_, action, _)| *action == stop).unwrap().0;
+    let pop = a.popup.as_mut().unwrap();
+    pop.selected = pop.entries.iter().position(|row| row.action == stop).unwrap();
+    let mut next = task;
+    next.run += 1;
+    update(&mut a, other, vec![Change::Workers(Workers::restore(vec![next]))]);
+    frame(&mut a, 1280.);
+    let pop = a.popup.as_ref().unwrap();
+    assert!(!matches!(pop.entries[pop.selected].action, Action::StopGroup(..)));
+    a.event(Event::A11yInvoke(stale), &mut cx);
+    a.run(stop, Rect::default(), &mut cx);
+    assert!(a.take_effects().iter().all(|effect| !matches!(effect, Effect::Agent(_))));
+}
+
+#[test]
+fn project_workers_paging_keeps_every_child_and_hides_unsupported_stops() {
+    let mut a = scene(1);
+    let id = a.current().unwrap();
+    let mut workers = Vec::new();
+    for i in 0..133 {
+        let mut w = worker(&format!("w{i}"), "Check", WorkerKind::Agent, Some("parent"));
+        w.can_stop = false;
+        workers.push(w);
+    }
+    a.chats.get_mut(&id).unwrap().workers = Workers::restore(workers);
+    let mut seen = HashSet::new();
+    for page in 0..3 {
+        let rows = a.all_workers(false, page);
+        assert!(rows.len() <= 52);
+        for r in rows {
+            assert!(!matches!(r.action, Action::StopGroup(..)));
+            if let Action::InspectWorker(owner, run) = r.action {
+                assert_eq!(owner, id);
+                assert!(seen.insert(run));
+            }
+        }
+    }
+    assert_eq!(seen.len(), 133);
+}

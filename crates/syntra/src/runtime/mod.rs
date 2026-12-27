@@ -39,6 +39,7 @@ use ports::*;
 use connections::{Process, Host};
 use storage::Storage;
 pub use work::Cancellation;
+pub(crate) use work::valid_path;
 pub use image::decode as decode_image;
 
 const FRAME: Duration = Duration::from_millis(8);
@@ -175,6 +176,7 @@ struct Pending {
 
 struct Session {
     last_review: u64,
+    edit_preview: Option<(ConnectionId, NativeId, String, syntra_core::git::EditVersion)>,
     suggested_turn: Option<(ConnectionId, u32)>,
     enforce_sandbox: bool,
     meta: SessionMeta,
@@ -201,6 +203,7 @@ impl Session {
         let bound = meta.external_id.is_some() && meta.facts.is_some();
         Self {
             last_review: 0,
+            edit_preview: None,
             suggested_turn: None,
             enforce_sandbox: false,
             messages: VecDeque::new(),
@@ -497,6 +500,8 @@ impl Engine {
         }
         match effect {
             Effect::Phone(request) => self.phone(request),
+            Effect::ExportChat { .. } => self.job(effect),
+            Effect::CancelExport(request) => self.pool.cancel_export(request),
             Effect::OpenDot { connection, root, rows, cols } => self.open_dot(connection, root, rows, cols),
             Effect::DotInput { connection, input } => self.dot_input(connection, input),
             Effect::ResizeDot { connection, rows, cols } => self.resize_dot(connection, rows, cols),
@@ -514,7 +519,7 @@ impl Engine {
             Effect::BrowseImport { .. } | Effect::ImportOne { .. } | Effect::CompareHistory { .. } => self.job(effect),
             Effect::CancelImport { request } => self.pool.cancel_import(Some(request)),
             Effect::WatchGit { roots, include_untracked } => self.watch_git(roots, include_untracked),
-            Effect::ReadGit { .. } => self.job(effect),
+            Effect::ReadGit { .. } | Effect::ReviewEdit { .. } => self.job(effect),
             Effect::OpenSession { ref meta, .. } if self.storage.deleting(meta.id) => {}
             Effect::DeleteSession { session } | Effect::Queue { session, .. } | Effect::EditSession { session, .. } | Effect::SaveDraft { session, .. } | Effect::SavePendingDraft { session, .. } if self.storage.deleting(session) => {}
             Effect::OpenSession { meta, open } => self.open(meta, open),
@@ -546,6 +551,8 @@ impl Engine {
             Effect::EmbeddedImage { .. } => self.job(effect),
             Effect::GalleryIndex { session, .. }
             | Effect::GalleryPage { session, .. }
+            | Effect::LoadTurnUsage { session, .. }
+            | Effect::InspectTurn { session, .. }
             | Effect::LoadIndex { session, .. }
             | Effect::LoadBlocks { session, .. }
             | Effect::LoadLeaf { session, .. }

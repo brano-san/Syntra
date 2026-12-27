@@ -3,6 +3,7 @@ use super::*;
 mod navigator;
 mod activity;
 mod reading_drift;
+mod diagram_math;
 use syntra_core::document::BlockMeta;
 use syntra_core::ids::{NativeId, ConnectionId};
 use syntra_core::target::Target;
