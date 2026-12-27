@@ -57,6 +57,22 @@ struct Input {
     returned: [u32; 2],
 }
 
+impl Line {
+    fn chunk(&mut self) -> Option<Payload> {
+        let available = self.bytes.get(self.sent..)?;
+        let size = available.len().min(MAX_CHUNK).min(STDIN_WINDOW as usize - (self.sent - self.written));
+        if size == 0 {
+            return None;
+        }
+        let bytes = if size == self.bytes.len() { std::mem::take(&mut self.bytes) } else { available[..size].to_vec() };
+        self.sent += size;
+        if self.sent == self.bytes.len() {
+            self.bytes = Vec::new();
+        }
+        Some(Payload(bytes))
+    }
+}
+
 struct Upload {
     id: RequestId,
     bytes: Vec<u8>,
@@ -274,6 +290,9 @@ impl Session {
             let process = self.rotation.pop_front()?;
             self.rotation.push_back(process);
             let input = self.inputs.get_mut(&process)?;
+            if let Some(bytes) = input.lines.front_mut().filter(|_| !input.killed).and_then(Line::chunk) {
+                return Some(ToHost::Stdin { process, bytes });
+            }
             if !paused {
                 for (i, pipe) in [Pipe::Stdout, Pipe::Stderr].into_iter().enumerate() {
                     let bytes = std::mem::take(&mut input.returned[i]);
@@ -282,17 +301,7 @@ impl Session {
                     }
                 }
             }
-            if input.killed {
-                continue;
-            }
-            if let Some(line) = input.lines.front_mut() {
-                let size = (line.bytes.len() - line.sent).min(MAX_CHUNK).min(STDIN_WINDOW as usize - (line.sent - line.written));
-                if size > 0 {
-                    let bytes = Payload(line.bytes[line.sent..line.sent + size].to_vec());
-                    line.sent += size;
-                    return Some(ToHost::Stdin { process, bytes });
-                }
-            } else if std::mem::take(&mut input.close) {
+            if !input.killed && input.lines.is_empty() && std::mem::take(&mut input.close) {
                 return Some(ToHost::CloseStdin { process });
             }
         }
@@ -361,7 +370,7 @@ impl Session {
                         return Err(lost());
                     }
                     line.written += bytes as usize;
-                    if line.written == line.bytes.len() {
+                    if line.written == line.sent && line.bytes.is_empty() {
                         if let Some(line) = input.lines.pop_front() {
                             if let Some(slot) = shared.lock().inputs.get_mut(&process) {
                                 slot.busy[line.urgent as usize] = false;

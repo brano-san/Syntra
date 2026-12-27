@@ -1,11 +1,52 @@
 #![allow(clippy::unwrap_used)]
 use super::*;
 
+fn session(suspended: bool) -> (Session, Receiver<HostEvent>) {
+    let (tx, rx) = bounded(4);
+    let shared = Arc::new(Shared { generation: AtomicU64::new(1), waiting: Mutex::default(), sink: Box::new(move |e| tx.send(e).unwrap()), suspended: AtomicBool::new(suspended), paused: AtomicBool::new(false) });
+    let session = Session { shared, inputs: HashMap::new(), rotation: VecDeque::new(), lines: Lines::default(), pending: VecDeque::new(), uploads: VecDeque::new(), heartbeat: Heartbeat::new(Instant::now()), closing: false };
+    (session, rx)
+}
+
+#[test]
+fn sending_during_output_moves_the_line_once_and_waits_for_the_last_credit() {
+    let (mut session, rx) = session(false);
+    let process = ProcessId(9);
+    session.rotation.push_back(process);
+    session.inputs.insert(process, Input { returned: [512, 0], ..Input::default() });
+    let bytes = b"send\n".to_vec();
+    let allocation = bytes.as_ptr();
+    let line = Line { bytes, sent: 0, written: 0, urgent: false, tag: Some("msg".into()) };
+    session.action(Action::Line { process, line });
+    session.action(Action::Frame(ToHost::CloseStdin { process }));
+    assert!(matches!(session.next(), Some(ToHost::Stdin { bytes, .. }) if bytes.0.as_ptr() == allocation && bytes.0 == b"send\n"));
+    assert!(matches!(session.next(), Some(ToHost::Credit { pipe: Pipe::Stdout, bytes: 512, .. })));
+    session.message(FromHost::StdinCredit { process, bytes: 4 }).unwrap();
+    assert!(session.next().is_none());
+    assert!(rx.is_empty());
+    session.message(FromHost::StdinCredit { process, bytes: 1 }).unwrap();
+    assert!(matches!(rx.try_recv(), Ok(HostEvent::Written { tag, .. }) if tag.as_str() == "msg"));
+    assert!(matches!(session.next(), Some(ToHost::CloseStdin { .. })));
+    assert!(session.next().is_none());
+}
+
+#[test]
+fn stdin_window_limits_large_lines_and_releases_storage_before_confirmation() {
+    let size = STDIN_WINDOW as usize;
+    let mut line = Line { bytes: vec![1; size + 8], sent: 0, written: 0, urgent: false, tag: None };
+    while line.sent < size {
+        assert_eq!(line.chunk().unwrap().0.len(), MAX_CHUNK);
+    }
+    assert!(line.chunk().is_none());
+    line.written += 8;
+    assert_eq!(line.chunk().unwrap().0, [1; 8]);
+    assert_eq!(line.bytes.capacity(), 0);
+    assert!(line.chunk().is_none());
+}
+
 #[test]
 fn review_cancel_during_suspend_does_not_leave_work_for_resume() {
-    let (tx, rx) = bounded(4);
-    let shared = Arc::new(Shared { generation: AtomicU64::new(1), waiting: Mutex::default(), sink: Box::new(move |e| tx.send(e).unwrap()), suspended: AtomicBool::new(true), paused: AtomicBool::new(false) });
-    let mut session = Session { shared, inputs: HashMap::new(), rotation: VecDeque::new(), lines: Lines::default(), pending: VecDeque::new(), uploads: VecDeque::new(), heartbeat: Heartbeat::new(Instant::now()), closing: false };
+    let (mut session, rx) = session(true);
     let id = RequestId(7);
     let process = ProcessId(9);
     session.shared.lock().requests.insert(id);
