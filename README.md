@@ -116,4 +116,4 @@ sh scripts/install-linux.sh
 
 ## License
 
-Код Syntra распространяется по лицензии [MIT](LICENSE). Источники стороннего кода и сведения о правах на иллюстрацию значка приведены в [THIRD-PARTY.md](THIRD-PARTY.md).
+Код Syntra распространяется по лицензии [MIT](LICENSE). Источники стороннего кода приведены в [THIRD-PARTY.md](THIRD-PARTY.md).
