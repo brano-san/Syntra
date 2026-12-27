@@ -228,7 +228,8 @@ fn locked_destination_keeps_the_working_executable() {
 
 fn run_fixture(exe: &Path, id: Option<u128>) -> Result<Child, Failure> {
     let mut command = Command::new(exe);
-    command.args(["--exact", PROBE, "--nocapture"]).env("SYNTRA_TEST_REPLACEMENT_CHILD", "1");
+    let bin = exe.parent().unwrap();
+    command.current_dir(bin).env("PATH", bin).env_remove("GH_TOKEN").env_remove("GITHUB_TOKEN").args(["--exact", PROBE, "--nocapture"]).env("SYNTRA_TEST_REPLACEMENT_CHILD", "1");
     if let Some(id) = id {
         command.env(TOKEN, format!("{id:032x}"));
     } else {
@@ -259,6 +260,8 @@ fn replacement_process() {
     }
     assert!(fixture);
     assert_eq!(exe.file_stem().unwrap(), "syntra");
+    assert_eq!(std::env::split_paths(&std::env::var_os("PATH").unwrap()).collect::<Vec<_>>(), [exe.parent().unwrap()]);
+    assert!(!exe.with_file_name(format!("gh{}", std::env::consts::EXE_SUFFIX)).exists());
     let install = Installation::open().unwrap();
     if std::env::var_os(TOKEN).is_some() {
         install.confirm();
