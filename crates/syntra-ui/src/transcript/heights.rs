@@ -1,11 +1,19 @@
 use syntra_core::document::BlockMeta;
 use syntra_core::transcript::BlockKind;
 
+const GROUP: usize = u32::BITS as usize;
+
+#[derive(Default)]
+struct Group {
+    heights: [f32; GROUP],
+    measured: u32,
+    sum: f64,
+}
+
 #[derive(Default)]
 pub(super) struct Heights {
-    values: Vec<f32>,
-    tree: Vec<f64>,
-    measured: Vec<bool>,
+    tree: Vec<Group>,
+    len: usize,
     measured_height: f64,
     pub revision: u64,
     columns: u32,
@@ -20,25 +28,25 @@ impl Heights {
     }
 
     pub fn rebuild(&mut self, metas: &[BlockMeta], width: f32, scale: f32) {
-        let n = metas.len();
-        let h = self;
-        h.columns = (width / (7.5 * scale)).max(8.) as u32;
-        h.line = 22. * scale;
-        h.measured.clear();
-        h.measured.resize(n, false);
-        h.measured_height = 0.;
-        h.revision = h.revision.wrapping_add(1);
-        h.values.clear();
-        h.values.reserve_exact(n);
-        h.tree.clear();
-        h.tree.resize(n, 0.);
-        for (i, &meta) in metas.iter().enumerate() {
-            let v = h.estimate(meta);
-            h.values.push(v);
-            h.tree[i] += v as f64;
+        self.columns = (width / (7.5 * scale)).max(8.) as u32;
+        self.line = 22. * scale;
+        self.len = metas.len();
+        self.measured_height = 0.;
+        self.revision = self.revision.wrapping_add(1);
+        self.tree.clear();
+        self.tree.reserve_exact(self.len.div_ceil(GROUP));
+        for chunk in metas.chunks(GROUP) {
+            let mut group = Group::default();
+            for (height, &meta) in group.heights.iter_mut().zip(chunk) {
+                *height = self.estimate(meta);
+                group.sum += *height as f64;
+            }
+            self.tree.push(group);
+        }
+        for i in 0..self.tree.len() {
             let parent = i | (i + 1);
-            if parent < n {
-                h.tree[parent] += h.tree[i]
+            if parent < self.tree.len() {
+                self.tree[parent].sum += self.tree[i].sum
             }
         }
     }
@@ -69,18 +77,30 @@ impl Heights {
     }
 
     pub fn len(&self) -> usize {
-        self.values.len()
+        self.len
+    }
+    pub fn height(&self, i: usize) -> f64 {
+        self.tree[i / GROUP].heights[i % GROUP] as f64
     }
     pub fn bytes(&self) -> usize {
-        self.values.capacity() * 4 + self.tree.capacity() * 8 + self.measured.capacity()
+        self.tree.capacity() * size_of::<Group>()
     }
     pub fn extend(&mut self, metas: &[BlockMeta]) {
+        let groups = metas.len().div_ceil(GROUP);
+        if groups > self.tree.capacity() {
+            self.tree.reserve_exact((groups - self.tree.len()).max(self.tree.len() / 16).max(1));
+        }
         for &meta in &metas[self.len()..] {
-            let i = self.len();
+            let i = self.len / GROUP;
+            let slot = self.len % GROUP;
+            if slot == 0 {
+                let sum = self.prefix(i) - self.prefix(i & (i + 1));
+                self.tree.push(Group { sum, ..Group::default() });
+            }
             let height = self.estimate(meta);
-            self.tree.push(self.top(i) - self.top(i & (i + 1)) + height as f64);
-            self.values.push(height);
-            self.measured.push(false);
+            self.tree[i].heights[slot] = height;
+            self.tree[i].sum += height as f64;
+            self.len += 1;
             self.revision = self.revision.wrapping_add(1);
         }
     }
@@ -90,44 +110,65 @@ impl Heights {
     pub fn set(&mut self, i: usize, v: f32) {
         self.update(i, v, true)
     }
-    pub fn update(&mut self, mut i: usize, v: f32, measured: bool) {
-        let delta = v as f64 - self.values[i] as f64;
-        if delta == 0. && self.measured[i] == measured {
+    pub fn update(&mut self, i: usize, v: f32, measured: bool) {
+        let mut group = i / GROUP;
+        let slot = i % GROUP;
+        let bit = 1 << slot;
+        let entry = &mut self.tree[group];
+        let before = entry.heights[slot] as f64;
+        let delta = v as f64 - before;
+        let was_measured = entry.measured & bit != 0;
+        if delta == 0. && was_measured == measured {
             return;
         }
-        if self.measured[i] {
-            self.measured_height -= self.values[i] as f64;
+        if was_measured {
+            self.measured_height -= before;
+            entry.measured &= !bit;
         }
         if measured {
             self.measured_height += v as f64;
+            entry.measured |= bit;
         }
-        self.measured[i] = measured;
         self.revision = self.revision.wrapping_add(1);
-        self.values[i] = v;
-        while i < self.len() {
-            self.tree[i] += delta;
-            i |= i + 1
+        entry.heights[slot] = v;
+        while group < self.tree.len() {
+            self.tree[group].sum += delta;
+            group |= group + 1
         }
     }
-    pub fn top(&self, mut end: usize) -> f64 {
-        end = end.min(self.len());
+    fn prefix(&self, mut end: usize) -> f64 {
         let mut y = 0.;
         while end != 0 {
-            y += self.tree[end - 1];
+            y += self.tree[end - 1].sum;
             end &= end - 1;
         }
         y
     }
+    pub fn top(&self, end: usize) -> f64 {
+        if end >= self.len {
+            return self.prefix(self.tree.len());
+        }
+        let group = end / GROUP;
+        self.prefix(group) + self.tree[group].heights[..end % GROUP].iter().map(|&v| v as f64).sum::<f64>()
+    }
     pub fn at(&self, mut y: f64) -> usize {
-        let mut step = self.len().next_power_of_two();
+        let mut step = self.tree.len().next_power_of_two();
         let mut i = 0;
         while step > 0 {
-            if i + step <= self.len() && self.tree[i + step - 1] <= y {
-                y -= self.tree[i + step - 1];
+            if i + step <= self.tree.len() && self.tree[i + step - 1].sum <= y {
+                y -= self.tree[i + step - 1].sum;
                 i += step
             }
             step >>= 1;
         }
-        i.min(self.len().saturating_sub(1))
+        if let Some(group) = self.tree.get(i) {
+            for (slot, &height) in group.heights.iter().enumerate() {
+                if y < height as f64 {
+                    return i * GROUP + slot;
+                }
+                y -= height as f64;
+            }
+        }
+        self.len.saturating_sub(1)
     }
 }

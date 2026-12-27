@@ -1,6 +1,7 @@
 use super::*;
 use syntra_gfx::paragraph::{TextLayout, Span};
 use std::cell::RefCell;
+use std::borrow::Cow;
 use std::hash::{Hash, Hasher, DefaultHasher};
 
 const LIMIT: usize = 24 << 20;
@@ -127,6 +128,25 @@ pub(super) struct Laid {
     pub formulas: Vec<math::Formula>,
 }
 
+#[derive(Clone, Copy, Hash)]
+pub(super) enum LayoutText<'a> {
+    Styled(&'a Rich),
+    Plain(&'a str, usize),
+    Code { line: &'a str, start: usize, tokens: &'a [(u32, u32, crate::markdown::syntax::Tone)], links: bool },
+    Wrapped { text: &'a str, base: usize, language: &'a str },
+}
+
+impl<'a> LayoutText<'a> {
+    fn rich(self, syntax: &mut crate::markdown::tokens::Tokens) -> Cow<'a, Rich> {
+        Cow::Owned(match self {
+            Self::Styled(rich) => return Cow::Borrowed(rich),
+            Self::Plain(text, start) => Rich::plain(text, start),
+            Self::Code { line, start, tokens, links } => code::styled_line(line, start, tokens, links),
+            Self::Wrapped { text, base, language } => code::styled_listing(text, base, language, syntax),
+        })
+    }
+}
+
 pub(super) fn code_font<B: TextBackend>(ui: &Ui<'_, B>) -> syntra_gfx::text::FontStyle {
     ui.style(TextRole::Code)
 }
@@ -211,11 +231,12 @@ impl Cache {
             + self.pages.len() * 48
     }
 
-    pub fn layout<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, rich: &Rich, format: Format, budget: Option<&LayoutBudget>, stats: &mut FrameStats) -> Rc<Laid> {
+    pub fn layout<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, source: LayoutText<'_>, format: Format, budget: Option<&LayoutBudget>, stats: &mut FrameStats) -> Rc<Laid> {
         let Format { role, width, color, wrap } = format;
-        let key = hash((rich, width.to_bits(), color.0, ui.style(role), ui.line_height(role).to_bits(), ui.palette.dark, ui.russian, wrap));
         let format = hash((width.to_bits(), color.0, ui.style(role), ui.line_height(role).to_bits(), ui.palette.dark, ui.russian, wrap));
-        if self.growing && !self.text.contains_key(&key) && !rich.runs.iter().any(|r| r.style.math.is_some()) {
+        let key = hash((source, format));
+        let growing = (self.growing && !self.text.contains_key(&key)).then(|| source.rich(&mut self.tokens));
+        if let Some(rich) = growing.as_deref().filter(|r| !r.runs.iter().any(|r| r.style.math.is_some())) {
             let previous = self.text.iter().find_map(|(&k, (_, l))| (l.format == format && l.formulas.is_empty() && l.rich.origin() == rich.origin()).then_some(k));
             if let Some((_, mut cached)) = previous.and_then(|k| self.text.remove(&k)) {
                 let shared = cached.rich.shared_prefix(rich);
@@ -229,6 +250,7 @@ impl Cache {
         let (tick, cached) = self.text.entry(key).or_insert_with(|| {
             let _span = syntra_gfx::diagnostics::span("layout.cache_miss");
             let tab = if role == TextRole::Code { (ui.gfx.measure("0", code_font(ui)) * 256.).round() / 64. } else { code_font(ui).px() * 2.4 };
+            let rich = growing.unwrap_or_else(|| source.rich(&mut self.tokens));
             let (rich, formulas, height) = math::prepare(ui, rich, role, width);
             let layout = TextLayout::new(width, height, tab, wrap);
             let mut spans = spans(ui, &rich, role, color);

@@ -31,6 +31,27 @@ struct Positioned {
     offset: f64,
 }
 
+impl Interactions {
+    pub(super) fn node_name(&mut self, id: u64) -> String {
+        let Some(node) = self.nodes.get_mut(self.written_nodes).filter(|n| n.id == id) else { return String::new() };
+        let mut name = std::mem::take(&mut node.name);
+        name.clear();
+        name
+    }
+
+    pub(super) fn write_node(&mut self, mut node: Node) {
+        if node.name.capacity() > 2 * node.name.len().max(512) {
+            node.name.shrink_to_fit();
+        }
+        if let Some(slot) = self.nodes.get_mut(self.written_nodes) {
+            *slot = node;
+        } else {
+            self.nodes.push(node);
+        }
+        self.written_nodes += 1;
+    }
+}
+
 impl Scene {
     fn locate(&self, at: TextPosition) -> Option<f32> {
         if at == first(at.block) {
@@ -59,6 +80,7 @@ struct Frame<'a, 'b, 'c, B: TextBackend> {
     doc: &'c Document,
     area: Rect,
     stats: FrameStats,
+    search: Search,
     column: Rect,
     out: &'a mut Vec<Effect>,
 }
@@ -67,7 +89,7 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
     fn compose(&mut self, view: &TranscriptView, i: usize, relative: f64) -> Scene {
         let id = BlockId(i as u32);
         let Some(block) = self.doc.block(id) else {
-            let height = ((view.heights.top(i + 1) - view.heights.top(i)) * self.ui.scale as f64) as f32;
+            let height = (view.heights.height(i) * self.ui.scale as f64) as f32;
             return Scene { height, ..Scene::default() };
         };
         let mut cache = cache::take(view.id, block);
@@ -138,8 +160,7 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
             view.reveal(at.block);
             (neighbor, Some(at), 0.)
         };
-        let h = &view.heights;
-        let estimate = h.top(index + 1) - h.top(index);
+        let estimate = view.heights.height(index);
         let guess = match anchor {
             None => estimate - screen,
             Some(at) if at == first(at.block) => offset,
@@ -181,7 +202,7 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
         let correction = if next == self.doc.len() { (screen - bottom).max(0.) } else { 0. };
         while prev > 0 && top + correction > -screen {
             prev -= 1;
-            let guess = view.heights.top(prev + 1) - view.heights.top(prev) - top - correction;
+            let guess = view.heights.height(prev) - top - correction;
             let mut scene = self.compose(view, prev, guess);
             let height = scene.height as f64 / scale;
             if (height - top - correction - guess).abs() > screen && !self.stats.pending {
@@ -212,9 +233,11 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
         let bounds = Rect::new(x, y, self.column.w, b.scene.height);
         let parent = cache::hash((view.id, id));
         let p = self.ui.palette;
-        let mut node = Node::new(parent, None, Role::ListItem, format!("{} / {}", id.0 + 1, self.doc.len()), bounds);
+        let mut label = view.interact.node_name(parent);
+        let _ = write!(label, "{} / {}", id.0 + 1, self.doc.len());
+        let mut node = Node::new(parent, None, Role::ListItem, label, bounds);
         node.focusable = true;
-        view.interact.nodes.push(node);
+        view.interact.write_node(node);
         if self.doc.block(id).is_none() {
             view.interact.missing.push((bounds, id));
             if view.requests.len() < 4096 && view.requests.insert(id.0) {
@@ -317,7 +340,8 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
                     }
                     if action.is_some() {
                         role = Role::Button;
-                        name = icon.label(ui.russian).into();
+                        name = view.interact.node_name(key);
+                        name.push_str(icon.label(ui.russian));
                         help = Some(name.clone());
                     }
                 }
@@ -379,8 +403,10 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
                 }
                 Draw::Text(leaf, l) => {
                     let rich = &l.rich;
+                    name = view.interact.node_name(key);
                     if l.formulas.is_empty() {
-                        name = rich.text.chars().take(2048).collect();
+                        let end = if rich.text.len() <= 2048 { rich.text.len() } else { rich.text.char_indices().nth(2048).map_or(rich.text.len(), |(i, _)| i) };
+                        name.push_str(&rich.text[..end]);
                     } else {
                         let mut cursor = 0;
                         for formula in &l.formulas {
@@ -434,7 +460,7 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
                             }
                         };
                         if !self.ctx.find.is_empty() {
-                            for range in find(&rich.text[bytes.clone()], self.ctx.find) {
+                            for range in self.search.ranges(&rich.text[bytes.clone()]) {
                                 highlight(bytes.start + range.start..bytes.start + range.end, p.amber.alpha(90))
                             }
                         }
@@ -469,7 +495,7 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
                                     let mut node = Node::new(link_id, Some(parent), Role::Link, &rich.text[run.shown.clone()], cell);
                                     node.focusable = first_visible;
                                     first_visible = false;
-                                    view.interact.nodes.push(node);
+                                    view.interact.write_node(node);
                                 }
                             }
                         }
@@ -498,7 +524,7 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
             }
             if !name.is_empty() || action.is_some() {
                 let mut node = Node::new(key, Some(parent), role, name, if on && action.is_some() { visible } else { rect });
-                if on && !self.ctx.find.is_empty() && !matches!(role, Role::Text | Role::Heading) && (!find(&node.name, self.ctx.find).is_empty() || help.as_ref().is_some_and(|s| !find(s, self.ctx.find).is_empty())) {
+                if on && !self.ctx.find.is_empty() && !matches!(role, Role::Text | Role::Heading) && (self.search.contains(&node.name) || help.as_ref().is_some_and(|s| self.search.contains(s))) {
                     ui.gfx.dl.outline(visible, p.amber, ui.px(4.), 1.);
                 }
                 node.help = help;
@@ -506,7 +532,7 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
                 node.enabled = action.is_some() || !matches!(role, Role::Button);
                 node.expanded = expanded;
                 node.focusable = on && action.is_some() && !summary_area && !matches!(action, Some(Action::Timestamp(_)));
-                view.interact.nodes.push(node);
+                view.interact.write_node(node);
             }
             if let Some(action) = action.take() {
                 if on && view.interact.keyboard.as_ref() == Some(&action) && !matches!(action, Action::Edit(..)) {
@@ -524,19 +550,44 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
     }
 }
 
-fn find(text: &str, query: &str) -> Vec<Range<usize>> {
-    if query.is_empty() {
-        return Vec::new();
+struct Search {
+    query: String,
+    lower: String,
+    offsets: Vec<usize>,
+}
+
+impl Search {
+    fn new(query: &str) -> Self {
+        Self { query: query.to_lowercase(), lower: String::new(), offsets: Vec::new() }
     }
-    let mut lower = String::new();
-    let mut map = Vec::new();
-    for (i, c) in text.char_indices() {
-        lower.extend(c.to_lowercase());
-        map.resize(lower.len(), i);
+
+    fn contains(&mut self, text: &str) -> bool {
+        self.ranges(text).next().is_some()
     }
-    map.push(text.len());
-    let q = query.to_lowercase();
-    lower.match_indices(&q).map(|(i, _)| map[i]..map[i + q.len()]).collect()
+
+    fn ranges<'a>(&'a mut self, text: &'a str) -> impl Iterator<Item = Range<usize>> + 'a {
+        self.lower.clear();
+        self.lower.reserve(text.len());
+        self.offsets.clear();
+        for (i, c) in text.char_indices() {
+            self.lower.extend(c.to_lowercase());
+            if self.lower.len() != i + c.len_utf8() || !self.offsets.is_empty() {
+                if self.offsets.is_empty() {
+                    self.offsets.extend(0..i);
+                }
+                self.offsets.resize(self.lower.len(), i);
+            }
+        }
+        let offsets = &self.offsets;
+        self.lower.match_indices(&self.query).map(move |(start, s)| {
+            let end = start + s.len();
+            if offsets.is_empty() {
+                start..end
+            } else {
+                offsets[start]..text.ceil_char_boundary(offsets[end - 1] + 1)
+            }
+        })
+    }
 }
 
 impl TranscriptView {
@@ -643,10 +694,10 @@ impl TranscriptView {
         it.hits.clear();
         it.missing.clear();
         it.texts.clear();
-        it.nodes.clear();
+        it.written_nodes = 0;
         it.bars.clear();
         let first = ui.gfx.dl.instances.len();
-        let mut frame = Frame { ui, area, column, doc, ctx: context, out, stats: FrameStats::default() };
+        let mut frame = Frame { ui, area, column, doc, ctx: context, out, stats: FrameStats::default(), search: Search::new(context.find) };
         let list = frame.arrange(self);
         for b in list {
             frame.paint(self, b)
@@ -679,6 +730,7 @@ impl TranscriptView {
         }
         self.render_bar(ui);
         self.draw_navigator(ui, area, column, doc, context.status, out);
+        self.interact.nodes.truncate(self.interact.written_nodes);
         let last_hint = self.interact.hint.take();
         let mut pending_hint = false;
         if self.interact.drag.is_none() && self.interact.pressed.is_none() {

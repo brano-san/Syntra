@@ -41,6 +41,12 @@ fn clamp(value: usize) -> u32 {
     u32::try_from(value).unwrap_or(u32::MAX)
 }
 
+fn reserve_index<T>(index: &mut Vec<T>, additional: usize) {
+    if index.len() >= 1024 && additional > index.capacity() - index.len() {
+        index.reserve_exact(additional.max(index.len() / 16));
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Document {
     metas: Vec<BlockMeta>,
@@ -70,7 +76,9 @@ pub enum Applied {
 
 impl Document {
     pub fn new(metas: Vec<BlockMeta>) -> Self {
-        let prompts = metas.iter().enumerate().filter(|(_, meta)| meta.kind == BlockKind::User).map(|(i, _)| BlockId(i as u32)).collect();
+        let count = metas.iter().filter(|m| m.kind == BlockKind::User).count();
+        let mut prompts = Vec::with_capacity(count);
+        prompts.extend(metas.iter().enumerate().filter(|(_, meta)| meta.kind == BlockKind::User).map(|(i, _)| BlockId(i as u32)));
         Self { metas, prompts, ..Self::default() }
     }
 
@@ -82,7 +90,10 @@ impl Document {
         let i = id.0 as usize;
         let user = meta.kind == BlockKind::User;
         if i >= self.metas.len() {
+            let added = i + 1 - self.metas.len();
+            reserve_index(&mut self.metas, added);
             if user {
+                reserve_index(&mut self.prompts, added);
                 self.prompts.extend((self.metas.len()..=i).map(|n| BlockId(n as u32)));
             }
             self.metas.resize(i + 1, meta);
@@ -90,6 +101,7 @@ impl Document {
             if (self.metas[i].kind == BlockKind::User) != user {
                 let at = self.prompts.partition_point(|p| *p < id);
                 if user {
+                    reserve_index(&mut self.prompts, 1);
                     self.prompts.insert(at, id);
                 } else {
                     self.prompts.remove(at);

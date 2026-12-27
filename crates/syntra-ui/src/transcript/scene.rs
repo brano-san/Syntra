@@ -13,7 +13,7 @@ pub(super) enum Action {
     CodeOption(Region, code::OptionKind),
     Page(BlockId, Leaf, u64),
     Link(String, Option<String>),
-    Picture(Picture),
+    Picture(Rc<Picture>),
     Reply(BlockId, ApprovalId, usize),
     Choice(BlockId, usize, usize),
     Edit(BlockId, usize),
@@ -71,7 +71,7 @@ pub(super) enum Draw {
     Task(bool),
     Button(String, Color),
     Glyph(icons::Glyph, Color),
-    Picture(Picture, f32, f32),
+    Picture(Rc<Picture>, f32, f32),
     Diagram(Rc<mermaid::Diagram>),
 }
 
@@ -137,7 +137,7 @@ impl<'d, B: TextBackend> Builder<'_, 'd, '_, B> {
     pub fn icon(&mut self, rect: Rect, icon: icons::Glyph, action: Action) {
         self.item(rect, Draw::Glyph(icon, self.ui.palette.secondary), Some(action))
     }
-    pub fn text(&mut self, rich: &Rich, role: TextRole, c: Color, x: f32, w: f32, leaf: Leaf) {
+    pub fn text(&mut self, rich: LayoutText<'_>, role: TextRole, c: Color, x: f32, w: f32, leaf: Leaf) {
         let laid = self.cache.layout(self.ui, rich, Format { role, width: w, color: c, wrap: true }, None, self.stats);
         let h = laid.layout.height();
         self.item(Rect::new(x, self.y, w, h), Draw::Text(leaf, laid), None);
@@ -147,7 +147,7 @@ impl<'d, B: TextBackend> Builder<'_, 'd, '_, B> {
         if text.len() > 16384 {
             self.window_text(text, role, c, x, w, base);
         } else {
-            self.text(&Rich::plain(text, base), role, c, x, w, Leaf::Text)
+            self.text(LayoutText::Plain(text, base), role, c, x, w, Leaf::Text)
         }
     }
 
@@ -237,7 +237,7 @@ impl<'d, B: TextBackend> Builder<'_, 'd, '_, B> {
                             let size = (self.ui.style(role).px() * 0.9).round().min(self.ui.line_height(role));
                             let indent = size + self.px(8.);
                             let width = (self.w - x - indent).max(1.);
-                            let laid = self.cache.layout(self.ui, &body, Format { role, width, color, wrap: true }, None, self.stats);
+                            let laid = self.cache.layout(self.ui, LayoutText::Styled(&body), Format { role, width, color, wrap: true }, None, self.stats);
                             let line = laid.layout.caret(0, false).h;
                             let height = laid.layout.height().max(line);
                             self.item(Rect::new(x, self.y + ((line - size) * 0.5).round(), size, size), Draw::Task(done), None);
@@ -245,14 +245,14 @@ impl<'d, B: TextBackend> Builder<'_, 'd, '_, B> {
                             self.y += height;
                         } else {
                             let indent = self.px(21.).max(self.ui.measure(&marker.text, role) + self.px(7.));
-                            self.text(&marker, role, p.secondary, x, indent, Leaf::Text);
+                            self.text(LayoutText::Styled(&marker), role, p.secondary, x, indent, Leaf::Text);
                             let marker_end = self.y;
                             self.y = start;
-                            self.text(&body, role, color, x + indent, (self.w - x - indent).max(1.), Leaf::Text);
+                            self.text(LayoutText::Styled(&body), role, color, x + indent, (self.w - x - indent).max(1.), Leaf::Text);
                             self.y = self.y.max(marker_end);
                         }
                     } else {
-                        self.text(&part.rich, role, color, x, self.w - x, Leaf::Text);
+                        self.text(LayoutText::Styled(&part.rich), role, color, x, self.w - x, Leaf::Text);
                     }
                 }
             }
@@ -268,9 +268,9 @@ impl<'d, B: TextBackend> Builder<'_, 'd, '_, B> {
         let color = self.ui.palette.text;
         let button = self.px(28.);
         let width = (self.w - x - 2. * button).max(1.);
-        let laid = self.cache.layout(self.ui, &part.rich, Format { role, width, color, wrap: true }, None, self.stats);
+        let laid = self.cache.layout(self.ui, LayoutText::Styled(&part.rich), Format { role, width, color, wrap: true }, None, self.stats);
         let Some(formula) = laid.formulas.first() else {
-            self.text(&part.rich, role, color, x, self.w - x, Leaf::Text);
+            self.text(LayoutText::Styled(&part.rich), role, color, x, self.w - x, Leaf::Text);
             return;
         };
         let start = part.rich.origin().unwrap_or_default();
@@ -347,7 +347,7 @@ impl<'d, B: TextBackend> Builder<'_, 'd, '_, B> {
             if column != 0 {
                 self.item(Rect::new(rect.x, rect.y, 1., rect.h), Draw::Fill(self.ui.palette.border, 0.), None);
             }
-            let layout = self.cache.layout(self.ui, &cell.rich, Format { role, width: w, color: self.ui.palette.text, wrap: false }, None, self.stats);
+            let layout = self.cache.layout(self.ui, LayoutText::Styled(&cell.rich), Format { role, width: w, color: self.ui.palette.text, wrap: false }, None, self.stats);
             let mut cell_rect = rect.inset(pad, pad / 2.);
             if numeric[column] {
                 let w = layout.layout.lines().first().map_or(0., |l| l.width);
@@ -403,15 +403,16 @@ impl<'d, B: TextBackend> Builder<'_, 'd, '_, B> {
             }
             let a = edge(i);
             let b = edge(i + 1);
+            let fragment;
             let rich = if matches!(self.block.body, Body::Assistant { .. }) {
                 let before = std::time::Instant::now();
-                let rich = self.cache.fragment(text, a..b);
+                fragment = self.cache.fragment(text, a..b);
                 self.context.budget.charge(before);
-                rich
+                LayoutText::Styled(&fragment)
             } else {
-                Rc::new(Rich::plain(&text[a..b], base + a))
+                LayoutText::Plain(&text[a..b], base + a)
             };
-            let l = self.cache.layout(self.ui, &rich, Format { role, width: w, color, wrap: true }, Some(self.context.budget), self.stats);
+            let l = self.cache.layout(self.ui, rich, Format { role, width: w, color, wrap: true }, Some(self.context.budget), self.stats);
             if l.layout.is_complete() {
                 self.cache.pages.insert(i, l.layout.height());
             }

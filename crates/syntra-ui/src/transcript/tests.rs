@@ -153,7 +153,7 @@ fn fenwick() {
     let start = Instant::now();
     let mut h = heights::Heights::build(&metas, 500., 1.);
     eprintln!("100k height rebuild {:?}, {} bytes", start.elapsed(), h.bytes());
-    assert_eq!(h.bytes(), 1300000);
+    assert!(h.bytes() <= 450000);
     h.set(1, 1111.25);
     for i in [0, 1, 2, 65535, 99999] {
         assert_eq!(h.at(h.top(i)), i)
@@ -161,6 +161,49 @@ fn fenwick() {
     let mut small = heights::Heights::build(&metas[..3], 500., 1.);
     small.extend(&metas[..15]);
     assert_eq!(small.top(15), 68. * 15.);
+    small.extend(&metas);
+    assert!(small.bytes() <= 450000);
+    small.set(1, 1111.25);
+    for i in [31, 32, 63, 64, 95, 512, 65000, 99999] {
+        assert_eq!(small.top(i), h.top(i));
+        assert_eq!(small.at(h.top(i)), i);
+    }
+}
+
+#[test]
+fn heights_grow_and_invalidate_across_group_boundaries() {
+    let metas = vec![BlockMeta::of(&prose(0, "x")); 100001];
+    let mut h = heights::Heights::build(&metas[..100000], 500., 1.);
+    h.extend(&metas);
+    assert!(h.bytes() < 480000);
+    h.rebuild(&[], 500., 1.);
+    assert_eq!(h.at(0.), 0);
+    assert_eq!(h.top(0), 0.);
+    let mut values = Vec::new();
+    for i in 0..271 {
+        h.extend(&metas[..=i]);
+        let value = 40.25 + i as f32;
+        h.set(i, value);
+        values.push(value as f64);
+    }
+    let mut measured = values.iter().sum::<f64>();
+    assert_eq!(h.measured_height(), measured);
+    for i in [0, 31, 32, 63, 65, 128, 270] {
+        h.invalidate(i, &metas);
+        measured -= values[i];
+        values[i] = 68.;
+    }
+    assert_eq!(h.measured_height(), measured);
+    let mut y = 0.;
+    for (i, &v) in values.iter().enumerate() {
+        assert_eq!(h.height(i), v);
+        assert_eq!(h.top(i), y);
+        assert_eq!(h.at(y), i);
+        assert_eq!(h.at(y + v - 0.01), i);
+        y += v;
+    }
+    assert_eq!(h.top(usize::MAX), y);
+    assert_eq!(h.at(y), values.len() - 1);
 }
 
 #[test]
@@ -259,6 +302,42 @@ fn hit_grapheme_and_link() {
     t.root.target = Target::wsl("id", "Ubuntu", "demo");
     t.event(Event::MouseDown { x: rect.x + 11. * dx, y, button: MouseButton::Right, clicks: 1, mods: Mods::NONE });
     assert!(matches!(t.out.as_slice(),[Effect::ResolveLink{target:Target::Wsl(_),link,base,..}] if link=="src/lib.rs:3:8" && base=="/work"));
+}
+
+#[test]
+fn redraw_reuses_label_storage_and_removes_obsolete_nodes() {
+    let mut t = Test::new(vec![prose(0, "Original\n\nObsolete")]);
+    t.frame();
+    let original = t.view.interact.nodes.iter().find(|n| n.name == "Original").unwrap();
+    let (id, storage) = (original.id, original.name.as_ptr());
+    t.frame();
+    let redrawn = t.view.interact.nodes.iter().find(|n| n.id == id).unwrap();
+    assert_eq!(redrawn.name, "Original");
+    assert_eq!(redrawn.name.as_ptr(), storage);
+    let mut replacement = prose(0, "Edited");
+    Arc::make_mut(&mut replacement).revision += 1;
+    t.doc.supply([replacement]);
+    t.view.sync(Applied::Changed(BlockId(0)), &t.doc);
+    t.frame();
+    assert!(t.contains("Edited"));
+    assert!(!t.contains("Original"));
+    assert!(!t.contains("Obsolete"));
+    let mut fresh = Test::new(vec![prose(0, "Edited")]);
+    fresh.frame();
+    let names = |test: &Test| test.view.interact.nodes.iter().map(|n| n.name.clone()).collect::<Vec<_>>();
+    assert_eq!(names(&t), names(&fresh));
+}
+
+#[test]
+fn search_highlights_original_utf8_after_case_expansion() {
+    let mut t = Test::new(vec![prose(0, "İ текст\n\nРусский текст")]);
+    let highlights = |t: &Test| t.gfx.dl.instances.iter().filter(|i| i.color == DARK.amber.alpha(90).0).count();
+    t.find = "i".into();
+    t.frame();
+    assert_eq!(highlights(&t), 1);
+    t.find = "ТЕКСТ".into();
+    t.frame();
+    assert_eq!(highlights(&t), 2);
 }
 
 #[test]

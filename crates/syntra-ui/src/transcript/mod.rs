@@ -37,12 +37,14 @@ use syntra_gfx::render::{Color, Rect};
 use syntra_gfx::text::TextBackend;
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::Write as _;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use copy::{first, last, operation, pos, selected};
+use cache::LayoutText;
 use scene::{Scene, Action, Item, Draw, Hit, TextHit, Builder};
 
 thread_local! {
@@ -190,6 +192,7 @@ struct Interactions {
     missing: Vec<(Rect, BlockId)>,
     texts: Vec<TextHit>,
     nodes: Vec<Node>,
+    written_nodes: usize,
     bars: Vec<scene::Bar>,
     drag: Option<input::Drag>,
     pressed: Option<(Action, f32, f32)>,

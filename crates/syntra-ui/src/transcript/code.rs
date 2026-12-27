@@ -6,6 +6,46 @@ use crate::markdown::{
 use crate::theme::Palette;
 use unicode_segmentation::UnicodeSegmentation;
 
+fn append_tokens(rich: &mut Rich, line: &str, start: usize, tokens: &[(u32, u32, Tone)]) {
+    for &(l, r, tone) in tokens {
+        let (l, r) = (l as usize, r as usize);
+        rich.push(&line[l..r], start + l..start + r, &Style { tone: Some(tone), ..Style::default() });
+    }
+}
+
+pub(super) fn styled_line(line: &str, start: usize, tokens: &[(u32, u32, Tone)], links: bool) -> Rich {
+    if tokens.is_empty() && !links {
+        return Rich::plain(line, start);
+    }
+    let mut rich = Rich { text: String::with_capacity(line.len()), runs: Vec::with_capacity(tokens.len().max(1)) };
+    if tokens.is_empty() {
+        rich.inline(line, start..start + line.len(), &Style::default());
+    } else {
+        append_tokens(&mut rich, line, start, tokens);
+    }
+    rich
+}
+
+pub(super) fn styled_listing(text: &str, base: usize, language: &str, cache: &mut crate::markdown::tokens::Tokens) -> Rich {
+    let Some(source) = syntax::language(language.split_whitespace().next().unwrap_or_default()) else { return Rich::plain(text, base) };
+    let mut rich = Rich { text: String::with_capacity(text.len()), runs: Vec::new() };
+    let mut offset = base;
+    let mut tokens = Vec::new();
+    let mut state = None;
+    for line in text.split_inclusive('\n') {
+        tokens.clear();
+        cache.line(source, line, &mut state, &mut tokens);
+        if tokens.is_empty() {
+            rich.push(line, offset..offset + line.len(), &Style::default());
+        } else {
+            append_tokens(&mut rich, line, offset, &tokens);
+        }
+        offset += line.len();
+    }
+    rich.runs.shrink_to_fit();
+    rich
+}
+
 pub(super) fn tone(p: Palette, tone: Option<Tone>, default: Color) -> Color {
     match tone {
         Some(Tone::Keyword) => p.blue,
@@ -409,30 +449,12 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
 
     fn wrapped_code(&mut self, text: &str, base: usize, lang: &str, numbered: bool) {
         let p = self.ui.palette;
-        let source = syntax::language(lang.split_whitespace().next().unwrap_or_default());
-        let mut rich = Rich::default();
-        let mut offset = base;
-        let mut tokens = Vec::new();
-        let mut state = None;
         let text = text.strip_suffix('\n').unwrap_or(text);
-        for line in text.split_inclusive('\n') {
-            tokens.clear();
-            if let Some(s) = source {
-                self.cache.tokens.line(s, line, &mut state, &mut tokens);
-            }
-            if tokens.is_empty() {
-                rich.push(line, offset..offset + line.len(), &Style::default());
-            }
-            for &(l, r, tone) in &tokens {
-                let (l, r) = (l as usize, r as usize);
-                rich.push(&line[l..r], offset + l..offset + r, &Style { tone: Some(tone), ..Style::default() });
-            }
-            offset += line.len();
-        }
+        let rich = LayoutText::Wrapped { text, base, language: lang };
         let pad = self.px(7.);
         let gutter = if numbered { self.px(41. * self.ui.text_scale) } else { 0. };
         let width = (self.w - 2. * pad - gutter).max(1.);
-        let layout = self.cache.layout(self.ui, &rich, cache::Format { role: TextRole::Code, width, color: p.text, wrap: true }, Some(self.context.budget), self.stats);
+        let layout = self.cache.layout(self.ui, rich, cache::Format { role: TextRole::Code, width, color: p.text, wrap: true }, Some(self.context.budget), self.stats);
         let height = layout.layout.height();
         self.item(Rect::new(0., self.y, self.w, height + 2. * pad), Draw::Fill(p.code, 0.), None);
         self.y += pad;
@@ -584,18 +606,8 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
             }
             idx.states.insert(i + 1, state);
             let start = base + range.start + column;
-            let mut rich = Rich::default();
-            if tokens.is_empty() {
-                if matches!(leaf, Leaf::Operation { field: OperationField::Output | OperationField::Error, .. }) {
-                    rich.inline(line, start..start + line.len(), &Style::default())
-                } else {
-                    rich = Rich::plain(line, start)
-                }
-            }
-            for &(l, r, tone) in &tokens {
-                let (l, r) = (l as usize, r as usize);
-                rich.push(&line[l..r], start + l..start + r, &Style { tone: Some(tone), ..Style::default() });
-            }
+            let links = matches!(leaf, Leaf::Operation { field: OperationField::Output | OperationField::Error, .. });
+            let rich = LayoutText::Code { line, start, tokens: &tokens, links };
             if diff {
                 let first = self.scene.items.len();
                 if raw.starts_with("@@ ") {
@@ -632,7 +644,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
                 self.line_number(i as u64 + 1, gutter, y, line_h);
             }
             let format = cache::Format { role: TextRole::Code, width: clip.w, color: p.text, wrap: false };
-            let laid = self.cache.layout(self.ui, &rich, format, None, self.stats);
+            let laid = self.cache.layout(self.ui, rich, format, None, self.stats);
             if raw.len() <= 4096 {
                 if let Some(line) = laid.layout.lines().first() {
                     if let Some(index) = self.cache.lines.get_mut(&(leaf, base)) {

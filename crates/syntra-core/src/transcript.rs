@@ -149,20 +149,22 @@ impl OutputTail {
         let page = OUTPUT_TAIL_LIMIT as u64;
         let end = self.end() + chunk.len() as u64;
         let start = (end / page).saturating_sub(1) * page;
-        if start <= self.dropped {
-            self.text.push_str(chunk);
-            return;
-        }
-        let cut = (start - self.dropped) as usize;
-        let mut text = String::with_capacity(OUTPUT_TAIL_LIMIT * 2);
-        let (known, fresh) = match cut.checked_sub(self.text.len()) {
-            Some(skipped) => ("", suffix_from(chunk, skipped)),
-            None => (suffix_from(&self.text, cut), chunk),
+        let fresh = if start <= self.dropped {
+            chunk
+        } else if start >= self.end() {
+            let skip = (start - self.end()) as usize;
+            self.text.clear();
+            suffix_from(chunk, skip)
+        } else {
+            let cut = self.text.ceil_char_boundary((start - self.dropped) as usize);
+            self.text.drain(..cut);
+            chunk
         };
-        text.push_str(known);
-        text.push_str(fresh);
-        self.dropped = end - text.len() as u64;
-        self.text = text;
+        if self.text.len() + fresh.len() > self.text.capacity() && self.text.capacity() > OUTPUT_TAIL_LIMIT {
+            self.text.reserve_exact(2 * OUTPUT_TAIL_LIMIT - self.text.len());
+        }
+        self.text.push_str(fresh);
+        self.dropped = end - self.text.len() as u64;
     }
 
     pub fn end(&self) -> u64 {

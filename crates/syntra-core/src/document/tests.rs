@@ -132,3 +132,19 @@ fn apply_all(transcript: &mut Transcript, document: &mut Document) {
         document.apply(patch);
     }
 }
+
+#[test]
+fn first_new_prompt_keeps_large_history_indexes_compact() {
+    let user = BlockMeta { kind: BlockKind::User, bytes: 42, lines: 1 };
+    let reply = BlockMeta { kind: BlockKind::Assistant, ..user };
+    let mut document = Document::new((0..100_000).map(|i| if i % 2 == 0 { user } else { reply }).collect());
+    assert_eq!(document.prompts.capacity(), 50_000);
+    document.set_meta(BlockId(100_000), user);
+    assert_eq!(document.prompts().last(), Some(&BlockId(100_000)));
+    assert!(document.prompts.capacity() < 54_000);
+    assert!(document.metas.capacity() < 107_000);
+    document.set_meta(BlockId(99_999), user);
+    assert_eq!(&document.prompts()[49_999..], &[BlockId(99_998), BlockId(99_999), BlockId(100_000)]);
+    document.set_meta(BlockId(99_999), reply);
+    assert_eq!(&document.prompts()[49_999..], &[BlockId(99_998), BlockId(100_000)]);
+}

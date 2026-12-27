@@ -451,10 +451,10 @@ impl Formula {
     }
 }
 
-pub(super) fn prepare<B: TextBackend>(ui: &mut Ui<'_, B>, source: &Rich, role: TextRole, width: f32) -> (Rich, Vec<Formula>, f32) {
+pub(super) fn prepare<B: TextBackend>(ui: &mut Ui<'_, B>, source: std::borrow::Cow<'_, Rich>, role: TextRole, width: f32) -> (Rich, Vec<Formula>, f32) {
     let mut height = ui.line_height(role);
     if !source.runs.iter().any(|r| r.style.math.is_some()) {
-        return (source.clone(), Vec::new(), height);
+        return (source.into_owned(), Vec::new(), height);
     }
     let _trace = syntra_gfx::diagnostics::span("math.layout");
     let mut rich = Rich::default();
