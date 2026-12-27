@@ -100,7 +100,7 @@ fn migrate_three_order_take_preserve_newer_draft_and_trash() {
     run(db.save_draft(S, one.draft.clone()));
     drop(db);
     let sql = rusqlite::Connection::open(tmp.path()).unwrap();
-    sql.execute_batch("DROP TABLE message_queue; UPDATE schema_version SET version=3").unwrap();
+    sql.execute_batch("DROP TABLE approval_receipts; DROP TABLE message_queue; UPDATE schema_version SET version=3").unwrap();
     drop(sql);
     let db = tmp.open();
     assert_eq!(run(db.load(S)).draft, one.draft);

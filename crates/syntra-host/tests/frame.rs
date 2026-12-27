@@ -46,13 +46,17 @@ fn bad_frames_are_fatal() {
 #[test]
 fn mismatch_refused_before_codec() {
     let mut response = Vec::new();
-    assert!(matches!(handshake_server(&b"SYNT\x04\0\x06\0"[..], &mut response), Err(FrameError::Version)));
+    let future = [MAGIC.as_slice(), &(NEWEST_VERSION + 1).to_le_bytes(), &u16::MAX.to_le_bytes()].concat();
+    assert!(matches!(handshake_server(&future[..], &mut response), Err(FrameError::Version)));
     assert_eq!(response, b"SYNT\0\0");
     let mut hello = Vec::new();
     assert!(matches!(handshake_client(&response[..], &mut hello), Err(FrameError::Version)));
-    assert_eq!(hello, b"SYNT\x01\0\x03\0");
+    assert_eq!(hello, [MAGIC.as_slice(), &OLDEST_VERSION.to_le_bytes(), &NEWEST_VERSION.to_le_bytes()].concat());
     assert_eq!(handshake_server(&b"SYNT\x01\0\x02\0"[..], Vec::new()).unwrap(), 2);
-    assert_eq!(handshake_server(&hello[..], Vec::new()).unwrap(), 3);
+    assert_eq!(handshake_server(&b"SYNT\x01\0\x03\0"[..], Vec::new()).unwrap(), 3);
+    assert_eq!(handshake_server(&b"SYNT\x04\0\x04\0"[..], Vec::new()).unwrap(), 4);
+    assert_eq!(handshake_server(&hello[..], Vec::new()).unwrap(), NEWEST_VERSION);
+    assert_eq!(handshake_client(&b"SYNT\x04\0"[..], Vec::new()).unwrap(), 4);
     assert_eq!(handshake_client(&b"SYNT\x01\0"[..], Vec::new()).unwrap(), 1);
 }
 

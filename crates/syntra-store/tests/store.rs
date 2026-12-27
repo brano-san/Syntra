@@ -538,7 +538,7 @@ fn v4_files_without_proof_of_ownership_are_retained_when_the_project_is_removed(
     run(db.save_draft(S, Draft { revision: 9, attachments: vec![paste()], ..Default::default() }));
     drop(db);
     let sql = rusqlite::Connection::open(tmp.path()).unwrap();
-    sql.execute_batch("DROP TABLE paste_sessions; DROP TABLE local_pastes; DROP TABLE removed_projects; UPDATE schema_version SET version=4").unwrap();
+    sql.execute_batch("DROP TABLE approval_receipts; DROP TABLE paste_sessions; DROP TABLE local_pastes; DROP TABLE removed_projects; UPDATE schema_version SET version=4").unwrap();
     drop(sql);
     let db = tmp.open();
     assert_eq!(run(db.load(S)).draft.queued.len(), 1);
@@ -612,8 +612,20 @@ fn decisions_are_unique_bounded_and_do_not_replay_after_restart() {
 fn migrations_backup_newer_and_damage() {
     for version in 0..SCHEMA_VERSION {
         let tmp = Temp::new();
+        if version >= 3 {
+            drop(tmp.setup());
+        }
         let sql = rusqlite::Connection::open(tmp.path()).unwrap();
-        if version >= 1 {
+        if version >= 3 {
+            sql.execute_batch("DROP TABLE approval_receipts").unwrap();
+            if version < 5 {
+                sql.execute_batch("DROP TABLE paste_sessions; DROP TABLE local_pastes; DROP TABLE removed_projects").unwrap();
+            }
+            if version < 4 {
+                sql.execute_batch("DROP TABLE message_queue").unwrap();
+            }
+            sql.execute("UPDATE schema_version SET version=?", [version]).unwrap();
+        } else if version >= 1 {
             sql.execute_batch(include_str!("../src/schema.sql")).unwrap();
         }
         if version == 2 {
@@ -624,9 +636,14 @@ fn migrations_backup_newer_and_damage() {
         drop(tmp.open());
         let copy = rusqlite::Connection::open(tmp.0.join("db.backup.0")).unwrap();
         assert_eq!(copy.query_row("SELECT n FROM sample", [], |r| r.get::<_, i64>(0)).unwrap(), 42);
-        assert_eq!(copy.prepare("SELECT data FROM quota_observations").is_ok(), version == 2);
+        assert_eq!(copy.prepare("SELECT data FROM quota_observations").is_ok(), version >= 2);
+        if version > 0 {
+            assert_eq!(copy.query_row("SELECT version FROM schema_version", [], |r| r.get::<_, i64>(0)).unwrap(), version);
+        }
+        assert!(copy.prepare("SELECT stage FROM approval_receipts").is_err());
         let sql = rusqlite::Connection::open(tmp.path()).unwrap();
         assert_eq!(sql.query_row("SELECT version FROM schema_version", [], |r| r.get::<_, i64>(0)).unwrap(), SCHEMA_VERSION);
+        assert_eq!(sql.query_row("SELECT count(*) FROM approval_receipts", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
         sql.execute("UPDATE schema_version SET version=99", []).unwrap();
         drop(sql);
         assert!(matches!(Store::open(tmp.path()), Err(Error::NewerSchema(99))));
@@ -822,7 +839,7 @@ fn upgraded_history_also_blocks_preexisting_message_keys() {
     run(db.submit(s.take_batch().unwrap(), 1));
     drop(db);
     let old = rusqlite::Connection::open(tmp.path()).unwrap();
-    old.execute_batch("DROP TABLE submissions;UPDATE schema_version SET version=2").unwrap();
+    old.execute_batch("DROP TABLE approval_receipts; DROP TABLE submissions; UPDATE schema_version SET version=2").unwrap();
     drop(old);
     let db = tmp.open();
     let mut resumed = SessionState::new(S, run(db.load(S)).resume());

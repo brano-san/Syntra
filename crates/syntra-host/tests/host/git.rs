@@ -282,6 +282,7 @@ fn git_wsl_updates_use_linux_host() {
     let setup = r#"import pathlib, subprocess, sys, tempfile
 with tempfile.TemporaryDirectory(prefix='syntra-git-') as root:
     subprocess.run(['git', 'init', '-q', '-b', 'linux-only', root], check=True)
+    subprocess.run(['git', '-C', root, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null', 'commit', '--allow-empty', '-qm', 'fixture'], check=True)
     file = pathlib.Path(root) / 'new file'
     file.write_text('a\nb\n')
     print(root, flush=True)
@@ -295,9 +296,23 @@ with tempfile.TemporaryDirectory(prefix='syntra-git-') as root:
     assert_eq!(stats.worktree, path);
     assert_eq!(stats.branch, "linux-only");
     assert_eq!(stats.additions, 2);
+    let read = |query| reply(&probe.rx, probe.host.request(Request::ReadGit { cwd: path.clone(), query })).unwrap();
+    let Reply::GitData(GitData::Worktrees(trees)) = read(GitQuery::Worktrees) else { panic!() };
+    assert_eq!(trees.len(), 1);
+    assert_eq!(trees[0].path, path);
+    assert_eq!(read(GitQuery::VerifyWorktree(trees[0].clone())), Reply::GitData(GitData::Verified(trees[0].clone())));
+    let diff = || {
+        let Reply::GitData(GitData::Diff(d)) = read(GitQuery::Diff { worktree: path.clone(), path: "new file".into() }) else { panic!() };
+        d
+    };
+    let before = diff();
+    assert_eq!(before.lines.len(), 2);
     fixture.stdin.as_mut().unwrap().write_all(b"edit\n").unwrap();
     let (_, stats) = probe.result(root, Some(version), true);
     assert_eq!(stats.additions, 3);
+    let after = diff();
+    assert_eq!(after.lines.len(), 3);
+    assert_ne!(before.stamp, after.stamp);
     shutdown(&probe.host, &probe.rx);
     assert!(fixture.wait().unwrap().success());
 }

@@ -356,13 +356,13 @@ impl App {
                 if let Some(s) = self.chats.get(&id).filter(|c| c.scope == scope).and_then(Chat::current) {
                     let command = |cmd| A::Transcript(id, scope.clone(), cmd);
                     rows.push(row(L::Copy, if s.view.selection().is_some() { command(TextCommand::Copy) } else { A::Disabled }).value("Ctrl+C"));
+                    if let Some(block) = block {
+                        rows.push(Item::new(if l.0 { "Копировать сообщение" } else { "Copy message" }, command(TextCommand::CopyMessage(block))));
+                    }
                     if scope == Scope::Foreground {
                         rows.push(row(L::Quote, quote.map_or(A::Disabled, |q| command(TextCommand::Quote(q)))));
                         rows.extend(self.transfer_item(id));
                         rows.extend(self.comparison_item(id));
-                    }
-                    if let Some(block) = block {
-                        rows.push(Item::new(if l.0 { "Копировать сообщение" } else { "Copy message" }, command(TextCommand::CopyMessage(block))));
                     }
                     rows.push(row(L::All, command(TextCommand::SelectAll)).value("Ctrl+A"));
                 }
