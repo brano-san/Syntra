@@ -272,6 +272,7 @@ fn git_large_worktree_bursts() {
 #[ignore = "requires SYNTRA_WSL and SYNTRA_HELPER for an existing Linux helper"]
 fn git_wsl_updates_use_linux_host() {
     use std::io::{BufRead, BufReader};
+    use syntra_core::git::{AgentEdit, EditAction, EditDecision, EditResult};
     use syntra_host::wsl;
     use syntra_core::target::WslTarget;
     let distro = std::env::var("SYNTRA_WSL").unwrap();
@@ -285,19 +286,27 @@ fn git_wsl_updates_use_linux_host() {
     let setup = r#"import pathlib, subprocess, sys, tempfile
 with tempfile.TemporaryDirectory(prefix='syntra-git-') as root:
     subprocess.run(['git', 'init', '-q', '-b', 'linux-only', root], check=True)
+    tracked = pathlib.Path(root) / 'tracked.txt'
+    tracked.write_text('alpha\nbeta\n')
+    subprocess.run(['git', '-C', root, '-c', 'core.autocrlf=false', 'add', 'tracked.txt'], check=True)
     subprocess.run(['git', '-C', root, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null', 'commit', '--allow-empty', '-qm', 'fixture'], check=True)
     file = pathlib.Path(root) / 'new file'
     file.write_text('a\nb\n')
     print(root, flush=True)
     if sys.stdin.readline():
         file.write_text('a\nb\nc\n')
-        sys.stdin.readline()"#;
+        tracked.write_text('alpha\ngamma\n')
+        sys.stdin.readline()
+        assert tracked.read_text() == 'alpha\nbeta\n'
+        assert file.read_text() == 'a\nb\nc\n'"#;
     let mut fixture = Command::new("wsl.exe").args(["-d", &distro, "--exec", "python3", "-c", setup]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
     let path = BufReader::new(fixture.stdout.take().unwrap()).lines().next().unwrap().unwrap();
     let root = Path::new(&path);
     let (version, stats) = probe.result(root, None, true);
     assert_eq!(stats.worktree, path);
     assert_eq!(stats.branch, "linux-only");
+    let head = stats.baseline.unwrap();
+    let dirty = stats.files.into_iter().map(|f| f.path).collect();
     assert_eq!(stats.additions, 2);
     let read = |query| reply(&probe.rx, probe.host.request(Request::ReadGit { cwd: path.clone(), query })).unwrap();
     let Reply::GitData(GitData::Worktrees(trees)) = read(GitQuery::Worktrees) else { panic!() };
@@ -312,10 +321,19 @@ with tempfile.TemporaryDirectory(prefix='syntra-git-') as root:
     assert_eq!(before.lines.len(), 2);
     fixture.stdin.as_mut().unwrap().write_all(b"edit\n").unwrap();
     let (_, stats) = probe.result(root, Some(version), true);
-    assert_eq!(stats.additions, 3);
+    assert_eq!(stats.additions, 4);
     let after = diff();
     assert_eq!(after.lines.len(), 3);
     assert_ne!(before.stamp, after.stamp);
+    let edit = AgentEdit { worktree: path.clone(), head, dirty, path: "tracked.txt".into(), other_paths: vec![], patches: vec!["@@ -1,2 +1,2 @@\n alpha\n-beta\n+gamma\n".into()] };
+    let review = |action| {
+        let request = Request::ReviewEdit { cwd: path.clone(), edit: Box::new(edit.clone()), action };
+        let Reply::GitData(GitData::Edit(result)) = reply(&probe.rx, probe.host.request(request)).unwrap() else { panic!() };
+        *result
+    };
+    let preview = review(EditAction::Preview);
+    let EditResult::Preview { version, .. } = preview else { panic!("{preview:?}") };
+    assert_eq!(review(EditAction::Decide(EditDecision::Reject, Box::new(version))), EditResult::Decided(EditDecision::Reject));
     shutdown(&probe.host, &probe.rx);
     assert!(fixture.wait().unwrap().success());
 }

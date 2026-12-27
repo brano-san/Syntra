@@ -54,7 +54,7 @@ claude	2.1.347	cli	doctor	doctor	/doctor	Diagnostics settings	syntra-ui	enabled 
 claude	2.1.347	cli	effort	effort	/effort	Effort slider	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
 claude	2.1.347	cli	eval-builder	eval-builder	/eval-builder	Development / eval-builder	claude-sdk	advertised name only	deny	modal	claude_slash + registry	not-run
 claude	2.1.347	cli	exit	exit	/exit	Session control / exit	syntra-command	availability depends on provider and target	action dependent	confirm consequential actions	registry	not-run
-claude	2.1.347	cli	export	export	/export	Copy chat messages as Markdown	syntra-ui	applicable chat	local	explicit action	native + registry	not-run
+claude	2.1.347	cli	export	export	/export [file]	Copy chat as Markdown or save all messages to a new file	syntra-ui	applicable chat	local	explicit action	native + registry	not-run
 claude	2.1.347	cli	fast	fast	/fast	Speed picker	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
 claude	2.1.347	cli	feedback	feedback	/feedback [description]	Accounts and diagnostics / feedback	syntra-command	availability depends on provider and target	action dependent	confirm consequential actions	registry	not-run
 claude	2.1.347	cli	fewer-permission-prompts	fewer-permission-prompts	/fewer-permission-prompts	Access and extensions / fewer-permission-prompts	claude-sdk	advertised name only	deny	modal	claude_slash + registry	not-run
@@ -188,7 +188,7 @@ codex	0.177.4	tui	dot	dot	/dot	Open personal Dot	syntra-command	local Codex with
 codex	0.177.4	syntra	effort	effort	/effort	Effort slider	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
 codex	0.177.4	tui	exit	exit	/exit	Runtime / exit	syntra-command	availability depends on provider and target	action dependent	confirm consequential actions	registry	not-run
 codex	0.177.4	tui	experimental	experimental	/experimental	Experimental flags	codex-rpc	experimentalFeature/list / ready	review and changes deny	review and goal mutation modal	codex_commands	not-run
-codex	0.177.4	tui	export	export	/export	Copy chat messages as Markdown	syntra-ui	applicable chat	local	explicit action	native + registry	not-run
+codex	0.177.4	tui	export	export	/export [file]	Copy chat as Markdown or save all messages to a new file	syntra-ui	applicable chat	local	explicit action	native + registry	not-run
 codex	0.177.4	desktop+tui	fast	fast	/fast	Speed picker	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
 codex	0.177.4	desktop+tui	feedback	feedback	/feedback [--send] [description]	Runtime / feedback	syntra-command	availability depends on provider and target	action dependent	confirm consequential actions	registry	not-run
 codex	0.177.4	syntra	find	find	/find	Find in chat	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
