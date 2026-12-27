@@ -146,6 +146,7 @@ impl Chat {
                         s.view.sync(applied, &s.document);
                     }
                 }
+                Change::Turn(_) => {}
                 Change::Workers(w) => {
                     notify |= attention::worker_completed(&self.workers, w, prefs);
                     self.workers.clone_from(w);
@@ -291,6 +292,7 @@ impl App {
             }
             Update::ImportListing { request, listing } => self.import_listing(request, listing),
             Update::Compared { request, result } => self.compared(request, result),
+            Update::TurnDetails { request, preview } => self.turn_details(request, preview),
             Update::ImportFailed { request, message } => self.import_failed(request, message),
             Update::Imported { request, session, warnings } => {
                 let added = session.is_some();
@@ -781,6 +783,7 @@ impl App {
 fn weight(u: &Update) -> usize {
     match u {
         Update::Forked { created, prompt, .. } => created.as_ref().map_or(0, |s| s.draft.text.capacity()) + prompt.as_ref().map_or(0, |s| s.text.len()),
+        Update::TurnDetails { preview: Some(p), .. } => p.context.capacity() + p.label.capacity(),
         Update::SideReply { text, .. } | Update::PromptSuggestion { text, .. } => text.capacity(),
         Update::Compared { result: Ok(report), .. } => report.messages.iter().map(|message| message.text.capacity() + 32).sum(),
         Update::Dot { state: crate::dot::State::Frame(frame), .. } => frame.bytes(),

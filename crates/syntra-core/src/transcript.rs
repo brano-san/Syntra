@@ -574,6 +574,10 @@ impl Transcript {
         self.index.insert(at, id);
     }
 
+    pub(crate) fn message_id(&self, key: &NativeId) -> Option<BlockId> {
+        self.known(Domain::Message, key)
+    }
+
     pub fn delivered(&mut self, key: &NativeId, next: Delivery) {
         let Some(id) = self.known(Domain::Message, key) else { return };
         self.change(id, |body| match body {

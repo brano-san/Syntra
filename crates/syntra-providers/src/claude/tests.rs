@@ -314,7 +314,7 @@ fn launch_plans_and_init_gate() {
     s.open = Open::Resume("source".into());
     let resume = ClaudeAdapter::new(CONNECTION, SESSION, s.clone());
     assert!(resume.launch().args.ends_with(&["--resume".to_owned(), "source".to_owned()]));
-    s.open = Open::Fork { source: "source".into() };
+    s.open = Open::Fork { source: "source".into(), last_turn: None };
     let fork = ClaudeAdapter::new(CONNECTION, SESSION, s);
     assert!(fork.launch().args.windows(3).any(|w| w == ["--resume", "source", "--fork-session"]));
     assert_ne!(fork.external.as_str(), "source");

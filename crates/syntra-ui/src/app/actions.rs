@@ -515,6 +515,10 @@ impl App {
             self.include_in_summary(field, block, revision);
             return;
         }
+        if let A::CreateBranch(field, revision) = a {
+            self.create_branch(field, revision);
+            return;
+        }
         if let A::AddContext(field, revision) = a {
             self.add_context(field, revision);
             return;
@@ -814,7 +818,7 @@ impl App {
                     c.outbox.scroll(down);
                 }
             }
-            A::Recover(..) | A::Include(..) | A::AddContext(..) | A::Diagnose(..) | A::SelectPrompt(..) | A::RunUtility(_) | A::RunClaude(_) | A::RunRemote(_) | A::Worktree(..) | A::Diff(..) => {}
+            A::CreateBranch(..) | A::Recover(..) | A::Include(..) | A::AddContext(..) | A::Diagnose(..) | A::SelectPrompt(..) | A::RunUtility(_) | A::RunClaude(_) | A::RunRemote(_) | A::Worktree(..) | A::Diff(..) => {}
             A::OpenImport(project) => self.open_import(project),
             A::Import(choice) => self.choose_import(choice),
             A::Reconnect(session) => {

@@ -68,6 +68,9 @@ impl App {
         self.found.clear();
         let context = self.context_review(&kind);
         let mut popup = Popup { kind, anchor, field: token(), context, filters: Default::default(), editor, entries: vec![], selected: 0, scroll: 0., reveal: true, follow_check: false, workers_changed: false, provider_scroll: HashMap::new() };
+        if let Panel::Turn(review) = &popup.kind {
+            self.effects.push(Effect::InspectTurn { session: review.id, block: review.block, request: popup.field, native: review.native, russian: self.lang().0 });
+        }
         if matches!(popup.kind, Panel::Compare(..)) {
             self.begin_comparison(&mut popup);
         }
@@ -131,6 +134,7 @@ impl App {
         let mut rows = vec![];
         match p.kind.clone() {
             Panel::Utility(d) => return self.utility_rows(&d, p),
+            Panel::Turn(r) => return self.turn_rows(&r, p),
             Panel::ClaudeSlash(review) => return review.rows(l, p.field),
             Panel::ClaudeExtra(id, view) => return self.claude_entries(id, view, p.field),
             Panel::CodexExtra(id, kind) => return self.codex_extra_items(id, kind),
@@ -298,6 +302,11 @@ impl App {
                     }
                     rows.push(Item::new(if l.0 { "Открыть папку проекта" } else { "Open project folder" }, A::ProjectFolder(c.meta.root.clone())).help(c.meta.root.path.as_ref()));
                     rows.extend(self.transfer_item(id));
+                    if let Some(point) = c.meta.history.branch.as_ref() {
+                        if let Some(parent) = self.chats.get(&point.parent).filter(|p| p.meta.root == c.meta.root && p.meta.provider == c.meta.provider && p.blocks >= point.through) {
+                            rows.push(Item::new(if l.0 { "К месту ветвления" } else { "Show fork point" }, A::Reveal(point.parent, point.through.checked_sub(1).map(BlockId))).value(&parent.title(l)));
+                        }
+                    }
                     rows.extend(self.review_links(c));
                     rows.extend(self.comparison_item(id));
                     rows.extend(self.dot_item(id));
@@ -360,6 +369,9 @@ impl App {
                         rows.push(Item::new(if l.0 { "Копировать сообщение" } else { "Copy message" }, command(TextCommand::CopyMessage(block))));
                     }
                     if scope == Scope::Foreground {
+                        if let Some(review) = block.and_then(|b| self.review_turn(id, b)) {
+                            rows.push(row(L::ForkAt, A::Open(Panel::Turn(Arc::new(review)))));
+                        }
                         rows.push(row(L::Quote, quote.map_or(A::Disabled, |q| command(TextCommand::Quote(q)))));
                         rows.extend(self.transfer_item(id));
                         rows.extend(self.comparison_item(id));
@@ -568,6 +580,7 @@ impl App {
             Panel::Context(_) if pop.context.as_ref().is_some_and(recovery::Review::imported) => (L::ImportContext, 620., true),
             Panel::Context(_) => (L::RecoverySummary, 620., true),
             Panel::Transfer(_) => (L::TransferContext, 620., true),
+            Panel::Turn(_) => (L::ForkAt, 620., true),
             Panel::Compare(..) => (L::CompareHistory, 680., true),
             Panel::Setup(_) => (L::Setup, 540., true),
             Panel::ClaudeExtra(_, view) => (view.label(), 560., true),
@@ -609,7 +622,7 @@ impl App {
             Panel::Select(id, Selector::Model | Selector::Effort) => self.chats.get(&id),
             _ => None,
         };
-        let history_field = matches!(pop.kind, Panel::Import | Panel::Context(_) | Panel::Transfer(_));
+        let history_field = editable && matches!(pop.kind, Panel::Import | Panel::Context(_) | Panel::Transfer(_) | Panel::Turn(_));
         let filter_height = if pop.kind == Panel::Palette { 32. * k } else { 0. };
         let qr_size = if pop.kind == Panel::Phone && matches!(self.phone, PhoneStatus::Pairing { .. }) { (self.size.h - 178. * k).clamp(0., 320. * k).min((width - 28. * k).max(0.)) } else { 0. };
         let header = if history_field {
@@ -776,7 +789,7 @@ impl App {
                 ui.gfx.dl.rect(Rect::new(rr.x + 10. * k, rr.y, rr.w - 20. * k, k), p.border);
             }
             let enabled = item.action != A::Disabled;
-            if matches!(item.action, A::Import(import::Choice::Import) | A::Recover(_, true) | A::AddContext(..) | A::Worktree(_, worktrees::Step::Connect) | A::Diff(_, diff::Step::Insert)) {
+            if matches!(item.action, A::Import(import::Choice::Import) | A::Recover(_, true) | A::AddContext(..) | A::CreateBranch(..) | A::Worktree(_, worktrees::Step::Connect) | A::Diff(_, diff::Step::Insert)) {
                 let button = rr.inset(6. * k, 1. * k);
                 let label = if let Some(value) = &item.value { format!("{} · {value}", item.name) } else { item.name.clone() };
                 let width = (ui.measure(&label, Style::Control) + 32. * k).min(button.w);

@@ -3,7 +3,7 @@ use syntra_ui::effect::ForkRequest;
 
 fn request(e: &Engine) -> ForkRequest {
     let source = &e.sessions[&A];
-    ForkRequest { parent: A, source: source.meta.external_id.clone().unwrap(), connection: source.connection(), settings: source.meta.settings.clone(), name: String::new(), prompt: String::new(), background: false, revision: 12 }
+    ForkRequest { branch: None, parent: A, source: source.meta.external_id.clone().unwrap(), connection: source.connection(), settings: source.meta.settings.clone(), name: String::new(), prompt: String::new(), background: false, revision: 12 }
 }
 
 fn child(log: &Log) -> SessionId {
@@ -40,7 +40,7 @@ fn fork_requires_current_source_and_durable_child_before_opening() {
         let id = child(&log);
         let child_conn = e.sessions[&id].connection().unwrap();
         assert_eq!(child_conn == conn, provider == ProviderKind::Codex);
-        assert!(matches!(&e.sessions[&id].open, Open::Fork { source } if source == &external));
+        assert!(matches!(&e.sessions[&id].open, Open::Fork { source, .. } if source == &external));
         if provider == ProviderKind::Claude {
             assert!(e.sessions[&id].enforce_sandbox);
             e.host_event(HostEvent::Spawned { connection: child_conn, executable: "cli".into() });
@@ -85,7 +85,7 @@ fn fork_failure_and_parent_races_do_not_send_or_retry() {
             let m = e.sessions[&id].meta.clone();
             e.release(id);
             e.open(m, Open::New { wanted: "unused".into() });
-            assert_eq!(e.sessions[&id].open, Open::Fork { source: "wanted-1".into() });
+            assert_eq!(e.sessions[&id].open, Open::Fork { source: "wanted-1".into(), last_turn: None });
         }
         assert!(!log.store.lock().unwrap().iter().any(|(_, w)| matches!(w, Write::Submit { .. })));
     }

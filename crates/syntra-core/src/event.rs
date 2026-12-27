@@ -196,6 +196,8 @@ pub struct Capabilities {
     pub fork: bool,
     #[serde(default)]
     pub separate_review: bool,
+    #[serde(default)]
+    pub fork_at_turn: bool,
     pub approvals: bool,
     pub stop_worker: bool,
     pub message_worker: bool,

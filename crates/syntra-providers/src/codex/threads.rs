@@ -147,7 +147,14 @@ impl CodexAdapter {
                 params["excludeTurns"] = true.into();
                 "thread/resume"
             }
-            Open::Fork { source } => {
+            Open::Fork { source, last_turn } => {
+                if let Some(turn) = last_turn {
+                    if !self.supports_177 || turn.as_str().is_empty() {
+                        self.disconnect(session, DisconnectReason::ProtocolError, phrase!("Forking at this turn is unavailable.", "Ветвление с этого хода недоступно.").into(), out);
+                        return;
+                    }
+                    params["lastTurnId"] = json!(turn);
+                }
                 params["threadId"] = json!(source);
                 params["excludeTurns"] = true.into();
                 params["ephemeral"] = false.into();
@@ -159,6 +166,30 @@ impl CodexAdapter {
 
     pub(super) fn unsubscribe(&mut self, session: SessionId, thread: &str, out: &mut Outbox) {
         self.call(Pending::Unsubscribe(session), "thread/unsubscribe", json!({"threadId":thread}), out);
+    }
+
+    pub(super) fn check_open(&mut self, now: i64, session: SessionId, result: Value, out: &mut Outbox) {
+        let Some(Open::Fork { source, last_turn: Some(turn) }) = self.sessions.get(&session).map(|s| &s.spec.open) else {
+            self.opened(now, session, &result, out);
+            return;
+        };
+        let Some(id) = string(&result["thread"], "id").filter(|id| !id.is_empty() && *id != source.as_str() && !self.streams.contains_key(*id)) else {
+            self.disconnect(session, DisconnectReason::ProtocolError, "thread.id".into(), out);
+            return;
+        };
+        if result["thread"]["status"]["type"] == "active" || string(&result["thread"], "forkedFromId") != Some(source.as_str()) {
+            self.reject_fork(session, &result, out);
+            return;
+        }
+        let params = json!({"threadId":id,"limit":1,"sortDirection":"desc","itemsView":"notLoaded"});
+        self.call(Pending::CheckFork(session, turn.clone(), Box::new(result)), "thread/turns/list", params, out);
+    }
+
+    pub(super) fn reject_fork(&mut self, session: SessionId, result: &Value, out: &mut Outbox) {
+        self.disconnect(session, DisconnectReason::ProtocolError, phrase!("Could not verify the last turn of the fork.", "Не удалось подтвердить последний ход ветки.").into(), out);
+        if let Some(thread) = string(&result["thread"], "id").filter(|id| !self.streams.contains_key(*id)) {
+            self.unsubscribe(session, thread, out);
+        }
     }
 
     pub(super) fn opened(&mut self, now: i64, session: SessionId, result: &Value, out: &mut Outbox) {
@@ -182,7 +213,7 @@ impl CodexAdapter {
         };
         let mut stream = Stream::new(self.connection, id, Route { session, scope: Scope::Foreground }, settings.clone());
         let active = thread["status"]["type"] == "active";
-        let separate_review = self.separate_review && (initial.permissions != PermissionMode::ReadOnly || !result["sandbox"].is_null() || !result["sandboxPolicy"].is_null());
+        let separate_review = self.supports_177 && (initial.permissions != PermissionMode::ReadOnly || !result["sandbox"].is_null() || !result["sandboxPolicy"].is_null());
         stream.unknown_turn = active;
         stream.child_owner = self.owner_epoch;
         stream.route.emit(
@@ -193,7 +224,7 @@ impl CodexAdapter {
                 cwd: string(result, "cwd").or_else(|| string(thread, "cwd")).unwrap_or(&state.spec.cwd.path).into(),
                 executable: None,
                 provider_version: field(thread, "cliVersion"),
-                capabilities: Capabilities { separate_review, steer: true, interrupt: true, resume: true, fork: true, approvals: true, stop_worker: true, message_worker: false, quota_read: true, images: true, ..Capabilities::default() },
+                capabilities: Capabilities { separate_review, fork_at_turn: self.supports_177, steer: true, interrupt: true, resume: true, fork: true, approvals: true, stop_worker: true, message_worker: false, quota_read: true, images: true, ..Capabilities::default() },
             }),
         );
         if let Some(model) = field(result, "model").or_else(|| field(thread, "model")) {

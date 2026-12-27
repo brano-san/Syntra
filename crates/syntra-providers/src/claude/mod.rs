@@ -371,7 +371,7 @@ impl Adapter for ClaudeAdapter {
         match &self.spec.open {
             Open::New { wanted } => args.extend(["--session-id", wanted.as_str()]),
             Open::Resume(id) => args.extend(["--resume", id.as_str()]),
-            Open::Fork { source } => args.extend(["--resume", source.as_str(), "--fork-session", "--session-id", self.external.as_str()]),
+            Open::Fork { source, .. } => args.extend(["--resume", source.as_str(), "--fork-session", "--session-id", self.external.as_str()]),
         }
         if self.asks_only {
             args.extend(ACCOUNT_ONLY);

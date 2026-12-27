@@ -158,7 +158,23 @@ impl Codex {
             notify("remoteControl/status/changed", json!({"status":"disabled","serverName":"lab","installationId":id(),"environmentId":null}))?;
             notify("skills/changed", json!({}))?;
         }
+        let cut = if method == "thread/fork" {
+            if let Some(selected) = p["lastTurnId"].as_str() {
+                let Some(source) = p["threadId"].as_str().and_then(|id| self.chats.get(id)) else { return error(rpc, "missing source") };
+                if !source.completed.iter().any(|id| id == selected) {
+                    return error(rpc, "unknown completed turn");
+                }
+                Some(selected.to_owned())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let chat = self.chats.entry(key.clone()).or_insert_with(|| Chat::new(key, &self.cwd));
+        if let Some(id) = cut {
+            chat.turn = id;
+        }
         chat.configure(p);
         if method == "thread/fork" {
             chat.fork = p["threadId"].clone();
@@ -424,6 +440,7 @@ struct Chat {
     tasks: Vec<Task>,
     agents: Vec<Agent>,
     finished: std::collections::VecDeque<Value>,
+    completed: std::collections::VecDeque<String>,
     wake: bool,
     child: Option<Sleeper>,
     next_pid: u64,
@@ -466,6 +483,7 @@ impl Chat {
             tasks: vec![],
             agents: vec![],
             finished: Default::default(),
+            completed: Default::default(),
             wake: false,
             child: None,
             next_pid: 100,
@@ -532,6 +550,12 @@ impl Chat {
     }
     fn end(&mut self, status: &str) -> io::Result<()> {
         self.active = false;
+        if status == "completed" {
+            if self.completed.len() >= 128 {
+                self.completed.pop_front();
+            }
+            self.completed.push_back(self.turn.clone());
+        }
         notify("turn/completed", json!({"threadId":self.key,"turn":self.turn_info(status)}))?;
         self.status_changed(&[])
     }

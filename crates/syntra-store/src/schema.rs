@@ -24,6 +24,11 @@ const MIGRATIONS: &[&str] = &[
        stage INTEGER NOT NULL DEFAULT 0 CHECK(stage BETWEEN 0 AND 2),
        UNIQUE(run,session,connection,serial));
      UPDATE schema_version SET version=6;",
+    "CREATE TABLE IF NOT EXISTS finished_turns(
+       session INTEGER REFERENCES sessions ON DELETE CASCADE,
+       first_block INTEGER NOT NULL, next_block INTEGER NOT NULL, data BLOB NOT NULL,
+       PRIMARY KEY(session, next_block), CHECK(next_block > first_block)) WITHOUT ROWID;
+     UPDATE schema_version SET version=7;",
 ];
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 

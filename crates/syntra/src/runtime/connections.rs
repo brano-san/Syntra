@@ -81,7 +81,7 @@ impl Engine {
         if let Some(external) = &meta.external_id {
             open = Open::Resume(external.clone());
         } else if let Some(source) = &meta.history.forked_from {
-            open = Open::Fork { source: source.clone() };
+            open = super::fork::opening(&meta, source.clone());
         }
         let scope = QuotaScope { provider: meta.provider, target: meta.root.target.clone() };
         let key = match &open {

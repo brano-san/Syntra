@@ -244,6 +244,10 @@ impl Shelf {
     pub fn answer(&self, effect: Effect) -> Result<Update> {
         let _read = syntra_gfx::diagnostics::span("storage");
         Ok(match effect {
+            Effect::InspectTurn { session, block, request, native, russian } => {
+                let preview = self.0.turn(session, block, native, russian)?.wait()?;
+                Update::TurnDetails { request, preview: preview.map(Box::new) }
+            }
             Effect::LoadIndex { session, stream } => {
                 let index = self.0.index(session, stream.clone())?.wait()?;
                 Update::Index { session, stream, through: index.through, metas: index.metas }
