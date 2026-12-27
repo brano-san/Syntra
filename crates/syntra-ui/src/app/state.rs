@@ -270,13 +270,29 @@ impl App {
                 self.settings.sidebar_width = if self.settings.sidebar_width.is_finite() { self.settings.sidebar_width.clamp(220., 420.) } else { Settings::default().sidebar_width };
                 self.settings.text_scale = if self.settings.text_scale.is_finite() { self.settings.text_scale.clamp(0.8, 1.5) } else { 1. };
                 let restore = std::mem::take(&mut self.restore_after_update);
-                self.layout = s.layout.filter(|_| restore || self.settings.restore_workspace).unwrap_or_default();
+                self.layout = s.layout.unwrap_or_default();
+                if !restore && !self.settings.restore_workspace {
+                    self.layout = std::mem::take(&mut self.layout).drafts_only();
+                }
                 self.fresh.clear();
                 self.deleting.clear();
                 self.chats = s.sessions.into_iter().map(|s| (s.meta.id, Chat::stored(s))).collect();
                 self.quota = s.quota;
                 self.projects = s.projects;
                 self.set_targets(s.targets);
+                for saved in self.layout.take_drafts() {
+                    let id = self.blank(saved.tab, None);
+                    if let Some(c) = self.chats.get_mut(&id) {
+                        c.meta.project = ProjectId(0);
+                        c.meta.workspace = WorkspaceId(0);
+                        c.meta.root = TargetPath { target: saved.target, path: "".into() };
+                        c.meta.provider = saved.provider;
+                        c.meta.settings = saved.settings;
+                        c.inherited_access = saved.inherited_access;
+                        c.inherited_model = saved.inherited_model;
+                        c.editor = Editor::from_draft(saved.draft);
+                    }
+                }
                 self.ensure_tabs();
                 self.sidebar_dirty = true;
             }
@@ -742,7 +758,22 @@ impl App {
     }
     pub(super) fn save_layout(&mut self) {
         self.effects.retain(|e| !matches!(e, Effect::SaveLayout(_)));
-        self.effects.push(Effect::SaveLayout(self.layout.clone()))
+        let mut layout = self.layout.clone();
+        let mut drafts: Vec<_> = self
+            .fresh
+            .iter()
+            .filter_map(|(&tab, id)| {
+                let c = self.chats.get(id)?;
+                let draft = &c.editor.draft;
+                if c.persisted || !c.meta.root.path.is_empty() || (draft.text.is_empty() && draft.attachments.is_empty()) {
+                    return None;
+                }
+                Some(syntra_core::layout::TabDraft { tab, provider: c.meta.provider, target: c.meta.root.target.clone(), settings: c.meta.settings.clone(), inherited_access: c.inherited_access, inherited_model: c.inherited_model, draft: draft.clone() })
+            })
+            .collect();
+        drafts.sort_unstable_by_key(|d| d.tab.0);
+        layout.set_drafts(drafts);
+        self.effects.push(Effect::SaveLayout(layout))
     }
     pub(super) fn save_due(&mut self, now: Instant, force: bool) -> Option<Duration> {
         let mut next = None;
@@ -761,10 +792,16 @@ impl App {
                 c.save_view(&mut self.effects)
             }
         }
+        let mut changed = false;
         for id in due {
-            if !self.chats[&id].meta.root.path.is_empty() && self.persist(id) {
+            if self.chats[&id].meta.root.path.is_empty() {
+                changed = true;
+            } else if self.persist(id) {
                 self.effects.push(self.chats[&id].save_draft())
             }
+        }
+        if changed {
+            self.save_layout();
         }
         next
     }

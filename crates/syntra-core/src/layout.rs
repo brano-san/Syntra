@@ -9,7 +9,7 @@ mod persistence;
 
 pub use geometry::{Area, Divider, MinSize, Point, Solved};
 pub use drag::{Drop, Source, Strip, StripGeometry, TabDrag};
-pub use persistence::LayoutState;
+pub use persistence::{LayoutState, TabDraft};
 
 #[cfg(test)]
 mod tests;
@@ -115,6 +115,7 @@ pub struct Layout {
     focused: PaneId,
     history: Vec<PaneId>,
     closed: VecDeque<ClosedTab>,
+    drafts: Vec<TabDraft>,
 }
 
 impl Pane {
@@ -142,7 +143,7 @@ impl Default for Layout {
 impl Layout {
     pub fn new() -> Self {
         let id = PaneId::fresh();
-        Self { version: VERSION, root: Node::Pane(Pane { id, tabs: Vec::new(), active: None }), focused: id, history: vec![id], closed: VecDeque::new() }
+        Self { version: VERSION, root: Node::Pane(Pane { id, tabs: Vec::new(), active: None }), focused: id, history: vec![id], closed: VecDeque::new(), drafts: Vec::new() }
     }
 
     pub fn root(&self) -> &Node {

@@ -5,6 +5,7 @@ mod prompt_navigation;
 mod prompt_suggestions;
 mod login;
 mod startup;
+mod tab_drafts;
 mod redesign;
 mod worktrees;
 mod diff;

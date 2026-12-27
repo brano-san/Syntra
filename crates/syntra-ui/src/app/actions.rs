@@ -205,7 +205,7 @@ impl App {
                 c.meta = binding;
                 c.inherited_access = inherited_access;
                 c.inherited_model = inherited_model;
-                if !c.editor.draft.text.is_empty() {
+                if !c.editor.draft.text.is_empty() || !c.editor.draft.attachments.is_empty() {
                     c.editor.due = Some(Instant::now())
                 }
             }

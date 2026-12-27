@@ -22,7 +22,8 @@ impl Chat {
     }
     fn unsaved(&self) -> bool {
         let draft = &self.editor.draft;
-        !self.editor.preedit.text.is_empty() || self.streams.values().any(|s| s.view.takes_text()) || ((!self.persisted && self.editor.due.is_none() || self.meta.root.path.is_empty()) && (!draft.text.is_empty() || !draft.attachments.is_empty()))
+        let missing_save = if self.meta.root.path.is_empty() { self.persisted } else { !self.persisted && self.editor.due.is_none() };
+        !self.editor.preedit.text.is_empty() || self.streams.values().any(|s| s.view.takes_text()) || (missing_save && (!draft.text.is_empty() || !draft.attachments.is_empty()))
     }
 }
 

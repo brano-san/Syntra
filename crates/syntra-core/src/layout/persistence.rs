@@ -14,6 +14,17 @@ pub(super) fn weights<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Resu
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TabDraft {
+    pub tab: TabId,
+    pub provider: crate::event::ProviderKind,
+    pub target: crate::target::Target,
+    pub settings: crate::command::ProviderSettings,
+    pub inherited_access: bool,
+    pub inherited_model: bool,
+    pub draft: crate::records::Draft,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LayoutState {
     pub version: u32,
@@ -21,11 +32,12 @@ pub struct LayoutState {
     pub focused: Option<PaneId>,
     pub history: Vec<PaneId>,
     pub closed: VecDeque<ClosedTab>,
+    pub drafts: Vec<TabDraft>,
 }
 
 impl Default for LayoutState {
     fn default() -> Self {
-        Self { version: VERSION, root: None, focused: None, history: Vec::new(), closed: VecDeque::new() }
+        Self { version: VERSION, root: None, focused: None, history: Vec::new(), closed: VecDeque::new(), drafts: Vec::new() }
     }
 }
 
@@ -95,7 +107,7 @@ impl Repair {
 
 impl Layout {
     pub fn restore(state: LayoutState, mut known: impl FnMut(SessionId) -> bool) -> Result<Self, LayoutError> {
-        let LayoutState { version, root, focused, history, mut closed } = state;
+        let LayoutState { version, root, focused, history, mut closed, drafts } = state;
         if version != VERSION {
             return Err(LayoutError::UnsupportedVersion(version));
         }
@@ -123,6 +135,41 @@ impl Layout {
             repair.tab(&mut entry.tab, &mut known);
             layout.remember(entry);
         }
+        layout.set_drafts(drafts);
         Ok(layout)
+    }
+
+    pub fn set_drafts(&mut self, drafts: Vec<TabDraft>) {
+        let mut seen = HashSet::new();
+        self.drafts = drafts
+            .into_iter()
+            .filter(|entry| {
+                let tab = self.tab(entry.tab).ok().or_else(|| self.closed.iter().find(|c| c.tab.id == entry.tab).map(|c| &c.tab));
+                tab.is_some_and(|t| t.session.is_none()) && (!entry.draft.text.is_empty() || !entry.draft.attachments.is_empty()) && seen.insert(entry.tab)
+            })
+            .collect()
+    }
+
+    pub fn drafts_only(mut self) -> Self {
+        let mut layout = Self::new();
+        for draft in self.take_drafts() {
+            if let Ok(tab) = self.tab(draft.tab) {
+                let pane = layout.focused;
+                if let Ok(p) = layout.pane_mut(pane) {
+                    p.insert(*tab, p.tabs.len());
+                    p.active = Some(tab.id);
+                }
+            } else if let Some(entry) = self.closed.iter().find(|c| c.tab.id == draft.tab) {
+                layout.remember(ClosedTab { pane: layout.focused, ..*entry });
+            } else {
+                continue;
+            }
+            layout.drafts.push(draft);
+        }
+        layout
+    }
+
+    pub fn take_drafts(&mut self) -> Vec<TabDraft> {
+        std::mem::take(&mut self.drafts)
     }
 }
