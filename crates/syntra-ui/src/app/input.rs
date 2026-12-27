@@ -191,6 +191,7 @@ impl App {
             || !self.settings.enabled(ProviderKind::Codex)
             || self.prepared_codex.as_ref().is_some_and(|(t, at)| t == target && at.elapsed() < Duration::from_secs(10))
             || !self.targets.contains(target)
+            || self.availability.is_stale(target, ProviderKind::Codex)
             || self.current() != Some(id)
         {
             return;

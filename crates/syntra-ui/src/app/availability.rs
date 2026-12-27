@@ -39,6 +39,10 @@ impl State {
         self.stale.retain(|scope, _| targets.contains(&scope.target));
     }
 
+    pub(super) fn is_stale(&self, target: &Target, provider: ProviderKind) -> bool {
+        self.stale.contains_key(&QuotaScope { provider, target: target.clone() })
+    }
+
     pub(super) fn setup_changed(&mut self, target: &Target, provider: ProviderKind) {
         self.generation = token();
         self.stale.remove(&QuotaScope { provider, target: target.clone() });

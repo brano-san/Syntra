@@ -524,6 +524,9 @@ impl App {
                 }
             },
             Update::Host { target, status } => {
+                if !target.is_local() && matches!(status, HostStatus::Ready(_)) && self.current().and_then(|id| self.chats.get(&id)).is_some_and(|c| c.meta.root.target == target) {
+                    self.prepare_composer = true;
+                }
                 self.availability.host_changed(&target, &status);
                 self.hosts.insert(target, status);
             }

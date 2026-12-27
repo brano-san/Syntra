@@ -24,10 +24,10 @@ fn preparation_waits_for_the_selected_wsl_registration() {
     for registration in ["other", "guid"] {
         app.update(Update::Host { target: target.clone(), status: ready(registration) });
         frame(&mut app, 1280.);
-        app.take_effects();
-        app.event(Event::Text("x".into()), &mut Window::default());
         let effects = app.take_effects();
         assert_eq!(effects.contains(&Effect::PrepareCodex { target: target.clone() }), registration == "guid");
+        app.event(Event::Text("x".into()), &mut Window::default());
+        assert!(!app.take_effects().iter().any(|e| matches!(e, Effect::PrepareCodex { .. })));
     }
 }
 

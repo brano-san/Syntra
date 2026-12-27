@@ -21,7 +21,7 @@ fn selecting_codex_and_returning_to_the_editor_prepare_before_paste() {
     a.chats.get_mut(&id).unwrap().meta.provider = ProviderKind::Claude;
     a.choose(id, Choice::Model(ProviderKind::Codex, None));
     let effect = Effect::PrepareCodex { target: Target::Local };
-    assert_eq!(a.take_effects(), [effect.clone()]);
+    assert_eq!(a.take_effects(), std::slice::from_ref(&effect));
     assert!(a.chats[&id].editor.draft.text.is_empty());
     let mut cx = Window::default();
     a.event(Event::Focus(true), &mut cx);
@@ -29,7 +29,7 @@ fn selecting_codex_and_returning_to_the_editor_prepare_before_paste() {
     assert!(a.take_effects().is_empty());
     a.prepared_codex = None;
     a.event(Event::Focus(true), &mut cx);
-    assert_eq!(a.take_effects(), [effect.clone()]);
+    assert_eq!(a.take_effects(), std::slice::from_ref(&effect));
     a.event(Event::Visible(false), &mut cx);
     assert_eq!(a.take_effects(), [Effect::ReleasePreparedCodex { target: Target::Local }]);
     a.event(Event::Visible(true), &mut cx);
