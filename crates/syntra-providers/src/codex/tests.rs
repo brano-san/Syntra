@@ -120,6 +120,9 @@ fn handshake_and_send_wait_for_thread_and_match_client() {
     a.started(1, &mut o);
     feed(&mut a, &mut o, json!({"id":1,"result":{}}));
     let calls = o.lines.iter().map(parse).collect::<Vec<_>>();
+    let ignored = calls[0]["params"]["capabilities"]["optOutNotificationMethods"].as_array().unwrap();
+    assert!(ignored.iter().any(|name| name == "mcpServer/startupStatus/updated"));
+    assert!(!ignored.iter().any(|name| name == "item/reasoning/summaryTextDelta" || name == "turn/completed" || name == "thread/started"));
     assert_eq!(calls.iter().map(|v| v["method"].as_str().unwrap()).collect::<Vec<_>>(), ["initialize", "initialized", "model/list", "account/read", "account/rateLimits/read", "thread/start"]);
     assert_eq!(calls[5]["params"], json!({"model":null,"cwd":"/project","approvalPolicy":"untrusted","approvalsReviewer":"user","sandbox":"workspace-write","serviceTier":"default","ephemeral":false}));
     feed(&mut a, &mut o, json!({"id":5,"result":{"thread":{"id":"main"}}}));
@@ -1051,6 +1054,36 @@ fn review_form_rejects_non_offered_answer() {
         a.command(1, SID, answer(id, "answer", Answers(BTreeMap::from([("fruit".into(), vec![fruit.into()])]))), &mut o);
     }
     assert_eq!(parse(&o.lines[0])["result"]["content"], json!({"fruit":"apple"}));
+}
+
+#[test]
+fn opening_requests_explicit_effort_and_uses_only_the_confirmed_value() {
+    for mut chat in [new_chat(), spec(Open::Resume("main".into()))] {
+        chat.settings.effort = Some("xhigh".into());
+        for reply in [json!("xhigh"), json!("low"), Value::Null] {
+            let mut a = CodexAdapter::new(CONN, Target::Local);
+            let mut o = Outbox::default();
+            a.attach(SID, chat.clone(), &mut o);
+            a.started(10, &mut o);
+            feed(&mut a, &mut o, json!({"id":1,"result":{"userAgent":"syntra/0.177.4"}}));
+            let open = parse(o.lines.last().unwrap());
+            assert_eq!(open["params"]["config"], json!({"model_reasoning_effort":"xhigh"}));
+            assert_eq!(open["params"]["approvalsReviewer"], "user");
+            assert!(open["params"].get("input").is_none());
+            feed(&mut a, &mut o, json!({"id":open["id"],"result":{"thread":{"id":"main"},"reasoningEffort":reply}}));
+            o.lines.clear();
+            a.command(1, SID, message("first", chat.settings.clone()), &mut o);
+            assert_eq!(o.lines.len(), 1);
+            let sent = parse(&o.lines[0]);
+            assert_eq!(sent["params"]["effort"], "xhigh");
+            if reply == "xhigh" {
+                assert_eq!(sent["method"], "turn/start");
+            } else {
+                assert_eq!(sent["method"], "thread/settings/update");
+                assert!(sent["params"].get("input").is_none());
+            }
+        }
+    }
 }
 
 #[test]

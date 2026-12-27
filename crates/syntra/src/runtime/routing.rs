@@ -477,8 +477,7 @@ impl Engine {
             if p.urgent.front().is_some_and(|line| line.session.zip(line.approval.as_ref()).is_some_and(|(session, (id, _))| self.storage.awaiting_decisions.contains(&(session, *id)))) {
                 return;
             }
-            let Some(line) = p.urgent.pop_front().or_else(|| p.normal.pop_front()) else { return };
-            p.bytes -= line.bytes.len();
+            let Some(line) = p.next_write() else { return };
             if let Some((session, (approval, _))) = line.session.zip(line.approval.as_ref()) {
                 if p.signed_out || !self.settings.enabled(p.scope.provider) || !self.sessions.get(&session).is_some_and(|s| !s.failed && !s.meta.archived && s.connection() == Some(conn)) {
                     p.adapter.discard(&line);

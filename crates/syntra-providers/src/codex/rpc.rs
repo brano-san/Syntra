@@ -270,7 +270,7 @@ impl CodexAdapter {
                     self.list_skills(session, true, out);
                 }
             }
-            "remoteControl/status/changed" | "mcpServer/startupStatus/updated" | "turn/diff/updated" | "rawResponseItem/completed" | "rawResponse/completed" | "item/reasoning/textDelta" | "item/reasoning/summaryPartAdded" | "item/plan/delta" => {}
+            name if IGNORED_NOTIFICATIONS.contains(&name) => {}
             _ => self.notification(now, &method, params.value(), line.len(), out),
         }
     }

@@ -160,7 +160,7 @@ impl Engine {
         }
     }
 
-    fn commit_session(&mut self, id: SessionId) {
+    pub(super) fn commit_session(&mut self, id: SessionId) {
         let batches: Vec<_> = self.storage.batches.extract_if(.., |b| b.session == id).collect();
         if batches.is_empty() {
             return;

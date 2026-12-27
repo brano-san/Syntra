@@ -257,6 +257,11 @@ impl Log {
             })
             .collect()
     }
+
+    fn requests(&self) -> Vec<serde_json::Value> {
+        let writes = self.lines();
+        writes.iter().flat_map(|(_, data)| data.split_inclusive(|b| *b == b'\n')).map(|line| serde_json::from_slice(line).unwrap()).collect()
+    }
 }
 
 const A: SessionId = SessionId(1);
@@ -1429,7 +1434,7 @@ fn codex_command_approvals_use_the_original_host_and_exact_server_decision_once(
         while e.processes[&connection].writing.is_some() {
             e.written(connection, None);
         }
-        let open = log.lines().into_iter().map(|(_, line)| serde_json::from_slice::<Value>(&line).unwrap()).find(|v| v["method"] == "thread/start").unwrap();
+        let open = log.requests().into_iter().find(|v| v["method"] == "thread/start").unwrap();
         input(&mut e, json!({"id":open["id"],"result":{"thread":{"id":"main"}}}));
         ack(&mut e, log.ticket(|w| matches!(w, Write::BindExternal { .. })));
         let rule = json!({"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["git","status"]}});

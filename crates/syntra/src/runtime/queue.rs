@@ -109,14 +109,17 @@ impl Engine {
             self.write(Write::Save(Effect::SaveDraft { session: id, draft: Draft { revision: sub.draft_revision, text: sub.text.to_string(), cursor: sub.text.len(), attachments: sub.attachments.clone(), ..Default::default() } }));
         }
         if resume {
-            if let Some(s) = self.sessions.get_mut(&id) {
-                s.resuming = Some(sub);
-                if s.connection().is_none() {
-                    self.reconnect(id);
-                }
-                if self.sessions.get(&id).is_none_or(|s| s.connection().is_none()) {
-                    self.abort_resume(id);
-                }
+            let Some(s) = self.sessions.get_mut(&id) else { return };
+            s.resuming = Some(sub);
+            if s.connection().is_none() {
+                self.reconnect(id);
+            }
+            let Some(waiting) = self.sessions.get(&id).filter(|s| s.resuming.is_some()) else { return };
+            if waiting.connection().is_none() {
+                self.abort_resume(id);
+            } else {
+                self.publish_one(id);
+                self.commit_session(id);
             }
             return;
         }

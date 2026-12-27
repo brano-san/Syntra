@@ -32,7 +32,7 @@ pub(crate) fn prepare(launch: &mut Launch) -> Result<String, HostError> {
         launch.env.push(("PATH".into(), Some(path.clone())));
         path
     };
-    let dirs = if path.is_empty() { Vec::new() } else { env::split_paths(&path).map(|p| cwd.join(p)).collect() };
+    let dirs = if path.is_empty() { Vec::new() } else { env::split_paths(&path).map(|p| if p.is_absolute() { p } else { cwd.join(p) }).collect() };
     let file = match &launch.program {
         Program::Path(p) => check(&cwd.join(p), &dirs, &cwd, 0)?,
         Program::Named(name) => find(name, &dirs, &cwd, 0)?,
@@ -45,12 +45,15 @@ fn find(name: &str, dirs: &[PathBuf], cwd: &Path, depth: u8) -> Result<PathBuf, 
         return check(&cwd.join(name), dirs, cwd, depth);
     }
     let mut error: Option<HostError> = None;
+    #[cfg(windows)]
+    let names = match name.rsplit_once('.') {
+        Some((_, ext)) if ext.eq_ignore_ascii_case("exe") || ext.eq_ignore_ascii_case("cmd") => vec![name.to_owned()],
+        _ => vec![format!("{name}.exe"), format!("{name}.cmd")],
+    };
+    #[cfg(unix)]
+    let names = [name];
     for dir in dirs {
-        #[cfg(windows)]
-        let names = if name.to_ascii_lowercase().ends_with(".exe") || name.to_ascii_lowercase().ends_with(".cmd") { vec![name.to_owned()] } else { vec![format!("{name}.exe"), format!("{name}.cmd")] };
-        #[cfg(unix)]
-        let names = [name];
-        for file in names {
+        for file in &names {
             let path = dir.join(file);
             if path.is_file() {
                 match check(&path, dirs, cwd, depth) {
@@ -99,24 +102,28 @@ fn check(file: &Path, _dirs: &[PathBuf], _cwd: &Path, _depth: u8) -> Result<Path
         let stem = file.file_stem().unwrap_or_default().to_string_lossy();
         let arch = if cfg!(target_arch = "aarch64") { "arm64" } else { "x64" };
         let triple = if arch == "arm64" { "aarch64-pc-windows-msvc" } else { "x86_64-pc-windows-msvc" };
+        let modules = base.join("node_modules");
+        let names = [format!("{stem}.exe"), format!("bin/{stem}.exe"), format!("vendor/{triple}/bin/{stem}.exe"), format!("vendor/{triple}/{stem}/{stem}.exe")];
         let normalized = shim.replace('\\', "/");
         for token in normalized.split(['"', '\'', ' ', '\r', '\n', '\t']) {
             let Some((_, rel)) = token.split_once("node_modules/") else { continue };
             if rel.contains(':') || rel.split('/').any(|p| p == ".." || p.is_empty()) {
                 continue;
             }
-            let modules = base.join("node_modules");
-            let mut candidates = Vec::new();
-            if rel.to_ascii_lowercase().ends_with(".exe") {
-                candidates.push(modules.join(rel))
+            if rel.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("exe")) {
+                let path = modules.join(rel);
+                if path.is_file() {
+                    return Ok(path);
+                }
             }
             let package = rel.split('/').take(if rel.starts_with('@') { 2 } else { 1 }).collect::<PathBuf>();
             let root = modules.join(&package);
-            for p in [root.clone(), modules.join(format!("{}-win32-{arch}", package.display())), root.join(format!("node_modules/{}-win32-{arch}", package.display()))] {
-                candidates.extend([p.join(format!("{stem}.exe")), p.join(format!("bin/{stem}.exe")), p.join(format!("vendor/{triple}/bin/{stem}.exe")), p.join(format!("vendor/{triple}/{stem}/{stem}.exe"))]);
-            }
-            if let Some(exe) = candidates.into_iter().find(|p| p.is_file()) {
-                return Ok(exe);
+            let native = format!("{}-win32-{arch}", package.display());
+            let nested = root.join("node_modules").join(&native);
+            for p in [root, modules.join(native), nested] {
+                if let Some(exe) = names.iter().map(|name| p.join(name)).find(|path| path.is_file()) {
+                    return Ok(exe);
+                }
             }
         }
     }
