@@ -257,10 +257,10 @@ impl Surface {
     }
 }
 
-pub(super) fn middle<B: TextBackend>(ui: &mut Ui<'_, B>, s: &str, width: f32, style: Style) -> String {
+pub(super) fn middle<'a, B: TextBackend>(ui: &mut Ui<'_, B>, s: &'a str, width: f32, style: Style) -> std::borrow::Cow<'a, str> {
     use unicode_segmentation::UnicodeSegmentation;
     if ui.measure(s, style) <= width {
-        return s.to_owned();
+        return s.into();
     }
     let mut lo = 0;
     let mut hi = s.graphemes(true).take(256).count();
@@ -277,5 +277,5 @@ pub(super) fn middle<B: TextBackend>(ui: &mut Ui<'_, B>, s: &str, width: f32, st
             hi = mid - 1
         }
     }
-    shortened(lo)
+    shortened(lo).into()
 }

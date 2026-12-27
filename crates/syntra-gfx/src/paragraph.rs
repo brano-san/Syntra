@@ -101,6 +101,14 @@ impl TextLayout {
         }
     }
 
+    pub fn restart(mut self, width: f32, line_height: f32, tab_width: f32, wrap: bool) -> Self {
+        self.lines.clear();
+        self.runs.clear();
+        self.steps.clear();
+        self.pending.clear();
+        Self { lines: self.lines, runs: self.runs, steps: self.steps, pending: self.pending, ..Self::new(width, line_height, tab_width, wrap) }
+    }
+
     pub fn lines(&self) -> &[Line] {
         &self.lines
     }

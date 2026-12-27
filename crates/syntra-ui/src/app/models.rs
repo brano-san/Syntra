@@ -50,7 +50,9 @@ fn display_name(name: &str) -> String {
     }
     if let Some(id) = name.strip_prefix("gpt-") {
         let mut parts = id.split('-');
-        let mut s = format!("GPT-{}", parts.next().unwrap_or_default());
+        let mut s = String::with_capacity(name.len());
+        s.push_str("GPT-");
+        s.push_str(parts.next().unwrap_or_default());
         for part in parts {
             s.push(' ');
             s.push_str(if part == "codex" { "Codex" } else { part });
@@ -170,8 +172,11 @@ impl App {
 
     pub(super) fn model_names(&self, c: &Chat) -> (String, String) {
         let models = catalogue(&self.setup, &c.meta);
-        let next = c.next_settings(models);
-        let (mut name, level) = names(self.lang(), models, &next);
+        self.model_names_for(c, models, &c.next_settings(models))
+    }
+
+    pub(super) fn model_names_for(&self, c: &Chat, models: &[ModelInfo], next: &ProviderSettings) -> (String, String) {
+        let (mut name, level) = names(self.lang(), models, next);
         if next.awaiting_catalog && next.model.is_none() {
             name = c.meta.provider.suggested_model().into();
         }

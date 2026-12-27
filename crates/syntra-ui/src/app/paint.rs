@@ -14,6 +14,28 @@ pub(super) fn toggle<B: TextBackend>(ui: &mut Ui<'_, B>, button: Rect, on: bool)
     ui.gfx.dl.circle(Rect::new(pill.x + if on { 21. } else { 3. } * k, pill.y + 3. * k, 14. * k, 14. * k), if on { p.on_accent } else { p.secondary });
 }
 impl Surface {
+    fn begin_tree(&mut self) {
+        self.node_names.extend(self.tree.nodes.drain(..).take(512).map(|mut n| {
+            if n.name.capacity() > 4096 {
+                return String::new();
+            }
+            n.name.clear();
+            n.name
+        }));
+        self.tree.focus = None;
+    }
+
+    pub(super) fn node_name(&mut self, name: &str) -> String {
+        let mut buffer = self.node_names.get_mut(self.tree.nodes.len()).map(std::mem::take).unwrap_or_default();
+        buffer.push_str(name);
+        buffer
+    }
+
+    pub(super) fn node(&mut self, id: u64, parent: Option<u64>, role: Role, name: &str, bounds: Rect) {
+        let name = self.node_name(name);
+        self.tree.nodes.push(Node::new(id, parent, role, name, bounds));
+    }
+
     pub(super) fn clip(&mut self, clip: Option<Rect>) {
         self.clip = clip;
         self.hits.set_clip(clip)
@@ -22,7 +44,7 @@ impl Surface {
         let parent = if role == Role::TabList { self.parent } else { 1 };
         self.parent = key;
         self.region = Some(region);
-        self.tree.nodes.push(Node::new(key, Some(parent), role, name, r))
+        self.node(key, Some(parent), role, name, r)
     }
     pub(super) fn put(&mut self, r: Rect, a: Action, role: Role, name: &str) -> Option<&mut Node> {
         let bounds = self.clip.map_or(r, |c| overlap(c, r));
@@ -71,7 +93,7 @@ impl Surface {
             Action::Disabled | Action::Focus(_) | Action::Doc(_) | Action::Dismiss => CursorIcon::Default,
             _ => CursorIcon::Hand,
         };
-        let mut n = Node::new(id, Some(self.parent), role, name, bounds);
+        let mut n = Node::new(id, Some(self.parent), role, self.node_name(name), bounds);
         n.focusable = !matches!(a, Action::Disabled | Action::Focus(_)) && (a != Action::Dismiss || role != Role::Pane);
         n.enabled = a != Action::Disabled;
         self.hits.add(bounds, cursor, self.actions.len());
@@ -199,9 +221,8 @@ impl App {
         surface.worker_space.clear();
         surface.clip = None;
         surface.actions.clear();
-        surface.tree.nodes.clear();
-        surface.tree.focus = None;
-        surface.tree.nodes.push(Node::new(1, None, Role::Window, "Syntra", self.size));
+        surface.begin_tree();
+        surface.node(1, None, Role::Window, "Syntra", self.size);
         surface.parent = 1;
         surface.region = Some(Region::Title);
         ui.gfx.dl.rect(Rect::new(0., 0., w, bar), window);
@@ -226,8 +247,9 @@ impl App {
             ui.gfx.dl.rect(area, chat);
             if !message.is_empty() {
                 center(&mut ui, area.inset(24. * k, 0.), &message, Style::Control, p.secondary);
-                self.surface.tree.nodes.push(Node::new(3, Some(1), Role::Alert, message.as_ref(), area));
+                self.surface.node(3, Some(1), Role::Alert, message.as_ref(), area);
             }
+            self.surface.node_names.clear();
             return FrameOutcome { next: ui.next_frame, ime: None };
         }
         if self.dot.is_some() {
@@ -329,7 +351,7 @@ impl App {
                 ui.gfx.dl.outline(r, p.red, 8. * k, k);
                 center(&mut ui, r.inset(8. * k, 0.), msg, Style::Control, p.text);
                 ui.gfx.dl.fade(first, opacity);
-                self.surface.tree.nodes.push(Node::new(3, Some(1), Role::Alert, msg.as_ref(), r));
+                self.surface.node(3, Some(1), Role::Alert, msg.as_ref(), r);
                 ui.wake_in(*until - now)
             } else {
                 self.toast = None
@@ -360,6 +382,7 @@ impl App {
             ui.wake_in(Duration::ZERO)
         }
         self.refresh_docs = false;
+        self.surface.node_names.clear();
         FrameOutcome { next: ui.next_frame, ime }
     }
     fn copy_notice<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>) {
