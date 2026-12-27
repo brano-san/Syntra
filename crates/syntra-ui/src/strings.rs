@@ -259,6 +259,7 @@ Review:"Review request","Проверить запрос";
 Latest:"Jump to latest","К последнему";
 Prompts:"Browse prompts","Просмотр запросов";
 Workers:"Workers","Работники";
+AllWorkers:"Agents and tasks by project","Агенты и задачи по проектам";
 Background:"Background tasks","Фоновые задачи";
 Agents:"Running agents","Активные агенты";
 Finished:"Finished","Завершённые";

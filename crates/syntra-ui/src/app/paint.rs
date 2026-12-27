@@ -34,6 +34,8 @@ impl Surface {
         std::mem::discriminant(&a).hash(&mut hasher);
         match &a {
             Action::Stream(id, child) => (id, child).hash(&mut hasher),
+            Action::InspectWorker(id, run) => (id, run).hash(&mut hasher),
+            Action::StopGroup(id, conn, kind, runs) => (id, conn, kind, runs).hash(&mut hasher),
             Action::Tab(t) | Action::Close(t) => t.hash(&mut hasher),
             Action::Expand(p) => p.hash(&mut hasher),
             Action::Reveal(s, b) => {
@@ -689,7 +691,7 @@ impl App {
         if let Some(node) = self.surface.put(head, Action::FoldWorking, Role::Button, &label) {
             node.expanded = Some(open)
         }
-        if rows.iter().filter(|row| matches!(row, WorkRow::Chat(_))).count() < all {
+        if rows.iter().filter(|row| matches!(row, WorkRow::Chat(_))).count() < all || self.has_working_workers() {
             self.surface.button(ui, Rect::new(head.right() - 32. * k, head.y, 32. * k, head.h), Action::Open(Panel::Working), ui.say("All active chats and unread results", "Все активные чаты и непросмотренные результаты"), "…");
         }
         let first = ui.gfx.dl.instances.len();

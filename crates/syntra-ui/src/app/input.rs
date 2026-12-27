@@ -1269,7 +1269,7 @@ impl App {
                             }
                         }
                         _ => {
-                            if let Some(pop) = self.popup.as_mut().filter(|p| matches!(p.kind, Panel::Select(_, Selector::Model | Selector::Effort) | Panel::Workers(..))) {
+                            if let Some(pop) = self.popup.as_mut().filter(|p| matches!(p.kind, Panel::Select(_, Selector::Model | Selector::Effort) | Panel::Workers(..) | Panel::AllWorkers { .. })) {
                                 if let Some(index) = pop.entries.iter().position(|i| i.action == a && a != Action::Disabled) {
                                     pop.selected = index;
                                     pop.reveal = true;
@@ -1321,7 +1321,11 @@ impl App {
                 redraw = settings || !self.queue.is_empty() || self.toast.is_some()
             }
             Event::Resized { .. } | Event::ScaleChanged(_) => {
-                if let Some(p) = self.popup.as_mut().filter(|p| p.kind == Panel::Settings || p.confirmation() || matches!(p.kind, Panel::Compare(..) | Panel::Workers(..) | Panel::Diff(_) | Panel::Worktrees(_) | Panel::Select(_, Selector::Model | Selector::Effort))) {
+                if let Some(p) = self
+                    .popup
+                    .as_mut()
+                    .filter(|p| p.kind == Panel::Settings || p.confirmation() || matches!(p.kind, Panel::Compare(..) | Panel::Workers(..) | Panel::AllWorkers { .. } | Panel::Diff(_) | Panel::Worktrees(_) | Panel::Select(_, Selector::Model | Selector::Effort)))
+                {
                     p.reveal = true;
                     if matches!(p.kind, Panel::Select(..)) {
                         p.anchor = Rect::default();

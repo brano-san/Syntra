@@ -193,7 +193,8 @@ impl Surface {
                 let unit = ui.measure("0", Style::Caption).max(6. * k);
                 let time_w = if r.w > 148. * k { unit * 8. + 6. * k } else { 0. };
                 let time_x = r.right() - time_w - 23. * k;
-                let status_w = if time_x - x > 196. * k * ui.text_scale { 104. * k * ui.text_scale } else { 0. };
+                let min_space = if running && matches!(item.action, Action::InspectWorker(..)) { 300. } else { 196. };
+                let status_w = if time_x - x > min_space * k * ui.text_scale { 104. * k * ui.text_scale } else { 0. };
                 let available = (time_x - status_w - x - 18. * k).max(0.);
                 let indent = (item.indent as f32 * 12. * k).min((available - 72. * k).max(0.));
                 let label_w = available - indent;
