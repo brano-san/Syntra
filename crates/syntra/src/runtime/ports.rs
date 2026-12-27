@@ -108,6 +108,7 @@ pub trait StorePort: Send {
 }
 
 pub enum Write {
+    Decision(syntra_store::Decision),
     Fork { parent: SessionId, connection: Option<ConnectionId>, revision: u64, background: bool, session: Box<syntra_ui::effect::StoredSession> },
     Commit(Vec<Batch>),
     Import { request: u64, session: Box<syntra_ui::effect::StoredSession>, batches: Vec<Batch>, warnings: u32 },

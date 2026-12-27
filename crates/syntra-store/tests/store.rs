@@ -579,6 +579,34 @@ fn rejected_delete_preserves_the_queue_and_draft() {
     assert_eq!(run(db.load(S)).draft, before);
 }
 #[test]
+fn decisions_are_unique_bounded_and_do_not_replay_after_restart() {
+    let tmp = Temp::new();
+    let db = tmp.setup();
+    let record = |serial| Decision { run: "one".into(), session: S, id: ApprovalId { connection: C, serial }, step: DecisionStep::Accepted { action: NativeId::unique(), resolution: ApprovalResolution::Allowed } };
+    let mut measurements = Vec::new();
+    for serial in 1..=128 {
+        let start = Instant::now();
+        run(db.decision(record(serial)));
+        measurements.push(start.elapsed().as_micros());
+    }
+    measurements.sort_unstable();
+    eprintln!("128 durable approval receipts, p95_us={}", measurements[121]);
+    assert!(matches!(db.decision(record(1)).unwrap().wait(), Err(Error::DuplicateMessage)));
+    run(db.decision(Decision { step: DecisionStep::Written, ..record(2) }));
+    run(db.decision(Decision { step: DecisionStep::Withdrawn, ..record(3) }));
+    drop(db);
+    let db = tmp.open();
+    assert!(matches!(db.decision(record(2)).unwrap().wait(), Err(Error::DuplicateMessage)));
+    let sql = rusqlite::Connection::open(tmp.path()).unwrap();
+    let stages = sql.prepare("SELECT stage FROM approval_receipts ORDER BY serial LIMIT 3").unwrap().query_map([], |r| r.get::<_, u8>(0)).unwrap().map(|r| r.unwrap()).collect::<Vec<_>>();
+    assert_eq!(stages, [0, 1, 2]);
+    sql.execute_batch("WITH RECURSIVE n(i) AS (SELECT 129 UNION ALL SELECT i+1 FROM n WHERE i<2048) INSERT INTO approval_receipts(run,session,connection,serial,action,decision) SELECT 'one',3,400,i,CAST(i AS TEXT),1 FROM n;").unwrap();
+    run(db.decision(Decision { run: "two".into(), ..record(2) }));
+    assert_eq!(sql.query_row("SELECT count(*) FROM approval_receipts", [], |r| r.get::<_, usize>(0)).unwrap(), 2048);
+    assert_eq!(sql.query_row("SELECT count(*) FROM approval_receipts WHERE serial=1", [], |r| r.get::<_, usize>(0)).unwrap(), 0);
+}
+
+#[test]
 fn migrations_backup_newer_and_damage() {
     for version in 0..SCHEMA_VERSION {
         let tmp = Temp::new();

@@ -9,6 +9,7 @@ const CREDIT_LIMIT: usize = 32 << 20;
 #[derive(Default)]
 pub(super) struct Storage {
     pub due: Option<Instant>,
+    pub awaiting_decisions: HashSet<(SessionId, ids::ApprovalId)>,
     batches: Vec<Batch>,
     views: HashMap<SessionId, (u64, syntra_ui::model::ViewState)>,
     buffered: usize,
@@ -68,6 +69,7 @@ struct SettingsWrite {
 }
 
 enum Receipt {
+    Decision(SessionId, ids::ApprovalId),
     Fork { parent: SessionId, connection: Option<ConnectionId>, revision: u64, background: bool, session: Box<syntra_ui::effect::StoredSession> },
     Settings(SessionId, ProviderSettings),
     Data { items: Vec<(SessionId, u64, usize)>, submit: Option<SubmitReceipt> },
@@ -233,6 +235,10 @@ impl Engine {
                 state.latest = self.storage.next + 1;
                 Receipt::Settings(*session, settings.clone())
             }
+            Write::Decision(d) if matches!(d.step, syntra_store::DecisionStep::Accepted { .. }) => {
+                self.storage.awaiting_decisions.insert((d.session, d.id));
+                Receipt::Decision(d.session, d.id)
+            }
             Write::Checkpoint => Receipt::Checkpoint,
             Write::Save(Effect::SaveSettings(_)) => Receipt::Preferences,
             Write::Save(Effect::SaveLayout(_)) => Receipt::Layout,
@@ -330,6 +336,7 @@ impl Engine {
             Err(e) => {
                 self.storage.broken |= matches!(receipt, Receipt::History(..) | Receipt::Data { .. } | Receipt::Bind(..) | Receipt::Create(_) | Receipt::Delete(_));
                 let session = match &receipt {
+                    Receipt::Decision(id, _) => Some(*id),
                     Receipt::History(meta, _) => Some(meta.id),
                     Receipt::Fork { parent, .. } => Some(*parent),
                     Receipt::Data { items, .. } if items.len() == 1 => Some(items[0].0),
@@ -345,6 +352,13 @@ impl Engine {
             }
         }
         match receipt {
+            Receipt::Decision(id, approval) => {
+                self.storage.awaiting_decisions.remove(&(id, approval));
+                if !success && self.sessions.get(&id).and_then(Session::connection) == Some(approval.connection) {
+                    self.store_failed(id);
+                }
+                self.pump(approval.connection);
+            }
             Receipt::Data { items, submit } => {
                 for (id, through, bytes) in items {
                     self.storage.outstanding -= bytes;
@@ -477,7 +491,8 @@ impl Engine {
             }
             Receipt::Checkpoint => {
                 use syntra_core::update::Failure;
-                let busy = !self.sides.is_empty()
+                let busy = !self.storage.awaiting_decisions.is_empty()
+                    || !self.sides.is_empty()
                     || self.dot.is_some()
                     || self.pool.blocks_restart()
                     || !self.storage.deleting.is_empty()

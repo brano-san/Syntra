@@ -9,7 +9,7 @@ mod trash;
 
 pub use syntra_core::records::*;
 pub use model::*;
-pub use service::{Store, Ticket, Reads, write_stats};
+pub use service::{Store, Ticket, Reads, write_stats, Decision, DecisionStep};
 pub use schema::SCHEMA_VERSION;
 use syntra_core::{ids::SessionId, target::TargetMismatch};
 use rusqlite::{Connection, OptionalExtension};

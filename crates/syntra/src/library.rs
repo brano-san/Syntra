@@ -177,6 +177,7 @@ impl Writer {
             Write::Create(meta) => (Some(self.store.create_session(meta)?), After::Nothing),
             Write::Save(effect) => self.save(effect)?,
             Write::Icon { project, original } => self.icon(project, original)?,
+            Write::Decision(decision) => (Some(self.store.decision(decision)?), After::Nothing),
             Write::Quota(quota) => (Some(self.store.save_quota(quota)?), After::Nothing),
             Write::Checkpoint | Write::Flush => (Some(self.store.request_flush()?), After::Nothing),
         };

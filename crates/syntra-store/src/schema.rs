@@ -17,6 +17,13 @@ const MIGRATIONS: &[&str] = &[
      CREATE INDEX IF NOT EXISTS paste_name ON paste_sessions(name);
      CREATE TABLE IF NOT EXISTS removed_projects(project INTEGER PRIMARY KEY REFERENCES projects ON DELETE CASCADE);
      UPDATE schema_version SET version=5;",
+    "CREATE TABLE approval_receipts(
+       run TEXT NOT NULL, session INTEGER NOT NULL REFERENCES sessions ON DELETE CASCADE,
+       connection INTEGER NOT NULL, serial INTEGER NOT NULL, action TEXT NOT NULL UNIQUE,
+       decision INTEGER NOT NULL CHECK(decision BETWEEN 1 AND 3),
+       stage INTEGER NOT NULL DEFAULT 0 CHECK(stage BETWEEN 0 AND 2),
+       UNIQUE(run,session,connection,serial));
+     UPDATE schema_version SET version=6;",
 ];
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 

@@ -1179,6 +1179,37 @@ fn approval_request(e: &mut Engine, connection: ConnectionId, provider: Provider
     e.sessions[&A].state.status().approvals[0].request.clone()
 }
 
+fn receipt_ticket(log: &Log) -> u64 {
+    log.ticket(|w| matches!(w, Write::Decision(syntra_store::Decision { step: syntra_store::DecisionStep::Accepted { .. }, .. })))
+}
+
+#[test]
+fn disk_failure_or_disconnect_before_the_decision_commit_never_writes_or_replays() {
+    for provider in ProviderKind::ALL {
+        for disconnect in [true, false] {
+            let (mut e, log) = engine();
+            let conn = start(&mut e, &log, A, provider);
+            let request = approval_request(&mut e, conn, provider);
+            let command = |kind| CommandEnvelope { session: A, connection: conn, command: AgentCommand::ResolveApproval { id: request.id, option: request.options.iter().find(|o| o.kind == kind).unwrap().id.clone(), answers: Answers::default(), note: None } };
+            e.command(command(ApprovalChoice::AllowOnce));
+            e.command(command(ApprovalChoice::Deny));
+            assert_eq!(log.store.lock().unwrap().iter().filter(|(_, w)| matches!(w, Write::Decision(_))).count(), 1);
+            let ticket = receipt_ticket(&log);
+            assert!(log.lines().is_empty());
+            if disconnect {
+                exit(&mut e, conn);
+            } else {
+                e.ack(Ack { ticket, result: Err(Error::Service("disk full".into())) });
+            }
+            ack(&mut e, ticket);
+            e.command(command(ApprovalChoice::AllowOnce));
+            assert!(log.lines().is_empty());
+            assert!(e.storage.awaiting_decisions.is_empty());
+            assert_eq!(reply_warnings(&e), 1);
+        }
+    }
+}
+
 fn reply_warnings(e: &Engine) -> usize {
     e.sessions[&A].state.transcript().live().filter(|b| matches!(&b.body, Body::Notice { severity: Severity::Warning, text, .. } if text.contains("Execution was not confirmed") && text.contains("Исполнение не подтверждено"))).count()
 }
@@ -1220,6 +1251,8 @@ fn approval_delivery_ignores_stale_writes_retries_and_competing_decisions_on_dis
                         e.command(response(request.id, if allow { ApprovalChoice::AllowOnce } else { ApprovalChoice::Deny }));
                         if !closed && accepted.is_none() {
                             accepted = Some(if allow { ApprovalResolution::Allowed } else { ApprovalResolution::Denied });
+                            assert!(e.processes[&connection].writing.is_none());
+                            ack(&mut e, receipt_ticket(&log));
                             let (_, key, approval) = e.processes[&connection].writing.clone().unwrap();
                             assert_eq!(approval, Some(request.id));
                             assert!(key.is_some());
@@ -1278,6 +1311,7 @@ fn approval_withdrawn_while_another_write_is_in_progress_never_reaches_the_cli()
         assert!(e.processes[&connection].urgent.is_empty());
         assert_eq!(e.processes[&connection].bytes, 0);
         assert!(e.sessions[&A].state.status().turn.is_some());
+        ack(&mut e, receipt_ticket(&log));
         e.written(connection, None);
         e.command(answer);
         assert_eq!(log.lines(), [(connection, b"busy".to_vec())], "{provider:?}");
@@ -1296,6 +1330,7 @@ fn approval_store_failure_preserves_uncertainty_without_replaying_the_reply_afte
         let option = request.options.iter().find(|o| o.kind == ApprovalChoice::AllowOnce).unwrap().id.clone();
         let answer = CommandEnvelope { session: A, connection, command: AgentCommand::ResolveApproval { id: request.id, option, answers: Answers::default(), note: None } };
         e.command(answer.clone());
+        ack(&mut e, receipt_ticket(&log));
         let tag = e.processes[&connection].writing.clone().unwrap().1;
         if written {
             e.written(connection, tag.clone());
@@ -1356,6 +1391,8 @@ fn codex_command_approvals_use_the_original_host_and_exact_server_decision_once(
             let response = CommandEnvelope { session: A, connection, command: AgentCommand::ResolveApproval { id, option: option.into(), answers: Answers::default(), note: None } };
             let before = log.lines().len();
             e.effect(Effect::Agent(response.clone()));
+            assert_eq!(before, log.lines().len());
+            ack(&mut e, receipt_ticket(&log));
             let tag = e.processes[&connection].writing.clone().unwrap().1;
             assert!(tag.is_some());
             e.written(connection, tag);
@@ -1380,6 +1417,7 @@ fn review_worker_reply_uses_its_own_turn() {
     let approval = &e.sessions[&A].state.status().approvals[0];
     assert!(approval.worker.is_some());
     e.command(CommandEnvelope { session: A, connection: conn, command: AgentCommand::ResolveApproval { id: approval.request.id, option: "decline".into(), answers: Answers::default(), note: None } });
+    ack(&mut e, receipt_ticket(&log));
     assert!(log.lines().iter().any(|(_, bytes)| serde_json::from_slice::<serde_json::Value>(bytes).unwrap()["result"]["decision"] == "decline"));
 }
 

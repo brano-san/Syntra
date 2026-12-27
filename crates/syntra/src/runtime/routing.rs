@@ -1,5 +1,6 @@
 use super::*;
 use syntra_core::transcript::Body;
+use syntra_store::{Decision, DecisionStep};
 
 impl Engine {
     fn apply(&mut self, id: SessionId, scope: Scope, mut event: AgentEvent) {
@@ -263,7 +264,12 @@ impl Engine {
         self.route(conn, out);
     }
 
+    fn decision(&mut self, session: SessionId, id: ids::ApprovalId, step: DecisionStep) {
+        self.write(Write::Decision(Decision { run: self.run_id.clone(), session, id, step }));
+    }
+
     pub(super) fn route(&mut self, conn: ConnectionId, out: Outbox) {
+        let mut journal = Vec::new();
         let mut attached = Vec::new();
         for event in out.account {
             self.account(conn, event);
@@ -271,6 +277,14 @@ impl Engine {
         if let Some(frame) = out.sample {
             self.sample_event(conn, frame);
         }
+        let replies: Vec<_> = out
+            .events
+            .iter()
+            .filter_map(|r| match &r.event {
+                AgentEvent::ApprovalResolved { id, resolution } => Some((r.session, *id, *resolution)),
+                _ => None,
+            })
+            .collect();
         for routed in out.events {
             let id = routed.session;
             if self.sessions.get(&id).and_then(Session::connection) != Some(conn) {
@@ -346,6 +360,13 @@ impl Engine {
                 }
                 line.session = None;
             }
+            if let Some((id, _)) = &line.approval {
+                let Some(&(session, _, resolution)) = replies.iter().find(|(session, approval, _)| Some(*session) == line.session && *id == *approval && id.connection == conn) else {
+                    self.stop(conn, DisconnectReason::ProtocolError, self.local(syntra_core::phrase!("Invalid approval response", "Неверный ответ на запрос разрешения")));
+                    return;
+                };
+                journal.push((session, *id, DecisionStep::Accepted { action: NativeId::unique(), resolution }));
+            }
             p.bytes += line.bytes.len();
             if p.bytes > 64 << 20 || p.normal.len() + p.urgent.len() + p.deferred.len() >= 1024 {
                 self.stop(conn, DisconnectReason::ProtocolError, self.local(syntra_core::phrase!("Provider queue full", "Очередь провайдера заполнена")));
@@ -366,9 +387,13 @@ impl Engine {
                 p.bytes -= line.bytes.len();
                 if let Some(session) = line.session.and_then(|id| self.sessions.get_mut(&id)).filter(|s| s.connection() == Some(conn)) {
                     session.state.approval_withdrawn(*id);
+                    journal.push((session.meta.id, *id, DecisionStep::Withdrawn));
                 }
                 false
             });
+        }
+        for (session, id, step) in journal {
+            self.decision(session, id, step);
         }
         self.pump(conn);
         for id in attached {
@@ -427,14 +452,27 @@ impl Engine {
         }
     }
 
-    fn pump(&mut self, conn: ConnectionId) {
+    pub(super) fn pump(&mut self, conn: ConnectionId) {
         if self.closing.is_some() {
             return;
         }
         loop {
             let Some(p) = self.processes.get_mut(&conn).filter(|p| p.writing.is_none() && p.launched && p.executable.is_some()) else { return };
+            if p.urgent.front().is_some_and(|line| line.session.zip(line.approval.as_ref()).is_some_and(|(session, (id, _))| self.storage.awaiting_decisions.contains(&(session, *id)))) {
+                return;
+            }
             let Some(line) = p.urgent.pop_front().or_else(|| p.normal.pop_front()) else { return };
             p.bytes -= line.bytes.len();
+            if let Some((session, (approval, _))) = line.session.zip(line.approval.as_ref()) {
+                if p.signed_out || !self.settings.enabled(p.scope.provider) || !self.sessions.get(&session).is_some_and(|s| !s.failed && !s.meta.archived && s.connection() == Some(conn)) {
+                    p.adapter.discard(&line);
+                    if let Some(s) = self.sessions.get_mut(&session).filter(|s| s.connection() == Some(conn)) {
+                        s.state.approval_withdrawn(*approval);
+                    }
+                    self.decision(session, *approval, DecisionStep::Withdrawn);
+                    continue;
+                }
+            }
             if line.slash.as_deref().is_some_and(|name| p.signed_out || !p.adapter.supports_slash(name)) {
                 p.adapter.discard(&line);
                 if let Some(id) = line.session {
@@ -476,6 +514,7 @@ impl Engine {
                         if let Some(session) = self.sessions.get_mut(&id) {
                             session.state.approval_withdrawn(approval);
                         }
+                        self.decision(id, approval, DecisionStep::Withdrawn);
                     }
                     self.reject(id, line.message, RejectReason::StaleTurn);
                     continue;
@@ -500,6 +539,7 @@ impl Engine {
             if let Some(session) = self.sessions.get_mut(&id).filter(|s| s.connection() == Some(conn)) {
                 if let Some(approval) = approval {
                     session.state.approval_written(approval);
+                    self.decision(id, approval, DecisionStep::Written);
                 } else {
                     self.apply(id, Scope::Foreground, AgentEvent::MessageSent { key });
                 }

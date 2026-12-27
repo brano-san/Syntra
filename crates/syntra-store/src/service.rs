@@ -71,6 +71,21 @@ struct Write {
     rejected: Option<Error>,
     buffered: bool,
 }
+#[derive(Clone, Debug)]
+pub enum DecisionStep {
+    Accepted { action: NativeId, resolution: syntra_core::event::ApprovalResolution },
+    Written,
+    Withdrawn,
+}
+
+#[derive(Clone, Debug)]
+pub struct Decision {
+    pub run: NativeId,
+    pub session: SessionId,
+    pub id: syntra_core::ids::ApprovalId,
+    pub step: DecisionStep,
+}
+
 enum Command {
     Write(Write),
     Action(Action, Sender<Result<()>>, bool),
@@ -181,6 +196,35 @@ impl Store {
         self.send(Command::Action(Box::new(apply), tx, durable))?;
         Ok(t)
     }
+    pub fn decision(&self, decision: Decision) -> Result<Ticket<()>> {
+        use syntra_core::event::ApprovalResolution;
+        self.transaction(true, move |db| {
+            let Decision { run, session, id, step } = decision;
+            let key = (run.as_str(), session.0, id.connection.0, id.serial);
+            match step {
+                DecisionStep::Accepted { action, resolution } => {
+                    let choice = match resolution {
+                        ApprovalResolution::Allowed => 1,
+                        ApprovalResolution::Denied => 2,
+                        ApprovalResolution::Answered => 3,
+                        ApprovalResolution::Withdrawn => return Err(Error::InvalidData),
+                    };
+                    if db.execute("INSERT INTO approval_receipts(run,session,connection,serial,action,decision) VALUES(?,?,?,?,?,?) ON CONFLICT DO NOTHING", (key.0, key.1, key.2, key.3, action.as_str(), choice))? != 1 {
+                        return Err(Error::DuplicateMessage);
+                    }
+                    db.execute("DELETE FROM approval_receipts WHERE rowid <= (SELECT rowid FROM approval_receipts ORDER BY rowid DESC LIMIT 1 OFFSET 2048)", [])?;
+                }
+                DecisionStep::Written | DecisionStep::Withdrawn => {
+                    let stage = if matches!(step, DecisionStep::Written) { 1 } else { 2 };
+                    if db.execute("UPDATE approval_receipts SET stage=?5 WHERE run=?1 AND session=?2 AND connection=?3 AND serial=?4 AND stage=0", (key.0, key.1, key.2, key.3, stage))? != 1 {
+                        return Err(Error::Missing);
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
     pub fn pending_bytes(&self) -> usize {
         self.bytes.load(Ordering::Acquire)
     }
