@@ -1082,7 +1082,16 @@ pub(super) fn notice_lines<'a, B: TextBackend>(ui: &mut Ui<'_, B>, text: &'a str
     let mut rest = text.trim();
     let mut count = 0;
     while !rest.is_empty() && count < lines.len() {
-        let (head, tail) = if count + 1 == lines.len() { (rest, "") } else { wrap_line(ui, rest, width, style) };
+        let (mut head, mut tail) = if count + 1 == lines.len() { (rest, "") } else { wrap_line(ui, rest, width, style) };
+        if !tail.is_empty() {
+            if let Some(split) = head.rfind(". ") {
+                let sentence = &rest[split + 2..];
+                if !sentence.contains(['\n', '\r']) && ui.measure(sentence, style) <= width {
+                    head = &rest[..=split];
+                    tail = sentence.trim_start();
+                }
+            }
+        }
         lines[count] = head;
         count += 1;
         rest = tail;

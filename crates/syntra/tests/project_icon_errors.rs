@@ -53,7 +53,8 @@ fn rejected_icons_explain_the_reason_and_preserve_the_saved_icon() {
     s.resize(400, 540, 1.);
     let alert = s.node(Role::Alert, "значка проекта");
     assert!(alert.name.contains("4 МиБ") && !alert.name.contains("4 MiB"));
-    assert!(alert.bounds.h > wide.bounds.h && alert.bounds.x >= 0. && alert.bounds.right() <= 400.);
+    assert!(alert.bounds.h >= wide.bounds.h && alert.bounds.h > 38.);
+    assert!(alert.bounds.x >= 0. && alert.bounds.right() <= 400.);
     assert!(alert.bounds.bottom() <= s.node(Role::Edit, "Напишите сообщение").bounds.y);
     s.shot("icon-error-ru");
     s.resize(1280, 800, 1.);

@@ -967,7 +967,8 @@ fn reconnect_notice_wraps_above_composer_and_invokes_once() {
     a.frame(&mut g, FrameInfo { scale: 2., ..info(640., 480.) });
     let notice = a.surface.tree.nodes.iter().find(|n| n.role == Role::Alert).unwrap();
     assert!(notice.name.contains("кодом 42") && !notice.name.contains("stopped"));
-    assert_eq!(notice.bounds.h, 72.);
+    assert_eq!(notice.bounds.h, 4. * 36.);
+    assert!(notice.bounds.y >= 0.);
     let reconnect = button(&a, &Action::Reconnect(id));
     let field = button(&a, &Action::Field(Field::Composer(id)));
     assert!(notice.bounds.bottom() <= field.y && reconnect.bottom() <= field.y && notice.bounds.right() <= reconnect.x);
