@@ -779,6 +779,13 @@ impl Transcript {
         self.spooled += chunk.len();
     }
 
+    pub(crate) fn active_edit(&self, key: &NativeId) -> Option<BlockId> {
+        let id = self.known(Domain::Operation, key)?;
+        let Body::Work(group) = &self.block(id)?.body else { return None };
+        let record = group.operations.iter().rev().find(|r| r.key == *key)?;
+        (record.result.status == OperationStatus::Running && !record.operation.background && matches!(record.operation.kind, OperationKind::Edit | OperationKind::Create | OperationKind::Delete)).then_some(id)
+    }
+
     pub fn operation_finished(&mut self, at_ms: i64, key: &NativeId, mut result: OperationResult) {
         let Some(id) = self.known(Domain::Operation, key) else {
             if self.early.len() < EARLY_LIMIT {
@@ -869,7 +876,7 @@ impl Transcript {
     pub fn approval_resolved(&mut self, approval: ApprovalId, outcome: ApprovalResolution) {
         let Some(id) = self.known(Domain::Approval, approval) else { return };
         self.change(id, |body| match body {
-            Body::Approval { resolution: resolution @ None, .. } => {
+            Body::Approval { resolution, .. } if resolution.is_none() || outcome == ApprovalResolution::Withdrawn => {
                 *resolution = Some(outcome);
                 true
             }

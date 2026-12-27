@@ -22,7 +22,7 @@ pub(super) struct Process {
     pub urgent: VecDeque<Line>,
     pub normal: VecDeque<Line>,
     pub bytes: usize,
-    pub writing: Option<(Option<SessionId>, Option<NativeId>)>,
+    pub writing: Option<(Option<SessionId>, Option<NativeId>, Option<ids::ApprovalId>)>,
     pub deferred: VecDeque<SessionId>,
     pub samples: VecDeque<(Option<ConnectionId>, Vec<u8>)>,
     idle_since: Option<Instant>,

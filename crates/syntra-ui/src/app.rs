@@ -45,6 +45,8 @@ mod side;
 mod paint;
 mod composer;
 mod navigation;
+mod shared_folder;
+mod palette;
 mod workers;
 mod preferences;
 use preferences::Setting;
@@ -52,6 +54,7 @@ mod menus;
 mod confirmation;
 mod quota;
 mod models;
+mod availability;
 mod tuning;
 mod motion;
 pub(crate) use motion::Tween;
@@ -134,6 +137,7 @@ enum Panel {
     Settings,
     Changes(TargetPath),
     Working,
+    SharedFolder(Arc<shared_folder::Review>),
     Chat(SessionId),
     Project(ProjectId),
     Rename(SessionId),
@@ -146,7 +150,7 @@ enum Panel {
     Workers(SessionId, Option<WorkerKind>),
     Quota,
     Edit(Field),
-    Transcript(SessionId, Scope, Option<BlockId>),
+    Transcript(SessionId, Scope, Option<BlockId>, Option<crate::transcript::Quote>),
     Resend(SessionId, BlockId, bool),
     Confirm(SessionId, ConnectionId, WorkerKind, Vec<WorkerRun>),
     Link(Target, ResolvedLink),
@@ -185,6 +189,9 @@ enum Action {
     OpenBeside(SessionId, Side),
     InspectChange(TargetPath, String),
     FoldWorking,
+    FoldWorkGroup(navigation::WorkGroup),
+    SendShared(Arc<shared_folder::Review>),
+    Filter(palette::Choice),
     ProjectFolder(TargetPath),
     Add(Option<ProjectId>),
     Icon(ProjectId, bool),
@@ -201,6 +208,7 @@ enum Action {
     ConfirmDefaultAccess,
     Connect(Target),
     Check(Target),
+    Diagnose(Arc<availability::Review>, availability::Step),
     RunCodex(SessionId, u64),
     OpenDot(SessionId, TargetPath),
     ConnectDot,
@@ -210,11 +218,14 @@ enum Action {
     CopyCommand(String),
     Refresh(ProviderKind, Target),
     RefreshGroup(Option<ProviderKind>),
+    QuotaReminder(Arc<quota::Reset>, bool),
+    CheckReset(Arc<quota::Reset>),
     Reconnect(SessionId),
     OpenImport(Option<ProjectId>),
     Import(import::Choice),
     Recover(SessionId, bool),
-    Include(SessionId, BlockId),
+    Include(u64, BlockId, u32),
+    AddContext(u64, u64),
     Reload(SessionId),
     Queue(SessionId, NativeId, QueueAction),
     ScrollQueue(SessionId, bool),
@@ -295,6 +306,8 @@ struct Popup {
     kind: Panel,
     anchor: Rect,
     field: u64,
+    context: Option<recovery::Review>,
+    filters: palette::Filters,
     editor: Editor,
     entries: Vec<Item>,
     selected: usize,
@@ -391,6 +404,7 @@ struct Chat {
     revision: u64,
     blocks: u32,
     status: SessionStatus,
+    turn_git: Option<std::sync::Weak<syntra_core::git::GitStats>>,
     notice: attention::Notice,
     command_result: Option<suggestions::CodexResult>,
     remote_command: Option<claude_extra::RemoteResult>,
@@ -474,9 +488,11 @@ pub struct App {
     hosts: HashMap<Target, HostStatus>,
     targets: Vec<Target>,
     setup: HashMap<(ProviderKind, Target), ProviderSetup>,
+    availability: availability::State,
     quota: QuotaCache,
     checks: HashMap<QuotaScope, quota::Check>,
     usage_batch: Option<quota::Progress>,
+    resets: quota::Reminders,
     utc_offset_ms: i64,
     icons: HashMap<ProjectId, u64>,
     layout_budget: doc::LayoutBudget,
@@ -568,9 +584,11 @@ impl App {
             hosts: HashMap::new(),
             targets: vec![Target::Local],
             setup: HashMap::new(),
+            availability: availability::State::default(),
             quota: QuotaCache::default(),
             checks: HashMap::new(),
             usage_batch: None,
+            resets: quota::Reminders::default(),
             utc_offset_ms: 0,
             icons: HashMap::new(),
             layout_budget: doc::LayoutBudget::default(),

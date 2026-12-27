@@ -2,6 +2,8 @@ use super::*;
 use super::super::import::Choice as Pick;
 use syntra_core::history::{Listing, Preview};
 use syntra_core::records::HistorySource;
+use syntra_core::document::BlockMeta;
+use syntra_core::transcript::Block;
 
 #[test]
 fn import_paging_selected_filter_cancel_and_late_results() {
@@ -73,4 +75,116 @@ fn reviewed_context_preserves_draft_and_never_sends_on_double_click() {
     assert_eq!(effects.iter().filter(|e| matches!(e, Effect::Recover { restart: true, .. })).count(), 1);
     assert!(!effects.iter().any(|e| matches!(e, Effect::Submit(_) | Effect::Enqueue { .. })));
     assert_eq!(a.chats[&id].editor.draft.text, "reviewed\n\ndraft");
+}
+
+fn imported() -> (App, SessionId) {
+    let mut a = scene(1);
+    a.settings.sidebar_open = false;
+    let id = a.current().unwrap();
+    let c = a.chats.get_mut(&id).unwrap();
+    c.meta.external_id = None;
+    c.meta.history = Arc::new(SessionHistory { source: Some(HistorySource { session: "old-thread".into(), profile: 77, directory: "private".into(), agent: None }), ..Default::default() });
+    c.status = SessionStatus::default();
+    c.opened = false;
+    c.editor.insert("draft", false);
+    let attachment = Attachment { source: TargetPath { target: Target::Local, path: "D:/private.png".into() }, media_type: "image/png".into(), image: true };
+    let blocks: Vec<_> = [
+        Body::Assistant { key: "missing".into(), text: "unloaded".into(), complete: true },
+        Body::User { key: "first".into(), text: "проверка".into(), attachments: vec![attachment], steering: false, delivery: Delivery::Accepted },
+        Body::Notice { text: "private notice".into(), detail: Some("private detail".into()), severity: Severity::Info },
+        Body::User { key: "failed".into(), text: "rejected".into(), attachments: vec![], steering: false, delivery: Delivery::Rejected },
+        Body::Assistant { key: "partial".into(), text: "unfinished".into(), complete: false },
+        Body::Assistant { key: "last".into(), text: "ответ".into(), complete: true },
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, body)| Arc::new(Block { id: BlockId(i as u32), at_ms: 0, revision: 1, body }))
+    .collect();
+    c.blocks = blocks.len() as u32;
+    let s = c.current_mut().unwrap();
+    s.document = Document::new(blocks.iter().map(|b| BlockMeta::of(b)).collect());
+    s.document.supply(blocks.into_iter().skip(1));
+    s.visible = 1..6;
+    (a, id)
+}
+
+#[test]
+fn import_context_includes_only_reviewed_completed_text_and_saves_locally() {
+    let (mut a, id) = imported();
+    let mut cx = Window::default();
+    a.show(Panel::Context(id), Rect::default());
+    let p = a.popup.as_ref().unwrap();
+    assert!(p.entries.iter().any(|i| i.name.contains("не загружена")));
+    assert!(p.entries.iter().any(|i| i.name.contains("Пропущено блоков 4")));
+    let buttons: Vec<_> = p.entries.iter().filter(|i| matches!(i.action, Action::Include(..))).map(|i| i.action.clone()).collect();
+    assert_eq!(buttons.len(), 2);
+    a.take_effects();
+    for button in buttons {
+        a.run(button, Rect::default(), &mut cx);
+    }
+    a.event(Event::Text("!".into()), &mut cx);
+    a.refresh_choices();
+    let p = a.popup.as_ref().unwrap();
+    let text = "Вы\nпроверка\n\nClaude\nответ!";
+    assert_eq!(p.editor.draft.text, text);
+    let add = p.entries.iter().find(|i| matches!(i.action, Action::AddContext(..))).unwrap();
+    assert_eq!(add.value.as_ref().unwrap(), &format!("{} Б / 64 КиБ", text.len()));
+    let action = add.action.clone();
+    for _ in 0..2 {
+        a.run(action.clone(), Rect::default(), &mut cx)
+    }
+    let expected = format!("{text}\n\ndraft");
+    assert!(matches!(&a.take_effects()[..], [Effect::SaveDraft { session, draft }] if *session == id && draft.text == expected && draft.attachments.is_empty()));
+    assert_eq!(a.field(), Some(Field::Composer(id)));
+    assert!(a.chats[&id].meta.external_id.is_none());
+    key(&mut a, &mut cx, Key::Char('z'), Mods::CTRL);
+    assert_eq!(a.chats[&id].editor.draft.text, "draft");
+    key(&mut a, &mut cx, Key::Char('y'), Mods::CTRL);
+    key(&mut a, &mut cx, Key::Enter, Mods::NONE);
+    let effects = a.take_effects();
+    assert!(effects.iter().any(|e| matches!(e, Effect::OpenSession { open: Open::New { wanted }, .. } if wanted.as_str() != "old-thread")));
+    assert_eq!(effects.iter().filter(|e| matches!(e, Effect::Submit(s) if s.text.as_ref() == expected)).count(), 1);
+    assert!(!effects.iter().any(|e| matches!(e, Effect::Recover { .. } | Effect::OpenSession { open: Open::Resume(_) | Open::Fork { .. }, .. })));
+}
+
+#[test]
+fn import_context_invalidates_review_on_recipient_profile_or_draft_changes() {
+    for case in 0..6 {
+        let (mut a, id) = imported();
+        let mut cx = Window::default();
+        a.show(Panel::Context(id), Rect::default());
+        a.event(Event::Text("reviewed".into()), &mut cx);
+        a.refresh_choices();
+        let confirm = a.popup.as_ref().unwrap().entries.iter().find(|i| matches!(i.action, Action::AddContext(..))).unwrap().action.clone();
+        let chat = a.chats.get_mut(&id).unwrap();
+        match case {
+            0 => chat.editor.insert("new draft", false),
+            1 => chat.meta.external_id = Some("already-bound".into()),
+            2 => chat.meta.root.target = Target::wsl("other", "Other", "user"),
+            3 => chat.meta.provider = ProviderKind::Codex,
+            4 => a.quota = QuotaCache::default(),
+            _ => Arc::make_mut(&mut chat.meta.history).issue = Some(DisconnectReason::AccountMismatch),
+        }
+        let before = chat.editor.draft.clone();
+        a.take_effects();
+        a.run(confirm, Rect::default(), &mut cx);
+        assert!(a.take_effects().is_empty());
+        assert_eq!(a.chats[&id].editor.draft, before);
+        assert_eq!(a.toast.as_ref().unwrap().0, a.lang().t(L::ContextChanged));
+    }
+}
+
+#[test]
+fn import_context_button_fits_narrow_panes_and_disappears_after_binding() {
+    let (mut a, id) = imported();
+    let mut g = Gfx::new(TestText, 1024);
+    for (width, height) in [(380., 320.), (1100., 768.)] {
+        a.frame(&mut g, info(width, height));
+        let button = a.surface.tree.nodes.iter().find(|n| n.name == a.lang().t(L::ImportMessages)).unwrap().bounds;
+        let editor = a.surface.tree.nodes.iter().find(|n| n.role == Role::Edit && n.name == a.lang().t(L::Prompt)).unwrap().bounds;
+        assert!(button.x >= 0. && button.right() <= width && button.h > 0. && button.bottom() <= editor.y);
+    }
+    a.chats.get_mut(&id).unwrap().meta.external_id = Some("new-thread".into());
+    a.frame(&mut g, info(1100., 768.));
+    assert!(!a.surface.tree.nodes.iter().any(|n| n.name == a.lang().t(L::ImportMessages)));
 }

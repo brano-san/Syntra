@@ -119,6 +119,7 @@ impl App {
 
     pub(super) fn toggle_provider(&mut self, provider: ProviderKind) {
         self.settings.toggle_provider(provider);
+        self.prune_reminders();
         self.save_settings();
         self.suggestions = None;
         if self.settings.enabled(provider) {

@@ -164,3 +164,75 @@ fn git_updates_do_not_move_on_hover_and_unsubscribe_with_the_sidebar() {
     assert!(a.take_effects().iter().any(|e| matches!(e,Effect::WatchGit{roots,..} if roots.is_empty())));
     assert!(a.navigation.stats.is_empty());
 }
+
+#[test]
+fn turn_files_are_separate_from_git_and_from_other_chats_in_the_same_folder() {
+    let mut a = scene(3);
+    a.settings.sidebar_open = true;
+    frame(&mut a, 1700.);
+    let id = a.current().unwrap();
+    let root = a.chats[&id].meta.root.clone();
+    let sibling = a.chats.values().find(|c| c.meta.id != id && c.meta.root == root && c.status.turn.is_some()).unwrap().meta.id;
+    let stats = |head: &str| {
+        let files = ["shared.rs", "mine.rs", "sibling.rs", "manual.rs"].map(|path| GitFile { path: path.into(), status: "M".into(), additions: 2, ..Default::default() }).to_vec();
+        Update::Git { root: root.clone(), stats: Some(Arc::new(GitStats { baseline: Some(head.into()), additions: 8, changed: 4, files, ..Default::default() })) }
+    };
+    a.update(stats("before"));
+    let write = |a: &mut App, session, name: &str| {
+        let c = &a.chats[&session];
+        let mut state = SessionState::new(session, Resume { through: c.revision, next_block: c.blocks, ..Default::default() });
+        let connection = ConnectionId::fresh();
+        state.connecting(connection);
+        let changes = ["shared.rs", name, &format!("{}/shared.rs", root.path)].map(|path| FileChange { path: path.into(), moved_to: None, kind: ChangeKind::Modify, added: 1, removed: 0, diff: None }).to_vec();
+        for event in [
+            AgentEvent::TurnStarted { turn: "t".into(), origin: TurnOrigin::Unknown },
+            AgentEvent::OperationStarted { key: "edit".into(), operation: Operation { kind: OperationKind::Edit, title: "edit".into(), input: None, cwd: None, paths: vec![], background: false } },
+            AgentEvent::OperationFinished { key: "edit".into(), result: OperationResult { status: OperationStatus::Succeeded, exit_code: Some(0), duration_ms: None, output: None, changes, error: None } },
+        ] {
+            state.apply(SessionEvent { session, connection, at_ms: 0, scope: Scope::Foreground, event });
+        }
+        a.update(Update::Session(state.take_batch().unwrap()));
+        state
+    };
+    let mut state = write(&mut a, id, "mine.rs");
+    write(&mut a, sibling, "sibling.rs");
+    frame(&mut a, 1700.);
+    for language in [Language::Russian, Language::English] {
+        a.settings.language = language;
+        let rows = a.change_items(&root);
+        let owned = rows.iter().filter(|row| matches!(row.action, Action::Reveal(session, Some(_)) if session == id)).map(|r| r.name.as_str()).collect::<Vec<_>>();
+        assert_eq!(owned, ["mine.rs", "shared.rs"]);
+        assert_eq!(rows.iter().filter(|r| matches!(r.action, Action::InspectChange(..))).count(), 4);
+        assert!(rows[0].name.contains('2'));
+        assert!(rows.iter().any(|r| matches!(r.decor, Decor::Heading) && r.name.contains('4')));
+        assert!(!rows.iter().any(|r| r.name.contains("outdated") || r.name.contains("устаревшими")));
+        let other = TargetPath { target: Target::wsl("other", "Ubuntu", "dev"), path: root.path.clone() };
+        assert!(!a.change_items(&other).iter().any(|r| matches!(r.action, Action::Reveal(..))));
+    }
+    a.take_effects();
+    let connection = state.status().connection.unwrap();
+    for at_ms in (0..60_000).step_by(50) {
+        state.apply(SessionEvent { session: id, connection, at_ms, scope: Scope::Foreground, event: AgentEvent::TextDelta { key: "response".into(), text: "a".into() } });
+        if at_ms % 1000 == 0 {
+            a.update(Update::Session(state.take_batch().unwrap()));
+            frame(&mut a, 1700.);
+        }
+    }
+    assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::WatchGit { .. })));
+    state.apply(SessionEvent { session: id, connection, at_ms: 60_000, scope: Scope::Foreground, event: AgentEvent::TurnEnded { turn: "t".into(), outcome: TurnOutcome::Completed } });
+    a.update(Update::Session(state.take_batch().unwrap()));
+    a.update(stats("after"));
+    frame(&mut a, 1700.);
+    let rows = a.change_items(&root);
+    assert!(rows[0].name.starts_with("Last turn"));
+    assert!(rows.iter().any(|r| r.name.contains("outdated")));
+    a.update(Update::Git { root: root.clone(), stats: None });
+    frame(&mut a, 1700.);
+    let rows = a.change_items(&root);
+    assert_eq!(rows.iter().filter(|r| matches!(r.action, Action::Reveal(..))).count(), 2);
+    assert!(!rows.iter().any(|r| matches!(r.action, Action::InspectChange(..))));
+    let action = rows.iter().find(|r| r.name == "mine.rs").unwrap().action.clone();
+    a.run(action, Rect::default(), &mut Window::default());
+    assert_eq!(a.current(), Some(id));
+    assert!(matches!(a.chats[&id].current().unwrap().view.state().scroll, Scroll::Reading { .. }));
+}

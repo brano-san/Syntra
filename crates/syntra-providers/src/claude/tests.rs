@@ -1245,3 +1245,70 @@ fn effort_rejection_reports_last_accepted_and_does_not_send_text() {
     assert!(out.lines.is_empty());
     assert!(out.events.iter().any(|r| matches!(&r.event,AgentEvent::TuningRejected{requested,accepted} if requested.effort.as_deref()==Some("high") && accepted.effort.is_none())));
 }
+
+#[test]
+fn context_uses_the_last_message_and_only_an_unambiguous_model_window() {
+    let mut a = initialized();
+    let models = json!({"a":{"contextWindow":100}, "b":{"contextWindow":200,"canonicalModel":"current"}});
+    let result = json!({"type":"result","subtype":"success","usage":{"input_tokens":800,"iterations":[{"input_tokens":5},{"input_tokens":40,"output_tokens":2,"cache_read_input_tokens":7,"cache_creation_input_tokens":1}]},"modelUsage":models});
+    let context = |out: Outbox| {
+        assert!(out.lines.is_empty());
+        out.events.into_iter().find_map(|r| match r.event {
+            AgentEvent::Context(usage) => Some(usage),
+            _ => None,
+        })
+    };
+    assert_eq!(context(input(&mut a, result.clone())), Some(ContextUsage { used_tokens: 50, window_tokens: None }));
+    for (model, expected) in [("current", Some(200)), ("b", Some(200)), ("a", Some(100)), ("else", None)] {
+        input(&mut a, json!({"type":"assistant","message":{"id":"m","model":model,"usage":{"input_tokens":10}}}));
+        assert_eq!(context(input(&mut a, result.clone())), Some(ContextUsage { used_tokens: 50, window_tokens: expected }));
+    }
+    input(&mut a, json!({"type":"assistant","message":{"id":"m","model":"a","usage":{"input_tokens":32,"output_tokens":4}}}));
+    let aggregate = json!({"type":"result","subtype":"success","usage":{"input_tokens":800},"modelUsage":{"a":{"contextWindow":0}}});
+    assert_eq!(context(input(&mut a, aggregate.clone())), Some(ContextUsage { used_tokens: 36, window_tokens: None }));
+    input(&mut a, json!({"type":"assistant","message":{"id":"m","model":"a","usage":{"input_tokens":40}}}));
+    input(&mut a, json!({"type":"system","subtype":"compact_boundary"}));
+    assert!(input(&mut a, aggregate).events.iter().any(|r| matches!(r.event, AgentEvent::ContextUnavailable)));
+}
+
+#[test]
+fn compacted_turn_only_uses_usage_from_an_assistant_after_the_boundary() {
+    let mut a = initialized();
+    let result = json!({"type":"result","subtype":"success","usage":{"iterations":[{"input_tokens":40}]},"modelUsage":{"a":{"contextWindow":100}}});
+    for fresh in [false, true] {
+        input(&mut a, json!({"type":"assistant","message":{"id":"before","model":"a","usage":{"input_tokens":40}}}));
+        input(&mut a, json!({"type":"system","subtype":"compact_boundary"}));
+        if fresh {
+            input(&mut a, json!({"type":"assistant","message":{"id":"after","model":"a","usage":{"input_tokens":8}}}));
+        }
+        let out = input(&mut a, result.clone());
+        let usage = out.events.iter().find_map(|e| match &e.event {
+            AgentEvent::Context(usage) => Some(*usage),
+            _ => None,
+        });
+        assert_eq!(usage, fresh.then_some(ContextUsage { used_tokens: 8, window_tokens: Some(100) }));
+        assert_eq!(out.events.iter().any(|e| matches!(e.event, AgentEvent::ContextUnavailable)), !fresh);
+    }
+    let out = input(&mut a, result);
+    assert!(out.events.iter().any(|e| matches!(e.event, AgentEvent::Context(ContextUsage { used_tokens: 40, window_tokens: Some(100) }))));
+}
+
+#[test]
+fn turn_files_use_successful_structured_edits_not_claude_input_paths() {
+    let mut a = initialized();
+    let mut state = SessionState::new(SESSION, Default::default());
+    state.connecting(CONNECTION);
+    for (id, failed, path) in [("a", false, "confirmed"), ("b", true, "failed")] {
+        for v in [
+            json!({"type":"assistant","message":{"id":id,"content":[{"type":"tool_use","id":id,"name":"Edit","input":{"file_path":"requested"}}]}}),
+            json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":id,"is_error":failed}]},"tool_use_result":{"filePath":path,"structuredPatch":[{"oldStart":1,"oldLines":1,"newStart":1,"newLines":1,"lines":["-a","+b"]}]}}),
+        ] {
+            for event in input(&mut a, v).events {
+                state.apply(SessionEvent { session: event.session, connection: CONNECTION, at_ms: 1, scope: event.scope, event: event.event });
+            }
+        }
+    }
+    let files = &state.status().turn_files.as_ref().unwrap().files;
+    assert_eq!(files.len(), 1);
+    assert!(files.contains_key("confirmed"));
+}

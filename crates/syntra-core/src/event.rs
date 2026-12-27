@@ -158,6 +158,7 @@ pub enum AgentEvent {
         alt: String,
         operation: Option<NativeId>,
     },
+    ContextUnavailable,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -425,6 +426,14 @@ pub enum WorkerStatus {
 pub struct ContextUsage {
     pub used_tokens: u64,
     pub window_tokens: Option<u64>,
+}
+
+impl ContextUsage {
+    pub fn remaining(self) -> Option<(u64, f64)> {
+        let window = self.window_tokens.filter(|n| *n > 0)?;
+        let left = window.saturating_sub(self.used_tokens);
+        Some((left, left as f64 * 100. / window as f64))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

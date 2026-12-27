@@ -6,6 +6,7 @@ use crate::transcript::{BlockId, Delivery, Patch, Transcript};
 use crate::workers::Workers;
 use hashbrown::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -20,8 +21,41 @@ pub struct SessionStatus {
     pub last_finished_turn: Option<NativeId>,
     pub approvals: Vec<PendingApproval>,
     pub context: Option<ContextUsage>,
+    pub turn_files: Option<Arc<TurnFiles>>,
     pub finished_turns: u32,
     pub worker_history: HashMap<NativeId, (u32, WorkerHistory)>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TurnFiles {
+    pub files: BTreeMap<Arc<str>, BlockId>,
+    pub partial: bool,
+    bytes: usize,
+}
+
+impl TurnFiles {
+    fn record(&mut self, changes: &[FileChange], block: BlockId) {
+        const LIMIT: usize = 128;
+        self.partial |= changes.is_empty() || changes.len() > LIMIT;
+        for change in changes.iter().take(LIMIT) {
+            let path = change.moved_to.as_deref().unwrap_or(&change.path);
+            if path.len() > 4096 || path.trim().is_empty() || path.contains(char::is_control) || change.path.trim().is_empty() {
+                self.partial = true;
+                continue;
+            }
+            if change.moved_to.is_some() && self.files.remove(change.path.as_str()).is_some() {
+                self.bytes -= change.path.len();
+            }
+            if let Some(previous) = self.files.get_mut(path) {
+                *previous = block;
+            } else if self.files.len() < LIMIT && self.bytes + path.len() <= 32 << 10 {
+                self.bytes += path.len();
+                self.files.insert(Arc::from(path), block);
+            } else {
+                self.partial = true;
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -62,6 +96,10 @@ pub enum Activity {
 }
 
 impl SessionStatus {
+    pub fn turn_id(&self) -> Option<&NativeId> {
+        self.turn.as_ref().map(|t| &t.id).or(self.last_finished_turn.as_ref())
+    }
+
     pub fn activity(&self) -> Activity {
         if self.approvals.iter().any(|pending| !pending.answered) {
             Activity::NeedsAnswer
@@ -90,7 +128,14 @@ pub struct Batch {
 
 impl Batch {
     pub fn weight(&self) -> usize {
-        self.changes.iter().map(|change| if let Change::Block { patch, .. } = change { patch.weight() } else { size_of::<Change>() }).sum()
+        self.changes
+            .iter()
+            .map(|change| match change {
+                Change::Block { patch, .. } => patch.weight(),
+                Change::Status(s) => size_of::<SessionStatus>() + s.turn_files.as_ref().map_or(0, |files| files.bytes + files.files.len() * 64),
+                Change::Workers(_) => size_of::<Change>(),
+            })
+            .sum()
     }
 }
 
@@ -126,7 +171,9 @@ pub struct SessionState {
     streams: HashMap<NativeId, Stream>,
     workers: Workers,
     status: SessionStatus,
+    first_turn_block: usize,
     closed_approvals: HashSet<ApprovalId>,
+    unwritten_replies: HashSet<ApprovalId>,
     flushed: u64,
     revision: u64,
     workers_dirty: bool,
@@ -149,7 +196,9 @@ impl SessionState {
             streams: resume.streams.into_iter().map(|(worker, next)| (worker, Stream::at(next))).collect(),
             workers: resume.workers,
             status: SessionStatus::default(),
+            first_turn_block: 0,
             closed_approvals: HashSet::new(),
+            unwritten_replies: HashSet::new(),
             flushed: resume.through,
             revision: resume.through,
             workers_dirty: false,
@@ -203,9 +252,12 @@ impl SessionState {
         self.status.worker_history.clear();
         self.status.connection = Some(connection);
         self.status.last_finished_turn = None;
+        self.status.turn_files = None;
         self.status.applied = None;
         self.status.effective_model = None;
+        self.status.context = None;
         self.closed_approvals.clear();
+        self.unwritten_replies.clear();
         self.changed_status();
     }
 
@@ -243,6 +295,7 @@ impl SessionState {
         match event {
             AgentEvent::Ready(ready) if foreground => {
                 self.status.effective_model = None;
+                self.status.context = None;
                 self.status.link = Link::Ready;
                 self.status.applied = Some(ready.settings.clone());
                 self.status.ready = Some(ready);
@@ -250,13 +303,23 @@ impl SessionState {
             }
             AgentEvent::EffectiveModel(id) => {
                 if foreground && self.status.effective_model.as_ref() != Some(&id) {
+                    self.status.context = None;
                     self.status.effective_model = Some(id);
                     self.status_dirty = true;
                 }
             }
             AgentEvent::SettingsApplied(settings) if foreground => {
+                if self.status.applied.as_ref().is_none_or(|current| current.model != settings.model) {
+                    self.status.effective_model = None;
+                    self.status.context = None;
+                }
                 self.status_dirty |= self.status.applied.as_ref() != Some(&settings);
                 self.status.applied = Some(settings);
+            }
+            AgentEvent::ContextUnavailable => {
+                if foreground {
+                    self.status_dirty |= self.status.context.take().is_some();
+                }
             }
             AgentEvent::Context(context) if foreground => {
                 self.status_dirty |= self.status.context != Some(context);
@@ -264,6 +327,14 @@ impl SessionState {
             }
             AgentEvent::Disconnected { reason, detail, resumable } if foreground => self.disconnected(at_ms, reason, detail, resumable),
             AgentEvent::Ready(_) | AgentEvent::SettingsApplied(_) | AgentEvent::Context(_) | AgentEvent::Disconnected { .. } | AgentEvent::ModelsListed { .. } | AgentEvent::CommandResult { .. } | AgentEvent::CommandsListed { .. } | AgentEvent::Quota(_) => {}
+            AgentEvent::OperationFinished { key, result } if foreground && self.main.turn.is_some() && result.status == OperationStatus::Succeeded && !key.as_str().is_empty() => {
+                if let Some(block) = self.main.transcript.active_edit(&key).filter(|id| id.0 as usize >= self.first_turn_block) {
+                    let files = self.status.turn_files.get_or_insert_with(Arc::default);
+                    Arc::make_mut(files).record(&result.changes, block);
+                    self.status_dirty = true;
+                }
+                self.main.transcript.operation_finished(at_ms, &key, result);
+            }
             AgentEvent::TurnStarted { turn, origin } => self.turn_started(at_ms, scope, turn, origin),
             AgentEvent::TurnEnded { turn, outcome } => self.turn_ended(at_ms, scope, &turn, outcome),
             AgentEvent::ApprovalRequested(request) => self.approval_requested(at_ms, scope, request),
@@ -314,7 +385,12 @@ impl SessionState {
                     self.main.transcript.notice(at_ms, Severity::Warning, detail, None);
                 }
             }
-            event => transcribe(&mut self.stream_mut(scope).transcript, at_ms, event),
+            event => {
+                if foreground && matches!(event, AgentEvent::HistoryBoundary { compacted: true, .. }) {
+                    self.status_dirty |= self.status.context.take().is_some();
+                }
+                transcribe(&mut self.stream_mut(scope).transcript, at_ms, event);
+            }
         }
         true
     }
@@ -357,6 +433,8 @@ impl SessionState {
             if let TurnOrigin::User { message } = &origin {
                 self.main.transcript.delivered(message, Delivery::Accepted);
             }
+            self.first_turn_block = self.main.transcript.len();
+            self.status.turn_files = None;
             self.status.turn = Some(Turn { id, origin, started_ms: at_ms, interrupting: false });
             self.status.last_finished_turn = None;
             self.status_dirty = true;
@@ -411,10 +489,32 @@ impl SessionState {
     }
 
     fn close_approval(&mut self, id: ApprovalId, resolution: ApprovalResolution) {
+        if self.closed_approvals.contains(&id) {
+            return;
+        }
+        if resolution != ApprovalResolution::Withdrawn && self.status.approvals.iter().any(|p| p.request.id == id && p.answered) {
+            self.unwritten_replies.insert(id);
+        }
         self.main.transcript.approval_resolved(id, resolution);
         self.status.approvals.retain(|pending| pending.request.id != id);
         self.closed_approvals.insert(id);
         self.status_dirty = true;
+    }
+
+    pub fn approval_written(&mut self, id: ApprovalId) {
+        self.unwritten_replies.remove(&id);
+    }
+
+    pub fn approval_withdrawn(&mut self, id: ApprovalId) {
+        if self.unwritten_replies.remove(&id) {
+            self.revision += 1;
+            self.main.transcript.approval_resolved(id, ApprovalResolution::Withdrawn);
+        }
+    }
+
+    fn unconfirmed_reply(&mut self, at_ms: i64) {
+        self.revision += 1;
+        self.main.transcript.notice(at_ms, Severity::Warning, phrase!("Reply accepted on this PC. Execution was not confirmed.", "Ответ принят на ПК. Исполнение не подтверждено.").into(), None);
     }
 
     pub fn import_record(&mut self, at_ms: i64, record: crate::history::Record) {
@@ -450,11 +550,16 @@ impl SessionState {
         if self.status.turn.is_some() {
             self.note(at_ms, phrase!("Interrupted: the connection was lost", "Прервано: связь потеряна"));
         }
+        if !self.unwritten_replies.is_empty() {
+            self.unwritten_replies.clear();
+            self.unconfirmed_reply(at_ms);
+        }
         self.reconcile_workers(at_ms, |current| current.lose(at_ms, |_| true));
         let quiet = reason == DisconnectReason::Requested;
         self.status.link = if quiet { Link::Idle } else { Link::Lost { reason, detail, resumable } };
         self.status.connection = None;
         self.status.last_finished_turn = None;
+        self.status.turn_files = None;
         if self.status.turn.take().is_some() {
             self.status.last_outcome = Some(TurnOutcome::Unknown);
         }

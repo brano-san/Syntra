@@ -413,3 +413,102 @@ fn activity_replay_deduplicates_snapshots_and_commands_across_connections() {
     assert_eq!(group.agents.iter().map(|a| a.status).collect::<Vec<_>>(), [WorkerStatus::Running, WorkerStatus::Completed]);
     assert!(group.agents.iter().all(|a| a.id.as_str() == "worker" && a.at_ms == 5 && a.name == "Reviewer"));
 }
+
+#[test]
+fn context_is_invalidated_by_foreground_model_changes_compaction_and_reconnection() {
+    let mut state = state();
+    let settings = |model: &str| ProviderSettings { model: Some(model.into()), ..Default::default() };
+    let usage = ContextUsage { used_tokens: 82, window_tokens: Some(100) };
+    feed(&mut state, AgentEvent::SettingsApplied(settings("a")));
+    feed(&mut state, AgentEvent::EffectiveModel("a".into()));
+    feed(&mut state, AgentEvent::Context(usage));
+    feed(&mut state, AgentEvent::SettingsApplied(ProviderSettings { effort: Some("high".into()), ..settings("a") }));
+    feed(&mut state, AgentEvent::EffectiveModel("a".into()));
+    let compact = AgentEvent::HistoryBoundary { compacted: true, automatic: true };
+    for event in [compact.clone(), AgentEvent::EffectiveModel("b".into()), AgentEvent::Context(ContextUsage { used_tokens: 1, window_tokens: None })] {
+        assert!(state.apply(event_on(LINK, Scope::Worker("child".into()), event)));
+    }
+    assert_eq!(state.status().context, Some(usage));
+    state.take_batch();
+    feed(&mut state, compact);
+    assert!(state.status().context.is_none());
+    assert!(state.take_batch().unwrap().changes.iter().any(|change| matches!(change, Change::Status(s) if s.context.is_none())));
+    feed(&mut state, AgentEvent::Context(usage));
+    feed(&mut state, AgentEvent::SettingsApplied(settings("b")));
+    assert!(state.status().context.is_none() && state.status().effective_model.is_none());
+    feed(&mut state, AgentEvent::Context(usage));
+    feed(&mut state, AgentEvent::EffectiveModel("c".into()));
+    assert!(state.status().context.is_none());
+    feed(&mut state, AgentEvent::Context(usage));
+    state.connecting(ConnectionId(9));
+    assert!(state.status().context.is_none());
+}
+
+fn edit_start(id: &str, kind: OperationKind, background: bool) -> AgentEvent {
+    AgentEvent::OperationStarted { key: id.into(), operation: Operation { kind, paths: vec!["requested".into()], ..command(background) } }
+}
+
+fn edit_end(id: &str, status: OperationStatus, paths: &[&str]) -> AgentEvent {
+    let changes = paths.iter().map(|path| FileChange { path: (*path).into(), moved_to: None, kind: ChangeKind::Modify, added: 0, removed: 0, diff: None }).collect();
+    AgentEvent::OperationFinished { key: id.into(), result: OperationResult { status, changes, ..OperationResult::running() } }
+}
+
+#[test]
+fn turn_files_require_matching_successful_writes_and_ignore_background_operations() {
+    let mut s = state();
+    turn(&mut s, "first");
+    feed(&mut s, edit_start("late", OperationKind::Edit, false));
+    feed(&mut s, AgentEvent::TurnEnded { turn: "first".into(), outcome: TurnOutcome::Completed });
+    turn(&mut s, "second");
+    for id in ["late", "missing"] {
+        feed(&mut s, edit_end(id, OperationStatus::Succeeded, &["wrong"]));
+    }
+    for (id, kind, status, background) in [
+        ("read", OperationKind::Read, OperationStatus::Succeeded, false),
+        ("shell", OperationKind::Command, OperationStatus::Succeeded, false),
+        ("bg", OperationKind::Edit, OperationStatus::Succeeded, true),
+        ("failed", OperationKind::Edit, OperationStatus::Failed, false),
+        ("rejected", OperationKind::Delete, OperationStatus::Denied, false),
+        ("unknown", OperationKind::Create, OperationStatus::Unknown, false),
+    ] {
+        feed(&mut s, edit_start(id, kind, background));
+        feed(&mut s, edit_end(id, status, &["wrong"]));
+    }
+    for event in [AgentEvent::TurnStarted { turn: "second".into(), origin: TurnOrigin::Unknown }, edit_start("edit", OperationKind::Edit, false), edit_end("edit", OperationStatus::Succeeded, &["child"])] {
+        assert!(s.apply(event_on(LINK, Scope::Worker("child".into()), event)));
+    }
+    feed(&mut s, edit_start("edit", OperationKind::Edit, false));
+    assert!(s.status().turn_files.is_none());
+    feed(&mut s, edit_end("edit", OperationStatus::Succeeded, &["shared", "shared", "one"]));
+    feed(&mut s, edit_end("edit", OperationStatus::Succeeded, &["duplicate"]));
+    let before = s.status().turn_files.clone().unwrap();
+    assert_eq!(before.files.len(), 2);
+    let first = before.files["shared"];
+    feed(&mut s, AgentEvent::TextFinished { key: "message".into(), text: "summary".into() });
+    feed(&mut s, edit_start("again", OperationKind::Create, false));
+    feed(&mut s, edit_end("again", OperationStatus::Succeeded, &["shared", "two"]));
+    feed(&mut s, AgentEvent::TurnEnded { turn: "second".into(), outcome: TurnOutcome::Completed });
+    let files = s.status().turn_files.as_ref().unwrap();
+    assert_eq!(files.files.keys().map(AsRef::as_ref).collect::<Vec<&str>>(), ["one", "shared", "two"]);
+    assert!(!files.partial && files.files["shared"] > first);
+    assert_eq!(before.files["shared"], first);
+    assert!(matches!(s.transcript().block(files.files["two"]).unwrap().body, Body::Work(_)));
+    turn(&mut s, "third");
+    assert!(s.status().turn_files.is_none());
+}
+
+#[test]
+fn turn_files_are_bounded_and_do_not_hold_diffs_or_accept_empty_paths() {
+    let mut s = state();
+    turn(&mut s, "turn");
+    feed(&mut s, edit_start("bad", OperationKind::Edit, false));
+    feed(&mut s, edit_end("bad", OperationStatus::Succeeded, &["", " ", "a\nb", &"x".repeat(4097)]));
+    assert!(s.status().turn_files.as_ref().unwrap().files.is_empty());
+    let paths = (0..256).map(|id| format!("file-{id}")).collect::<Vec<_>>();
+    feed(&mut s, edit_start("add", OperationKind::Create, false));
+    feed(&mut s, edit_end("add", OperationStatus::Succeeded, &paths.iter().map(String::as_str).collect::<Vec<_>>()));
+    let files = s.status().turn_files.as_ref().unwrap();
+    assert!(files.partial && files.files.len() == 128);
+    s.connecting(ConnectionId(9));
+    assert!(s.status().turn_files.is_none());
+}

@@ -91,7 +91,7 @@ impl App {
             Page::Workspace => vec![
                 switch(say("Project icons", "Значки проектов"), say("Use custom icons in the sidebar and tabs", "Значки проектов на панели и вкладках"), v.project_icons, Setting::Icons),
                 switch(say("Keep close buttons visible", "Всегда показывать кнопку закрытия"), say("Show a close button on every tab", "Кнопка закрытия на каждой вкладке"), v.always_close, Setting::AlwaysClose),
-                switch(say("Working chats", "Активные чаты"), say("Show running chats below projects", "Показывать активные чаты под списком проектов"), v.working, Setting::Working),
+                switch(say("Working chats", "В работе"), say("Show active chats and unread results below projects", "Показывать активные чаты и непросмотренные результаты под списком проектов"), v.working, Setting::Working),
             ],
             Page::Providers => self.provider_rows(),
             Page::Permissions => vec![self.access_item()],

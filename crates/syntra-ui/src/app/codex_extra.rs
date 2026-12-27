@@ -70,14 +70,6 @@ impl App {
             let (model, effort) = models::names(l, models::catalogue(&self.setup, &c.meta), c.applied());
             parts.push(format!("{model} · {effort}"));
         }
-        if matches!(ui.statusline.as_str(), "context" | "all") {
-            let usage = match c.status.context {
-                Some(ContextUsage { used_tokens, window_tokens: Some(total) }) => format!("{used_tokens}/{total}"),
-                Some(usage) => usage.used_tokens.to_string(),
-                None => "—".to_owned(),
-            };
-            parts.push(format!("{} {usage}", l.t(L::SlashTokens)));
-        }
         if ui.statusline == "all" {
             parts.push(l.permission(c.applied().permissions).to_owned());
         }
@@ -180,6 +172,7 @@ impl App {
                 choice("title", "all", all, ui.title == "all"),
             ],
             L::CodexStatusline => vec![
+                choice("statusline", "auto", say("Show context when available", "Показывать контекст при наличии данных"), ui.statusline == "auto"),
                 choice("statusline", "off", off, ui.statusline.is_empty()),
                 choice("statusline", "model", l.t(L::Model), ui.statusline == "model"),
                 choice("statusline", "context", l.t(L::SlashTokens), ui.statusline == "context"),
@@ -368,7 +361,7 @@ impl App {
         match label(name) {
             L::CodexPet if matches!(args, "cat" | "dog" | "owl" | "off" | "none" | "hide") => ui.pet = if matches!(args, "none" | "hide") { String::new() } else { value.into() },
             L::CodexTitle if matches!(args, "off" | "model" | "target" | "all") => ui.title = value.into(),
-            L::CodexStatusline if matches!(args, "off" | "model" | "context" | "all") => ui.statusline = value.into(),
+            L::CodexStatusline if matches!(args, "auto" | "off" | "model" | "context" | "all") => ui.statusline = value.into(),
             L::CodexTui if matches!(args, "compact" | "normal") => {
                 if self.settings.appearance.compact != (args == "compact") {
                     self.setting(Setting::Compact);

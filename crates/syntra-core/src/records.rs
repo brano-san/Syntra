@@ -178,7 +178,7 @@ pub struct Settings {
     pub shortcuts: std::collections::BTreeMap<String, String>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CodexUi {
     pub pet: String,
@@ -186,6 +186,12 @@ pub struct CodexUi {
     pub title: String,
     pub vim: bool,
     pub presets: std::collections::BTreeMap<String, String>,
+}
+
+impl Default for CodexUi {
+    fn default() -> Self {
+        Self { pet: String::new(), statusline: "auto".into(), title: String::new(), vim: false, presets: Default::default() }
+    }
 }
 
 impl Default for Settings {

@@ -25,7 +25,7 @@ impl Report {
         }
     }
 
-    fn open(self, id: SessionId) -> Action {
+    pub(in crate::app) fn open(self, id: SessionId) -> Action {
         Action::Open(Panel::Commands(id, Listing::Native(self)))
     }
 }
@@ -51,6 +51,7 @@ pub(super) fn extend(chat: &Chat, _pane: PaneId, l: Lang, query: &str, list: &mu
             add("project", L::Project, Action::Open(Panel::Select(id, Selector::Project)));
         }
     }
+    add("context", L::SlashContext, Report::Context.open(id));
     add("recap", L::SlashRecap, Report::Recap.open(id));
     add("debug-config", L::SlashConfiguration, Report::Configuration.open(id));
     if chat.persisted {
@@ -72,7 +73,6 @@ pub(super) fn extend(chat: &Chat, _pane: PaneId, l: Lang, query: &str, list: &mu
             }
         }
     } else {
-        add("context", L::SlashContext, Report::Context.open(id));
         add("login", L::SlashLogin, Action::Open(Panel::Setup(id)));
     }
 }
@@ -205,10 +205,10 @@ pub(super) fn entries(app: &App, c: &Chat, l: Lang, report: Report) -> Vec<Item>
             }
         }
         Report::Context => {
-            rows.push(context_row(c, l));
-            if let Some(ContextUsage { used_tokens, window_tokens: Some(window) }) = c.status.context.filter(|u| u.window_tokens.is_some_and(|n| n > 0)) {
-                let left = window.saturating_sub(used_tokens);
-                rows.push(Item::new(t(L::Left), Action::Disabled).value(&format!("{left} · {:.1}%", left as f64 * 100. / window as f64)));
+            let usage = c.context_usage(models::catalogue(&app.setup, &c.meta));
+            rows.push(context_row(usage, l));
+            if let Some((left, percent)) = usage.and_then(ContextUsage::remaining) {
+                rows.push(Item::new(t(L::Left), Action::Disabled).value(&format!("{left} · {percent:.1}%")));
             }
             rows.push(Item::new(t(L::SessionInfo), Action::Open(Panel::Commands(id, Listing::Status))));
         }
@@ -297,9 +297,9 @@ pub(super) fn entries(app: &App, c: &Chat, l: Lang, report: Report) -> Vec<Item>
     rows
 }
 
-pub(super) fn context_row(c: &Chat, l: Lang) -> Item {
+pub(super) fn context_row(usage: Option<ContextUsage>, l: Lang) -> Item {
     let item = Item::new(l.t(L::SlashTokens), Action::Disabled);
-    match c.status.context {
+    match usage {
         Some(ContextUsage { used_tokens, window_tokens: Some(window) }) if window > 0 => item.value(&format!("{used_tokens} / {window}")),
         Some(usage) => item.value(&usage.used_tokens.to_string()),
         None => item.value(l.t(L::NoData)),

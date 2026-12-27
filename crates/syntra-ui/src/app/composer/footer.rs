@@ -6,6 +6,7 @@ enum Icon {
     Desktop,
     Terminal,
     Model(ProviderKind),
+    Context(Option<f32>),
     Work(bool),
     Shield(bool),
 }
@@ -45,6 +46,20 @@ fn draw_icon<B: TextBackend>(ui: &mut Ui<'_, B>, icon: Icon, x: f32, y: f32, col
                 dl.polyline(&[(-6.5 * c, -6.5 * s), (6.5 * c, 6.5 * s)].map(pt), 1.75 * k, color)
             }
         }
+        Icon::Context(fraction) => {
+            dl.ring(rect(-6.5, -6.5, 13., 13.), ui.palette.decoration, stroke);
+            if let Some(fraction) = fraction {
+                if fraction > 0. {
+                    let arc: [_; 25] = std::array::from_fn(|i| {
+                        let (s, c) = (std::f32::consts::TAU * fraction * i as f32 / 24.).sin_cos();
+                        pt((5.85 * s, -5.85 * c))
+                    });
+                    dl.polyline(&arc, 2. * k, color);
+                }
+            } else {
+                dl.round_rect(rect(-3., -0.75, 6., 1.5), color, k * 0.6);
+            }
+        }
         Icon::Work(active) => {
             let dot = rect(-4., -4., 8., 8.);
             if active {
@@ -75,6 +90,32 @@ struct Control {
 }
 
 impl Control {
+    fn context(id: SessionId, l: Lang, usage: Option<ContextUsage>) -> Self {
+        let remaining = usage.and_then(ContextUsage::remaining);
+        let label = match (remaining, usage) {
+            (Some((_, percent)), _) => {
+                let percent = format!("{percent:.1}");
+                let percent = percent.trim_end_matches(".0");
+                if l.0 {
+                    format!("Свободно {percent}%")
+                } else {
+                    format!("{percent}% free")
+                }
+            }
+            (_, Some(usage)) => {
+                if l.0 {
+                    format!("Контекст · {}", usage.used_tokens)
+                } else {
+                    format!("Context · {}", usage.used_tokens)
+                }
+            }
+            _ => l.t(L::NoData).into(),
+        };
+        let name = format!("{} · {label}", l.t(L::SlashTokens));
+        let icon = Some(Icon::Context(remaining.map(|(_, percent)| (percent / 100.) as f32)));
+        Self { icon, label, name: name.clone(), action: suggestions::Report::Context.open(id), help: Some(name), width: 0. }
+    }
+
     fn measure<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, limit: f32) {
         let pad = 12. + if self.icon.is_some() { 20. } else { 0. } + if matches!(self.action, Action::Open(Panel::Select(..) | Panel::Workers(..))) { 13. } else { 0. };
         self.width = (ui.measure(&self.label, Style::Control).ceil() + pad * ui.scale).min(limit)
@@ -188,6 +229,17 @@ impl Footer {
             select(Selector::Effort, Icon::Model(c.meta.provider), L::Model, value.clone(), &value, pending.as_deref()),
             select(Selector::Permission, Icon::Shield(next.permissions == PermissionMode::Full), L::Permissions, permission.into(), permission, (applied.permissions != next.permissions).then_some(l.permission(applied.permissions))),
         ];
+        if c.scope == Scope::Foreground && app.settings.enabled(c.meta.provider) {
+            let usage = c.context_usage(models);
+            let visible = match (c.meta.provider, app.settings.codex_ui.statusline.as_str()) {
+                (ProviderKind::Codex, "context" | "all") => true,
+                (ProviderKind::Codex, "auto") | (ProviderKind::Claude, _) => usage.is_some(),
+                _ => false,
+            };
+            if visible {
+                right.insert(1, Control::context(id, l, usage));
+            }
+        }
         if !app.settings.enabled(c.meta.provider) {
             let enable = ui.say("Enable a provider", "Включить провайдера");
             let name = if c.started { format!("{} · {enable}", c.meta.provider.label()) } else { enable.to_owned() };
@@ -201,10 +253,11 @@ impl Footer {
             item.width = 30. * k;
             item.label.clear();
         };
-        if width(&left) + width(&right) + gap > r.w && right.len() == 2 {
+        let permission = right.len() - 1;
+        if width(&left) + width(&right) + gap > r.w && permission > 0 {
             if next.permissions == PermissionMode::Ask {
-                right[1].label = l.t(L::ShortAsk).into();
-                right[1].measure(ui, 148. * k);
+                right[permission].label = l.t(L::ShortAsk).into();
+                right[permission].measure(ui, 148. * k);
             }
             if effort == l.t(L::ExtraHigh) {
                 right[0].label = combined(&model, l.t(L::ExtraHighShort));
@@ -213,14 +266,17 @@ impl Footer {
         }
         let split = width(&left) + width(&right) + gap > r.w && r.w < 430. * k && r.h > 210. * k;
         let excess = |left: &[Control], right: &[Control]| if split { width(left).max(width(right)) > r.w } else { width(left) + width(right) + gap > r.w };
+        if excess(&left, &right) && (!split || width(&right) > r.w) && right.len() == 3 {
+            compact(&mut right[1]);
+        }
         if excess(&left, &right) && !split {
             compact(&mut left[1]);
         }
         if excess(&left, &right) && (!split || width(&left) > r.w) {
             compact(&mut left[0]);
         }
-        if excess(&left, &right) && (!split || width(&right) > r.w) && right.len() == 2 {
-            compact(&mut right[1]);
+        if excess(&left, &right) && (!split || width(&right) > r.w) && permission > 0 {
+            compact(&mut right[permission]);
         }
         if excess(&left, &right) && (!split || width(&left) > r.w) {
             compact(&mut left[1]);

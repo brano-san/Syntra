@@ -357,6 +357,19 @@ impl Engine {
                 p.normal.push_back(line);
             }
         }
+        if !out.withdrawn.is_empty() {
+            p.urgent.retain(|line| {
+                let Some((id, key)) = &line.approval else { return true };
+                if !out.withdrawn.contains(key) {
+                    return true;
+                }
+                p.bytes -= line.bytes.len();
+                if let Some(session) = line.session.and_then(|id| self.sessions.get_mut(&id)).filter(|s| s.connection() == Some(conn)) {
+                    session.state.approval_withdrawn(*id);
+                }
+                false
+            });
+        }
         self.pump(conn);
         for id in attached {
             self.dispatch(id);
@@ -459,12 +472,19 @@ impl Engine {
                 let Some(id) = line.session else { continue };
                 if !self.sessions.get(&id).is_some_and(|s| s.connection() == Some(conn) && s.state.during(&line.scope, turn)) {
                     p.adapter.discard(&line);
+                    if let Some((approval, _)) = line.approval {
+                        if let Some(session) = self.sessions.get_mut(&id) {
+                            session.state.approval_withdrawn(approval);
+                        }
+                    }
                     self.reject(id, line.message, RejectReason::StaleTurn);
                     continue;
                 }
             }
-            p.writing = Some((line.session, line.message.clone()));
-            if let Err(e) = self.ports.host.send(HostCommand::Write { connection: conn, bytes: line.bytes, urgent: line.urgent, tag: line.message }) {
+            let approval = line.approval.map(|(id, _)| id);
+            let tag = line.message.or_else(|| approval.map(|_| NativeId::unique()));
+            p.writing = Some((line.session, tag.clone(), approval));
+            if let Err(e) = self.ports.host.send(HostCommand::Write { connection: conn, bytes: line.bytes, urgent: line.urgent, tag }) {
                 self.stop(conn, DisconnectReason::ProcessExited, e.to_string());
             }
             return;
@@ -473,12 +493,16 @@ impl Engine {
 
     pub(super) fn written(&mut self, conn: ConnectionId, tag: Option<NativeId>) {
         let Some(p) = self.processes.get_mut(&conn) else { return };
-        if !p.writing.as_ref().is_some_and(|(_, key)| *key == tag) {
+        if !p.writing.as_ref().is_some_and(|(_, key, _)| *key == tag) {
             return;
         }
-        if let Some((Some(id), Some(key))) = p.writing.take() {
-            if self.sessions.get(&id).and_then(Session::connection) == Some(conn) {
-                self.apply(id, Scope::Foreground, AgentEvent::MessageSent { key });
+        if let Some((Some(id), Some(key), approval)) = p.writing.take() {
+            if let Some(session) = self.sessions.get_mut(&id).filter(|s| s.connection() == Some(conn)) {
+                if let Some(approval) = approval {
+                    session.state.approval_written(approval);
+                } else {
+                    self.apply(id, Scope::Foreground, AgentEvent::MessageSent { key });
+                }
             }
         }
         self.pump(conn);

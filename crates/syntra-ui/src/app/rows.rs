@@ -117,7 +117,13 @@ impl Surface {
                 }
             }
             Decor::Meter { window, reading, reset } => {
-                let t = r.inset(10. * k, 0.);
+                let mut t = r.inset(10. * k, 0.);
+                if let Action::QuotaReminder(_, enable) = &item.action {
+                    hot(r, ui);
+                    let icon = Rect::new(t.right() - 18. * k, t.y, 18. * k, t.h);
+                    t.w = (t.w - 24. * k).max(0.);
+                    center(ui, icon, if *enable { "◷" } else { "✓" }, Style::Control, if *enable { p.secondary } else { p.accent });
+                }
                 let reset_w = (ui.measure(&format!("{} 00.00 00:00", l.t(L::Resets)), Style::Caption) + 6. * k).min(t.w * 0.38);
                 let full = t.w > 440. * k * ui.text_scale;
                 let used_w = (ui.measure("◷100%", Style::Caption) + 14. * k).min(t.w * 0.22);

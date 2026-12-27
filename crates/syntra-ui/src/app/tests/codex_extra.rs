@@ -28,7 +28,8 @@ fn display_commands_persist_and_render_in_both_languages() {
         assert_ne!(title, a.chats[&id].title(a.lang()));
         for width in [340., 1400.] {
             frame(&mut a, width);
-            assert!(a.surface.tree.nodes.iter().any(|n| n.role == Role::Status && n.name.contains(a.lang().t(L::SlashTokens))));
+            assert!(a.surface.tree.nodes.iter().any(|n| n.role == Role::Button && n.name.contains(a.lang().t(L::SlashTokens))));
+            assert!(!a.surface.tree.nodes.iter().any(|n| n.role == Role::Status && n.name.contains(a.lang().t(L::SlashTokens))));
             assert!(a.surface.tree.nodes.iter().any(|n| n.role == Role::Tab && n.name.starts_with(&title)));
         }
         let previous = a.settings.clone();
@@ -363,4 +364,23 @@ fn daybreak_preferences_are_confirmed_once_on_the_same_connection() {
     a.run(confirm.clone(), Rect::default(), &mut Window::default());
     a.run(confirm, Rect::default(), &mut Window::default());
     assert_eq!(a.take_effects().iter().filter(|e| matches!(e,Effect::Agent(CommandEnvelope{command:AgentCommand::Codex{op:CodexOperation::Daybreak,args,..},..}) if args=="off")).count(), 1);
+}
+
+#[test]
+fn codex_context_respects_saved_off_and_never_duplicates_the_status_line() {
+    let mut a = scene(1);
+    let id = a.current().unwrap();
+    let c = a.chats.get_mut(&id).unwrap();
+    c.meta.provider = ProviderKind::Codex;
+    c.status.context = Some(ContextUsage { used_tokens: 2, window_tokens: Some(10) });
+    let count = |a: &App| a.surface.tree.nodes.iter().filter(|n| matches!(n.role, Role::Button | Role::Status) && n.name.starts_with(a.lang().t(L::SlashTokens))).count();
+    a.settings.codex_ui = serde_json::from_str(r#"{"statusline":""}"#).unwrap();
+    frame(&mut a, 1280.);
+    assert_eq!(count(&a), 0);
+    for (mode, expected) in [("auto", 1), ("off", 0), ("model", 0), ("context", 1), ("all", 1)] {
+        invoke(&mut a, &format!("/statusline {mode}"));
+        frame(&mut a, 1280.);
+        assert_eq!(count(&a), expected, "{mode}");
+        assert!(!a.codex_status(&a.chats[&id], a.lang()).contains(a.lang().t(L::SlashTokens)));
+    }
 }

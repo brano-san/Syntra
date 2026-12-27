@@ -432,7 +432,8 @@ impl Approvals {
         let mut reply = json!({"id":req.rpc});
         reply["result"] = result;
         let bytes = encode(&reply);
-        out.write_scoped(session, req.route.scope.clone(), req.identity.turn.clone(), bytes);
+        let key = crate::ReplyKey::Codex { thread: req.identity.thread.clone(), rpc: reply["id"].take() };
+        out.write_scoped(session, req.route.scope.clone(), req.identity.turn.clone(), Some((id, key)), bytes);
         req.route.emit(out, AgentEvent::ApprovalResolved { id, resolution });
         self.closed.insert(req.rpc.clone());
         self.open.remove(&id);
@@ -454,6 +455,7 @@ impl Approvals {
 
     pub(super) fn resolved(&mut self, thread: &str, v: &Value, out: &mut Outbox) {
         if let Ok(rpc) = serde_json::from_value::<RpcId>(v["requestId"].clone()) {
+            out.withdrawn.push(crate::ReplyKey::Codex { thread: thread.to_owned(), rpc: v["requestId"].clone() });
             self.withdraw(|r| r.identity.thread == thread && r.rpc == rpc, false, out);
             if !matches!(&rpc,RpcId::Str(id) if id.len()>256) && self.closed.len() + self.open.len() < 65536 && !self.open.values().any(|r| r.rpc == rpc) {
                 self.closed.insert(rpc);

@@ -174,6 +174,7 @@ codex	0.177.4	desktop	cloud	cloud	/cloud [prompt]	Conversations / cloud	syntra-c
 codex	0.177.4	desktop	cloud-environment	cloud-environment	/cloud-environment [ID|default]	Conversations / cloud-environment	syntra-command	availability depends on provider and target	action dependent	confirm consequential actions	registry	not-run
 codex	0.177.4	desktop+tui	compact	compact	/compact	Compact context	AgentCommand::Compact	ready thread	deny	explicit command	compose_slash + adapter	not-run
 codex	0.177.4	tui	config	config	/config	Syntra settings	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
+codex	0.177.4	syntra	context	context	/context [all]	Token and window usage	syntra-ui	applicable chat	local	explicit action	native + registry	not-run
 codex	0.177.4	tui	copy	copy	/copy [N]	Copy loaded reply	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
 codex	0.177.4	tui	cwd	pwd	/cwd	Working directory	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
 codex	0.177.4	tui	daemon	daemon	/daemon [version|start|stop|restart]	Runtime / daemon	syntra-command	availability depends on provider and target	action dependent	confirm consequential actions	registry	not-run
@@ -233,7 +234,7 @@ codex	0.177.4	tui	setup-default-sandbox	setup-default-sandbox	/setup-default-san
 codex	0.177.4	desktop+tui	side	side	/side [question]	Side question	thread/sample	ready root / latest completed or confirmed active turn	confirm snapshot	question / active turn opt-in	codex_side + runtime	not-run
 codex	0.177.4	tui	skills	skills	/skills	Provider skills	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
 codex	0.177.4	desktop+tui	status	status	/status	Session details	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
-codex	0.177.4	tui	statusline	statusline	/statusline [off|model|context|all]	Display and configuration / statusline	syntra-command	availability depends on provider and target	action dependent	confirm consequential actions	registry	not-run
+codex	0.177.4	tui	statusline	statusline	/statusline [auto|off|model|context|all]	Display and configuration / statusline	syntra-command	availability depends on provider and target	action dependent	confirm consequential actions	registry	not-run
 codex	0.177.4	tui	stop	stop	/stop	Confirm stopping running terminals	terminals	ready / stoppable terminals	local	modal	native + registry	not-run
 codex	0.177.4	tui	subagents	subagents	/subagents	Child inspector	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
 codex	0.177.4	tui	test-approval	test-approval	/test-approval	Runtime / test-approval	private	no verified executor	deny	no external action	registry	not-run

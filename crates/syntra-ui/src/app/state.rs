@@ -14,6 +14,7 @@ impl Chat {
             revision: s.revision,
             blocks: s.blocks,
             status: SessionStatus::default(),
+            turn_git: None,
             notice: attention::Notice::default(),
             command_result: None,
             remote_command: None,
@@ -74,7 +75,7 @@ impl Chat {
     pub(super) fn flush_held(&mut self) {
         self.held_prompt = None;
         while let Some(b) = self.waiting.pop_front() {
-            self.publish(b, Notifications::default());
+            self.publish(b, Notifications::default(), None);
         }
         self.weight = 0;
     }
@@ -94,7 +95,7 @@ impl Chat {
             }
         }
     }
-    fn publish(&mut self, b: Batch, prefs: Notifications) -> bool {
+    fn publish(&mut self, b: Batch, prefs: Notifications, git: Option<&Arc<syntra_core::git::GitStats>>) -> bool {
         if b.through <= self.revision {
             return false;
         }
@@ -153,6 +154,11 @@ impl Chat {
                     notify |= self.notice.status(&self.status, st, prefs);
                     if self.status.connection != st.connection || self.status.last_finished_turn != st.last_finished_turn || st.activity() != Activity::Quiet || st.link != Link::Ready {
                         self.prompt_suggestion = None;
+                    }
+                    if st.turn_files.is_none() {
+                        self.turn_git = None;
+                    } else if self.status.turn_files.is_none() || self.status.connection != st.connection || self.status.turn_id() != st.turn_id() {
+                        self.turn_git = git.map(Arc::downgrade);
                     }
                     self.status.clone_from(st);
                     self.opened |= self.status.connection.is_some();
@@ -297,7 +303,7 @@ impl App {
             Update::Session(b) => {
                 let id = b.session;
                 if let Some(pending) = self.deleting.get_mut(&id) {
-                    pending.chat.publish(b, self.settings.notifications);
+                    pending.chat.publish(b, self.settings.notifications, self.navigation.stats.get(&pending.chat.meta.root));
                     return;
                 }
                 if let Some(p) = self.popup.as_mut().filter(|p| matches!(p.kind,Panel::Workers(s,_) if id==s)) {
@@ -322,7 +328,7 @@ impl App {
                                 None => false,
                             }
                     } else {
-                        c.publish(b, self.settings.notifications)
+                        c.publish(b, self.settings.notifications, self.navigation.stats.get(&c.meta.root))
                     };
                     self.sidebar_dirty |= before.mark() != c.notice.mark() || activity != c.work_activity();
                     if c.status.finished_turns > finished {
@@ -473,6 +479,7 @@ impl App {
                 }
             },
             Update::Host { target, status } => {
+                self.availability.host_changed(&target, &status);
                 self.hosts.insert(target, status);
             }
             Update::Targets(t) => {
@@ -481,8 +488,15 @@ impl App {
             }
             Update::Setup { provider, .. } if !self.settings.enabled(provider) => {}
             Update::Setup { provider, target, setup } => {
+                let online = !matches!(self.hosts.get(&target), Some(HostStatus::Lost { .. } | HostStatus::Idle));
+                if online {
+                    self.availability.setup_changed(&target, provider);
+                }
                 if let ProviderSetup::Ready { models, .. } = &setup {
                     for chat in self.chats.values_mut().filter(|c| c.meta.provider == provider && c.meta.root.target == target) {
+                        if !online && !chat.started {
+                            continue;
+                        }
                         let settings = &mut chat.meta.settings;
                         let changed = if settings.awaiting_catalog {
                             !chat.started && settings.resolve_model(provider, models)
@@ -502,9 +516,13 @@ impl App {
                     self.effort_motion.cancel();
                 }
                 self.setup.insert((provider, target), setup);
+                self.prune_reminders();
                 self.reload_provider_choices();
             }
-            Update::Quota(q) => self.replace_quota(q),
+            Update::Quota(q) => {
+                self.availability.accounts_changed(&self.quota, &q);
+                self.replace_quota(q);
+            }
             Update::QuotaCooldown { scope, until } => {
                 if self.settings.enabled(scope.provider) && matches!(self.checks.get(&scope), Some(quota::Check::Failed)) {
                     self.checks.insert(scope, quota::Check::Cooldown(until));
@@ -589,6 +607,7 @@ impl App {
         if !t.contains(&Target::Local) {
             t.insert(0, Target::Local)
         }
+        self.availability.targets_changed(&t);
         self.targets = t
     }
     pub(super) fn ensure_tabs(&mut self) {

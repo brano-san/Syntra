@@ -375,6 +375,15 @@ impl App {
             }
         }
     }
+    fn reveal_attention(&mut self, id: SessionId, block: Option<BlockId>) {
+        self.reveal(id, block);
+        if block.is_none() {
+            self.stream(id, None);
+            if let Some(s) = self.chats.get_mut(&id).and_then(Chat::current_mut) {
+                s.view.jump_to_latest();
+            }
+        }
+    }
     fn reveal(&mut self, id: SessionId, block: Option<BlockId>) {
         if !self.chats.contains_key(&id) {
             return;
@@ -436,6 +445,15 @@ impl App {
             self.select_prompt(key, name);
             return;
         }
+        if let A::SendShared(review) = &a {
+            if self.current() != Some(review.session) || self.popup.as_ref().is_some_and(|p| !matches!(&p.kind, Panel::SharedFolder(open) if open == review)) || self.chats.get(&review.session).and_then(|c| self.shared_folder(c)).as_ref() != Some(review) {
+                return;
+            }
+        }
+        if let A::Diagnose(review, step) = a {
+            self.diagnose(review, step);
+            return;
+        }
         if let A::RunUtility(token) = a {
             self.run_utility(token);
             return;
@@ -450,7 +468,11 @@ impl App {
         }
         let old = self.active();
         let l = self.lang();
-        if matches!(a, A::ApplySandbox(..) | A::CopyCommand(_) | A::Transcript(..) | A::Resend(..) | A::CodexExtra(..) | A::OpenDot(..)) && !self.popup.as_ref().is_some_and(|p| self.entries(p).iter().any(|i| i.action == a)) {
+        if matches!(a, A::Transcript(_, _, TextCommand::Quote(_))) {
+            if !self.popup.as_ref().is_some_and(|p| p.entries.iter().any(|i| i.action == a)) {
+                return;
+            }
+        } else if matches!(a, A::ApplySandbox(..) | A::CopyCommand(_) | A::Transcript(..) | A::Resend(..) | A::CodexExtra(..) | A::OpenDot(..)) && !self.popup.as_ref().is_some_and(|p| self.entries(p).iter().any(|i| i.action == a)) {
             return;
         }
         if matches!(a, A::New(_) | A::NewIn(..) | A::Split(_)) && self.settings.preferred_provider().is_none() {
@@ -479,8 +501,12 @@ impl App {
             self.recover(id, restart);
             return;
         }
-        if let A::Include(id, block) = a {
-            self.include_in_summary(id, block);
+        if let A::Include(field, block, revision) = a {
+            self.include_in_summary(field, block, revision);
+            return;
+        }
+        if let A::AddContext(field, revision) = a {
+            self.add_import_context(field, revision);
             return;
         }
         if self.tuning_action(&a) {
@@ -511,7 +537,7 @@ impl App {
                 }
             }
         }
-        if !matches!(a, A::RunCodex(..) | A::Import(_) | A::CopyCommand(_) | A::Provider(..) | A::Setting(_) | A::Connect(_) | A::Check(_) | A::Refresh(..) | A::RefreshGroup(_) | A::Field(_) | A::Save | A::Disabled) {
+        if !matches!(a, A::Filter(_) | A::RunCodex(..) | A::Import(_) | A::CopyCommand(_) | A::Provider(..) | A::Setting(_) | A::Connect(_) | A::Check(_) | A::Refresh(..) | A::RefreshGroup(_) | A::QuotaReminder(..) | A::Field(_) | A::Save | A::Disabled) {
             self.popup = None
         }
         match a {
@@ -572,13 +598,7 @@ impl App {
             }
             A::NextAttention => {
                 if let Some((id, block)) = self.next_attention() {
-                    self.reveal(id, block);
-                    if block.is_none() {
-                        self.stream(id, None);
-                        if let Some(s) = self.chats.get_mut(&id).and_then(Chat::current_mut) {
-                            s.view.jump_to_latest();
-                        }
-                    }
+                    self.reveal_attention(id, block);
                     self.changed_layout(old)
                 }
             }
@@ -640,8 +660,15 @@ impl App {
                     self.route(Effect::ResolveLink { request: token(), target: root.target, base: stats.worktree.clone(), link: file });
                 }
             }
+            A::Filter(choice) => self.palette_filter(choice),
+            A::FoldWorkGroup(group) => self.navigation.toggle_group(group),
             A::Working(id) => {
-                self.reveal(id, None);
+                let Some(chat) = self.chats.get(&id) else { return };
+                if chat.mark().is_some() {
+                    self.reveal_attention(id, chat.pending_request().map(|(_, block)| block));
+                } else {
+                    self.reveal(id, None);
+                }
                 self.changed_layout(old)
             }
             A::ProjectFolder(root) => {
@@ -743,6 +770,8 @@ impl App {
             A::Check(target) => self.effects.push(Effect::RefreshSetup { target }),
             A::Refresh(provider, target) => self.request_usage(provider, target),
             A::RefreshGroup(provider) => self.refresh_group(provider),
+            A::QuotaReminder(reset, enable) => self.set_reminder(reset, enable, now_ms()),
+            A::CheckReset(reset) => self.check_reset(reset),
             A::Reload(id) => {
                 if let Some(c) = self.chats.get_mut(&id) {
                     c.show(&mut self.effects)
@@ -754,7 +783,7 @@ impl App {
                     c.outbox.scroll(down);
                 }
             }
-            A::Recover(..) | A::Include(..) | A::SelectPrompt(..) | A::RunUtility(_) | A::RunClaude(_) | A::RunRemote(_) => {}
+            A::Recover(..) | A::Include(..) | A::AddContext(..) | A::Diagnose(..) | A::SelectPrompt(..) | A::RunUtility(_) | A::RunClaude(_) | A::RunRemote(_) => {}
             A::OpenImport(project) => self.open_import(project),
             A::Import(choice) => self.choose_import(choice),
             A::Reconnect(session) => {
@@ -783,6 +812,7 @@ impl App {
                     self.submit(id, steer)
                 }
             }
+            A::SendShared(review) => self.run(A::Submit(review.session, None), r, cx),
             A::Stop(session, connection, turn) => self.route(Effect::Agent(CommandEnvelope { session, connection, command: AgentCommand::Interrupt { turn } })),
             A::StopGroup(session, connection, kind, confirmed) => self.route(Effect::Agent(CommandEnvelope { session, connection, command: AgentCommand::StopWorkers { kind, confirmed } })),
             A::Answer(session, id, option) => self.route(Effect::Agent(CommandEnvelope { session, connection: id.connection, command: AgentCommand::ResolveApproval { id, option, answers: Answers::default(), note: None } })),
@@ -809,16 +839,7 @@ impl App {
                 }
             }
             A::Resend(id, block, queue) => self.repeat_prompt(id, block, Some(queue)),
-            A::Transcript(id, scope, command) => {
-                self.copy_source = None;
-                self.copy_anchor = Some(r);
-                if let Some(s) = self.chats.get_mut(&id).filter(|c| c.scope == scope).and_then(Chat::current_mut) {
-                    let mut effects = vec![];
-                    let result = s.view.text_command(command, &mut s.document, &mut effects);
-                    s.draw.clear();
-                    self.doc_result(result, effects);
-                }
-            }
+            A::Transcript(id, scope, command) => self.transcript_command(id, scope, command, r),
             A::DocumentItem(id, node) => {
                 self.focus_field(Field::Composer(id));
                 self.focus = Region::Document;

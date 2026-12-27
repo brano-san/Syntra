@@ -4,7 +4,7 @@ use icons::Glyph;
 use syntra_core::phrase;
 use syntra_core::transcript::{WorkGroup, OperationRecord, WorkSummary, SummaryPart};
 
-pub(super) fn relative<'a>(path: &'a str, root: &str) -> &'a str {
+pub(crate) fn relative<'a>(path: &'a str, root: &str) -> &'a str {
     let win = root.as_bytes().get(1) == Some(&b':') || root.starts_with("\\\\");
     let base = if win { root.trim_end_matches(['\\', '/']) } else { root.trim_end_matches('/') };
     let Some(prefix) = path.get(..base.len()) else { return path };

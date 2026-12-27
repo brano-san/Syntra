@@ -43,7 +43,9 @@ fn model_details_selection_and_draft_return_together() {
     assert!(text.contains("Checking the project") && text.contains("Пр"), "{text:?}");
     let before = describe(&s.tree());
     s.shot("view-before");
-    let labels = selectors(&mut s);
+    let mut labels = selectors(&mut s);
+    let context = labels.iter().position(|label| label.starts_with("Context tokens · ")).unwrap();
+    labels.remove(context);
     assert!(labels.iter().any(|l| l.contains("Low")), "{labels:?}");
     s.shot("view-before");
     let mut s = s.restart(false, 1.);

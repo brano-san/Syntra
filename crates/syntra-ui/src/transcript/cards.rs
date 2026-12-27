@@ -315,9 +315,9 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
             Body::Approval { request, worker, resolution } => {
                 let enabled = resolution.is_none() && ready(self.context.status, request, block) && !self.interact.questions.sent.contains_key(&block);
                 let title = match resolution {
-                    Some(ApprovalResolution::Allowed) => self.say("Allowed", "Разрешено"),
-                    Some(ApprovalResolution::Denied) => self.say("Denied", "Отклонено"),
-                    Some(ApprovalResolution::Answered) => self.say("Answered", "Ответ отправлен"),
+                    Some(ApprovalResolution::Allowed) => self.say("Allowed on this PC", "Разрешено на ПК"),
+                    Some(ApprovalResolution::Denied) => self.say("Denied on this PC", "Отклонено на ПК"),
+                    Some(ApprovalResolution::Answered) => self.say("Reply accepted on this PC", "Ответ принят на ПК"),
                     Some(ApprovalResolution::Withdrawn) => self.say("Withdrawn", "Запрос отозван"),
                     None if !enabled => self.say("Waiting for confirmation", "Ожидается подтверждение"),
                     None => match &request.subject {

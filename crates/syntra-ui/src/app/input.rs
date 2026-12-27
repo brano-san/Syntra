@@ -146,11 +146,11 @@ impl App {
         let summary = matches!(f,Field::Dialog(token) if self.popup.as_ref().is_some_and(|p| matches!(p.kind,Panel::Context(_)) && p.field==token));
         if let Some(e) = self.editor(f) {
             if summary {
-                let limit = 65536usize.saturating_sub(e.draft.text.len() - e.selection().len());
+                let limit = recovery::CONTEXT_LIMIT.saturating_sub(e.draft.text.len() - e.selection().len());
                 if text.len() <= limit {
                     e.insert(text, typing);
                 } else {
-                    self.error(syntra_core::phrase!("Summary exceeds 64 KiB", "Резюме больше 64 КиБ"));
+                    self.error(self.lang().t(L::ContextLimit));
                     return;
                 }
             } else if matches!(f, Field::Dialog(_)) {
@@ -175,6 +175,10 @@ impl App {
                 self.history.clear();
                 p.scroll = 0.;
                 p.selected = 0;
+                p.filters.open = None;
+                if p.kind == Panel::Palette {
+                    p.entries.clear();
+                }
                 if p.kind == Panel::Import {
                     self.importing.filter(p);
                     return;
@@ -341,6 +345,12 @@ impl App {
         if k == Escape && self.vim_escape() {
             return;
         }
+        if let Some(choice) = self.popup.as_ref().filter(|p| p.kind == Panel::Palette).and_then(|p| p.filters.shortcut(k, m)) {
+            if !repeat {
+                self.palette_filter(choice);
+            }
+            return;
+        }
         if self.settings_key(k, m, repeat) {
             return;
         }
@@ -385,7 +395,7 @@ impl App {
             return;
         }
         if let Some(p) = self.popup.as_mut() {
-            if let Panel::Transcript(id, scope, _) = &p.kind {
+            if let Panel::Transcript(id, scope, ..) = &p.kind {
                 if m.ctrl && !repeat {
                     let command = match k {
                         Char('c') | Insert => Some(TextCommand::Copy),
@@ -447,6 +457,16 @@ impl App {
                 }
                 p.reveal = true;
                 return;
+            }
+            if k == Enter && matches!(p.kind, Panel::Context(_)) {
+                if !p.editor.preedit.text.is_empty() {
+                    return;
+                }
+                if m.shift {
+                    let field = Field::Dialog(p.field);
+                    self.insert(field, "\n", false);
+                    return;
+                }
             }
             if k == Enter || k == Space && !p.editable() {
                 if !repeat {
@@ -622,7 +642,8 @@ impl App {
                 let Some(c) = self.chats.get(id) else { return };
                 let Some(s) = c.current().filter(|s| s.view.allows_text_menu()) else { return };
                 let block = s.view.message_at(r.x - s.shift, r.y, &s.document);
-                let panel = Panel::Transcript(*id, c.scope.clone(), block);
+                let quote = if c.scope == Scope::Foreground { s.view.quote_request(&s.document, c.editor.draft.revision) } else { None };
+                let panel = Panel::Transcript(*id, c.scope.clone(), block, quote);
                 self.focus_session(*id);
                 self.focus = Region::Document;
                 self.focused = Some(Action::Doc(*id));
@@ -705,6 +726,48 @@ impl App {
         }
         redraw
     }
+    pub(super) fn transcript_command(&mut self, id: SessionId, scope: Scope, command: TextCommand, anchor: Rect) {
+        let active = self.current() == Some(id);
+        let Some(chat) = self.chats.get_mut(&id).filter(|c| c.scope == scope && c.current().is_some()) else {
+            if matches!(command, TextCommand::Quote(_)) {
+                self.error(self.lang().t(L::QuoteChanged));
+            }
+            return;
+        };
+        if let TextCommand::Quote(quote) = &command {
+            let error = if !active || scope != Scope::Foreground {
+                Some(L::QuoteChanged)
+            } else if !chat.editor.preedit.text.is_empty() {
+                Some(L::QuoteIme)
+            } else if quote.draft_revision() != chat.editor.draft.revision {
+                Some(L::QuoteDraft)
+            } else {
+                None
+            };
+            if let Some(reason) = error {
+                self.error(self.lang().t(reason));
+                return;
+            }
+        } else {
+            self.copy_source = None;
+            self.copy_anchor = Some(anchor);
+        }
+        let Some(stream) = chat.current_mut() else { return };
+        let mut effects = vec![];
+        let result = stream.view.text_command(command, &mut stream.document, &mut effects);
+        stream.draw.clear();
+        match result.quote {
+            Some(Ok(text)) => {
+                chat.editor.append_quote(&text);
+                let field = Field::Composer(id);
+                self.focus_field(field);
+                self.edited(field, 0);
+            }
+            Some(Err(reason)) => self.error(self.lang().t(reason)),
+            None => self.doc_result(result, effects),
+        }
+    }
+
     pub(super) fn doc_result(&mut self, response: crate::transcript::Response, effects: Vec<Effect>) {
         for e in effects {
             self.route(e)
@@ -1042,7 +1105,11 @@ impl App {
                         p.follow_check = false;
                         p.reveal = false;
                     }
-                    p.scroll = (p.scroll + by).max(0.)
+                    if matches!(p.kind, Panel::Context(_)) && matches!(self.surface.at(x, y), Some((Action::Field(Field::Dialog(token)), ..)) if token == p.field) {
+                        p.editor.scroll(by)
+                    } else {
+                        p.scroll = (p.scroll + by).max(0.)
+                    }
                 } else if self.on_side(x, y) {
                     self.side_scroll = (self.side_scroll + by).clamp(0., self.side_max)
                 } else if let Some(p) = self.pane_at(x, y) {
@@ -1150,6 +1217,17 @@ impl App {
                     }
                     match e {
                         Event::A11yInvoke(_) => {
+                            let session = match &a {
+                                Action::Diagnose(review, availability::Step::Inspect) => Some(review.id),
+                                Action::SendShared(review) | Action::Open(Panel::SharedFolder(review)) => Some(review.session),
+                                _ => None,
+                            };
+                            if let Some(session) = session.filter(|s| self.current() != Some(*s)) {
+                                if !self.visible_sessions().contains(&session) {
+                                    return;
+                                }
+                                self.focus_session(session);
+                            }
                             let anchor = self.surface.tree.nodes.iter().find(|n| n.id == id).map_or(Rect::default(), |n| n.bounds);
                             self.run(a, anchor, cx)
                         }

@@ -149,7 +149,7 @@ impl CodexAdapter {
             Pending::Steer(s, m, t) => out.write_message(*s, m.clone(), Some(t.clone()), bytes),
             Pending::Interrupt(s, t) => out.write_urgent(*s, Some(t.clone()), bytes),
             Pending::ChildStop(s, worker, turn) => {
-                out.write_scoped(*s, Scope::Worker(worker.id.clone()), Some(turn.clone()), bytes);
+                out.write_scoped(*s, Scope::Worker(worker.id.clone()), Some(turn.clone()), None, bytes);
                 if let Some(line) = out.lines.last_mut() {
                     line.stop = Some(worker.clone());
                 }

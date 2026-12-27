@@ -508,9 +508,18 @@ impl CodexAdapter {
                 }
             }
             "thread/tokenUsage/updated" => {
+                if stream.active.as_ref().map(NativeId::as_str) != Some(turn) {
+                    self.diagnostics.dropped += 1;
+                    return;
+                }
                 let usage = &params["tokenUsage"];
-                if let Some(used_tokens) = usage["last"]["totalTokens"].as_u64() {
-                    route.emit(out, AgentEvent::Context(ContextUsage { used_tokens, window_tokens: usage["modelContextWindow"].as_u64() }));
+                let model = stream.settings.model.as_deref().filter(|id| !id.is_empty() && *id != "default");
+                let reported = string(usage, "model").or_else(|| string(&params, "model"));
+                if let Some(used_tokens) = usage["last"]["totalTokens"].as_u64().filter(|_| reported.is_none() || reported == model) {
+                    let window_tokens = usage["modelContextWindow"].as_u64().filter(|n| *n > 0 && model.is_some());
+                    route.emit(out, AgentEvent::Context(ContextUsage { used_tokens, window_tokens }));
+                } else {
+                    route.emit(out, AgentEvent::ContextUnavailable);
                 }
             }
             "turn/plan/updated" => {

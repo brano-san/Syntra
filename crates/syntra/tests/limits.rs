@@ -45,6 +45,7 @@ fn both_usage_windows() {
     s.say(0, "text first");
     s.answer("first");
     s.wait("Claude limits before any question about them", |t| nodes(t, Role::Button).iter().any(|n| n.name == "Usage limits" && shows(n, "Source Claude") && shows(n, "11%")));
+    s.wait("initial usage from both providers", |t| nodes(t, Role::Button).iter().any(|n| n.name == "Usage limits" && n.value.as_deref().is_some_and(|s| s.matches("used 11%").count() == 2)));
     s.shot("limits-initial");
     for i in [0, 1] {
         s.say(i, "quota 70 35");
@@ -65,6 +66,11 @@ fn both_usage_windows() {
         s.say(i, &format!("text {marker}"));
         s.answer(&marker);
     }
+    for i in [1, 3] {
+        s.say(i, "quota 70 35");
+    }
+    s.wait("all four sessions share the same usage", |t| count(t, Role::Text, "quota updated") == 4 && nodes(t, Role::Button).iter().any(|n| n.name == "Usage limits" && n.value.as_deref().is_some_and(|v| v.matches("used 70%").count() == 2)));
+    let end = minute();
     s.shot("limits-four");
     for i in 0..4 {
         assert!(s.pane(i).w < 400.);
@@ -90,10 +96,16 @@ fn both_usage_windows() {
     let tree = s.tree();
     assert!(count(&tree, Role::MenuItem, "Refresh") >= 2);
     for provider in ["Claude", "Codex"] {
-        let rows = nodes(&tree, Role::Text).iter().filter_map(|n| n.help.as_deref()).filter(|h| h.contains(&format!("Source {provider}"))).collect::<Vec<_>>().join("\n");
+        let rows = nodes(&tree, Role::MenuItem).iter().filter_map(|n| n.help.as_deref()).filter(|h| h.contains(&format!("Source {provider}"))).collect::<Vec<_>>().join("\n");
         verify(&rows, start, end);
     }
     s.shot("limits-menu");
+    let remind = "Remind me at reset while Syntra is open";
+    s.click(Role::MenuItem, remind);
+    assert_eq!(nodes(&s.tree(), Role::MenuItem).iter().filter(|n| n.name.starts_with("Cancel reset reminder")).count(), 1);
+    s.shot("limits-reminder");
+    s.click(Role::MenuItem, "Cancel reset reminder");
+    assert!(!has(&s.tree(), Role::MenuItem, "Cancel reset reminder"));
     let codex = nodes(&tree, Role::MenuItem).into_iter().find(|n| n.name == "Refresh" && n.help.as_deref().is_some_and(|s| s.contains("Codex"))).unwrap();
     let bin = shop.0.join(".local/bin");
     std::fs::write(bin.join(".syntra-lab-delay-usage"), []).unwrap();

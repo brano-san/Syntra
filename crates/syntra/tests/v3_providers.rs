@@ -12,8 +12,13 @@ fn providers_preferences_popover_and_scope_confirmations() {
     shop.add(&mut s, "Orchard");
     s.event(Event::ThemeChanged { dark: true });
     s.event(Event::ReducedMotion(true));
-    s.click(Role::Button, "Model ·");
-    s.click(Role::Button, "Choose model");
+    s.wait("unverified model before sending", |t| has(t, Role::Button, "Model not verified"));
+    s.shot("v3-model-unverified");
+    s.click(Role::Button, "Model not verified");
+    s.node(Role::Heading, "Claude");
+    s.node(Role::MenuItem, "Check installation");
+    s.shot("v3-model-diagnosis");
+    s.click(Role::MenuItem, "Choose an available model or effort");
     s.wait("Claude catalogue", |t| has(t, Role::MenuItem, "Haiku"));
     s.wait_text("Choose an available");
     let shell = s.node(Role::Menu, "").bounds;
@@ -40,6 +45,7 @@ fn providers_preferences_popover_and_scope_confirmations() {
     }
     s.click(Role::MenuItem, "Haiku");
     s.key(Key::Escape, Mods::NONE);
+    assert!(!has(&s.tree(), Role::Button, "Model not verified"));
     s.click(Role::Button, "Settings");
     s.click(Role::Tab, "Providers");
     s.shot("v3-providers");

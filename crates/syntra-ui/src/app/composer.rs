@@ -22,9 +22,12 @@ impl App {
         let status = self.codex_status(c, l);
         let pet = c.meta.provider == ProviderKind::Codex && c.scope == Scope::Foreground && matches!(self.settings.codex_ui.pet.as_str(), "cat" | "dog" | "owl");
         let status_height = if status.is_empty() && !pet { 0. } else { ui.line_height(Style::Caption).max(24. * k) };
+        let startup = self.before_send(c);
+        let startup_height = if startup.is_some() { (ui.line_height(Style::Caption) + 4. * k).max(22. * k) } else { 0. };
         let show_prompt = focused && self.prompt_suggestion_visible(id);
+        let shared = self.shared_folder(c);
         let Some(c) = self.chats.get_mut(&id) else { return };
-        let footer = toolbar.height(k) + status_height;
+        let footer = toolbar.height(k) + status_height + startup_height;
         if c.scope != Scope::Foreground {
             let input = Rect::new(x, r.bottom() - footer - 36. * k, w, 36. * k);
             self.surface.worker_space.insert(id, Rect::new(r.x, r.y, r.w, (input.y - r.y).max(0.)));
@@ -56,12 +59,20 @@ impl App {
         let max_height = (r.h * 0.40).min(248. * k).min(r.h - footer - chip - 68. * k).max(minimum);
         let content = c.editor.content_height(ui, edit_width, max_height - padding);
         let height = (content + padding).max(minimum) + chip;
-        let greeting = if spacious && r.h - height - footer > 68. * k { 66. * k } else { 0. };
+        let greeting = if shared.is_some() && !suggesting {
+            (r.h - height - footer).clamp(0., 66. * k)
+        } else if spacious && r.h - height - footer > 68. * k {
+            66. * k
+        } else {
+            0.
+        };
         let available = (r.h - height - footer).max(0.);
         let top = if new { r.y + ((available + greeting) * 0.5).max(if suggesting { 70. * k } else { 0. }).min(available) } else { r.bottom() - height - footer };
         let input = Rect::new(x, top, w, height);
         self.surface.worker_space.insert(id, Rect::new(r.x, r.y, r.w, (top - r.y).max(0.)));
-        if greeting > 0. && !suggesting {
+        if let Some(review) = shared.filter(|_| !suggesting && greeting >= 22. * k) {
+            shared_folder::draw(ui, &mut self.surface, review, Rect::new(x, top - greeting, w, greeting));
+        } else if greeting >= 44. * k && !suggesting {
             let rect = Rect::new(x, (top - greeting).max(r.y), w, 44. * k);
             let scale = ui.text_scale;
             let natural = ui.measure(l.t(L::Greeting), Style::Greeting);
@@ -235,6 +246,9 @@ impl App {
             }
         }
         toolbar.draw(ui, &mut self.surface, self.popup.as_ref(), input);
+        if let Some(startup) = startup {
+            availability::draw(ui, &mut self.surface, startup, Rect::new(x, input.bottom() + footer - status_height - startup_height, w, startup_height));
+        }
         if status_height > 0. {
             let mut row = Rect::new(x, input.bottom() + footer - status_height, w, status_height);
             if pet {
@@ -318,6 +332,16 @@ impl App {
             ui.gfx.dl.round_rect(b, p.input, 6. * k);
             ui.gfx.dl.outline(b, p.track, 6. * k, k);
             self.surface.button(ui, b, action, label, label);
+        }
+        if c.imported_copy() && self.settings.enabled(c.meta.provider) && y - r.y >= 38. * k {
+            let label = l.t(L::ImportMessages);
+            let short = ui.say("Add messages…", "Добавить реплики…");
+            let text = if ui.measure(label, Style::Control) + 20. * k <= w { label } else { short };
+            let width = (ui.measure(text, Style::Control) + 20. * k).min(w);
+            y -= 32. * k;
+            let button = Rect::new(x, y, width, 26. * k);
+            ui.gfx.dl.outline(button, p.track, 6. * k, k);
+            self.surface.button(ui, button, Action::Open(Panel::Context(id)), label, text);
         }
         self.transcript_area(ui, id, r, y)
     }

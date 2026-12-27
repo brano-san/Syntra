@@ -103,7 +103,7 @@ impl Window {
         }
     }
 
-    fn background(&self) -> bool {
+    pub(super) fn background(&self) -> bool {
         self.hidden || self.lost_focus || self.frame_unfocused
     }
 
@@ -129,15 +129,19 @@ impl Window {
 }
 
 impl Chat {
-    pub(super) fn pending_label(&self) -> Option<L> {
-        let mut label = None;
+    pub(super) fn pending_request(&self) -> Option<(L, BlockId)> {
+        let mut permission = None;
         for item in self.status.approvals.iter().filter(|item| !item.answered) {
             if matches!(item.request.subject, ApprovalSubject::Questions(_)) {
-                return Some(L::NeedsReply);
+                return Some((L::NeedsReply, item.block));
             }
-            label = Some(L::NeedsPermission);
+            permission.get_or_insert((L::NeedsPermission, item.block));
         }
-        label
+        permission
+    }
+
+    pub(super) fn pending_label(&self) -> Option<L> {
+        self.pending_request().map(|(label, _)| label)
     }
 
     fn waits_for_answer(&self) -> bool {

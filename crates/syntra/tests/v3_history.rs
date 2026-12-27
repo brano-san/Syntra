@@ -4,7 +4,9 @@ mod stage;
 use stage::*;
 use std::fs;
 use syntra_core::command::PermissionMode;
-use syntra_core::event::ProviderKind;
+use syntra_core::event::{ProviderKind, Scope};
+use syntra_core::records::SessionEdit;
+use syntra_core::transcript::Body;
 use syntra_gfx::a11y::Role;
 use syntra_gfx::input::{Key, Mods, MouseButton};
 
@@ -66,7 +68,7 @@ fn selective_import_and_missing_thread_preserve_local_content() {
     s.click(Role::MenuItem, "Import selected");
     s.wait_text("1 imported");
     s.key(Key::Escape, Mods::NONE);
-    assert_eq!(fs::read_to_string(file).unwrap(), archive);
+    assert_eq!(fs::read_to_string(&file).unwrap(), archive);
     let marker = shop.0.join("Orchard/.syntra-lab-missing-rollout");
     fs::write(&marker, "").unwrap();
     s = s.restart(false, 1.);
@@ -119,4 +121,78 @@ fn selective_import_and_missing_thread_preserve_local_content() {
     assert_eq!(continued.meta.history.previous.len(), 1);
     assert!(continued.meta.external_id.as_ref().is_some_and(|id| *id != continued.meta.history.previous[0].0));
     assert!(continued.draft.text.is_empty());
+    for copy in &snapshot.sessions {
+        if copy.meta.history.source.as_ref().is_some_and(|s| s.session.as_str() == ID) {
+            db.edit_session(copy.meta.id, SessionEdit::Title(format!("Local {}", copy.meta.provider.label()))).unwrap().wait().unwrap();
+        }
+    }
+    drop(db);
+    fs::remove_file(file).unwrap();
+    fs::remove_file(claude.join(format!("{ID}.jsonl"))).unwrap();
+    for provider in [ProviderKind::Codex, ProviderKind::Claude] {
+        continue_imported(&shop, provider);
+    }
+}
+
+fn continue_imported(shop: &Workshop, provider: ProviderKind) {
+    let name = provider.label();
+    let title = format!("Local {name}");
+    let review = format!("You\n**Hello**\n\n{name}\n_Answer_");
+    let draft = format!("{review}\n\nContinue here");
+    let mut s = Stage::open(false, 1280, 800, 1.);
+    s.wait("local conversation", |t| has(t, Role::TreeItem, &title));
+    s.click(Role::TreeItem, &title);
+    s.wait("local messages", |t| has(t, Role::Text, "Answer") && has(t, Role::Button, "Local copy"));
+    s.click(Role::Edit, "Write");
+    s.text("Continue here");
+    for cancel in [true, false] {
+        s.click(Role::Button, "Local copy");
+        s.click(Role::MenuItem, "+  You");
+        s.click(Role::MenuItem, &format!("+  {name}"));
+        assert_eq!(s.node(Role::Edit, "Review context").value.as_deref(), Some(review.as_str()));
+        assert!(s.node(Role::MenuItem, "Add to draft").value.unwrap().contains(&review.len().to_string()));
+        assert!(!has(&s.tree(), Role::MenuItem, "exec_command"));
+        if cancel {
+            s.key(Key::Escape, Mods::NONE);
+            assert_eq!(s.node(Role::Edit, "Write").value.as_deref(), Some("Continue here"));
+        } else {
+            capture(&mut s, &format!("import-context-{name}"));
+            s.click(Role::MenuItem, "Add to draft");
+            assert_eq!(s.node(Role::Edit, "Write").value.as_deref(), Some(draft.as_str()));
+        }
+        assert!(!has(&s.tree(), Role::Button, "Stop"));
+    }
+    s.close();
+    let path = shop.0.join("data/syntra.db");
+    let db = syntra_store::Store::open(&path).unwrap();
+    let snapshot = db.snapshot().unwrap().wait().unwrap();
+    let before = snapshot.sessions.iter().find(|c| c.meta.title == title).unwrap();
+    assert_eq!(before.draft.text, draft);
+    assert_eq!(before.blocks, 4);
+    assert!(before.meta.external_id.is_none());
+    drop(db);
+    let mut s = Stage::open(false, 1280, 800, 1.);
+    s.wait("restored local draft", |t| has(t, Role::Button, "Local copy") && nodes(t, Role::Edit).iter().any(|e| e.value.as_ref() == Some(&draft)));
+    s.click(Role::Edit, "Write");
+    s.key(Key::Enter, Mods::NONE);
+    s.wait("new thread", |t| !has(t, Role::Button, "Local copy") && nodes(t, Role::Text).iter().filter(|n| n.name.contains("Continue here")).count() >= 2 && !has(t, Role::Button, "Stop"));
+    s.close();
+    let db = syntra_store::Store::open(path).unwrap();
+    let snapshot = db.snapshot().unwrap().wait().unwrap();
+    let after = snapshot.sessions.iter().find(|c| c.meta.id == before.meta.id).unwrap();
+    assert!(after.meta.external_id.as_ref().is_some_and(|id| id.as_str() != ID));
+    assert!(after.meta.history.previous.is_empty() && after.draft.text.is_empty());
+    let data = db.blocks(after.meta.id, Scope::Foreground, before.blocks..after.blocks).unwrap().wait().unwrap();
+    let sent: Vec<_> = data
+        .blocks
+        .iter()
+        .filter_map(|b| match &b.body {
+            Body::User { text, attachments, .. } => {
+                assert!(attachments.is_empty());
+                Some(text.as_ref())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sent, [draft.as_str()]);
 }

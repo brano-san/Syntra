@@ -32,9 +32,15 @@ fn settings_and_effort_across_scales() {
         s.key(Key::Escape, Mods::NONE);
         s.key(Key::Escape, Mods::NONE);
         s.ctrl('t');
+        s.resize(720, 640, 1.5);
+        let reason = say("Model not verified", "Модель не проверена");
+        s.wait("model status", |t| has(t, Role::Button, reason));
+        s.shot(&format!("v5-{lang}-model-status-narrow"));
+        s.resize(1280, 800, 1.);
         s.click(Role::Button, say("Model ·", "Модель ·"));
         s.click(Role::Button, say("Choose model", "Выбрать модель"));
         s.click(Role::MenuItem, "Haiku");
+        assert!(!has(&s.tree(), Role::Button, reason));
         s.event(Event::ReducedMotion(false));
         for pct in [100, 125, 150, 200] {
             s.resize(12 * pct, 8 * pct, pct as f32 / 100.);

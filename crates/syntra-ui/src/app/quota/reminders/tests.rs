@@ -1,0 +1,110 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+use super::*;
+
+fn cache(who: &str, observed: i64, deadline: Option<i64>) -> QuotaCache {
+    let mut q = QuotaCache::default();
+    let scope = QuotaScope { provider: ProviderKind::Codex, target: Target::Local };
+    let bucket = QuotaBucket { id: "main".into(), name: None, window_minutes: Some(300), used_percent: Some(90.), status: BucketStatus::Warning, resets_at_ms: deadline };
+    q.observe(scope, observed, QuotaObservation { account: Some(who.into()), plan: None, availability: QuotaAvailability::Reported, buckets: vec![bucket], coverage: QuotaCoverage::Patch, blocked: None });
+    q
+}
+
+fn schedule() -> (App, Arc<Reset>) {
+    let mut app = App::new(false);
+    app.replace_quota(cache("first", 10, Some(10_000)));
+    let e = &app.quota.entries()[0];
+    let row = app.reminder_row(e, &e.buckets[0], String::new(), 20, false);
+    let Action::QuotaReminder(key, true) = row.action else { panic!() };
+    app.set_reminder(key.clone(), true, 20);
+    (app, key)
+}
+
+#[test]
+fn sleep_and_clock_changes_trigger_one_notice_and_no_automatic_request() {
+    let (mut app, key) = schedule();
+    let now = Instant::now();
+    app.set_reminder(key.clone(), true, 20);
+    assert_eq!(app.resets.pending.len(), 1);
+    assert_eq!(app.poll_resets(9990, now, true), Some(Duration::from_millis(10)));
+    app.attention.event(&Event::Focus(false));
+    assert_eq!(app.poll_resets(20_000, now, true), None);
+    assert!(app.resets.notice.is_none());
+    assert_eq!(app.resets.pending.len(), 1);
+    app.attention.event(&Event::Focus(true));
+    assert_eq!(app.poll_resets(20_000, now, false), None);
+    assert_eq!(app.poll_resets(20_000, now, true), Some(Duration::from_secs(12)));
+    assert!(app.resets.pending.is_empty());
+    assert!(app.take_effects().is_empty());
+    app.checks.insert(key.scope.clone(), Check::Pending(3, now));
+    app.check_reset(key.clone());
+    assert!(app.resets.notice.is_some());
+    assert!(app.take_effects().is_empty());
+    app.checks.clear();
+    app.check_reset(key.clone());
+    app.check_reset(key.clone());
+    let requests = app.take_effects();
+    assert!(matches!(requests.as_slice(), [Effect::RefreshQuota { provider: ProviderKind::Codex, target: Target::Local, profile, .. }] if *profile == key.profile));
+    app.set_reminder(key, true, 20);
+    assert_eq!(app.poll_resets(10_001, now, true), None);
+}
+
+#[test]
+fn cancelling_changing_profile_and_disabling_prevent_old_notifications() {
+    let now = Instant::now();
+    let (mut app, key) = schedule();
+    app.set_reminder(key.clone(), false, 20);
+    assert_eq!(app.poll_resets(12_000, now, true), None);
+    app.set_reminder(key.clone(), true, 30);
+    app.replace_quota(cache("second", 31, Some(10_000)));
+    app.set_reminder(key, true, 32);
+    assert_eq!(app.poll_resets(12_000, now, true), None);
+    let (mut app, _) = schedule();
+    app.settings.codex = false;
+    assert_eq!(app.poll_resets(12_000, now, true), None);
+    let (mut app, old) = schedule();
+    app.poll_resets(12_000, now, true);
+    app.replace_quota(cache("new", 40, Some(30_000)));
+    app.check_reset(old);
+    assert!(app.resets.notice.is_none());
+    assert!(app.take_effects().is_empty());
+}
+
+#[test]
+fn refreshed_window_preserves_only_a_due_reminder_for_the_same_profile() {
+    for update in [9999, 10_000, 10_001] {
+        let (mut app, key) = schedule();
+        let now = Instant::now();
+        let mut next = app.quota.clone();
+        let observation = |deadline| QuotaObservation {
+            account: Some("first".into()),
+            plan: None,
+            availability: QuotaAvailability::Reported,
+            buckets: vec![QuotaBucket { id: "main".into(), name: None, window_minutes: Some(300), used_percent: Some(0.), status: BucketStatus::Normal, resets_at_ms: Some(deadline) }],
+            coverage: QuotaCoverage::Patch,
+            blocked: None,
+        };
+        next.observe(key.scope.clone(), update, observation(30_000));
+        app.replace_quota(next.clone());
+        assert_eq!(app.poll_resets(11_000, now, false), None);
+        app.poll_resets(12_000, now, true);
+        assert_eq!(app.resets.notice.is_some(), update >= key.deadline);
+        next.observe(key.scope.clone(), 13_000, observation(31_000));
+        app.replace_quota(next);
+        assert_eq!(app.resets.notice.is_some(), update >= key.deadline);
+        assert!(app.take_effects().is_empty());
+        assert_eq!(app.poll_resets(14_000, now + Duration::from_secs(13), true), None);
+        app.set_reminder(key, true, 20);
+        assert!(app.resets.pending.is_empty());
+    }
+}
+
+#[test]
+fn stale_and_undated_windows_cannot_start_a_reminder() {
+    let mut app = App::new(false);
+    for deadline in [Some(1), Some(2 * STALE_AFTER_MS), None] {
+        app.replace_quota(cache("first", 0, deadline));
+        let e = &app.quota.entries()[0];
+        let row = app.reminder_row(e, &e.buckets[0], String::new(), STALE_AFTER_MS + 5, false);
+        assert_eq!(row.action, Action::Disabled);
+    }
+}

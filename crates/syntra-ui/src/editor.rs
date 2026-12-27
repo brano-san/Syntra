@@ -129,6 +129,29 @@ impl Editor {
         let run = if typing && self.selection().is_empty() && !text.contains('\n') { Run::Typing } else { Run::Break };
         self.replace(self.selection(), text, run)
     }
+    pub fn prepend_context(&mut self, text: &str) {
+        let prefix = format!("{text}\n\n");
+        if !self.draft.text.starts_with(&prefix) {
+            self.replace(0..0, &prefix, Run::Break);
+        }
+    }
+    pub fn append_quote(&mut self, text: &str) {
+        let end = self.draft.text.len();
+        let mut quote = String::new();
+        if end > 0 && !self.draft.text.ends_with("\n\n") {
+            if !self.draft.text.ends_with('\n') {
+                quote.push('\n');
+            }
+            quote.push('\n');
+        }
+        for line in text.lines() {
+            quote.push_str("> ");
+            quote.push_str(line);
+            quote.push('\n');
+        }
+        quote.push('\n');
+        self.replace(end..end, &quote, Run::Break);
+    }
     pub fn complete(&mut self, start: usize, text: &str) {
         self.replace(start..self.draft.cursor, text, Run::Break)
     }

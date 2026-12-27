@@ -271,6 +271,9 @@ impl ClaudeAdapter {
     }
 
     pub(super) fn cancel(&mut self, rpc: Value, out: &mut Outbox) {
+        if rpc.is_i64() || rpc.is_u64() || rpc.as_str().is_some_and(|s| s.len() <= 1024) {
+            out.withdrawn.push(crate::ReplyKey::Claude(rpc.clone()));
+        }
         if self.approvals.seen.len() < 65536 && rpc.as_str().is_none_or(|s| s.len() <= 1024) {
             self.approvals.seen.insert(rpc.to_string());
         }
@@ -337,7 +340,7 @@ impl ClaudeAdapter {
         let mut frame = json!({"type":"control_response","response":{"subtype":"success","request_id":p.rpc}});
         frame["response"]["response"] = response;
         let bytes = encode(frame);
-        out.write_scoped(self.session, p.scope.clone(), self.turn(&p.scope).cloned(), bytes);
+        out.write_scoped(self.session, p.scope.clone(), self.turn(&p.scope).cloned(), Some((id, crate::ReplyKey::Claude(p.rpc))), bytes);
         out.emit(self.session, p.scope, AgentEvent::ApprovalResolved { id, resolution });
     }
 }

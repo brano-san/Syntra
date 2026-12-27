@@ -2,6 +2,7 @@
 use super::*;
 mod navigator;
 mod activity;
+mod reading_drift;
 use syntra_core::document::BlockMeta;
 use syntra_core::ids::{NativeId, ConnectionId};
 use syntra_core::target::Target;
@@ -180,6 +181,23 @@ fn missing_and_copy() {
     assert!(matches!(t.out.last(),Some(Effect::LoadBlocks{blocks,..}) if blocks==&(2..3)));
     t.doc.supply([prose(2, "[three](https://a.com)")]);
     assert_eq!(t.view.copy(&mut t.doc), CopyResult::Ready("one\ntwo\nthree".into()));
+}
+
+#[test]
+fn quote_refuses_partial_or_oversized_text_without_scheduling_a_copy() {
+    let mut group = group(1);
+    Arc::make_mut(&mut group.operations[0]).output.dropped = 100;
+    let oversized = prose(0, &"x".repeat(64 << 10));
+    let many = (0..129).map(|id| prose(id, "x")).collect();
+    for (blocks, expected) in [(vec![block(0, Body::Work(group))], Label::QuoteMissing), (vec![oversized], Label::QuoteLimit), (many, Label::QuoteLimit), (vec![prose(0, "")], Label::QuoteEmpty)] {
+        let mut t = Test::new(blocks);
+        t.event(key(Key::Char('A')));
+        let quote = t.view.quote_request(&t.doc, 0).unwrap();
+        let response = t.view.text_command(TextCommand::Quote(quote), &mut t.doc, &mut t.out);
+        assert_eq!(response.quote, Some(Err(expected)));
+        assert!(response.clipboard.is_none() && response.pending.is_none());
+        assert!(t.out.is_empty() && t.view.queued.is_none());
+    }
 }
 
 #[test]
@@ -685,7 +703,7 @@ fn options_wrap_preserve_order_and_decisions_reopen() {
     assert!(t.contains("Allow rule git --version"));
     let mut t = Test::new(vec![block(0, Body::Approval { request: req, worker: None, resolution: Some(ApprovalResolution::Allowed) })]);
     t.frame();
-    assert!(t.contains("Allowed · cargo fmt --all --check"));
+    assert!(t.contains("Allowed on this PC · cargo fmt --all --check"));
     assert!(!t.contains("/work/syntra"));
     let id = t.action(|a| matches!(a, Action::Expand(_)));
     t.event(Event::A11yInvoke(id));

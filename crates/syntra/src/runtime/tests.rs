@@ -1146,6 +1146,11 @@ fn review_same_message_key_on_shared_process_has_independent_delivery() {
 fn shared_codex() -> (Engine, Arc<Log>, ConnectionId) {
     let (mut e, log) = engine();
     let conn = start(&mut e, &log, A, ProviderKind::Codex);
+    install_codex(&mut e, conn);
+    (e, log, conn)
+}
+
+fn install_codex(e: &mut Engine, conn: ConnectionId) {
     let mut adapter = syntra_providers::codex::CodexAdapter::new(conn, Target::Local);
     let mut init = Outbox::default();
     adapter.attach(A, e.sessions[&A].spec(), &mut init);
@@ -1154,7 +1159,170 @@ fn shared_codex() -> (Engine, Arc<Log>, ConnectionId) {
     adapter.line(2, br#"{"id":2,"result":{"data":[]}}"#, &mut init);
     adapter.line(2, br#"{"id":5,"result":{"thread":{"id":"thread-1"}}}"#, &mut init);
     e.processes.get_mut(&conn).unwrap().adapter = Box::new(adapter);
-    (e, log, conn)
+}
+
+fn approval_request(e: &mut Engine, connection: ConnectionId, provider: ProviderKind) -> ApprovalRequest {
+    let line: &[u8] = match provider {
+        ProviderKind::Codex => {
+            install_codex(e, connection);
+            br#"{"id":"req","method":"item/commandExecution/requestApproval","params":{"threadId":"thread-1","turnId":"turn","itemId":"command","command":"git status"}}"#
+        }
+        ProviderKind::Claude => {
+            let mut adapter = syntra_providers::claude::ClaudeAdapter::new(connection, A, e.sessions[&A].spec());
+            adapter.started(0, &mut Outbox::default());
+            adapter.line(1, br#"{"type":"control_response","response":{"request_id":"init","subtype":"success","response":{}}}"#, &mut Outbox::default());
+            e.processes.get_mut(&connection).unwrap().adapter = Box::new(adapter);
+            br#"{"type":"control_request","request_id":"req","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"git status"},"tool_use_id":"command"}}"#
+        }
+    };
+    e.call(connection, |a, out| a.line(3, line, out));
+    e.sessions[&A].state.status().approvals[0].request.clone()
+}
+
+fn reply_warnings(e: &Engine) -> usize {
+    e.sessions[&A].state.transcript().live().filter(|b| matches!(&b.body, Body::Notice { severity: Severity::Warning, text, .. } if text.contains("Execution was not confirmed") && text.contains("Исполнение не подтверждено"))).count()
+}
+
+#[test]
+fn approval_delivery_ignores_stale_writes_retries_and_competing_decisions_on_disconnect() {
+    for provider in ProviderKind::ALL {
+        let (mut e, log) = engine();
+        let mut connection = start(&mut e, &log, A, provider);
+        let mut previous = ConnectionId(0);
+        let mut warnings = 0;
+        for mut order in 0..720 {
+            if order > 0 {
+                e.reconnect(A);
+                previous = connection;
+                connection = e.sessions[&A].connection().unwrap();
+                e.host_event(HostEvent::Spawned { connection, executable: "cli".into() });
+            }
+            let request = approval_request(&mut e, connection, provider);
+            let block = e.sessions[&A].state.status().approvals[0].block;
+            let response = |id, choice| {
+                let option = request.options.iter().find(|o| o.kind == choice).unwrap().id.clone();
+                CommandEnvelope { session: A, connection, command: AgentCommand::ResolveApproval { id, option, answers: Answers::default(), note: None } }
+            };
+            e.command(response(ApprovalId { connection: previous, serial: request.id.serial }, ApprovalChoice::AllowOnce));
+            let mut steps = [0, 1, 2, 3, 4, 5];
+            for i in 0..6 {
+                steps.swap(i, i + order % (6 - i));
+                order /= 6 - i;
+            }
+            let mut accepted = None;
+            let mut written = false;
+            let mut closed = false;
+            let mut tag = None;
+            for step in steps {
+                match step {
+                    0..=2 => {
+                        let allow = step != 1;
+                        e.command(response(request.id, if allow { ApprovalChoice::AllowOnce } else { ApprovalChoice::Deny }));
+                        if !closed && accepted.is_none() {
+                            accepted = Some(if allow { ApprovalResolution::Allowed } else { ApprovalResolution::Denied });
+                            let (_, key, approval) = e.processes[&connection].writing.clone().unwrap();
+                            assert_eq!(approval, Some(request.id));
+                            assert!(key.is_some());
+                            tag = key;
+                        }
+                    }
+                    3 => {
+                        e.written(previous, tag.clone());
+                        e.written(connection, Some("unrelated".into()));
+                        e.written(connection, None);
+                    }
+                    4 => {
+                        e.written(connection, tag.clone());
+                        written = !closed && tag.is_some();
+                    }
+                    _ => {
+                        warnings += usize::from(accepted.is_some() && !written);
+                        exit(&mut e, connection);
+                        closed = true;
+                    }
+                }
+            }
+            let writes = log.host.lock().unwrap().iter().filter(|c| matches!(c, HostCommand::Write { connection: id, .. } if *id == connection)).count();
+            assert_eq!(writes, usize::from(accepted.is_some()), "{provider:?} {steps:?}");
+            assert_eq!(reply_warnings(&e), warnings, "{provider:?} {steps:?}");
+            if let Some(expected) = accepted {
+                assert!(matches!(e.sessions[&A].state.transcript().block(block).unwrap().body, Body::Approval { resolution: Some(actual), .. } if actual == expected));
+            }
+        }
+    }
+}
+
+#[test]
+fn approval_withdrawn_while_another_write_is_in_progress_never_reaches_the_cli() {
+    for provider in ProviderKind::ALL {
+        let (mut e, log) = engine();
+        let connection = start(&mut e, &log, A, provider);
+        let request = approval_request(&mut e, connection, provider);
+        let block = e.sessions[&A].state.status().approvals[0].block;
+        let option = request.options.iter().find(|o| o.kind == ApprovalChoice::AllowOnce).unwrap().id.clone();
+        let answer = CommandEnvelope { session: A, connection, command: AgentCommand::ResolveApproval { id: request.id, option, answers: Answers::default(), note: None } };
+        e.call(connection, |_, out| out.write(Some(A), b"busy".to_vec()));
+        e.command(answer.clone());
+        assert_eq!(e.processes[&connection].urgent.len(), 1);
+        let unrelated: &[u8] = match provider {
+            ProviderKind::Claude => br#"{"type":"control_cancel_request","request_id":"other"}"#,
+            ProviderKind::Codex => br#"{"method":"serverRequest/resolved","params":{"threadId":"thread-1","requestId":"other"}}"#,
+        };
+        e.call(connection, |a, out| a.line(4, unrelated, out));
+        assert_eq!(e.processes[&connection].urgent.len(), 1);
+        let cancel: &[u8] = match provider {
+            ProviderKind::Claude => br#"{"type":"control_cancel_request","request_id":"req"}"#,
+            ProviderKind::Codex => br#"{"method":"serverRequest/resolved","params":{"threadId":"thread-1","requestId":"req"}}"#,
+        };
+        e.call(connection, |a, out| a.line(5, cancel, out));
+        assert!(e.processes[&connection].urgent.is_empty());
+        assert_eq!(e.processes[&connection].bytes, 0);
+        assert!(e.sessions[&A].state.status().turn.is_some());
+        e.written(connection, None);
+        e.command(answer);
+        assert_eq!(log.lines(), [(connection, b"busy".to_vec())], "{provider:?}");
+        assert!(matches!(e.sessions[&A].state.transcript().block(block).unwrap().body, Body::Approval { resolution: Some(ApprovalResolution::Withdrawn), .. }));
+        exit(&mut e, connection);
+        assert_eq!(reply_warnings(&e), 0);
+    }
+}
+
+#[test]
+fn approval_store_failure_preserves_uncertainty_without_replaying_the_reply_after_restart() {
+    for written in [false, true] {
+        let (mut e, log) = engine();
+        let connection = start(&mut e, &log, A, ProviderKind::Claude);
+        let request = approval_request(&mut e, connection, ProviderKind::Claude);
+        let option = request.options.iter().find(|o| o.kind == ApprovalChoice::AllowOnce).unwrap().id.clone();
+        let answer = CommandEnvelope { session: A, connection, command: AgentCommand::ResolveApproval { id: request.id, option, answers: Answers::default(), note: None } };
+        e.command(answer.clone());
+        let tag = e.processes[&connection].writing.clone().unwrap().1;
+        if written {
+            e.written(connection, tag.clone());
+        }
+        e.publish_one(A);
+        e.commit();
+        let ticket = log.ticket(|w| matches!(w, Write::Commit(_)));
+        e.ack(Ack { ticket, result: Err(Error::Service("disk full".into())) });
+        ack(&mut e, ticket);
+        e.written(connection, tag.clone());
+        e.command(answer.clone());
+        assert!(e.sessions[&A].failed);
+        assert_eq!(log.lines().len(), 1);
+        assert_eq!(reply_warnings(&e), usize::from(!written));
+        let (mut restarted, log) = engine();
+        restarted.saved.insert(A, (e.sessions[&A].meta.clone(), Resume::default()));
+        open(&mut restarted, A, ProviderKind::Claude);
+        restarted.reconnect(A);
+        let next = restarted.sessions[&A].connection().unwrap();
+        ready(&mut restarted);
+        restarted.host_event(HostEvent::Spawned { connection: next, executable: "cli".into() });
+        restarted.written(connection, tag);
+        restarted.command(answer);
+        assert_ne!(next, connection);
+        assert!(restarted.sessions[&A].state.status().approvals.is_empty());
+        assert!(log.lines().is_empty());
+    }
 }
 
 #[test]
@@ -1188,7 +1356,9 @@ fn codex_command_approvals_use_the_original_host_and_exact_server_decision_once(
             let response = CommandEnvelope { session: A, connection, command: AgentCommand::ResolveApproval { id, option: option.into(), answers: Answers::default(), note: None } };
             let before = log.lines().len();
             e.effect(Effect::Agent(response.clone()));
-            e.written(connection, None);
+            let tag = e.processes[&connection].writing.clone().unwrap().1;
+            assert!(tag.is_some());
+            e.written(connection, tag);
             e.effect(Effect::Agent(response));
             let lines = log.lines();
             assert_eq!(lines.len(), before + 1);

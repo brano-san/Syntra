@@ -11,89 +11,195 @@ pub(super) fn explanation(l: Lang, reason: DisconnectReason) -> &'static str {
     }
 }
 
+pub(super) const CONTEXT_LIMIT: usize = 64 << 10;
+
+#[derive(PartialEq)]
+pub(super) struct Review {
+    revision: u64,
+    root: TargetPath,
+    provider: ProviderKind,
+    model: Option<String>,
+    profile: QuotaProfile,
+    history: Arc<SessionHistory>,
+    external: Option<NativeId>,
+}
+
+impl Review {
+    pub(super) fn imported(&self) -> bool {
+        self.history.source.is_some() && self.external.is_none()
+    }
+}
+
+impl Chat {
+    pub(super) fn imported_copy(&self) -> bool {
+        self.meta.history.source.is_some()
+            && self.meta.history.issue.is_none()
+            && self.meta.history.forked_from.is_none()
+            && self.meta.external_id.is_none()
+            && self.status.connection.is_none()
+            && self.scope == Scope::Foreground
+            && self.pending.is_none()
+            && self.outbox.state.items.is_empty()
+            && !self.meta.archived
+    }
+}
+
+fn message(body: &Body, provider: ProviderKind, l: Lang) -> Option<(&'static str, &str)> {
+    let (role, text) = match body {
+        Body::User { text, delivery: Delivery::Accepted, .. } => (if l.0 { "Вы" } else { "You" }, text.as_ref()),
+        Body::Assistant { text, complete: true, .. } => (provider.label(), text.as_str()),
+        _ => return None,
+    };
+    (text.len() <= CONTEXT_LIMIT && !text.trim().is_empty()).then_some((role, text))
+}
+
 impl App {
+    pub(super) fn context_review(&self, id: SessionId) -> Option<Review> {
+        let c = self.chats.get(&id)?;
+        let recovering = c.meta.history.issue.is_some_and(|issue| issue != DisconnectReason::AccountMismatch) && c.meta.external_id.is_some() && c.status.connection.is_none();
+        if self.current() != Some(id) || !self.settings.enabled(c.meta.provider) || !(c.imported_copy() || recovering) || !c.editor.preedit.text.is_empty() {
+            return None;
+        }
+        let profile = self.quota.profile(&QuotaScope { provider: c.meta.provider, target: c.meta.root.target.clone() });
+        Some(Review { revision: c.editor.draft.revision, root: c.meta.root.clone(), provider: c.meta.provider, model: c.meta.settings.model.clone(), profile, history: c.meta.history.clone(), external: c.meta.external_id.clone() })
+    }
+
+    fn context_rows(&self, chat: &Chat, popup: &Popup) -> Vec<Item> {
+        let l = self.lang();
+        let say = |en, ru| if l.0 { ru } else { en };
+        let id = chat.meta.id;
+        let cancel = Item::new(l.t(L::Cancel), Action::Dismiss);
+        let Some(review) = popup.context.as_ref().filter(|r| self.context_review(id).as_ref() == Some(*r)) else {
+            return vec![Item::new(l.t(L::ContextChanged), Action::Disabled), cancel];
+        };
+        let provider = chat.meta.provider.label();
+        let project = self.projects.iter().find(|p| p.id == chat.meta.project).map_or(l.t(L::Project), |p| &p.name);
+        let mut rows = vec![Item::new(format!("{provider} · {}", self.model_names(chat).0), Action::Disabled).value(&format!("{} · {project}", l.target(&chat.meta.root.target))).help(chat.meta.root.path.as_ref())];
+        let (label, action) = if review.imported() {
+            rows.push(Item::new(say("Check the account before sending. The local copy cannot verify it.", "Перед отправкой проверьте аккаунт. Локальная копия его не подтверждает."), Action::Disabled).decor(Decor::Footnote));
+            (say("Add to draft", "Добавить в черновик"), Action::AddContext(popup.field, popup.editor.draft.revision))
+        } else {
+            rows.push(Item::new(say("Only the reviewed text is added to your draft. Send it manually.", "Добавим текст в черновик. Отправьте его вручную после проверки."), Action::Disabled));
+            (say("Create new thread and add to draft", "Создать ветку и добавить в черновик"), Action::Recover(id, true))
+        };
+        let text = &popup.editor.draft.text;
+        let allowed = !text.trim().is_empty() && text.len() <= CONTEXT_LIMIT && popup.editor.preedit.text.is_empty();
+        rows.push(Item::new(label, if allowed { action } else { Action::Disabled }).value(&format!("{} {}", text.len(), say("B / 64 KiB", "Б / 64 КиБ"))));
+        let mut messages = vec![];
+        let mut missing = false;
+        if let Some(stream) = chat.streams.get(&Scope::Foreground) {
+            let end = if stream.visible.is_empty() { chat.blocks } else { stream.visible.end.min(chat.blocks) };
+            for n in (end.saturating_sub(96)..end).rev() {
+                let Some(block) = stream.document.block(BlockId(n)) else {
+                    missing = true;
+                    continue;
+                };
+                let Some((role, text)) = message(&block.body, chat.meta.provider, l) else { continue };
+                let preview: String = text.chars().take(90).collect();
+                messages.push(Item::new(format!("+  {role} · {}", preview.replace(['\n', '\r'], " ")), Action::Include(popup.field, block.id, block.revision)));
+                if messages.len() == 16 {
+                    break;
+                }
+            }
+        } else {
+            missing = true;
+        }
+        let omitted = chat.blocks as usize - messages.len();
+        rows.push(Item::new(format!("{} {} · {} {omitted}", say("Messages shown", "Показано реплик"), messages.len(), say("Blocks omitted", "Пропущено блоков")), Action::Disabled).decor(Decor::Heading));
+        if missing {
+            rows.push(Item::new(say("Some text is not loaded. Scroll to it and reopen this list.", "Часть текста не загружена. Прокрутите ленту к нему и откройте список заново."), Action::Disabled).decor(Decor::Footnote));
+        }
+        rows.extend(messages.into_iter().rev());
+        rows.push(Item::new(say("Only text is copied. Attachments and tools are excluded.", "Переносится только текст. Вложения и действия инструментов исключены."), Action::Disabled).decor(Decor::Footnote));
+        rows.push(cancel);
+        rows
+    }
+
     pub(super) fn recovery_entries(&self, id: SessionId, popup: &Popup) -> Vec<Item> {
         let l = self.lang();
         let say = |en, ru| if l.0 { ru } else { en };
         let Some(chat) = self.chats.get(&id) else { return vec![] };
+        if popup.kind == Panel::Context(id) {
+            return self.context_rows(chat, popup);
+        }
         let Some(issue) = chat.meta.history.issue else { return vec![] };
         let mut rows = vec![Item::new(explanation(l, issue), Action::Disabled).decor(Decor::Heading)];
         let provider = chat.meta.provider.label();
         let project = self.projects.iter().find(|p| p.id == chat.meta.project).map_or(l.t(L::Project), |p| &p.name);
         rows.push(Item::new(format!("{provider} · {}", l.target(&chat.meta.root.target)), Action::Disabled).value(project).help(chat.meta.root.path.as_ref()));
         let enabled = self.settings.enabled(chat.meta.provider) && chat.status.connection.is_none();
-        let restart = enabled && issue != DisconnectReason::AccountMismatch;
-        if popup.kind == Panel::Context(id) && restart {
-            rows.push(Item::new(say("Only the reviewed text is added to your draft. Send it manually.", "Добавим текст в черновик. Отправьте его вручную после проверки."), Action::Disabled));
-            rows.push(Item::new(say("Create new thread and add to draft", "Создать ветку и добавить в черновик"), if popup.editor.draft.text.trim().is_empty() { Action::Disabled } else { Action::Recover(id, true) }));
-            rows.push(Item::new(say("Add recent messages to the summary", "Добавить недавние сообщения в резюме"), Action::Disabled).decor(Decor::Heading));
-            if let Some(stream) = chat.streams.get(&Scope::Foreground) {
-                for n in (chat.blocks.saturating_sub(96)..chat.blocks).rev() {
-                    let Some(block) = stream.document.block(BlockId(n)) else { continue };
-                    let (role, text) = match &block.body {
-                        Body::User { text, .. } => (say("You", "Вы"), text.as_ref()),
-                        Body::Assistant { text, complete: true, .. } => (provider, text.as_str()),
-                        _ => continue,
-                    };
-                    let preview: String = text.chars().take(90).collect();
-                    if !preview.is_empty() && text.len() <= 65536 && rows.len() < 21 {
-                        rows.push(Item::new(format!("+  {role} · {}", preview.replace(['\n', '\r'], " ")), Action::Include(id, block.id)));
-                    }
-                }
-            }
-        } else {
-            rows.push(Item::new(say("A new thread cannot see the previous context or tool state.", "Новой ветке недоступны история и состояние инструментов."), Action::Disabled));
-            if enabled {
-                rows.push(Item::new(say("Check original account and target again", "Проверить исходный аккаунт и среду ещё раз"), Action::Recover(id, false)));
-            }
-            if restart {
-                rows.push(Item::new(if l.0 { format!("Создать новую ветку {provider} без контекста") } else { format!("Start a clean {provider} thread") }, Action::Recover(id, true)));
-                rows.push(Item::new(say("Review summary or select messages…", "Составить резюме или выбрать сообщения…"), Action::Open(Panel::Context(id))));
-            }
-            if !chat.editor.draft.text.is_empty() {
-                rows.push(Item::new(say("Copy draft", "Скопировать черновик"), Action::CopyCommand(chat.editor.draft.text.clone())));
-            }
+        rows.push(Item::new(say("A new thread cannot see the previous context or tool state.", "Новой ветке недоступны история и состояние инструментов."), Action::Disabled));
+        if enabled {
+            rows.push(Item::new(say("Check original account and target again", "Проверить исходный аккаунт и среду ещё раз"), Action::Recover(id, false)));
+        }
+        if enabled && issue != DisconnectReason::AccountMismatch {
+            rows.push(Item::new(if l.0 { format!("Создать новую ветку {provider} без контекста") } else { format!("Start a clean {provider} thread") }, Action::Recover(id, true)));
+            rows.push(Item::new(say("Review summary or select messages…", "Составить резюме или выбрать сообщения…"), Action::Open(Panel::Context(id))));
+        }
+        if !chat.editor.draft.text.is_empty() {
+            rows.push(Item::new(say("Copy draft", "Скопировать черновик"), Action::CopyCommand(chat.editor.draft.text.clone())));
         }
         rows.push(Item::new(l.t(L::Cancel), Action::Dismiss));
         rows
     }
 
-    pub(super) fn include_in_summary(&mut self, id: SessionId, block: BlockId) {
-        let Some(p) = self.popup.as_mut().filter(|p| p.kind == Panel::Context(id) && p.entries.iter().any(|i| i.action == Action::Include(id, block))) else { return };
-        let Some(chat) = self.chats.get(&id) else { return };
-        let Some(block) = chat.streams.get(&Scope::Foreground).and_then(|s| s.document.block(block)) else { return };
-        let text = match &block.body {
-            Body::User { text, .. } => text.as_ref(),
-            Body::Assistant { text, complete: true, .. } => text.as_str(),
-            _ => return,
-        };
-        let n = p.editor.draft.text.len();
-        if n + text.len() + 2 <= 65536 {
-            p.editor.select(n, false);
-            if n > 0 {
-                p.editor.insert("\n\n", false);
-            }
-            p.editor.insert(text, false);
-        } else {
-            self.error(syntra_core::phrase!("Summary exceeds 64 KiB", "Резюме больше 64 КиБ"));
+    pub(super) fn include_in_summary(&mut self, field: u64, block: BlockId, revision: u32) {
+        let Some(p) = self.popup.as_ref().filter(|p| p.field == field && p.entries.iter().any(|i| i.action == Action::Include(field, block, revision))) else { return };
+        let Panel::Context(id) = p.kind else { return };
+        if p.context.is_none() || self.context_review(id) != p.context || !p.editor.preedit.text.is_empty() {
+            return;
         }
+        let Some(chat) = self.chats.get(&id) else { return };
+        let Some(block) = chat.streams.get(&Scope::Foreground).and_then(|s| s.document.block(block)).filter(|b| b.revision == revision) else {
+            self.error(self.lang().t(L::ContextChanged));
+            return;
+        };
+        let Some((role, text)) = message(&block.body, chat.meta.provider, self.lang()) else { return };
+        let Some(p) = self.popup.as_mut() else { return };
+        let n = p.editor.draft.text.len();
+        let separator = if n == 0 { "" } else { "\n\n" };
+        let addition = format!("{separator}{role}\n{text}");
+        if n + addition.len() > CONTEXT_LIMIT {
+            self.error(self.lang().t(L::ContextLimit));
+            return;
+        }
+        p.editor.select(n, false);
+        p.editor.insert(&addition, false);
+    }
+
+    pub(super) fn add_import_context(&mut self, field: u64, revision: u64) {
+        let Some(p) = self.popup.as_ref().filter(|p| p.field == field && p.editor.draft.revision == revision && p.entries.iter().any(|i| i.action == Action::AddContext(field, revision))) else { return };
+        let Panel::Context(id) = p.kind else { return };
+        if !p.context.as_ref().is_some_and(Review::imported) || self.context_review(id) != p.context {
+            self.error(self.lang().t(L::ContextChanged));
+            return;
+        }
+        let text = &p.editor.draft.text;
+        if !p.editor.preedit.text.is_empty() || text.trim().is_empty() || text.len() > CONTEXT_LIMIT {
+            return;
+        }
+        let Some(chat) = self.chats.get_mut(&id) else { return };
+        chat.editor.prepend_context(text);
+        self.effects.push(chat.save_draft());
+        self.popup = None;
+        self.focus_field(Field::Composer(id));
     }
 
     pub(super) fn recover(&mut self, session: SessionId, restart: bool) {
         let Some(p) = self.popup.as_ref().filter(|p| matches!(p.kind,Panel::Recover(s) | Panel::Context(s) if s == session) && p.entries.iter().any(|i| i.action == Action::Recover(session, restart))) else { return };
+        let summary = p.kind == Panel::Context(session);
+        if summary && (!restart || !p.editor.preedit.text.is_empty() || p.editor.draft.text.trim().is_empty() || p.context.is_none() || self.context_review(session) != p.context) {
+            return;
+        }
         let Some(c) = self.chats.get_mut(&session).filter(|c| c.status.connection.is_none() && c.meta.history.issue.is_some() && self.settings.enabled(c.meta.provider)) else { return };
         if !c.opened {
             let Some(external) = c.meta.external_id.clone() else { return };
             self.effects.push(Effect::OpenSession { meta: c.meta.clone(), open: Open::Resume(external) });
             c.opened = true;
         }
-        if restart && p.kind == Panel::Context(session) && !p.editor.draft.text.trim().is_empty() {
-            let prefix = format!("{}\n\n", p.editor.draft.text.trim());
-            if !c.editor.draft.text.starts_with(&prefix) {
-                c.editor.select(0, false);
-                c.editor.insert(&prefix, false);
-                self.effects.push(c.save_draft());
-            }
+        if summary {
+            c.editor.prepend_context(p.editor.draft.text.trim());
+            self.effects.push(c.save_draft());
         }
         self.popup = None;
         self.focus_field(Field::Composer(session));

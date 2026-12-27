@@ -94,6 +94,26 @@ struct Block {
     stopped: bool,
 }
 
+fn message_tokens(usage: &Value) -> Option<u64> {
+    let mut total = usage["input_tokens"].as_u64()?;
+    for key in ["cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens"] {
+        if let Some(value) = usage.get(key) {
+            total = total.saturating_add(value.as_u64()?);
+        }
+    }
+    Some(total)
+}
+
+fn context_window(models: &Value, model: Option<&str>) -> Option<u64> {
+    let models = models.as_object()?;
+    let mut candidates = models.iter().filter(|(id, data)| match model {
+        Some(name) => *id == name || data["canonicalModel"] == name,
+        None => true,
+    });
+    let (_, data) = candidates.next()?;
+    data["contextWindow"].as_u64().filter(|n| *n > 0 && candidates.next().is_none())
+}
+
 impl ClaudeAdapter {
     fn new_uuid(&mut self, uuid: &str) -> bool {
         let id = NativeId::from(uuid);
@@ -144,6 +164,7 @@ impl ClaudeAdapter {
                 _ => None,
             };
             if let Some(id) = model.filter(|v| !v.is_empty() && v.len() <= 256 && !v.starts_with('<')) {
+                self.streams.entry(scope.clone()).or_default().model = Some(id.to_owned());
                 self.emit(out, AgentEvent::EffectiveModel(id.to_owned()));
             }
         }
@@ -178,7 +199,12 @@ impl ClaudeAdapter {
                     }
                 }
                 "task_started" | "task_updated" | "task_progress" | "task_notification" | "background_tasks_changed" => self.task(now, f.subtype, &f, out),
-                "compact_boundary" => out.emit(self.session, scope, AgentEvent::HistoryBoundary { compacted: true, automatic: f.compact_metadata["trigger"] == "auto" }),
+                "compact_boundary" => {
+                    let stream = self.streams.entry(scope.clone()).or_default();
+                    stream.assistant_tokens = None;
+                    stream.compacted = true;
+                    out.emit(self.session, scope, AgentEvent::HistoryBoundary { compacted: true, automatic: f.compact_metadata["trigger"] == "auto" });
+                }
                 "commands_changed" if scope == Scope::Foreground => self.commands(if f.commands.is_array() { &f.commands } else { &f.slash_commands }, out),
                 "thinking_tokens" | "commands_changed" | "hook_started" | "hook_response" | "hook_progress" | "files_persisted" => {}
                 _ => self.unknown += 1,
@@ -190,6 +216,9 @@ impl ClaudeAdapter {
                     self.unknown += 1;
                     return;
                 };
+                if let Some(stream) = self.streams.get_mut(&scope) {
+                    stream.assistant_tokens = message_tokens(&f.message["usage"]);
+                }
                 for block in items(&f.message["content"]) {
                     self.block(now, &scope, id, block, out)
                 }
@@ -250,6 +279,9 @@ impl ClaudeAdapter {
         stream.messages.clear();
         stream.snapshots.clear();
         stream.current = None;
+        stream.model = None;
+        stream.assistant_tokens = None;
+        stream.compacted = false;
         if scope == &Scope::Foreground {
             self.interrupt = None;
             self.requests.retain(|_, r| !matches!(r, Control::Interrupt(_)));
@@ -406,12 +438,15 @@ impl ClaudeAdapter {
             }
         }
         self.begin(&scope, out);
-        let usage = items(&f.usage["iterations"]).last().unwrap_or(&f.usage);
-        let keys = ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens"];
-        if keys.iter().any(|k| usage[k].is_u64()) {
-            let used_tokens = keys.iter().filter_map(|k| usage[k].as_u64()).fold(0u64, u64::saturating_add);
-            let window_tokens = f.models.as_object().and_then(|m| m.values().find_map(|v| v["contextWindow"].as_u64()));
-            out.emit(self.session, scope.clone(), AgentEvent::Context(ContextUsage { used_tokens, window_tokens }));
+        if let Some(stream) = self.streams.get(&scope) {
+            let used = if stream.compacted { stream.assistant_tokens } else { items(&f.usage["iterations"]).last().and_then(message_tokens).or(stream.assistant_tokens) };
+            if let Some(used_tokens) = used {
+                let model = stream.model.as_deref().or_else(|| self.applied.model.as_deref().filter(|s| *s != "default"));
+                let window_tokens = context_window(&f.models, model);
+                out.emit(self.session, scope.clone(), AgentEvent::Context(ContextUsage { used_tokens, window_tokens }));
+            } else if scope == Scope::Foreground && f.subtype == "success" {
+                self.emit(out, AgentEvent::ContextUnavailable);
+            }
         }
         let outcome = if matches!(f.terminal_reason, Some("aborted_streaming" | "interrupted" | "aborted")) || (scope == Scope::Foreground && self.interrupt.is_some() && f.is_error) {
             TurnOutcome::Interrupted

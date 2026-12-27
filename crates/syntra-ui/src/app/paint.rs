@@ -45,9 +45,11 @@ impl Surface {
             Action::Pick(session, Choice::Effort(level)) => (session, "effort", level).hash(&mut hasher),
             Action::Pick(session, Choice::ResetModel) => (session, "reset").hash(&mut hasher),
             Action::Open(Panel::Select(session, Selector::Model)) => (session, "model").hash(&mut hasher),
-            Action::Doc(id) | Action::Attach(id) => id.hash(&mut hasher),
+            Action::Doc(id) | Action::Attach(id) | Action::Working(id) => id.hash(&mut hasher),
+            Action::FoldWorkGroup(group) => group.hash(&mut hasher),
             Action::Queue(id, message, action) => (id, message, action).hash(&mut hasher),
             Action::Submit(id, steer) => (id, steer).hash(&mut hasher),
+            Action::SendShared(review) => review.hash(&mut hasher),
             Action::Stop(id, conn, turn) => (id, conn, turn).hash(&mut hasher),
             Action::Remove(id, i, revision) | Action::Inspect(id, i, revision) => (id, i, revision).hash(&mut hasher),
             Action::Answer(id, approval, option) => (id, approval, option).hash(&mut hasher),
@@ -320,6 +322,7 @@ impl App {
                 self.toast = None
             }
         }
+        self.reset_notice(&mut ui);
         if let Some(deadline) = self.discovery.filter(|_| !self.waiting_folders.is_empty()) {
             if now >= deadline {
                 self.finish_discovery();
@@ -663,8 +666,9 @@ impl App {
         }
         let open = self.settings.working_open;
         let progress = self.transitions.working(ui, open);
-        let rows = if progress > 0. { all.min((((side.h / k - 300.) / 130.).ceil() as usize).clamp(1, 3)) } else { 0 };
-        let height = (36. + rows as f32 * 46. * progress) * k;
+        use navigation::WorkRow;
+        let rows = if progress > 0. { self.navigation.work_preview(side.h / k - 300.) } else { Default::default() };
+        let height = (36. + rows.iter().map(WorkRow::height).sum::<f32>() * progress) * k;
         let head = Rect::new(side.x + 8. * k, side.bottom() - 72. * k - height, side.w - 16. * k, 32. * k);
         let label = if ui.russian { format!("В работе  {all}") } else { format!("Working  {all}") };
         ui.gfx.dl.rect(Rect::new(side.x + 16. * k, head.y, side.w - 32. * k, k), p.border);
@@ -676,24 +680,39 @@ impl App {
         if let Some(node) = self.surface.put(head, Action::FoldWorking, Role::Button, &label) {
             node.expanded = Some(open)
         }
-        if rows < all {
-            self.surface.button(ui, Rect::new(head.right() - 32. * k, head.y, 32. * k, head.h), Action::Open(Panel::Working), ui.say("All active chats", "Все активные чаты"), "…");
+        if rows.iter().filter(|row| matches!(row, WorkRow::Chat(_))).count() < all {
+            self.surface.button(ui, Rect::new(head.right() - 32. * k, head.y, 32. * k, head.h), Action::Open(Panel::Working), ui.say("All active chats and unread results", "Все активные чаты и непросмотренные результаты"), "…");
         }
         let first = ui.gfx.dl.instances.len();
         let view = Rect::new(side.x, head.bottom(), side.w, height - head.h);
         let outer = self.surface.clip;
         self.surface.clip(Some(if open { outer.map_or(view, |r| overlap(view, r)) } else { Rect::default() }));
-        for (i, id) in self.navigation.working.iter().take(rows).enumerate() {
-            let Some(c) = self.chats.get(id) else { continue };
-            let Some(project) = self.projects.iter().find(|p| p.id == c.meta.project) else { continue };
-            let r = Rect::new(head.x, head.bottom() + 46. * k * i as f32, head.w, 45. * k);
+        let mut y = head.bottom();
+        for row in rows {
+            let r = Rect::new(head.x, y, head.w, (row.height() - 1.) * k);
+            y += row.height() * k;
             if let Some(hover) = self.surface.feedback.hover(ui, r, ui.hovered(view) && ui.hovered(r)) {
                 ui.gfx.dl.round_rect(r, hover, 5. * k)
             }
-            self.icon(ui, project.id, Rect::new(r.x + 9. * k, r.y + 7. * k, 16. * k, 16. * k));
+            let id = match row {
+                WorkRow::Heading(group, count) => {
+                    let expanded = !self.navigation.folded(group);
+                    let label = group.label(self.lang(), count);
+                    ui.gfx.dl.chevron((r.x + 18. * k, r.y + r.h / 2.), 7. * k, if expanded { 90. } else { 0. }, 1.3 * k, p.secondary);
+                    ui.label(Rect::new(r.x + 34. * k, r.y, r.w - 40. * k, r.h), &label, Style::Caption, p.secondary);
+                    if let Some(node) = self.surface.put(r, Action::FoldWorkGroup(group), Role::Button, &label) {
+                        node.expanded = Some(expanded);
+                    }
+                    continue;
+                }
+                WorkRow::Chat(id) => id,
+            };
+            let Some(c) = self.chats.get(&id) else { continue };
+            self.icon(ui, c.meta.project, Rect::new(r.x + 9. * k, r.y + 7. * k, 16. * k, 16. * k));
             let title = c.title(self.lang());
-            let mut detail = self.working_detail(c, project, ui.now_ms);
-            if let Some(started) = c.work_start().filter(|_| !self.navigation.hidden && c.work_activity() == Activity::Running) {
+            let location = self.working_location(c);
+            let detail = self.working_detail(c, &location, ui.now_ms);
+            if let Some(started) = c.work_start().filter(|_| !self.navigation.hidden && c.mark().is_none() && c.work_activity() == Activity::Running) {
                 let ms = ui.now_ms.saturating_sub(started).max(0) as u64;
                 ui.wake_in(Duration::from_millis(60_000 - ms % 60_000));
             }
@@ -701,18 +720,18 @@ impl App {
             let line = Rect::new(r.x + 34. * k, r.y + 22. * k, r.w - 40. * k, 19. * k);
             let state = chat_label(c);
             if let Some(label) = c.pending_label() {
-                let status = Lang(ui.russian).t(label);
+                let room = line.w - ui.measure(&location, Style::Caption) - 26. * k;
+                let short = if label == L::NeedsReply { ui.say("Question", "Вопрос") } else { ui.say("Approval", "Разрешение") };
+                let status = [self.lang().t(label), short].into_iter().find(|s| ui.measure(s, Style::Caption) <= room).unwrap_or_default();
                 let w = prompt_label(ui, line, label, status);
-                if w + 35. * k < line.w {
-                    ui.label(Rect::new(line.x + w + 7. * k, line.y, line.w - w - 7. * k, line.h), &project.name, Style::Caption, p.secondary);
-                }
+                ui.label(Rect::new(line.x + w + 7. * k, line.y, line.w - w - 7. * k, line.h), &location, Style::Caption, p.secondary);
             } else {
-                ui.label(line, &detail, Style::Caption, p.secondary);
+                let caption = if c.mark().is_some() && ui.measure(&detail, Style::Caption) > line.w { &location } else { &detail };
+                ui.label(line, caption, Style::Caption, p.secondary);
                 mark(ui, state, r.right() - 14. * k, r.y + 13. * k);
             }
-            if let Some(n) = self.surface.put(r, Action::Working(*id), Role::Button, &title) {
+            if let Some(n) = self.surface.put(r, Action::Working(id), Role::Button, &title) {
                 describe_mark(n, Lang(ui.russian), state);
-                detail.push_str(&format!(" · {} · {}", c.meta.provider.label(), Lang(ui.russian).target(&c.meta.root.target)));
                 n.help = Some(format!("{title}\n{detail}"));
             }
         }

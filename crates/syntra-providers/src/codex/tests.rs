@@ -1536,3 +1536,35 @@ fn stale_catalogue_after_account_switch_is_discarded() {
     feed(&mut a, &mut o, json!({"id":list["id"],"result":{"data":[{"id":"new","additionalSpeedTiers":["priority"]}]}}));
     assert!(matches!(o.account.last(),Some(AgentEvent::ModelsListed{models}) if models.len()==1 && models[0].id=="new" && models[0].supports_fast));
 }
+
+#[test]
+fn context_accepts_only_the_current_turn_and_model_without_session_totals() {
+    let (mut a, mut o) = ready();
+    feed(&mut a, &mut o, turn("main", "current", "inProgress"));
+    let update = |id, model, window| json!({"method":"thread/tokenUsage/updated","params":{"threadId":"main","turnId":id,"tokenUsage":{"model":model,"total":{"totalTokens":9999},"last":{"totalTokens":82},"modelContextWindow":window}}});
+    feed(&mut a, &mut o, update("current", "m", 100));
+    feed(&mut a, &mut o, update("older", "m", 200));
+    assert!(o.lines.is_empty());
+    assert_eq!(apply(o).status().context, Some(ContextUsage { used_tokens: 82, window_tokens: Some(100) }));
+    let mut o = Outbox::default();
+    feed(&mut a, &mut o, update("current", "m", 0));
+    assert_eq!(apply(o).status().context, Some(ContextUsage { used_tokens: 82, window_tokens: None }));
+    let mut o = Outbox::default();
+    feed(&mut a, &mut o, update("current", "m", 100));
+    feed(&mut a, &mut o, update("current", "wrong", 200));
+    assert!(apply(o).status().context.is_none());
+}
+
+#[test]
+fn turn_files_reject_late_edits_and_unconfirmed_file_changes() {
+    let (mut a, mut o) = ready();
+    feed(&mut a, &mut o, turn("main", "current", "inProgress"));
+    for (id, turn, status) in [("other", "old", "completed"), ("missing", "current", ""), ("pending", "current", "inProgress"), ("denied", "current", "declined"), ("mine", "current", "completed")] {
+        feed(&mut a, &mut o, item("main", turn, true, json!({"type":"fileChange","id":id,"changes":[{"path":id,"kind":{"type":"update"},"diff":"-foo\n+bar"}],"status":status})));
+    }
+    feed(&mut a, &mut o, turn("main", "current", "completed"));
+    let state = apply(o);
+    let files = &state.status().turn_files.as_ref().unwrap().files;
+    assert_eq!(files.len(), 1);
+    assert!(files.contains_key("mine"));
+}

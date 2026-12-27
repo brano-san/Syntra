@@ -1,4 +1,6 @@
 use super::*;
+mod reminders;
+pub(super) use reminders::{Reminders, Reset};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Check {
@@ -309,19 +311,23 @@ impl App {
             !changed
         });
         self.quota = next;
+        self.prune_reminders();
     }
 
-    pub(super) fn request_usage(&mut self, provider: ProviderKind, target: Target) {
-        let now = Instant::now();
-        let scope = QuotaScope { provider, target: target.clone() };
-        if !self.can_check_usage(&scope)
-            || self.checks.get(&scope).is_some_and(|s| match *s {
+    fn usage_ready(&self, scope: &QuotaScope, now: Instant) -> bool {
+        self.can_check_usage(scope)
+            && !self.checks.get(scope).is_some_and(|s| match *s {
                 Check::Pending(_, since) => now.saturating_duration_since(since) < Duration::from_secs(16),
                 Check::Done(since) => now.saturating_duration_since(since) < Duration::from_millis(900),
                 Check::Cooldown(_) => true,
                 Check::Failed => false,
             })
-        {
+    }
+
+    pub(super) fn request_usage(&mut self, provider: ProviderKind, target: Target) {
+        let now = Instant::now();
+        let scope = QuotaScope { provider, target: target.clone() };
+        if !self.usage_ready(&scope, now) {
             return;
         }
         let request = token();
@@ -570,7 +576,8 @@ impl App {
                         };
                         let reset = m.bucket.resets_at_ms.map(|t| format!("{} {}", l.t(L::Resets), clock(t.saturating_add(self.utc_offset_ms), now.saturating_add(self.utc_offset_ms)))).unwrap_or_else(|| "—".into());
                         let detail = details(l, e, m, now, self.utc_offset_ms);
-                        rows.push(Item::new(detail.lines().next().unwrap_or_default(), Action::Disabled).help(detail).decor(Decor::Meter { window: window(l, m), reading: read, reset }));
+                        let item = self.reminder_row(e, m, detail, now, failed);
+                        rows.push(item.decor(Decor::Meter { window: window(l, m), reading: read, reset }));
                     }
                     let mut foot = updated(l, e.observed_at_ms, now);
                     let stale = failed || e.buckets.iter().any(|m| matches!(e.reading(m, now), Reading::Percent { stale: true, .. }));

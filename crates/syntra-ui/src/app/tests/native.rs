@@ -1,4 +1,5 @@
 use super::*;
+use suggestions::Listing;
 
 fn invoke(app: &mut App, command: &str) {
     invoke_with(app, command, &mut Window::default());
@@ -225,5 +226,106 @@ fn native_reports_render_local_context_activity_and_diagnostics_without_model_ca
         frame(&mut a, 700.);
         assert!(a.surface.tree.nodes.iter().any(|node| node.name == a.lang().t(L::Applied)));
         assert!(a.surface.tree.nodes.iter().any(|node| node.name == a.lang().t(L::SlashSavedConfig)));
+    }
+}
+
+#[test]
+fn context_button_opens_the_same_local_report_by_mouse_keyboard_and_slash() {
+    for language in [Language::Russian, Language::English] {
+        for provider in ProviderKind::ALL {
+            let mut a = scene(1);
+            a.settings.language = language;
+            let id = a.current().unwrap();
+            let c = a.chats.get_mut(&id).unwrap();
+            c.meta.provider = provider;
+            c.status.context = Some(ContextUsage { used_tokens: 82, window_tokens: Some(100) });
+            c.editor.insert("draft", false);
+            let mut cx = Window::default();
+            let action = suggestions::Report::Context.open(id);
+            let label = if language == Language::Russian { "Свободно 18%" } else { "18% free" };
+            for keyboard in [false, true] {
+                frame(&mut a, 1460.);
+                let r = button(&a, &action);
+                assert!(r.w > 30.);
+                assert!(a.surface.tree.nodes.iter().any(|n| n.role == Role::Button && n.bounds == r && n.focusable && n.name.contains(label)));
+                assert!(button(&a, &Action::Open(Panel::Select(id, Selector::Effort))).right() <= r.x);
+                assert!(button(&a, &Action::Open(Panel::Select(id, Selector::Permission))).x >= r.right());
+                if keyboard {
+                    a.focus = Region::Composer;
+                    a.focused = Some(Action::Open(Panel::Select(id, Selector::Effort)));
+                    key(&mut a, &mut cx, Key::Tab, Mods::NONE);
+                    assert_eq!(a.focused.as_ref(), Some(&action));
+                    key(&mut a, &mut cx, Key::Enter, Mods::NONE);
+                } else {
+                    let (x, y) = (r.x + r.w / 2., r.y + r.h / 2.);
+                    a.event(Event::MouseDown { x, y, button: MouseButton::Left, clicks: 1, mods: Mods::NONE }, &mut cx);
+                    a.event(Event::MouseUp { x, y, button: MouseButton::Left, mods: Mods::NONE }, &mut cx);
+                }
+                let popup = a.popup.as_ref().unwrap();
+                assert_eq!(Action::Open(popup.kind.clone()), action);
+                assert_eq!(popup.entries[0].value.as_deref(), Some("82 / 100"));
+                assert_eq!(popup.entries[1].value.as_deref(), Some("18 · 18.0%"));
+                assert_eq!(a.chats[&id].editor.draft.text, "draft");
+                assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Agent(_) | Effect::Submit(_) | Effect::RefreshQuota { .. } | Effect::RefreshSetup { .. })));
+                key(&mut a, &mut cx, Key::Escape, Mods::NONE);
+            }
+            invoke(&mut a, "/context");
+            assert_eq!(Action::Open(a.popup.as_ref().unwrap().kind.clone()), action);
+        }
+    }
+}
+
+#[test]
+fn context_handles_unknown_zero_overflow_pending_and_reported_models() {
+    for provider in ProviderKind::ALL {
+        let mut a = scene(1);
+        let id = a.current().unwrap();
+        a.chats.get_mut(&id).unwrap().meta.provider = provider;
+        let action = suggestions::Report::Context.open(id);
+        for (window, percent) in [(None, None), (Some(0), None), (Some(50), Some("0.0%")), (Some(120), Some("31.7%"))] {
+            a.chats.get_mut(&id).unwrap().status.context = Some(ContextUsage { used_tokens: 82, window_tokens: window });
+            frame(&mut a, 1150.);
+            let rect = button(&a, &action);
+            let name = &a.surface.tree.nodes.iter().find(|n| n.bounds == rect && n.role == Role::Button).unwrap().name;
+            let rows = a.command_entries(id, Listing::Native(suggestions::Report::Context));
+            if let Some(percent) = percent {
+                assert!(name.contains(&percent.replace(".0%", "%")));
+                assert!(rows[1].value.as_ref().unwrap().ends_with(percent));
+            } else {
+                assert!(name.contains("82") && !name.contains('%'));
+                assert_eq!(rows.len(), 2);
+                assert_eq!(rows[0].value.as_deref(), Some("82"));
+            }
+        }
+        let c = a.chats.get_mut(&id).unwrap();
+        let initial = c.meta.settings.model.replace("other".to_owned());
+        assert!(c.context_usage(&[]).is_none());
+        c.meta.settings.model = initial;
+        c.status.effective_model = Some("different".to_owned());
+        assert!(c.context_usage(&[]).is_none());
+        frame(&mut a, 1150.);
+        assert!(!a.surface.actions.iter().any(|(_, act, _)| act == &action));
+        let rows = a.command_entries(id, Listing::Native(suggestions::Report::Context));
+        assert_eq!(rows[0].value.as_deref(), Some(a.lang().t(L::NoData)));
+        assert_eq!(rows.len(), 2);
+    }
+}
+
+#[test]
+fn context_in_four_narrow_panes_retains_accessible_names_without_overlapping_controls() {
+    let mut a = scene(3);
+    for c in a.chats.values_mut() {
+        c.status.context = Some(ContextUsage { used_tokens: 82, window_tokens: Some(100) });
+    }
+    for language in [Language::Russian, Language::English] {
+        a.settings.language = language;
+        frame(&mut a, 1080.);
+        let name = a.lang().t(L::SlashTokens);
+        let buttons = a.surface.tree.nodes.iter().filter(|n| n.role == Role::Button && n.name.starts_with(name)).collect::<Vec<_>>();
+        assert_eq!(buttons.len(), 4);
+        for node in buttons {
+            assert!(node.focusable && node.name.contains("18%") && node.bounds.w <= 30.1);
+            assert!(a.surface.tree.nodes.iter().filter(|n| n.role == Role::Button && n.id != node.id).all(|n| overlap(n.bounds, node.bounds).w < 0.1 || overlap(n.bounds, node.bounds).h < 0.1));
+        }
     }
 }

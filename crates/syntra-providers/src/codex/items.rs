@@ -168,6 +168,10 @@ impl CodexAdapter {
     pub(super) fn item(&mut self, now: i64, thread: &str, turn: &str, v: &Value, done: bool, out: &mut Outbox) {
         let Some(stream) = self.streams.get_mut(thread) else { return };
         let (Some(id), Some(kind)) = (string(v, "id"), string(v, "type")) else { return };
+        if kind == "fileChange" && stream.active.as_ref().is_some_and(|active| active.as_str() != turn) && stream.items.lookup(turn, id).is_none() {
+            self.diagnostics.dropped += 1;
+            return;
+        }
         let Some(item) = stream.items.entry(turn, id) else {
             self.diagnostics.dropped += 1;
             return;
@@ -368,6 +372,7 @@ fn result(v: &Value, item: &mut Item, secret: bool) -> OperationResult {
         Some("cancelled" | "interrupted") => OperationStatus::Cancelled,
         Some("failed" | "errored") => OperationStatus::Failed,
         _ if exit_code.is_some_and(|i| i != 0) || v["success"] == false || !v["error"].is_null() => OperationStatus::Failed,
+        _ if v["type"] == "fileChange" && !matches!(string(v, "status"), Some("completed" | "succeeded")) => OperationStatus::Unknown,
         _ => OperationStatus::Succeeded,
     };
     let output = string(v, "aggregatedOutput")

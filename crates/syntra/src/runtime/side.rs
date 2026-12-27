@@ -267,7 +267,7 @@ impl Engine {
             let tag = Some(NativeId::unique());
             if self.ports.host.send(HostCommand::Write { connection: parent, bytes, urgent: false, tag: tag.clone() }).is_ok() {
                 if let Some(p) = self.processes.get_mut(&parent) {
-                    p.writing = Some((None, tag));
+                    p.writing = Some((None, tag, None));
                 }
                 return;
             }

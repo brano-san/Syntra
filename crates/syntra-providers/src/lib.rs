@@ -4,7 +4,7 @@ pub mod history;
 
 use syntra_core::command::{AgentCommand, SessionSpec, WorkerRun};
 use syntra_core::event::{AgentEvent, ProviderKind, Scope};
-use syntra_core::ids::{ConnectionId, NativeId, SessionId};
+use syntra_core::ids::{ApprovalId, ConnectionId, NativeId, SessionId};
 use std::fmt;
 
 fn hidden_text(value: &serde_json::Value) -> bool {
@@ -57,6 +57,7 @@ pub struct Outbox {
     pub events: Vec<Routed>,
     pub account: Vec<AgentEvent>,
     pub lines: Vec<Line>,
+    pub withdrawn: Vec<ReplyKey>,
     pub sample: Option<codex::sample::Frame>,
     pub prompt_suggestion: Option<(SessionId, NativeId, String)>,
 }
@@ -74,9 +75,16 @@ pub struct Routed {
     pub event: AgentEvent,
 }
 
+#[derive(PartialEq, Eq)]
+pub enum ReplyKey {
+    Claude(serde_json::Value),
+    Codex { thread: String, rpc: serde_json::Value },
+}
+
 pub struct Line {
     pub session: Option<SessionId>,
     pub message: Option<NativeId>,
+    pub approval: Option<(ApprovalId, ReplyKey)>,
     pub slash: Option<String>,
     pub only_during: Option<NativeId>,
     pub scope: Scope,
@@ -99,27 +107,27 @@ impl Outbox {
     }
 
     pub fn write(&mut self, session: Option<SessionId>, bytes: Vec<u8>) {
-        self.lines.push(Line { session, message: None, slash: None, only_during: None, scope: Scope::Foreground, stop: None, urgent: false, rpc: None, bytes });
+        self.lines.push(Line { session, message: None, approval: None, slash: None, only_during: None, scope: Scope::Foreground, stop: None, urgent: false, rpc: None, bytes });
     }
 
     pub fn write_message(&mut self, session: SessionId, message: NativeId, during: Option<NativeId>, bytes: Vec<u8>) {
-        self.lines.push(Line { session: Some(session), message: Some(message), slash: None, only_during: during, scope: Scope::Foreground, stop: None, urgent: false, rpc: None, bytes });
+        self.lines.push(Line { session: Some(session), message: Some(message), approval: None, slash: None, only_during: during, scope: Scope::Foreground, stop: None, urgent: false, rpc: None, bytes });
     }
 
     fn write_slash(&mut self, session: SessionId, message: Option<NativeId>, name: &str, bytes: Vec<u8>) {
-        self.lines.push(Line { session: Some(session), message, slash: Some(name.into()), only_during: None, scope: Scope::Foreground, stop: None, urgent: false, rpc: None, bytes });
+        self.lines.push(Line { session: Some(session), message, approval: None, slash: Some(name.into()), only_during: None, scope: Scope::Foreground, stop: None, urgent: false, rpc: None, bytes });
     }
 
     pub fn write_urgent(&mut self, session: SessionId, during: Option<NativeId>, bytes: Vec<u8>) {
-        self.write_scoped(session, Scope::Foreground, during, bytes);
+        self.write_scoped(session, Scope::Foreground, during, None, bytes);
     }
 
-    fn write_scoped(&mut self, session: SessionId, scope: Scope, during: Option<NativeId>, bytes: Vec<u8>) {
-        self.lines.push(Line { session: Some(session), message: None, slash: None, only_during: during, scope, stop: None, urgent: true, rpc: None, bytes });
+    fn write_scoped(&mut self, session: SessionId, scope: Scope, during: Option<NativeId>, approval: Option<(ApprovalId, ReplyKey)>, bytes: Vec<u8>) {
+        self.lines.push(Line { session: Some(session), message: None, approval, slash: None, only_during: during, scope, stop: None, urgent: true, rpc: None, bytes });
     }
 
     fn write_stop(&mut self, session: SessionId, stop: WorkerRun, bytes: Vec<u8>) {
-        self.lines.push(Line { session: Some(session), message: None, slash: None, only_during: None, scope: Scope::Foreground, stop: Some(stop), urgent: true, rpc: None, bytes });
+        self.lines.push(Line { session: Some(session), message: None, approval: None, slash: None, only_during: None, scope: Scope::Foreground, stop: Some(stop), urgent: true, rpc: None, bytes });
     }
 }
 

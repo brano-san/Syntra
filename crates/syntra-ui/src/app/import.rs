@@ -225,7 +225,7 @@ impl App {
                 rows.push(row(say("Select filtered", "Выбрать найденные"), Choice::SelectAll).value(&filtered.len().to_string()));
                 rows.push(row(say("Clear selection", "Снять выделение"), Choice::Clear));
                 rows.push(Item::new(say("Import selected", "Импортировать выбранные"), if s.selected.is_empty() { Action::Disabled } else { Action::Import(Choice::Import) }).value(&s.selected.len().to_string()));
-                rows.push(Item::new(say("Local copies · Continuing creates a clean thread", "Локальные копии · Продолжение создаёт новую ветку без контекста"), Action::Disabled).decor(Decor::Footnote));
+                rows.push(Item::new(say("Local copies · Choose messages before starting a new thread", "Локальные копии · Перед началом новой ветки можно выбрать реплики"), Action::Disabled).decor(Decor::Footnote));
                 for &i in filtered.iter().skip(page * PAGE).take(PAGE) {
                     let e = &s.listing.rows[i];
                     let count = e.count.map_or_else(|| "…".into(), |n| n.to_string());

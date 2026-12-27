@@ -96,6 +96,9 @@ enum Control {
 #[derive(Default)]
 struct Stream {
     turn: Option<NativeId>,
+    model: Option<String>,
+    assistant_tokens: Option<u64>,
+    compacted: bool,
     messages: HashMap<NativeId, wire::Message>,
     snapshots: VecDeque<NativeId>,
     current: Option<NativeId>,

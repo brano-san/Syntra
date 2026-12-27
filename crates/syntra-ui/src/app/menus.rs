@@ -61,12 +61,16 @@ impl App {
         editor.select_all();
         self.history.clear();
         self.found.clear();
-        let mut popup = Popup { kind, anchor, field: token(), editor, entries: vec![], selected: 0, scroll: 0., reveal: true, follow_check: false, workers_changed: false, provider_scroll: HashMap::new() };
+        let context = if let Panel::Context(id) = kind { self.context_review(id) } else { None };
+        let mut popup = Popup { kind, anchor, field: token(), context, filters: Default::default(), editor, entries: vec![], selected: 0, scroll: 0., reveal: true, follow_check: false, workers_changed: false, provider_scroll: HashMap::new() };
         self.expand_finished(&mut popup, None);
         popup.entries = self.entries(&popup);
         popup.selected = popup.entries.iter().position(|v| matches!(v.action, A::Stream(..)) || v.checked == Some(true) && v.action != A::Disabled).or_else(|| popup.entries.iter().position(|v| v.action != A::Disabled)).unwrap_or_default();
         if matches!(popup.kind, Panel::Select(_, Selector::Effort)) && !popup.entries.iter().any(|i| i.checked == Some(true)) {
             popup.selected = popup.entries.iter().position(|i| matches!(i.action, A::Open(Panel::Select(_, Selector::Model)))).unwrap_or_default();
+        }
+        if matches!(popup.kind, Panel::SharedFolder(_)) {
+            popup.selected = popup.entries.iter().position(|i| i.action == A::Dismiss).unwrap_or_default();
         }
         if popup.kind == Panel::Shortcuts {
             popup.selected = 0;
@@ -174,62 +178,40 @@ impl App {
                 }
                 rows.push(row(L::Close, A::Dismiss));
             }
-            Panel::Setup(id) => {
-                if let Some(chat) = self.chats.get(&id) {
-                    let provider = chat.meta.provider;
-                    let original = &chat.meta.root.target;
-                    let target = self.targets.iter().find(|t| *t == original).unwrap_or(original);
-                    rows.push(Item::new(format!("{} · {}", provider.label(), l.target(target)), A::Disabled).decor(Decor::Heading));
-                    let mut check = L::Setup;
-                    match self.setup.get(&(provider, target.clone())) {
-                        Some(ProviderSetup::SignedOut { executable, command }) => {
-                            let login = self.login_item(target, provider, executable, command);
-                            if target.is_local() {
-                                rows.push(row(L::Login, A::Disabled));
-                            } else if login.action != A::Disabled {
-                                rows.push(row(L::PowerShellLogin, A::Disabled));
-                            }
-                            rows.push(login);
-                            check = L::CheckLogin;
-                        }
-                        Some(ProviderSetup::Missing { .. }) => rows.push(row(L::Install, A::Disabled)),
-                        Some(ProviderSetup::Foreign { .. }) => rows.push(row(L::Foreign, A::Disabled)),
-                        Some(ProviderSetup::Ready { .. }) => rows.push(row(L::Ready, A::Dismiss)),
-                        Some(ProviderSetup::Failed { reason }) => rows.push(Item::new(reason, A::Disabled)),
-                        _ => rows.push(row(L::Checking, A::Disabled)),
-                    }
-                    rows.push(row(check, A::Check(target.clone())));
-                    rows.push(row(L::Settings, A::Open(Panel::Settings)));
-                }
-            }
+            Panel::Setup(id) => return self.chats.get(&id).map_or_else(Vec::new, |chat| self.setup_items(chat)),
             Panel::Palette => {
-                let query = p.editor.draft.text.trim().to_lowercase();
-                rows.extend(
-                    [
-                        if self.settings.preferred_provider().is_some() { row(L::New, A::New(self.layout.focused())) } else { row(L::EnableProvider, A::ManageProviders) },
-                        row(L::Settings, A::Open(Panel::Settings)),
-                        row(L::Shortcuts, A::Open(Panel::Shortcuts)).value("F1"),
-                        row(L::Add, A::Add(None)),
-                        row(L::Sidebar, A::Sidebar),
-                        row(L::SplitRight, A::Split(Side::Right)),
-                        row(L::SplitDown, A::Split(Side::Bottom)),
-                        row(L::Reopen, A::Reopen),
-                        row(L::NextAttention, if self.next_attention().is_some() { A::NextAttention } else { A::Disabled }).value("F8"),
-                    ]
-                    .into_iter()
-                    .filter(|v| !matches!(v.action, A::Split(_)) || self.settings.preferred_provider().is_some())
-                    .filter(|v| (v.action != A::Reopen || !self.layout.closed().is_empty()) && v.name.to_lowercase().contains(&query)),
-                );
-                if let Some(item) = self.current().and_then(|id| self.dot_item(id)).filter(|item| item.name.to_lowercase().contains(&query)) {
-                    rows.insert(rows.len().min(1), item);
+                if let Some(options) = p.filters.options(self) {
+                    return options;
                 }
-                for project in self.projects.iter().filter(|p| !p.archived && self.settings.preferred_provider().is_some() && !query.is_empty() && p.name.to_lowercase().contains(&query)).take(40) {
-                    for w in project.workspaces.iter().take(8) {
-                        rows.push(Item::new(format!("{} · {}", t(L::New), project.name), A::NewIn(project.id, w.id)).value(&l.target(&w.root.target)).help(w.root.path.as_ref()))
+                let query = p.editor.draft.text.trim().to_lowercase();
+                if !p.filters.active() {
+                    rows.extend(
+                        [
+                            if self.settings.preferred_provider().is_some() { row(L::New, A::New(self.layout.focused())) } else { row(L::EnableProvider, A::ManageProviders) },
+                            row(L::Settings, A::Open(Panel::Settings)),
+                            row(L::Shortcuts, A::Open(Panel::Shortcuts)).value("F1"),
+                            row(L::Add, A::Add(None)),
+                            row(L::Sidebar, A::Sidebar),
+                            row(L::SplitRight, A::Split(Side::Right)),
+                            row(L::SplitDown, A::Split(Side::Bottom)),
+                            row(L::Reopen, A::Reopen),
+                            row(L::NextAttention, if self.next_attention().is_some() { A::NextAttention } else { A::Disabled }).value("F8"),
+                        ]
+                        .into_iter()
+                        .filter(|v| !matches!(v.action, A::Split(_)) || self.settings.preferred_provider().is_some())
+                        .filter(|v| (v.action != A::Reopen || !self.layout.closed().is_empty()) && v.name.to_lowercase().contains(&query)),
+                    );
+                    if let Some(item) = self.current().and_then(|id| self.dot_item(id)).filter(|item| item.name.to_lowercase().contains(&query)) {
+                        rows.insert(rows.len().min(1), item);
+                    }
+                    for project in self.projects.iter().filter(|p| !p.archived && self.settings.preferred_provider().is_some() && !query.is_empty() && p.name.to_lowercase().contains(&query)).take(40) {
+                        for w in project.workspaces.iter().take(8) {
+                            rows.push(Item::new(format!("{} · {}", t(L::New), project.name), A::NewIn(project.id, w.id)).value(&l.target(&w.root.target)).help(w.root.path.as_ref()))
+                        }
                     }
                 }
                 let mut recent = std::collections::BinaryHeap::new();
-                for c in self.chats.values().filter(|c| c.persisted && (query.is_empty() || c.title(l).to_lowercase().contains(&query))) {
+                for c in self.chats.values().filter(|c| p.filters.matches(c) && (query.is_empty() || c.title(l).to_lowercase().contains(&query))) {
                     recent.push((c.meta.archived, !c.meta.pinned, std::cmp::Reverse(c.meta.active_ms), c.meta.id));
                     if recent.len() > 100 {
                         recent.pop();
@@ -237,14 +219,14 @@ impl App {
                 }
                 for (_, _, _, id) in recent.into_sorted_vec() {
                     let c = &self.chats[&id];
-                    rows.push(Item::new(c.title(l), A::Reveal(c.meta.id, None)).value(&l.target(&c.meta.root.target)).help(c.meta.root.path.as_ref()))
+                    rows.push(Item::new(c.title(l), A::Reveal(c.meta.id, None)).value(&self.working_location(c)).help(c.meta.root.path.as_ref()))
                 }
                 for hit in &self.history {
                     if hit.excerpt.contains('\u{1e}') && !l.pick(&hit.excerpt).to_lowercase().contains(&query) {
                         continue;
                     }
-                    if let Some(c) = self.chats.get(&hit.session) {
-                        rows.push(Item::new(format!("{} · {}", c.title(l), hit.excerpt), A::Reveal(hit.session, hit.block)))
+                    if let Some(c) = self.chats.get(&hit.session).filter(|c| p.filters.matches(c)) {
+                        rows.push(Item::new(format!("{} · {}", c.title(l), hit.excerpt), A::Reveal(hit.session, hit.block)).value(&self.working_location(c)).help(&hit.excerpt))
                     }
                 }
             }
@@ -351,10 +333,13 @@ impl App {
                     }
                 }
             }
-            Panel::Transcript(id, scope, block) => {
+            Panel::Transcript(id, scope, block, quote) => {
                 if let Some(s) = self.chats.get(&id).filter(|c| c.scope == scope).and_then(Chat::current) {
                     let command = |cmd| A::Transcript(id, scope.clone(), cmd);
                     rows.push(row(L::Copy, if s.view.selection().is_some() { command(TextCommand::Copy) } else { A::Disabled }).value("Ctrl+C"));
+                    if scope == Scope::Foreground {
+                        rows.push(row(L::Quote, quote.map_or(A::Disabled, |q| command(TextCommand::Quote(q)))));
+                    }
                     if let Some(block) = block {
                         rows.push(Item::new(if l.0 { "Копировать сообщение" } else { "Copy message" }, command(TextCommand::CopyMessage(block))));
                     }
@@ -369,6 +354,7 @@ impl App {
             }
             Panel::Changes(root) => return self.change_items(&root),
             Panel::Working => return self.working_items(),
+            Panel::SharedFolder(review) => return self.shared_folder_items(review),
             Panel::Settings => return self.settings_entries(p),
             Panel::Quota => return std::iter::once(self.usage_header()).chain(self.quotas()).collect(),
             Panel::Workers(id, expanded) => return self.workers(id, expanded),
@@ -498,19 +484,19 @@ impl App {
             pop.workers_changed = false;
         } else if !refreshing && !matches!(pop.kind, Panel::Workers(..)) {
             let next = self.entries(&pop);
-            if matches!(pop.kind, Panel::Quota | Panel::Settings | Panel::Setup(_) | Panel::Select(_, Selector::Model | Selector::Effort)) {
+            if matches!(pop.kind, Panel::Working | Panel::Palette | Panel::Quota | Panel::Settings | Panel::Setup(_) | Panel::Select(_, Selector::Model | Selector::Effort)) {
                 if let Some(previous) = pop.entries.get(pop.selected).map(|i| &i.action).filter(|a| **a != A::Disabled) {
                     let position = next.iter().position(|i| i.action == *previous).or_else(|| {
                         let A::Connect(target) = previous else { return None };
                         next.iter().position(|i| matches!(&i.action, A::Check(t) if t == target))
                     });
                     if let Some(index) = position {
-                        pop.reveal |= pop.follow_check && index != pop.selected && matches!(next[index].action, A::Check(_));
+                        pop.reveal |= index != pop.selected && (matches!(pop.kind, Panel::Working | Panel::Palette) || pop.follow_check && matches!(next[index].action, A::Check(_)));
                         pop.selected = index;
                     }
                 }
             }
-            if matches!(pop.kind, Panel::Select(_, Selector::Model | Selector::Effort)) && next.get(pop.selected).is_none_or(|i| i.action == A::Disabled) {
+            if matches!(pop.kind, Panel::Working | Panel::Select(_, Selector::Model | Selector::Effort)) && next.get(pop.selected).is_none_or(|i| i.action == A::Disabled) {
                 pop.selected = next.iter().position(|v| v.checked == Some(true) && v.action != A::Disabled).or_else(|| next.iter().position(|v| v.action != A::Disabled)).unwrap_or_default();
             }
             pop.entries = next;
@@ -545,6 +531,7 @@ impl App {
             Panel::Utility(ref d) => (d.title, 560., true),
             Panel::Import => (L::Import, 680., true),
             Panel::Recover(_) => (L::Recover, 560., true),
+            Panel::Context(_) if pop.context.as_ref().is_some_and(recovery::Review::imported) => (L::ImportContext, 620., true),
             Panel::Context(_) => (L::RecoverySummary, 620., true),
             Panel::Setup(_) => (L::Setup, 540., true),
             Panel::ClaudeExtra(_, view) => (view.label(), 560., true),
@@ -568,7 +555,8 @@ impl App {
             Panel::Transcript(..) => (L::Context, 240., false),
             Panel::Resend(..) => (L::Review, 460., true),
             Panel::Changes(_) => (L::GitChanges, 540., false),
-            Panel::Working => (L::Running, 390., false),
+            Panel::Working => (L::Running, 460., false),
+            Panel::SharedFolder(_) => (L::Project, 460., false),
             Panel::Approval(..) => (L::Review, 480., false),
             Panel::Rename(_) | Panel::RenameProject(_) => (L::Rename, 440., true),
             Panel::Link(..) => (L::Open, 296., false),
@@ -583,22 +571,23 @@ impl App {
             _ => None,
         };
         let history_field = matches!(pop.kind, Panel::Import | Panel::Context(_));
+        let filter_height = if pop.kind == Panel::Palette { 32. * k } else { 0. };
         let header = if history_field {
             if pop.kind == Panel::Import {
                 88. * k
             } else {
-                142. * k
+                (6. * ui.line_height(Style::Prose) + 70. * k).min((self.size.h - 300. * k).max(142. * k))
             }
         } else if providers.is_some() {
             42. * k
         } else if editable {
-            54. * k
+            54. * k + filter_height
         } else if center || matches!(pop.kind, Panel::Quota | Panel::Approval(..)) {
             42. * k
         } else {
             6. * k
         };
-        let line = if providers.is_some() { 46. * k } else { 30. * k };
+        let line = if providers.is_some() || pop.kind == Panel::Working { 46. * k } else { 30. * k };
         let pinned = usize::from(pop.kind == Panel::Quota);
         let rows_h = pop.entries.iter().skip(pinned).filter(|i| !matches!(i.decor, Decor::Stop)).count() as f32 * line;
         if let Panel::Select(session, Selector::Model) = pop.kind {
@@ -611,7 +600,10 @@ impl App {
                 pop.anchor = hit.area;
             }
         }
-        let anchor = pop.anchor;
+        let mut anchor = pop.anchor;
+        if matches!(pop.kind, Panel::SharedFolder(_)) && anchor.y.max(self.size.h - anchor.bottom()) < rows_h + header + 16. * k {
+            anchor = Rect::default();
+        }
         let above = anchor.y - 10. * k;
         let below = self.size.h - anchor.bottom() - 10. * k;
         let prefer_up = if providers.is_some() { above >= below } else { matches!(pop.kind, Panel::Select(..)) && (above >= header + line + 6. * k || above >= below) };
@@ -680,7 +672,10 @@ impl App {
             } else {
                 9. * k
             };
-            let field = Rect::new(r.x + 10. * k, r.y + offset, r.w - 20. * k, header - offset - 9. * k);
+            let field = Rect::new(r.x + 10. * k, r.y + offset, r.w - 20. * k, header - offset - 9. * k - filter_height);
+            if filter_height > 0. {
+                pop.filters.draw(ui, sf, &self.projects, Rect::new(field.x, field.bottom() + 4. * k, field.w, filter_height));
+            }
             ui.gfx.dl.round_rect(field, p.background, 6. * k);
             ui.gfx.dl.outline(field, p.focus, 6. * k, k);
             let hint = if pop.kind == Panel::Import { ui.say("Search by title, project or date", "Поиск по названию, проекту или дате") } else { l.t(title) };
@@ -740,7 +735,7 @@ impl App {
                 ui.gfx.dl.rect(Rect::new(rr.x + 10. * k, rr.y, rr.w - 20. * k, k), p.border);
             }
             let enabled = item.action != A::Disabled;
-            if matches!(item.action, A::Import(import::Choice::Import) | A::Recover(_, true)) {
+            if matches!(item.action, A::Import(import::Choice::Import) | A::Recover(_, true) | A::AddContext(..)) {
                 let button = rr.inset(6. * k, 1. * k);
                 let label = if let Some(value) = &item.value { format!("{} · {value}", item.name) } else { item.name.clone() };
                 let width = (ui.measure(&label, Style::Control) + 32. * k).min(button.w);
@@ -786,7 +781,7 @@ impl App {
                     ui.gfx.dl.check(Rect::new(rr.right() - 25. * k, rr.y + rr.h / 2. - 7. * k, 14. * k, 14. * k), p.accent)
                 }
             }
-            if matches!(item.action, A::Pick(_, Choice::Model(..))) && !item.detail.is_empty() {
+            if matches!(item.action, A::Working(_) | A::Pick(_, Choice::Model(..))) && !item.detail.is_empty() {
                 ui.label(Rect::new(text.x, text.y + 2. * k, text.w, text.h / 2.), &item.name, Style::Control, color);
                 ui.label(Rect::new(text.x, text.y + text.h / 2., text.w, text.h / 2. - 2. * k), &item.detail, Style::Caption, p.secondary);
             } else if let Some(value) = &item.value {

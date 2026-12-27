@@ -14,12 +14,14 @@ mod activity;
 mod cards;
 mod messages;
 pub(crate) use messages::stamp;
+pub(crate) use work::relative;
 pub(crate) mod icons;
 
 use crate::effect::{Effect, GalleryImage, ImageLocation};
 use crate::markdown::{Markdown, Rich, Kind};
 use crate::model::{Expanded, Leaf, OperationField, Scroll, TextPosition, ViewState};
 use crate::ui::{Ui, TextRole};
+use crate::strings::Label;
 use syntra_core::document::{Applied, Document};
 use syntra_core::event::*;
 use syntra_core::ids::{ApprovalId, SessionId};
@@ -127,6 +129,7 @@ pub struct Response {
     pub capture: bool,
     pub cursor: CursorIcon,
     pub clipboard: Option<String>,
+    pub(crate) quote: Option<Result<String, Label>>,
     pub pending: Option<u64>,
     pub retry: Option<BlockId>,
     pub gallery: Option<GalleryImage>,
@@ -140,9 +143,35 @@ pub enum CopyResult {
     Pending(u64),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+const LOCAL_COPY_BYTES: usize = 64 << 10;
+const LOCAL_COPY_BLOCKS: u32 = 128;
+
+#[derive(Clone, Debug)]
+pub(crate) struct Quote(Arc<QuoteSelection>);
+
+#[derive(Debug)]
+struct QuoteSelection {
+    range: (TextPosition, TextPosition),
+    draft_revision: u64,
+    blocks: Result<Vec<std::sync::Weak<Block>>, Label>,
+}
+
+impl PartialEq for Quote {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Quote {
+    pub(crate) fn draft_revision(&self) -> u64 {
+        self.0.draft_revision
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum TextCommand {
     Copy,
+    Quote(Quote),
     CopyMessage(BlockId),
     SelectAll,
 }
@@ -306,32 +335,70 @@ impl TranscriptView {
         self.copy_range(document, a.min(b), a.max(b))
     }
 
-    fn copy_range(&mut self, document: &Document, from: TextPosition, to: TextPosition) -> CopyResult {
-        if from == to {
-            return CopyResult::Empty;
+    pub(crate) fn quote_request(&self, document: &Document, draft_revision: u64) -> Option<Quote> {
+        let (a, b) = self.selection()?;
+        let range = (a.min(b), a.max(b));
+        let blocks = Self::copy_blocks(document, range.0, range.1).map(|blocks| blocks.iter().map(Arc::downgrade).collect());
+        Some(Quote(Arc::new(QuoteSelection { range, draft_revision, blocks })))
+    }
+
+    fn quote_text(&self, document: &Document, quote: Quote) -> Result<String, Label> {
+        let (from, to) = quote.0.range;
+        if self.scope() != Scope::Foreground || self.selection().is_none_or(|(a, b)| (a.min(b), a.max(b)) != (from, to)) {
+            return Err(Label::QuoteChanged);
+        }
+        let captured = quote.0.blocks.as_ref().map_err(|e| *e)?;
+        let blocks = Self::copy_blocks(document, from, to)?;
+        if captured.iter().zip(&blocks).any(|(before, now)| !std::ptr::eq(before.as_ptr(), Arc::as_ptr(now))) {
+            return Err(Label::QuoteChanged);
+        }
+        let text = self.copy_loaded(&blocks, from, to);
+        if text.trim().is_empty() {
+            return Err(Label::QuoteEmpty);
+        }
+        if text.len() > LOCAL_COPY_BYTES {
+            return Err(Label::QuoteLimit);
+        }
+        Ok(text)
+    }
+
+    fn copy_blocks(document: &Document, from: TextPosition, to: TextPosition) -> Result<Vec<Arc<Block>>, Label> {
+        if to < from || to.block.0 - from.block.0 >= LOCAL_COPY_BLOCKS {
+            return Err(Label::QuoteLimit);
         }
         let mut blocks = Vec::new();
         let mut bytes = 0;
         for i in from.block.0..=to.block.0 {
-            let Some(b) = document.block(BlockId(i)) else { break };
+            let b = document.block(BlockId(i)).ok_or(Label::QuoteMissing)?;
             bytes += b.weight();
-            if bytes > 64 << 10 || blocks.len() >= 128 {
-                break;
+            if bytes > LOCAL_COPY_BYTES {
+                return Err(Label::QuoteLimit);
             }
             if let Body::Work(g) = &b.body {
                 if g.operations.iter().enumerate().any(|(i, r)| {
                     let span = selected(b.id, operation(i as u32, OperationField::Output, 0), (from, to));
                     !span.is_empty() && span.start < r.output.dropped
                 }) {
-                    break;
+                    return Err(Label::QuoteMissing);
                 }
             }
             blocks.push(b.clone());
         }
-        if blocks.last().is_some_and(|b| b.id == to.block) {
-            let mut out = String::new();
-            copy::copy_text(&blocks, from, to, &mut out, self.russian, &self.root);
-            return CopyResult::Ready(out);
+        Ok(blocks)
+    }
+
+    fn copy_loaded(&self, blocks: &[Arc<Block>], from: TextPosition, to: TextPosition) -> String {
+        let mut out = String::new();
+        copy::copy_text(blocks, from, to, &mut out, self.russian, &self.root);
+        out
+    }
+
+    fn copy_range(&mut self, document: &Document, from: TextPosition, to: TextPosition) -> CopyResult {
+        if from == to {
+            return CopyResult::Empty;
+        }
+        if let Ok(blocks) = Self::copy_blocks(document, from, to) {
+            return CopyResult::Ready(self.copy_loaded(&blocks, from, to));
         }
         let request = next();
         self.queued = Some(Effect::CopyRange { request, session: self.session, stream: self.scope(), from, to, russian: self.russian, root: self.root.clone() });

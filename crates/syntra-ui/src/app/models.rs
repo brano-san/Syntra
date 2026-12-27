@@ -120,7 +120,27 @@ pub(super) fn catalogue_status(l: Lang, models: &[ModelInfo], id: Option<&str>) 
     }
 }
 
+fn context_model<'a>(models: &'a [ModelInfo], id: Option<&'a str>) -> Option<&'a str> {
+    selection(models, id).map(|m| m.id.as_str()).or(id).filter(|id| !id.is_empty() && *id != "default")
+}
+
 impl Chat {
+    pub(super) fn context_usage(&self, models: &[ModelInfo]) -> Option<ContextUsage> {
+        let usage = self.status.context?;
+        let applied = self.status.applied.as_ref().or_else(|| self.status.ready.as_ref().map(|r| &r.settings))?;
+        let next = self.next_settings(models);
+        let selected = context_model(models, next.model.as_deref());
+        if next.awaiting_catalog || selected != context_model(models, applied.model.as_deref()) {
+            return None;
+        }
+        if let Some(reported) = self.status.effective_model.as_deref() {
+            if selected.is_some() && selected != context_model(models, Some(reported)) {
+                return None;
+            }
+        }
+        Some(usage)
+    }
+
     pub(super) fn next_settings(&self, models: &[ModelInfo]) -> ProviderSettings {
         let mut next = self.meta.settings.clone();
         if self.meta.provider.pin_default() && next.model.is_none() && !next.awaiting_catalog {

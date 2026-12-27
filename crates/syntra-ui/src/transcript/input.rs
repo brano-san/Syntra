@@ -121,6 +121,10 @@ impl TranscriptView {
         let mut r = Response { handled: true, redraw: true, ..Response::default() };
         let result = match command {
             TextCommand::Copy => self.copy(doc),
+            TextCommand::Quote(quote) => {
+                r.quote = Some(self.quote_text(doc, quote));
+                return r;
+            }
             TextCommand::CopyMessage(block) => messages::original(doc, block),
             TextCommand::SelectAll => {
                 if !doc.is_empty() {

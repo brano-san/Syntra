@@ -4,6 +4,7 @@ mod external;
 mod native;
 mod codex;
 pub(super) use codex::CodexResult;
+pub(super) use native::Report;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Listing {
@@ -37,7 +38,7 @@ impl App {
                 rows.push(Item::new(&path, Action::CopyCommand(path.clone())).value(l.t(L::CopyPath)).decor(Decor::Command));
             }
             if kind == Listing::Status {
-                rows.push(native::context_row(c, l));
+                rows.push(native::context_row(c.context_usage(models::catalogue(&self.setup, &c.meta)), l));
                 let settings = &c.meta.settings;
                 let model = settings.model.as_deref().unwrap_or(c.meta.provider.label());
                 rows.push(Item::new(model, Action::Open(Panel::Select(id, Selector::Effort))).value(settings.effort.as_deref().unwrap_or(l.t(L::Effort))));
