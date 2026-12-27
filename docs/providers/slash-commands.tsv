@@ -184,7 +184,7 @@ codex	0.177.4	tui	debug-m-drop	debug-m-drop	/debug-m-drop	Runtime / debug-m-drop
 codex	0.177.4	tui	debug-m-update	debug-m-update	/debug-m-update	Runtime / debug-m-update	private	no verified executor	deny	no external action	registry	not-run
 codex	0.177.4	tui	delete	delete	/delete	Local delete confirmation	syntra-ui	enabled / applicable session	local	modal	registry	not-run
 codex	0.177.4	tui	diff	diff	/diff	Workspace changes	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
-codex	0.177.4	tui	dot	dot	/dot	Open personal Dot	syntra-command	local Codex with tui_dots and ChatGPT access	separate PTY	verified /dot selection	codex_dot + codex_dot_installed	sign-in gate
+codex	0.177.4	tui	dot	dot	/dot	Open personal Dot	syntra-command	local Codex with tui_dots and ChatGPT access	separate PTY	verified /dot selection	codex_dot + codex_dot_installed	sign-in gate, owner mismatch in Windows
 codex	0.177.4	syntra	effort	effort	/effort	Effort slider	syntra-ui	enabled / applicable session	local	no external action	registry	not-run
 codex	0.177.4	tui	exit	exit	/exit	Runtime / exit	syntra-command	availability depends on provider and target	action dependent	confirm consequential actions	registry	not-run
 codex	0.177.4	tui	experimental	experimental	/experimental	Experimental flags	codex-rpc	experimentalFeature/list / ready	review and changes deny	review and goal mutation modal	codex_commands	not-run
