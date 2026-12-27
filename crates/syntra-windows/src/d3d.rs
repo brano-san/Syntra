@@ -1,6 +1,6 @@
 use crate::{Rgba, WindowsError};
 use syntra_gfx::atlas::Slot;
-use syntra_gfx::render::{Instance, TextureId};
+use syntra_gfx::render::{Color, Instance, TextureId};
 use syntra_gfx::text::{Gfx, TextBackend};
 use std::collections::HashMap;
 use windows::Win32::Foundation::HWND;
@@ -21,8 +21,8 @@ static PS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ui_ps.cso"));
 #[repr(C)]
 struct Globals {
     viewport: [f32; 2],
-    text_contrast: f32,
-    _pad: f32,
+    mask_scale: f32,
+    color_scale: f32,
 }
 
 #[derive(Clone)]
@@ -76,8 +76,9 @@ pub struct D3dRenderer {
     capacity: usize,
     globals: ID3D11Buffer,
     atlas_size: u32,
-    atlas: ID3D11Texture2D,
-    atlas_srv: ID3D11ShaderResourceView,
+    masks: Option<AtlasPlane>,
+    colors: Option<AtlasPlane>,
+    previous: Option<(Color, Vec<Instance>)>,
     textures: HashMap<TextureId, ID3D11ShaderResourceView>,
     size: (u32, u32),
 }
@@ -94,9 +95,45 @@ struct Presentation {
     target: WindowTarget,
 }
 
-fn texture(device: &ID3D11Device, (w, h): (u32, u32)) -> Result<(ID3D11Texture2D, ID3D11ShaderResourceView), WindowsError> {
-    let desc =
-        D3D11_TEXTURE2D_DESC { Width: w, Height: h, MipLevels: 1, ArraySize: 1, Format: DXGI_FORMAT_R8G8B8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Usage: D3D11_USAGE_DEFAULT, BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32, ..Default::default() };
+struct AtlasPlane {
+    texture: ID3D11Texture2D,
+    view: ID3D11ShaderResourceView,
+    rows: u32,
+}
+
+impl AtlasPlane {
+    fn new(device: &ID3D11Device, size: u32, rows: u32, format: DXGI_FORMAT) -> Result<Self, WindowsError> {
+        let (texture, view) = texture(device, (size, rows), format)?;
+        Ok(Self { texture, view, rows })
+    }
+
+    fn upload(plane: &mut Option<Self>, dev: &Gpu, size: u32, format: DXGI_FORMAT, rects: &[(Slot, usize)], data: &[u8]) -> Result<(), WindowsError> {
+        let Some(bottom) = rects.iter().map(|(slot, _)| slot.y.saturating_add(slot.h)).max() else {
+            return Ok(());
+        };
+        if bottom > size {
+            return Err(E_INVALIDARG.into());
+        }
+        let required = bottom.saturating_add(1).min(size);
+        if plane.as_ref().is_none_or(|p| p.rows < required) {
+            let rows = required.max(64).checked_next_power_of_two().ok_or(E_INVALIDARG)?.min(size);
+            let next = Self::new(&dev.device, size, rows, format)?;
+            if let Some(old) = plane {
+                // SAFETY: Both textures share a width and format and the new surface has more rows.
+                unsafe { dev.ctx.CopySubresourceRegion(&next.texture, 0, 0, 0, 0, &old.texture, 0, None) };
+            }
+            *plane = Some(next);
+        }
+        let plane = com_output(plane.as_ref())?;
+        for &(slot, offset) in rects {
+            update(&dev.ctx, &plane.texture, (size, plane.rows), slot, data.get(offset..).ok_or(E_INVALIDARG)?, if format == DXGI_FORMAT_A8_UNORM { 1 } else { 4 })?;
+        }
+        Ok(())
+    }
+}
+
+fn texture(device: &ID3D11Device, (w, h): (u32, u32), format: DXGI_FORMAT) -> Result<(ID3D11Texture2D, ID3D11ShaderResourceView), WindowsError> {
+    let desc = D3D11_TEXTURE2D_DESC { Width: w, Height: h, MipLevels: 1, ArraySize: 1, Format: format, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Usage: D3D11_USAGE_DEFAULT, BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32, ..Default::default() };
     let (mut tex, mut srv) = (None, None);
     // SAFETY: The device owns both resources and the outputs are initialized by D3D.
     unsafe {
@@ -107,22 +144,22 @@ fn texture(device: &ID3D11Device, (w, h): (u32, u32)) -> Result<(ID3D11Texture2D
     }
 }
 
-fn upload_pitch(slot: Slot, (width, height): (u32, u32), len: usize) -> Option<u32> {
+fn upload_pitch(slot: Slot, (width, height): (u32, u32), len: usize, bytes_per_pixel: u32) -> Option<u32> {
     if slot.w == 0 || slot.h == 0 || slot.x.checked_add(slot.w)? > width || slot.y.checked_add(slot.h)? > height {
         return None;
     }
-    let pitch = slot.w.checked_mul(4)?;
+    let pitch = slot.w.checked_mul(bytes_per_pixel)?;
     ((pitch as usize).checked_mul(slot.h as usize)? <= len).then_some(pitch)
 }
 
-fn update(ctx: &ID3D11DeviceContext, tex: &ID3D11Texture2D, size: (u32, u32), slot: Slot, rgba: &[u8]) -> Result<(), WindowsError> {
-    let Some(pitch) = upload_pitch(slot, size, rgba.len()) else {
+fn update(ctx: &ID3D11DeviceContext, tex: &ID3D11Texture2D, size: (u32, u32), slot: Slot, bytes: &[u8], bytes_per_pixel: u32) -> Result<(), WindowsError> {
+    let Some(pitch) = upload_pitch(slot, size, bytes.len(), bytes_per_pixel) else {
         return Err(E_INVALIDARG.into());
     };
     let b = D3D11_BOX { left: slot.x, top: slot.y, front: 0, right: slot.x + slot.w, bottom: slot.y + slot.h, back: 1 };
     // SAFETY: The checked pitch and box fit the source slice and destination texture.
     unsafe {
-        ctx.UpdateSubresource(tex, 0, Some(&b), rgba.as_ptr().cast(), pitch, 0);
+        ctx.UpdateSubresource(tex, 0, Some(&b), bytes.as_ptr().cast(), pitch, 0);
     }
     Ok(())
 }
@@ -223,8 +260,7 @@ impl D3dRenderer {
         let capacity = 1024;
         let instances = buffer(device, capacity * size_of::<Instance>(), D3D11_BIND_VERTEX_BUFFER)?;
         let globals = buffer(device, size_of::<Globals>(), D3D11_BIND_CONSTANT_BUFFER)?;
-        let (atlas, atlas_srv) = texture(device, (atlas_size, atlas_size))?;
-        Ok(Self { dev: dev.gpu.clone(), present, rtv, instances, capacity, globals, atlas_size, atlas, atlas_srv, textures: HashMap::new(), size })
+        Ok(Self { dev: dev.gpu.clone(), present, rtv, instances, capacity, globals, atlas_size, masks: None, colors: None, previous: None, textures: HashMap::new(), size })
     }
 
     pub fn offscreen(dev: &D3dDevice, (w, h): (u32, u32), atlas_size: u32) -> Result<Self, WindowsError> {
@@ -257,12 +293,6 @@ impl D3dRenderer {
                 std::hint::spin_loop();
             }
         }
-        Ok(())
-    }
-
-    pub fn grow_atlas(&mut self, size: u32) -> Result<(), WindowsError> {
-        (self.atlas, self.atlas_srv) = texture(&self.dev.device, (size, size))?;
-        self.atlas_size = size;
         Ok(())
     }
 
@@ -301,6 +331,20 @@ impl D3dRenderer {
         device_lost(e.code()) || unsafe { self.dev.device.GetDeviceRemovedReason() }.is_err()
     }
 
+    pub(crate) fn unchanged<B: TextBackend>(&self, size: (u32, u32), gfx: &Gfx<B>) -> bool {
+        let Some((clear, instances)) = &self.previous else { return false };
+        self.size == size
+            && self.atlas_size == gfx.atlas_size()
+            && !gfx.atlas_reset
+            && gfx.uploads.data.is_empty()
+            && !gfx.textures.has_changes()
+            && *clear == gfx.dl.clear
+            && *instances == gfx.dl.instances
+            && self.present.as_ref().is_some_and(|p| p.shown)
+            // SAFETY: The device is still owned and a lost device must follow the normal recovery path.
+            && unsafe { self.dev.device.GetDeviceRemovedReason() }.is_ok()
+    }
+
     pub(crate) fn renderer_name(&self) -> &'static str {
         if self.dev.warp {
             "d3d11-warp"
@@ -313,20 +357,21 @@ impl D3dRenderer {
         use syntra_gfx::diagnostics;
         let upload = diagnostics::span("gpu_upload");
         if self.atlas_size != gfx.atlas_size() {
-            self.grow_atlas(gfx.atlas_size())?;
+            self.masks = None;
+            self.colors = None;
+            self.atlas_size = gfx.atlas_size();
         }
         for id in gfx.textures.evictions() {
             self.textures.remove(&id);
         }
         gfx.textures.upload::<WindowsError>(|u| {
-            let (tex, view) = texture(&self.dev.device, (u.w, u.h))?;
-            update(&self.dev.ctx, &tex, (u.w, u.h), Slot { x: 0, y: 0, w: u.w, h: u.h }, &u.rgba)?;
+            let (tex, view) = texture(&self.dev.device, (u.w, u.h), DXGI_FORMAT_R8G8B8A8_UNORM)?;
+            update(&self.dev.ctx, &tex, (u.w, u.h), Slot { x: 0, y: 0, w: u.w, h: u.h }, &u.rgba, 4)?;
             self.textures.insert(u.id, view);
             Ok(())
         })?;
-        for &(slot, offset) in &gfx.uploads.rects {
-            update(&self.dev.ctx, &self.atlas, (self.atlas_size, self.atlas_size), slot, gfx.uploads.data.get(offset..).ok_or(E_INVALIDARG)?)?;
-        }
+        AtlasPlane::upload(&mut self.masks, &self.dev, self.atlas_size, DXGI_FORMAT_A8_UNORM, &gfx.uploads.masks, &gfx.uploads.data)?;
+        AtlasPlane::upload(&mut self.colors, &self.dev, self.atlas_size, DXGI_FORMAT_R8G8B8A8_UNORM, &gfx.uploads.rects, &gfx.uploads.data)?;
         gfx.uploads.clear();
         drop(upload);
         let list = &gfx.dl;
@@ -344,7 +389,9 @@ impl D3dRenderer {
                 self.write(&self.instances, &list.instances)?;
             }
             let (w, h) = self.size;
-            self.write(&self.globals, &[Globals { viewport: [w as f32, h as f32], text_contrast: 0.5, _pad: 0.0 }])?;
+            let masks = self.masks.as_ref().or(self.colors.as_ref());
+            let scale = |p: Option<&AtlasPlane>| p.map_or(1., |p| self.atlas_size as f32 / p.rows as f32);
+            self.write(&self.globals, &[Globals { viewport: [w as f32, h as f32], mask_scale: scale(masks), color_scale: scale(self.colors.as_ref()) }])?;
 
             let d = &self.dev;
             let ctx = &d.ctx;
@@ -363,14 +410,14 @@ impl D3dRenderer {
             ctx.VSSetConstantBuffers(0, Some(&[Some(self.globals.clone())]));
             ctx.PSSetShader(&d.ps, None);
             ctx.PSSetConstantBuffers(0, Some(&[Some(self.globals.clone())]));
-            ctx.PSSetShaderResources(0, Some(&[Some(self.atlas_srv.clone())]));
+            ctx.PSSetShaderResources(0, Some(&[masks.map(|p| p.view.clone()), None, self.colors.as_ref().map(|p| p.view.clone())]));
             ctx.PSSetSamplers(0, Some(&[Some(d.sampler.clone())]));
             for batch in list.batches() {
                 let view = batch.texture.map(|id| self.textures.get(&id).cloned().ok_or(E_INVALIDARG)).transpose()?;
                 ctx.PSSetShaderResources(1, Some(&[view]));
                 ctx.DrawInstanced(4, batch.range.len() as u32, 0, batch.range.start as u32);
             }
-            ctx.PSSetShaderResources(0, Some(&[None, None]));
+            ctx.PSSetShaderResources(0, Some(&[None, None, None]));
             if let Some(present) = &mut self.present {
                 present.swap.Present(1, DXGI_PRESENT(0)).ok()?;
                 diagnostics::submit();
@@ -385,6 +432,13 @@ impl D3dRenderer {
                         composition.show(&present.swap)?;
                     }
                     present.shown = true;
+                }
+                if self.dev.warp && matches!(present.target, WindowTarget::Composite(_)) && list.instances.len() <= 1024 {
+                    let (clear, instances) = self.previous.get_or_insert_with(Default::default);
+                    *clear = list.clear;
+                    instances.clone_from(&list.instances);
+                } else {
+                    self.previous = None;
                 }
             }
             Ok(())
@@ -416,13 +470,21 @@ impl D3dRenderer {
         if self.atlas_size != next.atlas_size {
             return Err(E_INVALIDARG.into());
         }
-        // SAFETY: All source textures are single-level RGBA and the destinations have matching dimensions. UpdateSubresource copies before returning.
+        // SAFETY: Each destination matches its source format and dimensions. UpdateSubresource copies before returning.
         unsafe {
-            self.read_texture(&self.atlas, |_, map| next.dev.ctx.UpdateSubresource(&next.atlas, 0, None, map.pData, map.RowPitch, 0))?;
+            for (source, dest) in [(&self.masks, &mut next.masks), (&self.colors, &mut next.colors)] {
+                if let Some(plane) = source {
+                    *dest = Some(self.read_texture(&plane.texture, |desc, map| -> Result<_, WindowsError> {
+                        let plane = AtlasPlane::new(&next.dev.device, desc.Width, desc.Height, desc.Format)?;
+                        next.dev.ctx.UpdateSubresource(&plane.texture, 0, None, map.pData, map.RowPitch, 0);
+                        Ok(plane)
+                    })??);
+                }
+            }
             for (&id, view) in &self.textures {
                 let source = view.GetResource()?.cast::<ID3D11Texture2D>()?;
                 let view = self.read_texture(&source, |desc, map| -> Result<_, WindowsError> {
-                    let (tex, view) = texture(&next.dev.device, (desc.Width, desc.Height))?;
+                    let (tex, view) = texture(&next.dev.device, (desc.Width, desc.Height), desc.Format)?;
                     next.dev.ctx.UpdateSubresource(&tex, 0, None, map.pData, map.RowPitch, 0);
                     Ok(view)
                 })??;
@@ -550,6 +612,7 @@ impl D3dRenderer {
     pub fn resize(&mut self, width: u32, height: u32) -> Result<(), WindowsError> {
         if self.size != (width, height) {
             let present = self.present.as_ref().ok_or(E_POINTER)?;
+            self.previous = None;
             self.rtv = None;
             // SAFETY: All back buffer references have been released before resizing.
             unsafe {

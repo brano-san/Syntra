@@ -11,7 +11,11 @@ fn capture_is_opt_in_redacted_and_preserves_a_mark_across_stop_and_rotation() {
     fs::write(folder.join("warnings.jsonl"), vec![b' '; 256 * 1024]).unwrap();
     fs::write(folder.join("trace-not-mine.jsonl"), "keep").unwrap();
     let recorder = Recorder::start(folder.clone()).unwrap();
+    assert!(LOG.get().unwrap().writer.get().is_none());
+    assert!(!command(Command::Incident));
+    assert!(LOG.get().unwrap().writer.get().is_none());
     warn("offline");
+    assert!(LOG.get().unwrap().writer.get().unwrap().is_some());
     assert!(!command(Command::Incident));
     assert!(command(Command::Start));
     input(&Event::Text("private-payload".to_owned()), 42);

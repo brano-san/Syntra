@@ -56,6 +56,10 @@ impl TexturePool {
         self.used
     }
 
+    pub fn has_changes(&self) -> bool {
+        !self.pending.is_empty() || !self.evicted.is_empty()
+    }
+
     pub fn get(&self, key: u64) -> Option<TextureId> {
         self.entries.get(&key).map(|e| e.id)
     }

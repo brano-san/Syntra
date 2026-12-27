@@ -61,7 +61,7 @@ fn assert_frame_preserved(before: &crate::Rgba, after: crate::Rgba, size: (u32, 
 }
 
 fn exercise_transfer(hwnd: HWND, next: D3dDevice) -> Result<()> {
-    let mut gfx = Gfx::new(DWriteText::new()?, INITIAL_ATLAS);
+    let mut gfx = Gfx::with_mask_atlas(DWriteText::new()?, INITIAL_ATLAS);
     let mut gpu = D3dRenderer::new(&D3dDevice::new(true)?, hwnd, (320, 200), INITIAL_ATLAS)?;
     assert!(gpu.supports_transparency());
     let image = [0xff0000ff_u32, 0x00ff00ff, 0x0000ffff, 0x102030ff, 0xffff00ff, 0x00ffffff].into_iter().flat_map(u32::to_be_bytes).collect();
@@ -69,10 +69,24 @@ fn exercise_transfer(hwnd: HWND, next: D3dDevice) -> Result<()> {
     gfx.textures.insert(2, 1, 1, vec![48, 224, 112, 255]).unwrap();
     transfer_scene(&mut gfx);
     gpu.draw(&mut gfx)?;
+    transfer_scene(&mut gfx);
+    assert!(gpu.unchanged((320, 200), &gfx));
+    assert!(!gpu.unchanged((256, 96), &gfx));
+    gfx.dl.clear = Color::rgb(0x040506);
+    assert!(!gpu.unchanged((320, 200), &gfx));
+    transfer_scene(&mut gfx);
+    gfx.dl.instances[0].rect[0] += 1.;
+    assert!(!gpu.unchanged((320, 200), &gfx));
+    transfer_scene(&mut gfx);
+    gfx.textures.insert(3, 1, 1, vec![96, 112, 80, 255]).unwrap();
+    assert!(!gpu.unchanged((320, 200), &gfx));
+    gfx.textures.release(3);
+    assert!(gpu.unchanged((320, 200), &gfx));
     gpu.resize(256, 96)?;
     gfx.resize_atlas(INITIAL_ATLAS * 2);
     transfer_scene(&mut gfx);
     assert!(!gfx.uploads.rects.is_empty());
+    assert!(!gfx.uploads.masks.is_empty());
     gpu.draw(&mut gfx)?;
     let before = gpu.replay_presented_frame(&mut gfx)?;
     assert_eq!((before.width, before.height), (256, 96));
@@ -94,6 +108,7 @@ fn exercise_transfer(hwnd: HWND, next: D3dDevice) -> Result<()> {
     assert_eq!(gpu.waitable(), Some(old_wait));
     transfer_scene(&mut gfx);
     assert!(gfx.uploads.rects.is_empty());
+    assert!(gfx.uploads.masks.is_empty());
     gpu.draw(&mut gfx)?;
     assert!(gpu.replay_presented_frame(&mut gfx)?.rgba == before.rgba);
 
@@ -105,6 +120,7 @@ fn exercise_transfer(hwnd: HWND, next: D3dDevice) -> Result<()> {
         gpu.resize(width, height)?;
         transfer_scene(&mut gfx);
         assert!(gfx.uploads.rects.is_empty());
+        assert!(gfx.uploads.masks.is_empty());
         gpu.draw(&mut gfx)?;
         assert_frame_preserved(&before, gpu.replay_presented_frame(&mut gfx)?, (width, height));
     }

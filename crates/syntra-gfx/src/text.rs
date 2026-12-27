@@ -5,6 +5,9 @@ use unicode_segmentation::UnicodeSegmentation;
 use crate::render::{Color, DrawList, Rect};
 use crate::texture::TexturePool;
 
+#[cfg(test)]
+mod tests;
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum FontFamily {
     Ui,
@@ -110,12 +113,15 @@ pub trait TextBackend {
 #[derive(Default)]
 pub struct Uploads {
     pub rects: Vec<(Slot, usize)>,
+    pub masks: Vec<(Slot, usize)>,
     pub data: Vec<u8>,
+    compact_masks: bool,
 }
 
 impl Uploads {
     pub fn clear(&mut self) {
         self.rects.clear();
+        self.masks.clear();
         self.data.clear();
     }
 }
@@ -186,6 +192,12 @@ pub struct Gfx<B: TextBackend> {
 }
 
 impl<B: TextBackend> Gfx<B> {
+    pub fn with_mask_atlas(text: B, atlas_size: u32) -> Self {
+        let mut gfx = Self::new(text, atlas_size);
+        gfx.uploads.compact_masks = true;
+        gfx
+    }
+
     pub fn new(text: B, atlas_size: u32) -> Self {
         Self {
             text,
@@ -400,13 +412,49 @@ impl Cell {
         (self.b - self.a).abs()
     }
 }
+pub(crate) fn simple_character(c: char) -> bool {
+    matches!(c, ' '..='~' | 'А'..='я' | 'ё' | 'Ё')
+}
+
+fn direct_cells<'a>(s: &str, t: &'a ShapedText) -> Option<impl ExactSizeIterator<Item = Cell> + 'a> {
+    if s.len() < t.glyphs.len() || s.len() > t.glyphs.len().saturating_mul(2) {
+        return None;
+    }
+    let mut chars = s.char_indices();
+    for glyph in &t.glyphs {
+        let (start, c) = chars.next()?;
+        let right = glyph.x + glyph.advance;
+        if glyph.cluster as usize != start || glyph.rtl || right <= glyph.x || !simple_character(c) {
+            return None;
+        }
+    }
+    if chars.next().is_some() {
+        return None;
+    }
+    let len = s.len();
+    Some(t.glyphs.iter().enumerate().map(move |(i, glyph)| Cell { start: glyph.cluster as usize, end: t.glyphs.get(i + 1).map_or(len, |next| next.cluster as usize), a: glyph.x, b: glyph.x + glyph.advance }))
+}
+
 pub(crate) fn cells(s: &str, t: &ShapedText) -> Vec<Cell> {
-    let mut bounds: Vec<_> = s.grapheme_indices(true).map(|(i, _)| i).collect();
-    if bounds.is_empty() {
+    direct_cells(s, t).map_or_else(|| clustered_cells(s, t), Iterator::collect)
+}
+
+pub(crate) fn visit_cells(s: &str, t: &ShapedText, visit: impl FnMut(Cell)) {
+    if let Some(cells) = direct_cells(s, t) {
+        cells.for_each(visit);
+    } else {
+        clustered_cells(s, t).into_iter().for_each(visit);
+    }
+}
+
+fn clustered_cells(s: &str, t: &ShapedText) -> Vec<Cell> {
+    if s.is_empty() {
         return Vec::new();
     }
+    let mut bounds = Vec::with_capacity(t.glyphs.len() + 1);
+    bounds.extend(s.grapheme_indices(true).map(|(i, _)| i));
     bounds.push(s.len());
-    let mut groups = Vec::<(usize, f32, f32, bool)>::new();
+    let mut groups = Vec::<(usize, f32, f32, bool)>::with_capacity(t.glyphs.len() + 1);
     for g in &t.glyphs {
         let i = bounds.partition_point(|&b| b <= g.cluster as usize).saturating_sub(1).min(bounds.len() - 2);
         let right = g.x + g.advance;
@@ -537,11 +585,20 @@ impl<B: TextBackend> GlyphCtx<'_, B> {
             return None;
         };
         let bm = &*self.scratch;
-        self.uploads.rects.push((slot, self.uploads.data.len()));
-        if bm.color || bm.lcd {
-            self.uploads.data.extend_from_slice(&bm.data);
+        if self.uploads.compact_masks && !bm.color {
+            self.uploads.masks.push((slot, self.uploads.data.len()));
+            if bm.lcd {
+                self.uploads.data.extend(bm.data.as_chunks::<4>().0.iter().map(|pixel| pixel[3]));
+            } else {
+                self.uploads.data.extend_from_slice(&bm.data);
+            }
         } else {
-            self.uploads.data.extend(bm.data.iter().flat_map(|&a| [a, a, a, a]));
+            self.uploads.rects.push((slot, self.uploads.data.len()));
+            if bm.color || bm.lcd {
+                self.uploads.data.extend_from_slice(&bm.data);
+            } else {
+                self.uploads.data.extend(bm.data.iter().flat_map(|&a| [a, a, a, a]));
+            }
         }
         let bounds = Rect::new(bm.left as f32, -(bm.top as f32), w as f32, h as f32);
         Some(GlyphSlot { uv: uv(slot, self.atlas.size()), bounds, color: bm.color, lcd: bm.lcd && !bm.color })

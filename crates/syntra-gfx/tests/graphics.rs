@@ -105,6 +105,26 @@ fn pinned_texture_prevents_destructive_replacement() {
 }
 
 #[test]
+fn packed_masks_upload_once_and_match_interleaved_pixels() {
+    let style = FontStyle::new(FontFamily::Ui, 10., false);
+    let render = |mut gfx: Gfx<TestText>, packed| {
+        let mut canvas = Canvas::new(40, 22);
+        gfx.begin(Color::rgb(0x102030));
+        gfx.text(1., 14., "Ax", style, Color::rgb(0xffffff), 39.);
+        assert_eq!(gfx.uploads.data.len(), if packed { 50 } else { 200 });
+        canvas.render(&mut gfx);
+        assert!(gfx.uploads.masks.is_empty() && gfx.uploads.rects.is_empty() && gfx.uploads.data.is_empty());
+        gfx.begin(Color::rgb(0x102030));
+        gfx.text(1., 14., "Ax", style, Color::rgb(0xffffff), 39.);
+        assert!(gfx.uploads.data.is_empty());
+        canvas.render(&mut gfx);
+        assert!(canvas.rgba.as_chunks::<4>().0.contains(&[255; 4]));
+        canvas.rgba
+    };
+    assert_eq!(render(Gfx::new(TestText, 64), false), render(Gfx::with_mask_atlas(TestText, 64), true));
+}
+
+#[test]
 fn atlas_never_reuses_live_slots() {
     let mut gfx = Gfx::new(TestText, 12);
     let s = FontStyle::new(FontFamily::Ui, 10., false);
