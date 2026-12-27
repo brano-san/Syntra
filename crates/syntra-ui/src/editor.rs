@@ -288,13 +288,16 @@ impl Editor {
         self.scroll = (self.scroll + by).clamp(0., self.maximum);
         self.reveal = false
     }
-    fn layout<B: TextBackend>(ui: &mut Ui<'_, B>, text: &str, spans: &[Span], width: f32, line: f32) -> TextLayout {
-        let mut layout = TextLayout::new(width.max(1.), line, line * 2., true);
+    fn layout<B: TextBackend>(ui: &mut Ui<'_, B>, text: &str, spans: &[Span], width: f32, line: f32, spare: Option<TextLayout>) -> TextLayout {
+        let mut layout = match spare {
+            Some(layout) => layout.restart(width.max(1.), line, line * 2., true),
+            None => TextLayout::new(width.max(1.), line, line * 2., true),
+        };
         layout.step(ui.gfx, text, spans, usize::MAX);
         layout
     }
 
-    pub fn measure<B: TextBackend>(&self, ui: &mut Ui<'_, B>, width: f32, limit: f32) -> (f32, Option<TextLayout>) {
+    pub fn measure<B: TextBackend>(&self, ui: &mut Ui<'_, B>, width: f32, limit: f32, spare: &mut Option<TextLayout>) -> (f32, Option<TextLayout>) {
         let line = ui.line_height(TextRole::Prose);
         if self.draft.text.is_empty() && self.preedit.text.is_empty() {
             return (line, None);
@@ -307,7 +310,7 @@ impl Editor {
             text.to_mut().replace_range(self.selection(), &self.preedit.text);
         }
         let spans = [Span::new(0..text.len(), ui.style(TextRole::Prose), ui.palette.text)];
-        let layout = Self::layout(ui, &text, &spans, width, line);
+        let layout = Self::layout(ui, &text, &spans, width, line, spare.take());
         (layout.height().min(limit), self.preedit.text.is_empty().then_some(layout))
     }
 
@@ -315,7 +318,7 @@ impl Editor {
         self.draw_measured(ui, area, focus, hint, None)
     }
 
-    pub fn draw_measured<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, area: Rect, focus: bool, hint: &str, measured: Option<TextLayout>) -> Option<Rect> {
+    pub fn draw_measured<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, area: Rect, focus: bool, hint: &str, measured: Option<&TextLayout>) -> Option<Rect> {
         let role = TextRole::Prose;
         let composing = focus && !self.preedit.text.is_empty();
         if self.reveal || composing {
@@ -365,7 +368,13 @@ impl Editor {
             ui.gfx.dl.confine(first, area);
             return focus.then_some(caret);
         }
-        let p = measured.unwrap_or_else(|| Self::layout(ui, &text, &spans, area.w, h));
+        let layout;
+        let p = if let Some(measured) = measured {
+            measured
+        } else {
+            layout = Self::layout(ui, &text, &spans, area.w, h, None);
+            &layout
+        };
         let caret = p.caret(cursor, false);
         self.maximum = (p.height() - area.h).max(0.);
         if let Some(at) = self.page {

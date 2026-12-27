@@ -69,7 +69,7 @@ impl App {
             .max(1.);
         let minimum = if spacious { 80. * k } else { (line + padding).max(46. * k) };
         let max_height = (r.h * 0.40).min(248. * k).min(r.h - footer - chip - 68. * k).max(minimum);
-        let (content, measured) = c.editor.measure(ui, edit_width, max_height - padding);
+        let (content, measured) = c.editor.measure(ui, edit_width, max_height - padding, &mut self.surface.composer_layout);
         let height = (content + padding).max(minimum) + chip;
         let greeting = if shared.is_some() && !suggesting {
             (r.h - height - footer).clamp(0., 66. * k)
@@ -91,7 +91,7 @@ impl App {
             ui.text_scale *= ((w - 3. * k) / natural).clamp(0.55, 1.);
             center(ui, rect, l.t(L::Greeting), Style::Greeting, p.text);
             ui.text_scale = scale;
-            self.surface.tree.nodes.push(Node::new(id.0 ^ 0x2000000000000000, Some(self.surface.parent), Role::Heading, l.t(L::Greeting), rect));
+            self.surface.node(id.0 ^ 0x2000000000000000, Some(self.surface.parent), Role::Heading, l.t(L::Greeting), rect);
         }
         let focus = focused && self.focus == Region::Composer && self.popup.is_none() && self.focused.as_ref().is_none_or(|a| matches!(a, Action::Field(_)));
         ui.gfx.dl.round_rect(input, p.input, 14. * k);
@@ -184,8 +184,11 @@ impl App {
         } else {
             l.t(L::Prompt)
         };
-        if let Some(caret) = c.editor.draw_measured(ui, edit, focus, hint, measured) {
+        if let Some(caret) = c.editor.draw_measured(ui, edit, focus, hint, measured.as_ref()) {
             *ime = Some(caret)
+        }
+        if let Some(layout) = measured.filter(|layout| layout.heap_bytes() <= 32 * 1024) {
+            self.surface.composer_layout = Some(layout);
         }
         let send = Rect::new(input.right() - 38. * k, bottom, 30. * k, 30. * k);
         let interrupting = c.interrupt.is_some() || c.status.turn.as_ref().is_some_and(|t| t.interrupting);
@@ -426,9 +429,8 @@ impl App {
                 thumb.x += shift;
                 self.surface.feedback.thumb(ui, thumb);
             }
-            let start = self.surface.tree.nodes.len();
-            s.view.accessibility(doc_node, &mut self.surface.tree.nodes);
-            for node in &mut self.surface.tree.nodes[start..] {
+            for source in s.view.nodes() {
+                let mut node = Node { parent: source.parent.or(Some(doc_node)), name: self.surface.node_name(&source.name), value: source.value.clone(), help: source.help.clone(), ..*source };
                 if viewport != doc {
                     node.bounds.x += shift;
                     node.bounds = overlap(node.bounds, viewport);
@@ -442,6 +444,7 @@ impl App {
                     self.surface.actions.push((node.id, Action::DocumentItem(id, node.id), Region::Document));
                 }
                 self.doc_nodes.insert(node.id, id);
+                self.surface.tree.nodes.push(node);
             }
         }
         let pending = c.status.approvals.iter().find(|a| !a.answered && !c.answered.contains(&a.request.id) && (!doc::INLINE_APPROVALS || c.scope != Scope::Foreground || !s.visible.contains(&a.block.0) || s.document.block(a.block).is_none()));

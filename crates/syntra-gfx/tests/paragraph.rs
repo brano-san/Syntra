@@ -25,6 +25,31 @@ fn line_carets_match_individual_grapheme_queries_across_runs_and_wraps() {
 }
 
 #[test]
+fn layout_restart_keeps_buffers_and_resets_partial_and_finished_lines() {
+    let mut gfx = Gfx::new(TestText, 128);
+    let mut p = TextLayout::new(240., 16., 24., true);
+    for limit in [19, usize::MAX] {
+        let original = "one two\nthree four five six seven";
+        p.step(&mut gfx, original, &[span(original)], limit);
+        let capacity = p.heap_bytes();
+        p = p.restart(30., 20., 12., true);
+        assert!(p.lines().is_empty() && p.runs().is_empty());
+        assert_eq!(p.processed_bytes(), 0);
+        assert_eq!(p.heap_bytes(), capacity);
+        let text = "a\tb\nאבג";
+        let mut fresh = TextLayout::new(30., 20., 12., true);
+        for layout in [&mut fresh, &mut p] {
+            assert!(layout.step(&mut gfx, text, &[span(text)], usize::MAX));
+        }
+        assert_eq!(p.height(), fresh.height());
+        for (byte, _) in text.char_indices() {
+            assert_eq!(p.caret(byte, false), fresh.caret(byte, false));
+        }
+        p = p.restart(240., 16., 24., true);
+    }
+}
+
+#[test]
 fn budget_is_local_even_without_wrapping() {
     let s = "x".repeat(10 << 20);
     let spans = [span(&s)];

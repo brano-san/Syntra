@@ -318,11 +318,12 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
                     }
                 }
                 Draw::Time(ms) => {
-                    let (time, date) = messages::stamp(ms, view.utc_offset_ms, ui.russian);
+                    name = view.interact.node_name(key);
+                    let mut date = view.interact.nodes.get_mut(view.interact.written_nodes).filter(|n| n.id == key).and_then(|n| n.help.take()).unwrap_or_default();
+                    messages::write_stamp(ms, view.utc_offset_ms, ui.russian, &mut name, &mut date);
                     if on {
-                        ui.label(rect, &time, TextRole::Caption, p.secondary);
+                        ui.label(rect, &name, TextRole::Caption, p.secondary);
                     }
-                    name = time;
                     help = Some(date);
                 }
                 Draw::Label(s, font, color) => {

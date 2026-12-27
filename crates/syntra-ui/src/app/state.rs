@@ -278,6 +278,7 @@ impl App {
                 self.deleting.clear();
                 self.chats = s.sessions.into_iter().map(|s| (s.meta.id, Chat::stored(s))).collect();
                 self.quota = s.quota;
+                self.limits_bar = None;
                 self.projects = s.projects;
                 self.set_targets(s.targets);
                 for saved in self.layout.take_drafts() {

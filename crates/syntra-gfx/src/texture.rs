@@ -66,7 +66,7 @@ impl TexturePool {
 
     pub fn begin_frame(&mut self) {
         self.pinned_bytes = 0;
-        for key in std::mem::take(&mut self.pinned) {
+        while let Some(key) = self.pinned.pop_first() {
             self.order.insert((self.entries[&key].stamp, key));
         }
         self.trim(0);

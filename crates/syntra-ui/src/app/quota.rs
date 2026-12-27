@@ -1,5 +1,7 @@
 use super::*;
 mod reminders;
+#[cfg(test)]
+mod tests;
 pub(super) use reminders::{Reminders, Reset};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -138,8 +140,12 @@ fn details(l: Lang, q: &QuotaEntry, m: &Measured, now: i64, offset: i64) -> Stri
         .unwrap_or_default();
     format!("{} · {value}{reset}\n{} · {} {} · {}", window(l, m), updated(l, m.at_ms, now), l.t(L::Source), q.scope.provider.label(), l.target(&q.scope.target))
 }
+fn age_minutes(at: i64, now: i64) -> i64 {
+    now.saturating_sub(at).max(0) / 60000
+}
+
 fn updated(l: Lang, at: i64, now: i64) -> String {
-    let minutes = now.saturating_sub(at).max(0) / 60000;
+    let minutes = age_minutes(at, now);
     let ago = match (l.0, minutes) {
         (true, 0) => "только что".into(),
         (false, 0) => "just now".into(),
@@ -169,9 +175,95 @@ pub(super) fn bar<B: TextBackend>(ui: &mut Ui<'_, B>, r: Rect, reading: Reading)
     }
 }
 
-fn countdown(l: Lang, reset: i64, now: i64) -> String {
-    duration(l, (reset.saturating_sub(now).saturating_add(59999) / 60000).clamp(0, i64::from(u32::MAX)) as u32)
+fn remaining_minutes(reset: i64, now: i64) -> u32 {
+    (reset.saturating_sub(now).saturating_add(59999) / 60000).clamp(0, i64::from(u32::MAX)) as u32
 }
+
+fn countdown(l: Lang, reset: i64, now: i64) -> String {
+    duration(l, remaining_minutes(reset, now))
+}
+
+pub(super) struct Toolbar {
+    target: Target,
+    russian: bool,
+    offset: i64,
+    at: i64,
+    groups: Vec<Group>,
+    help: String,
+    ticking: bool,
+}
+
+impl Toolbar {
+    fn setup(app: &App, provider: ProviderKind, target: &Target) -> Option<L> {
+        match app.setup.get(&(provider, target.clone())) {
+            Some(ProviderSetup::Checking) => Some(L::Checking),
+            Some(ProviderSetup::SignedOut { .. }) => Some(L::SignedOut),
+            _ => None,
+        }
+    }
+
+    fn current(&self, app: &App, l: Lang, now: i64) -> bool {
+        let target = app.quota_target();
+        if self.russian != l.0 || self.offset != app.utc_offset_ms || self.target != *target || matches!((&self.target, target), (Target::Wsl(old), Target::Wsl(new)) if old.distro != new.distro) {
+            return false;
+        }
+        let day = |t: i64| t.saturating_add(self.offset).div_euclid(86_400_000);
+        if day(self.at) != day(now) || !self.groups.iter().map(|g| g.provider).eq(app.settings.enabled_providers()) {
+            return false;
+        }
+        self.groups.iter().all(|g| {
+            if g.setup != Self::setup(app, g.provider, target) {
+                return false;
+            }
+            let Some(q) = app.quota.entry(&QuotaScope { provider: g.provider, target: target.clone() }) else { return true };
+            q.buckets.iter().all(|m| {
+                let state = |t| (q.reading(m, t), age_minutes(m.at_ms, t), m.bucket.resets_at_ms.map(|r| remaining_minutes(r, t)));
+                state(self.at) == state(now)
+            })
+        })
+    }
+
+    fn new(app: &App, l: Lang, now: i64) -> Self {
+        let target = app.quota_target();
+        let mut ticking = false;
+        let mut help = String::new();
+        let mut groups = Vec::with_capacity(2);
+        for provider in app.settings.enabled_providers() {
+            if !groups.is_empty() {
+                help.push('\n');
+            }
+            let setup = Self::setup(app, provider, target);
+            let q = app.quota.entry(&QuotaScope { provider, target: target.clone() });
+            let mut gauges = vec![];
+            if let Some(q) = q.filter(|q| !q.buckets.is_empty()) {
+                for m in q.ordered().into_iter().take(2) {
+                    let reading = q.reading(m, now);
+                    let reset = m.bucket.resets_at_ms.filter(|t| *t > now).map(|t| countdown(l, t, now)).unwrap_or_default();
+                    if !reset.is_empty() || matches!(reading, Reading::Percent { stale: false, .. }) {
+                        ticking = true;
+                    }
+                    let detail = details(l, q, m, now, app.utc_offset_ms);
+                    if !gauges.is_empty() {
+                        help.push('\n')
+                    }
+                    help.push_str(&detail);
+                    let value = match reading {
+                        Reading::Threshold(BucketStatus::Exhausted) => "!".into(),
+                        Reading::AwaitingReset => "↻".into(),
+                        _ => percent(l, reading),
+                    };
+                    gauges.push(Gauge { window: window(l, m), reading, value, reset })
+                }
+            } else {
+                let state = setup.filter(|s| *s != L::Checking || q.is_none()).map_or_else(|| reason(l, q), |s| l.t(s));
+                help.push_str(&format!("{} · {} · {}", provider.label(), l.target(target), l.pick(state)));
+            }
+            groups.push(Group { provider, gauges, setup })
+        }
+        Self { target: target.clone(), at: now, offset: app.utc_offset_ms, russian: l.0, groups, help, ticking }
+    }
+}
+
 struct Gauge {
     window: String,
     reading: Reading,
@@ -182,11 +274,12 @@ struct Gauge {
 struct Group {
     provider: ProviderKind,
     gauges: Vec<Gauge>,
-    help: String,
+    setup: Option<L>,
 }
 
 #[derive(Clone, Copy)]
 struct Layout {
+    gauges: usize,
     icons: bool,
     names: bool,
     clock: bool,
@@ -206,7 +299,7 @@ impl Group {
         if self.gauges.is_empty() {
             return w + ui.measure("—", Style::Caption);
         }
-        for (i, g) in self.gauges.iter().enumerate() {
+        for (i, g) in self.gauges.iter().take(layout.gauges).enumerate() {
             if i > 0 {
                 w += layout.gap;
             }
@@ -236,7 +329,7 @@ impl Group {
         if self.gauges.is_empty() {
             label(ui, x, "—", Style::Caption, p.secondary);
         }
-        for (i, g) in self.gauges.iter().enumerate() {
+        for (i, g) in self.gauges.iter().take(layout.gauges).enumerate() {
             if i > 0 {
                 x += layout.gap;
             }
@@ -311,6 +404,7 @@ impl App {
             !changed
         });
         self.quota = next;
+        self.limits_bar = None;
         self.prune_reminders();
     }
 
@@ -381,45 +475,18 @@ impl App {
             }
             return;
         }
-        let target = self.quota_target();
         let drag = (area.w - 48. * k).min(64. * k);
         let r = area.inset(drag * 0.5, 4. * k);
         let l = Lang(ui.russian);
         let p = ui.palette;
         let now = ui.now_ms;
-        let mut groups = Vec::with_capacity(2);
-        for provider in settings.enabled_providers() {
-            let q = self.quota.entry(&QuotaScope { provider, target: target.clone() });
-            let mut gauges = vec![];
-            let mut help = String::new();
-            if let Some(q) = q.filter(|q| !q.buckets.is_empty()) {
-                for m in q.ordered().into_iter().take(2) {
-                    let reading = q.reading(m, now);
-                    let reset = m.bucket.resets_at_ms.filter(|t| *t > now).map(|t| countdown(l, t, now)).unwrap_or_default();
-                    if !reset.is_empty() || matches!(reading, Reading::Percent { stale: false, .. }) {
-                        ui.wake_in(Duration::from_millis((60000 - now.rem_euclid(60000)) as u64))
-                    }
-                    let detail = details(l, q, m, now, self.utc_offset_ms);
-                    if !help.is_empty() {
-                        help.push('\n')
-                    }
-                    help.push_str(&detail);
-                    let value = match reading {
-                        Reading::Threshold(BucketStatus::Exhausted) => "!".into(),
-                        Reading::AwaitingReset => "↻".into(),
-                        _ => percent(l, reading),
-                    };
-                    gauges.push(Gauge { window: window(l, m), reading, value, reset })
-                }
-            } else {
-                let state = match self.setup.get(&(provider, target.clone())) {
-                    Some(ProviderSetup::Checking) if q.is_none() => l.t(L::Checking),
-                    Some(ProviderSetup::SignedOut { .. }) => l.t(L::SignedOut),
-                    _ => reason(l, q),
-                };
-                help = format!("{} · {} · {}", provider.label(), l.target(target), l.pick(state));
-            }
-            groups.push(Group { provider, gauges, help })
+        if self.limits_bar.as_ref().is_none_or(|bar| !bar.current(self, l, now)) {
+            self.limits_bar = Some(Toolbar::new(self, l, now));
+        }
+        let Some(toolbar) = &self.limits_bar else { return };
+        let groups = &toolbar.groups;
+        if toolbar.ticking {
+            ui.wake_in(Duration::from_millis((60000 - now.rem_euclid(60000)) as u64))
         }
         let old_scale = ui.text_scale;
         ui.text_scale = ui.text_scale.min((r.h / (18. * k)).max(1.));
@@ -427,36 +494,34 @@ impl App {
         let gap = if r.w < 280. * k { 12. } else { 22. } * k;
         let available = (r.w - 2. * pad - gap * groups.len().saturating_sub(1) as f32).max(1.);
         let total = |ui: &mut Ui<'_, B>, groups: &[Group], layout| groups.iter().map(|g| g.width(ui, layout)).sum::<f32>();
-        let mut layout = Layout { icons: true, names: true, clock: settings.reset_times, reset: settings.reset_times, windows: true, gap: 16. * k, bar: 24. * k };
-        if layout.clock && total(ui, &groups, layout) > available {
+        let mut layout = Layout { gauges: 2, icons: true, names: true, clock: settings.reset_times, reset: settings.reset_times, windows: true, gap: 16. * k, bar: 24. * k };
+        if layout.clock && total(ui, groups, layout) > available {
             layout.clock = false;
             layout.gap = 12. * k;
         }
-        if total(ui, &groups, layout) > available {
+        if total(ui, groups, layout) > available {
             layout.reset = false;
             layout.gap = 9. * k;
             layout.bar = 18. * k;
         }
-        if total(ui, &groups, layout) > available {
+        if total(ui, groups, layout) > available {
             layout.icons = false;
         }
-        if total(ui, &groups, layout) > available {
-            for group in &mut groups {
-                group.gauges.truncate(1);
-            }
-            layout.icons = total(ui, &groups, Layout { icons: true, ..layout }) <= available
+        if total(ui, groups, layout) > available {
+            layout.gauges = 1;
+            layout.icons = total(ui, groups, Layout { icons: true, ..layout }) <= available
         }
-        if total(ui, &groups, layout) > available {
+        if total(ui, groups, layout) > available {
             layout.windows = false;
             layout.bar = 12. * k;
         }
-        if total(ui, &groups, layout) > available {
+        if total(ui, groups, layout) > available {
             layout.icons = true;
             layout.names = false;
         }
-        let count = groups.iter().map(|group| group.gauges.len()).sum::<usize>().max(1);
-        layout.bar += ((available - total(ui, &groups, layout)).max(0.) / count as f32).min(24. * k);
-        let content = total(ui, &groups, layout);
+        let count = groups.iter().map(|group| group.gauges.len().min(layout.gauges)).sum::<usize>().max(1);
+        layout.bar += ((available - total(ui, groups, layout)).max(0.) / count as f32).min(24. * k);
+        let content = total(ui, groups, layout);
         let mini = content > available;
         let strip_w = if mini { 24. * k * groups.len() as f32 } else { content + 2. * pad + gap * groups.len().saturating_sub(1) as f32 };
         let strip = Rect::new(((self.size.w - strip_w) * 0.5).clamp(r.x, (r.right() - strip_w).max(r.x)), r.y, strip_w, r.h);
@@ -488,9 +553,8 @@ impl App {
             ui.label(Rect::new(area.x + 34. * k, area.y, title - 23. * k, area.h), "Syntra", Style::Control, p.secondary);
         }
         if let Some(n) = self.surface.put(strip, Action::Open(Panel::Quota), Role::Button, l.t(L::Quota)) {
-            let help = groups.into_iter().map(|group| group.help).collect::<Vec<_>>().join("\n");
-            n.value = Some(help.clone());
-            n.help = Some(help);
+            n.value = Some(toolbar.help.clone());
+            n.help = Some(toolbar.help.clone());
             n.expanded = Some(open);
         }
     }

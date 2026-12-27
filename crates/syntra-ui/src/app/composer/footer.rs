@@ -1,4 +1,5 @@
 use super::*;
+use std::borrow::Cow;
 
 #[derive(Clone, Copy)]
 enum Icon {
@@ -80,16 +81,16 @@ pub(in super::super) fn provider<B: TextBackend>(ui: &mut Ui<'_, B>, kind: Provi
     draw_icon(ui, Icon::Model(kind), x, y, if kind == ProviderKind::Claude { p.accent } else { p.text })
 }
 
-struct Control {
+struct Control<'a> {
     icon: Option<Icon>,
-    label: String,
+    label: Cow<'a, str>,
     name: String,
     action: Action,
     help: Option<String>,
     width: f32,
 }
 
-impl Control {
+impl Control<'_> {
     fn context(id: SessionId, l: Lang, usage: Option<ContextUsage>) -> Self {
         let remaining = usage.and_then(ContextUsage::remaining);
         let label = match (remaining, usage) {
@@ -113,7 +114,7 @@ impl Control {
         };
         let name = format!("{} · {label}", l.t(L::SlashTokens));
         let icon = Some(Icon::Context(remaining.map(|(_, percent)| (percent / 100.) as f32)));
-        Self { icon, label, name: name.clone(), action: suggestions::Report::Context.open(id), help: Some(name), width: 0. }
+        Self { icon, label: label.into(), name: name.clone(), action: suggestions::Report::Context.open(id), help: Some(name), width: 0. }
     }
 
     fn measure<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, limit: f32) {
@@ -161,9 +162,9 @@ impl Control {
     }
 }
 
-pub(super) struct Footer {
-    left: Vec<Control>,
-    right: Vec<Control>,
+pub(super) struct Footer<'a> {
+    left: Vec<Control<'a>>,
+    right: Vec<Control<'a>>,
     split: bool,
     line: f32,
 }
@@ -172,27 +173,31 @@ fn width(controls: &[Control]) -> f32 {
     controls.iter().map(|c| c.width).sum()
 }
 
-impl Footer {
-    pub(super) fn new<B: TextBackend>(ui: &mut Ui<'_, B>, app: &App, c: &Chat, project: &str, r: Rect) -> Self {
+impl<'a> Footer<'a> {
+    pub(super) fn new<B: TextBackend>(ui: &mut Ui<'_, B>, app: &App, c: &Chat, project: &'a str, r: Rect) -> Self {
         let models = models::catalogue(&app.setup, &c.meta);
         let l = Lang(ui.russian);
         let k = ui.scale;
         let id = c.meta.id;
         let applied = c.applied();
         let next = c.next_settings(models);
-        let (model, effort) = app.model_names(c);
+        let (model, effort) = app.model_names_for(c, models, &next);
         let running = c.status.turn.as_ref().map(|_| models::names(l, models, applied));
-        let target = l.target(&c.meta.root.target);
+        let target = match &c.meta.root.target {
+            Target::Local => Cow::Borrowed(l.t(L::Local)),
+            t => Cow::Owned(l.target(t)),
+        };
         let permission = l.permission(next.permissions);
-        let select = |sel, icon, key, label: String, value: &str, current: Option<&str>| {
+        let select = |sel, icon, key, label: Cow<'a, str>, long: Option<&str>, current: Option<&str>| {
             let locked = c.scope != Scope::Foreground || c.started && matches!(sel, Selector::Project | Selector::Target);
-            let name = if sel == Selector::Effort && value != c.meta.provider.label() { format!("{} · {} · {value}", l.t(key), c.meta.provider.label()) } else { format!("{} · {value}", l.t(key)) };
+            let value = long.unwrap_or(&label);
+            let name = if sel == Selector::Effort && value != c.meta.provider.label() { [l.t(key), " · ", c.meta.provider.label(), " · ", value].concat() } else { [l.t(key), " · ", value].concat() };
             let help = if let Some(current) = current {
-                Some(format!("{name}\n{}\n{} · {current}", l.t(L::Pending), l.t(L::Applied)))
+                Some([&name, "\n", l.t(L::Pending), "\n", l.t(L::Applied), " · ", current].concat())
             } else if c.scope != Scope::Foreground {
-                Some(format!("{name} · {}", ui.say("Read only", "Только чтение")))
+                Some([&name, " · ", ui.say("Read only", "Только чтение")].concat())
             } else if locked {
-                Some(format!("{name} · {}", l.t(L::Locked)))
+                Some([&name, " · ", l.t(L::Locked)].concat())
             } else {
                 None
             };
@@ -200,9 +205,9 @@ impl Footer {
         };
         let (env_icon, env) = match &c.meta.root.target {
             Target::Local => (Icon::Desktop, if r.w < 280. * k { l.t(L::LocalShort).into() } else { target.clone() }),
-            Target::Wsl(w) => (Icon::Terminal, format!("WSL · {}", w.distro)),
+            Target::Wsl(w) => (Icon::Terminal, format!("WSL · {}", w.distro).into()),
         };
-        let mut left = vec![select(Selector::Project, Icon::Folder(app.icons.get(&c.meta.project).copied()), L::Project, project.into(), project, None), select(Selector::Target, env_icon, L::Target, env, &target, None)];
+        let mut left = vec![select(Selector::Project, Icon::Folder(app.icons.get(&c.meta.project).copied()), L::Project, project.into(), None, None), select(Selector::Target, env_icon, L::Target, env, Some(&target), None)];
         if !c.workers.all().is_empty() || c.scope != Scope::Foreground {
             let active = c.workers.active();
             let a = l.count(WorkerKind::Agent, active.agents);
@@ -213,21 +218,21 @@ impl Footer {
                 None => l.t(L::Finished),
             };
             let name = format!("{a} · {t}");
-            left.push(Control { icon: Some(Icon::Work(active.indicator().is_some())), label: label.into(), name: name.clone(), action: Action::Open(Panel::Workers(id, None)), help: Some(name), width: 0. });
+            left.push(Control { icon: Some(Icon::Work(active.indicator().is_some())), label: label.to_owned().into(), name: name.clone(), action: Action::Open(Panel::Workers(id, None)), help: Some(name), width: 0. });
         }
         let combined = |name: &str, level: &str| {
             let name = if name == l.t(L::DefaultModel) { c.meta.provider.label() } else { name };
             if level == l.t(L::DefaultEffort) {
                 name.to_string()
             } else {
-                format!("{name} · {level}")
+                [name, " · ", level].concat()
             }
         };
         let value = combined(&model, &effort);
         let pending = running.map(|(name, level)| combined(&name, &level)).filter(|now| *now != value);
         let mut right = vec![
-            select(Selector::Effort, Icon::Model(c.meta.provider), L::Model, value.clone(), &value, pending.as_deref()),
-            select(Selector::Permission, Icon::Shield(next.permissions == PermissionMode::Full), L::Permissions, permission.into(), permission, (applied.permissions != next.permissions).then_some(l.permission(applied.permissions))),
+            select(Selector::Effort, Icon::Model(c.meta.provider), L::Model, value.into(), None, pending.as_deref()),
+            select(Selector::Permission, Icon::Shield(next.permissions == PermissionMode::Full), L::Permissions, permission.into(), None, (applied.permissions != next.permissions).then_some(l.permission(applied.permissions))),
         ];
         if c.scope == Scope::Foreground && app.settings.enabled(c.meta.provider) {
             let usage = c.context_usage(models);
@@ -243,7 +248,7 @@ impl Footer {
         if !app.settings.enabled(c.meta.provider) {
             let enable = ui.say("Enable a provider", "Включить провайдера");
             let name = if c.started { format!("{} · {enable}", c.meta.provider.label()) } else { enable.to_owned() };
-            right = vec![Control { icon: None, label: name.clone(), name, action: Action::ManageProviders, help: Some(enable.into()), width: 0. }];
+            right = vec![Control { icon: None, label: name.clone().into(), name, action: Action::ManageProviders, help: Some(enable.into()), width: 0. }];
         }
         for control in left.iter_mut().chain(&mut right) {
             control.measure(ui, (r.w * 0.72).min(304. * k))
@@ -251,7 +256,7 @@ impl Footer {
         let gap = 12. * k;
         let compact = |item: &mut Control| {
             item.width = 30. * k;
-            item.label.clear();
+            item.label = Cow::Borrowed("");
         };
         let permission = right.len() - 1;
         if width(&left) + width(&right) + gap > r.w && permission > 0 {
@@ -260,7 +265,7 @@ impl Footer {
                 right[permission].measure(ui, 148. * k);
             }
             if effort == l.t(L::ExtraHigh) {
-                right[0].label = combined(&model, l.t(L::ExtraHighShort));
+                right[0].label = combined(&model, l.t(L::ExtraHighShort)).into();
                 right[0].measure(ui, 304. * k);
             }
         }

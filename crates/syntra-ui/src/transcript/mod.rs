@@ -322,8 +322,12 @@ impl TranscriptView {
         self.idle.as_ref().map_or(0, frame::Idle::bytes) + self.heights.bytes() + self.navigator.bytes() + self.scroll.bytes() + cache::bytes(self.id) + self.interact.bytes() + self.state.expanded.capacity() * size_of::<Expanded>() + self.requests.capacity() * 8
     }
 
+    pub(crate) fn nodes(&self) -> &[Node] {
+        &self.interact.nodes
+    }
+
     pub fn accessibility(&self, parent: u64, out: &mut Vec<Node>) {
-        out.extend(self.interact.nodes.iter().cloned().map(|mut n| {
+        out.extend(self.nodes().iter().cloned().map(|mut n| {
             n.parent.get_or_insert(parent);
             n
         }));
