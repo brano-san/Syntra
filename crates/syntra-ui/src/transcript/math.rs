@@ -1,5 +1,6 @@
 use super::*;
 use syntra_gfx::text::{FontFamily, FontStyle};
+mod grid;
 
 const MAX_LEN: usize = 2048;
 const MAX_DEPTH: usize = 14;
@@ -9,6 +10,7 @@ enum Shape {
     Glyph(String, FontStyle),
     Rule(f32, f32),
     Radical(f32, f32, f32),
+    Sign(char, f32, f32, f32),
 }
 
 struct Mark {
@@ -158,7 +160,7 @@ impl<'s, B: TextBackend> Parser<'s, '_, '_, B> {
         style.italic = italic;
         let metrics = self.ui.gfx.metrics(style);
         let width = self.ui.gfx.measure(value, style);
-        let spacing = if matches!(value, "=" | "≈" | "≤" | "≥" | "≠" | "→" | "⇒" | "∈" | "∉") {
+        let spacing = if matches!(value, "=" | "<" | ">" | "≈" | "≤" | "≥" | "≠" | "→" | "⇒" | "∈" | "∉" | "⊂" | "⊆" | "⊃" | "⊇" | "⊥" | "∥" | "⇔" | "↦" | "↔" | "⇐" | "∼" | "≃" | "≅" | "∝") {
             em * 0.23
         } else if matches!(value, "+" | "−" | "±" | "×" | "·" | "÷" | "∪" | "∩") {
             em * 0.14
@@ -178,6 +180,52 @@ impl<'s, B: TextBackend> Parser<'s, '_, '_, B> {
         match token {
             "{" => self.row(em, depth + 1, Some('}')),
             "}" | "^" | "_" | "$" | "#" | "%" | "&" => None,
+            "\\begin" => self.array(em, depth),
+            "\\binom" | "\\dbinom" | "\\tbinom" => {
+                let child = if token == "\\dbinom" || self.display && depth == 0 && token != "\\tbinom" { em } else { self.smaller(em) };
+                let top = self.atom(child, depth + 1)?;
+                let bottom = self.atom(child, depth + 1)?;
+                grid::arrange(vec![vec![top], vec![bottom]], "pmatrix", em)
+            }
+            "\\hat" | "\\vec" | "\\bar" | "\\overline" | "\\underline" => {
+                let mut out = self.atom(em, depth + 1)?;
+                if out.marks.is_empty() || out.width < thickness {
+                    return None;
+                }
+                let top = -out.ascent - 0.06 * em;
+                if token == "\\underline" {
+                    out.descent += 0.1 * em;
+                    out.rule(0., out.descent, out.width, thickness);
+                    out.descent += thickness;
+                } else if token == "\\hat" || token == "\\vec" {
+                    if out.width > em * 40. {
+                        return None;
+                    }
+                    let sign = if token == "\\hat" { '^' } else { '→' };
+                    let h = em * 0.23;
+                    out.marks.push(Mark { x: 0., y: top - h, shape: Shape::Sign(sign, out.width, h, thickness) });
+                    out.ascent = -top + h + thickness;
+                } else {
+                    out.rule(0., top, out.width, thickness);
+                    out.ascent = -top + thickness;
+                }
+                Some(out)
+            }
+            "\\mathbb" => {
+                let (letter, rest) = self.input.trim_start().strip_prefix('{')?.split_once('}')?;
+                let symbol = match letter {
+                    "C" => "ℂ",
+                    "H" => "ℍ",
+                    "N" => "ℕ",
+                    "P" => "ℙ",
+                    "Q" => "ℚ",
+                    "R" => "ℝ",
+                    "Z" => "ℤ",
+                    _ => return None,
+                };
+                self.input = rest;
+                Some(self.glyph(symbol, em, false))
+            }
             "\\frac" | "\\dfrac" | "\\tfrac" => {
                 let child = if token == "\\dfrac" || self.display && depth == 0 && token != "\\tfrac" { em } else { self.smaller(em) };
                 let top = self.atom(child, depth + 1)?;
@@ -231,11 +279,13 @@ impl<'s, B: TextBackend> Parser<'s, '_, '_, B> {
                 };
                 Some(Boxed { width: scale * em, ..Default::default() })
             }
-            "\\sum" | "\\prod" | "\\int" | "\\oint" => {
+            "\\sum" | "\\prod" | "\\int" | "\\iint" | "\\iiint" | "\\oint" => {
                 let value = match token {
                     "\\sum" => "∑",
                     "\\prod" => "∏",
                     "\\int" => "∫",
+                    "\\iint" => "∬",
+                    "\\iiint" => "∭",
                     _ => "∮",
                 };
                 let large = self.display && depth == 0;
@@ -245,7 +295,7 @@ impl<'s, B: TextBackend> Parser<'s, '_, '_, B> {
                 out.insert(glyph, 0., dy);
                 Some(out)
             }
-            "\\sin" | "\\cos" | "\\tan" | "\\lim" | "\\log" | "\\ln" | "\\exp" | "\\max" | "\\min" | "\\det" => Some(self.glyph(&token[1..], em, false)),
+            "\\sin" | "\\cos" | "\\tan" | "\\arcsin" | "\\arccos" | "\\arctan" | "\\sinh" | "\\cosh" | "\\tanh" | "\\cot" | "\\lim" | "\\log" | "\\ln" | "\\exp" | "\\max" | "\\min" | "\\det" | "\\gcd" | "\\sup" | "\\inf" => Some(self.glyph(&token[1..], em, false)),
             _ => {
                 let glyph = match token {
                     "\\alpha" => "α",
@@ -296,7 +346,32 @@ impl<'s, B: TextBackend> Parser<'s, '_, '_, B> {
                     "\\approx" => "≈",
                     "\\equiv" => "≡",
                     "\\to" | "\\rightarrow" => "→",
-                    "\\Rightarrow" => "⇒",
+                    "\\Rightarrow" | "\\implies" => "⇒",
+                    "\\Leftarrow" => "⇐",
+                    "\\Leftrightarrow" | "\\iff" => "⇔",
+                    "\\leftrightarrow" => "↔",
+                    "\\mapsto" => "↦",
+                    "\\perp" => "⊥",
+                    "\\parallel" => "∥",
+                    "\\circ" => "∘",
+                    "\\propto" => "∝",
+                    "\\sim" => "∼",
+                    "\\simeq" => "≃",
+                    "\\cong" => "≅",
+                    "\\subset" => "⊂",
+                    "\\subseteq" => "⊆",
+                    "\\supset" => "⊃",
+                    "\\supseteq" => "⊇",
+                    "\\emptyset" | "\\varnothing" => "∅",
+                    "\\land" | "\\wedge" => "∧",
+                    "\\lor" | "\\vee" => "∨",
+                    "\\neg" | "\\lnot" => "¬",
+                    "\\otimes" => "⊗",
+                    "\\oplus" => "⊕",
+                    "\\langle" => "⟨",
+                    "\\rangle" => "⟩",
+                    "\\lvert" | "\\rvert" | "\\vert" => "|",
+                    "\\lVert" | "\\rVert" | "\\Vert" | "\\|" => "‖",
                     "\\leftarrow" => "←",
                     "\\in" => "∈",
                     "\\notin" => "∉",
@@ -304,7 +379,7 @@ impl<'s, B: TextBackend> Parser<'s, '_, '_, B> {
                     "\\cap" => "∩",
                     "\\forall" => "∀",
                     "\\exists" => "∃",
-                    "\\ldots" => "…",
+                    "\\ldots" | "\\dots" => "…",
                     "\\cdots" => "⋯",
                     "\\{" => "{",
                     "\\}" => "}",
@@ -352,6 +427,21 @@ impl Formula {
                     ui.gfx.text(x, y, value, *font, color, f32::INFINITY);
                 }
                 Shape::Rule(width, thickness) => ui.gfx.dl.rect(Rect::new(x, y - thickness * 0.5, *width, *thickness), color),
+                Shape::Sign(sign, width, height, thickness) => {
+                    let points: &[(f32, f32)] = match sign {
+                        '[' | ']' => &[(1., 0.), (0., 0.), (0., 1.), (1., 1.)],
+                        '(' | ')' => &[(1., 0.), (0.5, 0.10), (0.15, 0.28), (0., 0.5), (0.15, 0.72), (0.5, 0.90), (1., 1.)],
+                        '{' => &[(1., 0.), (0.65, 0.03), (0.5, 0.09), (0.5, 0.43), (0.35, 0.48), (0., 0.50), (0.35, 0.52), (0.5, 0.57), (0.5, 0.91), (0.65, 0.97), (1., 1.)],
+                        '^' => &[(0., 1.), (0.5, 0.), (1., 1.)],
+                        _ => {
+                            let head = width.min(0.9 * height);
+                            ui.gfx.dl.polyline(&[(x, y + height * 0.5), (x + width, y + height * 0.5), (x + width - head, y), (x + width, y + height * 0.5), (x + width - head, y + height)], *thickness, color);
+                            continue;
+                        }
+                    };
+                    let line: smallvec::SmallVec<[_; 12]> = points.iter().map(|&(dx, dy)| (x + width * if matches!(sign, ')' | ']') { 1. - dx } else { dx }, y + dy * height)).collect();
+                    ui.gfx.dl.polyline(&line, *thickness, color);
+                }
                 Shape::Radical(w, h, thickness) => {
                     let points = [(x, y + h * 0.59), (x + w * 0.23, y + h * 0.5), (x + w * 0.47, y + h * 0.96), (x + w, y)];
                     ui.gfx.dl.polyline(&points, *thickness, color);

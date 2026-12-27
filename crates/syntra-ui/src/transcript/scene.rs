@@ -72,6 +72,7 @@ pub(super) enum Draw {
     Button(String, Color),
     Glyph(icons::Glyph, Color),
     Picture(Picture, f32, f32),
+    Diagram(Rc<mermaid::Diagram>),
 }
 
 pub(super) struct Item {

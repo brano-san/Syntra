@@ -116,6 +116,7 @@ pub(super) struct Cache {
     pub tokens: crate::markdown::tokens::Tokens,
     pub pages: BTreeMap<usize, f32>,
     windows: HashMap<usize, (usize, Rc<Rich>)>,
+    diagrams: HashMap<usize, (u64, Option<Rc<mermaid::Diagram>>)>,
 }
 
 pub(super) struct Laid {
@@ -150,6 +151,21 @@ fn spans<B: TextBackend>(ui: &Ui<'_, B>, rich: &Rich, role: TextRole, color: Col
 }
 
 impl Cache {
+    pub fn diagram<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, base: usize, source: &str) -> Option<Rc<mermaid::Diagram>> {
+        if source.len() > 4096 || self.diagrams.len() >= 8 && !self.diagrams.contains_key(&base) {
+            return None;
+        }
+        let key = hash((source, ui.style(TextRole::Control), ui.style(TextRole::Caption), ui.scale.to_bits()));
+        if let Some((cached, result)) = self.diagrams.get(&base) {
+            if *cached == key {
+                return result.clone();
+            }
+        }
+        let result = mermaid::Diagram::layout(ui, source).map(Rc::new);
+        self.diagrams.insert(base, (key, result.clone()));
+        result
+    }
+
     pub fn markdown(&mut self, src: &str) -> Rc<Markdown> {
         let md = self.md.get_or_insert_with(|| Rc::new(Markdown::default()));
         if self.length != src.len() {
@@ -182,6 +198,8 @@ impl Cache {
         size_of::<Self>()
             + 160
             + self.windows.values().map(|(_, r)| r.heap() + 128).sum::<usize>()
+            + self.diagrams.capacity() * 48
+            + self.diagrams.values().filter_map(|(_, d)| d.as_ref()).map(|d| d.heap() + 16).sum::<usize>()
             + self.md.as_ref().map_or(0, |m| m.heap())
             + self.summary.as_ref().map_or(0, |s| s.weight())
             + self.text.capacity() * 32
