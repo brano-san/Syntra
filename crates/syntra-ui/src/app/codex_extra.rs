@@ -296,7 +296,9 @@ impl App {
         }
         match kind {
             L::CodexPet | L::CodexTitle | L::CodexStatusline | L::CodexTui | L::CodexPresets | L::CodexIde | L::CodexVoice if args.is_empty() || kind == L::CodexVoice && args == "settings" => {
-                self.extra_draft(id, "");
+                if kind != L::CodexVoice || cfg!(windows) {
+                    self.extra_draft(id, "");
+                }
                 if kind == L::CodexVoice && self.dictation.is_some() {
                     self.cancel_dictation(cx);
                 } else {
@@ -321,8 +323,12 @@ impl App {
             }
             L::CodexPersistent if args.is_empty() => self.toggle_persistent(id),
             L::CodexDot if args.is_empty() && chat.editor.draft.attachments.is_empty() && chat.attaching == 0 => {
+                let command = chat.editor.draft.text.clone();
                 if self.open_dot(id, cx) {
                     self.extra_draft(id, "");
+                    if let (Some(panel), Some(c)) = (&mut self.dot, self.chats.get(&id)) {
+                        panel.restore_command = Some((id, c.editor.draft.revision, command));
+                    }
                 }
             }
             L::CodexApprove if args.is_empty() => {

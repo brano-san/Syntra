@@ -13,6 +13,45 @@ fn invoke(a: &mut App, command: &str) -> SessionId {
 }
 
 #[test]
+fn unavailable_sandbox_and_compaction_explain_the_limit_without_dispatching() {
+    for language in [Language::Russian, Language::English] {
+        let mut a = scene(1);
+        a.settings.language = language;
+        let id = a.current().unwrap();
+        let c = a.chats.get_mut(&id).unwrap();
+        c.meta.root.target = Target::wsl("registration", "Ubuntu", "user");
+        c.status.turn = None;
+        c.outbox.state.busy = true;
+        a.take_effects();
+        for (command, en, ru) in [("/setup-default-sandbox", "local Codex on Windows", "локального Codex в Windows"), ("/compact", "idle chat", "свободный чат")] {
+            invoke(&mut a, command);
+            assert!(a.toast.as_ref().is_some_and(|(message, _)| message.contains(if a.lang().0 { ru } else { en })));
+            assert_eq!(a.chats[&id].editor.draft.text, command);
+            assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Agent(_) | Effect::Submit(_) | Effect::Enqueue { .. })));
+        }
+    }
+}
+
+#[test]
+fn rpc_refusal_keeps_the_exact_draft_and_never_resubmits_it() {
+    let mut a = scene(1);
+    let id = a.current().unwrap();
+    a.chats.get_mut(&id).unwrap().status.turn = None;
+    let command = "/daybreak on";
+    invoke(&mut a, command);
+    let confirm = a.popup.as_ref().unwrap().entries.last().unwrap().action.clone();
+    let Action::RunCodex(_, request) = confirm else { panic!() };
+    a.run(confirm.clone(), Rect::default(), &mut Window::default());
+    assert_eq!(a.take_effects().iter().filter(|e| matches!(e, Effect::Agent(_))).count(), 1);
+    let connection = a.chats[&id].status.connection.unwrap();
+    a.codex_result(id, connection, request, None);
+    a.run(confirm, Rect::default(), &mut Window::default());
+    assert!(a.popup.as_ref().unwrap().entries.iter().any(|e| e.name.contains("недоступна")));
+    assert_eq!(a.chats[&id].editor.draft.text, command);
+    assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Agent(_) | Effect::Submit(_) | Effect::Enqueue { .. })));
+}
+
+#[test]
 fn display_commands_persist_and_render_in_both_languages() {
     for index in [0, 1] {
         let mut a = scene(index);
@@ -87,6 +126,12 @@ fn dictation_requires_confirmation_and_discards_late_results() {
     assert_eq!(a.popup.as_ref().unwrap().kind, Panel::CodexExtra(id, L::CodexVoice));
     assert!(a.dictation.is_none());
     a.popup = None;
+    if !cfg!(windows) {
+        assert_eq!(a.chats[&id].editor.draft.text, "/voice");
+        let editor = &mut a.chats.get_mut(&id).unwrap().editor;
+        editor.select_all();
+        editor.insert("", false);
+    }
     let revision = a.chats[&id].editor.draft.revision;
     a.dictation = Some((101, id, revision));
     a.dictated(99, Some("stale".into()));
@@ -198,6 +243,20 @@ fn dot_only_confirms_the_builtin_command_once_and_yields_to_user_input() {
             assert!(inputs(&mut a).is_empty());
         } else {
             assert_eq!(inputs(&mut a), [b"\r"]);
+            term.process("\x1b[7;1HCould not open your Dot: The room belongs to another viewer\x1b[9;1H› Ask Codex to do anything\x1b[9;3H".as_bytes());
+            update(&mut a, &term);
+            assert_eq!(a.take_effects().iter().filter(|e| matches!(e, Effect::CloseDot { connection: id } if *id == connection)).count(), 1);
+            a.update(Update::Dot { connection, state: crate::dot::State::Closed });
+            update(&mut a, &term);
+            for language in [Language::Russian, Language::English] {
+                a.settings.language = language;
+                frame(&mut a, 540.);
+                assert!(a.surface.tree.nodes.iter().any(|node| node.role == Role::Alert && node.name == a.lang().t(L::DotWrongOwner)));
+                assert!(!a.surface.tree.nodes.iter().any(|node| node.role == Role::Dialog && node.name == "Codex Dot"));
+            }
+            a.event(Event::Text("do not send".into()), &mut cx);
+            key(&mut a, &mut cx, Key::Enter, Mods::NONE);
+            assert!(inputs(&mut a).is_empty());
         }
     }
 }

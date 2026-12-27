@@ -121,9 +121,10 @@ fn handshake_and_send_wait_for_thread_and_match_client() {
     feed(&mut a, &mut o, json!({"id":1,"result":{}}));
     let calls = o.lines.iter().map(parse).collect::<Vec<_>>();
     assert_eq!(calls.iter().map(|v| v["method"].as_str().unwrap()).collect::<Vec<_>>(), ["initialize", "initialized", "model/list", "account/read", "account/rateLimits/read", "thread/start"]);
-    assert_eq!(calls[5]["params"], json!({"model":null,"cwd":"/project","approvalPolicy":"untrusted","sandbox":"workspace-write","serviceTier":"default","ephemeral":false}));
+    assert_eq!(calls[5]["params"], json!({"model":null,"cwd":"/project","approvalPolicy":"untrusted","approvalsReviewer":"user","sandbox":"workspace-write","serviceTier":"default","ephemeral":false}));
     feed(&mut a, &mut o, json!({"id":5,"result":{"thread":{"id":"main"}}}));
     assert_eq!(parse(&o.lines[6])["method"], "thread/settings/update");
+    assert_eq!(parse(&o.lines[6])["params"]["approvalsReviewer"], "user");
     assert!(o.lines[6].message.is_none());
     feed(&mut a, &mut o, json!({"id":6,"result":{}}));
     let line = &o.lines[7];
@@ -133,6 +134,7 @@ fn handshake_and_send_wait_for_thread_and_match_client() {
     assert_eq!(params["model"], "m");
     assert_eq!(params["effort"], "low");
     assert_eq!(params["approvalPolicy"], "on-request");
+    assert_eq!(params["approvalsReviewer"], "user");
     assert_eq!(params["sandboxPolicy"]["type"], "workspaceWrite");
     a.command(90, SID, send(), &mut o);
     assert!(matches!(o.events.last().unwrap().event, AgentEvent::CommandRejected { reason: RejectReason::Busy, .. }));
@@ -142,6 +144,18 @@ fn handshake_and_send_wait_for_thread_and_match_client() {
     assert!(matches!(&o.events.last().unwrap().event,AgentEvent::MessageAccepted{key} if key.as_str()=="client"));
     assert_eq!(o.events.iter().filter(|r| matches!(r.event, AgentEvent::TurnStarted { .. })).count(), 1);
     assert!(o.events.iter().any(|r| matches!(&r.event,AgentEvent::SettingsApplied(s) if s.permissions==PermissionMode::AcceptEdits)));
+}
+
+#[test]
+fn resuming_or_forking_cannot_delegate_user_decisions_to_an_automatic_reviewer() {
+    for open in [Open::Resume("main".into()), Open::Fork { source: "source".into(), last_turn: None }] {
+        let (mut a, mut o) = initialized(spec(open));
+        assert_eq!(parse(&o.lines[5])["params"]["approvalsReviewer"], "user");
+        a.command(1, SID, send(), &mut o);
+        feed(&mut a, &mut o, json!({"id":5,"result":{"thread":{"id":"main"},"sandbox":{"type":"workspaceWrite"},"approvalPolicy":"untrusted","approvalsReviewer":"auto_review"}}));
+        assert!(o.events.iter().any(|e| matches!(e.event, AgentEvent::Disconnected { .. })));
+        assert!(!o.lines.iter().any(|line| parse(line)["method"] == "turn/start"));
+    }
 }
 
 #[test]

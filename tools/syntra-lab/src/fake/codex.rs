@@ -36,6 +36,7 @@ enum DotPage {
     Ready,
     Agents,
     Room,
+    Refused,
 }
 
 #[derive(Default)]
@@ -44,15 +45,23 @@ struct Dot {
     rows: u16,
     draft: String,
     sent: String,
+    owner_mismatch: bool,
 }
 
 impl Dot {
     fn draw(&self) -> io::Result<()> {
         let mut frame = String::from("\x1b[2J\x1b[H");
         match self.page {
-            DotPage::Ready => {
+            DotPage::Ready | DotPage::Refused => {
                 let row = self.rows.saturating_sub(3).max(4);
-                frame.push_str("\x1b[2;1H  >_ OpenAI Codex (v0.177.4)");
+                if self.owner_mismatch {
+                    frame.push_str("\x1b[2;1HStartup banner\x1b[10;1H  >_ OpenAI Codex (v0.177.4)");
+                } else {
+                    frame.push_str("\x1b[2;1H  >_ OpenAI Codex (v0.177.4)");
+                }
+                if matches!(self.page, DotPage::Refused) {
+                    frame.push_str("\x1b[12;1HCould not open your Dot: The room belongs to another viewer");
+                }
                 if self.draft.is_empty() {
                     frame.push_str(&format!("\x1b[{row};1H› Ask Codex to do anything\x1b[{};1H  ← for agents · ? for shortcuts\x1b[{row};3H", self.rows));
                 } else {
@@ -81,6 +90,7 @@ impl Dot {
             match ch {
                 '\r' | '\n' => {
                     match (&self.page, self.draft.as_str()) {
+                        (_, "/dot") if self.owner_mismatch => self.page = DotPage::Refused,
                         (DotPage::Agents, _) | (_, "/dot") => self.page = DotPage::Room,
                         (_, "/agents") => self.page = DotPage::Agents,
                         (DotPage::Room, text) if !text.is_empty() => self.sent = std::mem::take(&mut self.draft),
@@ -116,7 +126,7 @@ impl Codex {
                 if !path.is_absolute() || p["command"] != json!([exe, "--enable", "tui_dots", "--no-daemon"]) || p["tty"] != true || path.canonicalize()? != std::env::current_exe()?.canonicalize()? {
                     return error(rpc, "invalid Dot command");
                 }
-                self.dot = Some(Dot::default());
+                self.dot = Some(Dot { owner_mismatch: std::path::Path::new(&self.cwd).join(".syntra-lab-dot-owner").is_file(), ..Dot::default() });
             }
             "process/writeStdin" if self.dot.is_some() => {
                 let Some(bytes) = p["deltaBase64"].as_str().and_then(|v| STANDARD.decode(v).ok()) else { return error(rpc, "bad input") };

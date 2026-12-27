@@ -128,6 +128,9 @@ fn applied(value: &Value, wanted: &ProviderSettings) -> Option<ProviderSettings>
         None if sandbox.is_null() && wanted.permissions != PermissionMode::Full => wanted.permissions,
         _ => return None,
     };
+    if matches!(permissions, PermissionMode::Ask | PermissionMode::AcceptEdits) && value.get("approvalsReviewer").is_some_and(|reviewer| reviewer != "user") {
+        return None;
+    }
     let effort = if value.get("reasoningEffort").is_some() || value.get("effort").is_some() { field(value, "reasoningEffort").or_else(|| field(value, "effort")) } else { wanted.effort.clone() };
     let fast = string(value, "serviceTier").is_some_and(account::fast_tier);
     Some(ProviderSettings { awaiting_catalog: false, model: field(value, "model").or_else(|| field(&value["thread"], "model")).or_else(|| wanted.model.clone()), effort, permissions, fast })
@@ -138,7 +141,7 @@ impl CodexAdapter {
         let Some(state) = self.sessions.get(&session) else { return };
         let spec = &state.spec;
         let (policy, sandbox) = policies(spec.settings.permissions);
-        let mut params = json!({"cwd":spec.cwd.path,"model":spec.settings.model,"approvalPolicy":policy,"sandbox":sandbox,"serviceTier":service_tier(spec.settings.fast)});
+        let mut params = json!({"cwd":spec.cwd.path,"model":spec.settings.model,"approvalPolicy":policy,"approvalsReviewer":"user","sandbox":sandbox,"serviceTier":service_tier(spec.settings.fast)});
         let method = match &spec.open {
             Open::New { .. } => {
                 params["ephemeral"] = false.into();
@@ -279,7 +282,7 @@ impl CodexAdapter {
                     "danger-full-access" => json!({"type":"dangerFullAccess"}),
                     _ => json!({"type":"workspaceWrite","writableRoots":[],"networkAccess":false,"excludeTmpdirEnvVar":false,"excludeSlashTmp":false}),
                 };
-                let params = json!({"model":settings.model,"effort":settings.effort,"approvalPolicy":policy,"sandboxPolicy":sandbox,"serviceTier":service_tier(settings.fast)});
+                let params = json!({"model":settings.model,"effort":settings.effort,"approvalPolicy":policy,"approvalsReviewer":"user","sandboxPolicy":sandbox,"serviceTier":service_tier(settings.fast)});
                 if settings != stream.settings {
                     if let Some(stream) = self.streams.get_mut(&thread.0) {
                         stream.preparing = Some(settings.clone());

@@ -193,8 +193,12 @@ impl Frame {
         if !blank && (above != below || above != "─".repeat(usize::from(cols.get()))) {
             return false;
         }
-        let header = line(1);
-        if !header.trim().starts_with(">_ OpenAI Codex (v") || !header.trim().ends_with(')') {
+        let header = |r| {
+            let text = line(r);
+            let Some(version) = text.trim().strip_prefix(">_ OpenAI Codex (v").and_then(|v| v.strip_suffix(')')) else { return false };
+            version.starts_with(|c: char| c.is_ascii_digit()) && version.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
+        };
+        if !(0..(row - 2).min(16)).any(header) {
             return false;
         }
         if selected {
