@@ -403,7 +403,7 @@ pub fn indexed(report: &mut Report, last: &str, path: &std::path::Path) {
     }
     let mut device = syntra_windows::Offscreen::new(1600, 900, 1., false).unwrap();
     let mut samples = Samples::default();
-    for _ in 0..10 {
+    for _ in 0..20 {
         let (sender, receiver) = mpsc::sync_channel(1);
         let mut desk = super::stage::Desk::default();
         let start = Start::now();
