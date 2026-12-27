@@ -58,6 +58,43 @@ fn shutdown(host: &HostHandle, rx: &Receiver<HostEvent>) {
 }
 
 #[test]
+#[ignore = "reports local start and write latencies"]
+fn local_send_timing() {
+    use std::time::Instant;
+    for _ in 0..6 {
+        let start_at = Instant::now();
+        let (host, rx) = start(false);
+        let ready = Instant::now();
+        let id = spawned(&host, &rx, launch(&["echo"]));
+        let started = Instant::now();
+        let mut times = Vec::new();
+        for _ in 0..11 {
+            let now = Instant::now();
+            assert!(host.write_line(id, b"send".to_vec(), false, Some("tag".into())));
+            let mut written = false;
+            let mut echoed = false;
+            while !written || !echoed {
+                match next(&rx) {
+                    HostEvent::Written { .. } => written = true,
+                    HostEvent::Line { bytes, .. } => {
+                        assert_eq!(bytes, b"send");
+                        echoed = true;
+                    }
+                    _ => panic!("unexpected event"),
+                }
+            }
+            times.push(now.elapsed());
+        }
+        let first = times.remove(0);
+        times.sort();
+        println!("host {:?} spawn {:?} echo {:?} warm {:?}", ready.duration_since(start_at), started.duration_since(ready), first, times[5]);
+        assert!(host.send(ToHost::CloseStdin { process: id }));
+        while !matches!(next(&rx), HostEvent::Exited { cleanup: Cleanup::Complete, .. }) {}
+        shutdown(&host, &rx);
+    }
+}
+
+#[test]
 fn stdin_confirmation_priority_eof_exit_and_stderr() {
     let (host, rx) = start(false);
     let id = spawned(&host, &rx, launch(&["echo"]));
