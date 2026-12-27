@@ -5,6 +5,7 @@ mod scroll;
 mod navigator;
 mod cache;
 mod math;
+mod mermaid;
 mod scene;
 mod code;
 mod frame;
