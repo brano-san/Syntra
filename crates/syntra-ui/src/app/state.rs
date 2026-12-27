@@ -326,7 +326,7 @@ impl App {
                     pending.chat.publish(b, self.settings.notifications, self.navigation.stats.get(&pending.chat.meta.root));
                     return;
                 }
-                if let Some(p) = self.popup.as_mut().filter(|p| matches!(p.kind,Panel::Workers(s,_) if id==s)) {
+                if let Some(p) = self.popup.as_mut().filter(|p| matches!(p.kind,Panel::Workers(s,_) if id==s) || matches!(p.kind, Panel::AllWorkers { .. })) {
                     p.workers_changed |= b.changes.iter().any(|change| matches!(change, Change::Workers(_) | Change::Status(_)));
                 }
                 if let Some(c) = self.chats.get_mut(&id) {
@@ -641,6 +641,7 @@ impl App {
         self.switch_tabs(None)
     }
     pub(super) fn switch_tabs(&mut self, previous: Option<SessionId>) {
+        self.zoomed = self.zoomed.filter(|&id| self.layout.focused() == id && self.layout.focus_history().len() > 1);
         if self.active().is_none() {
             let _ = self.layout.open_tab(self.layout.focused(), 0);
         }

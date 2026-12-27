@@ -620,6 +620,14 @@ impl App {
                 self.changed_layout(old)
             }
             A::NewIn(project, workspace) => self.new_in(project, workspace),
+            A::ZoomPane(id) => {
+                if self.layout.focus_history().len() > 1 && self.layout.pane(id).is_ok() {
+                    if self.layout.focused() != id && self.layout.focus(id).is_ok() {
+                        self.changed_layout(old);
+                    }
+                    self.zoomed = (self.zoomed != Some(id)).then_some(id);
+                }
+            }
             A::Split(side) => {
                 let _ = self.layout.split_with_new(self.layout.focused(), side);
                 self.changed_layout(old)
@@ -695,12 +703,23 @@ impl App {
             }
             A::Filter(choice) => self.palette_filter(choice),
             A::FoldWorkGroup(group) => self.navigation.toggle_group(group),
+            A::InspectWorker(id, run) => {
+                if self.chats.get(&id).and_then(|chat| chat.workers.get(&run.id)).is_some_and(|worker| worker.run == run.run) {
+                    self.reveal(id, None);
+                    self.changed_layout(old);
+                    if self.current() == Some(id) {
+                        self.stream(id, Some(run.id));
+                        self.focus = Region::Document;
+                    }
+                }
+            }
             A::Working(id) => {
                 let Some(chat) = self.chats.get(&id) else { return };
                 if chat.mark().is_some() {
                     self.reveal_attention(id, chat.pending_request().map(|(_, block)| block));
                 } else {
                     self.reveal(id, None);
+                    self.stream(id, None);
                 }
                 self.changed_layout(old)
             }

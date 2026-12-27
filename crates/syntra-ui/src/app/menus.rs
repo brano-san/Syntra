@@ -76,7 +76,8 @@ impl App {
         }
         self.expand_finished(&mut popup, None);
         popup.entries = self.entries(&popup);
-        popup.selected = popup.entries.iter().position(|v| matches!(v.action, A::Stream(..)) || v.checked == Some(true) && v.action != A::Disabled).or_else(|| popup.entries.iter().position(|v| v.action != A::Disabled)).unwrap_or_default();
+        popup.selected =
+            popup.entries.iter().position(|v| matches!(v.action, A::Stream(..) | A::InspectWorker(..) | A::Working(_)) || v.checked == Some(true) && v.action != A::Disabled).or_else(|| popup.entries.iter().position(|v| v.action != A::Disabled)).unwrap_or_default();
         if matches!(popup.kind, Panel::Select(_, Selector::Effort)) && !popup.entries.iter().any(|i| i.checked == Some(true)) {
             popup.selected = popup.entries.iter().position(|i| matches!(i.action, A::Open(Panel::Select(_, Selector::Model)))).unwrap_or_default();
         }
@@ -209,6 +210,7 @@ impl App {
                             row(L::SplitDown, A::Split(Side::Bottom)),
                             row(L::Reopen, A::Reopen),
                             row(L::NextAttention, if self.next_attention().is_some() { A::NextAttention } else { A::Disabled }).value("F8"),
+                            row(L::AllWorkers, A::Open(Panel::AllWorkers { finished: false, page: 0 })),
                         ]
                         .into_iter()
                         .filter(|v| !matches!(v.action, A::Split(_)) || self.settings.preferred_provider().is_some())
@@ -394,6 +396,7 @@ impl App {
             Panel::Diff(view) => return view.rows(self, p.field),
             Panel::Worktrees(view) => return view.rows(self, p.field),
             Panel::Working => return self.working_items(),
+            Panel::AllWorkers { finished, page } => return self.all_workers(finished, page),
             Panel::SharedFolder(review) => return self.shared_folder_items(review),
             Panel::Settings => return self.settings_entries(p),
             Panel::Phone => return self.phone_items(),
@@ -520,15 +523,19 @@ impl App {
                 .iter()
                 .position(|i| Some(&i.action) == previous)
                 .or_else(|| {
-                    let A::StopGroup(_, _, _, runs) = previous? else { return None };
-                    next.iter().position(|i| matches!(&i.action,A::Stream(_, Some(worker)) if runs.first().is_some_and(|run|run.id==*worker)))
+                    let A::StopGroup(owner, _, _, runs) = previous? else { return None };
+                    next.iter().position(|i| match &i.action {
+                        A::Stream(session, Some(worker)) => owner == session && runs.first().is_some_and(|run| run.id == *worker),
+                        A::InspectWorker(session, run) => owner == session && runs.first() == Some(run),
+                        _ => false,
+                    })
                 })
-                .or_else(|| next.iter().position(|i| matches!(i.action, A::Stream(..))))
+                .or_else(|| next.iter().position(|i| matches!(i.action, A::Stream(..) | A::InspectWorker(..))))
                 .unwrap_or_default();
             pop.reveal |= pop.entries.get(pop.selected).is_none_or(|i| Some(&i.action) != previous);
             pop.entries = next;
             pop.workers_changed = false;
-        } else if !refreshing && !matches!(pop.kind, Panel::Workers(..)) && !matches!(&pop.kind, Panel::Diff(view) if view.valid(self)) {
+        } else if !refreshing && !matches!(pop.kind, Panel::Workers(..) | Panel::AllWorkers { .. }) && !matches!(&pop.kind, Panel::Diff(view) if view.valid(self)) {
             let next = self.entries(&pop);
             if matches!(pop.kind, Panel::Working | Panel::Palette | Panel::Quota | Panel::Settings | Panel::Setup(_) | Panel::Select(_, Selector::Model | Selector::Effort)) {
                 if let Some(previous) = pop.entries.get(pop.selected).map(|i| &i.action).filter(|a| **a != A::Disabled) {
@@ -608,6 +615,7 @@ impl App {
             Panel::Worktrees(_) => (L::GitWorktrees, 620., true),
             Panel::Diff(_) => (L::DiscussLine, 760., true),
             Panel::Working => (L::Running, 460., false),
+            Panel::AllWorkers { .. } => (L::AllWorkers, 590., true),
             Panel::SharedFolder(_) => (L::Project, 460., false),
             Panel::Approval(..) => (L::Review, 480., false),
             Panel::Rename(_) | Panel::RenameProject(_) => (L::Rename, 440., true),

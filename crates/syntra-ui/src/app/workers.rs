@@ -1,6 +1,7 @@
 use super::*;
 use Action as A;
 mod overlay;
+mod projects;
 
 pub(super) fn trace(c: &Chat, stage: &'static str, scope: &Scope, revision: u64) {
     if let Scope::Worker(child) = scope {

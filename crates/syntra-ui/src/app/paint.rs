@@ -34,6 +34,8 @@ impl Surface {
         std::mem::discriminant(&a).hash(&mut hasher);
         match &a {
             Action::Stream(id, child) => (id, child).hash(&mut hasher),
+            Action::InspectWorker(id, run) => (id, run).hash(&mut hasher),
+            Action::StopGroup(id, conn, kind, runs) => (id, conn, kind, runs).hash(&mut hasher),
             Action::Tab(t) | Action::Close(t) => t.hash(&mut hasher),
             Action::Expand(p) => p.hash(&mut hasher),
             Action::Reveal(s, b) => {
@@ -179,6 +181,14 @@ impl App {
             self.space.x = inset;
             self.space.w = (w - inset).max(0.);
             self.layout.solve_into(self.space, min, k, &mut self.solved)
+        }
+        if let Some(pane) = self.zoomed {
+            self.solved.panes.clear();
+            self.solved.panes.push((pane, self.space));
+            self.solved.dividers.clear();
+            if self.sidebar_dirty {
+                self.rebuild_sidebar();
+            }
         }
         let navigation = self.current().and_then(|id| self.chats.get(&id)).and_then(Chat::current).map(|s| s.view.history_available()).unwrap_or_default();
         let surface = &mut self.surface;
@@ -681,7 +691,7 @@ impl App {
         if let Some(node) = self.surface.put(head, Action::FoldWorking, Role::Button, &label) {
             node.expanded = Some(open)
         }
-        if rows.iter().filter(|row| matches!(row, WorkRow::Chat(_))).count() < all {
+        if rows.iter().filter(|row| matches!(row, WorkRow::Chat(_))).count() < all || self.has_working_workers() {
             self.surface.button(ui, Rect::new(head.right() - 32. * k, head.y, 32. * k, head.h), Action::Open(Panel::Working), ui.say("All active chats and unread results", "Все активные чаты и непросмотренные результаты"), "…");
         }
         let first = ui.gfx.dl.instances.len();
@@ -809,10 +819,29 @@ impl App {
         ui.gfx.dl.rect(strip, p.tabs);
         self.surface.group(Role::TabList, l.t(L::Tabs), strip, Region::Tabs, id.0 ^ 0x4000000000000000);
         let count = pane.tabs.len().max(1) as f32;
-        let dot = self.settings.codex && self.layout.focused() == id && (!self.settings.sidebar_open || self.crowded && !self.drawer) && r.w >= 200. * k;
+        let zoom_width = if self.layout.focus_history().len() > 1 { 34. * k } else { 0. };
+        let request = self.zoomed.and_then(|_| {
+            let current = self.current();
+            let (_, ids) = self.navigation.work_groups().find(|(group, _)| *group == navigation::WorkGroup::Answer)?;
+            let chat = ids.iter().find_map(|&id| self.chats.get(&id).filter(|_| Some(id) != current))?;
+            let label = chat.pending_label()?;
+            let name = format!("{} · {}", l.t(label), self.codex_tab_title(chat, l));
+            let text = if r.w >= 600. * k {
+                name.clone()
+            } else if r.w >= 360. * k {
+                l.t(label).to_owned()
+            } else {
+                String::new()
+            };
+            let width = (ui.measure(&text, Style::Caption) + 32. * k).min(260. * k);
+            Some((chat.meta.id, label, name, width, text))
+        });
+        let prompt_width = request.as_ref().map_or(0., |v| v.3);
+        let available = r.w - zoom_width - prompt_width;
+        let dot = self.settings.codex && self.layout.focused() == id && (!self.settings.sidebar_open || self.crowded && !self.drawer) && available >= 200. * k;
         let dot_width = if dot { ui.measure("Dot", Style::Control) + 42. * k } else { 0. };
-        let over = count * 128. * k > r.w - 36. * k - dot_width;
-        let room = (r.w - dot_width - if over { 84. * k } else { 36. * k }).max(1.);
+        let over = count > 1. && count * 128. * k > available - 36. * k - dot_width;
+        let room = (available - dot_width - if over { 84. * k } else { 36. * k }).max(1.);
         let single_prompt = matches!(pane.tabs.as_slice(), [t] if self.session(t.id).and_then(|id| self.chats.get(&id)).and_then(Chat::pending_label).is_some());
         let cap = if single_prompt { 308. } else { 220. };
         let tw = (room / count).clamp(128. * k, cap * k).min(room);
@@ -894,6 +923,22 @@ impl App {
         self.surface.button(ui, Rect::new(x, r.y, 36. * k, h), action, l.t(label), "＋");
         if dot {
             self.dot_button(ui, Rect::new(x + 36. * k, r.y + k, dot_width, h - 2. * k));
+        }
+        if let Some((session, label, name, width, text)) = request {
+            let area = Rect::new(r.right() - zoom_width - width, r.y, width, h);
+            self.surface.button(ui, area, Action::Working(session), &name, "");
+            prompt_label(ui, area.inset(7. * k, 0.), label, &text);
+        }
+        if zoom_width > 0. {
+            let area = Rect::new(r.right() - zoom_width, r.y, zoom_width, h);
+            let zoomed = self.zoomed.is_some();
+            self.surface.button(ui, area, Action::ZoomPane(id), l.t(if zoomed { L::RestorePanes } else { L::ZoomPane }), "");
+            let edge = if zoomed { 2. } else { 7. };
+            let end = 9. - edge;
+            for (dx, dy) in [(-k, -k), (k, -k), (k, k), (-k, k)] {
+                let pt = |x: f32, y: f32| (area.x + 17. * k + x * dx, area.y + 17. * k + y * dy);
+                ui.gfx.dl.polyline(&[pt(edge, end), pt(edge, edge), pt(end, edge)], 1.4 * k, p.secondary);
+            }
         }
         ui.gfx.dl.rect(Rect::new(r.x, r.y + h - k, r.w, k), p.border)
     }
