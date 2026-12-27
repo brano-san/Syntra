@@ -42,7 +42,10 @@ fn codex_display_and_presets_work_inside_the_chat() {
     s.key(Key::Escape, Mods::NONE);
     if !cfg!(windows) {
         assert_eq!(s.node(Role::Edit, "Write").value.as_deref(), Some("/voice"));
+        s.click(Role::Edit, "Write");
         s.ctrl('a');
+        s.key(Key::Backspace, Mods::NONE);
+        assert_eq!(s.node(Role::Edit, "Write").value.as_deref(), Some(""));
     }
     s.say(0, "/presets save check Check tests");
     s.wait("presets", |t| has(t, Role::MenuItem, "check"));
