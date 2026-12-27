@@ -398,7 +398,7 @@ impl Cx<'_> {
         state.recovering = false;
         if atspi::listening() {
             let origin = w.outer_position().map_or((0, 0), |p| (p.x + w.surface_position().x, p.y + w.surface_position().y));
-            atspi::publish(app.accessibility(), origin);
+            atspi::publish(app.accessibility(), origin, state.focused);
         }
         state.update_ime(outcome.ime);
         state.next = outcome.next.and_then(|delay| info.now.checked_add(delay));

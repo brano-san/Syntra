@@ -484,7 +484,7 @@ impl App {
             *ime = caret;
         }
         if let Some(node) = sf.put(field, Action::Field(Field::Side(id)), Role::Edit, hint) {
-            node.value = Some(t.editor.draft.text.clone());
+            t.editor.describe(node, usize::MAX);
         }
         let (action, label, name) = if t.pending.is_some() { (Action::Side(id, Op::Stop), "■", l.t(L::Stop)) } else { (if available && !t.editor.draft.text.trim().is_empty() { Action::Side(id, Op::Send) } else { Action::Disabled }, "↑", l.t(L::Send)) };
         sf.button(ui, Rect::new(input.right() - 37. * k, input.y + 5. * k, 32. * k, 32. * k), action, name, label);

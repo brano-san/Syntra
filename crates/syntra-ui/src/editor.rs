@@ -53,6 +53,13 @@ fn floor(s: &str, at: usize) -> usize {
     }
 }
 impl Editor {
+    pub fn describe(&self, node: &mut syntra_gfx::a11y::Node, limit: usize) {
+        let text = &self.draft.text;
+        let end = text.floor_char_boundary(limit.min(text.len()));
+        node.value = Some(text[..end].into());
+        node.text_selection = Some(syntra_gfx::a11y::TextSelection { anchor_byte: self.anchor.min(end), caret_byte: self.draft.cursor.min(end) });
+    }
+
     pub fn from_draft(mut draft: Draft) -> Self {
         draft.cursor = floor(&draft.text, draft.cursor);
         Self { anchor: draft.cursor, draft, reveal: true, ..Self::default() }

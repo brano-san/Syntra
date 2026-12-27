@@ -149,9 +149,16 @@ struct InputScene {
 impl Application for InputScene {
     fn start(&mut self, _: Arc<dyn Waker>, cx: &mut dyn WindowCx) {
         assert!(cx.drag_threshold() > 0.);
-        // SAFETY: Messages are posted to this thread's own hidden test window without borrowed payloads.
+        // SAFETY: The hidden window belongs to this thread. The suggested rectangle lives through the synchronous call.
         unsafe {
             let hwnd = FindWindowW(PCWSTR(wide(&format!("Syntra-{}", GetCurrentThreadId())).as_ptr()), None).unwrap();
+            for dpi in [144usize, 192, 96] {
+                let area = RECT { left: 20, top: 30, right: 20 + 300 * dpi as i32 / 96, bottom: 30 + 100 * dpi as i32 / 96 };
+                SendMessageW(hwnd, WM_DPICHANGED, Some(WPARAM(dpi | (dpi << 16))), Some(LPARAM(std::ptr::from_ref(&area) as isize)));
+                let mut actual = RECT::default();
+                GetWindowRect(hwnd, &mut actual).unwrap();
+                assert_eq!(actual, area);
+            }
             for (msg, wp, lp) in [(WM_KEYDOWN, VK_LEFT.0 as usize, 1 << 30), (WM_CHAR, 0xd83d, 0), (WM_CHAR, 0xde42, 0), (WM_MOUSEWHEEL, 30 << 16, 0), (WM_LBUTTONDOWN, 1, 5)] {
                 PostMessageW(Some(hwnd), msg, WPARAM(wp), LPARAM(lp)).unwrap();
             }
@@ -186,6 +193,8 @@ impl Application for InputScene {
         HitArea::Client
     }
     fn stop(&mut self) {
+        let scales: Vec<_> = self.events.iter().filter_map(|e| if let Event::ScaleChanged(scale) = e { Some(*scale) } else { None }).collect();
+        assert!(scales.windows(3).any(|s| s == [1.5, 2., 1.]), "{scales:?}");
         assert!(self.events.iter().any(|e| matches!(e, Event::Key { key: Key::Left, repeat: true, .. })));
         assert!(self.events.contains(&Event::Text("🙂".into())));
         assert!(self.events.iter().any(|e| matches!(e, Event::Wheel { dy: 0.25, precise: true, .. })));
