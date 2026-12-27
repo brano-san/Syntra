@@ -37,6 +37,7 @@ pub(super) struct Dialog {
     pub(super) title: L,
     pub(super) input: bool,
     id: SessionId,
+    project: ProjectId,
     provider: ProviderKind,
     profile: QuotaProfile,
     root: TargetPath,
@@ -58,7 +59,7 @@ fn profile(app: &App, c: &Chat) -> QuotaProfile {
 
 impl Dialog {
     fn same_source(&self, app: &App) -> bool {
-        app.chats.get(&self.id).is_some_and(|c| c.meta.provider == self.provider && self.root == c.meta.root && (!self.operation.account_bound() || self.profile == profile(app, c)) && app.settings.enabled(self.provider))
+        app.chats.get(&self.id).is_some_and(|c| c.meta.project == self.project && c.meta.provider == self.provider && self.root == c.meta.root && (!self.operation.account_bound() || self.profile == profile(app, c)) && app.settings.enabled(self.provider))
     }
     fn unchanged(&self, app: &App) -> bool {
         self.same_source(app) && app.chats.get(&self.id).is_some_and(|c| c.scope == Scope::Foreground && c.editor.draft.revision == self.revision && c.attaching == 0 && c.editor.draft.attachments.is_empty() && c.editor.preedit.text.is_empty())
@@ -157,7 +158,7 @@ impl App {
                 return;
             }
         }
-        let dialog = Arc::new(Dialog { title, id, root, profile, provider, operation, input, revision: c.editor.draft.revision, args: args.into(), output: None });
+        let dialog = Arc::new(Dialog { title, id, project: c.meta.project, root, profile, provider, operation, input, revision: c.editor.draft.revision, args: args.into(), output: None });
         if matches!(dialog.operation, Utility::Prompt(_)) || matches!(&dialog.operation,Utility::Daemon(a) if a=="version") {
             self.start_utility(dialog)
         } else {
@@ -169,6 +170,9 @@ impl App {
         let l = self.lang();
         let say = |en: &'static str, ru: &'static str| if l.0 { ru } else { en };
         let mut rows = vec![Item::new(format!("{} · {}", d.provider.label(), l.target(&d.root.target)), Action::Disabled)];
+        if matches!(d.operation, Utility::Worktree(_)) && d.same_source(self) && self.current() == Some(d.id) {
+            rows.push(Item::new(l.t(L::ExistingTree), Action::Worktree(p.field, worktrees::Step::Browse(d.project, d.root.clone()))));
+        }
         if let Some(text) = &d.output {
             if !d.same_source(self) && !matches!(d.operation, Utility::Logout(_)) {
                 return vec![Item::new(l.t(L::SlashExpired), Action::Dismiss)];
@@ -183,7 +187,19 @@ impl App {
                 rows.push(Item::new(l.t(L::Cancel), Action::Dismiss));
                 return rows;
             }
-            rows.push(Item::new(say("Done", "Готово"), Action::Dismiss));
+            let complete = if matches!(d.operation, Utility::Worktree(_)) {
+                let connected = self.projects.iter().find(|pr| pr.id == d.project).is_some_and(|pr| pr.workspaces.iter().any(|w| w.root.target == d.root.target && w.root.path.as_ref() == text.as_ref()));
+                if connected {
+                    say("Worktree connected", "Рабочая копия подключена")
+                } else if self.folders.iter().any(|f| f.project == Some(d.project) && f.root.target == d.root.target && f.root.path.as_ref() == text.as_ref()) {
+                    say("Created. Waiting for registration", "Создана. Ожидание регистрации")
+                } else {
+                    say("Created. Connect the existing worktree.", "Копия создана. Подключите её вручную.")
+                }
+            } else {
+                say("Done", "Готово")
+            };
+            rows.push(Item::new(complete, Action::Dismiss));
             if !text.is_empty() {
                 rows.push(Item::new(l.t(L::Copy), Action::CopyCommand(text.to_string())));
                 lines(&mut rows, text);
@@ -295,6 +311,10 @@ impl App {
         let Some(mut d) = self.utilities.pending.remove(&request) else { return };
         let l = self.lang();
         let Some(text) = result else {
+            if matches!(d.operation, Utility::Worktree(_)) {
+                self.error(if l.0 { "Проверьте «Рабочие копии Git» в меню проекта" } else { "Check Git worktrees in the project menu" });
+                return;
+            }
             self.error(if l.0 { "Нет подтверждения выполнения. Проверьте состояние перед повтором." } else { "Completion not confirmed. Check the result before retrying." });
             return;
         };

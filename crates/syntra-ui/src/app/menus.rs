@@ -308,7 +308,11 @@ impl App {
                         }
                         if self.settings.preferred_provider().is_some() {
                             for w in &pr.workspaces {
-                                rows.push(row(L::New, A::NewIn(id, w.id)).value(&l.target(&w.root.target)).help(w.root.path.as_ref()))
+                                let mut label = t(L::New).to_owned();
+                                if pr.workspaces.iter().any(|other| other.id != w.id && other.root.target == w.root.target) {
+                                    label.push_str(&format!(" · {}", resources::filename(&w.root.path)));
+                                }
+                                rows.push(Item::new(label, A::NewIn(id, w.id)).value(&l.target(&w.root.target)).help(w.root.path.as_ref()))
                             }
                         } else {
                             rows.push(row(L::EnableProvider, A::ManageProviders));
@@ -317,6 +321,9 @@ impl App {
                     if let Some(root) = self.project_root(pr) {
                         rows.push(Item::new(if l.0 { "Открыть папку" } else { "Open folder" }, A::ProjectFolder(root.clone())));
                         rows.push(row(L::CopyPath, A::CopyCommand(root.path.to_string())));
+                        if !pr.archived {
+                            rows.push(row(L::GitWorktrees, A::Worktree(p.field, worktrees::Step::Browse(id, root.clone()))).value(&l.target(&root.target)).help(root.path.as_ref()));
+                        }
                         if self.navigation.stats.contains_key(root) {
                             rows.push(Item::new(if l.0 { "Изменения Git" } else { "Git changes" }, A::Open(Panel::Changes(root.clone()))));
                         }
@@ -353,6 +360,7 @@ impl App {
                 }
             }
             Panel::Changes(root) => return self.change_items(&root),
+            Panel::Worktrees(view) => return view.rows(self, p.field),
             Panel::Working => return self.working_items(),
             Panel::SharedFolder(review) => return self.shared_folder_items(review),
             Panel::Settings => return self.settings_entries(p),
@@ -555,6 +563,7 @@ impl App {
             Panel::Transcript(..) => (L::Context, 240., false),
             Panel::Resend(..) => (L::Review, 460., true),
             Panel::Changes(_) => (L::GitChanges, 540., false),
+            Panel::Worktrees(_) => (L::GitWorktrees, 620., true),
             Panel::Working => (L::Running, 460., false),
             Panel::SharedFolder(_) => (L::Project, 460., false),
             Panel::Approval(..) => (L::Review, 480., false),
@@ -735,7 +744,7 @@ impl App {
                 ui.gfx.dl.rect(Rect::new(rr.x + 10. * k, rr.y, rr.w - 20. * k, k), p.border);
             }
             let enabled = item.action != A::Disabled;
-            if matches!(item.action, A::Import(import::Choice::Import) | A::Recover(_, true) | A::AddContext(..)) {
+            if matches!(item.action, A::Import(import::Choice::Import) | A::Recover(_, true) | A::AddContext(..) | A::Worktree(_, worktrees::Step::Connect)) {
                 let button = rr.inset(6. * k, 1. * k);
                 let label = if let Some(value) = &item.value { format!("{} · {value}", item.name) } else { item.name.clone() };
                 let width = (ui.measure(&label, Style::Control) + 32. * k).min(button.w);
@@ -784,6 +793,14 @@ impl App {
             if matches!(item.action, A::Working(_) | A::Pick(_, Choice::Model(..))) && !item.detail.is_empty() {
                 ui.label(Rect::new(text.x, text.y + 2. * k, text.w, text.h / 2.), &item.name, Style::Control, color);
                 ui.label(Rect::new(text.x, text.y + text.h / 2., text.w, text.h / 2. - 2. * k), &item.detail, Style::Caption, p.secondary);
+            } else if matches!(pop.kind, Panel::Worktrees(_)) {
+                let width = item.value.as_ref().map_or(0., |v| (ui.measure(v, Style::Caption) + 10. * k).min(text.w * 0.4));
+                let short = rows::middle(ui, &item.name, text.w - width, Style::Control);
+                ui.label(Rect::new(text.x, text.y, text.w - width, text.h), &short, Style::Control, color);
+                if let Some(value) = &item.value {
+                    let short = rows::middle(ui, value, width - 8. * k, Style::Caption);
+                    ui.label(Rect::new(text.right() - width + 8. * k, text.y, width - 8. * k, text.h), &short, Style::Caption, p.secondary);
+                }
             } else if let Some(value) = &item.value {
                 let vw = ui.measure(value, Style::Control).min(text.w * 0.48);
                 ui.label(Rect::new(text.x, text.y, text.w - vw - 12. * k, text.h), &item.name, Style::Control, color);

@@ -169,6 +169,8 @@ NewLine:"New line","Новая строка";
 ChatActions:"Chat actions","Действия с чатом";
 ProjectActions:"Project actions","Действия с проектом";
 GitChanges:"Git changes","Изменения Git";
+GitWorktrees:"Git worktrees","Рабочие копии Git";
+ExistingTree:"Connect existing worktree","Подключить рабочую копию";
 Settings:"Settings","Настройки";
 Archive:"Archive","Архив";
 ToArchive:"Archive chat","В архив";

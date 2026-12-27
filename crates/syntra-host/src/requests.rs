@@ -148,6 +148,7 @@ fn run(request: Request, stop: &AtomicBool, chunks: Receiver<(u64, Payload)>, fi
         Request::Utility { cwd, operation } => utility::execute(&cwd, operation, stop)?,
         Request::GitStatus { path, limit } => git_status(path, limit, stop)?,
         Request::GitChanges { paths, include_untracked } => changes.poll(paths, include_untracked, stop)?,
+        Request::ReadGit { cwd, query } => Reply::GitData(changes::inspect(&cwd, query, stop)?),
         Request::GitDiff { path, file, limit } => {
             let mut args = vec!["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--"];
             if let Some(f) = &file {

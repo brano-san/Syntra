@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 pub const MAGIC: [u8; 4] = *b"SYNT";
 pub const OLDEST_VERSION: u16 = 1;
-pub const NEWEST_VERSION: u16 = 3;
+pub const NEWEST_VERSION: u16 = 4;
 pub const MAX_FRAME: usize = 1 << 20;
 pub const MAX_CHUNK: usize = 64 << 10;
 pub const STDOUT_WINDOW: u32 = 960 << 10;
@@ -96,6 +96,7 @@ pub enum Request {
     FileSuggestions { root: String, query: String, refresh: bool },
     GitChanges { paths: Vec<(String, Option<u64>)>, include_untracked: bool },
     Utility { cwd: String, operation: syntra_core::command::Utility },
+    ReadGit { cwd: String, query: syntra_core::git::GitQuery },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -110,6 +111,7 @@ pub enum Reply {
     FileSuggestions { paths: Vec<String>, truncated: bool },
     GitChanges { index: u32, revision: u64, stats: Option<syntra_core::git::GitStats> },
     GitIdle,
+    GitData(syntra_core::git::GitData),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -45,6 +45,7 @@ mod side;
 mod paint;
 mod composer;
 mod navigation;
+mod worktrees;
 mod shared_folder;
 mod palette;
 mod workers;
@@ -136,6 +137,7 @@ enum Panel {
     Find(SessionId),
     Settings,
     Changes(TargetPath),
+    Worktrees(Arc<worktrees::Browser>),
     Working,
     SharedFolder(Arc<shared_folder::Review>),
     Chat(SessionId),
@@ -188,6 +190,7 @@ enum Action {
     Working(SessionId),
     OpenBeside(SessionId, Side),
     InspectChange(TargetPath, String),
+    Worktree(u64, worktrees::Step),
     FoldWorking,
     FoldWorkGroup(navigation::WorkGroup),
     SendShared(Arc<shared_folder::Review>),

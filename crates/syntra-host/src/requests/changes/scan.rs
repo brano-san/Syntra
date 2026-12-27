@@ -7,7 +7,7 @@ const MAX_NAMES: usize = 64 << 10;
 const MAX_OUTPUT: usize = 4 << 20;
 const UNTRACKED_BYTES: u64 = 32 << 20;
 
-struct Git<'a> {
+pub(super) struct Git<'a> {
     exe: String,
     launch: Launch,
     stop: &'a AtomicBool,
@@ -15,7 +15,7 @@ struct Git<'a> {
 }
 
 impl<'a> Git<'a> {
-    fn new(root: &Path, stop: &'a AtomicBool) -> Result<Self, HostError> {
+    pub(super) fn new(root: &Path, stop: &'a AtomicBool) -> Result<Self, HostError> {
         let cwd = root.to_str().ok_or_else(|| HostError::new(HostErrorKind::Unsupported, "non-Unicode path"))?;
         let path = std::env::var_os("PATH").unwrap_or_default();
         let dirs = std::env::split_paths(&path).filter(|dir| dir.is_absolute());
@@ -67,10 +67,18 @@ impl<'a> Git<'a> {
         Ok(git)
     }
 
-    fn run(&self, args: &[&str]) -> Result<(Vec<u8>, bool), HostError> {
+    pub(super) fn run(&self, args: &[&str]) -> Result<(Vec<u8>, bool), HostError> {
         let mut launch = self.launch.clone();
         launch.args.extend(args.iter().map(|arg| (*arg).into()));
         process::capture(&self.exe, &launch, MAX_OUTPUT, self.deadline.saturating_duration_since(Instant::now()), self.stop)
+    }
+
+    pub(super) fn complete(&self, args: &[&str]) -> Result<Vec<u8>, HostError> {
+        let (bytes, cut) = self.run(args)?;
+        if cut {
+            return Err(HostError::new(HostErrorKind::TooLarge, "Git output too large"));
+        }
+        Ok(bytes)
     }
 }
 

@@ -29,6 +29,7 @@ impl Cancellation {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Key {
     Git,
+    ReadGit(u64),
     Copy,
     History,
     Import(u64, ProviderKind),
@@ -48,6 +49,7 @@ impl Key {
     fn of(effect: &Effect) -> Self {
         match effect {
             Effect::WatchGit { .. } => Key::Git,
+            Effect::ReadGit { request, .. } => Key::ReadGit(*request),
             Effect::CopyRange { .. } => Key::Copy,
             Effect::CheckAttachments { request, .. } => Key::CheckAttachments(*request),
             Effect::SearchHistory { .. } => Key::History,
@@ -205,6 +207,10 @@ impl Pool {
 impl Engine {
     fn work_failed(&mut self, key: Key, error: Error) {
         match key {
+            Key::ReadGit(request) => {
+                self.emit(Update::GitData { request, data: None });
+                return;
+            }
             Key::Import(request, _) => {
                 let message = match error {
                     Error::TooLarge => syntra_core::phrase!("Archive exceeds safety limit", "Архив превышает лимит размера"),
@@ -277,7 +283,7 @@ impl Engine {
             Effect::CheckAttachments { target, .. } => Some(target),
             Effect::BrowseImport { target, .. } => Some(target),
             Effect::ImportOne { entry, .. } => Some(&entry.file.target),
-            Effect::Utility { root, .. } | Effect::FileSuggestions { root, .. } => Some(&root.target),
+            Effect::Utility { root, .. } | Effect::FileSuggestions { root, .. } | Effect::ReadGit { root, .. } => Some(&root.target),
             Effect::StorePastedImage { .. } | Effect::AttachFiles { .. } => root.as_ref().map(|root| &root.target),
             Effect::OpenResource { target, .. } | Effect::ResolveLink { target, .. } => Some(target),
             Effect::DecodeImage { target, source: ImageSource::Path(_), .. } => Some(target),
@@ -355,7 +361,7 @@ impl Engine {
                     self.emit(update);
                 }
             }
-            Err(Error::Cancelled) if !matches!(key, Key::FileSuggestions(_) | Key::Utility(_)) => {}
+            Err(Error::Cancelled) if !matches!(key, Key::FileSuggestions(_) | Key::Utility(_) | Key::ReadGit(_)) => {}
             Err(e) => self.work_failed(key, e),
         }
     }
@@ -610,6 +616,10 @@ impl Job {
                 Update::Copied { request, text: text.into() }
             }
             Effect::ResolveLink { request, target, base, link } => Update::Link { request, link: resolve(port, &target, base, link, c)? },
+            Effect::ReadGit { request, root, query } => {
+                let Reply::GitData(data) = port.request(&root.target, Request::ReadGit { cwd: root.path.to_string(), query }, c)? else { return Err(Error::InvalidData) };
+                Update::GitData { request, data: Some(data) }
+            }
             Effect::Utility { request, root, operation, .. } => {
                 let logout = if let syntra_core::command::Utility::Logout(provider) = &operation { Some(QuotaScope { provider: *provider, target: root.target.clone() }) } else { None };
                 let Reply::Text { text, truncated: false } = port.request(&root.target, Request::Utility { cwd: root.path.to_string(), operation }, c)? else { return Err(Error::InvalidData) };

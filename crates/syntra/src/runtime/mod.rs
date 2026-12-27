@@ -491,6 +491,7 @@ impl Engine {
             Effect::BrowseImport { .. } | Effect::ImportOne { .. } => self.job(effect),
             Effect::CancelImport { request } => self.pool.cancel_import(Some(request)),
             Effect::WatchGit { roots, include_untracked } => self.watch_git(roots, include_untracked),
+            Effect::ReadGit { .. } => self.job(effect),
             Effect::OpenSession { ref meta, .. } if self.storage.deleting(meta.id) => {}
             Effect::DeleteSession { session } | Effect::Queue { session, .. } | Effect::EditSession { session, .. } | Effect::SaveDraft { session, .. } | Effect::SavePendingDraft { session, .. } if self.storage.deleting(session) => {}
             Effect::OpenSession { meta, open } => self.open(meta, open),
