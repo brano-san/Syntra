@@ -535,6 +535,7 @@ impl Engine {
                 self.write(Write::Save(effect));
             }
             Effect::ConnectTarget { target } => self.connect(target),
+            Effect::PrepareCodex { target } => self.prepare_codex(target),
             Effect::RefreshSetup { target } => self.setup(target),
             Effect::RefreshQuota { target, provider, profile, request } => self.check_usage(QuotaScope { provider, target }, profile, request),
             Effect::Submit(sub) => self.direct_submit(sub, None),

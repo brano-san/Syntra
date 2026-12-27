@@ -219,7 +219,7 @@ impl Engine {
             self.usage_done(&scope, success && !changed);
         }
         if complete {
-            self.stop(conn, DisconnectReason::Requested, String::new());
+            self.finish_probe(conn);
         }
     }
 }

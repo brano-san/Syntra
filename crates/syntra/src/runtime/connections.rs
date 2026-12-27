@@ -1,6 +1,7 @@
 use super::*;
 use syntra_host::proto::{Cleanup, HostErrorKind};
 
+const PREPARE: Duration = Duration::from_secs(30);
 const PROBE: Duration = Duration::from_secs(20);
 const CONNECT: Duration = Duration::from_secs(25);
 const IDLE: Duration = Duration::from_secs(600);
@@ -26,6 +27,7 @@ pub(super) struct Process {
     pub deferred: VecDeque<SessionId>,
     pub samples: VecDeque<(Option<ConnectionId>, Vec<u8>)>,
     idle_since: Option<Instant>,
+    prepared_until: Option<Instant>,
     pub probe_until: Option<Instant>,
     pub initialized: bool,
     pub catalog_owner: bool,
@@ -132,7 +134,7 @@ impl Engine {
     }
 
     pub(super) fn stop_disabled(&mut self) {
-        let probes: Vec<_> = self.processes.iter().filter(|(_, p)| !self.settings.enabled(p.scope.provider) && (p.probe_until.is_some() || !p.launched)).map(|(conn, _)| *conn).collect();
+        let probes: Vec<_> = self.processes.iter().filter(|(_, p)| !self.settings.enabled(p.scope.provider) && (p.probe_until.is_some() || p.prepared_until.is_some() || !p.launched)).map(|(conn, _)| *conn).collect();
         for conn in probes {
             self.stop(conn, DisconnectReason::Requested, String::new());
         }
@@ -177,7 +179,39 @@ impl Engine {
         }
     }
 
+    pub(super) fn prepare_codex(&mut self, target: Target) {
+        if self.closing.is_some() || !self.settings.enabled(ProviderKind::Codex) || !target.is_local() && !self.hosts.get(&target).is_some_and(|h| h.ready) {
+            return;
+        }
+        let scope = QuotaScope { provider: ProviderKind::Codex, target };
+        if let Some(p) = self.processes.values_mut().find(|p| p.prepared_until.is_some()) {
+            if p.scope == scope && !p.signed_out {
+                p.prepared_until = Some(self.now + PREPARE);
+            }
+            return;
+        }
+        if let Some(p) = self.processes.values_mut().find(|p| p.scope == scope) {
+            if p.members.is_empty() && !p.signed_out && p.probe_until.is_some() {
+                p.prepared_until = Some(self.now + PREPARE);
+            }
+            return;
+        }
+        self.start_process(scope, None, true);
+    }
+
+    pub(super) fn finish_probe(&mut self, conn: ConnectionId) {
+        if let Some(p) = self.processes.get_mut(&conn).filter(|p| !p.signed_out && p.prepared_until.is_some_and(|end| end > self.now)) {
+            p.probe_until = None;
+        } else {
+            self.stop(conn, DisconnectReason::Requested, String::new());
+        }
+    }
+
     pub(super) fn start(&mut self, scope: QuotaScope, session: Option<SessionId>) {
+        self.start_process(scope, session, false);
+    }
+
+    fn start_process(&mut self, scope: QuotaScope, session: Option<SessionId>, prepare: bool) {
         if self.closing.is_some() || !self.settings.enabled(scope.provider) {
             return;
         }
@@ -221,17 +255,21 @@ impl Engine {
                     deferred: VecDeque::new(),
                     samples: VecDeque::new(),
                     idle_since: None,
+                    prepared_until: prepare.then_some(self.now + PREPARE),
                     probe_until: session.is_none().then_some(self.now + PROBE),
                     initialized: false,
                     catalog_owner: true,
                     probe_authenticated: false,
                 },
             );
-            self.emit(Update::Setup { provider: scope.provider, target: scope.target.clone(), setup: ProviderSetup::Checking });
+            if !prepare {
+                self.emit(Update::Setup { provider: scope.provider, target: scope.target.clone(), setup: ProviderSetup::Checking });
+            }
         }
         if let Some(id) = session {
             if let Some(p) = self.processes.get_mut(&conn) {
                 p.probe_until = None;
+                p.prepared_until = None;
                 p.members.insert(id);
             }
         }
@@ -562,7 +600,7 @@ impl Engine {
     }
 
     pub(super) fn idle_deadline(&self) -> Option<Instant> {
-        self.processes.values().filter_map(|p| p.probe_until.or_else(|| p.idle_since.map(|s| s + IDLE))).chain(self.hosts.values().filter(|h| !h.ready).map(|h| h.connecting_until)).min()
+        self.processes.values().filter_map(|p| p.probe_until.or(p.prepared_until).or_else(|| p.idle_since.map(|s| s + IDLE))).chain(self.hosts.values().filter(|h| !h.ready).map(|h| h.connecting_until)).min()
     }
 
     pub(super) fn idle(&mut self) {
@@ -573,7 +611,7 @@ impl Engine {
         }
         let mut stop = Vec::new();
         for (conn, p) in &mut self.processes {
-            if let Some(end) = p.probe_until {
+            if let Some(end) = p.probe_until.or(p.prepared_until) {
                 if self.now >= end {
                     stop.push(*conn);
                 }

@@ -98,6 +98,7 @@ pub enum Effect {
     Recover { session: SessionId, restart: bool },
     ReleaseSession { session: SessionId },
     ConnectTarget { target: Target },
+    PrepareCodex { target: Target },
     RefreshSetup { target: Target },
     RefreshQuota { provider: ProviderKind, target: Target, profile: syntra_core::quota::QuotaProfile, request: u64 },
     LoadIndex { session: SessionId, stream: Scope },

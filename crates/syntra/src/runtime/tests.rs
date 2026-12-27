@@ -4,6 +4,7 @@ mod queue;
 mod claude_slash;
 mod login;
 mod usage;
+mod preparation;
 mod side;
 mod dot;
 mod providers;

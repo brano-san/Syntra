@@ -589,7 +589,7 @@ impl Engine {
                     self.emit(Update::Setup { provider: scope.provider, target: scope.target, setup });
                 }
                 if complete {
-                    self.stop(conn, DisconnectReason::Requested, String::new());
+                    self.finish_probe(conn);
                 }
             }
             AgentEvent::Quota(seen) => self.observe_usage(conn, scope, seen),

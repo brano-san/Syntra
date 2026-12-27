@@ -6,6 +6,7 @@ mod prompt_suggestions;
 mod login;
 mod startup;
 mod tab_drafts;
+mod preparation;
 mod redesign;
 mod worktrees;
 mod diff;

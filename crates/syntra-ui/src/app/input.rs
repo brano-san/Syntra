@@ -162,10 +162,45 @@ impl App {
             self.edited(f, text.len())
         }
     }
+    fn prepare_codex(&mut self, id: SessionId) {
+        let Some(chat) = self.chats.get(&id) else { return };
+        let target = &chat.meta.root.target;
+        if chat.meta.provider != ProviderKind::Codex
+            || chat.status.connection.is_some()
+            || chat.pending.is_some()
+            || chat.meta.archived
+            || chat.scope != Scope::Foreground
+            || chat.meta.root.path.is_empty()
+            || chat.meta.history.issue.is_some()
+            || !self.settings.enabled(ProviderKind::Codex)
+            || self.prepared_codex.as_ref().is_some_and(|(t, at)| t == target && at.elapsed() < Duration::from_secs(10))
+            || self.current() != Some(id)
+        {
+            return;
+        }
+        let text = chat.editor.draft.text.trim_start();
+        if text.is_empty() || text.starts_with('/') {
+            return;
+        }
+        match self.hosts.get(target) {
+            Some(HostStatus::Ready(facts)) if target.accepts(chat.meta.facts.as_deref(), facts).is_ok() => {}
+            None | Some(HostStatus::Connecting) if target.is_local() => {}
+            _ => return,
+        }
+        if !matches!(self.setup.get(&(ProviderKind::Codex, target.clone())), None | Some(ProviderSetup::Unknown | ProviderSetup::Checking | ProviderSetup::Ready { .. })) {
+            return;
+        }
+        self.prepared_codex = Some((target.clone(), Instant::now()));
+        self.effects.push(Effect::PrepareCodex { target: target.clone() });
+    }
+
     fn edited(&mut self, f: Field, inserted: usize) {
         if let Field::Composer(id) = f {
             if let Some(chat) = self.chats.get_mut(&id) {
                 chat.prompt_suggestion = None;
+            }
+            if inserted != 0 {
+                self.prepare_codex(id);
             }
             self.suggest(id, inserted);
         }
