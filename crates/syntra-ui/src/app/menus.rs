@@ -169,6 +169,7 @@ impl App {
                 rows.push(Item::new(label, A::Resend(id, block, queue)));
             }
             Panel::Recover(id) | Panel::Context(id) | Panel::Transfer(id) => return self.recovery_entries(id, p),
+            Panel::Export(id) => return self.export_choices(id),
             Panel::Compare(..) => return vec![row(L::Close, A::Dismiss)],
             Panel::Shortcuts => {
                 rows.extend(self.shortcut_help());
@@ -303,6 +304,11 @@ impl App {
                         rows.extend([Item::new(if l.0 { "Открыть справа" } else { "Open to the right" }, A::OpenBeside(id, Side::Right)), Item::new(if l.0 { "Открыть снизу" } else { "Open below" }, A::OpenBeside(id, Side::Bottom))]);
                     }
                     rows.push(Item::new(if l.0 { "Открыть папку проекта" } else { "Open project folder" }, A::ProjectFolder(c.meta.root.clone())).help(c.meta.root.path.as_ref()));
+                    if let Some((owner, _, _)) = self.exporting {
+                        rows.push(row(L::Exporting, A::Open(Panel::Export(owner))));
+                    } else if c.persisted && c.blocks > 0 {
+                        rows.push(row(L::SaveChat, A::Open(Panel::Export(id))));
+                    }
                     rows.extend(self.transfer_item(id));
                     if let Some(point) = c.meta.history.branch.as_ref() {
                         if let Some(parent) = self.chats.get(&point.parent).filter(|p| p.meta.root == c.meta.root && p.meta.provider == c.meta.provider && p.blocks >= point.through) {
@@ -584,6 +590,7 @@ impl App {
             Panel::Utility(ref d) => (d.title, 560., true),
             Panel::Import => (L::Import, 680., true),
             Panel::Recover(_) => (L::Recover, 560., true),
+            Panel::Export(_) => (L::SaveChat, 520., true),
             Panel::Context(_) if pop.context.as_ref().is_some_and(recovery::Review::imported) => (L::ImportContext, 620., true),
             Panel::Context(_) => (L::RecoverySummary, 620., true),
             Panel::Transfer(_) => (L::TransferContext, 620., true),

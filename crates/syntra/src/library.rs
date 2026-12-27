@@ -13,6 +13,8 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod export;
+
 pub const WINDOW: WindowId = WindowId(1);
 const HISTORY_LIMIT: u32 = 200;
 const SQLITE_CONSTRAINT_FOREIGNKEY: i32 = 787;

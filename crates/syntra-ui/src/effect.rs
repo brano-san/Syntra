@@ -43,8 +43,27 @@ pub enum PhoneStatus {
     Failed,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ExportChat {
+    pub session: SessionId,
+    pub revision: u64,
+    pub blocks: u32,
+    pub russian: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ExportResult {
+    Saved(u32),
+    Incomplete,
+    Exists,
+    Cancelled,
+    Failed,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
+    ExportChat { request: u64, chat: ExportChat, path: PathBuf },
+    CancelExport(u64),
     Phone(PhoneRequest),
     OpenDot { connection: ConnectionId, root: TargetPath, rows: u16, cols: u16 },
     DotInput { connection: ConnectionId, input: crate::dot::Input },
@@ -145,6 +164,7 @@ pub enum OpenAction {
 
 #[derive(Clone, Debug)]
 pub enum Update {
+    Exported { request: u64, result: ExportResult },
     Phone(PhoneStatus),
     Dot { connection: ConnectionId, state: crate::dot::State },
     PromptSuggestion { session: SessionId, connection: ConnectionId, turn: NativeId, text: String },

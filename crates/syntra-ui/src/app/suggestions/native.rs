@@ -85,6 +85,10 @@ impl App {
     pub(super) fn export_chat(&mut self, id: SessionId, command: &str, args: &str, cx: &mut dyn WindowCx) {
         let l = self.lang();
         let Some(chat) = self.chats.get(&id) else { return };
+        if command == "export" && args.trim() == "file" {
+            self.show(Panel::Export(id), Rect::default());
+            return;
+        }
         if !args.trim().is_empty() {
             self.error(l.t(L::SlashDenied));
             return;

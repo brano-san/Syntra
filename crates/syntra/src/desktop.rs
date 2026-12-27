@@ -197,6 +197,10 @@ impl WorkPort for Desktop {
 
     fn read(&self, effect: Effect, cancel: &Cancellation) -> Result<Update> {
         cancel.check()?;
+        if let Effect::ExportChat { request, chat, path } = effect {
+            let result = self.shelf.export_chat(chat, &path, cancel);
+            return Ok(Update::Exported { request, result });
+        }
         self.shelf.answer(effect)
     }
 

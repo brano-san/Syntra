@@ -34,6 +34,7 @@ enum Key {
     History,
     Import(u64, ProviderKind),
     Compare(u64),
+    Export(u64),
     InspectTurn(u64),
     Utility(u64),
     FileSuggestions(u64),
@@ -57,6 +58,7 @@ impl Key {
             Effect::SearchHistory { .. } => Key::History,
             Effect::BrowseImport { request, provider, .. } => Key::Import(*request, *provider),
             Effect::CompareHistory { request, .. } => Key::Compare(*request),
+            Effect::ExportChat { request, .. } => Key::Export(*request),
             Effect::InspectTurn { request, .. } => Key::InspectTurn(*request),
             Effect::ImportOne { request, entry, .. } => Key::Import(*request, entry.provider),
             Effect::Utility { request, .. } => Key::Utility(*request),
@@ -114,7 +116,7 @@ pub(super) struct Pool {
 
 impl Pool {
     pub(super) fn blocks_restart(&self) -> bool {
-        self.pending.values().any(|(key, _, _)| matches!(key, Key::Import(..) | Key::Utility(_) | Key::Icon(_) | Key::Attach(_) | Key::CheckAttachments(_) | Key::Other)) || !self.deferred.is_empty()
+        self.pending.values().any(|(key, _, _)| matches!(key, Key::Import(..) | Key::Export(_) | Key::Utility(_) | Key::Icon(_) | Key::Attach(_) | Key::CheckAttachments(_) | Key::Other)) || !self.deferred.is_empty()
     }
 
     pub(super) fn depths(&self) -> [usize; 4] {
@@ -167,6 +169,10 @@ impl Pool {
     pub fn cancel_image(&self, key: u64) {
         self.cancel(Key::Image(key));
     }
+    pub(super) fn cancel_export(&self, request: u64) {
+        self.cancel(Key::Export(request));
+    }
+
     pub(super) fn cancel_import(&mut self, request: Option<u64>) {
         let matches = |key| matches!(key, Key::Import(r, _) | Key::Compare(r) if request.is_none_or(|id| id == r));
         self.deferred.retain(|(_, e, _)| !matches(Key::of(e)));
@@ -219,6 +225,12 @@ impl Engine {
         match key {
             Key::ReadGit(request) => {
                 self.emit(Update::GitData { request, data: None });
+                return;
+            }
+            Key::Export(request) => {
+                use syntra_ui::effect::ExportResult;
+                let result = if matches!(error, Error::Cancelled) { ExportResult::Cancelled } else { ExportResult::Failed };
+                self.emit(Update::Exported { request, result });
                 return;
             }
             Key::InspectTurn(request) => self.emit(Update::TurnDetails { request, preview: None }),
@@ -370,7 +382,7 @@ impl Engine {
 
     pub(super) fn completed(&mut self, job: Completed) {
         let Some((key, cancel, _)) = self.pool.pending.remove(&job.id) else { return };
-        if cancel.check().is_err() {
+        if cancel.check().is_err() && !matches!(key, Key::Export(_)) {
             return;
         }
         if key == Key::Git {
@@ -403,7 +415,7 @@ impl Engine {
                     self.emit(update);
                 }
             }
-            Err(Error::Cancelled) if !matches!(key, Key::FileSuggestions(_) | Key::Utility(_) | Key::ReadGit(_)) => {}
+            Err(Error::Cancelled) if !matches!(key, Key::Export(_) | Key::FileSuggestions(_) | Key::Utility(_) | Key::ReadGit(_)) => {}
             Err(e) => self.work_failed(key, e),
         }
     }
@@ -509,7 +521,7 @@ fn within(target: &Target, root: &str, path: &str) -> bool {
     root.starts_with('/') && (path == base || path.strip_prefix(base).is_some_and(|tail| tail.starts_with('/')))
 }
 
-fn valid_path(target: &Target, path: &str) -> bool {
+pub(crate) fn valid_path(target: &Target, path: &str) -> bool {
     if path.is_empty() || path.chars().any(char::is_control) || ["\\\\", "//", "/\\", "\\/"].iter().any(|p| path.starts_with(p)) {
         return false;
     }

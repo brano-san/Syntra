@@ -39,6 +39,7 @@ use ports::*;
 use connections::{Process, Host};
 use storage::Storage;
 pub use work::Cancellation;
+pub(crate) use work::valid_path;
 pub use image::decode as decode_image;
 
 const FRAME: Duration = Duration::from_millis(8);
@@ -497,6 +498,8 @@ impl Engine {
         }
         match effect {
             Effect::Phone(request) => self.phone(request),
+            Effect::ExportChat { .. } => self.job(effect),
+            Effect::CancelExport(request) => self.pool.cancel_export(request),
             Effect::OpenDot { connection, root, rows, cols } => self.open_dot(connection, root, rows, cols),
             Effect::DotInput { connection, input } => self.dot_input(connection, input),
             Effect::ResizeDot { connection, rows, cols } => self.resize_dot(connection, rows, cols),

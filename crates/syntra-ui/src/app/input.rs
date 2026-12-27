@@ -1238,6 +1238,7 @@ impl App {
                 if let Some(path) = paths.first() {
                     match self.requests.remove(&token) {
                         Some(Request::Folder(project, session)) => self.add_folder(project, session, path.to_string_lossy().into_owned()),
+                        Some(Request::Export(chat)) => self.start_export(token, chat, path.clone()),
                         Some(Request::Files(session)) => self.attach(session, Effect::AttachFiles { session, paths }),
                         Some(Request::Icon(project)) => self.effects.push(Effect::SetProjectIcon { project, source: Some(path.clone()) }),
                         _ => {}

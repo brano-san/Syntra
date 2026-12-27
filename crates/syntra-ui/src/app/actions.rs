@@ -805,6 +805,12 @@ impl App {
             A::ProjectModel(id, rule, save) => self.set_project_model(id, rule, save),
             A::Provider(id, provider) => self.switch_provider(id, provider),
             A::Phone(request) => self.phone_request(request),
+            A::PickExport(id) => self.pick_export(id, cx),
+            A::CancelExport(key) => {
+                if self.exporting.is_some_and(|(_, active, _)| active == key) {
+                    self.effects.push(Effect::CancelExport(key));
+                }
+            }
             A::Setting(s) => self.setting(s),
             A::ManageProviders => self.manage_providers(),
             A::ConfirmDefaultAccess => {

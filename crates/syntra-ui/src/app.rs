@@ -32,6 +32,7 @@ mod resend;
 mod phone;
 mod recovery;
 mod transfer;
+mod export;
 mod comparison;
 mod fork;
 mod import;
@@ -139,6 +140,7 @@ enum Panel {
     Recover(SessionId),
     Context(SessionId),
     Transfer(SessionId),
+    Export(SessionId),
     Turn(Arc<fork::Review>),
     Compare(SessionId, QuotaProfile),
     Import,
@@ -173,6 +175,8 @@ enum Panel {
 #[derive(Clone, Debug, PartialEq)]
 enum Action {
     Phone(PhoneRequest),
+    PickExport(SessionId),
+    CancelExport(u64),
     ProjectModel(SessionId, Arc<ProjectModel>, bool),
     ApplySandbox(SessionId, ConnectionId, bool),
     CreateBranch(u64, u64),
@@ -346,6 +350,7 @@ impl Popup {
     }
 }
 enum Request {
+    Export(ExportChat),
     Clipboard(Field),
     Files(SessionId),
     Folder(Option<ProjectId>, Option<SessionId>),
@@ -519,6 +524,7 @@ pub struct App {
     usage_batch: Option<quota::Progress>,
     resets: quota::Reminders,
     phone: PhoneStatus,
+    exporting: Option<(SessionId, u64, u64)>,
     utc_offset_ms: i64,
     icons: HashMap<ProjectId, u64>,
     layout_budget: doc::LayoutBudget,
@@ -618,6 +624,7 @@ impl App {
             usage_batch: None,
             resets: quota::Reminders::default(),
             phone: PhoneStatus::Off,
+            exporting: None,
             utc_offset_ms: 0,
             icons: HashMap::new(),
             layout_budget: doc::LayoutBudget::default(),

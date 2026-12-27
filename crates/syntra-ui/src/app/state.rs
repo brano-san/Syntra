@@ -241,6 +241,7 @@ impl App {
         );
         match u {
             Update::Phone(state) => self.phone = state,
+            Update::Exported { request, result } => self.finish_export(request, result),
             Update::Git { root, stats } => {
                 if stats.is_some() {
                     self.check_diff_quotes(&root);

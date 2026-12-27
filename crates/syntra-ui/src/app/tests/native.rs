@@ -46,6 +46,27 @@ fn export_copies_only_dialogue_and_refuses_partial_history_or_clipboard_failure(
 }
 
 #[test]
+fn export_cancellation_targets_only_the_active_file_and_preserves_input() {
+    let mut a = scene(1);
+    let id = a.current().unwrap();
+    let mut cx = Window::default();
+    a.chats.get_mut(&id).unwrap().status.turn = None;
+    invoke_with(&mut a, "/export file", &mut cx);
+    a.run(Action::PickExport(id), Rect::default(), &mut cx);
+    let token = cx.token;
+    a.event(Event::Picked { token, paths: vec!["chat.md".into()] }, &mut cx);
+    assert!(a.take_effects().iter().any(|e| matches!(e, Effect::ExportChat { request, .. } if *request == token)));
+    a.update(Update::Exported { request: token + 1, result: ExportResult::Failed });
+    a.run(Action::CancelExport(token + 1), Rect::default(), &mut cx);
+    assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::CancelExport(_))));
+    a.run(Action::CancelExport(token), Rect::default(), &mut cx);
+    assert!(a.take_effects().contains(&Effect::CancelExport(token)));
+    a.update(Update::Exported { request: token, result: ExportResult::Cancelled });
+    assert!(a.exporting.is_none());
+    assert_eq!(a.chats[&id].editor.draft.text, "/export file");
+}
+
+#[test]
 fn raw_preserves_markdown_and_never_uses_an_older_answer_in_place_of_missing_text() {
     let mut a = scene(1);
     let mut cx = Window::default();
