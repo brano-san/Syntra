@@ -1,4 +1,48 @@
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+
+pub const MAX_PATCH_BYTES: usize = 64 << 10;
+pub const MAX_PATCHES: usize = 8;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentEdit {
+    pub worktree: String,
+    pub head: String,
+    pub dirty: Vec<String>,
+    pub path: String,
+    pub other_paths: Vec<Arc<str>>,
+    pub patches: Vec<Arc<str>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EditVersion {
+    pub path: String,
+    pub head: String,
+    pub blob: String,
+    pub identity: [u64; 2],
+    pub modified_ns: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EditDecision {
+    Accept,
+    Reject,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EditAction {
+    Preview,
+    Decide(EditDecision, Box<EditVersion>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EditResult {
+    Preview { version: EditVersion, lines: Vec<String> },
+    Decided(EditDecision),
+    Conflict,
+    Unavailable,
+    Unknown,
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct GitStats {
@@ -63,6 +107,7 @@ pub enum GitData {
     Verified(Worktree),
     Files(Box<GitStats>),
     Diff(Box<DiffSnapshot>),
+    Edit(Box<EditResult>),
 }
 
 impl GitData {
@@ -71,6 +116,10 @@ impl GitData {
         match self {
             Self::Worktrees(trees) => trees.iter().map(size).sum(),
             Self::Verified(tree) => size(tree),
+            Self::Edit(edit) => match &**edit {
+                EditResult::Preview { version, lines } => lines.iter().map(|line| line.capacity() + size_of::<String>()).sum::<usize>() + version.path.capacity() + 256,
+                _ => size_of::<EditResult>(),
+            },
             Self::Files(stats) => stats.files.iter().map(|file| file.path.capacity() + 96).sum::<usize>() + stats.worktree.capacity() + stats.branch.capacity() + 128,
             Self::Diff(diff) => diff.lines.iter().map(|line| line.text.capacity() + size_of::<DiffLine>()).sum::<usize>() + diff.worktree.capacity() + diff.path.capacity() + diff.previous_path.as_ref().map_or(0, String::capacity) + 128,
         }

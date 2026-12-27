@@ -1298,10 +1298,10 @@ fn turn_files_use_successful_structured_edits_not_claude_input_paths() {
     let mut a = initialized();
     let mut state = SessionState::new(SESSION, Default::default());
     state.connecting(CONNECTION);
-    for (id, failed, path) in [("a", false, "confirmed"), ("b", true, "failed")] {
+    for (id, failed, path) in [("a", false, "confirmed"), ("b", true, "failed"), ("c", false, "manual")] {
         for v in [
             json!({"type":"assistant","message":{"id":id,"content":[{"type":"tool_use","id":id,"name":"Edit","input":{"file_path":"requested"}}]}}),
-            json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":id,"is_error":failed}]},"tool_use_result":{"filePath":path,"structuredPatch":[{"oldStart":1,"oldLines":1,"newStart":1,"newLines":1,"lines":["-a","+b"]}]}}),
+            json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":id,"is_error":failed}]},"tool_use_result":{"filePath":path,"userModified":path == "manual","structuredPatch":[{"oldStart":1,"oldLines":1,"newStart":1,"newLines":1,"lines":["-a","+b"]}]}}),
         ] {
             for event in input(&mut a, v).events {
                 state.apply(SessionEvent { session: event.session, connection: CONNECTION, at_ms: 1, scope: event.scope, event: event.event });

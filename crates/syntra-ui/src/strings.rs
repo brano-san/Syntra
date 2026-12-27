@@ -174,6 +174,7 @@ ProjectActions:"Project actions","Действия с проектом";
 GitChanges:"Git changes","Изменения Git";
 GitWorktrees:"Git worktrees","Рабочие копии Git";
 DiscussLine:"Discuss a line","Обсудить строку";
+ReviewEdits:"Review file edits","Проверить правки файлов";
 ReadChanges:"Reload changes","Перечитать изменения";
 DiffStale:"File or HEAD changed. Select lines again.","Файл или HEAD изменился. Выберите строки заново.";
 DiffInsert:"Add to draft","Добавить в черновик";

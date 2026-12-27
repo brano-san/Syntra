@@ -65,6 +65,7 @@ pub enum Effect {
     CancelImport { request: u64 },
     WatchGit { roots: Vec<TargetPath>, include_untracked: bool },
     ReadGit { request: u64, root: TargetPath, query: syntra_core::git::GitQuery },
+    ReviewEdit { request: u64, session: SessionId, connection: ConnectionId, turn: NativeId, path: String, action: syntra_core::git::EditAction },
     OpenSession { meta: SessionMeta, open: Open },
     Submit(Submission),
     ClaudeSlash { connection: ConnectionId, submission: Submission },

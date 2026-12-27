@@ -18,6 +18,8 @@ use windows::Watch;
 mod scan;
 mod worktrees;
 mod diff;
+mod edit;
+pub(super) use edit::review;
 #[cfg(test)]
 mod tests;
 

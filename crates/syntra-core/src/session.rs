@@ -1,5 +1,6 @@
 use crate::command::{Attachment, ProviderSettings};
 use crate::event::*;
+use crate::git::{AgentEdit, EditDecision, GitStats, MAX_PATCH_BYTES, MAX_PATCHES};
 use crate::ids::{ApprovalId, ConnectionId, NativeId, SessionId};
 use crate::phrase;
 use crate::transcript::{BlockId, Delivery, Patch, Transcript};
@@ -29,8 +30,44 @@ pub struct SessionStatus {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TurnFiles {
     pub files: BTreeMap<Arc<str>, BlockId>,
+    pub review: BTreeMap<Arc<str>, Option<EditDecision>>,
     pub partial: bool,
     bytes: usize,
+}
+
+#[derive(Default, Debug)]
+struct Edits {
+    base: Option<Arc<GitStats>>,
+    patches: BTreeMap<Arc<str>, Option<Vec<Arc<str>>>>,
+    bytes: usize,
+}
+
+impl Edits {
+    fn record(&mut self, files: &mut TurnFiles, changes: &[FileChange], cwd: Option<&str>) {
+        if self.base.is_none() || files.partial {
+            files.review.clear();
+            return;
+        }
+        for change in changes {
+            let Some((path, _)) = files.files.get_key_value(change.moved_to.as_deref().unwrap_or(&change.path)) else { continue };
+            if change.moved_to.is_some() {
+                files.review.remove(change.path.as_str());
+                self.patches.remove(change.path.as_str());
+            }
+            let entry = self.patches.entry(path.clone()).or_insert_with(|| Some(Vec::new()));
+            let Some(patches) = entry.as_mut() else { continue };
+            let allow = change.kind == ChangeKind::Modify && change.moved_to.is_none() && cwd.is_none_or(|dir| self.base.as_ref().is_some_and(|base| dir == base.worktree));
+            let patch = change.diff.as_ref().filter(|s| allow && !s.is_empty() && s.len() + self.bytes <= MAX_PATCH_BYTES && patches.len() < MAX_PATCHES);
+            if let Some(patch) = patch {
+                self.bytes += patch.len();
+                patches.push(patch.clone());
+                files.review.insert(path.clone(), None);
+            } else {
+                *entry = None;
+                files.review.remove(path);
+            }
+        }
+    }
 }
 
 impl TurnFiles {
@@ -132,7 +169,7 @@ impl Batch {
             .iter()
             .map(|change| match change {
                 Change::Block { patch, .. } => patch.weight(),
-                Change::Status(s) => size_of::<SessionStatus>() + s.turn_files.as_ref().map_or(0, |files| files.bytes + files.files.len() * 64),
+                Change::Status(s) => size_of::<SessionStatus>() + s.turn_files.as_ref().map_or(0, |files| files.bytes + (files.files.len() + files.review.len()) * 64),
                 Change::Workers(_) => size_of::<Change>(),
             })
             .sum()
@@ -172,6 +209,7 @@ pub struct SessionState {
     workers: Workers,
     status: SessionStatus,
     first_turn_block: usize,
+    edits: Edits,
     closed_approvals: HashSet<ApprovalId>,
     unwritten_replies: HashSet<ApprovalId>,
     flushed: u64,
@@ -197,6 +235,7 @@ impl SessionState {
             workers: resume.workers,
             status: SessionStatus::default(),
             first_turn_block: 0,
+            edits: Edits::default(),
             closed_approvals: HashSet::new(),
             unwritten_replies: HashSet::new(),
             flushed: resume.through,
@@ -212,6 +251,32 @@ impl SessionState {
 
     pub fn status(&self) -> &SessionStatus {
         &self.status
+    }
+
+    pub fn capture_git(&mut self, git: Arc<GitStats>) {
+        if self.status.turn.is_some() && self.status.turn_files.is_none() && self.edits.base.is_none() && !git.partial && git.changed as usize == git.files.len() && git.baseline.as_ref().is_some_and(|id| matches!(id.len(), 40 | 64)) {
+            self.edits.base = Some(git);
+        }
+    }
+
+    pub fn agent_edit(&self, connection: ConnectionId, turn: &NativeId, path: &str) -> Option<AgentEdit> {
+        let st = &self.status;
+        if st.connection != Some(connection) || st.turn.is_some() || st.last_finished_turn.as_ref() != Some(turn) || st.last_outcome != Some(TurnOutcome::Completed) || st.turn_files.as_ref()?.review.get(path) != Some(&None) {
+            return None;
+        }
+        let base = self.edits.base.as_ref()?;
+        let other_paths = st.turn_files.as_ref()?.files.keys().filter(|other| other.as_ref() != path).cloned().collect();
+        Some(AgentEdit { head: base.baseline.clone()?, worktree: base.worktree.clone(), dirty: base.files.iter().map(|file| file.path.clone()).collect(), path: path.into(), other_paths, patches: self.edits.patches.get(path)?.clone()? })
+    }
+
+    pub fn reviewed(&mut self, connection: ConnectionId, turn: &NativeId, path: &str, decision: EditDecision) {
+        if self.status.connection == Some(connection) && self.status.last_finished_turn.as_ref() == Some(turn) {
+            if let Some(entry) = self.status.turn_files.as_mut().and_then(|files| Arc::make_mut(files).review.get_mut(path)).filter(|entry| entry.is_none()) {
+                *entry = Some(decision);
+                self.edits.patches.remove(path);
+                self.changed_status();
+            }
+        }
     }
 
     pub fn workers(&self) -> &Workers {
@@ -253,6 +318,7 @@ impl SessionState {
         self.status.connection = Some(connection);
         self.status.last_finished_turn = None;
         self.status.turn_files = None;
+        self.edits = Edits::default();
         self.status.applied = None;
         self.status.effective_model = None;
         self.status.context = None;
@@ -328,9 +394,11 @@ impl SessionState {
             AgentEvent::Disconnected { reason, detail, resumable } if foreground => self.disconnected(at_ms, reason, detail, resumable),
             AgentEvent::Ready(_) | AgentEvent::SettingsApplied(_) | AgentEvent::Context(_) | AgentEvent::Disconnected { .. } | AgentEvent::ModelsListed { .. } | AgentEvent::CommandResult { .. } | AgentEvent::CommandsListed { .. } | AgentEvent::Quota(_) => {}
             AgentEvent::OperationFinished { key, result } if foreground && self.main.turn.is_some() && result.status == OperationStatus::Succeeded && !key.as_str().is_empty() => {
-                if let Some(block) = self.main.transcript.active_edit(&key).filter(|id| id.0 as usize >= self.first_turn_block) {
+                if let Some((block, cwd)) = self.main.transcript.active_edit(&key).filter(|(id, _)| id.0 as usize >= self.first_turn_block) {
                     let files = self.status.turn_files.get_or_insert_with(Arc::default);
-                    Arc::make_mut(files).record(&result.changes, block);
+                    let files = Arc::make_mut(files);
+                    files.record(&result.changes, block);
+                    self.edits.record(files, &result.changes, cwd);
                     self.status_dirty = true;
                 }
                 self.main.transcript.operation_finished(at_ms, &key, result);
@@ -435,6 +503,7 @@ impl SessionState {
             }
             self.first_turn_block = self.main.transcript.len();
             self.status.turn_files = None;
+            self.edits = Edits::default();
             self.status.turn = Some(Turn { id, origin, started_ms: at_ms, interrupting: false });
             self.status.last_finished_turn = None;
             self.status_dirty = true;
@@ -560,6 +629,7 @@ impl SessionState {
         self.status.connection = None;
         self.status.last_finished_turn = None;
         self.status.turn_files = None;
+        self.edits = Edits::default();
         if self.status.turn.take().is_some() {
             self.status.last_outcome = Some(TurnOutcome::Unknown);
         }

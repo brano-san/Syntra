@@ -779,11 +779,11 @@ impl Transcript {
         self.spooled += chunk.len();
     }
 
-    pub(crate) fn active_edit(&self, key: &NativeId) -> Option<BlockId> {
+    pub(crate) fn active_edit(&self, key: &NativeId) -> Option<(BlockId, Option<&str>)> {
         let id = self.known(Domain::Operation, key)?;
         let Body::Work(group) = &self.block(id)?.body else { return None };
         let record = group.operations.iter().rev().find(|r| r.key == *key)?;
-        (record.result.status == OperationStatus::Running && !record.operation.background && matches!(record.operation.kind, OperationKind::Edit | OperationKind::Create | OperationKind::Delete)).then_some(id)
+        (record.result.status == OperationStatus::Running && !record.operation.background && matches!(record.operation.kind, OperationKind::Edit | OperationKind::Create | OperationKind::Delete)).then_some((id, record.operation.cwd.as_deref()))
     }
 
     pub fn operation_finished(&mut self, at_ms: i64, key: &NativeId, mut result: OperationResult) {

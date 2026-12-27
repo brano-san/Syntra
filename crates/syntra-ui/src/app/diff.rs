@@ -1,6 +1,8 @@
 use super::*;
 use syntra_core::git::{DiffLine, DiffSnapshot, GitData, GitQuery, GitStats};
 
+mod edits;
+
 const MAX_RANGE: u32 = 32;
 const MAX_QUOTE: usize = 32 << 10;
 const MAX_ANCHORS: usize = 8;
@@ -38,6 +40,12 @@ impl Anchor {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Step {
     Browse(SessionId),
+    Edits(SessionId),
+    Edit(usize),
+    Accept,
+    Reject,
+    ConfirmReject,
+    EditList,
     File(usize),
     Line(usize),
     Extend,
@@ -122,6 +130,7 @@ enum Read {
 
 #[derive(Clone, Debug, PartialEq)]
 enum Stage {
+    Edits(edits::View),
     Loading(u64, Read),
     Files(Arc<GitStats>),
     Lines(Arc<DiffSnapshot>, Option<Selection>),
@@ -139,13 +148,24 @@ pub(super) struct Review {
 }
 
 impl Review {
+    pub(super) fn title(&self) -> L {
+        if matches!(self.stage, Stage::Edits(_)) {
+            L::ReviewEdits
+        } else {
+            L::DiscussLine
+        }
+    }
+
     pub(super) fn valid(&self, app: &App) -> bool {
-        app.diff_chat(&self.root) == Some(self.id) && app.chats.get(&self.id).is_some_and(|c| c.meta.project == self.project && c.editor.draft.revision == self.draft)
+        app.diff_chat(&self.root) == Some(self.id) && app.chats.get(&self.id).is_some_and(|c| c.meta.project == self.project && c.editor.draft.revision == self.draft && !matches!(&self.stage, Stage::Edits(view) if !view.valid(c)))
     }
 
     pub(super) fn rows(&self, app: &App, field: u64) -> Vec<Item> {
         let l = app.lang();
         if !self.valid(app) {
+            if matches!(self.stage, Stage::Edits(_)) {
+                return vec![Item::new(if l.0 { "Чат или ход изменился. Откройте /diff заново." } else { "Chat or turn changed. Reopen /diff." }, Action::Dismiss)];
+            }
             return vec![Item::new(l.t(L::QuoteChanged), Action::Dismiss)];
         }
         let say = |en: &'static str, ru: &'static str| if l.0 { ru } else { en };
@@ -153,6 +173,10 @@ impl Review {
         let note = |text| Item::new(text, Action::Disabled).decor(Decor::Footnote);
         let mut rows = vec![Item::new(format!("{} · {}", l.target(&self.root.target), self.root.path), Action::Disabled).help(self.root.path.as_ref())];
         match &self.stage {
+            Stage::Edits(view) => {
+                view.rows(app, self.id, field, &mut rows);
+                return rows;
+            }
             Stage::Loading(..) => {
                 rows.push(note(l.t(L::Checking)));
                 rows.push(Item::new(l.t(L::Cancel), Action::Dismiss));
@@ -164,7 +188,7 @@ impl Review {
             }
             Stage::Files(stats) => {
                 if let Some(base) = &stats.baseline {
-                    rows.push(Item::new(format!("{} · HEAD {base}", stats.branch), Action::Disabled).decor(Decor::Heading));
+                    rows.push(Item::new(format!("{} · HEAD {}", stats.branch, base.get(..10).unwrap_or(base)), Action::Disabled).decor(Decor::Heading));
                     for (i, file) in stats.files.iter().enumerate() {
                         let count = if file.binary { say("Binary", "Двоичный").into() } else { format!("+{}   −{}", file.additions, file.deletions) };
                         let select = if file.binary || file.path.chars().any(char::is_control) { Action::Disabled } else { action(Step::File(i)) };
@@ -312,7 +336,7 @@ impl App {
     pub(super) fn diff_action(&mut self, field: u64, step: Step) {
         let Some(p) = self.popup.as_ref().filter(|p| p.field == field && p.entries.iter().any(|i| i.action == Action::Diff(field, step))) else { return };
         let mut view = match (&p.kind, step) {
-            (Panel::Changes(root), Step::Browse(id)) if self.diff_chat(root) == Some(id) => {
+            (Panel::Changes(root), Step::Browse(id) | Step::Edits(id)) if self.diff_chat(root) == Some(id) => {
                 let Some(c) = self.chats.get(&id) else { return };
                 Review { id, root: root.clone(), project: c.meta.project, draft: c.editor.draft.revision, stage: Stage::Failed(false) }
             }
@@ -320,6 +344,17 @@ impl App {
             _ => return,
         };
         match (&view.stage, step) {
+            (_, Step::Edits(_)) => {
+                let Some(edits) = self.chats.get(&view.id).and_then(edits::View::new) else { return };
+                view.stage = Stage::Edits(edits);
+            }
+            (Stage::Edits(edits), _) => {
+                let mut edits = edits.clone();
+                if !edits.step(self, view.id, step) {
+                    return;
+                }
+                view.stage = Stage::Edits(edits);
+            }
             (_, Step::Browse(_) | Step::Refresh) => view.load(self, Read::Files),
             (Stage::Files(stats), Step::File(i)) => {
                 let (Some(file), Some(base)) = (stats.files.get(i), &stats.baseline) else { return };
@@ -346,6 +381,16 @@ impl App {
 
     pub(super) fn diff_result(&mut self, request: u64, data: Option<GitData>) {
         let Some(Panel::Diff(view)) = self.popup.as_ref().map(|p| &p.kind) else { return };
+        if let Stage::Edits(edits) = &view.stage {
+            if view.valid(self) {
+                if let Some(result) = edits.result(request, data) {
+                    let mut next = (**view).clone();
+                    next.stage = Stage::Edits(result);
+                    self.show(Panel::Diff(Arc::new(next)), Rect::default());
+                }
+            }
+            return;
+        }
         let Stage::Loading(id, read) = &view.stage else { return };
         if *id != request || !view.valid(self) {
             return;

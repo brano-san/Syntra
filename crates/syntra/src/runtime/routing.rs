@@ -33,8 +33,15 @@ impl Engine {
                 }
             }
             slot.text_only = matches!(event, AgentEvent::TextDelta { .. }) && (slot.text_only || !slot.state.has_changes());
+            let capture = scope == Scope::Foreground && matches!(&event, AgentEvent::TurnStarted { turn, .. } if !slot.state.during(&scope, turn));
             metrics::event(&event);
             slot.state.apply(SessionEvent { connection, session: id, scope, event, at_ms: self.ms });
+            if capture {
+                slot.edit_preview = None;
+                if let Some(base) = self.pool.git_base(&slot.meta.root) {
+                    slot.state.capture_git(base);
+                }
+            }
         }
     }
 

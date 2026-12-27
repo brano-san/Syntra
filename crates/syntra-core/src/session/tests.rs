@@ -512,3 +512,59 @@ fn turn_files_are_bounded_and_do_not_hold_diffs_or_accept_empty_paths() {
     s.connecting(ConnectionId(9));
     assert!(s.status().turn_files.is_none());
 }
+
+#[test]
+fn file_review_is_bounded_to_the_original_turn_and_a_complete_chain_of_changes() {
+    let mut s = state();
+    turn(&mut s, "first");
+    let base = Arc::new(GitStats { baseline: Some("a".repeat(40)), worktree: "/root".into(), ..GitStats::default() });
+    s.capture_git(base.clone());
+    for (id, path, patch) in [("initial", "src/a", Some("first")), ("unknown", "src/b", None), ("attempt", "src/b", Some("later")), ("second", "src/a", Some("second")), ("other", "src/c", Some("independent"))] {
+        feed(&mut s, edit_start(id, OperationKind::Edit, false));
+        let changes = vec![FileChange { path: path.into(), moved_to: None, kind: ChangeKind::Modify, added: 1, removed: 1, diff: patch.map(Arc::from) }];
+        feed(&mut s, AgentEvent::OperationFinished { key: id.into(), result: OperationResult { status: OperationStatus::Succeeded, changes, ..OperationResult::running() } });
+    }
+    let id = NativeId::from("first");
+    assert!(s.agent_edit(LINK, &id, "src/a").is_none());
+    feed(&mut s, AgentEvent::TurnEnded { turn: id.clone(), outcome: TurnOutcome::Completed });
+    assert!(s.agent_edit(ConnectionId(90), &id, "src/a").is_none());
+    assert!(s.agent_edit(LINK, &"next".into(), "src/a").is_none());
+    assert!(s.agent_edit(LINK, &id, "src/b").is_none());
+    let review = s.agent_edit(LINK, &id, "src/a").unwrap();
+    assert_eq!(review.patches, [Arc::from("first"), Arc::from("second")]);
+    assert_eq!(review.head, base.baseline.as_deref().unwrap());
+    let _ = s.take_batch();
+    s.reviewed(LINK, &id, "src/a", EditDecision::Accept);
+    assert!(s.take_batch().is_some());
+    assert!(s.agent_edit(LINK, &id, "src/a").is_none());
+    assert!(s.agent_edit(LINK, &id, "src/c").is_some());
+    s.reviewed(LINK, &id, "src/a", EditDecision::Reject);
+    assert_eq!(s.status().turn_files.as_ref().unwrap().review["src/a"], Some(EditDecision::Accept));
+    turn(&mut s, "next");
+    assert!(s.agent_edit(LINK, &id, "src/c").is_none());
+}
+
+#[test]
+fn file_review_requires_a_full_prior_snapshot_and_a_small_patch() {
+    for scenario in 0..5 {
+        let mut s = state();
+        turn(&mut s, "test");
+        let mut base = GitStats { baseline: Some("a".repeat(40)), worktree: "/root".into(), ..GitStats::default() };
+        match scenario {
+            0 => base.baseline = Some("a".repeat(10)),
+            1 => base.partial = true,
+            2 => base.changed = 1,
+            _ => {}
+        }
+        if scenario != 3 {
+            s.capture_git(Arc::new(base));
+        }
+        feed(&mut s, edit_start("initial", OperationKind::Edit, false));
+        let bytes = if scenario == 4 { MAX_PATCH_BYTES + 1 } else { 42 };
+        let changes = vec![FileChange { path: "f".into(), moved_to: None, kind: ChangeKind::Modify, added: 1, removed: 1, diff: Some("x".repeat(bytes).into()) }];
+        feed(&mut s, AgentEvent::OperationFinished { key: "initial".into(), result: OperationResult { status: OperationStatus::Succeeded, changes, ..OperationResult::running() } });
+        feed(&mut s, AgentEvent::TurnEnded { turn: "test".into(), outcome: TurnOutcome::Completed });
+        assert!(s.status().turn_files.as_ref().unwrap().review.is_empty());
+        assert!(s.agent_edit(LINK, &"test".into(), "f").is_none());
+    }
+}

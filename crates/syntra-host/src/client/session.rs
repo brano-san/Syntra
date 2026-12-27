@@ -178,6 +178,9 @@ impl Session {
                 self.message(msg)?;
             } else if Some(index) == command {
                 match op.recv(&commands) {
+                    Ok(Action::Frame(ToHost::Request { id, request: Request::ReviewEdit { .. } })) if transport.version.load(Ordering::Acquire) < 5 => {
+                        self.message(FromHost::Reply { id, result: Err(HostError::new(HostErrorKind::Unsupported, "File review requires host protocol 5")) })?;
+                    }
                     Ok(Action::Frame(ToHost::Request { id, request: Request::ReadGit { .. } })) if transport.version.load(Ordering::Acquire) < 4 => {
                         self.message(FromHost::Reply { id, result: Err(HostError::new(HostErrorKind::Unsupported, "Git inspection requires host protocol 4")) })?;
                     }
