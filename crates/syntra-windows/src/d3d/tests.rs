@@ -3,8 +3,9 @@ use crate::DWriteText;
 
 impl D3dRenderer {
     pub(crate) fn replay_presented_frame(&self, gfx: &mut Gfx<DWriteText>) -> Result<Rgba, WindowsError> {
-        assert!(self.present.as_ref().is_some_and(|present| present.shown));
-        let swap = &self.present.as_ref().unwrap().swap;
+        let present = self.present.as_ref().unwrap();
+        assert!(present.shown);
+        let swap = &present.chain.as_ref().unwrap().swap;
         // SAFETY: The presentation owns this live chain throughout the descriptor query.
         let desc = unsafe { swap.GetDesc1()? };
         assert_eq!(desc.AlphaMode, if self.supports_transparency() { DXGI_ALPHA_MODE_PREMULTIPLIED } else { DXGI_ALPHA_MODE_IGNORE });
@@ -93,6 +94,8 @@ fn opaque_target_presents_and_resizes_without_a_composition_tree() -> Result<(),
         assert!(!renderer.supports_transparency());
         gfx.begin(syntra_gfx::render::Color::rgb(0x123456));
         renderer.draw(&mut gfx)?;
+        renderer.release_idle_buffers();
+        assert!(renderer.waitable().is_some());
         renderer.resize(160, 96)?;
         renderer.draw(&mut gfx)?;
         assert_eq!(&renderer.replay_presented_frame(&mut gfx)?.rgba[..4], &[18, 52, 86, 255]);

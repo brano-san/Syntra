@@ -14,7 +14,7 @@ use std::{
         Arc,
         mpsc::{sync_channel, Receiver, TryRecvError},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 use windows::Win32::{
     Foundation::*,
@@ -305,6 +305,7 @@ impl Drop for Window {
 }
 
 const INITIAL_ATLAS: u32 = 512;
+const IDLE_BUFFER_DELAY: Duration = Duration::from_millis(200);
 
 fn renderer(hwnd: HWND, size: (u32, u32), device: Result<D3dDevice>, atlas: u32) -> Result<D3dRenderer> {
     device.and_then(|dev| D3dRenderer::new(&dev, hwnd, size, atlas)).or_else(|_| D3dRenderer::new(&D3dDevice::new(true)?, hwnd, size, atlas))
@@ -466,6 +467,7 @@ unsafe fn message_loop<A: Application>(host: &Host<A>, gfx: &mut Gfx<DWriteText>
     let mut recoveries = 0;
     let mut retry_atlas = false;
     let mut display = None;
+    let mut release_at = None;
     while !state.quit.get() {
         let mut msg = MSG::default();
         for _ in 0..256 {
@@ -509,6 +511,7 @@ unsafe fn message_loop<A: Application>(host: &Host<A>, gfx: &mut Gfx<DWriteText>
         let active = !IsIconic(hwnd).as_bool() && (!shown || IsWindowVisible(hwnd).as_bool());
         if active && shown && !retry_atlas && prepared.is_none() {
             if matches!(acceleration, Acceleration::Idle) && (interacted || host.app.borrow().prefers_hardware()) {
+                release_at = None;
                 acceleration.start(waker.clone());
             }
             if let Some(result) = acceleration.take_device() {
@@ -607,19 +610,28 @@ unsafe fn message_loop<A: Application>(host: &Host<A>, gfx: &mut Gfx<DWriteText>
                 }
                 Err(e) => return Err(e),
             }
+            release_at = (matches!(acceleration, Acceleration::Idle) && !interacted).then(|| Instant::now() + IDLE_BUFFER_DELAY);
             if !shown && options.visible {
                 shown = true;
                 let _ = ShowWindow(hwnd, if options.placement.is_some_and(|p| p.maximized) { SW_MAXIMIZE } else { SW_SHOW });
             }
             continue;
         }
+        let release_due = release_at.is_some_and(|d| d <= Instant::now());
+        if release_due && ready {
+            release_at = None;
+            if let Some(gpu) = &mut gpu {
+                gpu.release_idle_buffers();
+            }
+        }
         let mut handles = [*waker.0, state.jobs.handle(), HANDLE::default()];
         let mut count = 2;
-        if let Some(gpu) = gpu.as_ref().filter(|_| active && (state.dirty.get() || prepared.is_some()) && !ready) {
+        if let Some(gpu) = gpu.as_ref().filter(|_| (release_due || active && (state.dirty.get() || prepared.is_some())) && !ready) {
             handles[2] = gpu.waitable().ok_or(E_POINTER)?;
             count = 3;
         }
-        let timeout = if state.jobs.copying() { 0 } else { deadline.filter(|_| active).map_or(INFINITE, |d| d.saturating_duration_since(Instant::now()).as_nanos().div_ceil(1_000_000).min((INFINITE - 1) as u128) as u32) };
+        let next = deadline.filter(|_| active).into_iter().chain(release_at.filter(|_| !release_due)).min();
+        let timeout = if state.jobs.copying() { 0 } else { next.map_or(INFINITE, |d| d.saturating_duration_since(Instant::now()).as_nanos().div_ceil(1_000_000).min((INFINITE - 1) as u128) as u32) };
         let r = MsgWaitForMultipleObjectsEx(Some(&handles[..count]), timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
         if r == WAIT_FAILED {
             return Err(WindowsError::from_thread());
