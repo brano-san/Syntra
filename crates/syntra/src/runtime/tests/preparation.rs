@@ -17,6 +17,54 @@ fn prepare(e: &mut Engine, models_first: bool) -> ConnectionId {
 }
 
 #[test]
+fn resume_commits_previous_changes_during_startup_but_holds_the_message_until_verified() {
+    let (mut e, log) = engine();
+    let mut m = meta(A, ProviderKind::Codex);
+    m.external_id = Some("thread".into());
+    m.facts = Some(Arc::new(facts()));
+    e.open(m, Open::Resume("thread".into()));
+    e.effect(Effect::Submit(submit(A)));
+    let conn = e.sessions[&A].connection().unwrap();
+    let commit = log.ticket(|w| matches!(w, Write::Commit(batches) if batches.len()==1 && batches[0].session==A));
+    ack(&mut e, commit);
+    assert!(e.storage.due.is_none());
+    assert_eq!(e.sessions[&A].state.transcript().len(), 0);
+    assert!(!log.store.lock().unwrap().iter().any(|(_, w)| matches!(w, Write::Submit { .. })));
+    ready(&mut e);
+    e.host_event(HostEvent::Spawned { connection: conn, executable: "codex".into() });
+    assert!(log.lines().is_empty());
+    let submission = log.ticket(|w| matches!(w, Write::Submit { batch, .. } if batch.session == A));
+    assert_eq!(log.store.lock().unwrap().iter().filter(|(_, w)| matches!(w, Write::Commit(..))).count(), 1);
+    ack(&mut e, submission);
+    assert_eq!(log.lines(), [(conn, b"send".to_vec())]);
+}
+
+#[test]
+fn codex_setup_uses_one_write_and_keeps_thread_open_cancellable() {
+    let (mut e, log) = engine();
+    e.ports.adapters = Box::new(crate::boot::Adapters);
+    open(&mut e, A, ProviderKind::Codex);
+    e.effect(Effect::Submit(submit(A)));
+    let conn = e.sessions[&A].connection().unwrap();
+    ready(&mut e);
+    e.host_event(HostEvent::Spawned { connection: conn, executable: "codex".into() });
+    e.written(conn, None);
+    e.host_event(HostEvent::Line { connection: conn, bytes: br#"{"id":1,"result":{}}"#.to_vec() });
+    assert_eq!(log.lines().len(), 2);
+    assert_eq!(log.requests().iter().map(|rpc| rpc["method"].as_str().unwrap()).collect::<Vec<_>>(), ["initialize", "initialized", "model/list", "account/read", "account/rateLimits/read"]);
+    assert_eq!(e.processes[&conn].normal.len(), 1);
+    assert_eq!(e.processes[&conn].normal[0].session, Some(A));
+    open(&mut e, B, ProviderKind::Codex);
+    e.reconnect(B);
+    e.release(A);
+    e.written(conn, None);
+    assert_eq!(log.lines().len(), 3);
+    assert_eq!(log.requests().last().unwrap()["method"], "thread/start");
+    assert_eq!(e.processes[&conn].writing, Some((Some(B), None, None)));
+    assert_eq!(e.processes[&conn].bytes, 0);
+}
+
+#[test]
 fn preparing_the_transport_neither_creates_a_thread_nor_sends_a_draft() {
     for models_first in [true, false] {
         let (mut e, log) = engine();

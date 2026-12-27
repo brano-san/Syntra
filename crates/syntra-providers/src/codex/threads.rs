@@ -142,6 +142,11 @@ impl CodexAdapter {
         let spec = &state.spec;
         let (policy, sandbox) = policies(spec.settings.permissions);
         let mut params = json!({"cwd":spec.cwd.path,"model":spec.settings.model,"approvalPolicy":policy,"approvalsReviewer":"user","sandbox":sandbox,"serviceTier":service_tier(spec.settings.fast)});
+        if self.supports_177 && !matches!(spec.open, Open::Fork { .. }) {
+            if let Some(effort) = spec.settings.effort.as_deref().filter(|s| !s.is_empty() && *s != "default") {
+                params["config"] = json!({"model_reasoning_effort":effort});
+            }
+        }
         let method = match &spec.open {
             Open::New { .. } => {
                 params["ephemeral"] = false.into();

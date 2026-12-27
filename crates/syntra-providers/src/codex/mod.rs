@@ -29,6 +29,7 @@ use threads::{Route, Stream};
 const MAX_PENDING: usize = 1024;
 const MAX_INPUT: usize = 256 << 10;
 const MAX_BUFFER: usize = 512 << 10;
+const IGNORED_NOTIFICATIONS: &[&str] = &["remoteControl/status/changed", "mcpServer/startupStatus/updated", "turn/diff/updated", "rawResponseItem/completed", "rawResponse/completed", "item/reasoning/textDelta", "item/reasoning/summaryPartAdded", "item/plan/delta"];
 
 #[derive(Default, Clone, Copy, Debug)]
 pub struct Diagnostics {
@@ -203,7 +204,11 @@ impl Adapter for CodexAdapter {
             return;
         }
         self.phase = Phase::Initializing;
-        self.call(Pending::Initialize, "initialize", json!({"clientInfo":{"name":"syntra","title":"Syntra","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}}), out);
+        let params = json!({
+            "clientInfo":{"name":"syntra","title":"Syntra","version":env!("CARGO_PKG_VERSION")},
+            "capabilities":{"experimentalApi":true,"optOutNotificationMethods":IGNORED_NOTIFICATIONS}
+        });
+        self.call(Pending::Initialize, "initialize", params, out);
     }
 
     fn attach(&mut self, session: SessionId, spec: SessionSpec, out: &mut Outbox) {

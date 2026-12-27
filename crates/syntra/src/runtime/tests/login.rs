@@ -53,9 +53,8 @@ fn wsl_installation_probe_waits_for_login_and_rechecks_immediately_without_a_cha
                 }
                 ProviderKind::Codex => {
                     reply(&mut e, connection, json!({"id":1,"result":{}}));
-                    for _ in 0..4 {
-                        e.written(connection, None);
-                    }
+                    e.written(connection, None);
+                    assert!(e.processes[&connection].writing.is_none());
                     reply(&mut e, connection, json!({"id":2,"result":{"data":[{"id":"model"}]}}));
                     assert_eq!(last_status(&log, provider, &target), ProviderSetup::Checking);
                     let account = if authenticated { json!({"type":"chatgpt"}) } else { Value::Null };
@@ -79,10 +78,7 @@ fn wsl_installation_probe_waits_for_login_and_rechecks_immediately_without_a_cha
     }
     assert!(e.sessions.is_empty());
     assert!(!log.store.lock().unwrap().iter().any(|(_, w)| matches!(w, Write::Submit { .. } | Write::Create(_) | Write::BindExternal { .. })));
-    assert!(log.lines().iter().all(|(_, bytes)| {
-        let rpc: Value = serde_json::from_slice(bytes).unwrap();
-        matches!(rpc["method"].as_str(), Some("initialize" | "initialized" | "model/list" | "account/read" | "account/rateLimits/read")) || matches!(rpc["request"]["subtype"].as_str(), Some("initialize" | "get_usage"))
-    }));
+    assert!(log.requests().iter().all(|rpc| { matches!(rpc["method"].as_str(), Some("initialize" | "initialized" | "model/list" | "account/read" | "account/rateLimits/read")) || matches!(rpc["request"]["subtype"].as_str(), Some("initialize" | "get_usage")) }));
 }
 
 #[test]
@@ -142,9 +138,7 @@ fn login_completing_before_the_catalogue_keeps_the_probe_alive() {
     e.host_event(HostEvent::Spawned { connection: conn, executable: "codex".into() });
     e.written(conn, None);
     reply(&mut e, conn, json!({"id":1,"result":{}}));
-    for _ in 0..4 {
-        e.written(conn, None);
-    }
+    e.written(conn, None);
     reply(&mut e, conn, json!({"id":3,"result":{"account":{"type":"chatgpt"}}}));
     reply(&mut e, conn, json!({"id":4,"result":{"rateLimits":{}}}));
     assert!(e.processes.contains_key(&conn));

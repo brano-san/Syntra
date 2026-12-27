@@ -1,5 +1,5 @@
 use super::*;
-use syntra_host::proto::{Cleanup, HostErrorKind};
+use syntra_host::proto::{Cleanup, HostErrorKind, MAX_CHUNK};
 
 const PREPARE: Duration = Duration::from_secs(30);
 const PROBE: Duration = Duration::from_secs(20);
@@ -59,6 +59,18 @@ impl Process {
 
     fn unwritten(&self) -> HashSet<(SessionId, NativeId)> {
         self.normal.iter().chain(&self.urgent).filter_map(|line| Some((line.session?, line.message.clone()?))).collect()
+    }
+
+    pub(super) fn next_write(&mut self) -> Option<Line> {
+        let shared = |line: &Line| matches!(line, Line { session: None, message: None, approval: None, slash: None, stop: None, only_during: None, urgent: false, .. }) && line.bytes.ends_with(b"\n");
+        let mut line = self.urgent.pop_front().or_else(|| self.normal.pop_front())?;
+        if self.scope.provider == ProviderKind::Codex && shared(&line) {
+            while let Some(next) = self.normal.pop_front_if(|next| shared(next) && line.bytes.len() + next.bytes.len() <= MAX_CHUNK) {
+                line.bytes.extend(next.bytes);
+            }
+        }
+        self.bytes -= line.bytes.len();
+        Some(line)
     }
 }
 
