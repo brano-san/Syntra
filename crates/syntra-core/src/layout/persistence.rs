@@ -140,32 +140,34 @@ impl Layout {
     }
 
     pub fn set_drafts(&mut self, drafts: Vec<TabDraft>) {
-        let mut seen = HashSet::new();
-        self.drafts = drafts
-            .into_iter()
-            .filter(|entry| {
-                let tab = self.tab(entry.tab).ok().or_else(|| self.closed.iter().find(|c| c.tab.id == entry.tab).map(|c| &c.tab));
-                tab.is_some_and(|t| t.session.is_none()) && (!entry.draft.text.is_empty() || !entry.draft.attachments.is_empty()) && seen.insert(entry.tab)
-            })
-            .collect()
+        if drafts.is_empty() {
+            self.drafts.clear();
+            return;
+        }
+        let mut blank: HashSet<_> = self.history.iter().filter_map(|&id| self.pane(id).ok()).flat_map(|pane| &pane.tabs).chain(self.closed.iter().map(|entry| &entry.tab)).filter(|tab| tab.session.is_none()).map(|tab| tab.id).collect();
+        self.drafts = drafts.into_iter().filter(|entry| (!entry.draft.text.is_empty() || !entry.draft.attachments.is_empty()) && blank.remove(&entry.tab)).collect();
     }
 
-    pub fn drafts_only(mut self) -> Self {
+    pub fn drafts_only(self) -> Self {
         let mut layout = Self::new();
-        for draft in self.take_drafts() {
-            if let Ok(tab) = self.tab(draft.tab) {
-                let pane = layout.focused;
-                if let Ok(p) = layout.pane_mut(pane) {
-                    p.insert(*tab, p.tabs.len());
-                    p.active = Some(tab.id);
-                }
-            } else if let Some(entry) = self.closed.iter().find(|c| c.tab.id == draft.tab) {
-                layout.remember(ClosedTab { pane: layout.focused, ..*entry });
-            } else {
-                continue;
-            }
-            layout.drafts.push(draft);
+        if self.drafts.is_empty() {
+            return layout;
         }
+        let keep: HashSet<_> = self.drafts.iter().map(|d| d.tab).collect();
+        if let Node::Pane(pane) = &mut layout.root {
+            for source in self.history.iter().filter_map(|&id| self.pane(id).ok()) {
+                for &tab in source.tabs.iter().filter(|t| keep.contains(&t.id)) {
+                    pane.insert(tab, pane.tabs.len());
+                    if pane.active.is_none() || source.active == Some(tab.id) {
+                        pane.active = Some(tab.id);
+                    }
+                }
+            }
+        }
+        for entry in self.closed.into_iter().filter(|e| keep.contains(&e.tab.id)) {
+            layout.remember(ClosedTab { pane: layout.focused, ..entry });
+        }
+        layout.drafts = self.drafts;
         layout
     }
 

@@ -752,6 +752,10 @@ impl App {
         c.persisted = true;
         c.opened = true;
         self.effects.push(Effect::OpenSession { meta: c.meta.clone(), open: Open::New { wanted: native() } });
+        if !c.editor.draft.text.is_empty() || !c.editor.draft.attachments.is_empty() {
+            self.effects.push(c.save_draft());
+            c.editor.due = None;
+        }
         self.sidebar_dirty = true;
         self.save_layout();
         true
@@ -796,8 +800,10 @@ impl App {
         for id in due {
             if self.chats[&id].meta.root.path.is_empty() {
                 changed = true;
-            } else if self.persist(id) {
+            } else if self.chats[&id].persisted {
                 self.effects.push(self.chats[&id].save_draft())
+            } else {
+                self.persist(id);
             }
         }
         if changed {
