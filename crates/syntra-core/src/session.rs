@@ -111,8 +111,18 @@ impl SessionStatus {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TurnRecord {
+    pub turn: NativeId,
+    pub source: Option<NativeId>,
+    pub first: u32,
+    pub end: u32,
+    pub completed: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Change {
+    Turn(TurnRecord),
     Block { stream: Scope, patch: Patch },
     Workers(Workers),
     Status(Box<SessionStatus>),
@@ -133,7 +143,7 @@ impl Batch {
             .map(|change| match change {
                 Change::Block { patch, .. } => patch.weight(),
                 Change::Status(s) => size_of::<SessionStatus>() + s.turn_files.as_ref().map_or(0, |files| files.bytes + files.files.len() * 64),
-                Change::Workers(_) => size_of::<Change>(),
+                Change::Workers(_) | Change::Turn(_) => size_of::<Change>(),
             })
             .sum()
     }
@@ -172,6 +182,9 @@ pub struct SessionState {
     workers: Workers,
     status: SessionStatus,
     first_turn_block: usize,
+    turn_start: u32,
+    recorded_end: u32,
+    finished: Vec<TurnRecord>,
     closed_approvals: HashSet<ApprovalId>,
     unwritten_replies: HashSet<ApprovalId>,
     flushed: u64,
@@ -197,6 +210,9 @@ impl SessionState {
             workers: resume.workers,
             status: SessionStatus::default(),
             first_turn_block: 0,
+            turn_start: 0,
+            recorded_end: resume.next_block,
+            finished: vec![],
             closed_approvals: HashSet::new(),
             unwritten_replies: HashSet::new(),
             flushed: resume.through,
@@ -434,6 +450,13 @@ impl SessionState {
                 self.main.transcript.delivered(message, Delivery::Accepted);
             }
             self.first_turn_block = self.main.transcript.len();
+            self.turn_start = match &origin {
+                TurnOrigin::User { message } => self.main.transcript.message_id(message).map(|id| id.0),
+                TurnOrigin::Unknown => self.main.transcript.live().last().filter(|b| matches!(b.body, crate::transcript::Body::User { steering: false, delivery: Delivery::Queued | Delivery::Sent | Delivery::Accepted, .. })).map(|b| b.id.0),
+                _ => None,
+            }
+            .unwrap_or(self.first_turn_block as u32)
+            .max(self.recorded_end);
             self.status.turn_files = None;
             self.status.turn = Some(Turn { id, origin, started_ms: at_ms, interrupting: false });
             self.status.last_finished_turn = None;
@@ -467,6 +490,11 @@ impl SessionState {
             self.close_approval(id, ApprovalResolution::Withdrawn);
         }
         if owner.is_none() {
+            let end = self.main.transcript.len() as u32;
+            if end > self.turn_start {
+                self.recorded_end = end;
+                self.finished.push(TurnRecord { turn: turn.clone(), source: self.status.ready.as_ref().map(|r| r.external_id.clone()), first: self.turn_start, end, completed: outcome == TurnOutcome::Completed });
+            }
             self.status.turn = None;
             self.status.last_finished_turn = Some(turn.clone());
             self.status.last_outcome = Some(outcome);
@@ -581,6 +609,7 @@ impl SessionState {
             changes.extend(stream.transcript.take_patches().into_iter().map(|patch| Change::Block { stream: scope.clone(), patch }));
             stream.transcript.evict(LIVE_BLOCKS, LIVE_BYTES);
         }
+        changes.extend(self.finished.drain(..).map(Change::Turn));
         if std::mem::take(&mut self.workers_dirty) {
             changes.push(Change::Workers(self.workers.clone()));
         }

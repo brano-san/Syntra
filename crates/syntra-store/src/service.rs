@@ -311,8 +311,13 @@ impl Store {
     pub fn fork_session(&self, parent: SessionId, meta: SessionMeta, blocks: u32, draft: Draft) -> Result<Ticket<()>> {
         self.transaction(true, move |db| {
             let id = meta.id;
+            let branch = meta.history.branch.clone();
             catalog::fork(db, parent, meta)?;
-            blocks::fork(db, parent, id, blocks)?;
+            if let Some(point) = branch {
+                blocks::turns::copy(db, parent, id, blocks, &point)?;
+            } else {
+                blocks::fork(db, parent, id, blocks)?;
+            }
             catalog::draft(db, id, draft, false)
         })
     }
@@ -615,6 +620,9 @@ impl Reads {
     }
     pub fn icon(&self, p: ProjectId) -> Result<Ticket<Option<Icon>>> {
         self.request(Kind::Other, move |db| Ok(db.query_row("SELECT revision,original FROM icons WHERE project=?", [p.0], |r| Ok(Icon { revision: r.get(0)?, original: r.get(1)? })).optional()?))
+    }
+    pub fn turn(&self, s: SessionId, block: BlockId, native: bool, russian: bool) -> Result<Ticket<Option<TurnPreview>>> {
+        self.request(Kind::Export, move |db| blocks::turns::preview(db, s, block, native, russian))
     }
     pub fn index(&self, s: SessionId, scope: Scope) -> Result<Ticket<Index>> {
         self.request(Kind::Index, move |db| blocks::index(db, s, &scope))

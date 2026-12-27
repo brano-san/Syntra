@@ -139,6 +139,7 @@ enum Panel {
     Recover(SessionId),
     Context(SessionId),
     Transfer(SessionId),
+    Turn(Arc<fork::Review>),
     Compare(SessionId, QuotaProfile),
     Import,
     Find(SessionId),
@@ -173,6 +174,7 @@ enum Action {
     Phone(PhoneRequest),
     ProjectModel(SessionId, Arc<ProjectModel>, bool),
     ApplySandbox(SessionId, ConnectionId, bool),
+    CreateBranch(u64, u64),
     RunUtility(u64),
     SelectPrompt(u64, String),
     RunClaude(u64),
@@ -335,7 +337,9 @@ struct Popup {
 }
 impl Popup {
     fn editable(&self) -> bool {
-        matches!(&self.kind,Panel::Utility(d) if d.input) || matches!(self.kind, Panel::Import | Panel::Context(_) | Panel::Transfer(_) | Panel::Settings | Panel::Palette | Panel::Find(_) | Panel::Rename(_) | Panel::RenameProject(_))
+        matches!(&self.kind,Panel::Turn(r) if r.editable())
+            || matches!(&self.kind,Panel::Utility(d) if d.input)
+            || matches!(self.kind, Panel::Import | Panel::Context(_) | Panel::Transfer(_) | Panel::Settings | Panel::Palette | Panel::Find(_) | Panel::Rename(_) | Panel::RenameProject(_))
     }
 }
 enum Request {

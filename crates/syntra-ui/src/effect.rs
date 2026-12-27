@@ -53,6 +53,7 @@ pub enum Effect {
     SuggestPrompt { session: SessionId, connection: ConnectionId, turn: NativeId },
     Update(syntra_core::update::Request),
     Utility { request: u64, root: TargetPath, provider: ProviderKind, profile: syntra_core::quota::QuotaProfile, operation: syntra_core::command::Utility },
+    InspectTurn { session: SessionId, block: BlockId, request: u64, native: bool, russian: bool },
     ForkSession(Box<ForkRequest>),
     ReviewSession { parent: SessionId, connection: ConnectionId, request: u64, source: NativeId, profile: syntra_core::quota::QuotaProfile },
     SandboxClaude { session: SessionId, connection: ConnectionId, enforce: bool },
@@ -111,6 +112,7 @@ pub enum Effect {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ForkRequest {
+    pub branch: Option<syntra_core::records::BranchPoint>,
     pub parent: SessionId,
     pub source: NativeId,
     pub connection: Option<ConnectionId>,
@@ -148,6 +150,7 @@ pub enum Update {
     PromptSuggestion { session: SessionId, connection: ConnectionId, turn: NativeId, text: String },
     RestartChecked(Result<(), syntra_core::update::Failure>),
     Utility { request: u64, result: Option<Arc<str>>, logout: Option<syntra_core::quota::QuotaScope> },
+    TurnDetails { request: u64, preview: Option<Box<syntra_core::records::TurnPreview>> },
     Forked { parent: SessionId, revision: u64, created: Option<Box<StoredSession>>, background: bool, prompt: Option<Box<Submission>> },
     SideReply { session: SessionId, request: u64, text: String, done: bool, failed: bool },
     ImportListing { request: u64, listing: syntra_core::history::Listing },

@@ -86,6 +86,7 @@ pub(super) enum Pending {
     Account,
     Limits(i64),
     Open(SessionId),
+    CheckFork(SessionId, NativeId, Box<Value>),
     Slash(slash::Query),
     Skills(SessionId),
     Detached(SessionId),
@@ -108,7 +109,18 @@ impl Pending {
             Self::Slash(q) => Some(q.session),
             Self::Child(read) => Some(read.session),
             Self::Skills(id) => Some(*id),
-            Self::ChildStop(id, ..) | Self::Configure(id, _) | Self::Open(id) | Self::Unsubscribe(id) | Self::Latest(id, _) | Self::Start(id, ..) | Self::Steer(id, ..) | Self::Interrupt(id, _) | Self::Compact(id) | Self::List(id, _) | Self::Stop(id, ..) => Some(*id),
+            Self::ChildStop(id, ..)
+            | Self::Configure(id, _)
+            | Self::Open(id)
+            | Self::CheckFork(id, ..)
+            | Self::Unsubscribe(id)
+            | Self::Latest(id, _)
+            | Self::Start(id, ..)
+            | Self::Steer(id, ..)
+            | Self::Interrupt(id, _)
+            | Self::Compact(id)
+            | Self::List(id, _)
+            | Self::Stop(id, ..) => Some(*id),
             Self::Initialize | Self::Account | Self::Limits(_) | Self::Models(..) | Self::Detached(_) => None,
         }
     }
@@ -267,7 +279,7 @@ impl CodexAdapter {
         match p {
             Pending::Initialize => {
                 self.phase = Phase::Ready;
-                self.separate_review =
+                self.supports_177 =
                     string(&result, "userAgent").and_then(|s| s.split_ascii_whitespace().next()).and_then(|s| s.split_once('/')).and_then(|(_, version)| version.strip_prefix("0.177.")).and_then(|patch| patch.parse::<u32>().ok()).is_some_and(|patch| patch >= 4);
                 out.write(None, encode(&json!({"method":"initialized"})));
                 self.call(Pending::Models(Vec::new(), 0), "model/list", json!({}), out);
@@ -281,7 +293,14 @@ impl CodexAdapter {
             Pending::Limits(asked) => self.limits(asked, &result, out),
             Pending::Slash(q) => q.finish(self, &result, out),
             Pending::Skills(session) => self.skills_reply(session, &result, out),
-            Pending::Open(id) => self.opened(now, id, &result, out),
+            Pending::Open(id) => self.check_open(now, id, result, out),
+            Pending::CheckFork(id, expected, opened) => {
+                if matches!(array(&result,"data"), [turn] if string(turn,"id")==Some(expected.as_str()) && turn["status"]=="completed") {
+                    self.opened(now, id, &opened, out);
+                } else {
+                    self.reject_fork(id, &opened, out);
+                }
+            }
             Pending::Detached(id) => {
                 if let Some(thread) = string(&result["thread"], "id").filter(|id| !self.streams.contains_key(*id)) {
                     self.unsubscribe(id, thread, out);
@@ -352,6 +371,7 @@ impl CodexAdapter {
             Pending::Initialize => self.close(DisconnectReason::ProtocolError, detail, out),
             Pending::Slash(q) => q.finish(self, &Value::Null, out),
             Pending::Skills(session) => self.skills_reply(session, &Value::Null, out),
+            Pending::CheckFork(id, _, opened) => self.reject_fork(id, &opened, out),
             Pending::Open(s) => {
                 let reason = match self.sessions.get(&s).map(|s| &s.spec.open) {
                     Some(Open::Resume(expected)) => resume_error(message, expected),

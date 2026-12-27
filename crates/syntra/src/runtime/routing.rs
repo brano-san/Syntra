@@ -421,7 +421,10 @@ impl Engine {
             self.replace_history(conn, id, ready);
             return;
         }
-        if matches!(&slot.open, Open::Fork { source } if *source == external) || self.duplicate(&scope, id, &external) || slot.meta.external_id.as_ref().or(slot.binding.as_ref()).is_some_and(|k| k != &external) || matches!(&slot.open,Open::Resume(key) if *key!=external)
+        if matches!(&slot.open, Open::Fork { source, .. } if *source == external)
+            || self.duplicate(&scope, id, &external)
+            || slot.meta.external_id.as_ref().or(slot.binding.as_ref()).is_some_and(|k| k != &external)
+            || matches!(&slot.open,Open::Resume(key) if *key!=external)
         {
             self.disconnect(id, DisconnectReason::ProtocolError, self.local(syntra_core::phrase!("External session conflict", "Конфликт внешней сессии")));
             return;

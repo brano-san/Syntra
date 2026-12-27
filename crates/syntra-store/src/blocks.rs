@@ -11,6 +11,7 @@ use OperationField::{Diff, Input, Output};
 
 #[cfg(test)]
 mod tests;
+pub(super) mod turns;
 
 const BODY_VERSION: u8 = 2;
 const BASE: i64 = -1;
@@ -78,6 +79,7 @@ pub fn apply<'a>(db: &Connection, batches: impl Iterator<Item = &'a Batch>) -> R
         let mut turn_open = None;
         for change in batch.changes.iter() {
             match change {
+                Change::Turn(turn) => turns::insert(db, session, turn)?,
                 Change::Workers(w) => {
                     workers.insert(session, w);
                 }
@@ -300,6 +302,7 @@ pub fn fork(db: &Connection, parent: SessionId, child: SessionId, count: u32) ->
     if count == 0 {
         return Ok(());
     }
+    db.execute("INSERT INTO finished_turns SELECT ?,first_block,next_block,data FROM finished_turns WHERE session=?", (child.0, parent.0))?;
     db.execute("INSERT INTO streams VALUES(?,?,?)", (child.0, &stream, count))?;
     let copied = db.execute(
         "INSERT INTO blocks(session,stream,block,revision,kind,bytes,lines,words,in_word,at_ms,body,pending)
@@ -465,7 +468,12 @@ pub fn read(db: &Connection, s: SessionId, scope: &Scope, requested: Range<u32>)
                     return Err(Error::InvalidData);
                 }
             }
-            Body::User { text, .. } if text.is_empty() && bytes > 0 => *text = range(db, owner, Leaf::Text, 0, bytes)?.into(),
+            Body::User { text, .. } if text.is_empty() && bytes > 0 => {
+                *text = range(db, owner, Leaf::Text, 0, bytes)?.into();
+                if text.len() as u64 != bytes {
+                    return Err(Error::InvalidData);
+                }
+            }
             Body::Work(group) => {
                 for (i, item) in group.operations.iter_mut().enumerate() {
                     let r = Arc::make_mut(item);

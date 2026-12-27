@@ -143,7 +143,7 @@ impl App {
         }
     }
     fn insert(&mut self, f: Field, text: &str, typing: bool) {
-        let summary = matches!(f,Field::Dialog(token) if self.popup.as_ref().is_some_and(|p| matches!(p.kind,Panel::Context(_) | Panel::Transfer(_)) && p.field==token));
+        let summary = matches!(f,Field::Dialog(token) if self.popup.as_ref().is_some_and(|p| matches!(p.kind,Panel::Context(_) | Panel::Transfer(_) | Panel::Turn(_)) && p.field==token));
         if let Some(e) = self.editor(f) {
             if summary {
                 let limit = recovery::CONTEXT_LIMIT.saturating_sub(e.draft.text.len() - e.selection().len());
@@ -468,7 +468,7 @@ impl App {
                 p.reveal = true;
                 return;
             }
-            if k == Enter && matches!(p.kind, Panel::Context(_) | Panel::Transfer(_)) {
+            if k == Enter && matches!(p.kind, Panel::Context(_) | Panel::Transfer(_) | Panel::Turn(_)) {
                 if !p.editor.preedit.text.is_empty() {
                     return;
                 }
@@ -651,7 +651,14 @@ impl App {
             Action::Doc(id) => {
                 let Some(c) = self.chats.get(id) else { return };
                 let Some(s) = c.current().filter(|s| s.view.allows_text_menu()) else { return };
-                let block = s.view.message_at(r.x - s.shift, r.y, &s.document);
+                let block = if r == Rect::default() {
+                    s.view.selection().map(|(_, b)| b.block).or_else(|| {
+                        let end = s.visible.end.min(c.blocks);
+                        (s.visible.start..end).rev().find_map(|n| s.document.block(BlockId(n)).filter(|b| matches!(b.body, Body::User { .. } | Body::Assistant { .. })).map(|b| b.id))
+                    })
+                } else {
+                    s.view.message_at(r.x - s.shift, r.y, &s.document)
+                };
                 let quote = if c.scope == Scope::Foreground { s.view.quote_request(&s.document, c.editor.draft.revision) } else { None };
                 let panel = Panel::Transcript(*id, c.scope.clone(), block, quote);
                 self.focus_session(*id);
@@ -1116,7 +1123,7 @@ impl App {
                         p.follow_check = false;
                         p.reveal = false;
                     }
-                    if matches!(p.kind, Panel::Compare(..)) || matches!(p.kind, Panel::Context(_) | Panel::Transfer(_)) && matches!(self.surface.at(x, y), Some((Action::Field(Field::Dialog(token)), ..)) if token == p.field) {
+                    if matches!(p.kind, Panel::Compare(..)) || matches!(p.kind, Panel::Context(_) | Panel::Transfer(_) | Panel::Turn(_)) && matches!(self.surface.at(x, y), Some((Action::Field(Field::Dialog(token)), ..)) if token == p.field) {
                         p.editor.scroll(by)
                     } else {
                         p.scroll = (p.scroll + by).max(0.)

@@ -187,6 +187,57 @@ fn fork_is_atomic_searchable_and_independent_of_the_original() {
 }
 
 #[test]
+fn branch_records_each_completed_turn_and_excludes_later_messages_and_live_work() {
+    let tmp = Temp::new();
+    let db = tmp.setup();
+    run(db.bind_external(S, "origin".into(), None));
+    let mut s = state();
+    for (n, outcome) in [TurnOutcome::Completed, TurnOutcome::Completed, TurnOutcome::Interrupted].into_iter().enumerate() {
+        let key: NativeId = format!("u-{n}").into();
+        let turn: NativeId = format!("turn-{n}").into();
+        s.queue_message(3, key.clone(), format!("question-{n}").into(), vec![], false);
+        event(&mut s, MAIN, AgentEvent::TurnStarted { turn: turn.clone(), origin: TurnOrigin::User { message: key } });
+        if n == 0 {
+            event(&mut s, MAIN, command("running-task"));
+        }
+        event(&mut s, MAIN, AgentEvent::TextFinished { key: format!("a-{n}").into(), text: format!("answer-{n}").into() });
+        event(&mut s, MAIN, AgentEvent::TurnEnded { turn, outcome });
+    }
+    commit(&db, &mut s);
+    drop(db);
+    let db = tmp.open();
+    let info = run(db.turn(S, BlockId(0), true, false)).unwrap();
+    assert_eq!(info.ordinal, 1);
+    assert_eq!(info.included, 2);
+    assert_eq!(info.point.through, 3);
+    assert_eq!(info.point.messages, 2);
+    assert!(!info.point.native);
+    assert_eq!(info.context, "## You\n\nquestion-0\n\n## Claude\n\nanswer-0\n\n");
+    assert_eq!(run(db.turn(S, BlockId(2), false, false)).unwrap().point, info.point);
+    let child = SessionId(13);
+    let make = |point| SessionMeta { id: child, history: Arc::new(SessionHistory { forked_from: Some("origin".into()), branch: Some(point), ..Default::default() }), ..meta() };
+    let failed = run(db.turn(S, BlockId(5), false, false)).unwrap();
+    assert!(!failed.completed);
+    let mut wrong = info.point.clone();
+    wrong.through = 5;
+    for point in [wrong, failed.point] {
+        assert!(matches!(db.fork_session(S, make(point.clone()), point.messages, Draft::default()).unwrap().wait(), Err(Error::InvalidPatch)));
+        assert!(matches!(db.load(child).unwrap().wait(), Err(Error::Missing)));
+    }
+    run(db.fork_session(S, make(info.point), 2, Draft { text: info.context.clone(), ..Default::default() }));
+    run(db.delete_session(S, 20));
+    drop(db);
+    let db = tmp.open();
+    let saved = run(db.load(child));
+    assert_eq!(saved.draft.text, info.context);
+    assert_eq!(saved.blocks, 2);
+    assert!(saved.workers.all().is_empty());
+    assert_eq!(run(db.turn(child, BlockId(1), false, false)).unwrap().context, info.context);
+    assert!(run(db.find(child, MAIN, "running")).is_empty());
+    assert_eq!(run(db.blocks(child, MAIN, 0..10)).blocks.len(), 2);
+}
+
+#[test]
 fn ordering_coalescing_and_unicode() {
     let tmp = Temp::new();
     let db = tmp.setup();
@@ -538,7 +589,7 @@ fn v4_files_without_proof_of_ownership_are_retained_when_the_project_is_removed(
     run(db.save_draft(S, Draft { revision: 9, attachments: vec![paste()], ..Default::default() }));
     drop(db);
     let sql = rusqlite::Connection::open(tmp.path()).unwrap();
-    sql.execute_batch("DROP TABLE approval_receipts; DROP TABLE paste_sessions; DROP TABLE local_pastes; DROP TABLE removed_projects; UPDATE schema_version SET version=4").unwrap();
+    sql.execute_batch("DROP TABLE finished_turns; DROP TABLE approval_receipts; DROP TABLE paste_sessions; DROP TABLE local_pastes; DROP TABLE removed_projects; UPDATE schema_version SET version=4").unwrap();
     drop(sql);
     let db = tmp.open();
     assert_eq!(run(db.load(S)).draft.queued.len(), 1);
@@ -617,7 +668,10 @@ fn migrations_backup_newer_and_damage() {
         }
         let sql = rusqlite::Connection::open(tmp.path()).unwrap();
         if version >= 3 {
-            sql.execute_batch("DROP TABLE approval_receipts").unwrap();
+            sql.execute_batch("DROP TABLE finished_turns").unwrap();
+            if version < 6 {
+                sql.execute_batch("DROP TABLE approval_receipts").unwrap();
+            }
             if version < 5 {
                 sql.execute_batch("DROP TABLE paste_sessions; DROP TABLE local_pastes; DROP TABLE removed_projects").unwrap();
             }
@@ -640,10 +694,12 @@ fn migrations_backup_newer_and_damage() {
         if version > 0 {
             assert_eq!(copy.query_row("SELECT version FROM schema_version", [], |r| r.get::<_, i64>(0)).unwrap(), version);
         }
-        assert!(copy.prepare("SELECT stage FROM approval_receipts").is_err());
+        assert_eq!(copy.prepare("SELECT stage FROM approval_receipts").is_ok(), version >= 6);
+        assert!(copy.prepare("SELECT data FROM finished_turns").is_err());
         let sql = rusqlite::Connection::open(tmp.path()).unwrap();
         assert_eq!(sql.query_row("SELECT version FROM schema_version", [], |r| r.get::<_, i64>(0)).unwrap(), SCHEMA_VERSION);
         assert_eq!(sql.query_row("SELECT count(*) FROM approval_receipts", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        assert_eq!(sql.query_row("SELECT count(*) FROM finished_turns", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
         sql.execute("UPDATE schema_version SET version=99", []).unwrap();
         drop(sql);
         assert!(matches!(Store::open(tmp.path()), Err(Error::NewerSchema(99))));
@@ -839,7 +895,7 @@ fn upgraded_history_also_blocks_preexisting_message_keys() {
     run(db.submit(s.take_batch().unwrap(), 1));
     drop(db);
     let old = rusqlite::Connection::open(tmp.path()).unwrap();
-    old.execute_batch("DROP TABLE approval_receipts; DROP TABLE submissions; UPDATE schema_version SET version=2").unwrap();
+    old.execute_batch("DROP TABLE finished_turns; DROP TABLE approval_receipts; DROP TABLE submissions; UPDATE schema_version SET version=2").unwrap();
     drop(old);
     let db = tmp.open();
     let mut resumed = SessionState::new(S, run(db.load(S)).resume());
