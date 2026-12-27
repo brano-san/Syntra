@@ -443,6 +443,10 @@ impl App {
     }
     pub(super) fn run(&mut self, a: Action, r: Rect, cx: &mut dyn WindowCx) {
         use Action as A;
+        if let A::Diff(field, step) = a {
+            self.diff_action(field, step);
+            return;
+        }
         if let A::Worktree(field, step) = a {
             self.worktree_action(field, step);
             return;
@@ -545,7 +549,22 @@ impl App {
         }
         if !matches!(
             a,
-            A::Phone(_) | A::Filter(_) | A::RunCodex(..) | A::RunSeparateReview(..) | A::Import(_) | A::CopyCommand(_) | A::Provider(..) | A::Setting(_) | A::Connect(_) | A::Check(_) | A::Refresh(..) | A::RefreshGroup(_) | A::QuotaReminder(..) | A::Field(_) | A::Save | A::Disabled
+            A::Phone(_)
+                | A::Filter(_)
+                | A::RunCodex(..)
+                | A::RunSeparateReview(..)
+                | A::Import(_)
+                | A::CopyCommand(_)
+                | A::Provider(..)
+                | A::Setting(_)
+                | A::Connect(_)
+                | A::Check(_)
+                | A::Refresh(..)
+                | A::RefreshGroup(_)
+                | A::QuotaReminder(..)
+                | A::Field(_)
+                | A::Save
+                | A::Disabled
         ) {
             self.popup = None
         }
@@ -795,7 +814,7 @@ impl App {
                     c.outbox.scroll(down);
                 }
             }
-            A::Recover(..) | A::Include(..) | A::AddContext(..) | A::Diagnose(..) | A::SelectPrompt(..) | A::RunUtility(_) | A::RunClaude(_) | A::RunRemote(_) | A::Worktree(..) => {}
+            A::Recover(..) | A::Include(..) | A::AddContext(..) | A::Diagnose(..) | A::SelectPrompt(..) | A::RunUtility(_) | A::RunClaude(_) | A::RunRemote(_) | A::Worktree(..) | A::Diff(..) => {}
             A::OpenImport(project) => self.open_import(project),
             A::Import(choice) => self.choose_import(choice),
             A::Reconnect(session) => {

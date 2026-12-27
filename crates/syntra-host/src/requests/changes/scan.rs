@@ -101,7 +101,7 @@ impl Counts {
     }
 }
 
-fn one_side(root: &Path, path: &str, budget: &mut u64, stop: &AtomicBool) -> Option<Counts> {
+pub(super) fn open_file(root: &Path, path: &str, limit: u64) -> Option<File> {
     let mut full = root.to_owned();
     for part in Path::new(path).components() {
         let Component::Normal(name) = part else { return None };
@@ -115,7 +115,7 @@ fn one_side(root: &Path, path: &str, budget: &mut u64, stop: &AtomicBool) -> Opt
         }
     }
     let meta = full.symlink_metadata().ok()?;
-    if !meta.is_file() || meta.len() > *budget {
+    if !meta.is_file() || meta.len() > limit {
         return None;
     }
     let mut options = OpenOptions::new();
@@ -130,11 +130,16 @@ fn one_side(root: &Path, path: &str, budget: &mut u64, stop: &AtomicBool) -> Opt
         use std::os::windows::fs::OpenOptionsExt;
         options.custom_flags(::windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT.0);
     }
-    let mut file = options.open(full).ok()?;
+    let file = options.open(full).ok()?;
     let meta = file.metadata().ok()?;
-    if !meta.is_file() || files::linked(&meta) {
+    if !meta.is_file() || files::linked(&meta) || meta.len() > limit {
         return None;
     }
+    Some(file)
+}
+
+fn one_side(root: &Path, path: &str, budget: &mut u64, stop: &AtomicBool) -> Option<Counts> {
+    let mut file = open_file(root, path, *budget)?;
     let mut buf = [0; 32 << 10];
     let mut lines = 0;
     let mut last = None;
@@ -153,7 +158,7 @@ fn one_side(root: &Path, path: &str, budget: &mut u64, stop: &AtomicBool) -> Opt
     }
 }
 
-fn records(data: &[u8]) -> impl Iterator<Item = &[u8]> {
+pub(super) fn records(data: &[u8]) -> impl Iterator<Item = &[u8]> {
     data.split_inclusive(|b| *b == 0).filter_map(|s| s.strip_suffix(&[0]))
 }
 

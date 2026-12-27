@@ -7,6 +7,7 @@ mod login;
 mod startup;
 mod redesign;
 mod worktrees;
+mod diff;
 mod working;
 mod shared_folders;
 mod palette_filters;

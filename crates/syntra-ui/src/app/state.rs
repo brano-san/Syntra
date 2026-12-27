@@ -239,9 +239,23 @@ impl App {
                 | Update::Dot { .. }
         );
         match u {
-            Update::Git { root, stats } => self.navigation.update(root, stats),
             Update::Phone(state) => self.phone = state,
-            Update::GitData { request, data } => self.worktree_result(request, data),
+            Update::Git { root, stats } => {
+                if stats.is_some() {
+                    self.check_diff_quotes(&root);
+                }
+                self.navigation.update(root, stats);
+            }
+            Update::GitData { request, data } => {
+                if self.diff_quote_result(request, data.as_ref()) {
+                    return;
+                }
+                if matches!(self.popup.as_ref().map(|p| &p.kind), Some(Panel::Diff(_))) {
+                    self.diff_result(request, data);
+                } else {
+                    self.worktree_result(request, data);
+                }
+            }
             Update::Dot { connection, state } => self.dot_update(connection, state),
             Update::Utility { request, result, .. } => self.utility_result(request, result),
             Update::FileSuggestions { request, paths, truncated } => self.file_results(request, paths, truncated),
