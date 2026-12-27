@@ -63,6 +63,32 @@ fn frame_limit_includes_the_request_envelope() {
 }
 
 #[test]
+fn edit_review_is_refused_locally_on_protocol_four_without_breaking_git_inspection() {
+    use syntra_core::git::{AgentEdit, EditAction, GitQuery};
+    let (tx, commands) = bounded(4);
+    let (responses, rx) = bounded(4);
+    let (events, seen) = bounded(8);
+    let transport = Transport::channels(tx, rx);
+    transport.version.store(4, Ordering::Release);
+    let host = connect(
+        transport,
+        Box::new(move |e| {
+            let _ = events.send(e);
+        }),
+        |_| Ok(()),
+    )
+    .unwrap();
+    responses.send(FromHost::Welcome { facts: crate::server::facts() }).unwrap();
+    let wait = Duration::from_secs(2);
+    assert!(matches!(seen.recv_timeout(wait), Ok(HostEvent::Ready(_))));
+    let edit = AgentEdit { worktree: "/repo".into(), head: "a".repeat(40), dirty: vec![], path: "f".into(), other_paths: vec![], patches: vec![] };
+    let id = host.request(Request::ReviewEdit { cwd: "/repo".into(), edit: Box::new(edit), action: EditAction::Preview });
+    assert!(matches!(seen.recv_timeout(wait), Ok(HostEvent::Reply { id: got, result: Err(HostError { kind: HostErrorKind::Unsupported, .. }) }) if got == id));
+    let id = host.request(Request::ReadGit { cwd: "/repo".into(), query: GitQuery::Worktrees });
+    assert!(matches!(commands.recv_timeout(wait), Ok(ToHost::Request { id: got, request: Request::ReadGit { .. } }) if got == id));
+}
+
+#[test]
 fn pending_requests_are_uncertain_on_eof() {
     let (tx, commands) = bounded(4);
     let (responses, rx) = bounded(4);

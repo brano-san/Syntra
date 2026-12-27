@@ -308,6 +308,9 @@ fn append(text: &mut String, s: &str) {
 }
 
 fn change(data: &Value, path: Option<&str>) -> Option<FileChange> {
+    if data["userModified"] == true || data["truncated"] == true || data["isTruncated"] == true {
+        return None;
+    }
     let path = data["filePath"].as_str().or(path)?;
     let hunks = items(&data["structuredPatch"]);
     let kind = match string(data, "type") {
@@ -319,7 +322,11 @@ fn change(data: &Value, path: Option<&str>) -> Option<FileChange> {
     let mut diff = Diff::new(path);
     for h in hunks {
         diff.header(h["oldStart"].as_u64()?, h["oldLines"].as_u64()?, h["newStart"].as_u64()?, h["newLines"].as_u64()?);
-        for line in items(&h["lines"]).iter().filter_map(Value::as_str) {
+        for line in h["lines"].as_array()? {
+            let line = line.as_str()?;
+            if line.contains('\n') {
+                return None;
+            }
             diff.line("", line)
         }
     }

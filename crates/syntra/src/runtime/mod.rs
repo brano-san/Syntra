@@ -176,6 +176,7 @@ struct Pending {
 
 struct Session {
     last_review: u64,
+    edit_preview: Option<(ConnectionId, NativeId, String, syntra_core::git::EditVersion)>,
     suggested_turn: Option<(ConnectionId, u32)>,
     enforce_sandbox: bool,
     meta: SessionMeta,
@@ -202,6 +203,7 @@ impl Session {
         let bound = meta.external_id.is_some() && meta.facts.is_some();
         Self {
             last_review: 0,
+            edit_preview: None,
             suggested_turn: None,
             enforce_sandbox: false,
             messages: VecDeque::new(),
@@ -517,7 +519,7 @@ impl Engine {
             Effect::BrowseImport { .. } | Effect::ImportOne { .. } | Effect::CompareHistory { .. } => self.job(effect),
             Effect::CancelImport { request } => self.pool.cancel_import(Some(request)),
             Effect::WatchGit { roots, include_untracked } => self.watch_git(roots, include_untracked),
-            Effect::ReadGit { .. } => self.job(effect),
+            Effect::ReadGit { .. } | Effect::ReviewEdit { .. } => self.job(effect),
             Effect::OpenSession { ref meta, .. } if self.storage.deleting(meta.id) => {}
             Effect::DeleteSession { session } | Effect::Queue { session, .. } | Effect::EditSession { session, .. } | Effect::SaveDraft { session, .. } | Effect::SavePendingDraft { session, .. } if self.storage.deleting(session) => {}
             Effect::OpenSession { meta, open } => self.open(meta, open),

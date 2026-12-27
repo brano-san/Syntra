@@ -11,7 +11,7 @@ fn safe_path(path: &str) -> bool {
     !path.is_empty() && path.len() <= MAX_PATH && !path.chars().any(char::is_control) && Path::new(path).components().all(|c| matches!(c, Component::Normal(name) if !name.eq_ignore_ascii_case(".git")))
 }
 
-fn head(git: &Git<'_>) -> Result<String, HostError> {
+pub(super) fn head(git: &Git<'_>) -> Result<String, HostError> {
     let output = git.complete(&["rev-parse", "--verify", "HEAD"])?;
     let id = std::str::from_utf8(&output).map_err(|_| invalid())?.trim_end();
     if !matches!(id.len(), 40 | 64) || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -77,7 +77,7 @@ fn contents(root: &Path, path: &str, stop: &AtomicBool) -> Result<(u64, Vec<u8>)
     Ok((hasher.finish(), bytes))
 }
 
-fn range(field: &str, prefix: char) -> Option<(u32, u32)> {
+pub(super) fn range(field: &str, prefix: char) -> Option<(u32, u32)> {
     let field = field.strip_prefix(prefix)?;
     let (start, count) = field.split_once(',').unwrap_or((field, "1"));
     Some((start.parse().ok()?, count.parse().ok()?))

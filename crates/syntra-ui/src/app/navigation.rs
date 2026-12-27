@@ -326,7 +326,7 @@ impl App {
 }
 
 pub(super) fn stats_detail(stats: &GitStats, ru: bool) -> String {
-    let base = stats.baseline.as_deref().unwrap_or(if ru { "без коммитов" } else { "no commits" });
+    let base = stats.baseline.as_deref().map(|base| base.get(..10).unwrap_or(base)).unwrap_or(if ru { "без коммитов" } else { "no commits" });
     let branch = if stats.branch.is_empty() { "HEAD" } else { &stats.branch };
     let (a, d, f, s, u, n) = (stats.additions, stats.deletions, stats.changed, stats.staged, stats.unstaged, stats.untracked);
     let partial = if !stats.partial {

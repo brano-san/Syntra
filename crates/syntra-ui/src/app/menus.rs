@@ -405,6 +405,9 @@ impl App {
             Panel::Changes(root) => {
                 if let Some(id) = self.diff_chat(&root) {
                     rows.push(row(L::DiscussLine, A::Diff(p.field, diff::Step::Browse(id))).value(&l.target(&root.target)));
+                    if let Some(action) = self.edit_review_item(id, p.field) {
+                        rows.push(action);
+                    }
                 }
                 rows.extend(self.change_items(&root));
             }
@@ -630,7 +633,7 @@ impl App {
             Panel::Resend(..) => (L::Review, 460., true),
             Panel::Changes(_) => (L::GitChanges, 540., false),
             Panel::Worktrees(_) => (L::GitWorktrees, 620., true),
-            Panel::Diff(_) => (L::DiscussLine, 760., true),
+            Panel::Diff(ref view) => (view.title(), 760., true),
             Panel::Working => (L::Running, 460., false),
             Panel::AllWorkers { .. } => (L::AllWorkers, 590., true),
             Panel::SharedFolder(_) => (L::Project, 460., false),
@@ -643,6 +646,9 @@ impl App {
             _ => (L::Settings, 240., false),
         };
         let width = (width * k).min((self.size.w - 16. * k).max(1.));
+        if pop.reveal && matches!(&pop.kind, Panel::Diff(view) if view.title() == L::ReviewEdits) {
+            self.wrap_edit_rows(ui, &mut pop, width);
+        }
         let providers = match pop.kind {
             Panel::Select(id, Selector::Model | Selector::Effort) => self.chats.get(&id),
             _ => None,
@@ -845,7 +851,7 @@ impl App {
                 p.secondary
             } else if matches!(item.action, A::Pick(_, Choice::Permission(PermissionMode::Full))) {
                 p.amber
-            } else if matches!(item.action, A::Open(Panel::Delete(_)) | A::Delete(_) | A::DeleteProject(_) | A::StopGroup(..)) {
+            } else if matches!(item.action, A::Open(Panel::Delete(_)) | A::Delete(_) | A::DeleteProject(_) | A::StopGroup(..) | A::Diff(_, diff::Step::ConfirmReject)) {
                 p.red
             } else {
                 p.text
