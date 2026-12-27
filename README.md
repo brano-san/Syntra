@@ -44,7 +44,7 @@ Syntra хранит историю, черновики и раскладку л�
 
 ## Getting Syntra
 
-[Скачать Syntra для Windows и Linux](https://github.com/brano-san/syntra/releases/latest) · [Что нового в 0.1.1](docs/releases/0.1.1.md) · [Как обновиться с 0.1.0](docs/architecture/updates.md)
+[Скачать Syntra для Windows и Linux](https://github.com/brano-san/syntra/releases/latest) · [Что нового в 0.1.2](docs/releases/0.1.2.md) · [Как обновиться с 0.1.0](docs/architecture/updates.md)
 
 Распакуйте архив для x86-64. На Windows запустите `syntra.exe`, на Linux — `bin/syntra`. Для установки в домашнюю папку Linux выполните из распакованного каталога `sh scripts/install-linux.sh ./bin/syntra`.
 

@@ -74,7 +74,8 @@ fn recover_an_unregistered_dirty_worktree_without_creating_another_checkout() {
     let fetch = |query| reply(&rx, host.request(Request::ReadGit { cwd: cwd.clone(), query }));
     let Reply::GitData(GitData::Worktrees(trees)) = fetch(GitQuery::Worktrees).unwrap() else { panic!() };
     assert_eq!(trees.len(), 2);
-    let tree = trees.into_iter().find(|tree| Path::new(&tree.path) == linked).unwrap();
+    let expected = linked.canonicalize().unwrap();
+    let tree = trees.into_iter().find(|tree| Path::new(&tree.path).canonicalize().unwrap() == expected).unwrap();
     assert!(tree.branch.is_none());
     assert_eq!(fetch(GitQuery::VerifyWorktree(tree.clone())).unwrap(), Reply::GitData(GitData::Verified(tree.clone())));
     let mut wrong = tree.clone();
