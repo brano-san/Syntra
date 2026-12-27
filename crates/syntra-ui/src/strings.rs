@@ -338,6 +338,8 @@ Failed:"Action failed","Действие не выполнено";
 Empty:"No results","Совпадений нет";
 Save:"Save","Сохранить";
 SplitRight:"Split right","Разделить вправо";
+ZoomPane:"Maximize pane","Развернуть панель";
+RestorePanes:"Restore panes","Вернуть панели";
 SplitDown:"Split down","Разделить вниз";
 Reopen:"Reopen closed tab","Вернуть вкладку";
 Copy:"Copy","Копировать";

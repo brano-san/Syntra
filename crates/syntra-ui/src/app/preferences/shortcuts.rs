@@ -48,6 +48,7 @@ const SHORTCUTS: &[Shortcut] = &[
     shortcut("split_down", L::SplitDown, Char('d'), CTRL_SHIFT),
     shortcut("split_right_alt", L::SplitRight, Char('\\'), CTRL),
     shortcut("split_down_alt", L::SplitDown, Char('\\'), CTRL_SHIFT),
+    shortcut("zoom_pane", L::ZoomPane, Char('m'), CTRL_SHIFT),
     shortcut("focus_left", L::FocusPane, Left, PANE),
     shortcut("focus_right", L::FocusPane, Right, PANE),
     shortcut("focus_up", L::FocusPane, Up, PANE),

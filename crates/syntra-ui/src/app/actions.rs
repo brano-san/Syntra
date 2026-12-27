@@ -616,6 +616,14 @@ impl App {
                 self.changed_layout(old)
             }
             A::NewIn(project, workspace) => self.new_in(project, workspace),
+            A::ZoomPane(id) => {
+                if self.layout.focus_history().len() > 1 && self.layout.pane(id).is_ok() {
+                    if self.layout.focused() != id && self.layout.focus(id).is_ok() {
+                        self.changed_layout(old);
+                    }
+                    self.zoomed = (self.zoomed != Some(id)).then_some(id);
+                }
+            }
             A::Split(side) => {
                 let _ = self.layout.split_with_new(self.layout.focused(), side);
                 self.changed_layout(old)

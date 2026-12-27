@@ -639,6 +639,7 @@ impl App {
         self.switch_tabs(None)
     }
     pub(super) fn switch_tabs(&mut self, previous: Option<SessionId>) {
+        self.zoomed = self.zoomed.filter(|&id| self.layout.focused() == id && self.layout.focus_history().len() > 1);
         if self.active().is_none() {
             let _ = self.layout.open_tab(self.layout.focused(), 0);
         }
