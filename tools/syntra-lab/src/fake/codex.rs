@@ -1,4 +1,5 @@
 use super::*;
+use base64::{engine::general_purpose::STANDARD, Engine};
 use std::collections::BTreeMap;
 
 const MODEL: &str = "gpt-6-luna";
@@ -23,14 +24,123 @@ fn model() -> Value {
 
 pub struct Codex {
     chats: BTreeMap<String, Chat>,
+    dot: Option<Dot>,
     cwd: String,
     quota: Value,
     serial: u64,
 }
 
+#[derive(Default)]
+enum DotPage {
+    #[default]
+    Ready,
+    Agents,
+    Room,
+}
+
+#[derive(Default)]
+struct Dot {
+    page: DotPage,
+    rows: u16,
+    draft: String,
+    sent: String,
+}
+
+impl Dot {
+    fn draw(&self) -> io::Result<()> {
+        let mut frame = String::from("\x1b[2J\x1b[H");
+        match self.page {
+            DotPage::Ready => {
+                let row = self.rows.saturating_sub(3).max(4);
+                frame.push_str("\x1b[2;1H  >_ OpenAI Codex (v0.177.4)");
+                if self.draft.is_empty() {
+                    frame.push_str(&format!("\x1b[{row};1H› Ask Codex to do anything\x1b[{};1H  ← for agents · ? for shortcuts\x1b[{row};3H", self.rows));
+                } else {
+                    if self.draft == "/dot" {
+                        frame.push_str(&format!("\x1b[{};1H› /dot  open your Dot conversation", row - 2));
+                    }
+                    frame.push_str(&format!("\x1b[{row};1H› {}", self.draft));
+                }
+            }
+            DotPage::Agents => frame.push_str("\x1b[1mCodex agents\x1b[0m\r\n\r\n\x1b[1;36m> Personal Dot\x1b[0m\r\n\r\nEnter to open"),
+            DotPage::Room => {
+                frame.push_str("\x1b[1;36mDot conversation\x1b[0m\r\nExisting Dot history\r\n\r\n");
+                if !self.sent.is_empty() {
+                    frame.push_str(&format!("You: {}\r\n\x1b[32mDot response\x1b[0m\r\n\r\n", self.sent));
+                }
+                frame.push_str("> ");
+                frame.push_str(&self.draft);
+            }
+        }
+        notify("process/outputDelta", json!({"processHandle":"syntra-dot","stream":"stdout","deltaBase64":STANDARD.encode(frame),"capReached":false}))
+    }
+
+    fn input(&mut self, data: &[u8]) {
+        let text = String::from_utf8_lossy(data).replace("\x1b[200~", "").replace("\x1b[201~", "");
+        for ch in text.chars() {
+            match ch {
+                '\r' | '\n' => {
+                    match (&self.page, self.draft.as_str()) {
+                        (DotPage::Agents, _) | (_, "/dot") => self.page = DotPage::Room,
+                        (_, "/agents") => self.page = DotPage::Agents,
+                        (DotPage::Room, text) if !text.is_empty() => self.sent = std::mem::take(&mut self.draft),
+                        _ => {}
+                    }
+                    self.draft.clear();
+                }
+                '\x08' | '\x7f' => {
+                    self.draft.pop();
+                }
+                _ if !matches!(self.page, DotPage::Agents) && !ch.is_control() && self.draft.len() < 4096 => self.draft.push(ch),
+                _ => {}
+            }
+        }
+    }
+}
+
 impl Codex {
     pub fn new() -> io::Result<Self> {
-        Ok(Self { chats: BTreeMap::new(), cwd: std::env::current_dir()?.display().to_string(), quota: limits([11, 21]), serial: 0 })
+        Ok(Self { chats: BTreeMap::new(), dot: None, cwd: std::env::current_dir()?.display().to_string(), quota: limits([11, 21]), serial: 0 })
+    }
+
+    fn process(&mut self, method: &str, rpc: &Value, p: &Value) -> io::Result<()> {
+        if p["processHandle"] != "syntra-dot" {
+            return error(rpc, "invalid Dot handle");
+        }
+        let sized = ["rows", "cols"].iter().all(|&key| p["size"][key].as_u64().is_some_and(|n| (1..=65535).contains(&n)));
+        let mut exit = false;
+        match method {
+            "process/spawn" if self.dot.is_none() && sized => {
+                let Some(exe) = p["command"][0].as_str() else { return error(rpc, "missing Dot executable") };
+                let path = std::path::Path::new(exe);
+                if !path.is_absolute() || p["command"] != json!([exe, "--enable", "tui_dots", "--no-daemon"]) || p["tty"] != true || path.canonicalize()? != std::env::current_exe()?.canonicalize()? {
+                    return error(rpc, "invalid Dot command");
+                }
+                self.dot = Some(Dot::default());
+            }
+            "process/writeStdin" if self.dot.is_some() => {
+                let Some(bytes) = p["deltaBase64"].as_str().and_then(|v| STANDARD.decode(v).ok()) else { return error(rpc, "bad input") };
+                exit = bytes == b"\x03";
+                if let Some(dot) = &mut self.dot {
+                    dot.input(&bytes);
+                }
+            }
+            "process/resizePty" if self.dot.is_some() && sized => {}
+            "process/kill" if self.dot.is_some() => exit = true,
+            _ => return error(rpc, "invalid Dot operation"),
+        }
+        reply(rpc, json!({}))?;
+        if exit {
+            self.dot = None;
+            return notify("process/exited", json!({"processHandle":"syntra-dot","exitCode":0,"stdout":"","stderr":"","stdoutCapReached":false,"stderrCapReached":false}));
+        }
+        if let Some(dot) = &mut self.dot {
+            if let Some(rows) = p["size"]["rows"].as_u64() {
+                dot.rows = rows as u16;
+            }
+            dot.draw()?;
+        }
+        Ok(())
     }
 
     fn open(&mut self, method: &str, rpc: &Value, p: &Value) -> io::Result<()> {
@@ -85,6 +195,7 @@ impl Driver for Codex {
             "initialize" => return reply(rpc, json!({"userAgent":"syntra_lab/0.177.4","codexHome":self.cwd,"platformFamily":std::env::consts::FAMILY,"platformOs":std::env::consts::OS})),
             "feedback/upload" if p["includeLogs"] == false && p.get("threadId").is_none() && p["reason"] == "fixture only" => return reply(rpc, json!({"threadId":"feedback-id"})),
             "initialized" => return Ok(()),
+            "process/spawn" | "process/writeStdin" | "process/resizePty" | "process/kill" => return self.process(method, rpc, p),
             "plugin/installed" => return reply(rpc, json!({"marketplaces":[{"plugins":[{"name":"Lab plugin","enabled":true}]}]})),
             "remoteControl/status/read" => return reply(rpc, json!({"status":"disabled"})),
             "windowsSandbox/readiness" => return reply(rpc, json!({"status":"ready"})),
@@ -168,6 +279,9 @@ impl Driver for Codex {
             }
             "thread/sample" => {
                 let question = p["prompt"].as_str().unwrap_or_default();
+                if p["stream"] == false && !chat.active && p["expectedTurnId"] == chat.turn && p["disableMcp"] == true && p["allowInProgressTurn"] == false && question.contains("Predict the next message") {
+                    return reply(rpc, json!({"sourceTurnId":chat.turn, "responseId":id(), "text":"Run the Codex tests"}));
+                }
                 if p["expectedTurnId"] != chat.turn || p["disableMcp"] != true || p["stream"] != true || chat.active != (p["allowInProgressTurn"] == true) || question.contains("parent-only-315") {
                     return error(rpc, "invalid sample");
                 }

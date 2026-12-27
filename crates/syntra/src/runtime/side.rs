@@ -7,6 +7,7 @@ use syntra_providers::codex::sample;
 const MAX_BYTES: usize = 65_536;
 const INIT: &str = "side-init";
 const SAMPLE_TIMEOUT: Duration = Duration::from_secs(35);
+const SUGGESTION_TIMEOUT: Duration = Duration::from_secs(18);
 
 enum Phase {
     Launch,
@@ -19,7 +20,7 @@ enum Phase {
 pub(super) struct Call {
     session: SessionId,
     parent: ConnectionId,
-    request: u64,
+    request: Option<u64>,
     profile: QuotaProfile,
     owner: u64,
     pub deadline: Instant,
@@ -66,6 +67,57 @@ fn unsafe_frame(frame: &Value) -> bool {
 }
 
 impl Engine {
+    fn prompt_ready(&self, id: SessionId, conn: ConnectionId, turn: &NativeId) -> bool {
+        let Some(s) = self.sessions.get(&id) else { return false };
+        let status = s.state.status();
+        self.settings.prompt_suggestions
+            && self.closing.is_none()
+            && self.settings.enabled(s.meta.provider)
+            && !s.meta.archived
+            && !s.failed
+            && !s.replacing
+            && !self.storage.deleting(id)
+            && !self.queues.contains_key(&id)
+            && s.pending.is_none()
+            && s.waiting.is_none()
+            && s.resuming.is_none()
+            && s.connection() == Some(conn)
+            && self.processes.get(&conn).is_some_and(|p| p.members.contains(&id) && !p.signed_out)
+            && status.link == Link::Ready
+            && status.turn.is_none()
+            && status.approvals.is_empty()
+            && status.last_finished_turn.as_ref() == Some(turn)
+            && status.last_outcome == Some(TurnOutcome::Completed)
+    }
+
+    pub(super) fn offer_prompt(&mut self, session: SessionId, connection: ConnectionId, turn: NativeId, text: String) {
+        if self.prompt_ready(session, connection, &turn) && syntra_providers::valid_prompt_suggestion(&text) {
+            self.publish_one(session);
+            self.emit(Update::PromptSuggestion { session, connection, turn, text: text.trim().into() });
+        }
+    }
+
+    pub(super) fn suggest_prompt(&mut self, session: SessionId, parent: ConnectionId, turn: NativeId) {
+        if !self.prompt_ready(session, parent, &turn) || self.sides.len() >= 8 || self.sides.values().any(|q| q.session == session) {
+            return;
+        }
+        let s = &self.sessions[&session];
+        let status = s.state.status();
+        let stamp = (parent, status.finished_turns);
+        if s.meta.provider != ProviderKind::Codex || s.suggested_turn == Some(stamp) {
+            return;
+        }
+        let profile = self.quota.profile(&s.scope());
+        let Some(owner) = self.side_owner(session, parent, profile) else { return };
+        let Some(thread) = status.ready.as_ref().map(|r| r.external_id.clone()).filter(|id| !id.as_str().trim().is_empty()) else { return };
+        let id = ConnectionId::fresh();
+        let bytes = sample::suggest(id, &thread, &turn);
+        let Some(s) = self.sessions.get_mut(&session) else { return };
+        s.suggested_turn = Some(stamp);
+        self.sides.insert(id, Call { session, parent, request: None, profile, owner, deadline: self.now + SUGGESTION_TIMEOUT, phase: Phase::Sample { thread, turn }, input: String::new(), reply: String::new(), last: self.now });
+        self.write_sample(id, parent, bytes);
+    }
+
     fn side_owner(&self, session: SessionId, parent: ConnectionId, profile: QuotaProfile) -> Option<u64> {
         let s = self.sessions.get(&session)?;
         let p = self.processes.get(&parent)?;
@@ -89,6 +141,9 @@ impl Engine {
     }
 
     pub(super) fn ask_side(&mut self, session: SessionId, parent: ConnectionId, request: u64, prompt: &str, profile: QuotaProfile, codex: Option<NativeId>) {
+        if let Some(id) = self.sides.iter().find_map(|(&k, q)| (q.session == session && q.parent == parent && q.request.is_none()).then_some(k)) {
+            self.abort_side(id);
+        }
         let ready = self.side_owner(session, parent, profile).zip(self.processes.get(&parent)).and_then(|(owner, p)| {
             let host = self.hosts.get(&p.scope.target).filter(|h| h.ready)?;
             Some((owner, p, host.generation))
@@ -98,7 +153,7 @@ impl Engine {
             return;
         };
         let connection = ConnectionId::fresh();
-        let mut call = Call { session, parent, request, profile, owner, deadline: self.now + Duration::from_secs(120), phase: Phase::Launch, input: String::new(), reply: String::new(), last: self.now };
+        let mut call = Call { session, parent, request: Some(request), profile, owner, deadline: self.now + Duration::from_secs(120), phase: Phase::Launch, input: String::new(), reply: String::new(), last: self.now };
         if process.scope.provider == ProviderKind::Codex {
             call.deadline = self.now + SAMPLE_TIMEOUT;
             let status = self.sessions[&session].state.status();
@@ -134,7 +189,7 @@ impl Engine {
     }
 
     pub(super) fn cancel_side(&mut self, id: SessionId, req: u64) {
-        if let Some(conn) = self.sides.iter().find_map(|(&k, v)| (v.session == id && v.request == req).then_some(k)) {
+        if let Some(conn) = self.sides.iter().find_map(|(&k, v)| (v.session == id && v.request == Some(req)).then_some(k)) {
             self.abort_side(conn);
         }
     }
@@ -145,6 +200,7 @@ impl Engine {
         }
         let status = self.sessions[&q.session].state.status();
         match &q.phase {
+            Phase::Sample { turn, .. } if q.request.is_none() && !self.prompt_ready(q.session, q.parent, turn) => false,
             Phase::Latest { finished, .. } if status.finished_turns != *finished || status.turn.is_some() => false,
             Phase::Latest { thread, .. } | Phase::Sample { thread, .. } => status.ready.as_ref().is_some_and(|r| &r.external_id == thread),
             _ => true,
@@ -160,7 +216,15 @@ impl Engine {
 
     fn abort_side(&mut self, id: ConnectionId) {
         if let Some(call) = self.sides.get(&id).filter(|q| matches!(q.phase, Phase::Sample { .. }) && self.processes.contains_key(&q.parent)) {
-            let _ = self.ports.host.send(HostCommand::Write { connection: call.parent, bytes: sample::cancel(id), urgent: false, tag: Some(NativeId::unique()) });
+            let parent = call.parent;
+            if let Some(p) = self.processes.get_mut(&parent) {
+                if let Some(index) = p.samples.iter().position(|(key, _)| *key == Some(id)) {
+                    p.samples.remove(index);
+                } else if p.samples.len() < 16 {
+                    p.samples.push_back((None, sample::cancel(id)));
+                    self.pump_samples(parent);
+                }
+            }
         }
         self.finish_side(id, true);
     }
@@ -170,7 +234,13 @@ impl Engine {
             if !matches!(q.phase, Phase::Latest { .. } | Phase::Sample { .. }) {
                 let _ = self.ports.host.send(HostCommand::Kill { connection, grace: Duration::from_millis(300) });
             }
-            self.emit(Update::SideReply { session: q.session, request: q.request, text: if failed { String::new() } else { q.reply }, done: true, failed });
+            if let Some(request) = q.request {
+                self.emit(Update::SideReply { session: q.session, request, text: if failed { String::new() } else { q.reply }, done: true, failed });
+            } else if let Phase::Sample { turn, .. } = q.phase {
+                if !failed {
+                    self.offer_prompt(q.session, q.parent, turn, q.reply);
+                }
+            }
         }
     }
 
@@ -181,13 +251,35 @@ impl Engine {
     }
 
     fn write_sample(&mut self, id: ConnectionId, parent: ConnectionId, bytes: Vec<u8>) {
-        if self.ports.host.send(HostCommand::Write { connection: parent, bytes, urgent: false, tag: Some(NativeId::unique()) }).is_err() {
+        if let Some(p) = self.processes.get_mut(&parent).filter(|p| p.samples.len() < 16) {
+            p.samples.push_back((Some(id), bytes));
+            self.pump_samples(parent);
+        } else {
             self.finish_side(id, true);
+        }
+    }
+
+    pub(super) fn pump_samples(&mut self, parent: ConnectionId) {
+        while let Some((id, bytes)) = self.processes.get_mut(&parent).filter(|p| p.writing.is_none()).and_then(|p| p.samples.pop_front()) {
+            if id.is_some_and(|id| !self.sides.get(&id).is_some_and(|q| self.side_active(q))) {
+                continue;
+            }
+            let tag = Some(NativeId::unique());
+            if self.ports.host.send(HostCommand::Write { connection: parent, bytes, urgent: false, tag: tag.clone() }).is_ok() {
+                if let Some(p) = self.processes.get_mut(&parent) {
+                    p.writing = Some((None, tag));
+                }
+                return;
+            }
+            if let Some(id) = id {
+                self.finish_side(id, true);
+            }
         }
     }
 
     fn side_delta(&mut self, id: ConnectionId, delta: &str) {
         let Some(q) = self.sides.get_mut(&id) else { return };
+        let Some(request) = q.request else { return };
         if q.reply.len() + delta.len() > MAX_BYTES {
             self.abort_side(id);
             return;
@@ -195,7 +287,7 @@ impl Engine {
         q.reply.push_str(delta);
         if self.now.duration_since(q.last) >= Duration::from_millis(80) {
             q.last = self.now;
-            let update = Update::SideReply { session: q.session, request: q.request, text: q.reply.clone(), done: false, failed: false };
+            let update = Update::SideReply { session: q.session, request, text: q.reply.clone(), done: false, failed: false };
             self.emit(update);
         }
     }

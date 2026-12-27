@@ -24,6 +24,7 @@ pub struct Claude {
     isolated: bool,
     allow_full: bool,
     replay: bool,
+    prompt_suggestions: bool,
     index: usize,
     messages: Vec<String>,
     block: usize,
@@ -74,6 +75,7 @@ impl Claude {
             isolated: option("--tools").as_deref() == Some("") && args.contains(&"--strict-mcp-config") && args.contains(&"--disable-slash-commands") && args.contains(&"--no-session-persistence"),
             allow_full: args.contains(&"--allow-dangerously-skip-permissions") || option("--permission-mode").as_deref() == Some("bypassPermissions"),
             replay: args.contains(&"--replay-user-messages"),
+            prompt_suggestions: false,
             index: 0,
             messages: vec![],
             block: 0,
@@ -219,7 +221,11 @@ impl Claude {
         self.index += 1;
         stats["outputTokens"] = json!(self.index);
         result["modelUsage"] = json!({(&self.model):stats});
-        send(result)
+        send(result)?;
+        if self.prompt_suggestions && error.is_none() {
+            send(json!({"type":"prompt_suggestion","uuid":id(),"session_id":self.session,"suggestion":"Run the Claude tests"}))?;
+        }
+        Ok(())
     }
     fn answer(&mut self, text: &str) -> io::Result<()> {
         self.text(text)?;
@@ -477,7 +483,10 @@ impl Claude {
     }
     fn control(&mut self, request: &Value, p: &Value) -> io::Result<()> {
         let response = match p["subtype"].as_str().unwrap_or_default() {
-            "initialize" => return self.initialize(request),
+            "initialize" => {
+                self.prompt_suggestions = p["promptSuggestions"] == true;
+                return self.initialize(request);
+            }
             "get_usage" => self.usage(),
             "remote_control" if p["enabled"].is_boolean() => json!({}),
             "set_model" => {

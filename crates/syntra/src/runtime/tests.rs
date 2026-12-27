@@ -5,6 +5,7 @@ mod claude_slash;
 mod login;
 mod usage;
 mod side;
+mod dot;
 mod providers;
 mod fork;
 mod history;
@@ -114,15 +115,22 @@ struct Fake {
     log: Arc<Log>,
     id: ConnectionId,
     provider: ProviderKind,
+    prompt_suggestions: bool,
 }
 
 impl AdapterFactory for Arc<Log> {
     fn create(&self, id: ConnectionId, scope: &QuotaScope, _: Option<(SessionId, SessionSpec)>) -> Result<Box<dyn Adapter>> {
-        Ok(Box::new(Fake { log: self.clone(), id, provider: scope.provider }))
+        Ok(Box::new(Fake { log: self.clone(), id, provider: scope.provider, prompt_suggestions: false }))
     }
 }
 
 impl Adapter for Fake {
+    fn set_prompt_suggestions(&mut self, enabled: bool) {
+        self.prompt_suggestions = enabled;
+    }
+    fn prompt_suggestions_enabled(&self) -> bool {
+        self.prompt_suggestions
+    }
     fn history() -> syntra_providers::history::Capability {
         syntra_providers::history::Capability::Unsupported { reason: "In-memory test adapter" }
     }

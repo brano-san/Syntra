@@ -79,6 +79,12 @@ impl App {
             }
             Page::Chat => vec![
                 menu(t(L::Enter), if v.enter_sends { say("Shift + Enter inserts a line break", "Shift + Enter переносит строку") } else { say("Enter inserts a line break", "Enter переносит строку") }, Select::Send),
+                switch(
+                    say("Prompt suggestions", "Подсказки следующего сообщения"),
+                    say("Background requests to Claude or Codex may count toward your usage limits. Tab inserts a suggestion, Esc dismisses it.", "Фоновые запросы к Claude или Codex могут расходовать лимит. Tab вставляет подсказку, Esc скрывает её."),
+                    v.prompt_suggestions,
+                    Setting::PromptSuggestions,
+                ),
                 menu(say("Reading font", "Шрифт сообщений"), say("Text in the conversation", "Основной текст переписки"), Select::Font),
                 menu(say("Line height", "Высота строки"), say("At 100% text size", "При размере текста 100%"), Select::Line),
             ],

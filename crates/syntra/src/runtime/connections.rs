@@ -24,6 +24,7 @@ pub(super) struct Process {
     pub bytes: usize,
     pub writing: Option<(Option<SessionId>, Option<NativeId>)>,
     pub deferred: VecDeque<SessionId>,
+    pub samples: VecDeque<(Option<ConnectionId>, Vec<u8>)>,
     idle_since: Option<Instant>,
     pub probe_until: Option<Instant>,
     pub initialized: bool,
@@ -218,6 +219,7 @@ impl Engine {
                     bytes: 0,
                     writing: None,
                     deferred: VecDeque::new(),
+                    samples: VecDeque::new(),
                     idle_since: None,
                     probe_until: session.is_none().then_some(self.now + PROBE),
                     initialized: false,
@@ -284,6 +286,9 @@ impl Engine {
         }
         let Some(p) = self.processes.get_mut(&conn) else { return };
         p.launched = true;
+        if p.scope.provider == ProviderKind::Claude && p.probe_until.is_none() {
+            p.adapter.set_prompt_suggestions(self.settings.prompt_suggestions);
+        }
         let mut launch = p.adapter.launch();
         if p.scope.provider == ProviderKind::Claude && p.probe_until.is_none() && p.members.iter().any(|id| self.sessions.get(id).is_some_and(|s| s.enforce_sandbox)) {
             launch.args.extend(["--settings".into(), r#"{"sandbox":{"enabled":true,"autoAllowBashIfSandboxed":false,"allowUnsandboxedCommands":false,"failIfUnavailable":true}}"#.into()]);
@@ -383,6 +388,7 @@ impl Engine {
     pub(super) fn lost(&mut self, generation: ConnectionId, reason: DisconnectReason, detail: String) {
         let Some(target) = self.hosts.iter().find(|(_, h)| h.generation == generation).map(|(t, _)| t.clone()) else { return };
         self.hosts.remove(&target);
+        self.dot_lost(&target);
         self.resume_work(&target, false);
         self.git_connection(&target, false);
         let ids: Vec<_> = self.processes.iter().filter(|(_, p)| p.scope.target == target).map(|(id, _)| *id).collect();
@@ -427,6 +433,7 @@ impl Engine {
         self.emit(Update::Host { target: target.clone(), status: HostStatus::Ready(facts) });
         self.resume_work(&target, true);
         self.git_connection(&target, true);
+        self.launch_dot(&target);
         let ids: Vec<_> = self.processes.iter().filter(|(_, p)| p.scope.target == target).map(|(id, _)| *id).collect();
         for id in ids {
             self.launch(id);
@@ -461,6 +468,9 @@ impl Engine {
     }
 
     pub(super) fn host_event(&mut self, event: HostEvent) {
+        if self.dot.is_some() && self.dot_event(&event) {
+            return;
+        }
         if !self.sides.is_empty() && self.side_event(&event) {
             return;
         }
@@ -579,7 +589,11 @@ impl Engine {
                 });
             if !quiet {
                 p.idle_since = None;
-            } else if *p.idle_since.get_or_insert(self.now) + IDLE <= self.now {
+            } else if *p.idle_since.get_or_insert(self.now) + IDLE <= self.now
+                || p.initialized
+                    && p.adapter.prompt_suggestions_enabled() != self.settings.prompt_suggestions
+                    && p.members.iter().all(|id| !self.queues.contains_key(id) && self.sessions.get(id).is_some_and(|s| s.bound && s.resuming.is_none() && s.binding.is_none() && !s.replacing && s.state.status().finished_turns > 0))
+            {
                 stop.push(*conn);
             }
         }

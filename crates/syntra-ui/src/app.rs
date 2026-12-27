@@ -58,6 +58,7 @@ pub(crate) use motion::Tween;
 mod rows;
 mod resources;
 mod gallery;
+mod dot_panel;
 #[cfg(test)]
 mod tests;
 
@@ -201,6 +202,10 @@ enum Action {
     Connect(Target),
     Check(Target),
     RunCodex(SessionId, u64),
+    OpenDot(SessionId, TargetPath),
+    ConnectDot,
+    InsertDot(ConnectionId, &'static str),
+    CloseDot(ConnectionId),
     CodexExtra(SessionId, &'static str, String),
     CopyCommand(String),
     Refresh(ProviderKind, Target),
@@ -394,6 +399,8 @@ struct Chat {
     commands: Option<(ConnectionId, Vec<String>)>,
     workers: Workers,
     editor: Editor,
+    prompt_suggestion: Option<composer::PromptSuggestion>,
+    held_prompt: Option<(u64, ConnectionId, NativeId, String)>,
     scope: Scope,
     streams: HashMap<Scope, Stream>,
     saved: ViewState,
@@ -476,6 +483,7 @@ pub struct App {
     refresh_docs: bool,
     doc_nodes: HashMap<u64, SessionId>,
     gallery: gallery::Gallery,
+    dot: Option<dot_panel::Panel>,
     image_info: Vec<doc::ImageInfo>,
     images: Vec<(u64, DecodedImage)>,
     links: HashMap<u64, (Target, Rect)>,
@@ -569,6 +577,7 @@ impl App {
             refresh_docs: true,
             doc_nodes: HashMap::new(),
             gallery: gallery::Gallery::default(),
+            dot: None,
             image_info: vec![],
             images: vec![],
             links: HashMap::new(),
@@ -645,6 +654,9 @@ impl App {
         self.toast = Some((message.into(), Instant::now() + Duration::from_secs(6)))
     }
     pub fn hold(&mut self, message: Option<String>) {
+        if message.is_some() {
+            self.close_dot();
+        }
         self.held = message
     }
     pub fn take_effects(&mut self) -> Vec<Effect> {

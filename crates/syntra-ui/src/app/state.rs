@@ -22,6 +22,8 @@ impl Chat {
             commands: None,
             workers: s.workers,
             editor: Editor::from_draft(s.draft),
+            prompt_suggestion: None,
+            held_prompt: None,
             scope,
             streams: HashMap::new(),
             parent_view: s.view.parent.take().map(|view| *view).filter(|view| view.stream.is_none() && view.parent.is_none()),
@@ -70,6 +72,7 @@ impl Chat {
         self.flush_held();
     }
     pub(super) fn flush_held(&mut self) {
+        self.held_prompt = None;
         while let Some(b) = self.waiting.pop_front() {
             self.publish(b, Notifications::default());
         }
@@ -148,6 +151,9 @@ impl Chat {
                 }
                 Change::Status(st) => {
                     notify |= self.notice.status(&self.status, st, prefs);
+                    if self.status.connection != st.connection || self.status.last_finished_turn != st.last_finished_turn || st.activity() != Activity::Quiet || st.link != Link::Ready {
+                        self.prompt_suggestion = None;
+                    }
                     self.status.clone_from(st);
                     self.opened |= self.status.connection.is_some();
                     self.answered.clear();
@@ -211,15 +217,30 @@ impl App {
         }
     }
     fn apply(&mut self, u: Update) {
-        self.refresh_docs |=
-            !matches!(&u, Update::Git { .. } | Update::Quota(_) | Update::QuotaPolling { .. } | Update::QuotaCooldown { .. } | Update::QuotaChecked { .. } | Update::Setup { .. } | Update::Host { .. } | Update::SessionHits { .. } | Update::HistoryHits { .. });
+        self.refresh_docs |= !matches!(
+            &u,
+            Update::Git { .. }
+                | Update::Quota(_)
+                | Update::QuotaPolling { .. }
+                | Update::QuotaCooldown { .. }
+                | Update::QuotaChecked { .. }
+                | Update::Setup { .. }
+                | Update::Host { .. }
+                | Update::SessionHits { .. }
+                | Update::HistoryHits { .. }
+                | Update::PromptSuggestion { .. }
+                | Update::Dot { .. }
+        );
         match u {
             Update::Git { root, stats } => self.navigation.update(root, stats),
+            Update::Dot { connection, state } => self.dot_update(connection, state),
             Update::Utility { request, result, .. } => self.utility_result(request, result),
             Update::FileSuggestions { request, paths, truncated } => self.file_results(request, paths, truncated),
+            Update::PromptSuggestion { session, connection, turn, text } => self.receive_prompt_suggestion(session, connection, turn, text),
             Update::SideReply { session, request, text, done, failed } => self.side_reply(session, request, text, done, failed),
             Update::RestartChecked(_) => {}
             Update::Loaded(s) => {
+                self.close_dot();
                 self.settings = s.settings;
                 self.settings.sidebar_width = if self.settings.sidebar_width.is_finite() { self.settings.sidebar_width.clamp(220., 420.) } else { Settings::default().sidebar_width };
                 self.settings.text_scale = if self.settings.text_scale.is_finite() { self.settings.text_scale.clamp(0.8, 1.5) } else { 1. };
@@ -239,6 +260,9 @@ impl App {
             Update::Queue { session, state } => {
                 if let Some(c) = self.chat_for_update(session) {
                     c.started |= !state.items.is_empty();
+                    if !state.items.is_empty() || state.busy {
+                        c.prompt_suggestion = None;
+                    }
                     c.outbox.state = state;
                 }
             }
@@ -281,6 +305,7 @@ impl App {
                 }
                 if let Some(c) = self.chats.get_mut(&id) {
                     let before = c.notice;
+                    let finished = c.status.finished_turns;
                     let activity = c.work_activity();
                     let notify = if c.streams.values().any(|s| s.loading) {
                         c.weight += b.weight();
@@ -300,6 +325,9 @@ impl App {
                         c.publish(b, self.settings.notifications)
                     };
                     self.sidebar_dirty |= before.mark() != c.notice.mark() || activity != c.work_activity();
+                    if c.status.finished_turns > finished {
+                        self.prepare_prompt_suggestion(id);
+                    }
                     if notify {
                         self.attention.notify();
                     }
@@ -372,6 +400,11 @@ impl App {
                             c.started |= c.blocks != 0;
                         }
                         s.document = Document::new(metas);
+                        if let Some((_, connection, turn, text)) = c.held_prompt.take().filter(|(rev, ..)| c.editor.draft.revision == *rev) {
+                            let update = Update::PromptSuggestion { session, connection, turn, text };
+                            self.queued_bytes += weight(&update);
+                            self.queue.push_front(update);
+                        }
                         let held = std::mem::take(&mut c.waiting);
                         c.weight = 0;
                         for b in held.into_iter().rev() {
@@ -705,7 +738,8 @@ impl App {
 fn weight(u: &Update) -> usize {
     match u {
         Update::Forked { created, prompt, .. } => created.as_ref().map_or(0, |s| s.draft.text.capacity()) + prompt.as_ref().map_or(0, |s| s.text.len()),
-        Update::SideReply { text, .. } => text.capacity(),
+        Update::SideReply { text, .. } | Update::PromptSuggestion { text, .. } => text.capacity(),
+        Update::Dot { state: crate::dot::State::Frame(frame), .. } => frame.bytes(),
         Update::Git { stats: Some(stats), .. } => stats.files.iter().map(|file| file.path.capacity() + 96).sum::<usize>() + stats.worktree.capacity() + stats.branch.capacity() + 128,
         Update::FileSuggestions { paths: Some(paths), .. } => paths.iter().map(|p| p.capacity() + 24).sum(),
         Update::Queue { state, .. } => state.items.iter().map(|i| i.draft.text.len()).sum(),

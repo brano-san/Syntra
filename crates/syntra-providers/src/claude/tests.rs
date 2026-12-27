@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use super::*;
 mod slash;
+mod suggestions;
 use syntra_core::session::SessionState;
 use syntra_core::target::{Target, TargetPath};
 use syntra_core::transcript::{Body, Delivery, Transcript};

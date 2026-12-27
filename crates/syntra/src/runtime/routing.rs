@@ -320,6 +320,11 @@ impl Engine {
             }
             self.apply(id, routed.scope, routed.event);
         }
+        if let Some((id, turn, text)) = out.prompt_suggestion {
+            if self.sessions.get(&id).is_some_and(|s| s.meta.provider == ProviderKind::Claude) {
+                self.offer_prompt(id, conn, turn, text);
+            }
+        }
         let Some(p) = self.processes.get_mut(&conn) else { return };
         for mut line in out.lines {
             if let Some(key) = &line.message {
@@ -480,6 +485,7 @@ impl Engine {
         while let Some(id) = self.processes.get_mut(&conn).filter(|p| p.writing.is_none()).and_then(|p| p.deferred.pop_front()) {
             self.dispatch(id);
         }
+        self.pump_samples(conn);
     }
 
     pub(super) fn sign_out(&mut self, conn: ConnectionId) {

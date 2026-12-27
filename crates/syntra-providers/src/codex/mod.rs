@@ -1,6 +1,7 @@
 mod account;
 mod child;
 mod approvals;
+pub mod dot;
 mod items;
 mod rpc;
 pub mod sample;

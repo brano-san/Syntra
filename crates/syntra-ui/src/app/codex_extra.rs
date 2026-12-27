@@ -289,46 +289,6 @@ impl App {
         self.extra_draft(id, "");
     }
 
-    fn open_dot(&mut self, id: SessionId, cx: &mut dyn WindowCx) {
-        let Some(c) = self.chats.get(&id) else { return };
-        let (project, workspace) = (c.meta.project, c.meta.workspace);
-        let permissions = match c.meta.settings.permissions {
-            PermissionMode::ReadOnly | PermissionMode::Plan => c.meta.settings.permissions,
-            _ => PermissionMode::Ask,
-        };
-        let previous = self
-            .chats
-            .values()
-            .filter(|chat| chat.persisted && !chat.meta.archived && chat.meta.project == project && chat.meta.workspace == workspace && chat.meta.root == c.meta.root && chat.meta.provider == ProviderKind::Codex && chat.meta.title == "Dot")
-            .max_by_key(|chat| chat.meta.active_ms)
-            .map(|chat| chat.meta.id);
-        if let Some(dot) = previous {
-            self.extra_draft(id, "");
-            self.run(Action::Reveal(dot, None), Rect::default(), cx);
-            return;
-        }
-        let root = c.meta.root.clone();
-        if root.path.is_empty() || !self.projects.iter().any(|p| p.id == project && !p.archived && p.workspaces.iter().any(|w| w.id == workspace && w.root == root)) {
-            self.error(self.lang().t(L::Choose));
-            return;
-        }
-        self.new_in(project, workspace);
-        let Some(dot) = self.current().filter(|s| *s != id) else { return };
-        self.choose(dot, Choice::Model(ProviderKind::Codex, None));
-        let Some(new) = self.chats.get_mut(&dot).filter(|c| !c.persisted && c.meta.root == root && c.meta.provider == ProviderKind::Codex) else { return };
-        new.meta.settings.permissions = permissions;
-        new.inherited_access = false;
-        new.meta.title = "Dot".into();
-        new.meta.titled_by_user = true;
-        if self.persist(dot) {
-            if let Some(parent) = self.chats.get_mut(&id) {
-                parent.editor.select_all();
-                parent.editor.insert("", false);
-            }
-            self.focus_field(Field::Composer(dot));
-        }
-    }
-
     pub(in crate::app) fn run_codex_extra(&mut self, id: SessionId, name: &str, args: &str, cx: &mut dyn WindowCx) {
         let l = self.lang();
         let args = args.trim();
@@ -367,7 +327,11 @@ impl App {
                 self.suggest(id, text.len());
             }
             L::CodexPersistent if args.is_empty() => self.toggle_persistent(id),
-            L::CodexDot if args.is_empty() && chat.editor.draft.attachments.is_empty() => self.open_dot(id, cx),
+            L::CodexDot if args.is_empty() && chat.editor.draft.attachments.is_empty() && chat.attaching == 0 => {
+                if self.open_dot(id, cx) {
+                    self.extra_draft(id, "");
+                }
+            }
             L::CodexApprove if args.is_empty() => {
                 let Some(request) = chat.status.approvals.iter().find(|q| !q.answered && !chat.answered.contains(&q.request.id) && chat.status.connection == Some(q.request.id.connection)) else {
                     self.error(if l.0 { "Нет ожидающих запросов в этом чате." } else { "No pending requests in this chat." });

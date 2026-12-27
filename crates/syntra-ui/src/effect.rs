@@ -16,6 +16,11 @@ use crate::model::{Draft, HostStatus, Leaf, Project, ProviderSetup, SessionEdit,
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
+    OpenDot { connection: ConnectionId, root: TargetPath, rows: u16, cols: u16 },
+    DotInput { connection: ConnectionId, input: crate::dot::Input },
+    ResizeDot { connection: ConnectionId, rows: u16, cols: u16 },
+    CloseDot { connection: ConnectionId },
+    SuggestPrompt { session: SessionId, connection: ConnectionId, turn: NativeId },
     Update(syntra_core::update::Request),
     Utility { request: u64, root: TargetPath, provider: ProviderKind, profile: syntra_core::quota::QuotaProfile, operation: syntra_core::command::Utility },
     ForkSession(Box<ForkRequest>),
@@ -105,6 +110,8 @@ pub enum OpenAction {
 
 #[derive(Clone, Debug)]
 pub enum Update {
+    Dot { connection: ConnectionId, state: crate::dot::State },
+    PromptSuggestion { session: SessionId, connection: ConnectionId, turn: NativeId, text: String },
     RestartChecked(Result<(), syntra_core::update::Failure>),
     Utility { request: u64, result: Option<Arc<str>>, logout: Option<syntra_core::quota::QuotaScope> },
     Forked { parent: SessionId, revision: u64, created: Option<Box<StoredSession>>, background: bool, prompt: Option<Box<Submission>> },

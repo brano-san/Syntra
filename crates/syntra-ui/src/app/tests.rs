@@ -2,6 +2,7 @@
 use super::*;
 mod queue;
 mod prompt_navigation;
+mod prompt_suggestions;
 mod login;
 mod redesign;
 mod motion;

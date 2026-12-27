@@ -1,7 +1,9 @@
 use super::*;
 use super::paint::{center, wrap_line};
 mod footer;
+mod prompt;
 pub(super) use footer::provider;
+pub(super) use prompt::PromptSuggestion;
 impl App {
     pub(super) fn body<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, id: SessionId, r: Rect, focused: bool, ime: &mut Option<Rect>) {
         let folder = self.folder_status(id);
@@ -20,6 +22,7 @@ impl App {
         let status = self.codex_status(c, l);
         let pet = c.meta.provider == ProviderKind::Codex && c.scope == Scope::Foreground && matches!(self.settings.codex_ui.pet.as_str(), "cat" | "dog" | "owl");
         let status_height = if status.is_empty() && !pet { 0. } else { ui.line_height(Style::Caption).max(24. * k) };
+        let show_prompt = focused && self.prompt_suggestion_visible(id);
         let Some(c) = self.chats.get_mut(&id) else { return };
         let footer = toolbar.height(k) + status_height;
         if c.scope != Scope::Foreground {
@@ -81,8 +84,12 @@ impl App {
             14. * k,
             k,
         );
+        let suggestion = c.prompt_suggestion.as_ref().filter(|_| show_prompt).and_then(|s| s.text.as_deref());
         if let Some(node) = self.surface.put(input, Action::Field(Field::Composer(id)), Role::Edit, l.t(L::Prompt)) {
-            node.value = Some(c.editor.draft.text[..c.editor.draft.text.floor_char_boundary(c.editor.draft.text.len().min(4096))].into())
+            node.value = Some(c.editor.draft.text[..c.editor.draft.text.floor_char_boundary(c.editor.draft.text.len().min(4096))].into());
+            if let Some(text) = suggestion {
+                node.help = Some(format!("{text} · {}", ui.say("Tab to insert · Esc to dismiss", "Tab — вставить · Esc — скрыть")));
+            }
         }
         let n = c.editor.draft.attachments.len();
         if n > 0 {
@@ -142,7 +149,10 @@ impl App {
         }
         self.surface.put(attach, if folder.is_some() { Action::Disabled } else { Action::Attach(id) }, Role::Button, l.t(L::Attach));
         let edit = Rect::new(x + if spacious { 14. } else { 42. } * k, top + if spacious { 12. * k } else { (height - chip - content) * 0.5 } + chip, edit_width, height - padding - chip);
-        let hint = if let Some(status) = folder {
+        let hint = if let Some(text) = suggestion {
+            prompt::draw(ui, edit, text);
+            ""
+        } else if let Some(status) = folder {
             l.t(status)
         } else if c.attaching > 0 {
             l.t(L::Attaching)

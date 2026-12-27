@@ -220,6 +220,9 @@ impl App {
                     .filter(|v| !matches!(v.action, A::Split(_)) || self.settings.preferred_provider().is_some())
                     .filter(|v| (v.action != A::Reopen || !self.layout.closed().is_empty()) && v.name.to_lowercase().contains(&query)),
                 );
+                if let Some(item) = self.current().and_then(|id| self.dot_item(id)).filter(|item| item.name.to_lowercase().contains(&query)) {
+                    rows.insert(rows.len().min(1), item);
+                }
                 for project in self.projects.iter().filter(|p| !p.archived && self.settings.preferred_provider().is_some() && !query.is_empty() && p.name.to_lowercase().contains(&query)).take(40) {
                     for w in project.workspaces.iter().take(8) {
                         rows.push(Item::new(format!("{} · {}", t(L::New), project.name), A::NewIn(project.id, w.id)).value(&l.target(&w.root.target)).help(w.root.path.as_ref()))
@@ -303,6 +306,7 @@ impl App {
                         rows.extend([Item::new(if l.0 { "Открыть справа" } else { "Open to the right" }, A::OpenBeside(id, Side::Right)), Item::new(if l.0 { "Открыть снизу" } else { "Open below" }, A::OpenBeside(id, Side::Bottom))]);
                     }
                     rows.push(Item::new(if l.0 { "Открыть папку проекта" } else { "Open project folder" }, A::ProjectFolder(c.meta.root.clone())).help(c.meta.root.path.as_ref()));
+                    rows.extend(self.dot_item(id));
                     rows.extend([
                         row(L::Rename, A::Open(Panel::Rename(id))),
                         row(if c.meta.pinned { L::Unpin } else { L::Pin }, A::Pin(id, !c.meta.pinned)),

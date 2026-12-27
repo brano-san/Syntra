@@ -17,6 +17,7 @@ pub struct SessionStatus {
     pub effective_model: Option<String>,
     pub turn: Option<Turn>,
     pub last_outcome: Option<TurnOutcome>,
+    pub last_finished_turn: Option<NativeId>,
     pub approvals: Vec<PendingApproval>,
     pub context: Option<ContextUsage>,
     pub finished_turns: u32,
@@ -201,6 +202,7 @@ impl SessionState {
         self.status.link = Link::Connecting;
         self.status.worker_history.clear();
         self.status.connection = Some(connection);
+        self.status.last_finished_turn = None;
         self.status.applied = None;
         self.status.effective_model = None;
         self.closed_approvals.clear();
@@ -356,6 +358,7 @@ impl SessionState {
                 self.main.transcript.delivered(message, Delivery::Accepted);
             }
             self.status.turn = Some(Turn { id, origin, started_ms: at_ms, interrupting: false });
+            self.status.last_finished_turn = None;
             self.status_dirty = true;
         }
     }
@@ -387,6 +390,7 @@ impl SessionState {
         }
         if owner.is_none() {
             self.status.turn = None;
+            self.status.last_finished_turn = Some(turn.clone());
             self.status.last_outcome = Some(outcome);
             self.status.finished_turns += 1;
             self.status_dirty = true;
@@ -450,6 +454,7 @@ impl SessionState {
         let quiet = reason == DisconnectReason::Requested;
         self.status.link = if quiet { Link::Idle } else { Link::Lost { reason, detail, resumable } };
         self.status.connection = None;
+        self.status.last_finished_turn = None;
         if self.status.turn.take().is_some() {
             self.status.last_outcome = Some(TurnOutcome::Unknown);
         }

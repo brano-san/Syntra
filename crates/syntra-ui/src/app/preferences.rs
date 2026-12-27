@@ -159,6 +159,7 @@ pub(super) enum Setting {
     NotifyErrors,
     NotifyApprovals,
     NotifyWorker(WorkerKind),
+    PromptSuggestions,
     Restore,
     Motion,
     WindowAttention,
@@ -271,6 +272,16 @@ impl App {
             Slider(k) => return self.setting(Step(k, 1)),
             Step(k, d) => k.change(v, k.read(v) as f32 + d as f32 * k.limits().2 as f32),
             Pick(Select::Send, i) => v.enter_sends = i == 0,
+            PromptSuggestions => {
+                v.prompt_suggestions = !v.prompt_suggestions;
+                if !v.prompt_suggestions {
+                    for chat in self.chats.values_mut() {
+                        chat.prompt_suggestion = None;
+                        chat.held_prompt = None;
+                    }
+                    self.effects.retain(|e| !matches!(e, Effect::SuggestPrompt { .. }));
+                }
+            }
             NotifyReplies => v.notifications.replies = !v.notifications.replies,
             NotifyErrors => v.notifications.errors = !v.notifications.errors,
             NotifyApprovals => v.notifications.approvals = !v.notifications.approvals,

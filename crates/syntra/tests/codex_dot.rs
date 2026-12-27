@@ -1,0 +1,62 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod stage;
+use stage::*;
+use syntra_gfx::a11y::Role;
+use syntra_gfx::input::{Event, Key, Mods};
+
+#[test]
+fn dot_opens_the_agent_directory_and_keeps_input_separate_from_project_chat() {
+    let shop = Workshop::new();
+    let mut s = shop.start(false, 1280, 800, 1.);
+    s.event(Event::ReducedMotion(true));
+    s.select(0, "Claude");
+    s.say(0, "text Parent conversation");
+    s.answer("Parent conversation");
+    let tabs = nodes(&s.tree(), Role::Tab).len();
+    s.text("Keep this draft");
+    s.shot("dot-launcher");
+    s.click(Role::Button, "Codex Dot");
+    s.wait_text("Existing Dot history");
+    s.node(Role::Dialog, "Codex Dot");
+    s.resize(900, 600, 1.25);
+    s.text("Проверь сборку");
+    s.wait_text("Проверь сборку");
+    s.key(Key::Enter, Mods::NONE);
+    s.wait_text("Dot response");
+    s.shot("dot-chat");
+    s.click(Role::Button, "Close Dot");
+    s.wait("return to parent", |t| has(t, Role::Text, "Parent conversation") && !has(t, Role::Dialog, "Codex Dot"));
+    assert_eq!(nodes(&s.tree(), Role::Tab).len(), tabs);
+    assert!(!has(&s.tree(), Role::Text, "Dot response"));
+    assert_eq!(s.node(Role::Edit, "Write").value.as_deref(), Some("Keep this draft"));
+    s.resize(1280, 800, 1.);
+    s.ctrl('t');
+    s.select(0, "Codex");
+    s.say(0, "/dot");
+    s.wait_text("Existing Dot history");
+    s.click(Role::Button, "Insert /agents");
+    s.wait("insert /agents", |t| nodes(t, Role::Text).iter().any(|e| e.value.as_ref().is_some_and(|v| v.contains("/agents"))));
+    s.key(Key::Enter, Mods::NONE);
+    s.wait_text("Personal Dot");
+    s.shot("dot-list");
+    s.key(Key::Enter, Mods::NONE);
+    s.wait_text("Dot conversation");
+    s.key(Key::Char('w'), Mods::CTRL_SHIFT);
+    s.wait("close by keyboard", |t| has(t, Role::Edit, "Write") && !has(t, Role::Dialog, "Codex Dot"));
+    s.ctrl('b');
+    s.wait("Dot moves to tab strip", |t| !has(t, Role::Tree, "") && has(t, Role::Button, "Codex Dot"));
+    s.resize(640, 520, 1.25);
+    s.shot("dot-compact");
+    s.click(Role::Button, "Codex Dot");
+    s.wait_text("Existing Dot history");
+    s.click(Role::Button, "Close Dot");
+    s.resize(1280, 800, 1.);
+    s.ctrl('b');
+    s.click(Role::Button, "Settings");
+    s.click(Role::Tab, "Providers");
+    s.click(Role::MenuItem, "Codex");
+    s.key(Key::Escape, Mods::NONE);
+    s.wait("Dot hidden", |t| has(t, Role::Button, "Add project") && !has(t, Role::Button, "Codex Dot"));
+    s.shot("dot-disabled");
+    s.close();
+}

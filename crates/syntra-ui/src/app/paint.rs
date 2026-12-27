@@ -190,12 +190,14 @@ impl App {
         surface.parent = 1;
         surface.region = Some(Region::Title);
         ui.gfx.dl.rect(Rect::new(0., 0., w, bar), window);
-        for (i, (hint, label, a)) in [(L::Sidebar, "◫", Action::Sidebar), (L::Back, "←", Action::Back(true)), (L::Forward, "→", Action::Back(false))].into_iter().enumerate() {
-            let r = Rect::new((6. + i as f32 * 32.) * k, 2. * k, 32. * k, 32. * k);
-            let unavailable = matches!(a,Action::Back(true) if self.past.is_empty() && !navigation.0) || matches!(a,Action::Back(false) if self.future.is_empty() && !navigation.1);
-            surface.button(&mut ui, r, if unavailable { Action::Disabled } else { a }, l.t(hint), label)
+        if self.dot.is_none() {
+            for (i, (hint, label, a)) in [(L::Sidebar, "◫", Action::Sidebar), (L::Back, "←", Action::Back(true)), (L::Forward, "→", Action::Back(false))].into_iter().enumerate() {
+                let r = Rect::new((6. + i as f32 * 32.) * k, 2. * k, 32. * k, 32. * k);
+                let unavailable = matches!(a,Action::Back(true) if self.past.is_empty() && !navigation.0) || matches!(a,Action::Back(false) if self.future.is_empty() && !navigation.1);
+                surface.button(&mut ui, r, if unavailable { Action::Disabled } else { a }, l.t(hint), label)
+            }
+            self.quota_toolbar(&mut ui, Rect::new(106. * k, 0., (w - 248. * k).max(0.), bar));
         }
-        self.quota_toolbar(&mut ui, Rect::new(106. * k, 0., (w - 248. * k).max(0.), bar));
         let surface = &mut self.surface;
         surface.hits.set_layer(5);
         for (i, (hit, hint, label)) in [(HitArea::Close, L::Close, "×"), (HitArea::Maximize, if info.maximized { L::Restore } else { L::Maximize }, if info.maximized { "❐" } else { "□" }), (HitArea::Minimize, L::Minimize, "−")].into_iter().enumerate() {
@@ -212,6 +214,10 @@ impl App {
                 self.surface.tree.nodes.push(Node::new(3, Some(1), Role::Alert, message.as_ref(), area));
             }
             return FrameOutcome { next: ui.next_frame, ime: None };
+        }
+        if self.dot.is_some() {
+            let ime = self.draw_dot(&mut ui);
+            return self.finish_frame(ui, ime);
         }
         let pointer = ui.pointer;
         ui.pointer = pointer.filter(|&(x, y)| x >= side || y < bar);
@@ -291,8 +297,13 @@ impl App {
             self.focus_and_tip(&mut ui);
             self.copy_notice(&mut ui);
         }
+        self.finish_frame(ui, ime)
+    }
+
+    fn finish_frame<B: TextBackend>(&mut self, mut ui: Ui<'_, B>, ime: Option<Rect>) -> FrameOutcome {
+        let (p, k, l, w, h, now) = (ui.palette, ui.scale, self.lang(), self.size.w, self.size.h, ui.now);
         if let Some((msg, until)) = &self.toast {
-            if *until > info.now {
+            if *until > now {
                 let msg = &l.pick(msg);
                 let rw = (ui.measure(msg, Style::Control) + 32. * k).min(w - 16. * k);
                 let first = ui.gfx.dl.instances.len();
@@ -304,28 +315,28 @@ impl App {
                 center(&mut ui, r.inset(8. * k, 0.), msg, Style::Control, p.text);
                 ui.gfx.dl.fade(first, opacity);
                 self.surface.tree.nodes.push(Node::new(3, Some(1), Role::Alert, msg.as_ref(), r));
-                ui.wake_in(*until - info.now)
+                ui.wake_in(*until - now)
             } else {
                 self.toast = None
             }
         }
         if let Some(deadline) = self.discovery.filter(|_| !self.waiting_folders.is_empty()) {
-            if info.now >= deadline {
+            if now >= deadline {
                 self.finish_discovery();
                 ui.wake_in(Duration::ZERO)
             } else {
-                ui.wake_in(deadline - info.now)
+                ui.wake_in(deadline - now)
             }
         }
-        if self.folders.front().is_some_and(|f| f.deadline <= info.now) {
-            self.folders.retain(|f| f.deadline > info.now);
+        if self.folders.front().is_some_and(|f| f.deadline <= now) {
+            self.folders.retain(|f| f.deadline > now);
             self.error(l.t(L::FolderTimeout));
             ui.wake_in(Duration::ZERO)
         }
         if let Some(folder) = self.folders.front() {
-            ui.wake_in(folder.deadline - info.now)
+            ui.wake_in(folder.deadline - now)
         }
-        if let Some(next) = self.save_due(info.now, false) {
+        if let Some(next) = self.save_due(now, false) {
             ui.wake_in(next)
         }
         self.budget();
@@ -524,7 +535,15 @@ impl App {
             (L::Archive, Action::Archive, side.bottom() - 72. * k),
             (L::Settings, Action::Open(Panel::Settings), side.bottom() - 40. * k),
         ] {
-            let r = Rect::new(side.x + 8. * k, y, side.w - 16. * k, 32. * k);
+            let mut r = Rect::new(side.x + 8. * k, y, side.w - 16. * k, 32. * k);
+            let dot = if hint == L::New && self.settings.codex {
+                let width = (ui.measure("Dot", Style::Control) + 42. * k).min(r.w * 0.4);
+                let button = Rect::new(r.right() - width, y, width, r.h);
+                r.w = (r.w - width - 4. * k).max(0.);
+                Some(button)
+            } else {
+                None
+            };
             let hover = if a == Action::Archive && self.archive { Some(p.hover) } else { self.surface.feedback.hover(ui, r, ui.hovered(r)) };
             if let Some(color) = hover {
                 ui.gfx.dl.round_rect(r, color, 6. * k)
@@ -539,6 +558,9 @@ impl App {
                 if available {
                     node.help = Some(ui.say("Update available in About Syntra", "Доступно обновление в разделе «О Syntra»").into());
                 }
+            }
+            if let Some(button) = dot {
+                self.dot_button(ui, button);
             }
         }
         let work_height = self.working_section(ui, side);
@@ -767,8 +789,10 @@ impl App {
         ui.gfx.dl.rect(strip, p.tabs);
         self.surface.group(Role::TabList, l.t(L::Tabs), strip, Region::Tabs, id.0 ^ 0x4000000000000000);
         let count = pane.tabs.len().max(1) as f32;
-        let over = count * 128. * k > r.w - 36. * k;
-        let room = (r.w - if over { 84. * k } else { 36. * k }).max(1.);
+        let dot = self.settings.codex && self.layout.focused() == id && (!self.settings.sidebar_open || self.crowded && !self.drawer) && r.w >= 200. * k;
+        let dot_width = if dot { ui.measure("Dot", Style::Control) + 42. * k } else { 0. };
+        let over = count * 128. * k > r.w - 36. * k - dot_width;
+        let room = (r.w - dot_width - if over { 84. * k } else { 36. * k }).max(1.);
         let single_prompt = matches!(pane.tabs.as_slice(), [t] if self.session(t.id).and_then(|id| self.chats.get(&id)).and_then(Chat::pending_label).is_some());
         let cap = if single_prompt { 308. } else { 220. };
         let tw = (room / count).clamp(128. * k, cap * k).min(room);
@@ -848,6 +872,9 @@ impl App {
         }
         let (action, label) = if self.settings.preferred_provider().is_some() { (Action::New(id), L::New) } else { (Action::ManageProviders, L::EnableProvider) };
         self.surface.button(ui, Rect::new(x, r.y, 36. * k, h), action, l.t(label), "＋");
+        if dot {
+            self.dot_button(ui, Rect::new(x + 36. * k, r.y + k, dot_width, h - 2. * k));
+        }
         ui.gfx.dl.rect(Rect::new(r.x, r.y + h - k, r.w, k), p.border)
     }
     fn preview<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>) {

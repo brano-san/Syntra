@@ -423,6 +423,7 @@ impl App {
     }
     pub(super) fn shutdown(&mut self) {
         if !self.closing {
+            self.close_dot();
             self.closing = true;
             self.save_due(Instant::now(), true);
             self.save_layout();
@@ -449,7 +450,7 @@ impl App {
         }
         let old = self.active();
         let l = self.lang();
-        if matches!(a, A::ApplySandbox(..) | A::CopyCommand(_) | A::Transcript(..) | A::Resend(..) | A::CodexExtra(..)) && !self.popup.as_ref().is_some_and(|p| self.entries(p).iter().any(|i| i.action == a)) {
+        if matches!(a, A::ApplySandbox(..) | A::CopyCommand(_) | A::Transcript(..) | A::Resend(..) | A::CodexExtra(..) | A::OpenDot(..)) && !self.popup.as_ref().is_some_and(|p| self.entries(p).iter().any(|i| i.action == a)) {
             return;
         }
         if matches!(a, A::New(_) | A::NewIn(..) | A::Split(_)) && self.settings.preferred_provider().is_none() {
@@ -516,6 +517,20 @@ impl App {
         match a {
             A::ApplySandbox(session, connection, enforce) => self.effects.push(Effect::SandboxClaude { session, connection, enforce }),
             A::RunCodex(id, key) => self.run_codex(id, key),
+            A::OpenDot(id, _) => {
+                self.open_dot(id, cx);
+            }
+            A::ConnectDot => {
+                if let Some(id) = self.current().filter(|_| self.settings.codex) {
+                    self.open_dot(id, cx);
+                }
+            }
+            A::InsertDot(connection, command) => self.insert_dot(connection, command),
+            A::CloseDot(connection) => {
+                if self.dot.as_ref().is_some_and(|p| p.connection == connection) {
+                    self.close_dot();
+                }
+            }
             A::CodexExtra(id, name, args) => self.apply_codex_extra(id, name, &args, cx, false),
             A::Prefill(id, name) => {
                 self.focus_field(Field::Composer(id));

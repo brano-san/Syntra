@@ -6,6 +6,7 @@ mod fork;
 mod import;
 mod queue;
 mod side;
+mod dot;
 mod connections;
 mod files;
 mod routing;
@@ -171,6 +172,7 @@ struct Pending {
 }
 
 struct Session {
+    suggested_turn: Option<(ConnectionId, u32)>,
     enforce_sandbox: bool,
     meta: SessionMeta,
     open: Open,
@@ -195,6 +197,7 @@ impl Session {
         let through = resume.through;
         let bound = meta.external_id.is_some() && meta.facts.is_some();
         Self {
+            suggested_turn: None,
             enforce_sandbox: false,
             messages: VecDeque::new(),
             streams: resume.streams.iter().cloned().collect(),
@@ -242,6 +245,7 @@ struct Engine {
     facts: HashMap<Target, TargetFacts>,
     hosts: HashMap<Target, Host>,
     sides: HashMap<ConnectionId, side::Call>,
+    dot: Option<dot::Panel>,
     processes: HashMap<ConnectionId, Process>,
     quota: QuotaCache,
     refresh: HashMap<QuotaScope, usage::Refresh>,
@@ -290,6 +294,7 @@ impl Engine {
             facts: startup.facts,
             hosts: HashMap::new(),
             sides: HashMap::new(),
+            dot: None,
             processes: HashMap::new(),
             quota: snapshot.quota.clone(),
             refresh: HashMap::new(),
@@ -413,7 +418,7 @@ impl Engine {
             return Some(if self.storage.flushing { end } else { end - FLUSH_RESERVE });
         }
         let frames = self.sessions.iter().filter(|(_, s)| s.state.has_changes()).map(|(&id, s)| self.frame_deadline(id, s));
-        frames.chain(self.sides.values().map(|s| s.deadline)).chain(self.storage.due).chain(self.idle_deadline()).chain(self.quota_deadline()).chain(self.git_deadline()).min()
+        frames.chain(self.sides.values().map(|s| s.deadline)).chain(self.dot.as_ref().and_then(dot::Panel::deadline)).chain(self.storage.due).chain(self.idle_deadline()).chain(self.quota_deadline()).chain(self.git_deadline()).min()
     }
 
     fn tick(&mut self) {
@@ -432,6 +437,7 @@ impl Engine {
             return;
         }
         self.publish(false);
+        self.tick_dot();
         if self.storage.due.is_some_and(|due| due <= self.now) {
             self.commit();
         }
@@ -449,6 +455,7 @@ impl Engine {
             return;
         }
         self.closing = Some(deadline);
+        self.stop_dot();
         self.pool.cancel_all();
         let _ = self.ports.host.send(HostCommand::StdoutCredit(true));
         self.publish(true);
@@ -467,6 +474,11 @@ impl Engine {
             return;
         }
         match effect {
+            Effect::OpenDot { connection, root, rows, cols } => self.open_dot(connection, root, rows, cols),
+            Effect::DotInput { connection, input } => self.dot_input(connection, input),
+            Effect::ResizeDot { connection, rows, cols } => self.resize_dot(connection, rows, cols),
+            Effect::CloseDot { connection } => self.close_dot(connection),
+            Effect::SuggestPrompt { session, connection, turn } => self.suggest_prompt(session, connection, turn),
             Effect::SideAsk { session, parent, request, prompt, profile, codex } => self.ask_side(session, parent, request, &prompt, profile, codex),
             Effect::SideCancel { session, request } => self.cancel_side(session, request),
             Effect::Update(syntra_core::update::Request::Restart) => {
@@ -522,6 +534,9 @@ impl Engine {
             Effect::SaveSettings(ref settings) => {
                 let disabled = self.settings.enabled_providers().any(|p| !settings.enabled(p));
                 self.settings = settings.clone();
+                if !self.settings.codex {
+                    self.stop_dot();
+                }
                 if disabled {
                     self.disable_usage();
                     self.pool.cancel_import(None);

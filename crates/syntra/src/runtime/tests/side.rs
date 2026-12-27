@@ -237,6 +237,11 @@ fn rpc(log: &Log, index: usize) -> Value {
     serde_json::from_slice(&log.lines()[index].1).unwrap()
 }
 
+fn written(e: &mut Engine, connection: ConnectionId) {
+    let tag = e.processes[&connection].writing.clone().unwrap().1;
+    e.host_event(HostEvent::Written { connection, tag });
+}
+
 #[test]
 fn codex_busy_and_idle_samples_are_independent_and_require_exact_sources() {
     let (mut e, log, conn) = codex();
@@ -249,6 +254,9 @@ fn codex_busy_and_idle_samples_are_independent_and_require_exact_sources() {
     assert!(log.lines().is_empty());
     ask_snapshot(&mut e, A, conn, 4, "active");
     ask(&mut e, B, conn, 5, "idle");
+    assert_eq!(log.lines().len(), 1);
+    written(&mut e, conn);
+    written(&mut e, conn);
     let active = rpc(&log, 0);
     let latest = rpc(&log, 1);
     assert_eq!(active["method"], "thread/sample");
@@ -257,6 +265,7 @@ fn codex_busy_and_idle_samples_are_independent_and_require_exact_sources() {
     assert_eq!(latest["params"], json!({"threadId":"thread-2","limit":1,"sortDirection":"desc","itemsView":"notLoaded"}));
     frame(&mut e, conn, json!({"id":latest["id"],"result":{"data":[{"id":"finished","status":"completed"}]}}));
     let idle = rpc(&log, 2);
+    written(&mut e, conn);
     assert_ne!(idle["id"], active["id"]);
     assert_eq!(idle["method"], "thread/sample");
     assert_eq!(idle["params"], json!({"threadId":"thread-2","expectedTurnId":"finished","allowInProgressTurn":false,"prompt":"idle","stream":true,"disableMcp":true,"interruptOnCancel":true}));
@@ -346,6 +355,7 @@ fn codex_timeout_cancels_only_sample_and_preserves_pending_parent_approval() {
     ask_snapshot(&mut e, A, conn, 1, "active");
     let sample = rpc(&log, 0);
     assert_eq!(sample["method"], "thread/sample");
+    written(&mut e, conn);
     advance(&mut e, 35_001);
     e.expire_sides();
     assert!(e.sides.is_empty());
@@ -355,4 +365,74 @@ fn codex_timeout_cancels_only_sample_and_preserves_pending_parent_approval() {
     assert_eq!(cancel["params"]["requestId"], sample["id"]);
     assert_eq!(e.sessions[&A].state.status(), &before);
     assert!(!log.host.lock().unwrap().iter().any(|c| matches!(c, HostCommand::Kill { .. })));
+}
+
+fn completed_prompt_source(e: &mut Engine, conn: ConnectionId) -> Effect {
+    event(e, A, AgentEvent::TurnStarted { turn: "complete".into(), origin: TurnOrigin::User { message: "user".into() } });
+    event(e, A, AgentEvent::TurnEnded { turn: "complete".into(), outcome: TurnOutcome::Completed });
+    Effect::SuggestPrompt { session: A, connection: conn, turn: "complete".into() }
+}
+
+#[test]
+fn suggestion_respects_opt_out_is_once_per_turn_and_never_part_of_the_transcript() {
+    let (mut e, log, conn) = codex();
+    let effect = completed_prompt_source(&mut e, conn);
+    assert!(e.settings.prompt_suggestions);
+    e.settings.prompt_suggestions = false;
+    e.effect(effect.clone());
+    e.settings.prompt_suggestions = true;
+    e.effect(Effect::SuggestPrompt { session: A, connection: ConnectionId::fresh(), turn: "complete".into() });
+    e.effect(Effect::SuggestPrompt { session: A, connection: conn, turn: "other".into() });
+    assert!(log.lines().is_empty());
+    let before = e.sessions[&A].state.transcript().len();
+    e.effect(effect.clone());
+    let req = rpc(&log, 0);
+    assert_eq!(req["method"], "thread/sample");
+    for (field, expected) in [("threadId", json!("thread-1")), ("expectedTurnId", json!("complete")), ("stream", json!(false)), ("allowInProgressTurn", json!(false)), ("disableMcp", json!(true))] {
+        assert_eq!(req["params"][field], expected);
+    }
+    let response = json!({"id":req["id"],"result":{"responseId":"response","sourceTurnId":"complete","text":"  Запусти тесты  "}});
+    frame(&mut e, conn, response.clone());
+    frame(&mut e, conn, response);
+    e.effect(effect);
+    assert_eq!(log.lines().len(), 1);
+    assert_eq!(e.sessions[&A].state.transcript().len(), before);
+    assert!(e.sides.is_empty());
+    let updates = log.ui.lock().unwrap();
+    assert_eq!(updates.iter().filter(|u| matches!(u, Update::PromptSuggestion { session: A, connection, turn, text } if *connection == conn && turn.as_str() == "complete" && text == "Запусти тесты")).count(), 1);
+    assert!(!updates.iter().any(|u| matches!(u, Update::SideReply { .. })));
+}
+
+#[test]
+fn suggestions_yield_to_manual_questions_and_ignore_stale_failed_or_unsafe_answers() {
+    for case in 0..8 {
+        let (mut e, log, conn) = codex();
+        let effect = completed_prompt_source(&mut e, conn);
+        e.effect(effect);
+        let req = rpc(&log, 0);
+        written(&mut e, conn);
+        let mut response = json!({"id":req["id"],"result":{"responseId":"answer","sourceTurnId":"complete","text":"Run tests"}});
+        match case {
+            0 => e.settings.prompt_suggestions = false,
+            1 => event(&mut e, A, AgentEvent::TurnStarted { turn: "next".into(), origin: TurnOrigin::Unknown }),
+            2 => advance(&mut e, 19_000),
+            3 => ask(&mut e, A, conn, 42, "manual"),
+            4 => response["result"]["sourceTurnId"] = json!("stale"),
+            5 => response["result"]["text"] = json!("/quit"),
+            6 => response["result"]["text"] = json!("<NONE>"),
+            _ => response = json!({"id":req["id"],"error":{"code":-32601,"message":"unsupported"}}),
+        }
+        e.expire_sides();
+        frame(&mut e, conn, response);
+        if case <= 3 {
+            assert_eq!(rpc(&log, 1)["method"], "thread/sample/cancel");
+        }
+        if case == 3 {
+            written(&mut e, conn);
+            assert_eq!(rpc(&log, 2)["method"], "thread/turns/list");
+        } else {
+            assert!(e.sides.is_empty());
+        }
+        assert!(!log.ui.lock().unwrap().iter().any(|u| matches!(u, Update::PromptSuggestion { .. } | Update::SideReply { .. })));
+    }
 }

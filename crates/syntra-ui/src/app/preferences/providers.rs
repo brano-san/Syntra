@@ -125,6 +125,10 @@ impl App {
             for target in self.targets.iter().filter(|t| t.is_local() || matches!(self.hosts.get(t), Some(HostStatus::Ready(_)))) {
                 self.effects.push(Effect::RefreshSetup { target: target.clone() });
             }
+        } else {
+            for chat in self.chats.values_mut().filter(|chat| chat.meta.provider == provider) {
+                chat.prompt_suggestion = None;
+            }
         }
         if let Some(fallback) = self.settings.preferred_provider() {
             for c in self.chats.values_mut().filter(|c| !c.persisted && !self.settings.enabled(c.meta.provider) && c.attaching == 0 && c.editor.draft.text.is_empty() && c.editor.draft.attachments.is_empty()) {

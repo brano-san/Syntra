@@ -10,6 +10,9 @@ pub(super) struct Frame<'a> {
     kind: &'a str,
     subtype: &'a str,
     uuid: Option<&'a str>,
+    session_id: Option<&'a str>,
+    #[serde(borrow)]
+    suggestion: Option<&'a serde_json::value::RawValue>,
     pub parent_tool_use_id: Option<&'a str>,
     agent_id: Option<&'a str>,
     api_message_id: Option<&'a str>,
@@ -92,18 +95,42 @@ struct Block {
 }
 
 impl ClaudeAdapter {
+    fn new_uuid(&mut self, uuid: &str) -> bool {
+        let id = NativeId::from(uuid);
+        if !self.uuids.insert(id.clone()) {
+            return false;
+        }
+        self.recent.push_back(id);
+        if self.recent.len() > LIMIT {
+            if let Some(old) = self.recent.pop_front() {
+                self.uuids.remove(&old);
+            }
+        }
+        true
+    }
+
+    fn prompt_suggestion(&mut self, f: &Frame<'_>, size: usize, out: &mut Outbox) {
+        if !self.prompt_suggestions || self.signed_out || size > 8192 || f.session_id != Some(self.external.as_str()) {
+            return;
+        }
+        if f.parent_tool_use_id.is_some() || f.agent_id.is_some() || f.task_id.is_some() || f.is_error || !f.error.is_null() || !f.subtype.is_empty() || f.result_index.is_some_and(|index| self.result_index != Some(index)) {
+            return;
+        }
+        let Some(uuid) = f.uuid.filter(|id| !id.trim().is_empty() && id.len() <= 128 && !id.contains(char::is_control)) else { return };
+        if !self.new_uuid(uuid) || self.suggestion_turn.is_none() || self.busy() {
+            return;
+        }
+        let Some(text) = f.suggestion.and_then(|raw| serde_json::from_str::<String>(raw.get()).ok()).filter(|s| crate::valid_prompt_suggestion(s)) else { return };
+        out.prompt_suggestion = self.suggestion_turn.take().map(|turn| (self.session, turn, text.trim().to_owned()));
+    }
+
     pub(super) fn receive(&mut self, now: i64, f: Frame<'_>, size: usize, out: &mut Outbox) {
-        if let Some(uuid) = f.uuid {
-            let id = NativeId::from(uuid);
-            if !self.uuids.insert(id.clone()) {
-                return;
-            }
-            self.recent.push_back(id);
-            if self.recent.len() > LIMIT {
-                if let Some(old) = self.recent.pop_front() {
-                    self.uuids.remove(&old);
-                }
-            }
+        if f.kind == "prompt_suggestion" {
+            self.prompt_suggestion(&f, size, out);
+            return;
+        }
+        if f.uuid.is_some_and(|uuid| !self.new_uuid(uuid)) {
+            return;
         }
         let scope = self.workers.scope(self.connection, f.parent_tool_use_id, f.agent_id);
         if self.streams.len() >= LIMIT && !self.streams.contains_key(&scope) {
@@ -205,6 +232,9 @@ impl ClaudeAdapter {
                 }
             }
         };
+        if *scope == Scope::Foreground {
+            self.suggestion_turn = (self.prompt_suggestions && !self.slash_result && matches!(origin, TurnOrigin::User { .. })).then(|| turn.clone());
+        }
         self.streams.entry(scope.clone()).or_default().turn = Some(turn.clone());
         out.emit(self.session, scope.clone(), AgentEvent::TurnStarted { turn, origin });
     }
@@ -399,6 +429,9 @@ impl ClaudeAdapter {
         } else {
             TurnOutcome::Unknown
         };
+        if scope == Scope::Foreground && (outcome != TurnOutcome::Completed || self.interrupt.is_some() || f.session_id.is_some_and(|id| id != self.external.as_str())) {
+            self.suggestion_turn = None;
+        }
         if scope == Scope::Foreground && std::mem::take(&mut self.slash_result) && outcome == TurnOutcome::Completed {
             if let Some(text) = f.result.as_deref().filter(|s| !s.trim().is_empty()) {
                 self.emit(out, AgentEvent::TextFinished { key: self.turn_operation(&scope, "slash-result"), text: capped(text, FIELD_BYTES).into() });

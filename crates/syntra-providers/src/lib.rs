@@ -22,6 +22,22 @@ fn credential(text: &str) -> bool {
     ["bearer ", "authorization", "cookie", "sk-", "password", "access_token", "refresh_token", "client_secret"].iter().any(|word| text.contains(word))
 }
 
+pub fn valid_prompt_suggestion(text: &str) -> bool {
+    if text.chars().nth(320).is_some() {
+        return false;
+    }
+    let trimmed = text.trim();
+    !trimmed.is_empty()
+        && !trimmed.eq_ignore_ascii_case("<none>")
+        && !trimmed.starts_with(['/', '!', '$', '@', '#', '>', '`'])
+        && !text.contains(|c: char| {
+            c.is_control()
+                || matches!(c, '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}')
+                || matches!(c, '\u{2800}' | '\u{3164}' | '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}' | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}')
+        })
+        && !credential(trimmed)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LaunchPlan {
     pub program: String,
@@ -36,12 +52,19 @@ pub enum Sharing {
     PerTarget,
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct Outbox {
     pub events: Vec<Routed>,
     pub account: Vec<AgentEvent>,
     pub lines: Vec<Line>,
     pub sample: Option<codex::sample::Frame>,
+    pub prompt_suggestion: Option<(SessionId, NativeId, String)>,
+}
+
+impl fmt::Debug for Outbox {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Outbox").field("events", &self.events).field("account", &self.account).field("lines", &self.lines).field("sample", &self.sample).field("prompt_suggestion", &self.prompt_suggestion.is_some()).finish()
+    }
 }
 
 #[derive(Debug)]
@@ -110,6 +133,10 @@ pub trait Adapter: Send {
     fn provider(&self) -> ProviderKind;
     fn sharing(&self) -> Sharing;
     fn connection(&self) -> ConnectionId;
+    fn set_prompt_suggestions(&mut self, _enabled: bool) {}
+    fn prompt_suggestions_enabled(&self) -> bool {
+        false
+    }
     fn launch(&self) -> LaunchPlan;
     fn started(&mut self, now_ms: i64, out: &mut Outbox);
     fn attach(&mut self, session: SessionId, spec: SessionSpec, out: &mut Outbox);

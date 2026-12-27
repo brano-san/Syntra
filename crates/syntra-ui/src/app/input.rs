@@ -70,6 +70,7 @@ impl App {
                 return;
             }
             chat.attaching += 1;
+            chat.prompt_suggestion = None;
             self.effects.push(effect);
         }
     }
@@ -94,6 +95,9 @@ impl App {
         }
     }
     pub(super) fn field(&self) -> Option<Field> {
+        if self.dot.is_some() {
+            return None;
+        }
         if let Some(p) = &self.popup {
             return p.editable().then_some(Field::Dialog(p.field));
         }
@@ -160,6 +164,9 @@ impl App {
     }
     fn edited(&mut self, f: Field, inserted: usize) {
         if let Field::Composer(id) = f {
+            if let Some(chat) = self.chats.get_mut(&id) {
+                chat.prompt_suggestion = None;
+            }
             self.suggest(id, inserted);
         }
         if let Field::Dialog(id) = f {
@@ -326,6 +333,9 @@ impl App {
         }
         if k == Escape && self.dictation.is_some() {
             self.cancel_dictation(cx);
+            return;
+        }
+        if matches!(k, Tab | Escape) && m == Mods::NONE && self.prompt_suggestion_key(k, repeat) {
             return;
         }
         if k == Escape && self.vim_escape() {
@@ -995,7 +1005,7 @@ impl App {
         if self.closing {
             return;
         }
-        if self.gallery.visible() && self.gallery_event(&e, cx) {
+        if self.dot.is_some() && self.dot_event(&e, cx) || self.gallery.visible() && self.gallery_event(&e, cx) {
             cx.request_frame();
             return;
         }
@@ -1097,6 +1107,11 @@ impl App {
             }
             Event::Preedit(p) => {
                 if let Some(f) = self.field() {
+                    if let Field::Composer(id) = f {
+                        if let Some(chat) = self.chats.get_mut(&id).filter(|_| !p.text.is_empty()) {
+                            chat.prompt_suggestion = None;
+                        }
+                    }
                     if let Some(ed) = self.editor(f) {
                         ed.preedit = p
                     }

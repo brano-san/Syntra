@@ -113,6 +113,8 @@ pub struct ClaudeAdapter {
     mode_unconfirmed: bool,
     initialized: bool,
     started: bool,
+    prompt_suggestions: bool,
+    suggestion_turn: Option<NativeId>,
     closed: bool,
     signed_out: bool,
     no_login_source: bool,
@@ -176,6 +178,8 @@ impl ClaudeAdapter {
             mode_unconfirmed: false,
             initialized: false,
             started: false,
+            prompt_suggestions: false,
+            suggestion_turn: None,
             closed: false,
             signed_out: false,
             no_login_source: false,
@@ -244,6 +248,7 @@ impl ClaudeAdapter {
         } else if pending.settings.permissions == PermissionMode::ReadOnly {
             self.reject(out, Some(pending.key), RejectReason::Unsupported, Some(phrase!("Read-only mode unavailable", "Режим только для чтения недоступен")));
         } else {
+            self.suggestion_turn = None;
             self.pending = Some(pending);
             self.advance(out);
         }
@@ -341,6 +346,14 @@ impl Adapter for ClaudeAdapter {
     fn connection(&self) -> ConnectionId {
         self.connection
     }
+    fn set_prompt_suggestions(&mut self, enabled: bool) {
+        if !self.started && !self.asks_only {
+            self.prompt_suggestions = enabled;
+        }
+    }
+    fn prompt_suggestions_enabled(&self) -> bool {
+        self.prompt_suggestions
+    }
     fn launch(&self) -> LaunchPlan {
         let mut args = vec!["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--forward-subagent-text", "--permission-prompt-tool", "stdio", "--permission-mode", mode(self.spec.settings.permissions)];
         if let Some(model) = &self.spec.settings.model {
@@ -387,7 +400,11 @@ impl Adapter for ClaudeAdapter {
     fn started(&mut self, _: i64, out: &mut Outbox) {
         if !self.started && !self.closed {
             self.started = true;
-            self.control(out, Control::Init, json!({"subtype":"initialize"}))
+            let mut request = json!({"subtype":"initialize"});
+            if self.prompt_suggestions {
+                request["promptSuggestions"] = Value::Bool(true);
+            }
+            self.control(out, Control::Init, request)
         }
     }
 
@@ -484,6 +501,7 @@ impl Adapter for ClaudeAdapter {
                 } else if self.busy() || !self.approvals.is_empty() {
                     self.reject(out, None, RejectReason::Busy, None)
                 } else {
+                    self.suggestion_turn = None;
                     self.compacting = true;
                     out.write_slash(session, None, "compact", user_line("/compact"))
                 }
@@ -509,14 +527,15 @@ impl Adapter for ClaudeAdapter {
             Ok(frame) => self.receive(now, frame, line.len(), out),
             Err(_) => {
                 #[derive(serde::Deserialize)]
-                struct Header {
-                    r#type: String,
-                    request_id: Value,
+                #[serde(tag = "type", rename_all = "snake_case")]
+                enum Header {
+                    ControlRequest { request_id: Value },
+                    PromptSuggestion,
                 }
-                if let Ok(header) = serde_json::from_slice::<Header>(line) {
-                    if header.r#type == "control_request" {
-                        self.request(Scope::Foreground, header.request_id, Value::Null, line.len(), out);
-                    }
+                match serde_json::from_slice::<Header>(line) {
+                    Ok(Header::PromptSuggestion) => return,
+                    Ok(Header::ControlRequest { request_id }) => self.request(Scope::Foreground, request_id, Value::Null, line.len(), out),
+                    Err(_) => {}
                 }
                 self.invalid_response(out);
             }
