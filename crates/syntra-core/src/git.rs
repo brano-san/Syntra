@@ -23,3 +23,32 @@ pub struct GitFile {
     pub deletions: u64,
     pub binary: bool,
 }
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Worktree {
+    pub path: String,
+    pub head: String,
+    pub branch: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GitQuery {
+    Worktrees,
+    VerifyWorktree(Worktree),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GitData {
+    Worktrees(Vec<Worktree>),
+    Verified(Worktree),
+}
+
+impl GitData {
+    pub fn weight(&self) -> usize {
+        let size = |tree: &Worktree| tree.path.capacity() + tree.head.capacity() + tree.branch.as_ref().map_or(0, String::capacity) + size_of::<Worktree>();
+        match self {
+            Self::Worktrees(trees) => trees.iter().map(size).sum(),
+            Self::Verified(tree) => size(tree),
+        }
+    }
+}

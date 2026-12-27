@@ -9,6 +9,7 @@ mod dot;
 mod providers;
 mod fork;
 mod history;
+mod git;
 use syntra_core::ids::{ApprovalId, WorkspaceId};
 use syntra_core::transcript::{Body, Delivery, Block};
 use syntra_core::command::{Answers, ProviderSettings};

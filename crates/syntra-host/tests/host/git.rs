@@ -1,6 +1,7 @@
 use super::*;
 use std::path::Path;
 use syntra_core::git::GitStats;
+use syntra_core::git::{GitData, GitQuery};
 
 fn git(root: &Path, args: &[&str]) {
     let output = Command::new("git").current_dir(root).args(["-c", "core.hooksPath=/dev/null", "-c", "user.name=Syntra", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false"]).args(args).output().unwrap();
@@ -49,6 +50,42 @@ fn worktree_is_an_independent_checkout_and_rejects_reuse() {
     assert!(Path::new(text.as_ref()).join(".git").is_file());
     assert!(add("test").is_err());
     assert!(add("../test").is_err());
+}
+
+#[test]
+fn recover_an_unregistered_dirty_worktree_without_creating_another_checkout() {
+    let sandbox = Temp::new("recover");
+    let root = sandbox.0.join("main");
+    fs::create_dir(&root).unwrap();
+    git(&root, &["init", "-b", "main"]);
+    fs::write(root.join("a"), "original\n").unwrap();
+    git(&root, &["add", "a"]);
+    git(&root, &["commit", "-m", "base"]);
+    let (host, rx) = start(true);
+    let cwd = root.to_str().unwrap().to_owned();
+    let create = host.request(Request::Utility { cwd: cwd.clone(), operation: syntra_core::command::Utility::Worktree("test".into()) });
+    drop(reply(&rx, create).unwrap());
+    let linked = sandbox.0.join("main-test");
+    fs::write(linked.join("a"), "unsaved\n").unwrap();
+    fs::write(linked.join("manual"), "untracked\n").unwrap();
+    let similar = sandbox.0.join("main-test2");
+    fs::create_dir(&similar).unwrap();
+    git(&similar, &["init", "-b", "main"]);
+    let fetch = |query| reply(&rx, host.request(Request::ReadGit { cwd: cwd.clone(), query }));
+    let Reply::GitData(GitData::Worktrees(trees)) = fetch(GitQuery::Worktrees).unwrap() else { panic!() };
+    assert_eq!(trees.len(), 2);
+    let tree = trees.into_iter().find(|tree| Path::new(&tree.path) == linked).unwrap();
+    assert!(tree.branch.is_none());
+    assert_eq!(fetch(GitQuery::VerifyWorktree(tree.clone())).unwrap(), Reply::GitData(GitData::Verified(tree.clone())));
+    let mut wrong = tree.clone();
+    wrong.path = similar.to_str().unwrap().into();
+    assert!(fetch(GitQuery::VerifyWorktree(wrong)).is_err());
+    assert_eq!(fs::read_to_string(linked.join("a")).unwrap(), "unsaved\n");
+    assert_eq!(fs::read_to_string(linked.join("manual")).unwrap(), "untracked\n");
+    assert_eq!(fs::read_dir(&sandbox.0).unwrap().count(), 3);
+    git(&linked, &["checkout", "-b", "new-branch"]);
+    assert!(fetch(GitQuery::VerifyWorktree(tree)).is_err());
+    shutdown(&host, &rx);
 }
 
 #[test]

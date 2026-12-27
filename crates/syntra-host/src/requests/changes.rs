@@ -4,6 +4,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::Mutex;
 use std::time::Instant;
 use syntra_core::git::{GitFile, GitStats};
+use syntra_core::git::{GitData, GitQuery};
 
 #[cfg(unix)]
 mod linux;
@@ -15,6 +16,7 @@ mod windows;
 use windows::Watch;
 
 mod scan;
+mod worktrees;
 #[cfg(test)]
 mod tests;
 
@@ -95,6 +97,22 @@ fn linked_git_dir(root: &Path) -> Option<PathBuf> {
     File::open(marker).ok()?.take(MAX_PATH as u64).read_to_string(&mut line).ok()?;
     let dir = line.trim_end().strip_prefix("gitdir: ")?;
     (!dir.replace('\\', "/").starts_with("//")).then(|| root.join(dir))
+}
+
+fn invalid() -> HostError {
+    HostError::new(HostErrorKind::Unsupported, "invalid or changed Git selection")
+}
+
+pub(super) fn inspect(cwd: &str, query: GitQuery, stop: &AtomicBool) -> Result<GitData, HostError> {
+    let root = worktree(cwd).ok_or_else(invalid)?;
+    let git = scan::Git::new(&root, stop)?;
+    match query {
+        GitQuery::Worktrees => Ok(GitData::Worktrees(worktrees::list(&git)?)),
+        GitQuery::VerifyWorktree(tree) => {
+            worktrees::verify(&git, &tree, stop)?;
+            Ok(GitData::Verified(tree))
+        }
+    }
 }
 
 impl Cache {

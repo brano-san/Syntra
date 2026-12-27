@@ -226,6 +226,7 @@ impl App {
         self.refresh_docs |= !matches!(
             &u,
             Update::Git { .. }
+                | Update::GitData { .. }
                 | Update::Quota(_)
                 | Update::QuotaPolling { .. }
                 | Update::QuotaCooldown { .. }
@@ -240,6 +241,7 @@ impl App {
         match u {
             Update::Git { root, stats } => self.navigation.update(root, stats),
             Update::Phone(state) => self.phone = state,
+            Update::GitData { request, data } => self.worktree_result(request, data),
             Update::Dot { connection, state } => self.dot_update(connection, state),
             Update::Utility { request, result, .. } => self.utility_result(request, result),
             Update::FileSuggestions { request, paths, truncated } => self.file_results(request, paths, truncated),
@@ -761,6 +763,7 @@ fn weight(u: &Update) -> usize {
         Update::SideReply { text, .. } | Update::PromptSuggestion { text, .. } => text.capacity(),
         Update::Dot { state: crate::dot::State::Frame(frame), .. } => frame.bytes(),
         Update::Git { stats: Some(stats), .. } => stats.files.iter().map(|file| file.path.capacity() + 96).sum::<usize>() + stats.worktree.capacity() + stats.branch.capacity() + 128,
+        Update::GitData { data: Some(data), .. } => data.weight(),
         Update::FileSuggestions { paths: Some(paths), .. } => paths.iter().map(|p| p.capacity() + 24).sum(),
         Update::Queue { state, .. } => state.items.iter().map(|i| i.draft.text.len()).sum(),
         Update::Taken { draft, .. } => draft.text.len(),

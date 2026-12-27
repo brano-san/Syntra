@@ -6,6 +6,7 @@ mod prompt_suggestions;
 mod login;
 mod startup;
 mod redesign;
+mod worktrees;
 mod working;
 mod shared_folders;
 mod palette_filters;
