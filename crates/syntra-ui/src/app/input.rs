@@ -1295,7 +1295,7 @@ impl App {
                                 _ => None,
                             };
                             if let Some(session) = session.filter(|s| self.current() != Some(*s)) {
-                                if !self.visible_sessions().contains(&session) {
+                                if !self.visible_session_ids().any(|id| id == session) {
                                     return;
                                 }
                                 self.focus_session(session);

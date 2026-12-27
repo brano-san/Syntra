@@ -1,8 +1,8 @@
 use crate::model::Draft;
 use crate::ui::{TextRole, Ui};
 use syntra_gfx::input::{Key, Mods, Preedit};
-use crate::doc::Paragraph;
-use syntra_gfx::paragraph::Span;
+use smallvec::SmallVec;
+use syntra_gfx::paragraph::{Span, TextLayout};
 use syntra_gfx::render::Rect;
 use syntra_gfx::text::TextBackend;
 use std::borrow::Cow;
@@ -77,6 +77,10 @@ impl Editor {
         }
     }
     pub fn changed(&mut self) {
+        let text = &mut self.draft.text;
+        if text.capacity() > 64 * 1024 && text.len() < text.capacity() / 4 {
+            text.shrink_to(text.len() * 2);
+        }
         self.draft.revision = self.draft.revision.saturating_add(1);
         self.due.get_or_insert_with(|| Instant::now() + Duration::from_millis(350));
         self.reveal = true;
@@ -284,25 +288,34 @@ impl Editor {
         self.scroll = (self.scroll + by).clamp(0., self.maximum);
         self.reveal = false
     }
-    pub fn content_height<B: TextBackend>(&self, ui: &mut Ui<'_, B>, width: f32, limit: f32) -> f32 {
+    fn layout<B: TextBackend>(ui: &mut Ui<'_, B>, text: &str, spans: &[Span], width: f32, line: f32) -> TextLayout {
+        let mut layout = TextLayout::new(width.max(1.), line, line * 2., true);
+        layout.step(ui.gfx, text, spans, usize::MAX);
+        layout
+    }
+
+    pub fn measure<B: TextBackend>(&self, ui: &mut Ui<'_, B>, width: f32, limit: f32) -> (f32, Option<TextLayout>) {
         let line = ui.line_height(TextRole::Prose);
         if self.draft.text.is_empty() && self.preedit.text.is_empty() {
-            return line;
+            return (line, None);
         }
         if self.draft.text.len() > 8192 || self.draft.text.lines().take(32).count() as f32 * line >= limit {
-            return limit;
+            return (limit, None);
         }
         let mut text = Cow::Borrowed(self.draft.text.as_str());
         if !self.preedit.text.is_empty() {
             text.to_mut().replace_range(self.selection(), &self.preedit.text);
         }
         let spans = [Span::new(0..text.len(), ui.style(TextRole::Prose), ui.palette.text)];
-        let mut p = Paragraph::new(&text, &spans, width.max(1.), line, line * 2., true);
-        p.layout(ui.gfx);
-        p.height().min(limit)
+        let layout = Self::layout(ui, &text, &spans, width, line);
+        (layout.height().min(limit), self.preedit.text.is_empty().then_some(layout))
     }
 
     pub fn draw<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, area: Rect, focus: bool, hint: &str) -> Option<Rect> {
+        self.draw_measured(ui, area, focus, hint, None)
+    }
+
+    pub fn draw_measured<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, area: Rect, focus: bool, hint: &str, measured: Option<TextLayout>) -> Option<Rect> {
         let role = TextRole::Prose;
         let composing = focus && !self.preedit.text.is_empty();
         if self.reveal || composing {
@@ -316,7 +329,7 @@ impl Editor {
         let mut cursor = visible(self.draft.cursor);
         let selected = self.selection();
         let sel = visible(selected.start)..visible(selected.end);
-        let mut spans = Vec::new();
+        let mut spans = SmallVec::<[Span; 3]>::new();
         let style = ui.style(role);
         if composing {
             text.to_mut().replace_range(sel.clone(), &self.preedit.text);
@@ -335,13 +348,29 @@ impl Editor {
             spans.push(Span::new(0..text.len(), style, ui.palette.text))
         }
         let h = ui.line_height(role);
-        let mut p = Paragraph::new(&text, &spans, area.w.max(1.), h, h * 2., true);
-        p.layout(ui.gfx);
-        let caret = p.caret(cursor);
+        if full.is_empty() && !composing {
+            self.viewport = area;
+            self.maximum = 0.;
+            self.scroll = 0.;
+            self.reveal = false;
+            self.page = None;
+            let caret = Rect::new(area.x, area.y, 1., h);
+            self.stops.clear();
+            self.stops.push((0, caret));
+            let first = ui.gfx.dl.instances.len();
+            ui.label(Rect::new(area.x, area.y, area.w, h), hint, role, ui.palette.secondary);
+            if focus {
+                ui.gfx.dl.rect(caret, ui.palette.text)
+            }
+            ui.gfx.dl.confine(first, area);
+            return focus.then_some(caret);
+        }
+        let p = measured.unwrap_or_else(|| Self::layout(ui, &text, &spans, area.w, h));
+        let caret = p.caret(cursor, false);
         self.maximum = (p.height() - area.h).max(0.);
         if let Some(at) = self.page {
             if (self.scroll == 0. && base != 0) || (self.scroll >= self.maximum && end < full.len()) {
-                self.scroll = p.caret(visible(at)).y - area.h * 0.5
+                self.scroll = p.caret(visible(at), false).y - area.h * 0.5
             }
         } else if self.viewport != area || self.reveal || composing {
             self.scroll = self.scroll.min(caret.y).max(caret.bottom() - area.h);
@@ -353,21 +382,20 @@ impl Editor {
         let absolute = |r: Rect| Rect::new(area.x + r.x, y + r.y, r.w, r.h);
         let first = ui.gfx.dl.instances.len();
         if focus && !composing {
-            for r in p.selection_rects(sel) {
+            for r in p.selection(sel) {
                 ui.gfx.dl.rect(absolute(r), ui.palette.selection)
             }
         }
-        if text.is_empty() {
-            ui.label(Rect::new(area.x, y, area.w, h), hint, role, ui.palette.secondary);
-        }
-        p.draw(ui.gfx, area.x, y, 0..p.lines().len(), area);
+        let top = (self.scroll / h) as usize;
+        let bottom = ((area.bottom() - y) / h).ceil() as usize;
+        p.draw(ui.gfx, &text, &spans, area.x, y, top..bottom.min(p.lines().len()));
         self.stops.clear();
-        for line in p.lines().iter().skip((self.scroll / h) as usize).take((area.h / h).ceil() as usize + 2) {
-            for (i, _) in text[line.range.clone()].grapheme_indices(true) {
-                let byte = i + line.range.start;
-                self.stops.push((base + byte, absolute(p.caret(byte))));
+        for row in top..(top + (area.h / h).ceil() as usize + 2).min(p.lines().len()) {
+            let start = self.stops.len();
+            p.line_carets(row, |byte, caret| self.stops.push((base + byte, absolute(caret))));
+            if p.lines()[row].runs.len() > 1 {
+                self.stops[start..].sort_unstable_by_key(|&(byte, _)| byte);
             }
-            self.stops.push((base + line.range.end, absolute(p.caret(line.range.end))));
         }
         let caret = absolute(caret);
         let focus = focus && (base..=end).contains(&self.draft.cursor);

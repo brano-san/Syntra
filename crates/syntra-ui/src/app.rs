@@ -723,8 +723,11 @@ impl App {
     pub fn accessibility(&mut self) -> Option<Tree> {
         Some(self.surface.tree.clone())
     }
+    pub fn visible_session_ids(&self) -> impl Iterator<Item = SessionId> + '_ {
+        self.solved.panes.iter().filter_map(|&(pane, _)| self.session(self.layout.pane(pane).ok()?.active?))
+    }
     pub fn visible_sessions(&self) -> std::collections::HashSet<SessionId> {
-        self.solved.panes.iter().filter_map(|&(pane, _)| self.session(self.layout.pane(pane).ok()?.active?)).collect()
+        self.visible_session_ids().collect()
     }
     pub fn has_history(&self, id: SessionId) -> bool {
         self.chats.get(&id).is_some_and(|chat| chat.blocks > 0)

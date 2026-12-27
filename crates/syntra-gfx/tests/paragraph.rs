@@ -6,6 +6,25 @@ fn span(s: &str) -> Span {
 }
 
 #[test]
+fn line_carets_match_individual_grapheme_queries_across_runs_and_wraps() {
+    let mut gfx = Gfx::new(TestText, 128);
+    for s in ["", "one two\n\n", "fi\t123\r\nПривет 👍🏻 👨‍👨‍👧‍👦", "אבג world إختبار 42 абв", "e\u{301} x"] {
+        for width in [24., 240.] {
+            let mut p = TextLayout::new(width, 16., 24., true);
+            assert!(p.step(&mut gfx, s, &[span(s)], usize::MAX));
+            for (row, line) in p.lines().iter().enumerate() {
+                let mut actual = Vec::new();
+                p.line_carets(row, |byte, rect| actual.push((byte, rect)));
+                actual.sort_unstable_by_key(|&(byte, _)| byte);
+                let bytes = s[line.range.clone()].grapheme_indices(true).map(|(i, _)| line.range.start + i);
+                let expected: Vec<_> = bytes.chain([line.range.end]).map(|b| (b, p.caret(b, false))).collect();
+                assert_eq!(actual, expected, "{s:?} row {row}");
+            }
+        }
+    }
+}
+
+#[test]
 fn budget_is_local_even_without_wrapping() {
     let s = "x".repeat(10 << 20);
     let spans = [span(&s)];

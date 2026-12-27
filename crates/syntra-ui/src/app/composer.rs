@@ -69,7 +69,7 @@ impl App {
             .max(1.);
         let minimum = if spacious { 80. * k } else { (line + padding).max(46. * k) };
         let max_height = (r.h * 0.40).min(248. * k).min(r.h - footer - chip - 68. * k).max(minimum);
-        let content = c.editor.content_height(ui, edit_width, max_height - padding);
+        let (content, measured) = c.editor.measure(ui, edit_width, max_height - padding);
         let height = (content + padding).max(minimum) + chip;
         let greeting = if shared.is_some() && !suggesting {
             (r.h - height - footer).clamp(0., 66. * k)
@@ -184,7 +184,7 @@ impl App {
         } else {
             l.t(L::Prompt)
         };
-        if let Some(caret) = c.editor.draw(ui, edit, focus, hint) {
+        if let Some(caret) = c.editor.draw_measured(ui, edit, focus, hint, measured) {
             *ime = Some(caret)
         }
         let send = Rect::new(input.right() - 38. * k, bottom, 30. * k, 30. * k);

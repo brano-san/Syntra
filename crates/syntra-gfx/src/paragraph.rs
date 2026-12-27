@@ -450,6 +450,18 @@ impl TextLayout {
         Rect::new(x, i as f32 * self.line_height, 1., self.line_height)
     }
 
+    pub fn line_carets(&self, row: usize, mut visit: impl FnMut(usize, Rect)) {
+        let Some(line) = self.lines.get(row) else { return };
+        let y = row as f32 * self.line_height;
+        for run in &self.runs[line.runs.clone()] {
+            self.stops(run, |r, x, _| {
+                visit(r.start, Rect::new(x, y, 1., self.line_height));
+                false
+            });
+        }
+        visit(line.range.end, self.caret(line.range.end, false));
+    }
+
     pub fn selection(&self, range: Range<usize>) -> Vec<Rect> {
         let mut rects: Vec<Rect> = Vec::new();
         if range.is_empty() {

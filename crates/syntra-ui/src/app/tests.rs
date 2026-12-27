@@ -479,6 +479,20 @@ fn draft_and_target_paste_follow_requester() {
     assert_eq!(restored.editor.draft.cursor, 8)
 }
 #[test]
+fn replacing_a_large_draft_releases_spare_space_and_preserves_undo() {
+    let mut editor = Editor::default();
+    let large = "п".repeat(64 * 1024);
+    editor.insert(&large, false);
+    editor.select_all();
+    editor.insert("ok", false);
+    assert!(editor.draft.text.capacity() < 1024);
+    editor.key(Key::Char('z'), Mods::CTRL);
+    assert_eq!(editor.draft.text, large);
+    editor.key(Key::Char('y'), Mods::CTRL);
+    assert_eq!(editor.draft.text, "ok");
+    assert!(editor.draft.text.capacity() < 1024);
+}
+#[test]
 fn editor_graphemes_undo_and_ime() {
     let mut e = Editor::default();
     e.insert("a", true);

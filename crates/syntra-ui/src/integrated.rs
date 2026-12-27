@@ -18,17 +18,11 @@ impl<'a> Paragraph<'a> {
     pub fn layout<B: TextBackend>(&mut self, gfx: &mut Gfx<B>) {
         self.layout.step(gfx, self.text, self.spans, usize::MAX);
     }
-    pub fn caret(&self, at: usize) -> Rect {
-        self.layout.caret(at, false)
-    }
     pub fn lines(&self) -> &[Line] {
         self.layout.lines()
     }
     pub fn height(&self) -> f32 {
         self.layout.height()
-    }
-    pub fn selection_rects(&self, r: Range<usize>) -> Vec<Rect> {
-        self.layout.selection(r)
     }
     pub fn draw<B: TextBackend>(&self, gfx: &mut Gfx<B>, x: f32, y: f32, lines: Range<usize>, clip: Rect) {
         let start = ((clip.y - y) / self.line).floor() as usize;

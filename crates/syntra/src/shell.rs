@@ -50,6 +50,7 @@ pub struct Shell {
     saving: Option<crate::desktop::SaveSource>,
     copying: Option<thread::JoinHandle<()>>,
     visible: (bool, HashSet<SessionId>),
+    next_visible: HashSet<SessionId>,
     shown: bool,
     hidden: bool,
     waker: Option<Arc<dyn Waker>>,
@@ -80,6 +81,7 @@ impl Shell {
             saving: None,
             copying: None,
             visible: Default::default(),
+            next_visible: HashSet::new(),
             shown: true,
             hidden: false,
             waker: None,
@@ -363,9 +365,12 @@ impl Shell {
                 break;
             }
         }
-        let visible = (self.shown && !self.hidden, self.app.visible_sessions());
-        if visible != self.visible && runtime.visible(visible.0, visible.1.clone()).is_ok() {
-            self.visible = visible;
+        let shown = self.shown && !self.hidden;
+        self.next_visible.clear();
+        self.next_visible.extend(self.app.visible_session_ids());
+        if (shown != self.visible.0 || self.next_visible != self.visible.1) && runtime.visible(shown, self.next_visible.clone()).is_ok() {
+            self.visible.0 = shown;
+            std::mem::swap(&mut self.visible.1, &mut self.next_visible);
         }
     }
 
