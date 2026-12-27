@@ -566,7 +566,7 @@ impl App {
                 }
                 self.setup.insert((provider, target), setup);
                 self.prune_reminders();
-                self.reload_provider_choices();
+                self.reload_provider_choices(provider);
             }
             Update::Quota(q) => {
                 self.availability.accounts_changed(&self.quota, &q);

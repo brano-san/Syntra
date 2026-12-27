@@ -209,20 +209,27 @@ impl App {
         }
         self.refresh_choices();
     }
-    pub(super) fn reload_provider_choices(&mut self) {
-        if let Some((kind @ Select::Provider(_), _)) = self.preferences.menu {
-            self.setting(Setting::Menu(kind));
+    pub(super) fn reload_provider_choices(&mut self, provider: ProviderKind) {
+        if let Some((Select::Provider(field @ (FieldKind::Model(owner) | FieldKind::Effort(owner))), cursor)) = self.preferences.menu {
+            if owner == provider {
+                self.open_provider_choices(field, Some(cursor));
+            }
         }
+    }
+
+    fn open_provider_choices(&mut self, field: FieldKind, cursor: Option<usize>) {
+        let (choices, current) = self.provider_choices(field);
+        let state = &mut self.preferences;
+        let highlighted = cursor.and_then(|i| state.choices.get(i)).and_then(|(_, value)| choices.iter().position(|(_, v)| v == value));
+        state.selected = choices.iter().position(|(_, v)| v == &current);
+        state.menu = (!choices.is_empty()).then_some((Select::Provider(field), highlighted.or(state.selected).unwrap_or_default()));
+        state.choices = choices;
+        state.query = false;
     }
 
     pub(super) fn setting(&mut self, s: Setting) {
         if let Setting::Menu(Select::Provider(field)) = s {
-            let (choices, current) = self.provider_choices(field);
-            let state = &mut self.preferences;
-            state.selected = choices.iter().position(|(_, v)| v == &current);
-            state.menu = (!choices.is_empty()).then_some((Select::Provider(field), state.selected.unwrap_or_default()));
-            state.choices = choices;
-            state.query = false;
+            self.open_provider_choices(field, None);
             return;
         }
         let state = &mut self.preferences;

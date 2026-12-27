@@ -124,6 +124,48 @@ fn disabling_preferred_preserves_running_work_and_reenabling_restores_preference
 }
 
 #[test]
+fn provider_discovery_between_arrow_and_enter_preserves_the_highlight() {
+    let mut a = scene(0);
+    let mut cx = Window::default();
+    a.settings.preferred = ProviderKind::Claude;
+    a.show(Panel::Settings, Rect::default());
+    a.category(Page::Providers);
+    frame(&mut a, 1280.);
+    let Action::Setting(Setting::Menu(field @ Select::Provider(_))) = a.popup.as_ref().unwrap().entries[0].action else { panic!() };
+    a.setting(Setting::Menu(field));
+    key(&mut a, &mut cx, Key::Down, Mods::NONE);
+    a.update(Update::Setup { provider: ProviderKind::Codex, target: Target::Local, setup: discovery(ProviderKind::Codex) });
+    frame(&mut a, 1280.);
+    key(&mut a, &mut cx, Key::Enter, Mods::NONE);
+    assert_eq!(a.settings.preferred_provider(), Some(ProviderKind::Codex));
+}
+
+#[test]
+fn refreshing_a_reordered_catalogue_keeps_the_highlight_on_the_same_model() {
+    use syntra_core::records::DefaultModel;
+    let mut a = scene(0);
+    let mut cx = Window::default();
+    let provider = ProviderKind::Codex;
+    a.settings.provider_defaults.entry(provider).or_default().model = DefaultModel::Provider;
+    let mut setup = model_setup("Demo");
+    a.update(Update::Setup { provider, target: Target::Local, setup: setup.clone() });
+    a.show(Panel::Settings, Rect::default());
+    a.category(Page::Providers);
+    frame(&mut a, 1280.);
+    let item = a.popup.as_ref().unwrap().entries.iter().find(|i| i.name == "Codex · Default model").unwrap();
+    let Action::Setting(Setting::Menu(field)) = item.action else { panic!() };
+    a.setting(Setting::Menu(field));
+    key(&mut a, &mut cx, Key::Down, Mods::NONE);
+    if let ProviderSetup::Ready { models, .. } = &mut setup {
+        models.swap(1, 3);
+    }
+    a.update(Update::Setup { provider, target: Target::Local, setup });
+    frame(&mut a, 1280.);
+    key(&mut a, &mut cx, Key::Enter, Mods::NONE);
+    assert_eq!(a.settings.defaults(provider).model, DefaultModel::Id("id0".into()));
+}
+
+#[test]
 fn default_access_is_explicit_scoped_and_reversible() {
     let mut a = scene(1);
     let mut cx = Window::default();
