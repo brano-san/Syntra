@@ -490,8 +490,9 @@ unsafe fn message_loop<A: Application>(host: &Host<A>, gfx: &mut Gfx<DWriteText>
             state.dirty.set(true);
             state.send(Event::Timer);
         }
+        let mut paste = None;
         loop {
-            let event = state.queue.borrow_mut().pop_front();
+            let event = paste.take().or_else(|| state.queue.borrow_mut().pop_front());
             let Some(event) = event else {
                 break;
             };
@@ -504,6 +505,7 @@ unsafe fn message_loop<A: Application>(host: &Host<A>, gfx: &mut Gfx<DWriteText>
             if state.quit.get() {
                 return Ok(());
             }
+            paste = state.jobs.immediate_paste(|| crate::clipboard::Snapshot::short_text(hwnd));
         }
         if state.quit.get() {
             break;

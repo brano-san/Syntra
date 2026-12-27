@@ -145,6 +145,22 @@ pub(crate) struct Snapshot {
 }
 
 impl Snapshot {
+    pub fn short_text(hwnd: HWND) -> Option<String> {
+        const LIMIT: usize = 64 * 1024;
+        let guard = Open::new(hwnd)?;
+        let mut bytes = Vec::new();
+        if !guard.copy(CF_UNICODETEXT.0 as u32, &mut bytes, LIMIT)? {
+            return None;
+        }
+        let png = png_format();
+        let other_formats = [png, CF_HDROP.0 as u32, CF_DIB.0 as u32, CF_DIBV5.0 as u32];
+        // SAFETY: The guard holds the clipboard open after any delayed rendering of the text.
+        if png == 0 || other_formats.into_iter().any(|format| unsafe { IsClipboardFormatAvailable(format).is_ok() }) {
+            return None;
+        }
+        decode_text(&bytes, TEXT_LIMIT).filter(|s| !s.is_empty())
+    }
+
     pub fn step(&mut self, hwnd: HWND) -> Option<bool> {
         let guard = Open::new(hwnd)?;
         // SAFETY: The sequence is queried while holding the clipboard open.

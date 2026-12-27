@@ -106,6 +106,7 @@ pub(super) struct Jobs {
     dialogs: RefCell<Option<Dialogs>>,
     picking: Cell<bool>,
     reads: RefCell<VecDeque<u64>>,
+    fresh_read: Cell<bool>,
     snapshot: RefCell<Snapshot>,
     converting: Cell<bool>,
     dictation: RefCell<Option<windows::Media::SpeechRecognition::SpeechRecognizer>>,
@@ -115,7 +116,7 @@ impl Jobs {
     pub fn new() -> Result<Self> {
         let (sender, results) = sync_channel(2);
         let replies = Replies { sender, signal: Wake::new()? };
-        Ok(Self { replies, results, dialogs: RefCell::default(), picking: Cell::default(), reads: RefCell::default(), snapshot: RefCell::default(), converting: Cell::default(), dictation: RefCell::default() })
+        Ok(Self { replies, results, dialogs: RefCell::default(), picking: Cell::default(), reads: RefCell::default(), fresh_read: Cell::default(), snapshot: RefCell::default(), converting: Cell::default(), dictation: RefCell::default() })
     }
 
     pub fn close(&self) {
@@ -144,6 +145,27 @@ impl Jobs {
         }
     }
 
+    fn queue_read(&self, token: u64) -> bool {
+        let mut reads = self.reads.borrow_mut();
+        if reads.len() >= 16 {
+            return false;
+        }
+        if reads.is_empty() && !self.converting.get() {
+            self.fresh_read.set(true);
+        }
+        reads.push_back(token);
+        true
+    }
+
+    pub fn immediate_paste(&self, read: impl FnOnce() -> Option<String>) -> Option<Event> {
+        if !self.fresh_read.replace(false) {
+            return None;
+        }
+        let text = read()?;
+        let token = self.reads.borrow_mut().pop_front()?;
+        Some(Event::Clipboard { token, content: syntra_gfx::input::ClipboardContent { text: Some(text), ..Default::default() } })
+    }
+
     pub fn copying(&self) -> bool {
         !self.converting.get() && !self.reads.borrow().is_empty()
     }
@@ -160,6 +182,7 @@ impl Jobs {
         if !self.copying() {
             return;
         }
+        self.fresh_read.set(false);
         let result = self.snapshot.borrow_mut().step(state.hwnd);
         if result == Some(false) {
             return;
@@ -216,10 +239,7 @@ impl Shared {
     }
 
     pub(crate) fn clipboard(&self, token: u64) {
-        let mut reads = self.jobs.reads.borrow_mut();
-        if reads.len() < 16 {
-            reads.push_back(token);
-        } else {
+        if !self.jobs.queue_read(token) {
             self.send(Event::Clipboard { token, content: Default::default() });
         }
     }
