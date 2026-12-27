@@ -1,6 +1,7 @@
 use super::*;
 use syntra_gfx::render::Rect;
 use std::cell::RefCell;
+use syntra_gfx::a11y::TextSelection;
 
 fn node(id: u64, parent: Option<u64>, role: Role) -> Node {
     Node::new(id, parent, role, "Item", Rect::new(1., 2., 32., 16.))
@@ -10,7 +11,7 @@ fn node(id: u64, parent: Option<u64>, role: Role) -> Node {
 fn rejects_cycles_and_duplicate_ids() {
     let root = node(4, None, Role::Window);
     for nodes in [vec![root.clone(), node(4, Some(4), Role::Pane)], vec![root, node(1, Some(2), Role::Pane), node(2, Some(1), Role::Pane)]] {
-        assert!(Win::build(Tree { nodes, focus: None }, (0, 0)).is_none());
+        assert!(Win::build(Tree { nodes, focus: None }, (0, 0), true).is_none());
     }
 }
 
@@ -22,7 +23,7 @@ fn maps_ids_to_paths_and_dispatches_actions() -> Result<(), &'static str> {
     let mut disabled = node(13, Some(77), Role::Button);
     disabled.enabled = false;
     let tree = Tree { nodes: vec![edit, node(11, Some(77), Role::Button), node(77, None, Role::Window), disabled], focus: Some(100) };
-    let window = Win::build(tree, (10, 20)).ok_or("valid accessibility tree was rejected")?;
+    let window = Win::build(tree, (10, 20), true).ok_or("valid accessibility tree was rejected")?;
     let hub = Hub { windows: vec![window], events: Vec::new() };
     let events = RefCell::new(Vec::new());
     let mut app_id = 0;
@@ -38,6 +39,57 @@ fn maps_ids_to_paths_and_dispatches_actions() -> Result<(), &'static str> {
     assert_eq!(answer.call(&path(100), EDITABLE, "SetTextContents", &[Arg::S("Привет".into())]), Ok(vec![V::B(true)]));
     assert_eq!(events.into_inner(), vec![Event::A11yInvoke(11), Event::A11yFocus(100), Event::A11ySetValue { id: 100, value: "Привет".into() }]);
     Ok(())
+}
+
+#[test]
+fn orca_tracks_window_focus_unicode_edits_and_reversed_selection() {
+    let mut hub = Hub { windows: Vec::new(), events: Vec::new() };
+    let frame = |value: &str, anchor_byte, caret_byte, active| {
+        let mut edit = node(9, Some(1), Role::Edit);
+        edit.value = Some(value.into());
+        edit.text_selection = Some(TextSelection { anchor_byte, caret_byte });
+        edit.focusable = true;
+        Win::build(Tree { nodes: vec![node(1, None, Role::Window), edit], focus: Some(9) }, (0, 0), active)
+    };
+    update(&mut hub, frame("Я🙂Z", 6, 6, false));
+    assert!(hub.windows[0].tree.focus.is_none());
+    hub.events.clear();
+    update(&mut hub, frame("Я🙂Z", 6, 6, true));
+    assert!(hub.events.iter().any(|e| e.iface == WINDOW_EVENTS && e.member == "Activate"));
+    assert!(hub.events.iter().any(|e| e.iface == FOCUS_EVENTS && e.at == Ref::Node(1, 9)));
+    let root = node_info(locate(&hub, &Ref::Node(1, 1)).unwrap());
+    assert_ne!(root.states[0] & (1 << 1), 0);
+    hub.events.clear();
+    update(&mut hub, frame("Я中文Z", 8, 2, true));
+    let events: Vec<_> = hub.events.iter().map(|e| (e.member, e.detail, e.d1, e.d2, e.any.clone())).collect();
+    assert_eq!(events, [("TextChanged", "delete", 1, 1, V::S("🙂".into())), ("TextChanged", "insert", 1, 2, V::S("中文".into())), ("TextSelectionChanged", "", 0, 0, V::I(0)), ("TextCaretMoved", "", 1, 0, V::I(0)),]);
+    let path = Ref::Node(1, 9).path();
+    let mut answer = Answer { hub: &hub, parent: &Ref::Null, app_id: &mut 0, act: &|_, _| {} };
+    assert_eq!(answer.call(&path, PROPERTIES, "Get", &[Arg::S(TEXT.into()), Arg::S("CaretOffset".into())]), Ok(vec![V::Var(Box::new(V::I(1)))]));
+    assert_eq!(answer.call(&path, TEXT, "GetNSelections", &[]), Ok(vec![V::I(1)]));
+    assert_eq!(answer.call(&path, TEXT, "GetSelection", &[Arg::I(0)]), Ok(vec![V::I(1), V::I(3)]));
+    assert_eq!(answer.call(&path, TEXT, "GetTextAtOffset", &[Arg::I(2), Arg::I(0)]), Ok(vec![V::S("文".into()), V::I(2), V::I(3)]));
+    assert_eq!(answer.call(&path, TEXT, "GetAttributeRun", &[Arg::I(1), Arg::I(1)]), Ok(vec![V::Dict(Vec::new()), V::I(0), V::I(4)]));
+    hub.events.clear();
+    update(&mut hub, frame("Я中文Z", 8, 2, true));
+    assert!(hub.events.is_empty());
+    update(&mut hub, frame("Я中文Z", 8, 2, false));
+    assert!(hub.events.iter().any(|e| e.iface == WINDOW_EVENTS && e.member == "Deactivate"));
+    assert_eq!(hub.windows[0].tree.focus, None);
+}
+
+#[test]
+fn menu_changes_only_report_the_attached_subtree_at_its_real_index() {
+    let mut hub = Hub { windows: Vec::new(), events: Vec::new() };
+    let plain = vec![node(1, None, Role::Window), node(2, Some(1), Role::Edit)];
+    let frame = |nodes| Win::build(Tree { nodes, focus: Some(2) }, (0, 0), true);
+    update(&mut hub, frame(plain.clone()));
+    hub.events.clear();
+    let mut open = plain.clone();
+    open.extend([node(3, Some(1), Role::Dialog), node(4, Some(3), Role::MenuItem)]);
+    update(&mut hub, frame(open));
+    update(&mut hub, frame(plain));
+    assert_eq!(hub.events, ["add", "remove"].map(|detail| Ev::object(Ref::Node(1, 1), "ChildrenChanged", detail, 1, V::Ref(Ref::Node(1, 3)))));
 }
 
 #[test]

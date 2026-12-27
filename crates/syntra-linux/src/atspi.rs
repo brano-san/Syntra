@@ -25,6 +25,7 @@ const CACHE: &str = "org.a11y.atspi.Cache";
 const CACHE_ITEM: &str = "((so)(so)(so)iiassusau)";
 const OBJECT_EVENTS: &str = "org.a11y.atspi.Event.Object";
 const FOCUS_EVENTS: &str = "org.a11y.atspi.Event.Focus";
+const WINDOW_EVENTS: &str = "org.a11y.atspi.Event.Window";
 const UNKNOWN_METHOD: &str = "org.freedesktop.DBus.Error.UnknownMethod";
 const UNKNOWN_OBJECT: &str = "org.freedesktop.DBus.Error.UnknownObject";
 const UNKNOWN_PROPERTY: &str = "org.freedesktop.DBus.Error.UnknownProperty";
@@ -65,6 +66,7 @@ static HUB: Mutex<Hub> = Mutex::new(Hub { windows: Vec::new(), events: Vec::new(
 struct Win {
     id: WindowId,
     origin: (i32, i32),
+    active: bool,
 
     index: HashMap<u64, usize>,
     children: Vec<Vec<usize>>,
@@ -191,12 +193,13 @@ pub(crate) struct Ev {
     pub member: &'static str,
     pub detail: &'static str,
     pub d1: i32,
+    pub d2: i32,
     pub any: V,
 }
 
 impl Ev {
     fn object(at: Ref, member: &'static str, detail: &'static str, d1: i32, any: V) -> Self {
-        Ev { at, iface: OBJECT_EVENTS, member, detail, d1, any }
+        Ev { at, iface: OBJECT_EVENTS, member, detail, d1, d2: 0, any }
     }
 }
 
@@ -217,7 +220,10 @@ fn poke() {
 }
 
 impl Win {
-    fn build(mut tree: Tree, origin: (i32, i32)) -> Option<Self> {
+    fn build(mut tree: Tree, origin: (i32, i32), active: bool) -> Option<Self> {
+        if !active {
+            tree.focus = None;
+        }
         let root = tree.nodes.iter().position(|n| n.parent.is_none())?;
         tree.nodes[..=root].rotate_right(1);
         let index: HashMap<_, _> = tree.nodes.iter().enumerate().map(|(i, n)| (n.id, i)).collect();
@@ -237,7 +243,7 @@ impl Win {
             count += 1;
             pending.extend(children[k].iter().copied());
         }
-        (count == tree.nodes.len()).then_some(Self { id: 1, tree, origin, index, children, parents })
+        (count == tree.nodes.len()).then_some(Self { id: 1, tree, active, origin, index, children, parents })
     }
     fn root(&self) -> Ref {
         Ref::Node(self.id, self.tree.nodes[0].id)
@@ -260,63 +266,123 @@ pub fn announce(message: &str, urgent: bool) {
     enqueue(&mut hub, Ev::object(at, "Announcement", "", if urgent { 2 } else { 1 }, V::S(message.into())));
     poke();
 }
-pub fn publish(tree: Option<Tree>, origin: (i32, i32)) {
-    let next = tree.and_then(|t| Win::build(t, origin));
+pub fn publish(tree: Option<Tree>, origin: (i32, i32), active: bool) {
+    let next = tree.and_then(|t| Win::build(t, origin, active));
     let mut hub = hub();
+    update(&mut hub, next);
+    if !hub.events.is_empty() {
+        poke();
+    }
+}
+
+fn selection(n: &Node) -> (i32, i32) {
+    let text = n.value.as_deref().unwrap_or_default();
+    let offset = |byte: usize| text[..text.floor_char_boundary(byte.min(text.len()))].chars().count() as i32;
+    if let Some(s) = n.text_selection {
+        (offset(s.anchor_byte), offset(s.caret_byte))
+    } else {
+        let end = offset(text.len());
+        (end, end)
+    }
+}
+
+fn edit_events(hub: &mut Hub, at: &Ref, before: &Node, after: &Node) {
+    let old = before.value.as_deref().unwrap_or_default();
+    let new = after.value.as_deref().unwrap_or_default();
+    if old != new {
+        let prefix: usize = old.chars().zip(new.chars()).take_while(|(a, b)| a == b).map(|(c, _)| c.len_utf8()).sum();
+        let start = old[..prefix].chars().count() as i32;
+        let old = &old[prefix..];
+        let new = &new[prefix..];
+        let suffix: usize = old.chars().rev().zip(new.chars().rev()).take_while(|(a, b)| a == b).map(|(c, _)| c.len_utf8()).sum();
+        for (detail, text) in [("delete", old), ("insert", new)] {
+            let change = &text[..text.len() - suffix];
+            if !change.is_empty() {
+                let mut event = Ev::object(at.clone(), "TextChanged", detail, start, V::S(change.into()));
+                event.d2 = change.chars().count() as i32;
+                enqueue(hub, event);
+            }
+        }
+    }
+    let (a, b) = selection(before);
+    let (c, d) = selection(after);
+    if (a != b || c != d) && (a.min(b), a.max(b)) != (c.min(d), c.max(d)) {
+        enqueue(hub, Ev::object(at.clone(), "TextSelectionChanged", "", 0, V::I(0)));
+    }
+    if b != d {
+        enqueue(hub, Ev::object(at.clone(), "TextCaretMoved", "", d, V::I(0)));
+    }
+}
+
+fn children_changed(hub: &mut Hub, previous: &Win, next: &Win, before: usize, after: usize) {
+    let parent = Ref::Node(previous.id, previous.tree.nodes[before].id);
+    for (index, &k) in previous.children[before].iter().enumerate().rev() {
+        let child = previous.tree.nodes[k].id;
+        if next.index.get(&child).is_none_or(|&new| next.parents[new] != after) {
+            enqueue(hub, Ev::object(parent.clone(), "ChildrenChanged", "remove", index as i32, V::Ref(Ref::Node(previous.id, child))));
+        }
+    }
+    for (index, &k) in next.children[after].iter().enumerate() {
+        let child = next.tree.nodes[k].id;
+        if previous.index.get(&child).is_none_or(|&old| previous.parents[old] != before) {
+            enqueue(hub, Ev::object(parent.clone(), "ChildrenChanged", "add", index as i32, V::Ref(Ref::Node(next.id, child))));
+        }
+    }
+}
+
+fn update(hub: &mut Hub, next: Option<Win>) {
     let old = hub.windows.pop();
     if old.as_ref().map(Win::root) != next.as_ref().map(Win::root) {
         if let Some(w) = &old {
-            enqueue(&mut hub, Ev::object(Ref::App, "ChildrenChanged", "remove", 0, V::Ref(w.root())));
+            enqueue(hub, Ev::object(Ref::App, "ChildrenChanged", "remove", 0, V::Ref(w.root())));
         }
         if let Some(w) = &next {
-            enqueue(&mut hub, Ev::object(Ref::App, "ChildrenChanged", "add", 0, V::Ref(w.root())));
+            enqueue(hub, Ev::object(Ref::App, "ChildrenChanged", "add", 0, V::Ref(w.root())));
         }
     }
     let prev = old.as_ref().and_then(|w| w.tree.focus);
     let focus = next.as_ref().and_then(|w| w.tree.focus);
+    let was_active = old.as_ref().is_some_and(|w| w.active);
+    if let Some(w) = &next {
+        if w.active != was_active {
+            enqueue(hub, state_event(w.root(), "active", w.active));
+            let member = if w.active { "Activate" } else { "Deactivate" };
+            enqueue(hub, Ev { at: w.root(), iface: WINDOW_EVENTS, member, detail: "", d1: 0, d2: 0, any: V::S(w.tree.nodes[0].name.clone()) });
+        }
+    }
     if let (Some(a), Some(b)) = (&old, &next) {
-        for n in &b.tree.nodes {
+        for (index, n) in b.tree.nodes.iter().enumerate() {
             let at = Ref::Node(1, n.id);
-            let Some(&k) = a.index.get(&n.id) else {
-                if let Some(parent) = n.parent {
-                    enqueue(&mut hub, Ev::object(Ref::Node(1, parent), "ChildrenChanged", "add", -1, V::Ref(at)));
-                }
-                continue;
-            };
+            let Some(&k) = a.index.get(&n.id) else { continue };
+            children_changed(hub, a, b, k, index);
             let was = &a.tree.nodes[k];
             if was.name != n.name {
-                enqueue(&mut hub, Ev::object(at.clone(), "PropertyChange", "accessible-name", 0, V::S(n.name.clone())));
+                enqueue(hub, Ev::object(at.clone(), "PropertyChange", "accessible-name", 0, V::S(n.name.clone())));
             }
-            if was.value != n.value {
-                enqueue(&mut hub, Ev::object(at.clone(), "PropertyChange", "accessible-value", 0, V::S(n.value.clone().unwrap_or_default())));
+            if n.role == Role::Edit {
+                if was.value != n.value || was.text_selection != n.text_selection {
+                    edit_events(hub, &at, was, n);
+                }
+            } else if was.value != n.value && n.help.is_none() {
+                enqueue(hub, Ev::object(at.clone(), "PropertyChange", "accessible-description", 0, V::S(n.value.clone().unwrap_or_default())));
             }
             for (name, old, new) in [("selected", was.selected, n.selected), ("expanded", was.expanded, n.expanded), ("enabled", Some(was.enabled), Some(n.enabled))] {
                 if old != new {
-                    enqueue(&mut hub, state_event(at.clone(), name, new == Some(true)));
-                }
-            }
-        }
-        for n in &a.tree.nodes {
-            if !b.index.contains_key(&n.id) {
-                if let Some(parent) = n.parent {
-                    enqueue(&mut hub, Ev::object(Ref::Node(1, parent), "ChildrenChanged", "remove", -1, V::Ref(Ref::Node(1, n.id))));
+                    enqueue(hub, state_event(at.clone(), name, new == Some(true)));
                 }
             }
         }
     }
     if prev != focus {
         if let Some(id) = prev {
-            enqueue(&mut hub, state_event(Ref::Node(1, id), "focused", false));
+            enqueue(hub, state_event(Ref::Node(1, id), "focused", false));
         }
         if let Some(id) = focus {
-            enqueue(&mut hub, state_event(Ref::Node(1, id), "focused", true));
-            enqueue(&mut hub, Ev { at: Ref::Node(1, id), iface: FOCUS_EVENTS, member: "Focus", detail: "", d1: 0, any: V::I(0) });
+            enqueue(hub, state_event(Ref::Node(1, id), "focused", true));
+            enqueue(hub, Ev { at: Ref::Node(1, id), iface: FOCUS_EVENTS, member: "Focus", detail: "", d1: 0, d2: 0, any: V::I(0) });
         }
     }
     hub.windows.extend(next);
-    if !hub.events.is_empty() {
-        poke();
-    }
 }
 fn role(t: &Tree, k: usize) -> (u32, &'static str) {
     let n = &t.nodes[k];
@@ -347,9 +413,12 @@ fn role(t: &Tree, k: usize) -> (u32, &'static str) {
     }
 }
 
-fn states(t: &Tree, k: usize) -> [u32; 2] {
+fn states(t: &Tree, k: usize, active: bool) -> [u32; 2] {
     let n = &t.nodes[k];
     let mut bits = 1u64 << 25 | 1 << 30;
+    if k == 0 && active {
+        bits |= 1 << 1;
+    }
     if n.enabled {
         bits |= 1 << 8 | 1 << 24;
     }
@@ -516,7 +585,7 @@ fn node_info(v: View) -> Info {
         children: v.win.children[v.k].iter().map(|&c| v.at(c)).collect(),
         index: index.map_or(-1, |i| i as i32),
         role: role(t, v.k),
-        states: states(t, v.k),
+        states: states(t, v.k, v.win.active),
         attrs,
         interfaces: interfaces(n.role),
     }
@@ -588,7 +657,7 @@ impl Answer<'_> {
             (TEXT, "CharacterCount") => V::I(view?.content().chars().count() as i32),
             (TEXT, "CaretOffset") => {
                 let v = view?;
-                V::I(if v.node().role == Role::Edit { v.content().chars().count() as i32 } else { 0 })
+                V::I(if v.node().role == Role::Edit { selection(v.node()).1 } else { 0 })
             }
             _ => return None,
         })
@@ -669,8 +738,23 @@ fn node_call(v: View, iface: &str, member: &str, args: &[Arg], act: &dyn Fn(Wind
             vec![V::S(content.chars().skip(start).take(end - start).collect())]
         }
         (TEXT, "GetCharacterAtOffset") => vec![V::I(usize::try_from(first).ok().and_then(|i| content.chars().nth(i)).map_or(0, |c| c as i32))],
+        (TEXT, "GetTextAtOffset" | "GetStringAtOffset") if int(args.get(1)) == 0 => {
+            let index = usize::try_from(first).unwrap_or_default();
+            let value = content.chars().nth(index);
+            let start = if value.is_some() { index as i32 } else { content.chars().count() as i32 };
+            vec![V::S(value.map_or_else(String::new, |c| c.to_string())), V::I(start), V::I(start + i32::from(value.is_some()))]
+        }
         (TEXT, "GetTextAtOffset" | "GetStringAtOffset") => whole(),
-        (TEXT, "GetNSelections") => vec![V::I(0)],
+        (TEXT, "GetAttributes" | "GetAttributeRun") => vec![V::Dict(Vec::new()), V::I(0), V::I(content.chars().count() as i32)],
+        (TEXT, "GetNSelections") => {
+            let (anchor, caret) = selection(n);
+            vec![V::I(i32::from(anchor != caret))]
+        }
+        (TEXT, "GetSelection") => {
+            let (anchor, caret) = selection(n);
+            let (start, end) = if first == 0 && anchor != caret { (anchor.min(caret), anchor.max(caret)) } else { (-1, -1) };
+            vec![V::I(start), V::I(end)]
+        }
         (TEXT, "GetDefaultAttributes") => vec![V::Dict(Vec::new())],
         _ => return Err(UNKNOWN_METHOD),
     })
@@ -823,7 +907,7 @@ impl<'a> Conn<'a> {
         // SAFETY: The private connection and its D-Bus objects remain live for these calls.
         unsafe {
             let msg = (self.api.new_signal)(cstr(&e.at.path()).as_ptr(), cstr(e.iface).as_ptr(), cstr(e.member).as_ptr());
-            self.send(msg, &[V::S(e.detail.into()), V::I(e.d1), V::I(0), V::Var(Box::new(e.any.clone())), V::Props(Vec::new())]);
+            self.send(msg, &[V::S(e.detail.into()), V::I(e.d1), V::I(e.d2), V::Var(Box::new(e.any.clone())), V::Props(Vec::new())]);
         }
     }
 

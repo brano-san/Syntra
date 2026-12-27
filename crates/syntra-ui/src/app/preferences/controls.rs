@@ -81,7 +81,7 @@ impl App {
         ui.gfx.dl.outline(field, if self.preferences.query { p.focus } else { p.outline }, 7. * k, k);
         *ime = pop.editor.draw(ui, field.inset(10. * k, 6. * k), self.preferences.query, search);
         if let Some(node) = sf.put(field, A::Field(Field::Dialog(pop.field)), Role::Edit, search) {
-            node.value = Some(pop.editor.draft.text.clone());
+            pop.editor.describe(node, usize::MAX);
         }
         let filter = !pop.editor.draft.text.trim().is_empty();
         let screen = if filter { ui.say("Search results", "Результаты поиска") } else { page.label(l) };

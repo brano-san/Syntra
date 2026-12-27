@@ -765,7 +765,7 @@ impl App {
             let hint = if pop.kind == Panel::Import { ui.say("Search by title, project or date", "Поиск по названию, проекту или дате") } else { l.t(title) };
             *ime = pop.editor.draw(ui, field.inset(10. * k, 7. * k), true, hint);
             if let Some(n) = sf.put(field, A::Field(Field::Dialog(pop.field)), Role::Edit, l.t(title)) {
-                n.value = Some(pop.editor.draft.text.clone())
+                pop.editor.describe(n, usize::MAX);
             }
         } else if pop.kind == Panel::Quota {
             for check in self.checks.values() {

@@ -109,7 +109,7 @@ impl App {
         );
         let suggestion = c.prompt_suggestion.as_ref().filter(|_| show_prompt).and_then(|s| s.text.as_deref());
         if let Some(node) = self.surface.put(input, Action::Field(Field::Composer(id)), Role::Edit, l.t(L::Prompt)) {
-            node.value = Some(c.editor.draft.text[..c.editor.draft.text.floor_char_boundary(c.editor.draft.text.len().min(4096))].into());
+            c.editor.describe(node, 4096);
             if let Some(text) = suggestion {
                 node.help = Some(format!("{text} · {}", ui.say("Tab to insert · Esc to dismiss", "Tab — вставить · Esc — скрыть")));
             }

@@ -32,6 +32,12 @@ pub struct SetPosition {
     pub size: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextSelection {
+    pub anchor_byte: usize,
+    pub caret_byte: usize,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Node {
     pub id: u64,
@@ -39,6 +45,7 @@ pub struct Node {
     pub role: Role,
     pub name: String,
     pub value: Option<String>,
+    pub text_selection: Option<TextSelection>,
     pub help: Option<String>,
     pub bounds: Rect,
     pub focusable: bool,
@@ -50,7 +57,7 @@ pub struct Node {
 
 impl Node {
     pub fn new(id: u64, parent: Option<u64>, role: Role, name: impl Into<String>, bounds: Rect) -> Self {
-        Self { id, parent, role, name: name.into(), value: None, help: None, bounds, focusable: false, enabled: true, selected: None, expanded: None, position: None }
+        Self { id, parent, role, name: name.into(), value: None, text_selection: None, help: None, bounds, focusable: false, enabled: true, selected: None, expanded: None, position: None }
     }
 }
 
