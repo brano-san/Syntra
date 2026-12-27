@@ -3,7 +3,7 @@ use super::paint::{center, wrap_line};
 
 impl Popup {
     pub(super) fn confirmation(&self) -> bool {
-        self.entries.last().is_some_and(|entry| matches!(entry.action, Action::RunCodex(..) | Action::RunRemote(_) | Action::CodexExtra(_, "voice", _)))
+        self.entries.last().is_some_and(|entry| matches!(entry.action, Action::RunCodex(..) | Action::RunSeparateReview(..) | Action::RunRemote(_) | Action::CodexExtra(_, "voice", _)))
             || matches!(self.kind, Panel::FullDefault | Panel::FullAccess(_) | Panel::Delete(_) | Panel::DeleteProject(_) | Panel::ClaudeSlash(_))
     }
 }
@@ -21,7 +21,11 @@ impl App {
             Panel::FullDefault => ui.say("Full access by default", "Полный доступ по умолчанию"),
             _ => l.t(L::Full),
         };
-        let Some((confirm, rows)) = pop.entries.split_last() else { return };
+        let (alternate, entries) = match pop.entries.split_last() {
+            Some((item, rest)) if matches!(item.action, Action::RunSeparateReview(..)) => (Some(item), rest),
+            _ => (None, pop.entries.as_slice()),
+        };
+        let Some((confirm, rows)) = entries.split_last() else { return };
         let Some((cancel, details)) = rows.split_last() else { return };
         let Some((subject, body)) = details.split_first() else { return };
         let danger = matches!(pop.kind, Panel::Delete(_) | Panel::DeleteProject(_));
@@ -35,7 +39,8 @@ impl App {
         let primary = (ui.measure(&confirm.name, Style::Control) + 32. * k).min(width);
         let neutral = (ui.measure(&cancel.name, Style::Control) + 32. * k).max(84. * k);
         let stacked = primary + neutral + 8. * k > width;
-        let footer = if stacked { button * 2. + 8. * k } else { button };
+        let main_footer = if stacked { button * 2. + 8. * k } else { button };
+        let footer = main_footer + if alternate.is_some() { button + 8. * k } else { 0. };
         let mut lines = Vec::new();
         let mut total = 0.;
         for item in body {
@@ -84,9 +89,10 @@ impl App {
         }
         let y = r.bottom() - footer - 16. * k;
         ui.gfx.dl.rect(Rect::new(left, y - 12. * k, width, k), p.border);
-        let primary = Rect::new(if stacked { left } else { left + width - primary }, y + footer - button, if stacked { width } else { primary }, button);
+        let primary = Rect::new(if stacked { left } else { left + width - primary }, y + main_footer - button, if stacked { width } else { primary }, button);
         let neutral = Rect::new(if stacked { left } else { primary.x - 8. * k - neutral }, y, if stacked { width } else { neutral }, button);
-        for (area, item, ink) in [(neutral, cancel, p.text), (primary, confirm, color)] {
+        let extra = alternate.map(|item| (Rect::new(left, y + footer - button, width, button), item, color));
+        for (area, item, ink) in [(neutral, cancel, p.text), (primary, confirm, color)].into_iter().chain(extra) {
             let selected = pop.entries.get(pop.selected).is_some_and(|chosen| chosen.action == item.action);
             let hover = ui.hovered(area);
             let action = item.action != Action::Dismiss;

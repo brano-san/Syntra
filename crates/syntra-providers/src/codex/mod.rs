@@ -76,6 +76,7 @@ pub struct CodexAdapter {
     account: account::Account,
     owner_epoch: u64,
     terminals_unavailable: bool,
+    separate_review: bool,
     diagnostics: Diagnostics,
     warned_invalid_response: bool,
 }
@@ -125,6 +126,7 @@ impl CodexAdapter {
             account: Default::default(),
             owner_epoch: 0,
             terminals_unavailable: false,
+            separate_review: false,
             diagnostics: Default::default(),
             warned_invalid_response: false,
         }

@@ -50,11 +50,26 @@ fn valid(app: &App, c: &Chat, key: u64, q: &CodexResult) -> bool {
     q.request == key && c.meta.provider == ProviderKind::Codex && app.settings.enabled(c.meta.provider) && c.scope == Scope::Foreground && c.status.connection == Some(q.connection) && c.status.link == Link::Ready && profile(app, c) == q.profile
 }
 
+fn separate(c: &Chat) -> bool {
+    c.status.ready.as_ref().is_some_and(|r| r.capabilities.separate_review && c.meta.external_id.as_ref() == Some(&r.external_id))
+        && !c.meta.archived
+        && !c.meta.settings.awaiting_catalog
+        && c.meta.history.issue.is_none()
+        && !c.save_failed
+        && c.saving_settings == 0
+        && c.status.approvals.is_empty()
+        && slash::parse(&c.editor.draft.text).is_some_and(|(name, args)| name.eq_ignore_ascii_case("review") && args.trim().is_empty())
+}
+
 pub(super) fn entries(app: &App, c: &Chat, key: u64) -> Vec<Item> {
     let l = app.lang();
     let say = |en, ru| if l.0 { ru } else { en };
     let Some(q) = c.command_result.as_ref().filter(|q| valid(app, c, key, q)) else { return vec![Item::new(l.t(L::SlashExpired), Action::Dismiss)] };
-    let label = COMMANDS.iter().find(|r| r.2 == q.op).map_or("", |r| l.t(r.1));
+    let label = if q.op == Op::Review && slash::parse(&c.editor.draft.text).is_some_and(|(_, args)| args.trim().is_empty()) {
+        say("Review uncommitted changes", "Проверка незакоммиченных изменений")
+    } else {
+        COMMANDS.iter().find(|r| r.2 == q.op).map_or("", |r| l.t(r.1))
+    };
     let mut rows = vec![Item::new(label, Action::Disabled).value(&l.target(&c.meta.root.target))];
     match &q.state {
         State::Confirm => {
@@ -66,13 +81,22 @@ pub(super) fn entries(app: &App, c: &Chat, key: u64) -> Vec<Item> {
             } else if q.op == Op::Daybreak {
                 say("Saves the thread preference only. Access stays unchanged.", "Сохранится только выбор для чата. Права не изменятся.")
             } else if q.op == Op::Review {
-                say("Starts a review in this chat. May use tools and quota.", "Запустит проверку в чате. Возможен расход лимита и вызов инструментов.")
+                if separate(c) {
+                    say("A separate review is read-only and shares this Git working tree. Both options may use tools and quota.", "В отдельном чате доступно только чтение в той же папке Git. Оба варианта могут расходовать лимит и вызывать инструменты.")
+                } else {
+                    say("Only available in this chat. May use tools and quota.", "Доступно только в этом чате. Возможен расход лимита и вызов инструментов.")
+                }
             } else {
                 say("Changes this chat’s goal. Codex may continue working and use quota.", "Изменит цель чата. Codex может продолжить работу и расходовать лимит.")
             };
             rows.push(Item::new(hint, Action::Disabled));
             rows.push(Item::new(l.t(L::Cancel), Action::Dismiss));
-            rows.push(Item::new(say("Confirm command", "Подтвердить команду"), Action::RunCodex(c.meta.id, key)));
+            let separate = q.op == Op::Review && separate(c);
+            let title = if separate { say("Confirm command in this chat", "Подтвердить команду в этом чате") } else { say("Confirm command", "Подтвердить команду") };
+            rows.push(Item::new(title, Action::RunCodex(c.meta.id, key)));
+            if separate {
+                rows.push(Item::new(say("Review separately · read only", "Проверить отдельно · только чтение"), Action::RunSeparateReview(c.meta.id, key)));
+            }
         }
         State::Waiting => rows.push(Item::new(say("Waiting for Codex…", "Ожидание Codex…"), Action::Disabled)),
         State::Done(None) => rows.push(Item::new(say("Request failed or unsupported. Check Codex before retrying.", "Ошибка или команда недоступна. Перед повтором проверьте Codex."), Action::Dismiss)),
@@ -120,9 +144,10 @@ impl App {
         }
     }
 
-    pub(in crate::app) fn run_codex(&mut self, id: SessionId, request: u64) {
+    pub(in crate::app) fn run_codex(&mut self, id: SessionId, request: u64, new_thread: bool) {
         let Some(c) = self.chats.get(&id) else { return };
-        if !self.popup.as_ref().is_some_and(|p| p.kind == Panel::Commands(id, Listing::Codex(request)) && p.entries.iter().any(|e| e.action == Action::RunCodex(id, request))) || self.current() != Some(id) {
+        let action = if new_thread { Action::RunSeparateReview(id, request) } else { Action::RunCodex(id, request) };
+        if !self.popup.as_ref().is_some_and(|p| p.kind == Panel::Commands(id, Listing::Codex(request)) && p.entries.iter().any(|e| e.action == action)) || self.current() != Some(id) {
             return;
         }
         let Some(q) = c.command_result.as_ref().filter(|q| valid(self, c, request, q) && matches!(q.state, State::Confirm) && c.editor.draft.revision == q.revision && c.pending.is_none() && c.status.turn.is_none()) else {
@@ -133,13 +158,72 @@ impl App {
         if lookup(&name.to_lowercase()) != Some(q.op) {
             return;
         }
-        let command = AgentCommand::Codex { request, op: q.op, args: args.trim().to_owned() };
         let connection = q.connection;
+        let effect = if new_thread {
+            let Some(source) = c.meta.external_id.clone().filter(|_| q.op == Op::Review && separate(c)) else {
+                self.error(self.lang().t(L::SlashExpired));
+                return;
+            };
+            Effect::ReviewSession { parent: id, connection, request, source, profile: q.profile }
+        } else {
+            let command = AgentCommand::Codex { request, op: q.op, args: args.trim().to_owned() };
+            Effect::Agent(CommandEnvelope { session: id, connection, command })
+        };
         if let Some(q) = self.chats.get_mut(&id).and_then(|c| c.command_result.as_mut()) {
             q.state = State::Waiting;
         }
         self.refresh_choices();
-        self.route(Effect::Agent(CommandEnvelope { session: id, connection, command }));
+        self.route(effect);
+    }
+
+    pub(in crate::app) fn review_created(&mut self, parent: SessionId, connection: ConnectionId, request: u64, meta: SessionMeta) {
+        let id = meta.id;
+        let mut chat = Chat::stored(StoredSession { meta, revision: 0, blocks: 0, workers: Default::default(), draft: Draft::default(), view: Default::default() });
+        chat.opened = true;
+        chat.started = true;
+        self.chats.insert(id, chat);
+        self.sidebar_dirty = true;
+        if self.current() != Some(parent) || !self.popup.as_ref().is_some_and(|p| p.kind == Panel::Commands(parent, Listing::Codex(request))) {
+            return;
+        }
+        let Some(c) = self.chats.get(&parent) else { return };
+        if !c.command_result.as_ref().is_some_and(|q| q.connection == connection && q.revision == c.editor.draft.revision && valid(self, c, request, q) && matches!(q.state, State::Waiting)) {
+            return;
+        }
+        self.popup = None;
+        self.suggestions = None;
+        let old = self.active();
+        self.reveal(id, None);
+        self.changed_layout(old);
+    }
+
+    pub(in crate::app) fn review_parent(&self, child: &Chat) -> Option<&Chat> {
+        let link = child.meta.history.review.as_ref()?;
+        self.chats.get(&link.parent).filter(|parent| {
+            parent.meta.provider == ProviderKind::Codex
+                && child.meta.provider == ProviderKind::Codex
+                && parent.meta.root == child.meta.root
+                && parent.meta.project == child.meta.project
+                && (parent.meta.external_id.as_ref() == Some(&link.thread) || parent.meta.history.previous.iter().any(|(key, _)| key == &link.thread))
+        })
+    }
+
+    pub(in crate::app) fn review_links(&self, chat: &Chat) -> Vec<Item> {
+        if chat.meta.provider != ProviderKind::Codex {
+            return vec![];
+        }
+        let l = self.lang();
+        let mut rows = vec![];
+        if let Some(parent) = self.review_parent(chat) {
+            rows.push(Item::new(if l.0 { "К исходному чату" } else { "Back to source chat" }, Action::Reveal(parent.meta.id, None)).value(&parent.title(l)));
+        }
+        let mut children: Vec<_> = self.chats.values().filter(|c| self.review_parent(c).is_some_and(|p| p.meta.id == chat.meta.id)).collect();
+        children.sort_unstable_by_key(|c| std::cmp::Reverse((c.meta.created_ms, c.meta.id)));
+        for child in children.into_iter().take(12) {
+            let when = quota::clock(child.meta.created_ms.saturating_add(self.utc_offset_ms), now_ms().saturating_add(self.utc_offset_ms));
+            rows.push(Item::new(if l.0 { "Открыть проверку" } else { "Open code review" }, Action::Reveal(child.meta.id, None)).value(&when).help(child.title(l)));
+        }
+        rows
     }
 
     pub(in crate::app) fn codex_result(&mut self, id: SessionId, conn: ConnectionId, key: u64, rows: Option<Vec<String>>) {

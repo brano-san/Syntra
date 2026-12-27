@@ -211,6 +211,7 @@ enum Action {
     Check(Target),
     Diagnose(Arc<availability::Review>, availability::Step),
     RunCodex(SessionId, u64),
+    RunSeparateReview(SessionId, u64),
     OpenDot(SessionId, TargetPath),
     ConnectDot,
     InsertDot(ConnectionId, &'static str),

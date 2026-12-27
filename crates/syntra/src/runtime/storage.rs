@@ -461,6 +461,7 @@ impl Engine {
                     self.drive_queue(id);
                 }
             }
+            Receipt::Create(id) if self.reviews.contains_key(&id) => self.review_saved(id, success),
             Receipt::Create(id) if !success => self.store_failed(id),
             Receipt::Delete(session) => {
                 let pending = self.storage.deleting.remove(&session).flatten();
@@ -478,6 +479,7 @@ impl Engine {
             Receipt::Checkpoint => {
                 use syntra_core::update::Failure;
                 let busy = !self.sides.is_empty()
+                    || !self.reviews.is_empty()
                     || self.dot.is_some()
                     || self.pool.blocks_restart()
                     || !self.storage.deleting.is_empty()

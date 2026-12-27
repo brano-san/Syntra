@@ -321,11 +321,18 @@ pub enum Language {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SessionHistory {
+    pub review: Option<ReviewOrigin>,
     pub forked_from: Option<NativeId>,
     pub account: Option<u64>,
     pub issue: Option<crate::event::DisconnectReason>,
     pub previous: Vec<(NativeId, Option<u64>)>,
     pub source: Option<HistorySource>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewOrigin {
+    pub parent: SessionId,
+    pub thread: NativeId,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

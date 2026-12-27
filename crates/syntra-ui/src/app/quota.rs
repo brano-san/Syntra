@@ -102,7 +102,7 @@ fn reason(l: Lang, q: Option<&QuotaEntry>) -> &str {
         _ => l.t(L::NoData),
     }
 }
-fn clock(at_ms: i64, now_ms: i64) -> String {
+pub(super) fn clock(at_ms: i64, now_ms: i64) -> String {
     const DAY_MS: i64 = 86_400_000;
     let time = format!("{:02}:{:02}", at_ms.div_euclid(3_600_000).rem_euclid(24), at_ms.div_euclid(60_000).rem_euclid(60));
     let day = at_ms.div_euclid(DAY_MS);

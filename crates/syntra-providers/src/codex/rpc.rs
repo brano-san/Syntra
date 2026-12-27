@@ -267,6 +267,8 @@ impl CodexAdapter {
         match p {
             Pending::Initialize => {
                 self.phase = Phase::Ready;
+                self.separate_review =
+                    string(&result, "userAgent").and_then(|s| s.split_ascii_whitespace().next()).and_then(|s| s.split_once('/')).and_then(|(_, version)| version.strip_prefix("0.177.")).and_then(|patch| patch.parse::<u32>().ok()).is_some_and(|patch| patch >= 4);
                 out.write(None, encode(&json!({"method":"initialized"})));
                 self.call(Pending::Models(Vec::new(), 0), "model/list", json!({}), out);
                 self.read_account(now, out);

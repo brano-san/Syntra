@@ -64,6 +64,21 @@ pub fn set_icon(db: &Connection, p: ProjectId, revision: u32, bytes: Option<Vec<
     Ok(())
 }
 pub fn create(db: &Connection, m: SessionMeta) -> Result<()> {
+    if let Some(review) = &m.history.review {
+        let parent = metadata(db, review.parent)?;
+        if m.provider != syntra_core::event::ProviderKind::Codex
+            || parent.provider != m.provider
+            || parent.root != m.root
+            || parent.project != m.project
+            || parent.workspace != m.workspace
+            || parent.external_id.as_ref() != Some(&review.thread)
+            || m.external_id.as_ref().is_none_or(|id| id == &review.thread)
+            || m.history.account != parent.history.account
+            || m.settings.permissions != syntra_core::command::PermissionMode::ReadOnly
+        {
+            return Err(Error::InvalidData);
+        }
+    }
     if let Some(source) = &m.history.source {
         let duplicate = db
             .prepare_cached("SELECT 1 FROM sessions WHERE deleted_ms IS NULL AND target=? AND provider=? AND json_extract(CAST(meta AS TEXT),'$.history.source.session')=? AND json_extract(CAST(meta AS TEXT),'$.history.source.profile')=?")?

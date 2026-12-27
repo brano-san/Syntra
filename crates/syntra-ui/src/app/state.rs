@@ -339,6 +339,7 @@ impl App {
                     }
                 }
             }
+            Update::ReviewCreated { parent, connection, request, meta } => self.review_created(parent, connection, request, *meta),
             Update::CommandResult { session, connection, request, rows } => {
                 if self.chats.get(&session).is_some_and(|c| c.meta.provider == ProviderKind::Claude) {
                     self.remote_result(session, connection, request, rows.is_some());

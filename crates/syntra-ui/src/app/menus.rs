@@ -288,6 +288,7 @@ impl App {
                         rows.extend([Item::new(if l.0 { "Открыть справа" } else { "Open to the right" }, A::OpenBeside(id, Side::Right)), Item::new(if l.0 { "Открыть снизу" } else { "Open below" }, A::OpenBeside(id, Side::Bottom))]);
                     }
                     rows.push(Item::new(if l.0 { "Открыть папку проекта" } else { "Open project folder" }, A::ProjectFolder(c.meta.root.clone())).help(c.meta.root.path.as_ref()));
+                    rows.extend(self.review_links(c));
                     rows.extend(self.dot_item(id));
                     rows.extend([
                         row(L::Rename, A::Open(Panel::Rename(id))),

@@ -384,3 +384,47 @@ fn codex_context_respects_saved_off_and_never_duplicates_the_status_line() {
         assert!(!a.codex_status(&a.chats[&id], a.lang()).contains(a.lang().t(L::SlashTokens)));
     }
 }
+
+#[test]
+fn separate_review_requires_the_current_protocol_connection_and_unchanged_draft() {
+    for russian in [true, false] {
+        let mut a = scene(1);
+        let id = a.current().unwrap();
+        a.settings.language = if russian { Language::Russian } else { Language::English };
+        let c = a.chats.get_mut(&id).unwrap();
+        c.status.turn = None;
+        c.status.approvals.clear();
+        c.meta.external_id = c.status.ready.as_ref().map(|r| r.external_id.clone());
+        let duplicate = |a: &App| a.popup.as_ref().unwrap().entries.iter().find(|r| matches!(r.action, Action::RunSeparateReview(..))).map(|r| r.action.clone());
+        invoke(&mut a, "/review");
+        let p = a.popup.as_ref().unwrap();
+        assert!(p.confirmation());
+        assert!(duplicate(&a).is_none());
+        assert!(p.entries.iter().any(|r| r.name.contains(if russian { "только в этом чате" } else { "Only available in this chat" })));
+        a.chats.get_mut(&id).unwrap().status.ready.as_mut().unwrap().capabilities.separate_review = true;
+        invoke(&mut a, "/review --base main");
+        assert!(duplicate(&a).is_none());
+        invoke(&mut a, "/review");
+        let action = duplicate(&a).unwrap();
+        assert!(a.popup.as_ref().unwrap().confirmation());
+        assert_eq!(a.popup.as_ref().unwrap().entries[a.popup.as_ref().unwrap().selected].action, Action::Dismiss);
+        let mut cx = Window::default();
+        for width in [340., 1280.] {
+            frame(&mut a, width);
+            assert!(a.surface.tree.nodes.iter().any(|n| n.role == Role::Button && n.name.contains(if russian { "Проверить отдельно" } else { "Review separately" })));
+        }
+        a.chats.get_mut(&id).unwrap().editor.insert(" other", false);
+        a.run(action, Rect::default(), &mut cx);
+        assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::ReviewSession { .. })));
+        invoke(&mut a, "/review");
+        let action = duplicate(&a).unwrap();
+        a.chats.get_mut(&id).unwrap().status.connection = Some(ConnectionId::fresh());
+        a.run(action, Rect::default(), &mut cx);
+        assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::ReviewSession { .. })));
+        invoke(&mut a, "/review");
+        let action = duplicate(&a).unwrap();
+        a.run(action.clone(), Rect::default(), &mut cx);
+        a.run(action, Rect::default(), &mut cx);
+        assert_eq!(a.take_effects().iter().filter(|e| matches!(e, Effect::ReviewSession { parent, .. } if *parent == id)).count(), 1);
+    }
+}

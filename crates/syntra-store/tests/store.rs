@@ -961,3 +961,31 @@ fn replacing_a_thread_commits_boundary_and_provenance_together_or_not_at_all() {
     assert!(next.meta.history.issue.is_none());
     assert_eq!(next.blocks, 1);
 }
+
+#[test]
+fn review_metadata_requires_a_distinct_codex_thread_bound_to_the_source_workspace() {
+    use syntra_core::records::{ReviewOrigin, SessionHistory};
+    let tmp = Temp::new();
+    let db = tmp.open();
+    run(db.create_project(project()));
+    let parent = SessionMeta { provider: ProviderKind::Codex, external_id: Some("main".into()), ..meta() };
+    run(db.create_session(parent.clone()));
+    let link = ReviewOrigin { parent: parent.id, thread: "main".into() };
+    let mut child = SessionMeta { id: SessionId(5), history: Arc::new(SessionHistory { review: Some(link.clone()), ..Default::default() }), external_id: Some("review".into()), ..parent.clone() };
+    child.settings.permissions = syntra_core::command::PermissionMode::ReadOnly;
+    for invalid in [
+        SessionMeta { external_id: parent.external_id.clone(), ..child.clone() },
+        SessionMeta { settings: parent.settings.clone(), ..child.clone() },
+        SessionMeta { project: ProjectId(99), ..child.clone() },
+        SessionMeta { provider: ProviderKind::Claude, ..child.clone() },
+    ] {
+        assert!(db.create_session(invalid).unwrap().wait().is_err());
+    }
+    run(db.create_session(child.clone()));
+    drop(db);
+    let restored = run(tmp.open().snapshot());
+    assert_eq!(restored.sessions.len(), 2);
+    let review = restored.sessions.iter().find(|v| v.meta.id == child.id).unwrap();
+    assert_eq!(review.meta.history.review.as_ref(), Some(&link));
+    assert_eq!(review.meta.external_id, child.external_id);
+}

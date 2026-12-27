@@ -182,6 +182,7 @@ impl CodexAdapter {
         };
         let mut stream = Stream::new(self.connection, id, Route { session, scope: Scope::Foreground }, settings.clone());
         let active = thread["status"]["type"] == "active";
+        let separate_review = self.separate_review && (initial.permissions != PermissionMode::ReadOnly || !result["sandbox"].is_null() || !result["sandboxPolicy"].is_null());
         stream.unknown_turn = active;
         stream.child_owner = self.owner_epoch;
         stream.route.emit(
@@ -192,7 +193,7 @@ impl CodexAdapter {
                 cwd: string(result, "cwd").or_else(|| string(thread, "cwd")).unwrap_or(&state.spec.cwd.path).into(),
                 executable: None,
                 provider_version: field(thread, "cliVersion"),
-                capabilities: Capabilities { steer: true, interrupt: true, resume: true, fork: true, approvals: true, stop_worker: true, message_worker: false, quota_read: true, images: true, ..Capabilities::default() },
+                capabilities: Capabilities { separate_review, steer: true, interrupt: true, resume: true, fork: true, approvals: true, stop_worker: true, message_worker: false, quota_read: true, images: true, ..Capabilities::default() },
             }),
         );
         if let Some(model) = field(result, "model").or_else(|| field(thread, "model")) {
