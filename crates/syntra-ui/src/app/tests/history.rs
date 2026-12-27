@@ -205,6 +205,8 @@ fn transfer_creates_an_isolated_draft_only_with_the_confirmed_text() {
         c.meta.external_id = Some("original".into());
         c.editor.draft.attachments.push(Attachment { source: TargetPath { target: Target::Local, path: "private.png".into() }, media_type: "image/png".into(), image: true });
         let original = c.editor.draft.clone();
+        a.settings.project_models.push(ProjectModel { project: c.meta.project, target: c.meta.root.target.clone(), provider: dest, model: "id2".into(), effort: Some("low".into()) });
+        a.setup.insert((dest, c.meta.root.target.clone()), model_setup("Recipient"));
         frame(&mut a, width);
         let confirm = reviewed_transfer(&mut a, id, &mut cx);
         let expected = format!("Вы\nпроверка\n\n{}\nответ!", provider.label());
@@ -221,6 +223,8 @@ fn transfer_creates_an_isolated_draft_only_with_the_confirmed_text() {
         assert!(!c.started && !c.inherited_access && c.meta.external_id.is_none());
         assert_eq!(*c.meta.history, SessionHistory::default());
         assert_eq!(c.meta.provider, dest);
+        assert_eq!(c.meta.settings.model.as_deref(), Some("id2"));
+        assert_eq!(c.meta.settings.effort.as_deref(), Some("low"));
         assert_eq!(c.meta.root, a.chats[&id].meta.root);
         assert_eq!(c.meta.settings.permissions, PermissionMode::Ask);
         assert_eq!(c.editor.draft.text, expected);

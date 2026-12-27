@@ -43,7 +43,9 @@ impl App {
             Some(ProviderSetup::Ready { models, .. }) => models.as_slice(),
             _ => &[],
         };
-        let mut settings = self.settings.for_new_chat(provider, models);
+        let mut binding = c.meta.clone();
+        binding.provider = provider;
+        let mut settings = self.settings.for_project(&binding, models);
         settings.permissions = PermissionMode::Ask;
         let mut name = models::names(self.lang(), models, &settings).0;
         if settings.awaiting_catalog && settings.model.is_none() {
