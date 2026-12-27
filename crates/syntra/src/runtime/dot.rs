@@ -157,7 +157,7 @@ impl Engine {
     pub(super) fn dot_event(&mut self, event: &HostEvent) -> bool {
         use HostEvent::*;
         let id = match event {
-            Spawned { connection, .. } | SpawnFailed { connection, .. } | Written { connection, .. } | Line { connection, .. } | LineTooLong { connection } | Exited { connection, .. } => *connection,
+            Spawned { connection, .. } | SpawnFailed { connection, .. } | Written { connection, .. } | Line { connection, .. } | LineTooLong { connection, .. } | Exited { connection, .. } => *connection,
             _ => return false,
         };
         let Some(dot) = self.dot.as_mut().filter(|d| d.id == id) else { return false };

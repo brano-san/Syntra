@@ -62,52 +62,82 @@ impl Review {
 }
 
 impl App {
-    fn claude_review(&self, id: SessionId, connection: ConnectionId, name: &str) -> Option<Review> {
-        let c = self.chats.get(&id)?;
+    fn claude_review(&self, id: SessionId, connection: ConnectionId, name: &str) -> Result<Review, &'static str> {
+        use syntra_core::phrase;
+        let l = self.lang();
+        let expired = l.t(L::SlashExpired);
+        let c = self.chats.get(&id).ok_or(expired)?;
+        if self.closing || self.current() != Some(id) {
+            return Err(expired);
+        }
+        if !self.settings.enabled(ProviderKind::Claude) {
+            return Err(phrase!("Claude is disabled. Enable it in provider settings.", "Claude отключён. Включите его в настройках провайдеров."));
+        }
+        if c.meta.provider != ProviderKind::Claude || c.scope != Scope::Foreground {
+            return Err(phrase!("Run this command in the main Claude chat.", "Запустите команду в основном чате Claude."));
+        }
+        if c.meta.archived {
+            return Err(phrase!("Restore this chat from the archive to run a command.", "Чтобы выполнить команду, верните чат из архива."));
+        }
+        if c.meta.history.issue.is_some() {
+            return Err(phrase!("Resolve the history issue or open a new Claude chat.", "Устраните проблему с историей или откройте новый чат Claude."));
+        }
+        if let Some(status) = self.folder_status(id) {
+            return Err(l.t(status));
+        }
+        if c.meta.root.path.is_empty() {
+            return Err(l.t(L::Choose));
+        }
+        match self.setup.get(&(c.meta.provider, c.meta.root.target.clone())) {
+            Some(ProviderSetup::SignedOut { .. }) => return Err(l.t(L::Login)),
+            Some(ProviderSetup::Missing { .. }) => return Err(l.t(L::Install)),
+            Some(ProviderSetup::Foreign { .. }) => return Err(l.t(L::Foreign)),
+            _ => {}
+        }
+        if c.status.connection != Some(connection) || c.status.link != Link::Ready {
+            return Err(phrase!("The Claude connection changed. Reconnect and select the command again.", "Подключение к Claude изменилось. Подключитесь заново и повторно выберите команду."));
+        }
+        if !c.commands.as_ref().is_some_and(|(conn, names)| *conn == connection && names.iter().any(|n| n == name)) {
+            return Err(phrase!("Claude no longer lists this command. Open the command list and choose an available one.", "Claude больше не предлагает эту команду. Откройте список команд и выберите доступную."));
+        }
+        if !c.status.approvals.is_empty() {
+            return Err(phrase!("Respond to the pending Claude request before running a command.", "Сначала ответьте на запрос Claude в этом чате."));
+        }
+        if c.status.turn.is_some() || c.pending.is_some() {
+            return Err(phrase!("Claude is busy. Wait for the reply or stop the current turn.", "Claude занят. Дождитесь ответа или остановите текущий ход."));
+        }
+        if c.outbox.adding.is_some() || c.outbox.taking.is_some() || c.outbox.state.busy || !c.outbox.state.items.is_empty() {
+            return Err(phrase!("Wait for the message queue to clear before running a Claude command.", "Перед запуском команды Claude дождитесь, пока очередь сообщений опустеет."));
+        }
+        if c.attaching > 0 || self.requests.values().any(|r| matches!(r, Request::Clipboard(Field::Composer(s)) | Request::Files(s) if *s == id)) {
+            return Err(phrase!("Finish selecting or pasting files before running the command.", "Сначала завершите выбор или вставку файлов."));
+        }
         let draft = &c.editor.draft;
-        let invoked = claude_slash_invocation(&draft.text)?;
+        if !draft.attachments.is_empty() {
+            return Err(phrase!("Claude commands do not accept attachments. Remove the files before running the command.", "Команды Claude не принимают вложения. Уберите файлы перед запуском команды."));
+        }
+        if !c.editor.preedit.text.is_empty() {
+            return Err(phrase!("Finish composing text before running the command.", "Завершите ввод текста перед запуском команды."));
+        }
+        let invoked = claude_slash_invocation(&draft.text).ok_or(expired)?;
         let text: Arc<str> = match (invoked, name) {
             ("routines", "schedule") => draft.text.replacen("/routines", "/schedule", 1).into(),
             _ if invoked == name => draft.text.as_str().into(),
-            _ => return None,
+            _ => return Err(expired),
         };
-        if self.closing
-            || self.current() != Some(id)
-            || !self.settings.enabled(ProviderKind::Claude)
-            || c.meta.provider != ProviderKind::Claude
-            || c.scope != Scope::Foreground
-            || c.meta.archived
-            || c.meta.history.issue.is_some()
-            || c.meta.root.path.is_empty()
-            || self.folder_status(id).is_some()
-            || c.status.connection != Some(connection)
-            || c.status.link != Link::Ready
-            || c.status.turn.is_some()
-            || !c.status.approvals.is_empty()
-            || c.pending.is_some()
-            || c.outbox.adding.is_some()
-            || c.outbox.taking.is_some()
-            || c.outbox.state.busy
-            || !c.outbox.state.items.is_empty()
-            || c.attaching > 0
-            || self.requests.values().any(|r| matches!(r, Request::Clipboard(Field::Composer(s)) | Request::Files(s) if *s == id))
-            || !draft.attachments.is_empty()
-            || !c.editor.preedit.text.is_empty()
-            || matches!(self.setup.get(&(c.meta.provider, c.meta.root.target.clone())), Some(ProviderSetup::SignedOut { .. } | ProviderSetup::Missing { .. } | ProviderSetup::Foreign { .. }))
-            || !c.commands.as_ref().is_some_and(|(conn, names)| *conn == connection && names.iter().any(|n| n == name))
-        {
-            return None;
-        }
         let settings = c.next_settings(models::catalogue(&self.setup, &c.meta));
         let profile = self.quota.profile(&QuotaScope { provider: c.meta.provider, target: c.meta.root.target.clone() });
         let (model, _) = self.model_names(c);
-        Some(Review { id, connection, root: c.meta.root.clone(), settings, model, profile, revision: draft.revision, name: name.into(), text })
+        Ok(Review { id, connection, root: c.meta.root.clone(), settings, model, profile, revision: draft.revision, name: name.into(), text })
     }
 
     pub(super) fn confirm_claude_slash(&mut self, id: SessionId, connection: ConnectionId, name: &str, cx: &mut dyn WindowCx) {
-        let Some(review) = self.claude_review(id, connection, name) else {
-            self.error(if self.lang().0 { "Команда недоступна. Нужен свободный чат Claude без очереди и вложений." } else { "Command unavailable. Use an idle Claude chat with no queued messages or attachments." });
-            return;
+        let review = match self.claude_review(id, connection, name) {
+            Ok(review) => review,
+            Err(reason) => {
+                self.error(reason);
+                return;
+            }
         };
         if self.model_available(id) {
             self.suggestions = None;
@@ -122,7 +152,7 @@ impl App {
         let review = review.clone();
         self.popup = None;
         let (id, connection) = (review.id, review.connection);
-        if self.claude_review(id, connection, &review.name).as_ref() != Some(&review) {
+        if self.claude_review(id, connection, &review.name).ok().as_ref() != Some(&review) {
             self.error(self.lang().t(L::SlashExpired));
             return;
         }

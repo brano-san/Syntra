@@ -22,12 +22,12 @@ impl Lines {
         self.pipes.entry(process).or_default();
     }
 
-    fn reject(&mut self, process: ProcessId, emit: &mut impl FnMut(HostEvent)) {
+    fn reject(&mut self, process: ProcessId, shared: bool, emit: &mut impl FnMut(HostEvent)) {
         if let Some(line) = self.pipes.get_mut(&process) {
             self.used -= line.bytes.capacity();
             line.bytes = Vec::new();
             line.failed = true;
-            emit(HostEvent::LineTooLong { process });
+            emit(HostEvent::LineTooLong { process, shared });
         }
     }
 
@@ -54,13 +54,13 @@ impl Lines {
             let line = &self.pipes[&process].bytes;
             let len = line.len() + fragment.len();
             if len > LINE_LIMIT {
-                self.reject(process, &mut emit);
+                self.reject(process, false, &mut emit);
                 return;
             }
             let extra = len.saturating_sub(line.capacity());
             while self.used + extra > POOL_LIMIT {
                 let Some((&largest, _)) = self.pipes.iter().max_by_key(|(_, p)| p.bytes.len()) else { return };
-                self.reject(largest, &mut emit);
+                self.reject(largest, true, &mut emit);
                 if largest == process {
                     return;
                 }

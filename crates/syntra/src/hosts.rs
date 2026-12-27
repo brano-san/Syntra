@@ -164,7 +164,7 @@ impl Shared {
             Event::Spawned { process, executable, .. } => connection(process, false).map(|connection| HostEvent::Spawned { connection, executable }),
             Event::SpawnFailed { process, error } => connection(process, true).map(|connection| HostEvent::SpawnFailed { connection, error }),
             Event::Line { process, bytes } => connection(process, false).map(|connection| HostEvent::Line { connection, bytes }),
-            Event::LineTooLong { process } => connection(process, false).map(|connection| HostEvent::LineTooLong { connection }),
+            Event::LineTooLong { process, shared } => connection(process, false).map(|connection| HostEvent::LineTooLong { connection, shared }),
             Event::Written { process, tag } => connection(process, false).map(|connection| HostEvent::Written { connection, tag: message_tag(tag) }),
             Event::Exited { process, code, signal, stderr_tail, truncated, cleanup } => connection(process, true).map(|connection| HostEvent::Exited { connection, code, signal, stderr_tail: String::from_utf8_lossy(&stderr_tail).into_owned(), truncated, cleanup }),
         };

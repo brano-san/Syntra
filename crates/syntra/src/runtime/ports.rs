@@ -125,7 +125,7 @@ pub enum HostEvent {
     Spawned { connection: ConnectionId, executable: String },
     SpawnFailed { connection: ConnectionId, error: HostError },
     Line { connection: ConnectionId, bytes: Vec<u8> },
-    LineTooLong { connection: ConnectionId },
+    LineTooLong { connection: ConnectionId, shared: bool },
     Written { connection: ConnectionId, tag: Option<NativeId> },
     Exited { connection: ConnectionId, code: Option<i32>, signal: Option<i32>, stderr_tail: String, truncated: bool, cleanup: Cleanup },
     Drained { generation: ConnectionId, cleanup: Cleanup },

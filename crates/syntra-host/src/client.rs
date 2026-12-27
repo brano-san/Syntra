@@ -26,7 +26,7 @@ pub enum HostEvent {
     Spawned { process: ProcessId, os_pid: u32, executable: String, cwd: String },
     SpawnFailed { process: ProcessId, error: HostError },
     Line { process: ProcessId, bytes: Vec<u8> },
-    LineTooLong { process: ProcessId },
+    LineTooLong { process: ProcessId, shared: bool },
     Written { process: ProcessId, tag: NativeId },
     Exited { process: ProcessId, code: Option<i32>, signal: Option<i32>, stderr_tail: Vec<u8>, truncated: bool, cleanup: Cleanup },
     Reply { id: RequestId, result: Result<Reply, HostError> },

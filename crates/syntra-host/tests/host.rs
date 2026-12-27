@@ -364,7 +364,7 @@ fn probe_and_version() {
 fn oversized_line_terminates_only_its_process() {
     let (host, rx) = start(false);
     let id = spawned(&host, &rx, launch(&["flood"]));
-    assert!(matches!(next(&rx),HostEvent::LineTooLong{process} if process==id));
+    assert!(matches!(next(&rx),HostEvent::LineTooLong{process,shared:false} if process==id));
     assert!(matches!(next(&rx),HostEvent::Exited{process,cleanup:Cleanup::Complete,..} if process==id));
     spawned(&host, &rx, launch(&["arg", "still alive"]));
     assert!(matches!(next(&rx),HostEvent::Line{bytes,..} if bytes==b"still alive"));

@@ -321,7 +321,7 @@ impl Engine {
     pub(super) fn side_event(&mut self, event: &HostEvent) -> bool {
         use HostEvent::*;
         let connection = match *event {
-            Spawned { connection, .. } | SpawnFailed { connection, .. } | Written { connection, .. } | Line { connection, .. } | LineTooLong { connection } | Exited { connection, .. } => connection,
+            Spawned { connection, .. } | SpawnFailed { connection, .. } | Written { connection, .. } | Line { connection, .. } | LineTooLong { connection, .. } | Exited { connection, .. } => connection,
             _ => return false,
         };
         let Some(q) = self.sides.get(&connection) else { return false };

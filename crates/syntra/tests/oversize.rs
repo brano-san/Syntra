@@ -14,7 +14,8 @@ fn reject_oversize_response_and_keep_other_pane_usable() {
     s.wait_text("Reconnect");
     s.answer("intact");
     s.shot("oversize");
-    assert!(s.node(Role::Alert, "").name.contains("Provider line too long"));
+    let alert = s.node(Role::Alert, "provider response");
+    assert!(alert.name.contains("32 MiB") && alert.name.contains("Reconnect and request a shorter result."), "{}", alert.name);
     assert_eq!(count(&s.tree(), Role::Text, "long-line 33"), 1);
     s.close();
 }

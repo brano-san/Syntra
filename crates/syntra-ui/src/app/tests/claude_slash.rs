@@ -22,6 +22,31 @@ fn review() -> (App, SessionId, Action) {
 }
 
 #[test]
+fn command_refusal_reports_the_specific_blocker_and_preserves_input() {
+    for russian in [false, true] {
+        for (case, en, ru) in [(0, "connection changed", "Подключение"), (1, "command list", "список команд"), (2, "message queue", "очередь сообщений"), (3, "selecting or pasting", "выбор или вставку")] {
+            let (mut a, id, _) = review();
+            a.popup = None;
+            a.settings.language = if russian { Language::Russian } else { Language::English };
+            let chat = a.chats.get_mut(&id).unwrap();
+            let conn = chat.status.connection.unwrap();
+            match case {
+                0 => chat.status.connection = Some(ConnectionId::fresh()),
+                1 => chat.commands = None,
+                2 => chat.outbox.state.busy = true,
+                _ => chat.attaching = 1,
+            }
+            a.confirm_claude_slash(id, conn, "orchard:check", &mut Window::default());
+            let text = &a.toast.as_ref().unwrap().0;
+            assert!(text.contains(if russian { ru } else { en }), "{text}");
+            assert!(!text.contains("--local") && a.popup.is_none());
+            assert_eq!(a.chats[&id].editor.draft.text, TEXT);
+            assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::ClaudeSlash { .. })));
+        }
+    }
+}
+
+#[test]
 fn slash_confirmation_expires_on_content_or_session_change() {
     for change in 0..8 {
         let (mut a, id, confirm) = review();

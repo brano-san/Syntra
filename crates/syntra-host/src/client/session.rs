@@ -351,7 +351,7 @@ impl Session {
                 let credit = &mut input.returned[usize::from(pipe == Pipe::Stderr)];
                 *credit = credit.saturating_add(bytes.0.len() as u32);
                 self.lines.output(process, pipe, &bytes.0, |event| {
-                    if let HostEvent::LineTooLong { process } = event {
+                    if let HostEvent::LineTooLong { process, .. } = event {
                         if let Some(slot) = shared.lock().inputs.get_mut(&process) {
                             slot.closed = true;
                         }

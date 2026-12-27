@@ -10,7 +10,7 @@ fn four_silent_lines_never_block_twenty_other_processes() {
     let mut rejected = Vec::new();
     let mut complete = 0;
     let mut event = |event| match event {
-        HostEvent::LineTooLong { process } => rejected.push(process),
+        HostEvent::LineTooLong { process, shared: true } => rejected.push(process),
         HostEvent::Line { bytes, .. } => {
             assert_eq!(bytes, b"hello");
             complete += 1;

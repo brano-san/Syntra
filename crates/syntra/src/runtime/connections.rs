@@ -590,11 +590,17 @@ impl Engine {
                     self.route(connection, out);
                 }
             }
-            HostEvent::LineTooLong { connection } => self.stop(
-                connection,
-                DisconnectReason::ProtocolError,
-                self.local(phrase!("One line of the provider response exceeded the size limit. Reconnect and request a shorter result.", "Строка в ответе провайдера превысила лимит размера. Подключитесь заново и запросите более короткий результат.")),
-            ),
+            HostEvent::LineTooLong { connection, shared } => {
+                let reason = if shared {
+                    phrase!(
+                        "Concurrent provider responses filled the shared 64 MiB buffer. Wait for other chats to finish, then reconnect.",
+                        "Одновременные ответы провайдеров заполнили общий буфер в 64 МиБ. Дождитесь завершения работы в других чатах и подключитесь заново."
+                    )
+                } else {
+                    phrase!("One line of the provider response exceeded 32 MiB. Reconnect and request a shorter result.", "Одна строка в ответе провайдера превысила 32 МиБ. Подключитесь заново и запросите более короткий результат.")
+                };
+                self.stop(connection, DisconnectReason::ProtocolError, self.local(reason));
+            }
             HostEvent::Written { connection, tag } => self.written(connection, tag),
             HostEvent::Exited { connection, code, signal, stderr_tail, truncated, cleanup } => {
                 let Some(p) = self.processes.get_mut(&connection) else { return };
