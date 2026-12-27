@@ -79,7 +79,7 @@ impl Engine {
             || s.state.transcript().live().any(|b| matches!(&b.body,Body::User{key,..} if key==&sub.message))
         {
             Some(RejectReason::Refused)
-        } else if s.pending.is_some() || s.waiting.is_some() {
+        } else if s.pending.is_some() || s.waiting.is_some() || self.reviews.contains_key(&id) {
             Some(RejectReason::Busy)
         } else if let Some((conn, turn)) = &sub.steer {
             if Some(*conn) != s.connection() {
@@ -286,6 +286,9 @@ impl Engine {
             })
             .collect();
         for routed in out.events {
+            if self.review_event(conn, &routed) {
+                continue;
+            }
             let id = routed.session;
             if self.sessions.get(&id).and_then(Session::connection) != Some(conn) {
                 match routed.event {
@@ -457,6 +460,9 @@ impl Engine {
             return;
         }
         loop {
+            if !self.reviews.is_empty() && self.discard_stale_review(conn) {
+                continue;
+            }
             let Some(p) = self.processes.get_mut(&conn).filter(|p| p.writing.is_none() && p.launched && p.executable.is_some()) else { return };
             if p.urgent.front().is_some_and(|line| line.session.zip(line.approval.as_ref()).is_some_and(|(session, (id, _))| self.storage.awaiting_decisions.contains(&(session, *id)))) {
                 return;

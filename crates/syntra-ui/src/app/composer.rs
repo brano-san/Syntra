@@ -15,6 +15,18 @@ impl App {
         let (x, w) = (column.x, column.w);
 
         self.surface.region = Some(Region::Composer);
+        let mut r = r;
+        if c.scope == Scope::Foreground && r.h >= 260. * k {
+            if let Some(parent) = self.review_parent(c) {
+                let to = parent.meta.id;
+                let label = format!("{} · {}", ui.say("Back to source chat", "К исходному чату"), parent.title(l));
+                let row = Rect::new(x, r.y, w, 30. * k);
+                ui.label(row, &label, Style::Control, p.blue);
+                self.surface.put(row, Action::Reveal(to, None), Role::Button, &label);
+                r.y += row.h;
+                r.h -= row.h;
+            }
+        }
         let new = !c.started;
         let chip = if c.editor.draft.attachments.is_empty() { 0. } else { 42. * k };
         let project = self.projects.iter().find(|p| p.id == c.meta.project).map_or(l.t(L::Project), |p| &p.name);

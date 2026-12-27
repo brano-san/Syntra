@@ -2,7 +2,6 @@
 mod stage;
 use stage::*;
 use syntra_gfx::a11y::Role;
-use syntra_gfx::input::*;
 
 #[test]
 fn project_model_applies_to_the_next_tab_and_can_be_removed() {

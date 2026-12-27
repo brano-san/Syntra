@@ -386,7 +386,7 @@ impl App {
             }
         }
     }
-    fn reveal(&mut self, id: SessionId, block: Option<BlockId>) {
+    pub(super) fn reveal(&mut self, id: SessionId, block: Option<BlockId>) {
         if !self.chats.contains_key(&id) {
             return;
         }
@@ -543,12 +543,16 @@ impl App {
                 }
             }
         }
-        if !matches!(a, A::Phone(_) | A::Filter(_) | A::RunCodex(..) | A::Import(_) | A::CopyCommand(_) | A::Provider(..) | A::Setting(_) | A::Connect(_) | A::Check(_) | A::Refresh(..) | A::RefreshGroup(_) | A::QuotaReminder(..) | A::Field(_) | A::Save | A::Disabled) {
+        if !matches!(
+            a,
+            A::Phone(_) | A::Filter(_) | A::RunCodex(..) | A::RunSeparateReview(..) | A::Import(_) | A::CopyCommand(_) | A::Provider(..) | A::Setting(_) | A::Connect(_) | A::Check(_) | A::Refresh(..) | A::RefreshGroup(_) | A::QuotaReminder(..) | A::Field(_) | A::Save | A::Disabled
+        ) {
             self.popup = None
         }
         match a {
             A::ApplySandbox(session, connection, enforce) => self.effects.push(Effect::SandboxClaude { session, connection, enforce }),
-            A::RunCodex(id, key) => self.run_codex(id, key),
+            A::RunCodex(id, key) => self.run_codex(id, key, false),
+            A::RunSeparateReview(id, key) => self.run_codex(id, key, true),
             A::OpenDot(id, _) => {
                 self.open_dot(id, cx);
             }

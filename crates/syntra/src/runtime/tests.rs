@@ -8,6 +8,7 @@ mod side;
 mod dot;
 mod providers;
 mod fork;
+mod review;
 mod history;
 mod git;
 use syntra_core::ids::{ApprovalId, WorkspaceId};

@@ -294,6 +294,7 @@ impl App {
                     }
                     rows.push(Item::new(if l.0 { "Открыть папку проекта" } else { "Open project folder" }, A::ProjectFolder(c.meta.root.clone())).help(c.meta.root.path.as_ref()));
                     rows.extend(self.transfer_item(id));
+                    rows.extend(self.review_links(c));
                     rows.extend(self.dot_item(id));
                     rows.extend([
                         row(L::Rename, A::Open(Panel::Rename(id))),

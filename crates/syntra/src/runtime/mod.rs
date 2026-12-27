@@ -2,6 +2,7 @@ pub mod ports;
 pub mod metrics;
 mod storage;
 mod recovery;
+mod review;
 mod fork;
 mod import;
 mod queue;
@@ -173,6 +174,7 @@ struct Pending {
 }
 
 struct Session {
+    last_review: u64,
     suggested_turn: Option<(ConnectionId, u32)>,
     enforce_sandbox: bool,
     meta: SessionMeta,
@@ -198,6 +200,7 @@ impl Session {
         let through = resume.through;
         let bound = meta.external_id.is_some() && meta.facts.is_some();
         Self {
+            last_review: 0,
             suggested_turn: None,
             enforce_sandbox: false,
             messages: VecDeque::new(),
@@ -246,6 +249,7 @@ struct Engine {
     facts: HashMap<Target, TargetFacts>,
     hosts: HashMap<Target, Host>,
     sides: HashMap<ConnectionId, side::Call>,
+    reviews: HashMap<SessionId, review::Review>,
     dot: Option<dot::Panel>,
     phone: Option<phone::Panel>,
     processes: HashMap<ConnectionId, Process>,
@@ -297,6 +301,7 @@ impl Engine {
             facts: startup.facts,
             hosts: HashMap::new(),
             sides: HashMap::new(),
+            reviews: HashMap::new(),
             dot: None,
             phone: None,
             processes: HashMap::new(),
@@ -425,6 +430,7 @@ impl Engine {
         let frames = self.sessions.iter().filter(|(_, s)| s.state.has_changes()).map(|(&id, s)| self.frame_deadline(id, s));
         frames
             .chain(self.phone.as_ref().map(|p| p.next))
+            .chain(self.reviews.values().filter_map(|r| r.deadline))
             .chain(self.sides.values().map(|s| s.deadline))
             .chain(self.dot.as_ref().and_then(dot::Panel::deadline))
             .chain(self.storage.due)
@@ -436,6 +442,7 @@ impl Engine {
 
     fn tick(&mut self) {
         self.expire_sides();
+        self.expire_reviews();
         if let Some(end) = self.closing {
             if !self.storage.flushing && (self.hosts.is_empty() || self.now >= end - FLUSH_RESERVE) {
                 if !self.hosts.is_empty() {
@@ -512,6 +519,7 @@ impl Engine {
             Effect::DeleteSession { session } | Effect::Queue { session, .. } | Effect::EditSession { session, .. } | Effect::SaveDraft { session, .. } | Effect::SavePendingDraft { session, .. } if self.storage.deleting(session) => {}
             Effect::OpenSession { meta, open } => self.open(meta, open),
             Effect::ForkSession(request) => self.fork_session(*request),
+            Effect::ReviewSession { parent, connection, request, source, profile } => self.separate_review(parent, connection, request, source, profile),
             Effect::SandboxClaude { session, connection, enforce } => self.restart_claude(session, connection, Some(enforce)),
             Effect::RestartClaude { session, connection } => self.restart_claude(session, connection, None),
             Effect::Reconnect { session } => self.reconnect(session),

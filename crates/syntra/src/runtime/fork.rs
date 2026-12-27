@@ -2,7 +2,7 @@ use super::*;
 use syntra_core::records::{Draft, SessionHistory, MAX_QUEUE_TEXT};
 use syntra_ui::effect::{ForkRequest, StoredSession};
 
-fn idle(s: &Session) -> bool {
+pub(super) fn idle(s: &Session) -> bool {
     !s.failed && !s.replacing && s.pending.is_none() && s.waiting.is_none() && s.binding.is_none() && s.resuming.is_none() && s.state.status().turn.is_none() && s.state.status().approvals.is_empty()
 }
 

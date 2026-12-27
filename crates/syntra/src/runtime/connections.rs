@@ -322,6 +322,10 @@ impl Engine {
         let Some(conn) = self.sessions.get(&id).and_then(Session::connection) else { return };
         let unwritten = self.processes.get(&conn).map(Process::unwritten).unwrap_or_default();
         self.mark_lost(id, conn, reason, detail, resumable, &unwritten);
+        self.detach_member(id, conn, reason);
+    }
+
+    pub(super) fn detach_member(&mut self, id: SessionId, conn: ConnectionId, reason: DisconnectReason) {
         if let Some(p) = self.processes.get_mut(&conn) {
             p.members.remove(&id);
             p.deferred.retain(|session| *session != id);
@@ -345,6 +349,7 @@ impl Engine {
     }
 
     fn mark_lost(&mut self, id: SessionId, conn: ConnectionId, reason: DisconnectReason, detail: String, resumable: bool, unwritten: &HashSet<(SessionId, NativeId)>) {
+        self.abort_review(id);
         let reason = self.history_lost(id, conn, reason);
         let detail = self.local(&detail);
         let Some(slot) = self.sessions.get_mut(&id).filter(|s| s.connection() == Some(conn)) else { return };
