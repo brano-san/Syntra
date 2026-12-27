@@ -199,6 +199,14 @@ impl Engine {
         self.start_process(scope, None, true);
     }
 
+    pub(super) fn release_prepared_codex(&mut self, target: &Target) {
+        let Some((&conn, p)) = self.processes.iter_mut().find(|(_, p)| p.prepared_until.is_some() && p.members.is_empty() && &p.scope.target == target) else { return };
+        p.prepared_until = None;
+        if p.probe_until.is_none() {
+            self.stop(conn, DisconnectReason::Requested, String::new());
+        }
+    }
+
     pub(super) fn finish_probe(&mut self, conn: ConnectionId) {
         if let Some(p) = self.processes.get_mut(&conn).filter(|p| !p.signed_out && p.prepared_until.is_some_and(|end| end > self.now)) {
             p.probe_until = None;

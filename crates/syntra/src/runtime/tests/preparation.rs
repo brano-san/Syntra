@@ -54,6 +54,21 @@ fn abandoned_preparation_expires_and_disabling_codex_stops_it_immediately() {
 }
 
 #[test]
+fn releasing_preparation_never_stops_a_chat_or_the_wrong_target() {
+    for active in [true, false] {
+        let (mut e, log) = engine();
+        let conn = prepare(&mut e, false);
+        e.effect(Effect::ReleasePreparedCodex { target: Target::wsl("guid", "Ubuntu", "user") });
+        assert!(e.processes.contains_key(&conn));
+        if active {
+            assert_eq!(start(&mut e, &log, A, ProviderKind::Codex), conn);
+        }
+        e.effect(Effect::ReleasePreparedCodex { target: Target::Local });
+        assert_eq!(e.processes.contains_key(&conn), active);
+    }
+}
+
+#[test]
 fn preparing_does_not_start_a_disconnected_distribution_or_fall_back_to_local() {
     let (mut e, log) = engine();
     e.effect(Effect::PrepareCodex { target: Target::wsl("guid", "Ubuntu", "user") });

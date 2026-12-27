@@ -559,6 +559,7 @@ pub struct App {
     utilities: utility::State,
     sides: HashMap<SessionId, side::Thread>,
     suggestions: Option<suggestions::Suggestions>,
+    prepare_composer: bool,
     prepared_codex: Option<(Target, Instant)>,
     pointer: Option<(f32, f32)>,
     capture: Option<Capture>,
@@ -660,6 +661,7 @@ impl App {
             utilities: utility::State::default(),
             sides: HashMap::new(),
             suggestions: None,
+            prepare_composer: false,
             prepared_codex: None,
             pointer: None,
             capture: None,
@@ -718,6 +720,9 @@ impl App {
         self.held = message
     }
     pub fn take_effects(&mut self) -> Vec<Effect> {
+        if std::mem::take(&mut self.prepare_composer) && !self.closing {
+            self.prepare_current_composer();
+        }
         std::mem::take(&mut self.effects)
     }
     pub fn accessibility(&mut self) -> Option<Tree> {

@@ -4,6 +4,7 @@ impl App {
         self.suggestions = None;
         self.links.clear();
         self.switch_tabs(old.and_then(|tab| self.session(tab)));
+        self.prepare_composer |= self.active() != old;
         self.past.retain(|t| self.layout.tab(*t).is_ok());
         self.future.retain(|t| self.layout.tab(*t).is_ok());
         if let Some(t) = old.filter(|t| Some(*t) != self.active() && self.layout.tab(*t).is_ok()) {
@@ -82,6 +83,7 @@ impl App {
         }
     }
     pub(super) fn choose(&mut self, id: SessionId, choice: Choice) {
+        let selected = self.current() == Some(id);
         let Some(c) = self.chats.get_mut(&id) else { return };
         let mut settings = c.meta.settings.clone();
         let mut binding = c.meta.clone();
@@ -179,6 +181,7 @@ impl App {
                 self.error(self.lang().t(L::WrongTarget));
                 return;
             }
+            self.prepare_composer |= selected;
             binding.settings = settings;
             binding.facts = None;
             if c.persisted {

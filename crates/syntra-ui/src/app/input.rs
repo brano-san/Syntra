@@ -162,11 +162,27 @@ impl App {
             self.edited(f, text.len())
         }
     }
+    pub(super) fn prepare_current_composer(&mut self) {
+        let active = self.current().filter(|_| !self.navigation.hidden && self.dot.is_none());
+        if let Some((target, _)) = &self.prepared_codex {
+            let same = active.and_then(|id| self.chats.get(&id)).is_some_and(|c| c.meta.provider == ProviderKind::Codex && c.meta.root.target == *target && !c.meta.root.path.is_empty() && self.settings.enabled(ProviderKind::Codex));
+            if !same {
+                self.effects.push(Effect::ReleasePreparedCodex { target: target.clone() });
+                self.prepared_codex = None;
+            }
+        }
+        if let Some(id) = active {
+            self.prepare_codex(id);
+        }
+    }
+
     fn prepare_codex(&mut self, id: SessionId) {
         let Some(chat) = self.chats.get(&id) else { return };
         let target = &chat.meta.root.target;
-        if chat.meta.provider != ProviderKind::Codex
+        if self.navigation.hidden
+            || chat.meta.provider != ProviderKind::Codex
             || chat.status.connection.is_some()
+            || !matches!(chat.status.link, Link::Idle)
             || chat.pending.is_some()
             || chat.meta.archived
             || chat.scope != Scope::Foreground
@@ -174,12 +190,12 @@ impl App {
             || chat.meta.history.issue.is_some()
             || !self.settings.enabled(ProviderKind::Codex)
             || self.prepared_codex.as_ref().is_some_and(|(t, at)| t == target && at.elapsed() < Duration::from_secs(10))
+            || !self.targets.contains(target)
             || self.current() != Some(id)
         {
             return;
         }
-        let text = chat.editor.draft.text.trim_start();
-        if text.is_empty() || text.starts_with('/') {
+        if chat.editor.draft.text.trim_start().starts_with('/') {
             return;
         }
         match self.hosts.get(target) {
@@ -237,6 +253,9 @@ impl App {
     pub(super) fn edit_key(&mut self, f: Field, k: Key, m: Mods, cx: &mut dyn WindowCx) {
         if m.ctrl && k == Key::Char('v') || m.shift && k == Key::Insert {
             if let Some(t) = self.request(Request::Clipboard(f)) {
+                if let Field::Composer(id) = f {
+                    self.prepare_codex(id);
+                }
                 cx.request_clipboard(t)
             }
             return;
@@ -952,6 +971,7 @@ impl App {
                     self.settings_search()
                 }
                 self.focus_field(f);
+                self.prepare_composer |= matches!(f, Field::Composer(_));
                 if let Some(ed) = self.editor(f) {
                     ed.pointer(x, y, mods.shift, clicks);
                     self.capture = Some(Capture::Text(f))
@@ -1128,6 +1148,7 @@ impl App {
     pub fn event(&mut self, e: Event, cx: &mut dyn WindowCx) {
         if let Event::Visible(visible) = &e {
             self.navigation.hidden = !visible;
+            self.prepare_composer = true;
             if !visible {
                 self.cancel(cx);
                 self.navigation.sleep(&mut self.effects);
@@ -1206,6 +1227,7 @@ impl App {
                     }
                 }
             }
+            Event::Focus(true) => self.prepare_composer |= matches!(self.field(), Some(Field::Composer(_))),
             Event::CaptureLost | Event::Focus(false) => {
                 self.pointer = None;
                 self.hover = None;

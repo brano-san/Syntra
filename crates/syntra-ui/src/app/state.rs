@@ -294,6 +294,7 @@ impl App {
                     }
                 }
                 self.ensure_tabs();
+                self.prepare_composer = true;
                 self.sidebar_dirty = true;
             }
             Update::Forked { parent, revision, created, background, prompt } => self.forked(parent, revision, created, background, prompt),
