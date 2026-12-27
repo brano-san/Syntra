@@ -447,6 +447,11 @@ impl App {
             }
             Update::ProjectDeleted(project) => {
                 self.projects.retain(|p| p.id != project);
+                let before = self.settings.project_models.len();
+                self.settings.project_models.retain(|rule| rule.project != project);
+                if self.settings.project_models.len() != before {
+                    self.save_settings();
+                }
                 self.icons.remove(&project);
                 self.sidebar_dirty = true;
             }
@@ -681,7 +686,7 @@ impl App {
             created_ms: now_ms(),
             active_ms: now_ms(),
         };
-        meta.settings = self.settings.for_new_chat(provider, models::catalogue(&self.setup, &meta));
+        meta.settings = self.settings.for_project(&meta, models::catalogue(&self.setup, &meta));
         let mut c = Chat::stored(StoredSession { meta, revision: 0, blocks: 0, workers: Workers::default(), draft: Draft::default(), view: ViewState::default() });
         c.persisted = false;
         c.inherited_access = true;

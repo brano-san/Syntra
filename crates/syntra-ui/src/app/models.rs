@@ -249,7 +249,54 @@ impl App {
             let diagnosis = if next.awaiting_catalog || selection(models, current).is_none() { catalogue_status(l, models, current) } else { l.t(L::ModelUnavailable) };
             rows.insert(0, Item::new(format!("{name} · {level} · {diagnosis}"), Action::Disabled).decor(Decor::Heading));
         }
+        rows.extend(self.project_model_items(c));
         rows
+    }
+
+    fn project_model_items(&self, chat: &Chat) -> Vec<Item> {
+        let m = &chat.meta;
+        let mut rows = vec![];
+        let Some(project) = self.projects.iter().find(|p| p.id == m.project && !p.archived && p.workspaces.iter().any(|w| w.id == m.workspace && w.root == m.root)) else { return rows };
+        if !self.settings.enabled(m.provider) {
+            return rows;
+        }
+        let l = self.lang();
+        let models = catalogue(&self.setup, m);
+        let next = chat.next_settings(models);
+        let saved = self.settings.project_model(m);
+        let context = format!("{} · {} · {}", project.name, l.target(&m.root.target), m.provider.label());
+        if let Some(model) = selection(models, next.model.as_deref()).filter(|v| !v.id.is_empty() && v.id != "default" && next.available(models)) {
+            let rule = ProjectModel { project: m.project, target: m.root.target.clone(), provider: m.provider, model: model.id.clone(), effort: next.effort.clone() };
+            if saved != Some(&rule) {
+                let title = if l.0 { "Для новых чатов проекта" } else { "Use for new project chats" };
+                let (_, level) = names(l, models, &next);
+                rows.push(Item::new(title, Action::ProjectModel(m.id, Arc::new(rule), true)).help(format!("{} · {level}", label(l, model))));
+            }
+        }
+        if let Some(rule) = saved {
+            let clear = if l.0 { "Убрать настройку проекта" } else { "Remove project default" };
+            let level = rule.effort.as_deref().map_or_else(|| l.t(L::DefaultEffort).into(), |id| effort(l, id));
+            rows.push(Item::new(clear, Action::ProjectModel(m.id, Arc::new(rule.clone()), false)).help(format!("{} · {level}", rule.model)));
+        }
+        if !rows.is_empty() {
+            rows.insert(0, Item::new(context, Action::Disabled).decor(Decor::Heading));
+        }
+        rows
+    }
+
+    pub(super) fn set_project_model(&mut self, id: SessionId, rule: Arc<ProjectModel>, save: bool) {
+        let Some(chat) = self.chats.get(&id) else { return };
+        let action = Action::ProjectModel(id, rule.clone(), save);
+        if !self.project_model_items(chat).iter().any(|item| item.action == action) {
+            self.error(self.lang().t(L::ModelUnavailable));
+            return;
+        }
+        self.settings.project_models.retain(|r| !r.applies_to(&chat.meta));
+        if save {
+            self.settings.project_models.push((*rule).clone());
+        }
+        self.save_settings();
+        self.focus_field(Field::Composer(id));
     }
 
     pub(super) fn switch_provider(&mut self, id: SessionId, provider: ProviderKind) {

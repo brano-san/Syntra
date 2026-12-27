@@ -135,7 +135,7 @@ impl App {
             for c in self.chats.values_mut().filter(|c| !c.persisted && !self.settings.enabled(c.meta.provider) && c.attaching == 0 && c.editor.draft.text.is_empty() && c.editor.draft.attachments.is_empty()) {
                 let access = fallback.switched_access(c.meta.settings.permissions, c.inherited_access && self.settings.default_access == DefaultAccess::Full);
                 c.meta.provider = fallback;
-                c.meta.settings = self.settings.for_new_chat(fallback, models::catalogue(&self.setup, &c.meta));
+                c.meta.settings = self.settings.for_project(&c.meta, models::catalogue(&self.setup, &c.meta));
                 c.meta.settings.permissions = access;
                 c.inherited_model = true;
             }
@@ -167,7 +167,12 @@ impl App {
             rows.push(Item::new(l.t(L::EnableProvider), A::Disabled).decor(Decor::Heading));
         }
         if self.targets.len() > 1 {
-            rows.push(picker(FieldKind::Environment, say("Check availability in", "Проверить доступность в среде"), &l.target(&target), say("Model and effort defaults apply across environments", "Выбранные модель и усилие общие для всех сред")));
+            rows.push(picker(
+                FieldKind::Environment,
+                say("Check availability in", "Проверить доступность в среде"),
+                &l.target(&target),
+                say("Project defaults in the chat model menu override these settings", "В меню модели чата можно задать отдельные настройки проекта"),
+            ));
         }
         for p in ProviderKind::ALL {
             let on = self.settings.enabled(p);

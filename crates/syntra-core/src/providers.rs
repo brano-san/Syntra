@@ -1,6 +1,6 @@
 use crate::command::{AgentCommand, PermissionMode, ProviderSettings};
 use crate::event::{ModelInfo, ProviderKind};
-use crate::records::Settings;
+use crate::records::{ProjectModel, SessionMeta, Settings};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -173,8 +173,21 @@ impl Settings {
         self.provider_defaults.get(&provider).cloned().unwrap_or_default()
     }
 
+    pub fn project_model(&self, meta: &SessionMeta) -> Option<&ProjectModel> {
+        self.project_models.iter().find(|rule| rule.applies_to(meta))
+    }
+
+    pub fn for_project(&self, meta: &SessionMeta, models: &[ModelInfo]) -> ProviderSettings {
+        let Some(rule) = self.project_model(meta) else { return self.for_new_chat(meta.provider, models) };
+        let profile = ProviderDefaults { model: DefaultModel::Id(rule.model.clone()), effort: rule.effort.clone() };
+        self.initial_settings(meta.provider, profile, models)
+    }
+
     pub fn for_new_chat(&self, provider: ProviderKind, models: &[ModelInfo]) -> ProviderSettings {
-        let profile = self.defaults(provider);
+        self.initial_settings(provider, self.defaults(provider), models)
+    }
+
+    fn initial_settings(&self, provider: ProviderKind, profile: ProviderDefaults, models: &[ModelInfo]) -> ProviderSettings {
         let mut settings = ProviderSettings {
             awaiting_catalog: !matches!(profile.model, DefaultModel::Provider),
             model: match profile.model {
