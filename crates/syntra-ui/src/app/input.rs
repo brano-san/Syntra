@@ -143,7 +143,7 @@ impl App {
         }
     }
     fn insert(&mut self, f: Field, text: &str, typing: bool) {
-        let summary = matches!(f,Field::Dialog(token) if self.popup.as_ref().is_some_and(|p| matches!(p.kind,Panel::Context(_)) && p.field==token));
+        let summary = matches!(f,Field::Dialog(token) if self.popup.as_ref().is_some_and(|p| matches!(p.kind,Panel::Context(_) | Panel::Transfer(_)) && p.field==token));
         if let Some(e) = self.editor(f) {
             if summary {
                 let limit = recovery::CONTEXT_LIMIT.saturating_sub(e.draft.text.len() - e.selection().len());
@@ -458,7 +458,7 @@ impl App {
                 p.reveal = true;
                 return;
             }
-            if k == Enter && matches!(p.kind, Panel::Context(_)) {
+            if k == Enter && matches!(p.kind, Panel::Context(_) | Panel::Transfer(_)) {
                 if !p.editor.preedit.text.is_empty() {
                     return;
                 }
@@ -1105,7 +1105,7 @@ impl App {
                         p.follow_check = false;
                         p.reveal = false;
                     }
-                    if matches!(p.kind, Panel::Context(_)) && matches!(self.surface.at(x, y), Some((Action::Field(Field::Dialog(token)), ..)) if token == p.field) {
+                    if matches!(p.kind, Panel::Context(_) | Panel::Transfer(_)) && matches!(self.surface.at(x, y), Some((Action::Field(Field::Dialog(token)), ..)) if token == p.field) {
                         p.editor.scroll(by)
                     } else {
                         p.scroll = (p.scroll + by).max(0.)

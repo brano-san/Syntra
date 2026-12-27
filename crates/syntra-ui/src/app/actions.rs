@@ -512,7 +512,7 @@ impl App {
             return;
         }
         if let A::AddContext(field, revision) = a {
-            self.add_import_context(field, revision);
+            self.add_context(field, revision);
             return;
         }
         if self.tuning_action(&a) {

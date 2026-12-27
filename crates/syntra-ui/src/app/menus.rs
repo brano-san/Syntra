@@ -52,16 +52,21 @@ impl App {
         };
         let anchor = if anchor == Rect::default() { self.surface.hits.iter().find(|h| matches!(&self.surface.actions[h.action].1, A::Open(panel) if *panel == origin)).map_or(anchor, |h| h.area) } else { anchor };
         let text = match kind {
+            Panel::Transfer(id) => self.selected_transfer(id),
             Panel::Rename(s) => self.chats.get(&s).map(|c| self.lang().pick(&c.meta.title).into_owned()),
             Panel::RenameProject(id) => self.projects.iter().find(|p| p.id == id).map(|p| p.name.clone()),
             _ => None,
         }
         .unwrap_or_default();
         let mut editor = Editor::from_draft(Draft { text, ..Draft::default() });
-        editor.select_all();
+        if matches!(kind, Panel::Transfer(_)) {
+            editor.select(editor.draft.text.len(), false);
+        } else {
+            editor.select_all();
+        }
         self.history.clear();
         self.found.clear();
-        let context = if let Panel::Context(id) = kind { self.context_review(id) } else { None };
+        let context = self.context_review(&kind);
         let mut popup = Popup { kind, anchor, field: token(), context, filters: Default::default(), editor, entries: vec![], selected: 0, scroll: 0., reveal: true, follow_check: false, workers_changed: false, provider_scroll: HashMap::new() };
         self.expand_finished(&mut popup, None);
         popup.entries = self.entries(&popup);
@@ -155,7 +160,7 @@ impl App {
                 rows.push(row(L::Cancel, A::Dismiss));
                 rows.push(Item::new(label, A::Resend(id, block, queue)));
             }
-            Panel::Recover(id) | Panel::Context(id) => return self.recovery_entries(id, p),
+            Panel::Recover(id) | Panel::Context(id) | Panel::Transfer(id) => return self.recovery_entries(id, p),
             Panel::Shortcuts => {
                 rows.extend(self.shortcut_help());
                 for (name, keys) in [
@@ -288,6 +293,7 @@ impl App {
                         rows.extend([Item::new(if l.0 { "Открыть справа" } else { "Open to the right" }, A::OpenBeside(id, Side::Right)), Item::new(if l.0 { "Открыть снизу" } else { "Open below" }, A::OpenBeside(id, Side::Bottom))]);
                     }
                     rows.push(Item::new(if l.0 { "Открыть папку проекта" } else { "Open project folder" }, A::ProjectFolder(c.meta.root.clone())).help(c.meta.root.path.as_ref()));
+                    rows.extend(self.transfer_item(id));
                     rows.extend(self.dot_item(id));
                     rows.extend([
                         row(L::Rename, A::Open(Panel::Rename(id))),
@@ -346,6 +352,7 @@ impl App {
                     rows.push(row(L::Copy, if s.view.selection().is_some() { command(TextCommand::Copy) } else { A::Disabled }).value("Ctrl+C"));
                     if scope == Scope::Foreground {
                         rows.push(row(L::Quote, quote.map_or(A::Disabled, |q| command(TextCommand::Quote(q)))));
+                        rows.extend(self.transfer_item(id));
                     }
                     if let Some(block) = block {
                         rows.push(Item::new(if l.0 { "Копировать сообщение" } else { "Copy message" }, command(TextCommand::CopyMessage(block))));
@@ -542,6 +549,7 @@ impl App {
             Panel::Recover(_) => (L::Recover, 560., true),
             Panel::Context(_) if pop.context.as_ref().is_some_and(recovery::Review::imported) => (L::ImportContext, 620., true),
             Panel::Context(_) => (L::RecoverySummary, 620., true),
+            Panel::Transfer(_) => (L::TransferContext, 620., true),
             Panel::Setup(_) => (L::Setup, 540., true),
             Panel::ClaudeExtra(_, view) => (view.label(), 560., true),
             Panel::Commands(_, kind) => (
@@ -581,7 +589,7 @@ impl App {
             Panel::Select(id, Selector::Model | Selector::Effort) => self.chats.get(&id),
             _ => None,
         };
-        let history_field = matches!(pop.kind, Panel::Import | Panel::Context(_));
+        let history_field = matches!(pop.kind, Panel::Import | Panel::Context(_) | Panel::Transfer(_));
         let filter_height = if pop.kind == Panel::Palette { 32. * k } else { 0. };
         let qr_size = if pop.kind == Panel::Phone && matches!(self.phone, PhoneStatus::Pairing { .. }) { (self.size.h - 178. * k).clamp(0., 320. * k).min((width - 28. * k).max(0.)) } else { 0. };
         let header = if history_field {

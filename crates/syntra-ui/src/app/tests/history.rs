@@ -174,6 +174,99 @@ fn import_context_invalidates_review_on_recipient_profile_or_draft_changes() {
     }
 }
 
+fn reviewed_transfer(a: &mut App, id: SessionId, cx: &mut Window) -> Action {
+    a.show(Panel::Chat(id), Rect::default());
+    let open = Action::Open(Panel::Transfer(id));
+    assert!(a.popup.as_ref().unwrap().entries.iter().any(|entry| entry.action == open));
+    a.run(open, Rect::default(), cx);
+    let list = a.popup.as_ref().unwrap();
+    let buttons: Vec<_> = list.entries.iter().filter(|i| matches!(i.action, Action::Include(..))).map(|i| i.action.clone()).collect();
+    assert_eq!(buttons.len(), 2);
+    for button in buttons {
+        a.run(button, Rect::default(), cx);
+    }
+    a.event(Event::Text("!".into()), cx);
+    a.refresh_choices();
+    let p = a.popup.as_ref().unwrap();
+    let confirm = p.entries.iter().find(|i| matches!(i.action, Action::AddContext(..))).unwrap();
+    assert!(confirm.value.as_ref().unwrap().starts_with(&p.editor.draft.text.len().to_string()));
+    confirm.action.clone()
+}
+
+#[test]
+fn transfer_creates_an_isolated_draft_only_with_the_confirmed_text() {
+    for (provider, dest, width, panes) in [(ProviderKind::Claude, ProviderKind::Codex, 1280., 2), (ProviderKind::Codex, ProviderKind::Claude, 420., 1)] {
+        let (mut a, id) = imported();
+        let mut cx = Window::default();
+        a.settings.default_access = DefaultAccess::Full;
+        let c = a.chats.get_mut(&id).unwrap();
+        c.meta.provider = provider;
+        c.meta.settings.permissions = PermissionMode::Full;
+        c.meta.external_id = Some("original".into());
+        c.editor.draft.attachments.push(Attachment { source: TargetPath { target: Target::Local, path: "private.png".into() }, media_type: "image/png".into(), image: true });
+        let original = c.editor.draft.clone();
+        frame(&mut a, width);
+        let confirm = reviewed_transfer(&mut a, id, &mut cx);
+        let expected = format!("Вы\nпроверка\n\n{}\nответ!", provider.label());
+        assert_eq!(a.popup.as_ref().unwrap().editor.draft.text, expected);
+        assert!(a.popup.as_ref().unwrap().entries[0].name.contains(dest.label()));
+        a.take_effects();
+        for _ in 0..2 {
+            a.run(confirm.clone(), Rect::default(), &mut cx);
+        }
+        let new = a.current().unwrap();
+        assert_ne!(id, new);
+        assert_eq!(a.layout.focus_history().len(), panes);
+        let c = &a.chats[&new];
+        assert!(!c.started && !c.inherited_access && c.meta.external_id.is_none());
+        assert_eq!(*c.meta.history, SessionHistory::default());
+        assert_eq!(c.meta.provider, dest);
+        assert_eq!(c.meta.root, a.chats[&id].meta.root);
+        assert_eq!(c.meta.settings.permissions, PermissionMode::Ask);
+        assert_eq!(c.editor.draft.text, expected);
+        assert!(c.editor.draft.attachments.is_empty());
+        assert_eq!(a.chats[&id].editor.draft, original);
+        assert!(a.take_effects().iter().all(|effect| !matches!(effect, Effect::Agent(_) | Effect::Submit(_) | Effect::Enqueue { .. } | Effect::Recover { .. } | Effect::OpenSession { .. })));
+        key(&mut a, &mut cx, Key::Enter, Mods::NONE);
+        assert_eq!(a.take_effects().iter().filter(|e| matches!(e, Effect::Submit(s) if s.session == new && s.text.as_ref() == expected && s.settings.permissions == PermissionMode::Ask && s.attachments.is_empty())).count(), 1);
+    }
+}
+
+#[test]
+fn transfer_never_opens_on_cancel_changed_account_or_unavailable_destination() {
+    for case in 0..6 {
+        let (mut a, id) = imported();
+        let mut cx = Window::default();
+        let confirm = reviewed_transfer(&mut a, id, &mut cx);
+        match case {
+            0 => key(&mut a, &mut cx, Key::Escape, Mods::NONE),
+            1 => a.settings.codex = false,
+            2 => a.quota = QuotaCache::default(),
+            3 => a.chats.get_mut(&id).unwrap().editor.insert("extra", false),
+            4 => a.projects[0].archived = true,
+            _ => a.event(Event::Text("more".into()), &mut cx),
+        }
+        a.take_effects();
+        a.run(confirm, Rect::default(), &mut cx);
+        assert!(a.take_effects().is_empty());
+        assert_eq!(a.current(), Some(id));
+        if case == 1 {
+            assert_eq!(a.transfer_item(id).unwrap().action, Action::Disabled);
+        }
+    }
+}
+
+#[test]
+fn transfer_prefills_only_the_selected_range_of_a_completed_message() {
+    let (mut a, id) = imported();
+    for (i, expected) in [(1, Some("про")), (2, None), (3, None), (4, None)] {
+        let at = |byte| TextPosition { block: BlockId(i), leaf: Leaf::Text, byte, after: false };
+        let selection = Some((at(6), at(0)));
+        a.chats.get_mut(&id).unwrap().current_mut().unwrap().view = TranscriptView::new(id, ViewState { selection, ..Default::default() });
+        assert_eq!(a.selected_transfer(id).as_deref(), expected);
+    }
+}
+
 #[test]
 fn import_context_button_fits_narrow_panes_and_disappears_after_binding() {
     let (mut a, id) = imported();

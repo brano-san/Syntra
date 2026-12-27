@@ -31,6 +31,7 @@ mod queue;
 mod resend;
 mod phone;
 mod recovery;
+mod transfer;
 mod fork;
 mod import;
 mod state;
@@ -135,6 +136,7 @@ enum Panel {
     Setup(SessionId),
     Recover(SessionId),
     Context(SessionId),
+    Transfer(SessionId),
     Import,
     Find(SessionId),
     Settings,
@@ -326,7 +328,7 @@ struct Popup {
 }
 impl Popup {
     fn editable(&self) -> bool {
-        matches!(&self.kind,Panel::Utility(d) if d.input) || matches!(self.kind, Panel::Import | Panel::Context(_) | Panel::Settings | Panel::Palette | Panel::Find(_) | Panel::Rename(_) | Panel::RenameProject(_))
+        matches!(&self.kind,Panel::Utility(d) if d.input) || matches!(self.kind, Panel::Import | Panel::Context(_) | Panel::Transfer(_) | Panel::Settings | Panel::Palette | Panel::Find(_) | Panel::Rename(_) | Panel::RenameProject(_))
     }
 }
 enum Request {

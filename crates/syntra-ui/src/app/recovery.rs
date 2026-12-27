@@ -22,11 +22,12 @@ pub(super) struct Review {
     profile: QuotaProfile,
     history: Arc<SessionHistory>,
     external: Option<NativeId>,
+    recipient: Option<transfer::Recipient>,
 }
 
 impl Review {
     pub(super) fn imported(&self) -> bool {
-        self.history.source.is_some() && self.external.is_none()
+        self.recipient.is_none() && self.history.source.is_some() && self.external.is_none()
     }
 }
 
@@ -44,7 +45,7 @@ impl Chat {
     }
 }
 
-fn message(body: &Body, provider: ProviderKind, l: Lang) -> Option<(&'static str, &str)> {
+pub(super) fn message(body: &Body, provider: ProviderKind, l: Lang) -> Option<(&'static str, &str)> {
     let (role, text) = match body {
         Body::User { text, delivery: Delivery::Accepted, .. } => (if l.0 { "Вы" } else { "You" }, text.as_ref()),
         Body::Assistant { text, complete: true, .. } => (provider.label(), text.as_str()),
@@ -54,14 +55,19 @@ fn message(body: &Body, provider: ProviderKind, l: Lang) -> Option<(&'static str
 }
 
 impl App {
-    pub(super) fn context_review(&self, id: SessionId) -> Option<Review> {
+    pub(super) fn context_review(&self, panel: &Panel) -> Option<Review> {
+        let (id, recipient) = match *panel {
+            Panel::Context(id) => (id, None),
+            Panel::Transfer(id) => (id, Some(self.transfer_recipient(id)?)),
+            _ => return None,
+        };
         let c = self.chats.get(&id)?;
         let recovering = c.meta.history.issue.is_some_and(|issue| issue != DisconnectReason::AccountMismatch) && c.meta.external_id.is_some() && c.status.connection.is_none();
-        if self.current() != Some(id) || !self.settings.enabled(c.meta.provider) || !(c.imported_copy() || recovering) || !c.editor.preedit.text.is_empty() {
+        if self.current() != Some(id) || recipient.is_none() && (!self.settings.enabled(c.meta.provider) || !(c.imported_copy() || recovering)) || !c.editor.preedit.text.is_empty() {
             return None;
         }
         let profile = self.quota.profile(&QuotaScope { provider: c.meta.provider, target: c.meta.root.target.clone() });
-        Some(Review { revision: c.editor.draft.revision, root: c.meta.root.clone(), provider: c.meta.provider, model: c.meta.settings.model.clone(), profile, history: c.meta.history.clone(), external: c.meta.external_id.clone() })
+        Some(Review { recipient, revision: c.editor.draft.revision, root: c.meta.root.clone(), provider: c.meta.provider, model: c.meta.settings.model.clone(), profile, history: c.meta.history.clone(), external: c.meta.external_id.clone() })
     }
 
     fn context_rows(&self, chat: &Chat, popup: &Popup) -> Vec<Item> {
@@ -69,13 +75,18 @@ impl App {
         let say = |en, ru| if l.0 { ru } else { en };
         let id = chat.meta.id;
         let cancel = Item::new(l.t(L::Cancel), Action::Dismiss);
-        let Some(review) = popup.context.as_ref().filter(|r| self.context_review(id).as_ref() == Some(*r)) else {
+        let Some(review) = popup.context.as_ref().filter(|r| self.context_review(&popup.kind).as_ref() == Some(*r)) else {
             return vec![Item::new(l.t(L::ContextChanged), Action::Disabled), cancel];
         };
-        let provider = chat.meta.provider.label();
+        let recipient = review.recipient.as_ref();
+        let provider = recipient.map_or(chat.meta.provider, |r| r.provider).label();
+        let model = recipient.map_or_else(|| self.model_names(chat).0, |r| r.name.clone());
         let project = self.projects.iter().find(|p| p.id == chat.meta.project).map_or(l.t(L::Project), |p| &p.name);
-        let mut rows = vec![Item::new(format!("{provider} · {}", self.model_names(chat).0), Action::Disabled).value(&format!("{} · {project}", l.target(&chat.meta.root.target))).help(chat.meta.root.path.as_ref())];
-        let (label, action) = if review.imported() {
+        let mut rows = vec![Item::new(format!("{provider} · {model}"), Action::Disabled).value(&format!("{} · {project}", l.target(&chat.meta.root.target))).help(chat.meta.root.path.as_ref())];
+        let (label, action) = if recipient.is_some() {
+            rows.push(Item::new(say("Check for secrets. Only this text goes into the new draft.", "Проверьте текст на секреты. В новый черновик попадёт только этот текст."), Action::Disabled).decor(Decor::Footnote));
+            (say("Create draft · Ask for approval", "Создать черновик · Запрашивать разрешения"), Action::AddContext(popup.field, popup.editor.draft.revision))
+        } else if review.imported() {
             rows.push(Item::new(say("Check the account before sending. The local copy cannot verify it.", "Перед отправкой проверьте аккаунт. Локальная копия его не подтверждает."), Action::Disabled).decor(Decor::Footnote));
             (say("Add to draft", "Добавить в черновик"), Action::AddContext(popup.field, popup.editor.draft.revision))
         } else {
@@ -119,7 +130,7 @@ impl App {
         let l = self.lang();
         let say = |en, ru| if l.0 { ru } else { en };
         let Some(chat) = self.chats.get(&id) else { return vec![] };
-        if popup.kind == Panel::Context(id) {
+        if matches!(popup.kind, Panel::Context(_) | Panel::Transfer(_)) {
             return self.context_rows(chat, popup);
         }
         let Some(issue) = chat.meta.history.issue else { return vec![] };
@@ -145,8 +156,8 @@ impl App {
 
     pub(super) fn include_in_summary(&mut self, field: u64, block: BlockId, revision: u32) {
         let Some(p) = self.popup.as_ref().filter(|p| p.field == field && p.entries.iter().any(|i| i.action == Action::Include(field, block, revision))) else { return };
-        let Panel::Context(id) = p.kind else { return };
-        if p.context.is_none() || self.context_review(id) != p.context || !p.editor.preedit.text.is_empty() {
+        let (Panel::Context(id) | Panel::Transfer(id)) = p.kind else { return };
+        if p.context.is_none() || self.context_review(&p.kind) != p.context || !p.editor.preedit.text.is_empty() {
             return;
         }
         let Some(chat) = self.chats.get(&id) else { return };
@@ -167,15 +178,23 @@ impl App {
         p.editor.insert(&addition, false);
     }
 
-    pub(super) fn add_import_context(&mut self, field: u64, revision: u64) {
+    pub(super) fn add_context(&mut self, field: u64, revision: u64) {
         let Some(p) = self.popup.as_ref().filter(|p| p.field == field && p.editor.draft.revision == revision && p.entries.iter().any(|i| i.action == Action::AddContext(field, revision))) else { return };
-        let Panel::Context(id) = p.kind else { return };
-        if !p.context.as_ref().is_some_and(Review::imported) || self.context_review(id) != p.context {
+        let (Panel::Context(id) | Panel::Transfer(id)) = p.kind else { return };
+        let Some(review) = p.context.as_ref() else { return };
+        if self.context_review(&p.kind) != p.context {
             self.error(self.lang().t(L::ContextChanged));
             return;
         }
         let text = &p.editor.draft.text;
         if !p.editor.preedit.text.is_empty() || text.trim().is_empty() || text.len() > CONTEXT_LIMIT {
+            return;
+        }
+        if let Some(recipient) = &review.recipient {
+            self.create_transfer(recipient.clone(), text.clone());
+            return;
+        }
+        if !review.imported() {
             return;
         }
         let Some(chat) = self.chats.get_mut(&id) else { return };
@@ -188,7 +207,7 @@ impl App {
     pub(super) fn recover(&mut self, session: SessionId, restart: bool) {
         let Some(p) = self.popup.as_ref().filter(|p| matches!(p.kind,Panel::Recover(s) | Panel::Context(s) if s == session) && p.entries.iter().any(|i| i.action == Action::Recover(session, restart))) else { return };
         let summary = p.kind == Panel::Context(session);
-        if summary && (!restart || !p.editor.preedit.text.is_empty() || p.editor.draft.text.trim().is_empty() || p.context.is_none() || self.context_review(session) != p.context) {
+        if summary && (!restart || !p.editor.preedit.text.is_empty() || p.editor.draft.text.trim().is_empty() || p.context.is_none() || self.context_review(&p.kind) != p.context) {
             return;
         }
         let Some(c) = self.chats.get_mut(&session).filter(|c| c.status.connection.is_none() && c.meta.history.issue.is_some() && self.settings.enabled(c.meta.provider)) else { return };
