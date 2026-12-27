@@ -1,6 +1,8 @@
 #![cfg(windows)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod stage;
+#[path = "perf/heap.rs"]
+mod heap;
 #[path = "perf/metrics.rs"]
 mod metrics;
 #[path = "perf/input.rs"]
