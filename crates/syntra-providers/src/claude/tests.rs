@@ -1247,6 +1247,31 @@ fn effort_rejection_reports_last_accepted_and_does_not_send_text() {
 }
 
 #[test]
+fn turn_usage_uses_result_not_session_or_context_and_only_prices_metered_api() {
+    for (provider, subscription, source, basis, input_count, price) in [
+        ("firstParty", None, "ANTHROPIC_API_KEY", "list", 10, Some(1234)),
+        ("firstParty", None, "ANTHROPIC_API_KEY", "list", 19, None),
+        ("firstParty", Some("pro"), "ANTHROPIC_API_KEY", "list", 10, None),
+        ("firstParty", None, "unknown", "list", 10, None),
+        ("firstParty", None, "ANTHROPIC_API_KEY", "unknown", 10, None),
+        ("proxy", None, "ANTHROPIC_API_KEY", "list", 10, None),
+    ] {
+        let mut a = adapter();
+        a.started(0, &mut Outbox::default());
+        reply(&mut a, &json!("init"), json!({"account":{"apiProvider":provider,"subscriptionType":subscription,"tokenSource":"none","apiKeySource":source}}));
+        let result = json!({"type":"result","subtype":"success","result_index":4,
+        "usage":{"input_tokens":10,"cache_read_input_tokens":3,"cache_creation_input_tokens":5,"output_tokens":4,"iterations":[{"input_tokens":2,"output_tokens":1}]},
+        "modelUsage":{"m":{"inputTokens":8500,"costUSD":4.0}},"total_cost_usd":33.0,
+        "model_usage_since_last_result":{"m":{"provider":"firstParty","costBasis":basis,"costUSD":0.001234,"inputTokens":input_count,"cacheReadInputTokens":3,"cacheCreationInputTokens":5,"outputTokens":4}}});
+        let out = input(&mut a, result.clone());
+        let Some(AgentEvent::TurnUsage { usage, turn }) = out.events.iter().map(|e| &e.event).find(|e| matches!(e, AgentEvent::TurnUsage { .. })) else { panic!() };
+        assert_eq!(*usage, TurnUsage { input: Some(18), output: Some(4), cached_input: Some(3), cache_write: Some(5), api_list_usd_micros: price, partial: false });
+        assert!(out.events.iter().any(|e| matches!(&e.event,AgentEvent::TurnEnded{turn:id,..} if id==turn)));
+        assert!(input(&mut a, result).events.is_empty());
+    }
+}
+
+#[test]
 fn context_uses_the_last_message_and_only_an_unambiguous_model_window() {
     let mut a = initialized();
     let models = json!({"a":{"contextWindow":100}, "b":{"contextWindow":200,"canonicalModel":"current"}});

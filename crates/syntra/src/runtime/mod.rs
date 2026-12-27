@@ -549,6 +549,7 @@ impl Engine {
             Effect::EmbeddedImage { .. } => self.job(effect),
             Effect::GalleryIndex { session, .. }
             | Effect::GalleryPage { session, .. }
+            | Effect::LoadTurnUsage { session, .. }
             | Effect::InspectTurn { session, .. }
             | Effect::LoadIndex { session, .. }
             | Effect::LoadBlocks { session, .. }

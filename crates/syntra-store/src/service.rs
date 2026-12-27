@@ -621,6 +621,12 @@ impl Reads {
     pub fn icon(&self, p: ProjectId) -> Result<Ticket<Option<Icon>>> {
         self.request(Kind::Other, move |db| Ok(db.query_row("SELECT revision,original FROM icons WHERE project=?", [p.0], |r| Ok(Icon { revision: r.get(0)?, original: r.get(1)? })).optional()?))
     }
+    pub fn usage(&self, s: SessionId, block: BlockId) -> Result<Ticket<Option<syntra_core::event::TurnUsage>>> {
+        self.request(Kind::Other, move |db| {
+            revision(db, s)?;
+            Ok(blocks::turns::at(db, s, block)?.and_then(|record| record.usage))
+        })
+    }
     pub fn turn(&self, s: SessionId, block: BlockId, native: bool, russian: bool) -> Result<Ticket<Option<TurnPreview>>> {
         self.request(Kind::Export, move |db| blocks::turns::preview(db, s, block, native, russian))
     }

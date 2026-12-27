@@ -6,7 +6,7 @@ pub(crate) fn insert(db: &Connection, session: SessionId, turn: &TurnRecord) -> 
     Ok(())
 }
 
-fn at(db: &Connection, session: SessionId, block: BlockId) -> Result<Option<TurnRecord>> {
+pub(crate) fn at(db: &Connection, session: SessionId, block: BlockId) -> Result<Option<TurnRecord>> {
     let found =
         db.prepare_cached("SELECT first_block,next_block,data FROM finished_turns WHERE session=? AND next_block>? ORDER BY next_block LIMIT 1")?.query_row((session.0, block.0), |r| Ok((r.get::<_, u32>(0)?, r.get::<_, u32>(1)?, r.get::<_, Vec<u8>>(2)?))).optional()?;
     let Some((first, end, data)) = found else { return Ok(None) };

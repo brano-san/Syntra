@@ -187,6 +187,30 @@ fn fork_is_atomic_searchable_and_independent_of_the_original() {
 }
 
 #[test]
+fn turn_usage_joins_the_prompt_and_answer_after_reopening_and_never_leaks_into_next_turn() {
+    let tmp = Temp::new();
+    let db = tmp.setup();
+    let mut s = state();
+    let usage = TurnUsage { input: Some(700), output: Some(20), ..Default::default() };
+    for n in 0..2 {
+        let turn: NativeId = format!("t-{n}").into();
+        let key: NativeId = format!("user-{n}").into();
+        s.queue_message(0, key.clone(), "question".into(), vec![], false);
+        event(&mut s, MAIN, AgentEvent::TurnStarted { turn: turn.clone(), origin: TurnOrigin::User { message: key } });
+        event(&mut s, MAIN, AgentEvent::TextFinished { key: format!("answer-{n}").into(), text: "answer".into() });
+        event(&mut s, MAIN, AgentEvent::TurnUsage { turn: "t-0".into(), usage });
+        event(&mut s, Scope::Worker("child".into()), AgentEvent::TurnUsage { turn: turn.clone(), usage: TurnUsage::default() });
+        event(&mut s, MAIN, AgentEvent::TurnEnded { turn, outcome: TurnOutcome::Completed });
+    }
+    commit(&db, &mut s);
+    drop(db);
+    let db = tmp.open();
+    for index in 0..4 {
+        assert_eq!(run(db.usage(S, BlockId(index))), (index < 2).then_some(usage));
+    }
+}
+
+#[test]
 fn branch_records_each_completed_turn_and_excludes_later_messages_and_live_work() {
     let tmp = Temp::new();
     let db = tmp.setup();

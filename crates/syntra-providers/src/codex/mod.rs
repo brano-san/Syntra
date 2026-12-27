@@ -9,6 +9,7 @@ mod slash;
 mod shell;
 mod skills;
 mod threads;
+mod usage;
 mod workers;
 
 #[cfg(test)]

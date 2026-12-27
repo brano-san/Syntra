@@ -294,6 +294,7 @@ impl App {
             Update::ImportListing { request, listing } => self.import_listing(request, listing),
             Update::Compared { request, result } => self.compared(request, result),
             Update::TurnDetails { request, preview } => self.turn_details(request, preview),
+            Update::TurnUsage { request, usage } => self.turn_usage(request, usage),
             Update::ImportFailed { request, message } => self.import_failed(request, message),
             Update::Imported { request, session, warnings } => {
                 let added = session.is_some();

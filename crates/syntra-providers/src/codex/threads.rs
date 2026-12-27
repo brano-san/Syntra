@@ -31,6 +31,7 @@ pub(super) struct Stream {
     pub route: Route,
     pub settings: ProviderSettings,
     pub active: Option<NativeId>,
+    usage: usage::Meter,
     pub starting: Option<Starting>,
     pub unknown_turn: bool,
     pub compacting: bool,
@@ -57,6 +58,7 @@ impl Stream {
             retried: None,
             preparing: None,
             active: None,
+            usage: Default::default(),
             starting: None,
             unknown_turn: false,
             closed: Default::default(),
@@ -361,6 +363,7 @@ impl CodexAdapter {
         stream.compacting = false;
         stream.preparing = None;
         stream.active = Some(turn.clone());
+        stream.usage = usage::Meter::default();
         if stream.route.scope == Scope::Foreground {
             let session = stream.route.session;
             if let Some(command) = self.sessions.get_mut(&session).and_then(|s| s.queued.take()) {
@@ -409,6 +412,11 @@ impl CodexAdapter {
         stream.remember_end(turn.clone());
         self.approvals.end(thread, &turn, out);
         stream.agent_ended(now, &outcome, out);
+        if stream.route.scope == Scope::Foreground {
+            if let Some(usage) = stream.usage.result() {
+                stream.route.emit(out, AgentEvent::TurnUsage { turn: turn.clone(), usage });
+            }
+        }
         stream.route.emit(out, AgentEvent::TurnEnded { turn, outcome });
         self.list_terminals(thread, out);
     }
@@ -545,6 +553,7 @@ impl CodexAdapter {
                     return;
                 }
                 let usage = &params["tokenUsage"];
+                stream.usage.observe(usage);
                 let model = stream.settings.model.as_deref().filter(|id| !id.is_empty() && *id != "default");
                 let reported = string(usage, "model").or_else(|| string(&params, "model"));
                 if let Some(used_tokens) = usage["last"]["totalTokens"].as_u64().filter(|_| reported.is_none() || reported == model) {

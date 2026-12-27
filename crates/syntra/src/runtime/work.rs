@@ -36,6 +36,7 @@ enum Key {
     Compare(u64),
     Export(u64),
     InspectTurn(u64),
+    TurnUsage(u64),
     Utility(u64),
     FileSuggestions(u64),
     Find(SessionId),
@@ -60,6 +61,7 @@ impl Key {
             Effect::CompareHistory { request, .. } => Key::Compare(*request),
             Effect::ExportChat { request, .. } => Key::Export(*request),
             Effect::InspectTurn { request, .. } => Key::InspectTurn(*request),
+            Effect::LoadTurnUsage { request, .. } => Key::TurnUsage(*request),
             Effect::ImportOne { request, entry, .. } => Key::Import(*request, entry.provider),
             Effect::Utility { request, .. } => Key::Utility(*request),
             Effect::FileSuggestions { request, .. } => Key::FileSuggestions(*request),
@@ -234,6 +236,7 @@ impl Engine {
                 return;
             }
             Key::InspectTurn(request) => self.emit(Update::TurnDetails { request, preview: None }),
+            Key::TurnUsage(request) => self.emit(Update::TurnUsage { request, usage: None }),
             Key::Compare(request) => {
                 use syntra_core::history::ComparisonIssue;
                 let issue = if matches!(error, Error::Closed) { ComparisonIssue::Offline } else { ComparisonIssue::Unreadable };

@@ -35,6 +35,7 @@ mod transfer;
 mod export;
 mod comparison;
 mod fork;
+mod turn_usage;
 mod import;
 mod state;
 mod attention;
@@ -142,6 +143,7 @@ enum Panel {
     Transfer(SessionId),
     Export(SessionId),
     Turn(Arc<fork::Review>),
+    TurnUsage(SessionId, BlockId, turn_usage::Report),
     Compare(SessionId, QuotaProfile),
     Import,
     Find(SessionId),
