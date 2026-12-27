@@ -127,21 +127,57 @@ fn exercise_transfer(hwnd: HWND, next: D3dDevice) -> Result<()> {
     Ok(())
 }
 
-fn verify_acceleration(next: D3dDevice) -> Result<()> {
+fn with_hidden_window(test: impl FnOnce(HWND) -> Result<()>) -> Result<()> {
     // SAFETY: This test STA owns the hidden window until both swap chains have been released.
     unsafe {
         OleInitialize(None)?;
         let _apartment = Apartment;
         let hwnd = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, windows::core::w!("STATIC"), None, WS_OVERLAPPEDWINDOW, 0, 0, 320, 200, None, None, None, None)?;
-        let result = exercise_transfer(hwnd, next);
+        let result = test(hwnd);
         DestroyWindow(hwnd)?;
         result
     }
 }
 
 #[test]
+fn idle_warp_retains_text_and_images_for_resize_redraw_and_handoff() -> Result<()> {
+    with_hidden_window(exercise_idle_warp)
+}
+
+fn exercise_idle_warp(hwnd: HWND) -> Result<()> {
+    let mut gfx = Gfx::with_mask_atlas(DWriteText::new()?, INITIAL_ATLAS);
+    let mut gpu = D3dRenderer::new(&D3dDevice::new(true)?, hwnd, (320, 200), INITIAL_ATLAS)?;
+    gpu.release_idle_buffers();
+    assert!(gpu.waitable().is_some());
+    gfx.textures.insert(1, 3, 2, vec![192; 24]).unwrap();
+    gfx.textures.insert(2, 1, 1, vec![48, 224, 112, 255]).unwrap();
+    transfer_scene(&mut gfx);
+    gpu.draw(&mut gfx)?;
+    let before = gpu.replay_presented_frame(&mut gfx)?;
+    for size in [(320, 200), (401, 213), (320, 200)] {
+        gpu.release_idle_buffers();
+        assert!(gpu.waitable().is_none());
+        assert!(gpu.supports_transparency());
+        gpu.resize(size.0, size.1)?;
+        transfer_scene(&mut gfx);
+        assert!(gfx.uploads.data.is_empty());
+        gpu.draw(&mut gfx)?;
+        assert!(gpu.waitable().is_some());
+        assert_frame_preserved(&before, gpu.replay_presented_frame(&mut gfx)?, size);
+    }
+    gpu.release_idle_buffers();
+    transfer_scene(&mut gfx);
+    assert!(gpu.unchanged((320, 200), &gfx));
+    assert!(!gpu.unchanged((401, 213), &gfx));
+    gpu.accelerate(D3dDevice::new(true)?, &mut gfx)?;
+    assert!(gpu.waitable().is_some());
+    assert_frame_preserved(&before, gpu.replay_presented_frame(&mut gfx)?, (320, 200));
+    Ok(())
+}
+
+#[test]
 fn warp_handoff_preserves_atlas_images_and_resize_after_failed_switch() -> Result<()> {
-    verify_acceleration(D3dDevice::new(true)?)
+    with_hidden_window(|hwnd| exercise_transfer(hwnd, D3dDevice::new(true)?))
 }
 
 #[test]
@@ -155,7 +191,7 @@ fn hardware_handoff_after_worker_wakeup() -> Result<()> {
     let device = acceleration.take_device().unwrap()?;
     assert!(matches!(acceleration, Acceleration::Done));
     assert!(acceleration.take_device().is_none());
-    verify_acceleration(device)
+    with_hidden_window(|hwnd| exercise_transfer(hwnd, device))
 }
 
 #[derive(Default)]

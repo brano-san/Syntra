@@ -89,10 +89,14 @@ enum WindowTarget {
 }
 
 struct Presentation {
-    waitable: Owned<HANDLE>,
-    swap: IDXGISwapChain2,
+    chain: Option<SwapChain>,
     shown: bool,
     target: WindowTarget,
+}
+
+struct SwapChain {
+    waitable: Owned<HANDLE>,
+    swap: IDXGISwapChain2,
 }
 
 struct AtlasPlane {
@@ -314,11 +318,28 @@ impl D3dRenderer {
     }
 
     pub fn waitable(&self) -> Option<HANDLE> {
-        self.present.as_ref().map(|p| *p.waitable)
+        self.present.as_ref()?.chain.as_ref().map(|chain| *chain.waitable)
     }
 
     pub fn supports_transparency(&self) -> bool {
         self.present.as_ref().is_none_or(|p| matches!(p.target, WindowTarget::Composite(_)))
+    }
+
+    pub(crate) fn release_idle_buffers(&mut self) {
+        let Some(present) = &mut self.present else { return };
+        if !self.dev.warp || !matches!(present.target, WindowTarget::Composite(_)) || !present.shown || present.chain.is_none() {
+            return;
+        }
+        // SAFETY: DirectComposition owns the visible frame. No wait or draw is active on this thread.
+        unsafe {
+            self.dev.ctx.OMSetRenderTargets(None, None);
+            self.rtv = None;
+            present.chain = None;
+            self.dev.ctx.Flush();
+            if let Ok(device) = self.dev.device.cast::<IDXGIDevice3>() {
+                device.Trim();
+            }
+        }
     }
 
     pub fn detach(&mut self) {
@@ -378,7 +399,12 @@ impl D3dRenderer {
         // SAFETY: The immediate context and bound views belong to this device and instance ranges fit the uploaded buffer.
         unsafe {
             if self.rtv.is_none() {
-                let back: ID3D11Texture2D = com_output(self.present.as_ref())?.swap.GetBuffer(0)?;
+                let present = com_output(self.present.as_mut())?;
+                if present.chain.is_none() {
+                    present.chain = Some(SwapChain::new(&self.dev.device, self.size, &present.target)?);
+                    present.shown = false;
+                }
+                let back: ID3D11Texture2D = com_output(present.chain.as_ref())?.swap.GetBuffer(0)?;
                 let mut rtv = None;
                 self.dev.device.CreateRenderTargetView(&back, None, Some(&mut rtv))?;
                 self.rtv = rtv;
@@ -419,17 +445,18 @@ impl D3dRenderer {
             }
             ctx.PSSetShaderResources(0, Some(&[None, None, None]));
             if let Some(present) = &mut self.present {
-                present.swap.Present(1, DXGI_PRESENT(0)).ok()?;
+                let chain = com_output(present.chain.as_mut())?;
+                chain.swap.Present(1, DXGI_PRESENT(0)).ok()?;
                 diagnostics::submit();
                 if diagnostics::active() {
                     let mut stats = DXGI_FRAME_STATISTICS::default();
-                    if present.swap.GetFrameStatistics(&mut stats).is_ok() && stats.PresentCount != 0 {
+                    if chain.swap.GetFrameStatistics(&mut stats).is_ok() && stats.PresentCount != 0 {
                         diagnostics::display(stats.PresentCount, stats.PresentRefreshCount, stats.SyncRefreshCount, stats.SyncQPCTime);
                     }
                 }
                 if !present.shown {
                     if let WindowTarget::Composite(composition) = &present.target {
-                        composition.show(&present.swap)?;
+                        composition.show(&chain.swap)?;
                     }
                     present.shown = true;
                 }
@@ -567,7 +594,32 @@ impl D3dRenderer {
     }
 
     fn windowed(dev: &D3dDevice, (w, h): (u32, u32), atlas_size: u32, target: WindowTarget) -> Result<Self, WindowsError> {
-        let device = &dev.gpu.device;
+        let chain = SwapChain::new(&dev.gpu.device, (w, h), &target)?;
+        let present = Presentation { chain: Some(chain), shown: false, target };
+        Self::with_target(dev, (w.max(1), h.max(1)), atlas_size, Some(present), None)
+    }
+
+    pub fn resize(&mut self, width: u32, height: u32) -> Result<(), WindowsError> {
+        if self.size != (width, height) {
+            let present = self.present.as_ref().ok_or(E_POINTER)?;
+            self.previous = None;
+            self.rtv = None;
+            if let Some(chain) = &present.chain {
+                // SAFETY: All back buffer references have been released before resizing.
+                unsafe {
+                    self.dev.ctx.OMSetRenderTargets(None, None);
+                    self.dev.ctx.Flush();
+                    chain.swap.ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, SWAP_FLAGS)?;
+                }
+            }
+            self.size = (width, height);
+        }
+        Ok(())
+    }
+}
+
+impl SwapChain {
+    fn new(device: &ID3D11Device, (w, h): (u32, u32), target: &WindowTarget) -> Result<Self, WindowsError> {
         // SAFETY: The HWND outlives the swap chain and the wait handle is transferred to Owned.
         unsafe {
             let dxgi: IDXGIDevice = device.cast()?;
@@ -592,8 +644,8 @@ impl D3dRenderer {
             let swap: IDXGISwapChain2 = match target {
                 WindowTarget::Composite(_) => factory.CreateSwapChainForComposition(device, &desc, None)?,
                 WindowTarget::Opaque(hwnd) => {
-                    let swap = factory.CreateSwapChainForHwnd(device, hwnd, &desc, None, None)?;
-                    factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER)?;
+                    let swap = factory.CreateSwapChainForHwnd(device, *hwnd, &desc, None, None)?;
+                    factory.MakeWindowAssociation(*hwnd, DXGI_MWA_NO_ALT_ENTER)?;
                     swap
                 }
             }
@@ -604,24 +656,7 @@ impl D3dRenderer {
                 return Err(E_POINTER.into());
             }
 
-            let present = Presentation { waitable, swap, shown: false, target };
-            Self::with_target(dev, (w.max(1), h.max(1)), atlas_size, Some(present), None)
+            Ok(Self { waitable, swap })
         }
-    }
-
-    pub fn resize(&mut self, width: u32, height: u32) -> Result<(), WindowsError> {
-        if self.size != (width, height) {
-            let present = self.present.as_ref().ok_or(E_POINTER)?;
-            self.previous = None;
-            self.rtv = None;
-            // SAFETY: All back buffer references have been released before resizing.
-            unsafe {
-                self.dev.ctx.OMSetRenderTargets(None, None);
-                self.dev.ctx.Flush();
-                present.swap.ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, SWAP_FLAGS)?;
-            }
-            self.size = (width, height);
-        }
-        Ok(())
     }
 }
