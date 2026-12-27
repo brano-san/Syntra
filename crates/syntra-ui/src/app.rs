@@ -723,6 +723,9 @@ impl App {
     pub fn accessibility(&mut self) -> Option<Tree> {
         Some(self.surface.tree.clone())
     }
+    pub fn accessibility_if_changed(&self, previous: &Tree) -> Option<Tree> {
+        (&self.surface.tree != previous).then(|| self.surface.tree.clone())
+    }
     pub fn visible_session_ids(&self) -> impl Iterator<Item = SessionId> + '_ {
         self.solved.panes.iter().filter_map(|&(pane, _)| self.session(self.layout.pane(pane).ok()?.active?))
     }

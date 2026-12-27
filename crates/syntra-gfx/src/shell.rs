@@ -83,5 +83,8 @@ pub trait Application {
     fn hit_area(&self, x: f32, y: f32) -> HitArea;
     fn frame<B: TextBackend>(&mut self, gfx: &mut Gfx<B>, info: FrameInfo) -> FrameOutcome;
     fn accessibility(&mut self) -> Option<Tree>;
+    fn accessibility_if_changed(&mut self, previous: &Tree) -> Option<Tree> {
+        self.accessibility().filter(|tree| tree != previous)
+    }
     fn stop(&mut self);
 }

@@ -75,10 +75,9 @@ impl Access {
     pub fn next_event(&self) -> Option<Event> {
         self.hub.actions.lock().unwrap_or_else(|e| e.into_inner()).pop_front()
     }
-    pub fn update(&self, tree: Tree) {
-        if self.hub.tree.lock().unwrap_or_else(|e| e.into_inner()).tree == tree {
-            return;
-        }
+    pub fn update(&self, read: impl FnOnce(&Tree) -> Option<Tree>) {
+        let snapshot = self.hub.tree.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let Some(tree) = read(&snapshot.tree) else { return };
         let current = Arc::new(View::new(tree));
         let old = std::mem::replace(&mut *self.hub.tree.lock().unwrap_or_else(|e| e.into_inner()), current.clone());
         changes(&old, &current, |id, change| {

@@ -576,9 +576,7 @@ unsafe fn message_loop<A: Application>(host: &Host<A>, gfx: &mut Gfx<DWriteText>
             }
             let access = state.access.borrow().clone();
             if let Some(access) = access {
-                if let Some(tree) = host.app.borrow_mut().accessibility() {
-                    access.update(tree);
-                }
+                access.update(|previous| host.app.borrow_mut().accessibility_if_changed(previous));
             }
             if state.ime.replace(outcome.ime) != outcome.ime {
                 if let Some(a) = outcome.ime {

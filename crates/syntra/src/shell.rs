@@ -500,6 +500,9 @@ impl Application for Shell {
     fn accessibility(&mut self) -> Option<Tree> {
         self.app.accessibility()
     }
+    fn accessibility_if_changed(&mut self, previous: &Tree) -> Option<Tree> {
+        self.app.accessibility_if_changed(previous)
+    }
 
     fn stop(&mut self) {
         if let Some(port) = self.updater.take() {

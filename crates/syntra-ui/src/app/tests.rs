@@ -479,6 +479,19 @@ fn draft_and_target_paste_follow_requester() {
     assert_eq!(restored.editor.draft.cursor, 8)
 }
 #[test]
+fn accessibility_reuses_unchanged_trees_and_publishes_draft_edits() {
+    let mut app = scene(0);
+    frame(&mut app, 1280.);
+    let before = app.accessibility().unwrap();
+    assert!(app.accessibility_if_changed(&before).is_none());
+    app.event(Event::Text("edited draft".into()), &mut Window::default());
+    frame(&mut app, 1280.);
+    let after = app.accessibility_if_changed(&before).unwrap();
+    assert!(after.nodes.iter().any(|node| node.value.as_deref() == Some("edited draft")));
+    assert!(app.accessibility_if_changed(&after).is_none());
+}
+
+#[test]
 fn replacing_a_large_draft_releases_spare_space_and_preserves_undo() {
     let mut editor = Editor::default();
     let large = "п".repeat(64 * 1024);
