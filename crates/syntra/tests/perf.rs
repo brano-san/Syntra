@@ -5,9 +5,11 @@ mod stage;
 mod metrics;
 #[path = "perf/input.rs"]
 mod input;
+#[path = "perf/large.rs"]
+mod large;
 
 use syntra_core::{event::Scope, ids::SessionId, transcript::Body};
-use syntra_gfx::a11y::{Role, Tree};
+use syntra_gfx::a11y::{Node, Role, Tree};
 use syntra_lab::seed::{MARKER, Seed};
 use syntra_store::Store;
 use metrics::{Report, Samples, Start};
@@ -15,13 +17,23 @@ use stage::Stage;
 use std::{
     env, fs,
     path::{Path, PathBuf},
+    sync::{Mutex, MutexGuard},
     time::{Duration, Instant},
 };
 
-struct Run(PathBuf);
+struct Run {
+    folder: PathBuf,
+    words: usize,
+    _environment: MutexGuard<'static, ()>,
+}
 
 impl Run {
     fn new() -> Self {
+        if cfg!(debug_assertions) {
+            panic!("use --profile measure");
+        }
+        static ENVIRONMENT: Mutex<()> = Mutex::new(());
+        let environment = ENVIRONMENT.lock().unwrap();
         let source = PathBuf::from(env::var_os("SYNTRA_PERF_DATA").expect("set SYNTRA_PERF_DATA to a syntra-lab seed directory"));
         let seed: Seed = serde_json::from_slice(&fs::read(source.join(MARKER)).unwrap()).unwrap();
         assert_eq!(seed.sessions, 24);
@@ -41,17 +53,22 @@ impl Run {
         // SAFETY: This test runs alone and configures the environment before launching Syntra threads.
         unsafe {
             env::set_var("PATH", &bin);
+            for name in ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA"] {
+                env::set_var(name, &folder);
+            }
+            env::set_var("CODEX_HOME", folder.join(".codex"));
+            env::set_var("CLAUDE_CONFIG_DIR", folder.join(".claude"));
             env::set_var("SYNTRA_DATA", &folder);
             env::set_var("SYNTRA_DISABLE_WSL_DISCOVERY", "1");
         }
-        Self(folder)
+        Self { folder, words: seed.words, _environment: environment }
     }
 }
 
 impl Drop for Run {
     fn drop(&mut self) {
-        if let Err(error) = fs::remove_dir_all(&self.0) {
-            eprintln!("cleanup {:?}: {error}", self.0);
+        if let Err(error) = fs::remove_dir_all(&self.folder) {
+            eprintln!("cleanup {:?}: {error}", self.folder);
             assert!(std::thread::panicking());
         }
     }
@@ -82,6 +99,10 @@ fn catalog(path: &Path, report: &mut Report) -> Vec<u32> {
 }
 
 fn ready(tree: &Tree, title: &str, position: Option<&str>) -> bool {
+    ready_with(tree, title, position, |t| !t.name.is_empty())
+}
+
+fn ready_with(tree: &Tree, title: &str, position: Option<&str>, accepts: impl Fn(&Node) -> bool) -> bool {
     let Some(list) = tree.nodes.iter().find(|n| n.role == Role::List && n.name == title) else { return false };
     tree.nodes.iter().any(|n| {
         n.parent == Some(list.id)
@@ -89,7 +110,7 @@ fn ready(tree: &Tree, title: &str, position: Option<&str>) -> bool {
             && position.is_none_or(|s| s == n.name)
             && n.bounds.bottom() > list.bounds.y
             && n.bounds.y < list.bounds.bottom()
-            && tree.nodes.iter().any(|t| t.parent == Some(n.id) && !t.name.is_empty() && t.bounds.bottom() > list.bounds.y && t.bounds.y < list.bounds.bottom())
+            && tree.nodes.iter().any(|t| t.parent == Some(n.id) && accepts(t) && t.bounds.bottom() > list.bounds.y && t.bounds.y < list.bounds.bottom())
     })
 }
 
@@ -125,7 +146,7 @@ fn startup(report: &mut Report, last: &str, path: &Path) -> Stage {
         viewports.snapshot();
         stage
     };
-    for _ in 0..9 {
+    for _ in 0..19 {
         open().close();
         released(path);
     }
@@ -215,11 +236,8 @@ fn verify_streams(path: &Path, counts: &[u32], commands: &[Vec<String>]) {
 #[test]
 #[ignore = "cargo test --profile measure -p syntra --test perf -- --ignored --nocapture --test-threads=1"]
 fn release_workload() {
-    if cfg!(debug_assertions) {
-        panic!("use --profile measure");
-    }
     let run = Run::new();
-    let path = run.0.join("syntra.db");
+    let path = run.folder.join("syntra.db");
     let mut report = Report::default();
     let counts = catalog(&path, &mut report);
     let blocks = counts[0];
@@ -230,6 +248,9 @@ fn release_workload() {
         stage.close();
         released(&path);
         input::indexed(&mut report, &last, &path);
+        if run.words >= 1_000_000 {
+            verify_corpus(&path, &counts);
+        }
         report.print();
         return;
     }
