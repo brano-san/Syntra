@@ -53,8 +53,16 @@ impl App {
             return;
         }
         let target = chat.meta.root.target.clone();
-        if confirmed.is_some_and(|old| old != queue) || attachments.iter().any(|a| a.source.target != target) || chat.meta.root.path.is_empty() {
-            self.error(self.lang().t(L::QueueChanged));
+        if confirmed.is_some_and(|old| old != queue) {
+            self.error(self.lang().t(L::ResendChanged));
+            return;
+        }
+        if attachments.iter().any(|a| a.source.target != target) {
+            self.error(self.lang().t(L::WrongTarget));
+            return;
+        }
+        if chat.meta.root.path.is_empty() {
+            self.error(self.lang().t(L::Choose));
             return;
         }
         let provider = chat.meta.provider;
@@ -90,7 +98,11 @@ impl App {
         }
         let Some(Check { submission, queue, connection, turn, provider, root, .. }) = self.resend.checking.take() else { return };
         if !available {
-            self.error(if self.lang().0 { "Вложение недоступно. Запрос не отправлен." } else { "An attachment is unavailable. Nothing was sent." });
+            self.error(if self.lang().0 {
+                "Вложение недоступно. Запрос не отправлен. Проверьте файл и права на чтение."
+            } else {
+                "An attachment is unavailable. Nothing was sent. Check the file and read permissions."
+            });
             return;
         }
         let session = submission.session;
@@ -113,7 +125,7 @@ impl App {
             || c.next_settings(models) != submission.settings
             || !models.is_empty() && !submission.settings.available(models)
         {
-            self.error(self.lang().t(L::QueueChanged));
+            self.error(self.lang().t(L::ResendChanged));
             return;
         }
         if !queue {

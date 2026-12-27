@@ -15,7 +15,7 @@ pub fn facts() -> TargetFacts {
 pub(crate) fn prepare(launch: &mut Launch) -> Result<String, HostError> {
     let cwd = std::path::absolute(&launch.cwd)?;
     if !cwd.is_dir() {
-        return Err(io::Error::from(io::ErrorKind::NotFound).into());
+        return Err(HostError::new(HostErrorKind::NotFound, "working folder unavailable"));
     }
     launch.cwd = cwd.to_string_lossy().into_owned();
     if launch.env.iter().any(|(k, _)| k.is_empty() || k.contains(['=', '\0'])) {
@@ -78,12 +78,19 @@ fn find(name: &str, dirs: &[PathBuf], cwd: &Path, depth: u8) -> Result<PathBuf, 
             for file in &windows {
                 let path = dir.join(file);
                 if path.is_file() {
-                    return Err(HostError::new(HostErrorKind::ForeignExecutable, path.to_string_lossy()));
+                    return Err(HostError::new(HostErrorKind::ForeignExecutable, "Windows executable in Linux"));
                 }
             }
         }
     }
-    Err(HostError::new(HostErrorKind::NotFound, format!("{name} not found on PATH")))
+    let reason = match name {
+        "git" | "git.exe" => "git not found on PATH",
+        "codex" | "codex.exe" => "codex not found on PATH",
+        "claude" | "claude.exe" => "claude not found on PATH",
+        "node" | "node.exe" => "node not found on PATH",
+        _ => "program not found on PATH",
+    };
+    Err(HostError::new(HostErrorKind::NotFound, reason))
 }
 
 #[cfg(windows)]
@@ -127,7 +134,7 @@ fn check(file: &Path, _dirs: &[PathBuf], _cwd: &Path, _depth: u8) -> Result<Path
             }
         }
     }
-    Err(HostError::new(HostErrorKind::Unsupported, format!("{} {}", file.display(), "does not lead to a native program")))
+    Err(HostError::new(HostErrorKind::Unsupported, "missing native program"))
 }
 
 #[cfg(unix)]
@@ -185,10 +192,6 @@ mod linux {
         .clone()
     }
 
-    fn foreign(file: &Path) -> HostError {
-        HostError::new(HostErrorKind::ForeignExecutable, file.to_string_lossy())
-    }
-
     pub(super) fn check(file: &Path, dirs: &[PathBuf], cwd: &Path, depth: u8) -> Result<PathBuf, HostError> {
         if depth > 8 {
             return Err(HostError::new(HostErrorKind::Unsupported, "interpreter recursion"));
@@ -202,7 +205,7 @@ mod linux {
         std::fs::File::open(&path)?.take(MAX_CHUNK as u64).read_to_end(&mut bytes)?;
         let mounted = path.strip_prefix("/mnt").ok().and_then(|p| p.components().next()).is_some_and(|s| s.as_os_str().len() == 1);
         if bytes.starts_with(b"MZ") || (mounted && !bytes.starts_with(b"\x7fELF")) {
-            return Err(foreign(&path));
+            return Err(HostError::new(HostErrorKind::ForeignExecutable, "Windows executable in Linux"));
         }
         if let Some(script) = bytes.strip_prefix(b"#!") {
             let text = String::from_utf8_lossy(script);
@@ -229,7 +232,7 @@ mod linux {
                 };
                 let lower = name.to_ascii_lowercase();
                 if [".exe", ".cmd", ".bat"].iter().any(|ext| lower.ends_with(ext)) {
-                    return Err(foreign(&path));
+                    return Err(HostError::new(HostErrorKind::ForeignExecutable, "Windows executable in Linux"));
                 }
                 if !name.contains('$') && !name.is_empty() {
                     wrappers += 1;

@@ -388,6 +388,7 @@ fn claude_binds_before_spawn_and_never_resends() {
 #[test]
 fn stalled_claude_is_independent_and_crashes_are_scoped() {
     let (mut e, log) = engine();
+    e.settings.language = Language::English;
     let a = start(&mut e, &log, A, ProviderKind::Claude);
     let b = start(&mut e, &log, B, ProviderKind::Claude);
     for id in [A, B] {
@@ -398,7 +399,7 @@ fn stalled_claude_is_independent_and_crashes_are_scoped() {
     e.written(b, Some("msg".into()));
     assert_eq!(sent(&e, B), Delivery::Sent);
     exit(&mut e, a);
-    assert!(matches!(&e.sessions[&A].state.status().link,Link::Lost{detail,..} if detail.contains("failure")));
+    assert!(matches!(&e.sessions[&A].state.status().link,Link::Lost{reason: DisconnectReason::ProcessExited, detail,..} if detail.contains("exited with code 1") && !detail.contains("failure")));
     assert_eq!(e.sessions[&B].connection(), Some(b));
 }
 

@@ -1,5 +1,5 @@
 use super::*;
-use crate::frame::{self, FrameError};
+use crate::frame;
 use std::process::{Child, Command, Stdio};
 use std::io;
 use std::sync::atomic::AtomicU16;
@@ -38,8 +38,7 @@ impl Transport {
             let version = match frame::handshake_client(&mut stdout, &mut stdin) {
                 Ok(version) => version,
                 Err(e) => {
-                    let kind = if matches!(e, FrameError::Version | FrameError::Magic) { HostErrorKind::Unsupported } else { HostErrorKind::Io };
-                    let _ = failed.try_send(HostError::new(kind, e.to_string()));
+                    let _ = failed.try_send(e.into());
                     return;
                 }
             };
@@ -48,7 +47,7 @@ impl Transport {
                 let mut buf = Vec::new();
                 for msg in output {
                     if let Err(e) = frame::write_frame(&mut stdin, &msg, &mut buf) {
-                        let _ = fail.try_send(HostError::new(HostErrorKind::Io, e.to_string()));
+                        let _ = fail.try_send(e.into());
                         break;
                     }
                 }
@@ -67,7 +66,7 @@ impl Transport {
                         }
                     }
                     Err(e) => {
-                        let _ = failed.try_send(HostError::new(HostErrorKind::Io, e.to_string()));
+                        let _ = failed.try_send(e.into());
                         break;
                     }
                 }

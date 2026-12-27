@@ -1,4 +1,5 @@
 use super::*;
+use syntra_core::phrase;
 use syntra_core::transcript::Block;
 use syntra_host::proto::{Cleanup, HostError, Reply, Request};
 use syntra_providers::LaunchPlan;
@@ -26,24 +27,51 @@ impl std::fmt::Display for Error {
         match self {
             Self::Host(error) => write!(f, "{error}"),
             Self::Service(message) => f.write_str(message),
-            Self::Busy => f.write_str(syntra_core::phrase!("The queue is full. Try again later.", "Очередь заполнена. Повторите позже.")),
-            Self::Closed => f.write_str(syntra_core::phrase!("Connection closed", "Соединение закрыто")),
-            Self::Cancelled => f.write_str(syntra_core::phrase!("Operation cancelled", "Операция отменена")),
-            Self::TooLarge => f.write_str(syntra_core::phrase!("Size limit exceeded", "Превышено ограничение размера")),
-            Self::InvalidData => f.write_str(syntra_core::phrase!("Invalid data or path", "Неверные данные или путь")),
-            Self::Unsupported => f.write_str(syntra_core::phrase!("Operation not supported", "Операция не поддерживается")),
+            Self::Busy => f.write_str(phrase!("Syntra’s task queue is full. Wait for a task to finish and try again.", "Очередь задач Syntra заполнена. Дождитесь завершения одной из задач и повторите попытку.")),
+            Self::Closed => f.write_str(phrase!("The connection to the background service closed. Check the connection before continuing.", "Связь с фоновой службой прервалась. Проверьте подключение перед продолжением.")),
+            Self::Cancelled => f.write_str(phrase!("The request was cancelled before it finished.", "Запрос отменён до завершения.")),
+            Self::TooLarge => f.write_str(phrase!("Syntra cannot process this much data at once. Select a smaller item or split the request.", "Объём данных превышает лимит Syntra. Выберите меньший файл или разделите запрос на части.")),
+            Self::InvalidData => f.write_str(phrase!("Syntra could not validate the data. Reopen the item to load the latest version.", "Не удалось проверить данные. Откройте элемент заново, чтобы загрузить актуальную версию.")),
+            Self::Unsupported => f.write_str(phrase!("This action is unavailable in the selected environment. Check the environment and provider version.", "Это действие недоступно в выбранной среде. Проверьте среду и версию провайдера.")),
             #[cfg(windows)]
             Self::Activated => f.write_str(syntra_core::phrase!("Switched to Syntra", "Открыто окно Syntra")),
-            Self::TargetMismatch => f.write_str(syntra_core::phrase!("Target, account or home directory changed", "Изменилась цель, учётная запись или домашняя папка")),
+            Self::TargetMismatch => f.write_str(phrase!("The environment, account or home folder no longer matches. Reconnect using the original profile.", "Изменилась среда, учётная запись или домашняя папка. Подключитесь с исходным профилем.")),
         }
     }
 }
 
 impl std::error::Error for Error {}
 
+impl Error {
+    pub(crate) fn context(self, action: &str) -> Self {
+        if matches!(self, Self::Cancelled) {
+            return self;
+        }
+        Self::Service(format!("{action} {self}"))
+    }
+}
+
 impl From<std::io::Error> for Error {
     fn from(error: std::io::Error) -> Self {
-        Self::Service(format!("{} ({error})", syntra_core::phrase!("System operation failed", "Ошибка системной операции")))
+        use std::io::ErrorKind::*;
+        let message = match error.kind() {
+            NotFound => phrase!("The file or folder was not found. Check that it still exists.", "Файл или папка не найдены. Проверьте, не переместили ли их."),
+            AlreadyExists => phrase!("That name is already in use. Choose a different name.", "Это имя уже занято. Выберите другое имя."),
+            PermissionDenied | ReadOnlyFilesystem => phrase!("Access denied. Check permissions and whether the file is in use.", "Нет доступа. Проверьте права и не занят ли файл другой программой."),
+            StorageFull | QuotaExceeded => phrase!("Not enough free space. Free up disk space or check your storage quota.", "Недостаточно места. Освободите место на диске или проверьте квоту."),
+            IsADirectory => phrase!("A folder was selected. Choose a file.", "Выбрана папка. Укажите файл."),
+            NotADirectory => phrase!("Part of the path points to a file. Choose an existing folder.", "Часть пути указывает на файл. Выберите существующую папку."),
+            InvalidFilename => phrase!("The file name is invalid or too long. Use a shorter name without special characters.", "Недопустимое или слишком длинное имя файла. Укажите короткое имя без специальных символов."),
+            TimedOut => phrase!("The system did not respond in time. Check the connection.", "Система не ответила вовремя. Проверьте подключение."),
+            BrokenPipe | ConnectionReset | ConnectionAborted | NotConnected => return Self::Closed,
+            UnexpectedEof | InvalidData => phrase!("The data is incomplete or unreadable. Check the source file.", "Данные неполные или повреждены. Проверьте исходный файл."),
+            OutOfMemory => phrase!("Not enough memory. Close unused apps and try again.", "Недостаточно памяти. Закройте лишние приложения и повторите попытку."),
+            _ => phrase!("The operating system could not complete the request.", "Операционная система не смогла выполнить запрос."),
+        };
+        match error.raw_os_error() {
+            Some(code) => Self::Service(format!("{message} ({} {code})", phrase!("OS error", "Код ОС"))),
+            None => Self::Service(message.into()),
+        }
     }
 }
 

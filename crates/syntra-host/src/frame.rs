@@ -18,8 +18,8 @@ pub enum FrameError {
 impl fmt::Display for FrameError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Io(e) => e.fmt(f),
-            Self::Codec(e) => e.fmt(f),
+            Self::Io(e) => write!(f, "host transport I/O failed ({})", e.kind()),
+            Self::Codec(_) => f.write_str("host message does not match the protocol"),
             Self::Length(n) => write!(f, "invalid frame length {n}"),
             Self::Trailing => f.write_str("trailing frame bytes"),
             Self::Magic => f.write_str("invalid host signature"),

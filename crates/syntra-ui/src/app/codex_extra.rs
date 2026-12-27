@@ -233,17 +233,38 @@ impl App {
                 return true;
             }
             let presets = &mut self.settings.codex_ui.presets;
-            if !valid_preset(name) || value.is_empty() || value.len() > 4096 || presets.len() >= 32 || presets.contains_key(name) {
-                self.error(if l.0 { "Укажите новое имя и текст до 4 КиБ. Доступно 32 шаблона." } else { "Use a new name and up to 4 KiB of text. Limit 32 presets." });
+            let say = |en, ru| if l.0 { ru } else { en };
+            let reason = if matches!(name, "save" | "delete") {
+                Some(say("The names save and delete are reserved. Choose another preset name.", "Имена save и delete зарезервированы. Выберите другое имя шаблона."))
+            } else if !valid_preset(name) {
+                Some(say("Use a preset name of up to 48 bytes with letters, digits, hyphens or underscores.", "В имени шаблона допустимы буквы, цифры, дефис и подчёркивание. Максимум 48 байт."))
+            } else if value.is_empty() || value.len() > 4096 {
+                Some(say("Enter up to 4 KiB of preset text after the name.", "Введите после имени текст шаблона объёмом до 4 КиБ."))
+            } else if presets.contains_key(name) {
+                Some(say("A preset with this name exists. Choose a different name.", "Шаблон с таким именем уже есть. Выберите другое имя."))
+            } else if presets.len() >= 32 {
+                Some(say("Limit of 32 presets reached. Review saved presets with /presets.", "Сохранено 32 шаблона. Проверьте список через /presets и удалите ненужный."))
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                self.error(reason);
                 return true;
             }
             presets.insert(name.into(), value.into());
         } else if let Some(name) = args.strip_prefix("delete ") {
             if self.settings.codex_ui.presets.remove(name.trim()).is_none() {
-                return false;
+                self.error(if l.0 { "Удалять нечего. Проверьте имя шаблона через /presets." } else { "No preset to delete. Check the name with /presets." });
+                return true;
             }
         } else {
-            let Some(value) = self.settings.codex_ui.presets.get(args).cloned() else { return false };
+            let Some(value) = self.settings.codex_ui.presets.get(args).cloned() else {
+                if valid_preset(args) {
+                    self.error(if l.0 { "Шаблон не найден. Проверьте его имя через /presets." } else { "Preset not found. Check the name with /presets." });
+                    return true;
+                }
+                return false;
+            };
             self.extra_draft(id, &value);
             return true;
         }
@@ -290,8 +311,12 @@ impl App {
             return;
         };
         let kind = label(name);
-        if args.len() > 8192 || args.contains('\0') {
-            self.error(l.t(L::SlashDenied));
+        if args.len() > 8192 {
+            self.error(if l.0 { "Сократите аргументы команды Codex до 8 КиБ." } else { "Shorten the Codex command arguments to 8 KiB." });
+            return;
+        }
+        if args.contains('\0') {
+            self.error(l.t(L::SlashCharacters));
             return;
         }
         match kind {
@@ -355,7 +380,12 @@ impl App {
                     self.refresh_choices();
                 }
             }
-            _ => self.error(l.t(L::SlashDenied)),
+            L::CodexIde => self.error(if l.0 { "Укажите путь в одну строку длиной до 500 байт." } else { "Enter a single-line path of up to 500 bytes." }),
+            L::CodexChats => self.error(if l.0 { "Введите запрос для поиска чатов в одну строку длиной до 512 байт." } else { "Enter a single-line chat search of up to 512 bytes." }),
+            L::CodexVoice if matches!(args, "stop" | "mute") => self.error(if l.0 { "Голосовой ввод уже выключен. Для запуска откройте /voice." } else { "Dictation is already off. Open /voice to start it." }),
+            L::CodexVoice => self.error(if l.0 { "Введите /voice для настроек или /voice stop для остановки записи." } else { "Use /voice for settings or /voice stop to end recording." }),
+            L::CodexDot if args.is_empty() => self.error(l.t(if chat.attaching > 0 { L::WaitAttachments } else { L::SlashAttachments })),
+            _ => self.error(l.t(L::SlashNoArgs)),
         }
     }
 
@@ -392,7 +422,18 @@ impl App {
                 return;
             }
             _ => {
-                self.error(l.t(L::SlashDenied));
+                let say = |en, ru| if l.0 { ru } else { en };
+                let reason = match label(name) {
+                    L::CodexPet => say("Use /pet with cat, dog, owl or off.", "После /pet укажите cat, dog, owl или off."),
+                    L::CodexTitle => say("Use /title with model, target, all or off.", "После /title укажите model, target, all или off."),
+                    L::CodexStatusline => say("Use /statusline with auto, model, context, all or off.", "После /statusline укажите auto, model, context, all или off."),
+                    L::CodexTui => say("Use /tui compact or /tui normal.", "Введите /tui compact или /tui normal."),
+                    L::CodexVim => say("Use /vim on or /vim off.", "Введите /vim on или /vim off."),
+                    L::CodexVoice if self.dictation.is_some() => say("Stop the current recording before starting another.", "Перед новой записью остановите текущую."),
+                    L::CodexVoice => say("Clear the composer before dictating.", "Освободите поле ввода перед диктовкой."),
+                    _ => l.t(L::SlashExpired),
+                };
+                self.error(reason);
                 return;
             }
         }

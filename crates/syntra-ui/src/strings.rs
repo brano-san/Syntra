@@ -33,7 +33,7 @@ ImportContext:"Review context for the new thread","Проверьте конте
 TransferContext:"Review text for another provider","Проверьте текст для другого провайдера";
 CompareHistory:"Compare with CLI history","Сверить с историей CLI";
 ContextChanged:"The draft or recipient changed. Reopen the message picker.","Черновик или адресат изменились. Откройте выбор сообщений заново.";
-ContextLimit:"Context exceeds 64 KiB","Объём контекста превышает 64 КиБ";
+ContextLimit:"Context exceeds 64 KiB. Select fewer messages.","Контекст превышает 64 КиБ. Выберите меньше сообщений.";
 QueueTitle:"Queue","Очередь";
 QueueContinue:"Continue","Продолжить";
 QueueRestart:"Paused · restart","Пауза · перезапуск";
@@ -82,11 +82,31 @@ CodexApprove:"Review pending requests","Рассмотреть запросы";
 CodexApp:"Continue in Syntra","Продолжить в Syntra";
 CodexChats:"Find a chat","Найти чат";
 CodexInit:"Prepare AGENTS.md","Подготовить AGENTS.md";
-SlashExpired:"This command is no longer available","Команда больше недоступна";
+SlashExpired:"The chat or command changed. Reopen the command from /.","Чат или команда изменились. Откройте команду заново через /.";
 SlashCommands:"Chat commands","Команды чата";
 SlashHelp:"Tab  Complete   Enter  Run   Esc  Close   //  Send as text","Tab  Дополнить   Enter  Запустить   Esc  Закрыть   //  Как текст";
 SideQuestion:"Side question [question]","Вопрос по чату [вопрос]";
-SlashDenied:"Unavailable here. Use // to send a literal slash.","Недоступно здесь. Для отправки как текста начните с //.";
+SlashDenied:"Command unavailable in this chat. Enter / for the list or // to send as text.","Команда недоступна в этом чате. Введите / для списка команд или // для отправки текста.";
+InvalidUtilityName:"Use 1–128 bytes of letters, digits, dots, hyphens or underscores. No leading dot or hyphen, no trailing dot.","Имя до 128 байт из букв, цифр, точек, дефисов и подчёркиваний. Без точки или дефиса в начале и точки в конце.";
+PromptHeader:"Unclosed prompt header. Add a closing --- line.","Заголовок шаблона не закрыт. Добавьте строку --- в конце заголовка.";
+PromptQuotes:"Close the quotes in the prompt arguments.","Закройте кавычки в аргументах шаблона.";
+PromptArgs:"Reduce the number of prompt arguments to 128.","Сократите число аргументов шаблона до 128.";
+PromptMissing:"A required prompt argument is missing. Check positions and NAME=value pairs.","Не хватает аргумента шаблона. Проверьте порядок аргументов и пары ИМЯ=значение.";
+PromptLarge:"The expanded prompt exceeds 64 KiB. Shorten the template or arguments.","Текст после подстановки превышает 64 КиБ. Сократите шаблон или аргументы.";
+PromptEmpty:"The expanded prompt is empty. Add text to the template or arguments.","После подстановки шаблон пуст. Добавьте текст в шаблон или аргументы.";
+SlashNoArgs:"This command takes no arguments. Remove the text after it.","У этой команды нет аргументов. Уберите текст после неё.";
+SlashAttachments:"Remove attachments before running this command.","Перед запуском команды уберите вложения.";
+SlashInput:"Finish composing the text before running this command.","Завершите ввод текста перед запуском команды.";
+SlashCharacters:"Remove control characters from the command arguments.","Уберите управляющие символы из аргументов команды.";
+SlashBusy:"Wait for the current response or stop it before running this command.","Перед запуском команды дождитесь ответа или остановите его.";
+SlashConnect:"Connect this chat to the provider before running the command.","Перед запуском команды подключите чат к провайдеру.";
+SideTooLong:"Shorten the side question to 8 KiB.","Сократите вопрос по чату до 8 КиБ.";
+SideChanged:"The source or draft changed. Review the question and send again.","Исходный чат или черновик изменился. Проверьте и отправьте вопрос заново.";
+SideLoading:"Wait for chat history to load.","Дождитесь загрузки истории чата.";
+SideSensitive:"Remove possible secrets from the question.","Уберите из вопроса возможные секреты.";
+SideConnect:"Connect the source chat first.","Сначала подключите исходный чат.";
+SideNoReply:"No complete reply. Check the source chat and try again.","Нет полного ответа. Проверьте исходный чат и повторите вопрос.";
+SideCodexReply:"No complete text reply. Ask Codex a question that needs no tools.","Нет полного текста ответа. Задайте Codex вопрос без вызова инструментов.";
 SlashPath:"Working directory","Рабочая папка";
 ExternalCommand:"Requires an active Claude SDK command","Требуется доступная команда Claude SDK";
 CodexFeedback:"Feedback · save locally or --send text","Отзыв · сохранить или --send текст";
@@ -143,7 +163,7 @@ SlashRaw:"Copy the latest reply’s original Markdown","Скопировать �
 SlashNotLoaded:"History is partially loaded. Use /export file to save all messages.","История загружена частично. Для сохранения всех сообщений используйте /export file.";
 SlashNotFinished:"Wait for the reply to finish before copying","Дождитесь окончания ответа перед копированием";
 SlashNothingToCopy:"No messages to copy","Нет сообщений для копирования";
-SlashTooLarge:"The chat is too large to copy","Чат слишком большой для копирования";
+SlashTooLarge:"The chat exceeds the 64 MiB copy limit. Save it with /export file.","Чат превышает лимит копирования в 64 МиБ. Сохраните его через /export file.";
 SlashOmittedFiles:"Attachments omitted","Вложения пропущены";
 AvailableSkills:"Available skills","Доступные навыки";
 SessionInfo:"Session status","Сведения о чате";
@@ -185,6 +205,15 @@ GitWorktrees:"Git worktrees","Рабочие копии Git";
 DiscussLine:"Discuss a line","Обсудить строку";
 ReviewEdits:"Review file edits","Проверить правки файлов";
 ReadChanges:"Reload changes","Перечитать изменения";
+GitFilesFailed:"Could not list changes. Check Git and the project folder.","Не удалось получить изменения. Проверьте Git и папку проекта.";
+GitPatchFailed:"Could not load a text diff. Check the file and refresh.","Не удалось загрузить текстовый diff. Проверьте файл и обновите список.";
+GitCheckFailed:"Could not verify the lines. Refresh the diff before quoting.","Не удалось проверить строки. Обновите diff перед цитированием.";
+TreeSource:"Project or environment unavailable. Reopen the project menu.","Проект или среда недоступны. Откройте меню проекта заново.";
+TreePath:"Select a worktree with an absolute path in this environment.","Выберите рабочую копию с полным путём в этой среде.";
+TreeList:"Could not list worktrees. Check Git and the project folder.","Не удалось получить список рабочих копий. Проверьте Git и папку проекта.";
+TreeLimit:"Over 128 worktrees. Open the required folder directly.","Более 128 рабочих копий. Откройте нужную папку напрямую.";
+TreeVerify:"Git could not verify the worktree. Check its folder and refresh.","Git не подтвердил рабочую копию. Проверьте папку и обновите список.";
+TreeChanged:"The worktree changed. Refresh the list and select it again.","Рабочая копия изменилась. Обновите список и выберите её заново.";
 DiffStale:"File or HEAD changed. Select lines again.","Файл или HEAD изменился. Выберите строки заново.";
 DiffInsert:"Add to draft","Добавить в черновик";
 ExistingTree:"Connect existing worktree","Подключить рабочую копию";
@@ -207,7 +236,9 @@ ArchiveProject:"Archive project","В архив";
 ConfirmDelete:"Confirm deletion","Подтвердить удаление";
 ChangeIcon:"Change icon","Сменить значок";
 ResetIcon:"Reset icon","Сбросить значок";
-IconError:"Project icon unavailable","Значок проекта недоступен";
+IconError:"Could not display the project icon. Try a smaller image.","Не удалось отобразить значок проекта. Выберите изображение поменьше.";
+ImageDisplayFailed:"Could not display the image. Try opening a smaller copy.","Не удалось отобразить изображение. Откройте копию меньшего размера.";
+IconMissing:"The saved project icon is missing. Choose Change icon in the project menu.","Сохранённый значок проекта не найден. Выберите «Сменить значок» в меню проекта.";
 Tabs:"Tabs","Вкладки";
 Pane:"Chat pane","Панель чата";
 Resize:"Resize","Изменить размер";
@@ -251,7 +282,7 @@ FastUsage:"Fast · Higher usage","Fast · Повышенный расход";
 Pending:"Applies to the next message","Со следующего сообщения";
 Locked:"Fixed after the first message","После отправки изменить нельзя";
 Choose:"Choose a project folder first","Сначала выберите папку проекта";
-WrongTarget:"Attachment belongs to another target","Вложение из другой среды";
+WrongTarget:"An attachment belongs to another environment. Attach the file from this environment.","Вложение из другой среды. Прикрепите файл из текущей среды.";
 Disabled:"Provider disabled in settings","Провайдер выключен в настройках";
 Unsupported:"Provider does not support this action","Провайдер не поддерживает это действие";
 WorkerIdle:"Idle","Ожидает";
@@ -344,8 +375,12 @@ Setup:"Check installation","Проверить установку";
 Install:"The program is not installed here, or its folder is not in PATH","Программа здесь не установлена, или её папки нет в PATH";
 Foreign:"Install the Linux CLI inside WSL. Windows executable found","Установите Linux-версию CLI в WSL. Найден файл Windows";
 Missing:"Not found","Не найдено";
-Clipboard:"Clipboard unavailable","Буфер обмена недоступен";
-Failed:"Action failed","Действие не выполнено";
+Clipboard:"Could not write to the clipboard. Try copying again.","Не удалось записать данные в буфер обмена. Повторите копирование.";
+ClipboardNull:"Cannot copy text containing a null character. Select a different passage.","В тексте есть нулевой символ. Выберите другой фрагмент для копирования.";
+FolderBusy:"64 folder requests pending. Wait for a folder to open.","Уже открываются 64 папки. Дождитесь открытия одной из них.";
+ChatLocked:"After the first message, start a new chat to change the project, environment or provider.","После первого сообщения сменить проект, среду или провайдера можно в новом чате.";
+WaitAttachments:"Wait for the attachments to finish loading.","Дождитесь подготовки вложений.";
+ResendChanged:"Chat state changed. Nothing sent. Review the chat before resending.","Состояние чата изменилось. Ничего не отправлено. Проверьте чат перед повторной отправкой.";
 Empty:"No results","Совпадений нет";
 Save:"Save","Сохранить";
 SplitRight:"Split right","Разделить вправо";
@@ -366,12 +401,14 @@ Cut:"Cut","Вырезать";
 All:"Select all","Выделить всё";
 Undo:"Undo","Отменить";
 Redo:"Redo","Повторить";
-TooMany:"Up to 64 attachments per message","Не более 64 вложений в сообщении";
+TooMany:"Up to 64 attachments per message. Send the rest separately.","Не более 64 вложений в сообщении. Отправьте остальные отдельно.";
 Attaching:"Preparing attachments…","Подготовка вложений…";
 Attachments:"Attachments","Вложения";
 Preview:"Preview","Просмотр";
 Truncated:"Only the beginning is shown","Показано только начало";
 PreviewError:"Preview unavailable","Просмотр недоступен";
+PreviewEmpty:"The file is empty. There is no text to display.","Файл пуст. В нём нет текста для просмотра.";
+PreviewBinary:"This file contains binary data. Open it in an app that supports this format.","В файле есть двоичные данные. Откройте его в приложении, поддерживающем этот формат.";
 Reveal:"Reveal in folder","Показать в папке";
 CopyPath:"Copy path","Копировать путь";
 CopyUrl:"Copy link","Копировать ссылку";
@@ -388,6 +425,17 @@ use Label::*;
 impl Lang {
     pub fn pick(self, text: &str) -> std::borrow::Cow<'_, str> {
         syntra_core::phrase::pick(text, self.0)
+    }
+    pub fn image_reason(self, error: &str) -> std::borrow::Cow<'_, str> {
+        let detail = match error {
+            "TooLarge" => phrase!("Reduce the image resolution or choose a smaller file.", "Уменьшите разрешение или выберите файл поменьше."),
+            "NotFound" | "Missing" => phrase!("The image file was not found. Check if it was moved.", "Файл изображения не найден. Проверьте, не переместили ли его."),
+            "InvalidData" => phrase!("The image data is invalid. Export a new copy.", "Не удалось прочитать данные изображения. Сохраните новую копию."),
+            "Unsupported" => phrase!("Choose a PNG, JPEG, GIF, WebP or ICO file.", "Выберите файл PNG, JPEG, GIF, WebP или ICO."),
+            _ if error.contains('\u{1e}') && error.contains('\u{1f}') => error,
+            _ => phrase!("Check the source file and read permissions.", "Проверьте исходный файл и права на чтение."),
+        };
+        self.pick(detail)
     }
     pub fn count(self, k: WorkerKind, n: usize) -> String {
         let forms = match (self.0, k) {

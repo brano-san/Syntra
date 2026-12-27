@@ -22,7 +22,7 @@ fn read(a: &mut App, root: &TargetPath, files: bool) -> u64 {
 }
 
 fn reply(a: &mut App, request: u64, data: Option<GitData>) {
-    a.update(Update::GitData { request, data });
+    a.update(Update::GitData { request, data: data.ok_or_else(|| "Git test error".into()) });
     a.drain();
 }
 
@@ -136,7 +136,8 @@ fn changed_file_rename_head_and_missing_reply_require_manual_reselection() {
         a.run(stale, Rect::default(), &mut Window::default());
         assert_eq!(a.chats[&id].editor.draft.text, "original");
         assert!(a.take_effects().is_empty());
-        assert!(a.popup.as_ref().unwrap().entries.iter().any(|i| i.name == a.lang().t(L::DiffStale)));
+        let diagnosis = if reason == 4 { L::GitCheckFailed } else { L::DiffStale };
+        assert!(a.popup.as_ref().unwrap().entries.iter().any(|i| i.name == a.lang().t(diagnosis)));
         choose(&mut a, Step::Refresh);
         read(&mut a, &root, true);
     }

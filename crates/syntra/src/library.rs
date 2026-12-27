@@ -1,12 +1,13 @@
 use crate::runtime::ports::{Ack, Error, Result, StorePort, Write};
 use crossbeam_channel::{Sender, bounded};
 use syntra_core::event::Scope;
+use syntra_core::phrase;
 use syntra_core::ids::{ProjectId, SessionId, WindowId, WorkspaceId};
 use syntra_core::records::{Leaf, OperationField, Project, Workspace};
 use syntra_core::target::{Target, TargetPath};
 use syntra_core::transcript::{Block, Body};
 use syntra_store::{Reads, Store, Ticket};
-use syntra_ui::effect::{Effect, HistoryHit, Update};
+use syntra_ui::effect::{Effect, HistoryHit, IconState, Update};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
@@ -43,6 +44,17 @@ impl From<syntra_store::Error> for Error {
             syntra_store::Error::TooLarge => Self::TooLarge,
             other => Self::Service(other.to_string()),
         }
+    }
+}
+
+fn missing_project() -> Error {
+    Error::Service(phrase!("This project is no longer available. Reopen the project list.", "Проект больше недоступен. Откройте список проектов заново.").into())
+}
+
+fn search_error(error: syntra_store::Error) -> Error {
+    match error {
+        syntra_store::Error::TooLarge => Error::Service(phrase!("Shorten the history search to 32 words and 4096 bytes.", "Сократите запрос к истории до 32 слов и 4096 байт.").into()),
+        other => other.into(),
     }
 }
 
@@ -106,7 +118,7 @@ impl Writer {
         let (ticket, project) = match project {
             Some(id) => {
                 let ticket = self.store.add_workspace(id, workspace.clone())?;
-                let mut known = self.projects.get(&id).cloned().ok_or(Error::InvalidData)?;
+                let mut known = self.projects.get(&id).cloned().ok_or_else(missing_project)?;
                 known.workspaces.push(workspace);
                 (ticket, known)
             }
@@ -142,7 +154,7 @@ impl Writer {
                     return Ok((None, After::Updates(vec![Update::ProjectDeleted(project)])));
                 }
                 Err(syntra_store::Error::Database(error)) if error.sqlite_error().is_some_and(|e| e.extended_code == SQLITE_CONSTRAINT_FOREIGNKEY) => {
-                    let mut retained = self.projects.get(&project).cloned().ok_or(Error::InvalidData)?;
+                    let mut retained = self.projects.get(&project).cloned().ok_or_else(missing_project)?;
                     retained.archived = true;
                     return Ok((Some(self.store.edit_project(retained.clone())?), After::Updates(vec![Update::Project(retained)])));
                 }
@@ -158,8 +170,8 @@ impl Writer {
     }
 
     fn icon(&mut self, project: ProjectId, original: Option<Vec<u8>>) -> Result<(Option<Ticket<()>>, After)> {
-        let mut known = self.projects.get(&project).cloned().ok_or(Error::InvalidData)?;
-        known.icon_revision = known.icon_revision.checked_add(1).ok_or(Error::TooLarge)?;
+        let mut known = self.projects.get(&project).cloned().ok_or_else(missing_project)?;
+        known.icon_revision = known.icon_revision.checked_add(1).ok_or_else(|| Error::Service(phrase!("This project has reached the icon revision limit.", "Достигнут предел числа версий значка этого проекта.").into()))?;
         known.has_icon = original.is_some();
         Ok((Some(self.store.set_icon(project, known.icon_revision, original)?), After::Updates(vec![Update::Project(known)])))
     }
@@ -251,6 +263,7 @@ impl Shelf {
                 let preview = self.0.turn(session, block, native, russian)?.wait()?;
                 Update::TurnDetails { request, preview: preview.map(Box::new) }
             }
+            Effect::RestoreIcons(icons) => Update::RestoredIcons(icons.into_iter().map(|(id, key)| (id, key, self.icon(id))).collect()),
             Effect::LoadIndex { session, stream } => {
                 let index = self.0.index(session, stream.clone())?.wait()?;
                 Update::Index { session, stream, through: index.through, metas: index.metas }
@@ -265,20 +278,27 @@ impl Shelf {
                 Update::Leaf { session, stream, block, leaf, revision: page.revision, from: page.from, text: page.text, total: page.total }
             }
             Effect::SearchHistory { query } => {
-                let hits = self.0.search(query.clone(), HISTORY_LIMIT)?.wait()?;
+                let hits = self.0.search(query.clone(), HISTORY_LIMIT).and_then(Ticket::wait).map_err(search_error)?;
                 let complete = hits.len() < HISTORY_LIMIT as usize;
                 let hits = hits.into_iter().filter(|hit| hit.stream == Scope::Foreground).map(|hit| HistoryHit { session: hit.session, block: hit.block, excerpt: hit.excerpt }).collect();
                 Update::HistoryHits { query, hits, complete }
             }
             Effect::FindInSession { session, query } => {
-                let blocks = self.0.find(session, Scope::Foreground, query.clone())?.wait()?;
+                let blocks = self.0.find(session, Scope::Foreground, query.clone()).and_then(Ticket::wait).map_err(search_error)?;
                 Update::SessionHits { session, query, blocks, complete: true }
             }
             _ => return Err(Error::Unsupported),
         })
     }
 
-    pub fn icon(&self, project: ProjectId) -> Result<Option<Vec<u8>>> {
-        Ok(self.0.icon(project)?.wait()?.map(|icon| icon.original))
+    pub fn icon(&self, project: ProjectId) -> IconState {
+        match self.0.icon(project).and_then(Ticket::wait) {
+            Ok(None) => IconState::Missing,
+            Ok(Some(icon)) => match crate::runtime::decode_icon(&icon.original) {
+                Ok(image) => IconState::Ready(image),
+                Err(error) => IconState::Corrupt(error.to_string()),
+            },
+            Err(error) => IconState::Corrupt(Error::from(error).context(phrase!("Could not read the saved project icon.", "Не удалось прочитать сохранённый значок проекта.")).to_string()),
+        }
     }
 }

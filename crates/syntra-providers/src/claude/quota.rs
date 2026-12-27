@@ -116,14 +116,16 @@ impl ClaudeAdapter {
             return;
         }
         if self.asks_only && self.no_login_source && !success {
-            out.account.push(AgentEvent::Disconnected { reason: DisconnectReason::ProtocolError, detail: phrase!("Could not check Claude sign-in", "Не удалось проверить вход в Claude").into(), resumable: false });
+            let detail = failure(error, self.secret_sent).unwrap_or(phrase!("Could not verify Claude sign-in. Check your account in Claude Code and retry.", "Не удалось проверить вход в Claude. Проверьте аккаунт в Claude Code и повторите попытку."));
+            out.account.push(AgentEvent::Disconnected { reason: DisconnectReason::ProtocolError, detail: detail.into(), resumable: false });
             return;
         }
         if let Some(plan) = data["subscription_type"].as_str() {
             self.plan = Some(plan.into())
         }
         let availability = if !success {
-            QuotaAvailability::Failed { reason: failure(error).into() }
+            let reason = failure(error, self.secret_sent).unwrap_or(phrase!("Claude Code could not read usage limits. Check your sign-in and refresh usage.", "Claude Code не смог получить лимиты. Проверьте вход в аккаунт и обновите данные о расходе."));
+            QuotaAvailability::Failed { reason: reason.into() }
         } else if data["rate_limits_available"] == false {
             QuotaAvailability::Unsupported
         } else {

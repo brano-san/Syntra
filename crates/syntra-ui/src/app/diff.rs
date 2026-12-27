@@ -135,7 +135,7 @@ enum Stage {
     Files(Arc<GitStats>),
     Lines(Arc<DiffSnapshot>, Option<Selection>),
     Confirm(Arc<DiffSnapshot>, Selection),
-    Failed(bool),
+    Failed(L),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -182,8 +182,8 @@ impl Review {
                 rows.push(Item::new(l.t(L::Cancel), Action::Dismiss));
                 return rows;
             }
-            Stage::Failed(stale) => {
-                let message = if *stale { l.t(L::DiffStale) } else { say("No confirmed text diff. Check Git and the file.", "Нет подтверждённого текстового diff. Проверьте Git и файл.") };
+            Stage::Failed(reason) => {
+                let message = l.t(*reason);
                 rows.push(Item::new(message, Action::Disabled).help(message));
             }
             Stage::Files(stats) => {
@@ -338,7 +338,7 @@ impl App {
         let mut view = match (&p.kind, step) {
             (Panel::Changes(root), Step::Browse(id) | Step::Edits(id)) if self.diff_chat(root) == Some(id) => {
                 let Some(c) = self.chats.get(&id) else { return };
-                Review { id, root: root.clone(), project: c.meta.project, draft: c.editor.draft.revision, stage: Stage::Failed(false) }
+                Review { id, root: root.clone(), project: c.meta.project, draft: c.editor.draft.revision, stage: Stage::Failed(L::GitFilesFailed) }
             }
             (Panel::Diff(view), _) if view.valid(self) => (**view).clone(),
             _ => return,
@@ -379,12 +379,15 @@ impl App {
         self.show(Panel::Diff(Arc::new(view)), Rect::default());
     }
 
-    pub(super) fn diff_result(&mut self, request: u64, data: Option<GitData>) {
+    pub(super) fn diff_result(&mut self, request: u64, data: Option<GitData>, reason: Option<String>) {
         let Some(Panel::Diff(view)) = self.popup.as_ref().map(|p| &p.kind) else { return };
         if let Stage::Edits(edits) = &view.stage {
             if view.valid(self) {
                 if let Some(result) = edits.result(request, data) {
                     let mut next = (**view).clone();
+                    if let Some(message) = reason {
+                        self.error(message);
+                    }
                     next.stage = Stage::Edits(result);
                     self.show(Panel::Diff(Arc::new(next)), Rect::default());
                 }
@@ -415,11 +418,16 @@ impl App {
                 self.focus_field(Field::Composer(id));
                 return;
             }
-            (Read::Check(..) | Read::Patch { .. }, Some(GitData::Diff(_))) | (Read::Check(..), _) => Stage::Failed(true),
-            _ => Stage::Failed(false),
+            (Read::Check(..) | Read::Patch { .. }, Some(GitData::Diff(_))) => Stage::Failed(L::DiffStale),
+            (Read::Check(..), _) => Stage::Failed(L::GitCheckFailed),
+            (Read::Patch { .. }, _) => Stage::Failed(L::GitPatchFailed),
+            (Read::Files, _) => Stage::Failed(L::GitFilesFailed),
         };
         let mut next = (**view).clone();
         next.stage = stage;
         self.show(Panel::Diff(Arc::new(next)), Rect::default());
+        if let Some(message) = reason {
+            self.error(message);
+        }
     }
 }

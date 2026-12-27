@@ -1,8 +1,29 @@
 use super::*;
+use crate::diagnostic;
 use syntra_core::phrase;
 use serde::{Deserialize, Serialize};
 use serde::de::{value::MapAccessDeserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use std::borrow::Cow;
+
+const SETTINGS_REJECTED: &str = phrase!("Codex did not confirm the requested settings. Check the model, reasoning effort and permissions before resending.", "Codex не подтвердил настройки. Перед повторной отправкой проверьте модель, уровень усилия и разрешения.");
+
+pub(super) fn cause(error: &Value, redacted: bool) -> Option<Cow<'static, str>> {
+    if redacted {
+        return None;
+    }
+    let info = error.get("codexErrorInfo").unwrap_or(&error["data"]["codexErrorInfo"]);
+    let message = || string(error, "message").and_then(diagnostic::cause);
+    if let Some((tag, value)) = info.as_object().and_then(|object| object.iter().next()) {
+        if let Some(status @ 400..=599) = value["httpStatusCode"].as_u64() {
+            let reason = diagnostic::http(status).or_else(message).or_else(|| diagnostic::cause(tag)).unwrap_or(phrase!("The provider rejected the request. Check the CLI and account settings.", "Провайдер отклонил запрос. Проверьте настройки CLI и аккаунта."));
+            return Some(format!("HTTP {status}. {reason}").into());
+        }
+        if let Some(reason) = diagnostic::cause(tag) {
+            return Some(reason.into());
+        }
+    }
+    info.as_str().and_then(diagnostic::cause).or_else(message).map(Cow::Borrowed)
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize, Hash, PartialEq, Eq)]
 #[serde(untagged)]
@@ -149,7 +170,7 @@ pub(super) fn rpc_error(out: &mut Outbox, owner: Option<SessionId>, id: RpcId, c
 impl CodexAdapter {
     pub(super) fn call(&mut self, p: Pending, method: &str, params: Value, out: &mut Outbox) {
         if self.pending.len() >= MAX_PENDING {
-            self.failed(p, &json!({"message":phrase!("Codex RPC limit", "Превышен лимит запросов Codex")}), out);
+            self.failed(p, &Value::Null, out);
             return;
         }
         self.next_id += 1;
@@ -179,7 +200,10 @@ impl CodexAdapter {
         self.diagnostics.malformed += 1;
         if !self.warned_invalid_response {
             self.warned_invalid_response = true;
-            self.broadcast(notice(Severity::Warning, phrase!("Invalid Codex response", "Повреждён ответ Codex")), out);
+            self.broadcast(
+                notice(Severity::Warning, phrase!("Syntra could not read a Codex response. If this repeats, update the Codex CLI and reconnect.", "Syntra не смогла прочитать ответ Codex. Если ошибка повторится, обновите CLI Codex и подключитесь заново.")),
+                out,
+            );
         }
     }
 
@@ -320,7 +344,7 @@ impl CodexAdapter {
                 let Some(stream) = self.streams.get_mut(&thread.0) else { return };
                 let valid = stream.preparing.take().is_some();
                 if !valid || !result.is_object() {
-                    reject(out, session, message_key(&command), RejectReason::Refused, None);
+                    reject(out, session, message_key(&command), RejectReason::Refused, Some(SETTINGS_REJECTED.into()));
                     return;
                 }
                 if let AgentCommand::Send { settings, .. } = &*command {
@@ -333,7 +357,12 @@ impl CodexAdapter {
                 let Some(thread) = self.sessions.get(&session).and_then(|s| s.thread.clone()) else { return };
                 let Some(turn) = string(&result["turn"], "id").filter(|s| !s.is_empty()) else {
                     self.malformed(out);
-                    self.disconnect(session, DisconnectReason::ProtocolError, "turn/start".into(), out);
+                    self.disconnect(
+                        session,
+                        DisconnectReason::ProtocolError,
+                        phrase!("Codex returned no turn ID. Reconnect and check the history before resending.", "Codex не вернул идентификатор хода. Подключитесь заново и проверьте историю перед повторной отправкой.").into(),
+                        out,
+                    );
                     return;
                 };
                 let Some(stream) = self.streams.get_mut(&thread.0) else { return };
@@ -356,7 +385,12 @@ impl CodexAdapter {
                 if string(&result, "turnId") == Some(turn.as_str()) {
                     out.emit(session, Scope::Foreground, AgentEvent::MessageAccepted { key });
                 } else {
-                    self.disconnect(session, DisconnectReason::ProtocolError, "turn/steer".into(), out);
+                    self.disconnect(
+                        session,
+                        DisconnectReason::ProtocolError,
+                        phrase!("Codex did not confirm which turn received the follow-up. Check the history before resending.", "Codex не подтвердил, в какой ход попало уточнение. Проверьте историю перед повторной отправкой.").into(),
+                        out,
+                    );
                 }
             }
             Pending::Interrupt(..) | Pending::Compact(_) | Pending::Unsubscribe(_) => {}
@@ -366,30 +400,56 @@ impl CodexAdapter {
     fn failed(&mut self, p: Pending, error: &Value, out: &mut Outbox) {
         let message = string(error, "message").unwrap_or_default();
         let unavailable = error["code"] == -32601 || message.contains("experimentalApi") || message.contains("Method not found");
-        let detail = field(error, "message").filter(|text| !self.approvals.secret_sent && !crate::credential(text)).unwrap_or_else(|| phrase!("Codex RPC error", "Ошибка RPC Codex").into());
+        let cause = if error.is_null() {
+            Some(Cow::Borrowed(phrase!("Too many requests are pending in Codex. Wait for one to finish and retry.", "В Codex слишком много незавершённых запросов. Дождитесь завершения одного из них и повторите попытку.")))
+        } else if unavailable {
+            Some(Cow::Borrowed(phrase!("This Codex CLI does not support the request. Update Codex and reconnect.", "Эта версия CLI Codex не поддерживает запрос. Обновите Codex и подключитесь заново.")))
+        } else {
+            cause(error, self.approvals.secret_sent)
+        };
+        let detail = |fallback: &str| {
+            let reason = cause.as_deref().unwrap_or(fallback);
+            match error["code"].as_i64() {
+                Some(code @ -32768..=-32000) => format!("{reason} (RPC {code})"),
+                _ => reason.to_owned(),
+            }
+        };
+        let steering = matches!(p, Pending::Steer(..));
         match p {
-            Pending::Initialize => self.close(DisconnectReason::ProtocolError, detail, out),
+            Pending::Initialize => {
+                let detail = detail(phrase!("Codex rejected the connection. Check the CLI version and configuration.", "Codex отклонил подключение. Проверьте версию и настройки CLI."));
+                if self.sessions.is_empty() {
+                    out.account.push(AgentEvent::Disconnected { reason: DisconnectReason::ProtocolError, detail: detail.clone(), resumable: false });
+                }
+                self.close(DisconnectReason::ProtocolError, detail, out);
+            }
             Pending::Slash(q) => q.finish(self, &Value::Null, out),
             Pending::Skills(session) => self.skills_reply(session, &Value::Null, out),
             Pending::CheckFork(id, _, opened) => self.reject_fork(id, &opened, out),
             Pending::Open(s) => {
-                let reason = match self.sessions.get(&s).map(|s| &s.spec.open) {
+                let open = self.sessions.get(&s).map(|s| &s.spec.open);
+                let reason = match open {
                     Some(Open::Resume(expected)) => resume_error(message, expected),
                     _ => DisconnectReason::ProtocolError,
                 };
-                let detail = match reason {
+                let fallback = match reason {
                     DisconnectReason::PermissionDenied => phrase!("Cannot read this session. Check file permissions.", "Нет доступа к истории. Проверьте права на чтение."),
-                    DisconnectReason::ProcessExited => phrase!("Check your connection.", "Проверьте соединение."),
-                    DisconnectReason::ProtocolError => phrase!("Could not open this session.", "Не удалось открыть сессию."),
+                    DisconnectReason::ProcessExited => phrase!("Lost connection to Codex while opening the session. Check the network and retry.", "При открытии сессии потеряна связь с Codex. Проверьте сеть и повторите попытку."),
+                    DisconnectReason::ProtocolError => match open {
+                        Some(Open::Resume(_)) => phrase!("Codex could not resume this chat. Check that the CLI can read its history.", "Codex не смог продолжить чат. Проверьте, доступна ли история для чтения в CLI."),
+                        Some(Open::Fork { .. }) => phrase!("Codex could not branch this chat. Check the original chat’s history.", "Codex не смог создать ветку. Проверьте историю исходного чата."),
+                        _ => phrase!("Codex could not start a chat. Check the project folder and CLI configuration.", "Codex не смог создать чат. Проверьте папку проекта и настройки CLI."),
+                    },
                     _ => "",
                 };
-                self.disconnect(s, reason, detail.into(), out);
+                let detail = if reason == DisconnectReason::ProtocolError { detail(fallback) } else { fallback.into() };
+                self.disconnect(s, reason, detail, out);
             }
             Pending::Account | Pending::Limits(_) => self.account_error(p, error, out),
             Pending::Models(..) => {
                 self.models.clear();
                 out.account.push(AgentEvent::ModelsListed { models: Vec::new() });
-                self.broadcast(notice(Severity::Warning, detail), out);
+                self.broadcast(notice(Severity::Warning, detail(phrase!("Codex could not load the model list. Check your sign-in and refresh the list.", "Codex не смог загрузить список моделей. Проверьте вход в аккаунт и обновите список."))), out);
                 self.models_ready(out);
             }
             Pending::Configure(s, command) => {
@@ -398,13 +458,13 @@ impl CodexAdapter {
                         stream.route.emit(out, AgentEvent::TuningRejected { requested, accepted: stream.settings.clone() });
                     }
                 }
-                reject(out, s, message_key(&command), RejectReason::Refused, Some(detail));
+                reject(out, s, message_key(&command), RejectReason::Refused, Some(detail(SETTINGS_REJECTED)));
             }
             Pending::Compact(s) => {
                 if let Some(stream) = self.sessions.get(&s).and_then(|s| s.thread.as_ref()).and_then(|id| self.streams.get_mut(&id.0)) {
                     stream.compacting = false;
                 }
-                reject(out, s, None, RejectReason::Refused, Some(detail));
+                reject(out, s, None, RejectReason::Refused, Some(detail(phrase!("Codex could not compact the history. Wait for the turn to finish and retry.", "Codex не смог сжать историю. Дождитесь завершения хода и повторите попытку."))));
             }
             Pending::Start(s, message) | Pending::Steer(s, message, _) => {
                 if let Some(stream) = self.sessions.get(&s).and_then(|s| s.thread.as_ref()).and_then(|id| self.streams.get_mut(&id.0)) {
@@ -413,15 +473,23 @@ impl CodexAdapter {
                     }
                     stream.messages.retain(|m| m != &message);
                 }
-                reject(out, s, Some(message), RejectReason::Refused, Some(detail));
+                let fallback = if steering {
+                    phrase!("Codex rejected the follow-up. Check whether the turn has finished and send a new message if needed.", "Codex отклонил уточнение. Проверьте, завершился ли ход, и при необходимости отправьте новое сообщение.")
+                } else {
+                    phrase!("Codex rejected the message. Check the selected model and attachments, then retry.", "Codex отклонил сообщение. Проверьте выбранную модель и вложения, затем повторите отправку.")
+                };
+                reject(out, s, Some(message), RejectReason::Refused, Some(detail(fallback)));
             }
             Pending::Child(read) => read.report(if unavailable { WorkerHistory::Unavailable } else { WorkerHistory::Failed }, out),
-            Pending::ChildStop(s, worker, _) => out.emit(s, Scope::Worker(worker.id), notice(Severity::Warning, phrase!("Could not stop the agent", "Не удалось остановить агента"))),
+            Pending::ChildStop(s, worker, _) => {
+                out.emit(s, Scope::Worker(worker.id), notice(Severity::Warning, detail(phrase!("Codex did not confirm the agent stopped. Check the list of running agents.", "Codex не подтвердил остановку агента. Проверьте список работающих агентов."))))
+            }
             Pending::List(s, thread) | Pending::Stop(s, thread, _, _) => {
                 self.terminal_error(&thread, unavailable, out);
-                out.emit(s, Scope::Foreground, notice(Severity::Warning, detail));
+                out.emit(s, Scope::Foreground, notice(Severity::Warning, detail(phrase!("Codex could not confirm the terminal state. Refresh the list of running terminals.", "Codex не подтвердил состояние терминалов. Обновите список запущенных терминалов."))));
             }
-            Pending::Latest(s, _) | Pending::Interrupt(s, _) => reject(out, s, None, RejectReason::Refused, Some(detail)),
+            Pending::Latest(s, _) => reject(out, s, None, RejectReason::Refused, Some(detail(phrase!("Codex could not find the active turn. Reconnect to refresh the chat.", "Codex не нашёл активный ход. Подключитесь заново, чтобы обновить чат.")))),
+            Pending::Interrupt(s, _) => reject(out, s, None, RejectReason::Refused, Some(detail(phrase!("Codex did not confirm the stop request. Check whether the turn is still running.", "Codex не подтвердил остановку. Проверьте, продолжается ли ход.")))),
             Pending::Detached(_) | Pending::Unsubscribe(_) => {}
         }
     }

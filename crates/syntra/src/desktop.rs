@@ -52,12 +52,12 @@ fn native_path(source: &TargetPath) -> Result<PathBuf> {
         Target::Wsl(wsl) => {
             let name = syntra_host::wsl::resolve(&wsl.registration).ok_or(Error::TargetMismatch)?;
             if name.contains(['/', '\\', ':']) || !source.path.starts_with('/') || source.path.contains(['\\', ':']) || source.path.split('/').any(|part| part == ".." || part.ends_with(['.', ' '])) {
-                return Err(Error::InvalidData);
+                return Err(Error::Service(phrase!("Windows cannot represent this WSL path. Check for invalid characters or a trailing dot or space.", "Windows не может открыть этот путь WSL. Проверьте недопустимые символы, точки и пробелы в конце имени.").into()));
             }
             Ok(PathBuf::from(format!(r"\\wsl.localhost\{}{}", name, source.path.replace('/', "\\"))))
         }
         #[cfg(not(windows))]
-        Target::Wsl(_) => Err(Error::Unsupported),
+        Target::Wsl(_) => Err(Error::Service(phrase!("Opening WSL files requires Windows.", "Открывать файлы WSL можно только в Windows.").into())),
     }
 }
 
@@ -84,7 +84,7 @@ fn open_document(path: &Path) -> bool {
 
 fn upload_name(name: &str) -> Result<String> {
     if matches!(name, "" | "." | "..") || name.contains(['\\', '/', ':', '"']) || name.chars().any(char::is_control) || name.ends_with(['.', ' ']) {
-        return Err(Error::InvalidData);
+        return Err(Error::Service(phrase!("Invalid attachment name. Remove path separators, quotes, colons and trailing dots or spaces.", "Недопустимое имя вложения. Уберите разделители пути, кавычки, двоеточия, точки и пробелы в конце имени.").into()));
     }
     let id = syntra_core::ids::NativeId::unique();
     let mut short = name;
@@ -100,9 +100,10 @@ fn encode_png(image: &DecodedImage) -> Result<Vec<u8>> {
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_depth(png::BitDepth::Eight);
     encoder.set_compression(png::Compression::Fast);
-    let mut writer = encoder.write_header().map_err(|error| Error::Service(format!("{} ({error})", phrase!("PNG encoding failed", "Ошибка записи PNG"))))?;
-    writer.write_image_data(&image.rgba).map_err(|error| Error::Service(format!("{} ({error})", phrase!("PNG encoding failed", "Ошибка записи PNG"))))?;
-    writer.finish().map_err(|error| Error::Service(format!("{} ({error})", phrase!("PNG encoding failed", "Ошибка записи PNG"))))?;
+    let failed = |_| Error::Service(phrase!("Could not convert the image to PNG. Reopen the original image and try again.", "Не удалось преобразовать изображение в PNG. Откройте исходное изображение заново и повторите попытку.").into());
+    let mut writer = encoder.write_header().map_err(failed)?;
+    writer.write_image_data(&image.rgba).map_err(failed)?;
+    writer.finish().map_err(failed)?;
     Ok(bytes)
 }
 
@@ -119,18 +120,22 @@ pub fn save_copy(hosts: &Hosts, source: &SaveSource, destination: &Path) -> Resu
             let reply = hosts.request(&source.target, Request::Read { path: source.path.to_string(), offset, limit: READ_STEP }, &cancel);
             let (bytes, total) = match reply {
                 Ok(Reply::Bytes { bytes, total }) => (bytes.0, total),
-                Ok(_) => break Err(Error::InvalidData),
+                Ok(_) => break Err(Error::Service(phrase!("The file service returned an unexpected response. Reconnect and retry.", "Файловая служба вернула неожиданный ответ. Подключитесь заново и повторите попытку.").into())),
                 Err(error) => break Err(error),
             };
             if expected.replace(total).is_some_and(|size| size != total) || bytes.len() as u64 > total.saturating_sub(offset) {
-                break Err(Error::InvalidData);
+                break Err(Error::Service(phrase!("The source file changed during copying. Save a new copy after editing is complete.", "Исходный файл изменился во время копирования. Сохраните копию после завершения редактирования.").into()));
             }
             if let Err(error) = file.write_all(&bytes) {
                 break Err(service(error));
             }
             offset += bytes.len() as u64;
             if offset >= total || bytes.is_empty() {
-                break if offset == total { Ok(()) } else { Err(Error::InvalidData) };
+                break if offset == total {
+                    Ok(())
+                } else {
+                    Err(Error::Service(phrase!("Reading stopped before the end of the file. Check the source and try again.", "Не удалось дочитать файл до конца. Проверьте исходный файл и повторите попытку.").into()))
+                };
             }
         },
     };
@@ -151,11 +156,11 @@ impl Desktop {
     }
 }
 
-fn opened(success: bool) -> Result<()> {
+fn opened(success: bool, message: &'static str) -> Result<()> {
     if success {
         Ok(())
     } else {
-        Err(Error::Service(phrase!("The system could not open it", "Система не смогла это открыть").into()))
+        Err(Error::Service(message.into()))
     }
 }
 
@@ -226,8 +231,8 @@ impl WorkPort for Desktop {
     fn resource(&self, source: TargetPath, action: OpenAction, _line: Option<u32>, image: Option<DecodedImage>, _cancel: &Cancellation) -> Result<()> {
         let path = native_path(&source)?;
         match action {
-            OpenAction::Open if open_document(&path) || path.is_dir() => opened(platform::open_path(&path)),
-            OpenAction::Open | OpenAction::Reveal => opened(platform::reveal_path(&path)),
+            OpenAction::Open if open_document(&path) || path.is_dir() => opened(platform::open_path(&path), phrase!("Check access and the default application for this file type.", "Проверьте права доступа и приложение по умолчанию для этого типа файлов.")),
+            OpenAction::Open | OpenAction::Reveal => opened(platform::reveal_path(&path), phrase!("The file manager could not show this item. Check that the folder still exists.", "Файловый менеджер не смог показать объект. Проверьте, существует ли папка.")),
             OpenAction::Preview(_) => Err(Error::Unsupported),
             OpenAction::CopyImage => self.ask(Ask::CopyPng(encode_png(&image.ok_or(Error::InvalidData)?)?)),
             OpenAction::Save => {
@@ -238,7 +243,7 @@ impl WorkPort for Desktop {
     }
 
     fn open_url(&self, url: &str, _cancel: &Cancellation) -> Result<()> {
-        opened(platform::open_url(url))
+        opened(platform::open_url(url), phrase!("The browser did not open. Check your default browser settings.", "Браузер не открылся. Проверьте настройки браузера по умолчанию."))
     }
 }
 

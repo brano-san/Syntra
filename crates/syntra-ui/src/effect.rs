@@ -56,6 +56,13 @@ pub enum ExportResult {
     Saved(u32),
     Incomplete,
     Exists,
+    InvalidPath,
+    MissingDirectory,
+    Denied,
+    DiskFull,
+    UnsupportedDestination,
+    HistoryRead,
+    Busy,
     Cancelled,
     Failed,
 }
@@ -114,6 +121,7 @@ pub enum Effect {
     SaveProject(Project),
     DeleteProject { project: ProjectId },
     AddWorkspace { project: Option<ProjectId>, target: Target, path: String },
+    RestoreIcons(Vec<(ProjectId, u64)>),
     SetProjectIcon { project: ProjectId, source: Option<PathBuf> },
     SaveDraft { session: SessionId, draft: Draft },
     SavePendingDraft { session: SessionId, operation: DraftOperation, stored: Draft, fallback: Draft },
@@ -167,13 +175,21 @@ pub enum OpenAction {
 }
 
 #[derive(Clone, Debug)]
+pub enum FilePreview {
+    Text { text: Arc<str>, truncated: bool },
+    Empty,
+    Binary,
+    Failed(String),
+}
+
+#[derive(Clone, Debug)]
 pub enum Update {
     Exported { request: u64, result: ExportResult },
     Phone(PhoneStatus),
     Dot { connection: ConnectionId, state: crate::dot::State },
     PromptSuggestion { session: SessionId, connection: ConnectionId, turn: NativeId, text: String },
     RestartChecked(Result<(), syntra_core::update::Failure>),
-    Utility { request: u64, result: Option<Arc<str>>, logout: Option<syntra_core::quota::QuotaScope> },
+    Utility { request: u64, result: Result<Arc<str>, String>, logout: Option<syntra_core::quota::QuotaScope> },
     TurnUsage { request: u64, usage: Option<syntra_core::event::TurnUsage> },
     TurnDetails { request: u64, preview: Option<Box<syntra_core::records::TurnPreview>> },
     Forked { parent: SessionId, revision: u64, created: Option<Box<StoredSession>>, background: bool, prompt: Option<Box<Submission>> },
@@ -183,7 +199,7 @@ pub enum Update {
     ImportFailed { request: u64, message: String },
     Imported { request: u64, session: Option<Box<StoredSession>>, warnings: u32 },
     Git { root: TargetPath, stats: Option<Arc<syntra_core::git::GitStats>> },
-    GitData { request: u64, data: Option<syntra_core::git::GitData> },
+    GitData { request: u64, data: Result<syntra_core::git::GitData, String> },
     Queue { session: SessionId, state: QueueView },
     SubmissionResult { session: SessionId, message: NativeId, stored: bool },
     AttachmentsChecked { request: u64, available: bool },
@@ -207,6 +223,7 @@ pub enum Update {
     Project(Project),
     ProjectDeleted(ProjectId),
     WorkspaceAdded { project: ProjectId, workspace: WorkspaceId },
+    RestoredIcons(Vec<(ProjectId, u64, IconState)>),
     ProjectIcon { project: ProjectId, icon: IconState },
     Host { target: Target, status: HostStatus },
     Targets(Vec<Target>),
@@ -219,7 +236,7 @@ pub enum Update {
     GalleryPage { request: u64, pictures: Vec<GalleryImage> },
     Image { key: u64, image: Result<DecodedImage, String> },
     Link { request: u64, link: ResolvedLink },
-    Preview { key: u64, text: Arc<str>, truncated: bool },
+    Preview { key: u64, preview: FilePreview },
     Attached { session: SessionId, attachments: Vec<Attachment> },
     Failure { session: Option<SessionId>, message: String },
     ShutdownComplete { left_running: Option<u32> },

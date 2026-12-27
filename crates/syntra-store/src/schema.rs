@@ -84,7 +84,7 @@ fn unique(path: &Path, tag: &str) -> Result<PathBuf> {
             return Ok(candidate);
         }
     }
-    Err(Error::Busy)
+    Err(Error::BackupNameExhausted)
 }
 
 fn open(path: &Path) -> Result<(Connection, u64)> {
@@ -105,7 +105,7 @@ fn open(path: &Path) -> Result<(Connection, u64)> {
     }
     let mode: String = db.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
     if mode != "wal" {
-        return Err(Error::InvalidSchema);
+        return Err(Error::WalUnavailable);
     }
     db.execute_batch("PRAGMA synchronous=NORMAL;")?;
     for (i, migration) in MIGRATIONS.iter().enumerate().skip(version as usize) {

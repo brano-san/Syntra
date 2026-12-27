@@ -184,7 +184,12 @@ impl CodexAdapter {
             return;
         };
         let Some(id) = string(&result["thread"], "id").filter(|id| !id.is_empty() && *id != source.as_str() && !self.streams.contains_key(*id)) else {
-            self.disconnect(session, DisconnectReason::ProtocolError, "thread.id".into(), out);
+            self.disconnect(
+                session,
+                DisconnectReason::ProtocolError,
+                phrase!("Codex did not return a unique chat ID for the new branch. Reconnect and check the history.", "Codex не вернул уникальный идентификатор новой ветки. Подключитесь заново и проверьте историю.").into(),
+                out,
+            );
             return;
         };
         if result["thread"]["status"]["type"] == "active" || string(&result["thread"], "forkedFromId") != Some(source.as_str()) {
@@ -206,18 +211,18 @@ impl CodexAdapter {
         let Some(state) = self.sessions.get_mut(&session) else { return };
         let thread = &result["thread"];
         let Some(id) = string(thread, "id").filter(|s| !s.is_empty()) else {
-            self.disconnect(session, DisconnectReason::ProtocolError, "thread.id".into(), out);
+            self.disconnect(session, DisconnectReason::ProtocolError, phrase!("Codex did not return a chat ID. Update the CLI and reconnect.", "Codex не вернул идентификатор чата. Обновите CLI и подключитесь заново.").into(), out);
             return;
         };
         if self.streams.contains_key(id) || matches!(&state.spec.open,Open::Resume(key) if key.as_str()!=id) {
-            self.disconnect(session, DisconnectReason::ProtocolError, "threadId".into(), out);
+            self.disconnect(session, DisconnectReason::ProtocolError, phrase!("Codex returned the ID of another chat. Reconnect to the intended chat.", "Codex вернул идентификатор другого чата. Подключитесь заново к нужному чату.").into(), out);
             return;
         }
         let external_id = NativeId::from(id);
         state.thread = Some(external_id.clone());
         let initial = ProviderSettings { effort: None, ..state.spec.settings.clone() };
         let Some(settings) = applied(result, &initial) else {
-            self.disconnect(session, DisconnectReason::ProtocolError, phrase!("Unsupported sandbox", "Неподдерживаемая изоляция").into(), out);
+            self.disconnect(session, DisconnectReason::ProtocolError, SANDBOX.into(), out);
             self.unsubscribe(session, id, out);
             return;
         };
@@ -266,8 +271,12 @@ impl CodexAdapter {
             AgentCommand::Send { message, .. } if busy => reject(out, session, Some(message), RejectReason::Busy, None),
             AgentCommand::Interrupt { ref turn } | AgentCommand::Steer { ref turn, .. } if stream.active.as_ref() != Some(turn) => reject(out, session, message_key(&command), RejectReason::StaleTurn, None),
             AgentCommand::Send { message, text, attachments, mut settings } => {
-                if attachments.iter().any(|a| a.source.target != self.target) || stream.messages.contains(&message) {
-                    reject(out, session, Some(message), RejectReason::Refused, None);
+                if attachments.iter().any(|a| a.source.target != self.target) {
+                    reject(out, session, Some(message), RejectReason::Refused, Some(ATTACHMENT.into()));
+                    return;
+                }
+                if stream.messages.contains(&message) {
+                    reject(out, session, Some(message), RejectReason::Refused, Some(DUPLICATE.into()));
                     return;
                 }
                 settings.model = settings.model.or_else(|| stream.settings.model.clone());
@@ -333,11 +342,11 @@ impl CodexAdapter {
             _ => return,
         };
         if attachments.iter().any(|a| a.source.target != self.target) {
-            reject(out, stream.route.session, Some(message.clone()), RejectReason::Refused, None);
+            reject(out, stream.route.session, Some(message.clone()), RejectReason::Refused, Some(ATTACHMENT.into()));
             return;
         }
         if stream.messages.contains(message) {
-            reject(out, stream.route.session, Some(message.clone()), RejectReason::Busy, None);
+            reject(out, stream.route.session, Some(message.clone()), RejectReason::Busy, Some(DUPLICATE.into()));
             return;
         }
         let mut input = vec![json!({"type":"text","text":text,"text_elements":[]})];
@@ -396,8 +405,8 @@ impl CodexAdapter {
             Some("completed") => TurnOutcome::Completed,
             Some("interrupted") => TurnOutcome::Interrupted,
             Some("failed") => {
-                let message = field(&value["error"], "message").filter(|text| !self.approvals.secret_sent && !crate::credential(text));
-                TurnOutcome::Failed { message: message.unwrap_or_else(|| phrase!("Codex turn failed", "Ошибка хода Codex").into()) }
+                let message = rpc::cause(&value["error"], self.approvals.secret_sent).unwrap_or_else(|| TURN_FAILED.into());
+                TurnOutcome::Failed { message: message.into() }
             }
             _ => TurnOutcome::Unknown,
         };
@@ -539,7 +548,7 @@ impl CodexAdapter {
                 }
                 Some("systemError") => {
                     stream.agent_status(now, WorkerStatus::Failed, out);
-                    route.emit(out, notice(Severity::Error, phrase!("Codex system error", "Системная ошибка Codex")));
+                    route.emit(out, notice(Severity::Error, TURN_FAILED));
                 }
                 _ => {}
             },
@@ -551,7 +560,7 @@ impl CodexAdapter {
                     stream.settings = settings.clone();
                     route.emit(out, AgentEvent::SettingsApplied(settings));
                 } else if route.scope == Scope::Foreground {
-                    self.disconnect(route.session, DisconnectReason::ProtocolError, phrase!("Unsupported sandbox", "Неподдерживаемая изоляция").into(), out);
+                    self.disconnect(route.session, DisconnectReason::ProtocolError, SANDBOX.into(), out);
                     self.unsubscribe(route.session, thread, out);
                 }
             }
@@ -605,7 +614,7 @@ impl CodexAdapter {
                     stream.retried = Some(turn);
                     let mut retry = notice(Severity::Warning, phrase!("Codex lost its connection and is trying again", "Codex потерял связь и повторяет попытку"));
                     if let AgentEvent::Notice { detail, .. } = &mut retry {
-                        *detail = field(&params["error"], "message").filter(|text| !crate::credential(text));
+                        *detail = rpc::cause(&params["error"], false).map(String::from);
                     }
                     route.emit(out, retry);
                 }
@@ -614,7 +623,7 @@ impl CodexAdapter {
                 self.diagnostics.deprecated += u64::from(method == "deprecationNotice");
                 route.emit(out, warning(&params, method, self.approvals.secret_sent));
             }
-            "thread/closed" if route.scope == Scope::Foreground => self.disconnect(route.session, DisconnectReason::ProcessExited, "thread/closed".into(), out),
+            "thread/closed" if route.scope == Scope::Foreground => self.disconnect(route.session, DisconnectReason::ProcessExited, phrase!("Codex closed the chat. Reconnect to continue.", "Codex закрыл чат. Подключитесь заново, чтобы продолжить.").into(), out),
             "thread/closed" => {
                 self.approvals.close_thread(thread, out);
                 if let Some(turn) = stream.active.take() {
@@ -629,19 +638,23 @@ impl CodexAdapter {
     }
 }
 
+const SANDBOX: &str = phrase!("Codex returned an unsupported sandbox policy. Check the CLI version and permission settings.", "Codex вернул неподдерживаемый режим изоляции. Проверьте версию CLI и настройки разрешений.");
+const ATTACHMENT: &str = phrase!("An attachment is on another host. Choose files from the same host as the project.", "Вложение находится на другом компьютере. Выберите файлы там, где открыт проект.");
+const DUPLICATE: &str = phrase!("Codex is already processing this message. Check the chat before resending.", "Codex уже обрабатывает это сообщение. Проверьте чат перед повторной отправкой.");
+pub(super) const TURN_FAILED: &str = phrase!("Codex could not finish the turn. Check the last action before retrying.", "Codex не смог завершить ход. Проверьте последнее действие перед повторной попыткой.");
+
 fn warning(v: &Value, method: &str, redacted: bool) -> AgentEvent {
     let severity = if method == "error" && v["willRetry"] != true { Severity::Error } else { Severity::Warning };
     if redacted {
         return notice(severity, phrase!("Codex diagnostic hidden after confidential input", "Диагностика Codex скрыта после ввода секретных данных"));
     }
     let text = match method {
-        "configWarning" => phrase!("Codex configuration warning", "Предупреждение о настройках Codex"),
-        "guardianWarning" => phrase!("Codex safety warning", "Предупреждение безопасности Codex"),
-        "deprecationNotice" => phrase!("Codex deprecated feature", "Устаревшая функция Codex"),
-        "error" => phrase!("Codex error", "Ошибка Codex"),
-        _ => phrase!("Codex warning", "Предупреждение Codex"),
+        "configWarning" => phrase!("Codex reported a configuration issue. Check the CLI settings and project overrides.", "Codex сообщил о проблеме с конфигурацией. Проверьте настройки CLI и проекта."),
+        "guardianWarning" => phrase!("Codex raised a safety warning. Review the requested action and permissions before continuing.", "Codex предупредил о риске. Проверьте запрошенное действие и разрешения перед продолжением."),
+        "deprecationNotice" => phrase!("Codex detected a deprecated feature. Update the CLI and review its settings.", "Codex обнаружил устаревшую функцию. Обновите CLI и проверьте настройки."),
+        "error" => phrase!("Codex reported a request error. Check the last action before retrying.", "Codex сообщил об ошибке запроса. Проверьте последнее действие перед повторной попыткой."),
+        _ => phrase!("Codex reported a warning. Check the current chat and CLI settings.", "Codex выдал предупреждение. Проверьте текущий чат и настройки CLI."),
     };
-    let said = field(v, "message").or_else(|| field(v, "summary")).or_else(|| field(&v["error"], "message")).filter(|text| !crate::credential(text));
-    let detail = field(v, "details").filter(|text| !crate::credential(text));
-    AgentEvent::Notice { severity, text: said.unwrap_or_else(|| text.into()), detail }
+    let cause = rpc::cause(&v["error"], false).or_else(|| ["message", "summary", "details"].into_iter().filter_map(|key| string(v, key)).find_map(crate::diagnostic::cause).map(Into::into));
+    notice(severity, cause.unwrap_or_else(|| text.into()))
 }

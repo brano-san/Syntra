@@ -1,0 +1,63 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod stage;
+
+use stage::*;
+use syntra_gfx::a11y::Role;
+use syntra_gfx::input::{Event, MouseButton};
+
+fn choose(s: &mut Stage, shop: &Workshop, file: &str, reason: &str) {
+    let at = center(s.node(Role::TreeItem, "Orchard").bounds);
+    s.press(at, MouseButton::Right);
+    s.release(at, MouseButton::Right);
+    s.click(Role::MenuItem, "Сменить значок");
+    s.pick(vec![shop.0.join(file)]);
+    s.wait(reason, |t| has(t, Role::Alert, reason));
+    let msg = s.node(Role::Alert, reason).name;
+    assert!(!msg.contains(['\u{1e}', '\u{1f}']) && !msg.contains(file), "{msg}");
+    assert!(icons::icons(s, "Orchard", "text one", icons::BLUE));
+}
+
+#[test]
+fn rejected_icons_explain_the_reason_and_preserve_the_saved_icon() {
+    let shop = Workshop::new();
+    let mut s = shop.start(false, 1280, 800, 1.);
+    s.event(Event::ReducedMotion(true));
+    s.say(0, "text one");
+    s.answer("one");
+    let mut good = Vec::new();
+    png(&mut good, 16, 16, &icons::BLUE.repeat(256));
+    icons::assign(&mut s, &shop, "Orchard", "blue.png", &good);
+    icons::wait_icon(&mut s, "Orchard", "text one", icons::BLUE);
+    icons::assign(&mut s, &shop, "Orchard", "wrong.png", b"<svg/>");
+    s.wait("icon formats", |t| has(t, Role::Alert, "PNG, JPEG, GIF, WebP or ICO"));
+    let alert = s.node(Role::Alert, "project icon");
+    assert!(alert.name.contains("4 MiB") && !alert.name.contains("МиБ"));
+    s.shot("icon-error-en");
+
+    let mut s = s.restart(true, 1.);
+    s.event(Event::ReducedMotion(true));
+    s.wait("saved project", |t| has(t, Role::TreeItem, "Orchard") && has(t, Role::Tab, "text one"));
+    icons::wait_icon(&mut s, "Orchard", "text one", icons::BLUE);
+    choose(&mut s, &shop, "wrong.png", "PNG, JPEG, GIF, WebP или ICO");
+    std::fs::write(shop.0.join("empty.ico"), []).unwrap();
+    choose(&mut s, &shop, "empty.ico", "пуст");
+    std::fs::write(shop.0.join("broken.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+    choose(&mut s, &shop, "broken.png", "повреждено");
+    std::fs::File::create(shop.0.join("large.jpg")).unwrap().set_len((4 << 20) + 1).unwrap();
+    choose(&mut s, &shop, "large.jpg", "больше 4 МиБ");
+    choose(&mut s, &shop, "missing.png", "перемещён или удалён");
+    choose(&mut s, &shop, "wrong.png", "PNG, JPEG, GIF, WebP или ICO");
+    s.shot("icon-error-ru-wide");
+    s.resize(400, 540, 1.);
+    let alert = s.node(Role::Alert, "значка проекта");
+    assert!(alert.name.contains("4 МиБ") && !alert.name.contains("4 MiB"));
+    assert!(alert.bounds.h > 38. && alert.bounds.x >= 0. && alert.bounds.right() <= 400.);
+    assert!(alert.bounds.bottom() <= s.node(Role::Edit, "Напишите сообщение").bounds.y);
+    s.shot("icon-error-ru");
+    s.resize(1280, 800, 1.);
+    icons::wait_icon(&mut s, "Orchard", "text one", icons::BLUE);
+    let mut s = s.restart(false, 1.);
+    s.wait("saved icon", |t| has(t, Role::TreeItem, "Orchard") && has(t, Role::Tab, "text one"));
+    icons::wait_icon(&mut s, "Orchard", "text one", icons::BLUE);
+    s.close();
+}

@@ -62,7 +62,7 @@ impl App {
             return;
         }
         if self.resets.pending.len() + self.resets.shown.len() >= 64 {
-            self.error(if self.lang().0 { "Достигнут предел напоминаний" } else { "Reminder limit reached" });
+            self.error(if self.lang().0 { "Достигнут лимит в 64 напоминания. Отключите ненужное напоминание." } else { "Limit of 64 reminders reached. Turn off an unused reminder." });
             return;
         }
         self.resets.pending.push(reset);

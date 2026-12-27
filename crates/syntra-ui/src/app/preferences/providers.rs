@@ -89,7 +89,11 @@ impl App {
         let Some((_, value)) = self.preferences.choices.get(index).cloned() else { return };
         self.preferences.choices.clear();
         if !self.provider_choices(field).0.iter().any(|(_, v)| v == &value) {
-            self.error(self.lang().t(L::ModelUnavailable));
+            self.error(if self.lang().0 {
+                "Выбранный вариант больше недоступен. Откройте список настроек провайдера заново."
+            } else {
+                "This option is no longer available. Reopen the list in provider settings."
+            });
             return;
         }
         match (field, value) {

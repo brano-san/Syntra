@@ -1,7 +1,7 @@
 use super::*;
 use crate::runtime::Cancellation;
 use std::fs::{File, OpenOptions, hard_link, remove_file};
-use std::io::{BufWriter, ErrorKind, Write};
+use std::io::{self, BufWriter, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use syntra_core::ids::NativeId;
 use syntra_ui::effect::{ExportChat, ExportResult};
@@ -14,7 +14,7 @@ impl Drop for PartialFile {
     }
 }
 
-fn output(path: &Path) -> Result<(PartialFile, File)> {
+fn output(path: &Path) -> io::Result<(PartialFile, File)> {
     let partial = path.with_file_name(format!(".syntra-{}.partial", NativeId::unique().as_str()));
     let mut options = OpenOptions::new();
     options.create_new(true).write(true);
@@ -27,19 +27,58 @@ fn output(path: &Path) -> Result<(PartialFile, File)> {
     Ok((PartialFile(partial), file))
 }
 
-impl Shelf {
-    pub(crate) fn export_chat(&self, chat: ExportChat, path: &Path, cancel: &Cancellation) -> ExportResult {
-        match self.write_chat(chat, path, || cancel.check()) {
-            Ok(result) => result,
-            Err(Error::Cancelled) => ExportResult::Cancelled,
-            Err(_) => ExportResult::Failed,
+#[derive(Debug)]
+pub(crate) enum ExportFailure {
+    File(io::Error),
+    History(syntra_store::Error),
+    Check(Error),
+}
+
+impl From<io::Error> for ExportFailure {
+    fn from(error: io::Error) -> Self {
+        Self::File(error)
+    }
+}
+
+impl From<syntra_store::Error> for ExportFailure {
+    fn from(error: syntra_store::Error) -> Self {
+        Self::History(error)
+    }
+}
+
+impl From<Error> for ExportFailure {
+    fn from(error: Error) -> Self {
+        Self::Check(error)
+    }
+}
+
+impl ExportFailure {
+    pub(crate) fn result(self) -> ExportResult {
+        match self {
+            Self::File(error) => match error.kind() {
+                ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem => ExportResult::Denied,
+                ErrorKind::StorageFull | ErrorKind::QuotaExceeded => ExportResult::DiskFull,
+                ErrorKind::NotFound | ErrorKind::NotADirectory => ExportResult::MissingDirectory,
+                ErrorKind::InvalidInput | ErrorKind::InvalidFilename | ErrorKind::IsADirectory => ExportResult::InvalidPath,
+                _ => ExportResult::Failed,
+            },
+            Self::History(syntra_store::Error::Cancelled) | Self::Check(Error::Cancelled) => ExportResult::Cancelled,
+            Self::History(syntra_store::Error::Busy) | Self::Check(Error::Busy) => ExportResult::Busy,
+            Self::History(_) => ExportResult::HistoryRead,
+            Self::Check(_) => ExportResult::Failed,
         }
     }
+}
 
-    pub(crate) fn write_chat(&self, chat: ExportChat, path: &Path, mut check: impl FnMut() -> Result<()>) -> Result<ExportResult> {
+impl Shelf {
+    pub(crate) fn export_chat(&self, chat: ExportChat, path: &Path, cancel: &Cancellation) -> ExportResult {
+        self.write_chat(chat, path, || cancel.check()).unwrap_or_else(ExportFailure::result)
+    }
+
+    pub(crate) fn write_chat(&self, chat: ExportChat, path: &Path, mut check: impl FnMut() -> Result<()>) -> std::result::Result<ExportResult, ExportFailure> {
         check()?;
         if !path.is_absolute() || !path.extension().is_some_and(|s| s.eq_ignore_ascii_case("md")) || !path.to_str().is_some_and(|s| crate::runtime::valid_path(&Target::Local, s)) {
-            return Err(Error::InvalidData);
+            return Ok(ExportResult::InvalidPath);
         }
         if path.try_exists()? {
             return Ok(ExportResult::Exists);
@@ -104,7 +143,11 @@ impl Shelf {
         match hard_link(&partial.0, path) {
             Ok(()) => Ok(ExportResult::Saved(count)),
             Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(ExportResult::Exists),
+            Err(e) if e.kind() == ErrorKind::Unsupported => Ok(ExportResult::UnsupportedDestination),
             Err(e) => Err(e.into()),
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

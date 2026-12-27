@@ -249,13 +249,17 @@ impl App {
                 self.navigation.update(root, stats);
             }
             Update::GitData { request, data } => {
+                let (data, reason) = match data {
+                    Ok(data) => (Some(data), None),
+                    Err(message) => (None, Some(message)),
+                };
                 if self.diff_quote_result(request, data.as_ref()) {
                     return;
                 }
                 if matches!(self.popup.as_ref().map(|p| &p.kind), Some(Panel::Diff(_))) {
-                    self.diff_result(request, data);
+                    self.diff_result(request, data, reason);
                 } else {
-                    self.worktree_result(request, data);
+                    self.worktree_result(request, data, reason);
                 }
             }
             Update::Dot { connection, state } => self.dot_update(connection, state),
@@ -512,13 +516,25 @@ impl App {
                     }
                 }
             }
+            Update::RestoredIcons(icons) => {
+                for (id, key, icon) in icons {
+                    if self.icons.get(&id) != Some(&key) {
+                        continue;
+                    }
+                    match icon {
+                        IconState::Ready(image) => self.images.push((key, image)),
+                        IconState::Corrupt(reason) => self.error(reason),
+                        IconState::None | IconState::Missing => self.error(self.lang().t(L::IconMissing)),
+                    }
+                }
+            }
             Update::ProjectIcon { project, icon } => match icon {
                 IconState::Ready(im) => {
                     let key = token();
                     self.icons.insert(project, key);
                     self.images.push((key, im))
                 }
-                IconState::Missing => self.error(self.lang().t(L::IconError)),
+                IconState::Missing => self.error(self.lang().t(L::IconMissing)),
                 IconState::Corrupt(m) => self.error(m),
                 IconState::None => {
                     self.icons.remove(&project);
@@ -608,9 +624,9 @@ impl App {
                     }
                 }
             }
-            Update::Preview { key, text, truncated } => {
+            Update::Preview { key, preview } => {
                 if self.popup.as_ref().is_some_and(|p| matches!(p.kind,Panel::Preview(id,_,_) if id==key)) {
-                    self.preview_text = Some((key, text, truncated));
+                    self.preview_text = Some((key, preview));
                 }
             }
             Update::Attached { session, attachments } => {
@@ -839,7 +855,7 @@ fn weight(u: &Update) -> usize {
         Update::Compared { result: Ok(report), .. } => report.messages.iter().map(|message| message.text.capacity() + 32).sum(),
         Update::Dot { state: crate::dot::State::Frame(frame), .. } => frame.bytes(),
         Update::Git { stats: Some(stats), .. } => stats.files.iter().map(|file| file.path.capacity() + 96).sum::<usize>() + stats.worktree.capacity() + stats.branch.capacity() + 128,
-        Update::GitData { data: Some(data), .. } => data.weight(),
+        Update::GitData { data: Ok(data), .. } => data.weight(),
         Update::FileSuggestions { paths: Some(paths), .. } => paths.iter().map(|p| p.capacity() + 24).sum(),
         Update::Queue { state, .. } => state.items.iter().map(|i| i.draft.text.len()).sum(),
         Update::Taken { draft, .. } => draft.text.len(),
@@ -849,7 +865,15 @@ fn weight(u: &Update) -> usize {
         Update::Blocks { blocks, .. } => blocks.iter().map(|b| b.weight()).sum(),
         Update::GalleryIndex { entries: Some(entries), .. } => entries.capacity() * size_of::<ImageLocation>(),
         Update::GalleryPage { pictures, .. } => pictures.iter().map(GalleryImage::bytes).sum(),
-        Update::Image { image: Ok(i), .. } => i.rgba.len(),
+        Update::Preview { preview: FilePreview::Text { text, .. }, .. } => text.len(),
+        Update::RestoredIcons(icons) => icons
+            .iter()
+            .map(|(_, _, icon)| match icon {
+                IconState::Ready(image) => image.rgba.len(),
+                _ => size_of::<IconState>(),
+            })
+            .sum(),
+        Update::ProjectIcon { icon: IconState::Ready(i), .. } | Update::Image { image: Ok(i), .. } => i.rgba.len(),
         Update::Index { metas, .. } => metas.len() * 12,
         _ => size_of::<Update>(),
     }

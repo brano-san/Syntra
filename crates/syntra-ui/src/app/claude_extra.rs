@@ -73,8 +73,12 @@ impl App {
         };
         let skill = matches!(view, View::Auto | View::Schedule | View::Ship);
         let wizard = view == View::Auto && args.trim().is_empty();
-        if !skill && !args.trim().is_empty() || skill && (!c.editor.draft.attachments.is_empty() || c.attaching > 0) {
-            self.error(l.t(L::SlashDenied));
+        if !skill && !args.trim().is_empty() {
+            self.error(l.t(L::SlashNoArgs));
+            return;
+        }
+        if skill && (!c.editor.draft.attachments.is_empty() || c.attaching > 0) {
+            self.error(l.t(if c.attaching > 0 { L::WaitAttachments } else { L::SlashAttachments }));
             return;
         }
         let mut clear = !skill;

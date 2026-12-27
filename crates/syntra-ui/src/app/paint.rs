@@ -166,7 +166,8 @@ impl App {
         self.gallery.prepare(gfx);
         for (key, image) in std::mem::take(&mut self.images) {
             if gfx.textures.insert(key, image.width, image.height, image.rgba).is_err() {
-                self.error(self.lang().t(L::IconError))
+                let label = if self.icons.values().any(|id| *id == key) { L::IconError } else { L::ImageDisplayFailed };
+                self.error(self.lang().t(label))
             }
         }
         let l = self.lang();
@@ -341,17 +342,35 @@ impl App {
         let (p, k, l, w, h, now) = (ui.palette, ui.scale, self.lang(), self.size.w, self.size.h, ui.now);
         if let Some((msg, until)) = &self.toast {
             if *until > now {
-                let msg = &l.pick(msg);
-                let rw = (ui.measure(msg, Style::Control) + 32. * k).min(w - 16. * k);
+                let width = (w - 48. * k).min(600. * k).max(1.);
+                let line = ui.line_height(Style::Control).max(20. * k);
+                let mut lines = [""; 8];
+                let limit = (((h - 52. * k) / line) as usize).clamp(1, lines.len());
+                let mut rest = msg.trim();
+                let mut count = 0;
+                let mut longest = 0_f32;
+                while !rest.is_empty() && count < limit {
+                    let (head, tail) = if count + 1 == limit { (rest, "") } else { wrap_line(&mut ui, rest, width, Style::Control) };
+                    lines[count] = head;
+                    longest = longest.max(ui.measure(head, Style::Control));
+                    count += 1;
+                    rest = tail;
+                }
+                let rw = (longest.min(width) + 32. * k).min((w - 16. * k).max(1.));
+                let rh = line * count.max(1) as f32 + 18. * k;
                 let first = ui.gfx.dl.instances.len();
                 let (dy, opacity) = self.transitions.toast(&mut ui, *until);
-                let r = Rect::new((w - rw) / 2., h - 62. * k + dy, rw, 38. * k);
+                let bottom = self.surface.tree.nodes.iter().filter(|node| node.role == Role::Edit && node.name == l.t(L::Prompt) && node.bounds.y > rh + 24. * k).map(|node| node.bounds.y - 12. * k).fold(h - 24. * k, f32::min);
+                let r = Rect::new((w - rw) / 2., (bottom - rh).max(0.) + dy, rw, rh);
                 ui.gfx.dl.shadow(r, p.shadow, 8. * k, 12. * k);
                 ui.gfx.dl.round_rect(r, p.input, 8. * k);
                 ui.gfx.dl.outline(r, p.red, 8. * k, k);
-                center(&mut ui, r.inset(8. * k, 0.), msg, Style::Control, p.text);
+                for (i, text) in lines[..count].iter().enumerate() {
+                    let row = Rect::new(r.x, r.y + 9. * k + i as f32 * line, rw, line);
+                    center(&mut ui, row.inset(8. * k, 0.), text, Style::Control, p.text);
+                }
                 ui.gfx.dl.fade(first, opacity);
-                self.surface.node(3, Some(1), Role::Alert, msg.as_ref(), r);
+                self.surface.node(3, Some(1), Role::Alert, msg, r);
                 ui.wake_in(*until - now)
             } else {
                 self.toast = None

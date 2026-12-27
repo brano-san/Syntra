@@ -3,7 +3,7 @@ use crate::{
     client::{self, HostHandle, Sink, Transport},
     proto::{HostError, HostErrorKind},
 };
-use syntra_core::target::{Target, WslTarget};
+use syntra_core::target::{Target, TargetMismatch, WslTarget};
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 use std::process::Command;
@@ -22,10 +22,21 @@ fn output(args: &[&str]) -> Result<Vec<u8>, HostError> {
 
 fn run(args: &[&str], input: Option<Vec<u8>>, cancel: &AtomicBool) -> Result<Vec<u8>, HostError> {
     use crate::proto::{Launch, Program};
+    let installing = input.is_some();
     let command = wsl(args);
     let path = command.get_program().to_string_lossy();
     let launch = Launch { program: Program::Path(path.to_string()), args: args.iter().map(|s| s.to_string()).collect(), cwd: ".".into(), env: Vec::new() };
-    let (out, truncated) = crate::process::capture_with_input(&path, &launch, 128 << 10, Duration::from_secs(15), cancel, input)?;
+    let (out, truncated) = crate::process::capture_with_input(&path, &launch, 128 << 10, Duration::from_secs(15), cancel, input).map_err(|error| {
+        let reason = match (error.kind, error.message.as_str(), args.first()) {
+            (HostErrorKind::NotFound, _, _) => "WSL unavailable",
+            (_, "command timed out", _) => "WSL timeout",
+            (_, "command failed", Some(&"-l")) => "WSL list failed",
+            (_, "command failed", _) if installing => "WSL installation failed",
+            (_, "command failed", _) => "WSL user lookup failed",
+            _ => return error,
+        };
+        HostError::new(error.kind, reason)
+    })?;
     if truncated {
         return Err(HostError::new(HostErrorKind::TooLarge, "WSL output too large"));
     }
@@ -33,13 +44,18 @@ fn run(args: &[&str], input: Option<Vec<u8>>, cancel: &AtomicBool) -> Result<Vec
 }
 
 pub fn list() -> Result<Vec<Distro>, HostError> {
-    let mut entries = registry::distributions()?;
+    let mut entries = registry::distributions().map_err(|error| HostError::new(HostError::from(error).kind, "WSL registry unavailable"))?;
     merge_states(&mut entries, &output(&["-l", "-v"])?);
     Ok(entries)
 }
 
 pub fn resolve(registration: &str) -> Option<String> {
-    registry::distributions().ok()?.into_iter().find(|r| r.registration.eq_ignore_ascii_case(registration)).map(|r| r.name)
+    registered_name(registration).ok()
+}
+
+fn registered_name(registration: &str) -> Result<String, HostError> {
+    let entries = registry::distributions().map_err(|_| HostError::new(HostErrorKind::TargetMismatch, "WSL registry unavailable"))?;
+    entries.into_iter().find(|r| r.registration.eq_ignore_ascii_case(registration)).map(|r| r.name).ok_or_else(mismatch)
 }
 
 pub fn default_user(name: &str) -> Result<String, HostError> {
@@ -51,19 +67,23 @@ pub fn default_user(name: &str) -> Result<String, HostError> {
 }
 
 fn mismatch() -> HostError {
-    HostError::new(HostErrorKind::TargetMismatch, "WSL registration or account changed")
+    HostError::new(HostErrorKind::TargetMismatch, "WSL registration changed")
 }
 
 pub fn start(target: &WslTarget, helper_path: &str, sink: Sink) -> Result<HostHandle, HostError> {
-    let name = resolve(&target.registration).ok_or_else(mismatch)?;
+    let name = registered_name(&target.registration)?;
     let command = wsl(&args(&name, &target.user, &[helper_path, "serve"]));
     let target = target.clone();
     client::connect(Transport::spawn(command)?, sink, move |facts| {
-        if resolve(&target.registration).as_ref() != Some(&name) {
+        if registered_name(&target.registration)? != name {
             return Err(mismatch());
         }
         facts.registration = Some(target.registration.to_string());
-        Target::Wsl(target).accepts(None, facts).map_err(|_| mismatch())
+        Target::Wsl(target).accepts(None, facts).map_err(|reason| match reason {
+            TargetMismatch::User => HostError::new(HostErrorKind::TargetMismatch, "WSL account changed"),
+            TargetMismatch::System => HostError::new(HostErrorKind::TargetMismatch, "WSL system mismatch"),
+            _ => mismatch(),
+        })
     })
 }
 
@@ -72,12 +92,12 @@ pub fn install(distro: &str, bytes: &[u8], sha256: &str) -> Result<String, HostE
 }
 
 pub fn install_for(target: &WslTarget, bytes: &[u8], sha256: &str) -> Result<String, HostError> {
-    let name = resolve(&target.registration).ok_or_else(mismatch)?;
+    let name = registered_name(&target.registration)?;
     deliver(&name, &target.user, bytes, sha256, &AtomicBool::new(false))
 }
 
 pub fn install_cancellable(target: &WslTarget, bytes: &[u8], sha256: &str, cancel: &AtomicBool) -> Result<String, HostError> {
-    let name = resolve(&target.registration).ok_or_else(mismatch)?;
+    let name = registered_name(&target.registration)?;
     deliver(&name, &target.user, bytes, sha256, cancel)
 }
 

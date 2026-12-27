@@ -250,6 +250,15 @@ impl ClaudeAdapter {
             "stream_event" => self.stream(scope, f.api_message_id, f.event, out),
             "assistant" => {
                 self.begin(&scope, out);
+                if f.is_error || f.error.is_object() || f.error.as_str().is_some_and(|error| !error.is_empty()) {
+                    let error = f.error.as_str().or_else(|| f.error["message"].as_str()).unwrap_or_default();
+                    if f.error.is_string() {
+                        self.provider_error(error, out);
+                    }
+                    let text = failure(error, self.secret_sent).unwrap_or(phrase!("Claude Code returned an error instead of a reply. Check the latest turn before retrying.", "Claude Code вернул ошибку вместо ответа. Проверьте последний ход перед повторной попыткой."));
+                    out.emit(self.session, scope, AgentEvent::Notice { severity: Severity::Error, text: text.into(), detail: None });
+                    return;
+                }
                 let Some(id) = f.message["id"].as_str().or(f.api_message_id).or(f.uuid) else {
                     self.unknown += 1;
                     return;
@@ -259,9 +268,6 @@ impl ClaudeAdapter {
                 }
                 for block in items(&f.message["content"]) {
                     self.block(now, &scope, id, block, out)
-                }
-                if let Some(error) = f.error.as_str() {
-                    self.provider_error(error, out);
                 }
             }
             "user" => {
@@ -501,7 +507,22 @@ impl ClaudeAdapter {
                 _ => items(&f.errors).first().and_then(Value::as_str).or(f.error.as_str()).or(f.result.as_deref()).unwrap_or(f.subtype),
             };
             self.provider_error(error, out);
-            TurnOutcome::Failed { message: failure(error).into() }
+            let reason = match f.subtype {
+                "error_max_turns" => phrase!("Claude Code reached the turn limit. Review the progress and send a follow-up to continue.", "Claude Code достиг лимита ходов. Проверьте результат и отправьте новое сообщение для продолжения."),
+                "error_max_budget_usd" => phrase!("Claude Code reached the spending limit for this request. Check the configured budget.", "Claude Code достиг лимита расходов на запрос. Проверьте установленный бюджет."),
+                "error_max_structured_output_retries" => phrase!("Claude Code could not produce the requested format. Simplify the output requirements.", "Claude Code не смог подготовить ответ в заданном формате. Упростите требования к ответу."),
+                _ if f.api_error_status == Some(404) => crate::diagnostic::MODEL,
+                _ => f
+                    .api_error_status
+                    .and_then(|code| crate::diagnostic::http(code.into()))
+                    .or_else(|| failure(error, self.secret_sent))
+                    .unwrap_or(phrase!("Claude Code request failed. Check the last action before retrying.", "Запрос к Claude Code завершился ошибкой. Проверьте последнее действие перед повторной попыткой.")),
+            };
+            let message = match f.api_error_status {
+                Some(status @ 400..=599) => format!("HTTP {status}. {reason}"),
+                _ => reason.into(),
+            };
+            TurnOutcome::Failed { message }
         } else if f.subtype == "success" || f.terminal_reason == Some("completed") {
             TurnOutcome::Completed
         } else {

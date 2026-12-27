@@ -251,7 +251,12 @@ impl ClaudeAdapter {
         } else if pending.settings.fast {
             self.reject(out, Some(pending.key), RejectReason::Unsupported, Some(phrase!("Fast mode is only available for Codex", "Режим Fast доступен только для Codex")));
         } else if pending.settings.permissions == PermissionMode::ReadOnly {
-            self.reject(out, Some(pending.key), RejectReason::Unsupported, Some(phrase!("Read-only mode unavailable", "Режим только для чтения недоступен")));
+            self.reject(
+                out,
+                Some(pending.key),
+                RejectReason::Unsupported,
+                Some(phrase!("Claude Code does not support read-only mode for this request. The message was not sent.", "Claude Code не поддерживает режим только для чтения для этого запроса. Сообщение не отправлено.")),
+            );
         } else {
             self.suggestion_turn = None;
             self.pending = Some(pending);
@@ -262,12 +267,24 @@ impl ClaudeAdapter {
     fn invalid_response(&mut self, out: &mut Outbox) {
         if !self.malformed {
             self.malformed = true;
-            self.emit(out, AgentEvent::Notice { severity: Severity::Warning, text: phrase!("Invalid Claude Code response", "Некорректный ответ Claude Code").into(), detail: None });
+            self.emit(
+                out,
+                AgentEvent::Notice {
+                    severity: Severity::Warning,
+                    text: phrase!("Syntra could not read a Claude Code response. If this repeats, update the CLI and reconnect.", "Syntra не смогла прочитать ответ Claude Code. Если ошибка повторится, обновите CLI и подключитесь заново.").into(),
+                    detail: None,
+                },
+            );
         }
     }
 
     fn overflow(&mut self, out: &mut Outbox) {
-        self.disconnect(out, "", DisconnectReason::ProtocolError, phrase!("Claude protocol state limit exceeded", "Превышен лимит состояния протокола Claude").into());
+        self.disconnect(
+            out,
+            "",
+            DisconnectReason::ProtocolError,
+            phrase!("The Claude Code session exceeded Syntra’s processing limit. Reconnect or start a new chat.", "Данные сессии Claude Code превысили лимит обработки Syntra. Подключитесь заново или начните новый чат.").into(),
+        );
     }
 
     fn disconnect(&mut self, out: &mut Outbox, error: &str, mut reason: DisconnectReason, detail: String) {
@@ -285,7 +302,12 @@ impl ClaudeAdapter {
         } else {
             detail
         };
-        self.emit(out, AgentEvent::Disconnected { reason, detail, resumable: self.turn_count > 0 || matches!(self.spec.open, Open::Resume(_)) });
+        let event = AgentEvent::Disconnected { reason, detail, resumable: self.turn_count > 0 || matches!(self.spec.open, Open::Resume(_)) };
+        if self.asks_only {
+            out.account.push(event);
+        } else {
+            self.emit(out, event);
+        }
         self.approvals = Default::default();
         self.pending = None;
         self.requests.clear();
@@ -319,16 +341,13 @@ fn signed_out(error: &str) -> bool {
     })
 }
 
-fn failure(error: &str) -> &'static str {
-    let s = error.to_ascii_lowercase();
-    if signed_out(&s) {
-        phrase!("Sign in to Claude Code", "Войдите в Claude Code")
-    } else if s.contains("limit") || s.contains("429") {
-        phrase!("Claude limit reached", "Лимит Claude исчерпан")
-    } else if s.contains("model") || s.contains("not_found") {
-        phrase!("Model unavailable", "Модель недоступна")
+fn failure(error: &str, redacted: bool) -> Option<&'static str> {
+    if redacted {
+        None
+    } else if signed_out(error) {
+        Some(phrase!("Claude Code could not authenticate. Sign in again.", "Claude Code не смог подтвердить вход. Войдите заново."))
     } else {
-        phrase!("Claude Code request failed", "Ошибка запроса Claude Code")
+        crate::diagnostic::cause(error)
     }
 }
 
@@ -456,7 +475,7 @@ impl Adapter for ClaudeAdapter {
                 if self.connection != connection {
                     self.reject(out, Some(message), RejectReason::StaleConnection, None)
                 } else if self.slash_messages.contains(&message) {
-                    self.reject(out, Some(message), RejectReason::Refused, None)
+                    self.reject(out, Some(message), RejectReason::Refused, Some(phrase!("This Claude command has already been submitted. Check the chat before repeating it.", "Эта команда Claude уже отправлена. Проверьте чат перед повторным запуском.")))
                 } else {
                     self.prepare(Pending { key: message, text, settings, slash: true }, out);
                 }
@@ -464,8 +483,23 @@ impl Adapter for ClaudeAdapter {
             AgentCommand::Send { message, text, attachments, settings } => {
                 if claude_slash_name(&text).is_some() {
                     self.reject(out, Some(message), RejectReason::Refused, Some(phrase!("Confirm the command in the composer", "Подтвердите команду в поле ввода")))
-                } else if attachments.iter().any(|a| a.source.target != self.spec.cwd.target || a.source.path.contains(['\n', '\r', '"'])) {
-                    self.reject(out, Some(message), RejectReason::Unsupported, Some(phrase!("Invalid attachment path", "Недопустимый путь вложения")))
+                } else if attachments.iter().any(|a| a.source.target != self.spec.cwd.target) {
+                    self.reject(
+                        out,
+                        Some(message),
+                        RejectReason::Unsupported,
+                        Some(phrase!("Claude Code cannot read an attachment from another host. Choose files from the same host as the project.", "Claude Code не может прочитать вложение с другого компьютера. Выберите файлы там, где открыт проект.")),
+                    )
+                } else if attachments.iter().any(|a| a.source.path.contains(['\n', '\r', '"'])) {
+                    self.reject(
+                        out,
+                        Some(message),
+                        RejectReason::Unsupported,
+                        Some(phrase!(
+                            "Claude Code cannot read paths containing a double quote or line break. Rename the file or folder and attach it again.",
+                            "Claude Code не принимает пути с двойной кавычкой или переносом строки. Переименуйте файл или папку и прикрепите вложение заново."
+                        )),
+                    )
                 } else {
                     let text = if attachments.is_empty() {
                         text
@@ -548,11 +582,8 @@ impl Adapter for ClaudeAdapter {
     }
 
     fn exited(&mut self, code: Option<i32>, stderr_tail: &str, out: &mut Outbox) {
-        let s = stderr_tail.to_ascii_lowercase();
-        let private = ["@", "token", "key", "secret", "password", "bearer", "authorization", "cookie", "sk-", "credential"].iter().any(|word| s.contains(word));
-        let tail = if private || self.secret_sent { failure(stderr_tail) } else { &stderr_tail[stderr_tail.ceil_char_boundary(stderr_tail.len().saturating_sub(4096))..] };
-        let code = code.map_or_else(|| "?".to_string(), |c| c.to_string());
-        self.disconnect(out, stderr_tail, DisconnectReason::ProcessExited, format!("Claude Code ({code}) {tail}"))
+        let detail = crate::diagnostic::exit("Claude Code", code, failure(stderr_tail, self.secret_sent));
+        self.disconnect(out, stderr_tail, DisconnectReason::ProcessExited, detail)
     }
 
     fn is_idle(&self) -> bool {

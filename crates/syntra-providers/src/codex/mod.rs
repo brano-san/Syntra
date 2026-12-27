@@ -296,8 +296,9 @@ impl Adapter for CodexAdapter {
         }
     }
 
-    fn exited(&mut self, code: Option<i32>, _stderr_tail: &str, out: &mut Outbox) {
-        let detail = code.map_or_else(|| "codex app-server".to_owned(), |code| format!("codex app-server ({code})"));
+    fn exited(&mut self, code: Option<i32>, stderr_tail: &str, out: &mut Outbox) {
+        let cause = if self.approvals.secret_sent { None } else { crate::diagnostic::cause(stderr_tail) };
+        let detail = crate::diagnostic::exit("Codex", code, cause);
         self.close(DisconnectReason::ProcessExited, detail, out);
     }
 

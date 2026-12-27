@@ -178,16 +178,22 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
         self.item(Rect::new(self.px(8.), start, self.px(1.).max(1.), self.y - start - gap), Draw::Fill(p.border, 0.), None);
         for (index, view) in images.iter().enumerate() {
             let y = start + (index / columns) as f32 * (height + gap);
+            let key = cache::hash((self.session, &self.state.stream, self.block.id, &view.key, index));
+            let info = self.context.images.iter().rev().find(|j| j.key == key);
+            let error = info.and_then(|j| j.error.as_deref());
+            if let Some(error) = error {
+                let reason = crate::strings::Lang(self.ui.russian).image_reason(error);
+                let label = format!("{} {} · {reason}", self.say("Image", "Изображение"), index + 1);
+                self.descriptive_text(&label, TextRole::Caption, p.secondary, left, (self.w - left).max(1.));
+            }
             if y + height < self.window.start || y > self.window.end {
                 continue;
             }
             let x = left + (index % columns) as f32 * (width + gap);
-            let key = cache::hash((self.session, &self.state.stream, self.block.id, &view.key, index));
-            let info = self.context.images.iter().rev().find(|j| j.key == key);
             let area = Rect::new(x, y, width, height);
             self.item(area, Draw::Fill(p.code, self.px(6.)), None);
-            if let Some(error) = info.and_then(|j| j.error.as_deref()) {
-                self.label(area.inset(gap, 0.), cards::unavailable(self.ui, error), TextRole::Caption, p.secondary);
+            if let Some(error) = error {
+                self.label(area.inset(gap, 0.), format!("{} · {}", index + 1, cards::unavailable(self.ui, error)), TextRole::Caption, p.secondary);
                 continue;
             }
             let ratio = info.map_or_else(|| cards::encoded_ratio(&view.image).unwrap_or(width / height), |j| j.width.max(1) as f32 / j.height.max(1) as f32);

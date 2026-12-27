@@ -353,3 +353,57 @@ fn context_in_four_narrow_panes_retains_accessible_names_without_overlapping_con
         }
     }
 }
+
+#[test]
+fn copy_distinguishes_invalid_numbers_missing_replies_and_failed_clipboard_writes() {
+    for language in [Language::Russian, Language::English] {
+        let mut a = scene(1);
+        a.settings.language = language;
+        let id = a.current().unwrap();
+        let mut cx = Window { copied: "sentinel".into(), ..Window::default() };
+        for (command, hint) in [("/copy 0", "/copy 2"), ("/copy nope", "/copy 2"), ("/copy 999", "256"), ("/context wrong", "/context all"), ("/export wrong", "/export file")] {
+            invoke_with(&mut a, command, &mut cx);
+            assert_eq!(cx.copied, "sentinel");
+            assert!(cx.announcement.is_empty());
+            let message = &a.toast.as_ref().unwrap().0;
+            assert!(message.contains(hint), "{command}: {message}");
+            assert_ne!(message, a.lang().t(L::Clipboard));
+            assert_eq!(a.chats[&id].editor.draft.text, command);
+        }
+        cx.clipboard_failed = true;
+        invoke_with(&mut a, "/copy", &mut cx);
+        assert_eq!(a.toast.as_ref().unwrap().0, a.lang().t(L::Clipboard));
+        assert_eq!(cx.copied, "sentinel");
+        assert_eq!(a.chats[&id].editor.draft.text, "/copy");
+    }
+}
+
+#[test]
+fn export_failures_announce_the_cause_in_the_selected_language_and_preserve_the_draft() {
+    for language in [Language::Russian, Language::English] {
+        let mut a = scene(1);
+        a.settings.language = language;
+        let id = a.current().unwrap();
+        a.chats.get_mut(&id).unwrap().editor.insert("draft", false);
+        let draft = a.chats[&id].editor.draft.clone();
+        for (result, en, ru) in [
+            (ExportResult::InvalidPath, ".md", ".md"),
+            (ExportResult::MissingDirectory, "missing", "не найдена"),
+            (ExportResult::Denied, "write access", "прав на запись"),
+            (ExportResult::DiskFull, "space", "места"),
+            (ExportResult::UnsupportedDestination, "hard links", "жёсткие ссылки"),
+            (ExportResult::HistoryRead, "chat history", "историю"),
+            (ExportResult::Busy, "queue", "Очередь"),
+        ] {
+            a.exporting = Some((id, 100, draft.revision));
+            a.update(Update::Exported { request: 100, result });
+            let expected = if a.lang().0 { ru } else { en };
+            for width in [460., 1280.] {
+                frame(&mut a, width);
+                assert!(a.surface.tree.nodes.iter().any(|n| n.role == Role::Alert && n.name.contains(expected) && n.bounds.w <= width));
+            }
+            assert!(a.exporting.is_none());
+            assert_eq!(a.chats[&id].editor.draft, draft);
+        }
+    }
+}

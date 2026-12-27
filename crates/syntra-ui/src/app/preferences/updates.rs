@@ -127,7 +127,11 @@ impl App {
             Phase::Idle | Phase::Available => Item::new(say("Check for updates", "Проверка обновлений"), check).value(button),
             _ => Item::new(say("Update check", "Проверка обновлений"), A::Disabled),
         };
-        rows.push(row.help(last));
+        let detail = match status.phase {
+            Phase::Failed(err) if err != Failure::Save => format!("{} · {last}", recovery(err, l)),
+            _ => last,
+        };
+        rows.push(row.help(detail));
 
         if let Some(release) = &status.release {
             let name = format!("Syntra {}", release.version);
@@ -147,9 +151,13 @@ impl App {
                         say("Ready to install", "Готово к установке")
                     };
                     let action = if busy.is_some() { A::Disabled } else { request(UpdateRequest::Restart) };
-                    Item::new(format!("{title} · {name}"), action)
-                        .value(if retry { say("Retry restart", "Повторить перезапуск") } else { say("Restart and install", "Перезапустить") })
-                        .help(busy.unwrap_or(say("Syntra will save drafts and reopen your workspace.", "Syntra сохранит черновики и откроет рабочее пространство после перезапуска.")))
+                    Item::new(format!("{title} · {name}"), action).value(if retry { say("Retry restart", "Повторить перезапуск") } else { say("Restart and install", "Перезапустить") }).help(busy.unwrap_or_else(|| {
+                        if retry {
+                            recovery(Failure::Save, l)
+                        } else {
+                            say("Syntra will save drafts and reopen your workspace.", "Syntra сохранит черновики и откроет рабочее пространство после перезапуска.")
+                        }
+                    }))
                 }
                 _ => return rows,
             };
@@ -194,6 +202,25 @@ fn progress(received: u64, total: u64, lang: Lang) -> String {
         value.replace('.', ",")
     } else {
         value
+    }
+}
+
+fn recovery(error: Failure, l: Lang) -> &'static str {
+    let (en, ru) = match error {
+        Failure::Network => ("Check your internet connection and retry.", "Проверьте подключение к интернету и повторите проверку."),
+        Failure::Invalid => ("Check again later for valid release data.", "Повторите проверку позже, чтобы получить корректные данные о версии."),
+        Failure::Signature => ("Leave this package uninstalled. Check for a new release later.", "Не устанавливайте этот пакет. Проверьте наличие новой версии позже."),
+        Failure::Verifier => ("Retry once signature verification is available.", "Повторите попытку, когда проверка подписи станет доступна."),
+        Failure::Unsupported => ("Check for a release compatible with this system.", "Проверьте наличие версии для вашей системы."),
+        Failure::Io => ("Check free space and write permissions before downloading again.", "Перед повторной загрузкой проверьте свободное место и права на запись."),
+        Failure::Busy => ("Finish work in the other window, then retry.", "Завершите работу в другом окне и повторите попытку."),
+        Failure::Restart => ("Save your work, reopen Syntra and check for updates.", "Сохраните работу, откройте Syntra заново и проверьте обновления."),
+        Failure::Save => ("Keep Syntra open. Check disk space and write permissions, then retry.", "Оставьте Syntra открытой. Проверьте место на диске и права на запись, затем повторите попытку."),
+    };
+    if l.0 {
+        ru
+    } else {
+        en
     }
 }
 

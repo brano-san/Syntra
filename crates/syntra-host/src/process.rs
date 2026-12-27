@@ -93,7 +93,21 @@ pub(crate) fn capture_with_input(exe: &str, launch: &Launch, limit: usize, timeo
         }
         if let (Some(exit), Some(_)) = (&status, &output) {
             if exit.code != Some(0) {
-                return Err(HostError::new(HostErrorKind::Io, "command failed"));
+                let reason = match &launch.program {
+                    Program::Named(name) if matches!(name.as_str(), "git" | "git.exe") => match launch.args.get(2).map(String::as_str) {
+                        Some("worktree") => "Git worktree creation failed",
+                        Some("rev-parse") => "Git worktree unavailable",
+                        _ => "Git command failed",
+                    },
+                    Program::Named(name) if matches!(name.as_str(), "codex" | "claude") => match launch.args.first().map(String::as_str) {
+                        Some("exec") => "cloud run failed",
+                        Some("app-server") => "daemon command failed",
+                        Some("logout" | "auth") => "logout failed",
+                        _ => "command failed",
+                    },
+                    _ => "command failed",
+                };
+                return Err(HostError::new(HostErrorKind::Io, reason));
             }
             if let Some(writer) = writer {
                 writer.join().map_err(|_| io::Error::other("installer stopped"))??;

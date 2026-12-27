@@ -90,7 +90,15 @@ impl App {
             return;
         }
         if !args.trim().is_empty() {
-            self.error(l.t(L::SlashDenied));
+            self.error(if command == "export" {
+                if l.0 {
+                    "Введите /export для копирования или /export file для сохранения в файл."
+                } else {
+                    "Use /export to copy or /export file to save to a file."
+                }
+            } else {
+                l.t(L::SlashNoArgs)
+            });
             return;
         }
         let text = match markdown(chat, l, command == "raw") {
@@ -100,7 +108,11 @@ impl App {
                 return;
             }
         };
-        if text.contains('\0') || !cx.set_clipboard_text(&text) {
+        if text.contains('\0') {
+            self.error(l.t(L::ClipboardNull));
+            return;
+        }
+        if !cx.set_clipboard_text(&text) {
             self.error(l.t(L::Clipboard));
             return;
         }
@@ -119,7 +131,7 @@ impl App {
     pub(super) fn change_directory(&mut self, id: SessionId, args: &str, cx: &mut dyn WindowCx) {
         let l = self.lang();
         let Some(chat) = self.chats.get(&id).filter(|c| can_move(c) && self.current() == Some(id)) else {
-            self.error(l.t(L::Locked));
+            self.error(if l.0 { "Откройте новый чат и смените папку через /cd до отправки первого сообщения." } else { "Open a new chat and use /cd to change folders before sending the first message." });
             return;
         };
         let input = args.trim();

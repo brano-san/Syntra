@@ -14,7 +14,7 @@ enum Stage {
     Listed(Vec<Worktree>),
     Confirm(Worktree),
     Saving(Worktree),
-    Failed,
+    Failed(L),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -47,7 +47,7 @@ impl Browser {
     pub(super) fn rows(&self, app: &App, field: u64) -> Vec<Item> {
         let l = app.lang();
         let say = |en: &'static str, ru: &'static str| if l.0 { ru } else { en };
-        let Some(project) = self.owner(app) else { return vec![Item::new(l.t(L::SlashExpired), Action::Dismiss)] };
+        let Some(project) = self.owner(app) else { return vec![Item::new(l.t(L::TreeSource), Action::Dismiss)] };
         let mut rows = vec![Item::new(format!("{} · {}", project.name, l.target(&self.source.target)), Action::Disabled).decor(Decor::Heading), Item::new(self.source.path.as_ref(), Action::Disabled).help(self.source.path.as_ref()).decor(Decor::Footnote)];
         let linked = |tree: &Worktree| project.workspaces.iter().any(|w| w.root.target == self.source.target && w.root.path.as_ref() == tree.path);
         let reference = |tree: &Worktree| {
@@ -58,7 +58,7 @@ impl Browser {
         let connected = say("Connected", "Подключена");
         match &self.stage {
             Stage::Reading(..) => rows.push(Item::new(l.t(L::Checking), Action::Disabled)),
-            Stage::Failed => rows.push(Item::new(say("Cannot verify worktrees. Refresh the list.", "Не удалось проверить рабочие копии. Обновите список."), Action::Disabled)),
+            Stage::Failed(reason) => rows.push(Item::new(l.t(*reason), Action::Disabled).help(l.t(*reason))),
             Stage::Listed(trees) => {
                 if trees.is_empty() {
                     rows.push(Item::new(say("No working copies found", "Рабочие копии не найдены"), Action::Disabled));
@@ -66,7 +66,11 @@ impl Browser {
                 for (i, tree) in trees.iter().enumerate() {
                     let info = reference(tree);
                     let known = linked(tree);
-                    let choose = if known || self.destination(app, tree).is_none() { Action::Disabled } else { action(Step::Pick(i)) };
+                    if !known && self.destination(app, tree).is_none() {
+                        rows.push(Item::new(tree.path.as_str(), Action::Disabled).value(say("Unsupported path", "Неверный путь")).help(l.t(L::TreePath)));
+                        continue;
+                    }
+                    let choose = if known { Action::Disabled } else { action(Step::Pick(i)) };
                     let label = if known { connected } else { &info };
                     rows.push(Item::new(tree.path.as_str(), choose).value(label).help(format!("{}\n{info}", tree.path)));
                 }
@@ -118,14 +122,14 @@ impl App {
             }
         };
         if view.owner(self).is_none() {
-            self.error(self.lang().t(L::SlashExpired));
+            self.error(self.lang().t(L::TreeSource));
             return;
         }
         self.effects.push(Effect::ReadGit { request, root: view.source.clone(), query });
         self.show(Panel::Worktrees(Arc::new(view)), Rect::default());
     }
 
-    pub(super) fn worktree_result(&mut self, request: u64, data: Option<GitData>) {
+    pub(super) fn worktree_result(&mut self, request: u64, data: Option<GitData>, reason: Option<String>) {
         let Some(Panel::Worktrees(browser)) = self.popup.as_ref().map(|p| &p.kind) else { return };
         let Stage::Reading(id, wanted) = &browser.stage else { return };
         if request != *id {
@@ -137,7 +141,7 @@ impl App {
             (Some(selected), Some(GitData::Verified(tree))) if selected == &tree && self.folders.len() < 64 => {
                 let Some(root) = browser.destination(self, &tree) else {
                     self.popup = None;
-                    self.error(self.lang().t(L::SlashExpired));
+                    self.error(self.lang().t(L::TreePath));
                     return;
                 };
                 let parent = Some(browser.project);
@@ -147,9 +151,16 @@ impl App {
                 }
                 Stage::Saving(tree)
             }
-            _ => Stage::Failed,
+            (None, Some(GitData::Worktrees(_))) => Stage::Failed(L::TreeLimit),
+            (None, _) => Stage::Failed(L::TreeList),
+            (Some(selected), Some(GitData::Verified(tree))) if selected != &tree => Stage::Failed(L::TreeChanged),
+            (Some(_), Some(GitData::Verified(_))) => Stage::Failed(L::FolderBusy),
+            (Some(_), _) => Stage::Failed(L::TreeVerify),
         };
         let view = Browser { project: browser.project, source: browser.source.clone(), stage };
         self.show(Panel::Worktrees(Arc::new(view)), Rect::default());
+        if let Some(message) = reason {
+            self.error(message);
+        }
     }
 }

@@ -145,28 +145,40 @@ impl App {
         let args = args.trim();
         let Some(c) = self.chats.get(&session) else { return };
         let claude = c.meta.provider == ProviderKind::Claude;
-        if self.closing
-            || self.current() != Some(session)
-            || c.scope != Scope::Foreground
-            || !self.settings.enabled(c.meta.provider)
-            || c.attaching > 0
-            || !c.editor.draft.attachments.is_empty()
-            || !c.editor.preedit.text.is_empty()
-            || self.requests.values().any(|r| matches!(r, Request::Clipboard(Field::Composer(s)) | Request::Files(s) if *s == session))
-            || c.fork_revision.is_some()
-            || !claude && (name != "fork" || !args.is_empty())
-            || args.contains(['\0', '\u{1e}', '\u{1f}'])
-            || args.len() > syntra_core::records::MAX_QUEUE_TEXT
-            || matches!(name, "stop" | "restart") && !args.is_empty()
-            || name == "branch" && (args.chars().count() > 160 || args.contains(char::is_control))
-            || name != "branch" && args.starts_with('/')
-        {
-            self.error(l.t(L::SlashDenied));
+        let say = |en, ru| if l.0 { ru } else { en };
+        let reason = if self.closing || self.current() != Some(session) || c.scope != Scope::Foreground || !self.settings.enabled(c.meta.provider) || !claude && name != "fork" {
+            Some(l.t(L::SlashDenied))
+        } else if let Some(reason) = utility::input_error(c, args) {
+            Some(l.t(reason))
+        } else if self.requests.values().any(|r| matches!(r, Request::Clipboard(Field::Composer(s)) | Request::Files(s) if *s == session)) {
+            Some(say("Finish selecting files or pasting before running this command.", "Перед запуском команды завершите выбор файлов или вставку текста."))
+        } else if c.fork_revision.is_some() {
+            Some(say("Wait for the current fork to finish.", "Дождитесь создания предыдущей ветки чата."))
+        } else if (!claude || matches!(name, "stop" | "restart")) && !args.is_empty() {
+            Some(l.t(L::SlashNoArgs))
+        } else if args.len() > syntra_core::records::MAX_QUEUE_TEXT {
+            Some(say("Shorten the prompt for the new chat to 1 MiB.", "Сократите запрос для нового чата до 1 МиБ."))
+        } else if name == "branch" && (args.chars().count() > 160 || args.contains(char::is_control)) {
+            Some(say("Use up to 160 characters for the branch name, without control characters.", "Используйте для имени ветки до 160 символов без управляющих знаков."))
+        } else if name != "branch" && args.starts_with('/') {
+            Some(say("Start the new chat with a message, without a leading slash.", "Начните новый чат с сообщения без символа / в начале."))
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            self.error(reason);
             return;
         }
         if name == "stop" {
             let Some((connection, turn)) = c.live().filter(|_| c.status.link == Link::Ready && c.interrupt.is_none() && c.status.ready.as_ref().is_some_and(|r| r.capabilities.interrupt) && c.status.turn.as_ref().is_some_and(|t| !t.interrupting)) else {
-                self.error(l.t(L::SlashExpired));
+                let reason = if c.status.turn.is_none() {
+                    say("No active response to stop in this chat.", "В этом чате нет активного ответа для остановки.")
+                } else if c.interrupt.is_some() || c.status.turn.as_ref().is_some_and(|t| t.interrupting) {
+                    say("Stop already requested. Wait for confirmation.", "Остановка уже запрошена. Дождитесь подтверждения.")
+                } else {
+                    say("Stopping the response is unavailable. Check the Claude connection.", "Остановка ответа недоступна. Проверьте подключение к Claude.")
+                };
+                self.error(reason);
                 return;
             };
             self.route(Effect::Agent(CommandEnvelope { session, connection, command: AgentCommand::Interrupt { turn } }));
@@ -178,19 +190,27 @@ impl App {
             return;
         };
         let connection = c.status.connection;
-        if c.pending.is_some()
-            || c.status.turn.is_some()
-            || !c.status.approvals.is_empty()
-            || c.outbox.state.busy
-            || !c.outbox.state.items.is_empty()
-            || c.outbox.adding.is_some()
-            || c.outbox.taking.is_some()
-            || c.saving_settings != 0
-            || c.save_failed
-            || connection.is_some() && (c.status.link != Link::Ready || !c.status.ready.as_ref().is_some_and(|r| r.external_id == source && (name == "restart" || r.capabilities.fork)))
-            || name == "restart" && c.workers.active() != Default::default()
-        {
-            self.error(if l.0 { "Дождитесь завершения работы в исходном чате." } else { "Wait for the source chat to finish its work." });
+        let reason = if c.save_failed {
+            Some(say("Chat settings could not be saved. Check them before retrying.", "Настройки чата не сохранены. Проверьте их перед повторной попыткой."))
+        } else if c.saving_settings != 0 {
+            Some(say("Wait for the chat settings to be saved.", "Дождитесь сохранения настроек чата."))
+        } else if !c.status.approvals.is_empty() {
+            Some(say("Resolve pending requests in the source chat first.", "Сначала ответьте на запросы разрешений в исходном чате."))
+        } else if c.pending.is_some() || c.status.turn.is_some() {
+            Some(l.t(L::SlashBusy))
+        } else if c.outbox.state.busy || !c.outbox.state.items.is_empty() || c.outbox.adding.is_some() || c.outbox.taking.is_some() {
+            Some(say("Wait for the source chat queue to empty.", "Дождитесь обработки очереди исходного чата."))
+        } else if connection.is_some() && (c.status.link != Link::Ready || !c.status.ready.as_ref().is_some_and(|r| r.external_id == source)) {
+            Some(say("Reconnect the source chat before running this command.", "Перед запуском команды переподключите исходный чат."))
+        } else if connection.is_some() && name != "restart" && !c.status.ready.as_ref().is_some_and(|r| r.capabilities.fork) {
+            Some(say("This connection does not support forking. Open a new chat instead.", "Текущее подключение не поддерживает ветки. Откройте новый чат."))
+        } else if name == "restart" && c.workers.active() != Default::default() {
+            Some(say("Finish active tasks and subagents before restarting Claude.", "Перед перезапуском Claude завершите активные задачи и работу субагентов."))
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            self.error(reason);
             return;
         }
         if let Some(reason) = self.folder_status(session) {

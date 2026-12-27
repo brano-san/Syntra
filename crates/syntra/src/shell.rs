@@ -7,6 +7,7 @@ use crossbeam_channel::{Receiver, Sender, bounded};
 use crate::runtime::ports::Error;
 use std::time::Instant;
 use syntra_core::ids::SessionId;
+use syntra_core::phrase;
 use syntra_core::target::Target;
 use syntra_core::update::{Failure, Phase, Request, Status};
 use syntra_gfx::a11y::Tree;
@@ -116,7 +117,7 @@ impl Shell {
         let start = Instant::now();
         let mut received = false;
         while self.app.accepts_updates() && start.elapsed() < Duration::from_millis(2) {
-            let Ok(mut update) = updates.try_recv() else { break };
+            let Ok(update) = updates.try_recv() else { break };
             if let Update::Loaded(snapshot) = &update {
                 self.loaded = true;
                 self.app.hold(None);
@@ -143,7 +144,6 @@ impl Shell {
                 received = true;
                 continue;
             }
-            translate(&mut update, self.russian);
             self.app.update(update);
             received = true;
         }
@@ -212,14 +212,16 @@ impl Shell {
             match ask {
                 Ask::CopyPng(png) => {
                     if !cx.set_clipboard_png(&png) {
-                        let message = if self.russian { "Не удалось скопировать изображение" } else { "Could not copy image" };
+                        let message = phrase!("Could not put the image on the clipboard. Close any clipboard dialog and try again.", "Не удалось поместить изображение в буфер обмена. Закройте окно буфера обмена и повторите попытку.");
                         self.app.update(Update::Failure { session: None, message: message.into() });
                         cx.request_frame();
                     }
                 }
                 Ask::SaveAs { source, name } => {
                     if self.saving.is_some() || self.copying.as_ref().is_some_and(|job| !job.is_finished()) {
-                        self.app.update(Update::Failure { session: None, message: syntra_core::phrase::pick(&Error::Busy.to_string(), self.russian).into_owned() });
+                        self.app.update(Update::Failure {
+                            session: None, message: phrase!("Another file is being saved. Finish or cancel that save first.", "Уже сохраняется другой файл. Сначала завершите или отмените его сохранение.").into()
+                        });
                         cx.request_frame();
                         continue;
                     }
@@ -237,12 +239,12 @@ impl Shell {
         let report = publish.clone();
         let started = thread::Builder::new().name("save-copy".into()).spawn(move || {
             if let Err(error) = save_copy(&hosts, &source, &destination) {
-                report(Update::Failure { session: None, message: error.to_string() });
+                report(Update::Failure { session: None, message: error.context(phrase!("Could not save a copy.", "Не удалось сохранить копию.")).to_string() });
             }
         });
         match started {
             Ok(job) => self.copying = Some(job),
-            Err(error) => self.app.update(Update::Failure { session: None, message: syntra_core::phrase::pick(&Error::from(error).to_string(), self.russian).into_owned() }),
+            Err(error) => self.app.update(Update::Failure { session: None, message: Error::from(error).context(phrase!("Could not start saving the file.", "Не удалось начать сохранение файла.")).to_string() }),
         }
     }
 
@@ -324,7 +326,7 @@ impl Shell {
                         None
                     }
                     Effect::OpenResource { action: syntra_ui::effect::OpenAction::Preview(key), .. } => {
-                        self.app.update(Update::Preview { key: *key, text: "".into(), truncated: false });
+                        self.app.update(Update::Preview { key: *key, preview: syntra_ui::effect::FilePreview::Failed(message.clone()) });
                         None
                     }
                     _ => None,
@@ -356,7 +358,9 @@ impl Shell {
         if runtime.ended() {
             self.waiting.clear();
             self.runtime = None;
-            self.app.update(Update::Failure { session: None, message: syntra_core::phrase::pick(&Error::Closed.to_string(), self.russian).into_owned() });
+            self.app.update(Update::Failure {
+                session: None, message: phrase!("Syntra’s background service stopped. Restart Syntra to reconnect.", "Фоновая служба Syntra остановилась. Перезапустите Syntra для восстановления связи.").into()
+            });
             return;
         }
         while let Some(effect) = self.waiting.pop_front() {
@@ -416,7 +420,7 @@ impl Application for Shell {
         let loader = self.loader.take().unwrap_or_else(prepare);
         match loader.and_then(|sender| sender.try_send(outlets).map_err(|_| std::io::Error::from(std::io::ErrorKind::BrokenPipe))) {
             Ok(()) => self.boot = Some(boot_rx),
-            Err(error) => self.app.hold(Some(syntra_core::phrase::pick(&Error::from(error).to_string(), self.russian).into_owned())),
+            Err(error) => self.app.hold(Some(phrase::pick(&Error::from(error).context(phrase!("Could not start Syntra’s background service.", "Не удалось запустить фоновую службу Syntra.")).to_string(), self.russian).into_owned())),
         }
     }
 
@@ -525,23 +529,6 @@ fn language(value: syntra_ui::model::Language, system: bool) -> bool {
         Language::System => system,
         Language::Russian => true,
         Language::English => false,
-    }
-}
-
-fn translate(update: &mut Update, russian: bool) {
-    use syntra_ui::effect::{IconState, ResolvedLink};
-    use syntra_ui::model::{HostStatus, ProviderSetup};
-    let text = match update {
-        Update::Failure { message, .. }
-        | Update::Host { status: HostStatus::Lost { reason: message }, .. }
-        | Update::Setup { setup: ProviderSetup::Failed { reason: message } | ProviderSetup::Missing { searched: message }, .. }
-        | Update::ProjectIcon { icon: IconState::Corrupt(message), .. }
-        | Update::Link { link: ResolvedLink::Blocked { reason: message }, .. }
-        | Update::Image { image: Err(message), .. } => message,
-        _ => return,
-    };
-    if let std::borrow::Cow::Owned(chosen) = syntra_core::phrase::pick(text, russian) {
-        *text = chosen;
     }
 }
 

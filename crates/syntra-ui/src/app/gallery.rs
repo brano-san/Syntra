@@ -159,7 +159,7 @@ impl Gallery {
                 v.decode(out);
                 v.load_neighbors(out);
             } else {
-                v.error = Some(String::new())
+                v.error = Some(syntra_core::phrase!("Could not retrieve this picture from history. Reopen it from the chat.", "Не удалось получить изображение из истории. Откройте его заново из чата.").into())
             }
         }
     }
@@ -172,7 +172,7 @@ impl Gallery {
                 v.error = None;
             }
             Err(reason) => v.error = Some(reason),
-            _ => v.error = Some(String::new()),
+            _ => v.error = Some(syntra_core::phrase!("The full-size image was not received. Reopen the original file.", "Изображение в исходном размере не получено. Откройте исходный файл заново.").into()),
         }
     }
 
@@ -182,10 +182,17 @@ impl Gallery {
         }
         if let Some(v) = &mut self.viewer {
             if let Some(image) = v.upload.take() {
-                if gfx.textures.insert(v.key, image.width, image.height, image.rgba).is_ok() {
-                    v.original = Some(image.original);
-                } else {
-                    v.error = Some(String::new());
+                use syntra_gfx::texture::TextureError;
+                match gfx.textures.insert(v.key, image.width, image.height, image.rgba) {
+                    Ok(_) => v.original = Some(image.original),
+                    Err(error) => {
+                        let reason = match error {
+                            TextureError::Budget => syntra_core::phrase!("Insufficient image memory. Open a lower-resolution copy.", "Недостаточно памяти для изображения. Откройте копию с меньшим разрешением."),
+                            TextureError::InvalidDimensions => syntra_core::phrase!("The image dimensions do not match its data. Export a new copy.", "Размеры изображения не соответствуют данным. Сохраните новую копию."),
+                            TextureError::InUse | TextureError::Exhausted => syntra_core::phrase!("Could not prepare the image for display. Reopen the viewer.", "Не удалось подготовить изображение к показу. Откройте просмотр заново."),
+                        };
+                        v.error = Some(reason.into());
+                    }
                 }
             }
             if v.original.is_some() {

@@ -235,3 +235,30 @@ fn account_change_invalidates_model_actions_until_target_check() {
     assert!(a.take_effects().is_empty());
     draft(&a, id);
 }
+
+#[test]
+fn provider_and_host_details_follow_the_ui_language_in_setup_and_settings() {
+    let message = syntra_core::phrase!("Fixture detail", "Тестовая причина");
+    for language in [Language::Russian, Language::English] {
+        let provider = ProviderKind::Codex;
+        let (mut a, id) = fresh(provider, &Target::Local);
+        a.settings.language = language;
+        let expected = if a.lang().0 { "Тестовая причина" } else { "Fixture detail" };
+        for setup in [ProviderSetup::Missing { searched: message.into() }, ProviderSetup::Foreign { found: message.into() }, ProviderSetup::Failed { reason: message.into() }] {
+            a.setup.insert((provider, Target::Local), setup);
+            let rows = a.setup_items(&a.chats[&id]);
+            assert!(rows.iter().any(|row| row.name == expected || row.detail == expected));
+            a.show(Panel::Settings, Rect::default());
+            a.setting(Setting::Page(preferences::Page::Hosts));
+            a.setting(Setting::Details(0));
+            frame(&mut a, 1280.);
+            let settings = &a.popup.as_ref().unwrap().entries;
+            assert!(settings.iter().any(|row| row.name == provider.label() && row.detail == expected));
+            a.popup = None;
+        }
+        a.hosts.insert(Target::Local, HostStatus::Lost { reason: message.into() });
+        let rows = a.setup_items(&a.chats[&id]);
+        assert!(rows.iter().any(|row| row.name == expected));
+        draft(&a, id);
+    }
+}

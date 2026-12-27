@@ -1,0 +1,61 @@
+use syntra_core::phrase;
+
+const AUTH: &str = phrase!("The provider rejected your credentials. Sign in again.", "Провайдер отклонил данные входа. Войдите заново.");
+const ACCESS: &str = phrase!("Access denied. Check the permissions for this account.", "Доступ запрещён. Проверьте права этой учётной записи.");
+const TIMEOUT: &str = phrase!("The provider did not respond in time. Check your connection and retry.", "Провайдер не ответил вовремя. Проверьте соединение и повторите попытку.");
+const LIMIT: &str = phrase!("Request limit reached. Check your usage and retry later.", "Достигнут лимит запросов. Проверьте расход и повторите попытку позже.");
+const UNAVAILABLE: &str = phrase!("The provider is temporarily unavailable. Retry in a few minutes.", "Сервис провайдера временно недоступен. Повторите попытку через несколько минут.");
+pub(crate) const MODEL: &str = phrase!("Model unavailable for this account. Choose another model.", "Модель недоступна для этой учётной записи. Выберите другую модель.");
+
+pub(crate) fn http(status: u64) -> Option<&'static str> {
+    Some(match status {
+        401 => AUTH,
+        403 => ACCESS,
+        408 | 504 => TIMEOUT,
+        413 => phrase!("The request is too large. Shorten the message or remove large attachments.", "Запрос слишком большой. Сократите сообщение или уберите крупные вложения."),
+        429 => LIMIT,
+        500 | 502 | 503 | 529 => UNAVAILABLE,
+        _ => return None,
+    })
+}
+
+pub(crate) fn cause(text: &str) -> Option<&'static str> {
+    let text = text.to_ascii_lowercase();
+    let has = |patterns: &[&str]| patterns.iter().any(|pattern| text.contains(pattern));
+    Some(if has(&["contextwindowexceeded", "context_length_exceeded", "context window", "prompt is too long", "too many input tokens"]) {
+        phrase!("The conversation exceeds the model’s context window. Compact the history or start a new chat.", "История не помещается в контекст модели. Сожмите историю или начните новый чат.")
+    } else if has(&["invalid api key", "unauthorized", "authentication_error", "not signed in", "authentication required", "invalid_api_key", "http 401", "status 401"]) {
+        AUTH
+    } else if has(&["insufficient_quota", "credit balance", "billing_error", "out of credits"]) {
+        phrase!("The account has no remaining credit. Check billing or switch accounts.", "На счёте закончились средства. Проверьте оплату или смените учётную запись.")
+    } else if has(&["usagelimitexceeded", "ratelimitexceeded", "rate_limit", "rate limit", "usage limit", "too many requests", "http 429", "status 429"]) {
+        LIMIT
+    } else if has(&["serveroverloaded", "overloaded", "service unavailable", "bad gateway", "internal server error"]) {
+        UNAVAILABLE
+    } else if has(&["timed out", "timeout", "time out", "deadline exceeded"]) {
+        TIMEOUT
+    } else if has(&["httpconnectionfailed", "responsestreamconnectionfailed", "responsestreamdisconnected", "network", "connection refused", "connection reset", "stream disconnected", "dns error", "failed to connect"]) {
+        phrase!("Could not stay connected to the provider. Check the network and proxy settings.", "Связь с провайдером прервалась. Проверьте сеть и настройки прокси.")
+    } else if text.contains("model") && has(&["not_found", "not found", "not available", "unavailable", "does not exist", "not supported", "unsupported", "no access"]) {
+        MODEL
+    } else if has(&["permission denied", "access is denied", "eacces", "operation not permitted"]) {
+        phrase!("The system denied access. Check file permissions and the project folder.", "Система запретила доступ. Проверьте права на файлы и папку проекта.")
+    } else if has(&["forbidden", "permission_error", "http 403", "status 403"]) {
+        ACCESS
+    } else if has(&["sandboxerror", "sandbox failed"]) {
+        phrase!("The provider could not start the sandbox. Check the CLI installation and project permissions.", "Провайдеру не удалось запустить изолированную среду. Проверьте установку CLI и права на папку проекта.")
+    } else if has(&["no space left", "disk full", "enospc"]) {
+        phrase!("The disk is full. Free up space and retry.", "На диске закончилось место. Освободите место и повторите попытку.")
+    } else {
+        return None;
+    })
+}
+
+pub(crate) fn exit(name: &str, code: Option<i32>, cause: Option<&str>) -> String {
+    let exited = phrase!("exited", "завершил работу");
+    let reason = cause.unwrap_or(phrase!("Check the CLI installation and reconnect.", "Проверьте установку CLI и подключитесь заново."));
+    match code {
+        Some(code) => format!("{name} {exited} ({} {code}). {reason}", phrase!("code", "код")),
+        None => format!("{name} {exited}. {reason}"),
+    }
+}

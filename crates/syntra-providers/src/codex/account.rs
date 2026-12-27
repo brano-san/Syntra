@@ -132,7 +132,7 @@ impl CodexAdapter {
             if value.get("account") == Some(&Value::Null) {
                 self.signed_out(out);
             } else {
-                self.account_unavailable(out);
+                self.account_unavailable(None, out);
             }
             return;
         }
@@ -225,20 +225,27 @@ impl CodexAdapter {
 
     pub(super) fn account_error(&mut self, p: Pending, error: &Value, out: &mut Outbox) {
         if let Pending::Limits(asked_ms) = p {
-            let availability = if error["code"] == -32601 || error["data"]["reason"] == "usageUnavailable" { QuotaAvailability::Unsupported } else { QuotaAvailability::Failed { reason: "account/rateLimits/read".into() } };
+            let availability = if error["code"] == -32601 || error["data"]["reason"] == "usageUnavailable" {
+                QuotaAvailability::Unsupported
+            } else {
+                let reason =
+                    rpc::cause(error, self.approvals.secret_sent).unwrap_or_else(|| phrase!("Codex could not read usage limits. Check your sign-in and refresh usage.", "Codex не смог получить лимиты. Проверьте вход в аккаунт и обновите данные о расходе.").into());
+                QuotaAvailability::Failed { reason: reason.into() }
+            };
             self.publish(QuotaObservation { availability, ..quota(&Value::Null, QuotaCoverage::Full { asked_ms }) }, out);
         } else {
-            self.account_unavailable(out);
+            self.account_unavailable(rpc::cause(error, self.approvals.secret_sent).map(String::from), out);
         }
     }
 
-    fn account_unavailable(&mut self, out: &mut Outbox) {
+    fn account_unavailable(&mut self, cause: Option<String>, out: &mut Outbox) {
         if self.account.stale {
             return;
         }
         if self.sessions.is_empty() {
             self.account.stale = true;
-            out.account.push(AgentEvent::Disconnected { reason: DisconnectReason::ProtocolError, detail: phrase!("Could not check Codex sign-in", "Не удалось проверить вход в Codex").into(), resumable: false });
+            let detail = cause.unwrap_or_else(|| phrase!("Could not verify Codex sign-in. Check your account in the Codex CLI and retry.", "Не удалось проверить вход в Codex. Проверьте аккаунт в CLI Codex и повторите попытку.").into());
+            out.account.push(AgentEvent::Disconnected { reason: DisconnectReason::ProtocolError, detail, resumable: false });
         } else if self.account.signed_out {
             self.signed_out(out);
         } else if let Some(observed) = self.account.deferred.take() {

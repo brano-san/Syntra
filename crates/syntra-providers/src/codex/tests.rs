@@ -1186,10 +1186,51 @@ fn review_detached_thread_cannot_replay_old_requests_into_reopened_session() {
 }
 
 #[test]
+fn rpc_and_turn_failures_preserve_safe_codes_and_drop_provider_text() {
+    let (mut a, mut o) = ready();
+    a.command(1, SID, send(), &mut o);
+    let request = parse(&o.lines[0]);
+    feed(&mut a, &mut o, json!({"id":request["id"], "error":{"code":-32602, "message":"invalid private config in /home/secret"}}));
+    assert!(o.events.iter().any(|e| matches!(&e.event, AgentEvent::CommandRejected { reason: RejectReason::Refused, detail: Some(text), .. } if text.contains("-32602") && text.contains("model") && text.contains("модел"))));
+    feed(&mut a, &mut o, turn("main", "t", "inProgress"));
+    let mut completed = turn("main", "t", "failed");
+    completed["params"]["turn"]["error"] = json!({"message":"private /home/secret", "codexErrorInfo":{"httpConnectionFailed":{"httpStatusCode":429}}});
+    feed(&mut a, &mut o, completed);
+    assert!(o.events.iter().any(|e| matches!(&e.event, AgentEvent::TurnEnded { outcome: TurnOutcome::Failed { message }, .. } if message.contains("HTTP 429") && message.contains("limit") && message.contains("лимит"))));
+    assert!(!format!("{o:?}").contains("private"));
+    assert!(!format!("{o:?}").contains("/home/secret"));
+}
+
+#[test]
+fn codex_setup_rejection_is_reported_without_waiting_for_a_timeout() {
+    let mut a = CodexAdapter::new(CONN, Target::Local);
+    let mut o = Outbox::default();
+    a.started(10, &mut o);
+    feed(&mut a, &mut o, json!({"id":1, "error":{"code":-32601, "message":"private"}}));
+    assert!(o.account.iter().any(|e| matches!(e, AgentEvent::Disconnected { reason: DisconnectReason::ProtocolError, detail, .. } if detail.contains("CLI") && detail.contains("-32601") && !detail.contains("private"))));
+}
+
+#[test]
+fn codex_diagnostics_distinguish_context_limits_network_and_unknown_tool_errors() {
+    let (mut a, mut o) = ready();
+    feed(&mut a, &mut o, turn("main", "t", "inProgress"));
+    feed(&mut a, &mut o, json!({"method":"error", "params":{"threadId":"main", "turnId":"t", "willRetry":true, "error":{"message":"connection refused private"}}}));
+    assert!(o.events.iter().any(|e| matches!(&e.event, AgentEvent::Notice { detail: Some(text), .. } if text.contains("proxy") && text.contains("прокси"))));
+    feed(&mut a, &mut o, item("main", "t", true, json!({"type":"mcpToolCall","id":"op","error":{"message":"invalid private"}})));
+    assert!(o.events.iter().any(|e| matches!(&e.event, AgentEvent::OperationFinished { result, .. } if result.error.as_deref().is_some_and(|text| text.contains("MCP")))));
+    let mut failed = turn("main", "t", "failed");
+    failed["params"]["turn"]["error"] = json!({"message":"private","codexErrorInfo":"contextWindowExceeded"});
+    feed(&mut a, &mut o, failed);
+    assert!(o.events.iter().any(|e| matches!(&e.event, AgentEvent::TurnEnded { outcome: TurnOutcome::Failed { message }, .. } if message.contains("context") && message.contains("контекст"))));
+    a.exited(Some(12), "private /home/me", &mut o);
+    assert!(!format!("{o:?}").contains("private"));
+}
+
+#[test]
 fn review_diagnostics_keep_the_reason_but_never_credentials() {
     let (mut a, mut o) = ready();
     feed(&mut a, &mut o, json!({"method":"warning","params":{"message":"model is not available"}}));
-    assert!(format!("{o:?}").contains("model is not available"));
+    assert!(o.events.iter().any(|e| matches!(&e.event, AgentEvent::Notice { text, .. } if text == crate::diagnostic::MODEL)));
     let sensitive = "Authorization: Bearer synthetic-value";
     feed(&mut a, &mut o, json!({"method":"warning","params":{"message":"warning","details":sensitive}}));
     feed(&mut a, &mut o, json!({"id":2,"error":{"message":sensitive}}));
@@ -1307,7 +1348,7 @@ fn conflicting_rpc_does_not_suppress_the_invalid_line_notice() {
 
 #[test]
 fn empty_turn_completed_before_start_reply_waits_for_matching_rpc() {
-    for (status, expected) in [("completed", TurnOutcome::Completed), ("interrupted", TurnOutcome::Interrupted), ("failed", TurnOutcome::Failed { message: "reason".into() }), ("unknown", TurnOutcome::Unknown)] {
+    for (status, expected) in [("completed", TurnOutcome::Completed), ("interrupted", TurnOutcome::Interrupted), ("failed", TurnOutcome::Failed { message: threads::TURN_FAILED.into() }), ("unknown", TurnOutcome::Unknown)] {
         let (mut a, mut o) = ready();
         a.command(1, SID, send(), &mut o);
         feed(&mut a, &mut o, json!({"id":6,"result":{}}));

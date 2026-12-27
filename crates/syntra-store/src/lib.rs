@@ -1,3 +1,4 @@
+mod error;
 mod schema;
 mod model;
 mod catalog;
@@ -14,7 +15,7 @@ pub use schema::SCHEMA_VERSION;
 use syntra_core::{ids::SessionId, target::TargetMismatch};
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Serialize, de::DeserializeOwned};
-use std::{path::PathBuf, sync::Arc, fmt};
+use std::{path::PathBuf, sync::Arc};
 
 pub const PAGE_LIMIT: usize = 4 << 20;
 pub const CHUNK_SIZE: usize = 64 << 10;
@@ -30,6 +31,8 @@ pub enum Error {
     NewerSchema(i64),
     Damaged(PathBuf),
     InvalidSchema,
+    WalUnavailable,
+    BackupNameExhausted,
     InvalidData,
     UnsupportedBody(u8),
     Missing,
@@ -65,28 +68,6 @@ impl From<postcard::Error> for Error {
 impl From<serde_json::Error> for Error {
     fn from(e: serde_json::Error) -> Self {
         Self::Record(Arc::new(e))
-    }
-}
-impl fmt::Display for Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        use syntra_core::phrase;
-        f.write_str(match self {
-            Self::Busy => phrase!("The history queue is full", "Очередь записи истории заполнена"),
-            Self::Closed => phrase!("History storage is closed", "Хранилище истории закрыто"),
-            Self::Cancelled => phrase!("Request cancelled", "Запрос отменён"),
-            Self::Locked => phrase!("Syntra is already running. Switch to its window.", "Syntra уже запущен. Переключитесь на его окно."),
-            Self::NewerSchema(_) => phrase!("Open this history with a newer version of Syntra", "Откройте эту историю в более новой версии Syntra"),
-            Self::Damaged(_) => phrase!("The history database is damaged", "База истории повреждена"),
-            Self::Missing => phrase!("Record not found", "Запись не найдена"),
-            Self::Trashed => phrase!("Session deleted", "Сессия удалена"),
-            Self::AlreadyBound | Self::TargetMismatch(_) => phrase!("The original target or session does not match", "Исходная цель или сессия не совпадает"),
-            Self::TooLarge => phrase!("Record exceeds the size limit", "Превышен размер записи"),
-            Self::DuplicateMessage => phrase!("Message already recorded. It was not sent again.", "Сообщение уже записано. Повторной отправки не было."),
-            Self::Revision { .. } | Self::InvalidPatch => phrase!("History changes are out of sequence", "Нарушена последовательность изменений истории"),
-            Self::Database(error) => return write!(f, "{} ({})", phrase!("History database error", "Ошибка базы истории"), error),
-            Self::Io(error) => return write!(f, "{} ({})", phrase!("History file error", "Ошибка файла истории"), error),
-            _ => phrase!("Invalid history data", "Неверные данные истории"),
-        })
     }
 }
 impl std::error::Error for Error {}

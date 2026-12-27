@@ -75,8 +75,15 @@ impl App {
             ExportResult::Saved(n) => format!("{} · {n}", say("Messages saved", "Сохранено сообщений")),
             ExportResult::Incomplete => say("Chat changed or incomplete. No file saved.", "Чат изменился или неполон. Файл не сохранён.").into(),
             ExportResult::Exists => say("File exists. Choose a new name.", "Файл уже существует. Выберите другое имя.").into(),
+            ExportResult::InvalidPath => say("Choose a local file name ending in .md and an existing folder.", "Выберите существующую локальную папку и укажите имя файла с расширением .md.").into(),
+            ExportResult::MissingDirectory => say("The export folder is missing. Choose an existing folder.", "Папка для экспорта не найдена. Выберите существующую папку.").into(),
+            ExportResult::Denied => say("No write access to the export folder. Select another folder.", "Нет прав на запись в папку экспорта. Выберите другую папку.").into(),
+            ExportResult::DiskFull => say("Not enough space for export. Free up space or choose another drive.", "Для экспорта не хватает места. Освободите место или выберите другой диск.").into(),
+            ExportResult::UnsupportedDestination => say("The destination does not support hard links. Export to another drive.", "Диск не поддерживает жёсткие ссылки. Для экспорта выберите другой диск.").into(),
+            ExportResult::HistoryRead => say("Cannot read the chat history. Reopen the chat and check its contents.", "Не удалось прочитать историю. Откройте чат заново и проверьте его содержимое.").into(),
+            ExportResult::Busy => say("The export queue is full. Wait for pending tasks to finish.", "Очередь задач заполнена. Дождитесь окончания обработки, чтобы начать экспорт.").into(),
             ExportResult::Cancelled => say("Export cancelled", "Экспорт отменён").into(),
-            ExportResult::Failed => say("Could not save. Choose a writable .md path.", "Не удалось сохранить. Выберите доступный путь .md.").into(),
+            ExportResult::Failed => say("Could not finish the export. Check the drive and choose a writable local folder.", "Не удалось завершить экспорт. Проверьте диск и выберите доступную для записи локальную папку.").into(),
         });
     }
 }

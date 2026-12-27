@@ -165,3 +165,24 @@ fn side_draft_survives_reconnect_and_source_switch() {
     assert!(a.open_side(id, ""));
     assert_eq!(a.sides[&id].editor.draft.text, "primary");
 }
+
+#[test]
+fn side_validation_explains_local_rejections_without_contacting_the_provider() {
+    for language in [Language::Russian, Language::English] {
+        let mut a = scene(1);
+        a.settings.language = language;
+        let id = a.current().unwrap();
+        a.take_effects();
+        assert!(!a.open_side(id, &"й".repeat(4097)));
+        assert_eq!(a.toast.take().unwrap().0, a.lang().t(L::SideTooLong));
+        let question = "token=private-value";
+        assert!(a.open_side(id, question));
+        assert_eq!(a.sides[&id].editor.draft.text, question);
+        frame(&mut a, 1280.);
+        assert!(a.surface.tree.nodes.iter().any(|n| n.role == Role::Status && n.name == a.lang().t(L::SideSensitive)));
+        assert!(!a.open_side(id, "new question"));
+        assert_eq!(a.sides[&id].editor.draft.text, question);
+        assert!(!a.toast.as_ref().unwrap().0.contains("private-value"));
+        assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::SideAsk { .. } | Effect::Submit(..) | Effect::Enqueue { .. } | Effect::Agent(..))));
+    }
+}

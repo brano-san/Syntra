@@ -159,7 +159,7 @@ fn status(l: Lang, state: WorkerStatus) -> &'static str {
     match state {
         WorkerStatus::Running => l.t(L::Running),
         WorkerStatus::Idle => l.t(L::WorkerIdle),
-        WorkerStatus::Failed => l.t(L::Failed),
+        WorkerStatus::Failed => l.t(L::ChatFailed),
         WorkerStatus::Stopped => l.t(L::Stopped),
         WorkerStatus::Lost => l.t(L::Lost),
         WorkerStatus::Completed if l.0 => "Завершено",

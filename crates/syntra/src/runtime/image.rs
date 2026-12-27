@@ -12,6 +12,36 @@ const LIMIT: usize = 64 << 20;
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
 type Size = (u32, u32);
 
+pub(super) const ICON_LIMIT: usize = syntra_store::PAGE_LIMIT;
+
+pub(crate) fn icon(bytes: &[u8]) -> Result<DecodedImage> {
+    if bytes.len() > ICON_LIMIT {
+        return Err(Error::Service(phrase!("The project icon file exceeds 4 MiB. Compress it or select a smaller file.", "Файл значка проекта больше 4 МиБ. Сожмите его или выберите файл поменьше.").into()));
+    }
+    if bytes.is_empty() {
+        return Err(Error::Service(phrase!("The project icon file is empty. Choose another image.", "Файл значка проекта пуст. Выберите другое изображение.").into()));
+    }
+    decode(bytes, 128).map_err(|error| match error {
+        Error::Unsupported => Error::Service(phrase!("This file cannot be used as a project icon. Choose a PNG, JPEG, GIF, WebP or ICO file up to 4 MiB.", "Файл не подходит для значка проекта. Выберите PNG, JPEG, GIF, WebP или ICO размером до 4 МиБ.").into()),
+        Error::TooLarge => {
+            Error::Service(phrase!("Decoding the project icon would exceed 64 MiB. Reduce the image dimensions or export a smaller PNG.", "Для распаковки значка проекта требуется больше 64 МиБ. Уменьшите разрешение или сохраните значок в PNG меньшего размера.").into())
+        }
+        other => other.context(phrase!("Could not load the project icon.", "Не удалось загрузить значок проекта.")),
+    })
+}
+
+pub(super) fn for_display(bytes: &[u8], side: u32) -> Result<DecodedImage> {
+    if bytes.is_empty() {
+        return Err(Error::Service(phrase!("The image file is empty. Choose another file.", "Файл изображения пуст. Выберите другой файл.").into()));
+    }
+    decode(bytes, side).map_err(|error| match error {
+        Error::Unsupported => Error::Service(phrase!("Unknown image format. Use PNG, JPEG, GIF, WebP or ICO.", "Формат изображения не распознан. Выберите PNG, JPEG, GIF, WebP или ICO.").into()),
+        Error::TooLarge if bytes.len() > LIMIT => Error::Service(phrase!("The image file exceeds 64 MiB. Compress it or select a smaller file.", "Файл изображения больше 64 МиБ. Сожмите его или выберите файл поменьше.").into()),
+        Error::TooLarge => Error::Service(phrase!("The image exceeds the 64 MiB decoding limit. Reduce its resolution.", "При распаковке изображение превышает лимит в 64 МиБ. Уменьшите разрешение.").into()),
+        other => other,
+    })
+}
+
 pub fn decode(bytes: &[u8], side: u32) -> Result<DecodedImage> {
     let _decode = syntra_gfx::diagnostics::span("image_decode");
     if bytes.len() > LIMIT {
@@ -34,7 +64,7 @@ pub fn decode(bytes: &[u8], side: u32) -> Result<DecodedImage> {
         return Err(Error::Unsupported);
     };
     result.map_err(|error| match error {
-        Error::InvalidData => Error::Service(format!("{format} — {}", phrase!("The image is damaged or incomplete.", "Изображение повреждено или загружено не полностью."))),
+        Error::InvalidData => Error::Service(format!("{format} — {}", phrase!("The image is damaged or incomplete. Download it again or export a new copy.", "Изображение повреждено или загружено не полностью. Скачайте его заново или сохраните новую копию."))),
         other => other,
     })
 }

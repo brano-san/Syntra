@@ -231,22 +231,45 @@ impl App {
         }
         if lower == "copy" {
             let nth = if args.trim().is_empty() { 1 } else { args.trim().parse::<usize>().unwrap_or_default() };
-            let text = chat.current().and_then(|s| {
+            let Some(index) = nth.checked_sub(1) else {
+                self.error(if l.0 {
+                    "Нужен номер ответа от 1. Введите /copy для последнего ответа или /copy 2 для предыдущего."
+                } else {
+                    "Reply numbers start at 1. Use /copy for the latest reply or /copy 2 for the previous one."
+                });
+                return true;
+            };
+            let Some(text) = chat.current().and_then(|s| {
                 (s.document.len().saturating_sub(256)..s.document.len())
                     .rev()
                     .filter_map(|i| match &s.document.block(BlockId(i as u32))?.body {
                         Body::Assistant { text, complete: true, .. } => Some(text),
                         _ => None,
                     })
-                    .nth(nth.checked_sub(1)?)
-            });
-            if !text.is_some_and(|text| cx.set_clipboard_text(text)) {
+                    .nth(index)
+            }) else {
+                self.error(if l.0 {
+                    "Среди последних 256 блоков нет законченного ответа с таким номером. Проверьте номер в /copy."
+                } else {
+                    "No matching completed reply in the last 256 blocks. Check the reply number in /copy."
+                });
+                return true;
+            };
+            if !cx.set_clipboard_text(text) {
                 self.error(l.t(L::Clipboard));
                 return true;
             }
             cx.announce(l.t(L::Copied), false);
         } else if !args.trim().is_empty() && lower != "rename" && !(lower == "context" && args.trim() == "all") {
-            self.error(l.t(L::SlashDenied));
+            self.error(if lower == "context" {
+                if l.0 {
+                    "Используйте /context или /context all."
+                } else {
+                    "Use /context or /context all."
+                }
+            } else {
+                l.t(L::SlashNoArgs)
+            });
             return true;
         }
         if let Some(c) = self.chats.get_mut(&id) {

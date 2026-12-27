@@ -2,7 +2,7 @@ use crate::desktop::{Ask, Desktop};
 use crate::hosts::Hosts;
 use crate::library::{Library, Shelf, WINDOW};
 use crate::runtime::ports::{AdapterFactory, Error, Ports, Result, Startup, UiSink};
-use crate::runtime::{Runtime, decode_image};
+use crate::runtime::Runtime;
 use crossbeam_channel::{Sender, bounded};
 use syntra_core::command::{Open, ProviderSettings, SessionSpec};
 use syntra_core::event::ProviderKind;
@@ -16,14 +16,13 @@ use syntra_providers::Adapter;
 use syntra_providers::claude::ClaudeAdapter;
 use syntra_providers::codex::CodexAdapter;
 use syntra_store::Store;
-use syntra_ui::effect::{IconState, Snapshot, StoredSession, Update};
+use syntra_ui::effect::{Snapshot, StoredSession, Update};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 const DATA_VARIABLE: &str = "SYNTRA_DATA";
-const ICON_SIDE: u32 = 128;
 const HANDOVER: Duration = Duration::from_secs(12);
 const HANDOVER_STEP: Duration = Duration::from_millis(25);
 
@@ -99,10 +98,7 @@ fn open_store(path: &Path) -> Result<(Store, Option<String>)> {
     let deadline = Instant::now() + HANDOVER;
     loop {
         match Store::open(path) {
-            Err(syntra_store::Error::Damaged(moved)) => {
-                let notice = format!("{} {}", phrase!("The history was damaged and moved to", "История была повреждена и перемещена в"), moved.display());
-                return Ok((Store::open(path)?, Some(notice)));
-            }
+            Err(error @ syntra_store::Error::Damaged(_)) => return Ok((Store::open(path)?, Some(error.to_string()))),
             #[cfg(windows)]
             Err(syntra_store::Error::Locked) if instance::activate(path) || path.canonicalize().is_ok_and(|resolved| instance::activate(&resolved)) => return Err(Error::Activated),
             Err(syntra_store::Error::Locked) if Instant::now() < deadline => thread::sleep(HANDOVER_STEP),
@@ -150,8 +146,8 @@ struct Catalog {
 }
 
 fn load_catalog() -> Result<Catalog> {
-    let folder = data_folder().ok_or(Error::Unsupported)?;
-    std::fs::create_dir_all(&folder)?;
+    let folder = data_folder().ok_or_else(|| Error::Service(phrase!("Syntra could not locate its data folder. Set SYNTRA_DATA to a writable folder.", "Syntra не нашла папку данных. Укажите доступную для записи папку в SYNTRA_DATA.").into()))?;
+    std::fs::create_dir_all(&folder).map_err(|e| Error::from(e).context(phrase!("Could not create the Syntra data folder.", "Не удалось создать папку данных Syntra.")))?;
     let database = folder.join("syntra.db");
     let (store, notice) = open_store(&database)?;
     let store = Arc::new(store);
@@ -183,11 +179,7 @@ fn assemble(catalog: Catalog, outlets: &Outlets) -> Result<(Runtime, Hosts, impl
     let publish = runtime.publisher();
     let discover = move || {
         for project in projects.iter().filter(|project| project.has_icon) {
-            let icon = match shelf.icon(project.id).ok().flatten().map(|bytes| decode_image(&bytes, ICON_SIDE)) {
-                None => IconState::Missing,
-                Some(Ok(image)) => IconState::Ready(image),
-                Some(Err(error)) => IconState::Corrupt(error.to_string()),
-            };
+            let icon = shelf.icon(project.id);
             publish(Update::ProjectIcon { project: project.id, icon });
         }
         drop(shelf);

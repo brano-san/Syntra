@@ -82,6 +82,26 @@ fn wsl_installation_probe_waits_for_login_and_rechecks_immediately_without_a_cha
 }
 
 #[test]
+fn failed_initialization_reports_an_actionable_setup_error_immediately() {
+    let (mut e, log) = engine();
+    e.ports.adapters = Box::new(crate::boot::Adapters);
+    e.setup(Target::Local);
+    ready(&mut e);
+    for provider in ProviderKind::ALL {
+        let connection = *e.processes.iter().find(|(_, p)| p.scope.provider == provider).unwrap().0;
+        e.host_event(HostEvent::Spawned { connection, executable: "/bin/cli".into() });
+        e.written(connection, None);
+        match provider {
+            ProviderKind::Claude => reply(&mut e, connection, json!({"type":"control_response","response":{"request_id":"init","subtype":"error","error":"private test detail"}})),
+            ProviderKind::Codex => reply(&mut e, connection, json!({"id":1,"error":{"code":-32601,"message":"private test detail"}})),
+        }
+        let ProviderSetup::Failed { reason } = last_status(&log, provider, &Target::Local) else { panic!() };
+        assert!(reason.contains("CLI") && !reason.contains("private"));
+        assert!(!e.processes.contains_key(&connection));
+    }
+}
+
+#[test]
 fn failed_sign_in_checks_never_show_ready_or_echo_provider_error_contents() {
     let (mut e, log) = engine();
     e.ports.adapters = Box::new(crate::boot::Adapters);

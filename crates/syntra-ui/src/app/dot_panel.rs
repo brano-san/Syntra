@@ -179,7 +179,28 @@ impl App {
                 panel.paste = None;
                 let input = frame.and_then(|frame| frame.paste(content.text.as_deref()?));
                 if input.is_none() {
-                    self.error(self.lang().t(L::Clipboard));
+                    let disconnected = frame.is_none();
+                    let l = self.lang();
+                    let reason = if disconnected {
+                        if l.0 {
+                            "Дождитесь подключения к терминалу и повторите вставку."
+                        } else {
+                            "Wait for the terminal to connect and paste again."
+                        }
+                    } else if content.text.as_deref().is_none_or(str::is_empty) {
+                        if l.0 {
+                            "В буфере обмена нет доступного текста. Скопируйте текст и повторите вставку."
+                        } else {
+                            "No text available on the clipboard. Copy some text and paste again."
+                        }
+                    } else {
+                        if l.0 {
+                            "Для вставки в терминал выберите текст короче 16 КиБ без управляющих символов."
+                        } else {
+                            "Paste less than 16 KiB of plain text without control characters into the terminal."
+                        }
+                    };
+                    self.error(reason);
                 }
                 input
             }

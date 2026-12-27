@@ -167,3 +167,66 @@ fn gallery_reads_the_clicked_transcript_image_and_releases_drag_on_capture_loss(
     key(&mut a, &mut cx, Key::Escape, Mods::NONE);
     assert_eq!(a.focus, Region::Composer);
 }
+
+#[test]
+fn gallery_keeps_the_localized_failure_on_narrow_windows_and_hides_unknown_raw_errors() {
+    let detail = syntra_core::phrase!("The file is missing. Check its location.", "Файл не найден. Проверьте его расположение.");
+    for language in [Language::Russian, Language::English] {
+        let mut a = scene(1);
+        a.settings.language = language;
+        a.open_gallery(entry(0), None);
+        let key = take_original(&mut a);
+        for error in [detail, "internal-error/private-info"] {
+            a.update(Update::Image { key, image: Err(error.into()) });
+            frame(&mut a, 340.);
+            let status = a.surface.tree.nodes.iter().find(|n| n.role == Role::Status).unwrap();
+            assert!(status.name.starts_with(if a.lang().0 { "Не удалось показать" } else { "Cannot display" }));
+            assert!(status.name.contains(&*a.lang().image_reason(error)));
+            assert!(!status.name.contains("private-info"));
+            assert!(!status.name.contains(['\u{1e}', '\u{1f}']));
+            assert!(!a.surface.tree.nodes.iter().any(|n| n.role == Role::Image));
+        }
+    }
+}
+
+#[test]
+fn preview_distinguishes_empty_binary_and_failed_reads_and_drops_stale_errors() {
+    for language in [Language::Russian, Language::English] {
+        let mut a = scene(1);
+        a.settings.language = language;
+        let key = token();
+        a.show(Panel::Preview(key, TargetPath { target: Target::Local, path: "note.txt".into() }, None), Rect::default());
+        let message = syntra_core::phrase!("Read access denied.", "Нет прав на чтение.");
+        for (preview, expected) in [(FilePreview::Empty, a.lang().t(L::PreviewEmpty)), (FilePreview::Binary, a.lang().t(L::PreviewBinary)), (FilePreview::Failed(message.into()), a.lang().t(L::PreviewError))] {
+            a.update(Update::Preview { key, preview });
+            a.update(Update::Preview { key: key + 1, preview: FilePreview::Failed("stale".into()) });
+            frame(&mut a, 390.);
+            let status = a.surface.tree.nodes.iter().find(|n| n.role == Role::Status && n.name.contains(expected)).unwrap();
+            assert!(!status.name.contains("stale"));
+            if expected == a.lang().t(L::PreviewError) {
+                assert!(status.name.contains(&*a.lang().pick(message)));
+                assert!(!status.name.contains(['\u{1e}', '\u{1f}']));
+            }
+        }
+        a.update(Update::Preview { key, preview: FilePreview::Text { text: "hello".into(), truncated: true } });
+        frame(&mut a, 390.);
+        assert!(a.surface.tree.nodes.iter().any(|n| n.role == Role::Text && n.name == "hello"));
+        assert!(a.surface.tree.nodes.iter().any(|n| n.role == Role::Text && n.name == a.lang().t(L::Truncated)));
+    }
+}
+
+#[test]
+fn failed_thumbnails_keep_the_attachment_and_show_the_localized_reason_on_inspect() {
+    let mut a = scene(1);
+    let id = a.current().unwrap();
+    let source = TargetPath { target: Target::Local, path: "preview.png".into() };
+    a.chats.get_mut(&id).unwrap().editor.draft.attachments.push(Attachment { source: source.clone(), image: true, media_type: "image/png".into() });
+    frame(&mut a, 1280.);
+    let key = a.thumbnails[&source];
+    let detail = syntra_core::phrase!("The PNG is incomplete.", "Данные PNG неполные.");
+    a.update(Update::Image { key, image: Err(detail.into()) });
+    frame(&mut a, 1280.);
+    let button = a.surface.tree.nodes.iter().find(|n| n.role == Role::Button && n.name == "Просмотр · preview.png").unwrap();
+    assert_eq!(button.help.as_deref(), Some("Данные PNG неполные."));
+    assert_eq!(a.chats[&id].editor.draft.attachments.len(), 1);
+}

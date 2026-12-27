@@ -1,5 +1,6 @@
 pub mod claude;
 pub mod codex;
+mod diagnostic;
 pub mod history;
 
 use syntra_core::command::{AgentCommand, SessionSpec, WorkerRun};

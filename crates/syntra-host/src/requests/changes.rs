@@ -107,7 +107,7 @@ fn invalid() -> HostError {
 }
 
 pub(super) fn inspect(cwd: &str, query: GitQuery, stop: &AtomicBool) -> Result<GitData, HostError> {
-    let root = worktree(cwd).ok_or_else(invalid)?;
+    let root = worktree(cwd).ok_or_else(|| HostError::new(HostErrorKind::Unsupported, "Git worktree unavailable"))?;
     match query {
         GitQuery::Worktrees => Ok(GitData::Worktrees(worktrees::list(&scan::Git::new(&root, stop)?)?)),
         GitQuery::VerifyWorktree(tree) => {

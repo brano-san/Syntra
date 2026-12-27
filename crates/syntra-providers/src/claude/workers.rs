@@ -189,7 +189,9 @@ impl ClaudeAdapter {
                     match w.status {
                         WorkerStatus::Completed => TurnOutcome::Completed,
                         WorkerStatus::Stopped => TurnOutcome::Interrupted,
-                        _ => TurnOutcome::Failed { message: phrase!("Agent failed", "Ошибка агента").into() },
+                        _ => TurnOutcome::Failed {
+                            message: phrase!("The Claude agent did not finish its task. Review its last action before restarting.", "Агент Claude не завершил задачу. Проверьте его последнее действие перед повторным запуском.").into()
+                        },
                     },
                     out,
                 )

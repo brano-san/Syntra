@@ -241,7 +241,7 @@ impl App {
                 Some(ProviderSetup::SignedOut { .. }) => L::SignedOut,
                 Some(ProviderSetup::Missing { .. }) => L::Missing,
                 Some(ProviderSetup::Foreign { .. }) => L::Foreign,
-                Some(ProviderSetup::Failed { .. }) => L::Failed,
+                Some(ProviderSetup::Failed { .. }) => L::CheckFailed,
                 Some(ProviderSetup::Checking) => L::Checking,
                 _ => L::NoData,
             };
@@ -293,7 +293,11 @@ impl App {
         let Some(chat) = self.chats.get(&id) else { return };
         let action = Action::ProjectModel(id, rule.clone(), save);
         if !self.project_model_items(chat).iter().any(|item| item.action == action) {
-            self.error(self.lang().t(L::ModelUnavailable));
+            self.error(if self.lang().0 {
+                "Выбор модели для проекта устарел. Откройте список моделей и выберите заново."
+            } else {
+                "The project model selection is out of date. Reopen the model list and select again."
+            });
             return;
         }
         self.settings.project_models.retain(|r| !r.applies_to(&chat.meta));

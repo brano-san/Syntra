@@ -66,6 +66,20 @@ impl Dialog {
     }
 }
 
+pub(super) fn input_error(c: &Chat, args: &str) -> Option<L> {
+    if c.attaching > 0 {
+        Some(L::WaitAttachments)
+    } else if !c.editor.draft.attachments.is_empty() {
+        Some(L::SlashAttachments)
+    } else if !c.editor.preedit.text.is_empty() {
+        Some(L::SlashInput)
+    } else if args.contains(['\0', '\u{1e}', '\u{1f}']) {
+        Some(L::SlashCharacters)
+    } else {
+        None
+    }
+}
+
 fn lines(rows: &mut Vec<Item>, text: &str) {
     for part in text.lines() {
         let mut tail = part;
@@ -110,15 +124,19 @@ impl App {
         let Some(c) = self.chats.get(&id) else { return };
         let provider = c.meta.provider;
         let Some(title) = label(provider, name) else { return };
-        if self.closing || self.current() != Some(id) || c.attaching > 0 || !c.editor.draft.attachments.is_empty() || !c.editor.preedit.text.is_empty() || args.contains(['\0', '\u{1e}', '\u{1f}']) {
-            self.error(l.t(L::SlashDenied));
+        if self.closing || self.current() != Some(id) {
+            self.error(l.t(L::SlashExpired));
+            return;
+        }
+        if let Some(reason) = input_error(c, args) {
+            self.error(l.t(reason));
             return;
         }
         let args = args.trim();
         match name {
             "exit" | "quit" => {
                 if !args.is_empty() {
-                    self.error(l.t(L::SlashDenied));
+                    self.error(l.t(L::SlashNoArgs));
                     return;
                 }
                 if let Some(tab) = self.active() {
@@ -143,7 +161,7 @@ impl App {
             "cloud" | "cloud-environment" => Utility::Cloud { environment, prompt: args.to_owned() },
             "logout" if args.is_empty() => Utility::Logout(provider),
             "logout" => {
-                self.error(l.t(L::SlashDenied));
+                self.error(l.t(L::SlashNoArgs));
                 return;
             }
             "worktree" => Utility::Worktree(if args.is_empty() { format!("syntra-{}", SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis()) } else { args.to_owned() }),
@@ -253,7 +271,31 @@ impl App {
         if d.input {
             let value = p.editor.draft.text.trim();
             if value.is_empty() {
-                self.error(self.lang().t(L::SlashDenied));
+                let l = self.lang();
+                let reason = match d.title {
+                    L::UtilityEnvironment => {
+                        if l.0 {
+                            "Введите ID среды или default для сброса."
+                        } else {
+                            "Enter an environment ID or default to reset it."
+                        }
+                    }
+                    L::UtilityCloud => {
+                        if l.0 {
+                            "Введите описание задачи для Codex Cloud."
+                        } else {
+                            "Enter a task description for Codex Cloud."
+                        }
+                    }
+                    _ => {
+                        if l.0 {
+                            "Введите описание для локального отчёта."
+                        } else {
+                            "Enter a description for the local report."
+                        }
+                    }
+                };
+                self.error(reason);
                 return;
             }
             let edit = Arc::make_mut(&mut d);
@@ -272,22 +314,34 @@ impl App {
             self.error(l.t(L::SlashExpired));
             return;
         }
-        if self.utilities.pending.len() >= 8 || self.utilities.pending.values().any(|q| q.id == d.id || q.provider == d.provider && q.root.target == d.root.target && (matches!(q.operation, Utility::Logout(_)) || matches!(d.operation, Utility::Logout(_)))) {
+        if self.utilities.pending.len() >= 8 {
+            self.error(if l.0 { "Уже выполняются 8 команд. Дождитесь завершения одной из них." } else { "8 commands are running. Wait for one to finish." });
+            return;
+        }
+        if self.utilities.pending.values().any(|q| q.id == d.id || q.provider == d.provider && q.root.target == d.root.target && (matches!(q.operation, Utility::Logout(_)) || matches!(d.operation, Utility::Logout(_)))) {
             self.error(if l.0 { "Дождитесь завершения команды." } else { "Wait for the running command." });
             return;
         }
         let valid = |s: &str| !s.is_empty() && s.len() <= 128 && !s.starts_with(['.', '-']) && !s.ends_with('.') && s.chars().all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_'));
-        let allowed = match &d.operation {
-            Utility::Daemon(a) => matches!(a.as_str(), "version" | "start" | "stop" | "restart"),
-            Utility::Report { description, .. } => !description.is_empty() && description.len() <= 8192,
-            Utility::Cloud { prompt, .. } if d.title == L::UtilityEnvironment => valid(prompt),
-            Utility::Cloud { prompt, .. } => !prompt.is_empty() && prompt.len() <= 16384,
-            Utility::Logout(_) => !self.chats.values().any(|c| c.meta.provider == d.provider && c.meta.root.target == d.root.target && (c.status.turn.is_some() || c.pending.is_some() || !c.outbox.state.items.is_empty() || c.workers.active() != Default::default())),
-            Utility::Worktree(name) => !d.root.path.is_empty() && valid(name) && self.folders.len() < 64,
-            Utility::Prompt(name) => name.is_empty() || valid(name),
+        let say = |en: &'static str, ru: &'static str| if l.0 { ru } else { en };
+        let reason = match &d.operation {
+            Utility::Daemon(a) if !matches!(a.as_str(), "version" | "start" | "stop" | "restart") => Some(say("Use /daemon with version, start, stop or restart.", "После /daemon укажите version, start, stop или restart.")),
+            Utility::Report { description, .. } if description.is_empty() || description.len() > 8192 => Some(say("Enter a report description of up to 8 KiB.", "Введите описание отчёта объёмом до 8 КиБ.")),
+            Utility::Cloud { prompt, .. } if d.title == L::UtilityEnvironment => (!valid(prompt)).then_some(l.t(L::InvalidUtilityName)),
+            Utility::Cloud { prompt, .. } if prompt.is_empty() || prompt.len() > 16384 => Some(say("Enter a Codex Cloud task of up to 16 KiB.", "Введите задачу для Codex Cloud объёмом до 16 КиБ.")),
+            Utility::Logout(_) => self
+                .chats
+                .values()
+                .any(|c| c.meta.provider == d.provider && c.meta.root.target == d.root.target && (c.status.turn.is_some() || c.pending.is_some() || !c.outbox.state.items.is_empty() || c.workers.active() != Default::default()))
+                .then_some(say("Before signing out, finish tasks and process queued messages for this provider in this environment.", "Перед выходом завершите задачи и обработайте очередь во всех чатах этого провайдера в этой среде.")),
+            Utility::Worktree(_) if d.root.path.is_empty() => Some(l.t(L::Choose)),
+            Utility::Worktree(name) if !valid(name) => Some(l.t(L::InvalidUtilityName)),
+            Utility::Worktree(_) if self.folders.len() >= 64 => Some(l.t(L::FolderBusy)),
+            Utility::Prompt(name) if !name.is_empty() && !valid(name) => Some(l.t(L::InvalidUtilityName)),
+            _ => None,
         };
-        if !allowed {
-            self.error(if l.0 { "Проверьте аргументы команды, папку проекта и активные задачи." } else { "Check command arguments, project folder and running tasks." });
+        if let Some(reason) = reason {
+            self.error(reason);
             return;
         }
         self.popup = None;
@@ -307,16 +361,32 @@ impl App {
         self.utilities.pending.insert(request, d);
         self.error(if l.0 { "Команда выполняется…" } else { "Running command…" });
     }
-    pub(super) fn utility_result(&mut self, request: u64, result: Option<Arc<str>>) {
+    pub(super) fn utility_result(&mut self, request: u64, result: Result<Arc<str>, String>) {
         let Some(mut d) = self.utilities.pending.remove(&request) else { return };
         let l = self.lang();
-        let Some(text) = result else {
-            if matches!(d.operation, Utility::Worktree(_)) {
-                self.error(if l.0 { "Проверьте «Рабочие копии Git» в меню проекта" } else { "Check Git worktrees in the project menu" });
+        let text = match result {
+            Ok(text) => text,
+            Err(detail) => {
+                let say = |en: &'static str, ru: &'static str| if l.0 { ru } else { en };
+                let reason = match &d.operation {
+                    Utility::Worktree(_) => say("Git did not confirm creation. Check Git worktrees in the project menu before retrying.", "Создание не подтверждено. Перед повтором проверьте «Рабочие копии Git» в меню проекта."),
+                    Utility::Logout(_) => say("Sign-out not confirmed. Check the account in provider settings.", "Выход из аккаунта не подтверждён. Проверьте аккаунт в настройках провайдера."),
+                    Utility::Report { .. } => say("Report save not confirmed. Check your home folder and write permissions.", "Сохранение отчёта не подтверждено. Проверьте домашнюю папку и права на запись."),
+                    Utility::Cloud { .. } => say("Cloud submission not confirmed. Check Codex Cloud tasks before resubmitting.", "Отправка не подтверждена. Перед повторной отправкой проверьте задачи в Codex Cloud."),
+                    Utility::Daemon(op) if op == "version" => say("Could not read the daemon version. Check the Codex installation.", "Не удалось узнать версию службы. Проверьте установку Codex."),
+                    Utility::Daemon(_) => say("Daemon change not confirmed. Check the Codex service before retrying.", "Изменение не подтверждено. Перед повтором проверьте состояние службы Codex."),
+                    Utility::Prompt(name) if name.is_empty() => say("Could not list prompts. Check access to the prompts folder.", "Не удалось получить список шаблонов. Проверьте доступ к папке шаблонов."),
+                    Utility::Prompt(_) => say("Could not load the prompt. Check the name and read permissions.", "Не удалось загрузить шаблон. Проверьте его имя и права на чтение."),
+                };
+                let detail = l.pick(&detail);
+                let detail = detail.trim();
+                if detail.is_empty() || reason.contains(detail) {
+                    self.error(reason);
+                } else {
+                    self.error(format!("{detail} {reason}"));
+                }
                 return;
             }
-            self.error(if l.0 { "Нет подтверждения выполнения. Проверьте состояние перед повтором." } else { "Completion not confirmed. Check the result before retrying." });
-            return;
         };
         let logout = matches!(d.operation, Utility::Logout(_));
         if !logout && !d.same_source(self) {
@@ -324,9 +394,16 @@ impl App {
             return;
         }
         if matches!(&d.operation,Utility::Prompt(n) if !n.is_empty()) {
-            let Some(prompt) = prompts::expand(&text, &d.args).filter(|_| d.unchanged(self)) else {
-                self.error(if l.0 { "Проверьте параметры шаблона и исходный черновик." } else { "Check template arguments and the original draft." });
+            if !d.unchanged(self) {
+                self.error(if l.0 { "Черновик изменился. Шаблон не вставлен. Откройте его заново." } else { "The draft changed. Reopen the prompt to insert it." });
                 return;
+            }
+            let prompt = match prompts::expand(&text, &d.args) {
+                Ok(prompt) => prompt,
+                Err(reason) => {
+                    self.error(l.t(reason));
+                    return;
+                }
             };
             self.set_utility_draft(d.id, &prompt);
             self.toast = None;

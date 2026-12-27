@@ -99,7 +99,16 @@ pub(super) fn entries(app: &App, c: &Chat, key: u64) -> Vec<Item> {
             }
         }
         State::Waiting => rows.push(Item::new(say("Waiting for Codex…", "Ожидание Codex…"), Action::Disabled)),
-        State::Done(None) => rows.push(Item::new(say("Request failed or unsupported. Check Codex before retrying.", "Ошибка или команда недоступна. Перед повтором проверьте Codex."), Action::Dismiss)),
+        State::Done(None) => {
+            let reason = match q.op {
+                Op::Feedback => say("Codex did not confirm delivery. Avoid sending duplicate feedback.", "Codex не подтвердил отправку отзыва. Не отправляйте его повторно без проверки."),
+                Op::Review => say("Codex did not confirm the review. Check active reviews before retrying.", "Codex не подтвердил запуск проверки. Перед повтором проверьте активные задачи."),
+                Op::Goal => say("Codex did not return a goal. Check the current goal with /goal.", "Codex не вернул цель. Проверьте текущую цель через /goal."),
+                Op::Daybreak => say("Daybreak status unavailable. Check /daybreak before changing it again.", "Информация о Daybreak недоступна. Перед повторным изменением проверьте /daybreak."),
+                _ => say("No result from Codex. Check the connection and command support.", "Нет результата от Codex. Проверьте подключение и поддержку команды."),
+            };
+            rows.push(Item::new(reason, Action::Dismiss).help(reason));
+        }
         State::Done(Some(data)) => {
             if data.is_empty() {
                 rows.push(Item::new(say("No entries", "Нет данных"), Action::Dismiss));
@@ -116,23 +125,45 @@ impl App {
     pub(super) fn open_codex(&mut self, id: SessionId, name: &str, args: &str) {
         let Some(op) = lookup(name) else { return };
         let args = args.trim();
+        let l = self.lang();
         if op == Op::Feedback && !args.strip_prefix("--send ").is_some_and(|s| !s.trim().is_empty()) {
-            self.error(self.lang().t(L::SlashDenied));
+            self.error(if l.0 {
+                "После --send нужен текст отзыва. Для локального отчёта используйте /feedback без --send."
+            } else {
+                "Feedback text is required after --send. Use /feedback without --send for a local report."
+            });
             return;
         }
         let confirm = op == Op::Review || !args.is_empty();
         let Some(c) = self.chats.get(&id) else { return };
-        let Some(connection) = c.status.connection.filter(|_| {
-            c.status.link == Link::Ready
-                && c.editor.draft.attachments.is_empty()
-                && c.pending.is_none()
-                && (!confirm || c.status.turn.is_none())
-                && (args.is_empty() || matches!(op, Op::Review | Op::Goal | Op::Feedback) || op == Op::Daybreak && matches!(args, "on" | "off"))
-                && args.len() <= 4096
-        }) else {
-            self.error(self.lang().t(L::SlashDenied));
+        if args.len() > 4096 {
+            self.error(if l.0 { "Сократите аргументы команды Codex до 4 КиБ." } else { "Shorten the Codex command arguments to 4 KiB." });
+            return;
+        }
+        if !args.is_empty() && !matches!(op, Op::Review | Op::Goal | Op::Feedback) && !(op == Op::Daybreak && matches!(args, "on" | "off")) {
+            self.error(if op == Op::Daybreak {
+                if l.0 {
+                    "Для /daybreak укажите on или off."
+                } else {
+                    "Use on or off with /daybreak."
+                }
+            } else {
+                l.t(L::SlashNoArgs)
+            });
+            return;
+        }
+        let Some(connection) = c.status.connection.filter(|_| c.status.link == Link::Ready) else {
+            self.error(l.t(L::SlashConnect));
             return;
         };
+        if !c.editor.draft.attachments.is_empty() {
+            self.error(l.t(L::SlashAttachments));
+            return;
+        }
+        if c.pending.is_some() || confirm && c.status.turn.is_some() {
+            self.error(l.t(L::SlashBusy));
+            return;
+        }
         let request = token();
         let q = CodexResult { request, connection, op, profile: profile(self, c), revision: c.editor.draft.revision, state: if confirm { State::Confirm } else { State::Waiting } };
         if let Some(c) = self.chats.get_mut(&id) {

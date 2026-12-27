@@ -1,6 +1,28 @@
 use super::*;
+use syntra_core::phrase;
 use syntra_core::transcript::Body;
 use syntra_store::{Decision, DecisionStep};
+
+pub(super) const MISSING_SESSION: &str = phrase!("The chat is no longer open. Reopen it before sending.", "Чат уже закрыт. Откройте его заново перед отправкой.");
+pub(super) const DISABLED: &str = phrase!("This provider is disabled. Enable it in Settings to continue.", "Провайдер выключен. Включите его в настройках, чтобы продолжить.");
+pub(super) const CATALOG: &str = phrase!("The default model is still unknown. Wait for the model list or select a model.", "Модель по умолчанию ещё не определена. Дождитесь загрузки списка или выберите модель.");
+pub(super) const SAVE_FAILED: &str = phrase!("Syntra could not save the chat. Resolve the storage error before sending.", "Syntra не смогла сохранить чат. Устраните ошибку сохранения перед отправкой.");
+pub(super) const DUPLICATE: &str = phrase!("This message has already been submitted. Check the chat and queue before resending.", "Это сообщение уже отправляли. Проверьте чат и очередь перед повторной отправкой.");
+pub(super) const ATTACHMENT: &str = phrase!("An attachment belongs to a different environment. Attach a file from the project environment.", "Вложение находится в другой среде. Прикрепите файл из среды проекта.");
+pub(super) const HISTORY: &str = phrase!("Cannot continue without the original chat history. Check access to the history or start a new chat.", "Для продолжения нужна исходная история чата. Проверьте доступ к истории или начните новый чат.");
+const CONFLICT: &str = phrase!("The provider returned an ID linked to another chat or history. Reopen the original chat before sending.", "Провайдер вернул идентификатор другого чата или другой истории. Откройте исходный чат перед отправкой.");
+
+fn rejection(reason: RejectReason) -> &'static str {
+    match reason {
+        RejectReason::StaleConnection => phrase!("The chat connection changed. Wait for reconnection and retry.", "Подключение чата изменилось. Дождитесь восстановления связи и повторите попытку."),
+        RejectReason::StaleTurn => phrase!("This turn has finished or is stopping. Check the latest response before continuing.", "Ход уже завершён или останавливается. Проверьте последний ответ перед продолжением."),
+        RejectReason::StaleApproval => phrase!("This approval request is no longer valid. Check for a new request in the chat.", "Запрос разрешения больше не действует. Проверьте, есть ли в чате новый запрос."),
+        RejectReason::StaleWorker => phrase!("This worker is no longer available for that action. Refresh the list of running tasks.", "Действие больше недоступно для этой задачи. Обновите список запущенных задач."),
+        RejectReason::Busy => phrase!("The chat is busy. Wait for the current action to finish or answer the pending request.", "Чат занят. Дождитесь завершения текущего действия или ответьте на ожидающий запрос."),
+        RejectReason::Unsupported => phrase!("The current provider session does not support this action. Check the CLI version and chat mode.", "Провайдер не поддерживает это действие в текущей сессии. Проверьте версию CLI и режим чата."),
+        RejectReason::Refused => phrase!("The command was rejected. Check the chat settings and permissions before retrying.", "Команда отклонена. Проверьте настройки чата и разрешения перед повторной попыткой."),
+    }
+}
 
 impl Engine {
     fn apply(&mut self, id: SessionId, scope: Scope, mut event: AgentEvent) {
@@ -16,7 +38,11 @@ impl Engine {
                     localize(detail)
                 }
             }
-            AgentEvent::CommandRejected { detail: Some(detail), .. } => localize(detail),
+            AgentEvent::CommandRejected { reason, detail, .. } => match detail {
+                Some(text) => localize(text),
+                None => *detail = Some(self.local(rejection(*reason))),
+            },
+            AgentEvent::TurnEnded { outcome: TurnOutcome::Failed { message }, .. } => localize(message),
             _ => {}
         }
         self.queue_event(id, &scope, &event);
@@ -46,16 +72,11 @@ impl Engine {
     }
 
     pub(super) fn reject(&mut self, id: SessionId, message: Option<NativeId>, reason: RejectReason) {
-        let message_text = match reason {
-            RejectReason::StaleConnection => syntra_core::phrase!("Connection changed", "Соединение изменилось"),
-            RejectReason::StaleTurn => syntra_core::phrase!("Turn is no longer active", "Ход уже завершён"),
-            RejectReason::StaleApproval => syntra_core::phrase!("Approval is no longer pending", "Запрос разрешения уже закрыт"),
-            RejectReason::StaleWorker => syntra_core::phrase!("Worker is no longer running", "Работник уже завершил работу"),
-            RejectReason::Busy => syntra_core::phrase!("Session is busy", "Сессия занята"),
-            RejectReason::Unsupported => syntra_core::phrase!("Action is unsupported", "Действие не поддерживается"),
-            RejectReason::Refused => syntra_core::phrase!("Command refused", "Команда отклонена"),
-        };
-        let detail = self.local(message_text);
+        self.reject_with(id, message, reason, rejection(reason));
+    }
+
+    pub(super) fn reject_with(&mut self, id: SessionId, message: Option<NativeId>, reason: RejectReason, detail: &str) {
+        let detail = self.local(detail);
         if self.sessions.get(&id).and_then(Session::connection).is_some() {
             self.apply(id, Scope::Foreground, AgentEvent::CommandRejected { message, reason, detail: Some(detail) });
         } else {
@@ -70,23 +91,34 @@ impl Engine {
     pub(super) fn submit_kind(&mut self, sub: Submission, claude_slash: Option<ConnectionId>) {
         let id = sub.session;
         let Some(s) = self.sessions.get(&id) else {
-            self.reject(id, None, RejectReason::Refused);
+            self.reject_with(id, None, RejectReason::Refused, MISSING_SESSION);
             return;
         };
-        let reason = if s.failed
-            || !self.settings.enabled(s.meta.provider)
-            || s.meta.settings.awaiting_catalog
-            || sub.settings.awaiting_catalog
-            || s.meta.settings.model.is_some() && sub.settings.model != s.meta.settings.model
+        let refusal = if s.failed {
+            Some(SAVE_FAILED)
+        } else if !self.settings.enabled(s.meta.provider) {
+            Some(DISABLED)
+        } else if s.meta.settings.awaiting_catalog || sub.settings.awaiting_catalog {
+            Some(CATALOG)
+        } else if s.meta.settings.model.is_some() && sub.settings.model != s.meta.settings.model
             || s.meta.settings.effort.as_deref().is_some_and(|e| e != "default") && sub.settings.effort != s.meta.settings.effort
             || s.meta.settings.permissions != sub.settings.permissions
             || s.meta.settings.fast != sub.settings.fast
-            || s.messages.contains(&sub.message)
-            || sub.attachments.iter().any(|a| a.source.target != s.meta.root.target)
-            || s.state.transcript().live().any(|b| matches!(&b.body,Body::User{key,..} if key==&sub.message))
         {
-            Some(RejectReason::Refused)
-        } else if s.pending.is_some() || s.waiting.is_some() || self.reviews.contains_key(&id) {
+            Some(phrase!("Chat settings changed before sending. Review the model, reasoning effort and permissions, then resend.", "Настройки чата изменились до отправки. Проверьте модель, уровень усилия и разрешения, затем отправьте сообщение заново."))
+        } else if sub.attachments.iter().any(|a| a.source.target != s.meta.root.target) {
+            Some(ATTACHMENT)
+        } else if s.messages.contains(&sub.message) || s.state.transcript().live().any(|b| matches!(&b.body,Body::User{key,..} if key==&sub.message)) {
+            Some(DUPLICATE)
+        } else {
+            None
+        };
+        if let Some(detail) = refusal {
+            self.submitted(id, sub.message, false);
+            self.reject_with(id, None, RejectReason::Refused, detail);
+            return;
+        }
+        let reason = if s.pending.is_some() || s.waiting.is_some() || self.reviews.contains_key(&id) {
             Some(RejectReason::Busy)
         } else if let Some((conn, turn)) = &sub.steer {
             if Some(*conn) != s.connection() {
@@ -209,8 +241,11 @@ impl Engine {
             self.reject(id, None, RejectReason::StaleConnection);
             return;
         };
+        if !self.settings.allows_command(s.meta.provider, &command) {
+            self.reject_with(id, None, RejectReason::Refused, DISABLED);
+            return;
+        }
         let reason = match &command {
-            _ if !self.settings.allows_command(s.meta.provider, &command) => Some(RejectReason::Refused),
             AgentCommand::Send { .. } | AgentCommand::Steer { .. } | AgentCommand::ClaudeSlash { .. } => Some(RejectReason::Refused),
             AgentCommand::ClaudeRemote { request, profile, enabled }
                 if s.meta.provider != ProviderKind::Claude
@@ -372,14 +407,27 @@ impl Engine {
             }
             if let Some((id, _)) = &line.approval {
                 let Some(&(session, _, resolution)) = replies.iter().find(|(session, approval, _)| Some(*session) == line.session && *id == *approval && id.connection == conn) else {
-                    self.stop(conn, DisconnectReason::ProtocolError, self.local(syntra_core::phrase!("Invalid approval response", "Неверный ответ на запрос разрешения")));
+                    self.stop(
+                        conn,
+                        DisconnectReason::ProtocolError,
+                        phrase!(
+                            "Approval was not sent because it did not match the pending request. Reconnect and check for a new request.",
+                            "Ответ на запрос разрешения не отправлен, поскольку не соответствует ожидающему запросу. Подключитесь заново и проверьте новые запросы."
+                        )
+                        .into(),
+                    );
                     return;
                 };
                 journal.push((session, *id, DecisionStep::Accepted { action: NativeId::unique(), resolution }));
             }
             p.bytes += line.bytes.len();
             if p.bytes > 64 << 20 || p.normal.len() + p.urgent.len() + p.deferred.len() >= 1024 {
-                self.stop(conn, DisconnectReason::ProtocolError, self.local(syntra_core::phrase!("Provider queue full", "Очередь провайдера заполнена")));
+                let detail = if p.bytes > 64 << 20 {
+                    phrase!("Pending data for the provider exceeded 64 MiB. Reconnect and reduce the message or attachment size.", "Объём данных для отправки провайдеру превысил 64 МиБ. Подключитесь заново и сократите сообщение или размер вложений.")
+                } else {
+                    phrase!("The provider queue reached 1,024 requests. Reconnect and check which messages were sent.", "В очереди провайдера накопилось 1024 запроса. Подключитесь заново и проверьте, какие сообщения отправлены.")
+                };
+                self.stop(conn, DisconnectReason::ProtocolError, detail.into());
                 return;
             }
             if line.urgent {
@@ -421,7 +469,7 @@ impl Engine {
                 return;
             }
             if slot.binding.is_some() || self.duplicate(&scope, id, &external) || slot.meta.external_id.as_ref() == Some(&external) || slot.meta.history.previous.iter().any(|(key, _)| key == &external) {
-                self.disconnect(id, DisconnectReason::ProtocolError, self.local(syntra_core::phrase!("External session conflict", "Конфликт внешней сессии")));
+                self.disconnect(id, DisconnectReason::ProtocolError, CONFLICT.into());
                 return;
             }
             self.describe(conn, &ready);
@@ -433,7 +481,7 @@ impl Engine {
             || slot.meta.external_id.as_ref().or(slot.binding.as_ref()).is_some_and(|k| k != &external)
             || matches!(&slot.open,Open::Resume(key) if *key!=external)
         {
-            self.disconnect(id, DisconnectReason::ProtocolError, self.local(syntra_core::phrase!("External session conflict", "Конфликт внешней сессии")));
+            self.disconnect(id, DisconnectReason::ProtocolError, CONFLICT.into());
             return;
         }
         if !self.history_ready(conn, id) {
@@ -491,14 +539,19 @@ impl Engine {
             if line.slash.as_deref().is_some_and(|name| p.signed_out || !p.adapter.supports_slash(name)) {
                 p.adapter.discard(&line);
                 if let Some(id) = line.session {
-                    self.reject(id, line.message, RejectReason::Unsupported);
+                    self.reject_with(
+                        id,
+                        line.message,
+                        RejectReason::Unsupported,
+                        phrase!("This Claude command is no longer available. Check sign-in and reopen the command list.", "Эта команда Claude больше недоступна. Проверьте вход в аккаунт и заново откройте список команд."),
+                    );
                 }
                 continue;
             }
             if (line.message.is_some() || line.slash.is_some()) && !self.settings.enabled(p.scope.provider) {
                 p.adapter.discard(&line);
                 if let Some(id) = line.session {
-                    self.reject(id, line.message, RejectReason::Refused);
+                    self.reject_with(id, line.message, RejectReason::Refused, DISABLED);
                 }
                 continue;
             }
@@ -539,7 +592,7 @@ impl Engine {
             let tag = line.message.or_else(|| approval.map(|_| NativeId::unique()));
             p.writing = Some((line.session, tag.clone(), approval));
             if let Err(e) = self.ports.host.send(HostCommand::Write { connection: conn, bytes: line.bytes, urgent: line.urgent, tag }) {
-                self.stop(conn, DisconnectReason::ProcessExited, e.to_string());
+                self.stop(conn, DisconnectReason::ProcessExited, e.context(phrase!("Could not pass the request to the provider.", "Не удалось передать запрос провайдеру.")).to_string());
             }
             return;
         }
@@ -595,8 +648,6 @@ impl Engine {
             AgentEvent::Disconnected { reason, detail, .. } => {
                 if reason == DisconnectReason::SignedOut {
                     self.sign_out(conn);
-                } else if p.catalog_owner && p.probe_until.is_some() {
-                    self.emit(Update::Setup { provider: scope.provider, target: scope.target, setup: ProviderSetup::Failed { reason: detail.clone() } });
                 }
                 self.stop(conn, reason, detail);
             }

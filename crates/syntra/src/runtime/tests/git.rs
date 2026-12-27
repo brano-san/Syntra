@@ -77,7 +77,7 @@ fn file_review_requires_the_exact_preview_and_consumes_it_once() {
     assert_eq!(e.pool.depths(), [0; 4]);
     e.effect(decide(3, evidence.clone()));
     assert_eq!(e.pool.depths(), [0; 4]);
-    assert_eq!(log.ui.lock().unwrap().iter().filter(|u| matches!(u, Update::GitData { data: None, .. })).count(), 3);
+    assert_eq!(log.ui.lock().unwrap().iter().filter(|u| matches!(u, Update::GitData { data: Err(detail), .. } if !detail.is_empty())).count(), 3);
     e.sessions.get_mut(&A).unwrap().edit_preview = Some((connection, turn.clone(), path.clone(), evidence.clone()));
     e.effect(decide(4, evidence.clone()));
     assert!(e.sessions[&A].edit_preview.is_none());

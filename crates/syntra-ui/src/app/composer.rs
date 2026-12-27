@@ -125,6 +125,7 @@ impl App {
                 ui.gfx.dl.round_rect(r, if ui.hovered(r) { p.hover } else { p.track }, 6. * k);
                 let name = resources::filename(&a.source.path);
                 let mut left = r.x + 6. * k;
+                let mut preview_error = None;
                 if a.image {
                     let key = if let Some(key) = self.thumbnails.get(&a.source) {
                         *key
@@ -144,13 +145,16 @@ impl App {
                             self.thumbnails.remove(&a.source);
                             ui.wake_in(Duration::ZERO);
                         }
+                    } else if let Some(error) = self.image_info.iter().find(|i| i.key == key).and_then(|i| i.error.as_deref()) {
+                        center(ui, Rect::new(r.x, r.y, 30. * k, r.h), "!", Style::Strong, p.red);
+                        preview_error = Some(l.image_reason(error).into_owned());
                     }
                     left += 30. * k;
                 }
                 let remove = Rect::new(r.right() - 26. * k, r.y, 26. * k, r.h);
                 ui.label(Rect::new(left, r.y, (remove.x - left).max(1.), r.h), name, Style::Caption, p.text);
                 if let Some(node) = self.surface.put(Rect::new(r.x, r.y, (r.w - remove.w).max(1.), r.h), Action::Inspect(id, i, c.editor.draft.revision), Role::Button, &format!("{} · {name}", l.t(L::Preview))) {
-                    node.help = Some(a.source.path.to_string());
+                    node.help = Some(preview_error.unwrap_or_else(|| a.source.path.to_string()));
                 }
                 self.surface.button(ui, remove, Action::Remove(id, i, c.editor.draft.revision), &format!("{} · {name}", l.t(L::Remove)), "×");
             }

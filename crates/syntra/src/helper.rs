@@ -8,7 +8,7 @@ fn missing(message: &str) -> HostError {
 }
 
 pub fn bytes() -> Result<&'static [u8], HostError> {
-    LINUX_HELPER.ok_or_else(|| missing(syntra_core::phrase!("This build has no Linux helper", "В этой сборке нет помощника для Linux")))
+    LINUX_HELPER.ok_or_else(|| missing("missing Linux helper"))
 }
 
 pub fn sha256() -> Result<String, HostError> {
@@ -16,7 +16,7 @@ pub fn sha256() -> Result<String, HostError> {
     // SAFETY: The algorithm pseudo-handle needs no cleanup and both slices live through the call.
     let status = unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, bytes()?, &mut digest) };
     if status.is_err() {
-        return Err(missing(syntra_core::phrase!("SHA-256 is unavailable", "SHA-256 недоступен")));
+        return Err(missing("SHA-256 unavailable"));
     }
     Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect())
 }

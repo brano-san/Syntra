@@ -1,5 +1,6 @@
 use super::*;
 use syntra_core::command::ProviderSettings;
+use syntra_core::phrase;
 use syntra_core::records::{Draft, QueueEdit};
 use syntra_ui::effect::DraftOperation;
 
@@ -84,7 +85,39 @@ enum Receipt {
     Preferences,
     Layout,
     Flush,
-    Other,
+    Icon { removing: bool },
+    Other(&'static str),
+}
+
+impl Receipt {
+    fn failure(&self, error: &Error) -> String {
+        let action = match self {
+            Self::Icon { removing: true } => phrase!("Cannot remove the project icon.", "Не удалось удалить значок проекта."),
+            Self::Icon { removing: false } => phrase!("Cannot save the project icon.", "Не удалось сохранить значок проекта."),
+            Self::Decision(..) => phrase!("Cannot save the permission decision.", "Не удалось сохранить решение по запросу разрешения."),
+            Self::Fork { .. } => phrase!("Cannot save the new chat branch.", "Не удалось сохранить новую ветку чата."),
+            Self::Settings(..) => phrase!("Cannot save the chat settings.", "Не удалось сохранить настройки чата."),
+            Self::Data { submit: Some(_), .. } => phrase!("The message could not be saved for sending.", "Не удалось сохранить сообщение для отправки."),
+            Self::Data { .. } | Self::History(..) => phrase!("Cannot save chat history.", "Не удалось сохранить историю чата."),
+            Self::Bind(..) => phrase!("Cannot save the link to the provider conversation.", "Не удалось сохранить связь с беседой провайдера."),
+            Self::Import(..) => phrase!("Cannot save the imported chat.", "Не удалось сохранить импортированный чат."),
+            Self::Create(_) => phrase!("Cannot create the chat.", "Не удалось создать чат."),
+            Self::Delete(_) => phrase!("Could not delete the chat.", "Не удалось удалить чат."),
+            Self::Draft(_) => phrase!("Cannot save the draft.", "Не удалось сохранить черновик."),
+            Self::Queue(..) => phrase!("Cannot update the message queue.", "Не удалось изменить очередь сообщений."),
+            Self::Checkpoint | Self::Flush => phrase!("Cannot finish saving history.", "Не удалось завершить запись истории."),
+            Self::Preferences => phrase!("Cannot save Syntra settings.", "Не удалось сохранить настройки Syntra."),
+            Self::Layout => phrase!("Cannot save the pane layout.", "Не удалось сохранить расположение панелей."),
+            Self::Other(action) => action,
+        };
+        match (self, error) {
+            (Self::Icon { removing: false }, Error::TooLarge) => phrase!("The project icon exceeds 4 MiB. Choose a smaller image.", "Значок проекта превышает 4 МиБ. Выберите изображение поменьше.").into(),
+            (Self::Queue(..), Error::TooLarge) => phrase!("Reduce the queue to 32 messages and 1 MiB of text, with at most 64 attachments per message.", "Сократите очередь до 32 сообщений и 1 МиБ текста. В одном сообщении допускается до 64 вложений.").into(),
+            (_, Error::Busy) => format!("{action} {}", syntra_store::Error::Busy),
+            (_, Error::Closed) => format!("{action} {}", syntra_store::Error::Closed),
+            _ => format!("{action} {error}"),
+        }
+    }
 }
 
 impl Engine {
@@ -255,7 +288,14 @@ impl Engine {
             Write::Save(Effect::SaveSettings(_)) => Receipt::Preferences,
             Write::Save(Effect::SaveLayout(_)) => Receipt::Layout,
             Write::Flush => Receipt::Flush,
-            _ => Receipt::Other,
+            Write::Icon { original, .. } => Receipt::Icon { removing: original.is_none() },
+            Write::Save(Effect::AddWorkspace { .. }) => Receipt::Other(phrase!("Cannot save the project folder.", "Не удалось сохранить папку проекта.")),
+            Write::Save(Effect::SaveProject(_)) => Receipt::Other(phrase!("Cannot save the project.", "Не удалось сохранить проект.")),
+            Write::Save(Effect::DeleteProject { .. }) => Receipt::Other(phrase!("Cannot remove the project.", "Не удалось удалить проект.")),
+            Write::Save(Effect::SaveView { .. }) => Receipt::Other(phrase!("Cannot save the reading position.", "Не удалось сохранить позицию чтения.")),
+            Write::Quota(_) => Receipt::Other(phrase!("Cannot save the provider limits.", "Не удалось сохранить лимиты провайдера.")),
+            Write::Facts { .. } => Receipt::Other(phrase!("Cannot save the environment details.", "Не удалось сохранить сведения о среде.")),
+            _ => Receipt::Other(phrase!("Cannot save changes to history.", "Не удалось сохранить изменения в истории.")),
         };
         if let Receipt::Data { items, .. } = &receipt {
             for (_, _, bytes) in items {
@@ -333,6 +373,7 @@ impl Engine {
                 }
             }
         }
+        let reason = ack.result.as_ref().err().map(|error| receipt.failure(error)).unwrap_or_default();
         match ack.result {
             Ok(updates) => {
                 for update in updates.into_iter().filter(|_| !matches!(receipt, Receipt::Queue(..))) {
@@ -345,7 +386,7 @@ impl Engine {
                 }
             }
             Err(_) if matches!(receipt, Receipt::Import(..)) => {}
-            Err(e) => {
+            Err(_) => {
                 self.storage.broken |= matches!(receipt, Receipt::History(..) | Receipt::Data { .. } | Receipt::Bind(..) | Receipt::Create(_) | Receipt::Delete(_));
                 let session = match &receipt {
                     Receipt::Decision(id, _) => Some(*id),
@@ -355,19 +396,14 @@ impl Engine {
                     Receipt::Queue(id, _) | Receipt::Create(id) | Receipt::Bind(id, ..) | Receipt::Draft(id) | Receipt::Delete(id) => Some(*id),
                     _ => None,
                 };
-                if matches!(receipt, Receipt::Delete(_)) {
-                    let message = self.local(syntra_core::phrase!("Could not delete the chat", "Не удалось удалить чат"));
-                    self.failure(session, format!("{message} · {e}"));
-                } else {
-                    self.failure(session, e);
-                }
+                self.failure(session, &reason);
             }
         }
         match receipt {
             Receipt::Decision(id, approval) => {
                 self.storage.awaiting_decisions.remove(&(id, approval));
                 if !success && self.sessions.get(&id).and_then(Session::connection) == Some(approval.connection) {
-                    self.store_failed(id);
+                    self.store_failed(id, &reason);
                 }
                 self.pump(approval.connection);
             }
@@ -381,7 +417,7 @@ impl Engine {
                         if let Some(held) = &submit {
                             self.submitted(id, held.message.clone(), false);
                         }
-                        self.store_failed(id);
+                        self.store_failed(id, &reason);
                         if let Some(held) = &submit {
                             self.publish_failed_submission(id, held);
                         }
@@ -419,12 +455,12 @@ impl Engine {
                     self.saved.insert(session.meta.id, (session.meta.clone(), Resume { through: session.revision, next_block: session.blocks, ..Default::default() }));
                     self.emit(Update::Imported { request, session: Some(session), warnings });
                 } else {
-                    self.emit(Update::ImportFailed { request, message: syntra_core::phrase!("Could not save this conversation", "Не удалось сохранить чат").into() });
+                    self.emit(Update::ImportFailed { request, message: reason });
                 }
             }
             Receipt::History(meta, batches) => {
                 if !success {
-                    self.store_failed(meta.id);
+                    self.store_failed(meta.id, &reason);
                 } else {
                     let mut updates = batches.into_iter();
                     if let Some(batch) = updates.next() {
@@ -457,7 +493,7 @@ impl Engine {
             Receipt::Queue(id, edit) => self.queue_saved(id, edit, success),
             Receipt::Bind(id, external, facts) => {
                 if !success {
-                    self.store_failed(id);
+                    self.store_failed(id, &reason);
                     return;
                 }
                 if let Some((meta, _)) = self.saved.get_mut(&id) {
@@ -488,7 +524,7 @@ impl Engine {
                 }
             }
             Receipt::Create(id) if self.reviews.contains_key(&id) => self.review_saved(id, success),
-            Receipt::Create(id) if !success => self.store_failed(id),
+            Receipt::Create(id) if !success => self.store_failed(id, &reason),
             Receipt::Delete(session) => {
                 let pending = self.storage.deleting.remove(&session).flatten();
                 if success {
@@ -554,18 +590,18 @@ impl Engine {
         self.emit(Update::Session(Batch { session: id, from: first.from, through: last.through, changes: Arc::new(changes) }));
     }
 
-    fn store_failed(&mut self, id: SessionId) {
+    fn store_failed(&mut self, id: SessionId, reason: &str) {
         self.storage.reads.retain(|(session, ..)| *session != id);
         self.storage.published.remove(&id);
         if let Some(slot) = self.sessions.get_mut(&id) {
             slot.failed = true;
-            self.disconnect(id, DisconnectReason::ProtocolError, self.local(syntra_core::phrase!("Session write failed", "Не удалось сохранить сессию")));
+            self.disconnect(id, DisconnectReason::ProtocolError, self.local(reason));
         }
     }
 
     pub(super) fn after_commit(&mut self, id: SessionId, effect: Effect) {
         if self.sessions.get(&id).is_some_and(|s| s.failed) {
-            self.failure(Some(id), Error::Closed);
+            self.failure(Some(id), phrase!("History requests are paused after a save failure. Copy your draft and reopen the chat.", "После сбоя записи чтение истории приостановлено. Скопируйте черновик и заново откройте чат."));
             return;
         }
         self.pool.supersede(&effect);
@@ -576,7 +612,7 @@ impl Engine {
         }
         if let Some(&through) = self.storage.published.get(&id) {
             if self.storage.reads.len() >= 256 {
-                self.failure(Some(id), Error::Busy);
+                self.failure(Some(id), syntra_store::Error::Busy);
                 return;
             }
             self.storage.reads.push_back((id, through, effect));

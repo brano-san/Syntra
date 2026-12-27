@@ -242,7 +242,11 @@ impl App {
             Close => return,
             Diagnostics(command) => {
                 if !syntra_gfx::diagnostics::command(command) {
-                    self.error(if self.lang().0 { "Запись диагностики недоступна" } else { "Diagnostics unavailable" })
+                    if command == syntra_gfx::diagnostics::Command::Incident && !syntra_gfx::diagnostics::active() {
+                        self.error(if self.lang().0 { "Перед отметкой сбоя включите трассировку производительности." } else { "Start a performance trace before marking an incident." });
+                    } else {
+                        self.error(if self.lang().0 { "Служба диагностики не приняла запрос. Подождите и повторите действие." } else { "Diagnostics did not accept the request. Wait a moment and try again." });
+                    }
                 }
                 self.refresh_choices();
                 return;

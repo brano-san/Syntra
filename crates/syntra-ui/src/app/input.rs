@@ -10,7 +10,11 @@ impl App {
     }
     pub(super) fn request(&mut self, req: Request) -> Option<u64> {
         if self.requests.len() >= 64 {
-            self.error(self.lang().t(L::Failed));
+            self.error(if self.lang().0 {
+                "Уже выполняются 64 системных запроса. Завершите выбор файлов или дождитесь ответа системы."
+            } else {
+                "64 system requests are pending. Finish selecting files or wait for the system to respond."
+            });
             return None;
         }
         let t = token();
@@ -28,7 +32,7 @@ impl App {
     }
     fn add_folder(&mut self, project: Option<ProjectId>, session: Option<SessionId>, path: String) {
         if self.folders.len() + self.waiting_folders.len() >= 64 {
-            self.error(self.lang().t(L::Failed));
+            self.error(self.lang().t(L::FolderBusy));
             return;
         }
         let root = match picked_path(&self.targets, Target::Local, &path) {
@@ -38,12 +42,21 @@ impl App {
                     self.waiting_folders.push((project, session, path));
                     self.error(self.lang().t(L::Discover));
                 } else {
-                    self.error(format!("{} · {name}", self.lang().t(L::NoDistro)));
+                    let name: String = name.chars().filter(|ch| !ch.is_control()).take(64).collect();
+                    self.error(if self.lang().0 {
+                        format!("Дистрибутив WSL «{name}» не найден. Проверьте его имя или выберите другую папку.")
+                    } else {
+                        format!("WSL distribution “{name}” not found. Check its name or select another folder.")
+                    });
                 }
                 return;
             }
             Err(PickError::Invalid) => {
-                self.error(self.lang().t(L::Failed));
+                self.error(if self.lang().0 {
+                    "Путь к папке не поддерживается. Выберите локальную папку или папку в доступном дистрибутиве WSL."
+                } else {
+                    "Unsupported folder path. Choose a local folder or a folder in an available WSL distribution."
+                });
                 return;
             }
         };
@@ -66,7 +79,7 @@ impl App {
         }
         if let Some(chat) = self.chats.get_mut(&id).filter(|c| c.scope == Scope::Foreground) {
             if chat.attaching >= 64 {
-                self.error(self.lang().t(L::TooMany));
+                self.error(if self.lang().0 { "Уже обрабатываются 64 вложения. Дождитесь окончания подготовки." } else { "Already processing 64 attachments. Wait for them to finish loading." });
                 return;
             }
             chat.attaching += 1;
@@ -1366,6 +1379,8 @@ impl App {
             Event::ThemeChanged { dark } => self.dark = dark,
             Event::ReducedMotion(value) => self.motion = !value,
             Event::DeviceLost => {
+                let icons = self.icons.iter().map(|(&id, &key)| (id, key)).collect::<Vec<_>>();
+                self.effects.extend(icons.chunks(8).map(|batch| Effect::RestoreIcons(batch.to_vec())));
                 if let Some(Panel::Preview(key, source, _)) = self.popup.as_ref().map(|p| &p.kind) {
                     if self.image_info.iter().any(|i| i.key == *key && i.width > 0) {
                         self.effects.push(resources::decode(*key, source, 2048));

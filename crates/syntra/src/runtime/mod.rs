@@ -41,6 +41,7 @@ use storage::Storage;
 pub use work::Cancellation;
 pub(crate) use work::valid_path;
 pub use image::decode as decode_image;
+pub(crate) use image::icon as decode_icon;
 
 const FRAME: Duration = Duration::from_millis(8);
 const BACKGROUND_TEXT_FRAME: Duration = Duration::from_millis(64);
@@ -364,7 +365,13 @@ impl Engine {
                 }
                 if self.storage.done || self.now >= deadline {
                     if !self.report.store_flushed {
-                        self.failure(None, self.local(syntra_core::phrase!("Store flush unconfirmed", "Сохранение не подтверждено")));
+                        self.failure(
+                            None,
+                            self.local(syntra_core::phrase!(
+                                "History storage did not confirm the last changes. Check the most recent messages after reopening Syntra.",
+                                "Хранилище истории не подтвердило запись последних изменений. После запуска Syntra проверьте последние сообщения."
+                            )),
+                        );
                     }
                     self.emit(Update::ShutdownComplete { left_running: self.report.left_running });
                     return self.report;
@@ -514,7 +521,7 @@ impl Engine {
                 self.commit();
                 self.write(Write::Checkpoint);
             }
-            Effect::Update(_) => self.failure(None, Error::Unsupported),
+            Effect::Update(_) => self.failure(None, syntra_core::phrase!("The update service is unavailable. Restart Syntra to check for updates.", "Служба обновлений недоступна. Перезапустите Syntra для проверки обновлений.")),
             Effect::Shutdown => self.shutdown(),
             Effect::BrowseImport { .. } | Effect::ImportOne { .. } | Effect::CompareHistory { .. } => self.job(effect),
             Effect::CancelImport { request } => self.pool.cancel_import(Some(request)),
@@ -543,7 +550,9 @@ impl Engine {
             Effect::ClaudeSlash { connection, submission } => self.direct_submit(submission, Some(connection)),
             Effect::Enqueue { session, item, during } => self.enqueue(session, item, during),
             Effect::Queue { session, message, action } => self.queue_action(session, message, action),
-            Effect::EditSession { session, edit: SessionEdit::Queue(_) } => self.failure(Some(session), Error::InvalidData),
+            Effect::EditSession { session, edit: SessionEdit::Queue(_) } => {
+                self.failure(Some(session), syntra_core::phrase!("The message queue cannot be changed here. Open the chat and use its queue controls.", "Очередь сообщений нельзя изменить здесь. Откройте очередь в самом чате."))
+            }
             Effect::Agent(cmd) => self.command(cmd),
             Effect::Utility { .. } | Effect::CheckAttachments { .. } | Effect::FileSuggestions { .. } => self.job(effect),
             Effect::CancelGallery { key, close } => {
@@ -560,10 +569,18 @@ impl Engine {
             | Effect::LoadLeaf { session, .. }
             | Effect::CopyRange { session, .. }
             | Effect::FindInSession { session, .. } => self.after_commit(session, effect),
-            Effect::SearchHistory { .. } | Effect::DecodeImage { .. } | Effect::ResolveLink { .. } | Effect::OpenResource { .. } | Effect::OpenUrl { .. } | Effect::SetProjectIcon { .. } | Effect::StorePastedImage { .. } | Effect::AttachFiles { .. } => self.job(effect),
+            Effect::SearchHistory { .. }
+            | Effect::DecodeImage { .. }
+            | Effect::ResolveLink { .. }
+            | Effect::OpenResource { .. }
+            | Effect::OpenUrl { .. }
+            | Effect::RestoreIcons(_)
+            | Effect::SetProjectIcon { .. }
+            | Effect::StorePastedImage { .. }
+            | Effect::AttachFiles { .. } => self.job(effect),
             Effect::AddWorkspace { project, target, path } => match work::picked(&self.targets, target, &path) {
                 Ok(root) => self.write(Write::Save(Effect::AddWorkspace { project, target: root.target, path: root.path.to_string() })),
-                Err(e) => self.failure(None, e),
+                Err(e) => self.failure(None, e.context(syntra_core::phrase!("Could not add the project folder.", "Не удалось добавить папку проекта."))),
             },
             Effect::SaveSettings(ref settings) => {
                 let disabled = self.settings.enabled_providers().any(|p| !settings.enabled(p));

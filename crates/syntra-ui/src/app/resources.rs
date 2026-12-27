@@ -1,5 +1,5 @@
 use super::*;
-use super::paint::center;
+use super::paint::{center, wrap_line};
 
 const PREVIEW_LINE: usize = 4096;
 
@@ -24,6 +24,24 @@ pub(super) fn fit(images: &[doc::ImageInfo], key: u64, r: Rect) -> Option<Rect> 
     let h = info.height as f32 * scale;
     Some(Rect::new(r.x + (r.w - w) * 0.5, r.y + (r.h - h) * 0.5, w, h))
 }
+pub(super) fn preview_message<B: TextBackend>(ui: &mut Ui<'_, B>, body: Rect, message: &str, color: Color) {
+    let line = ui.line_height(Style::Control).max(1.);
+    let width = body.w.min(520. * ui.scale).max(1.);
+    let mut rows = [""; 16];
+    let mut rest = message.trim();
+    let mut count = 0;
+    while !rest.is_empty() && count < rows.len() {
+        (rows[count], rest) = wrap_line(ui, rest, width, Style::Control);
+        count += 1;
+    }
+    let top = body.y + (body.h - line * count as f32).max(0.) * 0.5;
+    let first = ui.gfx.dl.instances.len();
+    for (i, text) in rows[..count].iter().enumerate() {
+        center(ui, Rect::new(body.x, top + i as f32 * line, body.w, line), text, Style::Control, color);
+    }
+    ui.gfx.dl.confine(first, body);
+}
+
 impl App {
     pub(super) fn inspect_attachment(&mut self, session: SessionId, index: usize) {
         let Some(a) = self.chats.get(&session).and_then(|c| c.editor.draft.attachments.get(index)) else { return };
@@ -132,12 +150,13 @@ impl App {
         ui.label(Rect::new(r.x + 16. * k, r.y, r.w - 60. * k, 42. * k), filename(&source.path), Style::Strong, p.text);
         sf.button(ui, Rect::new(r.right() - 36. * k, r.y + 6. * k, 30. * k, 30. * k), Action::Dismiss, l.t(L::Close), "×");
         let body = Rect::new(r.x + 16. * k, r.y + 44. * k, r.w - 32. * k, r.h - 60. * k);
+        let preview = self.preview_text.as_ref().filter(|(id, _)| *id == key).map(|(_, result)| result);
         if let Some(size) = fit(&self.image_info, key, body) {
             if ui.gfx.image(key, size) {
                 sf.tree.nodes.push(Node::new(key ^ 1 << 62, Some(key), Role::Image, filename(&source.path), size));
                 return;
             }
-        } else if let Some((_, text, truncated)) = self.preview_text.as_ref().filter(|(id, text, _)| *id == key && !text.is_empty()) {
+        } else if let Some(FilePreview::Text { text, truncated }) = preview {
             let h = ui.line_height(Style::Code);
             let lines = text.lines().count();
             let count = lines + usize::from(*truncated);
@@ -176,10 +195,20 @@ impl App {
             }
             ui.gfx.dl.confine(first, body);
             return;
-        } else if self.preview_text.is_none() && !self.image_info.iter().any(|i| i.key == key) {
-            center(ui, body, "…", Style::Control, p.secondary);
-            return;
         }
-        center(ui, body, l.t(L::PreviewError), Style::Control, p.secondary)
+        let message = match preview {
+            Some(FilePreview::Empty) => l.t(L::PreviewEmpty).into(),
+            Some(FilePreview::Binary) => l.t(L::PreviewBinary).into(),
+            Some(FilePreview::Failed(reason)) => format!("{}. {}", l.t(L::PreviewError), l.pick(reason)),
+            _ => match self.image_info.iter().find(|i| i.key == key) {
+                Some(info) => info.error.as_ref().map_or_else(|| l.t(L::ImageDisplayFailed).to_owned(), |error| l.image_reason(error).into_owned()),
+                None => {
+                    center(ui, body, "…", Style::Control, p.secondary);
+                    return;
+                }
+            },
+        };
+        preview_message(ui, body, &message, p.secondary);
+        sf.put(body, Action::Disabled, Role::Status, &message);
     }
 }

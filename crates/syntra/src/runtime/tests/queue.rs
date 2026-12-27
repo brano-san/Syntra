@@ -2,6 +2,23 @@ use super::*;
 use syntra_core::records::{QueueEdit, QueueItem, Draft};
 use syntra_ui::effect::DraftOperation;
 
+#[test]
+fn submission_explains_archive_and_pending_model_without_claiming_the_queue_is_full() {
+    for archived in [true, false] {
+        let (mut e, log) = engine();
+        open(&mut e, A, ProviderKind::Codex);
+        let meta = &mut e.sessions.get_mut(&A).unwrap().meta;
+        meta.archived = archived;
+        meta.settings.awaiting_catalog = !archived;
+        e.effect(Effect::Submit(submit(A)));
+        assert!(log.lines().is_empty());
+        let updates = log.ui.lock().unwrap();
+        assert!(updates.iter().any(|u| matches!(u, Update::SubmissionResult { session: A, stored: false, .. })));
+        let expected = if archived { ("archive", "архива") } else { ("model list", "загрузки списка") };
+        assert!(updates.iter().any(|u| matches!(u, Update::Failure { session: Some(A), message } if message.contains(expected.0) && message.contains(expected.1))));
+    }
+}
+
 fn begin(e: &mut Engine, id: SessionId, turn: &str, message: &str) {
     event(e, id, AgentEvent::TurnStarted { turn: turn.into(), origin: TurnOrigin::User { message: message.into() } });
 }

@@ -1,4 +1,5 @@
 use super::*;
+use syntra_core::phrase;
 use syntra_host::proto::{Cleanup, HostErrorKind, MAX_CHUNK};
 
 const PREPARE: Duration = Duration::from_secs(30);
@@ -132,16 +133,22 @@ impl Engine {
         }
         if let Some(slot) = self.sessions.get(&id) {
             if !self.settings.enabled(slot.meta.provider) || slot.meta.settings.awaiting_catalog {
-                self.reject(id, None, RejectReason::Refused);
+                let detail = if !self.settings.enabled(slot.meta.provider) { routing::DISABLED } else { routing::CATALOG };
+                self.reject_with(id, None, RejectReason::Refused, detail);
                 return;
             }
             if slot.connection().is_some() || slot.failed || slot.binding.is_some() {
-                self.reject(id, None, RejectReason::Busy);
+                let detail = if slot.failed {
+                    routing::SAVE_FAILED
+                } else {
+                    phrase!("This chat is already connected or connecting. Wait for the current connection to finish.", "Чат уже подключён или подключается. Дождитесь завершения подключения.")
+                };
+                self.reject_with(id, None, RejectReason::Busy, detail);
                 return;
             }
             self.start(slot.scope(), Some(id));
         } else {
-            self.failure(Some(id), Error::InvalidData);
+            self.failure(Some(id), routing::MISSING_SESSION);
         }
     }
 
@@ -187,7 +194,7 @@ impl Engine {
         self.hosts.insert(target.clone(), Host { generation, ready: false, connecting_until: self.now + CONNECT });
         self.emit(Update::Host { target: target.clone(), status: HostStatus::Connecting });
         if let Err(e) = self.ports.host.send(HostCommand::Connect { target, generation }) {
-            self.lost(generation, DisconnectReason::TargetLost, e.to_string());
+            self.lost(generation, DisconnectReason::TargetLost, e.context(phrase!("Could not connect to the project environment.", "Не удалось подключиться к среде проекта.")).to_string());
         }
     }
 
@@ -247,7 +254,7 @@ impl Engine {
             let adapter = match self.ports.adapters.create(conn, &scope, spec) {
                 Ok(adapter) if adapter.connection() == conn && adapter.provider() == scope.provider => adapter,
                 result => {
-                    let e = result.err().unwrap_or(Error::InvalidData);
+                    let e = result.err().unwrap_or(Error::InvalidData).context(phrase!("Could not prepare the provider connection.", "Не удалось подготовить подключение к провайдеру."));
                     self.emit(Update::Setup { provider: scope.provider, target: scope.target, setup: ProviderSetup::Failed { reason: e.to_string() } });
                     if let Some(id) = session {
                         self.disconnect(id, DisconnectReason::ProtocolError, e.to_string());
@@ -361,7 +368,7 @@ impl Engine {
             }
         }
         if let Err(e) = self.ports.host.send(HostCommand::Spawn { generation, connection: conn, launch }) {
-            self.stop(conn, DisconnectReason::ProcessExited, e.to_string());
+            self.stop(conn, DisconnectReason::ProcessExited, e.context(phrase!("Could not start the provider CLI.", "Не удалось запустить CLI провайдера.")).to_string());
         }
     }
 
@@ -425,11 +432,16 @@ impl Engine {
         slot.state.apply(SessionEvent { session: id, connection: conn, at_ms: self.ms, scope: Scope::Foreground, event: AgentEvent::Disconnected { reason, detail, resumable } });
         self.pause_queue(id, QueuePause::Connection);
         if validating && reason != DisconnectReason::Requested {
-            self.failure(Some(id), syntra_core::phrase!("Message not sent. Could not verify the target.", "Сообщение не отправлено. Не удалось проверить цель."));
+            self.failure(Some(id), phrase!("Message not sent. Syntra could not verify the project environment. Reconnect to the original environment.", "Сообщение не отправлено. Syntra не смогла проверить среду проекта. Подключитесь к исходной среде."));
         }
     }
 
     pub(super) fn stop(&mut self, conn: ConnectionId, reason: DisconnectReason, detail: String) {
+        if !matches!(reason, DisconnectReason::Requested | DisconnectReason::SignedOut) && !detail.is_empty() {
+            if let Some(p) = self.processes.get(&conn).filter(|p| p.catalog_owner && p.probe_until.is_some()) {
+                self.emit(Update::Setup { provider: p.scope.provider, target: p.scope.target.clone(), setup: ProviderSetup::Failed { reason: detail.clone() } });
+            }
+        }
         if let Some(process) = self.processes.get(&conn).filter(|p| p.launched && self.closing.is_none()) {
             if let Err(e) = self.ports.host.send(HostCommand::Kill { connection: conn, grace: if process.probe_until.is_some() { Duration::ZERO } else { GRACE } }) {
                 self.failure(None, e);
@@ -553,8 +565,8 @@ impl Engine {
             HostEvent::SpawnFailed { connection, error } => {
                 let Some(p) = self.processes.get(&connection) else { return };
                 let (reason, setup) = match error.kind {
-                    HostErrorKind::NotFound => (DisconnectReason::ExecutableMissing, ProviderSetup::Missing { searched: error.message.clone() }),
-                    HostErrorKind::ForeignExecutable => (DisconnectReason::ExecutableMissing, ProviderSetup::Foreign { found: error.message.clone() }),
+                    HostErrorKind::NotFound => (DisconnectReason::ExecutableMissing, ProviderSetup::Missing { searched: error.to_string() }),
+                    HostErrorKind::ForeignExecutable => (DisconnectReason::ExecutableMissing, ProviderSetup::Foreign { found: error.to_string() }),
                     HostErrorKind::TargetMismatch => (DisconnectReason::TargetMismatch, ProviderSetup::Failed { reason: error.to_string() }),
                     _ => (DisconnectReason::ProcessExited, ProviderSetup::Failed { reason: error.to_string() }),
                 };
@@ -578,7 +590,11 @@ impl Engine {
                     self.route(connection, out);
                 }
             }
-            HostEvent::LineTooLong { connection } => self.stop(connection, DisconnectReason::ProtocolError, self.local(syntra_core::phrase!("Provider line too long", "Слишком длинная строка провайдера"))),
+            HostEvent::LineTooLong { connection } => self.stop(
+                connection,
+                DisconnectReason::ProtocolError,
+                self.local(phrase!("One line of the provider response exceeded the size limit. Reconnect and request a shorter result.", "Строка в ответе провайдера превысила лимит размера. Подключитесь заново и запросите более короткий результат.")),
+            ),
             HostEvent::Written { connection, tag } => self.written(connection, tag),
             HostEvent::Exited { connection, code, signal, stderr_tail, truncated, cleanup } => {
                 let Some(p) = self.processes.get_mut(&connection) else { return };
@@ -593,22 +609,17 @@ impl Engine {
                 }
                 out.lines.clear();
                 self.route(connection, out);
+                let detail = match (code, signal) {
+                    (Some(code), _) => format!("{} {code}.", phrase!("The provider exited with code", "Провайдер завершил работу с кодом")),
+                    (_, Some(signal)) => format!("{} {signal}.", phrase!("The provider was stopped by signal", "Провайдер остановлен сигналом")),
+                    _ => phrase!("The provider process stopped.", "Процесс провайдера завершил работу.").into(),
+                };
                 if probing && self.closing.is_none() && self.processes.contains_key(&connection) {
-                    self.emit(Update::Setup {
-                        target: scope.target, provider: scope.provider, setup: ProviderSetup::Failed { reason: syntra_core::phrase!("Provider exited during setup", "Провайдер завершил работу во время проверки").into() }
-                    });
+                    let reason = format!("{detail} {}", phrase!("Setup could not finish. Check the CLI installation and sign-in.", "Проверка прервалась. Проверьте установку CLI и вход в аккаунт."));
+                    self.emit(Update::Setup { target: scope.target, provider: scope.provider, setup: ProviderSetup::Failed { reason } });
                 }
                 let reason = if self.closing.is_some() { DisconnectReason::Requested } else { DisconnectReason::ProcessExited };
-                self.remove(
-                    connection,
-                    reason,
-                    match (code, signal) {
-                        (Some(code), _) if code != 0 => format!("{} {code}", syntra_core::phrase!("Provider failure, exit code", "Ошибка провайдера, код завершения")),
-                        (Some(code), _) => format!("{} {code}", syntra_core::phrase!("Provider exit code", "Код завершения провайдера")),
-                        (_, Some(signal)) => format!("{} {signal}", syntra_core::phrase!("Provider stopped by signal", "Провайдер остановлен сигналом")),
-                        _ => syntra_core::phrase!("Provider stopped", "Провайдер завершил работу").into(),
-                    },
-                );
+                self.remove(connection, reason, detail);
             }
             HostEvent::Drained { generation, cleanup } => {
                 if self.hosts.values().any(|h| h.generation == generation) {
@@ -627,7 +638,16 @@ impl Engine {
         let expired: Vec<_> = self.hosts.values().filter(|h| !h.ready && h.connecting_until <= self.now).map(|h| h.generation).collect();
         for generation in expired {
             self.ports.host.abort(generation);
-            self.lost(generation, DisconnectReason::TargetLost, syntra_core::phrase!("Host connection timed out", "Истекло время подключения к исполнителю").into());
+            self.lost(
+                generation,
+                DisconnectReason::TargetLost,
+                format!(
+                    "{} {} {}",
+                    phrase!("The host did not respond within", "Исполнитель не ответил за"),
+                    CONNECT.as_secs(),
+                    phrase!("s. Check that the selected environment is running and reconnect.", "с. Проверьте, запущена ли выбранная среда, и подключитесь заново.")
+                ),
+            );
         }
         let mut stop = Vec::new();
         for (conn, p) in &mut self.processes {
@@ -662,7 +682,8 @@ impl Engine {
         }
         for conn in stop {
             if let Some(p) = self.processes.get(&conn).filter(|p| p.catalog_owner && p.probe_until.is_some()) {
-                self.emit(Update::Setup { target: p.scope.target.clone(), provider: p.scope.provider, setup: ProviderSetup::Failed { reason: syntra_core::phrase!("Provider check timed out", "Истекло время проверки провайдера").into() } });
+                let reason = format!("{} {} {}", phrase!("The provider did not respond within", "Провайдер не ответил за"), PROBE.as_secs(), phrase!("s. Check network access and CLI sign-in, then retry.", "с. Проверьте сеть и вход в CLI, затем повторите попытку."));
+                self.emit(Update::Setup { target: p.scope.target.clone(), provider: p.scope.provider, setup: ProviderSetup::Failed { reason } });
             }
             self.stop(conn, DisconnectReason::Requested, String::new());
         }

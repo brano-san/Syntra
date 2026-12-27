@@ -182,14 +182,15 @@ impl ClaudeAdapter {
         };
         let success = r["subtype"] == "success" && consistent;
         let error = string(r, "error");
-        let reason = failure(error);
+        let reason = failure(error, self.secret_sent);
         match control {
             Control::Init if success => self.initialize(data, out),
             Control::Init => {
                 if let Some(p) = self.pending.take() {
                     self.reject(out, Some(p.key), RejectReason::Refused, None)
                 }
-                self.disconnect(out, error, DisconnectReason::ProtocolError, reason.into());
+                let detail = reason.unwrap_or(phrase!("Claude Code rejected the connection. Check the CLI version and configuration.", "Claude Code отклонил подключение. Проверьте версию и настройки CLI."));
+                self.disconnect(out, error, DisconnectReason::ProtocolError, detail.into());
             }
             Control::Usage(asked) => self.usage(asked, success, data, error, out),
             Control::Remote(request) => self.emit(out, AgentEvent::CommandResult { request, rows: success.then(Vec::new) }),
@@ -212,8 +213,10 @@ impl ClaudeAdapter {
                         phrase!("Claude Code rejected the reasoning effort. The message was not sent.", "Claude Code отклонил уровень усилия. Сообщение не отправлено.")
                     } else if matches!(control, Control::Mode(PermissionMode::Full)) {
                         phrase!("Claude Code did not allow full access. Choose another permission mode.", "Claude Code не разрешил полный доступ. Выберите другой режим разрешений.")
+                    } else if matches!(control, Control::Mode(_)) {
+                        reason.unwrap_or(phrase!("Claude Code did not confirm the permission mode. Check permissions before resending.", "Claude Code не подтвердил режим разрешений. Проверьте права перед повторной отправкой."))
                     } else {
-                        reason
+                        reason.unwrap_or(phrase!("Claude Code did not confirm the selected model. Choose another model and resend.", "Claude Code не подтвердил выбранную модель. Выберите другую модель и отправьте сообщение заново."))
                     };
                     self.reject(out, Some(p.key), RejectReason::Refused, Some(reason))
                 }
@@ -234,10 +237,10 @@ impl ClaudeAdapter {
             Control::Interrupt(turn) => {
                 if !success && self.interrupt.as_ref() == Some(&turn) {
                     self.interrupt = None;
-                    self.reject(out, None, RejectReason::Refused, Some(reason))
+                    self.reject(out, None, RejectReason::Refused, reason.or(Some(phrase!("Claude Code did not confirm the stop request. Check whether the turn is still running.", "Claude Code не подтвердил остановку. Проверьте, продолжается ли ход."))))
                 }
             }
-            Control::Stop(_) if !success => self.reject(out, None, RejectReason::Refused, Some(reason)),
+            Control::Stop(_) if !success => self.reject(out, None, RejectReason::Refused, reason.or(Some(phrase!("Claude Code could not stop the agent. Check whether it is still running.", "Claude Code не смог остановить агента. Проверьте, продолжает ли он работу.")))),
             Control::Stop(_) => {}
         }
     }

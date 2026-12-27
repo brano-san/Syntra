@@ -33,11 +33,13 @@ fn export_checks_every_page_and_never_replaces_a_concurrent_file() {
             Ok(())
         }
     });
-    assert!(matches!(cancelled, Err(Error::Cancelled)));
+    assert_eq!(cancelled.unwrap_err().result(), ExportResult::Cancelled);
     assert!(!path.exists());
     assert_eq!(shelf.export_chat(ExportChat { blocks: 1, ..spec }, &path, &Cancellation::default()), ExportResult::Incomplete);
     assert!(!path.exists());
-    assert_eq!(shelf.export_chat(spec, &dir.join("wrong.ext"), &Cancellation::default()), ExportResult::Failed);
+    assert_eq!(shelf.export_chat(spec, &dir.join("wrong.ext"), &Cancellation::default()), ExportResult::InvalidPath);
+    assert_eq!(shelf.export_chat(spec, &dir.join("missing").join("export.md"), &Cancellation::default()), ExportResult::MissingDirectory);
+    assert_eq!(shelf.export_chat(ExportChat { session: SessionId::fresh(), ..spec }, &path, &Cancellation::default()), ExportResult::HistoryRead);
     let mut calls = 0;
     let raced = shelf.write_chat(spec, &path, || {
         calls += 1;

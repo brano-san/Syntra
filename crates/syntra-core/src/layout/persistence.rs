@@ -43,7 +43,20 @@ impl Default for LayoutState {
 
 impl std::fmt::Display for LayoutError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Layout error {self:?}")
+        use crate::phrase;
+        f.write_str(match self {
+            Self::UnknownPane(_) => phrase!("This pane was closed. Select an open pane.", "Панель закрыта. Выберите открытую панель."),
+            Self::UnknownTab(_) => phrase!("This tab is no longer open. Reopen the chat.", "Вкладка закрыта. Снова откройте чат."),
+            Self::UnknownSession(_) => phrase!("The chat is no longer available. Choose a chat from history.", "Чат больше недоступен. Выберите чат из истории."),
+            Self::SessionVisible(_) => phrase!("This chat is already open. Switch to its tab.", "Чат уже открыт. Перейдите на его вкладку."),
+            Self::InvalidIndex(_) | Self::InvalidPath => phrase!("The layout changed. Select the destination again.", "Расположение панелей изменилось. Снова выберите место для вкладки."),
+            Self::InvalidWeights => phrase!("The saved pane proportions are invalid. Resize the panes.", "Сохранённые пропорции панелей неверны. Измените размеры панелей."),
+            Self::InvalidGeometry => phrase!("The panes do not fit. Enlarge the window or close a pane.", "Панели не помещаются. Увеличьте окно или закройте одну из панелей."),
+            Self::NoNeighbour => phrase!("No pane in that direction. Choose another direction.", "В этой стороне нет панели. Выберите другое направление."),
+            Self::NothingClosed => phrase!("No closed tabs to reopen. Choose a chat from history.", "Нет закрытых вкладок. Выберите чат из истории."),
+            Self::UnsupportedVersion(_) => phrase!("The saved layout uses another format. Update Syntra.", "Формат сохранённой раскладки не поддерживается. Обновите Syntra."),
+            Self::TooDeep => phrase!("Too many nested splits. Close a pane before splitting again.", "Слишком много вложенных панелей. Закройте одну из них перед новым разделением."),
+        })
     }
 }
 

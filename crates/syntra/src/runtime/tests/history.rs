@@ -170,3 +170,32 @@ fn wsl_import_stays_in_its_original_profile_and_ignores_stale_work() {
     assert!(!e.hosts.contains_key(&wsl));
     assert!(log.commands.lock().unwrap().is_empty());
 }
+
+#[test]
+fn failed_storage_operations_retain_the_action_and_safe_reason_in_both_languages() {
+    use syntra_core::phrase::pick;
+    use syntra_ui::effect::StoredSession;
+    let (mut e, log) = engine();
+    e.write(Write::Icon { project: ProjectId(1), original: Some(vec![1]) });
+    let ticket = log.ticket(|w| matches!(w, Write::Icon { .. }));
+    e.ack(Ack { ticket, result: Err(Error::TooLarge) });
+    let session = StoredSession { meta: meta(A, ProviderKind::Codex), revision: 1, blocks: 1, workers: Default::default(), draft: Default::default(), view: Default::default() };
+    e.write(Write::Import { request: 91, session: Box::new(session), batches: vec![], warnings: 0 });
+    let ticket = log.ticket(|w| matches!(w, Write::Import { .. }));
+    let denial = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "private-token");
+    e.ack(Ack { ticket, result: Err(syntra_store::Error::from(denial).into()) });
+    let updates = log.ui.lock().unwrap();
+    assert!(updates.iter().any(|u| matches!(u, Update::Failure { message, .. } if pick(message, true).contains("4 МиБ") && pick(message, false).contains("4 MiB"))));
+    let message = updates
+        .iter()
+        .find_map(|u| match u {
+            Update::ImportFailed { request: 91, message } => Some(message),
+            _ => None,
+        })
+        .unwrap();
+    assert!(!message.contains("private-token"));
+    for (russian, action, reason) in [(true, "импортированный чат", "Нет доступа"), (false, "imported chat", "Access")] {
+        let local = pick(message, russian);
+        assert!(local.contains(action) && local.contains(reason), "{local}");
+    }
+}

@@ -37,7 +37,7 @@ pub(super) struct Thread {
     stream: Stream,
     pending: Option<u64>,
     question: String,
-    failed: bool,
+    failure: Option<L>,
     snapshot: Option<(NativeId, u64, u64)>,
     watermark: usize,
     placement: Placement,
@@ -65,7 +65,7 @@ impl Thread {
             stream: Stream::new(SessionId::fresh(), ViewState::default(), false),
             pending: None,
             question: String::new(),
-            failed: false,
+            failure: None,
             snapshot: None,
             watermark: 0,
             placement: Placement::Auto,
@@ -179,7 +179,7 @@ impl App {
                     if t.editor.draft.text.is_empty() {
                         t.editor.insert(&t.question, false);
                     }
-                    t.failed = true;
+                    t.failure = Some(L::SideChanged);
                 }
                 if t.profile != profile {
                     t.history.clear();
@@ -195,7 +195,11 @@ impl App {
     }
     pub(super) fn open_side(&mut self, id: SessionId, question: &str) -> bool {
         let Some(c) = self.chats.get(&id) else { return false };
-        if !self.settings.enabled(c.meta.provider) || question.len() > 8192 {
+        if !self.settings.enabled(c.meta.provider) {
+            return false;
+        }
+        if question.len() > 8192 {
+            self.error(self.lang().t(L::SideTooLong));
             return false;
         }
         self.sync_sides();
@@ -216,14 +220,22 @@ impl App {
             self.sides.insert(id, t);
         }
         if self.sides.len() + self.parked.len() >= 16 && !self.sides.contains_key(&id) {
-            self.error(self.lang().t(L::Failed));
+            self.error(if self.lang().0 { "Открыто 16 обсуждений по чатам. Продолжите одно из них." } else { "Limit of 16 side conversations reached. Continue an existing one." });
             return false;
         }
         let t = self.sides.entry(id).or_insert_with(|| Thread::new(c, self.quota.profile(&QuotaScope { provider: c.meta.provider, target: c.meta.root.target.clone() })));
         t.visible = true;
         if !question.trim().is_empty() {
-            if !t.editor.draft.text.is_empty() || t.pending.is_some() {
-                self.error(self.lang().t(L::Failed));
+            if t.pending.is_some() {
+                self.error(if self.lang().0 { "Дождитесь ответа на предыдущий вопрос или остановите его." } else { "Wait for the previous side answer or stop it first." });
+                return false;
+            }
+            if !t.editor.draft.text.is_empty() {
+                self.error(if self.lang().0 {
+                    "В обсуждении есть черновик. Отправьте или очистите его перед новым вопросом."
+                } else {
+                    "The side conversation has a draft. Send or clear it before asking a new question."
+                });
                 return false;
             }
             t.editor.insert(question, false);
@@ -288,27 +300,31 @@ impl App {
                     return;
                 }
                 let Some(parent) = t.parent.filter(|_| t.valid(c) && t.source == c.scope && c.status.link == Link::Ready && self.settings.enabled(t.provider) && (t.provider == ProviderKind::Claude || t.source == Scope::Foreground)) else {
-                    t.failed = true;
+                    t.failure = Some(L::SideConnect);
                     return;
                 };
                 let Some(source) = c.streams.get(&t.source).filter(|s| !s.loading) else {
-                    t.failed = true;
+                    t.failure = Some(L::SideLoading);
                     return;
                 };
-                if sensitive(&t.editor.draft.text) || t.editor.draft.text.len() > 8192 {
-                    t.failed = true;
+                if t.editor.draft.text.len() > 8192 {
+                    t.failure = Some(L::SideTooLong);
+                    return;
+                }
+                if sensitive(&t.editor.draft.text) {
+                    t.failure = Some(L::SideSensitive);
                     return;
                 }
                 let codex = t.provider == ProviderKind::Codex;
                 let active = c.status.turn.as_ref().filter(|_| codex).map(|turn| turn.id.clone());
                 if let Op::Snapshot(key) = op {
                     if !t.snapshot.take().is_some_and(|(turn, rev, nonce)| Some(turn) == active && t.editor.draft.revision == rev && key == nonce) {
-                        t.failed = true;
+                        t.failure = Some(L::SideChanged);
                         return;
                     }
                 } else if let Some(turn) = active.clone() {
                     t.snapshot = Some((turn, t.editor.draft.revision, token()));
-                    t.failed = false;
+                    t.failure = None;
                     return;
                 }
                 t.snapshot = None;
@@ -334,7 +350,7 @@ impl App {
                 prompt.push_str(&t.question);
                 let request = token();
                 t.pending = Some(request);
-                t.failed = false;
+                t.failure = None;
                 t.watermark = source.document.len();
                 t.editor = Editor::default();
                 t.rebuild("");
@@ -348,7 +364,7 @@ impl App {
         let Some(t) = self.sides.get_mut(&id).filter(|t| t.pending == Some(request)) else { return };
         if done {
             t.pending = None;
-            t.failed = failed;
+            t.failure = failed.then_some(if t.provider == ProviderKind::Codex { L::SideCodexReply } else { L::SideNoReply });
             if failed {
                 if t.editor.draft.text.is_empty() {
                     t.editor.insert(&t.question, false);
@@ -427,13 +443,11 @@ impl App {
         let reason = if unsupported {
             ui.say("Codex only supports the main thread. Draft kept.", "Codex поддерживает только основной чат. Черновик сохранён.")
         } else if !available {
-            ui.say("Connect the source chat first.", "Сначала подключите исходный чат.")
-        } else if t.failed && codex {
-            ui.say("Codex could not return a text-only answer. Draft kept.", "Codex не вернул текстовый ответ. Черновик сохранён.")
+            l.t(L::SideConnect)
+        } else if let Some(reason) = t.failure {
+            l.t(reason)
         } else if codex {
             ui.say("Uses quota and a snapshot of the chat. Local tools cannot run. Codex may use hosted search.", "Расходует лимит и использует снимок чата. Локальные инструменты не запускаются. Возможен поиск на стороне Codex.")
-        } else if t.failed {
-            ui.say("Not sent or interrupted. Check account, size and private data.", "Нет ответа. Проверьте аккаунт, размер и приватные данные.")
         } else {
             ui.say("Syntra · Uses quota · Recent messages only", "Syntra · Расходует лимит · Только последние сообщения")
         };
@@ -465,8 +479,9 @@ impl App {
         if let Some((_, _, key)) = snapshot {
             let confirm = ui.say("Ask with unfinished turn · uses quota", "Спросить с текущим ходом · расход лимита");
             sf.button(ui, status, Action::Side(id, Op::Snapshot(*key)), confirm, confirm);
-        } else if (t.failed || !available) && !t.stream.document.is_empty() {
+        } else if (t.failure.is_some() || !available) && !t.stream.document.is_empty() {
             ui.label(status, reason, Style::Caption, p.secondary);
+            sf.put(status, Action::Disabled, Role::Status, reason);
         } else if !t.history.is_empty() && t.pending.is_none() && t.source == Scope::Foreground {
             let insert = if t.stream.view.selection().is_some_and(|(a, b)| a != b) {
                 ui.say("Insert selection into draft", "Вставить выделенное в черновик")

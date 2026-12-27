@@ -170,11 +170,11 @@ impl App {
         }
         if binding != c.meta {
             if c.attaching > 0 {
-                self.error(self.lang().t(L::Attaching));
+                self.error(self.lang().t(L::WaitAttachments));
                 return;
             }
             if c.started {
-                self.error(self.lang().t(L::Locked));
+                self.error(self.lang().t(L::ChatLocked));
                 return;
             }
             if c.editor.draft.attachments.iter().any(|a| a.source.target != binding.root.target) {
@@ -230,8 +230,12 @@ impl App {
             self.show(Panel::Recover(id), Rect::default());
             return;
         }
-        if c.attaching > 0 || self.requests.values().any(|r| matches!(r, Request::Clipboard(Field::Composer(s)) | Request::Files(s) if *s == id)) {
-            self.error(self.lang().t(L::Attaching));
+        if c.attaching > 0 {
+            self.error(self.lang().t(L::WaitAttachments));
+            return;
+        }
+        if self.requests.values().any(|r| matches!(r, Request::Clipboard(Field::Composer(s)) | Request::Files(s) if *s == id)) {
+            self.error(if self.lang().0 { "Перед отправкой завершите выбор файлов или вставку из буфера обмена." } else { "Finish selecting files or pasting from the clipboard before sending." });
             return;
         }
         if let Some(status) = self.folder_status(id) {
@@ -311,8 +315,24 @@ impl App {
                         c.interrupt = Some((connection, turn.clone()))
                     }
                     AgentCommand::StopWorkers { kind, confirmed } => {
-                        if confirmed.is_empty() || !c.status.ready.as_ref().is_some_and(|r| r.capabilities.stop_worker) || !confirmed.iter().all(|w| c.workers.is_running(w) && c.workers.get(&w.id).is_some_and(|r| r.kind == *kind && r.can_stop)) {
-                            self.error(self.lang().t(L::Failed));
+                        if confirmed.is_empty() {
+                            self.error(if self.lang().0 { "Выберите запущенные задачи для остановки." } else { "Select running tasks to stop." });
+                            return;
+                        }
+                        if !c.status.ready.as_ref().is_some_and(|r| r.capabilities.stop_worker) {
+                            self.error(if self.lang().0 {
+                                "В текущем подключении остановка задач недоступна. Проверьте подключение к провайдеру."
+                            } else {
+                                "Stopping tasks is unavailable on this connection. Check the provider connection."
+                            });
+                            return;
+                        }
+                        if !confirmed.iter().all(|w| c.workers.is_running(w) && c.workers.get(&w.id).is_some_and(|r| r.kind == *kind && r.can_stop)) {
+                            self.error(if self.lang().0 {
+                                "Список доступных для остановки задач изменился. Выберите задачи заново."
+                            } else {
+                                "The list of tasks you can stop changed. Select the tasks again."
+                            });
                             return;
                         }
                     }

@@ -37,7 +37,7 @@ fn prompt_does_not_send_or_replace_a_changed_draft() {
         if stale {
             a.chats.get_mut(&id).unwrap().editor.insert(" changed", false)
         }
-        a.utility_result(*request, Some("---\ndescription: Check\n---\n$1 ($FILE) $$".into()));
+        a.utility_result(*request, Ok("---\ndescription: Check\n---\n$1 ($FILE) $$".into()));
         let result = &a.chats[&id].editor.draft.text;
         if stale {
             assert!(result.ends_with(" changed"))
@@ -55,4 +55,79 @@ fn exit_closes_only_the_tab() {
     assert_ne!(a.current(), Some(id));
     assert!(!a.closing);
     assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Shutdown)));
+}
+
+#[test]
+fn utility_errors_keep_the_draft_and_localize_the_current_request_only() {
+    for language in [Language::Russian, Language::English] {
+        let mut a = scene(1);
+        a.settings.language = language;
+        a.take_effects();
+        let command = "/cloud private-task";
+        let id = invoke(&mut a, command);
+        a.run_utility(a.popup.as_ref().unwrap().field);
+        let effects = a.take_effects();
+        let [Effect::Utility { request, .. }] = effects.as_slice() else { panic!() };
+        a.toast = None;
+        let failure = || Err(syntra_core::phrase!("Connection closed.", "Подключение закрыто.").into());
+        a.utility_result(*request + 1, failure());
+        assert!(a.toast.is_none());
+        a.utility_result(*request, failure());
+        let message = a.toast.as_ref().unwrap().0.clone();
+        assert!(message.starts_with(if a.lang().0 { "Подключение закрыто." } else { "Connection closed." }));
+        assert!(message.contains("Codex Cloud"));
+        assert!(!message.contains("private-task"));
+        assert!(!message.contains(['\u{1e}', '\u{1f}']));
+        assert_eq!(a.chats[&id].editor.draft.text, command);
+        a.utility_result(*request, Ok("stale".into()));
+        assert_eq!(a.toast.as_ref().unwrap().0, message);
+        assert!(a.take_effects().is_empty());
+        for width in [420., 1280.] {
+            frame(&mut a, width);
+            assert!(a.surface.tree.nodes.iter().any(|n| n.role == Role::Alert && n.name == message && n.bounds.w <= width));
+        }
+    }
+}
+
+#[test]
+fn utility_validation_explains_the_specific_argument_and_never_queues_it() {
+    for language in [Language::Russian, Language::English] {
+        let mut a = scene(1);
+        a.settings.language = language;
+        a.take_effects();
+        for (command, en, ru) in
+            [("/daemon bogus", "version, start", "version, start"), ("/worktree .bad", "128 bytes", "128 байт"), ("/cloud-environment", "environment ID", "ID среды"), ("/feedback", "local report", "локального отчёта"), ("/logout", "queued messages", "очередь")]
+        {
+            a.popup = None;
+            a.toast = None;
+            let id = invoke(&mut a, command);
+            a.run_utility(a.popup.as_ref().unwrap().field);
+            let message = &a.toast.as_ref().unwrap().0;
+            assert!(message.contains(if a.lang().0 { ru } else { en }), "{command}: {message}");
+            assert!(a.take_effects().is_empty());
+            assert_eq!(a.chats[&id].editor.draft.text, command);
+        }
+    }
+}
+
+#[test]
+fn invalid_prompts_distinguish_syntax_missing_arguments_and_size_without_inserting() {
+    let mut a = scene(1);
+    a.take_effects();
+    for (command, template, expected) in [
+        ("/prompts:Check", "---\nname: Fixture\n".to_owned(), L::PromptHeader),
+        ("/prompts:Check \"open", "text".to_owned(), L::PromptQuotes),
+        ("/prompts:Check", "$NAME".to_owned(), L::PromptMissing),
+        ("/prompts:Check one", "$2".to_owned(), L::PromptMissing),
+        ("/prompts:Check", "x".repeat(65537), L::PromptLarge),
+        ("/prompts:Check", " ".to_owned(), L::PromptEmpty),
+    ] {
+        let id = invoke(&mut a, command);
+        let effects = a.take_effects();
+        let [Effect::Utility { request, .. }] = effects.as_slice() else { panic!() };
+        a.utility_result(*request, Ok(template.into()));
+        assert_eq!(a.toast.as_ref().unwrap().0, a.lang().t(expected));
+        assert_eq!(a.chats[&id].editor.draft.text, command);
+        assert!(a.take_effects().is_empty());
+    }
 }

@@ -243,7 +243,7 @@ impl CodexAdapter {
             self.list_terminals(thread.as_str(), out);
             return;
         }
-        let invalid = || notice(Severity::Warning, phrase!("Incomplete terminal list", "Неполный список терминалов"));
+        let invalid = || notice(Severity::Warning, phrase!("Codex returned an incomplete terminal list. Refresh it before stopping a process.", "Codex вернул неполный список терминалов. Обновите список перед остановкой процесса."));
         if !v["data"].is_array() || !(v["nextCursor"].is_null() || v["nextCursor"].is_string()) {
             stream.route.emit(out, invalid());
             return;
@@ -268,7 +268,7 @@ impl CodexAdapter {
         }
         let cursor = string(v, "nextCursor");
         if pages.workers.len() > MAX_WORKERS || pages.cursors.len() >= 128 || cursor.is_some_and(|c| !pages.cursors.insert(c.into())) {
-            stream.route.emit(out, notice(Severity::Warning, phrase!("Incomplete terminal list", "Неполный список терминалов")));
+            stream.route.emit(out, invalid());
             return;
         }
         if let Some(cursor) = cursor {
@@ -352,7 +352,7 @@ impl CodexAdapter {
         if terminated {
             stream.terminals.finish(id, WorkerStatus::Stopped, now, &stream.route, out);
         } else {
-            reject(out, stream.route.session, None, RejectReason::Refused, Some(phrase!("Terminal not stopped", "Терминал не остановлен").into()));
+            reject(out, stream.route.session, None, RejectReason::Refused, Some(phrase!("Codex did not stop the terminal. Check the refreshed list of running terminals.", "Codex не остановил терминал. Проверьте обновлённый список запущенных терминалов.").into()));
             self.list_terminals(thread.as_str(), out);
         }
     }

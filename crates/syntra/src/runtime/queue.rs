@@ -1,5 +1,12 @@
 use super::*;
+use syntra_core::phrase;
 use syntra_core::records::{Draft, QueueEdit, QueueItem, MAX_QUEUE_ITEMS, MAX_QUEUE_TEXT};
+
+const ARCHIVED: &str = phrase!("Restore the chat from the archive before sending messages.", "Верните чат из архива, чтобы отправлять сообщения.");
+const APPROVAL: &str = phrase!("Answer the pending approval request in the chat before continuing.", "Ответьте на запрос разрешения в чате, чтобы продолжить.");
+const QUEUE_BUSY: &str = phrase!("Syntra is updating the queue. Wait for the change to finish and retry.", "Syntra обновляет очередь. Дождитесь сохранения изменений и повторите попытку.");
+const QUEUE_CHANGED: &str = phrase!("The message is no longer in the queue. Check whether it was sent or removed.", "Сообщения больше нет в очереди. Проверьте, не отправлено ли оно или не удалено.");
+const RESTORING: &str = phrase!("The chat is being restored. Wait for it to reopen before sending.", "Чат восстанавливается. Дождитесь его открытия перед отправкой.");
 
 fn settings_applied(session: &Session) -> bool {
     let desired = &session.meta.settings;
@@ -77,30 +84,42 @@ impl Engine {
 
     pub(super) fn direct_submit(&mut self, mut sub: Submission, claude_slash: Option<ConnectionId>) {
         let id = sub.session;
-        if self
-            .sessions
-            .get(&id)
-            .is_none_or(|s| !self.settings.enabled(s.meta.provider) || s.meta.settings.awaiting_catalog || sub.settings.awaiting_catalog || s.meta.archived || (sub.steer.is_none() && (!s.state.status().approvals.is_empty() || self.queues.contains_key(&id))))
-        {
+        let blocked = match self.sessions.get(&id) {
+            None => Some(routing::MISSING_SESSION),
+            Some(s) if !self.settings.enabled(s.meta.provider) => Some(routing::DISABLED),
+            Some(s) if s.meta.settings.awaiting_catalog || sub.settings.awaiting_catalog => Some(routing::CATALOG),
+            Some(s) if s.meta.archived => Some(ARCHIVED),
+            Some(s) if sub.steer.is_none() && !s.state.status().approvals.is_empty() => Some(APPROVAL),
+            Some(_) if sub.steer.is_none() && self.queues.contains_key(&id) => {
+                Some(phrase!("This chat has a message queue. Add the message there or wait for the queue to finish.", "В чате есть очередь сообщений. Добавьте сообщение в неё или дождитесь отправки очереди."))
+            }
+            Some(s) if s.resuming.is_some() || s.replacing => Some(RESTORING),
+            Some(s) if s.meta.history.issue.is_some() => Some(routing::HISTORY),
+            Some(_) => None,
+        };
+        if let Some(reason) = blocked {
             self.submit_result(id, sub.message, false);
-            self.failure(Some(id), Error::Busy);
-            return;
-        }
-        if self.sessions.get(&id).is_some_and(|s| s.resuming.is_some() || s.replacing || s.meta.history.issue.is_some()) {
-            self.submit_result(id, sub.message, false);
+            self.failure(Some(id), reason);
             return;
         }
         if let Some(conn) = claude_slash {
-            let reason = if !self.sessions.get(&id).is_some_and(|s| s.connection() == Some(conn) && s.state.status().link == Link::Ready && s.meta.provider == ProviderKind::Claude) {
-                Some(RejectReason::StaleConnection)
-            } else if sub.steer.is_some() || !sub.attachments.is_empty() || !syntra_core::command::claude_slash_invocation(&sub.text).is_some_and(|name| self.processes.get(&conn).is_some_and(|p| !p.signed_out && p.adapter.supports_slash(name))) {
-                Some(RejectReason::Unsupported)
+            if !self.sessions.get(&id).is_some_and(|s| s.connection() == Some(conn) && s.state.status().link == Link::Ready && s.meta.provider == ProviderKind::Claude) {
+                self.submit_result(id, sub.message, false);
+                self.reject(id, None, RejectReason::StaleConnection);
+                return;
+            }
+            let reason = if sub.steer.is_some() {
+                Some(phrase!("Claude commands cannot be sent as follow-ups to an active turn. Wait for the turn to finish.", "Команду Claude нельзя отправить как уточнение к активному ходу. Дождитесь его завершения."))
+            } else if !sub.attachments.is_empty() {
+                Some(phrase!("Claude commands do not accept attachments. Remove the files before running the command.", "Команды Claude не принимают вложения. Уберите файлы перед запуском команды."))
+            } else if !syntra_core::command::claude_slash_invocation(&sub.text).is_some_and(|name| self.processes.get(&conn).is_some_and(|p| !p.signed_out && p.adapter.supports_slash(name))) {
+                Some(phrase!("This command is unavailable in the current Claude session. Check sign-in and select a command from the list.", "Команда недоступна в этой сессии Claude. Проверьте вход в аккаунт и выберите команду из списка."))
             } else {
                 None
             };
             if let Some(reason) = reason {
                 self.submit_result(id, sub.message, false);
-                self.reject(id, None, reason);
+                self.reject_with(id, None, RejectReason::Unsupported, reason);
                 return;
             }
         }
@@ -149,18 +168,21 @@ impl Engine {
     pub(super) fn enqueue(&mut self, id: SessionId, item: Arc<QueueItem>, during: Option<(ConnectionId, NativeId)>) {
         let q = self.queues.get(&id);
         let d = &item.draft;
-        let error =
-            if self.sessions.get(&id).is_none_or(|s| !self.settings.enabled(s.meta.provider) || s.meta.settings.awaiting_catalog || s.failed || s.meta.archived || s.messages.contains(&item.message) || d.attachments.iter().any(|a| a.source.target != s.meta.root.target))
-                || q.is_some_and(|q| q.busy() || q.items.iter().any(|i| i.message == item.message))
-            {
-                Some(syntra_core::phrase!("Cannot queue this message now", "Сейчас нельзя добавить сообщение в очередь"))
-            } else if q.is_some_and(|q| q.items.len() >= MAX_QUEUE_ITEMS) {
-                Some(syntra_core::phrase!("Queue full (32 messages)", "Очередь заполнена (32 сообщения)"))
-            } else if d.text.len() + q.into_iter().flat_map(|q| &q.items).map(|i| i.draft.text.len()).sum::<usize>() > MAX_QUEUE_TEXT {
-                Some(syntra_core::phrase!("Queue text exceeds 1 MiB", "В очереди больше 1 МиБ текста"))
-            } else {
-                None
-            };
+        let error = match self.sessions.get(&id) {
+            None => Some(routing::MISSING_SESSION),
+            Some(s) if !self.settings.enabled(s.meta.provider) => Some(routing::DISABLED),
+            Some(s) if s.meta.settings.awaiting_catalog => Some(routing::CATALOG),
+            Some(s) if s.failed => Some(routing::SAVE_FAILED),
+            Some(s) if s.meta.archived => Some(ARCHIVED),
+            Some(s) if d.attachments.iter().any(|a| a.source.target != s.meta.root.target) => Some(routing::ATTACHMENT),
+            Some(s) if s.messages.contains(&item.message) || q.is_some_and(|q| q.items.iter().any(|i| i.message == item.message)) => Some(routing::DUPLICATE),
+            Some(_) if q.is_some_and(Queue::busy) => Some(QUEUE_BUSY),
+            Some(_) if q.is_some_and(|q| q.items.len() >= MAX_QUEUE_ITEMS) => Some(phrase!("Queue full (32 messages). Remove a message or wait for one to be sent.", "Очередь заполнена (32 сообщения). Удалите одно сообщение или дождитесь его отправки.")),
+            Some(_) if d.text.len() + q.into_iter().flat_map(|q| &q.items).map(|i| i.draft.text.len()).sum::<usize>() > MAX_QUEUE_TEXT => {
+                Some(phrase!("Queue text exceeds 1 MiB. Shorten this message or remove a queued message.", "В очереди больше 1 МиБ текста. Сократите сообщение или удалите одно из очереди."))
+            }
+            Some(_) => None,
+        };
         if let Some(reason) = error {
             self.submit_result(id, item.message.clone(), false);
             self.failure(Some(id), reason);
@@ -199,14 +221,14 @@ impl Engine {
             if matches!(action, QueueAction::Take(_)) {
                 self.submit_result(id, message, false);
             }
-            self.failure(Some(id), Error::Busy);
+            self.failure(Some(id), if self.queues.contains_key(&id) { QUEUE_BUSY } else { QUEUE_CHANGED });
             return;
         };
         let Some(index) = q.items.iter().position(|i| i.message == message) else {
             if matches!(action, QueueAction::Take(_)) {
                 self.submit_result(id, message, false);
             }
-            self.failure(Some(id), Error::InvalidData);
+            self.failure(Some(id), QUEUE_CHANGED);
             return;
         };
         let edit = match action {
@@ -214,21 +236,22 @@ impl Engine {
             QueueAction::Remove => QueueEdit::Remove(message),
             QueueAction::Take(revision) => QueueEdit::Take { message, revision },
             QueueAction::Continue => {
-                if index != 0
-                    || !matches!(q.gate, Gate::Paused(_))
-                    || self.sessions.get(&id).is_none_or(|s| {
-                        s.failed
-                            || s.meta.archived
-                            || !self.settings.enabled(s.meta.provider)
-                            || s.state.status().turn.is_some()
-                            || !s.state.status().approvals.is_empty()
-                            || s.pending.is_some()
-                            || s.waiting.is_some()
-                            || s.resuming.is_some()
-                            || s.meta.history.issue.is_some()
-                    })
-                {
-                    self.failure(Some(id), Error::Busy);
+                let blocked = match self.sessions.get(&id) {
+                    None => Some(routing::MISSING_SESSION),
+                    Some(_) if index != 0 || !matches!(q.gate, Gate::Paused(_)) => Some(phrase!("Only the first message in a paused queue can resume sending.", "Продолжить отправку можно только с первого сообщения приостановленной очереди.")),
+                    Some(s) if s.failed => Some(routing::SAVE_FAILED),
+                    Some(s) if s.meta.archived => Some(ARCHIVED),
+                    Some(s) if !self.settings.enabled(s.meta.provider) => Some(routing::DISABLED),
+                    Some(s) if !s.state.status().approvals.is_empty() => Some(APPROVAL),
+                    Some(s) if s.state.status().turn.is_some() || s.pending.is_some() || s.waiting.is_some() => {
+                        Some(phrase!("Wait for the current turn or send to finish before resuming the queue.", "Дождитесь завершения текущего хода или отправки, затем продолжите очередь."))
+                    }
+                    Some(s) if s.resuming.is_some() => Some(RESTORING),
+                    Some(s) if s.meta.history.issue.is_some() => Some(routing::HISTORY),
+                    Some(_) => None,
+                };
+                if let Some(reason) = blocked {
+                    self.failure(Some(id), reason);
                     return;
                 }
                 if self.sessions[&id].connection().is_none() {

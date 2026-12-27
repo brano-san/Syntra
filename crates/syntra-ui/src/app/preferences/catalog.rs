@@ -129,7 +129,7 @@ impl App {
                     Status::Idle => say("Local only", "Только здесь"),
                     Status::Saving => say("Saving…", "Запись…"),
                     Status::Saved => say("Saved", "Сохранено"),
-                    Status::Error => say("Check folder access", "Проверьте доступ"),
+                    Status::Error => say("Check log folder", "Проверьте папку журналов"),
                 };
                 vec![
                     Item::new(say("Warnings and errors", "Предупреждения и ошибки"), A::Disabled).help(say("Logs never include messages, paths or account data.", "Без сообщений, путей и данных учётных записей.")).value(state),
@@ -163,13 +163,14 @@ impl App {
     }
 
     pub(super) fn provider_summary(&self, target: &Target, provider: ProviderKind) -> (String, Option<String>) {
-        let t = |k| self.lang().t(k);
+        let l = self.lang();
+        let t = |k| l.t(k);
         match self.setup.get(&(provider, target.clone())) {
             Some(ProviderSetup::Ready { version, executable, .. }) => (version.as_ref().map_or_else(|| t(L::Ready).into(), |v| format!("{} · {v}", t(L::Ready))), Some(executable.clone())),
             Some(ProviderSetup::SignedOut { executable, .. }) => (t(L::SignedOut).into(), Some(executable.clone())),
-            Some(ProviderSetup::Missing { searched }) => (t(L::Missing).into(), Some(searched.clone())),
-            Some(ProviderSetup::Foreign { found }) => (t(L::Foreign).into(), Some(found.clone())),
-            Some(ProviderSetup::Failed { reason }) => (t(L::Failed).into(), Some(reason.clone())),
+            Some(ProviderSetup::Missing { searched }) => (t(L::Missing).into(), Some(l.pick(searched).into_owned())),
+            Some(ProviderSetup::Foreign { found }) => (t(L::Foreign).into(), Some(l.pick(found).into_owned())),
+            Some(ProviderSetup::Failed { reason }) => (t(L::CheckFailed).into(), Some(l.pick(reason).into_owned())),
             Some(ProviderSetup::Checking) => (t(L::Checking).into(), None),
             _ => (t(L::NoData).into(), None),
         }
@@ -184,7 +185,7 @@ impl App {
             let open = self.preferences.detail == Some(i);
             let (mut detail, advanced) = match host {
                 Some(HostStatus::Ready(f)) => (format!("{} · {}", t(L::Ready), f.os), Some(format!("{} · {} · {}", f.helper_version, f.user, f.home))),
-                Some(HostStatus::Lost { reason }) => (t(L::Idle).into(), Some(reason.clone())),
+                Some(HostStatus::Lost { reason }) => (t(L::HostUnavailable).into(), Some(l.pick(reason).into_owned())),
                 Some(HostStatus::Connecting) => (t(L::Connecting).into(), None),
                 _ => (t(L::Idle).into(), None),
             };

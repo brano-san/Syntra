@@ -15,7 +15,7 @@ fn load(a: &mut App, source: &TargetPath, project: ProjectId, selected: &Worktre
     let [Effect::ReadGit { request, root, query: GitQuery::Worktrees }] = effects.as_slice() else { panic!("{effects:?}") };
     assert_eq!(root, source);
     let known = Worktree { path: root.path.to_string(), head: selected.head.clone(), branch: Some("main".into()) };
-    a.update(Update::GitData { request: *request, data: Some(GitData::Worktrees(vec![known, selected.clone()])) });
+    a.update(Update::GitData { request: *request, data: Ok(GitData::Worktrees(vec![known, selected.clone()])) });
     a.drain();
     let rows = &a.popup.as_ref().unwrap().entries;
     assert!(!rows.iter().any(|i| matches!(i.action, Action::Worktree(_, Step::Pick(0)))));
@@ -51,7 +51,7 @@ fn existing_worktree_requires_current_project_target_and_explicit_revalidation()
         if cancel {
             a.run(Action::Dismiss, Rect::default(), &mut Window::default());
         }
-        let reply = || Update::GitData { request, data: Some(GitData::Verified(selected.clone())) };
+        let reply = || Update::GitData { request, data: Ok(GitData::Verified(selected.clone())) };
         a.update(reply());
         a.update(reply());
         a.drain();
@@ -89,18 +89,21 @@ fn lost_creation_reply_offers_manual_recovery_without_repeating_checkout() {
     a.run_utility(a.popup.as_ref().unwrap().field);
     let effects = a.take_effects();
     let [Effect::Utility { request, operation: Utility::Worktree(_), .. }] = effects.as_slice() else { panic!() };
-    a.utility_result(*request, None);
+    a.utility_result(*request, Err(String::new()));
+    assert!(a.toast.as_ref().unwrap().0.contains("Git"));
     dispatch(&mut a);
     let path = if cfg!(windows) { "D:/Projects/Syntra-test" } else { "/Projects/Syntra-test" };
     let tree = Worktree { path: path.into(), branch: None, head: "a".repeat(40) };
     load(&mut a, &source, project, &tree);
     let request = verify(&mut a, &source, &tree);
-    a.update(Update::GitData { request, data: None });
+    a.update(Update::GitData { request, data: Err("Git is missing".into()) });
     a.drain();
+    assert_eq!(a.toast.as_ref().unwrap().0, "Git is missing");
+    assert!(a.popup.as_ref().unwrap().entries.iter().any(|row| row.name == a.lang().t(L::TreeVerify)));
     assert!(a.take_effects().is_empty());
     load(&mut a, &source, project, &tree);
     let request = verify(&mut a, &source, &tree);
-    a.update(Update::GitData { request, data: Some(GitData::Verified(tree)) });
+    a.update(Update::GitData { request, data: Ok(GitData::Verified(tree)) });
     a.drain();
     assert!(matches!(a.take_effects().as_slice(), [Effect::AddWorkspace { project: Some(p), target: Target::Local, path: added }] if *p == project && added == path));
     a.folders.front_mut().unwrap().deadline = Instant::now();
@@ -109,7 +112,7 @@ fn lost_creation_reply_offers_manual_recovery_without_repeating_checkout() {
     click_tree(&mut a, Step::Connect);
     let effects = a.take_effects();
     let [Effect::ReadGit { query: GitQuery::VerifyWorktree(tree), request, .. }] = effects.as_slice() else { panic!() };
-    a.update(Update::GitData { request: *request, data: Some(GitData::Verified(tree.clone())) });
+    a.update(Update::GitData { request: *request, data: Ok(GitData::Verified(tree.clone())) });
     a.drain();
     assert!(matches!(a.take_effects().as_slice(), [Effect::AddWorkspace { project: Some(p), target: Target::Local, path: added }] if *p == project && added == path));
 }

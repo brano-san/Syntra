@@ -167,12 +167,21 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
         let info = self.context.images.iter().rev().find(|j| j.key == key);
         let alt = pick(alt.trim(), self.ui.russian);
         if let Some(error) = info.and_then(|j| j.error.as_deref()) {
-            let text = unavailable(self.ui, error);
-            let area = Rect::new(x, self.y, w, self.px(36.));
-            self.item(area, Draw::Fill(self.ui.palette.code, self.px(6.)), None);
-            let label = if alt.is_empty() { text.to_owned() } else { format!("{text} · {alt}") };
-            self.label(area.inset(self.px(8.), 0.), label, TextRole::Control, self.ui.palette.secondary);
-            self.y += area.h + self.px(4.);
+            let title = unavailable(self.ui, error);
+            let alt = if matches!(&image, ImageSource::Path(path) if path == alt.as_ref()) { alt.rsplit(['/', '\\']).next().unwrap_or_default() } else { alt.as_ref() };
+            let label = if alt.is_empty() { title.to_owned() } else { format!("{title} · {}", alt.chars().take(128).collect::<String>()) };
+            let reason = Lang(self.ui.russian).image_reason(error);
+            let bg = self.scene.items.len();
+            let top = self.y;
+            let gap = self.px(8.);
+            let width = (w - 2. * gap).max(1.);
+            self.item(Rect::new(x, top, w, 0.), Draw::Fill(self.ui.palette.code, self.px(6.)), None);
+            self.y += gap;
+            self.descriptive_text(&label, TextRole::Control, self.ui.palette.text, x + gap, width);
+            self.descriptive_text(&reason, TextRole::Caption, self.ui.palette.secondary, x + gap, width);
+            self.y += gap;
+            self.scene.items[bg].rect.h = self.y - top;
+            self.y += self.px(4.);
             return;
         }
         let ratio = info.map_or_else(|| encoded_ratio(&image).unwrap_or(1.6), |j| j.width.max(1) as f32 / j.height.max(1) as f32);
@@ -523,7 +532,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
         self.y += h;
     }
 
-    fn descriptive_text(&mut self, text: &str, role: TextRole, color: Color, x: f32, width: f32) {
+    pub(super) fn descriptive_text(&mut self, text: &str, role: TextRole, color: Color, x: f32, width: f32) {
         let y = self.y;
         self.control_text(text, role, color, x, width);
         self.item(Rect::new(x, y, width, self.y - y), Draw::Description(text.into()), None);

@@ -723,8 +723,36 @@ fn diagnostics_errors_and_redaction() {
     assert!(matches!(&out.events[0].event, AgentEvent::Disconnected { reason: DisconnectReason::SignedOut, .. }));
     let mut a = initialized();
     let mut out = Outbox::default();
-    a.exited(Some(2), "fatal error", &mut out);
-    assert!(matches!(&out.events[0].event,AgentEvent::Disconnected{detail,..} if detail.contains("fatal error") && detail.contains('2')));
+    a.exited(Some(2), "fatal error in /home/private: permission denied", &mut out);
+    assert!(matches!(&out.events[0].event,AgentEvent::Disconnected{detail,..} if detail.contains("permissions") && detail.contains('2') && !detail.contains("private") && !detail.contains("fatal error")));
+}
+
+#[test]
+fn assistant_error_snapshots_never_become_raw_chat_text() {
+    let mut a = initialized();
+    let out = input(&mut a, json!({"type":"assistant", "error":"authentication_failed", "message":{"id":"m", "content":[{"type":"text", "text":"API error: private /home/user/pass"}]}}));
+    assert!(out.events.iter().any(|e| matches!(&e.event, AgentEvent::Notice { text, .. } if text.contains("Sign in") && text.contains("Войдите"))));
+    assert!(!format!("{out:?}").contains("private"));
+    assert!(out.account.iter().any(|event| matches!(event,AgentEvent::Quota(q) if q.availability == QuotaAvailability::SignedOut)));
+}
+
+#[test]
+fn failed_turn_explains_status_and_budget_without_echoing_details() {
+    for (status, subtype, english, russian) in [
+        (Some(413), "error", "HTTP 413", "вложения"),
+        (Some(429), "error", "HTTP 429", "лимит"),
+        (Some(529), "error", "HTTP 529", "временно недоступен"),
+        (None, "error_max_turns", "turn limit", "лимита ходов"),
+        (None, "error_max_budget_usd", "spending limit", "лимита расходов"),
+        (None, "error", "Check the last action", "последнее действие"),
+    ] {
+        let mut a = initialized();
+        let out = input(&mut a, json!({"type":"result","subtype":subtype,"is_error":true,"api_error_status":status,"errors":["private /home/user/pass"]}));
+        let AgentEvent::TurnEnded { outcome: TurnOutcome::Failed { message }, .. } = &out.events.last().unwrap().event else { panic!() };
+        assert!(syntra_core::phrase::pick(message, false).contains(english), "{message}");
+        assert!(syntra_core::phrase::pick(message, true).contains(russian), "{message}");
+        assert!(!message.contains("private"));
+    }
 }
 
 #[test]

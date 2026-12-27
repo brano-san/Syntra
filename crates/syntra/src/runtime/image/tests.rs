@@ -378,6 +378,9 @@ fn ico_prefers_nearest_sufficient_then_depth_and_skips_broken_entries() {
 fn limits_precede_pixel_allocation() {
     let mut png = png_bytes((1, 1), png::ColorType::Grayscale, png::BitDepth::Eight, &[0]);
     patch_header(&mut png, (4097, 4096), false);
+    let message = super::icon(&png).err().unwrap().to_string();
+    assert!(syntra_core::phrase::pick(&message, true).contains("64 МиБ"));
+    assert!(syntra_core::phrase::pick(&message, false).contains("Reduce the image dimensions"));
     let mut gif = animated_gif();
     gif[6..10].fill(255);
     let mut jpeg = jpeg_blocks(3, false, None, 0);

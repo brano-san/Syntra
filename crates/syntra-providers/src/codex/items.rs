@@ -399,7 +399,17 @@ fn result(v: &Value, item: &mut Item, secret: bool) -> OperationResult {
         duration_ms: v["durationMs"].as_u64(),
         output,
         changes: std::mem::take(&mut item.changes),
-        error: field(&v["error"], "message").map(|text| if secret || crate::credential(&text) { phrase!("Codex operation failed", "Ошибка операции Codex").into() } else { text }),
+        error: string(&v["error"], "message").map(|_| {
+            rpc::cause(&v["error"], secret).map(String::from).unwrap_or_else(|| {
+                match string(v, "type") {
+                    Some("fileChange") => phrase!("Codex could not change the file. Check its current contents and write permissions.", "Codex не смог изменить файл. Проверьте текущее содержимое и права на запись."),
+                    Some("commandExecution") => phrase!("Codex could not run the command. Check the program and working folder.", "Codex не смог выполнить команду. Проверьте программу и рабочую папку."),
+                    Some("mcpToolCall") => phrase!("The MCP tool call failed. Check the server connection and tool access.", "Не удалось вызвать инструмент MCP. Проверьте подключение к серверу и права доступа к инструменту."),
+                    _ => phrase!("Codex could not complete this operation. Check the input and permissions.", "Codex не смог завершить операцию. Проверьте входные данные и разрешения."),
+                }
+                .into()
+            })
+        }),
     }
 }
 

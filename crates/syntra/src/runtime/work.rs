@@ -1,6 +1,7 @@
 use super::*;
+use syntra_core::phrase;
 use syntra_host::proto::{Request, Reply, HostErrorKind};
-use syntra_ui::effect::{IconState, OpenAction, ResolvedLink};
+use syntra_ui::effect::{FilePreview, IconState, OpenAction, ResolvedLink};
 use syntra_core::command::Attachment;
 use syntra_core::git::{AgentEdit, EditAction, EditResult, GitData};
 use std::path::Path;
@@ -49,7 +50,7 @@ enum Key {
     Attach(SessionId),
     CheckAttachments(u64),
     Preview(u64),
-    Other,
+    Other(&'static str),
 }
 impl Key {
     fn of(effect: &Effect) -> Self {
@@ -72,10 +73,22 @@ impl Key {
             Effect::GalleryIndex { request, .. } => Key::GalleryIndex(*request),
             Effect::GalleryPage { request, .. } => Key::GalleryPage(*request),
             Effect::DecodeImage { key, .. } => Key::Image(*key),
+            Effect::RestoreIcons(_) => Self::Other(phrase!("Could not restore project icons.", "Не удалось восстановить значки проектов.")),
             Effect::SetProjectIcon { project, .. } => Key::Icon(*project),
             Effect::AttachFiles { session, .. } | Effect::StorePastedImage { session, .. } => Self::Attach(*session),
             Effect::OpenResource { action: OpenAction::Preview(key), .. } => Self::Preview(*key),
-            _ => Self::Other,
+            Effect::OpenResource { action, .. } | Effect::EmbeddedImage { action, .. } => Self::Other(match action {
+                OpenAction::Open => phrase!("Could not open the file or folder.", "Не удалось открыть файл или папку."),
+                OpenAction::Reveal => phrase!("Could not show the file in its folder.", "Не удалось показать файл в папке."),
+                OpenAction::Save => phrase!("Could not save a copy of the file.", "Не удалось сохранить копию файла."),
+                OpenAction::CopyImage => phrase!("Could not copy the image.", "Не удалось скопировать изображение."),
+                OpenAction::Preview(_) => phrase!("Preview unavailable.", "Предпросмотр недоступен."),
+            }),
+            Effect::ResolveLink { .. } => Self::Other(phrase!("Could not resolve the link.", "Не удалось определить, куда ведёт ссылка.")),
+            Effect::OpenUrl { .. } => Self::Other(phrase!("Could not open the link.", "Не удалось открыть ссылку.")),
+            Effect::LoadIndex { .. } => Self::Other(phrase!("Could not load the message list.", "Не удалось загрузить список сообщений.")),
+            Effect::LoadLeaf { .. } | Effect::LoadBlocks { .. } => Self::Other(phrase!("Could not load part of the chat history.", "Не удалось загрузить часть истории чата.")),
+            _ => Self::Other(phrase!("Could not load the requested data.", "Не удалось загрузить запрошенные данные.")),
         }
     }
 }
@@ -127,7 +140,7 @@ pub(super) struct Pool {
 
 impl Pool {
     pub(super) fn blocks_restart(&self) -> bool {
-        self.pending.values().any(|(key, _, _)| matches!(key, Key::Import(..) | Key::Export(_) | Key::Edit(..) | Key::Utility(_) | Key::Icon(_) | Key::Attach(_) | Key::CheckAttachments(_) | Key::Other)) || !self.deferred.is_empty()
+        self.pending.values().any(|(key, _, _)| matches!(key, Key::Import(..) | Key::Export(_) | Key::Edit(..) | Key::Utility(_) | Key::Icon(_) | Key::Attach(_) | Key::CheckAttachments(_) | Key::Other(_))) || !self.deferred.is_empty()
     }
 
     pub(super) fn depths(&self) -> [usize; 4] {
@@ -206,7 +219,7 @@ impl Pool {
 
     fn queue_with_check(&mut self, effect: Effect, root: Option<TargetPath>, targets: &[Target], check: Option<Check>) -> Result<()> {
         let key = Key::of(&effect);
-        if !matches!(key, Key::Other | Key::Attach(_)) {
+        if !matches!(key, Key::Other(_) | Key::Attach(_)) {
             self.cancel(key);
         }
         let bytes = match &effect {
@@ -216,7 +229,9 @@ impl Pool {
             _ => 0,
         };
         if bytes + self.pending.values().map(|(_, _, b)| b).sum::<usize>() > LIMIT {
-            return Err(Error::TooLarge);
+            return Err(Error::Service(
+                phrase!("Files waiting for processing exceed 64 MiB. Wait for the current tasks to finish or select a smaller file.", "Суммарный размер данных в обработке превысит 64 МиБ. Дождитесь завершения текущих задач или выберите файл поменьше.").into(),
+            ));
         }
         self.next += 1;
         let cancel = Cancellation::default();
@@ -236,12 +251,23 @@ impl Engine {
     fn work_failed(&mut self, key: Key, error: Error) {
         match key {
             Key::ReadGit(request) | Key::Edit(_, request) => {
-                self.emit(Update::GitData { request, data: None });
+                let reason = match (key, error) {
+                    (Key::Edit(..), Error::InvalidData) => {
+                        phrase!("Cannot confirm the edit for the current turn. Wait for the chat to finish and reopen the preview.", "Не удалось подтвердить правку в текущем ходе. Дождитесь ответа и заново откройте предпросмотр.").into()
+                    }
+                    (_, Error::InvalidData) => phrase!("The Git service returned an unexpected response. Refresh changes.", "Служба Git вернула неожиданный ответ. Обновите список изменений.").into(),
+                    (_, e) => e.to_string(),
+                };
+                self.emit(Update::GitData { request, data: Err(reason) });
                 return;
             }
             Key::Export(request) => {
                 use syntra_ui::effect::ExportResult;
-                let result = if matches!(error, Error::Cancelled) { ExportResult::Cancelled } else { ExportResult::Failed };
+                let result = match error {
+                    Error::Cancelled => ExportResult::Cancelled,
+                    Error::Busy => ExportResult::Busy,
+                    _ => ExportResult::Failed,
+                };
                 self.emit(Update::Exported { request, result });
                 return;
             }
@@ -253,17 +279,20 @@ impl Engine {
                 self.emit(Update::Compared { request, result: Err(issue) });
                 return;
             }
-            Key::Import(request, _) => {
-                let message = match error {
-                    Error::TooLarge => syntra_core::phrase!("Archive exceeds safety limit", "Архив превышает лимит размера"),
-                    Error::InvalidData => syntra_core::phrase!("Invalid or changed archive", "Архив повреждён или изменился"),
-                    _ => syntra_core::phrase!("Cannot read this location. Check the target and permissions.", "Нет доступа к истории. Проверьте среду и права."),
+            Key::Import(request, provider) => {
+                let reason = match error {
+                    Error::TooLarge => phrase!("The archive exceeds the import limit. Select a smaller conversation.", "Архив превышает лимит импорта. Выберите чат меньшего размера.").into(),
+                    Error::InvalidData => phrase!("The archive is damaged or has changed. Refresh the list and select the chat again.", "Архив повреждён или изменился. Обновите список и выберите чат заново.").into(),
+                    Error::Unsupported => phrase!("Local history import is unavailable. Check that the provider is enabled.", "Импорт локальной истории недоступен. Проверьте, включён ли провайдер.").into(),
+                    Error::Closed => phrase!("The history folder is offline. Reconnect to its environment.", "Папка истории недоступна. Восстановите подключение к её среде.").into(),
+                    _ => error.to_string(),
                 };
-                self.emit(Update::ImportFailed { request, message: message.into() });
+                let message = format!("{} · {reason}", provider.label());
+                self.emit(Update::ImportFailed { request, message });
                 return;
             }
             Key::Utility(request) => {
-                self.emit(Update::Utility { request, result: None, logout: None });
+                self.emit(Update::Utility { request, result: Err(error.to_string()), logout: None });
                 return;
             }
             Key::FileSuggestions(request) => {
@@ -275,13 +304,39 @@ impl Engine {
                 self.emit(Update::AttachmentsChecked { request, available: false });
                 return;
             }
-            Key::Preview(key) => self.emit(Update::Preview { key, text: "".into(), truncated: false }),
+            Key::Preview(key) => {
+                self.emit(Update::Preview { key, preview: FilePreview::Failed(error.to_string()) });
+                return;
+            }
             Key::GalleryIndex(request) => self.emit(Update::GalleryIndex { request, entries: None }),
             Key::GalleryPage(request) => self.emit(Update::GalleryPage { request, pictures: Vec::new() }),
             Key::Image(key) => self.emit(Update::Image { key, image: Err(error.to_string()) }),
             _ => {}
         }
-        self.failure(None, error);
+        let action = match key {
+            Key::Attach(_) => phrase!("Could not attach the file.", "Не удалось добавить вложение."),
+            Key::Icon(_) => phrase!("Could not read the project icon.", "Не удалось прочитать значок проекта."),
+            Key::Copy => phrase!("Could not copy the selection.", "Не удалось скопировать выделенный текст."),
+            Key::Image(_) => phrase!("Could not load the image.", "Не удалось загрузить изображение."),
+            Key::GalleryIndex(_) | Key::GalleryPage(_) => phrase!("Could not load images from this chat.", "Не удалось загрузить изображения чата."),
+            Key::History => phrase!("Could not search chat history.", "Не удалось выполнить поиск по истории чатов."),
+            Key::Find(_) => phrase!("Could not search this chat.", "Не удалось выполнить поиск в чате."),
+            Key::InspectTurn(_) => phrase!("Could not load turn details.", "Не удалось загрузить подробности хода."),
+            Key::TurnUsage(_) => phrase!("Could not load token usage for this turn.", "Не удалось загрузить расход токенов за этот ход."),
+            Key::Other(action) => action,
+            _ => return self.failure(None, error),
+        };
+        let reason = match (key, &error) {
+            (Key::Icon(_), Error::TooLarge) => phrase!("The file exceeds 4 MiB. Compress the image or select a smaller file.", "Файл больше 4 МиБ. Сожмите изображение или выберите файл поменьше."),
+            (Key::Icon(_), Error::Host(e)) if e.kind == HostErrorKind::NotFound => phrase!("The file was moved or deleted. Select an existing image.", "Файл перемещён или удалён. Выберите существующее изображение."),
+            (Key::Icon(_), Error::Host(e)) if e.kind == HostErrorKind::PermissionDenied => phrase!("Read access denied. Check permissions or choose another image.", "Нет прав на чтение файла. Проверьте права или выберите другое изображение."),
+            (Key::Copy, Error::TooLarge) => phrase!("The selection exceeds 64 MiB. Copy the text in smaller parts.", "Выделено больше 64 МиБ. Скопируйте текст по частям."),
+            (Key::Copy, Error::InvalidData) => phrase!("The selected messages have changed. Select the text again.", "Выбранные сообщения изменились. Выделите текст заново."),
+            (Key::Attach(_), Error::TooLarge) => phrase!("Each attachment must be 64 MiB or smaller. Select a smaller file.", "Размер каждого вложения ограничен 64 МиБ. Выберите файл поменьше."),
+            (_, Error::Closed) => phrase!("The connection was lost. Reconnect to the selected environment.", "Соединение прервалось. Подключитесь к выбранной среде заново."),
+            _ => return self.failure(None, error.context(action)),
+        };
+        self.failure(None, format!("{action} {reason}"));
     }
     pub(super) fn job(&mut self, effect: Effect) {
         let key = Key::of(&effect);
@@ -336,8 +391,17 @@ impl Engine {
         if let Effect::Utility { root, provider, profile, operation, .. } = &effect {
             let scope = QuotaScope { provider: *provider, target: root.target.clone() };
             let logout = matches!(operation, syntra_core::command::Utility::Logout(_));
-            if !self.settings.enabled(*provider) || operation.account_bound() && *profile != self.quota.profile(&scope) || logout && self.sessions.values().any(|s| s.meta.provider == *provider && s.meta.root.target == root.target && s.state.status().turn.is_some()) {
-                self.work_failed(key, Error::Busy);
+            let blocked = if !self.settings.enabled(*provider) {
+                Some(phrase!("Enable the provider in Settings and try again.", "Включите провайдер в настройках и повторите попытку."))
+            } else if operation.account_bound() && *profile != self.quota.profile(&scope) {
+                Some(phrase!("The account changed. Check the active account and reopen the command.", "Учётная запись изменилась. Проверьте активный аккаунт и откройте команду заново."))
+            } else if logout && self.sessions.values().any(|s| s.meta.provider == *provider && s.meta.root.target == root.target && s.state.status().turn.is_some()) {
+                Some(phrase!("A chat is still running. Wait for it to finish or stop it before signing out.", "В одном из чатов идёт работа. Дождитесь завершения или остановите её перед выходом из аккаунта."))
+            } else {
+                None
+            };
+            if let Some(message) = blocked {
+                self.work_failed(key, Error::Service(format!("{} · {message}", provider.label())));
                 return;
             }
         }
@@ -350,7 +414,7 @@ impl Engine {
             }
         }
         if matches!(&effect,Effect::AttachFiles{paths,..} if paths.len()>64) {
-            self.work_failed(key, Error::TooLarge);
+            self.work_failed(key, too_many_files());
             return;
         }
         if let Key::Import(_, provider) = key {
@@ -427,7 +491,7 @@ impl Engine {
         }
         match job.result {
             Ok(Output { update, icon, archive, comparison, edit, .. }) => {
-                if let (Some((id, connection, turn, path)), Some(Update::GitData { data: Some(GitData::Edit(result)), .. })) = (edit, &update) {
+                if let (Some((id, connection, turn, path)), Some(Update::GitData { data: Ok(GitData::Edit(result)), .. })) = (edit, &update) {
                     if let Some(s) = self.sessions.get_mut(&id).filter(|s| s.connection() == Some(connection) && s.state.status().last_finished_turn.as_ref() == Some(&turn)) {
                         match &**result {
                             EditResult::Preview { version, .. } => s.edit_preview = Some((connection, turn, path, version.clone())),
@@ -470,7 +534,16 @@ impl Engine {
 }
 
 pub(super) fn picked(targets: &[Target], target: Target, path: &str) -> Result<TargetPath> {
-    syntra_ui::effect::picked_path(targets, target, path).map_err(|_| Error::InvalidData)
+    syntra_ui::effect::picked_path(targets, target, path).map_err(|e| {
+        use syntra_ui::effect::PickError;
+        Error::Service(
+            match e {
+                PickError::UnknownDistro(_) => phrase!("The WSL distribution is not connected. Add it in Settings or choose a local path.", "Дистрибутив WSL не подключён. Добавьте его в настройках или выберите локальный путь."),
+                PickError::Invalid => phrase!("This path cannot be resolved safely. Choose a local path or a path in one connected WSL distribution.", "Не удалось однозначно определить путь. Выберите локальный путь или путь в подключённом дистрибутиве WSL."),
+            }
+            .into(),
+        )
+    })
 }
 
 fn stat(port: &dyn WorkPort, target: &Target, path: String, base: Option<String>, cancel: &Cancellation) -> Result<syntra_host::proto::FileStat> {
@@ -493,6 +566,28 @@ fn beginning(port: &dyn WorkPort, source: &TargetPath, cancel: &Cancellation) ->
         if !truncated || bytes.0.is_empty() || data.len() >= PREVIEW_LIMIT {
             return Ok((data, truncated));
         }
+    }
+}
+
+fn file_preview(data: &[u8], truncated: bool) -> FilePreview {
+    if data.is_empty() {
+        return if truncated {
+            FilePreview::Failed(phrase!("The file changed while being read. Open the preview again.", "Файл изменился во время чтения. Откройте предпросмотр заново.").into())
+        } else {
+            FilePreview::Empty
+        };
+    }
+    if data.contains(&0) {
+        return FilePreview::Binary;
+    }
+    let end = if truncated { data.iter().rposition(|b| *b == b'\n').map_or(data.len(), |end| end + 1) } else { data.len() };
+    FilePreview::Text { text: String::from_utf8_lossy(&data[..end]).as_ref().into(), truncated }
+}
+
+fn import_error(error: Error) -> Error {
+    match error {
+        Error::Busy => Error::Service(phrase!("The conversation file changed while being read. Wait for the session to finish, then refresh the list.", "Файл чата изменился во время чтения. Дождитесь завершения сеанса и обновите список.").into()),
+        _ => error,
     }
 }
 
@@ -538,13 +633,16 @@ fn device(part: &str) -> bool {
 
 fn image_bytes(port: &dyn WorkPort, target: &Target, base: &str, path: String, limit: usize, cancel: &Cancellation) -> Result<Vec<u8>> {
     if !valid_path(target, &path) || !valid_path(target, base) {
-        return Err(Error::InvalidData);
+        return Err(Error::Service(phrase!("Invalid image path. Use a file in the project folder.", "Недопустимый путь к изображению. Выберите файл в папке проекта.").into()));
     }
     let info = stat(port, target, path, Some(base.to_owned()), cancel)?;
     if !valid_path(target, &info.path) || !inside(port, target, base, &info.path, cancel)? {
-        return Err(Error::InvalidData);
+        return Err(Error::Service(phrase!("Syntra could not verify that this image is inside the project. Copy it into the project folder.", "Не удалось подтвердить, что изображение находится внутри проекта. Скопируйте его в папку проекта.").into()));
     }
-    if info.directory || info.size > limit as u64 {
+    if info.directory {
+        return Err(Error::Service(phrase!("The image path points to a folder. Specify an image file.", "Путь к изображению указывает на папку. Укажите файл изображения.").into()));
+    }
+    if info.size > limit as u64 {
         return Err(Error::TooLarge);
     }
     read(port, &TargetPath { target: target.clone(), path: info.path.into() }, limit, cancel)
@@ -630,7 +728,11 @@ fn resolve(port: &dyn WorkPort, target: &Target, base: String, link: String, can
     if url(&link) {
         return Ok(ResolvedLink::Url(link));
     }
-    let link = if link.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("file:")) { file_uri(target, &link).ok_or(Error::InvalidData)? } else { link };
+    let link = if link.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("file:")) {
+        file_uri(target, &link).ok_or_else(|| Error::Service(phrase!("Invalid file link. Check the file address and the selected environment.", "Некорректная ссылка на файл. Проверьте адрес файла и выбранную среду.").into()))?
+    } else {
+        link
+    };
     let (path, last) = suffix(&link);
     let (path, first) = suffix(path);
     let (line, column) = if first.is_some() { (first, last) } else { (last, None) };
@@ -643,12 +745,16 @@ fn resolve(port: &dyn WorkPort, target: &Target, base: String, link: String, can
         path
     };
     if !valid_path(target, path) || !valid_path(target, &base) {
-        return Ok(ResolvedLink::Blocked { reason: syntra_core::phrase!("Invalid path", "Недопустимый путь").into() });
+        return Ok(ResolvedLink::Blocked {
+            reason: phrase!("This link contains an invalid path. Check the file name and the project folder.", "В ссылке указан недопустимый путь. Проверьте имя файла и папку проекта.").into()
+        });
     }
     match stat(port, target, path.into(), Some(base.clone()), cancel) {
         Ok(info) => {
             if !valid_path(target, &info.path) {
-                return Ok(ResolvedLink::Blocked { reason: syntra_core::phrase!("Invalid path", "Недопустимый путь").into() });
+                return Ok(ResolvedLink::Blocked {
+                    reason: phrase!("The link resolves to a path that Syntra cannot open. Select the file directly.", "Ссылка ведёт по пути, который Syntra не может открыть. Выберите файл напрямую.").into()
+                });
             }
             let outside = !inside(port, target, &base, &info.path, cancel)?;
             Ok(ResolvedLink::File { path: info.path, line, column, directory: info.directory, outside })
@@ -656,6 +762,18 @@ fn resolve(port: &dyn WorkPort, target: &Target, base: String, link: String, can
         Err(Error::Host(e)) if e.kind == HostErrorKind::NotFound => Ok(ResolvedLink::Missing { path: path.into() }),
         Err(e) => Err(e),
     }
+}
+
+fn path_text(path: &Path) -> Result<&str> {
+    path.to_str().ok_or_else(|| Error::Service(phrase!("The file path is not valid Unicode. Rename the file or move it to another folder.", "В пути есть символы, которые нельзя прочитать. Переименуйте файл или переместите его в другую папку.").into()))
+}
+
+fn no_attachment_target() -> Error {
+    Error::Service(phrase!("The chat has no available project folder. Choose a project before attaching files.", "Папка проекта недоступна. Выберите проект, прежде чем прикреплять файлы.").into())
+}
+
+fn too_many_files() -> Error {
+    Error::Service(phrase!("Select up to 64 files at a time.", "Выберите не более 64 файлов за один раз.").into())
 }
 
 fn attachment(source: TargetPath) -> Attachment {
@@ -683,11 +801,11 @@ impl Job {
                 return Ok(Output { comparison: Some((check, result)), ..Output::default() });
             }
             Effect::BrowseImport { request, provider, .. } => {
-                let listing = import::Roots::new(self.root.ok_or(Error::InvalidData)?, provider)?.scan(port, c)?;
+                let listing = import::Roots::new(self.root.ok_or(Error::InvalidData)?, provider)?.scan(port, c).map_err(import_error)?;
                 Update::ImportListing { request, listing }
             }
             Effect::ImportOne { request, entry, project, workspace } => {
-                let (archive, stamp) = import::Roots::new(self.root.ok_or(Error::InvalidData)?, entry.provider)?.load(port, c, &entry)?;
+                let (archive, stamp) = import::Roots::new(self.root.ok_or(Error::InvalidData)?, entry.provider)?.load(port, c, &entry).map_err(import_error)?;
                 return Ok(Output { archive: Some(Box::new(import::Imported { request, project, workspace, archive, stamp })), ..Output::default() });
             }
             Effect::WatchGit { roots, include_untracked } => {
@@ -725,7 +843,7 @@ impl Job {
             Effect::ResolveLink { request, target, base, link } => Update::Link { request, link: resolve(port, &target, base, link, c)? },
             Effect::ReadGit { request, root, query } => {
                 let Reply::GitData(data) = port.request(&root.target, Request::ReadGit { cwd: root.path.to_string(), query }, c)? else { return Err(Error::InvalidData) };
-                Update::GitData { request, data: Some(data) }
+                Update::GitData { request, data: Ok(data) }
             }
             Effect::ReviewEdit { request, session, connection, turn, path, action } => {
                 let root = self.root.ok_or(Error::InvalidData)?;
@@ -741,21 +859,23 @@ impl Job {
                 if !valid {
                     return Err(Error::InvalidData);
                 }
-                let update = Update::GitData { request, data: Some(GitData::Edit(result)) };
+                let update = Update::GitData { request, data: Ok(GitData::Edit(result)) };
                 return Ok(Output { update: Some(update), edit: Some((session, connection, turn, path)), ..Output::default() });
             }
             Effect::Utility { request, root, operation, .. } => {
                 let logout = if let syntra_core::command::Utility::Logout(provider) = &operation { Some(QuotaScope { provider: *provider, target: root.target.clone() }) } else { None };
-                let Reply::Text { text, truncated: false } = port.request(&root.target, Request::Utility { cwd: root.path.to_string(), operation }, c)? else { return Err(Error::InvalidData) };
-                if text.len() > 65536 {
-                    return Err(Error::TooLarge);
+                let Reply::Text { text, truncated } = port.request(&root.target, Request::Utility { cwd: root.path.to_string(), operation }, c)? else {
+                    return Err(Error::Service(phrase!("The service returned an unexpected response instead of command output.", "Служба вернула неожиданный ответ вместо результата команды.").into()));
+                };
+                if truncated || text.len() > 65536 {
+                    return Err(Error::Service(phrase!("The command output is incomplete or exceeds the 64 KiB limit.", "Результат команды получен не полностью или превышает лимит в 64 КиБ.").into()));
                 }
-                Update::Utility { request, result: Some(text), logout }
+                Update::Utility { request, result: Ok(text), logout }
             }
             Effect::FileSuggestions { request, root, query, refresh } => files::suggest(request, root, query, refresh, |target, search| port.request(target, search, c))?,
             Effect::OpenUrl { url: link } => {
                 if !url(&link) {
-                    return Err(Error::InvalidData);
+                    return Err(Error::Service(phrase!("Use a complete http:// or https:// address without spaces.", "Укажите полный адрес с http:// или https:// без пробелов.").into()));
                 }
                 port.open_url(&link, c)?;
                 return Ok(Output::default());
@@ -763,26 +883,24 @@ impl Job {
             Effect::OpenResource { target, path, line, action } => {
                 let source = picked(&self.targets, target.clone(), &path)?;
                 if source.target != target {
-                    return Err(Error::InvalidData);
+                    return Err(Error::TargetMismatch);
                 }
                 if !valid_path(&target, &source.path) || (target.is_local() && !Path::new(source.path.as_ref()).is_absolute()) {
-                    return Err(Error::InvalidData);
+                    return Err(Error::Service(phrase!("The path is invalid for this environment. Choose a file using its full path.", "Путь недопустим для этой среды. Выберите файл по полному пути.").into()));
                 }
                 let info = stat(port, &target, source.path.to_string(), None, c)?;
                 if !valid_path(&target, &info.path) {
                     return Err(Error::InvalidData);
                 }
+                if info.directory && !matches!(action, OpenAction::Open | OpenAction::Reveal) {
+                    return Err(Error::Service(phrase!("A folder was selected. Choose a file.", "Выбрана папка. Укажите файл.").into()));
+                }
                 let source = TargetPath { target, path: info.path.into() };
                 if let OpenAction::Preview(key) = action {
-                    let (mut data, truncated) = beginning(port, &source, c)?;
-                    if truncated {
-                        data.truncate(data.iter().rposition(|b| *b == b'\n').map_or(data.len(), |end| end + 1));
-                    }
-                    let text = String::from_utf8_lossy(&data);
-                    let text = if text.contains('\0') { "" } else { text.as_ref() };
-                    return Ok(Update::Preview { key, text: text.into(), truncated }.into());
+                    let (data, truncated) = beginning(port, &source, c)?;
+                    return Ok(Update::Preview { key, preview: file_preview(&data, truncated) }.into());
                 }
-                let image = if action == OpenAction::CopyImage { Some(image::decode(&read(port, &source, LIMIT, c)?, u32::MAX)?) } else { None };
+                let image = if action == OpenAction::CopyImage { Some(image::for_display(&read(port, &source, LIMIT, c)?, u32::MAX)?) } else { None };
                 c.check()?;
                 port.resource(source, action, line, image, c)?;
                 return Ok(Output::default());
@@ -843,25 +961,28 @@ impl Job {
             }
             Effect::EmbeddedImage { bytes, action } => {
                 c.check()?;
-                port.embedded(image::decode(&bytes, u32::MAX)?, action, c)?;
+                port.embedded(image::for_display(&bytes, u32::MAX)?, action, c)?;
                 return Ok(Output::default());
             }
             Effect::DecodeImage { key, target, base, source, max_side } => {
                 let decode = || match source {
-                    ImageSource::Encoded { bytes, .. } => image::decode(&bytes, max_side),
-                    ImageSource::Remote(_) => Err(Error::Unsupported),
+                    ImageSource::Encoded { bytes, .. } => image::for_display(&bytes, max_side),
+                    ImageSource::Remote(_) => Err(Error::Service(phrase!("Syntra does not download remote images. Open the link in your browser.", "Syntra не загружает изображения по внешним ссылкам. Откройте ссылку в браузере.").into())),
                     ImageSource::Path(path) => {
-                        let bytes = image_bytes(port, &target, &base, path, LIMIT, c)?;
-                        image::decode(&bytes, max_side)
+                        let bytes = image_bytes(port, &target, &base, path, LIMIT, c).map_err(|error| match error {
+                            Error::TooLarge => Error::Service(phrase!("The image exceeds 64 MiB. Compress the file to preview it.", "Изображение больше 64 МиБ. Сожмите файл для предпросмотра.").into()),
+                            other => other.context(phrase!("Could not read the image.", "Не удалось прочитать изображение.")),
+                        })?;
+                        image::for_display(&bytes, max_side)
                     }
                 };
                 Update::Image { key, image: decode().map_err(|e| e.to_string()) }
             }
             Effect::SetProjectIcon { project, source } => {
                 let (icon, original) = if let Some(source) = source {
-                    let source = picked(&self.targets, Target::Local, source.to_str().ok_or(Error::InvalidData)?)?;
-                    let bytes = read(port, &source, 4 << 20, c)?;
-                    let image = match image::decode(&bytes, 128) {
+                    let source = picked(&self.targets, Target::Local, path_text(&source)?)?;
+                    let bytes = read(port, &source, image::ICON_LIMIT, c)?;
+                    let image = match image::icon(&bytes) {
                         Ok(image) => image,
                         Err(e) => return Ok(Update::ProjectIcon { project, icon: IconState::Corrupt(e.to_string()) }.into()),
                     };
@@ -872,41 +993,41 @@ impl Job {
                 return Ok(Output { update: Some(Update::ProjectIcon { project, icon }), icon: Some((project, original)), ..Output::default() });
             }
             Effect::StorePastedImage { session, png } => {
-                let root = self.root.ok_or(Error::InvalidData)?;
+                let root = self.root.ok_or_else(no_attachment_target)?;
                 if !png.starts_with(b"\x89PNG\r\n\x1a\n") {
-                    return Err(Error::InvalidData);
+                    return Err(Error::Service(phrase!("The clipboard did not provide a PNG image. Copy the image again or attach the original file.", "В буфере обмена нет изображения PNG. Скопируйте изображение заново или прикрепите исходный файл.").into()));
                 }
-                image::decode(&png, 1)?;
+                image::for_display(&png, 1)?;
                 c.check()?;
                 let source = port.upload(&root, "paste.png", png, c)?;
                 if source.target != root.target {
-                    return Err(Error::InvalidData);
+                    return Err(Error::TargetMismatch);
                 }
                 Update::Attached { session, attachments: vec![attachment(source)] }
             }
             Effect::AttachFiles { session, paths } => {
-                let root = self.root.ok_or(Error::InvalidData)?;
+                let root = self.root.ok_or_else(no_attachment_target)?;
                 if paths.len() > 64 {
-                    return Err(Error::TooLarge);
+                    return Err(too_many_files());
                 }
                 let mut attachments = Vec::new();
                 for path in paths {
                     c.check()?;
-                    let mut source = picked(&self.targets, Target::Local, path.to_str().ok_or(Error::InvalidData)?)?;
+                    let mut source = picked(&self.targets, Target::Local, path_text(&path)?)?;
                     if source.target != root.target {
                         let bytes = read(port, &source, LIMIT, c)?;
-                        let name = source.path.rsplit(['\\', '/']).next().ok_or(Error::InvalidData)?;
+                        let name = source.path.rsplit(['\\', '/']).next().unwrap_or_default();
                         if matches!(name, "" | "." | "..") {
-                            return Err(Error::InvalidData);
+                            return Err(Error::Service(phrase!("The attachment has no file name. Choose a named file.", "У вложения нет имени. Выберите файл с именем.").into()));
                         }
                         source = port.upload(&root, name, bytes, c)?;
                         if source.target != root.target {
-                            return Err(Error::InvalidData);
+                            return Err(Error::TargetMismatch);
                         }
                     } else {
                         let info = stat(port, &source.target, source.path.to_string(), None, c)?;
                         if info.directory {
-                            return Err(Error::InvalidData);
+                            return Err(Error::Service(phrase!("Folders cannot be attached. Choose files inside the folder.", "Папку нельзя прикрепить. Выберите файлы внутри неё.").into()));
                         }
                         if info.size > LIMIT as u64 {
                             return Err(Error::TooLarge);

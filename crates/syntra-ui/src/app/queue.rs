@@ -104,8 +104,20 @@ impl App {
         let Some(item) = c.outbox.state.items.iter().find(|i| i.message == message) else { return };
         if let QueueAction::Take(revision) = action {
             let draft = &c.editor.draft;
-            if c.attaching > 0 || !draft.text.is_empty() || !draft.attachments.is_empty() || revision != draft.revision.saturating_add(1) || c.pending.is_some() || c.outbox.adding.is_some() {
+            if c.attaching > 0 {
+                self.error(self.lang().t(L::WaitAttachments));
+                return;
+            }
+            if !draft.text.is_empty() || !draft.attachments.is_empty() {
                 self.error(self.lang().t(L::QueueEmpty));
+                return;
+            }
+            if revision != draft.revision.saturating_add(1) {
+                self.error(if self.lang().0 { "Черновик изменился. Выберите сообщение в очереди заново." } else { "The draft changed. Select the queued message again." });
+                return;
+            }
+            if c.pending.is_some() || c.outbox.adding.is_some() {
+                self.error(if self.lang().0 { "Дождитесь отправки или добавления сообщения в очередь перед правкой." } else { "Wait for the message to be sent or queued before editing." });
                 return;
             }
             c.outbox.taking = Some((item.clone(), revision));

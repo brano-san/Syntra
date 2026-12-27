@@ -1759,3 +1759,39 @@ fn task_items_preserve_empty_nested_and_literal_markers() {
 
 #[path = "fence/tests.rs"]
 mod fence;
+
+#[test]
+fn image_failures_wrap_the_localized_reason_below_the_caption() {
+    for ru in [true, false] {
+        let mut t = Test::new(vec![block(0, Body::Image { key: "pic".into(), image: ImageSource::Path("private/preview.png".into()), alt: "private/preview.png".into() })]);
+        t.ru = ru;
+        t.area.w = 220.;
+        t.frame();
+        let Effect::DecodeImage { key, .. } = t.out[0] else { panic!() };
+        let reason = syntra_core::phrase!("The image is incomplete. Download it again or export a new copy.", "Изображение неполное. Скачайте его заново или сохраните новую копию.");
+        t.render_at(1., true, 0, false, &[ImageInfo { key, width: 0, height: 0, error: Some(reason.into()) }]);
+        let text = pick(reason, ru);
+        let title = t.view.interact.nodes.iter().find(|n| n.name.ends_with("preview.png")).unwrap();
+        let description = t.view.interact.nodes.iter().find(|n| n.name == text).unwrap();
+        assert!(!title.name.contains("private/"));
+        assert!(description.bounds.y >= title.bounds.bottom() - 1.);
+        assert!(description.bounds.h >= 2. * TextRole::Caption.line());
+        assert_eq!(t.out.len(), 1);
+    }
+}
+
+#[test]
+fn work_thumbnail_error_has_a_full_localized_reason_below_the_grid() {
+    let mut group = group(1);
+    group.images.push(syntra_core::transcript::ViewedImage { key: "pic".into(), at_ms: 0, operation: None, image: ImageSource::Path("sample.png".into()), alt: String::new() });
+    let mut t = Test::new(vec![block(0, Body::Work(group))]);
+    t.ru = true;
+    t.view.state.expanded.push(Expanded { block: BlockId(0), operation: None });
+    t.frame();
+    let Effect::DecodeImage { key, .. } = t.out[0] else { panic!() };
+    let reason = syntra_core::phrase!("The PNG is incomplete.", "Данные PNG неполные.");
+    t.render_at(1., true, 0, false, &[ImageInfo { key, width: 0, height: 0, error: Some(reason.into()) }]);
+    assert!(t.contains("Изображение 1 · Данные PNG неполные."));
+    assert!(!t.contains("The PNG"));
+    assert_eq!(t.out.len(), 1);
+}

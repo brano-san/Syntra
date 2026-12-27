@@ -97,8 +97,14 @@ impl Viewer {
         if ready && ui.gfx.image(self.key, self.rect) {
             let name = self.picture().and_then(|pic| if let ImageSource::Path(p) = &pic.source { Some(resources::filename(p)) } else { None }).unwrap_or(label);
             tree.nodes.push(Node::new(self.key, Some(self.id), Role::Image, name, overlap(self.rect, self.body)));
+        } else if let Some(error) = &self.error {
+            let title = ui.say("Cannot display this image", "Не удалось показать изображение");
+            let reason = Lang(ui.russian).image_reason(error);
+            let msg = format!("{title}. {reason}");
+            resources::preview_message(ui, self.body, &msg, TEXT);
+            tree.nodes.push(Node::new(self.key, Some(self.id), Role::Status, msg, self.body));
         } else {
-            let msg = if self.error.is_some() { ui.say("Cannot display this image", "Не удалось показать изображение") } else { ui.say("Loading…", "Загрузка…") };
+            let msg = ui.say("Loading…", "Загрузка…");
             center(ui, self.body, msg, Style::Control, TEXT);
             tree.nodes.push(Node::new(self.key, Some(self.id), Role::Status, msg, self.body));
         }

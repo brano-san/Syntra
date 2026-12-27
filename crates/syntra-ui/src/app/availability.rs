@@ -143,7 +143,7 @@ impl App {
                 if r.reason == L::HostUnavailable {
                     if let Some(HostStatus::Lost { reason }) = self.hosts.get(target) {
                         if !reason.trim().is_empty() {
-                            rows.push(Item::new(reason, Action::Disabled).decor(Decor::Footnote));
+                            rows.push(Item::new(l.pick(reason), Action::Disabled).decor(Decor::Footnote));
                         }
                     }
                     rows.push(row(L::Connect, Action::Diagnose(r.clone(), Step::Connect)));
@@ -163,8 +163,8 @@ impl App {
                 rows.push(login);
                 check = L::CheckLogin;
             }
-            Some(ProviderSetup::Missing { .. }) => rows.push(row(L::Install, Action::Disabled)),
-            Some(ProviderSetup::Foreign { .. }) => rows.push(row(L::Foreign, Action::Disabled)),
+            Some(ProviderSetup::Missing { searched }) => rows.push(row(L::Install, Action::Disabled).help(l.pick(searched))),
+            Some(ProviderSetup::Foreign { found }) => rows.push(row(L::Foreign, Action::Disabled).help(l.pick(found))),
             Some(ProviderSetup::Ready { .. }) => {
                 if let Some(r) = &review {
                     rows.push(row(r.reason, Action::Disabled).value(&self.model_names(chat).0));
@@ -175,7 +175,7 @@ impl App {
                     rows.push(row(L::Ready, Action::Dismiss));
                 }
             }
-            Some(ProviderSetup::Failed { reason }) => rows.push(Item::new(reason, Action::Disabled)),
+            Some(ProviderSetup::Failed { reason }) => rows.push(Item::new(l.pick(reason), Action::Disabled).decor(Decor::Footnote)),
             _ => rows.push(row(L::Checking, Action::Disabled)),
         }
         rows.push(row(check, review.map_or_else(|| Action::Check(target.clone()), |r| Action::Diagnose(r, Step::Check))));

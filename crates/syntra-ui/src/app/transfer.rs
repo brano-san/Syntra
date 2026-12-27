@@ -80,7 +80,11 @@ impl App {
             let Ok(current) = self.layout.pane(pane) else { return };
             let index = current.tabs.iter().position(|t| Some(t.id) == old).map_or(current.tabs.len(), |i| i + 1);
             if self.layout.open_tab(pane, index).is_err() {
-                self.error(self.lang().t(L::Failed));
+                self.error(if self.lang().0 {
+                    "Не удалось открыть вкладку для передачи контекста. Выберите панель и повторите передачу."
+                } else {
+                    "Could not open a tab for the context transfer. Select a pane and retry the transfer."
+                });
                 return;
             }
         }

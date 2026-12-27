@@ -546,7 +546,7 @@ pub struct App {
     copied: Option<(Rect, Instant)>,
     resend: resend::State,
     thumbnails: HashMap<TargetPath, u64>,
-    preview_text: Option<(u64, Arc<str>, bool)>,
+    preview_text: Option<(u64, FilePreview)>,
     copy: Option<u64>,
     clipboard: Option<Arc<str>>,
     history: Vec<HistoryHit>,
@@ -715,7 +715,13 @@ impl App {
         self.session(self.active()?)
     }
     fn error(&mut self, message: impl Into<String>) {
-        self.toast = Some((message.into(), Instant::now() + Duration::from_secs(6)))
+        let message = message.into();
+        let message = match self.lang().pick(&message) {
+            std::borrow::Cow::Owned(text) => text,
+            std::borrow::Cow::Borrowed(_) => message,
+        };
+        let seconds = if message.chars().nth(90).is_some() { 10 } else { 6 };
+        self.toast = Some((message, Instant::now() + Duration::from_secs(seconds)))
     }
     pub fn hold(&mut self, message: Option<String>) {
         if message.is_some() {
