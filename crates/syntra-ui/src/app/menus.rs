@@ -794,7 +794,7 @@ impl App {
                     ui.gfx.dl.check(Rect::new(rr.right() - 25. * k, rr.y + rr.h / 2. - 7. * k, 14. * k, 14. * k), p.accent)
                 }
             }
-            if matches!(item.action, A::Working(_) | A::Pick(_, Choice::Model(..))) && !item.detail.is_empty() {
+            if matches!(item.action, A::Working(_) | A::Pick(_, Choice::Model(..)) | A::ProjectModel(..)) && !item.detail.is_empty() {
                 ui.label(Rect::new(text.x, text.y + 2. * k, text.w, text.h / 2.), &item.name, Style::Control, color);
                 ui.label(Rect::new(text.x, text.y + text.h / 2., text.w, text.h / 2. - 2. * k), &item.detail, Style::Caption, p.secondary);
             } else if matches!(pop.kind, Panel::Worktrees(_)) {

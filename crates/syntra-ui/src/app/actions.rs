@@ -98,9 +98,10 @@ impl App {
                 binding.workspace = w;
                 binding.root = ws.root.clone();
                 let available = models::catalogue(&self.setup, &binding);
-                if binding.root.target != c.meta.root.target && inherited_model {
-                    let defaults = self.settings.for_new_chat(binding.provider, available);
+                if (binding.project != c.meta.project || binding.root.target != c.meta.root.target) && inherited_model {
+                    let defaults = self.settings.for_project(&binding, available);
                     settings.model = defaults.model;
+                    settings.effort = defaults.effort;
                     settings.awaiting_catalog = defaults.awaiting_catalog;
                     settings.fast &= models::supports_fast(available, &settings);
                 } else {
@@ -116,7 +117,7 @@ impl App {
                 let available = models::catalogue(&self.setup, &binding);
                 if switching {
                     let access = settings.permissions;
-                    settings = self.settings.for_new_chat(provider, available);
+                    settings = self.settings.for_project(&binding, available);
                     settings.permissions = provider.switched_access(access, inherited_access && self.settings.default_access == DefaultAccess::Full);
                     inherited_model = true;
                 }
@@ -133,7 +134,7 @@ impl App {
             }
             Choice::ResetModel => {
                 let access = settings.permissions;
-                settings = self.settings.for_new_chat(binding.provider, models);
+                settings = self.settings.for_project(&binding, models);
                 if binding.provider.pin_default() && settings.model.is_none() && !settings.awaiting_catalog {
                     settings.model = models::default_model(models);
                 }
@@ -145,6 +146,7 @@ impl App {
                     settings.model = c.next_settings(models).model;
                 }
                 settings.effort = v;
+                inherited_model = false;
             }
             Choice::Fast(enabled) => {
                 let next = c.next_settings(models);
@@ -754,6 +756,7 @@ impl App {
                 }
                 self.choose(id, c);
             }
+            A::ProjectModel(id, rule, save) => self.set_project_model(id, rule, save),
             A::Provider(id, provider) => self.switch_provider(id, provider),
             A::Phone(request) => self.phone_request(request),
             A::Setting(s) => self.setting(s),

@@ -2,7 +2,7 @@ use crate::command::{Attachment, ProviderSettings};
 use crate::event::ProviderKind;
 pub use crate::providers::{DefaultAccess, DefaultModel, ProviderDefaults};
 use crate::ids::{NativeId, ProjectId, SessionId, WorkspaceId};
-use crate::target::{TargetFacts, TargetPath};
+use crate::target::{Target, TargetFacts, TargetPath};
 use crate::transcript::BlockId;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -143,6 +143,21 @@ pub enum OperationField {
     Error,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectModel {
+    pub project: ProjectId,
+    pub target: Target,
+    pub provider: ProviderKind,
+    pub model: String,
+    pub effort: Option<String>,
+}
+
+impl ProjectModel {
+    pub fn applies_to(&self, meta: &SessionMeta) -> bool {
+        self.project == meta.project && self.target == meta.root.target && self.provider == meta.provider
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -158,6 +173,7 @@ pub struct Settings {
     pub codex_ui: CodexUi,
     pub preferred: ProviderKind,
     pub provider_defaults: std::collections::BTreeMap<ProviderKind, ProviderDefaults>,
+    pub project_models: Vec<ProjectModel>,
     pub default_access: DefaultAccess,
     pub reduce_motion: bool,
     pub window_attention: bool,
@@ -209,6 +225,7 @@ impl Default for Settings {
             codex_ui: CodexUi::default(),
             preferred: ProviderKind::Claude,
             provider_defaults: Default::default(),
+            project_models: Vec::new(),
             default_access: DefaultAccess::Ask,
             reduce_motion: false,
             window_attention: true,

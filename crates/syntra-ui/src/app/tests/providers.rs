@@ -286,3 +286,93 @@ fn rejected_effort_restores_only_the_matching_request() {
     frame(&mut a, 1100.);
     assert_eq!(a.chats[&id].meta.settings.effort.as_deref(), Some("medium"));
 }
+
+#[test]
+fn project_model_only_affects_new_chats_for_the_same_provider_project_and_target() {
+    for provider in ProviderKind::ALL {
+        let mut a = scene(0);
+        let mut cx = Window::default();
+        let other = if provider == ProviderKind::Codex { ProviderKind::Claude } else { ProviderKind::Codex };
+        let wsl = Target::wsl("guid", "Ubuntu", "dev");
+        for target in [Target::Local, wsl.clone()] {
+            for p in ProviderKind::ALL {
+                a.setup.insert((p, target.clone()), discovery(p));
+            }
+        }
+        let source = new_chat(&mut a, &mut cx, provider);
+        a.choose(source, Choice::Model(provider, Some("id2".into())));
+        a.choose(source, Choice::Effort(Some("low".into())));
+        a.choose(source, Choice::Permission(PermissionMode::Full));
+        let original = a.chats[&source].meta.clone();
+        let entries = a.model_choices(&a.chats[&source], Selector::Model);
+        let save = entries.into_iter().find(|r| matches!(r.action, Action::ProjectModel(_, _, true))).unwrap().action;
+        a.take_effects();
+        a.run(save.clone(), Rect::default(), &mut cx);
+        assert!(a.take_effects().iter().any(|e| matches!(e, Effect::SaveSettings(s) if s.project_models.len() == 1)));
+        assert_eq!(a.chats[&source].meta, original);
+        let new = new_chat(&mut a, &mut cx, provider);
+        let settings = &a.chats[&new].meta.settings;
+        assert_eq!(settings.model.as_deref(), Some("id2"));
+        assert_eq!(settings.effort.as_deref(), Some("low"));
+        assert!(!settings.fast && settings.permissions == PermissionMode::Ask);
+        let rule = &a.settings.project_models[0];
+        let mut changed = original.clone();
+        changed.root.target = Target::wsl("guid", "Ubuntu", "dev");
+        assert!(!rule.applies_to(&changed));
+        let mut remote = rule.clone();
+        remote.target = wsl;
+        changed.root.target = Target::wsl("guid", "Renamed", "dev");
+        assert!(remote.applies_to(&changed));
+        changed.root.target = Target::wsl("other", "Ubuntu", "dev");
+        assert!(!remote.applies_to(&changed));
+        changed.root.target = Target::wsl("guid", "Ubuntu", "test");
+        assert!(!remote.applies_to(&changed));
+        a.choose(new, Choice::Workspace(ProjectId(1), WorkspaceId(11)));
+        assert_ne!(a.chats[&new].meta.settings.model.as_deref(), Some("id2"));
+        assert_eq!(a.chats[&new].meta.settings.effort.as_deref(), Some("high"));
+        a.choose(new, Choice::Workspace(ProjectId(2), WorkspaceId(2)));
+        assert_ne!(a.chats[&new].meta.settings.model.as_deref(), Some("id2"));
+        a.choose(new, Choice::Workspace(ProjectId(1), WorkspaceId(1)));
+        assert_eq!(a.chats[&new].meta.settings.model.as_deref(), Some("id2"));
+        a.choose(new, Choice::Model(other, None));
+        assert_ne!(a.chats[&new].meta.settings.model.as_deref(), Some("id2"));
+        a.choose(new, Choice::Model(provider, None));
+        let entries = a.model_choices(&a.chats[&new], Selector::Model);
+        let clear = entries.into_iter().find(|r| matches!(r.action, Action::ProjectModel(_, _, false))).unwrap().action;
+        a.run(clear, Rect::default(), &mut cx);
+        assert!(a.settings.project_models.is_empty());
+        assert_eq!(a.chats[&new].meta.settings.model.as_deref(), Some("id2"));
+        a.setup.remove(&(provider, Target::Local));
+        a.run(save, Rect::default(), &mut cx);
+        assert!(a.settings.project_models.is_empty());
+    }
+}
+
+#[test]
+fn missing_project_model_or_effort_holds_the_draft_until_a_user_selection() {
+    for removed in [true, false] {
+        let mut a = scene(0);
+        let mut cx = Window::default();
+        let provider = ProviderKind::Codex;
+        let mut setup = discovery(provider);
+        if let ProviderSetup::Ready { models, .. } = &mut setup {
+            if removed {
+                models.retain(|m| m.id != "id2");
+            } else {
+                models.iter_mut().for_each(|m| m.efforts.retain(|v| v != "low"));
+            }
+        }
+        a.setup.insert((provider, Target::Local), setup);
+        a.settings.project_models.push(ProjectModel { project: ProjectId(1), target: Target::Local, provider, model: "id2".into(), effort: Some("low".into()) });
+        let id = new_chat(&mut a, &mut cx, provider);
+        assert_eq!(a.chats[&id].meta.settings.model.as_deref(), Some("id2"));
+        a.event(Event::Text("keep the draft".into()), &mut cx);
+        key(&mut a, &mut cx, Key::Enter, Mods::NONE);
+        assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Submit(_))));
+        assert_eq!(a.chats[&id].editor.draft.text, "keep the draft");
+        assert!(a.popup.is_some());
+        a.choose(id, Choice::Model(provider, Some("id3".into())));
+        assert!(a.model_available(id));
+        assert_eq!(a.settings.project_models[0].model, "id2");
+    }
+}

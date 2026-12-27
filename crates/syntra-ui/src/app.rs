@@ -165,6 +165,7 @@ enum Panel {
 #[derive(Clone, Debug, PartialEq)]
 enum Action {
     Phone(PhoneRequest),
+    ProjectModel(SessionId, Arc<ProjectModel>, bool),
     ApplySandbox(SessionId, ConnectionId, bool),
     RunUtility(u64),
     SelectPrompt(u64, String),
