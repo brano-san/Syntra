@@ -91,6 +91,7 @@ impl Format {
             pending: None,
             warnings: 0,
             bytes: 0,
+            mixed: false,
         }
     }
 
@@ -187,6 +188,7 @@ pub struct Parser {
     pending: Option<(String, Vec<Attachment>)>,
     warnings: u32,
     bytes: usize,
+    mixed: bool,
 }
 
 impl Parser {
@@ -207,9 +209,11 @@ impl Parser {
         let v = if codex { &raw["payload"] } else { &raw };
         if !codex || kind == "session_meta" {
             let source = &mut self.preview.source;
-            if source.session.as_str().is_empty() {
-                if let Some(id) = field(v, if codex { "id" } else { "sessionId" }).filter(|s| uuid(s)) {
+            if let Some(id) = field(v, if codex { "id" } else { "sessionId" }).filter(|s| uuid(s)) {
+                if source.session.as_str().is_empty() {
                     source.session = id.into();
+                } else if source.session.as_str() != id {
+                    self.mixed = true;
                 }
             }
             if source.directory.is_empty() {
@@ -384,6 +388,10 @@ impl Parser {
         }
         self.records.push((at, record));
         Ok(())
+    }
+
+    pub fn matches_source(&self, source: &HistorySource) -> bool {
+        !self.mixed && self.preview.source.session == source.session && self.preview.source.directory == source.directory && self.preview.source.profile == source.profile
     }
 
     pub fn finish_preview(mut self, complete: bool) -> Result<Preview, Issue> {

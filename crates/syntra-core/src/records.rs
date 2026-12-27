@@ -327,6 +327,18 @@ pub struct SessionHistory {
     pub issue: Option<crate::event::DisconnectReason>,
     pub previous: Vec<(NativeId, Option<u64>)>,
     pub source: Option<HistorySource>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub import_stamp: Option<ImportStamp>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ImportStamp {
+    pub relative: String,
+    pub size: u64,
+    pub modified_ms: i64,
+    pub digest: [u8; 32],
+    pub records: usize,
+    pub account: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

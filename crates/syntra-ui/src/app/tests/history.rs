@@ -272,6 +272,54 @@ fn transfer_prefills_only_the_selected_range_of_a_completed_message() {
 }
 
 #[test]
+fn comparison_rejects_late_reports_and_hides_text_when_the_account_changes() {
+    use syntra_core::history::{ComparedMessage, Comparison, Difference};
+    let (mut a, id) = imported();
+    let mut cx = Window::default();
+    let original = a.chats[&id].editor.draft.clone();
+    let preview = |request| Update::Compared {
+        request,
+        result: Ok(Comparison { difference: Difference::Appended, size: 125, modified_ms: now_ms(), account_verified: true, messages: vec![ComparedMessage { user: false, text: "Отдельный результат".into() }], truncated: false, warnings: 0 }),
+    };
+    let open = |app: &mut App, cx: &mut Window| {
+        let action = app.comparison_item(id).unwrap().action;
+        app.take_effects();
+        app.run(action, Rect::default(), cx);
+        let popup = app.popup.as_ref().unwrap();
+        let request = popup.field;
+        assert!(matches!(app.take_effects().as_slice(), [Effect::CompareHistory { session, request: r, .. }] if *session == id && *r == request));
+        request
+    };
+    let first = open(&mut a, &mut cx);
+    key(&mut a, &mut cx, Key::Escape, Mods::NONE);
+    assert!(a.take_effects().iter().any(|e| matches!(e, Effect::CancelImport { request } if *request == first)));
+    let second = open(&mut a, &mut cx);
+    a.update(preview(first));
+    frame(&mut a, 1280.);
+    assert!(a.popup.as_ref().unwrap().editor.draft.text.is_empty());
+    a.update(preview(second));
+    frame(&mut a, 1280.);
+    assert!(a.surface.tree.nodes.iter().any(|n| n.role == Role::Text && n.name.contains("Отдельный результат")));
+    a.event(Event::Text("Не в черновик".into()), &mut cx);
+    let account = (a.chats[&id].meta.provider, a.chats[&id].meta.root.target.clone());
+    let setup = a.setup.insert(account.clone(), ProviderSetup::SignedOut { executable: "mock".into(), command: "login".into() });
+    frame(&mut a, 380.);
+    assert!(a.surface.tree.nodes.iter().any(|n| n.name.contains("Перед сверкой войдите")));
+    assert!(!a.surface.tree.nodes.iter().any(|n| n.name.contains("Отдельный результат")));
+    a.setup.remove(&account);
+    if let Some(setup) = setup {
+        a.setup.insert(account, setup);
+    }
+    a.update(Update::Quota(QuotaCache::default()));
+    frame(&mut a, 380.);
+    assert!(a.surface.tree.nodes.iter().any(|n| n.name.contains("Аккаунт провайдера изменился")));
+    assert!(!a.surface.tree.nodes.iter().any(|n| n.name.contains("Отдельный результат")));
+    key(&mut a, &mut cx, Key::Escape, Mods::NONE);
+    assert_eq!(a.chats[&id].editor.draft, original);
+    assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Submit(_) | Effect::Agent(_) | Effect::Recover { .. } | Effect::OpenSession { .. } | Effect::ImportOne { .. })));
+}
+
+#[test]
 fn import_context_button_fits_narrow_panes_and_disappears_after_binding() {
     let (mut a, id) = imported();
     let mut g = Gfx::new(TestText, 1024);

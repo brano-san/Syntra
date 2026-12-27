@@ -33,6 +33,7 @@ enum Key {
     Copy,
     History,
     Import(u64, ProviderKind),
+    Compare(u64),
     Utility(u64),
     FileSuggestions(u64),
     Find(SessionId),
@@ -54,6 +55,7 @@ impl Key {
             Effect::CheckAttachments { request, .. } => Key::CheckAttachments(*request),
             Effect::SearchHistory { .. } => Key::History,
             Effect::BrowseImport { request, provider, .. } => Key::Import(*request, *provider),
+            Effect::CompareHistory { request, .. } => Key::Compare(*request),
             Effect::ImportOne { request, entry, .. } => Key::Import(*request, entry.provider),
             Effect::Utility { request, .. } => Key::Utility(*request),
             Effect::FileSuggestions { request, .. } => Key::FileSuggestions(*request),
@@ -72,6 +74,7 @@ impl Key {
 struct Job {
     id: u64,
     revisions: Vec<Option<u64>>,
+    comparison: Option<Box<import::Check>>,
     effect: Effect,
     root: Option<TargetPath>,
     targets: Arc<[Target]>,
@@ -86,6 +89,7 @@ pub(super) struct Completed {
 #[derive(Default)]
 struct Output {
     archive: Option<Box<import::Imported>>,
+    comparison: Option<(Box<import::Check>, syntra_core::history::ComparisonResult)>,
     git: Option<Box<Reply>>,
     update: Option<Update>,
     icon: Option<(ProjectId, Option<Vec<u8>>)>,
@@ -162,7 +166,7 @@ impl Pool {
         self.cancel(Key::Image(key));
     }
     pub(super) fn cancel_import(&mut self, request: Option<u64>) {
-        let matches = |key| matches!(key, Key::Import(r, _) if request.is_none_or(|id| id == r));
+        let matches = |key| matches!(key, Key::Import(r, _) | Key::Compare(r) if request.is_none_or(|id| id == r));
         self.deferred.retain(|(_, e, _)| !matches(Key::of(e)));
         for (key, c, _) in self.pending.values() {
             if matches(*key) {
@@ -178,6 +182,10 @@ impl Pool {
     }
 
     fn queue(&mut self, effect: Effect, root: Option<TargetPath>, targets: &[Target]) -> Result<()> {
+        self.queue_with_check(effect, root, targets, None)
+    }
+
+    fn queue_with_check(&mut self, effect: Effect, root: Option<TargetPath>, targets: &[Target], comparison: Option<Box<import::Check>>) -> Result<()> {
         let key = Key::of(&effect);
         if !matches!(key, Key::Other | Key::Attach(_)) {
             self.cancel(key);
@@ -197,7 +205,7 @@ impl Pool {
             Effect::WatchGit { roots, .. } => roots.iter().map(|root| self.git.known.get(root).copied()).collect(),
             _ => Vec::new(),
         };
-        let job = Job { id, effect, root, targets: targets.into(), cancel: cancel.clone(), revisions };
+        let job = Job { id, effect, root, targets: targets.into(), cancel: cancel.clone(), revisions, comparison };
         self.jobs.try_send(job).map_err(|_| Error::Busy)?;
         self.pending.insert(id, (key, cancel, bytes));
         Ok(())
@@ -209,6 +217,12 @@ impl Engine {
         match key {
             Key::ReadGit(request) => {
                 self.emit(Update::GitData { request, data: None });
+                return;
+            }
+            Key::Compare(request) => {
+                use syntra_core::history::ComparisonIssue;
+                let issue = if matches!(error, Error::Closed) { ComparisonIssue::Offline } else { ComparisonIssue::Unreadable };
+                self.emit(Update::Compared { request, result: Err(issue) });
                 return;
             }
             Key::Import(request, _) => {
@@ -244,6 +258,28 @@ impl Engine {
     pub(super) fn job(&mut self, effect: Effect) {
         let key = Key::of(&effect);
         if self.closing.is_some() {
+            return;
+        }
+        if let Effect::CompareHistory { request, session, profile } = effect {
+            self.pool.cancel_import(None);
+            let meta = self.sessions.get(&session).map(|s| &s.meta).or_else(|| self.saved.get(&session).map(|s| &s.0));
+            if meta.is_some_and(|m| m.root.target.is_local() && m.history.source.is_some() && self.settings.enabled(m.provider)) && !self.hosts.get(&Target::Local).is_some_and(|h| h.ready) {
+                if self.pool.deferred.len() >= 64 {
+                    self.work_failed(key, Error::Busy);
+                    return;
+                }
+                self.pool.deferred.push_back((Target::Local, effect, 0));
+                self.connect(Target::Local);
+                return;
+            }
+            match self.history_check(request, session, profile) {
+                Ok(check) => {
+                    if let Err(e) = self.pool.queue_with_check(effect, None, &[], Some(check)) {
+                        self.work_failed(key, e);
+                    }
+                }
+                Err(reason) => self.emit(Update::Compared { request, result: Err(reason) }),
+            }
             return;
         }
         if let Effect::Utility { root, provider, profile, operation, .. } = &effect {
@@ -339,7 +375,10 @@ impl Engine {
             return;
         }
         match job.result {
-            Ok(Output { update, icon, archive, .. }) => {
+            Ok(Output { update, icon, archive, comparison, .. }) => {
+                if let Some((check, result)) = comparison {
+                    self.finish_comparison(*check, result);
+                }
                 if let Some(archive) = archive {
                     self.import_archive(*archive);
                 }
@@ -575,13 +614,18 @@ impl Job {
     fn execute(self, port: &dyn WorkPort) -> Result<Output> {
         let c = &self.cancel;
         let update = match self.effect {
+            Effect::CompareHistory { .. } => {
+                let check = self.comparison.ok_or(Error::InvalidData)?;
+                let result = check.compare(port, c);
+                return Ok(Output { comparison: Some((check, result)), ..Output::default() });
+            }
             Effect::BrowseImport { request, provider, .. } => {
                 let listing = import::Roots::new(self.root.ok_or(Error::InvalidData)?, provider)?.scan(port, c)?;
                 Update::ImportListing { request, listing }
             }
             Effect::ImportOne { request, entry, project, workspace } => {
-                let archive = import::Roots::new(self.root.ok_or(Error::InvalidData)?, entry.provider)?.load(port, c, &entry)?;
-                return Ok(Output { archive: Some(Box::new(import::Imported { request, project, workspace, archive })), ..Output::default() });
+                let (archive, stamp) = import::Roots::new(self.root.ok_or(Error::InvalidData)?, entry.provider)?.load(port, c, &entry)?;
+                return Ok(Output { archive: Some(Box::new(import::Imported { request, project, workspace, archive, stamp })), ..Output::default() });
             }
             Effect::WatchGit { roots, include_untracked } => {
                 let target = self.targets.first().ok_or(Error::InvalidData)?;

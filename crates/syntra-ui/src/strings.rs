@@ -29,6 +29,7 @@ Import:"Import conversations","Импортировать чаты";
 ImportMessages:"Local copy · Add messages to draft…","Локальная копия · Добавить реплики в черновик…";
 ImportContext:"Review context for the new thread","Проверьте контекст новой ветки";
 TransferContext:"Review text for another provider","Проверьте текст для другого провайдера";
+CompareHistory:"Compare with CLI history","Сверить с историей CLI";
 ContextChanged:"The draft or recipient changed. Reopen the message picker.","Черновик или адресат изменились. Откройте выбор сообщений заново.";
 ContextLimit:"Context exceeds 64 KiB","Объём контекста превышает 64 КиБ";
 QueueTitle:"Queue","Очередь";

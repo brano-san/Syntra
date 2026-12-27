@@ -409,6 +409,16 @@ impl App {
                     }
                 }
             }
+            if matches!(p.kind, Panel::Compare(..)) && matches!(k, Up | Down | Home | End | PageUp | PageDown) {
+                let step = if matches!(k, PageUp | PageDown) { self.size.h * 0.4 } else { 28. * self.scale };
+                p.editor.scroll(match k {
+                    Home => -f32::MAX,
+                    End => f32::MAX,
+                    Up | PageUp => -step,
+                    _ => step,
+                });
+                return;
+            }
             if p.kind == Panel::Shortcuts && matches!(k, Up | Down | Home | End | PageUp | PageDown | Tab) {
                 let step = if matches!(k, PageUp | PageDown) { 8 } else { 1 };
                 let max = p.entries.len().saturating_sub(1);
@@ -1074,6 +1084,7 @@ impl App {
         }
         self.refresh_docs |= !matches!(&e, Event::Wake | Event::Timer | Event::MouseMove { .. } | Event::MouseLeave);
         let mut redraw = true;
+        let checking = self.popup.as_ref().filter(|p| matches!(p.kind, Panel::Compare(..)) && p.editor.draft.text.is_empty()).map(|p| p.field);
         match e {
             Event::MouseMove { .. } => redraw = self.moved(&e, cx),
             Event::MouseDown { .. } => self.down(&e, cx),
@@ -1105,7 +1116,7 @@ impl App {
                         p.follow_check = false;
                         p.reveal = false;
                     }
-                    if matches!(p.kind, Panel::Context(_) | Panel::Transfer(_)) && matches!(self.surface.at(x, y), Some((Action::Field(Field::Dialog(token)), ..)) if token == p.field) {
+                    if matches!(p.kind, Panel::Compare(..)) || matches!(p.kind, Panel::Context(_) | Panel::Transfer(_)) && matches!(self.surface.at(x, y), Some((Action::Field(Field::Dialog(token)), ..)) if token == p.field) {
                         p.editor.scroll(by)
                     } else {
                         p.scroll = (p.scroll + by).max(0.)
@@ -1292,7 +1303,7 @@ impl App {
                 redraw = settings || !self.queue.is_empty() || self.toast.is_some()
             }
             Event::Resized { .. } | Event::ScaleChanged(_) => {
-                if let Some(p) = self.popup.as_mut().filter(|p| p.kind == Panel::Settings || p.confirmation() || matches!(p.kind, Panel::Workers(..) | Panel::Select(_, Selector::Model | Selector::Effort))) {
+                if let Some(p) = self.popup.as_mut().filter(|p| p.kind == Panel::Settings || p.confirmation() || matches!(p.kind, Panel::Compare(..) | Panel::Workers(..) | Panel::Select(_, Selector::Model | Selector::Effort))) {
                     p.reveal = true;
                     if matches!(p.kind, Panel::Select(..)) {
                         p.anchor = Rect::default();
@@ -1302,6 +1313,9 @@ impl App {
                 }
             }
             _ => {}
+        }
+        if let Some(request) = checking.filter(|request| self.popup.as_ref().is_none_or(|p| p.field != *request)) {
+            self.effects.push(Effect::CancelImport { request });
         }
         self.validate_suggestions();
         if self.dictation.is_some_and(|(_, id, revision)| self.closing || self.field() != Some(Field::Composer(id)) || self.chats.get(&id).is_none_or(|c| c.editor.draft.revision != revision)) {

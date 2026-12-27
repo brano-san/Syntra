@@ -32,6 +32,7 @@ mod resend;
 mod phone;
 mod recovery;
 mod transfer;
+mod comparison;
 mod fork;
 mod import;
 mod state;
@@ -137,6 +138,7 @@ enum Panel {
     Recover(SessionId),
     Context(SessionId),
     Transfer(SessionId),
+    Compare(SessionId, QuotaProfile),
     Import,
     Find(SessionId),
     Settings,

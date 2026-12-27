@@ -1,0 +1,196 @@
+use super::*;
+use syntra_core::history::{ComparedMessage, Comparison, ComparisonIssue as Problem, ComparisonResult, Difference};
+use syntra_core::quota::QuotaProfile;
+use syntra_core::records::HistorySource;
+
+const MESSAGE_BYTES: usize = 24 << 10;
+const MESSAGE_COUNT: usize = 64;
+
+#[derive(PartialEq)]
+pub(crate) struct Check {
+    request: u64,
+    session: SessionId,
+    profile: QuotaProfile,
+    generation: ConnectionId,
+    home: TargetPath,
+    provider: ProviderKind,
+    history: Arc<SessionHistory>,
+}
+
+fn read_problem(error: Error) -> Problem {
+    match error {
+        Error::Host(e) => match e.kind {
+            HostErrorKind::NotFound => Problem::Missing,
+            HostErrorKind::PermissionDenied => Problem::Denied,
+            HostErrorKind::TargetMismatch => Problem::ProfileChanged,
+            HostErrorKind::TooLarge => Problem::TooLarge,
+            _ => Problem::Unreadable,
+        },
+        Error::TooLarge => Problem::TooLarge,
+        Error::Busy => Problem::ChangedWhileReading,
+        Error::TargetMismatch => Problem::ProfileChanged,
+        Error::Closed => Problem::Offline,
+        _ => Problem::Unreadable,
+    }
+}
+
+impl Engine {
+    pub(crate) fn history_account(&self, scope: &QuotaScope) -> Option<u64> {
+        let account = self.quota.entry(scope)?.account.as_deref().filter(|s| !s.is_empty())?;
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        account.hash(&mut h);
+        Some(h.finish())
+    }
+
+    pub(crate) fn history_check(&self, request: u64, session: SessionId, profile: QuotaProfile) -> std::result::Result<Box<Check>, Problem> {
+        let meta = self.sessions.get(&session).map(|s| &s.meta).or_else(|| self.saved.get(&session).map(|s| &s.0)).ok_or(Problem::IdentityChanged)?;
+        if self.storage.deleting(session) || meta.history.source.is_none() {
+            return Err(Problem::IdentityChanged);
+        }
+        let provider = meta.provider;
+        if !self.settings.enabled(provider) {
+            return Err(Problem::Disabled);
+        }
+        let target = &meta.root.target;
+        let host = self.hosts.get(target).filter(|h| h.ready && (target.is_local() || self.targets.contains(target))).ok_or(Problem::Offline)?;
+        let facts = self.facts.get(target).ok_or(Problem::Offline)?;
+        target.accepts(meta.facts.as_deref(), facts).map_err(|_| Problem::ProfileChanged)?;
+        let scope = QuotaScope { provider, target: target.clone() };
+        if self.quota.entry(&scope).is_some_and(|q| q.availability == QuotaAvailability::SignedOut) || self.processes.values().any(|p| p.scope == scope && p.signed_out) {
+            return Err(Problem::SignedOut);
+        }
+        if self.quota.profile(&scope) != profile || meta.history.issue == Some(DisconnectReason::AccountMismatch) {
+            return Err(Problem::AccountChanged);
+        }
+        if let Some(known) = meta.history.import_stamp.as_ref().and_then(|s| s.account) {
+            if self.history_account(&scope).ok_or(Problem::UnverifiedAccount)? != known {
+                return Err(Problem::AccountChanged);
+            }
+        }
+        let home = TargetPath { target: target.clone(), path: facts.home.as_str().into() };
+        Ok(Box::new(Check { request, session, profile, generation: host.generation, home, provider, history: meta.history.clone() }))
+    }
+
+    pub(crate) fn finish_comparison(&mut self, check: Check, result: ComparisonResult) {
+        let request = check.request;
+        let result = match self.history_check(request, check.session, check.profile) {
+            Err(issue) => Err(issue),
+            Ok(current) if *current != check => Err(Problem::ProfileChanged),
+            Ok(_) => result,
+        };
+        self.emit(Update::Compared { request, result });
+    }
+}
+
+impl Check {
+    pub(crate) fn compare(&self, port: &dyn WorkPort, cancel: &Cancellation) -> ComparisonResult {
+        let roots = Roots::new(self.home.clone(), self.provider).map_err(read_problem)?;
+        let source = self.history.source.as_ref().ok_or(Problem::IdentityChanged)?;
+        roots.compare(port, cancel, self.session, source, self.history.import_stamp.as_ref())
+    }
+}
+
+fn legacy_messages(port: &dyn WorkPort, cancel: &Cancellation, session: SessionId, archive: &Archive) -> (Difference, usize) {
+    use syntra_core::transcript::Body;
+    let mut messages = archive.records.iter().enumerate().filter_map(|(i, (_, record))| match record {
+        Record::User { key, text, .. } => Some((i, true, key, text.as_ref())),
+        Record::Assistant { key, text } => Some((i, false, key, text.as_str())),
+        _ => None,
+    });
+    let unknown = (Difference::Unverified, 0);
+    let mut next = 0;
+    let mut matched = false;
+    while next as usize <= archive.records.len() {
+        let Ok(page) = port.page(session, &Scope::Foreground, next..next + 64, cancel) else { return unknown };
+        if page.is_empty() {
+            return unknown;
+        }
+        for block in page {
+            if block.id.0 != next {
+                return unknown;
+            }
+            next += 1;
+            let local = match &block.body {
+                Body::User { key, text, .. } => (true, key, text.as_ref()),
+                Body::Assistant { key, text, .. } => (false, key, text.as_str()),
+                Body::Work(_) => continue,
+                Body::Notice { .. } if matched => return (Difference::MessagesOnly, messages.next().map_or(archive.records.len(), |m| m.0)),
+                _ => return unknown,
+            };
+            if messages.next().map(|(_, user, key, text)| (user, key, text)) != Some(local) {
+                return (Difference::Diverged, 0);
+            }
+            matched = true;
+        }
+    }
+    unknown
+}
+
+impl Roots {
+    fn locate(&self, port: &dyn WorkPort, cancel: &Cancellation, source: &HistorySource) -> std::result::Result<String, Problem> {
+        let suffix = format!("{}.jsonl", source.session.as_str());
+        let listing = self.scan_matching(port, cancel, Some(&suffix)).map_err(read_problem)?;
+        let mut matches = listing.rows.iter().filter(|row| row.source.session == source.session);
+        let Some(row) = matches.next() else {
+            return Err(if listing.truncated || listing.unreadable > 0 { Problem::Incomplete } else { Problem::Missing });
+        };
+        if matches.next().is_some() {
+            return Err(Problem::IdentityChanged);
+        }
+        row.file.path.strip_prefix(self.root.path.as_ref()).and_then(|s| s.strip_prefix('/')).map(str::to_owned).ok_or(Problem::ProfileChanged)
+    }
+
+    pub(crate) fn compare(&self, port: &dyn WorkPort, cancel: &Cancellation, session: SessionId, source: &HistorySource, stamp: Option<&ImportStamp>) -> ComparisonResult {
+        if self.profile != source.profile {
+            return Err(Problem::ProfileChanged);
+        }
+        let relative = match stamp {
+            Some(info) => info.relative.clone(),
+            None => self.locate(port, cancel, source)?,
+        };
+        if !relative.ends_with(&format!("{}.jsonl", source.session.as_str())) || !self.format.discover(&relative, false) {
+            return Err(Problem::IdentityChanged);
+        }
+        let (directory, _) = relative.rsplit_once('/').ok_or(Problem::IdentityChanged)?;
+        self.verify(port, cancel, directory, true).map_err(read_problem)?;
+        let Parsed { parser, stat, digest, .. } = self.parse(port, cancel, &relative, false, stamp.map(|s| s.size)).map_err(read_problem)?;
+        if !parser.matches_source(source) {
+            return Err(Problem::IdentityChanged);
+        }
+        let archive = parser.import().map_err(|e| read_problem(parse_error(e)))?;
+        let (difference, first) = match stamp {
+            None => legacy_messages(port, cancel, session, &archive),
+            Some(s) if s.size > stat.size || s.digest != digest || s.records > archive.records.len() => (Difference::Diverged, 0),
+            Some(s) if s.size == stat.size => (Difference::Identical, archive.records.len()),
+            Some(s) => (Difference::Appended, s.records),
+        };
+        let mut messages = Vec::new();
+        let mut left = MESSAGE_BYTES;
+        let mut truncated = false;
+        for (_, record) in archive.records[first..].iter().rev() {
+            let (user, text) = match record {
+                Record::Assistant { text, .. } => (false, text.as_str()),
+                Record::User { text, .. } => (true, text.as_ref()),
+                _ => continue,
+            };
+            if text.trim().is_empty() {
+                continue;
+            }
+            if messages.len() == MESSAGE_COUNT || left == 0 {
+                truncated = true;
+                break;
+            }
+            let take = text.floor_char_boundary(left.min(text.len()));
+            truncated |= take != text.len();
+            if take > 0 {
+                messages.push(ComparedMessage { user, text: text[..take].to_owned() });
+                left -= take;
+            }
+            if truncated {
+                break;
+            }
+        }
+        messages.reverse();
+        Ok(Comparison { difference, size: stat.size, modified_ms: stat.modified_ms, account_verified: stamp.is_some_and(|s| s.account.is_some()), messages, warnings: archive.warnings, truncated })
+    }
+}

@@ -6,22 +6,136 @@ const FILE: &str = "12345678-1000-4000-8000-000000000001.jsonl";
 const CLAUDE: &[u8] = include_bytes!("../../../../syntra-providers/fixtures/claude/history.jsonl");
 const ROOT: &str = "/home/mock/.claude/projects";
 
-pub(super) fn reply(request: Request) -> Result<Reply> {
+pub(super) fn reply(request: Request, fixture: Option<&Result<Vec<u8>>>, growing: bool) -> Result<Reply> {
+    let content = match fixture {
+        None => CLAUDE,
+        Some(Ok(bytes)) => bytes.as_slice(),
+        Some(Err(error)) => return Err(error.clone()),
+    };
     let directory = format!("{ROOT}/-project");
     let file = format!("{directory}/{FILE}");
     Ok(match request {
-        Request::Stat { path, base: None } if path == ROOT || path == directory || path == file => Reply::Stat(FileStat { directory: path != file, path, size: CLAUDE.len() as u64, modified_ms: 0 }),
+        Request::Stat { path, base: None } if path == ROOT || path == directory || path == file => Reply::Stat(FileStat { directory: path != file, path, size: content.len() as u64, modified_ms: 0 }),
         Request::List { path, .. } if path == ROOT || path == directory => {
             let folder = path == ROOT;
             let name = if folder { "-project" } else { FILE };
-            Reply::Entries { entries: vec![DirEntry { name: name.into(), directory: folder, size: CLAUDE.len() as u64 }], truncated: false }
+            Reply::Entries { entries: vec![DirEntry { name: name.into(), directory: folder, size: content.len() as u64 }], truncated: false }
         }
         Request::Read { path, offset, .. } if path == file => {
             let start = offset as usize;
-            Reply::Bytes { bytes: Payload(CLAUDE[start..(start + 57).min(CLAUDE.len())].to_vec()), total: CLAUDE.len() as u64 }
+            Reply::Bytes { bytes: Payload(content[start..(start + 57).min(content.len())].to_vec()), total: content.len() as u64 + u64::from(growing) }
         }
         other => panic!("unexpected history access: {other:?}"),
     })
+}
+
+#[test]
+fn comparing_cli_history_distinguishes_appended_divergent_missing_and_denied_files() {
+    use syntra_core::history::{ComparisonIssue as Problem, Difference};
+    use syntra_host::proto::{HostError, HostErrorKind};
+    let (_, log) = engine();
+    let wsl = Target::wsl("fixture-history", "Test", "mock");
+    let roots = import::Roots::new(TargetPath { target: wsl, path: "/home/mock".into() }, ProviderKind::Claude).unwrap();
+    let cancel = Cancellation::default();
+    let listing = roots.scan(log.as_ref(), &cancel).unwrap();
+    let entry = &listing.rows[0];
+    let (archive, stamp) = roots.load(log.as_ref(), &cancel, entry).unwrap();
+    let compare = || roots.compare(log.as_ref(), &cancel, A, &entry.source, Some(&stamp));
+    let legacy = || roots.compare(log.as_ref(), &cancel, A, &entry.source, None);
+    let same = compare().unwrap();
+    assert_eq!(same.difference, Difference::Identical);
+    assert!(same.messages.is_empty());
+    log.history_growing.store(true, Ordering::Relaxed);
+    assert_eq!(compare(), Err(Problem::ChangedWhileReading));
+    log.history_growing.store(false, Ordering::Relaxed);
+    assert_eq!(legacy().unwrap().difference, Difference::Unverified);
+    let mut copy = SessionState::new(A, Resume::default());
+    for (at, record) in archive.records {
+        copy.import_record(at, record);
+    }
+    copy.finish_import();
+    copy.note(50, "Local copy");
+    let transcript = copy.transcript();
+    *log.history_blocks.lock().unwrap() = (0..transcript.len() as u32).map(|i| transcript.block(syntra_core::transcript::BlockId(i)).unwrap().clone()).collect();
+    let older = legacy().unwrap();
+    assert_eq!(older.difference, Difference::MessagesOnly);
+    assert!(older.messages.is_empty());
+    let mut profile = entry.source.clone();
+    profile.profile += 1;
+    assert_eq!(roots.compare(log.as_ref(), &cancel, A, &profile, Some(&stamp)), Err(Problem::ProfileChanged));
+    let extra = r#"{"type":"assistant","uuid":"a3","sessionId":"12345678-1000-4000-8000-000000000001","message":{"role":"assistant","content":"after"}}"#;
+    let append = |text: &str| [CLAUDE, b"\n", text.as_bytes(), b"\n"].concat();
+    *log.history_file.lock().unwrap() = Some(Ok(append(extra)));
+    let more = compare().unwrap();
+    assert_eq!(more.difference, Difference::Appended);
+    assert_eq!(more.messages.len(), 1);
+    assert_eq!(more.messages[0].text, "after");
+    assert!(!more.messages[0].user);
+    let older = legacy().unwrap();
+    assert_eq!(older.difference, Difference::MessagesOnly);
+    assert_eq!(older.messages, more.messages);
+    let long = extra.replace("after", &"€🦀".repeat(4096));
+    *log.history_file.lock().unwrap() = Some(Ok(append(&long)));
+    let partial = compare().unwrap();
+    assert!(partial.truncated);
+    assert_eq!(partial.messages.len(), 1);
+    assert!((24 * 1024 - 4..=24 * 1024).contains(&partial.messages[0].text.len()));
+    let changed = String::from_utf8(CLAUDE.to_vec()).unwrap().replace("_Answer_", "_Edited_");
+    assert_eq!(changed.len(), CLAUDE.len());
+    *log.history_file.lock().unwrap() = Some(Ok(changed.into_bytes()));
+    let other = compare().unwrap();
+    assert_eq!(other.difference, Difference::Diverged);
+    assert_eq!(legacy().unwrap().difference, Difference::Diverged);
+    assert!(other.messages.iter().any(|m| m.text == "_Edited_"));
+    *log.history_file.lock().unwrap() = Some(Ok(append(&extra.replace("000000000001", "000000000002"))));
+    assert_eq!(compare(), Err(Problem::IdentityChanged));
+    for (kind, expected) in [(HostErrorKind::NotFound, Problem::Missing), (HostErrorKind::PermissionDenied, Problem::Denied), (HostErrorKind::Io, Problem::Unreadable)] {
+        *log.history_file.lock().unwrap() = Some(Err(Error::Host(HostError { kind, message: "mock".into() })));
+        assert_eq!(compare(), Err(expected));
+    }
+    assert!(log.store.lock().unwrap().is_empty());
+    assert!(log.commands.lock().unwrap().is_empty());
+}
+
+#[test]
+fn comparing_is_read_only_rechecks_account_and_host_and_never_opens_wsl() {
+    use syntra_core::history::ComparisonIssue as Problem;
+    use syntra_core::records::SessionHistory;
+    let (mut e, log) = engine();
+    let target = Target::wsl("fixture-history", "Test", "mock");
+    let provider = ProviderKind::Claude;
+    let scope = QuotaScope { provider, target: target.clone() };
+    let roots = import::Roots::new(TargetPath { target: target.clone(), path: "/home/mock".into() }, provider).unwrap();
+    let cancel = Cancellation::default();
+    let listing = roots.scan(log.as_ref(), &cancel).unwrap();
+    let entry = &listing.rows[0];
+    let (_, mut stamp) = roots.load(log.as_ref(), &cancel, entry).unwrap();
+    let quota = |account: &str| QuotaObservation { account: Some(account.into()), plan: None, availability: QuotaAvailability::Reported, buckets: vec![], coverage: QuotaCoverage::Patch, blocked: None };
+    e.quota.observe(scope.clone(), 1, quota("original"));
+    stamp.account = e.history_account(&scope);
+    let profile = e.quota.profile(&scope);
+    let mut stored = meta(A, provider);
+    stored.history = Arc::new(SessionHistory { source: Some(entry.source.clone()), import_stamp: Some(stamp), ..Default::default() });
+    stored.root.target = target.clone();
+    e.saved.insert(A, (stored.clone(), Resume::default()));
+    e.effect(Effect::CompareHistory { request: 17, session: A, profile });
+    assert!(log.ui.lock().unwrap().iter().any(|u| matches!(u, Update::Compared { request: 17, result: Err(Problem::Offline) })));
+    assert!(log.host.lock().unwrap().is_empty());
+    e.targets.push(target.clone());
+    e.connect(target.clone());
+    let generation = e.hosts[&target].generation;
+    e.host_event(HostEvent::Ready { generation, facts: TargetFacts { os: "linux".into(), registration: Some("fixture-history".into()), user: "mock".into(), home: "/home/mock".into(), distro: Some("Test".into()), ..facts() } });
+    let count = log.store.lock().unwrap().len();
+    let during = e.history_check(18, A, profile).unwrap();
+    let result = during.compare(log.as_ref(), &cancel);
+    assert!(result.as_ref().unwrap().account_verified);
+    e.quota.observe(scope.clone(), 2, quota("different"));
+    e.finish_comparison(*during, result);
+    assert!(log.ui.lock().unwrap().iter().any(|u| matches!(u, Update::Compared { request: 18, result: Err(Problem::AccountChanged) })));
+    assert!(matches!(e.history_check(19, A, e.quota.profile(&scope)), Err(Problem::AccountChanged)));
+    assert_eq!(log.store.lock().unwrap().len(), count);
+    assert_eq!(e.saved[&A].0, stored);
+    assert!(log.commands.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -36,7 +150,8 @@ fn wsl_import_stays_in_its_original_profile_and_ignores_stale_work() {
     let entry = &listing.rows[0];
     assert_eq!(entry.file.target, wsl);
     assert_eq!(entry.count, Some(2));
-    let archive = roots.load(log.as_ref(), &cancel, entry).unwrap();
+    let (archive, stamp) = roots.load(log.as_ref(), &cancel, entry).unwrap();
+    assert_eq!(stamp.size, CLAUDE.len() as u64);
     assert!(matches!(archive.records[0].1, Record::User { .. }));
     let mut different = entry.as_ref().clone();
     different.file.target = Target::Local;

@@ -127,8 +127,46 @@ fn selective_import_and_missing_thread_preserve_local_content() {
         }
     }
     drop(db);
-    fs::remove_file(file).unwrap();
-    fs::remove_file(claude.join(format!("{ID}.jsonl"))).unwrap();
+    let mut s = Stage::open(false, 1280, 800, 1.);
+    for (provider, source, extra) in [
+        (ProviderKind::Codex, file, r#"{"type":"response_item","payload":{"type":"message","id":"a3","role":"assistant","content":[{"type":"output_text","text":"Added in CLI"}]}}"#),
+        (ProviderKind::Claude, claude.join(format!("{ID}.jsonl")), r#"{"sessionId":"12345678-1000-4000-8000-000000000001","type":"assistant","uuid":"a3","message":{"role":"assistant","content":"Added in CLI"}}"#),
+    ] {
+        let title = format!("Local {}", provider.label());
+        s.wait("local copy", |t| has(t, Role::TreeItem, &title));
+        s.click(Role::TreeItem, &title);
+        s.wait("local text", |t| has(t, Role::Text, "Answer") && has(t, Role::Button, "Local copy"));
+        let original = fs::read_to_string(&source).unwrap();
+        let appended = format!("{original}\n{extra}\n");
+        let changed = appended.replace("_Answer_", "_Edited_");
+        for (contents, expected) in [(Some(&original), "unchanged since import"), (Some(&appended), "New material since import"), (Some(&changed), "histories diverged"), (None, "deleted or moved")] {
+            if let Some(contents) = contents {
+                fs::write(&source, contents).unwrap();
+            } else {
+                fs::remove_file(&source).unwrap();
+            }
+            s.key(Key::Char('k'), Mods::CTRL_SHIFT);
+            s.click(Role::MenuItem, "Compare with CLI history");
+            s.wait_text(expected);
+            let tree = s.tree();
+            let report = nodes(&tree, Role::Text).into_iter().find(|row| row.name.contains(expected)).unwrap();
+            if contents == Some(&appended) {
+                assert!(report.name.contains("Added in CLI"));
+                assert!(!report.name.contains("_Answer_"));
+                capture(&mut s, &format!("compare-{}", provider.label()));
+            }
+            if contents == Some(&changed) {
+                assert!(report.name.contains("_Edited_"));
+            }
+            if let Some(contents) = contents {
+                assert_eq!(fs::read_to_string(&source).unwrap(), *contents);
+            }
+            s.key(Key::Escape, Mods::NONE);
+            assert!(has(&s.tree(), Role::Text, "Answer"));
+            assert!(!has(&s.tree(), Role::Text, "Added in CLI"));
+        }
+    }
+    s.close();
     for provider in [ProviderKind::Codex, ProviderKind::Claude] {
         continue_imported(&shop, provider);
     }

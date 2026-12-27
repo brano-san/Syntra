@@ -511,7 +511,7 @@ impl Engine {
             }
             Effect::Update(_) => self.failure(None, Error::Unsupported),
             Effect::Shutdown => self.shutdown(),
-            Effect::BrowseImport { .. } | Effect::ImportOne { .. } => self.job(effect),
+            Effect::BrowseImport { .. } | Effect::ImportOne { .. } | Effect::CompareHistory { .. } => self.job(effect),
             Effect::CancelImport { request } => self.pool.cancel_import(Some(request)),
             Effect::WatchGit { roots, include_untracked } => self.watch_git(roots, include_untracked),
             Effect::ReadGit { .. } => self.job(effect),

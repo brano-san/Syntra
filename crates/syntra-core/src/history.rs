@@ -36,6 +36,51 @@ pub enum Record {
     Notice(String),
 }
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum ComparisonIssue {
+    Offline,
+    AccountChanged,
+    ProfileChanged,
+    SignedOut,
+    UnverifiedAccount,
+    Missing,
+    Denied,
+    IdentityChanged,
+    ChangedWhileReading,
+    Incomplete,
+    TooLarge,
+    Unreadable,
+    Disabled,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Difference {
+    Identical,
+    Appended,
+    MessagesOnly,
+    Diverged,
+    Unverified,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Comparison {
+    pub difference: Difference,
+    pub size: u64,
+    pub modified_ms: i64,
+    pub account_verified: bool,
+    pub messages: Vec<ComparedMessage>,
+    pub truncated: bool,
+    pub warnings: u32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ComparedMessage {
+    pub user: bool,
+    pub text: String,
+}
+
+pub type ComparisonResult = Result<Comparison, ComparisonIssue>;
+
 pub struct Archive {
     pub preview: Preview,
     pub records: Vec<(i64, Record)>,
