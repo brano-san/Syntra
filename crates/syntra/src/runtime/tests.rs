@@ -860,6 +860,44 @@ fn no_quota_overlap_across_two_claude_processes() {
 }
 
 #[test]
+fn submit_preserves_its_revision_order_without_flushing_other_chats_or_views() {
+    let (mut e, log) = engine();
+    let conn = start(&mut e, &log, A, ProviderKind::Codex);
+    start(&mut e, &log, B, ProviderKind::Codex);
+    e.publish(true);
+    let due = e.storage.due.unwrap();
+    for session in [A, B] {
+        e.save_view(session, e.sessions[&session].published, Default::default());
+        event(&mut e, session, AgentEvent::Notice { text: "ready".into(), detail: None, severity: Severity::Info });
+    }
+    advance(&mut e, 8);
+    log.store.lock().unwrap().clear();
+    e.effect(Effect::Submit(submit(A)));
+    let (commit, submission) = {
+        let store = log.store.lock().unwrap();
+        let [(_, Write::Save(Effect::SaveDraft { session: A, .. })), (commit, Write::Commit(batches)), (submission, Write::Submit { batch, .. })] = &store[..] else { panic!("unexpected write order") };
+        assert_eq!(batches.len(), 2);
+        assert!(batches.iter().all(|b| b.session == A));
+        assert_eq!(batches[0].through, batches[1].from);
+        assert_eq!(batches[1].through, batch.from);
+        (*commit, *submission)
+    };
+    assert_eq!(e.storage.due, Some(due));
+    let [buffered, count, _, _, views, _] = e.storage.depths();
+    assert_eq!((count, views), (2, 2));
+    ack(&mut e, commit);
+    assert!(log.lines().is_empty());
+    ack(&mut e, submission);
+    assert_eq!(log.lines(), [(conn, b"send".to_vec())]);
+    advance(&mut e, 242);
+    let store = log.store.lock().unwrap();
+    let [(_, Write::Commit(batches)), (_, Write::Save(Effect::SaveView { .. })), (_, Write::Save(Effect::SaveView { .. }))] = &store[3..] else { panic!("missing deferred writes") };
+    assert!(batches.iter().all(|b| b.session == B));
+    assert_eq!(buffered, batches.iter().map(Batch::weight).sum::<usize>());
+    assert_eq!(e.storage.due, None);
+}
+
+#[test]
 fn unrelated_commit_cannot_acknowledge_a_submit() {
     let (mut e, log) = engine();
     start(&mut e, &log, A, ProviderKind::Codex);

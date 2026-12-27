@@ -137,7 +137,7 @@ impl Engine {
         }
         self.storage.published.insert(id, batch.through);
         if let Some(draft_revision) = draft {
-            self.commit();
+            self.commit_session(id);
             self.write(Write::Submit { batch, draft_revision });
         } else {
             self.storage.buffered += batch.weight();
@@ -158,6 +158,18 @@ impl Engine {
         if self.storage.views.len() >= 64 {
             self.commit()
         }
+    }
+
+    fn commit_session(&mut self, id: SessionId) {
+        let batches: Vec<_> = self.storage.batches.extract_if(.., |b| b.session == id).collect();
+        if batches.is_empty() {
+            return;
+        }
+        self.storage.buffered -= batches.iter().map(Batch::weight).sum::<usize>();
+        if self.storage.batches.is_empty() && self.storage.views.is_empty() {
+            self.storage.due = None;
+        }
+        self.write(Write::Commit(batches));
     }
 
     pub(super) fn commit(&mut self) {
