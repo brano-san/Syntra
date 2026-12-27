@@ -32,15 +32,37 @@ pub struct Worktree {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffLine {
+    pub before: Option<u32>,
+    pub after: Option<u32>,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffSnapshot {
+    pub worktree: String,
+    pub path: String,
+    pub previous_path: Option<String>,
+    pub head: String,
+    pub stamp: Option<u64>,
+    pub lines: Vec<DiffLine>,
+    pub partial: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GitQuery {
     Worktrees,
     VerifyWorktree(Worktree),
+    Files { include_untracked: bool },
+    Diff { worktree: String, path: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GitData {
     Worktrees(Vec<Worktree>),
     Verified(Worktree),
+    Files(Box<GitStats>),
+    Diff(Box<DiffSnapshot>),
 }
 
 impl GitData {
@@ -49,6 +71,8 @@ impl GitData {
         match self {
             Self::Worktrees(trees) => trees.iter().map(size).sum(),
             Self::Verified(tree) => size(tree),
+            Self::Files(stats) => stats.files.iter().map(|file| file.path.capacity() + 96).sum::<usize>() + stats.worktree.capacity() + stats.branch.capacity() + 128,
+            Self::Diff(diff) => diff.lines.iter().map(|line| line.text.capacity() + size_of::<DiffLine>()).sum::<usize>() + diff.worktree.capacity() + diff.path.capacity() + diff.previous_path.as_ref().map_or(0, String::capacity) + 128,
         }
     }
 }

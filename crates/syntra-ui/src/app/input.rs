@@ -1292,7 +1292,7 @@ impl App {
                 redraw = settings || !self.queue.is_empty() || self.toast.is_some()
             }
             Event::Resized { .. } | Event::ScaleChanged(_) => {
-                if let Some(p) = self.popup.as_mut().filter(|p| p.kind == Panel::Settings || p.confirmation() || matches!(p.kind, Panel::Workers(..) | Panel::Select(_, Selector::Model | Selector::Effort))) {
+                if let Some(p) = self.popup.as_mut().filter(|p| p.kind == Panel::Settings || p.confirmation() || matches!(p.kind, Panel::Workers(..) | Panel::Diff(_) | Panel::Worktrees(_) | Panel::Select(_, Selector::Model | Selector::Effort))) {
                     p.reveal = true;
                     if matches!(p.kind, Panel::Select(..)) {
                         p.anchor = Rect::default();

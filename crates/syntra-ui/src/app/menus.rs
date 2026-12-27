@@ -359,7 +359,13 @@ impl App {
                     rows.push(row(k, if enabled { A::Edit(f, Key::Char(key)) } else { A::Disabled }))
                 }
             }
-            Panel::Changes(root) => return self.change_items(&root),
+            Panel::Changes(root) => {
+                if let Some(id) = self.diff_chat(&root) {
+                    rows.push(row(L::DiscussLine, A::Diff(p.field, diff::Step::Browse(id))).value(&l.target(&root.target)));
+                }
+                rows.extend(self.change_items(&root));
+            }
+            Panel::Diff(view) => return view.rows(self, p.field),
             Panel::Worktrees(view) => return view.rows(self, p.field),
             Panel::Working => return self.working_items(),
             Panel::SharedFolder(review) => return self.shared_folder_items(review),
@@ -490,7 +496,7 @@ impl App {
             pop.reveal |= pop.entries.get(pop.selected).is_none_or(|i| Some(&i.action) != previous);
             pop.entries = next;
             pop.workers_changed = false;
-        } else if !refreshing && !matches!(pop.kind, Panel::Workers(..)) {
+        } else if !refreshing && !matches!(pop.kind, Panel::Workers(..)) && !matches!(&pop.kind, Panel::Diff(view) if view.valid(self)) {
             let next = self.entries(&pop);
             if matches!(pop.kind, Panel::Working | Panel::Palette | Panel::Quota | Panel::Settings | Panel::Setup(_) | Panel::Select(_, Selector::Model | Selector::Effort)) {
                 if let Some(previous) = pop.entries.get(pop.selected).map(|i| &i.action).filter(|a| **a != A::Disabled) {
@@ -564,6 +570,7 @@ impl App {
             Panel::Resend(..) => (L::Review, 460., true),
             Panel::Changes(_) => (L::GitChanges, 540., false),
             Panel::Worktrees(_) => (L::GitWorktrees, 620., true),
+            Panel::Diff(_) => (L::DiscussLine, 760., true),
             Panel::Working => (L::Running, 460., false),
             Panel::SharedFolder(_) => (L::Project, 460., false),
             Panel::Approval(..) => (L::Review, 480., false),
@@ -744,7 +751,7 @@ impl App {
                 ui.gfx.dl.rect(Rect::new(rr.x + 10. * k, rr.y, rr.w - 20. * k, k), p.border);
             }
             let enabled = item.action != A::Disabled;
-            if matches!(item.action, A::Import(import::Choice::Import) | A::Recover(_, true) | A::AddContext(..) | A::Worktree(_, worktrees::Step::Connect)) {
+            if matches!(item.action, A::Import(import::Choice::Import) | A::Recover(_, true) | A::AddContext(..) | A::Worktree(_, worktrees::Step::Connect) | A::Diff(_, diff::Step::Insert)) {
                 let button = rr.inset(6. * k, 1. * k);
                 let label = if let Some(value) = &item.value { format!("{} · {value}", item.name) } else { item.name.clone() };
                 let width = (ui.measure(&label, Style::Control) + 32. * k).min(button.w);
@@ -793,7 +800,7 @@ impl App {
             if matches!(item.action, A::Working(_) | A::Pick(_, Choice::Model(..))) && !item.detail.is_empty() {
                 ui.label(Rect::new(text.x, text.y + 2. * k, text.w, text.h / 2.), &item.name, Style::Control, color);
                 ui.label(Rect::new(text.x, text.y + text.h / 2., text.w, text.h / 2. - 2. * k), &item.detail, Style::Caption, p.secondary);
-            } else if matches!(pop.kind, Panel::Worktrees(_)) {
+            } else if matches!(pop.kind, Panel::Worktrees(_) | Panel::Diff(_)) {
                 let width = item.value.as_ref().map_or(0., |v| (ui.measure(v, Style::Caption) + 10. * k).min(text.w * 0.4));
                 let short = rows::middle(ui, &item.name, text.w - width, Style::Control);
                 ui.label(Rect::new(text.x, text.y, text.w - width, text.h), &short, Style::Control, color);

@@ -89,6 +89,60 @@ fn recover_an_unregistered_dirty_worktree_without_creating_another_checkout() {
 }
 
 #[test]
+fn line_review_proves_both_sides_and_invalidates_renames_insertions_and_head_changes() {
+    let sandbox = Temp::new("line-review");
+    let root = &sandbox.0;
+    git(root, &["init", "-b", "main"]);
+    let original = "first\nsecond\nthird\nfourth\nfifth\nlast\n";
+    fs::write(root.join("base.txt"), original).unwrap();
+    git(root, &["add", "base.txt"]);
+    git(root, &["commit", "-m", "fixture"]);
+    let (host, rx) = start(true);
+    let cwd = root.to_str().unwrap().to_owned();
+    let names = host.request(Request::ReadGit { cwd: cwd.clone(), query: GitQuery::Files { include_untracked: true } });
+    let Reply::GitData(GitData::Files(stats)) = reply(&rx, names).unwrap() else { panic!() };
+    let preview = |path: &str| {
+        let query = GitQuery::Diff { worktree: stats.worktree.clone(), path: path.into() };
+        let result = reply(&rx, host.request(Request::ReadGit { cwd: cwd.clone(), query })).ok()?;
+        let Reply::GitData(GitData::Diff(snapshot)) = result else { panic!() };
+        Some(snapshot)
+    };
+    let updated = original.replace("second", "updated\nnew");
+    fs::write(root.join("base.txt"), &updated).unwrap();
+    let before = preview("base.txt").unwrap();
+    assert!(matches!(before.head.len(), 40 | 64));
+    assert_eq!(preview("base.txt").unwrap(), before);
+    assert!(before.lines.iter().any(|l| l.before == Some(2) && l.after.is_none() && l.text == "second"));
+    assert!(before.lines.iter().any(|l| l.before.is_none() && l.after == Some(3) && l.text == "new"));
+    fs::write(root.join("base.txt"), format!("prefix\n{updated}")).unwrap();
+    let inserted = preview("base.txt").unwrap();
+    assert_ne!(before.stamp, inserted.stamp);
+    assert!(inserted.lines.iter().any(|l| l.after == Some(4) && l.text == "new"));
+    git(root, &["mv", "base.txt", "новое имя.txt"]);
+    assert!(preview("base.txt").is_none());
+    let renamed = preview("новое имя.txt").unwrap();
+    assert_eq!(renamed.previous_path.as_deref(), Some("base.txt"));
+    assert_eq!(inserted.stamp, renamed.stamp);
+    git(root, &["commit", "-m", "rename"]);
+    fs::write(root.join("новое имя.txt"), &updated).unwrap();
+    let fresh = preview("новое имя.txt").unwrap();
+    assert_ne!(fresh.head, renamed.head);
+    assert!(fresh.previous_path.is_none());
+    fs::remove_file(root.join("новое имя.txt")).unwrap();
+    assert!(preview("новое имя.txt").unwrap().lines.iter().all(|l| l.before.is_some() && l.after.is_none()));
+    fs::write(root.join("manual"), "first\nsecond").unwrap();
+    let untracked = preview("manual").unwrap();
+    assert_eq!(untracked.lines.len(), 2);
+    assert_eq!(untracked.lines[1].after, Some(2));
+    fs::write(root.join("binary"), b"a\0b").unwrap();
+    fs::write(root.join("control"), "test\u{1e}text").unwrap();
+    for path in ["binary", "control", "../manual", ".git/config", "/outside-fixture", ".", ""] {
+        assert!(preview(path).is_none());
+    }
+    shutdown(&host, &rx);
+}
+
+#[test]
 fn git_counts_follow_worktree_and_do_not_mutate_index() {
     let sandbox = Temp::new("watch");
     let root = &sandbox.0;

@@ -17,6 +17,7 @@ use windows::Watch;
 
 mod scan;
 mod worktrees;
+mod diff;
 #[cfg(test)]
 mod tests;
 
@@ -105,12 +106,18 @@ fn invalid() -> HostError {
 
 pub(super) fn inspect(cwd: &str, query: GitQuery, stop: &AtomicBool) -> Result<GitData, HostError> {
     let root = worktree(cwd).ok_or_else(invalid)?;
-    let git = scan::Git::new(&root, stop)?;
     match query {
-        GitQuery::Worktrees => Ok(GitData::Worktrees(worktrees::list(&git)?)),
+        GitQuery::Worktrees => Ok(GitData::Worktrees(worktrees::list(&scan::Git::new(&root, stop)?)?)),
         GitQuery::VerifyWorktree(tree) => {
-            worktrees::verify(&git, &tree, stop)?;
+            worktrees::verify(&scan::Git::new(&root, stop)?, &tree, stop)?;
             Ok(GitData::Verified(tree))
+        }
+        GitQuery::Files { include_untracked } => Ok(GitData::Files(Box::new(scan::read(&root, include_untracked, stop)?))),
+        GitQuery::Diff { worktree, path } => {
+            if root != Path::new(&worktree) {
+                return Err(invalid());
+            }
+            Ok(GitData::Diff(Box::new(diff::read(&root, path, stop)?)))
         }
     }
 }

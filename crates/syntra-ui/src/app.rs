@@ -46,6 +46,7 @@ mod paint;
 mod composer;
 mod navigation;
 mod worktrees;
+mod diff;
 mod shared_folder;
 mod palette;
 mod workers;
@@ -138,6 +139,7 @@ enum Panel {
     Settings,
     Changes(TargetPath),
     Worktrees(Arc<worktrees::Browser>),
+    Diff(Arc<diff::Review>),
     Working,
     SharedFolder(Arc<shared_folder::Review>),
     Chat(SessionId),
@@ -191,6 +193,7 @@ enum Action {
     OpenBeside(SessionId, Side),
     InspectChange(TargetPath, String),
     Worktree(u64, worktrees::Step),
+    Diff(u64, diff::Step),
     FoldWorking,
     FoldWorkGroup(navigation::WorkGroup),
     SendShared(Arc<shared_folder::Review>),
@@ -277,6 +280,7 @@ enum Decor {
     Heading,
     Diagnostic,
     Command,
+    DiffLine,
 }
 #[derive(Clone)]
 struct Item {
@@ -485,6 +489,7 @@ pub struct App {
     sidebar_rows: Vec<(ProjectId, Option<SessionId>)>,
     sidebar_dirty: bool,
     navigation: navigation::Navigation,
+    diff_quotes: VecDeque<diff::Anchor>,
     importing: import::State,
     preferences: preferences::State,
     attention: attention::Window,
@@ -581,6 +586,7 @@ impl App {
             sidebar_rows: vec![],
             sidebar_dirty: true,
             navigation: navigation::Navigation::default(),
+            diff_quotes: VecDeque::new(),
             importing: import::State::default(),
             preferences: preferences::State::default(),
             attention: attention::Window::default(),

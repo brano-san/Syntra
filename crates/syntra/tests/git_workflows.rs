@@ -12,7 +12,7 @@ fn git(root: &Path, args: &[&str]) {
 }
 
 #[test]
-fn connect_an_existing_worktree_and_keep_the_original_chat_in_place() {
+fn connect_an_existing_worktree_and_discuss_changes_in_the_original_chat() {
     let git_dir = std::env::split_paths(&std::env::var_os("PATH").unwrap()).find(|dir| dir.is_absolute() && dir.join(format!("git{}", std::env::consts::EXE_SUFFIX)).is_file()).unwrap();
     let shop = Workshop::new();
     let path = std::env::join_paths([shop.0.join(".local/bin"), git_dir]).unwrap();
@@ -51,6 +51,36 @@ fn connect_an_existing_worktree_and_keep_the_original_chat_in_place() {
     s.wait("both folders in the project menu", |t| has(t, Role::MenuItem, "New chat · Orchard review"));
     s.key(Key::Escape, Mods::NONE);
     assert_eq!(std::fs::read_to_string(other.join("src/main.rs")).unwrap(), "pending edits\n");
+    let file = root.join("src/main.rs");
+    std::fs::write(&file, "fn main() {\n    run();\n}\n").unwrap();
+    s.ctrl('a');
+    s.key(Key::Backspace, Mods::NONE);
+    s.say(0, "/diff");
+    s.click(Role::MenuItem, "Discuss a line");
+    s.wait("diff files", |t| has(t, Role::MenuItem, "src/main.rs"));
+    s.click(Role::MenuItem, "src/main.rs");
+    s.wait("changed lines", |t| has(t, Role::MenuItem, "run();"));
+    s.shot("git-diff-lines");
+    s.click(Role::MenuItem, "run();");
+    std::fs::write(&file, "use app::run;\nfn main() {\n    run();\n}\n").unwrap();
+    s.click(Role::MenuItem, "Add to draft");
+    s.wait_text("File or HEAD changed");
+    s.shot("git-diff-stale");
+    s.click(Role::MenuItem, "Reload changes");
+    s.wait("reloaded files", |t| has(t, Role::MenuItem, "src/main.rs"));
+    s.click(Role::MenuItem, "src/main.rs");
+    s.wait("reloaded lines", |t| has(t, Role::MenuItem, "run();"));
+    s.click(Role::MenuItem, "run();");
+    s.shot("git-diff-confirm");
+    s.resize(360, 480, 1.);
+    s.shot("git-diff-narrow");
+    s.click(Role::MenuItem, "Add to draft");
+    s.resize(1280, 800, 1.);
+    s.wait("new line in draft", |t| nodes(t, Role::Edit).iter().any(|node| shows(node, "After · 3")));
+    let draft = s.node(Role::Edit, "Write").value.unwrap();
+    assert!(draft.contains("src/main.rs") && draft.contains("HEAD ") && draft.contains("run();"));
+    assert!(!has(&s.tree(), Role::Button, "Stop"));
+    s.shot("git-diff-draft");
     s.close();
     let db = syntra_store::Store::open(shop.0.join("data/syntra.db")).unwrap();
     let snapshot = db.snapshot().unwrap().wait().unwrap();

@@ -147,6 +147,20 @@ impl Surface {
             Decor::Footnote => {
                 ui.label(r.inset(10. * k, 0.), name, Style::Caption, p.secondary);
             }
+            Decor::DiffLine => {
+                let color = match name.as_bytes().first() {
+                    Some(b'+') => p.green,
+                    Some(b'-') => p.red,
+                    _ => p.secondary,
+                };
+                if color != p.secondary {
+                    ui.gfx.dl.rect(r, color.alpha(16));
+                }
+                hot(r, ui);
+                let area = r.inset(10. * k, 0.);
+                let label = middle(ui, name, area.w, Style::Code);
+                ui.label(area, &label, Style::Code, if enabled || item.detail.is_empty() { color } else { p.decoration });
+            }
             Decor::Worker { state, started, ended } => {
                 let running = *state == WorkerStatus::Running;
                 let elapsed = started
