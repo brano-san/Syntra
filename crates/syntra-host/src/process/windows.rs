@@ -4,7 +4,7 @@ use std::os::windows::process::CommandExt;
 use std::process::Child;
 use ::windows::core::PCWSTR;
 use ::windows::Win32::Foundation::HANDLE;
-use ::windows::Win32::System::{Diagnostics::ToolHelp::*, JobObjects::*, Threading::*};
+use ::windows::Win32::System::{Diagnostics::ProcessSnapshotting::*, JobObjects::*, Threading::*};
 
 fn raw(h: &impl AsRawHandle) -> HANDLE {
     HANDLE(h.as_raw_handle())
@@ -21,24 +21,44 @@ fn job() -> io::Result<OwnedHandle> {
     }
 }
 
+fn primary_thread(child: &Child) -> io::Result<u32> {
+    let mut snapshot = HPSS::default();
+    let mut marker = HPSSWALK::default();
+    let mut entry = std::mem::MaybeUninit::<PSS_THREAD_ENTRY>::uninit();
+    // SAFETY: The live child is suspended. The aligned entry including padding is zeroed before walking and both local handles are freed after use.
+    unsafe {
+        let mut status = PssCaptureSnapshot(raw(child), PSS_CAPTURE_THREADS, None, &mut snapshot);
+        if status != 0 {
+            return Err(io::Error::from_raw_os_error(status as i32));
+        }
+        status = PssWalkMarkerCreate(None, &mut marker);
+        if status == 0 {
+            entry.as_mut_ptr().write_bytes(0, 1);
+            let bytes = std::slice::from_raw_parts_mut(entry.as_mut_ptr().cast(), size_of::<PSS_THREAD_ENTRY>());
+            status = PssWalkSnapshot(snapshot, PSS_WALK_THREADS, marker, Some(bytes));
+            PssWalkMarkerFree(marker);
+        }
+        PssFreeSnapshot(GetCurrentProcess(), snapshot);
+        if status != 0 {
+            return Err(io::Error::from_raw_os_error(status as i32));
+        }
+        Ok(entry.assume_init().ThreadId)
+    }
+}
+
 fn resume(child: &Child, job: &OwnedHandle) -> io::Result<()> {
-    let mut entry = THREADENTRY32 { dwSize: size_of::<THREADENTRY32>() as u32, ..Default::default() };
-    // SAFETY: The suspended process has a single primary thread, and all handles stay live during enumeration and resume.
+    // SAFETY: The thread handle is owned, its process is checked, and the job owns the suspended child before it can run.
     unsafe {
         AssignProcessToJobObject(raw(job), raw(child))?;
-        let snapshot = OwnedHandle::from_raw_handle(CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0)?.0);
-        Thread32First(raw(&snapshot), &mut entry)?;
-        loop {
-            if entry.th32OwnerProcessID == child.id() {
-                let thread = OwnedHandle::from_raw_handle(OpenThread(THREAD_SUSPEND_RESUME, false, entry.th32ThreadID)?.0);
-                if ResumeThread(raw(&thread)) == u32::MAX {
-                    return Err(io::Error::last_os_error());
-                }
-                return Ok(());
-            }
-            entry.dwSize = size_of::<THREADENTRY32>() as u32;
-            Thread32Next(raw(&snapshot), &mut entry)?;
+        let id = primary_thread(child)?;
+        let thread = OwnedHandle::from_raw_handle(OpenThread(THREAD_SUSPEND_RESUME | THREAD_QUERY_LIMITED_INFORMATION, false, id)?.0);
+        if GetProcessIdOfThread(raw(&thread)) != child.id() {
+            return Err(io::Error::other("primary thread changed"));
         }
+        if ResumeThread(raw(&thread)) == u32::MAX {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     }
 }
 
