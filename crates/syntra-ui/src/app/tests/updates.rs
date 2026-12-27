@@ -138,11 +138,35 @@ fn restart_defers_for_agents_hidden_chats_and_unsaved_editors() {
     assert!(a.update_busy());
     a.sides.clear();
     let c = a.chats.get_mut(&id).unwrap();
-    c.meta.root.path = Default::default();
-    c.editor.insert("no project", false);
+    c.editor.preedit = Preedit { text: "你".into(), cursor: None };
     assert!(a.update_busy());
     about(&mut a, Phase::Deferred);
     assert!(!request(&mut a, UpdateRequest::Restart).iter().any(|e| matches!(e, Effect::Update(_))));
+}
+
+#[test]
+fn restart_persists_unassigned_drafts_in_layout_even_on_retry() {
+    let mut a = App::new(false);
+    a.update(Update::Loaded(Box::default()));
+    a.drain();
+    a.take_effects();
+    let tab = a.active().unwrap();
+    let id = a.current().unwrap();
+    let chat = a.chats.get_mut(&id).unwrap();
+    assert!(chat.meta.root.path.is_empty());
+    chat.editor.insert("no project", false);
+    about(&mut a, Phase::Ready);
+    for phase in [Phase::Ready, Phase::Failed(Failure::Save)] {
+        a.updates.phase = phase;
+        assert!(!a.update_busy());
+        let mut effects = request(&mut a, UpdateRequest::Restart);
+        assert!(!effects.iter().any(|e| matches!(e, Effect::OpenSession { .. } | Effect::SaveDraft { .. } | Effect::Submit(_))));
+        let [.., Effect::SaveLayout(layout), Effect::SaveSettings(_), Effect::Update(UpdateRequest::Restart)] = effects.as_mut_slice() else { panic!() };
+        let drafts = layout.take_drafts();
+        assert_eq!(drafts.len(), 1);
+        assert_eq!(drafts[0].tab, tab);
+        assert_eq!(drafts[0].draft.text, "no project");
+    }
 }
 
 #[test]
