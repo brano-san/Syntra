@@ -432,7 +432,7 @@ pub fn run_when_ready<A: Application>(app: A, options: WindowOptions, ready_to_s
             Ok(worker) => worker.join().map_err(|_| WindowsError::from_hresult(E_FAIL)).and_then(|result| result).map(DWriteText::with_fonts),
             Err(_) => DWriteText::new(),
         };
-        let result = text.and_then(|text| message_loop(&host, &mut Gfx::new(text, INITIAL_ATLAS), device.ok(), &waker, options, ready_to_show));
+        let result = text.and_then(|text| message_loop(&host, &mut Gfx::with_mask_atlas(text, INITIAL_ATLAS), device.ok(), &waker, options, ready_to_show));
         host.state.jobs.close();
         host.state.access.take();
         host.app.borrow_mut().stop();
@@ -587,8 +587,11 @@ unsafe fn message_loop<A: Application>(host: &Host<A>, gfx: &mut Gfx<DWriteText>
         }
         if let Some((width, height)) = prepared.filter(|_| ready && active) {
             prepared = None;
-            ready = false;
             let gpu = gpu.as_mut().ok_or(E_POINTER)?;
+            if deadline.is_none_or(|d| d > Instant::now()) && gpu.unchanged((width, height), gfx) {
+                continue;
+            }
+            ready = false;
             match gpu.resize(width, height).and_then(|_| gpu.draw(gfx)) {
                 Ok(()) => recoveries = 0,
                 Err(e) if gpu.lost(&e) && recoveries < 3 => {

@@ -99,7 +99,7 @@ impl IDWriteTextRenderer_Impl for Collector_Impl {
             let (ox, oy) = offsets.get(i).map_or((0.0, 0.0), |o| (o.advanceOffset, o.ascenderOffset));
             let px = if run.bidiLevel & 1 == 1 { x - pen - adv - ox } else { x + pen + ox };
             let utf16 = (desc.textPosition + cluster) as usize;
-            let byte = byte_of.get(utf16).or_else(|| byte_of.last()).copied().unwrap_or_default();
+            let byte = byte_of.get(utf16).or_else(|| byte_of.last()).copied().unwrap_or(utf16 as u32);
             glyphs.push(ShapedGlyph { font, id: ids.get(i).copied().unwrap_or_default(), x: px, y: y - base - oy, cluster: byte, rtl: run.bidiLevel & 1 == 1, advance: adv });
             pen += adv;
         }
@@ -302,25 +302,31 @@ impl TextBackend for DWriteText {
         let Ok(collected) = self.collector.0.get() else { return };
         let mut shaping = collected.borrow_mut();
         shaping.byte_of.clear();
-        for (b, c) in text.char_indices() {
-            let mut buf = [0u16; 2];
-            for &u in c.encode_utf16(&mut buf).iter() {
-                self.wide.push(u);
-                shaping.byte_of.push(b as u32);
+        let ascii = text.is_ascii();
+        if ascii {
+            self.wide.extend(text.bytes().map(u16::from));
+        } else {
+            for (b, c) in text.char_indices() {
+                let mut buf = [0u16; 2];
+                for &u in c.encode_utf16(&mut buf).iter() {
+                    self.wide.push(u);
+                    shaping.byte_of.push(b as u32);
+                }
             }
+            shaping.byte_of.push(text.len() as u32);
         }
-        shaping.byte_of.push(text.len() as u32);
         // SAFETY: The layout borrows live text and the renderer is held through Draw.
         unsafe {
             let Ok(layout) = self.factory.CreateTextLayout(&self.wide, &format, 1.0e6, 1.0e6) else { return };
-            let rtl = text
-                .chars()
-                .find_map(|c| match unicode_bidi::bidi_class(c) {
-                    unicode_bidi::BidiClass::L => Some(false),
-                    unicode_bidi::BidiClass::R | unicode_bidi::BidiClass::AL => Some(true),
-                    _ => None,
-                })
-                .unwrap_or(false);
+            let rtl = !ascii
+                && text
+                    .chars()
+                    .find_map(|c| match unicode_bidi::bidi_class(c) {
+                        unicode_bidi::BidiClass::L => Some(false),
+                        unicode_bidi::BidiClass::R | unicode_bidi::BidiClass::AL => Some(true),
+                        _ => None,
+                    })
+                    .unwrap_or(false);
             if rtl {
                 if layout.SetReadingDirection(DWRITE_READING_DIRECTION_RIGHT_TO_LEFT).is_err() {
                     return;

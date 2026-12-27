@@ -34,7 +34,7 @@ impl Offscreen {
         }
         let create = |warp| D3dRenderer::offscreen(&D3dDevice::new(warp)?, (width, height), ATLAS);
         let renderer = if warp { create(true)? } else { create(false).or_else(|_| create(true))? };
-        Ok(Self { gfx: Gfx::new(DWriteText::new()?, ATLAS), renderer, width, height, scale })
+        Ok(Self { gfx: Gfx::with_mask_atlas(DWriteText::new()?, ATLAS), renderer, width, height, scale })
     }
 
     pub fn prepare<A: Application>(&mut self, app: &mut A) -> FrameOutcome {

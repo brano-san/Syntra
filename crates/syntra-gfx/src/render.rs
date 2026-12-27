@@ -58,7 +58,7 @@ pub mod kind {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, bytemuck::NoUninit)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::NoUninit)]
 pub struct Instance {
     pub rect: [f32; 4],
     pub uv: [f32; 4],
@@ -90,7 +90,7 @@ pub struct DrawList {
 
 impl Default for DrawList {
     fn default() -> Self {
-        Self { clear: Color::default(), instances: Vec::with_capacity(4096), round: true, clip: NO_CLIP }
+        Self { clear: Color::default(), instances: Vec::with_capacity(1024), round: true, clip: NO_CLIP }
     }
 }
 

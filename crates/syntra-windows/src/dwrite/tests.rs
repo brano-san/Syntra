@@ -5,6 +5,23 @@ use std::time::Instant;
 
 const LABEL: &str = "Новый чат 123 Syntra";
 
+#[test]
+fn ascii_clusters_do_not_reuse_unicode_byte_offsets() {
+    let style = FontStyle::new(FontFamily::Ui, 16., false);
+    let mut backend = DWriteText::new().unwrap();
+    let mut shaped = ShapedText::default();
+    for text in ["Ab 123", "Я🙂9", "Ab 123", "В 42"] {
+        backend.shape(text, style, &mut shaped);
+        let cluster = shaped.glyphs.last().unwrap().cluster as usize;
+        assert_eq!(cluster, text.len() - 1);
+        let shaping = backend.collector.0.get().unwrap().borrow();
+        assert_eq!(shaping.byte_of.is_empty(), text.is_ascii());
+        if text.is_ascii() {
+            assert!(shaped.glyphs.iter().enumerate().all(|(byte, glyph)| glyph.cluster as usize == byte));
+        }
+    }
+}
+
 fn probe_every_glyph(backend: &mut DWriteText) {
     for face in &mut backend.collector.0.get().unwrap().borrow_mut().faces {
         face.color = true;

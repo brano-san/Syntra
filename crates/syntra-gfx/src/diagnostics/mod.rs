@@ -6,7 +6,7 @@ use serde::Serialize;
 use std::hash::{BuildHasher, RandomState};
 use std::path::PathBuf;
 use std::sync::{
-    OnceLock,
+    Mutex, OnceLock,
     atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
     mpsc::{sync_channel, SyncSender},
 };
@@ -47,7 +47,7 @@ pub enum Status {
 struct Log {
     start: Instant,
     hash: RandomState,
-    tx: SyncSender<Work>,
+    writer: OnceLock<Option<Writer>>,
     folder: PathBuf,
 }
 
@@ -111,22 +111,37 @@ enum Work {
     Quit,
 }
 
-pub struct Recorder(JoinHandle<()>);
+struct Writer {
+    tx: SyncSender<Work>,
+    worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Writer {
+    fn start(folder: PathBuf) -> std::io::Result<Self> {
+        let (tx, rx) = sync_channel(2048);
+        let worker = std::thread::Builder::new().name("diagnostics".into()).spawn(move || writer::run(folder, rx))?;
+        Ok(Self { tx, worker: Mutex::new(Some(worker)) })
+    }
+}
+
+pub struct Recorder(());
 
 impl Recorder {
     pub fn start(folder: PathBuf) -> std::io::Result<Self> {
-        let (tx, rx) = sync_channel(2048);
-        let log = Log { start: Instant::now(), hash: RandomState::new(), tx, folder: folder.clone() };
-        let worker = std::thread::Builder::new().name("diagnostics".into()).spawn(move || writer::run(folder, rx))?;
+        let log = Log { start: Instant::now(), hash: RandomState::new(), writer: OnceLock::new(), folder };
         LOG.set(log).map_err(|_| std::io::ErrorKind::AlreadyExists)?;
-        Ok(Self(worker))
+        Ok(Self(()))
     }
     pub fn finish(self) {
         if let Some(log) = LOG.get() {
             ACTIVE.store(false, Ordering::Relaxed);
-            let _ = log.tx.send(Work::Quit);
+            if let Some(writer) = log.writer.get_or_init(|| None) {
+                let _ = writer.tx.send(Work::Quit);
+                if let Some(worker) = writer.worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    let _ = worker.join();
+                }
+            }
         }
-        let _ = self.0.join();
     }
 }
 
@@ -151,7 +166,15 @@ pub fn folder_failed() {
     STATE.store(3, Ordering::Release)
 }
 fn push(log: &Log, work: Work) -> bool {
-    if log.tx.try_send(work).is_err() {
+    let writer = log.writer.get_or_init(|| match Writer::start(log.folder.clone()) {
+        Ok(writer) => Some(writer),
+        Err(error) => {
+            eprintln!("Syntra: could not start diagnostics: {error}");
+            STATE.store(3, Ordering::Release);
+            None
+        }
+    });
+    if writer.as_ref().is_none_or(|writer| writer.tx.try_send(work).is_err()) {
         DROPPED.fetch_add(1, Ordering::Relaxed);
         return false;
     }

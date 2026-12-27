@@ -85,8 +85,19 @@ impl Canvas {
         if self.atlas.as_ref().is_some_and(|im| im.w != size) {
             self.atlas = None;
         }
-        if !gfx.uploads.rects.is_empty() {
+        if !gfx.uploads.rects.is_empty() || !gfx.uploads.masks.is_empty() {
             let atlas = self.atlas.get_or_insert_with(|| Image { w: size, h: size, data: vec![0; size as usize * size as usize * 4] });
+            for &(s, offset) in &gfx.uploads.masks {
+                for j in 0..s.h {
+                    let start = (((s.y + j) * size + s.x) * 4) as usize;
+                    let width = s.w as usize;
+                    let src = offset + j as usize * width;
+                    let pixels = &mut atlas.data[start..start + width * 4];
+                    for (dst, &mask) in pixels.as_chunks_mut::<4>().0.iter_mut().zip(&gfx.uploads.data[src..src + width]) {
+                        dst.fill(mask);
+                    }
+                }
+            }
             for &(s, offset) in &gfx.uploads.rects {
                 for j in 0..s.h {
                     let i = (((s.y + j) * size + s.x) * 4) as usize;

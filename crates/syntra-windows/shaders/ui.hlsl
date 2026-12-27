@@ -1,7 +1,7 @@
 cbuffer Globals : register(b0) {
     float2 viewport;
-    float text_contrast;
-    float pad;
+    float mask_scale;
+    float color_scale;
 };
 
 struct VSIn {
@@ -42,6 +42,7 @@ PSIn vs_main(VSIn i) {
 
 Texture2D atlas : register(t0);
 Texture2D image : register(t1);
+Texture2D colors : register(t2);
 SamplerState samp : register(s0);
 
 float rounded_box(float2 p, float2 half_size, float r) {
@@ -53,13 +54,13 @@ float4 ps_main(PSIn i) : SV_Target {
     float2 px = i.pos.xy;
     if (px.x < i.clip.x || px.y < i.clip.y || px.x >= i.clip.z || px.y >= i.clip.w) discard;
     if (i.kind == 1 || i.kind == 7) {
-        float a = atlas.Sample(samp, i.uv).a;
-        float k = text_contrast;
+        float a = atlas.Sample(samp, i.uv * float2(1, mask_scale)).a;
+        float k = 0.5;
         a = a * (k + 1) / (a * k + 1);
         return i.color * a;
     }
     if (i.kind == 2) {
-        return atlas.Sample(samp, i.uv) * i.color.a;
+        return colors.Sample(samp, i.uv * float2(1, color_scale)) * i.color.a;
     }
     if (i.kind == 3) {
         float4 texel = image.Sample(samp, i.uv);

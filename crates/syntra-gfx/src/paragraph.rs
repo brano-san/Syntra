@@ -323,14 +323,14 @@ impl TextLayout {
             w
         } else {
             let shaped = gfx.shape(part, self.span(spans, span).style);
-            for c in text::cells(part, shaped) {
+            text::visit_cells(part, shaped, |c| {
                 let step = Step { end: (range.start + c.end) as u32, bytes: (c.end - c.start) as u32, dx: c.width() };
                 if let Some(last) = self.steps[first..].last_mut().filter(|l| l.dx == step.dx && l.bytes == step.bytes) {
                     last.end = step.end;
                 } else {
                     self.steps.push(step);
                 }
-            }
+            });
             shaped.width
         };
         let run = Run { range, span, width, x: self.x, steps: first..self.steps.len() };
@@ -351,7 +351,7 @@ impl TextLayout {
         self.fragment = end;
         let s = &text[start..end];
         let span = Self::style_at(spans, start);
-        if spans.get(span).is_some_and(|s| s.range.end >= end) && s.chars().all(|c| matches!(c, ' '..='~' | 'А'..='я' | 'ё' | 'Ё')) {
+        if spans.get(span).is_some_and(|s| s.range.end >= end) && s.chars().all(text::simple_character) {
             self.emit_run(gfx, text, spans, start..end, span, false);
             return;
         }
