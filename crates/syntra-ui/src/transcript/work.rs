@@ -452,7 +452,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
                 } else {
                     short(relative(&title, &self.context.root.path), 512)
                 };
-                let l = self.cache.layout(self.ui, &Rich::plain(&title, 0), cache::Format { width: right - x, role, color, wrap: false }, None, self.stats);
+                let l = self.cache.layout(self.ui, LayoutText::Plain(&title, 0), cache::Format { width: right - x, role, color, wrap: false }, None, self.stats);
                 self.item(Rect::new(x, self.y + (area.h - l.layout.height()) / 2., right - x, l.layout.height()), Draw::Text(operation(index, OperationField::Title, 0), l), None);
                 if details {
                     self.item(area, Draw::Area, Some(Action::Expand(expand)));
@@ -524,7 +524,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
             if err.len() >= 65533 {
                 self.field(&err, operation(index, Error, 0), 0, "")
             } else {
-                self.text(&Rich::plain(&err, 0), TextRole::Control, p.red, 0., self.w, operation(index, Error, 0));
+                self.text(LayoutText::Plain(&err, 0), TextRole::Control, p.red, 0., self.w, operation(index, Error, 0));
             }
         }
         self.y += gap;

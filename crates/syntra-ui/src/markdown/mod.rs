@@ -31,9 +31,10 @@ pub(crate) struct Rich {
 
 impl Rich {
     pub fn plain(text: &str, start: usize) -> Self {
-        let mut rich = Self::default();
-        rich.push(text, start..start + text.len(), &Style::default());
-        rich
+        if text.is_empty() {
+            return Self::default();
+        }
+        Self { text: text.to_owned(), runs: vec![Run { source: start..start + text.len(), shown: 0..text.len(), style: Style::default() }] }
     }
 
     pub fn origin(&self) -> Option<usize> {

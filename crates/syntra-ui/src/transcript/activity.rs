@@ -195,7 +195,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
             let h = w / ratio;
             let image = pictures::image(self.block, self.context.root, index, view.image.clone());
             let alt = if view.alt.is_empty() { format!("{} {}", self.say("Image", "Изображение"), index + 1) } else { view.alt.clone() };
-            let pic = scene::Picture { key, image, alt };
+            let pic = Rc::new(scene::Picture { key, image, alt });
             let picture = Rect::new(x + (width - w) * 0.5, y + (height - h) * 0.5, w, h);
             self.item(picture, Draw::Picture(pic.clone(), w, h), Some(Action::Picture(pic)));
         }

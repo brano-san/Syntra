@@ -160,6 +160,26 @@ fn output_tail_is_bounded_on_character_boundaries() {
 }
 
 #[test]
+fn output_rolls_in_place_preserving_utf8_and_the_capacity_limit() {
+    let mut tail = OutputTail::default();
+    let mut full = "界".repeat(25_000);
+    tail.push(&full);
+    let next = "🦀".repeat(10_000);
+    tail.push(&next);
+    full.push_str(&next);
+    assert!(tail.text.capacity() <= OUTPUT_TAIL_LIMIT * 2);
+    let storage = tail.text.as_ptr();
+    for chunk in ["💻".repeat(21_000), "a".repeat(40_000), "я".repeat(180_000), "b".repeat(70_000)] {
+        full.push_str(&chunk);
+        tail.push(&chunk);
+        let start = (full.len() / OUTPUT_TAIL_LIMIT - 1) * OUTPUT_TAIL_LIMIT;
+        assert_eq!(tail.text, &full[full.ceil_char_boundary(start)..]);
+        assert_eq!(tail.end(), full.len() as u64);
+        assert_eq!(tail.text.as_ptr(), storage);
+    }
+}
+
+#[test]
 fn eviction_skips_a_long_background_operation_and_ignores_repeats() {
     let mut t = Transcript::default();
     t.operation_started(0, &key("server"), Operation { background: true, ..operation(OperationKind::Command, "server") });

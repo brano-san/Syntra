@@ -227,7 +227,7 @@ impl TranscriptView {
                 self.complete(copy, r, out)
             }
             Action::Link(link, cwd) => out.push(Effect::ResolveLink { request: next(), target: ctx.root.target.clone(), base: cwd.unwrap_or_else(|| ctx.root.path.to_string()), link }),
-            Action::Picture(pic) => r.gallery = Some(pic.image),
+            Action::Picture(pic) => r.gallery = Some(Rc::unwrap_or_clone(pic).image),
             Action::Agent(id) => r.worker = Some(id),
             Action::Retry(id) => r.retry = Some(id),
             Action::Choice(id, q, i) => {

@@ -254,7 +254,7 @@ impl TranscriptView {
             let rect = Rect::new(left, y, w, pitch);
             let name = if down { ui.say("Later prompts", "Следующие запросы") } else { ui.say("Earlier prompts", "Предыдущие запросы") };
             ui.gfx.dl.chevron((x + 3. * k, y + pitch * 0.5), 7. * k, if down { 90. } else { -90. }, 1.3 * k, if ui.hovered(rect) { p.text } else { p.decoration });
-            self.nav_button(Command::Page(down), rect, name.into(), None);
+            self.nav_button(Command::Page(down), rect, format_args!("{name}"), None);
         }
         let center = |i: usize| top + (i - window.start) as f32 * pitch + pitch * 0.5;
         if let Some(i) = active {
@@ -287,8 +287,7 @@ impl TranscriptView {
             if focused == Some(i) {
                 ui.gfx.dl.outline(rect, p.focus, 3. * k, k);
             }
-            let name = format!("{} {} / {}", ui.say("Prompt", "Запрос"), i + 1, prompts.len());
-            self.nav_button(Command::Jump(id), rect, name, Some(booked));
+            self.nav_button(Command::Jump(id), rect, format_args!("{} {} / {}", ui.say("Prompt", "Запрос"), i + 1, prompts.len()), Some(booked));
         }
         if let Some(i) = active {
             let x = x + 32. * k;
@@ -301,19 +300,21 @@ impl TranscriptView {
             let booked = self.state.bookmarks.contains(&(self.state.stream.clone(), id));
             let bridge = Rect::new(left + w, y, rect.right() - left - w, height);
             self.navigator.card = bridge;
-            self.nav_button(Command::Jump(id), bridge, format!("{title}. {answer}"), None);
+            self.nav_button(Command::Jump(id), bridge, format_args!("{title}. {answer}"), None);
             let bookmark = draw_card(ui, rect, &title, &answer, booked);
             let name = if booked { ui.say("Remove bookmark", "Убрать закладку") } else { ui.say("Bookmark prompt", "Добавить закладку") };
-            self.nav_button(Command::Bookmark(id), bookmark, name.into(), Some(booked));
+            self.nav_button(Command::Bookmark(id), bookmark, format_args!("{name}"), Some(booked));
         }
     }
 
-    fn nav_button(&mut self, command: Command, rect: Rect, name: String, selected: Option<bool>) {
+    fn nav_button(&mut self, command: Command, rect: Rect, label: std::fmt::Arguments<'_>, selected: Option<bool>) {
         let id = cache::hash((self.id, "navigator", command, selected.is_some()));
+        let mut name = self.interact.node_name(id);
+        let _ = name.write_fmt(label);
         let mut node = Node::new(id, None, if matches!(command, Command::Bookmark(_)) { Role::ToggleButton } else { Role::Button }, name, rect);
         node.focusable = true;
         node.selected = selected;
-        self.interact.nodes.push(node);
+        self.interact.write_node(node);
         self.interact.hits.push(Hit { rect, action: Action::Navigate(command), id });
     }
 

@@ -185,7 +185,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
         let thin = width.min(height) < self.px(24.);
         let caption = !alt.is_empty() && (thin || path.as_deref() != Some(&alt)) && !matches!(alt.as_ref(), "Image" | "image" | "Изображение");
         let image = pictures::image(self.block, self.context.root, index, image);
-        let pic = scene::Picture { key, image, alt: if alt.is_empty() { self.say("Image", "Изображение").into() } else { alt.to_string() } };
+        let pic = Rc::new(scene::Picture { key, image, alt: if alt.is_empty() { self.say("Image", "Изображение").into() } else { alt.to_string() } });
         let area = Rect::new(x, self.y, width.max(self.px(24.)).min(w), height.max(self.px(24.)));
         self.item(area, Draw::Picture(pic.clone(), width, height), Some(Action::Picture(pic)));
         self.y += area.h + self.px(4.);
@@ -517,7 +517,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
     }
 
     fn control_text(&mut self, text: &str, role: TextRole, color: Color, x: f32, width: f32) {
-        let l = self.cache.layout(self.ui, &Rich::plain(text, 0), cache::Format { role, width, color, wrap: true }, None, self.stats);
+        let l = self.cache.layout(self.ui, LayoutText::Plain(text, 0), cache::Format { role, width, color, wrap: true }, None, self.stats);
         let h = l.layout.height();
         self.item(Rect::new(x, self.y, width, h), Draw::Control(l), None);
         self.y += h;
@@ -586,7 +586,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
                 } else {
                     p.secondary
                 };
-                let layout = self.cache.layout(self.ui, &Rich::plain(display, 0), cache::Format { role, width: (width - 2. * pad).max(1.), color, wrap: true }, None, self.stats);
+                let layout = self.cache.layout(self.ui, LayoutText::Plain(display, 0), cache::Format { role, width: (width - 2. * pad).max(1.), color, wrap: true }, None, self.stats);
                 height = height.max(layout.layout.height() + pad);
                 let bg = if important {
                     p.accent
