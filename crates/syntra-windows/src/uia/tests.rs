@@ -46,13 +46,17 @@ fn providers_navigate_and_post_actions() -> Result<()> {
         value.SetValue(w!("новое"))?;
         assert_eq!(a.next_event(), Some(Event::A11ySetValue { id: 15, value: "новое".into() }));
         assert!(edit.cast::<IRawElementProviderSimple>()?.GetPatternProvider(UIA_ScrollItemPatternId).is_err());
+        a.update(|current| {
+            assert_eq!(current, &tree);
+            None
+        });
         tree.nodes[2].role = Role::ListItem;
-        a.update(tree.clone());
+        a.update(|_| Some(tree.clone()));
         simple.GetPatternProvider(UIA_ScrollItemPatternId)?.cast::<IScrollItemProvider>()?.ScrollIntoView()?;
         assert_eq!(a.next_event(), Some(Event::A11yReveal(8)));
         tree.nodes.pop();
         tree.focus = None;
-        a.update(tree);
+        a.update(|_| Some(tree));
         assert!(value.Value().is_err());
         drop((value, selection, edit, simple, item, list, fragment, a));
         DestroyWindow(hwnd)?;

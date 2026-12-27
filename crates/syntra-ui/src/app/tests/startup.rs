@@ -17,6 +17,20 @@ fn ready(registration: &str) -> HostStatus {
     HostStatus::Ready(TargetFacts { os: "linux".into(), registration: Some(registration.into()), distro: Some("Ubuntu".into()), user: "dev".into(), uid: Some(1000), home: "/home/dev".into(), helper_version: "1".into() })
 }
 
+#[test]
+fn preparation_waits_for_the_selected_wsl_registration() {
+    let target = Target::wsl("guid", "Ubuntu", "dev");
+    let (mut app, _) = fresh(ProviderKind::Codex, &target);
+    for registration in ["other", "guid"] {
+        app.update(Update::Host { target: target.clone(), status: ready(registration) });
+        frame(&mut app, 1280.);
+        app.take_effects();
+        app.event(Event::Text("x".into()), &mut Window::default());
+        let effects = app.take_effects();
+        assert_eq!(effects.contains(&Effect::PrepareCodex { target: target.clone() }), registration == "guid");
+    }
+}
+
 fn inspect(a: &mut App, id: SessionId, reason: L) {
     frame(a, 1280.);
     let node = a.surface.tree.nodes.iter().find(|n| n.role == Role::Button && n.name.contains(a.lang().t(reason))).unwrap();
