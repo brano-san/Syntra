@@ -273,6 +273,7 @@ impl App {
                 }
             }
             Update::ImportListing { request, listing } => self.import_listing(request, listing),
+            Update::Compared { request, result } => self.compared(request, result),
             Update::ImportFailed { request, message } => self.import_failed(request, message),
             Update::Imported { request, session, warnings } => {
                 let added = session.is_some();
@@ -758,6 +759,7 @@ fn weight(u: &Update) -> usize {
     match u {
         Update::Forked { created, prompt, .. } => created.as_ref().map_or(0, |s| s.draft.text.capacity()) + prompt.as_ref().map_or(0, |s| s.text.len()),
         Update::SideReply { text, .. } | Update::PromptSuggestion { text, .. } => text.capacity(),
+        Update::Compared { result: Ok(report), .. } => report.messages.iter().map(|message| message.text.capacity() + 32).sum(),
         Update::Dot { state: crate::dot::State::Frame(frame), .. } => frame.bytes(),
         Update::Git { stats: Some(stats), .. } => stats.files.iter().map(|file| file.path.capacity() + 96).sum::<usize>() + stats.worktree.capacity() + stats.branch.capacity() + 128,
         Update::FileSuggestions { paths: Some(paths), .. } => paths.iter().map(|p| p.capacity() + 24).sum(),

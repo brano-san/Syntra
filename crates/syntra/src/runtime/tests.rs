@@ -33,6 +33,9 @@ struct Log {
     pages: AtomicUsize,
     reads: AtomicUsize,
     git: AtomicUsize,
+    history_file: Mutex<Option<Result<Vec<u8>>>>,
+    history_blocks: Mutex<Vec<Arc<Block>>>,
+    history_growing: AtomicBool,
 }
 
 impl HostPort for Arc<Log> {
@@ -61,7 +64,7 @@ impl UiSink for Arc<Log> {
 impl WorkPort for Log {
     fn request(&self, target: &Target, request: Request, _: &Cancellation) -> Result<Reply> {
         if matches!(target, Target::Wsl(wsl) if wsl.registration.as_ref() == "fixture-history") {
-            return history::reply(request);
+            return history::reply(request, self.history_file.lock().unwrap().as_ref(), self.history_growing.load(Ordering::Relaxed));
         }
         match request {
             Request::GitChanges { paths, .. } if target.is_local() => {
@@ -94,6 +97,10 @@ impl WorkPort for Log {
     }
     fn page(&self, _: SessionId, _: &Scope, range: Range<u32>, _: &Cancellation) -> Result<Vec<Arc<Block>>> {
         self.pages.fetch_add(1, Ordering::Relaxed);
+        let history = self.history_blocks.lock().unwrap();
+        if !history.is_empty() {
+            return Ok(history.iter().filter(|b| range.contains(&b.id.0)).cloned().collect());
+        }
         Ok(vec![Arc::new(Block { id: syntra_core::transcript::BlockId(range.start), revision: 0, at_ms: 0, body: Body::Boundary { compacted: false, automatic: false } })])
     }
     fn copy_text(&self) -> CopyText {

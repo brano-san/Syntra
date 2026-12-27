@@ -68,6 +68,9 @@ impl App {
         self.found.clear();
         let context = self.context_review(&kind);
         let mut popup = Popup { kind, anchor, field: token(), context, filters: Default::default(), editor, entries: vec![], selected: 0, scroll: 0., reveal: true, follow_check: false, workers_changed: false, provider_scroll: HashMap::new() };
+        if matches!(popup.kind, Panel::Compare(..)) {
+            self.begin_comparison(&mut popup);
+        }
         self.expand_finished(&mut popup, None);
         popup.entries = self.entries(&popup);
         popup.selected = popup.entries.iter().position(|v| matches!(v.action, A::Stream(..)) || v.checked == Some(true) && v.action != A::Disabled).or_else(|| popup.entries.iter().position(|v| v.action != A::Disabled)).unwrap_or_default();
@@ -161,6 +164,7 @@ impl App {
                 rows.push(Item::new(label, A::Resend(id, block, queue)));
             }
             Panel::Recover(id) | Panel::Context(id) | Panel::Transfer(id) => return self.recovery_entries(id, p),
+            Panel::Compare(..) => return vec![row(L::Close, A::Dismiss)],
             Panel::Shortcuts => {
                 rows.extend(self.shortcut_help());
                 for (name, keys) in [
@@ -294,6 +298,7 @@ impl App {
                     }
                     rows.push(Item::new(if l.0 { "Открыть папку проекта" } else { "Open project folder" }, A::ProjectFolder(c.meta.root.clone())).help(c.meta.root.path.as_ref()));
                     rows.extend(self.transfer_item(id));
+                    rows.extend(self.comparison_item(id));
                     rows.extend(self.dot_item(id));
                     rows.extend([
                         row(L::Rename, A::Open(Panel::Rename(id))),
@@ -346,6 +351,7 @@ impl App {
                     if scope == Scope::Foreground {
                         rows.push(row(L::Quote, quote.map_or(A::Disabled, |q| command(TextCommand::Quote(q)))));
                         rows.extend(self.transfer_item(id));
+                        rows.extend(self.comparison_item(id));
                     }
                     if let Some(block) = block {
                         rows.push(Item::new(if l.0 { "Копировать сообщение" } else { "Copy message" }, command(TextCommand::CopyMessage(block))));
@@ -466,6 +472,11 @@ impl App {
         self.preferences.transparent = ui.gfx.supports_transparency;
         let p = ui.palette;
         let k = ui.scale;
+        if matches!(pop.kind, Panel::Compare(..)) {
+            self.draw_comparison(ui, &mut pop);
+            self.popup = Some(pop);
+            return;
+        }
         if let Panel::Preview(key, ref source, line) = pop.kind {
             self.draw_preview(ui, key, source, line, &mut pop.scroll, &mut pop.reveal);
             self.popup = Some(pop);
@@ -541,6 +552,7 @@ impl App {
             Panel::Context(_) if pop.context.as_ref().is_some_and(recovery::Review::imported) => (L::ImportContext, 620., true),
             Panel::Context(_) => (L::RecoverySummary, 620., true),
             Panel::Transfer(_) => (L::TransferContext, 620., true),
+            Panel::Compare(..) => (L::CompareHistory, 680., true),
             Panel::Setup(_) => (L::Setup, 540., true),
             Panel::ClaudeExtra(_, view) => (view.label(), 560., true),
             Panel::Commands(_, kind) => (

@@ -1,10 +1,13 @@
 use super::*;
+use sha2::{Digest, Sha256};
+mod comparison;
+pub(super) use comparison::Check;
 use std::hash::{Hash, Hasher};
 use syntra_core::{
     history::{Archive, Listing, Preview, Record},
-    records::{SessionHistory, Workspace},
+    records::{ImportStamp, SessionHistory, Workspace},
 };
-use syntra_host::proto::{HostErrorKind, Reply, Request};
+use syntra_host::proto::{FileStat, HostErrorKind, Reply, Request};
 use syntra_providers::history::{capability, Capability, Format, Issue, Parser, LINE_LIMIT};
 use syntra_ui::effect::StoredSession;
 
@@ -17,6 +20,14 @@ pub(super) struct Imported {
     pub project: ProjectId,
     pub workspace: Workspace,
     pub archive: Archive,
+    pub stamp: ImportStamp,
+}
+
+struct Parsed {
+    parser: Parser,
+    complete: bool,
+    stat: FileStat,
+    digest: [u8; 32],
 }
 
 pub(super) struct Roots {
@@ -63,16 +74,20 @@ impl Roots {
         TargetPath { target: self.root.target.clone(), path: format!("{}/{relative}", self.root.path).into() }
     }
 
-    fn verify(&self, port: &dyn WorkPort, cancel: &Cancellation, relative: &str, directory: bool) -> Result<u64> {
+    fn verify(&self, port: &dyn WorkPort, cancel: &Cancellation, relative: &str, directory: bool) -> Result<FileStat> {
         let file = self.file(relative);
         let Reply::Stat(stat) = port.request(&self.root.target, Request::Stat { path: file.path.to_string(), base: None }, cancel)? else { return Err(Error::InvalidData) };
         if stat.directory != directory || !path_eq(&self.root.target, &stat.path, &file.path) {
             return Err(Error::InvalidData);
         }
-        Ok(stat.size)
+        Ok(stat)
     }
 
     pub(super) fn scan(&self, port: &dyn WorkPort, cancel: &Cancellation) -> Result<Listing> {
+        self.scan_matching(port, cancel, None)
+    }
+
+    fn scan_matching(&self, port: &dyn WorkPort, cancel: &Cancellation, suffix: Option<&str>) -> Result<Listing> {
         let mut paths: Vec<String> = self.format.location().2.iter().map(|s| s.to_string()).collect();
         let mut listing = Listing::default();
         let mut total = 0;
@@ -121,12 +136,16 @@ impl Roots {
                         listing.truncated = true;
                         break 'scan;
                     }
-                    match self.parse(port, cancel, &relative, true).and_then(|(parser, complete)| parser.finish_preview(complete).map_err(parse_error)) {
+                    if suffix.is_some_and(|s| !relative.ends_with(s)) {
+                        continue;
+                    }
+                    match self.parse(port, cancel, &relative, true, None).and_then(|file| file.parser.finish_preview(file.complete).map_err(parse_error)) {
                         Ok(row) => {
                             total += row.title.len() + row.file.path.len() + row.source.directory.len() + 512;
                             listing.rows.push(Arc::new(row));
                         }
                         Err(Error::Cancelled) => return Err(Error::Cancelled),
+                        Err(error) if suffix.is_some() => return Err(error),
                         Err(_) => listing.unreadable += 1,
                     }
                 }
@@ -139,11 +158,13 @@ impl Roots {
         Ok(listing)
     }
 
-    fn parse(&self, port: &dyn WorkPort, cancel: &Cancellation, relative: &str, preview: bool) -> Result<(Parser, bool)> {
+    fn parse(&self, port: &dyn WorkPort, cancel: &Cancellation, relative: &str, preview: bool, prefix: Option<u64>) -> Result<Parsed> {
         if !self.format.discover(relative, false) {
             return Err(Error::InvalidData);
         }
-        let size = self.verify(port, cancel, relative, false)?;
+        let stat = self.verify(port, cancel, relative, false)?;
+        let size = stat.size;
+        let mut digest = Sha256::new();
         let file = self.file(relative);
         let mut parser = self.format.preview(file.clone(), self.profile, size);
         let mut offset = 0;
@@ -151,8 +172,15 @@ impl Roots {
         while offset < size {
             cancel.check()?;
             let Reply::Bytes { bytes, total } = port.request(&file.target, Request::Read { path: file.path.to_string(), offset, limit: CHUNK }, cancel)? else { return Err(Error::InvalidData) };
-            if total != size || bytes.0.is_empty() || bytes.0.len() > CHUNK as usize || offset + bytes.0.len() as u64 > size {
+            if total != size {
+                return Err(Error::Busy);
+            }
+            if bytes.0.is_empty() || bytes.0.len() > CHUNK as usize || offset + bytes.0.len() as u64 > size {
                 return Err(Error::InvalidData);
+            }
+            if !preview {
+                let n = prefix.unwrap_or(size).saturating_sub(offset).min(bytes.0.len() as u64);
+                digest.update(&bytes.0[..n as usize]);
             }
             offset += bytes.0.len() as u64;
             for part in bytes.0.split_inclusive(|c| *c == b'\n') {
@@ -167,21 +195,24 @@ impl Roots {
                 }
             }
             if preview && offset >= PREVIEW_BYTES as u64 && offset < size {
-                return Ok((parser, false));
+                return Ok(Parsed { parser, complete: false, stat, digest: [0; 32] });
             }
         }
         if !line.is_empty() {
             parser.line(&line).map_err(parse_error)?;
         }
-        Ok((parser, true))
+        if !preview && self.verify(port, cancel, relative, false)? != stat {
+            return Err(Error::Busy);
+        }
+        Ok(Parsed { parser, complete: true, stat, digest: digest.finalize().into() })
     }
 
-    pub(super) fn load(&self, port: &dyn WorkPort, cancel: &Cancellation, row: &Preview) -> Result<Archive> {
+    pub(super) fn load(&self, port: &dyn WorkPort, cancel: &Cancellation, row: &Preview) -> Result<(Archive, ImportStamp)> {
         let relative = row.file.path.strip_prefix(self.root.path.as_ref()).and_then(|s| s.strip_prefix('/')).ok_or(Error::InvalidData)?;
         if row.source.profile != self.profile || self.root.target != row.file.target {
             return Err(Error::TargetMismatch);
         }
-        let (parser, _) = self.parse(port, cancel, relative, false)?;
+        let Parsed { parser, stat, digest, .. } = self.parse(port, cancel, relative, false, None)?;
         let mut archive = parser.import().map_err(parse_error)?;
         if archive.preview.source.session != row.source.session || archive.preview.size != row.size {
             return Err(Error::InvalidData);
@@ -201,13 +232,14 @@ impl Roots {
                 }
             }
         }
-        Ok(archive)
+        let stamp = ImportStamp { relative: relative.into(), size: stat.size, modified_ms: stat.modified_ms, digest, records: archive.records.len(), account: None };
+        Ok((archive, stamp))
     }
 }
 
 impl Engine {
     pub(super) fn import_archive(&mut self, imported: Imported) {
-        let Imported { request, project, workspace, archive: Archive { preview, records, warnings } } = imported;
+        let Imported { request, project, workspace, mut stamp, archive: Archive { preview, records, warnings } } = imported;
         let target = &preview.file.target;
         let provider = preview.provider;
         if !self.settings.enabled(provider) || &workspace.root.target != target || !self.hosts.get(target).is_some_and(|h| h.ready) {
@@ -225,6 +257,7 @@ impl Engine {
             self.emit(Update::Imported { request, session: None, warnings: 0 });
             return;
         }
+        stamp.account = self.history_account(&QuotaScope { provider, target: target.clone() });
         let id = SessionId::fresh();
         let mut meta = SessionMeta {
             id,
@@ -232,7 +265,7 @@ impl Engine {
             workspace: workspace.id,
             root: workspace.root,
             facts: self.facts.get(target).cloned().map(Arc::new),
-            history: Arc::new(SessionHistory { source: Some(preview.source), ..Default::default() }),
+            history: Arc::new(SessionHistory { source: Some(preview.source), import_stamp: Some(stamp), ..Default::default() }),
             provider,
             external_id: None,
             title: preview.title,
