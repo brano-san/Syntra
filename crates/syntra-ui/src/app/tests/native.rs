@@ -57,11 +57,14 @@ fn export_cancellation_targets_only_the_active_file_and_preserves_input() {
     a.event(Event::Picked { token, paths: vec!["chat.md".into()] }, &mut cx);
     assert!(a.take_effects().iter().any(|e| matches!(e, Effect::ExportChat { request, .. } if *request == token)));
     a.update(Update::Exported { request: token + 1, result: ExportResult::Failed });
+    frame(&mut a, 1280.);
+    assert!(matches!(a.exporting, Some((owner, request, _)) if owner == id && request == token));
     a.run(Action::CancelExport(token + 1), Rect::default(), &mut cx);
     assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::CancelExport(_))));
     a.run(Action::CancelExport(token), Rect::default(), &mut cx);
     assert!(a.take_effects().contains(&Effect::CancelExport(token)));
     a.update(Update::Exported { request: token, result: ExportResult::Cancelled });
+    frame(&mut a, 1280.);
     assert!(a.exporting.is_none());
     assert_eq!(a.chats[&id].editor.draft.text, "/export file");
 }
