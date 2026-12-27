@@ -45,6 +45,19 @@ impl Fixture {
     }
 }
 
+#[cfg(windows)]
+#[test]
+fn edit_review_matches_canonical_git_root_to_windows_directory_spelling() {
+    let mut f = Fixture::new();
+    f.root.set_file_name("MAIN");
+    assert_eq!(f.root.canonicalize().unwrap(), f.file.parent().unwrap().parent().unwrap().canonicalize().unwrap());
+    f.preview();
+    f.edit.path = f.root.join("src/sample.txt").to_str().unwrap().into();
+    let version = f.preview();
+    assert_eq!(f.request(EditAction::Decide(EditDecision::Reject, Box::new(version))), EditResult::Decided(EditDecision::Reject));
+    assert_eq!(fs::read_to_string(&f.file).unwrap(), OLD);
+}
+
 #[test]
 fn edit_decisions_preserve_the_index_and_every_other_file() {
     let mut f = Fixture::new();

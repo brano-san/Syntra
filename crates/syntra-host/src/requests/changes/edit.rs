@@ -30,6 +30,29 @@ fn safe_component(name: &str) -> bool {
         && !(stem.len() == 4 && (stem.starts_with("lpt") || stem.starts_with("com")) && stem.ends_with(|c: char| c.is_ascii_digit()))
 }
 
+// Git reports the canonical worktree. Windows can hand us the same directory
+// with different casing or an 8.3 name in TEMP. Resolve only the directory
+// prefix, never the supplied file path or any of its untrusted components.
+fn checkout_prefix<'a>(root: &'a Path, dir: &'a Path) -> Option<&'a Path> {
+    if dir.starts_with(root) {
+        return Some(root);
+    }
+    #[cfg(windows)]
+    {
+        let prefix = dir.ancestors().find(|p| p.components().count() == root.components().count())?;
+        for part in prefix.ancestors() {
+            if files::linked(&part.symlink_metadata().ok()?) {
+                return None;
+            }
+        }
+        let resolved = prefix.canonicalize().ok()?;
+        if Path::new(resolved.to_str()?.strip_prefix(r"\\?\")?) == root {
+            return Some(prefix);
+        }
+    }
+    None
+}
+
 fn relative(root: &Path, dir: &Path, name: &str) -> Option<String> {
     if name.is_empty() || name.len() > 4096 || name.replace('\\', "/").starts_with("//") {
         return None;
@@ -74,8 +97,10 @@ fn check_edit(cwd: &str, edit: AgentEdit, action: EditAction, stop: &AtomicBool)
     if root != Path::new(&edit.worktree) || edit.other_paths.len() > 128 {
         return None;
     }
-    let path = relative(&root, Path::new(cwd), &edit.path)?;
-    if edit.dirty.iter().any(|p| p.eq_ignore_ascii_case(&path)) || edit.other_paths.iter().filter_map(|p| relative(&root, Path::new(cwd), p)).any(|p| p.eq_ignore_ascii_case(&path)) {
+    let dir = Path::new(cwd);
+    let prefix = checkout_prefix(&root, dir)?;
+    let path = relative(prefix, dir, &edit.path)?;
+    if edit.dirty.iter().any(|p| p.eq_ignore_ascii_case(&path)) || edit.other_paths.iter().filter_map(|p| relative(prefix, dir, p)).any(|p| p.eq_ignore_ascii_case(&path)) {
         return Some(EditResult::Conflict);
     }
     let git = Git::new(&root, stop).ok()?;
