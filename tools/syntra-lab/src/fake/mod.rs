@@ -110,6 +110,12 @@ fn script(v: &Value) -> (&str, &str) {
     s.split_once(char::is_whitespace).map_or((s, ""), |(op, arg)| (op, arg.trim_start()))
 }
 
+fn receipt(input: &Value) -> Option<String> {
+    let name = content(input).strip_prefix("lab-receipt ")?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_micros();
+    Some(format!("received {name} {now}"))
+}
+
 fn millis() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
 }

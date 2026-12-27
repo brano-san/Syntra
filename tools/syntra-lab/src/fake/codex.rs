@@ -337,6 +337,7 @@ impl Driver for Codex {
                 chat.settings_updated()
             }
             "turn/start" if !chat.active => {
+                let arrived = super::receipt(&p["input"]);
                 let changed = ["model", "approvalPolicy", "sandboxPolicy", "effort", "serviceTier"].iter().any(|&field| !p[field].is_null() && p[field] != chat.settings[field]);
                 chat.configure(p);
                 chat.start(Some(rpc), &p["clientTurnId"])?;
@@ -346,6 +347,9 @@ impl Driver for Codex {
                 chat.user(p)?;
                 if let Some((turn, item)) = chat.late.take() {
                     chat.output(&turn, item, true)?;
+                }
+                if let Some(reply) = arrived {
+                    return chat.answer(&reply);
                 }
                 let (op, arg) = script(&p["input"]);
                 if op == "quota" {

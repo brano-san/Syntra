@@ -533,7 +533,11 @@ impl Claude {
         if self.ask.is_some() || self.burst.len() != 0 {
             return Ok(());
         }
+        let arrived = super::receipt(input);
         self.begin()?;
+        if let Some(reply) = arrived {
+            return self.answer(&reply);
+        }
         if self.isolated {
             let prompt = content(input);
             return self.answer(if !prompt.contains("orchard-431") || prompt.contains("foreign-279") {
