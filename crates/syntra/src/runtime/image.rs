@@ -22,7 +22,7 @@ pub(crate) fn icon(bytes: &[u8]) -> Result<DecodedImage> {
         return Err(Error::Service(phrase!("The project icon file is empty. Choose another image.", "Файл значка проекта пуст. Выберите другое изображение.").into()));
     }
     decode(bytes, 128).map_err(|error| match error {
-        Error::Unsupported => Error::Service(phrase!("This file cannot be used as a project icon. Choose a PNG, JPEG, GIF, WebP or ICO file up to 4 MiB.", "Файл не подходит для значка проекта. Выберите PNG, JPEG, GIF, WebP или ICO размером до 4 МиБ.").into()),
+        Error::Unsupported => Error::Service(phrase!("Unrecognized project icon format. Choose PNG, JPEG, GIF, WebP or ICO up to 4 MiB.", "Формат значка проекта не распознан. Выберите PNG, JPEG, GIF, WebP или ICO до 4 МиБ.").into()),
         Error::TooLarge => {
             Error::Service(phrase!("Decoding the project icon would exceed 64 MiB. Reduce the image dimensions or export a smaller PNG.", "Для распаковки значка проекта требуется больше 64 МиБ. Уменьшите разрешение или сохраните значок в PNG меньшего размера.").into())
         }

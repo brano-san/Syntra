@@ -346,16 +346,8 @@ impl App {
                 let line = ui.line_height(Style::Control).max(20. * k);
                 let mut lines = [""; 8];
                 let limit = (((h - 52. * k) / line) as usize).clamp(1, lines.len());
-                let mut rest = msg.trim();
-                let mut count = 0;
-                let mut longest = 0_f32;
-                while !rest.is_empty() && count < limit {
-                    let (head, tail) = if count + 1 == limit { (rest, "") } else { wrap_line(&mut ui, rest, width, Style::Control) };
-                    lines[count] = head;
-                    longest = longest.max(ui.measure(head, Style::Control));
-                    count += 1;
-                    rest = tail;
-                }
+                let count = notice_lines(&mut ui, msg, width, Style::Control, &mut lines[..limit]);
+                let longest = lines[..count].iter().map(|text| ui.measure(text, Style::Control)).fold(0., f32::max);
                 let rw = (longest.min(width) + 32. * k).min((w - 16. * k).max(1.));
                 let rh = line * count.max(1) as f32 + 18. * k;
                 let first = ui.gfx.dl.instances.len();
@@ -1084,6 +1076,18 @@ pub(super) fn brand<B: TextBackend>(ui: &mut Ui<'_, B>, r: Rect) {
     if ui.gfx.textures.insert(KEY, info.width, info.height, pixels).is_ok() {
         ui.gfx.image(KEY, r);
     }
+}
+
+pub(super) fn notice_lines<'a, B: TextBackend>(ui: &mut Ui<'_, B>, text: &'a str, width: f32, style: Style, lines: &mut [&'a str]) -> usize {
+    let mut rest = text.trim();
+    let mut count = 0;
+    while !rest.is_empty() && count < lines.len() {
+        let (head, tail) = if count + 1 == lines.len() { (rest, "") } else { wrap_line(ui, rest, width, style) };
+        lines[count] = head;
+        count += 1;
+        rest = tail;
+    }
+    count
 }
 
 pub(super) fn wrap_line<'a, B: TextBackend>(ui: &mut Ui<'_, B>, s: &'a str, width: f32, style: Style) -> (&'a str, &'a str) {

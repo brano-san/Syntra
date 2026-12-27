@@ -30,7 +30,7 @@ fn rejected_icons_explain_the_reason_and_preserve_the_saved_icon() {
     icons::wait_icon(&mut s, "Orchard", "text one", icons::BLUE);
     icons::assign(&mut s, &shop, "Orchard", "wrong.png", b"<svg/>");
     s.wait("icon formats", |t| has(t, Role::Alert, "PNG, JPEG, GIF, WebP or ICO"));
-    let alert = s.node(Role::Alert, "project icon");
+    let alert = s.node(Role::Alert, "Unrecognized project icon format");
     assert!(alert.name.contains("4 MiB") && !alert.name.contains("МиБ"));
     s.shot("icon-error-en");
 
@@ -47,11 +47,13 @@ fn rejected_icons_explain_the_reason_and_preserve_the_saved_icon() {
     choose(&mut s, &shop, "large.jpg", "больше 4 МиБ");
     choose(&mut s, &shop, "missing.png", "перемещён или удалён");
     choose(&mut s, &shop, "wrong.png", "PNG, JPEG, GIF, WebP или ICO");
+    let wide = s.node(Role::Alert, "Формат значка проекта не распознан");
+    assert!(wide.bounds.bottom() <= s.node(Role::Edit, "Напишите сообщение").bounds.y);
     s.shot("icon-error-ru-wide");
     s.resize(400, 540, 1.);
     let alert = s.node(Role::Alert, "значка проекта");
     assert!(alert.name.contains("4 МиБ") && !alert.name.contains("4 MiB"));
-    assert!(alert.bounds.h > 38. && alert.bounds.x >= 0. && alert.bounds.right() <= 400.);
+    assert!(alert.bounds.h > wide.bounds.h && alert.bounds.x >= 0. && alert.bounds.right() <= 400.);
     assert!(alert.bounds.bottom() <= s.node(Role::Edit, "Напишите сообщение").bounds.y);
     s.shot("icon-error-ru");
     s.resize(1280, 800, 1.);

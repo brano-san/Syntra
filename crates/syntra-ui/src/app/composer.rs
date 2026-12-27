@@ -1,5 +1,5 @@
 use super::*;
-use super::paint::{center, wrap_line};
+use super::paint::{center, notice_lines};
 mod footer;
 mod prompt;
 pub(super) use footer::provider;
@@ -313,7 +313,10 @@ impl App {
                     })
                     .to_owned(),
             };
-            if !reason.trim().is_empty() {
+            if lost == Some(DisconnectReason::ExecutableMissing) && !reason.trim().is_empty() && !matches!(setup, Some(ProviderSetup::SignedOut { .. })) {
+                msg.clear();
+                msg.push_str(reason.trim());
+            } else if !reason.trim().is_empty() {
                 if !msg.ends_with(['.', '!', '?', '…']) {
                     msg.push('.')
                 }
@@ -336,16 +339,18 @@ impl App {
             let mw = if stack { w } else { w - bw - 10. * k };
             let notice_style = if compact { Style::Caption } else { Style::Control };
             let line = ui.line_height(notice_style);
-            let (first, rest) = wrap_line(ui, &msg, mw, notice_style);
-            let text_h = if rest.is_empty() { line } else { line * 2. };
+            let mut lines = [""; 6];
+            let space = y - r.y - if stack { 42. * k } else { 10. * k };
+            let limit = ((space / line) as usize).clamp(1, lines.len());
+            let count = notice_lines(ui, &msg, mw, notice_style, &mut lines[..limit]);
+            let text_h = line * count.max(1) as f32;
             let bh = (line + 6. * k).max(26. * k);
             let row_h = if stack { text_h + bh + 4. * k } else { text_h.max(bh) };
             y -= row_h + 6. * k;
             let alert = Rect::new(x, y + (if stack { 0. } else { (row_h - text_h) / 2. }), mw, text_h);
             self.surface.put(alert, Action::Disabled, Role::Alert, &msg);
-            ui.label(Rect::new(x, alert.y, mw, line), first, notice_style, p.red);
-            if !rest.is_empty() {
-                ui.label(Rect::new(x, alert.y + line, mw, line), &rest.replace(['\n', '\r'], " "), notice_style, p.red);
+            for (i, text) in lines[..count].iter().enumerate() {
+                ui.label(Rect::new(x, alert.y + i as f32 * line, mw, line), text, notice_style, p.red);
             }
             let b = Rect::new(if stack { x } else { x + w - bw }, y + if stack { text_h + 4. * k } else { (row_h - bh) / 2. }, bw, bh);
             ui.gfx.dl.round_rect(b, p.input, 6. * k);
