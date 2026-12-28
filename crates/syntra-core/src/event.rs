@@ -187,7 +187,10 @@ impl TurnUsage {
     pub fn hit_rate(self) -> Option<f64> {
         let input = self.input?;
         let cached = self.cached_input?;
-        (!self.partial && input > 0 && cached <= input).then(|| (cached as f64 / input as f64) * 100.)
+        if self.partial || input == 0 || cached > input {
+            return None;
+        }
+        Some((cached as f64 / input as f64) * 100.)
     }
 
     pub fn token_count(self) -> Option<u64> {

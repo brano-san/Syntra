@@ -19,7 +19,7 @@ fn metrics(g: &Group) -> [Option<f64>; 12] {
         g.p95_ms.map(|n| n as f64),
         Some(t.timed as f64),
         t.value(Metric::Errors),
-        (t.fast_known > 0).then(|| 100. * t.fast as f64 / t.fast_known as f64),
+        if t.fast_known == 0 { None } else { Some(100. * t.fast as f64 / t.fast_known as f64) },
         t.value(Metric::Commands),
         t.value(Metric::Files),
     ]

@@ -143,9 +143,9 @@ impl Totals {
         if self.turns == 0 {
             return None;
         }
-        let ratio = |v: u64, n: u64| (n > 0).then(|| 100. * v as f64 / n as f64);
+        let ratio = |v: u64, n: u64| if n == 0 { None } else { Some(100. * v as f64 / n as f64) };
         Some(match metric {
-            FirstText => return (self.first_n > 0).then(|| self.first_ms as f64 / self.first_n as f64),
+            FirstText => return if self.first_n == 0 { None } else { Some(self.first_ms as f64 / self.first_n as f64) },
             Prompts => self.prompts?,
             Tokens => self.tokens?,
             Input => self.input?,
@@ -165,7 +165,7 @@ impl Totals {
             Waiting => self.wait_ms?,
             Hit => return ratio(self.cached?, self.cache_base?),
             Errors => return ratio(self.failures, self.outcomes),
-            Duration => return (self.timed > 0).then(|| self.milliseconds as f64 / self.timed as f64),
+            Duration => return if self.timed == 0 { None } else { Some(self.milliseconds as f64 / self.timed as f64) },
         } as f64)
     }
 }
