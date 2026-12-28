@@ -58,6 +58,8 @@ fn old_settings_keep_preferences_and_new_controls_survive_reopening() {
     let mut s = run(store.snapshot()).settings;
     assert!(!s.claude && s.codex && !s.sidebar_open && !s.enter_sends && !s.window_attention && s.reduce_motion);
     assert_eq!(s.sidebar_width, 317.);
+    assert_eq!(s.working_limit.maximum(), Some(6));
+    s.working_limit = syntra_core::records::WorkingLimit::All;
     assert_eq!(s.theme, syntra_core::records::ThemeChoice::Light);
     assert!(s.git_stats && s.project_icons && s.shortcuts.is_empty() && !s.appearance.transparent);
     assert!(s.notifications.replies && s.notifications.approvals && !s.notifications.tasks);
@@ -75,6 +77,22 @@ fn old_settings_keep_preferences_and_new_controls_survive_reopening() {
     let restored = run(tmp.open().snapshot());
     assert_eq!(restored.settings, s);
     assert_eq!(restored.sessions.len(), 1);
+}
+
+#[test]
+fn working_limit_preserves_other_settings_when_missing_or_invalid() {
+    use syntra_core::records::{Settings, WorkingLimit};
+    for invalid in ["null", "0", "7", "-1", "12.5", "false", "{}", "[]", "999", r#""unknown""#] {
+        let json = format!(r#"{{"working_limit":{invalid},"sidebar_width":317,"working_open":false}}"#);
+        let s: Settings = serde_json::from_str(&json).unwrap();
+        assert_eq!(s.working_limit.maximum(), Some(6));
+        assert_eq!(s.sidebar_width, 317.);
+        assert!(!s.working_open);
+    }
+    for value in WorkingLimit::OPTIONS {
+        let json = serde_json::to_string(&value).unwrap();
+        assert_eq!(serde_json::from_str::<WorkingLimit>(&json).unwrap(), value);
+    }
 }
 
 #[test]
@@ -142,11 +160,58 @@ fn commit(db: &Store, s: &mut SessionState) {
     db.flush().unwrap();
     t.wait().unwrap();
 }
+
+#[test]
+fn terminal_failure_persists_without_replaying_work_and_clears_on_new_turn() {
+    let tmp = Temp::new();
+    let db = tmp.setup();
+    let mut s = state();
+    event(&mut s, MAIN, AgentEvent::TurnStarted { turn: "old".into(), origin: TurnOrigin::Unknown });
+    event(&mut s, MAIN, AgentEvent::TurnEnded { turn: "old".into(), outcome: TurnOutcome::Failed { message: "Лимит использования исчерпан.".into() } });
+    commit(&db, &mut s);
+    drop(db);
+    let db = tmp.open();
+    let stored = run(db.snapshot()).sessions.remove(0);
+    assert_eq!(stored.failure, Some(syntra_core::failure::FailureKind::Quota));
+    drop(db);
+    let legacy = rusqlite::Connection::open(tmp.path()).unwrap();
+    legacy.execute_batch("DROP TABLE session_failures; UPDATE schema_version SET version=11;").unwrap();
+    drop(legacy);
+    let db = tmp.open();
+    let stored = run(db.snapshot()).sessions.remove(0);
+    let mut s = SessionState::new(S, stored.resume());
+    s.connecting(C);
+    assert_eq!(s.status().failure, Some(syntra_core::failure::FailureKind::Quota));
+    assert_eq!(s.status().activity_with(s.workers()), Activity::Quiet);
+    event(&mut s, MAIN, AgentEvent::TurnStarted { turn: "new".into(), origin: TurnOrigin::Unknown });
+    commit(&db, &mut s);
+    assert_eq!(run(db.snapshot()).sessions[0].failure, None);
+}
 fn command(input: &str) -> AgentEvent {
-    AgentEvent::OperationStarted { key: "op".into(), operation: Operation { kind: OperationKind::Command, title: "Execute".into(), input: Some(input.into()), cwd: None, paths: vec![], background: true } }
+    AgentEvent::OperationStarted { key: "op".into(), operation: Operation { invocation: None, kind: OperationKind::Command, title: "Execute".into(), input: Some(input.into()), cwd: None, paths: vec![], background: true } }
 }
 fn operation(field: OperationField) -> Leaf {
     Leaf::Operation { index: 0, field, part: 0 }
+}
+
+#[test]
+fn evicted_answer_keeps_chunks_and_turn_metadata_after_restart() {
+    let tmp = Temp::new();
+    let db = tmp.setup();
+    let mut s = state();
+    let turn = NativeId::from("large");
+    event(&mut s, MAIN, AgentEvent::TurnStarted { turn: turn.clone(), origin: TurnOrigin::Unknown });
+    event(&mut s, MAIN, command("cargo check"));
+    let text = "строка ".repeat(60000);
+    event(&mut s, MAIN, AgentEvent::TextFinished { key: "answer".into(), text: text.clone().into() });
+    commit(&db, &mut s);
+    assert!(s.apply(SessionEvent { session: S, connection: C, scope: MAIN, at_ms: 2342020, event: AgentEvent::TurnEnded { turn, outcome: TurnOutcome::Completed } }));
+    commit(&db, &mut s);
+    drop(db);
+    let db = tmp.open();
+    let answer = run(db.blocks(S, MAIN, 1..2));
+    assert!(matches!(&answer.blocks[0].body,Body::Assistant{complete:true,duration_ms:Some(2342000),summary:Some(stats),..} if stats.started_ms==20 && stats.commands==1 && stats.ended_ms==2342020));
+    assert_eq!(run(db.index(S, MAIN)).metas[1].bytes as usize, text.len());
 }
 
 #[test]
@@ -191,7 +256,7 @@ fn turn_usage_joins_the_prompt_and_answer_after_reopening_and_never_leaks_into_n
     let tmp = Temp::new();
     let db = tmp.setup();
     let mut s = state();
-    let usage = TurnUsage { input: Some(700), output: Some(20), ..Default::default() };
+    let usage = TurnUsage { input: Some(700), output: Some(20), total: Some(720), reasoning: Some(12), cached_input: Some(525), ..Default::default() };
     for n in 0..2 {
         let turn: NativeId = format!("t-{n}").into();
         let key: NativeId = format!("user-{n}").into();
@@ -208,6 +273,9 @@ fn turn_usage_joins_the_prompt_and_answer_after_reopening_and_never_leaks_into_n
     for index in 0..4 {
         assert_eq!(run(db.usage(S, BlockId(index))), (index < 2).then_some(usage));
     }
+    let page = run(db.blocks(S, MAIN, 0..4));
+    assert!(matches!(&page.blocks[1].body, Body::Assistant { summary: Some(stats), .. } if stats.usage == Some(usage)));
+    assert!(matches!(&page.blocks[3].body, Body::Assistant { summary: Some(stats), .. } if stats.usage.is_none()));
 }
 
 #[test]
@@ -322,7 +390,9 @@ fn output_spill_and_replacement() {
     event(
         &mut s,
         MAIN,
-        AgentEvent::OperationFinished { key: "op".into(), result: OperationResult { status: OperationStatus::Failed, exit_code: Some(1), duration_ms: Some(1), changes: vec![change], error: Some("wrong".into()), output: Some("новый результат".into()) } },
+        AgentEvent::OperationFinished {
+            key: "op".into(), result: OperationResult { streams: None, status: OperationStatus::Failed, exit_code: Some(1), duration_ms: Some(1), changes: vec![change], error: Some("wrong".into()), output: Some("новый результат".into()) }
+        },
     );
     commit(&db, &mut s);
     assert!(run(db.search("yest", 10)).is_empty());
@@ -391,7 +461,7 @@ fn crash_at_committed_wal_boundary() {
 fn batch(start: u32, count: u32, value: &str) -> Batch {
     let changes = (start..start + count)
         .map(|id| {
-            let block = Arc::new(Block { id: BlockId(id), at_ms: 1000, revision: 0, body: Body::Assistant { key: id.to_string().into(), text: value.into(), complete: true } });
+            let block = Arc::new(Block { id: BlockId(id), at_ms: 1000, revision: 0, body: Body::Assistant { key: id.to_string().into(), text: value.into(), complete: true, summary: None, duration_ms: None } });
             Change::Block { stream: MAIN, patch: Patch::Put { meta: BlockMeta::of(&block), block } }
         })
         .collect();
@@ -474,7 +544,7 @@ fn catalog_roundtrip_and_first_contact() {
     run(db.save_settings(Settings { enter_sends: false, ..Default::default() }));
     let mut quota = syntra_core::quota::QuotaCache::default();
     quota.observe(
-        syntra_core::quota::QuotaScope { provider: ProviderKind::Claude, target: Target::Local },
+        syntra_core::quota::QuotaScope { login: None, provider: ProviderKind::Claude, target: Target::Local },
         500,
         QuotaObservation { account: None, plan: None, availability: QuotaAvailability::Unlimited, buckets: Vec::new(), coverage: QuotaCoverage::Patch, blocked: Some(false) },
     );
@@ -692,7 +762,21 @@ fn migrations_backup_newer_and_damage() {
         }
         let sql = rusqlite::Connection::open(tmp.path()).unwrap();
         if version >= 3 {
-            sql.execute_batch("DROP TABLE finished_turns").unwrap();
+            if version < 12 {
+                sql.execute_batch("DROP TABLE session_failures").unwrap();
+            }
+            if version < 10 {
+                sql.execute_batch("DROP TABLE icon_sources").unwrap();
+            }
+            if version < 9 {
+                sql.execute_batch("DROP TABLE session_images; DROP TABLE image_blobs").unwrap();
+            }
+            if version < 8 {
+                sql.execute_batch("DROP TABLE queue_edit").unwrap();
+            }
+            if version < 7 {
+                sql.execute_batch("DROP TABLE finished_turns").unwrap();
+            }
             if version < 6 {
                 sql.execute_batch("DROP TABLE approval_receipts").unwrap();
             }
@@ -719,11 +803,17 @@ fn migrations_backup_newer_and_damage() {
             assert_eq!(copy.query_row("SELECT version FROM schema_version", [], |r| r.get::<_, i64>(0)).unwrap(), version);
         }
         assert_eq!(copy.prepare("SELECT stage FROM approval_receipts").is_ok(), version >= 6);
-        assert!(copy.prepare("SELECT data FROM finished_turns").is_err());
+        assert_eq!(copy.prepare("SELECT data FROM finished_turns").is_ok(), version >= 7);
+        assert_eq!(copy.prepare("SELECT data FROM queue_edit").is_ok(), version >= 8);
+        assert_eq!(copy.prepare("SELECT digest FROM session_images").is_ok(), version >= 9);
+        assert_eq!(copy.prepare("SELECT source FROM icon_sources").is_ok(), version >= 10);
+        assert_eq!(copy.prepare("SELECT data FROM session_failures").is_ok(), version >= 12);
         let sql = rusqlite::Connection::open(tmp.path()).unwrap();
         assert_eq!(sql.query_row("SELECT version FROM schema_version", [], |r| r.get::<_, i64>(0)).unwrap(), SCHEMA_VERSION);
         assert_eq!(sql.query_row("SELECT count(*) FROM approval_receipts", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
         assert_eq!(sql.query_row("SELECT count(*) FROM finished_turns", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        assert_eq!(sql.query_row("SELECT count(*) FROM session_images", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        assert_eq!(sql.query_row("SELECT count(*) FROM icon_sources", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
         sql.execute("UPDATE schema_version SET version=99", []).unwrap();
         drop(sql);
         assert!(matches!(Store::open(tmp.path()), Err(Error::NewerSchema(99))));
@@ -1024,10 +1114,16 @@ fn randomized_session_store_roundtrip() {
                             send(&mut s, scope, AgentEvent::TextClosed { key: key.clone() });
                         }
                     }
-                    expected[i].push(Body::Assistant { key, text: std::mem::take(&mut texts[i]), complete: true });
+                    expected[i].push(Body::Assistant {
+                        key,
+                        text: std::mem::take(&mut texts[i]),
+                        complete: true,
+                        summary: (i == 0 && !unfinished).then(|| Arc::new(syntra_core::transcript::TurnSummary { started_ms: 42, ended_ms: 179, first_text_ms: Some(0), ..Default::default() })),
+                        duration_ms: (i == 0 && !unfinished).then_some(137),
+                    });
                 }
                 if !unfinished {
-                    send(&mut s, MAIN, AgentEvent::TurnEnded { turn, outcome: TurnOutcome::Completed });
+                    assert!(s.apply(SessionEvent { session: S, connection, scope: MAIN, event: AgentEvent::TurnEnded { turn, outcome: TurnOutcome::Completed }, at_ms: 179 }));
                 }
             }
             batches.extend(s.take_batch());
@@ -1113,4 +1209,149 @@ fn review_metadata_requires_a_distinct_codex_thread_bound_to_the_source_workspac
     let review = restored.sessions.iter().find(|v| v.meta.id == child.id).unwrap();
     assert_eq!(review.meta.history.review.as_ref(), Some(&link));
     assert_eq!(review.meta.external_id, child.external_id);
+}
+
+#[test]
+fn captured_images_are_immutable_deduplicated_and_live_until_the_last_fork_is_removed() {
+    let tmp = Temp::new();
+    let db = tmp.setup();
+    run(db.bind_external(S, "source".into(), None));
+    let mut s = state();
+    let add = |s: &mut SessionState, key: &str| {
+        let image = ImageSource::Stored { session: S, key: key.into(), path: Some("same.png".into()) };
+        event(s, MAIN, AgentEvent::ImageViewed { key: key.into(), image, alt: String::new(), operation: None });
+    };
+    let data = |n: u8| Ok(ImageData { original: vec![n; 100000].into(), preview: Some(ImagePreview { bytes: vec![n; 16], original_size: (500, 300) }) });
+    run(db.save_image(S, "first".into(), data(1)));
+    add(&mut s, "first");
+    add(&mut s, "duplicate");
+    add(&mut s, "different");
+    commit(&db, &mut s);
+    run(db.save_image(S, "duplicate".into(), data(1)));
+    run(db.save_image(S, "different".into(), data(2)));
+    run(db.save_image(S, "first".into(), data(3)));
+    run(db.save_image(S, "orphan".into(), data(4)));
+    assert!(matches!(run(db.image(S,"first".into(),true)), StoredImage::Bytes { bytes, original_size: Some((500,300)) } if bytes == [1;16]));
+    assert!(matches!(db.missing_image(S, "first".into()).unwrap().wait(), Err(Error::AlreadyBound)));
+    let child = SessionId(12);
+    let mut m = SessionMeta { id: child, ..meta() };
+    Arc::make_mut(&mut m.history).forked_from = Some("source".into());
+    run(db.fork_session(S, m, 1, Draft::default()));
+    run(db.delete_session(S, 5));
+    assert!(matches!(db.image(S, "first".into(), false).unwrap().wait(), Err(Error::Trashed)));
+    drop(db);
+    let db = tmp.open();
+    let sql = rusqlite::Connection::open(tmp.path()).unwrap();
+    let count = || sql.query_row("SELECT count(*) FROM image_blobs", [], |r| r.get::<_, usize>(0)).unwrap();
+    assert_eq!(count(), 2);
+    let blocks = run(db.blocks(child, MAIN, 0..1));
+    assert!(matches!(&blocks.blocks[0].body, Body::Work(group) if group.images.len() == 3 && group.images.iter().all(|i|matches!(i.image,ImageSource::Stored{session,..} if session==child))));
+    assert!(matches!(run(db.image(child,"first".into(),false)), StoredImage::Bytes { bytes, .. } if bytes == vec![1;100000]));
+    assert!(matches!(run(db.image(child,"different".into(),false)), StoredImage::Bytes { bytes, .. } if bytes == vec![2;100000]));
+    run(db.delete_session(child, 6));
+    drop(db);
+    let _db = tmp.open();
+    let deadline = Instant::now() + std::time::Duration::from_secs(8);
+    while count() != 0 {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+}
+
+#[test]
+fn captured_images_keep_payloads_out_of_blocks_and_allow_only_their_own_legacy_recovery() {
+    let tmp = Temp::new();
+    let db = tmp.setup();
+    let mut s = state();
+    event(&mut s, MAIN, AgentEvent::Image { key: "inline".into(), image: ImageSource::Encoded { media_type: "image/png".into(), bytes: vec![7; 300000].into() }, alt: String::new() });
+    event(&mut s, MAIN, AgentEvent::ImageViewed { key: "old".into(), image: ImageSource::Path("photo.png".into()), alt: String::new(), operation: None });
+    commit(&db, &mut s);
+    drop(db);
+    let db = tmp.open();
+    let blocks = run(db.blocks(S, MAIN, 0..2));
+    assert!(blocks.blocks[0].weight() < 1024);
+    assert!(matches!(run(db.image(S,"embedded/inline".into(),false)), StoredImage::Bytes { bytes, .. } if bytes.len() == 300000));
+    let Body::Work(group) = &blocks.blocks[1].body else { unreachable!() };
+    let ImageSource::Stored { key, .. } = &group.images[0].image else { unreachable!() };
+    assert!(matches!(run(db.image(S,key.clone(),false)), StoredImage::Recover { path, at_ms:20, .. } if path=="photo.png"));
+    let other = SessionId(65);
+    run(db.create_session(SessionMeta { id: other, ..meta() }));
+    assert!(matches!(db.missing_image(other, key.clone()).unwrap().wait(), Err(Error::Missing)));
+    assert!(matches!(db.image(other, key.clone(), false).unwrap().wait(), Err(Error::Missing)));
+    run(db.save_image(S, key.clone(), Err("missing".into())));
+    assert!(matches!(run(db.image(S, key.clone(), false)), StoredImage::Failed(_)));
+    assert_eq!(run(db.missing_image(S, key.clone())).at_ms, 20);
+    run(db.save_image(S, key.clone(), Ok(ImageData { original: vec![9; 17].into(), preview: None })));
+    assert!(matches!(run(db.image(S,key.clone(),false)), StoredImage::Bytes {bytes,..} if bytes==[9;17]));
+}
+
+#[test]
+fn icon_source_follows_the_image_revision_and_project_lifetime() {
+    let tmp = Temp::new();
+    let id = project().id;
+    let db = tmp.open();
+    run(db.create_project(project()));
+    run(db.set_icon_source(id, 2, Some(vec![11]), Some(vec![22])));
+    run(db.set_icon_source(id, 1, Some(vec![12]), Some(vec![23])));
+    drop(db);
+    let db = tmp.open();
+    assert_eq!(run(db.icon_source(id)), Some(vec![22]));
+    run(db.set_icon(id, 3, Some(vec![21])));
+    assert_eq!(run(db.icon_source(id)), None);
+    run(db.set_icon_source(id, 4, Some(vec![11]), Some(vec![22])));
+    run(db.delete_project(id));
+    assert_eq!(run(db.icon_source(id)), None);
+    assert!(run(db.icon(id)).is_none());
+}
+
+#[test]
+fn statistics_backfill_skips_inherited_turns_and_clear_only_removes_index() {
+    use syntra_core::statistics::{Query, Range, Task};
+    let temp = Temp::new();
+    let db = temp.setup();
+    run(db.bind_external(S, "original".into(), None));
+    let mut s = state();
+    s.queue_message(0, "prompt".into(), "question".into(), vec![], false);
+    event(&mut s, MAIN, AgentEvent::TurnStarted { turn: "id".into(), origin: TurnOrigin::User { message: "prompt".into() } });
+    event(&mut s, MAIN, AgentEvent::TextFinished { key: "answer".into(), text: "answer".into() });
+    event(&mut s, MAIN, AgentEvent::TurnEnded { turn: "id".into(), outcome: TurnOutcome::Completed });
+    commit(&db, &mut s);
+    for (parent, source, child, target) in [(S, "original", SessionId(8), "first"), (SessionId(8), "first", SessionId(9), "second")] {
+        let mut m = SessionMeta { id: child, ..meta() };
+        Arc::make_mut(&mut m.history).forked_from = Some(source.into());
+        run(db.fork_session(parent, m, 2, Draft::default()));
+        run(db.bind_external(child, target.into(), None));
+    }
+    drop(db);
+    let q = Query { range: Range::All, ..Default::default() };
+    for pass in 0..2 {
+        let c = rusqlite::Connection::open(temp.path()).unwrap();
+        if pass == 0 {
+            c.execute("DELETE FROM statistics", []).unwrap();
+            c.execute("UPDATE finished_turns SET data=CAST(json_set(data,'$.source','original') AS BLOB)", []).unwrap();
+        }
+        c.execute("INSERT OR REPLACE INTO statistics_cursor VALUES(1,0,0)", []).unwrap();
+        drop(c);
+        let db = temp.open();
+        let mut r = db.statistics(&q, &Task::Load, || false).unwrap();
+        for _ in 0..60 {
+            if !r.indexing {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            r = db.statistics(&q, &Task::Load, || false).unwrap();
+        }
+        assert!(!r.indexing);
+        assert_eq!(r.total.turns, 1);
+        assert_eq!(r.history[0].session, S.0);
+    }
+    let db = temp.open();
+    let bad = Query { range: Range::Custom("invalid".into(), "date".into()), ..Default::default() };
+    assert!(db.statistics(&bad, &Task::Clear, || false).is_err());
+    assert_eq!(db.statistics(&q, &Task::Load, || false).unwrap().total.turns, 1);
+    assert_eq!(db.statistics(&q, &Task::Clear, || false).unwrap().total.turns, 0);
+    drop(db);
+    let db = temp.open();
+    assert_eq!(db.statistics(&q, &Task::Load, || false).unwrap().total.turns, 0);
+    assert_eq!(run(db.blocks(S, MAIN, 0..2)).blocks.len(), 2);
 }

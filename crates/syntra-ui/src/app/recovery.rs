@@ -66,7 +66,7 @@ impl App {
         if self.current() != Some(id) || recipient.is_none() && (!self.settings.enabled(c.meta.provider) || !(c.imported_copy() || recovering)) || !c.editor.preedit.text.is_empty() {
             return None;
         }
-        let profile = self.quota.profile(&QuotaScope { provider: c.meta.provider, target: c.meta.root.target.clone() });
+        let profile = self.quota.profile(&QuotaScope { login: c.meta.history.login, provider: c.meta.provider, target: c.meta.root.target.clone() });
         Some(Review { recipient, revision: c.editor.draft.revision, root: c.meta.root.clone(), provider: c.meta.provider, model: c.meta.settings.model.clone(), profile, history: c.meta.history.clone(), external: c.meta.external_id.clone() })
     }
 

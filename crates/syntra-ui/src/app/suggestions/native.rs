@@ -161,16 +161,20 @@ fn markdown(chat: &Chat, l: Lang, raw: bool) -> Result<std::borrow::Cow<'_, str>
     if raw {
         let index = doc.metas().iter().rposition(|meta| meta.kind == syntra_core::transcript::BlockKind::Assistant).ok_or(L::SlashNothingToCopy)?;
         return match &doc.block(BlockId(index as u32)).ok_or(L::SlashNotLoaded)?.body {
-            Body::Assistant { text, complete: true, .. } if !text.is_empty() => Ok(text.as_str().into()),
+            Body::Assistant { text, complete: true, .. } if !text.is_empty() => Ok(if chat.meta.provider == ProviderKind::Codex { syntra_core::directives::readable(text) } else { text.as_str().into() }),
             Body::Assistant { complete: false, .. } => Err(L::SlashNotFinished),
             _ => Err(L::SlashNothingToCopy),
         };
     }
     let mut out = String::new();
     for index in 0..chat.blocks {
+        let visible;
         let (author, text, omit) = match &doc.block(BlockId(index)).ok_or(L::SlashNotLoaded)?.body {
             Body::User { text, attachments, .. } => (l.t(L::SlashYou), text.as_ref(), !attachments.is_empty()),
-            Body::Assistant { text, complete: true, .. } => (chat.meta.provider.label(), text.as_str(), false),
+            Body::Assistant { text, complete: true, .. } => {
+                visible = if chat.meta.provider == ProviderKind::Codex { syntra_core::directives::markdown(text) } else { text.as_str().into() };
+                (chat.meta.provider.label(), visible.as_ref(), false)
+            }
             Body::Assistant { complete: false, .. } => return Err(L::SlashNotFinished),
             _ => continue,
         };
@@ -271,12 +275,18 @@ pub(super) fn entries(app: &App, c: &Chat, l: Lang, report: Report) -> Vec<Item>
             if warnings {
                 if let Link::Lost { detail, .. } = &c.status.link {
                     rows.push(Item::new(t(L::Lost), Action::Open(Panel::Setup(id))).value(detail).help(detail));
-                }
-                if let Some(TurnOutcome::Failed { message }) = &c.status.last_outcome {
-                    rows.push(Item::new(t(L::ChatFailed), Action::Disabled).value(message).help(message));
+                } else if let Some(label) = c.failure_label(l) {
+                    let action = if c.status.failure == Some(syntra_core::failure::FailureKind::Quota) { Action::Open(Panel::Quota) } else { Action::Latest(id) };
+                    let detail = match &c.status.last_outcome {
+                        Some(TurnOutcome::Failed { message }) if c.status.last_finished_turn.is_some() => message,
+                        _ => &label,
+                    };
+                    rows.push(Item::new(t(L::ChatFailed), action).value(&label).help(detail));
                 }
             } else {
                 let activity = c.pending_label().unwrap_or(match (&c.status.turn, &c.status.last_outcome) {
+                    _ if c.status.failure.is_some() => L::ChatFailed,
+                    _ if c.work_activity() == Activity::Running => L::Running,
                     (Some(_), _) => L::Running,
                     (_, Some(TurnOutcome::Completed)) => L::ChatFinished,
                     (_, Some(TurnOutcome::Failed { .. })) => L::ChatFailed,
@@ -299,7 +309,9 @@ pub(super) fn entries(app: &App, c: &Chat, l: Lang, report: Report) -> Vec<Item>
                         Body::Notice { text, severity: Severity::Warning | Severity::Error, .. } if warnings => (t(L::SlashNotice), text.as_str()),
                         _ => return None,
                     };
-                    let excerpt: String = text.chars().take(320).collect();
+                    let prefix = &text[..text.floor_char_boundary(text.len().min(8192))];
+                    let visible = if c.meta.provider == ProviderKind::Codex && matches!(block.body, Body::Assistant { .. }) { syntra_core::directives::readable(prefix) } else { prefix.into() };
+                    let excerpt: String = visible.chars().take(320).collect();
                     let excerpt = l.pick(&excerpt).split_whitespace().collect::<Vec<_>>().join(" ");
                     (!excerpt.is_empty()).then(|| Item::new(&excerpt, Action::Reveal(id, Some(block.id))).value(label).help(excerpt))
                 });

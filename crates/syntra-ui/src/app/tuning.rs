@@ -1,5 +1,6 @@
 use super::*;
 use Action as A;
+mod icons;
 
 #[cfg(test)]
 mod tests;
@@ -15,6 +16,9 @@ pub(super) struct EffortMotion {
     target: f32,
     settle: Option<(Instant, f32)>,
     gesture: Option<Gesture>,
+    buttons: [Tween; 3],
+    enabled: Tween,
+    pressed: Option<(usize, Instant)>,
 }
 
 struct Gesture {
@@ -26,6 +30,10 @@ struct Gesture {
 impl EffortMotion {
     pub(super) fn cancel(&mut self) {
         self.gesture = None;
+    }
+
+    pub(super) fn press_button(&mut self, i: usize) {
+        self.pressed = Some((i, Instant::now()));
     }
 
     fn unit(&self, x: f32) -> f32 {
@@ -101,10 +109,15 @@ impl App {
         let id = c.meta.id;
         let l = self.lang();
         let model = models::selection(catalogue, next.model.as_deref()).filter(|_| !next.awaiting_catalog);
-        let fast = if next.fast || model.is_some_and(|m| m.supports_fast) { A::Pick(id, Choice::Fast(!next.fast)) } else { A::Disabled };
+        let supported = model.is_some_and(|m| m.supports_fast);
+        let fast = if supported { A::Pick(id, Choice::Fast(!next.fast)) } else { A::Disabled };
         let reset = if l.0 { "Восстановить настройки модели" } else { "Restore saved model defaults" };
         let name = self.model_names(c).0;
-        let mut rows = vec![Item::new(l.t(L::FastUsage), fast).value(l.t(if next.fast { L::On } else { L::Off })), Item::new(reset, A::Pick(id, Choice::ResetModel)), Item::new(name.strip_suffix(" · Fast").unwrap_or(&name), A::Open(Panel::Select(id, Selector::Model)))];
+        let mut rows = vec![
+            Item::new(l.t(L::FastUsage), fast).value(l.t(if next.fast && supported { L::On } else { L::Off })),
+            Item::new(reset, A::Pick(id, Choice::ResetModel)),
+            Item::new(name.strip_suffix(" · Fast").unwrap_or(&name), A::Open(Panel::Select(id, Selector::Model))),
+        ];
         let Some(model) = model else { return rows };
         let default = model.default_effort.as_deref().filter(|v| !v.is_empty() && *v != "default");
         let current = next.effort.as_deref().filter(|v| *v != "default").or(default);
@@ -147,6 +160,8 @@ impl App {
 
     fn tuning_page(&mut self, id: SessionId, selector: Selector) {
         self.effort_motion = Default::default();
+        self.hover = None;
+        self.hover_id = None;
         let Some(mut pop) = self.popup.take() else { return };
         let Some(c) = self.chats.get(&id) else { return };
         let provider = c.meta.provider;
@@ -197,6 +212,7 @@ impl App {
         if !matches!(key, Left | Right | Up | Down | Home | End) {
             return false;
         }
+        self.tabbed = true;
         let levels: Vec<_> = pop.entries.iter().filter(|i| matches!(i.action, A::Pick(_, Choice::Effort(_)))).collect();
         let Some(last) = levels.len().checked_sub(1) else { return false };
         let current = levels.iter().position(|i| i.checked == Some(true)).unwrap_or_default();
@@ -259,19 +275,48 @@ impl App {
             sf.button(ui, r.inset(8. * k, 48. * k), A::ManageProviders, l.t(L::EnableProvider), l.t(L::EnableProvider));
             return;
         };
-        let on = c.meta.settings.fast;
         let enabled = fast.action != A::Disabled;
+        let on = enabled && c.meta.settings.fast && models::supports_fast(models::catalogue(&self.setup, &c.meta), &c.meta.settings);
+        let motion = &mut self.effort_motion;
+        let fresh = motion.field != pop.field || motion.provider != Some(c.meta.provider) || motion.settings.model != c.meta.settings.model;
+        if fresh {
+            motion.buttons = Default::default();
+            motion.pressed = None;
+        }
+        let amount = if fresh { motion.enabled.step(ui, f32::from(on), 155, false) } else { motion.enabled.follow(ui, f32::from(on), 155) };
         let top = r.y + 8. * k;
-        let b = Rect::new(r.x + 10. * k, top, 32. * k, 32. * k);
-        let clear = Rect::new(r.right() - 42. * k, top, 32. * k, 32. * k);
+        let b = Rect::new(r.x + 10. * k, top, 32. * k, 32. * k).snap();
+        let clear = Rect::new(r.right() - 42. * k, top, 32. * k, 32. * k).snap();
         let row = Rect::new(r.x + 10. * k, r.y + 42. * k, w - 20. * k, 30. * k);
         for (i, (rect, item)) in [(b, fast), (clear, reset), (row, model)].into_iter().enumerate() {
-            if i == 0 && on {
-                ui.gfx.dl.round_rect(rect, p.accent, 8. * k);
-            } else if item.action != A::Disabled && ui.hovered(rect) {
-                ui.gfx.dl.round_rect(rect, p.hover, 8. * k);
+            let hot = item.action != A::Disabled && ui.hovered(rect) && motion.gesture.is_none();
+            let hover = motion.buttons[i].follow(ui, f32::from(hot), 100);
+            let press = motion.pressed.filter(|(button, _)| *button == i).map_or(0., |(_, t)| (1. - ui.now.saturating_duration_since(t).as_secs_f32() / 0.085).clamp(0., 1.));
+            if press > 0. && ui.animate {
+                ui.animate();
             }
-            if i == pop.selected {
+            let pressed = if ui.animate { press } else { 0. };
+            let background = if i == 0 { amount } else { 0. };
+            let fill = navigation::mix(p.text, p.input, 0.86);
+            if hover > 0. {
+                ui.gfx.dl.round_rect(rect, fill.alpha((255. * hover) as u8), 8. * k);
+            }
+            if background > 0. {
+                let tint = navigation::mix(p.accent, p.text, hover * 0.24);
+                ui.gfx.dl.round_rect(rect, tint.alpha((255. * background) as u8), 8. * k);
+                if hover > 0. {
+                    ui.gfx.dl.outline(rect, p.text.alpha((80. * hover * background) as u8), 8. * k, k);
+                }
+            }
+            if pressed > 0. {
+                ui.gfx.dl.round_rect(rect, Color::rgb(0).alpha((55. * pressed) as u8), 8. * k);
+            }
+            if i < 2 {
+                let icon = if background > 0.48 { p.on_accent } else { p.text };
+                let opacity = if item.action == A::Disabled { 0.35 } else { 0.72 + 0.28 * hover.max(background) };
+                icons::draw(ui, rect, i == 0, icon, opacity);
+            }
+            if i == pop.selected && self.tabbed {
                 ui.gfx.dl.outline(rect, p.focus, 8. * k, 1.3 * k);
             }
             let name = if i == 2 { format!("{} · {}", ui.say("Choose model", "Выбрать модель"), item.name) } else { item.name.clone() };
@@ -279,23 +324,19 @@ impl App {
                 n.value.clone_from(&item.value);
                 if i == 0 {
                     n.selected = Some(on);
+                    n.help = Some(
+                        if enabled {
+                            ui.say("Fast mode · Faster generation with higher usage", "Fast · Ускоренная генерация с повышенным расходом лимитов")
+                        } else {
+                            ui.say("Fast is unavailable for this model", "Fast недоступен для этой модели")
+                        }
+                        .into(),
+                    );
+                } else if i == 2 {
+                    n.help = Some(ui.say("Choose model", "Выбрать модель").into());
                 }
             }
         }
-        let bolt = if on {
-            p.on_accent
-        } else if enabled {
-            p.text
-        } else {
-            p.decoration
-        };
-        ui.gfx.dl.polyline(&[(18., 7.), (9.5, 17.), (15., 17.), (13.5, 25.), (22.5, 14.), (17., 14.), (18., 7.)].map(|(x, y)| (b.x + x * k, b.y + y * k)), 1.6 * k, bolt);
-        let arc: [_; 21] = std::array::from_fn(|i| {
-            let (sin, cos) = (2.65 - i as f32 * 0.266).sin_cos();
-            (clear.x + (16. + 7. * cos) * k, clear.y + (16. + 7. * sin) * k)
-        });
-        ui.gfx.dl.polyline(&arc, 1.5 * k, p.secondary);
-        ui.gfx.dl.polyline(&[(9., 7.), (9., 13.), (15., 13.)].map(|(x, y)| (clear.x + x * k, clear.y + y * k)), 1.5 * k, p.secondary);
         let track = Rect::new(r.x + 24. * k, r.y + 89. * k, (w - 48. * k).max(k), 4. * k);
         let committed = levels.iter().position(|v| v.checked == Some(true));
         let motion = &mut self.effort_motion;
@@ -347,7 +388,7 @@ impl App {
                 ui.gfx.dl.circle(dot(if motion.gesture.is_some() { 14. } else { 12. }), p.accent.alpha(46));
                 ui.gfx.dl.circle(dot(8.), p.accent);
                 ui.gfx.dl.circle(dot(4.), p.on_accent);
-                if pop.selected >= 3 {
+                if self.tabbed && pop.selected >= 3 {
                     ui.gfx.dl.outline(dot(11.), p.focus, 11. * k, 1.25 * k);
                 }
             }
@@ -356,7 +397,7 @@ impl App {
             ui.say("Saving…", "Сохранение…")
         } else if c.save_failed {
             ui.say("Could not save · Restored", "Ошибка сохранения · Отменено")
-        } else if matches!(self.setup.get(&(c.meta.provider, c.meta.root.target.clone())), Some(ProviderSetup::Checking)) {
+        } else if matches!(self.setup.get(&(c.meta.provider, c.meta.root.target.clone(), c.meta.history.login)), Some(ProviderSetup::Checking)) {
             l.t(L::Checking)
         } else if c.meta.settings.awaiting_catalog || !models::catalogue(&self.setup, &c.meta).is_empty() && !c.meta.settings.available(models::catalogue(&self.setup, &c.meta)) {
             l.t(L::ChooseModel)

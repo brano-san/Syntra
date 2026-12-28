@@ -133,7 +133,7 @@ impl Generator {
             3 => (OperationKind::Search, "Find callers", "rg width src", "src/view.rs:18: width()\n"),
             _ => (OperationKind::List, "List sources", "ls src", "layout.rs\nview.rs\n"),
         };
-        let operation = Operation { kind, title: title.into(), input: Some(input.into()), cwd: Some("/work".into()), paths: vec![path.clone()], background: false };
+        let operation = Operation { kind, title: title.into(), input: Some(input.into()), cwd: Some("/work".into()), paths: vec![path.clone()], background: false, invocation: None };
         let changes = if kind == OperationKind::Edit && std::mem::take(&mut self.large_diff) {
             let diff = format!("@@ -1,10000 +1,10000 @@\n{}{}", "-old line\n".repeat(10000), "+new line\n".repeat(10000));
             vec![FileChange { path, moved_to: None, kind: ChangeKind::Modify, added: 10000, removed: 10000, diff: Some(diff.into()) }]
@@ -142,7 +142,7 @@ impl Generator {
         } else {
             vec![]
         };
-        let result = OperationResult { status: OperationStatus::Succeeded, exit_code: Some(0), duration_ms: Some((self.random() % 500) as u64), output: None, changes, error: None };
+        let result = OperationResult { status: OperationStatus::Succeeded, exit_code: Some(0), duration_ms: Some((self.random() % 500) as u64), output: None, changes, error: None, streams: None };
         self.pending.extend([AgentEvent::OperationStarted { key: key.clone(), operation }, AgentEvent::OperationOutput { key: key.clone(), chunk: output.into() }, AgentEvent::OperationFinished { key, result }]);
     }
 }

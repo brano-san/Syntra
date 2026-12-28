@@ -163,6 +163,10 @@ pub enum AgentEvent {
         turn: NativeId,
         usage: TurnUsage,
     },
+    UserTurnConfirmed {
+        turn: NativeId,
+        message: NativeId,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -173,6 +177,25 @@ pub struct TurnUsage {
     pub cache_write: Option<u64>,
     pub api_list_usd_micros: Option<u64>,
     pub partial: bool,
+    #[serde(default)]
+    pub reasoning: Option<u64>,
+    #[serde(default)]
+    pub total: Option<u64>,
+}
+
+impl TurnUsage {
+    pub fn hit_rate(self) -> Option<f64> {
+        let input = self.input?;
+        let cached = self.cached_input?;
+        (!self.partial && input > 0 && cached <= input).then(|| (cached as f64 / input as f64) * 100.)
+    }
+
+    pub fn token_count(self) -> Option<u64> {
+        if self.partial {
+            return None;
+        }
+        self.total.or_else(|| self.input?.checked_add(self.output?))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -245,11 +268,21 @@ pub enum TurnOrigin {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Operation {
     pub kind: OperationKind,
+    #[serde(default)]
+    pub invocation: Option<Invocation>,
     pub title: String,
     pub input: Option<Arc<str>>,
     pub cwd: Option<String>,
     pub paths: Vec<String>,
     pub background: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Invocation {
+    CommandLine,
+    Bash,
+    PowerShell,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -268,16 +301,25 @@ pub enum OperationKind {
     AgentMessage,
     TaskControl,
     Tool,
+    Browser,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct OperationResult {
     pub status: OperationStatus,
+    #[serde(default)]
+    pub streams: Option<CommandStreams>,
     pub exit_code: Option<i32>,
     pub duration_ms: Option<u64>,
     pub output: Option<Arc<str>>,
     pub changes: Vec<FileChange>,
     pub error: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandStreams {
+    pub stdout_end: u64,
+    pub stderr_start: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -329,6 +371,7 @@ pub enum ImageSource {
     Path(String),
     Encoded { media_type: String, bytes: Arc<[u8]> },
     Remote(String),
+    Stored { session: SessionId, key: NativeId, path: Option<String> },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

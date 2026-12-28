@@ -6,11 +6,11 @@ fn refresh_is_scoped_and_expires_without_accepting_late_replies() {
     let mut a = scene(1);
     a.take_effects();
     let codex = ProviderKind::Codex;
-    let scope = QuotaScope { provider: codex, target: Target::Local };
+    let scope = QuotaScope { login: None, provider: codex, target: Target::Local };
     a.request_usage(codex, Target::Local);
     a.request_usage(codex, Target::Local);
     let Check::Pending(first, start) = a.checks[&scope] else { panic!() };
-    assert_eq!(a.take_effects(), vec![Effect::RefreshQuota { provider: codex, target: Target::Local, profile: a.quota.profile(&scope), request: first }]);
+    assert_eq!(a.take_effects(), vec![Effect::RefreshQuota { login: None, provider: codex, target: Target::Local, profile: a.quota.profile(&scope), request: first }]);
     let remote = Target::wsl("guid", "Test", "fixture");
     a.hosts.insert(
         remote.clone(),
@@ -27,7 +27,7 @@ fn refresh_is_scoped_and_expires_without_accepting_late_replies() {
     a.update(Update::QuotaChecked { request: second, success: true });
     a.drain();
     assert!(matches!(a.checks[&scope], Check::Done(_)));
-    assert_eq!(a.checks[&QuotaScope { provider: codex, target: remote }], Check::Failed);
+    assert_eq!(a.checks[&QuotaScope { login: None, provider: codex, target: remote }], Check::Failed);
     a.usage_tick(Instant::now() + Duration::from_secs(2));
     assert!(!a.checks.contains_key(&scope));
 }

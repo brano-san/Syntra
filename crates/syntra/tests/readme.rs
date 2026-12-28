@@ -85,7 +85,7 @@ fn chat(index: usize, meta: &SessionMeta, now: i64, with_question: bool) -> (Bat
     let prose = |text: &str| TextFinished { key: NativeId::unique(), text: text.into() };
     let action = |emit: &mut dyn FnMut(AgentEvent), kind, title: &str, changes: Vec<FileChange>| {
         let key = NativeId::unique();
-        emit(OperationStarted { key: key.clone(), operation: Operation { kind, title: title.into(), input: None, cwd: None, paths: vec![], background: false } });
+        emit(OperationStarted { key: key.clone(), operation: Operation { invocation: None, kind, title: title.into(), input: None, cwd: None, paths: vec![], background: false } });
         emit(OperationFinished { key, result: OperationResult { status: OperationStatus::Succeeded, changes, ..OperationResult::running() } });
     };
     match index {
@@ -167,7 +167,7 @@ fn chat(index: usize, meta: &SessionMeta, now: i64, with_question: bool) -> (Bat
     let mut view = ViewState::default();
     if index == 1 {
         let block = state.transcript().live().find(|block| matches!(block.body, Body::Work(_))).unwrap().id;
-        view.expanded = [None, Some(0)].map(|operation| Expanded { block, operation }).to_vec();
+        view.expanded = [None, Some(0)].map(|operation| Expanded::new(block, operation)).to_vec();
     }
     (state.take_batch().unwrap(), view)
 }
@@ -187,7 +187,7 @@ fn render(with_question: bool) {
     let mut snapshot = Snapshot { targets: vec![Target::Local, ubuntu.clone()], settings: Settings { language: Language::Russian, theme: ThemeChoice::Dark, sidebar_width: 272., reduce_motion: false, ..Default::default() }, ..Default::default() };
     for (i, target) in snapshot.targets.iter().enumerate() {
         for (provider, used) in [(ProviderKind::Claude, 32.), (ProviderKind::Codex, 57.)] {
-            let scope = QuotaScope { provider, target: target.clone() };
+            let scope = QuotaScope { login: None, provider, target: target.clone() };
             let bucket = QuotaBucket { id: "5h".into(), name: None, window_minutes: Some(300), used_percent: Some(used - 11. * i as f32), status: BucketStatus::Normal, resets_at_ms: Some(now + 7200000) };
             snapshot.quota.observe(scope, now, QuotaObservation { account: None, plan: None, availability: QuotaAvailability::Reported, buckets: vec![bucket], coverage: QuotaCoverage::Patch, blocked: Some(false) });
         }
@@ -269,7 +269,8 @@ fn render(with_question: bool) {
     let mut app = Demo(App::new(true), start);
     app.0.update(Update::Loaded(Box::new(snapshot)));
     let scale = std::env::var("SYNTRA_RAIL_SCALE").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(1.25);
-    let (width, height) = ((1536. * scale) as u32, (864. * scale) as u32);
+    let width = std::env::var("SYNTRA_RAIL_WIDTH").ok().and_then(|v| v.parse::<u16>().ok()).unwrap_or(1536);
+    let (width, height) = ((f32::from(width) * scale) as u32, (864. * scale) as u32);
     let mut screen = syntra_windows::Offscreen::new(width, height, scale, false).unwrap();
     screen.prepare(&mut app);
     for update in updates {

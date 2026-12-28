@@ -42,12 +42,19 @@ fn path_of(item: IShellItem) -> Result<PathBuf> {
     }
 }
 
-pub(crate) fn open(hwnd: HWND, title: &str, folders: bool, closing: &AtomicBool) -> Result<Vec<PathBuf>> {
+pub(crate) fn open(hwnd: HWND, title: &str, folders: bool, extensions: &[&str], closing: &AtomicBool) -> Result<Vec<PathBuf>> {
     // SAFETY: The dialog runs in the dedicated STA and copies the NUL terminated title.
     unsafe {
         let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
         d.SetTitle(PCWSTR(wide(title).as_ptr()))?;
-        let mut flags = d.GetOptions()? | FOS_FORCEFILESYSTEM | FOS_ALLOWMULTISELECT;
+        let mut flags = d.GetOptions()? | FOS_FORCEFILESYSTEM;
+        let label = wide(title);
+        let patterns = wide(&extensions.iter().map(|ext| format!("*.{ext}")).collect::<Vec<_>>().join(";"));
+        if extensions.is_empty() {
+            flags |= FOS_ALLOWMULTISELECT;
+        } else {
+            d.SetFileTypes(&[Common::COMDLG_FILTERSPEC { pszName: PCWSTR(label.as_ptr()), pszSpec: PCWSTR(patterns.as_ptr()) }])?;
+        }
         if folders {
             flags |= FOS_PICKFOLDERS;
         }
@@ -143,6 +150,21 @@ pub fn valid_url(url: &str) -> bool {
 }
 
 impl WindowCx for Context<'_> {
+    fn double_click_time(&self) -> std::time::Duration {
+        // SAFETY: GetDoubleClickTime takes no arguments and returns a system interval in milliseconds.
+        std::time::Duration::from_millis(unsafe { GetDoubleClickTime() }.into())
+    }
+
+    fn activate(&mut self) {
+        // SAFETY: the live top-level HWND belongs to this UI thread.
+        unsafe {
+            if IsIconic(self.0.hwnd).as_bool() {
+                let _ = ShowWindow(self.0.hwnd, SW_RESTORE);
+            }
+            let _ = SetForegroundWindow(self.0.hwnd);
+        }
+    }
+
     fn attention(&mut self) {
         let flash = FLASHWINFO { cbSize: size_of::<FLASHWINFO>() as u32, hwnd: self.0.hwnd, dwFlags: FLASHW_TRAY | FLASHW_TIMERNOFG, uCount: u32::MAX, dwTimeout: 0 };
         // SAFETY: The owner thread holds the live window and the flash descriptor for this call.
@@ -235,7 +257,10 @@ impl WindowCx for Context<'_> {
         reveal_file(path)
     }
     fn pick_files(&mut self, token: u64, title: &str, folders: bool) {
-        self.0.pick(token, title, Pick::Open { folders });
+        self.0.pick(token, title, Pick::Open { folders, extensions: &[] });
+    }
+    fn pick_file(&mut self, token: u64, title: &str, extensions: &'static [&'static str]) {
+        self.0.pick(token, title, Pick::Open { folders: false, extensions });
     }
     fn pick_save(&mut self, token: u64, title: &str, name: &str) {
         self.0.pick(token, title, Pick::Save { name: name.into() });

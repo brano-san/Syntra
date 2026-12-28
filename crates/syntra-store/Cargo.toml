@@ -13,6 +13,8 @@ serde_json.workspace = true
 rusqlite = { workspace = true, features = ["hooks"] }
 postcard.workspace = true
 crossbeam-channel.workspace = true
+sha2.workspace = true
+jiff = "0.2.46"
 
 [dev-dependencies]
 

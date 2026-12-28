@@ -1,12 +1,13 @@
 use syntra_gfx::input::{CursorIcon, Key, Mods, MouseButton};
 use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU32, Ordering};
 use winit::event::{MouseButton as WinitButton};
 use winit::keyboard::{Key as WinitKey, KeyCode, KeyLocation, ModifiersState, NamedKey, PhysicalKey};
 use winit::cursor::CursorIcon as WinitCursor;
 use winit::window::ResizeDirection;
 
-pub(crate) const DOUBLE_CLICK: Duration = Duration::from_millis(500);
-const DOUBLE_CLICK_SLOP: f32 = 4.0;
+static DOUBLE_CLICK_MS: AtomicU32 = AtomicU32::new(500);
+static DOUBLE_CLICK_SLOP: AtomicU32 = AtomicU32::new(4);
 const RESIZE_CORNER_FACTOR: f32 = 3.0;
 
 const FUNCTION_KEYS: [NamedKey; 24] = [
@@ -182,25 +183,50 @@ pub(crate) fn resize_edge(x: f32, y: f32, (w, h): (f32, f32), border: f32) -> Op
     Some(direction)
 }
 
+pub(crate) fn set_double_click_time(ms: i64) {
+    if (100..=5000).contains(&ms) {
+        DOUBLE_CLICK_MS.store(ms as u32, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn double_click_time() -> Duration {
+    Duration::from_millis(DOUBLE_CLICK_MS.load(Ordering::Relaxed).into())
+}
+
+pub(crate) fn load_mouse_settings() {
+    use std::io::Read;
+    let Some(dir) = std::env::var_os("XDG_CONFIG_HOME").map(std::path::PathBuf::from).filter(|p| p.is_absolute()).or_else(|| std::env::var_os("HOME").map(|p| std::path::PathBuf::from(p).join(".config"))) else { return };
+    for path in ["gtk-3.0/settings.ini", "gtk-4.0/settings.ini", "kdeglobals"] {
+        if path == "kdeglobals" && !std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|s| s.contains("KDE")) {
+            continue;
+        }
+        let Ok(file) = std::fs::File::open(dir.join(path)) else { continue };
+        let mut text = String::new();
+        if file.take(65536).read_to_string(&mut text).is_err() {
+            continue;
+        }
+        for line in text.lines() {
+            let Some((name, value)) = line.split_once('=') else { continue };
+            let Ok(value) = value.trim().parse::<i64>() else { continue };
+            match name.trim() {
+                "gtk-double-click-time" | "DoubleClickInterval" => set_double_click_time(value),
+                "gtk-double-click-distance" if (1..=64).contains(&value) => DOUBLE_CLICK_SLOP.store(value as u32, Ordering::Relaxed),
+                _ => {}
+            }
+        }
+    }
+}
+
+#[derive(Default)]
 pub(crate) struct Clicks {
     last: Option<(MouseButton, Instant, f32, f32, u8)>,
-    interval: Duration,
 }
 
-impl Default for Clicks {
-    fn default() -> Self {
-        Self::new(DOUBLE_CLICK)
-    }
-}
 impl Clicks {
-    pub(crate) fn new(interval: Duration) -> Self {
-        Self { last: None, interval }
-    }
-
     pub(crate) fn press(&mut self, button: MouseButton, at: Instant, x: f32, y: f32, scale: f32) -> u8 {
-        let slop = DOUBLE_CLICK_SLOP * scale;
+        let slop = DOUBLE_CLICK_SLOP.load(Ordering::Relaxed) as f32 * scale;
         let clicks = match self.last {
-            Some((b, t, lx, ly, 1)) if b == button && at.duration_since(t) <= self.interval && (x - lx).abs() <= slop && (y - ly).abs() <= slop => 2,
+            Some((b, t, lx, ly, count)) if count < 3 && b == button && at.duration_since(t) <= double_click_time() && (x - lx).abs() <= slop && (y - ly).abs() <= slop => count + 1,
             _ => 1,
         };
         self.last = Some((button, at, x, y, clicks));

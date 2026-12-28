@@ -1,9 +1,13 @@
+mod accounts;
+pub use accounts::*;
 use crate::event::{BucketStatus, ProviderKind, QuotaAvailability, QuotaBucket, QuotaCoverage, QuotaObservation};
 use crate::target::Target;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct QuotaScope {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login: Option<u64>,
     pub provider: ProviderKind,
     pub target: Target,
 }
@@ -19,17 +23,56 @@ pub struct QuotaEntry {
     pub observed_at_ms: i64,
     pub state_at_ms: i64,
     pub account_since_ms: i64,
+    #[serde(default)]
+    full_since_ms: Option<i64>,
+    #[serde(default)]
+    blocked_at_ms: Option<i64>,
+    #[serde(default)]
+    failed_at_ms: Option<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Measured {
     pub bucket: QuotaBucket,
     pub at_ms: i64,
+    #[serde(default)]
+    ordered_at_ms: Option<i64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(from = "StoredQuota")]
 pub struct QuotaCache {
     entries: Vec<QuotaEntry>,
+}
+
+#[derive(Deserialize)]
+struct StoredQuota {
+    entries: Vec<QuotaEntry>,
+}
+
+impl From<StoredQuota> for QuotaCache {
+    fn from(stored: StoredQuota) -> Self {
+        let mut cache = Self { entries: stored.entries };
+        for entry in &mut cache.entries {
+            if entry.availability == QuotaAvailability::SignedOut {
+                entry.buckets.clear();
+                entry.account = None;
+                entry.plan = None;
+                entry.blocked = None;
+            }
+            limit_windows(&mut entry.buckets);
+            if entry.blocked.is_some() && entry.blocked_at_ms.is_none() {
+                entry.blocked_at_ms = Some(entry.state_at_ms);
+            }
+            if matches!(entry.availability, QuotaAvailability::Failed { .. }) && entry.failed_at_ms.is_none() {
+                entry.failed_at_ms = Some(entry.state_at_ms);
+            }
+        }
+        for index in 0..cache.entries.len() {
+            cache.reconcile(index);
+        }
+        cache
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -45,16 +88,19 @@ pub const REFRESH_FLOOR_MS: i64 = 60_000;
 const MAX_WINDOWS: usize = 64;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct QuotaProfile(Option<(i64, u64)>);
+pub struct QuotaProfile(Option<(i64, u64)>, Option<u64>);
 
 impl QuotaCache {
     pub fn profile(&self, scope: &QuotaScope) -> QuotaProfile {
         use std::hash::{DefaultHasher, Hash, Hasher};
-        QuotaProfile(self.entry(scope).map(|entry| {
-            let mut identity = DefaultHasher::new();
-            entry.account.hash(&mut identity);
-            (entry.account_since_ms, identity.finish())
-        }))
+        QuotaProfile(
+            self.entry(scope).map(|entry| {
+                let mut identity = DefaultHasher::new();
+                entry.account.hash(&mut identity);
+                (entry.account_since_ms, identity.finish())
+            }),
+            scope.login,
+        )
     }
 
     pub fn entry(&self, scope: &QuotaScope) -> Option<&QuotaEntry> {
@@ -65,57 +111,116 @@ impl QuotaCache {
         &self.entries
     }
 
-    pub fn observe(&mut self, scope: QuotaScope, at_ms: i64, seen: QuotaObservation) {
+    pub fn observe(&mut self, scope: QuotaScope, at_ms: i64, seen: QuotaObservation) -> bool {
         let at = self.entries.iter().position(|entry| entry.scope == scope).unwrap_or_else(|| {
-            self.entries.push(QuotaEntry { scope, account: None, plan: None, availability: QuotaAvailability::Reported, blocked: None, buckets: Vec::new(), observed_at_ms: i64::MIN, state_at_ms: i64::MIN, account_since_ms: i64::MIN });
+            self.entries.push(QuotaEntry::empty(scope));
             self.entries.len() - 1
         });
-        self.entries[at].observe(at_ms, seen);
+        if !self.entries[at].observe(at_ms, seen) {
+            return false;
+        }
+        self.reconcile(at);
+        true
+    }
+
+    fn reconcile(&mut self, at: usize) {
+        let (before, tail) = self.entries.split_at_mut(at);
+        let (entry, after) = tail.split_at_mut(1);
+        let entry = &mut entry[0];
+        if entry.account.is_none() || entry.buckets.is_empty() {
+            return;
+        }
+        for peer in before.iter().chain(after.iter()) {
+            if entry.equivalent(peer) {
+                entry.merge(peer);
+            }
+        }
+        entry.recover_measurements();
+        for peer in before.iter_mut().chain(after.iter_mut()) {
+            if entry.equivalent(peer) {
+                peer.buckets.clone_from(&entry.buckets);
+                peer.observed_at_ms = entry.observed_at_ms;
+                peer.blocked = entry.blocked;
+                peer.blocked_at_ms = entry.blocked_at_ms;
+                peer.failed_at_ms = entry.failed_at_ms;
+                peer.recover_measurements();
+            }
+        }
     }
 }
 
 impl QuotaEntry {
-    fn observe(&mut self, at_ms: i64, seen: QuotaObservation) {
+    fn empty(scope: QuotaScope) -> Self {
+        Self { scope, account: None, plan: None, availability: QuotaAvailability::Reported, blocked: None, buckets: Vec::new(), observed_at_ms: i64::MIN, state_at_ms: i64::MIN, account_since_ms: i64::MIN, full_since_ms: None, blocked_at_ms: None, failed_at_ms: None }
+    }
+
+    fn merge(&mut self, peer: &Self) {
+        for known in &mut self.buckets {
+            if let Some(newer) = peer.buckets.iter().find(|m| same_window(&m.bucket, &known.bucket) && m.order() > known.order()) {
+                known.clone_from(newer);
+            }
+        }
+        if peer.blocked_at_ms > self.blocked_at_ms {
+            self.blocked = peer.blocked;
+            self.blocked_at_ms = peer.blocked_at_ms;
+        }
+        self.observed_at_ms = self.observed_at_ms.max(peer.observed_at_ms);
+        self.failed_at_ms = self.failed_at_ms.max(peer.failed_at_ms);
+    }
+
+    fn recover_measurements(&mut self) {
+        if matches!(self.availability, QuotaAvailability::Failed { .. }) && self.failed_at_ms.is_some_and(|failed| self.buckets.iter().any(|m| m.order() > failed && m.at_ms > failed)) {
+            self.availability = QuotaAvailability::Reported;
+        }
+    }
+
+    fn observe(&mut self, at_ms: i64, seen: QuotaObservation) -> bool {
         let asked_ms = match seen.coverage {
             QuotaCoverage::Full { asked_ms } => asked_ms,
             QuotaCoverage::Patch => at_ms,
         };
-        let same_account = seen.account.is_some() && seen.account == self.account;
-        if asked_ms < self.account_since_ms && !same_account {
-            return;
+        let full = matches!(seen.coverage, QuotaCoverage::Full { .. });
+        let changed = seen.account.is_some() && seen.account != self.account;
+        let signed_out = seen.availability == QuotaAvailability::SignedOut;
+        let current = asked_ms >= self.state_at_ms;
+        if self.full_since_ms.is_some_and(|since| asked_ms < since)
+            || asked_ms < self.account_since_ms && (seen.account.is_none() || changed)
+            || !current && (signed_out || changed || !full)
+            || self.availability == QuotaAvailability::SignedOut && !signed_out && seen.account.is_none() && (!full || matches!(seen.availability, QuotaAvailability::Failed { .. }))
+        {
+            return false;
         }
-        if seen.availability == QuotaAvailability::SignedOut {
-            *self = Self { account: None, plan: None, availability: seen.availability, blocked: None, buckets: Vec::new(), observed_at_ms: at_ms, state_at_ms: at_ms, account_since_ms: at_ms, ..self.clone() };
-            return;
+        if signed_out {
+            *self = Self { availability: seen.availability, observed_at_ms: at_ms, state_at_ms: at_ms, account_since_ms: at_ms, full_since_ms: Some(at_ms), ..Self::empty(self.scope.clone()) };
+            return true;
         }
-        if seen.account.is_some() && seen.account != self.account {
-            self.buckets.clear();
-            self.observed_at_ms = i64::MIN;
-            self.plan = None;
-            self.blocked = None;
-            self.state_at_ms = i64::MIN;
-            self.account_since_ms = asked_ms;
+        if changed {
+            let boundary = (self.state_at_ms != i64::MIN).then_some(asked_ms);
+            *self = Self { account_since_ms: asked_ms, full_since_ms: boundary, ..Self::empty(self.scope.clone()) };
         }
         self.account = seen.account.or(self.account.take());
-        let current = asked_ms >= self.state_at_ms;
         if current {
             self.availability = seen.availability.clone();
+            self.state_at_ms = asked_ms;
+        }
+        if full {
+            self.full_since_ms = Some(asked_ms);
         }
         if matches!(seen.availability, QuotaAvailability::Failed { .. }) {
-            return;
+            self.failed_at_ms = self.failed_at_ms.max(Some(asked_ms));
+            return true;
+        }
+        if (full || seen.blocked.is_some()) && Some(asked_ms) >= self.blocked_at_ms {
+            self.blocked = seen.blocked;
+            self.blocked_at_ms = Some(asked_ms);
         }
         if current {
-            self.blocked = match seen.coverage {
-                QuotaCoverage::Full { .. } => seen.blocked,
-                QuotaCoverage::Patch => seen.blocked.or(self.blocked),
-            };
             self.plan = seen.plan.or(self.plan.take());
-            self.state_at_ms = at_ms;
         }
-        let mut incoming: Vec<Measured> = seen.buckets.into_iter().map(|bucket| Measured { bucket, at_ms }).collect();
+        let mut incoming: Vec<Measured> = seen.buckets.into_iter().map(|bucket| Measured { bucket, at_ms, ordered_at_ms: Some(asked_ms) }).collect();
         limit_windows(&mut incoming);
         if let QuotaCoverage::Full { asked_ms } = seen.coverage {
-            for known in self.buckets.drain(..).filter(|known| known.at_ms >= asked_ms) {
+            for known in self.buckets.drain(..).filter(|known| known.order() >= asked_ms) {
                 match incoming.iter_mut().find(|new| same_window(&new.bucket, &known.bucket)) {
                     Some(new) => *new = known,
                     None => incoming.push(known),
@@ -125,18 +230,14 @@ impl QuotaEntry {
         } else {
             for new in incoming {
                 match self.buckets.iter_mut().find(|known| same_window(&known.bucket, &new.bucket)) {
-                    Some(known) => {
-                        let before = &mut known.bucket;
-                        let measured_at = if new.bucket.used_percent.is_some() { at_ms } else { known.at_ms };
-                        let bucket = QuotaBucket { name: new.bucket.name.or(before.name.take()), used_percent: new.bucket.used_percent.or(before.used_percent), resets_at_ms: new.bucket.resets_at_ms.or(before.resets_at_ms), ..new.bucket };
-                        *known = Measured { bucket, at_ms: measured_at };
-                    }
+                    Some(known) => known.patch(new),
                     None => self.buckets.push(new),
                 }
             }
         }
         limit_windows(&mut self.buckets);
         self.observed_at_ms = self.observed_at_ms.max(at_ms);
+        true
     }
 
     pub fn reading(&self, measured: &Measured, now_ms: i64) -> Reading {
@@ -145,7 +246,13 @@ impl QuotaEntry {
             return Reading::AwaitingReset;
         }
         match bucket.used_percent {
-            Some(used) if used.is_finite() => Reading::Percent { used: used.clamp(0.0, 100.0), stale: now_ms - measured.at_ms > STALE_AFTER_MS || matches!(self.availability, QuotaAvailability::Failed { .. }) },
+            Some(used) if (0.0..=100.0).contains(&used) => Reading::Percent {
+                used,
+                stale: now_ms.saturating_sub(measured.at_ms) > STALE_AFTER_MS
+                    || self.failed_at_ms.is_some_and(|at| measured.order().min(measured.at_ms) <= at)
+                    || self.blocked == Some(true) && self.blocked_at_ms.is_some_and(|at| measured.order().min(measured.at_ms) < at)
+                    || matches!(self.availability, QuotaAvailability::Failed { .. }),
+            },
             _ if bucket.status != BucketStatus::Normal => Reading::Threshold(bucket.status),
             _ => Reading::Unavailable,
         }
@@ -155,6 +262,32 @@ impl QuotaEntry {
         let mut buckets: Vec<_> = self.buckets.iter().collect();
         buckets.sort_by_key(|known| (known.bucket.name.is_some(), known.bucket.window_minutes.unwrap_or(u32::MAX)));
         buckets
+    }
+}
+
+impl Measured {
+    fn order(&self) -> i64 {
+        self.ordered_at_ms.unwrap_or(self.at_ms)
+    }
+
+    fn patch(&mut self, mut new: Self) {
+        if self.order() > new.order() {
+            return;
+        }
+        let before = &mut self.bucket;
+        let after = &mut new.bucket;
+        let expired = before.resets_at_ms.is_some_and(|reset| reset <= new.at_ms);
+        let changed = before.resets_at_ms.zip(after.resets_at_ms).is_some_and(|(old, next)| old != next);
+        after.name = after.name.take().or(before.name.take());
+        if !expired && !changed {
+            after.resets_at_ms = after.resets_at_ms.or(before.resets_at_ms);
+            if after.used_percent.is_none() && after.status == BucketStatus::Normal {
+                after.used_percent = before.used_percent;
+                after.status = before.status;
+                new.at_ms = self.at_ms;
+            }
+        }
+        *self = new;
     }
 }
 

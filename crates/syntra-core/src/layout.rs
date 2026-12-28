@@ -300,12 +300,24 @@ impl Layout {
     }
 
     pub fn open_at(&mut self, destination: Destination) -> Result<TabId, LayoutError> {
+        self.insert_tab(destination, None, false)
+    }
+
+    pub fn place_session(&mut self, session: SessionId, pinned: bool, destination: Destination) -> Result<TabId, LayoutError> {
+        if let Some(tab) = self.session_tab(session) {
+            self.move_tab(tab, destination)?;
+            return Ok(tab);
+        }
+        self.insert_tab(destination, Some(session), pinned)
+    }
+
+    fn insert_tab(&mut self, destination: Destination, session: Option<SessionId>, pinned: bool) -> Result<TabId, LayoutError> {
         self.validate(destination)?;
         let mut id = TabId::fresh();
         while self.tab(id).is_ok() || self.closed.iter().any(|entry| entry.tab.id == id) {
             id = TabId::fresh();
         }
-        self.place(Tab { id, session: None, pinned: false }, destination)?;
+        self.place(Tab { id, session, pinned }, destination)?;
         Ok(id)
     }
 

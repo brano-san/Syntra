@@ -35,6 +35,10 @@ pub enum Body {
         key: NativeId,
         text: String,
         complete: bool,
+        #[serde(default)]
+        duration_ms: Option<u64>,
+        #[serde(default)]
+        summary: Option<Arc<TurnSummary>>,
     },
     Work(WorkGroup),
     Plan {
@@ -93,6 +97,16 @@ pub struct WorkGroup {
     pub agents: Vec<AgentActivity>,
     #[serde(default)]
     pub images: Vec<ViewedImage>,
+    #[serde(default)]
+    pub order: Vec<WorkItem>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WorkItem {
+    Operation,
+    Reasoning,
+    Agent,
+    Image,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -120,6 +134,7 @@ impl ViewedImage {
             + self.alt.len()
             + match &self.image {
                 ImageSource::Encoded { bytes, .. } => bytes.len(),
+                ImageSource::Stored { key, path, .. } => key.as_str().len() + path.as_ref().map_or(0, String::len),
                 ImageSource::Path(path) | ImageSource::Remote(path) => path.len(),
             }
     }
@@ -234,10 +249,18 @@ impl WorkGroup {
         self.summary_for(|_| true)
     }
 
-    pub fn summary_for(&self, mut count: impl FnMut(&OperationRecord) -> bool) -> WorkSummary {
+    pub fn summary_for(&self, count: impl FnMut(&OperationRecord) -> bool) -> WorkSummary {
+        self.summary_at("", count)
+    }
+
+    pub fn summary_at(&self, root: &str, mut count: impl FnMut(&OperationRecord) -> bool) -> WorkSummary {
         let mut summary = WorkSummary::default();
         let mut edited = hashbrown::HashSet::new();
+        let mut operations = hashbrown::HashSet::new();
         for (index, record) in self.operations.iter().enumerate() {
+            if !operations.insert(&record.key) {
+                continue;
+            }
             let running = record.result.status == OperationStatus::Running && !record.operation.background;
             if running {
                 summary.active = Some(index);
@@ -249,20 +272,23 @@ impl WorkGroup {
             if !count(record) {
                 continue;
             }
-            let kind = record.operation.kind;
+            let mut kind = record.operation.kind;
             let mut weight = 1;
             for change in &record.result.changes {
                 summary.added = summary.added.saturating_add(change.added);
                 summary.removed = summary.removed.saturating_add(change.removed);
             }
             if matches!(kind, OperationKind::Edit | OperationKind::Create | OperationKind::Delete) {
+                let base = record.operation.cwd.as_deref().unwrap_or(root);
                 let paths = record.operation.paths.iter().map(String::as_str);
-                let changes = record.result.changes.iter().map(|c| c.path.as_str());
+                let changes = record.result.changes.iter().map(|c| c.moved_to.as_deref().unwrap_or(&c.path));
+                let unique = |path: &&str| edited.insert(activity_path(base, path));
                 if !record.result.changes.is_empty() {
-                    weight = changes.filter(|path| edited.insert(*path)).count() as u32;
+                    weight = changes.filter(unique).count() as u32;
                 } else if !record.operation.paths.is_empty() {
-                    weight = paths.filter(|path| edited.insert(*path)).count() as u32;
+                    weight = paths.filter(unique).count() as u32;
                 }
+                kind = OperationKind::Edit;
             }
             match summary.parts.iter().position(|part| part.kind == kind) {
                 Some(at) => {
@@ -282,9 +308,26 @@ impl WorkGroup {
     }
 }
 
+pub fn activity_path(base: &str, path: &str) -> String {
+    let windows = |s: &str| s.as_bytes().get(1) == Some(&b':') || s.starts_with("\\\\");
+    let win = windows(base) || windows(path);
+    let mut full = if base.is_empty() || path.starts_with('/') || windows(path) || win && path.starts_with('\\') { path.to_owned() } else { format!("{base}/{path}") };
+    if win {
+        full = full.replace('\\', "/").to_ascii_lowercase();
+    }
+    let mut normalized = String::new();
+    for part in full.split('/').filter(|p| !p.is_empty() && *p != ".") {
+        if !normalized.is_empty() || full.starts_with('/') {
+            normalized.push('/');
+        }
+        normalized.push_str(part);
+    }
+    normalized
+}
+
 impl OperationResult {
     pub fn running() -> Self {
-        Self { status: OperationStatus::Running, exit_code: None, duration_ms: None, output: None, changes: Vec::new(), error: None }
+        Self { status: OperationStatus::Running, streams: None, exit_code: None, duration_ms: None, output: None, changes: Vec::new(), error: None }
     }
 
     fn weight(&self) -> usize {
@@ -344,16 +387,18 @@ impl Block {
         size_of::<Self>()
             + match &self.body {
                 Body::User { text, attachments, .. } => text.len() + attachments.len() * size_of::<Attachment>(),
-                Body::Assistant { text, .. } => text.capacity(),
+                Body::Assistant { text, summary, .. } => text.capacity() + summary.as_deref().map_or(0, TurnSummary::weight),
                 Body::Work(group) => {
                     group.operations.iter().map(|record| record.weight()).sum::<usize>()
                         + group.reasoning.iter().map(|text| text.len()).sum::<usize>()
                         + group.images.iter().map(ViewedImage::weight).sum::<usize>()
                         + group.agents.iter().map(|agent| size_of::<AgentActivity>() + agent.name.len()).sum::<usize>()
+                        + group.order.capacity() * size_of::<WorkItem>()
                 }
                 Body::Plan { steps, proposal, .. } => steps.iter().map(|step| step.text.len() + size_of::<PlanStep>()).sum::<usize>() + proposal.as_ref().map_or(0, |text| text.len()),
                 Body::Approval { .. } => 1024,
                 Body::Image { image: ImageSource::Encoded { bytes, .. }, .. } => bytes.len(),
+                Body::Image { image: ImageSource::Stored { key, path, .. }, alt, .. } => alt.len() + key.as_str().len() + path.as_ref().map_or(0, String::len),
                 Body::Image { alt, .. } => alt.len(),
                 Body::Notice { text, detail, .. } => text.len() + detail.as_ref().map_or(0, String::len),
                 Body::Boundary { .. } => 0,
@@ -364,6 +409,7 @@ impl Block {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Patch {
     Put { block: Arc<Block>, meta: BlockMeta },
+    FinishReply { block: BlockId, revision: u32, duration: u64, summary: Arc<TurnSummary> },
     AppendText { block: BlockId, revision: u32, at: u64, text: Arc<str>, lines: u32 },
     Output { block: BlockId, index: u32, operation: NativeId, generation: u32, at: u64, text: Arc<str> },
 }
@@ -376,13 +422,14 @@ impl Patch {
     pub fn block(&self) -> BlockId {
         match self {
             Self::Put { block, .. } => block.id,
-            Self::AppendText { block, .. } | Self::Output { block, .. } => *block,
+            Self::FinishReply { block, .. } | Self::AppendText { block, .. } | Self::Output { block, .. } => *block,
         }
     }
 
     pub fn weight(&self) -> usize {
         match self {
             Self::Put { block, .. } => block.weight(),
+            Self::FinishReply { summary, .. } => summary.weight(),
             Self::AppendText { text, .. } | Self::Output { text, .. } => text.len(),
         }
     }
@@ -417,7 +464,132 @@ impl Dirty {
 }
 
 #[derive(Debug, Default)]
+struct TurnActivity {
+    cwd: String,
+    evicted_reply: Option<(BlockId, u32)>,
+    start: u32,
+    totals: TurnSummary,
+    paths: hashbrown::HashSet<u64>,
+    workers: hashbrown::HashSet<u64>,
+    done: hashbrown::HashSet<u64>,
+    reads: hashbrown::HashSet<u64>,
+    tools: Intervals,
+    requests: Intervals,
+    first_text: Option<i64>,
+}
+
+#[derive(Debug, Default)]
+struct Intervals {
+    open: u32,
+    start: i64,
+    elapsed: Option<u64>,
+    invalid: bool,
+}
+
+impl Intervals {
+    fn enter(&mut self, now: i64) {
+        if self.open == 0 {
+            self.start = now;
+        }
+        self.open = self.open.saturating_add(1);
+    }
+
+    fn leave(&mut self, now: i64) {
+        if self.open == 0 {
+            self.invalid = true;
+            return;
+        }
+        self.open -= 1;
+        if self.open == 0 {
+            let duration = now.checked_sub(self.start).and_then(|n| u64::try_from(n).ok());
+            self.elapsed = duration.and_then(|ms| self.elapsed.unwrap_or(0).checked_add(ms));
+            self.invalid |= self.elapsed.is_none();
+        }
+    }
+
+    fn total(&self, duration: u64) -> Option<u64> {
+        self.elapsed.filter(|ms| self.open == 0 && !self.invalid && *ms <= duration)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnSummary {
+    pub started_ms: i64,
+    pub ended_ms: i64,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub usage: Option<TurnUsage>,
+    pub commands: u32,
+    pub succeeded: u32,
+    pub failed: u32,
+    pub files: Option<u32>,
+    pub added: u64,
+    pub removed: u64,
+    pub agents: Option<u32>,
+    pub fast: Option<bool>,
+    pub tools: Option<u32>,
+    pub images: Option<u32>,
+    pub tool_ms: Option<u64>,
+    pub wait_ms: Option<u64>,
+    pub reads: Option<u32>,
+    pub completed_agents: Option<u32>,
+    pub first_text_ms: Option<u64>,
+}
+
+impl TurnSummary {
+    pub fn weight(&self) -> usize {
+        size_of::<Self>() + self.model.as_ref().map_or(0, String::capacity) + self.effort.as_ref().map_or(0, String::capacity)
+    }
+}
+
+fn distinct_count(keys: &mut hashbrown::HashSet<u64>, key: impl Hash) -> Option<u32> {
+    let mut hasher = DefaultHasher::new();
+    key.hash(&mut hasher);
+    if keys.len() <= SETTLED_KEY_LIMIT {
+        keys.insert(hasher.finish());
+    }
+    (keys.len() <= SETTLED_KEY_LIMIT).then_some(keys.len() as u32)
+}
+
+impl TurnActivity {
+    fn finished(&mut self, at_ms: i64, record: &OperationRecord) {
+        let op = &record.operation;
+        let result = &record.result;
+        if !op.background {
+            self.tools.leave(at_ms);
+            if op.kind == OperationKind::Read && result.status == OperationStatus::Succeeded {
+                for file in &op.paths {
+                    let path = activity_path(op.cwd.as_deref().unwrap_or(&self.cwd), file);
+                    if !path.is_empty() {
+                        self.totals.reads = distinct_count(&mut self.reads, path);
+                    }
+                }
+            }
+        }
+        if op.kind == OperationKind::Command || op.invocation.is_some() {
+            match result.status {
+                OperationStatus::Succeeded => self.totals.succeeded += 1,
+                OperationStatus::Failed | OperationStatus::Denied => self.totals.failed += 1,
+                _ => {}
+            }
+        }
+        if !op.background && result.status == OperationStatus::Succeeded && matches!(op.kind, OperationKind::Edit | OperationKind::Create | OperationKind::Delete) {
+            for change in &result.changes {
+                let path = activity_path(op.cwd.as_deref().unwrap_or(&self.cwd), change.moved_to.as_deref().unwrap_or(&change.path));
+                if !path.is_empty() {
+                    self.totals.files = distinct_count(&mut self.paths, path);
+                }
+                self.totals.added += u64::from(change.added);
+                self.totals.removed += u64::from(change.removed);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Default)]
 pub struct Transcript {
+    activity: TurnActivity,
+    replies: Vec<Patch>,
     next: u32,
     live: BTreeMap<u32, Arc<Block>>,
     index: HashMap<u64, BlockId>,
@@ -470,7 +642,7 @@ impl Transcript {
     }
 
     pub fn is_dirty(&self) -> bool {
-        !self.dirty.is_empty()
+        !self.dirty.is_empty() || !self.replies.is_empty()
     }
 
     pub fn spooled_bytes(&self) -> usize {
@@ -479,7 +651,8 @@ impl Transcript {
 
     pub fn take_patches(&mut self) -> Vec<Patch> {
         self.spooled = 0;
-        let mut patches = Vec::with_capacity(self.dirty.len());
+        let mut patches = std::mem::take(&mut self.replies);
+        patches.reserve(self.dirty.len());
         for (id, dirty) in std::mem::take(&mut self.dirty) {
             let Some(block) = self.live.get(&id) else { continue };
             match (&block.body, dirty.text) {
@@ -518,6 +691,9 @@ impl Transcript {
         }
         for id in gone {
             let Some(block) = self.live.remove(&id) else { continue };
+            if id >= self.activity.start && self.activity.evicted_reply.is_none_or(|(last, _)| block.id > last) && matches!(&block.body,Body::Assistant{text,complete:true,..} if !text.trim().is_empty()) {
+                self.activity.evicted_reply = Some((block.id, block.revision));
+            }
             match &block.body {
                 Body::Work(group) => {
                     let operations = group.operations.iter().map(|record| slot(Domain::Operation, &record.key));
@@ -540,10 +716,9 @@ impl Transcript {
     fn append(&mut self, at_ms: i64, body: Body) -> BlockId {
         let id = BlockId(self.next);
         self.next += 1;
-        let quiet = matches!(body, Body::Work(_) | Body::Plan { .. });
         if matches!(body, Body::Work(_)) {
             self.open_work = Some(id);
-        } else if !quiet {
+        } else {
             self.open_work = None;
         }
         self.live.insert(id.0, Arc::new(Block { id, at_ms, revision: 0, body }));
@@ -592,8 +767,57 @@ impl Transcript {
     }
 
     pub fn begin_turn(&mut self) {
+        self.activity = TurnActivity { start: self.next, ..Default::default() };
+        self.close_turn();
+    }
+
+    pub(crate) fn turn_cwd(&mut self, cwd: &str) {
+        cwd.clone_into(&mut self.activity.cwd);
+    }
+
+    pub(crate) fn close_turn(&mut self) {
         self.turn_plan = None;
         self.open_work = None;
+    }
+
+    pub(crate) fn request_interval(&mut self, at_ms: i64, open: bool) {
+        if open {
+            self.activity.requests.enter(at_ms);
+        } else {
+            self.activity.requests.leave(at_ms);
+        }
+    }
+
+    pub(crate) fn turn_summary(&mut self, duration: u64, meta: TurnSummary) -> Arc<TurnSummary> {
+        Arc::new(TurnSummary {
+            started_ms: meta.started_ms,
+            ended_ms: meta.ended_ms,
+            model: meta.model,
+            effort: meta.effort,
+            usage: meta.usage,
+            fast: meta.fast,
+            tool_ms: self.activity.tools.total(duration),
+            wait_ms: self.activity.requests.total(duration),
+            first_text_ms: self.activity.first_text.and_then(|t| t.checked_sub(meta.started_ms)).and_then(|v| u64::try_from(v).ok()).filter(|v| *v <= duration),
+            ..std::mem::take(&mut self.activity.totals)
+        })
+    }
+
+    pub(crate) fn finish_reply(&mut self, first: u32, duration: u64, summary: Arc<TurnSummary>) {
+        let last = self.live.range(first..).rev().find_map(|(_, block)| match &block.body {
+            Body::Assistant { text, complete: true, .. } if !text.trim().is_empty() => Some(block.id),
+            _ => None,
+        });
+        if let Some((block, revision)) = self.activity.evicted_reply.take().filter(|(id, _)| id.0 >= first && last.is_none_or(|held| held < *id)) {
+            self.replies.push(Patch::FinishReply { block, revision: revision + 1, duration, summary });
+        } else if let Some(id) = last {
+            self.change(id, |body| {
+                let Body::Assistant { duration_ms, summary: slot, .. } = body else { return false };
+                *slot = Some(summary);
+                *duration_ms = Some(duration);
+                true
+            });
+        }
     }
 
     pub fn text_delta(&mut self, at_ms: i64, key: &NativeId, chunk: &str) {
@@ -618,7 +842,8 @@ impl Transcript {
             self.pending_text.insert(at, text);
             return;
         }
-        let id = self.append(at_ms, Body::Assistant { key: key.clone(), text, complete: false });
+        self.activity.first_text.get_or_insert(at_ms);
+        let id = self.append(at_ms, Body::Assistant { key: key.clone(), text, complete: false, summary: None, duration_ms: None });
         self.index.insert(at, id);
     }
 
@@ -654,12 +879,13 @@ impl Transcript {
         if full.trim().is_empty() {
             return;
         }
-        let id = self.append(at_ms, Body::Assistant { key: key.clone(), text: full.to_owned(), complete: true });
+        self.activity.first_text.get_or_insert(at_ms);
+        let id = self.append(at_ms, Body::Assistant { key: key.clone(), text: full.to_owned(), complete: true, summary: None, duration_ms: None });
         self.index.insert(at, id);
     }
 
     fn open_group(&mut self, at_ms: i64) -> BlockId {
-        match self.open_work.filter(|id| self.live.contains_key(&id.0)) {
+        match self.open_work.filter(|&id| self.block(id).is_some_and(|b| matches!(&b.body, Body::Work(group) if group.order.len() < 4096 && group.images.len() < 32) && b.weight() < 4 << 20)) {
             Some(id) => id,
             None => self.append(at_ms, Body::Work(WorkGroup::default())),
         }
@@ -675,6 +901,7 @@ impl Transcript {
         self.change(id, |body| match body {
             Body::Work(group) => {
                 group.reasoning.push(text);
+                group.order.push(WorkItem::Reasoning);
                 true
             }
             _ => false,
@@ -687,15 +914,6 @@ impl Transcript {
             Body::Work(group) => group.operations.iter_mut().rev().find(|record| record.key == *key).is_some_and(|record| edit(Arc::make_mut(record))),
             _ => false,
         })
-    }
-
-    fn separate_activity(&mut self, agents: bool, images: bool) {
-        let Some(block) = self.open_work.and_then(|id| self.block(id)) else { return };
-        let Body::Work(group) = &block.body else { return };
-        let agent_group = !group.agents.is_empty() || group.operations.first().is_some_and(|o| matches!(o.operation.kind, OperationKind::SpawnAgent | OperationKind::AgentMessage | OperationKind::TaskControl));
-        if (agents != agent_group && (!group.operations.is_empty() || !group.agents.is_empty())) || (!images && !group.images.is_empty()) {
-            self.open_work = None;
-        }
     }
 
     pub(crate) fn name_agent(&mut self, worker: &Worker) {
@@ -713,13 +931,17 @@ impl Transcript {
     }
 
     pub fn agent_activity(&mut self, at_ms: i64, worker: &Worker) {
-        self.separate_activity(true, false);
         let id = self.open_group(at_ms);
+        self.activity.totals.agents = distinct_count(&mut self.activity.workers, &worker.id);
+        if worker.status == WorkerStatus::Completed {
+            self.activity.totals.completed_agents = distinct_count(&mut self.activity.done, &worker.id);
+        }
         let name = if worker.title.trim().is_empty() { worker.id.as_str() } else { &worker.title };
         let event = AgentActivity { id: worker.id.clone(), run: worker.run, operation: worker.operation.clone(), at_ms, name: name.to_owned(), status: worker.status };
         self.change(id, |body| {
             let Body::Work(group) = body else { return false };
             group.agents.push(event);
+            group.order.push(WorkItem::Agent);
             true
         });
     }
@@ -728,19 +950,13 @@ impl Transcript {
         if self.known(Domain::Other, &key).is_some() {
             return;
         }
-        let linked = operation.as_ref().and_then(|op| self.known(Domain::Operation, op));
-        if let Some(block) = self.open_work.and_then(|id| self.block(id)) {
-            if let Body::Work(group) = &block.body {
-                if linked != Some(block.id) && group.images.is_empty() || group.images.len() >= 32 || block.weight() > 4 << 20 {
-                    self.open_work = None;
-                }
-            }
-        }
         let id = self.open_group(at_ms);
+        self.activity.totals.images = Some(self.activity.totals.images.unwrap_or(0).saturating_add(1));
         self.index.insert(slot(Domain::Other, &key), id);
         self.change(id, |body| {
             let Body::Work(group) = body else { return false };
             group.images.push(ViewedImage { at_ms, key, image, alt, operation });
+            group.order.push(WorkItem::Image);
             true
         });
     }
@@ -755,14 +971,21 @@ impl Transcript {
             return;
         }
         let at = slot(Domain::Operation, key);
+        self.activity.totals.tools = Some(self.activity.totals.tools.unwrap_or(0).saturating_add(1));
+        if !operation.background {
+            self.activity.tools.enter(at_ms);
+        }
+        if operation.kind == OperationKind::Command || operation.invocation.is_some() {
+            self.activity.totals.commands += 1;
+        }
         let early = self.early.remove(&at);
-        self.separate_activity(matches!(operation.kind, OperationKind::SpawnAgent | OperationKind::AgentMessage | OperationKind::TaskControl), operation.kind == OperationKind::Read);
         let id = self.open_group(at_ms);
         self.index.insert(at, id);
         let record = OperationRecord { key: key.clone(), operation, started_ms: at_ms, result: OperationResult::running(), output: OutputTail::default() };
         self.change(id, |body| match body {
             Body::Work(group) => {
                 group.operations.push(Arc::new(record));
+                group.order.push(WorkItem::Operation);
                 true
             }
             _ => false,
@@ -792,6 +1015,12 @@ impl Transcript {
         (record.result.status == OperationStatus::Running && !record.operation.background && matches!(record.operation.kind, OperationKind::Edit | OperationKind::Create | OperationKind::Delete)).then_some((id, record.operation.cwd.as_deref()))
     }
 
+    pub(crate) fn foreground_operation(&self, key: &NativeId) -> bool {
+        let Some(id) = self.known(Domain::Operation, key).filter(|id| id.0 >= self.activity.start) else { return false };
+        let Some(Body::Work(group)) = self.block(id).map(|block| &block.body) else { return false };
+        group.operations.iter().any(|r| r.key == *key && !r.operation.background && r.result.status == OperationStatus::Running)
+    }
+
     pub fn operation_finished(&mut self, at_ms: i64, key: &NativeId, mut result: OperationResult) {
         let Some(id) = self.known(Domain::Operation, key) else {
             if self.early.len() < EARLY_LIMIT {
@@ -799,9 +1028,9 @@ impl Transcript {
             }
             return;
         };
-        let failed = matches!(result.status, OperationStatus::Failed | OperationStatus::Denied);
         let snapshot = result.output.take();
         let mut replaced = None;
+        let mut finished = None;
         let changed = self.change(id, |body| {
             let Body::Work(group) = body else { return false };
             let Some(at) = group.operations.iter().rposition(|record| record.key == *key) else { return false };
@@ -819,10 +1048,13 @@ impl Transcript {
             }
             record.output.shorten(FINISHED_TAIL_LIMIT);
             record.result = result;
+            if record.result.status != OperationStatus::Unknown {
+                finished = Some(group.operations[at].clone());
+            }
             true
         });
-        if changed && failed && self.open_work == Some(id) {
-            self.open_work = None;
+        if let Some(record) = finished.filter(|_| id.0 >= self.activity.start) {
+            self.activity.finished(at_ms, &record);
         }
         if let (true, Some((at, generation)), Some(full)) = (changed, replaced, snapshot) {
             self.dirty.entry(id.0).or_default().spool(at, key, (generation, 0), &full);
@@ -892,6 +1124,44 @@ impl Transcript {
 
     pub fn notice(&mut self, at_ms: i64, severity: Severity, text: String, detail: Option<String>) {
         self.append(at_ms, Body::Notice { severity, text, detail });
+    }
+
+    pub(crate) fn failure(&mut self, at_ms: i64, errors: &mut Vec<BlockId>, text: String, detail: Option<String>) -> String {
+        use crate::failure::{FailureKind, generic};
+        let kind = FailureKind::classify(&text);
+        for &id in errors.iter().rev() {
+            let Some(Body::Notice { text: old, detail: previous, .. }) = self.block(id).map(|b| &b.body) else { continue };
+            let old_kind = FailureKind::classify(old);
+            let explains = |cause, fallback, message: &str| match (cause, fallback) {
+                (FailureKind::Quota, FailureKind::RateLimit) => message.contains("HTTP 429"),
+                (FailureKind::Region, _) => message.contains("HTTP 403"),
+                _ => false,
+            };
+            let replace = generic(old) && !generic(&text) || explains(kind, old_kind, old);
+            let same_cause = matches!(kind, FailureKind::Quota | FailureKind::Region) && kind == old_kind;
+            if old != &text && !same_cause && !replace && !generic(&text) && !explains(old_kind, kind, &text) {
+                continue;
+            }
+            let mut message = if replace || (same_cause && !old.contains("HTTP ") && text.contains("HTTP ")) { text.clone() } else { old.clone() };
+            for status in ["HTTP 429", "HTTP 403"] {
+                if !message.contains("HTTP ") && (old.contains(status) || text.contains(status)) {
+                    message = format!("{status}. {message}");
+                }
+            }
+            let detail = detail.or_else(|| previous.clone());
+            if &message != old || &detail != previous {
+                self.change(id, |body| {
+                    *body = Body::Notice { severity: Severity::Error, text: message.clone(), detail };
+                    true
+                });
+            }
+            return message;
+        }
+        if errors.len() == 16 {
+            errors.remove(0);
+        }
+        errors.push(self.append(at_ms, Body::Notice { severity: Severity::Error, text: text.clone(), detail }));
+        text
     }
 
     pub fn boundary(&mut self, at_ms: i64, compacted: bool, automatic: bool) {

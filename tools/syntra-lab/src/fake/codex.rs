@@ -297,7 +297,7 @@ impl Driver for Codex {
             "thread/memory/read" => reply(rpc, json!({"summary":"Orchard memo"})),
             "hooks/list" if p.get("cwds").is_none() => reply(rpc, json!({"data":[{"hooks":[{"eventName":"Lab event","enabled":true}]}]})),
             "app/installed" => reply(rpc, json!({"apps":[{"runtimeName":"Calendar","enabled":true}]})),
-            "mcpServerStatus/list" => reply(rpc, json!({"data":[{"name":"Orchard MCP","authStatus":"unsupported"}]})),
+            "mcpServerStatus/list" => reply(rpc, json!({"data":[{"name":"Orchard MCP","authStatus":"unsupported"},{"name":"syntra_playwright","runtimeStatus":"connected","tools":{"browser_navigate":{},"browser_snapshot":{}}}]})),
             "review/start" if p["delivery"] == "inline" && p["target"]["type"] == "uncommittedChanges" && !chat.active => {
                 chat.start(None, &Value::Null)?;
                 reply(rpc, json!({"reviewThreadId":key,"turn":chat.turn_info("inProgress")}))?;
@@ -368,6 +368,21 @@ impl Driver for Codex {
                 }
                 reply(rpc, if method == "turn/start" { json!({"turn":chat.turn_info("inProgress")}) } else { json!({"turnId":chat.turn}) })?;
                 chat.user(p)?;
+                if let Some(mut item) = chat.demo.take() {
+                    item["status"] = json!("completed");
+                    item["exitCode"] = json!(0);
+                    item["aggregatedOutput"] = json!("running tests\ntests passed");
+                    send(chat.completed(&chat.turn, item))?;
+                    chat.text("Checking the result.", "commentary")?;
+                    chat.output(&chat.turn, chat.command("bash -lc 'git status'")?, true)?;
+                    chat.output(&chat.turn, chat.command("cmd /c git diff --stat")?, true)?;
+                    let mut failed = chat.command("sh -c 'git diff --exit-code'")?;
+                    failed["status"] = json!("failed");
+                    failed["exitCode"] = json!(1);
+                    send(chat.completed(&chat.turn, failed))?;
+                    chat.output(&chat.turn, chat.command("git log -1")?, true)?;
+                    return chat.answer("Checks complete.");
+                }
                 if let Some((_, slow)) = &mut chat.slow {
                     let text = format!("Steered: {} ", content(&p["input"]));
                     slow.text.push_str(&text);
@@ -451,6 +466,7 @@ struct Chat {
     burst: Burst,
     ephemeral: bool,
     late: Option<(String, Value)>,
+    demo: Option<Value>,
     tasks: Vec<Task>,
     agents: Vec<Agent>,
     finished: std::collections::VecDeque<Value>,
@@ -494,6 +510,7 @@ impl Chat {
             burst: std::iter::repeat_n(Step::Tool, 0),
             ephemeral: false,
             late: None,
+            demo: None,
             tasks: vec![],
             agents: vec![],
             finished: Default::default(),
@@ -682,6 +699,7 @@ impl Chat {
         }
     }
     fn interrupt(&mut self) -> io::Result<()> {
+        self.demo = None;
         self.burst = std::iter::repeat_n(Step::Tool, 0);
         if self.ask.is_some() {
             return self.respond(&json!({"decision":"cancel"}));
@@ -725,6 +743,14 @@ impl Chat {
             }
             "slow" | "stream" | "burst" | "replay" => {
                 self.slow = Some((self.message("final_answer")?, Slow::paced(op, arg)));
+                Ok(())
+            }
+            "stream-images" => {
+                let item = self.message("final_answer")?;
+                let mut slow = Slow::new("4");
+                slow.text.push_str("![First](before.png)\n\n![Second](after.png)\n\n![Repeated](before.png)\n\n");
+                self.piece(&item, &slow.text)?;
+                self.slow = Some((item, slow));
                 Ok(())
             }
             "agents" | "nested" | "tasks" => {
@@ -778,6 +804,12 @@ impl Chat {
                 }
                 self.answer("Both renderings checked.")
             }
+            "command-demo" => {
+                let item = self.command(r#"pwsh -NoProfile -Command "wsl.exe -d Ubuntu --exec bash -lc 'cargo test && git status | tee log'""#)?;
+                notify("item/commandExecution/outputDelta", json!({"threadId":self.key,"turnId":self.turn,"itemId":item["id"],"delta":"running tests\n"}))?;
+                self.demo = Some(item);
+                Ok(())
+            }
             "image" => {
                 self.pair(json!({"type":"imageGeneration","status":"completed","revisedPrompt":null,"failure":null,"generationId":id(),"result":PNG}))?;
                 self.answer("image")
@@ -798,6 +830,25 @@ impl Chat {
                 self.answer(&text)
             }
             "compact" | "/compact" => self.compact(),
+            "browser-host" => {
+                self.pair(json!({"type":"mcpToolCall","server":"cua_repl","tool":"js","arguments":{"code":"cua.listBrowsers()"},"result":{"isError":true,"content":[{"type":"text","text":"The browser access host is unavailable"}]},"status":"completed"}))?;
+                self.text(r#"::browser-complete{title="Обнаружил недоступность браузерного подключения"}"#, "commentary")?;
+                self.answer("Подключиться к браузеру не удалось.")
+            }
+            "browser-probe" => {
+                for tool in ["browser_navigate", "browser_snapshot", "browser_type", "browser_click", "browser_take_screenshot"] {
+                    let mut content = json!([{"type":"text","text":tool}]);
+                    if tool == "browser_take_screenshot" {
+                        let path = std::path::Path::new(self.settings["cwd"].as_str().unwrap_or_default()).join("browser-page.png");
+                        if let Ok(data) = std::fs::read(path) {
+                            content = json!([{"type":"image","mimeType":"image/png","data":STANDARD.encode(data)}]);
+                        }
+                    }
+                    self.pair(json!({"type":"mcpToolCall","server":"syntra_playwright","tool":tool,"status":"completed","result":{"content":content,"isError":false}}))?;
+                }
+                self.text(r#"::browser-complete{title="Checked the local form"}"#, "commentary")?;
+                self.answer("The form returned **Received Syntra**.")
+            }
             _ => self.answer(input),
         }
     }

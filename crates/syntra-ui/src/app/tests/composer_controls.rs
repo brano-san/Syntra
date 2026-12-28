@@ -8,7 +8,8 @@ fn footer_preserves_groups_and_target_context_across_widths() {
     a.chats.get_mut(&id).unwrap().meta.root.target = Target::wsl("guid", "Ubuntu", "dev");
     let root = a.chats[&id].meta.root.clone();
     a.navigation.stats.insert(root.clone(), Arc::new(syntra_core::git::GitStats { branch: "main".into(), ..Default::default() }));
-    for (width, split) in [(1180., false), (348., true)] {
+    let mut height = None;
+    for width in [1180., 800., 600., 450., 400., 350., 300., 250., 225.] {
         frame(&mut a, width);
         let zone = |s| button(&a, &Action::Open(Panel::Select(id, s)));
         let field = button(&a, &Action::Field(Field::Composer(id)));
@@ -20,15 +21,113 @@ fn footer_preserves_groups_and_target_context_across_widths() {
         assert_eq!(field.x, project.x);
         assert!((permissions.right() - field.right()).abs() < 0.1);
         assert_eq!(project.y, target.y);
-        assert_eq!(target.y < model.y, split);
+        assert_eq!(target.y, model.y);
         assert_eq!(model.y, permissions.y);
+        assert_eq!(model.h, *height.get_or_insert(model.h));
+        assert_eq!(model.y, field.bottom() + 3.);
         assert!(project.right() <= target.x && model.right() <= permissions.x);
         assert!(a.surface.tree.nodes.iter().any(|n| n.name.contains("WSL · dev@Ubuntu")));
-        if !split {
-            assert!(target.right() <= model.x);
-            assert!(!a.surface.tree.nodes.iter().any(|n| n.name.contains("main") && n.bounds.x >= target.right() && n.bounds.right() <= model.x));
+        assert!(target.right() <= model.x);
+        assert!(!a.surface.tree.nodes.iter().any(|n| n.name.contains("main") && n.bounds.x >= target.right() && n.bounds.right() <= model.x));
+    }
+}
+
+#[test]
+fn narrow_footer_preserves_operations_counts_and_full_model_name() {
+    let mut a = scene(0);
+    a.settings.sidebar_open = false;
+    a.settings.codex_ui.statusline = "context".into();
+    let id = a.current().unwrap();
+    let target = Target::wsl("guid", "Ubuntu-24.04-development", "dev");
+    let project = "Исходники проекта с длинным именем / production";
+    a.projects[0].name = project.into();
+    let model = "GPT-6.3 Astra long custom model version";
+    let mut setup = model_setup(model);
+    if let ProviderSetup::Ready { models, .. } = &mut setup {
+        models[0].supports_fast = true;
+    }
+    a.setup.insert((ProviderKind::Codex, target.clone(), None), setup);
+    let c = a.chats.get_mut(&id).unwrap();
+    c.meta.project = a.projects[0].id;
+    c.meta.provider = ProviderKind::Codex;
+    c.meta.root.target = target;
+    c.meta.settings = ProviderSettings { permissions: PermissionMode::Full, fast: true, effort: Some("high".into()), ..Default::default() };
+    for i in 0..123 {
+        c.workers.upsert(worker(&format!("job-{i}"), "worker", WorkerKind::Agent, None));
+    }
+    let mut gfx = Gfx::new(TestText, 1024);
+    let select = |s| Action::Open(Panel::Select(id, s));
+    let controls = [select(Selector::Project), select(Selector::Target), Action::Open(Panel::Workers(id, None)), select(Selector::Effort), suggestions::Report::Context.open(id), select(Selector::Permission)];
+    let more = select(Selector::Composer);
+    let mut cx = Window::default();
+    for language in [Language::Russian, Language::English] {
+        a.settings.language = language;
+        for scale in [1_f32, 1.25, 1.5, 1.75, 2.] {
+            for text in [1., 1.35] {
+                a.settings.text_scale = text;
+                let mut baseline = None;
+                for width in [800., 600., 450., 400., 350., 300., 250., 225.] {
+                    let frame = FrameInfo { scale, ..info((width * scale).round(), 720. * scale) };
+                    a.frame(&mut gfx, frame);
+                    let input = button(&a, &Action::Field(Field::Composer(id)));
+                    let row = a.surface.hits.iter().filter(|h| controls.contains(&a.surface.actions[h.action].1) || a.surface.actions[h.action].1 == more).collect::<Vec<_>>();
+                    let mut x = input.x;
+                    for hit in &row {
+                        let r = hit.area;
+                        assert!(r.x >= x - 0.01 && r.right() <= input.right() + 0.01 && r.w >= 24. * scale, "{width} {scale} {input:?} {r:?}");
+                        assert!((r.y - input.bottom() - 3. * scale).abs() < 0.01);
+                        assert_eq!(r.h, *baseline.get_or_insert(r.h));
+                        let action = &a.surface.actions[hit.action].1;
+                        assert_eq!(a.surface.at(r.x + 0.5 * r.w, r.y + 0.5 * r.h).unwrap().0, *action);
+                        let node = a.surface.tree.nodes.iter().find(|n| n.bounds == r && n.role == Role::Button).unwrap();
+                        assert!(node.enabled && node.focusable);
+                        if r.w <= 26. * scale + 0.01 {
+                            assert!(node.help.is_some(), "{}", node.name);
+                        }
+                        x = r.right();
+                    }
+                    for operation in [&controls[2], &controls[3], &controls[5]] {
+                        assert!(row.iter().any(|h| &a.surface.actions[h.action].1 == operation));
+                    }
+                    let name = |i: usize| &a.surface.tree.nodes.iter().find(|n| n.bounds == button(&a, &controls[i])).unwrap().name;
+                    assert!(name(2).contains("123"));
+                    assert!(name(3).contains(model) && name(3).contains("Fast"));
+                    assert!(name(5).contains(a.lang().t(L::Full)));
+                    if row.len() < controls.len() {
+                        let anchor = button(&a, &more);
+                        click_tuning(&mut a, &mut cx, anchor);
+                        let popup = a.popup.as_ref().unwrap();
+                        assert_eq!(popup.kind, Panel::Select(id, Selector::Composer));
+                        for action in &controls {
+                            assert!(popup.entries.iter().any(|item| &item.action == action));
+                        }
+                        assert!(popup.entries.iter().any(|item| item.name.contains(project)));
+                        assert!(popup.entries.iter().any(|item| item.name.contains("dev@Ubuntu-24.04-development")));
+                        key(&mut a, &mut cx, Key::Escape, Mods::NONE);
+                    }
+                }
+            }
         }
     }
+}
+
+#[test]
+fn footer_waits_for_spare_room_before_restoring_labels() {
+    let mut a = scene(0);
+    let id = a.current().unwrap();
+    a.settings.sidebar_open = false;
+    let mut gfx = Gfx::new(TestText, 1024);
+    let mut layout = |width| {
+        a.frame(&mut gfx, info(width, 720.));
+        a.chats[&id].footer_mode
+    };
+    let full = layout(800.);
+    let threshold = (225..800).rev().find(|width| layout(*width as f32) != full).unwrap() as f32;
+    let compact = layout(threshold);
+    for dx in [1., 0., 1., 0., 1.] {
+        assert_eq!(layout(threshold + dx), compact);
+    }
+    assert_eq!(layout(threshold + 9.), full);
 }
 
 #[test]
@@ -78,7 +177,7 @@ fn quota_toolbar_handles_startup_and_providers_without_readings() {
     frame(&mut a, 960.);
     assert!(!a.surface.actions.iter().any(|v| v.1 == Action::Open(Panel::Quota)));
     a.hold(None);
-    a.setup.insert((ProviderKind::Claude, Target::Local), ProviderSetup::Checking);
+    a.setup.insert((ProviderKind::Claude, Target::Local, None), ProviderSetup::Checking);
     frame(&mut a, 960.);
     let n = a.surface.tree.nodes.iter().find(|n| n.name == "Usage limits").unwrap();
     assert!(n.enabled && n.focusable);
@@ -91,7 +190,7 @@ fn quota_toolbar_handles_startup_and_providers_without_readings() {
 fn quota_settings_keep_cached_detail_but_remove_the_strip_and_countdowns() {
     let mut a = scene(0);
     let mut gfx = Gfx::new(TestText, 512);
-    let mut ui = Ui { gfx: &mut gfx, palette: DARK, scale: 1., text_scale: 1., now: Instant::now(), now_ms: now_ms(), pointer: None, russian: false, animate: false, next_frame: None };
+    let mut ui = Ui { reading_width: 760., activity_detail: Default::default(), gfx: &mut gfx, palette: DARK, scale: 1., text_scale: 1., now: Instant::now(), now_ms: now_ms(), pointer: None, russian: false, animate: false, next_frame: None };
     let mut render = |a: &mut App| {
         a.surface = Surface::default();
         ui.gfx.begin(DARK.background);
@@ -129,7 +228,7 @@ fn only_available_model_exposes_efforts_without_overriding_default() {
     models[0].is_default = false;
     models[0].id = "claude-haiku-4-5".into();
     models[0].label = "claude-haiku-4-5".into();
-    a.setup.insert((ProviderKind::Claude, Target::Local), setup);
+    a.setup.insert((ProviderKind::Claude, Target::Local, None), setup);
     frame(&mut a, 1100.);
     assert!(a.surface.tree.nodes.iter().any(|n| n.name == "Model · Claude · Haiku 4.5 · High"));
     let c = &a.chats[&id];
@@ -166,7 +265,7 @@ fn fast_and_recommended_effort_follow_the_selected_model() {
         models[0].supports_fast = true;
         models[1].default_effort = Some("low".into());
     }
-    a.setup.insert((ProviderKind::Codex, Target::Local), setup);
+    a.setup.insert((ProviderKind::Codex, Target::Local, None), setup);
     a.choose(id, Choice::Model(ProviderKind::Codex, None));
     a.choose(id, Choice::Fast(true));
     let next = |a: &App| {
@@ -240,7 +339,7 @@ fn fast_twenty_toggles_keep_the_same_anchor_focus_and_effort() {
     if let ProviderSetup::Ready { models, .. } = &mut setup {
         models[0].supports_fast = true;
     }
-    a.setup.insert((ProviderKind::Codex, Target::Local), setup.clone());
+    a.setup.insert((ProviderKind::Codex, Target::Local, None), setup.clone());
     a.choose(id, Choice::Model(ProviderKind::Codex, None));
     frame(&mut a, 1100.);
     let anchor = button(&a, &Action::Open(Panel::Select(id, Selector::Effort)));
@@ -253,10 +352,10 @@ fn fast_twenty_toggles_keep_the_same_anchor_focus_and_effort() {
     key(&mut a, &mut cx, Key::Home, Mods::NONE);
     for i in 0..20 {
         click_tuning(&mut a, &mut cx, fast);
-        a.update(Update::Setup { provider: ProviderKind::Codex, target: Target::Local, setup: ProviderSetup::Checking });
+        a.update(Update::Setup { login: None, provider: ProviderKind::Codex, target: Target::Local, setup: ProviderSetup::Checking });
         frame(&mut a, 1100.);
         assert_eq!(button(&a, &low), stop);
-        a.update(Update::Setup { provider: ProviderKind::Codex, target: Target::Local, setup: setup.clone() });
+        a.update(Update::Setup { login: None, provider: ProviderKind::Codex, target: Target::Local, setup: setup.clone() });
         frame(&mut a, 1100.);
         let pop = a.popup.as_ref().unwrap();
         assert_eq!((pop.field, pop.anchor, pop.scroll, pop.selected), (field, anchor, 0., 0));
@@ -272,7 +371,7 @@ fn fast_twenty_toggles_keep_the_same_anchor_focus_and_effort() {
         assert_eq!(a.model_names(&a.chats[&id]).1, name);
     }
     key(&mut a, &mut cx, Key::Home, Mods::NONE);
-    a.update(Update::Setup { provider: ProviderKind::Codex, target: Target::Local, setup: model_setup("GPT") });
+    a.update(Update::Setup { login: None, provider: ProviderKind::Codex, target: Target::Local, setup: model_setup("GPT") });
     frame(&mut a, 1100.);
     click_tuning(&mut a, &mut cx, fast);
     assert!(!a.chats[&id].meta.settings.fast);
@@ -291,8 +390,8 @@ fn model_picker_roundtrip_retains_scroll_and_restores_saved_defaults_without_cha
     let mut a = scene(0);
     let id = a.current().unwrap();
     let mut cx = Window::default();
-    a.setup.insert((ProviderKind::Claude, Target::Local), model_setup("A"));
-    a.setup.insert((ProviderKind::Codex, Target::Local), model_setup("B"));
+    a.setup.insert((ProviderKind::Claude, Target::Local, None), model_setup("A"));
+    a.setup.insert((ProviderKind::Codex, Target::Local, None), model_setup("B"));
     a.settings.provider_defaults.insert(ProviderKind::Claude, ProviderDefaults { model: DefaultModel::Id("id2".into()), effort: Some("low".into()) });
     a.choose(id, Choice::Permission(PermissionMode::Plan));
     frame(&mut a, 1100.);
@@ -334,7 +433,7 @@ fn settings_failure_rolls_back_fast_inside_open_popup() {
     let c = a.chats.get_mut(&id).unwrap();
     let applied = c.status.applied.clone();
     c.meta.settings = ProviderSettings::default();
-    a.setup.insert((c.meta.provider, c.meta.root.target.clone()), setup);
+    a.setup.insert((c.meta.provider, c.meta.root.target.clone(), c.meta.history.login), setup);
     a.show(Panel::Select(id, Selector::Effort), Rect::default());
     let field = a.popup.as_ref().unwrap().field;
     a.tuning_action(&Action::Pick(id, Choice::Fast(true)));

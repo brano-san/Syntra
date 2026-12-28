@@ -25,7 +25,7 @@ impl App {
         if self.closing || c.scope != Scope::Foreground || c.meta.provider != ProviderKind::Claude || !self.settings.enabled(c.meta.provider) || c.status.link != Link::Ready || c.status.ready.as_ref()?.capabilities.remote_control_available != Some(true) {
             return None;
         }
-        let profile = self.quota.profile(&QuotaScope { provider: c.meta.provider, target: c.meta.root.target.clone() });
+        let profile = self.quota.profile(&QuotaScope { login: c.meta.history.login, provider: c.meta.provider, target: c.meta.root.target.clone() });
         let connection = c.status.connection?;
         if enabled
             && (c.meta.archived
@@ -36,7 +36,7 @@ impl App {
                 || c.outbox.state.busy
                 || c.outbox.adding.is_some()
                 || c.outbox.taking.is_some()
-                || matches!(self.setup.get(&(c.meta.provider, c.meta.root.target.clone())), Some(ProviderSetup::SignedOut { .. } | ProviderSetup::Missing { .. } | ProviderSetup::Foreign { .. })))
+                || matches!(self.setup.get(&(c.meta.provider, c.meta.root.target.clone(), c.meta.history.login)), Some(ProviderSetup::SignedOut { .. } | ProviderSetup::Missing { .. } | ProviderSetup::Foreign { .. })))
         {
             return None;
         }

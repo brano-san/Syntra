@@ -62,7 +62,7 @@ fn invoking_diagnostics_in_another_visible_pane_focuses_that_chat_only() {
     a.run(Action::Split(Side::Right), Rect::default(), &mut cx);
     let other = a.current().unwrap();
     assert_ne!(other, id);
-    a.update(Update::Setup { provider, target: Target::Local, setup: ProviderSetup::Missing { searched: "PATH".into() } });
+    a.update(Update::Setup { login: None, provider, target: Target::Local, setup: ProviderSetup::Missing { searched: "PATH".into() } });
     frame(&mut a, 1800.);
     let node = a.surface.actions.iter().find(|(_, act, _)| matches!(act, Action::Diagnose(review, Step::Inspect) if review.id == id)).unwrap().0;
     a.take_effects();
@@ -81,13 +81,13 @@ fn login_is_provider_specific_and_check_is_explicit() {
         let (mut a, id) = fresh(provider, &target);
         let command = if provider == ProviderKind::Claude { "claude auth login" } else { "codex login" };
         let setup = ProviderSetup::SignedOut { executable: "cli".into(), command: command.into() };
-        a.update(Update::Setup { provider, target: target.clone(), setup: setup.clone() });
+        a.update(Update::Setup { login: None, provider, target: target.clone(), setup: setup.clone() });
         inspect(&mut a, id, L::LoginRequired);
         let login = a.popup.as_ref().unwrap().entries.iter().find(|i| matches!(i.action, Action::CopyCommand(_))).unwrap();
         assert_eq!(login.action, Action::CopyCommand(command.into()));
         let mut cx = Window::default();
         let check = action(&a, Step::Check);
-        a.update(Update::Setup { provider, target: target.clone(), setup });
+        a.update(Update::Setup { login: None, provider, target: target.clone(), setup });
         frame(&mut a, 1280.);
         a.run(check, Rect::default(), &mut cx);
         assert!(a.take_effects().is_empty());
@@ -103,7 +103,7 @@ fn host_loss_takes_priority_over_stale_models_and_old_actions_cannot_reconnect()
     let provider = ProviderKind::Codex;
     let (mut a, id) = fresh(provider, &target);
     let host = |status| Update::Host { target: target.clone(), status };
-    let setup = |setup| Update::Setup { provider, target: target.clone(), setup };
+    let setup = |setup| Update::Setup { login: None, provider, target: target.clone(), setup };
     a.update(host(ready("guid")));
     a.update(setup(model_setup("Lab")));
     frame(&mut a, 1280.);
@@ -152,8 +152,8 @@ fn cli_diagnosis_is_scoped_to_the_active_new_chat_and_enabled_provider() {
     for (setup, reason, detail) in [(ProviderSetup::Missing { searched: "/bin".into() }, L::CliMissing, L::Install), (ProviderSetup::Foreign { found: "codex.exe".into() }, L::CliForeign, L::Foreign)] {
         let (mut a, id) = fresh(provider, &target);
         a.update(Update::Host { target: target.clone(), status: ready("guid") });
-        a.update(Update::Setup { provider, target: Target::Local, setup: model_setup("Other") });
-        a.update(Update::Setup { provider, target: target.clone(), setup });
+        a.update(Update::Setup { login: None, provider, target: Target::Local, setup: model_setup("Other") });
+        a.update(Update::Setup { login: None, provider, target: target.clone(), setup });
         inspect(&mut a, id, reason);
         assert!(a.popup.as_ref().unwrap().entries.iter().any(|row| row.name == a.lang().t(detail)));
         let check = action(&a, Step::Check);
@@ -188,7 +188,7 @@ fn narrow_new_chat_shows_both_folder_and_setup_actions_without_overlap() {
     key(&mut a, &mut cx, Key::Char('t'), Mods::CTRL);
     let id = a.current().unwrap();
     let provider = a.chats[&id].meta.provider;
-    a.update(Update::Setup { provider, target: Target::Local, setup: ProviderSetup::Missing { searched: "PATH".into() } });
+    a.update(Update::Setup { login: None, provider, target: Target::Local, setup: ProviderSetup::Missing { searched: "PATH".into() } });
     let mut gfx = Gfx::new(TestText, 1024);
     for (w, h) in [(280., 260.), (300., 320.), (720., 480.)] {
         a.frame(&mut gfx, info(w, h));
@@ -205,7 +205,7 @@ fn account_change_invalidates_model_actions_until_target_check() {
     let target = Target::Local;
     let provider = ProviderKind::Claude;
     let (mut a, id) = fresh(provider, &target);
-    let setup = |setup| Update::Setup { provider, target: target.clone(), setup };
+    let setup = |setup| Update::Setup { login: None, provider, target: target.clone(), setup };
     let mut denied = model_setup("Lab");
     if let ProviderSetup::Ready { models, .. } = &mut denied {
         models.iter_mut().find(|m| m.id == "id1").unwrap().unavailable = true;
@@ -216,7 +216,7 @@ fn account_change_invalidates_model_actions_until_target_check() {
     let old_check = action(&a, Step::Check);
     let mut cx = Window::default();
     let mut q = quotas();
-    q.observe(QuotaScope { provider, target: target.clone() }, now_ms() + 1, QuotaObservation { account: Some("Other".into()), plan: None, availability: QuotaAvailability::Reported, buckets: vec![], coverage: QuotaCoverage::Patch, blocked: None });
+    q.observe(QuotaScope { login: None, provider, target: target.clone() }, now_ms() + 1, QuotaObservation { account: Some("Other".into()), plan: None, availability: QuotaAvailability::Reported, buckets: vec![], coverage: QuotaCoverage::Patch, blocked: None });
     a.update(Update::Quota(q));
     frame(&mut a, 1280.);
     a.run(old_model, Rect::default(), &mut cx);
@@ -245,7 +245,7 @@ fn provider_and_host_details_follow_the_ui_language_in_setup_and_settings() {
         a.settings.language = language;
         let expected = if a.lang().0 { "Тестовая причина" } else { "Fixture detail" };
         for setup in [ProviderSetup::Missing { searched: message.into() }, ProviderSetup::Foreign { found: message.into() }, ProviderSetup::Failed { reason: message.into() }] {
-            a.setup.insert((provider, Target::Local), setup);
+            a.setup.insert((provider, Target::Local, None), setup);
             let rows = a.setup_items(&a.chats[&id]);
             assert!(rows.iter().any(|row| row.name == expected || row.detail == expected));
             a.show(Panel::Settings, Rect::default());

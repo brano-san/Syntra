@@ -27,6 +27,7 @@ fn double_click_is_time_distance_and_button_sensitive() {
     let later = now + Duration::from_millis(100);
     assert_eq!(clicks.press(MouseButton::Left, now, 5., 5., 1.), 1);
     assert_eq!(clicks.press(MouseButton::Left, later, 6., 5., 1.), 2);
+    assert_eq!(clicks.press(MouseButton::Left, later, 6., 5., 1.), 3);
     assert_eq!(clicks.press(MouseButton::Left, later, 6., 5., 1.), 1);
     assert_eq!(clicks.press(MouseButton::Right, later, 6., 5., 1.), 1);
     assert_eq!(clicks.press(MouseButton::Right, later, 18., 5., 1.), 1);

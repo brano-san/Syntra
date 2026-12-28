@@ -12,6 +12,7 @@ pub(crate) fn request_path(unique_name: &str, token: &str) -> String {
 }
 
 const SETTINGS: &str = "org.freedesktop.portal.Settings";
+const GNOME_MOUSE: &str = "org.gnome.desktop.peripherals.mouse";
 fn session() -> Option<Conn<'static>> {
     Conn::open(dbus::load()?, &dbus::session_address()?)
 }
@@ -30,6 +31,10 @@ fn setting(namespace: &str, key: &str, v: i64) -> Option<Event> {
         (APPEARANCE, "contrast") => Some(Event::Contrast(v == 1)),
         (APPEARANCE, "reduced-motion") => Some(Event::ReducedMotion(v == 1)),
         (GNOME_INTERFACE, "enable-animations") => Some(Event::ReducedMotion(v == 0)),
+        (GNOME_MOUSE, "double-click") => {
+            crate::input::set_double_click_time(v);
+            None
+        }
         _ => None,
     }
 }
@@ -41,7 +46,7 @@ pub(super) fn change(args: &[Arg]) -> Option<Event> {
 }
 pub(super) fn settings(bus: &Conn, post: &dyn Fn(Event)) {
     bus.add_match("type='signal',sender='org.freedesktop.portal.Desktop',interface='org.freedesktop.portal.Settings',member='SettingChanged'");
-    for (ns, key) in [(APPEARANCE, "color-scheme"), (APPEARANCE, "contrast"), (GNOME_INTERFACE, "enable-animations"), (APPEARANCE, "reduced-motion")] {
+    for (ns, key) in [(APPEARANCE, "color-scheme"), (APPEARANCE, "contrast"), (GNOME_INTERFACE, "enable-animations"), (APPEARANCE, "reduced-motion"), (GNOME_MOUSE, "double-click")] {
         if let Some(reply) = bus.call(PORTAL, PORTAL_PATH, SETTINGS, "Read", &[V::S(ns.into()), V::S(key.into())]) {
             if let Some(e) = setting(ns, key, int(reply.first())) {
                 post(e);
@@ -85,7 +90,7 @@ fn chosen(args: &[Arg]) -> Vec<PathBuf> {
     }
     Vec::new()
 }
-pub fn pick(parent: &str, title: &str, folders: bool, name: Option<&str>) -> Option<Vec<PathBuf>> {
+pub fn pick(parent: &str, title: &str, folders: bool, name: Option<&str>, extensions: &[&str]) -> Option<Vec<PathBuf>> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let address = dbus::session_address()?;
     let api = dbus::load()?;
@@ -99,8 +104,21 @@ pub fn pick(parent: &str, title: &str, folders: bool, name: Option<&str>) -> Opt
         options.push(("current_name".into(), V::S(name.into())));
         "SaveFile"
     } else {
-        options.push(("multiple".into(), V::B(true)));
+        options.push(("multiple".into(), V::B(extensions.is_empty())));
         options.push(("directory".into(), V::B(folders)));
+        if !extensions.is_empty() {
+            let patterns = extensions
+                .iter()
+                .map(|ext| {
+                    let mut pattern = String::from("*.");
+                    for ch in ext.chars() {
+                        pattern.extend(['[', ch.to_ascii_lowercase(), ch.to_ascii_uppercase(), ']']);
+                    }
+                    pattern
+                })
+                .collect();
+            options.push(("filters".into(), V::FileFilter(title.into(), patterns)));
+        }
         "OpenFile"
     };
     let reply = conn.call(PORTAL, PORTAL_PATH, "org.freedesktop.portal.FileChooser", method, &[V::S(parent.into()), V::S(title.into()), V::Props(options)])?;

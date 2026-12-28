@@ -19,6 +19,19 @@ fn child(log: &Log) -> SessionId {
 }
 
 #[test]
+fn fork_cannot_copy_a_half_saved_image() {
+    let (mut e, log) = engine();
+    start(&mut e, &log, A, ProviderKind::Codex);
+    let mut event = AgentEvent::ImageViewed { key: "image".into(), image: syntra_core::event::ImageSource::Path("photo.png".into()), alt: String::new(), operation: None };
+    e.capture_image(A, &mut event);
+    e.fork_session(request(&e));
+    assert!(!log.store.lock().unwrap().iter().any(|(_, w)| matches!(w, Write::Fork { .. })));
+    e.completed(e.pool.results.recv_timeout(GRACE).unwrap());
+    e.fork_session(request(&e));
+    assert!(log.store.lock().unwrap().iter().any(|(_, w)| matches!(w, Write::Fork { .. })));
+}
+
+#[test]
 fn fork_requires_current_source_and_durable_child_before_opening() {
     for provider in ProviderKind::ALL {
         let (mut e, log) = engine();

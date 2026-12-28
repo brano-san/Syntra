@@ -1,10 +1,35 @@
 use super::*;
 
-pub(super) fn image(block: &Block, root: &TargetPath, index: usize, source: ImageSource) -> GalleryImage {
-    let root = match &block.body {
+pub(crate) fn stored_key(session: SessionId, key: &syntra_core::ids::NativeId) -> u64 {
+    cache::hash(("stored-image", session, key))
+}
+
+impl<B: TextBackend> Builder<'_, '_, '_, B> {
+    pub(super) fn texture_key(&self, source: &ImageSource, index: usize) -> u64 {
+        let owner = match &self.block.body {
+            Body::User { key, .. } | Body::Assistant { key, .. } | Body::Plan { key, .. } | Body::Image { key, .. } => Some(key),
+            Body::Work(group) => group.images.get(index).map(|view| &view.key),
+            _ => None,
+        };
+        let scope = ("inline-image", self.session, &self.state.stream, self.block.id, std::mem::discriminant(&self.block.body), owner);
+        match source {
+            ImageSource::Stored { session, key, .. } => stored_key(*session, key),
+            ImageSource::Path(path) => cache::hash((scope, "path", image_root(self.block, self.context.root, index), path)),
+            ImageSource::Remote(url) => cache::hash((scope, "remote", url)),
+            ImageSource::Encoded { .. } => cache::hash((scope, "embedded", matches!(self.block.body, Body::Image { .. }).then_some(self.block.revision))),
+        }
+    }
+}
+
+fn image_root<'a>(block: &'a Block, root: &'a TargetPath, index: usize) -> &'a TargetPath {
+    match &block.body {
         Body::User { attachments, .. } => attachments.get(index).filter(|a| a.image).map_or(root, |a| &a.source),
         _ => root,
-    };
+    }
+}
+
+pub(super) fn image(block: &Block, root: &TargetPath, index: usize, source: ImageSource) -> GalleryImage {
+    let root = image_root(block, root, index);
     GalleryImage { location: ImageLocation { block: block.id, index }, root: root.clone(), source, prefetched: None }
 }
 
@@ -16,7 +41,7 @@ pub(super) fn markdown_source(url: &str) -> ImageSource {
     }
 }
 
-pub fn visit(block: &Block, mut emit: impl FnMut(ImageLocation, ImageSource)) {
+pub fn visit(block: &Block, codex: bool, mut emit: impl FnMut(ImageLocation, ImageSource)) {
     let mut add = |index, source| emit(ImageLocation { block: block.id, index }, source);
     let text = match &block.body {
         Body::User { attachments, .. } => {
@@ -40,7 +65,11 @@ pub fn visit(block: &Block, mut emit: impl FnMut(ImageLocation, ImageSource)) {
         _ => return,
     };
     if text.contains("![") {
-        for (index, part) in Markdown::parse(text).parts.iter().enumerate() {
+        let doc = match &block.body {
+            Body::Assistant { complete, .. } if codex => Markdown::codex(text, !complete),
+            _ => Markdown::parse(text),
+        };
+        for (index, part) in doc.parts.iter().enumerate() {
             if let Kind::Image(url) = &part.kind {
                 add(index, markdown_source(url));
             }
@@ -48,9 +77,9 @@ pub fn visit(block: &Block, mut emit: impl FnMut(ImageLocation, ImageSource)) {
     }
 }
 
-pub fn get(block: &Block, root: &TargetPath, at: ImageLocation) -> Option<GalleryImage> {
+pub fn get(block: &Block, codex: bool, root: &TargetPath, at: ImageLocation) -> Option<GalleryImage> {
     let mut found = None;
-    visit(block, |location, source| {
+    visit(block, codex, |location, source| {
         if at == location {
             found = Some(image(block, root, at.index, source));
         }
@@ -63,6 +92,7 @@ impl GalleryImage {
 
     pub fn bytes(&self) -> usize {
         let size = match &self.source {
+            ImageSource::Stored { key, path, .. } => key.as_str().len() + path.as_ref().map_or(0, String::capacity),
             ImageSource::Encoded { bytes, .. } => bytes.len(),
             ImageSource::Path(path) | ImageSource::Remote(path) => path.capacity(),
         };
@@ -76,6 +106,7 @@ impl GalleryImage {
 
     pub(crate) fn action(&self, action: crate::effect::OpenAction) -> Option<Effect> {
         match &self.source {
+            ImageSource::Stored { session, key, .. } => Some(Effect::StoredImage { session: *session, key: key.clone(), action }),
             ImageSource::Path(path) => Some(Effect::OpenResource { target: self.root.target.clone(), path: work::full(path, &self.root.path), line: None, action }),
             ImageSource::Encoded { bytes, .. } => Some(Effect::EmbeddedImage { bytes: bytes.clone(), action }),
             ImageSource::Remote(_) => None,

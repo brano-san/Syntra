@@ -63,7 +63,7 @@ fn held_child_deltas_do_not_cross_siblings_or_repeat_parent_history() {
     let stream = Scope::Worker("builder".into());
     a.run(Action::Stream(id, Some("builder".into())), Rect::default(), &mut cx);
     let put = |stream, id, text: &str| {
-        let block = Arc::new(Block { id: BlockId(id), at_ms: 1000, revision: 1, body: Body::Assistant { key: "block".into(), text: text.into(), complete: false } });
+        let block = Arc::new(Block { id: BlockId(id), at_ms: 1000, revision: 1, body: Body::Assistant { key: "block".into(), text: text.into(), complete: false, summary: None, duration_ms: None } });
         Change::Block { stream, patch: Patch::Put { meta: BlockMeta::of(&block), block } }
     };
     let changes = vec![put(Scope::Worker("linux".into()), 0, "private"), put(stream.clone(), 0, "answer"), put(Scope::Foreground, parent_len as u32, "parent")];

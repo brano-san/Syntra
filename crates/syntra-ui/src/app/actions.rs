@@ -16,6 +16,7 @@ impl App {
         }
         self.focus = Region::Composer;
         self.focused = None;
+        self.remember_opened();
         self.save_layout()
     }
     pub(super) fn new_in(&mut self, project: ProjectId, workspace: WorkspaceId) {
@@ -64,6 +65,12 @@ impl App {
             SessionEdit::Archived(v) => c.meta.archived = *v,
             SessionEdit::Pinned(v) => {
                 c.meta.pinned = *v;
+                self.settings.sidebar.pins.retain(|&s| s != id);
+                if *v {
+                    self.settings.sidebar.pins.push(id);
+                    self.settings.sidebar.pinned_open = true;
+                }
+                self.save_settings();
                 if let Some(tab) = self.layout.session_tab(id) {
                     let _ = self.layout.pin(tab, *v);
                     self.save_layout()
@@ -99,6 +106,9 @@ impl App {
                 binding.project = p;
                 binding.workspace = w;
                 binding.root = ws.root.clone();
+                if binding.root.target != c.meta.root.target {
+                    Arc::make_mut(&mut binding.history).login = self.settings.default_login(binding.provider, &binding.root.target);
+                }
                 let available = models::catalogue(&self.setup, &binding);
                 if (binding.project != c.meta.project || binding.root.target != c.meta.root.target) && inherited_model {
                     let defaults = self.settings.for_project(&binding, available);
@@ -116,6 +126,9 @@ impl App {
                 }
                 let switching = provider != binding.provider;
                 binding.provider = provider;
+                if switching {
+                    Arc::make_mut(&mut binding.history).login = self.settings.default_login(provider, &binding.root.target);
+                }
                 let available = models::catalogue(&self.setup, &binding);
                 if switching {
                     let access = settings.permissions;
@@ -132,6 +145,18 @@ impl App {
                         settings.fast &= models::supports_fast(available, &settings);
                     }
                     inherited_model = false;
+                }
+            }
+            Choice::Login(login) => {
+                if c.started || c.meta.history.login == login || !self.settings.accepts_login(&QuotaScope { provider: binding.provider, target: binding.root.target.clone(), login }) {
+                    return;
+                }
+                Arc::make_mut(&mut binding.history).login = login;
+                let available = models::catalogue(&self.setup, &binding);
+                if inherited_model {
+                    let access = settings.permissions;
+                    settings = self.settings.for_project(&binding, available);
+                    settings.permissions = access;
                 }
             }
             Choice::ResetModel => {
@@ -253,7 +278,7 @@ impl App {
         if c.editor.draft.text.trim().is_empty() && c.editor.draft.attachments.is_empty() {
             return;
         }
-        let setup = self.setup.get(&(c.meta.provider, c.meta.root.target.clone()));
+        let setup = self.setup.get(&(c.meta.provider, c.meta.root.target.clone(), c.meta.history.login));
         if c.live().is_none() && (matches!(setup, Some(ProviderSetup::SignedOut { .. })) || !matches!(c.status.link, Link::Ready) && matches!(setup, Some(ProviderSetup::Missing { .. } | ProviderSetup::Foreign { .. }))) {
             self.show(Panel::Setup(id), Rect::default());
             return;
@@ -346,12 +371,13 @@ impl App {
                 self.clipboard = None;
                 self.effects.push(effect)
             }
-            Effect::ResolveLink { request, ref target, .. } => {
+            Effect::ResolveLink { request, target, base, mut link } => {
                 self.links.clear();
                 self.link_source = None;
+                self.link_heading = viewer::document_link(&mut link);
                 let anchor = self.pointer.map(|(x, y)| Rect::new(x, y, 1., 1.)).unwrap_or_default();
                 self.links.insert(request, (target.clone(), anchor));
-                self.effects.push(effect)
+                self.effects.push(Effect::ResolveLink { request, target, base, link })
             }
             Effect::Submit(mut p) => {
                 if !self.chats.get(&p.session).is_some_and(|c| c.scope == Scope::Foreground) || !self.model_available(p.session) {
@@ -400,7 +426,7 @@ impl App {
             }
         }
     }
-    fn reveal_attention(&mut self, id: SessionId, block: Option<BlockId>) {
+    pub(super) fn reveal_attention(&mut self, id: SessionId, block: Option<BlockId>) {
         self.reveal(id, block);
         if block.is_none() {
             self.stream(id, None);
@@ -433,6 +459,10 @@ impl App {
     pub(super) fn deletion_result(&mut self, id: SessionId, deleted: bool) {
         let Some(PendingDeletion { mut chat, restore_if_active }) = self.deleting.remove(&id) else { return };
         if deleted {
+            self.forget_chat(id);
+            if self.stats.open {
+                self.stats_request(syntra_core::statistics::Task::Load);
+            }
             return;
         }
         chat.opened = false;
@@ -456,6 +486,13 @@ impl App {
         self.effects.push(Effect::SaveSettings(self.settings.clone()))
     }
     pub(super) fn shutdown(&mut self) {
+        if self.maintenance.installing() {
+            self.error(if self.lang().0 { "Обновление провайдера ещё идёт. Дождитесь завершения перед выходом." } else { "A provider update is in progress. Wait for it to finish before closing Syntra." });
+            return;
+        }
+        self.finish_shutdown();
+    }
+    pub(super) fn finish_shutdown(&mut self) {
         if !self.closing {
             self.close_dot();
             self.closing = true;
@@ -466,6 +503,15 @@ impl App {
     }
     pub(super) fn run(&mut self, a: Action, r: Rect, cx: &mut dyn WindowCx) {
         use Action as A;
+        if self.stats.open
+            && matches!(a, A::New(_) | A::NewIn(..) | A::Reveal(..) | A::Shortcut(..) | A::Archive | A::NextAttention | A::Back(_) | A::Reopen | A::Split(_) | A::Tab(_) | A::Working(_) | A::InspectWorker(..) | A::OpenBeside(..) | A::Close(_) | A::ConnectDot)
+        {
+            self.close_stats();
+        }
+        if let A::Viewer(key, step) = a {
+            self.viewer_step(key, step, cx);
+            return;
+        }
         if let A::Diff(field, step) = a {
             self.diff_action(field, step);
             return;
@@ -546,7 +592,7 @@ impl App {
             self.add_context(field, revision);
             return;
         }
-        if self.tuning_action(&a) {
+        if self.work_options_action(&a) || self.tuning_action(&a) {
             return;
         }
         if let (A::Open(Panel::Workers(session, expanded)), Some(Panel::Workers(id, previous))) = (&a, self.popup.as_ref().map(|p| &p.kind)) {
@@ -561,6 +607,10 @@ impl App {
                 return;
             }
         }
+        let query = match (&a, self.popup.as_ref()) {
+            (A::Reveal(id, Some(_)), Some(p)) if p.kind == Panel::Find(*id) || p.kind == Panel::Palette => Some(p.editor.draft.text.clone()),
+            _ => None,
+        };
         let anchor = match (&a, self.popup.as_ref()) {
             (A::Open(Panel::Workers(..) | Panel::Confirm(..)), Some(p)) if matches!(p.kind, Panel::Workers(..)) => p.anchor,
             _ => r,
@@ -586,6 +636,8 @@ impl App {
                 | A::Setting(_)
                 | A::Connect(_)
                 | A::Check(_)
+                | A::ProfileQuota(_)
+                | A::LoginRefresh(_)
                 | A::Refresh(..)
                 | A::RefreshGroup(_)
                 | A::QuotaReminder(..)
@@ -602,6 +654,7 @@ impl App {
             A::OpenDot(id, _) => {
                 self.open_dot(id, cx);
             }
+            A::ConnectDot if self.resume_dot() => {}
             A::ConnectDot => {
                 if let Some(id) = self.current().filter(|_| self.settings.codex) {
                     self.open_dot(id, cx);
@@ -622,6 +675,7 @@ impl App {
                 }
             }
             A::Complete(id, row) => self.complete(id, row, cx),
+            A::Stats(op) => self.stats_action(op, r, cx),
             A::Window(HitArea::Minimize) => cx.minimize(),
             A::Window(HitArea::Maximize) => cx.toggle_maximize(),
             A::Window(HitArea::Close) => self.shutdown(),
@@ -652,14 +706,17 @@ impl App {
                 }
             }
             A::Split(side) => {
-                let _ = self.layout.split_with_new(self.layout.focused(), side);
-                self.changed_layout(old)
+                let pane = self.layout.focused();
+                if self.allow_split(Source::New, pane, side) && self.layout.split_with_new(pane, side).is_ok() {
+                    self.changed_layout(old)
+                }
             }
             A::Reopen => {
                 if self.layout.reopen_closed().is_ok() {
                     self.changed_layout(old)
                 }
             }
+            A::Mute(id, period) => self.mute(id, period),
             A::NextAttention => {
                 if let Some((id, block)) = self.next_attention() {
                     self.reveal_attention(id, block);
@@ -694,6 +751,12 @@ impl App {
                 self.sidebar_dirty = true
             }
             A::Expand(p) => self.project_edit(p, |p| p.collapsed = !p.collapsed),
+            A::FoldSection(section) => self.fold_section(section),
+            A::Reorder(entry, up) => self.shift_entry(entry, up),
+            A::Shortcut(_, id) => {
+                self.reveal(id, None);
+                self.changed_layout(old)
+            }
             A::ArchiveProject(p, v) => self.project_edit(p, |p| p.archived = v),
             A::Pin(id, v) => self.edit_meta(id, SessionEdit::Pinned(v)),
             A::ArchiveChat(id, v) => self.edit_meta(id, SessionEdit::Archived(v)),
@@ -702,28 +765,19 @@ impl App {
                 self.save_settings();
             }
             A::OpenBeside(id, side) => {
-                if let Some(c) = self.chats.get(&id).filter(|c| c.persisted) {
+                if let Some(pinned) = self.chats.get(&id).filter(|c| c.persisted).map(|c| c.meta.pinned) {
                     let pane = self.layout.focused();
                     let dest = Destination::Edge { pane, side };
-                    if let Some(tab) = self.layout.session_tab(id) {
-                        if self.layout.move_tab(tab, dest).is_err() {
-                            return;
-                        }
-                    } else if let Ok(tab) = self.layout.open_at(dest) {
-                        let _ = self.layout.set_session(tab, Some(id));
-                        let _ = self.layout.pin(tab, c.meta.pinned);
-                    } else {
+                    let source = self.layout.session_tab(id).map_or(Source::New, Source::Existing);
+                    if !self.allow_split(source, pane, side) || self.layout.place_session(id, pinned, dest).is_err() {
                         return;
                     }
                     self.drawer = false;
                     self.changed_layout(old)
                 }
             }
-            A::InspectChange(root, file) => {
-                if let Some(stats) = self.navigation.stats.get(&root).filter(|stats| stats.files.iter().any(|f| f.path == file && !f.status.contains('D'))) {
-                    self.route(Effect::ResolveLink { request: token(), target: root.target, base: stats.worktree.clone(), link: file });
-                }
-            }
+            A::InspectChange(root, file) => self.inspect_change(root, file),
+            A::OpenChangedFile(root, file) => self.open_changed_file(root, file),
             A::Filter(choice) => self.palette_filter(choice),
             A::FoldWorkGroup(group) => self.navigation.toggle_group(group),
             A::InspectWorker(id, run) => {
@@ -739,7 +793,7 @@ impl App {
             A::Working(id) => {
                 let Some(chat) = self.chats.get(&id) else { return };
                 if chat.mark().is_some() {
-                    self.reveal_attention(id, chat.pending_request().map(|(_, block)| block));
+                    self.reveal_attention(id, chat.work_request().map(|(_, block)| block));
                 } else {
                     self.reveal(id, None);
                     self.stream(id, None);
@@ -753,6 +807,10 @@ impl App {
             }
             A::Reveal(id, b) => {
                 self.reveal(id, b);
+                if let (Some(b), Some(query), Some(s)) = (b, query, self.chats.get_mut(&id).and_then(Chat::current_mut)) {
+                    s.view.find_prompt(b, query);
+                    self.refresh_docs = true;
+                }
                 self.changed_layout(old)
             }
             A::Add(p) => {
@@ -762,10 +820,12 @@ impl App {
             }
             A::Icon(project, false) => {
                 if let Some(t) = self.request(Request::Icon(project)) {
-                    cx.pick_files(t, l.t(L::ChangeIcon), false)
+                    cx.pick_file(t, l.t(L::ChangeIcon), resources::ICON_EXTENSIONS)
                 }
             }
             A::Icon(project, true) => self.effects.push(Effect::SetProjectIcon { project, source: None }),
+            A::RefreshIcon(project) => self.effects.push(Effect::RefreshIcon(project)),
+            A::ChooseIcon(project, path) => self.effects.push(Effect::ChooseIcon { project, path }),
             A::Delete(session) => {
                 let active = self.current() == Some(session);
                 let Some(mut chat) = self.chats.remove(&session) else { return };
@@ -810,6 +870,7 @@ impl App {
                     if !name.is_empty() {
                         match p.kind {
                             Panel::Rename(id) => self.edit_meta(id, SessionEdit::Title(name)),
+                            Panel::RenameLogin(scope) => self.rename_login(scope, &name),
                             Panel::RenameProject(id) => self.project_edit(id, |p| p.name = name),
                             _ => {}
                         }
@@ -851,6 +912,9 @@ impl App {
                 }
             }
             A::Check(target) => self.effects.push(Effect::RefreshSetup { target }),
+            A::Account(edit) => self.edit_account(edit),
+            A::LoginRefresh(scope) => self.check_login(scope),
+            A::ProfileQuota(scope) => self.request_scope(scope),
             A::Refresh(provider, target) => self.request_usage(provider, target),
             A::RefreshGroup(provider) => self.refresh_group(provider),
             A::QuotaReminder(reset, enable) => self.set_reminder(reset, enable, now_ms()),
@@ -861,6 +925,22 @@ impl App {
                 }
             }
             A::Queue(id, message, action) => self.queue_action(id, message, action),
+            A::QueueHandle(..) | A::QueueFiles(..) => {
+                self.focus = Region::Composer;
+                self.focused = Some(a);
+                self.tabbed = true;
+            }
+            A::QueueFold(id) => {
+                if let Some(c) = self.chats.get_mut(&id) {
+                    c.outbox.toggle();
+                }
+            }
+            A::QueueUndo(id, message) => {
+                if let Some(action) = self.chats.get(&id).and_then(|c| c.outbox.undo(&message)) {
+                    self.effects.push(Effect::Queue { session: id, message, action });
+                }
+            }
+            A::QueueFinish(id, save) => self.finish_queue_edit(id, save),
             A::ScrollQueue(id, down) => {
                 if let Some(c) = self.chats.get_mut(&id) {
                     c.outbox.scroll(down);
@@ -886,7 +966,8 @@ impl App {
             A::Remove(id, i, revision) => {
                 if let Some(c) = self.chats.get_mut(&id).filter(|c| c.editor.draft.revision == revision && i < c.editor.draft.attachments.len()) {
                     c.editor.draft.attachments.remove(i);
-                    c.editor.changed()
+                    c.editor.changed();
+                    self.focus_field(Field::Composer(id));
                 }
             }
             A::Side(id, op) => self.side_action(id, op),
@@ -912,10 +993,11 @@ impl App {
             }
             A::Latest(id) => {
                 if let Some(s) = self.chats.get_mut(&id).and_then(Chat::current_mut) {
+                    s.latest.pressed = Some(Instant::now());
                     s.view.jump_to_latest()
                 }
             }
-            A::Resource(_) | A::Visit | A::CopyLocation => {}
+            A::Viewer(..) | A::Resource(_) | A::Visit | A::CopyLocation => {}
             A::Inspect(id, index, revision) => {
                 if self.chats.get(&id).is_some_and(|c| c.editor.draft.revision == revision) {
                     self.inspect_attachment(id, index)

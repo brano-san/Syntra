@@ -12,17 +12,27 @@ pub(super) fn cause(error: &Value, redacted: bool) -> Option<Cow<'static, str>> 
         return None;
     }
     let info = error.get("codexErrorInfo").unwrap_or(&error["data"]["codexErrorInfo"]);
+    let tag = info.as_str().or_else(|| info.as_object()?.keys().next().map(String::as_str));
+    let specific = [tag, string(error, "code"), string(error, "message"), string(error, "additionalDetails"), string(&error["data"], "code")]
+        .into_iter()
+        .flatten()
+        .find(|text| matches!(syntra_core::failure::FailureKind::classify(text), syntra_core::failure::FailureKind::Quota | syntra_core::failure::FailureKind::Billing | syntra_core::failure::FailureKind::Region))
+        .and_then(diagnostic::cause);
     let message = || string(error, "message").and_then(diagnostic::cause);
     if let Some((tag, value)) = info.as_object().and_then(|object| object.iter().next()) {
         if let Some(status @ 400..=599) = value["httpStatusCode"].as_u64() {
-            let reason = diagnostic::http(status).or_else(message).or_else(|| diagnostic::cause(tag)).unwrap_or(phrase!("The provider rejected the request. Check the CLI and account settings.", "Провайдер отклонил запрос. Проверьте настройки CLI и аккаунта."));
+            let reason = specific
+                .or_else(|| diagnostic::http(status))
+                .or_else(message)
+                .or_else(|| diagnostic::cause(tag))
+                .unwrap_or(phrase!("The provider rejected the request. Check the CLI and account settings.", "Провайдер отклонил запрос. Проверьте настройки CLI и аккаунта."));
             return Some(format!("HTTP {status}. {reason}").into());
         }
-        if let Some(reason) = diagnostic::cause(tag) {
+        if let Some(reason) = specific.or_else(|| diagnostic::cause(tag)) {
             return Some(reason.into());
         }
     }
-    info.as_str().and_then(diagnostic::cause).or_else(message).map(Cow::Borrowed)
+    specific.or_else(|| info.as_str().and_then(diagnostic::cause)).or_else(message).map(Cow::Borrowed)
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, Hash, PartialEq, Eq)]
@@ -303,8 +313,13 @@ impl CodexAdapter {
         match p {
             Pending::Initialize => {
                 self.phase = Phase::Ready;
-                self.supports_177 =
-                    string(&result, "userAgent").and_then(|s| s.split_ascii_whitespace().next()).and_then(|s| s.split_once('/')).and_then(|(_, version)| version.strip_prefix("0.177.")).and_then(|patch| patch.parse::<u32>().ok()).is_some_and(|patch| patch >= 4);
+                let version = string(&result, "userAgent").and_then(|s| s.split_ascii_whitespace().next()).and_then(|s| s.split_once('/')).map(|(_, version)| version);
+                self.supports_177 = version.and_then(|v| v.strip_prefix("0.177.")).and_then(|patch| patch.parse::<u32>().ok()).is_some_and(|patch| patch >= 4);
+                self.supports_steer = version.is_some_and(|v| {
+                    let mut parts = v.split('.');
+                    let mut number = || parts.next()?.parse::<u32>().ok();
+                    matches!((number(),number(),number()),(Some(major),Some(minor),Some(_)) if major>0 || minor>=99) && parts.next().is_none()
+                });
                 out.write(None, encode(&json!({"method":"initialized"})));
                 self.call(Pending::Models(Vec::new(), 0), "model/list", json!({}), out);
                 self.read_account(now, out);
@@ -370,10 +385,22 @@ impl CodexAdapter {
                 out.emit(session, Scope::Foreground, AgentEvent::SettingsApplied(stream.settings.clone()));
                 if let Some(outcome) = completed {
                     let turn = NativeId::from(turn);
+                    stream.failed = matches!(outcome, TurnOutcome::Failed { .. }).then(|| turn.clone());
+                    stream.reported = match &outcome {
+                        TurnOutcome::Failed { message } => Some(message.clone()),
+                        _ => None,
+                    };
+                    let quota = stream.child_owner == self.owner_epoch && matches!(&outcome, TurnOutcome::Failed { message } if super::account::exhausted(message));
                     stream.route.emit(out, AgentEvent::TurnStarted { turn: turn.clone(), origin: TurnOrigin::User { message } });
                     stream.route.emit(out, AgentEvent::TurnEnded { turn, outcome });
+                    if quota {
+                        self.quota_exhausted(out);
+                    }
                     self.list_terminals(thread.as_str(), out);
                 } else if stream.active.is_some() || stream.closed.iter().any(|id| id.as_str() == turn) {
+                    if stream.active.as_ref().map(NativeId::as_str) == Some(turn) {
+                        out.emit(session, Scope::Foreground, AgentEvent::UserTurnConfirmed { turn: turn.into(), message: message.clone() });
+                    }
                     out.emit(session, Scope::Foreground, AgentEvent::MessageAccepted { key: message });
                 } else {
                     self.begin(now, thread.as_str(), turn, TurnOrigin::User { message }, out);
@@ -472,6 +499,9 @@ impl CodexAdapter {
                         stream.starting = None;
                     }
                     stream.messages.retain(|m| m != &message);
+                    if stream.child_owner == self.owner_epoch && cause.as_deref().is_some_and(super::account::exhausted) {
+                        self.quota_exhausted(out);
+                    }
                 }
                 let fallback = if steering {
                     phrase!("Codex rejected the follow-up. Check whether the turn has finished and send a new message if needed.", "Codex отклонил уточнение. Проверьте, завершился ли ход, и при необходимости отправьте новое сообщение.")

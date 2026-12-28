@@ -2,8 +2,14 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 mod stage;
+#[path = "redesign_perf/cards.rs"]
+mod cards;
 #[path = "redesign_perf/fixture.rs"]
 mod fixture;
+#[path = "redesign_perf/scroll.rs"]
+mod scroll;
+#[path = "redesign_perf/analytics.rs"]
+mod analytics;
 
 use std::{
     env, process,
@@ -29,6 +35,7 @@ use windows::Win32::{
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Case {
+    Scroll(usize),
     Opaque,
     Transparent,
     One,
@@ -117,6 +124,12 @@ fn forced_frames(scene: &mut Scene, screen: &mut Offscreen, scroll_at: Option<(f
     }
     for (name, mut row) in ["prepare", "draw_wait", "total"].into_iter().zip(samples) {
         row.sort_unstable_by(f64::total_cmp);
+        if name == "total" {
+            for hz in [60., 120., 144., 165.] {
+                let over = row.iter().filter(|&&ms| ms > 1000. / hz).count();
+                println!("refresh_hz={hz} over_budget={over}/200");
+            }
+        }
         println!("scroll={} n=200 {name}_ms p50={:.3} p95={:.3}", scroll_at.is_some(), row[99], row[189]);
     }
 }
@@ -144,9 +157,20 @@ fn paced_frames(scene: &mut Scene, screen: &mut Offscreen, case: Case) {
     println!("deadline={initial:?} timer_frames={rendered} wall_ms={elapsed:.2} process_cpu_ms={used:.2} one_core_pct={:.2}", used / elapsed * 100.);
     match case {
         Case::One | Case::Four | Case::Ten | Case::Twenty => assert!(rendered > 0),
-        Case::StaticTen => assert!(initial.is_some_and(|delay| delay > Duration::from_secs(2))),
+        Case::StaticTen => {
+            assert!(initial.is_some_and(|delay| !delay.is_zero() && delay <= Duration::from_secs(1)));
+            assert!((1..=3).contains(&rendered));
+        }
         _ => assert_eq!((initial, rendered), (None, 0)),
     }
+}
+
+fn verify_visible_projects(tree: &Tree) {
+    let rows = tree.nodes.iter().filter(|n| n.role == Role::TreeItem);
+    let first = rows.clone().next().unwrap().bounds;
+    let header = tree.nodes.iter().find(|n| n.role == Role::Button && n.name.starts_with("Working  "));
+    let capacity = header.map_or(24, |n| ((n.bounds.y - 7. - first.y) / first.h).ceil() as usize);
+    assert_eq!(rows.count(), capacity.min(24));
 }
 
 fn run(case: Case) {
@@ -166,7 +190,7 @@ fn run(case: Case) {
         frame(&mut scene, &mut screen);
     }
     let tree = scene.accessibility().unwrap();
-    assert_eq!(tree.nodes.iter().filter(|n| n.role == Role::TreeItem).count(), 24);
+    verify_visible_projects(&tree);
     assert_eq!(scene.0.visible_sessions().len(), if case == Case::Four { 4 } else { 1 });
     if case.running() > 0 {
         assert!(stage::has(&tree, Role::Button, &format!("Working  {}", case.running())));
@@ -200,6 +224,10 @@ fn run(case: Case) {
         _ => {}
     }
     let (_, transition) = frame(&mut scene, &mut screen);
+    if matches!(case, Case::Collapsed | Case::Settings | Case::Image | Case::Diff) {
+        std::thread::sleep(Duration::from_millis(300));
+        frame(&mut scene, &mut screen);
+    }
     if matches!(case, Case::Settings | Case::Image | Case::Diff) {
         println!("dispatch_ms={dispatch_ms:.3} first_frame_prepare_ms={:.3} total_ms={:.3}", transition[0], transition[2]);
     }
@@ -229,6 +257,44 @@ fn run(case: Case) {
         assert!(!after.nodes.iter().any(|n| n.name == line.name));
     }
     println!("{}", serde_json::to_string(&syntra_lab::procstat::process(process::id()).unwrap()).unwrap());
+}
+
+#[test]
+fn ten_quiet_background_cards_only_wake_for_the_elapsed_time() {
+    let mut screen = Offscreen::new(1920, 1200, 1., false).unwrap();
+    let (mut scene, updates) = fixture::workspace(Case::StaticTen);
+    for update in updates {
+        scene.0.update(update);
+    }
+    for _ in 0..5 {
+        screen.prepare(&mut scene);
+    }
+    let tree = scene.accessibility().unwrap();
+    verify_visible_projects(&tree);
+    assert!(stage::has(&tree, Role::Button, "Working  10"));
+    let next = frame(&mut scene, &mut screen).0.next;
+    assert!(next.is_some_and(|delay| !delay.is_zero() && delay <= Duration::from_secs(1)));
+}
+
+#[test]
+fn long_running_turn_shows_minutes_and_seconds() {
+    let mut screen = Offscreen::new(1180, 740, 1., false).unwrap();
+    let (mut scene, updates) = fixture::workspace_at(Case::One, syntra_core::records::Language::Russian, 1_897_000);
+    for update in updates {
+        scene.0.update(update);
+    }
+    for _ in 0..5 {
+        screen.prepare(&mut scene);
+    }
+    let pixels = screen.shot(&mut scene).unwrap();
+    let tree = scene.accessibility().unwrap();
+    assert!(stage::has(&tree, Role::Status, "Работаю · 31 мин "));
+    assert!(!stage::has(&tree, Role::Status, "1897 с"));
+    if let Some(folder) = env::var_os("SYNTRA_SHOTS") {
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = std::fs::File::create(std::path::Path::new(&folder).join("duration-ru.png")).unwrap();
+        stage::png(file, 1180, 740, &pixels.rgba);
+    }
 }
 
 #[test]

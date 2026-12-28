@@ -1,9 +1,15 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use super::*;
 mod navigator;
+mod directives;
 mod activity;
 mod reading_drift;
 mod diagram_math;
+mod expanded_content;
+mod gestures;
+mod progress;
+mod prompts;
+mod image_stability;
 use syntra_core::document::BlockMeta;
 use syntra_core::ids::{NativeId, ConnectionId};
 use syntra_core::target::Target;
@@ -17,7 +23,7 @@ fn block(i: u32, body: Body) -> Arc<Block> {
     Arc::new(Block { id: BlockId(i), at_ms: 0, revision: 1, body })
 }
 fn prose(i: u32, text: &str) -> Arc<Block> {
-    block(i, Body::Assistant { key: NativeId::from("m"), text: text.into(), complete: true })
+    block(i, Body::Assistant { key: NativeId::from("m"), text: text.into(), complete: true, summary: None, duration_ms: None })
 }
 fn group(n: usize) -> WorkGroup {
     let mut group = WorkGroup::default();
@@ -26,7 +32,7 @@ fn group(n: usize) -> WorkGroup {
         result.exit_code = Some(0);
         result.status = OperationStatus::Succeeded;
         result.duration_ms = Some(51);
-        let operation = Operation { kind: OperationKind::Command, title: "cargo test --offline".into(), input: Some("cargo test".into()), cwd: Some("/work".into()), paths: vec![], background: false };
+        let operation = Operation { invocation: None, kind: OperationKind::Command, title: "cargo test --offline".into(), input: Some("cargo test".into()), cwd: Some("/work".into()), paths: vec![], background: false };
         group.operations.push(Arc::new(OperationRecord { key: NativeId::from(i.to_string()), operation, result, started_ms: 0, output: OutputTail { text: "running tests\nall tests passed".into(), ..Default::default() } }));
     }
     group
@@ -53,6 +59,7 @@ struct Test {
     status: SessionStatus,
     root: TargetPath,
     ru: bool,
+    detail: syntra_core::records::ActivityDetail,
     out: Vec<Effect>,
     find: String,
 }
@@ -62,15 +69,15 @@ impl Test {
         doc.supply(blocks);
         let view = TranscriptView::new(SessionId(33), ViewState::default());
         let root = TargetPath { target: Target::Local, path: "/work".into() };
-        Self { doc, view, gfx: Gfx::new(TestText, 512), area: Rect::new(0., 0., 600., 400.), budget: LayoutBudget::default(), status: SessionStatus::default(), root, ru: false, out: Vec::new(), find: String::new() }
+        Self { doc, view, gfx: Gfx::new(TestText, 512), area: Rect::new(0., 0., 600., 400.), budget: LayoutBudget::default(), status: SessionStatus::default(), root, ru: false, detail: Default::default(), out: Vec::new(), find: String::new() }
     }
     fn ui(&mut self) -> Ui<'_, TestText> {
-        Ui { gfx: &mut self.gfx, palette: DARK, scale: 1., text_scale: 1., now: Instant::now(), now_ms: 0, pointer: None, russian: self.ru, animate: false, next_frame: None }
+        Ui { reading_width: 760., activity_detail: self.detail, gfx: &mut self.gfx, palette: DARK, scale: 1., text_scale: 1., now: Instant::now(), now_ms: 0, pointer: None, russian: self.ru, animate: false, next_frame: None }
     }
     fn frame(&mut self) -> FrameStats {
         let palette = if self.ru { LIGHT } else { DARK };
         self.gfx.begin(palette.background);
-        let mut ui = Ui { gfx: &mut self.gfx, palette, scale: 1., text_scale: 1., now: Instant::now(), now_ms: 0, pointer: None, russian: self.ru, animate: false, next_frame: None };
+        let mut ui = Ui { reading_width: 760., activity_detail: self.detail, gfx: &mut self.gfx, palette, scale: 1., text_scale: 1., now: Instant::now(), now_ms: 0, pointer: None, russian: self.ru, animate: false, next_frame: None };
         let ctx = DocContext { root: &self.root, status: &self.status, budget: &self.budget, find: &self.find, images: &[], leaves: &[] };
         self.view.frame(&mut ui, self.area, &mut self.doc, &ctx, &mut self.out)
     }
@@ -130,6 +137,7 @@ fn grouping() {
     let mut t = Test::new(vec![]);
     let mut g = group(3);
     let mut task = g.operations[0].as_ref().clone();
+    task.key = "task".into();
     task.operation.kind = OperationKind::TaskControl;
     g.operations.push(Arc::new(task));
     assert_eq!(work::summary(&mut t.ui(), &g, 500.), "Managed 1 task · Ran 3 commands");
@@ -151,14 +159,14 @@ fn grouping() {
 fn fenwick() {
     let metas = vec![BlockMeta::of(&prose(0, "x")); 100000];
     let start = Instant::now();
-    let mut h = heights::Heights::build(&metas, 500., 1.);
+    let mut h = heights::Heights::build(&metas, 500., 1., true);
     eprintln!("100k height rebuild {:?}, {} bytes", start.elapsed(), h.bytes());
     assert!(h.bytes() <= 450000);
     h.set(1, 1111.25);
     for i in [0, 1, 2, 65535, 99999] {
         assert_eq!(h.at(h.top(i)), i)
     }
-    let mut small = heights::Heights::build(&metas[..3], 500., 1.);
+    let mut small = heights::Heights::build(&metas[..3], 500., 1., true);
     small.extend(&metas[..15]);
     assert_eq!(small.top(15), 68. * 15.);
     small.extend(&metas);
@@ -173,7 +181,7 @@ fn fenwick() {
 #[test]
 fn heights_grow_and_invalidate_across_group_boundaries() {
     let metas = vec![BlockMeta::of(&prose(0, "x")); 100001];
-    let mut h = heights::Heights::build(&metas[..100000], 500., 1.);
+    let mut h = heights::Heights::build(&metas[..100000], 500., 1., true);
     h.extend(&metas);
     assert!(h.bytes() < 480000);
     h.rebuild(&[], 500., 1.);
@@ -235,12 +243,83 @@ fn quote_refuses_partial_or_oversized_text_without_scheduling_a_copy() {
     let many = (0..129).map(|id| prose(id, "x")).collect();
     for (blocks, expected) in [(vec![block(0, Body::Work(group))], Label::QuoteMissing), (vec![oversized], Label::QuoteLimit), (many, Label::QuoteLimit), (vec![prose(0, "")], Label::QuoteEmpty)] {
         let mut t = Test::new(blocks);
+        t.view.state.expanded.push(Expanded::new(BlockId(0), None));
         t.event(key(Key::Char('A')));
         let quote = t.view.quote_request(&t.doc, 0).unwrap();
         let response = t.view.text_command(TextCommand::Quote(quote), &mut t.doc, &mut t.out);
         assert_eq!(response.quote, Some(Err(expected)));
         assert!(response.clipboard.is_none() && response.pending.is_none());
         assert!(t.out.is_empty() && t.view.queued.is_none());
+    }
+}
+
+#[test]
+fn copy_and_quote_use_visible_command_order_and_skip_hidden_edits() {
+    let b = BlockId(0);
+    let mut group = group(3);
+    Arc::make_mut(&mut group.operations[0]).operation.title = "first".into();
+    Arc::make_mut(&mut group.operations[2]).operation.title = "second".into();
+    let edit = Arc::make_mut(&mut group.operations[1]);
+    edit.operation.kind = OperationKind::Edit;
+    edit.output.dropped = 100;
+    edit.result.changes.push(FileChange { path: "hidden.rs".into(), kind: ChangeKind::Modify, moved_to: None, added: 1, removed: 0, diff: Some("+hidden-only-2718".into()) });
+    let mut t = Test::new(vec![block(0, Body::Work(group))]);
+    t.view.state.expanded = vec![Expanded::new(b, None), Expanded::new(b, Some(1))];
+    t.frame();
+    let a = pos(b, operation(0, OperationField::Title, 0), 0);
+    let z = pos(b, operation(2, OperationField::Title, 0), 6);
+    for selection in [(a, z), (z, a)] {
+        t.view.state.selection = Some(selection);
+        assert_eq!(t.view.copy(&mut t.doc), CopyResult::Ready("first\nsecond".into()));
+        let quote = t.view.quote_request(&t.doc, 0).unwrap();
+        assert_eq!(t.view.quote_text(&t.doc, quote), Ok("first\nsecond".into()));
+    }
+    let stale = t.view.quote_request(&t.doc, 0).unwrap();
+    t.view.state.expanded.push(Expanded { section: Some(1), ..Expanded::new(b, None) });
+    assert_eq!(t.view.quote_text(&t.doc, stale), Err(Label::QuoteChanged));
+    assert_eq!(t.view.copy(&mut t.doc), CopyResult::Ready("first\nsecond".into()));
+    let diff = operation(1, OperationField::Diff, 0);
+    assert_eq!(t.view.copy_range(&t.doc, pos(b, diff, 0), pos(b, diff, u64::MAX), None), CopyResult::Ready("+hidden-only-2718".into()));
+    let page = [t.doc.block(b).unwrap().clone()];
+    t.doc.shed(0, 0..0);
+    assert!(matches!(t.view.copy(&mut t.doc), CopyResult::Pending(_)));
+    let Some(Effect::CopyRange { from, to, russian, root, activity, .. }) = t.view.queued.take() else { panic!() };
+    t.view.detail = syntra_core::records::ActivityDetail::Detailed;
+    t.view.state.expanded.clear();
+    let mut out = String::new();
+    copy::copy_text(&page, from, to, &mut out, russian, &root, activity.as_deref());
+    assert_eq!(out, "first\nsecond");
+}
+
+#[test]
+fn reasoning_in_a_selection_follows_the_visual_timeline() {
+    use syntra_core::records::ActivityDetail::*;
+    use syntra_core::transcript::WorkItem;
+    let b = BlockId(0);
+    let mut group = group(2);
+    Arc::make_mut(&mut group.operations[0]).operation.title = "first".into();
+    Arc::make_mut(&mut group.operations[1]).operation.title = "second".into();
+    group.reasoning.push("note".into());
+    group.order = vec![WorkItem::Operation, WorkItem::Reasoning, WorkItem::Operation];
+    let mut t = Test::new(vec![block(0, Body::Work(group))]);
+    let a = pos(b, operation(0, OperationField::Title, 0), 0);
+    let z = pos(b, operation(1, OperationField::Title, 0), 6);
+    let note = pos(b, Leaf::Text, 2);
+    for detail in [Compact, Detailed] {
+        t.detail = detail;
+        t.view.state.expanded = vec![Expanded { section: (detail == Detailed).then_some(1), ..Expanded::new(b, None) }];
+        t.frame();
+        for (start, end, expected) in [(a, z, "first\nnote\nsecond"), (note, a, "first\nno"), (z, note, "te\nsecond"), (pos(b, Leaf::Text, 0), z, "note\nsecond")] {
+            t.view.state.selection = Some((start, end));
+            t.frame();
+            assert_eq!(t.view.copy(&mut t.doc), CopyResult::Ready(expected.into()));
+            let quote = t.view.quote_request(&t.doc, 0).unwrap();
+            assert_eq!(t.view.quote_text(&t.doc, quote), Ok(expected.into()));
+        }
+        let stale = t.view.quote_request(&t.doc, 0).unwrap();
+        t.detail = Standard;
+        t.frame();
+        assert_eq!(t.view.quote_text(&t.doc, stale), Err(Label::QuoteChanged));
     }
 }
 
@@ -261,7 +340,7 @@ fn paged_copy_uses_the_rendered_paths_and_language_for_both_bounds() {
     blocks.push(end);
     let mut t = Test::new(blocks.clone());
     t.ru = true;
-    t.view.state.expanded = vec![Expanded { block: BlockId(129), operation: None }];
+    t.view.state.expanded = vec![Expanded::new(BlockId(129), None)];
     t.frame();
     assert!(t.contains("tests/конец.rs"));
     let title = operation(0, OperationField::Title, 0);
@@ -269,14 +348,14 @@ fn paged_copy_uses_the_rendered_paths_and_language_for_both_bounds() {
     let b = pos(BlockId(129), title, "tests/кон".len() as u64);
     t.view.state.selection = Some((b, a));
     let pending = t.event(key(Key::Char('C'))).pending.unwrap();
-    let Effect::CopyRange { request, from, to, russian, root, .. } = t.out.pop().unwrap() else { panic!() };
+    let Effect::CopyRange { request, from, to, russian, root, activity, .. } = t.out.pop().unwrap() else { panic!() };
     assert_eq!((request, from, to), (pending, a, b));
     t.ru = false;
     t.root.path = "/different".into();
     t.frame();
     let mut out = String::new();
     for page in blocks.chunks(128) {
-        copy::copy_text(page, from, to, &mut out, russian, &root);
+        copy::copy_text(page, from, to, &mut out, russian, &root, activity.as_deref());
     }
     assert_eq!(out, format!("чало.rs\n{}tests/кон", "OK\n".repeat(128)));
 }
@@ -437,7 +516,7 @@ fn rendered() {
         t.ru = ru;
         t.status.connection = Some(req.id.connection);
         t.status.approvals.push(syntra_core::session::PendingApproval { request: req.clone(), worker: None, block: BlockId(3), answered: false });
-        t.view.state.expanded = vec![Expanded { block: BlockId(2), operation: None }, Expanded { block: BlockId(2), operation: Some(1) }];
+        t.view.state.expanded = vec![Expanded::new(BlockId(2), None), Expanded::new(BlockId(2), Some(1))];
         t.frame();
         let mut canvas = Canvas::new(w, 920);
         canvas.render(&mut t.gfx);
@@ -451,7 +530,7 @@ fn rendered() {
 
 #[test]
 fn expand_stays_and_output_has_absolute_offsets() {
-    let mut g = group(1);
+    let mut g = group(2);
     let r = Arc::make_mut(&mut g.operations[0]);
     r.output.dropped = 88000;
     let mut t = Test::new(vec![prose(0, "summary"), block(1, Body::Work(g)), prose(2, &"text ".repeat(1000))]);
@@ -519,6 +598,9 @@ fn giant_middle_and_home() {
         assert_eq!(t.view.scroll.top, 0.);
         assert!(!t.view.interact.texts.is_empty());
         t.click(t.area.w - 5., t.area.h / 2., 1);
+        let jumped = t.frame();
+        assert_eq!(jumped.missing_text, 0);
+        assert!(jumped.visible_text > 0, "{jumped:?}");
         for _ in 0..80 {
             if !t.frame().pending {
                 break;
@@ -607,20 +689,21 @@ fn shared_lru_evicts_oldest_and_release_drops_layout() {
 }
 
 #[test]
-fn same_frame_cannot_spend_paragraph_budget_twice() {
+fn exhausted_prefetch_budget_still_renders_visible_paragraphs() {
     let mut t = Test::new(vec![prose(0, &"one ".repeat(100000))]);
     let now = Instant::now();
     t.budget.begin(now);
     t.budget.used.set(Duration::from_millis(2));
     let ctx = DocContext { root: &t.root, status: &t.status, budget: &t.budget, find: "", images: &[], leaves: &[] };
-    let mut ui = Ui { gfx: &mut t.gfx, palette: DARK, scale: 1., text_scale: 1., now, now_ms: 0, pointer: None, russian: false, animate: false, next_frame: None };
+    let mut ui = Ui { reading_width: 760., activity_detail: Default::default(), gfx: &mut t.gfx, palette: DARK, scale: 1., text_scale: 1., now, now_ms: 0, pointer: None, russian: false, animate: false, next_frame: None };
     let deferred = t.view.frame(&mut ui, t.area, &mut t.doc, &ctx, &mut t.out);
-    assert!(deferred.pending);
-    assert_eq!(deferred.layout_bytes, 0);
-    assert_eq!(ui.next_frame, Some(Duration::ZERO));
+    assert!(!deferred.pending);
+    assert!(deferred.visible_text > 0);
+    assert!(deferred.layout_bytes > 0 && deferred.layout_bytes < 16384);
+    assert_eq!(deferred.missing_text, 0);
     ui.now += Duration::from_millis(16);
     let next = t.view.frame(&mut ui, t.area, &mut t.doc, &ctx, &mut t.out);
-    assert!(next.layout_bytes > 0);
+    assert_eq!(next.layout_bytes, 0);
 }
 
 #[test]
@@ -651,10 +734,11 @@ fn source_offsets_in_output_and_diff() {
     let blocks = [block(0, Body::Work(g))];
     let b = BlockId(0);
     let mut out = String::new();
-    copy::copy_text(&blocks, pos(b, operation(0, OperationField::Output, 0), 8_000_000_005), pos(b, operation(0, OperationField::Diff, 1), 2), &mut out, false, "");
-    assert_eq!(out, "rs:7:2\n-red\n+g");
     let mut t = Test::new(blocks.to_vec());
-    t.view.state.expanded = vec![Expanded { block: b, operation: None }, Expanded { block: b, operation: Some(0) }];
+    t.view.state.expanded = vec![Expanded::new(b, None), Expanded::new(b, Some(0))];
+    let activity = t.view.activity_view(first(b), last(b));
+    copy::copy_text(&blocks, pos(b, operation(0, OperationField::Output, 0), 8_000_000_005), pos(b, operation(0, OperationField::Diff, 1), 2), &mut out, false, "", Some(&activity));
+    assert_eq!(out, "rs:7:2\n-red\n+g");
     t.frame();
     let id = t.action(|a| matches!(a,Action::Link(s,_) if s=="file.rs:7:2"));
     t.event(Event::A11yInvoke(id));
@@ -730,7 +814,7 @@ impl Test {
     fn render_time(&mut self, scale: f32, dark: bool, ms: i64, motion: bool, images: &[ImageInfo], now: Instant) -> (FrameStats, Option<Duration>) {
         let palette = if dark { DARK } else { LIGHT };
         self.gfx.begin(palette.background);
-        let mut ui = Ui { gfx: &mut self.gfx, palette, scale, text_scale: 1., now, now_ms: ms, pointer: None, russian: self.ru, animate: motion, next_frame: None };
+        let mut ui = Ui { reading_width: 760., activity_detail: self.detail, gfx: &mut self.gfx, palette, scale, text_scale: 1., now, now_ms: ms, pointer: None, russian: self.ru, animate: motion, next_frame: None };
         let ctx = DocContext { root: &self.root, status: &self.status, budget: &self.budget, find: &self.find, images, leaves: &[] };
         let stats = self.view.frame(&mut ui, self.area, &mut self.doc, &ctx, &mut self.out);
         (stats, ui.next_frame)
@@ -739,7 +823,7 @@ impl Test {
 
 #[test]
 fn expand_collapse_at_end_keeps_header_and_hides_jump() {
-    let mut t = Test::new(vec![prose(0, "Start"), block(1, Body::Work(group(1))), prose(2, "Finish")]);
+    let mut t = Test::new(vec![prose(0, "Start"), block(1, Body::Work(group(2))), prose(2, "Finish")]);
     let row = |t: &Test, op| t.view.interact.hits.iter().find(|h| matches!(h.action,Action::Expand(e) if e.operation==op)).unwrap().rect;
     t.frame();
     let summary = row(&t, None);
@@ -850,7 +934,8 @@ fn commands_are_verbatim_and_tool_copy_is_raw() {
     r.result.exit_code = Some(0);
     let mut t = Test::new(vec![block(0, Body::Work(g))]);
     t.area.h = 800.;
-    t.view.state.expanded = [None, Some(0), Some(1)].map(|operation| Expanded { block: BlockId(0), operation }).to_vec();
+    t.view.state.expanded = [None, Some(0), Some(1)].map(|operation| Expanded::new(BlockId(0), operation)).to_vec();
+    t.view.state.expanded.push(Expanded { block: BlockId(0), operation: None, section: Some(1) });
     t.frame();
     assert!(t.contains("git --version") && t.contains("Exit code 0"));
     assert!(!t.contains("description") && !t.contains("999"));
@@ -881,12 +966,17 @@ fn progress_uses_turn_clock_reuses_layout_and_stops_when_hidden() {
     assert_eq!(last_y, t.view.interact.texts.last().unwrap().rect.y);
     t.status.turn = Some(turn.clone());
     t.event(key(Key::Home));
+    assert!(t.render_at(1., true, 16000, true, &[]).1.is_some());
+    assert!(t.contains("Working"));
+    t.view.hidden = true;
     assert_eq!(t.render_at(1., true, 16000, true, &[]).1, None);
     assert!(!t.contains("Working"));
-    let mut t = Test::new(vec![block(0, Body::Assistant { key: "m".into(), text: "stream".into(), complete: false })]);
+    let mut stream = block(0, Body::Assistant { key: "m".into(), text: "stream".into(), complete: false, summary: None, duration_ms: None });
+    Arc::make_mut(&mut stream).at_ms = turn.started_ms;
+    let mut t = Test::new(vec![stream]);
     t.status.turn = Some(turn);
-    assert_eq!(t.render_at(1., true, 16000, true, &[]).1, None);
-    assert!(!t.contains("Working"));
+    assert!(t.render_at(1., true, 16000, true, &[]).1.is_some());
+    assert!(t.contains("Working · 14s · Writing a reply"));
 }
 
 #[test]
@@ -904,7 +994,7 @@ fn event_phrases_switch_before_layout_selection_search_and_accessibility() {
         let change = t.doc.apply(syntra_core::transcript::Patch::Put { meta: BlockMeta::of(&b), block: b });
         t.view.sync(change, &t.doc);
     }
-    t.view.state.expanded = [None, Some(0)].map(|operation| Expanded { block: BlockId(2), operation }).to_vec();
+    t.view.state.expanded = [None, Some(0)].map(|operation| Expanded::new(BlockId(2), operation)).to_vec();
     t.area.h = 900.;
     t.frame();
     assert!(t.contains("Explanation") && !t.contains("Сбой"));
@@ -1018,15 +1108,15 @@ fn summary_reports_actual_outcomes() {
     for (record, status) in g.operations.iter_mut().zip([OperationStatus::Failed, OperationStatus::Cancelled, OperationStatus::Denied, OperationStatus::Running, OperationStatus::Running, OperationStatus::Succeeded]) {
         Arc::make_mut(record).result.status = status;
     }
-    assert_eq!(work::summary(&mut t.ui(), &g, 1600.), "Ran 1 command · 1 cancelled · 1 denied · running cargo test (+1)");
+    assert_eq!(work::summary(&mut t.ui(), &g, 1600.), "Ran 2 commands · 1 cancelled · 1 denied · running cargo test (+1)");
     t.ru = true;
-    assert_eq!(work::summary(&mut t.ui(), &g, 1600.), "Выполнил команду · отменено 1 · отклонено 1 · выполняется cargo test (+1)");
+    assert_eq!(work::summary(&mut t.ui(), &g, 1600.), "Выполнил 2 команды · отменено 1 · отклонено 1 · выполняет cargo test (+1)");
     let mut t = Test::new(vec![block(0, Body::Work(g))]);
     t.ru = true;
     t.area.w = 1000.;
-    t.view.state.expanded.push(Expanded { block: BlockId(0), operation: None });
+    t.view.state.expanded.push(Expanded::new(BlockId(0), None));
     t.frame();
-    for label in ["1 с ошибкой", "Отклонено", "Отменено"] {
+    for label in ["Ошибка", "Отклонено", "Отменено"] {
         assert!(t.contains(label))
     }
 }
@@ -1063,6 +1153,7 @@ fn large_work_summary_is_reused_until_the_block_changes() {
     };
     let summary = cached(&original);
     for _ in 0..3 {
+        t.view.sync(Applied::Output { block: BlockId(0), index: 0 }, &t.doc);
         t.frame();
         assert!(Rc::ptr_eq(&summary, &cached(&original)));
     }
@@ -1089,7 +1180,7 @@ fn narrow_file_rows_and_diffs_match_the_selection_order() {
     let mut t = Test::new(vec![block(0, Body::Work(g))]);
     t.ru = true;
     t.area = Rect::new(0., 0., 225., 700.);
-    t.view.state.expanded = [None, Some(0)].map(|operation| Expanded { block: BlockId(0), operation }).to_vec();
+    t.view.state.expanded = [None, Some(0)].map(|operation| Expanded::new(BlockId(0), operation)).to_vec();
     t.frame();
     let node = |s: &str| t.view.interact.nodes.iter().find(|n| n.name == s).unwrap().bounds;
     assert!(node("target.rs").bottom() <= node("Копировать путь").y);
@@ -1182,7 +1273,7 @@ fn diff_scrolled_past_a_thousand_lines_keeps_hunk_numbers() {
     r.result.changes.push(FileChange { path: "index".into(), kind: ChangeKind::Modify, moved_to: None, added: 2000, removed: 0, diff: Some(diff.into()) });
     let mut t = Test::new(vec![block(0, Body::Work(g))]);
     t.area.h = 650.;
-    t.view.state.expanded = [None, Some(0)].map(|operation| Expanded { block: BlockId(0), operation }).to_vec();
+    t.view.state.expanded = [None, Some(0)].map(|operation| Expanded::new(BlockId(0), operation)).to_vec();
     t.frame();
     let id = t.action(|a| matches!(a, Action::Diff(_)));
     t.event(Event::A11yInvoke(id));
@@ -1235,7 +1326,7 @@ fn transcript_text_contrast_meets_aa() {
 #[test]
 fn keyboard_skips_offscreen_controls_and_duplicate_targets() {
     let mut t = Test::new(vec![prose(0, "```rust\nlet n = 1;\n```"), block(1, Body::Work(group(1))), prose(2, "[a link long enough to wrap across several lines in this narrow pane](docs/notes.md)")]);
-    t.area = Rect::new(0., 0., 210., 186.);
+    t.area = Rect::new(0., 0., 210., 218.);
     t.frame();
     let nodes = &t.view.interact.nodes;
     assert_eq!(nodes.iter().filter(|n| n.role == Role::Link && n.focusable).count(), 1);
@@ -1257,7 +1348,7 @@ fn one_edit_keeps_one_header_and_the_raw_patch() {
     let diff = "--- a/src/store.ts\n+++ b/src/store.ts\n@@ -30 +30 @@\n-const n = 1;\n+const n = 2;";
     r.result.changes.push(FileChange { path: path.into(), kind: ChangeKind::Modify, moved_to: None, added: 1, removed: 1, diff: Some(diff.into()) });
     let mut t = Test::new(vec![block(0, Body::Work(group))]);
-    t.view.state.expanded = [None, Some(0)].map(|operation| Expanded { operation, block: BlockId(0) }).to_vec();
+    t.view.state.expanded = [None, Some(0)].map(|operation| Expanded::new(BlockId(0), operation)).to_vec();
     t.frame();
     for s in ["src/store.ts", "+1", "−1"] {
         assert_eq!(t.view.interact.nodes.iter().filter(|n| n.role == Role::Text && n.name == s).count(), 1);
@@ -1319,7 +1410,7 @@ fn text_preferences_invalidate_idle_frames() {
     for (font, extra) in [(1, 0), (1, 3), (2, 3)] {
         let palette = crate::theme::Palette { reading_font: font, line_height: extra, ..DARK };
         t.gfx.begin(palette.background);
-        let mut ui = Ui { gfx: &mut t.gfx, palette, scale: 1., text_scale: 1., now: Instant::now(), now_ms: 0, pointer: None, russian: false, animate: false, next_frame: None };
+        let mut ui = Ui { reading_width: 760., activity_detail: Default::default(), gfx: &mut t.gfx, palette, scale: 1., text_scale: 1., now: Instant::now(), now_ms: 0, pointer: None, russian: false, animate: false, next_frame: None };
         let ctx = DocContext { root: &t.root, status: &t.status, budget: &t.budget, find: "", images: &[], leaves: &[] };
         let stats = t.view.frame(&mut ui, t.area, &mut t.doc, &ctx, &mut t.out);
         assert!(stats.measured > 0);
@@ -1495,7 +1586,7 @@ fn replay_nested_output_wheel_moves_only_the_listing() {
     r.output.text = "running tests and checks\n".repeat(90);
     let mut t = Test::new(vec![block(0, Body::Work(g)), prose(1, &"word ".repeat(1200))]);
     t.area.h = 560.;
-    t.view.state.expanded = [None, Some(0)].map(|operation| Expanded { block: BlockId(0), operation }).to_vec();
+    t.view.state.expanded = [None, Some(0)].map(|operation| Expanded::new(BlockId(0), operation)).to_vec();
     t.view.reveal(BlockId(0));
     t.frame();
     let nested = |t: &Test| *t.view.interact.bars.iter().find(|b| !b.horizontal && b.region.is_some()).unwrap();
@@ -1659,8 +1750,8 @@ fn replay_fixed_mixed_content_sweeps_are_monotonic() {
     let rich = "## Heading\n\n[link](a.rs) <span>literal</span> $E=mc^2$\n\n- [x] Done\n- [ ] Todo\n  - Nested\n\n| A | B |\n|---|---|\n| | 2 |\n| 3 | |\n\n~~~rust\nlet a = 1;\n\nlet b = 2;\n~~~\n\nМатематика\n\n$$\n\\sum_{k=1}^{n}k\n$$";
     let mut t = Test::new((0..12).map(|i| if i % 4 == 3 { block(i, Body::Work(group(2))) } else { prose(i, rich) }).collect());
     for id in [3, 7, 11] {
-        t.view.state.expanded.push(Expanded { block: BlockId(id), operation: None });
-        t.view.state.expanded.push(Expanded { block: BlockId(id), operation: Some(0) });
+        t.view.state.expanded.push(Expanded::new(BlockId(id), None));
+        t.view.state.expanded.push(Expanded::new(BlockId(id), Some(0)));
     }
     t.view.reveal(BlockId(0));
     t.frame();
@@ -1781,17 +1872,174 @@ fn image_failures_wrap_the_localized_reason_below_the_caption() {
 }
 
 #[test]
-fn work_thumbnail_error_has_a_full_localized_reason_below_the_grid() {
+fn separate_image_sections_only_expand_the_selected_diagnostic() {
+    let mut group = group(0);
+    for filename in ["a.png", "b.png"] {
+        group.images.push(syntra_core::transcript::ViewedImage { key: filename.into(), at_ms: 0, operation: None, image: ImageSource::Path(filename.into()), alt: filename.into() });
+        group.order.push(syntra_core::transcript::WorkItem::Image);
+    }
+    let mut t = Test::new(vec![block(0, Body::Work(group))]);
+    t.detail = syntra_core::records::ActivityDetail::Detailed;
+    t.view.state.expanded.push(Expanded::new(BlockId(0), None));
+    t.view.state.expanded.push(Expanded { block: BlockId(0), operation: None, section: Some(1) });
+    t.frame();
+    let errors = t.out.iter().filter_map(|e| if let Effect::DecodeImage { key, .. } = e { Some(ImageInfo { key: *key, width: 0, height: 0, error: Some("missing".into()) }) } else { None }).collect::<Vec<_>>();
+    assert_eq!(errors.len(), 2);
+    t.render_at(1., true, 0, false, &errors);
+    let details = t.action(|a| matches!(a, Action::ImageDetails((_, 1))));
+    t.event(Event::A11yInvoke(details));
+    t.render_at(1., true, 0, false, &errors);
+    assert!(!t.contains("Image 1 · Check the source file"));
+    assert!(t.contains("Image 2 · Check the source file"));
+}
+
+#[test]
+fn work_thumbnail_error_has_a_collapsed_localized_reason_and_retry() {
     let mut group = group(1);
     group.images.push(syntra_core::transcript::ViewedImage { key: "pic".into(), at_ms: 0, operation: None, image: ImageSource::Path("sample.png".into()), alt: String::new() });
     let mut t = Test::new(vec![block(0, Body::Work(group))]);
     t.ru = true;
-    t.view.state.expanded.push(Expanded { block: BlockId(0), operation: None });
+    t.view.state.expanded.push(Expanded { block: BlockId(0), operation: None, section: Some(1) });
     t.frame();
     let Effect::DecodeImage { key, .. } = t.out[0] else { panic!() };
     let reason = syntra_core::phrase!("The PNG is incomplete.", "Данные PNG неполные.");
     t.render_at(1., true, 0, false, &[ImageInfo { key, width: 0, height: 0, error: Some(reason.into()) }]);
+    assert!(t.contains("Не удалось загрузить 1 изображение"));
+    assert!(!t.contains("Данные PNG неполные."));
+    let details = t.action(|a| matches!(a, Action::ImageDetails(_)));
+    t.event(Event::A11yInvoke(details));
+    t.render_at(1., true, 0, false, &[ImageInfo { key, width: 0, height: 0, error: Some(reason.into()) }]);
     assert!(t.contains("Изображение 1 · Данные PNG неполные."));
     assert!(!t.contains("The PNG"));
     assert_eq!(t.out.len(), 1);
+    let retry = t.action(|a| matches!(a, Action::RetryImage(_)));
+    t.event(Event::A11yInvoke(retry));
+    assert!(matches!(t.out.last(), Some(Effect::DecodeImage { key: k, max_side: 480, .. }) if *k == key));
+}
+
+#[test]
+fn expanded_prompt_keeps_every_visible_page_during_reversals_and_drag() {
+    let source = "Inspect each frame before drawing.\nCheck the next line too.\n".repeat(12_000);
+    let mut t = Test::new(vec![block(0, Body::User { key: "q".into(), text: source.into(), attachments: vec![], delivery: Delivery::Accepted, steering: false }), prose(1, "Done")]);
+    t.view.state.expanded.push(Expanded::new(BlockId(0), None));
+    sweep_large_text(t);
+}
+
+#[test]
+fn assistant_markdown_keeps_visible_pages_during_reversals_and_drag() {
+    let source = "### Заголовок\n\nТеперь **проверяем** текст и `cargo test`.\n\n".repeat(9000);
+    sweep_large_text(Test::new(vec![prose(0, &source)]));
+}
+
+fn sweep_large_text(mut t: Test) {
+    t.area = Rect::new(0., 0., 820., 908.);
+    t.frame();
+    t.event(key(Key::Home));
+    let check = |t: &mut Test| {
+        let stats = t.frame();
+        assert_eq!(stats.missing_text, 0, "{:?} at {:?}", stats, t.view.state.scroll);
+        assert!(stats.visible_text > 0);
+        assert!(stats.layout_bytes < 32000);
+        assert!(t.view.heap_bytes() < 24 << 20);
+    };
+    check(&mut t);
+    for (n, dy) in [(40, -1.), (16, 1.5), (56, -5.75), (48, 4.5), (12, -1.), (8, 1.)] {
+        for _ in 0..n {
+            replay_scroll(&mut t, dy, true);
+            check(&mut t);
+        }
+    }
+    let b = transcript_bar(&t);
+    let x = b.thumb.x + 1.;
+    let grab = 5.;
+    assert!(t.event(Event::MouseDown { x, y: b.thumb.y + grab, clicks: 1, button: MouseButton::Left, mods: Mods::NONE }).capture);
+    for fraction in [0.87, 0.12, 0.999, 0.27, 0.001, 0.67, 0.25] {
+        let y = b.area.y + (b.area.h - b.thumb.h) * fraction + grab;
+        t.event(Event::MouseMove { x, y, mods: Mods::NONE });
+        check(&mut t);
+        assert!((transcript_bar(&t).thumb.y + grab - y).abs() < 0.5);
+    }
+    t.event(Event::MouseUp { x, y: b.thumb.y + grab, button: MouseButton::Left, mods: Mods::NONE });
+    for scale in [1., 1.25, 1.5, 2., 1.] {
+        t.area.w = 510. * scale;
+        t.area.h = 710. * scale;
+        let stats = t.render_at(scale, scale != 1.5, 0, false, &[]).0;
+        assert_eq!(stats.missing_text, 0);
+        assert!(stats.visible_text > 0);
+    }
+}
+
+#[test]
+fn unread_badge_counts_assistant_messages_once_and_ignores_tools() {
+    let mut t = Test::new((0..50).map(|i| prose(i, "read")).collect());
+    t.frame();
+    t.event(key(Key::Home));
+    t.frame();
+    for b in [block(50, Body::Work(group(3))), prose(51, "new"), prose(52, "next")] {
+        let applied = t.doc.apply(syntra_core::transcript::Patch::Put { meta: BlockMeta::of(&b), block: b });
+        t.view.sync(applied, &t.doc);
+        t.frame();
+    }
+    assert_eq!(t.view.unread_below(), 2);
+    t.frame();
+    assert_eq!(t.view.unread_below(), 2);
+    t.view.jump_to_latest();
+    assert_eq!(t.view.unread_below(), 0);
+    t.frame();
+    t.event(key(Key::Home));
+    t.frame();
+    assert_eq!(t.view.unread_below(), 0);
+}
+
+#[test]
+fn search_last_page_keeps_text_above_the_match_after_clamping() {
+    let source = "a\n".repeat(10 * 1024 + 8) + "needle";
+    let mut t = Test::new(vec![block(0, Body::User { key: "q".into(), text: source.into(), attachments: vec![], delivery: Delivery::Accepted, steering: false })]);
+    t.view.reveal(BlockId(0));
+    t.view.find_prompt(BlockId(0), "needle".into());
+    let stats = t.frame();
+    assert_eq!(stats.missing_text, 0);
+    assert!(t.contains("needle"));
+}
+
+#[test]
+fn upward_wheel_keeps_dense_page_boundaries_continuous() {
+    let source = "a\n".repeat(10 * 1024);
+    let mut t = Test::new(vec![block(0, Body::User { key: "dense".into(), text: source.into(), attachments: vec![], delivery: Delivery::Accepted, steering: false })]);
+    t.view.state.expanded.push(Expanded::new(BlockId(0), None));
+    t.frame();
+    let mut previous = None;
+    for _ in 0..420 {
+        replay_scroll(&mut t, 1., true);
+        let stats = t.frame();
+        assert_eq!(stats.missing_text, 0);
+        let Scroll::Reading { at, .. } = t.view.state.scroll else { panic!() };
+        if let Some(byte) = previous {
+            assert!(at.byte < byte && byte - at.byte <= 8, "{byte} -> {}", at.byte);
+        }
+        previous = Some(at.byte);
+    }
+}
+
+#[test]
+fn nested_horizontal_wheel_reverses_and_precision_deltas_are_direct() {
+    let mut t = Test::new(vec![prose(0, &format!("~~~text\n{}\n~~~", "line ".repeat(110)))]);
+    t.frame();
+    let bar = *t.view.interact.bars.iter().find(|b| b.horizontal).unwrap();
+    let key = bar.region.unwrap();
+    let wheel = |dx, dy, precise| Event::Wheel { x: bar.area.x + 7., y: bar.area.y + 6., dx, dy, precise, mods: if dx == 0. { Mods::SHIFT } else { Mods::NONE } };
+    t.event(wheel(0., -1., false));
+    let initial = t.view.interact.pan[&key].0;
+    assert!(initial > 0. && initial < 57.);
+    assert!(t.view.scroll.horizontal.is_some());
+    t.frame();
+    assert_eq!(t.view.interact.pan[&key].0, 57.);
+    t.event(wheel(0., -1., false));
+    t.event(wheel(0., 1., false));
+    t.frame();
+    assert!((t.view.interact.pan[&key].0 - initial).abs() < 0.1);
+    t.event(wheel(0.25, 0., true));
+    assert!((t.view.interact.pan[&key].0 - initial - 14.25).abs() < 0.1);
+    assert!(t.view.scroll.horizontal.is_none());
+    assert_eq!(t.view.scroll.motion, 0.);
 }

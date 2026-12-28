@@ -6,7 +6,10 @@ mod queue;
 mod blocks;
 mod search;
 mod service;
+mod statistics;
 mod trash;
+mod images;
+pub use images::{ImageData, ImageOrigin, ImagePreview, StoredImage};
 
 pub use syntra_core::records::*;
 pub use model::*;

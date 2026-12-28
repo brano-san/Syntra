@@ -10,6 +10,8 @@ license.workspace = true
 syntra-core.workspace = true
 syntra-gfx.workspace = true
 png.workspace = true
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
+memchr.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 hashbrown.workspace = true

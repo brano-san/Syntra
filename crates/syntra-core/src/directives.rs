@@ -1,0 +1,462 @@
+use std::borrow::Cow;
+use std::ops::Range;
+
+const DIRECTIVES: &[(&str, Kind)] = &[
+    ("::browser-complete{", Kind::BrowserComplete),
+    ("::artifact-template{", Kind::ArtifactTemplate),
+    ("::code-comment{", Kind::CodeComment),
+    (":::code-comment{", Kind::CodeComment),
+    ("::git-stage{", Kind::GitStage),
+    ("::git-commit{", Kind::GitCommit),
+    ("::git-create-branch{", Kind::GitCreateBranch),
+    ("::git-push{", Kind::GitPush),
+    ("::git-create-pr{", Kind::GitCreatePr),
+    (":codex-file-citation{", Kind::FileCitation),
+    ("::codex-file-citation{", Kind::FileCitation),
+    (":::codex-file-citation{", Kind::FileCitation),
+    (":codex-followup[", Kind::Followup),
+];
+const MAX_LINE: usize = 4096;
+const MAX_ACTIVITIES: usize = 256;
+const MAX_ATTRIBUTES: usize = 32;
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum Kind {
+    BrowserComplete,
+    ArtifactTemplate,
+    CodeComment,
+    GitStage,
+    GitCommit,
+    GitCreateBranch,
+    GitPush,
+    GitCreatePr,
+    FileCitation,
+    Followup,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Activity {
+    pub kind: Kind,
+    pub source: Range<usize>,
+    pub title_start: usize,
+    pub title: String,
+}
+
+#[derive(Default, Debug)]
+pub struct Presentation {
+    pub activities: Vec<Activity>,
+    pub visible_end: usize,
+    pub unknown: u16,
+    literals: Vec<Range<usize>>,
+    plain_tail: Option<usize>,
+    scanned: usize,
+    line_start: usize,
+    streaming: bool,
+    literal: Literal,
+}
+
+#[derive(Default, Debug)]
+struct Literal {
+    fence: Option<(u8, usize)>,
+    code_span: usize,
+    quote: bool,
+    example: bool,
+    closing: Option<&'static str>,
+}
+
+fn example_label(line: &str) -> bool {
+    if line.len() > 96 {
+        return false;
+    }
+    let heading = line.starts_with('#');
+    let label = line.trim_matches([' ', '#', '*', '_']);
+    if !heading && !label.ends_with(':') {
+        return false;
+    }
+    let label = label.trim_end_matches(':').trim_matches([' ', '*', '_']);
+    matches!(label.to_lowercase().as_str(), "example" | "examples" | "for example" | "syntax" | "directive example" | "directive syntax" | "пример" | "примеры" | "например" | "синтаксис" | "пример директивы" | "синтаксис директивы")
+}
+
+impl Literal {
+    fn consume(&mut self, line: &str) {
+        let indent = line.len() - line.trim_start_matches(' ').len();
+        let line = &line[indent..];
+        let first = line.as_bytes().first().copied();
+        if let Some((marker, width)) = self.fence {
+            let count = line.bytes().take_while(|&b| b == marker).count();
+            if indent <= 3 && count >= width && line[count..].trim().is_empty() {
+                self.fence = None;
+            }
+            return;
+        }
+        if let Some(close) = self.closing {
+            if line.as_bytes().windows(close.len()).any(|s| s.eq_ignore_ascii_case(close.as_bytes())) {
+                self.closing = None;
+            }
+            return;
+        }
+        if indent <= 3 && first == Some(b'<') && self.code_span == 0 {
+            for (open, close) in [("<pre", "</pre>"), ("<script", "</script>"), ("<textarea", "</textarea>"), ("<style", "</style>"), ("<!--", "-->")] {
+                if line.get(..open.len()).is_some_and(|s| s.eq_ignore_ascii_case(open)) && (open == "<!--" || line[open.len()..].starts_with(['>', ' ', '\t'])) {
+                    if !line.as_bytes().windows(close.len()).any(|s| s.eq_ignore_ascii_case(close.as_bytes())) {
+                        self.closing = Some(close);
+                    }
+                    return;
+                }
+            }
+        }
+        if line.trim() == "$$" {
+            self.closing = Some("$$");
+            return;
+        }
+        if line.trim().is_empty() {
+            self.code_span = 0;
+            self.quote = false;
+            return;
+        }
+        self.example = example_label(line);
+        if indent > 3 || first == Some(b'\t') {
+            return;
+        }
+        if first == Some(b'>') {
+            self.quote = true;
+            return;
+        }
+        if let Some(marker @ (b'~' | b'`')) = first {
+            let count = line.bytes().take_while(|&b| b == marker).count();
+            if count >= 3 && (marker != b'`' || !line[count..].contains('`')) {
+                self.fence = Some((marker, count));
+                self.code_span = 0;
+                self.quote = false;
+                return;
+            }
+        }
+        if !line.contains('`') {
+            return;
+        }
+        let mut bytes = line.bytes().peekable();
+        while let Some(b) = bytes.next() {
+            if b == b'\\' && self.code_span == 0 {
+                bytes.next();
+            } else if b == b'`' {
+                let mut count = 1;
+                while bytes.next_if_eq(&b).is_some() {
+                    count += 1;
+                }
+                if self.code_span == 0 {
+                    self.code_span = count;
+                } else if self.code_span == count {
+                    self.code_span = 0;
+                }
+            }
+        }
+    }
+
+    fn active(&self) -> bool {
+        self.closing.is_some() || self.fence.is_some() || self.code_span > 0 || self.quote
+    }
+}
+
+impl Presentation {
+    pub fn has_rows(&self) -> bool {
+        !self.activities.is_empty() || !self.literals.is_empty()
+    }
+
+    pub fn page_boundary(&self, byte: usize) -> usize {
+        let i = self.activities.partition_point(|a| a.source.end <= byte);
+        if let Some(activity) = self.activities.get(i).filter(|a| a.source.start < byte) {
+            return activity.source.start;
+        }
+        let i = self.literals.partition_point(|r| r.end <= byte);
+        self.literals.get(i).filter(|r| r.start < byte && r.len() <= MAX_LINE).map_or(byte, |r| r.start)
+    }
+
+    pub fn rows(&self, range: Range<usize>) -> impl Iterator<Item = (Range<usize>, Option<&Activity>)> {
+        let first = self.activities.partition_point(|a| a.source.start < range.start);
+        let mut activities = self.activities[first..].iter().peekable();
+        let first = self.literals.partition_point(|r| r.end <= range.start);
+        let tail = self.plain_tail.map(|at| at..self.visible_end);
+        let mut literals = self.literals[first..].iter().cloned().chain(tail).map(move |r| r.start.max(range.start)..r.end.min(range.end)).filter(|r| !r.is_empty()).peekable();
+        std::iter::from_fn(move || {
+            let item = match (activities.peek(), literals.peek()) {
+                (Some(a), literal) if literal.is_none_or(|r| a.source.start < r.start) => (a.source.clone(), activities.next()),
+                _ => (literals.next()?, None),
+            };
+            (item.0.end <= range.end).then_some(item)
+        })
+    }
+
+    pub fn scanned(&self) -> usize {
+        self.scanned
+    }
+
+    pub fn heap(&self) -> usize {
+        self.activities.capacity() * size_of::<Activity>() + self.literals.capacity() * size_of::<Range<usize>>() + self.activities.iter().map(|a| a.title.capacity()).sum::<usize>()
+    }
+
+    pub fn append(&mut self, text: &str, streaming: bool) {
+        if self.scanned == text.len() && self.streaming == streaming {
+            return;
+        }
+        if self.scanned > text.len() || !self.streaming || !text.is_char_boundary(self.scanned) {
+            *self = Self::default();
+        }
+        if self.activities.last().is_some_and(|a| a.source.start == self.line_start) {
+            self.activities.pop();
+        }
+        if self.literals.last().is_some_and(|r| r.start == self.line_start) {
+            self.literals.pop();
+        }
+        self.visible_end = text.len();
+        for (i, _) in text[self.scanned..].match_indices('\n') {
+            let end = self.scanned + i;
+            self.line(&text[self.line_start..end], false);
+            self.line_start = end + 1;
+        }
+        let tail = &text[self.line_start..];
+        if tail.len() <= MAX_LINE || tail.starts_with(':') {
+            self.line(tail, streaming);
+        }
+        self.scanned = text.len();
+        self.streaming = streaming;
+    }
+
+    fn literal_row(&mut self, line: &str) {
+        if self.literals.len() < MAX_ACTIVITIES {
+            self.literals.push(self.line_start..self.line_start + line.len());
+        } else {
+            self.plain_tail = Some(self.line_start);
+        }
+    }
+
+    fn line(&mut self, line: &str, pending: bool) {
+        if self.plain_tail.is_some() {
+            if !pending && unknown(line) {
+                self.unknown = self.unknown.saturating_add(1);
+            }
+            return;
+        }
+        if !self.literal.active() && line.starts_with(':') && (line.len() > MAX_LINE || self.activities.len() >= MAX_ACTIVITIES) {
+            self.literal_row(line);
+            return;
+        }
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if !self.literal.active() && line.starts_with(':') && line.len() <= MAX_LINE && self.activities.len() < MAX_ACTIVITIES {
+            if self.literal.example {
+                self.literal_row(line);
+                return;
+            }
+            let candidate = line.trim_end_matches([' ', '\t']);
+            for &(prefix, kind) in DIRECTIVES {
+                if let Some(body) = candidate.strip_prefix(prefix) {
+                    if let Some((title_start, title)) = attributes(body, kind, prefix.len()) {
+                        self.activities.push(Activity { kind, source: self.line_start..self.line_start + line.len(), title_start: self.line_start + title_start, title });
+                        return;
+                    }
+                    if pending && !terminated(body, kind) {
+                        self.visible_end = self.line_start;
+                        return;
+                    }
+                    self.literal_row(line);
+                    return;
+                }
+                if pending && prefix.starts_with(line) {
+                    self.visible_end = self.line_start;
+                    return;
+                }
+            }
+            if unknown(candidate) {
+                if !pending {
+                    self.unknown = self.unknown.saturating_add(1);
+                }
+                self.literal_row(line);
+                return;
+            }
+        }
+        if !pending {
+            self.literal.consume(line);
+        }
+    }
+}
+
+fn terminated(body: &str, kind: Kind) -> bool {
+    if !body.contains('}') {
+        return false;
+    }
+    let body = if kind == Kind::Followup { body.split_once("]{").map_or("", |(_, attrs)| attrs) } else { body };
+    let mut quote = None;
+    let mut chars = body.chars();
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (None, '}') => return true,
+            (None, '"' | '\'') => quote = Some(c),
+            (Some(q), _) if q == c => quote = None,
+            (Some(_), '\\') => {
+                chars.next();
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn unknown(line: &str) -> bool {
+    let Some((name, _)) = line.strip_prefix("::").and_then(|s| s.trim_start_matches(':').split_once('{')) else { return false };
+    name.starts_with(|c: char| c.is_ascii_alphabetic()) && name.trim_end().bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn quoted(value: &str, kind: Kind, key: &str) -> Option<(String, usize)> {
+    let quote = value.chars().next()?;
+    if !matches!(quote, '"' | '\'') {
+        if matches!(kind, Kind::BrowserComplete) && key == "title" {
+            return None;
+        }
+        let end = value.find([' ', '\t', ',']).unwrap_or(value.len());
+        let raw = &value[..end];
+        return (!raw.is_empty() && !raw.contains(['{', '}', '"', '\'', '='])).then(|| (raw.to_owned(), end));
+    }
+    if kind == Kind::BrowserComplete && quote == '"' {
+        let mut strings = serde_json::Deserializer::from_str(value).into_iter::<String>();
+        let text = strings.next()?.ok()?;
+        return Some((text, strings.byte_offset()));
+    }
+    let mut chars = value[1..].char_indices().peekable();
+    let mut text = String::new();
+    while let Some((i, ch)) = chars.next() {
+        if ch == quote {
+            return Some((text, i + 2));
+        }
+        if ch == '\\' && !matches!(key, "cwd" | "file" | "path" | "skill_directory") {
+            if let Some((_, next)) = chars.next_if(|(_, c)| *c == quote || *c == '\\') {
+                text.push(next);
+                continue;
+            }
+        }
+        text.push(ch);
+    }
+    None
+}
+
+fn valid(value: &str) -> bool {
+    !value.trim().is_empty() && !value.chars().any(|c| c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+}
+
+fn attributes(body: &str, kind: Kind, prefix: usize) -> Option<(usize, String)> {
+    let raw = body.strip_suffix('}')?;
+    let (label, mut rest) = if kind == Kind::Followup {
+        let (label, rest) = raw.split_once("]{")?;
+        if !valid(label) || label.contains(['[', ']']) {
+            return None;
+        }
+        (label, rest.trim_start())
+    } else {
+        ("", raw.trim_start())
+    };
+    let mut values = smallvec::SmallVec::<[(&str, usize, String); 4]>::new();
+    while !rest.is_empty() {
+        let (key, value) = rest.split_once('=')?;
+        let key = key.trim_end();
+        if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')) || values.iter().any(|(k, ..)| k == &key) || values.len() == MAX_ATTRIBUTES {
+            return None;
+        }
+        let value = value.trim_start();
+        let (text, consumed) = quoted(value, kind, key)?;
+        let offset = raw.len() - value.len() + usize::from(value.starts_with(['"', '\'']));
+        values.push((key, offset, text));
+        rest = &value[consumed..];
+        if rest.trim().is_empty() {
+            break;
+        }
+        if let Some(next) = rest.trim_start().strip_prefix(',') {
+            rest = next.trim_start();
+            if rest.is_empty() {
+                return None;
+            }
+        } else if rest.starts_with([' ', '\t']) {
+            rest = rest.trim_start();
+        } else {
+            return None;
+        }
+    }
+    let field = |name| values.iter().find(|(k, _, text)| *k == name && valid(text)).map(|(_, _, v)| v.as_str());
+    let title = match kind {
+        Kind::BrowserComplete => {
+            let (_, offset, title) = values.iter().find(|(k, _, title)| *k == "title" && valid(title))?;
+            return Some((prefix + *offset, title.clone()));
+        }
+        Kind::ArtifactTemplate => {
+            field("skill_name")?;
+            field("skill_directory")?;
+            format!("{} · {}", field("display_name")?, field("artifact_kind")?)
+        }
+        Kind::CodeComment => {
+            let title = field("title")?;
+            let mut prefix = String::new();
+            if !title.starts_with("[P") && !title.starts_with("[p") {
+                if let Some(priority @ 0..=3) = field("priority").and_then(|v| v.trim_start_matches(['P', 'p']).parse::<u8>().ok()) {
+                    prefix = format!("[P{priority}] ");
+                }
+            }
+            let start = field("start").and_then(|n| n.parse::<u32>().ok()).unwrap_or(1).max(1);
+            let end = field("end").and_then(|n| n.parse::<u32>().ok()).filter(|n| *n > start).map_or_else(String::new, |n| format!("-{n}"));
+            format!("{prefix}{title} · {}:{start}{end} — {}", field("file")?, field("body")?)
+        }
+        Kind::GitStage => format!("git stage · {}", field("cwd")?),
+        Kind::GitCommit => format!("git commit · {}", field("cwd")?),
+        Kind::GitCreateBranch => format!("git branch · {} · {}", field("branch")?, field("cwd")?),
+        Kind::GitPush => format!("git push · {} · {}", field("branch")?, field("cwd")?),
+        Kind::GitCreatePr => {
+            let draft = if field("isDraft") == Some("true") { "Draft PR" } else { "PR" };
+            let url = field("url").map_or_else(String::new, |url| format!(" · {url}"));
+            format!("{draft} · {} · {}{url}", field("branch")?, field("cwd")?)
+        }
+        Kind::FileCitation => field("path")?.to_owned(),
+        Kind::Followup => label.to_owned(),
+    };
+    (title.len() <= prefix + body.len()).then_some((0, title))
+}
+
+pub fn parse(text: &str, streaming: bool) -> Presentation {
+    let mut result = Presentation::default();
+    result.append(text, streaming);
+    result
+}
+
+pub fn readable(text: &str) -> Cow<'_, str> {
+    render(text, false)
+}
+
+pub fn markdown(text: &str) -> Cow<'_, str> {
+    render(text, true)
+}
+
+fn render(text: &str, escape_markdown: bool) -> Cow<'_, str> {
+    if !text.contains(':') {
+        return Cow::Borrowed(text);
+    }
+    let parsed = parse(text, false);
+    if parsed.activities.is_empty() {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    for activity in parsed.activities {
+        out.push_str(&text[last..activity.source.start]);
+        if escape_markdown {
+            for c in activity.title.chars() {
+                if c.is_ascii_punctuation() {
+                    out.push('\\');
+                }
+                out.push(c);
+            }
+        } else {
+            out.push_str(&activity.title);
+        }
+        last = activity.source.end;
+    }
+    out.push_str(&text[last..]);
+    Cow::Owned(out)
+}
+
+#[cfg(test)]
+mod tests;

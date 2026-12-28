@@ -50,19 +50,19 @@ impl Engine {
         reason
     }
 
-    pub(super) fn history_ready(&mut self, conn: ConnectionId, id: SessionId) -> bool {
+    pub(super) fn history_ready(&mut self, conn: ConnectionId, id: SessionId) {
         let current = self.account_tag(conn);
-        let Some(s) = self.sessions.get_mut(&id) else { return false };
-        if s.meta.history.account.zip(current).is_some_and(|(a, b)| a != b) {
-            return false;
-        }
+        let legacy = self.processes.get(&conn).and_then(|p| p.adapter.legacy_account_tag());
+        let Some(s) = self.sessions.get_mut(&id) else { return };
         let history = Arc::make_mut(&mut s.meta.history);
-        let changed = history.issue.take().is_some() || history.account.is_none() && current.is_some();
-        history.account = history.account.or(current);
+        let migrate = current.is_some() && current != history.account && (history.account.is_none() || history.account == legacy);
+        let changed = history.issue.take().is_some() || migrate;
+        if migrate {
+            history.account = current;
+        }
         if changed && s.bound {
             self.save_history(id);
         }
-        true
     }
 
     pub(super) fn save_history(&mut self, id: SessionId) {
@@ -76,10 +76,6 @@ impl Engine {
         let current = self.account_tag(conn);
         let Some(slot) = self.sessions.get_mut(&id) else { return };
         let Some(expected) = slot.meta.external_id.clone() else { return };
-        if slot.meta.history.account.zip(current).is_some_and(|(a, b)| a != b) {
-            self.disconnect(id, DisconnectReason::AccountMismatch, String::new());
-            return;
-        }
         let mut meta = Box::new(slot.meta.clone());
         let history = Arc::make_mut(&mut meta.history);
         history.previous.push((expected.clone(), history.account));

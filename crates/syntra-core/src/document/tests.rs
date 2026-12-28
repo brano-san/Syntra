@@ -8,7 +8,7 @@ fn key(name: &str) -> NativeId {
 }
 
 fn command() -> Operation {
-    Operation { kind: OperationKind::Command, title: "run".into(), input: None, cwd: None, paths: Vec::new(), background: false }
+    Operation { invocation: None, kind: OperationKind::Command, title: "run".into(), input: None, cwd: None, paths: Vec::new(), background: false }
 }
 
 fn assert_mirrors(transcript: &Transcript, document: &Document) {

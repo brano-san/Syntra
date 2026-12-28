@@ -2,7 +2,7 @@ use super::*;
 
 fn reading(reset: i64, percent: f32) -> QuotaCache {
     let mut q = QuotaCache::default();
-    let scope = QuotaScope { provider: ProviderKind::Codex, target: Target::Local };
+    let scope = QuotaScope { login: None, provider: ProviderKind::Codex, target: Target::Local };
     let bucket = QuotaBucket { id: "main".into(), name: None, window_minutes: Some(300), used_percent: Some(percent), status: BucketStatus::Normal, resets_at_ms: Some(reset) };
     q.observe(scope, 1000, QuotaObservation { account: None, plan: None, availability: QuotaAvailability::Reported, buckets: vec![bucket], coverage: QuotaCoverage::Patch, blocked: None });
     q
@@ -34,7 +34,7 @@ fn toolbar_tracks_source_locale_and_provider_changes() {
     let old = Toolbar::new(&app, lang, 2000);
     assert!(old.current(&app, lang, 2000));
     assert!(!old.current(&app, Lang(true), 2000));
-    app.setup.insert((ProviderKind::Codex, Target::Local), ProviderSetup::Checking);
+    app.setup.insert((ProviderKind::Codex, Target::Local, None), ProviderSetup::Checking);
     assert!(!old.current(&app, lang, 2000));
     app.replace_quota(reading(80_000, 35.));
     let bar = Toolbar::new(&app, lang, 2000);

@@ -179,6 +179,8 @@ impl Columns {
 pub(super) struct Index {
     columns: BTreeMap<usize, Columns>,
     offsets: Vec<u32>,
+    breaks: Vec<u32>,
+    cursor: Option<(usize, usize)>,
     diff_lines: Vec<DiffLines>,
     back: Vec<u32>,
     states: BTreeMap<usize, Option<u8>>,
@@ -188,11 +190,15 @@ pub(super) struct Index {
 
 impl Index {
     pub fn weight(&self) -> usize {
-        (self.offsets.capacity() + self.back.capacity()) * 4 + self.diff_lines.capacity() * size_of::<DiffLines>() + self.states.len() * 48 + self.columns.values().map(|c| c.checkpoints.capacity() * 16 + 96).sum::<usize>()
+        (self.offsets.capacity() + self.back.capacity() + self.breaks.capacity()) * 4 + self.diff_lines.capacity() * size_of::<DiffLines>() + self.states.len() * 48 + self.columns.values().map(|c| c.checkpoints.capacity() * 16 + 96).sum::<usize>()
     }
     fn update(&mut self, s: &str, count: Option<usize>) -> usize {
         if self.len != s.len() {
             self.back.clear();
+            self.cursor = None;
+            if s.len() < self.len {
+                self.breaks.clear();
+            }
             if s.len() < self.len {
                 self.offsets.clear();
                 self.diff_lines.clear();
@@ -220,6 +226,29 @@ impl Index {
         self.offsets.len().saturating_sub(usize::from(s.ends_with('\n') || s.is_empty()))
     }
 
+    fn sparse_line(&mut self, s: &str, i: usize) -> Option<Range<usize>> {
+        const STEP: usize = 16 * 1024;
+        let start = if i == 0 {
+            0
+        } else if let Some((_, pos)) = self.cursor.filter(|(row, _)| *row == i) {
+            pos
+        } else {
+            let bytes = s.as_bytes();
+            while self.breaks.last().is_none_or(|&n| n < i as u32) && self.breaks.len() * STEP + STEP <= bytes.len() {
+                let pos = self.breaks.len() * STEP;
+                let n = memchr::memchr_iter(b'\n', &bytes[pos..pos + STEP]).count();
+                self.breaks.push(self.breaks.last().copied().unwrap_or(0) + n as u32);
+            }
+            let chunk = self.breaks.partition_point(|&n| n < i as u32);
+            let skipped = if chunk > 0 { self.breaks[chunk - 1] as usize } else { 0 };
+            let pos = chunk * STEP;
+            pos + memchr::memchr_iter(b'\n', &bytes[pos..]).nth(i - skipped - 1)? + 1
+        };
+        let end = s[start..].find('\n').map_or(s.len(), |offset| start + offset + 1);
+        self.cursor = Some((i + 1, end));
+        Some(start..end)
+    }
+
     fn line(&mut self, s: &str, count: usize, i: usize, budget: &LayoutBudget) -> Option<Range<usize>> {
         if i >= count {
             return None;
@@ -232,6 +261,11 @@ impl Index {
             self.back.push(s.len() as u32)
         }
         let mut steps = 0;
+        if count > 4096 && i >= 512 && count - i >= 512 && self.offsets.len() < count {
+            let range = self.sparse_line(s, i);
+            budget.charge(before);
+            return range;
+        }
         let range = if i.saturating_sub(self.offsets.len()) <= (count - i).saturating_sub(self.back.len()) {
             while self.offsets.len() <= i + 1 {
                 let start = *self.offsets.last()? as usize;
@@ -397,7 +431,17 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
         self.item(header, Draw::Fill(p.input, self.px(5.)), None);
         let w = header.h;
         let region = (self.block.id, Leaf::Text, base);
-        let mut right = self.w - w;
+        let inline = self.interact.expanded_content.is_none();
+        let mut right = if inline { self.w - w } else { self.w };
+        if inline && self.w >= 2. * w {
+            right -= w;
+            let icon = match lang {
+                "diff" | "patch" => icons::Glyph::ExpandDiff,
+                "mermaid" => icons::Glyph::ExpandDiagram,
+                _ => icons::Glyph::ExpandCode,
+            };
+            self.expand_icon(Rect::new(right, self.y, w, w), icon, expanded::Source::Code(base..base + text.len(), lang.to_owned()));
+        }
         let mut wrap = false;
         let graph = if lang.eq_ignore_ascii_case("mermaid") && lines.is_none() { self.cache.diagram(self.ui, base, text) } else { None };
         let source = self.interact.code_options.contains(&(region, OptionKind::Source));
@@ -409,7 +453,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
         }
         if !matches!(lang, "diff" | "patch") && (graph.is_none() || source) {
             for (option, icon) in [(OptionKind::Numbers, icons::Glyph::Numbers), (OptionKind::Wrap, icons::Glyph::Wrap)] {
-                if graph.is_some() && right < w + self.px(48.) {
+                if right < w + self.px(24.) {
                     break;
                 }
                 if option == OptionKind::Wrap && (text.len() > 16384 || lines.is_some()) {
@@ -423,8 +467,10 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
             }
         }
         self.label(Rect::new(self.px(9.), self.y, (right - self.px(12.)).max(0.), header.h), lang, TextRole::Caption, p.secondary);
-        let at = |b| pos(self.block.id, Leaf::Text, b as u64);
-        self.icon(Rect::new(self.w - w, self.y, w, header.h), icons::Glyph::Copy, Action::Copy(at(base), at(base + text.len())));
+        if inline {
+            let at = |b| pos(self.block.id, Leaf::Text, b as u64);
+            self.icon(Rect::new(self.w - w, self.y, w, header.h), icons::Glyph::Copy, Action::Copy(at(base), at(base + text.len())));
+        }
         self.y = header.bottom();
         if let Some(graph) = graph.filter(|_| !source) {
             let viewport = Rect::new(0., self.y, self.w, graph.height);
@@ -447,7 +493,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
         self.listing(Listing { text, base, leaf: Leaf::Text, language: lang, file: None, lines, max_height: None, fold: true });
     }
 
-    fn wrapped_code(&mut self, text: &str, base: usize, lang: &str, numbered: bool) {
+    pub(super) fn wrapped_code(&mut self, text: &str, base: usize, lang: &str, numbered: bool) {
         let p = self.ui.palette;
         let text = text.strip_suffix('\n').unwrap_or(text);
         let rich = LayoutText::Wrapped { text, base, language: lang };
@@ -607,7 +653,8 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
             idx.states.insert(i + 1, state);
             let start = base + range.start + column;
             let links = matches!(leaf, Leaf::Operation { field: OperationField::Output | OperationField::Error, .. });
-            let rich = LayoutText::Code { line, start, tokens: &tokens, links };
+            let bounds = (base + range.start, base + range.start + raw.len());
+            let rich = LayoutText::Code { line, start, bounds, tokens: &tokens, links };
             if diff {
                 let first = self.scene.items.len();
                 if raw.starts_with("@@ ") {

@@ -11,6 +11,7 @@ mod resolve;
 mod error;
 
 pub use client::{HostEvent, HostHandle};
+pub use requests::regular::{icon_file, icon_entries};
 
 use proto::{HostError, HostErrorKind};
 

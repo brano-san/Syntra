@@ -1,4 +1,6 @@
 use super::*;
+mod side_panel;
+mod pane_tools;
 use std::hash::{Hash, Hasher, DefaultHasher};
 pub(super) fn center<B: TextBackend>(ui: &mut Ui<'_, B>, r: Rect, text: &str, role: Style, color: Color) {
     let w = ui.measure(text, role);
@@ -60,6 +62,11 @@ impl Surface {
             Action::StopGroup(id, conn, kind, runs) => (id, conn, kind, runs).hash(&mut hasher),
             Action::Tab(t) | Action::Close(t) => t.hash(&mut hasher),
             Action::Expand(p) => p.hash(&mut hasher),
+            Action::FoldSection(section) => section.hash(&mut hasher),
+            Action::Shortcut(section, id) => (section, id).hash(&mut hasher),
+            Action::Open(Panel::Project(project)) => project.hash(&mut hasher),
+            Action::Open(Panel::Changes(root)) => root.hash(&mut hasher),
+            Action::NewIn(project, workspace) => (project, workspace).hash(&mut hasher),
             Action::Reveal(s, b) => {
                 s.hash(&mut hasher);
                 b.hash(&mut hasher)
@@ -71,7 +78,15 @@ impl Surface {
             Action::Open(Panel::Select(session, Selector::Model)) => (session, "model").hash(&mut hasher),
             Action::Doc(id) | Action::Attach(id) | Action::Working(id) => id.hash(&mut hasher),
             Action::FoldWorkGroup(group) => group.hash(&mut hasher),
-            Action::Queue(id, message, action) => (id, message, action).hash(&mut hasher),
+            Action::Queue(id, message, action) => {
+                (id, message, std::mem::discriminant(action)).hash(&mut hasher);
+                if let QueueAction::Steer(conn, turn) = action {
+                    (conn, turn).hash(&mut hasher);
+                }
+            }
+            Action::QueueHandle(id, message) | Action::QueueFiles(id, message) | Action::QueueUndo(id, message) => (id, message).hash(&mut hasher),
+            Action::Latest(id) | Action::QueueFold(id) => id.hash(&mut hasher),
+            Action::QueueFinish(id, save) => (id, save).hash(&mut hasher),
             Action::Submit(id, steer) => (id, steer).hash(&mut hasher),
             Action::Phone(request) => request.hash(&mut hasher),
             Action::SendShared(review) => review.hash(&mut hasher),
@@ -115,11 +130,13 @@ impl App {
     pub fn frame<B: TextBackend>(&mut self, gfx: &mut Gfx<B>, info: FrameInfo) -> FrameOutcome {
         let focused = self.attention.frame_focus(info.focused);
         self.drain();
+        self.resume_notification();
         self.usage_tick(info.now);
         let k = info.scale.max(0.5);
         self.scale = k;
         let (w, h) = (info.width, info.height);
         self.size = Rect::new(0., 0., w, h);
+        self.validate_autoscroll(focused);
         let dark = match self.settings.theme {
             ThemeChoice::System => self.dark,
             ThemeChoice::Dark => true,
@@ -129,6 +146,7 @@ impl App {
         let look = &self.settings.appearance;
         p.reading_font = look.reading_font;
         p.line_height = look.line_height;
+        p.collapse_prompts = look.collapse_prompts;
         p.accent = match look.accent {
             1 => {
                 if dark {
@@ -164,14 +182,40 @@ impl App {
         self.sync_sides();
         self.doc_nodes.clear();
         self.gallery.prepare(gfx);
+        if !matches!(self.popup.as_ref().map(|p| &p.kind), Some(Panel::ProjectIcons(_))) {
+            self.released_textures.append(&mut self.icon_previews);
+        }
         for (key, image) in std::mem::take(&mut self.images) {
-            if gfx.textures.insert(key, image.width, image.height, image.rgba).is_err() {
-                let label = if self.icons.values().any(|id| *id == key) { L::IconError } else { L::ImageDisplayFailed };
-                self.error(self.lang().t(label))
+            if self.released_textures.contains(&key) {
+                continue;
             }
+            if let Err(error) = gfx.textures.insert_preview(key, image.width, image.height, image.rgba) {
+                if let Some(info) = self.image_info.iter_mut().find(|i| i.key == key) {
+                    if gfx.textures.get(key).is_none() || self.image_files.tracks(key) {
+                        gfx.textures.release(key);
+                        self.image_files.forget(key);
+                        info.width = 0;
+                        info.height = 0;
+                        info.error = Some(
+                            match error {
+                                syntra_gfx::texture::TextureError::Budget => syntra_core::phrase!("Insufficient image memory. Open a lower-resolution copy.", "Недостаточно памяти для изображения. Откройте копию с меньшим разрешением."),
+                                _ => syntra_core::phrase!("Could not prepare the image for display. Reopen the viewer.", "Не удалось подготовить изображение к показу. Откройте просмотр заново."),
+                            }
+                            .into(),
+                        );
+                    }
+                } else {
+                    self.error(self.lang().t(L::IconError))
+                }
+            }
+        }
+        for key in self.released_textures.drain(..) {
+            gfx.textures.release(key);
         }
         let l = self.lang();
         let mut ui = Ui {
+            reading_width: self.settings.reading_width as f32,
+            activity_detail: self.settings.activity_detail,
             gfx,
             palette: p,
             scale: k,
@@ -183,7 +227,11 @@ impl App {
             animate: self.motion && !self.settings.reduce_motion && !self.navigation.hidden,
             next_frame: None,
         };
+        self.follow_link(&mut ui);
         let mut ime = None;
+        if self.reset_scroll_cursor {
+            ui.animate();
+        }
         let bar = 36. * k;
         let side = if let Some(Capture::Resize { width, .. }) = self.capture {
             width * k
@@ -216,6 +264,7 @@ impl App {
             }
         }
         let navigation = self.current().and_then(|id| self.chats.get(&id)).and_then(Chat::current).map(|s| s.view.history_available()).unwrap_or_default();
+        let dot_visible = self.dot_visible();
         let surface = &mut self.surface;
         surface.feedback.begin();
         surface.hits.clear();
@@ -227,13 +276,23 @@ impl App {
         surface.parent = 1;
         surface.region = Some(Region::Title);
         ui.gfx.dl.rect(Rect::new(0., 0., w, bar), window);
-        if self.dot.is_none() {
+        if !dot_visible {
             for (i, (hint, label, a)) in [(L::Sidebar, "◫", Action::Sidebar), (L::Back, "←", Action::Back(true)), (L::Forward, "→", Action::Back(false))].into_iter().enumerate() {
                 let r = Rect::new((6. + i as f32 * 32.) * k, 2. * k, 32. * k, 32. * k);
                 let unavailable = matches!(a,Action::Back(true) if self.past.is_empty() && !navigation.0) || matches!(a,Action::Back(false) if self.future.is_empty() && !navigation.1);
                 surface.button(&mut ui, r, if unavailable { Action::Disabled } else { a }, l.t(hint), label)
             }
-            self.quota_toolbar(&mut ui, Rect::new(106. * k, 0., (w - 248. * k).max(0.), bar));
+            let reserve = if w >= 410. * k {
+                164.
+            } else if w >= 350. * k {
+                194.
+            } else {
+                142.
+            };
+            let edge = self.quota_toolbar(&mut ui, Rect::new(106. * k, 0., (w - (106. + reserve) * k).max(0.), bar));
+            if self.held.is_none() {
+                self.pane_toolbar(&mut ui, edge + 8. * k, w - 146. * k);
+            }
         }
         let surface = &mut self.surface;
         surface.hits.set_layer(5);
@@ -253,52 +312,59 @@ impl App {
             self.surface.node_names.clear();
             return FrameOutcome { next: ui.next_frame, ime: None };
         }
-        if self.dot.is_some() {
+        if dot_visible {
             let ime = self.draw_dot(&mut ui);
             return self.finish_frame(ui, ime);
         }
         let pointer = ui.pointer;
         ui.pointer = pointer.filter(|&(x, y)| x >= side || y < bar);
-        for i in 0..self.solved.panes.len() {
-            let (id, area) = self.solved.panes[i];
-            let r = rect(area);
-            if r.w < 1. || r.h < 1. {
-                continue;
-            }
-            let first = ui.gfx.dl.instances.len();
-            self.surface.clip(Some(r));
-            self.surface.group(Role::Pane, l.t(L::Pane), r, Region::Tabs, id.0);
-            self.surface.put(r, Action::Focus(id), Role::Pane, l.t(L::Pane));
-            let session = self.layout.pane(id).ok().and_then(|p| p.active).and_then(|t| self.session(t));
-            if let Some(s) = session.filter(|_| focused && r.h > 34. * k && r.right() > side) {
-                self.acknowledge(s);
-            }
-            if alpha {
-                ui.gfx.dl.rect(Rect::new(r.x, r.y + 34. * k, r.w, (r.h - 34. * k).max(0.)), chat);
-            }
-            self.tabs(&mut ui, id, r);
-            self.surface.parent = id.0;
-            if let Some(s) = session {
-                let body = self.split_side(s, Rect::new(r.x, r.y + 34. * k, r.w, (r.h - 34. * k).max(0.)), k * ui.text_scale.max(1.));
-                if body.h > 0. {
-                    self.surface.clip(Some(body));
-                    self.body(&mut ui, s, body, focused && id == self.layout.focused() && self.field() != Some(Field::Side(s)), &mut ime);
-                    self.draw_suggestions(&mut ui, s, body);
-                    self.surface.clip(Some(r));
+        if self.stats.open {
+            self.draw_stats(&mut ui, Rect::new(inset, bar, w - inset, h - bar));
+        } else {
+            for i in 0..self.solved.panes.len() {
+                let (id, area) = self.solved.panes[i];
+                let r = rect(area);
+                if r.w < 1. || r.h < 1. {
+                    continue;
                 }
-                self.draw_side(&mut ui, s, &mut ime);
+                let first = ui.gfx.dl.instances.len();
+                self.surface.clip(Some(r));
+                self.surface.group(Role::Pane, l.t(L::Pane), r, Region::Tabs, id.0);
+                self.surface.put(r, Action::Focus(id), Role::Pane, l.t(L::Pane));
+                let session = self.layout.pane(id).ok().and_then(|p| p.active).and_then(|t| self.session(t));
+                if let Some(s) = session.filter(|_| focused && r.h > 34. * k && r.right() > side) {
+                    self.acknowledge(s);
+                }
+                if alpha {
+                    ui.gfx.dl.rect(Rect::new(r.x, r.y + 34. * k, r.w, (r.h - 34. * k).max(0.)), chat);
+                }
+                self.tabs(&mut ui, id, r);
+                self.surface.parent = id.0;
+                if let Some(s) = session {
+                    let body = self.split_side(s, Rect::new(r.x, r.y + 34. * k, r.w, (r.h - 34. * k).max(0.)), k * ui.text_scale.max(1.));
+                    if body.h > 0. {
+                        self.surface.clip(Some(body));
+                        self.body(&mut ui, s, body, focused && id == self.layout.focused() && self.field() != Some(Field::Side(s)), &mut ime);
+                        self.draw_suggestions(&mut ui, s, body);
+                        self.drop_overlay(&mut ui, s, body);
+                        self.surface.clip(Some(r));
+                    }
+                    self.draw_side(&mut ui, s, &mut ime);
+                }
+                ui.gfx.dl.confine(first, r);
+                self.surface.clip(None)
             }
-            ui.gfx.dl.confine(first, r);
-            self.surface.clip(None)
+            self.navigation.badges.retain(|_, badge| badge.last == ui.now);
+            self.surface.parent = 1;
+            for (i, d) in self.solved.dividers.iter().enumerate() {
+                let r = rect(d.area);
+                let horiz = d.axis == Axis::Horizontal;
+                ui.gfx.dl.rect(r, if self.hover == Some(Action::Divider(i, d.axis)) { p.accent } else { p.border });
+                let zone = if horiz { r.inset(-3. * k, 0.) } else { r.inset(0., -3. * k) };
+                self.surface.put(zone, Action::Divider(i, d.axis), Role::Splitter, l.t(L::Resize));
+            }
         }
         self.surface.parent = 1;
-        for (i, d) in self.solved.dividers.iter().enumerate() {
-            let r = rect(d.area);
-            let horiz = d.axis == Axis::Horizontal;
-            ui.gfx.dl.rect(r, if self.hover == Some(Action::Divider(i, d.axis)) { p.accent } else { p.border });
-            let zone = if horiz { r.inset(-3. * k, 0.) } else { r.inset(0., -3. * k) };
-            self.surface.put(zone, Action::Divider(i, d.axis), Role::Splitter, l.t(L::Resize));
-        }
         if side_target <= 0. {
             self.navigation.sleep(&mut self.effects);
         }
@@ -314,6 +380,7 @@ impl App {
         }
         ui.pointer = pointer;
         self.preview(&mut ui);
+        self.paint_autoscroll(&mut ui);
         if self.popup.as_ref().is_some_and(|p| matches!(p.kind, Panel::Link(..))) && self.link_source.as_ref().is_some_and(|(id, scope, key)| self.chats.get(id).filter(|c| c.scope == *scope).and_then(|c| c.streams.get(scope)).is_none_or(|s| !s.view.still_visible(*key)))
         {
             self.popup = None;
@@ -389,7 +456,10 @@ impl App {
             ui.wake_in(next)
         }
         self.budget();
-        if !self.queue.is_empty() {
+        if !self.navigation.hidden && !self.image_info.is_empty() {
+            self.image_files.check(&mut ui, &mut self.effects);
+        }
+        if !self.queue.is_empty() || self.reset_scroll_cursor {
             ui.wake_in(Duration::ZERO)
         }
         self.refresh_docs = false;
@@ -427,11 +497,13 @@ impl App {
         let r = Rect::new(x, y.min((self.size.h - 30. * k).max(0.)), width, 30. * k);
         let t = copy_alpha(elapsed, ui.animate);
         let first = ui.gfx.dl.instances.len();
-        ui.gfx.dl.shadow(r, p.shadow, 8. * k, 9. * k);
-        ui.gfx.dl.round_rect(r, p.input, 8. * k);
-        ui.gfx.dl.outline(r, p.border, 8. * k, k);
-        center(ui, r, label, Style::Caption, p.text);
-        if anchor.w <= 36. * k && anchor.h <= 36. * k && anchor.w.min(anchor.h) >= 16. * k {
+        let icon = anchor.w <= 36. * k && anchor.h <= 36. * k && anchor.w.min(anchor.h) >= 16. * k;
+        if !icon {
+            ui.gfx.dl.shadow(r, p.shadow, 8. * k, 9. * k);
+            ui.gfx.dl.round_rect(r, p.input, 8. * k);
+            ui.gfx.dl.outline(r, p.border, 8. * k, k);
+            center(ui, r, label, Style::Caption, p.text);
+        } else {
             ui.gfx.dl.round_rect(anchor, p.input, 5. * k);
             ui.gfx.dl.check(Rect::new(anchor.x + (anchor.w - 15. * k) / 2., anchor.y + (anchor.h - 15. * k) / 2., 15. * k, 15. * k), p.green);
         }
@@ -478,25 +550,54 @@ impl App {
                 }
             }
         }
-        let Some((x, y)) = self.pointer.filter(|_| self.capture.is_none() && self.hover.is_some()) else { return };
-        let Some(hit) = self.surface.hits.at(x, y) else { return };
-        let (id, a, _) = &self.surface.actions[hit.action];
-        if matches!(a, Action::Dismiss | Action::Doc(_) | Action::Focus(_) | Action::Field(_) | Action::Divider(..) | Action::Resize) {
+        if self.draw_attachment_preview(ui) {
             return;
         }
-        if self.hover_id != Some(*id) || self.copied.is_some_and(|(anchor, _)| anchor.contains(x, y)) {
+        if self.queue_preview(ui) {
+            return;
+        }
+        let Some((x, y)) = self.pointer.filter(|_| self.capture.is_none() && self.hover.is_some()) else { return };
+        let Some(hit) = self.surface.hits.at(x, y) else {
+            self.hover = None;
+            self.hover_id = None;
+            return;
+        };
+        let (id, a, _) = &self.surface.actions[hit.action];
+        if self.hover_id != Some(*id) || self.hover.as_ref() != Some(a) {
+            self.hover = None;
+            self.hover_id = None;
+            return;
+        }
+        if matches!(a, Action::Dismiss | Action::FoldWorking | Action::Doc(_) | Action::Focus(_) | Action::Field(_) | Action::Divider(..) | Action::Resize) {
+            return;
+        }
+        if self.copied.is_some_and(|(anchor, _)| anchor.contains(x, y)) {
             return;
         }
         let Some(n) = self.surface.tree.nodes.iter().find(|n| n.id == *id) else { return };
+        if matches!(n.role, Role::Window | Role::Pane | Role::Tree | Role::Menu | Role::Dialog | Role::TabList | Role::List | Role::Heading) || n.help.is_none() && (!n.enabled || matches!(n.role, Role::Text | Role::Status | Role::Alert | Role::ProgressBar)) {
+            return;
+        }
         let delay = Duration::from_millis(550);
         let elapsed = ui.now.saturating_duration_since(self.hover_since);
         if elapsed < delay {
             ui.wake_in(delay - elapsed);
             return;
         }
-        self.draw_tip(ui, n.help.as_deref().unwrap_or(&n.name), x, y);
+        let msg = n.help.as_deref().unwrap_or(&n.name);
+        if self.popup.as_ref().is_some_and(|p| matches!(p.kind, Panel::Select(_, Selector::Effort))) {
+            self.anchored_tip(ui, msg, x, n.bounds.y, n.bounds.bottom());
+        } else {
+            self.draw_tip(ui, msg, x, y);
+        }
     }
-    fn draw_tip<B: TextBackend>(&self, ui: &mut Ui<'_, B>, msg: &str, x: f32, y: f32) {
+
+    pub(super) fn draw_tip<B: TextBackend>(&self, ui: &mut Ui<'_, B>, msg: &str, x: f32, y: f32) {
+        let bottom = y + 14. * ui.scale;
+        self.anchored_tip(ui, msg, x, y, bottom);
+    }
+
+    fn anchored_tip<B: TextBackend>(&self, ui: &mut Ui<'_, B>, msg: &str, x: f32, y: f32, bottom: f32) {
         let (p, k) = (ui.palette, ui.scale);
         let mut wrapped = Vec::new();
         for line in msg.lines().take(8) {
@@ -511,7 +612,7 @@ impl App {
         let w = (lines.clone().map(|s| ui.measure(s, Style::Control)).fold(0., f32::max) + 20. * k).min(self.size.w - 8. * k);
         let line = ui.line_height(Style::Control);
         let h = lines.clone().count() as f32 * line + 12. * k;
-        let r = Rect::new(x.min(self.size.w - w - 4. * k), if y > h + 8. * k { y - h - 8. * k } else { (y + 22. * k).min(self.size.h - h - 4. * k) }, w, h);
+        let r = Rect::new(x.min(self.size.w - w - 4. * k), if y > h + 8. * k { y - h - 8. * k } else { (bottom + 8. * k).min(self.size.h - h - 4. * k) }, w, h);
         ui.gfx.dl.shadow(r, p.shadow, 6. * k, 10. * k);
         ui.gfx.dl.round_rect(r, p.input, 6. * k);
         ui.gfx.dl.outline(r, p.border, 6. * k, k);
@@ -519,8 +620,8 @@ impl App {
             ui.label(Rect::new(r.x + 10. * k, r.y + 6. * k + i as f32 * line, w - 20. * k, line), s, Style::Control, p.text);
         }
     }
-    fn icon<B: TextBackend>(&self, ui: &mut Ui<'_, B>, id: ProjectId, r: Rect) {
-        if self.settings.project_icons && self.icons.get(&id).is_some_and(|key| ui.gfx.image(*key, r)) {
+    pub(super) fn icon<B: TextBackend>(&self, ui: &mut Ui<'_, B>, id: ProjectId, r: Rect) {
+        if self.settings.project_icons && self.icons.get(&id).is_some_and(|icon| icon.draw(ui, r)) {
             return;
         }
         let p = ui.palette;
@@ -528,321 +629,6 @@ impl App {
         let color = p.secondary;
         let pt = |x: f32, y: f32| (r.x + x * k, r.y + y * k);
         ui.gfx.dl.polyline(&[pt(1., 6.), pt(1., 3.5), pt(2., 2.5), pt(6., 2.5), pt(8., 4.5), pt(14., 4.5), pt(15., 5.5), pt(15., 12.5), pt(14., 13.5), pt(2., 13.5), pt(1., 12.5), pt(1., 6.), pt(14.5, 6.)], 1.2 * k, color);
-    }
-    fn rebuild_sidebar(&mut self) {
-        self.sidebar_dirty = false;
-        self.sidebar_rows.clear();
-        self.navigation.refresh(&self.chats);
-        self.attention.projects.clear();
-        self.projects.sort_by_key(|p| p.order);
-        let mut grouped: HashMap<ProjectId, Vec<&Chat>> = HashMap::new();
-        for c in self.chats.values().filter(|c| c.persisted) {
-            grouped.entry(c.meta.project).or_default().push(c)
-        }
-        for p in &self.projects {
-            let mut chats = grouped.remove(&p.id).unwrap_or_default();
-            chats.retain(|c| (p.archived || c.meta.archived) == self.archive);
-            if p.archived != self.archive && chats.is_empty() {
-                continue;
-            }
-            self.sidebar_rows.push((p.id, None));
-            if let Some(mark) = chats.iter().filter_map(|c| c.mark()).min() {
-                self.attention.projects.insert(p.id, mark);
-            }
-            if p.collapsed {
-                continue;
-            }
-            chats.sort_by_key(|c| (!c.meta.pinned, std::cmp::Reverse(c.meta.active_ms), c.meta.id));
-            self.sidebar_rows.extend(chats.into_iter().map(|c| (p.id, Some(c.meta.id))))
-        }
-    }
-    fn sidebar<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, side: Rect, open: bool) {
-        if self.sidebar_dirty {
-            self.rebuild_sidebar()
-        }
-        let k = ui.scale;
-        let l = self.lang();
-        let p = ui.palette;
-        if self.crowded {
-            ui.gfx.dl.shadow(side, p.shadow, 0., 16. * k)
-        }
-        let faint = self.settings.appearance.transparent && ui.gfx.supports_transparency && !self.crowded;
-        let a = if faint { ((self.settings.appearance.sidebar.clamp(65, 100) as u16 * 255 + 50) / 100) as u8 } else { 255 };
-        ui.gfx.dl.rect(side, p.sidebar.alpha(a));
-        ui.gfx.dl.rect(Rect::new(side.right() - k, side.y, k, side.h), p.border);
-        self.surface.hits.set_layer(1);
-        let visible = overlap(side, self.size);
-        let interactive = if open { visible } else { Rect::default() };
-        if open {
-            self.surface.group(Role::Tree, l.t(L::Projects), visible, Region::Sidebar, 2);
-        }
-        self.surface.put(visible, Action::Disabled, Role::Pane, l.t(L::Projects));
-        self.surface.clip(Some(interactive));
-        for (hint, a, y) in [
-            if self.settings.preferred_provider().is_some() { (L::New, Action::New(self.layout.focused()), side.y + 8. * k) } else { (L::EnableProvider, Action::ManageProviders, side.y + 8. * k) },
-            (L::Search, Action::Open(Panel::Palette), side.y + 40. * k),
-            (L::Add, Action::Add(None), side.y + 72. * k),
-            (L::Archive, Action::Archive, side.bottom() - 72. * k),
-            (L::Settings, Action::Open(Panel::Settings), side.bottom() - 40. * k),
-        ] {
-            let mut r = Rect::new(side.x + 8. * k, y, side.w - 16. * k, 32. * k);
-            let dot = if hint == L::New && self.settings.codex {
-                let width = (ui.measure("Dot", Style::Control) + 42. * k).min(r.w * 0.4);
-                let button = Rect::new(r.right() - width, y, width, r.h);
-                r.w = (r.w - width - 4. * k).max(0.);
-                Some(button)
-            } else {
-                None
-            };
-            let hover = if a == Action::Archive && self.archive { Some(p.hover) } else { self.surface.feedback.hover(ui, r, ui.hovered(r)) };
-            if let Some(color) = hover {
-                ui.gfx.dl.round_rect(r, color, 6. * k)
-            }
-            sidebar_icon(ui, hint, r.x + 16. * k, y + 16. * k);
-            ui.label(Rect::new(r.x + 36. * k, y, r.w - 40. * k, r.h), l.t(hint), Style::Control, p.text);
-            let available = hint == L::Settings && self.update_available();
-            if available {
-                ui.gfx.dl.circle(Rect::new(r.right() - 18. * k, r.y + r.h / 2. - 3. * k, 6. * k, 6. * k), p.accent);
-            }
-            if let Some(node) = self.surface.put(r, a, Role::Button, l.t(hint)) {
-                if available {
-                    node.help = Some(ui.say("Update available in About Syntra", "Доступно обновление в разделе «О Syntra»").into());
-                }
-            }
-            if let Some(button) = dot {
-                self.dot_button(ui, button);
-            }
-        }
-        let work_height = self.working_section(ui, side);
-        let short = side.h < 246. * k;
-        let offset = if short { 104. } else { 140. } * k;
-        let view = Rect::new(side.x, side.y + offset, side.w, (side.h - offset - 72. * k - work_height - if work_height > 0. { 7. * k } else { 0. }).max(0.));
-        if !short {
-            ui.label(Rect::new(side.x + 18. * k, view.y - 30. * k, side.w - 36. * k, 26. * k), l.t(if self.archive { L::Archive } else { L::Projects }), Style::Caption, p.secondary);
-        }
-        let h = (if self.settings.appearance.compact { 26. } else { 30. } * k).max(ui.line_height(Style::Control) + 4. * k);
-        self.side_max = (self.sidebar_rows.len() as f32 * h - view.h).max(0.);
-        self.side_scroll = self.side_scroll.min(self.side_max);
-        self.surface.clip(Some(overlap(view, interactive)));
-        let first = ui.gfx.dl.instances.len();
-        let start = (self.side_scroll / h) as usize;
-        let end = (start + (view.h / h).ceil() as usize + 1).min(self.sidebar_rows.len());
-        if open {
-            self.watch_projects(start..end);
-        }
-        self.transitions.retain_projects(&self.sidebar_rows[start..end]);
-        self.navigation.waves.retain(|id, _| self.sidebar_rows[start..end].iter().any(|(_, s)| s == &Some(*id)));
-        for i in start..end {
-            let (project, session) = self.sidebar_rows[i];
-            let r = Rect::new(side.x + 8. * k, view.y + i as f32 * h - self.side_scroll, side.w - 16. * k, h);
-            let sel = session.is_some() && session == self.current();
-            let context = matches!(self.popup.as_ref().map(|popup|&popup.kind), Some(Panel::Chat(id)) if session==Some(*id));
-            let hover = if sel { Some(p.pressed) } else { self.surface.feedback.hover(ui, r, ui.hovered(r) && ui.hovered(view)) };
-            if let Some(color) = hover {
-                ui.gfx.dl.round_rect(r, color, 6. * k)
-            }
-            if context {
-                ui.gfx.dl.round_rect(r, p.selected, 6. * k);
-                ui.gfx.dl.outline(r.inset(k, k), p.accent, 6. * k, k);
-            }
-            if let Some(c) = session.and_then(|id| self.chats.get(&id)) {
-                let title = c.title(l);
-                let id = c.meta.id;
-                if c.meta.pinned {
-                    center(ui, Rect::new(side.x + 17. * k, r.y, 16. * k, h), "◆", Style::Caption, p.secondary)
-                }
-                let mut label = Rect::new(side.x + 42. * k, r.y, side.w - 60. * k, h);
-                let state = chat_label(c);
-                reserve_status(ui, &mut label, state);
-                if r.y < view.bottom() && r.bottom() > view.y {
-                    navigation::title(&mut self.navigation, ui, c, label, &title, open && self.settings.appearance.shimmer);
-                }
-                if let Some(n) = self.surface.put(r, Action::Reveal(id, None), Role::TreeItem, &title) {
-                    n.selected = Some(sel);
-                    describe_mark(n, l, state);
-                }
-            } else if let Some(pr) = self.projects.iter().find(|pr| pr.id == project) {
-                let angle = self.transitions.project(ui, pr);
-                ui.gfx.dl.chevron((side.x + 20. * k, r.y + 14. * k), 8. * k, angle, 1.3 * k, p.secondary);
-                self.icon(ui, project, Rect::new(side.x + 32. * k, r.y + 6. * k, 16. * k, 16. * k));
-                let label = self.project_label(pr);
-                let mut name_rect = Rect::new(side.x + 56. * k, r.y, side.w - 80. * k, h);
-                let state = mark(ui, self.attention.projects.get(&project).map(|m| m.label()), r.right() - 14. * k, r.y + h * 0.5);
-                if state.is_some() {
-                    name_rect.w -= 14. * k;
-                }
-                let extra_buttons = self.project_accessories(ui, pr, r, &mut name_rect);
-                if let Some(extra) = label.strip_prefix(&pr.name).and_then(|s| s.strip_prefix(" · ")) {
-                    let width = ui.measure(extra, Style::Caption).min(name_rect.w * 0.42);
-                    ui.label(Rect::new(name_rect.right() - width, r.y, width, h), extra, Style::Caption, p.secondary);
-                    name_rect.w -= width + 6. * k
-                }
-                ui.label(name_rect, &pr.name, Style::Control, p.text);
-                if let Some(n) = self.surface.put(r, Action::Expand(project), Role::TreeItem, &label) {
-                    describe_mark(n, l, state);
-                    if let Some(w) = pr.workspaces.first() {
-                        n.help = Some(format!("{}\n{}", n.name, w.root.path));
-                    }
-                    n.expanded = Some(!pr.collapsed)
-                }
-                for (bounds, action, name, detail) in extra_buttons {
-                    if let Some(n) = self.surface.put(bounds, action, Role::Button, &name) {
-                        n.help = Some(detail)
-                    }
-                }
-            }
-        }
-        ui.gfx.dl.confine(first, view);
-        self.surface.clip(None);
-        if self.side_max > 0. {
-            let h = (view.h * view.h / (view.h + self.side_max)).max(20. * k).min(view.h);
-            let thumb_bounds = Rect::new(side.right() - 10. * k, view.y + (view.h - h) * self.side_scroll / self.side_max, 3. * k, h);
-            ui.gfx.dl.round_rect(thumb_bounds, p.track, 2. * k);
-            self.surface.feedback.scroll_thumb(ui, thumb_bounds, view.h, self.side_max, None);
-        }
-        if open && side.x == 0. {
-            self.surface.put(Rect::new(side.right() - 4. * k, side.y, 7. * k, side.h), Action::Resize, Role::Splitter, l.t(L::Resize));
-        }
-    }
-    fn working_section<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, side: Rect) -> f32 {
-        let k = ui.scale;
-        let p = ui.palette;
-        let all = self.navigation.working.len();
-        if self.archive || !self.settings.working || all == 0 || side.h < 330. * k {
-            return 0.;
-        }
-        let open = self.settings.working_open;
-        let progress = self.transitions.working(ui, open);
-        use navigation::WorkRow;
-        let rows = if progress > 0. { self.navigation.work_preview(side.h / k - 300.) } else { Default::default() };
-        let height = (36. + rows.iter().map(WorkRow::height).sum::<f32>() * progress) * k;
-        let head = Rect::new(side.x + 8. * k, side.bottom() - 72. * k - height, side.w - 16. * k, 32. * k);
-        let label = if ui.russian { format!("В работе  {all}") } else { format!("Working  {all}") };
-        ui.gfx.dl.rect(Rect::new(side.x + 16. * k, head.y, side.w - 32. * k, k), p.border);
-        if let Some(hover) = self.surface.feedback.hover(ui, head, ui.hovered(head)) {
-            ui.gfx.dl.round_rect(head, hover, 5. * k)
-        }
-        ui.gfx.dl.chevron((side.x + 20. * k, head.y + 16. * k), 8. * k, 90. * progress, 1.3 * k, p.secondary);
-        ui.label(Rect::new(side.x + 34. * k, head.y, head.w - 64. * k, head.h), &label, Style::Caption, p.secondary);
-        if let Some(node) = self.surface.put(head, Action::FoldWorking, Role::Button, &label) {
-            node.expanded = Some(open)
-        }
-        if rows.iter().filter(|row| matches!(row, WorkRow::Chat(_))).count() < all || self.has_working_workers() {
-            self.surface.button(ui, Rect::new(head.right() - 32. * k, head.y, 32. * k, head.h), Action::Open(Panel::Working), ui.say("All active chats and unread results", "Все активные чаты и непросмотренные результаты"), "…");
-        }
-        let first = ui.gfx.dl.instances.len();
-        let view = Rect::new(side.x, head.bottom(), side.w, height - head.h);
-        let outer = self.surface.clip;
-        self.surface.clip(Some(if open { outer.map_or(view, |r| overlap(view, r)) } else { Rect::default() }));
-        let mut y = head.bottom();
-        for row in rows {
-            let r = Rect::new(head.x, y, head.w, (row.height() - 1.) * k);
-            y += row.height() * k;
-            if let Some(hover) = self.surface.feedback.hover(ui, r, ui.hovered(view) && ui.hovered(r)) {
-                ui.gfx.dl.round_rect(r, hover, 5. * k)
-            }
-            let id = match row {
-                WorkRow::Heading(group, count) => {
-                    let expanded = !self.navigation.folded(group);
-                    let label = group.label(self.lang(), count);
-                    ui.gfx.dl.chevron((r.x + 18. * k, r.y + r.h / 2.), 7. * k, if expanded { 90. } else { 0. }, 1.3 * k, p.secondary);
-                    ui.label(Rect::new(r.x + 34. * k, r.y, r.w - 40. * k, r.h), &label, Style::Caption, p.secondary);
-                    if let Some(node) = self.surface.put(r, Action::FoldWorkGroup(group), Role::Button, &label) {
-                        node.expanded = Some(expanded);
-                    }
-                    continue;
-                }
-                WorkRow::Chat(id) => id,
-            };
-            let Some(c) = self.chats.get(&id) else { continue };
-            self.icon(ui, c.meta.project, Rect::new(r.x + 9. * k, r.y + 7. * k, 16. * k, 16. * k));
-            let title = c.title(self.lang());
-            let location = self.working_location(c);
-            let detail = self.working_detail(c, &location, ui.now_ms);
-            if let Some(started) = c.work_start().filter(|_| !self.navigation.hidden && c.mark().is_none() && c.work_activity() == Activity::Running) {
-                let ms = ui.now_ms.saturating_sub(started).max(0) as u64;
-                ui.wake_in(Duration::from_millis(60_000 - ms % 60_000));
-            }
-            ui.label(Rect::new(r.x + 34. * k, r.y + 2. * k, r.w - 60. * k, 21. * k), &title, Style::Control, p.text);
-            let line = Rect::new(r.x + 34. * k, r.y + 22. * k, r.w - 40. * k, 19. * k);
-            let state = chat_label(c);
-            if let Some(label) = c.pending_label() {
-                let room = line.w - ui.measure(&location, Style::Caption) - 26. * k;
-                let short = if label == L::NeedsReply { ui.say("Question", "Вопрос") } else { ui.say("Approval", "Разрешение") };
-                let status = [self.lang().t(label), short].into_iter().find(|s| ui.measure(s, Style::Caption) <= room).unwrap_or_default();
-                let w = prompt_label(ui, line, label, status);
-                ui.label(Rect::new(line.x + w + 7. * k, line.y, line.w - w - 7. * k, line.h), &location, Style::Caption, p.secondary);
-            } else {
-                let caption = if c.mark().is_some() && ui.measure(&detail, Style::Caption) > line.w { &location } else { &detail };
-                ui.label(line, caption, Style::Caption, p.secondary);
-                mark(ui, state, r.right() - 14. * k, r.y + 13. * k);
-            }
-            if let Some(n) = self.surface.put(r, Action::Working(id), Role::Button, &title) {
-                describe_mark(n, Lang(ui.russian), state);
-                n.help = Some(format!("{title}\n{detail}"));
-            }
-        }
-        ui.gfx.dl.confine(first, view);
-        self.surface.clip(outer);
-        height
-    }
-
-    fn project_accessories<B: TextBackend>(&self, ui: &mut Ui<'_, B>, pr: &Project, r: Rect, name: &mut Rect) -> Vec<(Rect, Action, String, String)> {
-        let k = ui.scale;
-        let p = ui.palette;
-        let mut out = Vec::new();
-        let mut right = name.right() + 8. * k;
-        if self.attention.projects.contains_key(&pr.id) {
-            right -= 8. * k
-        }
-        if let Some((root, stats)) = self.project_root(pr).and_then(|root| self.navigation.stats.get(root).map(|s| (root, s))).filter(|(_, s)| s.changed > 0) {
-            let mut x = right;
-            for (n, sign, color) in [(stats.deletions, "−", p.red), (stats.additions, "+", p.green)] {
-                if n == 0 {
-                    continue;
-                }
-                let value = if n >= 1000000 {
-                    format!("{sign}{}M", n / 1_000_000)
-                } else if n >= 10000 {
-                    format!("{sign}{}k", n / 1000)
-                } else {
-                    format!("{sign}{n}")
-                };
-                let width = ui.measure(&value, Style::Caption).ceil() + k;
-                if x - width - name.x < 32. * k {
-                    break;
-                }
-                let label = Rect::new(x - width, r.y, width, r.h);
-                ui.label(label, &value, Style::Caption, color);
-                x = label.x - 6. * k;
-            }
-            if x == right {
-                x -= 14. * k;
-                ui.gfx.dl.ring(Rect::new(x + 3. * k, r.y + r.h / 2. - 3. * k, 6. * k, 6. * k), p.neutral, k);
-            }
-            let zone = Rect::new(x, r.y, right - x, r.h);
-            let detail = navigation::stats_detail(stats, ui.russian);
-            out.push((zone, Action::Open(Panel::Changes(root.clone())), format!("{} · {} +{} −{}", pr.name, self.lang().t(L::GitChanges), stats.additions, stats.deletions), detail));
-            right = x;
-        }
-        if ui.hovered(r) && !pr.archived && self.settings.preferred_provider().is_some() && right - name.x > 54. * k {
-            if let Some(w) = self.project_root(pr).and_then(|root| pr.workspaces.iter().find(|w| w.root == *root)) {
-                let rect = Rect::new(right - 21. * k, r.y + 2. * k, 22. * k, r.h - 4. * k);
-                if ui.hovered(rect) {
-                    ui.gfx.dl.round_rect(rect, p.selected, 4. * k)
-                }
-                center(ui, rect, "+", Style::Strong, p.text);
-                let label = self.lang().t(L::New).to_owned();
-                out.push((rect, Action::NewIn(pr.id, w.id), label.clone(), label));
-                right = rect.x - 5. * k;
-            }
-        }
-        if let Some(n) = self.navigation.counts.get(&pr.id).filter(|n| **n > 1 && right - name.x > 100. * k) {
-            right -= 22. * k;
-            center(ui, Rect::new(right, r.y, 20. * k, r.h), &n.to_string(), Style::Caption, p.secondary);
-        }
-        name.w = (right - name.x - 4. * k).max(0.);
-        out
     }
 
     fn tabs<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, id: PaneId, r: Rect) {
@@ -858,8 +644,7 @@ impl App {
         let zoom_width = if self.layout.focus_history().len() > 1 { 34. * k } else { 0. };
         let request = self.zoomed.and_then(|_| {
             let current = self.current();
-            let (_, ids) = self.navigation.work_groups().find(|(group, _)| *group == navigation::WorkGroup::Answer)?;
-            let chat = ids.iter().find_map(|&id| self.chats.get(&id).filter(|_| Some(id) != current))?;
+            let chat = self.navigation.work_groups().filter(|(group, _)| matches!(group, navigation::WorkGroup::Permission | navigation::WorkGroup::Answer)).flat_map(|(_, ids)| ids).find_map(|&id| self.chats.get(&id).filter(|_| Some(id) != current))?;
             let label = chat.pending_label()?;
             let name = format!("{} · {}", l.t(label), self.codex_tab_title(chat, l));
             let text = if r.w >= 600. * k {
@@ -878,8 +663,7 @@ impl App {
         let dot_width = if dot { ui.measure("Dot", Style::Control) + 42. * k } else { 0. };
         let over = count > 1. && count * 128. * k > available - 36. * k - dot_width;
         let room = (available - dot_width - if over { 84. * k } else { 36. * k }).max(1.);
-        let single_prompt = matches!(pane.tabs.as_slice(), [t] if self.session(t.id).and_then(|id| self.chats.get(&id)).and_then(Chat::pending_label).is_some());
-        let cap = if single_prompt { 308. } else { 220. };
+        let cap = 220.;
         let tw = (room / count).clamp(128. * k, cap * k).min(room);
         let rail = self.rails.entry(id).or_default();
         rail.max = (count * tw - room).max(0.);
@@ -897,7 +681,7 @@ impl App {
         let viewport = Rect::new(r.x, r.y, room, h);
         self.surface.clip(Some(viewport));
         let first = ui.gfx.dl.instances.len();
-        let dragging = matches!(&self.capture, Some(Capture::Drag(d)) if d.moving);
+        let dragging = matches!(&self.capture, Some(Capture::Drag(d)) if d.moving && !matches!(d.origin, Action::Expand(_)));
         let (selection, end) = rail.animate(ui, pane, viewport, tw, dragging, &mut self.surface);
         if let Some(tile) = selection.map(|r| r.inset(2. * k, 3. * k)) {
             ui.gfx.dl.round_rect(tile, p.selected, 6. * k);
@@ -933,13 +717,38 @@ impl App {
             let status = chat.and_then(chat_label);
             let mut label = Rect::new(x, r.y, (tab.right() - 27. * k - x).max(0.), h);
             if label.w >= 18. * k {
-                reserve_status(ui, &mut label, status);
+                let motion = ui.animate;
+                ui.animate &= chat.and_then(Chat::work_start).is_none_or(|start| crate::duration::live_ms(ui.now_ms, start).is_some());
+                let color = mark_color(ui, status);
+                let badge = self.navigation.badges.entry(t.id).or_insert_with(|| navigation::Badge::new(ui.now, status));
+                let color = badge.update(ui, status, color);
+                status_dot(ui, color, label.right() - 6. * k, label.y + label.h * 0.5);
+                label.w -= 16. * k;
+                ui.animate = motion;
             }
             ui.label(label, &title, Style::Control, p.text);
             ui.gfx.dl.confine(content, tab);
             if let Some(n) = self.surface.put(tab, Action::Tab(t.id), Role::Tab, &title) {
                 n.selected = Some(active);
                 describe_mark(n, l, status);
+                let failure = chat.and_then(|c| c.failure_label(l));
+                let description = match status {
+                    Some(L::ChatFailed) => failure.as_deref().unwrap_or(l.t(L::ChatFailed)),
+                    Some(L::ChatFinished) => ui.say("Work complete", "Работа завершена"),
+                    Some(L::NeedsReply) => ui.say("Reply required", "Требуется ответ"),
+                    Some(L::NeedsPermission) => ui.say("Permission required", "Требуется разрешение"),
+                    Some(label) => l.t(label),
+                    None => "",
+                };
+                if !description.is_empty() {
+                    let mut help = format!("{title}\n{description}");
+                    if status == Some(L::Running) {
+                        if let Some(ms) = chat.and_then(|c| c.work_duration(ui.now_ms)) {
+                            help.push_str(&format!(" · {}", crate::duration::elapsed(ms, ui.russian)));
+                        }
+                    }
+                    n.help = Some(help);
+                }
             }
             if close && tab.w >= 28. * k {
                 self.surface.button(ui, Rect::new(tab.right() - 24. * k, r.y + 7. * k, 20. * k, 20. * k), Action::Close(t.id), l.t(L::CloseTab), "×")
@@ -979,7 +788,7 @@ impl App {
         ui.gfx.dl.rect(Rect::new(r.x, r.y + h - k, r.w, k), p.border)
     }
     fn preview<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>) {
-        let Some((x, y)) = self.pointer.filter(|_| matches!(&self.capture,Some(Capture::Drag(d)) if d.moving)) else {
+        let Some((x, y)) = self.pointer.filter(|&(x, y)| matches!(&self.capture, Some(Capture::Drag(d)) if d.moving && !matches!(d.origin, Action::Expand(_)) && (d.entry().is_none() || !self.on_side(x, y)))) else {
             self.transitions.preview(ui, None);
             return;
         };
@@ -995,7 +804,7 @@ impl App {
         } else if let Action::Tab(t) = d.origin {
             self.session(t).and_then(|id| self.chats.get(&id)).map(|c| self.codex_tab_title(c, self.lang()))
         } else {
-            None
+            d.origin.drag_session().and_then(|id| self.chats.get(&id)).map(|c| self.codex_tab_title(c, self.lang()))
         }
         .unwrap_or(self.lang().t(L::New).into());
         if !self.on_side(x, y) && !d.unavailable {
@@ -1015,33 +824,15 @@ impl App {
                         }
                     }
                 }
-                Some(Destination::Edge { pane, side }) => {
-                    if let Some(a) = self.solved.area(pane) {
-                        let mut r = rect(a);
-                        match side {
-                            Side::Left | Side::Right => {
-                                r.w *= 0.5;
-                                if side == Side::Right {
-                                    r.x += r.w
-                                }
-                            }
-                            _ => {
-                                r.h *= 0.5;
-                                if side == Side::Bottom {
-                                    r.y += r.h
-                                }
-                            }
-                        }
-                        target = Some(r)
-                    }
-                }
+                Some(Destination::Edge { .. } | Destination::Root { .. }) => target = d.preview.map(rect),
                 _ => {}
             }
         }
         self.transitions.preview(ui, target);
-        let right = self.space.x + self.space.w - 164. * k;
-        let bottom = self.space.y + self.space.h - 34. * k;
-        let ghost = Rect::new((x + 10. * k).min(right), (y + 12. * k).min(bottom), 160. * k, 30. * k);
+        let width = (ui.measure(&title, Style::Control) + 22. * k).clamp(104. * k, 212. * k).min(self.size.w);
+        let right = self.size.w - width - 4. * k;
+        let bottom = self.size.h - 34. * k;
+        let ghost = Rect::new((x + 10. * k).min(right).max(0.), (y + 12. * k).min(bottom).max(0.), width, 30. * k);
         ui.gfx.dl.round_rect(ghost, p.pressed.alpha(220), 6. * k);
         center(ui, ghost.inset(8. * k, 0.), &title, Style::Control, if d.unavailable { p.red } else { p.text })
     }
@@ -1141,6 +932,11 @@ fn sidebar_icon<B: TextBackend>(ui: &mut Ui<'_, B>, icon: L, x: f32, y: f32) {
                 }
             }
         }
+        L::Statistics => {
+            for (dx, h) in [(-5., 6.), (0., 13.), (5., 9.)] {
+                dl.round_rect(rect(dx - 1.1, 6. - h, 2.2, h), color, k);
+            }
+        }
         L::Archive => {
             dl.outline(rect(-6., -3., 12., 9.), color, 1.5 * k, stroke);
             dl.outline(rect(-7., -6., 14., 4.), color, k, stroke);
@@ -1167,7 +963,7 @@ fn describe_mark(node: &mut Node, l: Lang, state: Option<L>) {
 }
 
 fn chat_label(c: &Chat) -> Option<L> {
-    c.pending_label().or_else(|| c.notice.mark().map(attention::Mark::label)).or_else(|| (c.work_activity() == Activity::Running).then_some(L::Running))
+    (c.work_activity() != Activity::Quiet || c.mark().is_some()).then(|| c.work_state())
 }
 
 fn reserve_status<B: TextBackend>(ui: &mut Ui<'_, B>, title: &mut Rect, state: Option<L>) {
@@ -1207,19 +1003,26 @@ fn prompt_label<B: TextBackend>(ui: &mut Ui<'_, B>, r: Rect, label: L, text: &st
     18. * k + ui.label(Rect::new(r.x + 18. * k, r.y, (r.w - 18. * k).max(0.), r.h), text, Style::Caption, amber)
 }
 
-fn mark<B: TextBackend>(ui: &mut Ui<'_, B>, label: Option<L>, x: f32, y: f32) -> Option<L> {
+fn mark_color<B: TextBackend>(ui: &mut Ui<'_, B>, state: Option<L>) -> Color {
     let p = ui.palette;
-    let k = ui.scale;
-    let label = label?;
-    let r = Rect::new(x - 4. * k, y - 4. * k, 8. * k, 8. * k);
-    match label {
-        L::Attention => ui.gfx.dl.polyline(&[(x, r.y), (r.right(), y), (x, r.bottom()), (r.x, y), (x, r.y)], 1.5 * k, p.amber),
-        L::ChatFailed => {
-            let top = (x, y - 5. * k);
-            ui.gfx.dl.polyline(&[top, (x + 5. * k, r.bottom()), (x - 5. * k, r.bottom()), top], 1.5 * k, p.red);
-        }
-        L::Running => ui.gfx.dl.ring(r, p.green, 1.8 * k),
-        _ => ui.gfx.dl.circle(r.inset(k / 2., k / 2.), p.blue),
+    match state {
+        Some(L::NeedsReply | L::NeedsPermission | L::Attention) => p.amber,
+        Some(L::ChatFailed) => p.red,
+        Some(L::Running) => crate::duration::working(ui),
+        Some(L::ChatFinished) => p.green,
+        _ => Color::default(),
     }
-    Some(label)
+}
+
+fn status_dot<B: TextBackend>(ui: &mut Ui<'_, B>, color: Color, x: f32, y: f32) {
+    if color.0 >> 24 != 0 {
+        let d = (7. * ui.scale).round();
+        ui.gfx.dl.circle(Rect::new((x - d * 0.5).round(), (y - d * 0.5).round(), d, d), color);
+    }
+}
+
+fn mark<B: TextBackend>(ui: &mut Ui<'_, B>, label: Option<L>, x: f32, y: f32) -> Option<L> {
+    let color = mark_color(ui, label);
+    status_dot(ui, color, x, y);
+    label
 }

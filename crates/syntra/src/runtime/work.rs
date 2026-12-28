@@ -1,7 +1,7 @@
 use super::*;
 use syntra_core::phrase;
 use syntra_host::proto::{Request, Reply, HostErrorKind};
-use syntra_ui::effect::{FilePreview, IconState, OpenAction, ResolvedLink};
+use syntra_ui::effect::{FilePreview, OpenAction, ResolvedLink};
 use syntra_core::command::Attachment;
 use syntra_core::git::{AgentEdit, EditAction, EditResult, GitData};
 use std::path::Path;
@@ -10,6 +10,10 @@ const LIMIT: usize = 64 << 20;
 const PREVIEW_LIMIT: usize = 1 << 20;
 
 mod git;
+mod maintenance;
+pub(super) use maintenance::maintenance_message;
+mod capture;
+pub(super) use capture::read_source;
 
 #[derive(Clone, Default)]
 pub struct Cancellation(Arc<AtomicBool>);
@@ -39,12 +43,18 @@ enum Key {
     Compare(u64),
     Export(u64),
     InspectTurn(u64),
+    Statistics(u64),
     TurnUsage(u64),
     Utility(u64),
+    Maintenance(u64),
     FileSuggestions(u64),
     Find(SessionId),
     Icon(ProjectId),
+    AutoIcon(ProjectId),
+    Choices(ProjectId),
     Image(u64),
+    CheckImage(u64),
+    Capture(SessionId),
     GalleryIndex(u64),
     GalleryPage(u64),
     Attach(SessionId),
@@ -60,6 +70,7 @@ impl Key {
             Effect::ReviewEdit { request, session, .. } => Key::Edit(*session, *request),
             Effect::CopyRange { .. } => Key::Copy,
             Effect::CheckAttachments { request, .. } => Key::CheckAttachments(*request),
+            Effect::Statistics { request, .. } => Key::Statistics(*request),
             Effect::SearchHistory { .. } => Key::History,
             Effect::BrowseImport { request, provider, .. } => Key::Import(*request, *provider),
             Effect::CompareHistory { request, .. } => Key::Compare(*request),
@@ -67,17 +78,21 @@ impl Key {
             Effect::InspectTurn { request, .. } => Key::InspectTurn(*request),
             Effect::LoadTurnUsage { request, .. } => Key::TurnUsage(*request),
             Effect::ImportOne { request, entry, .. } => Key::Import(*request, entry.provider),
+            Effect::Maintain { request, .. } => Key::Maintenance(*request),
             Effect::Utility { request, .. } => Key::Utility(*request),
             Effect::FileSuggestions { request, .. } => Key::FileSuggestions(*request),
             Effect::FindInSession { session, .. } => Key::Find(*session),
             Effect::GalleryIndex { request, .. } => Key::GalleryIndex(*request),
             Effect::GalleryPage { request, .. } => Key::GalleryPage(*request),
             Effect::DecodeImage { key, .. } => Key::Image(*key),
+            Effect::CheckImage { key, .. } => Key::CheckImage(*key),
+            Effect::LocateImage { .. } => Self::Other(phrase!("Could not restore the image.", "Не удалось восстановить изображение.")),
             Effect::RestoreIcons(_) => Self::Other(phrase!("Could not restore project icons.", "Не удалось восстановить значки проектов.")),
-            Effect::SetProjectIcon { project, .. } => Key::Icon(*project),
+            Effect::SetProjectIcon { project, .. } | Effect::RefreshIcon(project) | Effect::ChooseIcon { project, .. } => Key::Icon(*project),
+            Effect::DiscoverIcons { project } => Key::Choices(*project),
             Effect::AttachFiles { session, .. } | Effect::StorePastedImage { session, .. } => Self::Attach(*session),
             Effect::OpenResource { action: OpenAction::Preview(key), .. } => Self::Preview(*key),
-            Effect::OpenResource { action, .. } | Effect::EmbeddedImage { action, .. } => Self::Other(match action {
+            Effect::OpenResource { action, .. } | Effect::EmbeddedImage { action, .. } | Effect::StoredImage { action, .. } => Self::Other(match action {
                 OpenAction::Open => phrase!("Could not open the file or folder.", "Не удалось открыть файл или папку."),
                 OpenAction::Reveal => phrase!("Could not show the file in its folder.", "Не удалось показать файл в папке."),
                 OpenAction::Save => phrase!("Could not save a copy of the file.", "Не удалось сохранить копию файла."),
@@ -94,6 +109,7 @@ impl Key {
 }
 
 enum Check {
+    Icon(icons::Task),
     History(Box<import::Check>),
     Edit(Box<AgentEdit>),
 }
@@ -120,7 +136,7 @@ struct Output {
     comparison: Option<(Box<import::Check>, syntra_core::history::ComparisonResult)>,
     git: Option<Box<Reply>>,
     update: Option<Update>,
-    icon: Option<(ProjectId, Option<Vec<u8>>)>,
+    icon: Option<(ProjectId, Box<icons::Outcome>)>,
 }
 
 impl From<Update> for Output {
@@ -132,15 +148,22 @@ impl From<Update> for Output {
 pub(super) struct Pool {
     git: git::Monitor,
     jobs: Sender<Job>,
+    captures: Sender<capture::Capture>,
+    capture_keys: HashMap<u64, (SessionId, NativeId)>,
+    image_requests: VecDeque<(u64, Effect)>,
     deferred: VecDeque<(Target, Effect, usize)>,
     pub results: Receiver<Completed>,
+    sender: Sender<Completed>,
+    maintenance: HashMap<u64, (QuotaScope, bool)>,
+    utilities: HashMap<u64, (ProviderKind, Target)>,
     pending: HashMap<u64, (Key, Cancellation, usize)>,
     next: u64,
 }
 
 impl Pool {
     pub(super) fn blocks_restart(&self) -> bool {
-        self.pending.values().any(|(key, _, _)| matches!(key, Key::Import(..) | Key::Export(_) | Key::Edit(..) | Key::Utility(_) | Key::Icon(_) | Key::Attach(_) | Key::CheckAttachments(_) | Key::Other(_))) || !self.deferred.is_empty()
+        self.pending.values().any(|(key, _, _)| matches!(key, Key::Capture(_) | Key::Import(..) | Key::Export(_) | Key::Edit(..) | Key::Utility(_) | Key::Maintenance(_) | Key::Icon(_) | Key::Attach(_) | Key::CheckAttachments(_) | Key::Other(_)))
+            || !self.deferred.is_empty()
     }
 
     pub(super) fn depths(&self) -> [usize; 4] {
@@ -148,22 +171,32 @@ impl Pool {
     }
     pub fn new(port: Arc<dyn WorkPort>) -> std::io::Result<Self> {
         let (jobs, rx) = bounded::<Job>(64);
+        let (captures, images) = bounded::<capture::Capture>(32);
         let (tx, results) = bounded(8);
         for i in 0..2 {
             let rx = rx.clone();
+            let images = images.clone();
             let tx = tx.clone();
             let port = port.clone();
-            thread::Builder::new().name(format!("work-{i}")).spawn(move || {
-                for job in rx {
-                    let id = job.id;
-                    let result = job.cancel.check().and_then(|_| job.execute(port.as_ref()));
-                    if tx.send(Completed { id, result }).is_err() {
-                        break;
-                    }
+            thread::Builder::new().name(format!("work-{i}")).spawn(move || loop {
+                let completed = crossbeam_channel::select_biased! {
+                    recv(images) -> capture => match capture {
+                        Ok(capture) => capture.execute(port.as_ref()),
+                        Err(_) => break,
+                    },
+                    recv(rx) -> job => {
+                        let Ok(job) = job else { break };
+                        let id = job.id;
+                        let result = job.cancel.check().and_then(|_| job.execute(port.as_ref()));
+                        Completed { id, result }
+                    },
+                };
+                if tx.send(completed).is_err() {
+                    break;
                 }
             })?;
         }
-        Ok(Self { git: git::Monitor::default(), jobs, results, deferred: VecDeque::new(), pending: HashMap::new(), next: 0 })
+        Ok(Self { sender: tx, maintenance: HashMap::new(), utilities: HashMap::new(), git: git::Monitor::default(), jobs, captures, capture_keys: HashMap::new(), image_requests: VecDeque::new(), results, deferred: VecDeque::new(), pending: HashMap::new(), next: 0 })
     }
 
     fn cancel(&self, key: Key) {
@@ -190,7 +223,8 @@ impl Pool {
         self.deferred.retain(|(_, effect, _)| !matches!(effect, Effect::DecodeImage { key: image, .. } if *image == key));
     }
 
-    pub fn cancel_image(&self, key: u64) {
+    pub fn cancel_image(&mut self, key: u64) {
+        self.image_requests.retain(|(_, e)| !matches!(e, Effect::DecodeImage { key: image, .. } if *image == key));
         self.cancel(Key::Image(key));
     }
     pub(super) fn cancel_export(&self, request: u64) {
@@ -208,8 +242,10 @@ impl Pool {
     }
 
     pub fn cancel_all(&self) {
-        for (_, c, _) in self.pending.values() {
-            c.cancel();
+        for (key, c, _) in self.pending.values() {
+            if !matches!(key, Key::Capture(_)) {
+                c.cancel();
+            }
         }
     }
 
@@ -218,7 +254,10 @@ impl Pool {
     }
 
     fn queue_with_check(&mut self, effect: Effect, root: Option<TargetPath>, targets: &[Target], check: Option<Check>) -> Result<()> {
-        let key = Key::of(&effect);
+        let key = match (&effect, &check) {
+            (Effect::RefreshIcon(project), Some(Check::Icon(task))) if task.automatic => Key::AutoIcon(*project),
+            _ => Key::of(&effect),
+        };
         if !matches!(key, Key::Other(_) | Key::Attach(_)) {
             self.cancel(key);
         }
@@ -240,15 +279,56 @@ impl Pool {
             Effect::WatchGit { roots, .. } => roots.iter().map(|root| self.git.known.get(root).copied()).collect(),
             _ => Vec::new(),
         };
+        let utility = match &effect {
+            Effect::Utility { provider, root, .. } => Some((*provider, root.target.clone())),
+            _ => None,
+        };
         let job = Job { id, effect, root, targets: targets.into(), cancel: cancel.clone(), revisions, check };
         self.jobs.try_send(job).map_err(|_| Error::Busy)?;
+        if let Some(scope) = utility {
+            self.utilities.insert(id, scope);
+        }
         self.pending.insert(id, (key, cancel, bytes));
         Ok(())
     }
 }
 
 impl Engine {
+    pub(super) fn forget_icon(&mut self, id: ProjectId) {
+        self.icons.remove(id);
+        self.pool.deferred.retain(|(_, effect, _)| Key::of(effect) != Key::Icon(id));
+        for key in [Key::Icon(id), Key::AutoIcon(id), Key::Choices(id)] {
+            self.pool.cancel(key);
+        }
+    }
+    pub(super) fn icon_deadline(&self) -> Option<Instant> {
+        if self.window && self.pool.jobs.is_empty() && !self.pool.pending.values().any(|(key, _, _)| matches!(key, Key::AutoIcon(_) | Key::Icon(_))) {
+            self.icons.deadline()
+        } else {
+            None
+        }
+    }
+    pub(super) fn poll_icons(&mut self) {
+        if self.icon_deadline().is_none_or(|d| d > self.now) {
+            return;
+        }
+        let Some(id) = self.icons.next(self.now) else { return };
+        let task = self.icons.task(id, true, false);
+        if self.pool.queue_with_check(Effect::RefreshIcon(id), None, &[], Some(Check::Icon(task))).is_err() {
+            self.icons.failed(id, self.now);
+        }
+    }
     fn work_failed(&mut self, key: Key, error: Error) {
+        if let Key::AutoIcon(id) = key {
+            self.icons.failed(id, self.now);
+            return;
+        }
+        if let Key::Icon(id) = key {
+            self.icons.failed(id, self.now);
+        }
+        if let Key::Choices(project) = key {
+            self.emit(Update::IconChoices { project, choices: Vec::new() });
+        }
         match key {
             Key::ReadGit(request) | Key::Edit(_, request) => {
                 let reason = match (key, error) {
@@ -272,6 +352,7 @@ impl Engine {
                 return;
             }
             Key::InspectTurn(request) => self.emit(Update::TurnDetails { request, preview: None }),
+            Key::Statistics(request) => self.emit(Update::Statistics { request, report: None }),
             Key::TurnUsage(request) => self.emit(Update::TurnUsage { request, usage: None }),
             Key::Compare(request) => {
                 use syntra_core::history::ComparisonIssue;
@@ -289,6 +370,10 @@ impl Engine {
                 };
                 let message = format!("{} · {reason}", provider.label());
                 self.emit(Update::ImportFailed { request, message });
+                return;
+            }
+            Key::Maintenance(request) => {
+                self.maintenance_error(request, error);
                 return;
             }
             Key::Utility(request) => {
@@ -322,12 +407,13 @@ impl Engine {
             Key::History => phrase!("Could not search chat history.", "Не удалось выполнить поиск по истории чатов."),
             Key::Find(_) => phrase!("Could not search this chat.", "Не удалось выполнить поиск в чате."),
             Key::InspectTurn(_) => phrase!("Could not load turn details.", "Не удалось загрузить подробности хода."),
+            Key::Statistics(_) => phrase!("Cannot load statistics.", "Не удалось загрузить статистику."),
             Key::TurnUsage(_) => phrase!("Could not load token usage for this turn.", "Не удалось загрузить расход токенов за этот ход."),
             Key::Other(action) => action,
             _ => return self.failure(None, error),
         };
         let reason = match (key, &error) {
-            (Key::Icon(_), Error::TooLarge) => phrase!("The file exceeds 4 MiB. Compress the image or select a smaller file.", "Файл больше 4 МиБ. Сожмите изображение или выберите файл поменьше."),
+            (Key::Icon(_), Error::TooLarge) => phrase!("The file exceeds 64 MiB. Compress the image or select a smaller file.", "Файл больше 64 МиБ. Сожмите изображение или выберите файл поменьше."),
             (Key::Icon(_), Error::Host(e)) if e.kind == HostErrorKind::NotFound => phrase!("The file was moved or deleted. Select an existing image.", "Файл перемещён или удалён. Выберите существующее изображение."),
             (Key::Icon(_), Error::Host(e)) if e.kind == HostErrorKind::PermissionDenied => phrase!("Read access denied. Check permissions or choose another image.", "Нет прав на чтение файла. Проверьте права или выберите другое изображение."),
             (Key::Copy, Error::TooLarge) => phrase!("The selection exceeds 64 MiB. Copy the text in smaller parts.", "Выделено больше 64 МиБ. Скопируйте текст по частям."),
@@ -340,7 +426,70 @@ impl Engine {
     }
     pub(super) fn job(&mut self, effect: Effect) {
         let key = Key::of(&effect);
+        if let Effect::CheckImage { key, file } = &effect {
+            if self.closing.is_none()
+                && self.window
+                && (file.target.is_local() || self.hosts.get(&file.target).is_some_and(|host| host.ready))
+                && self.pool.jobs.len() < 8
+                && !self.pool.pending.values().any(|(running, _, _)| matches!(running, Key::Image(k) | Key::CheckImage(k) if k == key))
+            {
+                if let Err(error) = self.pool.queue(effect, None, &self.targets) {
+                    if !matches!(error, Error::Busy) {
+                        self.failure(None, error);
+                    }
+                }
+            }
+            return;
+        }
+        if let Key::Image(k) = key {
+            self.pool.cancel(Key::CheckImage(k));
+        }
+        if matches!(effect, Effect::DecodeImage { max_side: ..=640, .. })
+            && (self.pool.pending.values().any(|(running, cancel, _)| *running == key && cancel.check().is_ok()) || self.pool.image_requests.iter().any(|(_, queued)| Key::of(queued) == key) || self.pool.deferred.iter().any(|(_, queued, _)| Key::of(queued) == key))
+        {
+            return;
+        }
+        if matches!(effect, Effect::Statistics { task: syntra_core::statistics::Task::Load, .. }) {
+            for (kind, cancel, _) in self.pool.pending.values() {
+                if matches!(kind, Key::Statistics(_)) {
+                    cancel.cancel();
+                }
+            }
+        }
         if self.closing.is_some() {
+            return;
+        }
+        if let Key::Icon(id) | Key::Choices(id) = key {
+            let choices = matches!(key, Key::Choices(_));
+            if !choices {
+                self.pool.cancel(Key::AutoIcon(id));
+                self.pool.cancel(key);
+                self.pool.deferred.retain(|(_, pending, _)| Key::of(pending) != key);
+            }
+            let task = self.icons.task(id, false, choices);
+            if let Effect::SetProjectIcon { source: Some(path), .. } = &effect {
+                let source = path.to_str().and_then(|path| picked(&self.targets, Target::Local, path).ok());
+                if let Some(target) = source.map(|p| p.target).filter(|target| !target.is_local() && !self.hosts.get(target).is_some_and(|host| host.ready)) {
+                    if self.pool.deferred.len() >= 64 {
+                        self.work_failed(key, Error::Busy);
+                        return;
+                    }
+                    self.pool.deferred.push_back((target.clone(), effect, 0));
+                    self.connect(target);
+                    return;
+                }
+            }
+            if let Err(e) = self.pool.queue_with_check(effect, None, &self.targets, Some(Check::Icon(task))) {
+                self.work_failed(key, e);
+            }
+            return;
+        }
+        if let Some(id) = self.pool.capture_for(&effect) {
+            if self.pool.image_requests.len() >= 64 {
+                self.work_failed(key, Error::Busy);
+            } else {
+                self.pool.image_requests.push_back((id, effect));
+            }
             return;
         }
         if let Effect::ReviewEdit { session, connection, turn, path, action, .. } = &effect {
@@ -389,9 +538,11 @@ impl Engine {
             return;
         }
         if let Effect::Utility { root, provider, profile, operation, .. } = &effect {
-            let scope = QuotaScope { provider: *provider, target: root.target.clone() };
+            let scope = QuotaScope { login: None, provider: *provider, target: root.target.clone() };
             let logout = matches!(operation, syntra_core::command::Utility::Logout(_));
-            let blocked = if !self.settings.enabled(*provider) {
+            let blocked = if self.updating(*provider, &root.target) {
+                Some(maintenance_message())
+            } else if !self.settings.enabled(*provider) {
                 Some(phrase!("Enable the provider in Settings and try again.", "Включите провайдер в настройках и повторите попытку."))
             } else if operation.account_bound() && *profile != self.quota.profile(&scope) {
                 Some(phrase!("The account changed. Check the active account and reopen the command.", "Учётная запись изменилась. Проверьте активный аккаунт и откройте команду заново."))
@@ -427,20 +578,20 @@ impl Engine {
         let root = match &effect {
             Effect::BrowseImport { target, .. } => self.facts.get(target).map(|facts| TargetPath { target: target.clone(), path: facts.home.as_str().into() }),
             Effect::ImportOne { entry, .. } => self.facts.get(&entry.file.target).map(|facts| TargetPath { target: entry.file.target.clone(), path: facts.home.as_str().into() }),
-            Effect::StorePastedImage { session, .. } | Effect::AttachFiles { session, .. } => self.sessions.get(session).map(|s| s.meta.root.clone()).or_else(|| self.saved.get(session).map(|(m, _)| m.root.clone())),
+            Effect::LocateImage { session, .. } | Effect::StorePastedImage { session, .. } | Effect::AttachFiles { session, .. } => self.sessions.get(session).map(|s| s.meta.root.clone()).or_else(|| self.saved.get(session).map(|(m, _)| m.root.clone())),
             _ => None,
         };
         let needs_host = match &effect {
-            Effect::CheckAttachments { target, .. } => Some(target),
+            Effect::Maintain { target, .. } | Effect::CheckAttachments { target, .. } => Some(target),
             Effect::BrowseImport { target, .. } => Some(target),
             Effect::ImportOne { entry, .. } => Some(&entry.file.target),
             Effect::Utility { root, .. } | Effect::FileSuggestions { root, .. } | Effect::ReadGit { root, .. } => Some(&root.target),
-            Effect::StorePastedImage { .. } | Effect::AttachFiles { .. } => root.as_ref().map(|root| &root.target),
+            Effect::LocateImage { .. } | Effect::StorePastedImage { .. } | Effect::AttachFiles { .. } => root.as_ref().map(|root| &root.target),
             Effect::OpenResource { target, .. } | Effect::ResolveLink { target, .. } => Some(target),
             Effect::DecodeImage { target, source: ImageSource::Path(_), .. } => Some(target),
             _ => None,
         };
-        let offline = |target: &Target| (!target.is_local() || matches!(key, Key::Import(..))) && !self.hosts.get(target).is_some_and(|h| h.ready);
+        let offline = |target: &Target| (!target.is_local() || matches!(key, Key::Import(..) | Key::Maintenance(_))) && !self.hosts.get(target).is_some_and(|h| h.ready);
         let source = match &effect {
             Effect::AttachFiles { paths, .. } => paths.iter().filter_map(|path| picked(&self.targets, Target::Local, path.to_str()?).ok()).map(|p| p.target).find(offline),
             _ => None,
@@ -458,13 +609,20 @@ impl Engine {
             self.connect(target);
             return;
         }
+        if let Effect::Maintain { request, target, provider, install } = effect {
+            if let Err(error) = self.maintain(request, QuotaScope { login: None, target, provider }, install) {
+                self.work_failed(key, error);
+            }
+            return;
+        }
         if let Err(e) = self.pool.queue(effect, root, &self.targets) {
             self.work_failed(key, e);
         }
     }
 
     pub(super) fn forget_jobs(&mut self, session: SessionId) {
-        self.pool.deferred.retain(|(_, effect, _)| !matches!(effect,Effect::AttachFiles{session:id,..}|Effect::StorePastedImage{session:id,..} if session==*id));
+        self.pool.cancel(Key::Capture(session));
+        self.pool.deferred.retain(|(_, effect, _)| !matches!(effect,Effect::LocateImage{session:id,..}|Effect::AttachFiles{session:id,..}|Effect::StorePastedImage{session:id,..} if session==*id));
     }
 
     pub(super) fn resume_work(&mut self, target: &Target, ready: bool) {
@@ -482,6 +640,23 @@ impl Engine {
 
     pub(super) fn completed(&mut self, job: Completed) {
         let Some((key, cancel, _)) = self.pool.pending.remove(&job.id) else { return };
+        self.pool.utilities.remove(&job.id);
+        if let Some((scope, install)) = self.pool.maintenance.remove(&job.id) {
+            self.finish_maintenance(key, scope, install, job.result);
+            return;
+        }
+        if self.pool.capture_keys.remove(&job.id).is_some() {
+            let mut i = 0;
+            while let Some((id, _)) = self.pool.image_requests.get(i) {
+                if *id == job.id {
+                    if let Some((_, effect)) = self.pool.image_requests.remove(i).filter(|_| cancel.check().is_ok()) {
+                        self.job(effect);
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        }
         if cancel.check().is_err() && !matches!(key, Key::Export(_)) {
             return;
         }
@@ -509,10 +684,21 @@ impl Engine {
                 if let Some(archive) = archive {
                     self.import_archive(*archive);
                 }
-                if let Some((project, original)) = icon {
-                    self.write(Write::Icon { project, original });
+                if let Some((project, result)) = icon {
+                    let (write, source) = self.icons.finish(project, *result, self.now);
+                    if let Some(write) = write {
+                        self.write(write);
+                    }
+                    if let Some(update) = source {
+                        self.emit(update);
+                    }
                 }
                 if let Some(update) = update {
+                    if let Update::ImageStored { session, error: Some(message), .. } = &update {
+                        if !matches!(key, Key::Capture(_)) {
+                            self.failure(Some(*session), message);
+                        }
+                    }
                     if let Update::Utility { logout: Some(scope), .. } = &update {
                         let ids = self.processes.iter().filter_map(|(id, p)| (&p.scope == scope).then_some(*id)).collect::<Vec<_>>();
                         for id in ids {
@@ -631,12 +817,13 @@ fn device(part: &str) -> bool {
         || stem.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("COM") || p.eq_ignore_ascii_case("LPT")) && matches!(&stem[3..], "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")
 }
 
-fn image_bytes(port: &dyn WorkPort, target: &Target, base: &str, path: String, limit: usize, cancel: &Cancellation) -> Result<Vec<u8>> {
-    if !valid_path(target, &path) || !valid_path(target, base) {
+fn image_file(port: &dyn WorkPort, target: &Target, base: &str, path: &str, limit: usize, cancel: &Cancellation) -> Result<(TargetPath, String, u64)> {
+    if !valid_path(target, path) || !valid_path(target, base) {
         return Err(Error::Service(phrase!("Invalid image path. Use a file in the project folder.", "Недопустимый путь к изображению. Выберите файл в папке проекта.").into()));
     }
-    let info = stat(port, target, path, Some(base.to_owned()), cancel)?;
-    if !valid_path(target, &info.path) || !inside(port, target, base, &info.path, cancel)? {
+    let info = stat(port, target, path.into(), Some(base.to_owned()), cancel)?;
+    let root = if within(target, base, &info.path) { base.to_owned() } else { stat(port, target, base.to_owned(), None, cancel)?.path };
+    if !valid_path(target, &info.path) || !valid_path(target, &root) || !within(target, &root, &info.path) {
         return Err(Error::Service(phrase!("Syntra could not verify that this image is inside the project. Copy it into the project folder.", "Не удалось подтвердить, что изображение находится внутри проекта. Скопируйте его в папку проекта.").into()));
     }
     if info.directory {
@@ -645,7 +832,38 @@ fn image_bytes(port: &dyn WorkPort, target: &Target, base: &str, path: String, l
     if info.size > limit as u64 {
         return Err(Error::TooLarge);
     }
-    read(port, &TargetPath { target: target.clone(), path: info.path.into() }, limit, cancel)
+    let relative = Path::new(path).strip_prefix(base).ok().and_then(Path::to_str).filter(|s| !s.is_empty()).unwrap_or(path);
+    let name = if relative.split(['/', '\\']).any(|s| s == "..") {
+        let mut parts = Vec::new();
+        for part in relative.split(['/', '\\']) {
+            match part {
+                "." | "" => {}
+                ".." => {
+                    parts.pop().ok_or(Error::InvalidData)?;
+                }
+                name => parts.push(name),
+            }
+        }
+        parts.join("/")
+    } else {
+        relative.to_owned()
+    };
+    Ok((TargetPath { target: target.clone(), path: root.into() }, name, info.size))
+}
+
+fn image_bytes(port: &dyn WorkPort, target: &Target, base: &str, path: &str, limit: usize, cancel: &Cancellation) -> Result<(Vec<u8>, syntra_host::proto::ImageStamp)> {
+    let (root, name, _) = image_file(port, target, base, path, limit, cancel)?;
+    capture::read_stamped(port, &root, &name, None, i64::MAX, limit, cancel)
+}
+
+fn image_changed(port: &dyn WorkPort, file: &syntra_ui::effect::ImageFile, cancel: &Cancellation) -> Result<bool> {
+    let (root, path, size) = image_file(port, &file.target, &file.base, &file.path, LIMIT, cancel)?;
+    if size != file.bytes {
+        return Ok(true);
+    }
+    let request = Request::ReadImage { root: root.path.to_string(), path, live: None, at_ms: i64::MAX, offset: size, expected: None };
+    let Reply::ImageBytes { stamp, .. } = port.request(&file.target, request, cancel)? else { return Err(Error::InvalidData) };
+    Ok(stamp.id != file.identity || stamp.size != file.bytes || stamp.modified_ns != file.modified_ns)
 }
 
 fn inside(port: &dyn WorkPort, target: &Target, base: &str, path: &str, cancel: &Cancellation) -> Result<bool> {
@@ -794,7 +1012,15 @@ fn attachment(source: TargetPath) -> Attachment {
 impl Job {
     fn execute(self, port: &dyn WorkPort) -> Result<Output> {
         let c = &self.cancel;
-        let update = match self.effect {
+        let effect = match self.effect {
+            Effect::CheckImage { key, file } => match image_changed(port, &file, c) {
+                Ok(false) | Err(Error::Busy) => return Ok(Output::default()),
+                Ok(true) => Effect::DecodeImage { key, target: file.target.clone(), base: file.base.clone(), source: ImageSource::Path(file.path.clone()), max_side: file.max_side },
+                Err(error) => return Ok(Update::Image { key, image: Err(error.context(phrase!("Could not read the image.", "Не удалось прочитать изображение.")).to_string()) }.into()),
+            },
+            effect => effect,
+        };
+        let update = match effect {
             Effect::CompareHistory { .. } => {
                 let Some(Check::History(check)) = self.check else { return Err(Error::InvalidData) };
                 let result = check.compare(port, c);
@@ -814,7 +1040,7 @@ impl Job {
                 let reply = port.request(target, Request::GitChanges { paths, include_untracked }, c)?;
                 return Ok(Output { git: Some(Box::new(reply)), ..Output::default() });
             }
-            Effect::CopyRange { session, request, stream, mut from, mut to, russian, root } => {
+            Effect::CopyRange { session, request, stream, mut from, mut to, russian, root, activity } => {
                 if to < from {
                     std::mem::swap(&mut from, &mut to);
                 }
@@ -833,7 +1059,7 @@ impl Job {
                         }
                         next += 1;
                     }
-                    port.copy_text()(&blocks, from, to, &mut text, russian, &root);
+                    port.copy_text()(&blocks, from, to, &mut text, russian, &root, activity.as_deref());
                     if text.len() > LIMIT {
                         return Err(Error::TooLarge);
                     }
@@ -863,7 +1089,7 @@ impl Job {
                 return Ok(Output { update: Some(update), edit: Some((session, connection, turn, path)), ..Output::default() });
             }
             Effect::Utility { request, root, operation, .. } => {
-                let logout = if let syntra_core::command::Utility::Logout(provider) = &operation { Some(QuotaScope { provider: *provider, target: root.target.clone() }) } else { None };
+                let logout = if let syntra_core::command::Utility::Logout(provider) = &operation { Some(QuotaScope { login: None, provider: *provider, target: root.target.clone() }) } else { None };
                 let Reply::Text { text, truncated } = port.request(&root.target, Request::Utility { cwd: root.path.to_string(), operation }, c)? else {
                     return Err(Error::Service(phrase!("The service returned an unexpected response instead of command output.", "Служба вернула неожиданный ответ вместо результата команды.").into()));
                 };
@@ -905,7 +1131,7 @@ impl Job {
                 port.resource(source, action, line, image, c)?;
                 return Ok(Output::default());
             }
-            Effect::GalleryIndex { session, request, stream, blocks } => {
+            Effect::GalleryIndex { session, request, stream, codex, blocks } => {
                 let mut entries = Vec::new();
                 let mut next = 0u32;
                 const ENTRY_LIMIT: usize = 1 << 18;
@@ -921,7 +1147,7 @@ impl Job {
                             return Err(Error::InvalidData);
                         }
                         next += 1;
-                        syntra_ui::transcript::pictures::visit(&block, |location, _| {
+                        syntra_ui::transcript::pictures::visit(&block, codex, |location, _| {
                             if entries.len() <= ENTRY_LIMIT {
                                 entries.push(location)
                             }
@@ -933,22 +1159,22 @@ impl Job {
                 }
                 Update::GalleryIndex { request, entries: Some(entries) }
             }
-            Effect::GalleryPage { session, request, stream, root, locations, prefetch } => {
+            Effect::GalleryPage { session, request, stream, codex, root, locations, prefetch } => {
                 let mut pictures = Vec::new();
                 for location in locations.into_iter().take(if prefetch { 2 } else { 1 }) {
                     c.check()?;
                     let id = location.block.0;
                     let blocks = port.page(session, &stream, id..id.saturating_add(1), c)?;
                     let Some(block) = blocks.first().filter(|b| b.id == location.block) else { continue };
-                    if let Some(mut pic) = syntra_ui::transcript::pictures::get(block, &root, location) {
+                    if let Some(mut pic) = syntra_ui::transcript::pictures::get(block, codex, &root, location) {
                         if prefetch {
                             let budget = syntra_ui::effect::GalleryImage::NEIGHBOR_LIMIT;
                             if pic.bytes() > budget {
                                 continue;
                             }
                             if let ImageSource::Path(path) = &pic.source {
-                                match image_bytes(port, &pic.root.target, &pic.root.path, path.clone(), budget - pic.bytes(), c) {
-                                    Ok(bytes) => pic.prefetched = Some(bytes.into()),
+                                match image_bytes(port, &pic.root.target, &pic.root.path, path, budget - pic.bytes(), c) {
+                                    Ok((bytes, _)) => pic.prefetched = Some(bytes.into()),
                                     Err(Error::Cancelled) => return Err(Error::Cancelled),
                                     Err(_) => {}
                                 }
@@ -964,33 +1190,55 @@ impl Job {
                 port.embedded(image::for_display(&bytes, u32::MAX)?, action, c)?;
                 return Ok(Output::default());
             }
+            Effect::StoredImage { session, key, action } => {
+                capture::action(port, session, &key, action, c)?;
+                return Ok(Output::default());
+            }
+            Effect::LocateImage { session, key, path } => {
+                let error = capture::locate(port, session, &key, &self.targets, &path, c).err().map(|error| error.to_string());
+                Update::ImageStored { session, key, error }
+            }
             Effect::DecodeImage { key, target, base, source, max_side } => {
+                let mut attachment = None;
+                let mut file = None;
                 let decode = || match source {
+                    ImageSource::Stored { session, key, .. } => capture::decode(port, session, &key, max_side, c),
                     ImageSource::Encoded { bytes, .. } => image::for_display(&bytes, max_side),
                     ImageSource::Remote(_) => Err(Error::Service(phrase!("Syntra does not download remote images. Open the link in your browser.", "Syntra не загружает изображения по внешним ссылкам. Откройте ссылку в браузере.").into())),
                     ImageSource::Path(path) => {
-                        let bytes = image_bytes(port, &target, &base, path, LIMIT, c).map_err(|error| match error {
+                        let requested = path == base && max_side == 480;
+                        let (bytes, info) = image_bytes(port, &target, &base, &path, LIMIT, c).map_err(|error| match error {
                             Error::TooLarge => Error::Service(phrase!("The image exceeds 64 MiB. Compress the file to preview it.", "Изображение больше 64 МиБ. Сожмите файл для предпросмотра.").into()),
                             other => other.context(phrase!("Could not read the image.", "Не удалось прочитать изображение.")),
                         })?;
+                        if requested {
+                            attachment = Some(bytes.len());
+                        }
+                        if max_side <= 640 {
+                            file = Some(Arc::new(syntra_ui::effect::ImageFile { target, base, path, identity: info.id, modified_ns: info.modified_ns, bytes: info.size, max_side }));
+                        }
                         image::for_display(&bytes, max_side)
                     }
                 };
-                Update::Image { key, image: decode().map_err(|e| e.to_string()) }
+                let image = decode().map_err(|e| e.to_string());
+                match (file, image, attachment) {
+                    (Some(file), Ok(image), _) => Update::FileImage { key, file, image },
+                    (_, image, Some(bytes)) => Update::AttachmentPreview { key, bytes, image },
+                    (_, image, None) => Update::Image { key, image },
+                }
             }
-            Effect::SetProjectIcon { project, source } => {
-                let (icon, original) = if let Some(source) = source {
-                    let source = picked(&self.targets, Target::Local, path_text(&source)?)?;
-                    let bytes = read(port, &source, image::ICON_LIMIT, c)?;
-                    let image = match image::icon(&bytes) {
-                        Ok(image) => image,
-                        Err(e) => return Ok(Update::ProjectIcon { project, icon: IconState::Corrupt(e.to_string()) }.into()),
-                    };
-                    (IconState::Ready(image), Some(bytes))
-                } else {
-                    (IconState::None, None)
-                };
-                return Ok(Output { update: Some(Update::ProjectIcon { project, icon }), icon: Some((project, original)), ..Output::default() });
+            Effect::DiscoverIcons { project } => {
+                let Some(Check::Icon(task)) = self.check else { return Err(Error::InvalidData) };
+                Update::IconChoices { project, choices: task.choices(c) }
+            }
+            effect @ (Effect::SetProjectIcon { project, .. } | Effect::ChooseIcon { project, .. } | Effect::RefreshIcon(project)) => {
+                let Some(Check::Icon(task)) = self.check else { return Err(Error::InvalidData) };
+                let output = task.run(project, effect, &self.targets, port, c).map_err(|e| match e {
+                    Error::Unsupported => Error::Service(phrase!("Unrecognized project icon format. Choose PNG, SVG, JPEG, GIF, WebP, ICO or Android XML.", "Формат значка проекта не распознан. Выберите PNG, SVG, JPEG, GIF, WebP, ICO или Android XML.").into()),
+                    Error::InvalidData => Error::Service(phrase!("The icon is invalid or a referenced resource is missing.", "Значок повреждён или один из его ресурсов недоступен.").into()),
+                    other => other,
+                })?;
+                return Ok(Output { icon: Some((project, Box::new(output))), ..Default::default() });
             }
             Effect::StorePastedImage { session, png } => {
                 let root = self.root.ok_or_else(no_attachment_target)?;

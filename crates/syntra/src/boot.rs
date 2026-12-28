@@ -129,12 +129,16 @@ fn local_snapshot(stored: syntra_store::Snapshot) -> Startup {
     let mut targets = vec![Target::Local];
     targets.extend(stored.targets.into_iter().map(|(target, _)| target).filter(|target| !target.is_local()));
     let mut sessions = Vec::with_capacity(stored.sessions.len());
+    let mut failures = std::collections::BTreeMap::new();
     for session in stored.sessions {
+        if let Some(failure) = session.failure {
+            failures.insert(session.meta.id, failure);
+        }
         startup.streams.insert(session.meta.id, session.streams);
         sessions.push(StoredSession { meta: session.meta, revision: session.revision, blocks: session.blocks, workers: session.workers, draft: session.draft, view: session.view });
     }
     let layout = stored.layouts.into_iter().find(|(window, _)| *window == WINDOW).map(|(_, layout)| layout);
-    startup.snapshot = Snapshot { projects: stored.projects, sessions, layout, settings: stored.settings, quota: stored.quota, targets };
+    startup.snapshot = Snapshot { failures, projects: stored.projects, sessions, layout, settings: stored.settings, quota: stored.quota, targets };
     startup
 }
 

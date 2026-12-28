@@ -1,7 +1,7 @@
 use super::*;
 
 fn manual(e: &mut Engine, scope: &QuotaScope, request: u64) {
-    e.effect(Effect::RefreshQuota { provider: scope.provider, target: scope.target.clone(), profile: e.quota.profile(scope), request });
+    e.effect(Effect::RefreshQuota { login: scope.login, provider: scope.provider, target: scope.target.clone(), profile: e.quota.profile(scope), request });
 }
 
 fn observation(account: &str, coverage: QuotaCoverage, percent: f32) -> AgentEvent {
@@ -15,7 +15,7 @@ fn one_row_calls_exactly_one_adapter_on_the_requested_target() {
     let local = start(&mut e, &log, A, ProviderKind::Codex);
     start(&mut e, &log, B, ProviderKind::Claude);
     let remote = Target::wsl("guid", "Ubuntu", "user");
-    let scope = QuotaScope { provider: ProviderKind::Codex, target: remote.clone() };
+    let scope = QuotaScope { login: None, provider: ProviderKind::Codex, target: remote.clone() };
     let before = log.host.lock().unwrap().len();
     manual(&mut e, &scope, 1);
     assert_eq!(log.host.lock().unwrap().len(), before);
@@ -142,4 +142,95 @@ fn timeout_enforces_backoff_and_ignores_a_late_result() {
     advance(&mut e, 76_001);
     manual(&mut e, &scope, 13);
     assert_eq!(log.refresh.load(Ordering::Acquire), 3);
+}
+
+fn with_reset(reset: i64, coverage: QuotaCoverage) -> AgentEvent {
+    let mut event = observation("verified:user:org:plan", coverage, 55.);
+    if let AgentEvent::Quota(q) = &mut event {
+        q.buckets[0].resets_at_ms = Some(reset);
+    }
+    event
+}
+
+#[test]
+fn reset_is_checked_once_on_resume_even_when_provider_repeats_the_old_deadline() {
+    let (mut e, log) = engine();
+    let conn = start(&mut e, &log, A, ProviderKind::Codex);
+    let reset = e.ms + 80_000;
+    e.window = true;
+    event(&mut e, A, with_reset(reset, QuotaCoverage::Patch));
+    assert_eq!(e.quota_deadline(), Some(e.now + Duration::from_secs(80)));
+    e.window = false;
+    assert_eq!(e.quota_deadline(), None);
+    advance(&mut e, 90_000);
+    assert_eq!(log.refresh.load(Ordering::Acquire), 1);
+    e.window = true;
+    e.settings.auto_refresh = false;
+    e.tick();
+    assert_eq!(e.quota_deadline(), None);
+    log.hold_refresh.store(true, Ordering::Release);
+    e.settings.auto_refresh = true;
+    e.tick();
+    let asked_ms = e.ms;
+    let scope = e.sessions[&A].scope();
+    manual(&mut e, &scope, 42);
+    assert_eq!(log.refresh.load(Ordering::Acquire), 2);
+    advance(&mut e, 100);
+    event(&mut e, A, with_reset(reset, QuotaCoverage::Full { asked_ms }));
+    assert!(e.checks.is_empty());
+    advance(&mut e, 60_001);
+    assert_eq!(log.refresh.load(Ordering::Acquire), 2);
+    e.processes.get_mut(&conn).unwrap().members.clear();
+    assert_eq!(e.quota_deadline(), None);
+}
+
+#[test]
+fn confirmed_equivalents_share_one_reset_check_and_removed_profiles_cannot_poll() {
+    let (mut e, log) = engine();
+    start(&mut e, &log, A, ProviderKind::Claude);
+    let other = start(&mut e, &log, B, ProviderKind::Claude);
+    let scope = QuotaScope { login: Some(44), ..e.sessions[&A].scope() };
+    e.settings.logins.push(syntra_core::quota::SavedLogin { scope: scope.clone(), name: "work".into(), preferred: false });
+    e.processes.get_mut(&other).unwrap().scope = scope.clone();
+    e.window = true;
+    let reset = e.ms + 120_000;
+    event(&mut e, A, with_reset(reset, QuotaCoverage::Patch));
+    let AgentEvent::Quota(seen) = with_reset(reset, QuotaCoverage::Patch) else { unreachable!() };
+    e.observe_usage(other, scope.clone(), seen);
+    assert_eq!(e.quota.entries().len(), 2);
+    log.hold_refresh.store(true, Ordering::Release);
+    advance(&mut e, 120_000);
+    let local = e.sessions[&A].scope();
+    manual(&mut e, &local, 52);
+    manual(&mut e, &scope, 53);
+    e.tick();
+    assert_eq!(log.refresh.load(Ordering::Acquire), 2);
+    advance(&mut e, 15_001);
+    for id in [52, 53] {
+        assert!(log.ui.lock().unwrap().iter().any(|u| matches!(u, Update::QuotaChecked { request, success: false } if *request == id)));
+    }
+    for entry in e.quota.entries() {
+        assert!(matches!(entry.reading(&entry.buckets[0], e.ms), syntra_core::quota::Reading::AwaitingReset));
+    }
+    e.settings.logins.clear();
+    e.disable_usage();
+    e.read_usage(scope.clone(), true);
+    manual(&mut e, &scope, 54);
+    assert_eq!(log.refresh.load(Ordering::Acquire), 2);
+    assert!(e.checks.is_empty());
+}
+
+#[test]
+fn timeout_marks_last_measurement_stale_in_the_saved_cache() {
+    let (mut e, log) = engine();
+    start(&mut e, &log, A, ProviderKind::Codex);
+    let scope = e.sessions[&A].scope();
+    event(&mut e, A, observation("first", QuotaCoverage::Patch, 45.));
+    log.hold_refresh.store(true, Ordering::Release);
+    advance(&mut e, 1000);
+    manual(&mut e, &scope, 70);
+    advance(&mut e, 15_001);
+    let entry = e.quota.entry(&scope).unwrap();
+    assert_eq!(entry.reading(&entry.buckets[0], e.ms), syntra_core::quota::Reading::Percent { used: 45., stale: true });
+    assert!(log.store.lock().unwrap().iter().any(|(_, write)| matches!(write, Write::Quota(cache) if cache == &e.quota)));
 }

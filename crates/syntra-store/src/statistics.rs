@@ -1,0 +1,198 @@
+use crate::*;
+use syntra_core::{statistics::*, session::TurnRecord, target::Target, event::Scope};
+use jiff::{Timestamp, Zoned, ToSpan, tz::TimeZone};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+
+mod dates;
+mod aggregate;
+mod export;
+#[cfg(test)]
+mod tests;
+
+pub(crate) fn index(db: &Connection, session: SessionId, turn: &TurnRecord, history: bool) -> Result<()> {
+    let meta = catalog::metadata(db, session)?;
+    let copied = match &meta.history.branch {
+        Some(branch) => turn.end <= branch.messages,
+        None => meta.history.forked_from.is_some() && !turn.source.as_ref().is_some_and(|id| meta.external_id.as_ref() == Some(id) || meta.history.previous.iter().any(|(old, _)| old == id)),
+    };
+    if history && copied {
+        return Ok(());
+    }
+    let saved = if history { blocks::historical_summary(db, session, turn)? } else { turn.summary.clone() };
+    let known = saved.is_some();
+    let mut summary = saved.map(Arc::unwrap_or_clone).unwrap_or_default();
+    if summary.usage.is_none() {
+        summary.usage = turn.usage;
+    }
+    let mut at = summary.ended_ms;
+    if at <= 0 && history {
+        at = db.prepare_cached("SELECT at_ms FROM blocks WHERE session=? AND stream=? AND block>=? AND block<? ORDER BY block DESC LIMIT 1")?.query_row((session.0, encode(&Scope::Foreground)?, turn.first, turn.end), |row| row.get(0)).optional()?.unwrap_or(0);
+    }
+    if at <= 0 || Timestamp::from_millisecond(at).is_err() {
+        return Ok(());
+    }
+    let environment = match &meta.root.target {
+        Target::Local => "Local".into(),
+        Target::Wsl(w) => format!("WSL · {}", w.distro),
+    };
+    let account = if history && !meta.history.previous.is_empty() { None } else { meta.history.account };
+    let status = if turn.completed {
+        "completed"
+    } else if turn.failed {
+        "failed"
+    } else if turn.interrupted {
+        "interrupted"
+    } else {
+        "unknown"
+    }
+    .to_owned();
+    let entry = Entry { prompt: turn.user_prompt, session: session.0, project: meta.project.0, block: turn.end.saturating_sub(1), provider: meta.provider, account, environment, status, at, date: String::new(), summary, activity_known: known };
+    db.prepare_cached("INSERT OR IGNORE INTO statistics(session,block,stamp,data) VALUES(?,?,?,?)")?.execute((session.0, entry.block, at, encode(&entry)?))?;
+    Ok(())
+}
+
+pub(crate) fn backfill(db: &mut Connection) -> Result<bool> {
+    let Some(cursor) = db.query_row("SELECT session,through FROM statistics_cursor WHERE id=1", [], |row| Ok((row.get::<_, u64>(0)?, row.get::<_, u32>(1)?))).optional()? else { return Ok(false) };
+    let tx = db.transaction()?;
+    let mut next = cursor;
+    {
+        let mut stmt = tx.prepare_cached("SELECT session,next_block,data FROM finished_turns WHERE (session,next_block)>(?,?) ORDER BY session,next_block LIMIT 96")?;
+        let mut rows = stmt.query(cursor)?;
+        while let Some(row) = rows.next()? {
+            next = (row.get(0)?, row.get(1)?);
+            let record: TurnRecord = from_record(row.get_ref(2)?.as_blob().map_err(|_| Error::InvalidData)?)?;
+            match index(&tx, SessionId(next.0), &record, true) {
+                Ok(()) | Err(Error::Trashed) => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    if next == cursor {
+        tx.execute("DELETE FROM statistics_cursor", [])?;
+    } else {
+        tx.execute("UPDATE statistics_cursor SET session=?,through=? WHERE id=1", next)?;
+    }
+    tx.commit()?;
+    Ok(next != cursor)
+}
+pub(crate) fn validate_range(q: &Query) -> Result<()> {
+    let now = Zoned::now();
+    dates::window(q, now.clone(), dates::day(&now))?.buckets()?;
+    Ok(())
+}
+pub(crate) fn clear(db: &Connection) -> Result<()> {
+    db.execute_batch("DELETE FROM statistics_cursor;DELETE FROM statistics;")?;
+    Ok(())
+}
+
+pub(crate) fn query(db: &Connection, q: &Query, task: &Task, cancelled: impl Fn() -> bool) -> Result<Report> {
+    let now = Zoned::now();
+    let first: Option<i64> = db.query_row("SELECT stamp FROM statistics a JOIN sessions s ON a.session=s.id WHERE s.deleted_ms IS NULL ORDER BY stamp LIMIT 1", [], |row| row.get(0)).optional()?;
+    let window = dates::window(q, now.clone(), first.unwrap_or(dates::day(&now)))?;
+    let zone = &window.zone;
+    let mut r = Report {
+        from: window.from.to_string(),
+        to: window.to.to_string(),
+        zone: zone.iana_name().unwrap_or("local").to_string(),
+        interval: window.interval,
+        indexing: db.query_row("SELECT EXISTS(SELECT 1 FROM statistics_cursor)", [], |row| row.get(0))?,
+        first: first.and_then(|t| Timestamp::from_millisecond(t).ok()).map(|t| t.to_zoned(zone.clone()).date().to_string()).unwrap_or_default(),
+        ..Report::default()
+    };
+    let buckets = window.buckets()?;
+    r.chart = buckets.iter().map(|(_, label)| Bucket { label: label.clone(), ..Bucket::default() }).collect();
+    let mut agg = aggregate::Rollup::default();
+    let mut out = export::Output::open(task, q, &r, &window)?;
+    let mut stmt =
+        db.prepare("SELECT a.data,s.title,p.name FROM statistics a INDEXED BY statistics_date JOIN sessions s ON s.id=a.session JOIN projects p ON p.id=s.project WHERE a.stamp>=? AND a.stamp<? AND s.deleted_ms IS NULL ORDER BY a.stamp DESC,a.session,a.block")?;
+    let mut rows = stmt.query((window.prior, window.end))?;
+    let search = q.search.trim().to_lowercase();
+    let mut n = 0usize;
+    let mut series = BTreeSet::<String>::new();
+    let end = window.to.min(now.date());
+    let mut cursor = window.from.max(end.checked_sub(365.days()).map_err(|_| Error::InvalidData)?);
+    r.weekday = cursor.weekday().to_monday_zero_offset() as usize;
+    while cursor <= end {
+        r.days.insert(cursor.to_string(), Totals::default());
+        cursor = cursor.tomorrow().map_err(|_| Error::InvalidData)?;
+    }
+    while let Some(row) = rows.next()? {
+        if n.is_multiple_of(256) && cancelled() {
+            return Err(Error::Cancelled);
+        }
+        n += 1;
+        let mut e: Entry = decode(row.get_ref(0)?.as_blob().map_err(|_| Error::InvalidData)?)?;
+        let current = e.at >= window.start;
+        if !current && e.at >= window.prior_end {
+            continue;
+        }
+        if current {
+            for d in Dimension::ALL {
+                let choices = r.choices.entry(d).or_default();
+                if choices.len() < 8192 {
+                    choices.insert(e.key(d));
+                }
+            }
+        }
+        if q.filters.iter().any(|(d, values)| !values.is_empty() && !values.contains(&e.key(*d))) {
+            continue;
+        }
+        if !search.is_empty() && ![row.get::<_, String>(1)?, row.get(2)?, e.key(Dimension::Provider), e.key(Dimension::Model), e.key(Dimension::Effort)].iter().any(|v| v.to_lowercase().contains(&search)) {
+            continue;
+        }
+        if !current {
+            aggregate::record(&mut r.previous, &e);
+            continue;
+        }
+        let model = e.key(Dimension::Model);
+        if r.distribution.len() < 2048 || r.distribution.contains_key(&model) {
+            aggregate::record(&mut r.distribution.entry(model.clone()).or_default().totals, &e);
+        } else {
+            r.incomplete = true;
+        }
+        let mut name = if model.is_empty() { "—".to_owned() } else { model };
+        if q.split_models {
+            if let Some(effort) = &e.summary.effort {
+                name.push_str(&format!(" · {effort}"));
+            }
+            if let Some(fast) = e.summary.fast {
+                name.push_str(if fast { " · Fast" } else { " · Standard" });
+            }
+        }
+        agg.add(format!("{} / {}", e.provider.label(), name), &e, &mut r, &window);
+        let bucket = buckets.partition_point(|(start, _)| *start <= e.at).saturating_sub(1);
+        if let Some(b) = r.chart.get_mut(bucket) {
+            aggregate::record(&mut b.totals, &e);
+            let mut key = e.key(q.group);
+            if series.len() < 16 {
+                series.insert(key.clone());
+            }
+            if !series.contains(&key) {
+                key = "…".into();
+            }
+            aggregate::record(b.series.entry(key).or_default(), &e);
+        }
+        let at = Timestamp::from_millisecond(e.at).map_err(|_| Error::InvalidData)?.to_zoned(zone.clone());
+        let date = at.date();
+        if let Some(day) = r.days.get_mut(&date.to_string()) {
+            aggregate::record(day, &e);
+        }
+        let start = q.page.saturating_mul(PAGE);
+        let visible = (start..start.saturating_add(PAGE)).contains(&(r.total.turns as usize));
+        aggregate::record(&mut r.total, &e);
+        if visible || out.is_some() {
+            e.date = at.strftime("%Y-%m-%d %H:%M:%S %:z").to_string();
+            if let Some(o) = &mut out {
+                o.entry(&e)?;
+            }
+            if visible {
+                r.history.push(e);
+            }
+        }
+    }
+    agg.finish(&mut r);
+    if let Some(out) = out {
+        out.finish(&r)?;
+    }
+    Ok(r)
+}

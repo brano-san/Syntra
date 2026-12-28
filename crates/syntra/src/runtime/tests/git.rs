@@ -13,10 +13,10 @@ fn minute(streaming: bool) -> usize {
     e.effect(Effect::WatchGit { roots: roots.to_vec(), include_untracked: true });
     for (id, name) in [(A, "first.rs"), (B, "second.rs"), (reader, "manual.rs")] {
         let kind = if id == reader { OperationKind::Read } else { OperationKind::Edit };
-        let operation = Operation { kind, title: "op".into(), input: None, cwd: None, paths: vec!["shared.rs".into()], background: false };
+        let operation = Operation { invocation: None, kind, title: "op".into(), input: None, cwd: None, paths: vec!["shared.rs".into()], background: false };
         event(&mut e, id, AgentEvent::OperationStarted { key: "key".into(), operation });
         let changes = ["shared.rs", name].map(|path| FileChange { path: path.into(), moved_to: None, kind: ChangeKind::Modify, added: 1, removed: 0, diff: None }).to_vec();
-        let result = OperationResult { status: OperationStatus::Succeeded, exit_code: Some(0), duration_ms: None, output: None, changes, error: None };
+        let result = OperationResult { streams: None, status: OperationStatus::Succeeded, exit_code: Some(0), duration_ms: None, output: None, changes, error: None };
         event(&mut e, id, AgentEvent::OperationFinished { key: "key".into(), result });
     }
     for ms in (0..60_000).step_by(10) {
@@ -62,7 +62,7 @@ fn file_review_requires_the_exact_preview_and_consumes_it_once() {
     let head = "a".repeat(40);
     event(&mut e, A, AgentEvent::TurnStarted { turn: turn.clone(), origin: TurnOrigin::Unknown });
     e.sessions.get_mut(&A).unwrap().state.capture_git(Arc::new(GitStats { baseline: Some(head.clone()), worktree: "/root".into(), ..GitStats::default() }));
-    let operation = Operation { kind: OperationKind::Edit, title: "edit".into(), input: None, cwd: None, paths: vec![path.clone()], background: false };
+    let operation = Operation { invocation: None, kind: OperationKind::Edit, title: "edit".into(), input: None, cwd: None, paths: vec![path.clone()], background: false };
     event(&mut e, A, AgentEvent::OperationStarted { key: "key".into(), operation });
     let change = FileChange { path: path.clone(), moved_to: None, kind: ChangeKind::Modify, added: 1, removed: 1, diff: Some("@@ -1 +1 @@\n-a\n+b\n".into()) };
     let result = OperationResult { status: OperationStatus::Succeeded, changes: vec![change], ..OperationResult::running() };

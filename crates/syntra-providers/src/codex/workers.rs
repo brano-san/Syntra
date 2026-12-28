@@ -91,7 +91,7 @@ impl Stream {
 
 impl Terminals {
     fn provisional(&mut self, item: &items::Item, now: i64, route: &Route, out: &mut Outbox) {
-        let id = item.process.clone().unwrap_or_else(|| item.key.clone());
+        let Some(id) = item.process.clone().filter(|id| !id.as_str().is_empty()) else { return };
         if self.tasks.contains_key(&id) || self.ended.contains(&id) || self.tasks.len() >= MAX_WORKERS {
             return;
         }
@@ -116,7 +116,7 @@ impl Terminals {
     }
 
     pub(super) fn command_done(&mut self, id: &str, item: &items::Item, result: &OperationResult, now: i64, route: &Route, out: &mut Outbox) -> bool {
-        if item.process.is_some() && result.exit_code.is_none() && result.status == OperationStatus::Succeeded {
+        if !item.retired && item.process.is_some() && result.exit_code.is_none() && result.status == OperationStatus::Succeeded {
             self.provisional(item, now, route, out);
             return true;
         }
@@ -125,11 +125,8 @@ impl Terminals {
             OperationStatus::Failed => WorkerStatus::Failed,
             _ => WorkerStatus::Stopped,
         };
-        if let Some(process) = item.process.as_ref().filter(|p| self.identities.get(*p).is_none_or(|(current, _)| current.as_str() == id)) {
+        if let Some(process) = item.process.as_ref().filter(|p| self.identities.get(*p).is_none_or(|(current, _)| current.as_str() == id) && self.tasks.get(*p).is_none_or(|task| task.operation.as_ref().is_none_or(|key| key == &item.key))) {
             self.finish(process.clone(), status, now, route, out);
-        }
-        if self.tasks.contains_key(&item.key) {
-            self.finish(item.key.clone(), status, now, route, out);
         }
         false
     }
@@ -258,7 +255,7 @@ impl CodexAdapter {
                 return;
             }
             let item = string(terminal, "itemId").and_then(|id| stream.items.get(id));
-            if item.is_some_and(|item| item.command.as_ref().is_some_and(|c| !c.background)) {
+            if item.is_some_and(|item| !item.retired && item.command.as_ref().is_some_and(|c| !c.background)) {
                 continue;
             }
             let mut task = worker(id.clone(), WorkerKind::Task, items::clean(string(terminal, "command").unwrap_or_default()), &stream.route, now);

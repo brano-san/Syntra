@@ -1,0 +1,363 @@
+use super::*;
+
+pub(in crate::app) struct Context<'a> {
+    pub enabled: bool,
+    pub steer: Option<(ConnectionId, NativeId)>,
+    pub focus: Option<&'a Action>,
+    pub capture: Option<&'a Capture>,
+    pub ime: &'a mut Option<Rect>,
+}
+
+#[derive(Default)]
+pub(super) struct Motion {
+    height: Tween,
+    rows: Vec<Row>,
+    initialized: bool,
+}
+
+struct Row {
+    message: NativeId,
+    position: Tween,
+    opacity: Tween,
+    line: String,
+    last: f32,
+}
+
+impl Motion {
+    fn sync(&mut self, items: &[Arc<QueueItem>]) {
+        for item in items {
+            if !self.rows.iter().any(|r| r.message == item.message) {
+                self.rows.push(Row { message: item.message.clone(), position: Tween::default(), opacity: Tween::default(), line: String::new(), last: 0. });
+            }
+        }
+        if self.rows.len() > 8 {
+            self.rows.retain(|r| items.iter().any(|i| i.message == r.message));
+        }
+    }
+}
+
+fn control<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Surface, rect: Rect, action: Action, name: &str) {
+    if let Some(hover) = surface.feedback.hover(ui, rect, ui.hovered(rect)) {
+        ui.gfx.dl.round_rect(rect.inset(ui.scale, 3. * ui.scale), hover, 5. * ui.scale);
+    }
+    surface.put(rect, action, Role::Button, name);
+}
+
+fn clip<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Surface, id: SessionId, item: &QueueItem, r: Rect) {
+    let count = item.draft.attachments.len().to_string();
+    let label = format!("{} · {count}", Lang(ui.russian).t(L::Attachments));
+    control(ui, surface, r, Action::QueueFiles(id, item.message.clone()), &label);
+    let p = ui.palette;
+    let k = ui.scale;
+    let x = r.x + 4. * k;
+    let y = r.y + r.h / 2. - 8. * k;
+    let points = [(5., 10.), (10.5, 4.5), (10.5, 3.), (9., 2.), (7.5, 2.5), (1.5, 9.), (1., 11.), (2., 13.), (4., 14.), (6., 13.5), (13., 6.), (14., 4.), (13.5, 1.5), (11.5, 0.), (9., 0.), (7., 1.), (1., 7.)];
+    ui.gfx.dl.polyline(&points.map(|(dx, dy)| (x + dx * k, y + dy * k)), 1.2 * k, p.secondary);
+    ui.label(Rect::new(r.x + 22. * k, r.y, r.w - 22. * k, r.h), &count, Style::Caption, p.secondary);
+}
+
+fn editor<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Surface, c: &mut Chat, ctx: Context<'_>, r: Rect) -> f32 {
+    let id = c.meta.id;
+    let q = &mut c.outbox;
+    let Some(edit) = q.editing.as_mut() else { return r.bottom() };
+    let (p, k, l) = (ui.palette, ui.scale, Lang(ui.russian));
+    let line = ui.line_height(Style::Prose);
+    let h = (r.h - 80. * k).clamp(34. * k + line, 42. * k + 3. * line).min(r.h.max(1.));
+    let bounds = Rect::new(r.x, r.bottom() - h - 4. * k, r.w, h);
+    let field = Field::Queue(id, edit.generation);
+    let focus = ctx.focus == Some(&Action::Field(field));
+    ui.gfx.dl.round_rect(bounds, p.input, 9. * k);
+    ui.gfx.dl.outline(bounds, if focus { p.focus } else { p.outline }, 9. * k, k);
+    let mut end = r.right() - 4. * k;
+    for (save, label) in [(true, L::Save), (false, L::Cancel)] {
+        let w = (ui.measure(l.t(label), Style::Control) + 16. * k).min(r.w * 0.36);
+        end -= w;
+        let b = Rect::new(end, bounds.y + 2. * k, w, 27. * k);
+        let action = if q.state.busy || edit.saving { Action::Disabled } else { Action::QueueFinish(id, save) };
+        if save {
+            ui.gfx.dl.round_rect(b, p.pressed, 6. * k)
+        }
+        surface.button(ui, b, action, l.t(label), l.t(label));
+    }
+    if let Some(item) = q.state.items.iter().find(|i| i.message == edit.message && !i.draft.attachments.is_empty()) {
+        end -= 40. * k;
+        clip(ui, surface, id, item, Rect::new(end, bounds.y, 40. * k, 30. * k));
+    }
+    let label = ui.say("Editing queue", "Правка очереди");
+    let title = Rect::new(bounds.x + 9. * k, bounds.y, (end - bounds.x - 12. * k).max(0.), 30. * k);
+    ui.label(title, label, Style::Caption, p.secondary);
+    let field_rect = Rect::new(r.x + 9. * k, bounds.y + 31. * k, r.w - 18. * k, (bounds.h - 35. * k).max(1.));
+    if let Some(node) = surface.put(field_rect, Action::Field(field), Role::Edit, l.t(L::QueueEdit)) {
+        edit.editor.describe(node, 4096);
+        node.help = Some(ui.say("Enter to save · Esc to cancel · Shift+Enter for a new line", "Enter — сохранить · Esc — отменить · Shift+Enter — новая строка").into());
+    }
+    if let Some(caret) = edit.editor.draw(ui, field_rect, focus, l.t(L::QueueEdit)) {
+        *ctx.ime = Some(caret);
+    }
+    q.area = Rect::default();
+    bounds.y
+}
+
+fn heading_row<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Surface, c: &Chat, enabled: bool, r: Rect) {
+    let q = &c.outbox;
+    let count = q.state.items.len();
+    let (p, k, l) = (ui.palette, ui.scale, Lang(ui.russian));
+    let id = c.meta.id;
+    let mut end = r.right();
+    if let Some((item, ..)) = &q.removed {
+        let name = ui.say("Undo removal", "Вернуть сообщение");
+        let short = if count == 0 || r.w > 490. * k { name } else { "↶" };
+        let w = ui.measure(short, Style::Control) + 14. * k;
+        end -= w;
+        let b = Rect::new(end, r.y, w, r.h);
+        let action = if q.state.busy { Action::Disabled } else { Action::QueueUndo(id, item.message.clone()) };
+        surface.button(ui, b, action, name, short);
+    }
+    if count == 0 {
+        ui.label(Rect::new(r.x + 4. * k, r.y, (end - r.x - 4. * k).max(0.), r.h), ui.say("Removed", "Удалено"), Style::Caption, p.secondary);
+        return;
+    }
+    if enabled && q.state.pause.is_some() && !c.meta.archived && c.status.turn.is_none() && c.status.approvals.is_empty() && !q.state.busy {
+        let name = l.t(L::QueueContinue);
+        let compact = r.w < 290. * k;
+        let width = if compact { 25. * k } else { ui.measure(name, Style::Control) + 14. * k };
+        end -= width;
+        let b = Rect::new(end, r.y, width, r.h);
+        ui.gfx.dl.round_rect(b.inset(0., 2. * k), p.input, 6. * k);
+        surface.button(ui, b, Action::Queue(id, q.state.items[0].message.clone(), QueueAction::Continue), name, if compact { "▶" } else { name });
+    }
+    if !q.collapsed {
+        for (down, visible, label, glyph) in [(true, q.offset + q.visible < count, L::QueueLater, "⌄"), (false, q.offset > 0, L::QueueEarlier, "⌃")] {
+            if visible {
+                end -= 24. * k;
+                surface.button(ui, Rect::new(end, r.y, 24. * k, r.h), Action::ScrollQueue(id, down), l.t(label), glyph);
+            }
+        }
+    }
+    let label = format!("{} · {count}", l.t(heading(q.state.pause)));
+    let title = Rect::new(r.x, r.y, (end - r.x - 2. * k).max(0.), r.h);
+    let detail = if q.collapsed { ui.say("Expand queue", "Развернуть очередь") } else { ui.say("Collapse queue", "Свернуть очередь") };
+    let help = if q.state.pause.is_some() { label.clone() } else { ui.say("Sent in order on subsequent turns", "Сообщения уйдут по порядку в следующих ходах").to_owned() };
+    if let Some(node) = surface.put(title, Action::QueueFold(id), Role::Button, detail) {
+        node.help = Some(help);
+        node.expanded = Some(!q.collapsed);
+    }
+    surface.node(id.0 ^ 0x3200000000000000, Some(surface.parent), Role::Text, &label, title);
+    let ink = if q.state.pause.is_some() { p.amber } else { p.secondary };
+    let x = title.x + 6. * k;
+    let y = title.y + title.h / 2.;
+    for i in [-1., 0., 1.] {
+        ui.gfx.dl.circle(Rect::new(x, y + (i * 4.5 - 1.) * k, 2. * k, 2. * k), ink);
+        ui.gfx.dl.round_rect(Rect::new(x + 4. * k, y + (i * 4.5 - 0.7) * k, 10. * k, 1.4 * k), ink, k);
+    }
+    let long = l.t(heading(q.state.pause));
+    let name = if ui.measure(long, Style::Caption) + 80. * k > title.w { l.t(L::QueueTitle) } else { long };
+    let length = ui.measure(name, Style::Caption);
+    let w = if title.w < length + 73. * k { 0. } else { length + 7. * k };
+    if w > 0. {
+        ui.label(Rect::new(x + 20. * k, r.y, w, r.h), name, Style::Caption, ink);
+    }
+    let badge = Rect::new(x + 20. * k + w, y - 9. * k, 23. * k, 18. * k);
+    ui.gfx.dl.round_rect(badge, p.pressed, 7. * k);
+    paint::center(ui, badge, &count.to_string(), Style::Caption, ink);
+    let v = if q.collapsed { [(0., -4.), (4., 0.), (0., 4.)] } else { [(0., -2.), (4., 2.), (8., -2.)] };
+    ui.gfx.dl.polyline(&v.map(|(dx, dy)| (badge.right() + (7. + dx) * k, y + dy * k)), 1.5 * k, ink);
+}
+
+fn line(d: &Draft, l: Lang) -> String {
+    let start = &d.text[..d.text.floor_char_boundary(512.min(d.text.len()))];
+    let first = start.lines().find(|line| !line.trim().is_empty()).unwrap_or_default();
+    if first.is_empty() && !d.attachments.is_empty() {
+        l.t(L::Attachments).into()
+    } else {
+        first.to_string()
+    }
+}
+
+struct Item<'a> {
+    id: SessionId,
+    item: &'a QueueItem,
+    index: usize,
+    busy: bool,
+    hot: bool,
+    steer: Option<&'a (ConnectionId, NativeId)>,
+    text: &'a str,
+}
+
+fn row<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Surface, r: Rect, data: Item<'_>) {
+    let Item { id, item, index, busy, hot, steer, text } = data;
+    let (p, k, l) = (ui.palette, ui.scale, Lang(ui.russian));
+    let key = item.message.clone();
+    let name = format!("{} · {text}", index + 1);
+    let act = if r.w < 280. * k { 25. * k } else { 29. * k };
+    let y = r.y + r.h / 2.;
+    if let Some(hover) = surface.feedback.hover(ui, r, hot) {
+        ui.gfx.dl.round_rect(r.inset(0., k), hover, 6. * k);
+    }
+    let ink = if hot { p.text } else { p.secondary };
+    let grip = Rect::new(r.x, r.y, act - 2. * k, r.h);
+    for a in [-2., 2.] {
+        for b in [-4., 0., 4.] {
+            ui.gfx.dl.circle(Rect::new(grip.x + grip.w / 2. + (a - 1.) * k, y + (b - 1.) * k, 2. * k, 2. * k), if hot { ink } else { p.decoration });
+        }
+    }
+    if !busy {
+        let drag = ui.say("Drag to reorder · Alt+↑/↓", "Перетащите для перемещения · Alt+↑/↓");
+        if let Some(n) = surface.put(grip, Action::QueueHandle(id, key.clone()), Role::Button, &format!("{drag} · {name}")) {
+            n.help = Some(drag.into());
+        }
+    }
+    let mut right = r.right() - 2. * k;
+    let mut button = || {
+        right -= act;
+        Rect::new(right, r.y, act, r.h)
+    };
+    let remove = button();
+    let edit = button();
+    let now = steer.map(|_| button());
+    let files = if item.draft.attachments.is_empty() {
+        None
+    } else {
+        right -= 39. * k;
+        Some(Rect::new(right, r.y, 39. * k, r.h))
+    };
+    let label = Rect::new(grip.right() + k, r.y, (right - grip.right() - 3. * k).max(0.), r.h);
+    if !busy {
+        let area = Rect::new(grip.right(), r.y, (edit.right() - grip.right()).max(0.), r.h);
+        if let Some(node) = surface.put(area, Action::Queue(id, key.clone(), QueueAction::Edit), Role::Button, &format!("{} · {name}", l.t(L::QueueEdit))) {
+            node.help = Some(ui.say("Edit · Alt+↑/↓ to move · Delete to remove", "Изменить · Alt+↑/↓ — переместить · Delete — удалить").into());
+        }
+        if let Some(files) = files {
+            clip(ui, surface, id, item, files)
+        }
+        if let (Some(b), Some((conn, turn))) = (now, steer) {
+            let help = ui.say("Send now · Steer the active turn without stopping it", "Отправить сейчас · Уточнить текущий ход без остановки");
+            control(ui, surface, b, Action::Queue(id, key.clone(), QueueAction::Steer(*conn, turn.clone())), help);
+            let xy = |(dx, dy): (f32, f32)| (b.x + b.w / 2. + dx * k, y + dy * k);
+            ui.gfx.dl.polyline(&[(-5., 5.), (5., -5.)].map(xy), 1.7 * k, p.blue);
+            ui.gfx.dl.polyline(&[(-4., -5.), (5., -5.), (5., 4.)].map(xy), 1.7 * k, p.blue);
+        }
+        let x = edit.x + edit.w / 2.;
+        ui.gfx.dl.polyline(&[(-5.5, 5.5), (-4.5, 2.), (3.5, -6.), (6., -3.5), (-2., 4.5), (-5.5, 5.5)].map(|(dx, dy)| (x + dx * k, y + dy * k)), 1.3 * k, ink);
+        let help = l.t(L::QueueRemove);
+        control(ui, surface, remove, Action::Queue(id, key, QueueAction::Remove), &format!("{help} · {name}"));
+        let x = remove.x + remove.w / 2.;
+        for dy in [-4.5, 4.5] {
+            ui.gfx.dl.polyline(&[(x - 4.5 * k, y - dy * k), (x + 4.5 * k, y + dy * k)], 1.5 * k, if ui.hovered(remove) { p.red } else { ink });
+        }
+    }
+    if label.w > 1. {
+        let ellipsis = ui.measure(text, Style::Control) > label.w;
+        if ellipsis {
+            let width = ui.measure("…", Style::Control);
+            let len = ui.gfx.hit(text, ui.style(Style::Control), (label.w - width).max(0.)).min(text.len());
+            let mut end = text.floor_char_boundary(len);
+            while end > 0 && ui.measure(&text[..end], Style::Control) + width > label.w {
+                end = text.floor_char_boundary(end - 1)
+            }
+            ui.label(label, &format!("{}…", &text[..end]), Style::Control, p.text);
+        } else {
+            ui.label(label, text, Style::Control, p.text);
+        }
+    }
+}
+
+pub(in crate::app) fn draw<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Surface, c: &mut Chat, ctx: Context<'_>, r: Rect) -> f32 {
+    let (p, k, l) = (ui.palette, ui.scale, Lang(ui.russian));
+    let id = c.meta.id;
+    let q = &mut c.outbox;
+    let count = q.state.items.len();
+    if let Some((_, _, until)) = &q.removed {
+        if *until <= ui.now {
+            q.removed = None
+        } else {
+            ui.wake_in(*until - ui.now)
+        }
+    }
+    if q.editing.is_some() {
+        return editor(ui, surface, c, ctx, r);
+    }
+    let header = 28. * k;
+    let h = 34. * k;
+    let shown = count > 0 || q.removed.is_some();
+    let previous = q.visible;
+    q.visible = if q.collapsed { 0 } else { (((r.h - header - 80. * k) / h) as usize).clamp(1, 3).min(count) };
+    q.offset = q.offset.min(count.saturating_sub(q.visible.max(1)));
+    let dragging = match ctx.capture {
+        Some(Capture::Queue(s, key)) if *s == id => Some(key),
+        _ => None,
+    };
+    if let Some((_, y)) = ui.pointer.filter(|&(x, y)| dragging.is_some() && q.area.contains(x, y)) {
+        if y < q.area.y + 8. * k || y > q.area.bottom() - 8. * k {
+            let deadline = q.drag_scroll.get_or_insert(ui.now + Duration::from_millis(330));
+            if ui.now >= *deadline {
+                *deadline = ui.now + Duration::from_millis(220);
+                q.scroll(y > q.area.bottom() - 8. * k);
+            }
+            if let Some(deadline) = q.drag_scroll {
+                ui.wake_in(deadline.saturating_duration_since(ui.now))
+            }
+        } else {
+            q.drag_scroll = None
+        }
+    } else {
+        q.drag_scroll = None
+    }
+    let target = if shown { header + q.visible as f32 * h + 4. * k } else { 0. };
+    let animate = q.motion.initialized;
+    let height = q.motion.height.step(ui, target, 160, animate);
+    q.motion.initialized = true;
+    if !shown && height == 0. {
+        q.motion.rows.clear();
+        q.area = Rect::default();
+        return r.bottom();
+    }
+    let y = (r.bottom() - height).max(r.y);
+    q.area = Rect::new(r.x, y + header, r.w, h * q.visible as f32);
+    let start = ui.gfx.dl.instances.len();
+    let before = surface.clip;
+    let visible = Rect::new(r.x, y, r.w, (r.bottom() - y).max(0.));
+    surface.clip(Some(before.map_or(visible, |clip| overlap(clip, visible))));
+    if shown {
+        heading_row(ui, surface, c, ctx.enabled, Rect::new(r.x, y, r.w, header))
+    }
+    let q = &mut c.outbox;
+    let drop = ui.pointer.and_then(|(x, y)| q.drop_index(x, y)).filter(|_| dragging.is_some());
+    let items = &q.state.items[q.offset..q.offset + q.visible];
+    q.motion.sync(items);
+    for track in &mut q.motion.rows {
+        let pos = items.iter().position(|i| i.message == track.message);
+        let opacity = track.opacity.step(ui, if pos.is_some() { 1. } else { 0. }, 130, animate);
+        if let Some(i) = pos {
+            track.last = i as f32;
+        }
+        let at = track.position.step(ui, track.last, 160, opacity > 0. && pos.is_some() && previous > 0);
+        let sy = q.area.y + at * h;
+        let first = ui.gfx.dl.instances.len();
+        if let Some(i) = pos {
+            let item = &items[i];
+            track.line = line(&item.draft, l);
+            let bounds = Rect::new(r.x, sy, r.w, h);
+            let focused = matches!(ctx.focus,Some(Action::Queue(s,key,_)|Action::QueueHandle(s,key)|Action::QueueFiles(s,key)) if *s==id && key==&item.message);
+            let hot = focused || ui.hovered(bounds) || dragging == Some(&item.message);
+            if dragging == Some(&item.message) {
+                ui.gfx.dl.round_rect(bounds.inset(k, k), p.drop, 6. * k)
+            }
+            row(ui, surface, bounds, Item { id, item, index: q.offset + i, busy: q.state.busy, hot, steer: ctx.steer.as_ref(), text: &track.line });
+        } else if opacity > 0. {
+            ui.label(Rect::new(r.x + 26. * k, sy, r.w - 70. * k, h), &track.line, Style::Control, p.secondary);
+        }
+        if opacity < 1. {
+            ui.gfx.dl.shift(first, (1. - opacity) * 7. * k, 0.);
+            ui.gfx.dl.fade(first, opacity);
+        }
+    }
+    if let Some(index) = drop {
+        let after = dragging.and_then(|key| q.state.items.iter().position(|i| i.message == *key)).is_some_and(|i| i < index);
+        let y = q.area.y + (index - q.offset + usize::from(after)) as f32 * h;
+        ui.gfx.dl.round_rect(Rect::new(r.x, y - k, r.w, 2. * k), p.accent, k);
+    }
+    ui.gfx.dl.confine(start, visible);
+    surface.clip(before);
+    y
+}

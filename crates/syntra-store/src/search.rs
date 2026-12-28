@@ -91,11 +91,12 @@ pub fn history(db: &Connection, query: &str, limit: u32) -> Result<Vec<HistoryHi
     if terms.is_empty() {
         return Ok(Vec::new());
     }
-    let sql =
-        matches(&terms) + &format!("SELECT s.id,b.stream,b.block,m.hit FROM matched m LEFT JOIN blocks b ON b.id=m.owner JOIN sessions s ON s.id=coalesce(b.session,-m.owner) WHERE s.deleted_ms IS NULL ORDER BY s.active_ms DESC,s.id,b.block LIMIT {}", limit.min(1000));
+    let sql = matches(&terms)
+        + &format!("SELECT s.id,b.stream,b.block,m.hit,s.provider FROM matched m LEFT JOIN blocks b ON b.id=m.owner JOIN sessions s ON s.id=coalesce(b.session,-m.owner) WHERE s.deleted_ms IS NULL ORDER BY s.active_ms DESC,s.id,b.block LIMIT {}", limit.min(1000));
     let mut stmt = db.prepare(&sql)?;
     let mut rows = stmt.query(rusqlite::params_from_iter(&terms))?;
     let mut hits = Vec::new();
+    let mut context_budget = 8_u64 << 20;
     while let Some(row) = rows.next()? {
         let session = SessionId(row.get(0)?);
         let id: i64 = row.get(3)?;
@@ -103,16 +104,37 @@ pub fn history(db: &Connection, query: &str, limit: u32) -> Result<Vec<HistoryHi
             let title: String = db.query_row("SELECT title FROM sessions WHERE id=?", [session.0], |r| r.get(0))?;
             (Scope::Foreground, None, excerpt(&title, query))
         } else {
-            let (text, body, carry) = db
+            let (owner, pos, kind, text, body, carry) = db
                 .prepare_cached(
-                    "SELECT p.data,CASE WHEN p.data IS NULL THEN b.body END,
+                    "SELECT p.owner,p.pos,b.kind,p.data,CASE WHEN p.data IS NULL OR b.kind=1 THEN b.body END,
                 (SELECT carry FROM parts WHERE owner=p.owner AND (leaf=p.leaf OR (p.leaf=0 AND leaf=-1)) AND pos<p.pos ORDER BY pos DESC LIMIT 1)
                 FROM parts p JOIN blocks b ON b.id=p.owner WHERE p.id=?",
                 )?
-                .query_row([id], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<Vec<u8>>>(1)?, r.get::<_, Option<String>>(2)?)))?;
+                .query_row([id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, u64>(1)?, r.get::<_, usize>(2)?, r.get::<_, Option<String>>(3)?, r.get::<_, Option<Vec<u8>>>(4)?, r.get::<_, Option<String>>(5)?)))?;
+            let codex = blocks::assistant(kind) && row.get::<_, String>(4)? == syntra_core::event::ProviderKind::Codex.label();
             let snippet = match text {
+                Some(text)
+                    if codex
+                        && pos + text.len() as u64 + 4096 <= context_budget
+                        && (text.contains(':') || carry.as_deref().is_some_and(|s| s.contains(':')) || !text[..text.floor_char_boundary(text.len().min(4096))].contains('\n') || text.lines().next().is_some_and(|l| l.contains('}'))) =>
+                {
+                    let end = pos + text.len() as u64 + 4096;
+                    context_budget -= end;
+                    let content = blocks::body(&body.ok_or(Error::InvalidData)?)?;
+                    let mut full = plain(&content).into_owned();
+                    full.push_str(&blocks::range(db, owner, Leaf::Text, full.len() as u64, end)?);
+                    excerpt(&syntra_core::directives::readable(&full), query)
+                }
                 Some(text) => excerpt(&(carry.unwrap_or_default() + &text), query),
-                None => excerpt(&plain(&blocks::body(&body.ok_or(Error::InvalidData)?)?), query),
+                None => {
+                    let content = blocks::body(&body.ok_or(Error::InvalidData)?)?;
+                    let plain = plain(&content);
+                    if codex {
+                        excerpt(&syntra_core::directives::readable(&plain), query)
+                    } else {
+                        excerpt(&plain, query)
+                    }
+                }
             };
             (decode(&row.get::<_, Vec<u8>>(1)?)?, Some(BlockId(row.get(2)?)), snippet)
         };

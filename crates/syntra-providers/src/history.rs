@@ -3,7 +3,7 @@ use serde_json::Value;
 use std::collections::HashSet;
 use syntra_core::{
     command::Attachment,
-    event::{Operation, OperationKind, OperationResult, OperationStatus, ProviderKind},
+    event::{ImageSource, Operation, OperationKind, OperationResult, OperationStatus, ProviderKind},
     history::{Archive, Preview, Record},
     ids::NativeId,
     records::HistorySource,
@@ -249,7 +249,13 @@ impl Parser {
         }
         let item = field(msg, "type").unwrap_or_default();
         if codex && matches!(item, "function_call" | "custom_tool_call" | "function_call_output" | "custom_tool_call_output") {
-            return self.tool(at, msg, item.ends_with("_output"));
+            return self.tool(at, msg, item.ends_with("_output"), &Value::Null);
+        }
+        if codex && item == "image_generation_call" && msg["status"] == "completed" {
+            if let Some(image) = field(msg, "result").and_then(|s| crate::images::encoded(s, "image/png")) {
+                self.picture(at, format!("archive/generated/{}", self.lines), image, None)?;
+            }
+            return Ok(());
         }
         let role = field(msg, "role").unwrap_or(kind);
         if !matches!(role, "user" | "assistant") || v["isMeta"] == true {
@@ -262,18 +268,25 @@ impl Parser {
             return Ok(());
         }
         let mut text = msg["content"].as_str().map(visible).unwrap_or_default();
+        let mut has_image = false;
         let mut attachments = Vec::new();
         if let Some(parts) = msg["content"].as_array() {
-            for part in parts {
+            for (index, part) in parts.iter().enumerate() {
                 match field(part, "type").unwrap_or_default() {
                     "text" | "input_text" | "output_text" => {
                         if let Some(s) = field(part, "text") {
                             text.push_str(&visible(s));
                         }
                     }
-                    "tool_use" => self.tool(at, part, false)?,
-                    "tool_result" => self.tool(at, part, true)?,
+                    "tool_use" => self.tool(at, part, false, &Value::Null)?,
+                    "tool_result" => self.tool(at, part, true, &v["toolUseResult"])?,
                     "image" | "input_image" | "document" => {
+                        if let Some(image) = crate::images::part(part) {
+                            let before = self.records.len();
+                            self.picture(at, format!("{key}/image/{index}"), image, None)?;
+                            has_image |= self.records.len() != before;
+                            continue;
+                        }
                         let path = field(part, "path").or_else(|| field(&part["source"], "path"));
                         if let Some(path) = path.filter(|p| p.len() <= 4096 && !p.contains("://") && !p.chars().any(char::is_control)) {
                             let media_type = field(&part["source"], "media_type").unwrap_or("application/octet-stream");
@@ -301,6 +314,9 @@ impl Parser {
             }
         }
         if text.is_empty() && attachments.is_empty() {
+            if has_image {
+                *self.preview.count.get_or_insert(0) += 1;
+            }
             return Ok(());
         }
         if self.preview.title.is_empty() && role == "user" {
@@ -346,7 +362,18 @@ impl Parser {
         Ok(())
     }
 
-    fn tool(&mut self, at: i64, v: &Value, result: bool) -> Result<(), Issue> {
+    fn picture(&mut self, at: i64, key: String, image: ImageSource, operation: Option<NativeId>) -> Result<(), Issue> {
+        let ImageSource::Encoded { bytes, .. } = &image else { return Ok(()) };
+        let weight = bytes.len() + key.len() + 128;
+        if self.bytes.saturating_add(weight) > MAX_CONTENT {
+            self.warnings += 1;
+            return Ok(());
+        }
+        self.bytes += weight;
+        self.push(at, Record::Image { key: key.into(), image, alt: String::new(), operation })
+    }
+
+    fn tool(&mut self, at: i64, v: &Value, result: bool, data: &Value) -> Result<(), Issue> {
         let Some(id) = field(v, "call_id").or_else(|| field(v, "tool_use_id")).or_else(|| field(v, "id")) else {
             self.warnings += 1;
             return Ok(());
@@ -358,16 +385,36 @@ impl Parser {
         let record = if result {
             let output = field(v, "output").or_else(|| field(v, "content")).map(visible);
             self.bytes += output.as_ref().map_or(0, String::len);
-            let status = if v["is_error"] == true {
+            let failed = v["is_error"] == true || v["success"] == false || !v["error"].is_null() || data["interrupted"] == true;
+            let mut images = 0;
+            if !failed {
+                let parts = v["content"].as_array().or_else(|| v["output"].as_array());
+                for image in parts.into_iter().flatten().filter_map(crate::images::part).take(32) {
+                    self.picture(at, format!("{}/image/{images}", key.as_str()), image, Some(key.clone()))?;
+                    images += 1;
+                }
+                if images == 0 {
+                    if let Some(image) = crate::images::claude_result(data) {
+                        self.picture(at, format!("{}/image/0", key.as_str()), image, Some(key.clone()))?;
+                        images = 1;
+                    }
+                }
+            }
+            let status = if failed {
                 OperationStatus::Failed
-            } else if self.format == Format::Claude {
+            } else if self.format == Format::Claude || images != 0 {
                 OperationStatus::Succeeded
             } else {
                 OperationStatus::Unknown
             };
-            Record::Result { key, result: OperationResult { output: output.map(Into::into), status, exit_code: None, duration_ms: None, changes: vec![], error: None } }
+            Record::Result { key, result: OperationResult { streams: None, output: output.map(Into::into), status, exit_code: None, duration_ms: None, changes: vec![], error: None } }
         } else {
-            let title = short(field(v, "name").unwrap_or("Tool"), 128);
+            let mut title = short(field(v, "name").unwrap_or("Tool"), 128);
+            if self.format == Format::Codex {
+                if let Some(namespace) = field(v, "namespace").and_then(|s| s.strip_prefix("mcp__")).filter(|s| !s.is_empty()) {
+                    title = format!("{}/{title}", short(namespace, 96));
+                }
+            }
             let kind = match title.as_str() {
                 "Bash" | "exec_command" | "shell" => OperationKind::Command,
                 "Read" => OperationKind::Read,
@@ -377,7 +424,7 @@ impl Parser {
             };
             let input = field(v, "arguments").map(visible).or_else(|| v.get("input").map(|obj| visible(&obj.to_string())));
             self.bytes += input.as_ref().map_or(0, String::len);
-            Record::Tool { key, operation: Operation { kind, title, input: input.map(Into::into), cwd: None, paths: vec![], background: false } }
+            Record::Tool { key, operation: Operation { invocation: None, kind, title, input: input.map(Into::into), cwd: None, paths: vec![], background: false } }
         };
         self.push(at, record)
     }

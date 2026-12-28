@@ -1,5 +1,5 @@
 use crate::command::Attachment;
-use crate::event::{Operation, OperationResult, ProviderKind};
+use crate::event::{ImageSource, Operation, OperationResult, ProviderKind};
 use crate::ids::NativeId;
 use crate::records::HistorySource;
 use crate::target::TargetPath;
@@ -33,6 +33,7 @@ pub enum Record {
     Assistant { key: NativeId, text: String },
     Tool { key: NativeId, operation: Operation },
     Result { key: NativeId, result: OperationResult },
+    Image { key: NativeId, image: ImageSource, alt: String, operation: Option<NativeId> },
     Notice(String),
 }
 

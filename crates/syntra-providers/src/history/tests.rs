@@ -58,3 +58,71 @@ fn local_media_attaches_to_adjacent_codex_message_without_replaying_it() {
         assert!(matches!(archive.records.as_slice(), [(_,Record::User{attachments,..})] if attachments.len()==2 && attachments[0].image && attachments[1].source.path.as_ref()=="/sandbox/voice.wav"));
     }
 }
+
+#[test]
+fn image_only_messages_are_importable_without_empty_bubbles() {
+    use serde_json::json;
+    for format in [Format::Claude, Format::Codex] {
+        let file = TargetPath { target: Target::Local, path: format!("history/{ID}.jsonl").into() };
+        let mut parser = format.preview(file, 1, 1000);
+        let row = if format == Format::Claude {
+            json!({"type":"user","uuid":"1","sessionId":ID,"message":{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"eA=="}}]}})
+        } else {
+            parser.line(&serde_json::to_vec(&json!({"type":"session_meta","payload":{"id":ID}})).unwrap()).unwrap();
+            json!({"type":"response_item","payload":{"role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,eA=="}]}})
+        };
+        parser.line(&serde_json::to_vec(&row).unwrap()).unwrap();
+        let archive = parser.import().unwrap();
+        assert_eq!(archive.preview.count, Some(1));
+        assert!(matches!(archive.records.as_slice(), [(_, Record::Image { .. })]));
+    }
+}
+
+#[test]
+fn captured_images_import_only_native_payloads_and_never_promote_tool_arguments_to_file_access() {
+    use serde_json::json;
+    for format in [Format::Claude, Format::Codex] {
+        let file = TargetPath { target: Target::Local, path: format!("history/{ID}.jsonl").into() };
+        let mut parser = format.preview(file, 1, 1000);
+        let rows = if format == Format::Claude {
+            vec![
+                json!({"type":"user","uuid":"1","sessionId":ID,"message":{"role":"user","content":"look"}}),
+                json!({"type":"assistant","uuid":"2","message":{"role":"assistant","content":[{"type":"tool_use","id":"read","name":"Read","input":{"file_path":"/tmp/unsafe.png"}}]}}),
+                json!({"type":"user","uuid":"3","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"read","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"eA=="}}]}]}}),
+            ]
+        } else {
+            vec![
+                json!({"type":"session_meta","payload":{"id":ID}}),
+                json!({"type":"response_item","payload":{"role":"user","content":"look"}}),
+                json!({"type":"response_item","payload":{"type":"function_call","call_id":"read","name":"view_image","arguments":"{\"path\":\"/tmp/unsafe.png\"}"}}),
+                json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"read","output":[{"type":"input_image","image_url":"data:image/png;base64,eA=="}]}}),
+            ]
+        };
+        for row in rows {
+            parser.line(&serde_json::to_vec(&row).unwrap()).unwrap();
+        }
+        let archive = parser.import().unwrap();
+        assert_eq!(archive.records.iter().filter(|(_, r)| matches!(r, Record::Image { .. })).count(), 1);
+        assert!(archive.records.iter().any(|(_, r)| matches!(r,Record::Image{operation:Some(_),image:ImageSource::Encoded{bytes,..},..} if &**bytes==b"x")));
+    }
+}
+
+#[test]
+fn desktop_browser_marker_and_namespace_survive_import() {
+    let path = format!("sessions/2026/01/01/rollout-2026-01-01T10-00-00-{ID}.jsonl");
+    let mut parser = Format::Codex.preview(TargetPath { target: Target::Local, path: path.into() }, 1, 0);
+    for line in include_str!("../../fixtures/codex/history.jsonl").lines().take(3) {
+        parser.line(line.as_bytes()).unwrap();
+    }
+    let marker = r#"::browser-complete{title="Обнаружил недоступность браузерного подключения"}"#;
+    for payload in [
+        serde_json::json!({"type":"function_call","namespace":"mcp__cua_repl","name":"js","arguments":"{}","call_id":"cua"}),
+        serde_json::json!({"type":"function_call_output","output":"The browser access host is unavailable","call_id":"cua"}),
+        serde_json::json!({"type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":marker}]}),
+    ] {
+        parser.line(serde_json::json!({"type":"response_item","payload":payload}).to_string().as_bytes()).unwrap();
+    }
+    let archive = parser.import().unwrap();
+    assert!(archive.records.iter().any(|(_, r)| matches!(r,Record::Tool{operation,..} if operation.title=="cua_repl/js")));
+    assert!(archive.records.iter().any(|(_, r)| matches!(r,Record::Assistant{text,..} if text==marker && syntra_core::directives::readable(text)=="Обнаружил недоступность браузерного подключения")));
+}

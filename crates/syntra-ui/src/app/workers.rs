@@ -43,7 +43,7 @@ fn details<B: TextBackend>(ui: &mut Ui<'_, B>, c: &Chat, w: &Worker, offset: i64
         if running {
             ui.wake_in(Duration::from_millis((1000 - ms % 1000) as u64));
         }
-        parts.push(format!("{}:{:02}", ms / 60000, ms / 1000 % 60));
+        parts.push(crate::duration::elapsed(ms as u64, ui.russian));
     }
     let label = if s.loading {
         ""
@@ -112,7 +112,13 @@ pub(super) fn inspector<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Surfac
                     let width = (ui.measure(label, Style::Control) + 16. * k).min(input.w * 0.38);
                     right -= width;
                     let button = Rect::new(right, input.y + 3. * k, width, input.h - 6. * k);
+                    let stopping = matches!(action, A::StopVisible(..));
                     surface.button(ui, button, action, &format!("{label} · {title}"), label);
+                    if stopping {
+                        if let Some(node) = surface.tree.nodes.last_mut() {
+                            node.help = Some(format!("{} · {title}", ui.say("Stop only this worker", "Остановить только этого исполнителя")));
+                        }
+                    }
                     right -= 6. * k;
                 }
             }

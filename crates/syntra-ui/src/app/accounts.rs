@@ -1,0 +1,220 @@
+use super::*;
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Edit {
+    Add(QuotaScope),
+    Prefer(QuotaScope),
+    Remove(QuotaScope),
+}
+
+impl App {
+    pub(super) fn check_login(&mut self, scope: QuotaScope) {
+        if !self.settings.accepts_login(&scope) || !self.settings.enabled(scope.provider) || !self.targets.contains(&scope.target) {
+            return;
+        }
+        if self.can_check_usage(&scope) && self.quota.entry(&scope).is_some() {
+            self.request_scope(scope);
+        } else if !matches!(self.setup.get(&(scope.provider, scope.target.clone(), scope.login)), Some(ProviderSetup::Checking)) {
+            self.effects.push(Effect::CheckProfile(scope));
+        }
+    }
+
+    pub(super) fn selected_scope(&self, provider: ProviderKind, target: &Target) -> QuotaScope {
+        self.current()
+            .and_then(|id| self.chats.get(&id))
+            .filter(|c| c.meta.provider == provider && &c.meta.root.target == target)
+            .map_or_else(|| QuotaScope { provider, target: target.clone(), login: self.settings.default_login(provider, target) }, |c| c.meta.quota_scope())
+    }
+
+    pub(super) fn login_name(&self, scope: &QuotaScope) -> String {
+        let l = self.lang();
+        if let Some(p) = self.settings.logins.iter().find(|p| p.scope == *scope) {
+            return p.name.clone();
+        }
+        if scope.login.is_some() {
+            return if l.0 { "Профиль удалён" } else { "Removed profile" }.into();
+        }
+        let label = if l.0 { "Основной CLI" } else { "CLI profile" };
+        if let Some(id) = self.quota.entry(scope).and_then(|q| q.account.as_deref()).filter(|s| s.starts_with("verified:")) {
+            use std::hash::{DefaultHasher, Hash, Hasher};
+            let mut h = DefaultHasher::new();
+            id.hash(&mut h);
+            format!("{label} · #{:06x}", h.finish() & 0xffffff)
+        } else {
+            label.into()
+        }
+    }
+
+    pub(super) fn login_scopes(&self, provider: ProviderKind, target: &Target) -> Vec<QuotaScope> {
+        let mut scopes = vec![QuotaScope { login: None, provider, target: target.clone() }];
+        scopes.extend(self.settings.logins.iter().filter(|p| p.scope.provider == provider && p.scope.target == *target && p.scope.login.is_some()).map(|p| p.scope.clone()));
+        scopes
+    }
+
+    pub(super) fn account_rows(&self, id: Option<SessionId>) -> Vec<Item> {
+        let l = self.lang();
+        let say = |en, ru| if l.0 { ru } else { en };
+        let chat = id.and_then(|id| self.chats.get(&id));
+        let mut rows = Vec::new();
+        let targets = chat.map_or_else(|| self.usage_targets(), |c| vec![c.meta.root.target.clone()]);
+        if chat.is_some_and(|c| c.started) {
+            rows.push(Item::new(say("This session is bound to its profile. Choose another profile in a new chat.", "Сессия закреплена за профилем. Сменить его можно в новом чате."), Action::Disabled).decor(Decor::Footnote));
+        }
+        for provider in self.settings.enabled_providers().filter(|p| chat.is_none_or(|c| c.meta.provider == *p)) {
+            for target in &targets {
+                let scopes = self.login_scopes(provider, target);
+                let preferred = self.settings.default_login(provider, target);
+                rows.push(Item::new(format!("{} · {}", provider.label(), l.target(target)), Action::Disabled).decor(Decor::Heading));
+                for scope in scopes {
+                    let mut name = self.login_name(&scope);
+                    if preferred == scope.login {
+                        name.push_str(say(" · Default", " · По умолчанию"))
+                    }
+                    let active = self.chats.values().filter(|c| c.meta.provider == provider && c.meta.history.login == scope.login && c.meta.root.target == *target && c.work_activity() != Activity::Quiet).count();
+                    if active > 0 {
+                        name.push_str(&format!(" · {} {active}", say("Running", "В работе")))
+                    }
+                    let e = self.quota.entry(&scope);
+                    let status = quota::usage_status(self, &scope, e, l);
+                    let mut detail = Vec::new();
+                    if let Some(q) = e {
+                        if let Some(plan) = q.plan.as_deref().filter(|s| quota::public_label(s)) {
+                            detail.push(plan.to_string());
+                        }
+                        if q.blocked == Some(true) {
+                            detail.push(l.t(L::Blocked).into())
+                        } else {
+                            for m in q.ordered().into_iter().take(2) {
+                                detail.push(format!("{} {}", quota::window(l, m), quota::percent(l, q.reading(m, now_ms()))));
+                            }
+                        }
+                    }
+                    if !status.is_empty() {
+                        detail.push(status.to_string());
+                    }
+                    let mut row = Item::new(name, Action::Open(Panel::Login(scope.clone()))).value(&detail.join(" · "));
+                    if let Some(c) = chat {
+                        row.checked = Some(c.meta.history.login == scope.login);
+                        if !c.started {
+                            row.action = Action::Pick(c.meta.id, Choice::Login(scope.login));
+                        }
+                    }
+                    rows.push(row);
+                }
+                if chat.is_none() && self.settings.logins.len() < LOGIN_LIMIT && self.targets.contains(target) {
+                    rows.push(Item::new(say("Add account", "Добавить аккаунт"), Action::Account(Edit::Add(QuotaScope { provider, target: target.clone(), login: None }))));
+                }
+            }
+        }
+        if chat.is_some() {
+            rows.push(self.account_link())
+        } else {
+            rows.push(Item::new(say("Profiles apply to new chats. Interrupted turns are never transferred between accounts.", "Профиль выбирается для нового чата. Прерванные ходы между аккаунтами не переносятся."), Action::Disabled).decor(Decor::Footnote));
+        }
+        rows
+    }
+
+    pub(super) fn account_link(&self) -> Item {
+        Item::new(if self.lang().0 { "Управление аккаунтами" } else { "Manage accounts" }, Action::Open(Panel::Accounts(None)))
+    }
+
+    pub(super) fn login_rows(&self, scope: &QuotaScope) -> Vec<Item> {
+        let l = self.lang();
+        let say = |en, ru| if l.0 { ru } else { en };
+        let row = |key, action| Item::new(l.t(key), action);
+        let mut rows = vec![Item::new(format!("{} · {} · {}", scope.provider.label(), self.login_name(scope), l.target(&scope.target)), Action::Disabled).decor(Decor::Heading)];
+        if self.settings.accepts_login(scope) {
+            let busy = self.chats.values().any(|c| c.meta.quota_scope() == *scope && c.using_resources());
+            let ps = cfg!(windows) && scope.target.is_local();
+            let command = scope.sign_in_command(ps);
+            rows.push(Item::new(
+                if ps {
+                    say("Copy sign-in command for PowerShell", "Скопировать команду входа для PowerShell")
+                } else {
+                    say("Copy sign-in command for this environment", "Скопировать команду входа для этой среды")
+                },
+                if busy { Action::Disabled } else { Action::CopyCommand(command) },
+            ));
+            let hint = if busy {
+                say("Finish active turns, subagents and background tasks before signing in again.", "Перед повторным входом завершите активные ходы, работу подагентов и фоновые задачи.")
+            } else if scope.login.is_none() {
+                say("Uses the existing CLI login. Add an isolated profile for another account.", "Используется текущий вход CLI. Для другого аккаунта добавьте отдельный профиль.")
+            } else {
+                say("Run in the specified environment, sign in through the CLI, then check sign-in.", "Выполните команду в указанной среде, войдите через CLI и нажмите «Проверить вход».")
+            };
+            rows.push(Item::new(hint, Action::Disabled).decor(Decor::Footnote));
+            let mut item = Item::new(say("Default for new chats", "По умолчанию для новых чатов"), Action::Account(Edit::Prefer(scope.clone())));
+            item.checked = Some(self.settings.default_login(scope.provider, &scope.target) == scope.login);
+            rows.push(item);
+            rows.push(row(L::Rename, Action::Open(Panel::RenameLogin(scope.clone()))));
+            rows.push(row(L::CheckLogin, Action::LoginRefresh(scope.clone())));
+            rows.extend(self.quota_rows(Some(scope)));
+            if scope.login.is_some() {
+                let used = self.chats.values().any(|c| c.meta.quota_scope() == *scope);
+                rows.push(Item::new(
+                    if used { say("Profile linked to a chat", "Профиль привязан к чату") } else { say("Remove from Syntra, keep CLI login", "Убрать из Syntra, сохранить вход CLI") },
+                    if used { Action::Disabled } else { Action::Account(Edit::Remove(scope.clone())) },
+                ));
+            }
+        }
+        rows.push(self.account_link());
+        rows
+    }
+
+    pub(super) fn edit_account(&mut self, change: Edit) {
+        let page = match change {
+            Edit::Add(mut scope) => {
+                if self.settings.logins.len() >= LOGIN_LIMIT || !self.settings.enabled(scope.provider) || !self.targets.contains(&scope.target) {
+                    return;
+                }
+                use std::hash::{BuildHasher, RandomState};
+                let id = RandomState::new().hash_one(NativeId::unique());
+                if self.settings.logins.iter().any(|entry| entry.scope.login == Some(id)) {
+                    return;
+                }
+                scope.login = Some(id);
+                let name = format!("{} · {:06x}", scope.provider.label(), id & 0xffffff);
+                self.settings.logins.push(SavedLogin { scope: scope.clone(), name, preferred: false });
+                Panel::Login(scope)
+            }
+            Edit::Prefer(scope) => {
+                if !self.settings.accepts_login(&scope) {
+                    return;
+                }
+                for p in &mut self.settings.logins {
+                    if p.scope.provider == scope.provider && p.scope.target == scope.target {
+                        p.preferred = p.scope == scope;
+                    }
+                }
+                Panel::Login(scope)
+            }
+            Edit::Remove(scope) => {
+                if scope.login.is_none() || self.chats.values().any(|c| c.meta.quota_scope() == scope) {
+                    return;
+                }
+                self.settings.logins.retain(|p| p.scope != scope);
+                self.setup.remove(&(scope.provider, scope.target.clone(), scope.login));
+                self.checks.remove(&scope);
+                Panel::Accounts(None)
+            }
+        };
+        self.limits_bar = None;
+        self.save_settings();
+        self.show(page, Rect::default());
+    }
+
+    pub(super) fn rename_login(&mut self, scope: QuotaScope, name: &str) {
+        let name: String = name.chars().filter(|c| !c.is_control()).take(48).collect();
+        if name.trim().is_empty() {
+            return;
+        }
+        if let Some(item) = self.settings.logins.iter_mut().find(|p| p.scope == scope) {
+            item.name = name;
+        } else if scope.login.is_none() && self.settings.logins.len() < LOGIN_LIMIT {
+            self.settings.logins.push(SavedLogin { scope: scope.clone(), name, preferred: false });
+        }
+        self.limits_bar = None;
+        self.save_settings();
+        self.show(Panel::Login(scope), Rect::default());
+    }
+}

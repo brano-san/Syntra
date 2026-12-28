@@ -28,6 +28,13 @@ impl Tween {
         Self { shown: value, target: value, start: None }
     }
 
+    pub(crate) fn follow<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, target: f32, ms: u64) -> f32 {
+        if self.start.is_some() && self.target != target {
+            self.step(ui, self.target, ms, true);
+        }
+        self.step(ui, target, ms, true)
+    }
+
     pub(crate) fn step<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, target: f32, ms: u64, animate: bool) -> f32 {
         if !animate || !ui.animate {
             *self = Self::at(target);
@@ -147,8 +154,8 @@ impl Transitions {
         self.working.get_or_insert_with(|| Tween::at(target)).step(ui, target, TABS, true)
     }
 
-    pub(super) fn retain_projects(&mut self, rows: &[(ProjectId, Option<SessionId>)]) {
-        self.projects.retain(|id, _| rows.contains(&(*id, None)));
+    pub(super) fn retain_projects(&mut self, rows: &[sidebar::Row]) {
+        self.projects.retain(|id, _| rows.contains(&sidebar::Row::Project(*id)));
     }
 
     pub(super) fn project<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, project: &Project) -> f32 {

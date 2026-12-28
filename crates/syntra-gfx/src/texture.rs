@@ -36,6 +36,7 @@ pub struct TexturePool {
     serial: u32,
     stamp: u64,
     pinned: BTreeSet<u64>,
+    first_visible_stamp: u64,
     pinned_bytes: usize,
     budget: usize,
     used: usize,
@@ -49,7 +50,7 @@ impl Default for TexturePool {
 
 impl TexturePool {
     pub fn new(budget: usize) -> Self {
-        Self { entries: HashMap::new(), order: BTreeSet::new(), pending: BTreeSet::new(), evicted: Vec::new(), missing: Vec::new(), serial: 0, stamp: 0, pinned: BTreeSet::new(), pinned_bytes: 0, budget, used: 0 }
+        Self { entries: HashMap::new(), order: BTreeSet::new(), pending: BTreeSet::new(), evicted: Vec::new(), missing: Vec::new(), serial: 0, stamp: 0, pinned: BTreeSet::new(), first_visible_stamp: 1, pinned_bytes: 0, budget, used: 0 }
     }
 
     pub fn bytes(&self) -> usize {
@@ -64,10 +65,17 @@ impl TexturePool {
         self.entries.get(&key).map(|e| e.id)
     }
 
+    pub fn visible_keys(&self) -> impl Iterator<Item = u64> + '_ {
+        self.pinned.iter().copied()
+    }
+
     pub fn begin_frame(&mut self) {
+        self.first_visible_stamp = self.stamp + 1;
         self.pinned_bytes = 0;
         while let Some(key) = self.pinned.pop_first() {
-            self.order.insert((self.entries[&key].stamp, key));
+            let stamp = self.entries[&key].stamp;
+            self.first_visible_stamp = self.first_visible_stamp.min(stamp);
+            self.order.insert((stamp, key));
         }
         self.trim(0);
     }
@@ -98,6 +106,27 @@ impl TexturePool {
             let Some(&(_, key)) = self.order.first() else { break };
             self.remove(key);
         }
+    }
+
+    pub fn insert_preview(&mut self, key: u64, w: u32, h: u32, rgba: Vec<u8>) -> Result<TextureId, TextureError> {
+        let mut available = self.budget.saturating_sub(self.used) + self.entries.get(&key).map_or(0, |entry| entry.bytes);
+        if available < rgba.len() {
+            for &(stamp, candidate) in &self.order {
+                if stamp >= self.first_visible_stamp {
+                    break;
+                }
+                if candidate != key {
+                    available += self.entries[&candidate].bytes;
+                    if available >= rgba.len() {
+                        break;
+                    }
+                }
+            }
+            if available < rgba.len() {
+                return Err(TextureError::Budget);
+            }
+        }
+        self.insert(key, w, h, rgba)
     }
 
     pub fn insert(&mut self, key: u64, w: u32, h: u32, rgba: Vec<u8>) -> Result<TextureId, TextureError> {

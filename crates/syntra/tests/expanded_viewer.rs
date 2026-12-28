@@ -1,0 +1,159 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod stage;
+
+use stage::*;
+use syntra_gfx::a11y::Role;
+use syntra_gfx::input::{Event, Key, Mods};
+
+const TABLE: &str = r#"| Приоритет | Задача | Почему | Как проверить | Статус |
+| :-- | :-- | :-- | :-- | --: |
+| 1 | Синхронизация истории | После переподключения повторяются уже сохранённые события | Сравнить два запуска через `cargo test` | Готово |
+| 2 | Обновление документации | В [руководстве](docs/manual.md) ещё используется старый формат настроек | Открыть локальную копию | Проверка |
+| 3 | Работа с файлами | При перемещении проекта теряются относительные ссылки | Переместить проект на другой диск | В работе |
+| 4 | Проверка очереди | Нужно сохранить исходные сообщения при смене вкладки | Восстановить три черновика | Готово |
+| 5 | Тёмная тема | Текст на неактивных вкладках недостаточно контрастен | Сравнить тему Graphite при 125% | Готово |
+| 6 | Быстрый поиск | Ускорить поиск по открытым документам | Замерить время на большой истории | В работе |"#;
+
+#[test]
+fn expanded_viewer_interactions_in_isolated_workspaces() {
+    expand_table_and_restore_document_without_losing_draft();
+    nested_table_returns_to_open_file_and_preserves_links();
+    expanded_command_and_file_changes_in_split();
+    code_formula_diagram_and_patch_use_the_shared_viewer();
+}
+
+fn expand_table_and_restore_document_without_losing_draft() {
+    let shop = Workshop::new();
+    let mut s = shop.start(true, 1366, 768, 1.);
+    s.event(Event::ReducedMotion(true));
+    s.say(0, &format!("text Список задач\n\n{TABLE}"));
+    s.wait("table", |t| has(t, Role::Button, "Развернуть таблицу") && !has(t, Role::Button, "Остановить"));
+    s.text("Черновик");
+    let origin = s.node(Role::Button, "Развернуть таблицу").bounds;
+    s.shot("expandable-table");
+    s.hit(origin);
+    s.node(Role::Button, "Найти в таблице");
+    s.shot("expanded-table");
+    s.click(Role::Button, "Копировать как Markdown");
+    assert_eq!(s.desk.clipboard.as_deref().unwrap().trim(), TABLE);
+    s.click(Role::Button, "Варианты копирования");
+    s.click(Role::Button, "Копировать как TSV");
+    assert!(s.desk.clipboard.as_ref().unwrap().contains("Приоритет\tЗадача\tПочему"));
+    assert!(s.desk.clipboard.as_ref().unwrap().contains("через cargo test\t"));
+    s.key(Key::Tab, Mods::NONE);
+    let focus = s.tree().focus;
+    assert!(focus.is_some());
+    s.key(Key::Enter, Mods::NONE);
+    s.ctrl('0');
+    s.click(Role::Button, "Переносить длинные строки");
+    assert_eq!(s.node(Role::Button, "Переносить длинные строки").selected, Some(false));
+    s.click(Role::Button, "Переносить длинные строки");
+    assert_eq!(s.node(Role::Button, "Переносить длинные строки").selected, Some(true));
+    s.ctrl('f');
+    s.text("проект");
+    s.shot("expanded-table-find");
+    s.key(Key::Escape, Mods::NONE);
+    s.ctrl('+');
+    s.ctrl('0');
+    s.resize(980, 740, 1.25);
+    s.shot("expanded-table-125");
+    s.wheel(syntra_gfx::render::Rect::new(300., 200., 400., 400.), -220.);
+    s.shot("expanded-table-sticky");
+    s.resize(1366, 768, 1.);
+    s.key(Key::Escape, Mods::NONE);
+    s.settle();
+    let current = s.node(Role::Button, "Развернуть таблицу").bounds;
+    assert!((current.x - origin.x).abs() <= 1. && (current.y - origin.y).abs() <= 1.);
+    assert!(s.in_pane(0, Role::Edit, "").value.as_deref().is_some_and(|s| s.contains("Черновик")));
+    s.close();
+}
+
+fn nested_table_returns_to_open_file_and_preserves_links() {
+    let shop = Workshop::new();
+    let docs = shop.0.join("Orchard/docs");
+    std::fs::create_dir_all(&docs).unwrap();
+    std::fs::write(docs.join("report.md"), "# Version report\n\n| Release | State |\n|---|---|\n| [Details](detail.md) | Published |\n").unwrap();
+    std::fs::write(docs.join("detail.md"), "# Linked version").unwrap();
+    let mut s = shop.start(false, 1280, 720, 1.);
+    s.event(Event::ReducedMotion(true));
+    s.say(0, "text See [report](docs/report.md)");
+    s.wait("report", |tree| has(tree, Role::Link, "report"));
+    s.click(Role::Link, "report");
+    s.wait("preview", |tree| has(tree, Role::MenuItem, "Preview"));
+    s.click(Role::MenuItem, "Preview");
+    s.wait("table ready", |tree| has(tree, Role::Button, "Expand table"));
+    let button = s.node(Role::Button, "Expand table").bounds;
+    std::fs::remove_file(docs.join("report.md")).unwrap();
+    s.hit(button);
+    s.node(Role::Dialog, "Table");
+    s.key(Key::Escape, Mods::NONE);
+    assert_eq!(button, s.node(Role::Button, "Expand table").bounds);
+    s.hit(button);
+    s.click(Role::Link, "Details");
+    s.wait("relative link", |tree| has(tree, Role::Heading, "Linked version"));
+    s.key(Key::Left, Mods { alt: true, ..Mods::NONE });
+    s.node(Role::Heading, "Version report");
+    s.key(Key::Escape, Mods::NONE);
+    s.close();
+}
+
+fn expanded_command_and_file_changes_in_split() {
+    let shop = Workshop::new();
+    let mut s = shop.start(false, 1920, 1080, 1.25);
+    s.event(Event::ReducedMotion(true));
+    s.pair();
+    s.say(0, "mixed");
+    s.say(1, "edit");
+    s.wait_text("value = 42");
+    s.wait_text("edited");
+    s.click(Role::ToggleButton, "Ran git --version");
+    s.wait_text("git version");
+    let output = s.tree().nodes.into_iter().filter(|n| n.role == Role::Button && n.name == "Expand output").max_by(|a, b| a.bounds.y.total_cmp(&b.bounds.y)).unwrap();
+    s.hit(output.bounds);
+    s.node(Role::Button, "Zoom in");
+    s.ctrl('a');
+    s.ctrl('c');
+    assert!(s.desk.clipboard.as_deref().is_some_and(|text| text.contains("git version")));
+    s.shot("expanded-output");
+    s.key(Key::Escape, Mods::NONE);
+    s.node(Role::Text, "git version");
+    s.click(Role::ToggleButton, "Edited");
+    s.wait("edit expanded", |tree| has(tree, Role::ToggleButton, "sample.txt"));
+    s.click(Role::ToggleButton, "sample.txt");
+    s.wait_text("+gamma");
+    s.click(Role::Button, "Expand diff");
+    s.node(Role::Button, "Zoom in");
+    s.ctrl('a');
+    s.ctrl('c');
+    let copied = s.desk.clipboard.as_deref().unwrap();
+    assert!(copied.contains("-beta") && copied.contains("+gamma"));
+    s.shot("expanded-file");
+    s.key(Key::Escape, Mods::NONE);
+    s.node(Role::Text, "+gamma");
+    s.close();
+}
+
+fn code_formula_diagram_and_patch_use_the_shared_viewer() {
+    let shop = Workshop::new();
+    let mut s = shop.start(false, 1280, 900, 1.);
+    s.event(Event::ReducedMotion(true));
+    for (sample, label, name, needle) in [
+        ("~~~rust\nfn main() {\n    println!(\"Hello\");\n}\n~~~", "Expand code", "code", "println!"),
+        ("~~~diff\n@@ -1,2 +1,2 @@\n-old\n+new\n stable\n~~~", "Expand diff", "diff", "-old"),
+        ("$$\nE=mc^2\n$$", "Expand equation", "equation", "mc^2"),
+        ("~~~mermaid\nflowchart LR\nA[Start] --> B[End]\n~~~", "Expand diagram", "diagram", "A[Start]"),
+    ] {
+        s.say(0, &format!("text {sample}"));
+        s.wait(label, |t| has(t, Role::Button, label) && !has(t, Role::Button, "Stop"));
+        s.click(Role::Button, label);
+        s.node(Role::Button, "Zoom in");
+        s.ctrl('+');
+        s.shot(&format!("expanded-{name}"));
+        let toolbar = s.node(Role::Button, "Zoom in").bounds;
+        let copy = s.tree().nodes.into_iter().find(|n| n.role == Role::Button && n.name == "Copy" && n.bounds.y == toolbar.y && n.bounds.x > toolbar.x).unwrap();
+        s.hit(copy.bounds);
+        assert!(s.desk.clipboard.as_deref().is_some_and(|text| text.contains(needle)), "{name}: {:?}", s.desk.clipboard);
+        s.key(Key::Escape, Mods::NONE);
+    }
+    s.close();
+}

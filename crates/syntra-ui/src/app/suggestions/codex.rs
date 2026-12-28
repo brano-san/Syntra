@@ -43,7 +43,7 @@ impl CodexResult {
 }
 
 fn profile(app: &App, c: &Chat) -> QuotaProfile {
-    app.quota.profile(&QuotaScope { provider: c.meta.provider, target: c.meta.root.target.clone() })
+    app.quota.profile(&QuotaScope { login: c.meta.history.login, provider: c.meta.provider, target: c.meta.root.target.clone() })
 }
 
 fn valid(app: &App, c: &Chat, key: u64, q: &CodexResult) -> bool {
@@ -114,7 +114,7 @@ pub(super) fn entries(app: &App, c: &Chat, key: u64) -> Vec<Item> {
                 rows.push(Item::new(say("No entries", "Нет данных"), Action::Dismiss));
             }
             for line in data {
-                rows.push(Item::new(line, Action::Disabled));
+                rows.push(Item::new(syntra_core::phrase::pick(line, l.0).as_ref(), Action::Disabled));
             }
         }
     }

@@ -41,6 +41,7 @@ fn commands_are_typed_and_mutations_are_confirmed() {
         }
         s.wait(result, |t| t.nodes.iter().any(|n| n.name.contains(result)) && nodes(t, Role::Edit).iter().any(|e| e.name.contains("Write") && e.value.as_deref().is_none_or(str::is_empty)));
         if command == "/mcp" {
+            assert!(describe(&s.tree()).contains("Browser untested"));
             s.shot("codex-mcp");
         }
         s.key(Key::Escape, Mods::NONE);

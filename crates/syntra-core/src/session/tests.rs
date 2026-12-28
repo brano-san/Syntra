@@ -23,7 +23,109 @@ fn turn(state: &mut SessionState, name: &str) {
 }
 
 fn command(background: bool) -> Operation {
-    Operation { kind: OperationKind::Command, title: "run".into(), input: None, cwd: None, paths: Vec::new(), background }
+    Operation { invocation: None, kind: OperationKind::Command, title: "run".into(), input: None, cwd: None, paths: Vec::new(), background }
+}
+
+#[test]
+fn metrics_count_overlapping_requests_once_and_keep_parent_usage_on_replay() {
+    let mut s = state();
+    let settings = ProviderSettings { fast: true, model: Some("selected".into()), effort: Some("high".into()), ..Default::default() };
+    feed(&mut s, AgentEvent::SettingsApplied(settings));
+    turn(&mut s, "turn");
+    feed(&mut s, AgentEvent::EffectiveModel("actual".into()));
+    let mut event = |at_ms, e| s.apply(SessionEvent { at_ms, ..event_on(LINK, Scope::Foreground, e) });
+    for (serial, at_ms) in [(0, 100), (1, 150), (1, 170)] {
+        event(at_ms, AgentEvent::ApprovalRequested(request(serial)));
+    }
+    for (serial, at_ms) in [(0, 250), (1, 330)] {
+        event(at_ms, AgentEvent::ApprovalResolved { id: request(serial).id, resolution: ApprovalResolution::Allowed });
+    }
+    event(360, AgentEvent::TextFinished { key: "a".into(), text: "done".into() });
+    let usage = TurnUsage { input: Some(50), output: Some(15), cached_input: Some(20), reasoning: Some(10), total: Some(65), ..Default::default() };
+    for _ in 0..2 {
+        event(370, AgentEvent::TurnUsage { turn: "turn".into(), usage });
+    }
+    event(380, AgentEvent::UserTurnConfirmed { turn: "turn".into(), message: "client".into() });
+    s.apply(event_on(LINK, Scope::Worker("child".into()), AgentEvent::TurnUsage { turn: "turn".into(), usage: TurnUsage::default() }));
+    for _ in 0..2 {
+        s.apply(SessionEvent { at_ms: 405, ..event_on(LINK, Scope::Foreground, AgentEvent::TurnEnded { turn: "turn".into(), outcome: TurnOutcome::Completed }) });
+    }
+    turn(&mut s, "turn");
+    assert!(s.status.turn.is_none());
+    assert_eq!(s.finished.len(), 1);
+    assert_eq!(s.finished[0].user_prompt, Some(true));
+    let snapshot = s.finished[0].summary.as_ref().unwrap();
+    assert_eq!((snapshot.model.as_deref(), snapshot.fast, snapshot.effort.as_deref()), (Some("actual"), Some(true), Some("high")));
+    assert_eq!((snapshot.wait_ms, snapshot.usage), (Some(230), Some(usage)));
+    assert_eq!(snapshot.first_text_ms, Some(355));
+    assert_eq!((usage.token_count(), usage.hit_rate()), (Some(65), Some(40.)));
+    let attached = s
+        .transcript()
+        .live()
+        .find_map(|b| match &b.body {
+            Body::Assistant { summary, .. } => summary.as_ref(),
+            _ => None,
+        })
+        .unwrap();
+    assert!(Arc::ptr_eq(snapshot, attached));
+}
+
+#[test]
+fn failed_command_preserves_the_completed_turn_and_its_diagnostics() {
+    let mut s = state();
+    turn(&mut s, "turn");
+    feed(&mut s, AgentEvent::OperationStarted { key: "probe".into(), operation: command(false) });
+    let result = OperationResult { status: OperationStatus::Failed, exit_code: Some(1), duration_ms: Some(0), error: Some("no match".into()), ..OperationResult::running() };
+    feed(&mut s, AgentEvent::OperationFinished { key: "probe".into(), result: result.clone() });
+    feed(&mut s, AgentEvent::TextFinished { key: "answer".into(), text: "Done".into() });
+    feed(&mut s, AgentEvent::TurnEnded { turn: "turn".into(), outcome: TurnOutcome::Completed });
+    assert_eq!(s.status().last_outcome, Some(TurnOutcome::Completed));
+    let record = &s.finished[0];
+    assert!(record.completed && !record.failed && !record.interrupted);
+    let summary = record.summary.as_ref().unwrap();
+    assert_eq!((summary.commands, summary.succeeded, summary.failed), (1, 0, 1));
+    assert!(matches!(&s.transcript().block(BlockId(0)).unwrap().body, Body::Work(group) if group.operations[0].result == result));
+}
+
+#[test]
+fn metrics_do_not_attribute_multi_model_turn_to_the_last_model() {
+    let mut s = state();
+    turn(&mut s, "turn");
+    feed(&mut s, AgentEvent::EffectiveModel("one".into()));
+    feed(&mut s, AgentEvent::EffectiveModel("two".into()));
+    feed(&mut s, AgentEvent::TurnEnded { turn: "turn".into(), outcome: TurnOutcome::Failed { message: "failed".into() } });
+    let record = &s.finished[0];
+    assert!(record.failed && !record.completed && !record.interrupted);
+    assert_eq!(record.summary.as_ref().unwrap().model, None);
+    let partial = TurnUsage { input: Some(40), output: Some(20), cached_input: Some(30), partial: true, ..Default::default() };
+    assert_eq!((partial.token_count(), partial.hit_rate()), (None, None));
+}
+
+#[test]
+fn only_the_last_reply_gets_the_completed_turn_duration() {
+    let mut state = state();
+    turn(&mut state, "first");
+    for key in ["interim", "final"] {
+        feed(&mut state, AgentEvent::TextFinished { key: key.into(), text: key.into() });
+    }
+    state.take_batch();
+    let mut end = event_on(LINK, Scope::Foreground, AgentEvent::TurnEnded { turn: "first".into(), outcome: TurnOutcome::Completed });
+    end.at_ms = 61_250;
+    state.apply(end);
+    turn(&mut state, "empty");
+    feed(&mut state, AgentEvent::TurnEnded { turn: "empty".into(), outcome: TurnOutcome::Completed });
+    turn(&mut state, "cancel");
+    feed(&mut state, AgentEvent::TextFinished { key: "last".into(), text: "partial".into() });
+    feed(&mut state, AgentEvent::TurnEnded { turn: "cancel".into(), outcome: TurnOutcome::Interrupted });
+    let times = state
+        .transcript()
+        .live()
+        .filter_map(|b| match b.body {
+            Body::Assistant { duration_ms, .. } => Some(duration_ms),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(times, [None, Some(61_245), None]);
 }
 
 fn request(serial: u32) -> ApprovalRequest {
@@ -32,6 +134,113 @@ fn request(serial: u32) -> ApprovalRequest {
 
 fn worker(id: &str, status: WorkerStatus) -> Worker {
     Worker { id: id.into(), run: 1, kind: WorkerKind::Task, parent: None, operation: None, title: id.into(), role: None, status, started_ms: Some(1), ended_ms: None, summary: None, output_path: None, can_stop: true, can_message: false }
+}
+
+#[test]
+fn terminal_failures_are_scoped_by_connection_turn_and_stream() {
+    let quota = "Usage limit reached";
+    let generic = "Codex could not finish the turn";
+    let mut s = state();
+    for (name, first, last) in [("a", generic, quota), ("b", quota, generic), ("c", quota, quota)] {
+        turn(&mut s, name);
+        assert!(s.status().failure.is_none());
+        feed(&mut s, AgentEvent::Notice { severity: Severity::Error, text: first.into(), detail: None });
+        s.take_batch();
+        let failed = AgentEvent::TurnEnded { turn: name.into(), outcome: TurnOutcome::Failed { message: last.into() } };
+        feed(&mut s, failed.clone());
+        feed(&mut s, failed);
+        assert_eq!(s.status().failure, Some(FailureKind::Quota));
+        assert_eq!(s.status().last_outcome, Some(TurnOutcome::Failed { message: quota.into() }));
+        assert_eq!(s.transcript().len(), s.status().finished_turns as usize);
+    }
+    turn(&mut s, "d");
+    turn(&mut s, "a");
+    assert!(s.during(&Scope::Foreground, &"d".into()));
+    feed(&mut s, AgentEvent::Notice { severity: Severity::Error, text: "Network error".into(), detail: None });
+    feed(&mut s, AgentEvent::TurnEnded { turn: "d".into(), outcome: TurnOutcome::Failed { message: quota.into() } });
+    assert_eq!(s.transcript().len(), 5);
+    feed(&mut s, AgentEvent::Disconnected { reason: DisconnectReason::TargetLost, detail: "unreachable".into(), resumable: true });
+    assert_eq!(s.status().failure, Some(FailureKind::Quota));
+    s.connecting(ConnectionId(9));
+    assert!(!s.apply(event_on(LINK, Scope::Foreground, AgentEvent::TurnStarted { turn: "late".into(), origin: TurnOrigin::Unknown })));
+    assert_eq!(s.status().failure, Some(FailureKind::Quota));
+    assert!(s.apply(event_on(ConnectionId(9), Scope::Foreground, AgentEvent::TurnStarted { turn: "a".into(), origin: TurnOrigin::Unknown })));
+    assert!(s.status().failure.is_none());
+}
+
+#[test]
+fn child_turn_terminal_reconciles_matching_run_and_leaves_independent_work_alive() {
+    let mut s = state();
+    turn(&mut s, "parent");
+    let agent = Worker { kind: WorkerKind::Agent, ..worker("child", WorkerStatus::Running) };
+    feed(&mut s, AgentEvent::WorkerUpserted(agent.clone()));
+    feed(&mut s, AgentEvent::WorkerUpserted(worker("background", WorkerStatus::Running)));
+    feed(&mut s, AgentEvent::OperationStarted { key: "foreground-command".into(), operation: command(false) });
+    feed(&mut s, AgentEvent::WorkerUpserted(Worker { operation: Some("foreground-command".into()), can_stop: false, ..worker("provisional", WorkerStatus::Running) }));
+    let scope = Scope::Worker("child".into());
+    s.apply(event_on(LINK, scope.clone(), AgentEvent::TurnStarted { turn: "child-1".into(), origin: TurnOrigin::Unknown }));
+    feed(&mut s, AgentEvent::TurnEnded { turn: "parent".into(), outcome: TurnOutcome::Failed { message: "Usage limit reached".into() } });
+    assert_eq!(s.workers().active().agents, 1);
+    assert_eq!(s.status().activity_with(s.workers()), Activity::Running);
+    assert_eq!(s.workers().get(&"provisional".into()).unwrap().status, WorkerStatus::Lost);
+    assert_eq!(s.workers().active().tasks, 1);
+    s.apply(event_on(LINK, scope, AgentEvent::TurnEnded { turn: "child-1".into(), outcome: TurnOutcome::Failed { message: "Network error".into() } }));
+    feed(&mut s, AgentEvent::WorkerUpserted(agent));
+    assert_eq!(s.workers().active().agents, 0);
+    assert_eq!(s.workers().active().tasks, 1);
+    assert_eq!(s.status().activity_with(s.workers()), Activity::Quiet);
+    assert_eq!(s.status().failure, Some(FailureKind::Quota));
+    feed(&mut s, AgentEvent::Disconnected { reason: DisconnectReason::TargetLost, detail: "lost".into(), resumable: true });
+    assert_eq!(s.status().activity_with(s.workers()), Activity::Quiet);
+}
+
+#[test]
+fn background_server_and_late_task_events_do_not_change_foreground_turns() {
+    let mut s = state();
+    turn(&mut s, "one");
+    let server = Worker { operation: Some("serve".into()), ..worker("server", WorkerStatus::Running) };
+    feed(&mut s, AgentEvent::OperationStarted { key: "serve".into(), operation: command(true) });
+    feed(&mut s, AgentEvent::WorkerUpserted(server.clone()));
+    feed(&mut s, AgentEvent::OperationStarted { key: "check".into(), operation: command(false) });
+    assert_eq!(s.status().activity_with(s.workers()), Activity::Running);
+    feed(&mut s, AgentEvent::OperationFinished { key: "check".into(), result: OperationResult { status: OperationStatus::Succeeded, ..OperationResult::running() } });
+    assert_eq!(s.status().activity_with(s.workers()), Activity::Running);
+    feed(&mut s, AgentEvent::TextFinished { key: "reply".into(), text: "Ready".into() });
+    feed(&mut s, AgentEvent::TurnEnded { turn: "one".into(), outcome: TurnOutcome::Completed });
+    let completed = s.status().clone();
+    assert_eq!(completed.activity_with(s.workers()), Activity::Quiet);
+    assert_eq!(s.workers().active().tasks, 1);
+    let delayed = worker("delayed", WorkerStatus::Running);
+    feed(&mut s, AgentEvent::WorkersRunning { kind: Some(WorkerKind::Task), workers: vec![server.clone(), delayed.clone()] });
+    feed(&mut s, AgentEvent::OperationOutput { key: "serve".into(), chunk: "listening".into() });
+    assert_eq!(s.workers().active().tasks, 2);
+    assert_eq!(s.status().activity_with(s.workers()), Activity::Quiet);
+    feed(&mut s, AgentEvent::WorkerUpserted(Worker { status: WorkerStatus::Failed, ..delayed.clone() }));
+    feed(&mut s, AgentEvent::WorkerUpserted(delayed));
+    feed(&mut s, AgentEvent::TurnEnded { turn: "one".into(), outcome: TurnOutcome::Failed { message: "late".into() } });
+    assert_eq!(s.workers().active().tasks, 1);
+    assert_eq!(s.status(), &completed);
+    assert_eq!(s.status().activity_with(s.workers()), Activity::Quiet);
+    turn(&mut s, "two");
+    feed(&mut s, AgentEvent::OperationFinished { key: "serve".into(), result: OperationResult { status: OperationStatus::Failed, exit_code: Some(1), ..OperationResult::running() } });
+    feed(&mut s, AgentEvent::WorkerUpserted(Worker { status: WorkerStatus::Failed, ..server }));
+    assert_eq!(s.status().activity_with(s.workers()), Activity::Running);
+    assert_eq!(s.status().turn_id(), Some(&"two".into()));
+    assert!(s.status().failure.is_none());
+}
+
+#[test]
+fn cancelled_and_failed_turns_keep_independent_tasks_without_counting_them_as_agents() {
+    for outcome in [TurnOutcome::Interrupted, TurnOutcome::Failed { message: "Network error".into() }] {
+        let mut s = state();
+        turn(&mut s, "parent");
+        feed(&mut s, AgentEvent::WorkerUpserted(worker("server", WorkerStatus::Running)));
+        feed(&mut s, AgentEvent::TurnEnded { turn: "parent".into(), outcome: outcome.clone() });
+        assert_eq!(s.status().activity_with(s.workers()), Activity::Quiet);
+        assert_eq!(s.status().failure.is_some(), outcome != TurnOutcome::Interrupted);
+        assert_eq!(s.status().last_outcome.as_ref(), Some(&outcome));
+        assert_eq!(s.workers().active().tasks, 1);
+    }
 }
 
 #[test]
@@ -403,13 +612,15 @@ fn activity_replay_deduplicates_snapshots_and_commands_across_connections() {
         assert!(state.apply(event_on(next, Scope::Foreground, event)));
     }
     let blocks = state.transcript().live().collect::<Vec<_>>();
-    assert_eq!(blocks.len(), 3);
+    assert_eq!(blocks.len(), 2);
     for (index, expected) in [(0, "command-1"), (1, "command-2")] {
         let Body::Work(group) = &blocks[index].body else { panic!() };
         assert_eq!(group.operations.len(), 1);
         assert_eq!(group.operations[0].key.as_str(), expected);
     }
-    let Body::Work(group) = &blocks[2].body else { panic!() };
+    let Body::Work(group) = &blocks[1].body else { panic!() };
+    use crate::transcript::WorkItem;
+    assert_eq!(group.order, [WorkItem::Operation, WorkItem::Agent, WorkItem::Agent]);
     assert_eq!(group.agents.iter().map(|a| a.status).collect::<Vec<_>>(), [WorkerStatus::Running, WorkerStatus::Completed]);
     assert!(group.agents.iter().all(|a| a.id.as_str() == "worker" && a.at_ms == 5 && a.name == "Reviewer"));
 }
@@ -445,7 +656,7 @@ fn context_is_invalidated_by_foreground_model_changes_compaction_and_reconnectio
 }
 
 fn edit_start(id: &str, kind: OperationKind, background: bool) -> AgentEvent {
-    AgentEvent::OperationStarted { key: id.into(), operation: Operation { kind, paths: vec!["requested".into()], ..command(background) } }
+    AgentEvent::OperationStarted { key: id.into(), operation: Operation { invocation: None, kind, paths: vec!["requested".into()], ..command(background) } }
 }
 
 fn edit_end(id: &str, status: OperationStatus, paths: &[&str]) -> AgentEvent {

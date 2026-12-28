@@ -129,7 +129,7 @@ fn result_usage(frame: &Frame<'_>, metered: bool) -> Option<TurnUsage> {
     }
     let partial = input.is_none() || output.is_none();
     let api_list_usd_micros = if metered && !partial { listed_micros(&frame.model_usage_since_last_result, usage) } else { None };
-    Some(TurnUsage { input, output, cached_input, cache_write, api_list_usd_micros, partial })
+    Some(TurnUsage { input, output, cached_input, cache_write, api_list_usd_micros, partial, ..Default::default() })
 }
 
 fn message_tokens(usage: &Value) -> Option<u64> {
@@ -467,7 +467,7 @@ impl ClaudeAdapter {
     fn provider_error(&mut self, error: &str, out: &mut Outbox) {
         if signed_out(error) {
             self.sign_out(out);
-        } else if error.contains("limit") || error.contains("429") {
+        } else if syntra_core::failure::FailureKind::classify(error) == syntra_core::failure::FailureKind::Quota {
             self.blocked(out);
         }
     }
@@ -502,7 +502,6 @@ impl ClaudeAdapter {
         } else if f.is_error || f.subtype.starts_with("error") {
             let error = match f.api_error_status {
                 Some(401) => "401",
-                Some(429) => "429",
                 Some(404) => "model",
                 _ => items(&f.errors).first().and_then(Value::as_str).or(f.error.as_str()).or(f.result.as_deref()).unwrap_or(f.subtype),
             };
@@ -512,10 +511,8 @@ impl ClaudeAdapter {
                 "error_max_budget_usd" => phrase!("Claude Code reached the spending limit for this request. Check the configured budget.", "Claude Code достиг лимита расходов на запрос. Проверьте установленный бюджет."),
                 "error_max_structured_output_retries" => phrase!("Claude Code could not produce the requested format. Simplify the output requirements.", "Claude Code не смог подготовить ответ в заданном формате. Упростите требования к ответу."),
                 _ if f.api_error_status == Some(404) => crate::diagnostic::MODEL,
-                _ => f
-                    .api_error_status
-                    .and_then(|code| crate::diagnostic::http(code.into()))
-                    .or_else(|| failure(error, self.secret_sent))
+                _ => failure(error, self.secret_sent)
+                    .or_else(|| f.api_error_status.and_then(|code| crate::diagnostic::http(code.into())))
                     .unwrap_or(phrase!("Claude Code request failed. Check the last action before retrying.", "Запрос к Claude Code завершился ошибкой. Проверьте последнее действие перед повторной попыткой.")),
             };
             let message = match f.api_error_status {

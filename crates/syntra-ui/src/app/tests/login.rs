@@ -8,7 +8,7 @@ fn ready_host(app: &mut App, target: &Target, distro: &str) {
 
 fn signed_out(app: &mut App, target: &Target, provider: ProviderKind, executable: &str) {
     let command = if provider == ProviderKind::Claude { "claude auth login" } else { "codex login" };
-    app.update(Update::Setup { provider, target: target.clone(), setup: ProviderSetup::SignedOut { executable: executable.into(), command: command.into() } });
+    app.update(Update::Setup { login: None, provider, target: target.clone(), setup: ProviderSetup::SignedOut { executable: executable.into(), command: command.into() } });
 }
 
 #[test]
@@ -52,7 +52,7 @@ fn wsl_sign_in_copies_only_the_selected_provider_command_and_keeps_the_draft() {
     assert_eq!(effects.iter().filter(|e| matches!(e, Effect::RefreshSetup { target: t } if *t == target)).count(), 1);
     assert!(!effects.iter().any(|e| matches!(e, Effect::Reconnect { .. } | Effect::Submit(_) | Effect::Enqueue { .. } | Effect::Agent(_))));
     for provider in ProviderKind::ALL {
-        a.update(Update::Setup { provider, target: target.clone(), setup: ProviderSetup::Ready { executable: "/bin/cli".into(), models: Vec::new(), version: None, capabilities: Default::default() } });
+        a.update(Update::Setup { login: None, provider, target: target.clone(), setup: ProviderSetup::Ready { executable: "/bin/cli".into(), models: Vec::new(), version: None, capabilities: Default::default() } });
     }
     frame(&mut a, 940.);
     assert!(!a.popup.as_ref().unwrap().entries.iter().any(|i| matches!(i.action, Action::CopyCommand(_))));
@@ -90,7 +90,7 @@ fn settings_follow_the_active_wsl_check_until_the_user_scrolls() {
     assert!(a.popup.as_ref().unwrap().scroll > 0.);
     a.event(Event::Wheel { x: 600., y: 680., dx: 0., dy: 20., precise: false, mods: Mods::NONE }, &mut cx);
     for setup in [ProviderSetup::Checking, ProviderSetup::SignedOut { executable: "/bin/codex".into(), command: "codex login".into() }] {
-        a.update(Update::Setup { provider: ProviderKind::Codex, target: target.clone(), setup });
+        a.update(Update::Setup { login: None, provider: ProviderKind::Codex, target: target.clone(), setup });
         draw(&mut a, &mut gfx);
         assert_eq!(a.popup.as_ref().unwrap().scroll, 0.);
     }

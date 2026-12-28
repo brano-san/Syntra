@@ -32,7 +32,7 @@ impl Replies {
 }
 
 pub(crate) enum Pick {
-    Open { folders: bool },
+    Open { folders: bool, extensions: &'static [&'static str] },
     Save { name: String },
 }
 
@@ -73,7 +73,7 @@ impl Dialogs {
         }
         let _apartment = Apartment;
         match pick {
-            Pick::Open { folders } => context::open(hwnd, title, folders, closing),
+            Pick::Open { folders, extensions } => context::open(hwnd, title, folders, extensions, closing),
             Pick::Save { name } => context::save(hwnd, title, &name, closing).map(|p| vec![p]),
         }
     }

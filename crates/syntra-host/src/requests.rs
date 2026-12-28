@@ -12,11 +12,14 @@ use std::sync::{
 use std::time::{Duration, UNIX_EPOCH};
 
 mod utility;
+mod maintenance;
 
 const RESPONSE: usize = MAX_FRAME - 4096;
 const MAX_ENTRIES: usize = 8192;
 
 mod files;
+mod image;
+pub(crate) mod regular;
 mod changes;
 
 struct Task {
@@ -118,6 +121,8 @@ fn run(request: Request, stop: &AtomicBool, chunks: Receiver<(u64, Payload)>, fi
     check(stop)?;
     let result = match request {
         Request::Resolve { mut launch } => Reply::Resolved { executable: resolve::prepare(&mut launch)?, version: None },
+        Request::Maintenance { launch, provider, install } => Reply::Maintenance(Box::new(maintenance::run(launch, provider, install.as_deref(), stop)?)),
+        Request::ReadImage { root, path, live, at_ms, offset, expected } => image::read(&root, &path, live, at_ms, offset, expected)?,
         Request::Stat { path, base } => {
             let path = PathBuf::from(base.unwrap_or_default()).join(path).canonicalize()?;
             let meta = path.metadata()?;

@@ -181,7 +181,7 @@ fn file_review_is_bound_to_the_turn_popup_and_displayed_version() {
         let head = "a".repeat(40);
         state.capture_git(Arc::new(GitStats { baseline: Some(head.clone()), worktree: root.path.to_string(), ..Default::default() }));
         let path = "a.rs".to_owned();
-        let operation = Operation { kind: OperationKind::Edit, title: "edit".into(), input: None, cwd: None, paths: vec![path.clone()], background: false };
+        let operation = Operation { invocation: None, kind: OperationKind::Edit, title: "edit".into(), input: None, cwd: None, paths: vec![path.clone()], background: false };
         state.apply(event(AgentEvent::OperationStarted { key: "operation".into(), operation }));
         let change = FileChange { path: path.clone(), moved_to: None, kind: ChangeKind::Modify, added: 1, removed: 1, diff: Some("@@ -1 +1 @@\n-a\n+b\n".into()) };
         let result = OperationResult { status: OperationStatus::Succeeded, changes: vec![change], ..OperationResult::running() };

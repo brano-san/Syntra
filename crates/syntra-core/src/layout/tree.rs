@@ -176,13 +176,16 @@ impl Layout {
                 Node::Pane(_) => None,
             },
         };
-        let even = row.is_some_and(|split| split.axis == side.axis() && split.is_even());
+        let row = row.filter(|split| split.axis == side.axis());
+        let even = row.as_ref().is_some_and(|split| split.is_even());
+        let share = row.filter(|_| target.is_none()).map_or(0.5, |split| 1. / (split.children.len() + 1) as f32);
         let node = match target {
             Some(pane) => self.root.leaf_mut(pane).ok_or(LayoutError::UnknownPane(pane))?,
             None => &mut self.root,
         };
         let pane = Node::Pane(Pane { id, tabs: vec![tab], active: Some(tab.id) });
-        let old = std::mem::replace(node, Node::Split(Split { axis: side.axis(), weights: vec![0.5, 0.5], children: Vec::new() }));
+        let weights = if side.before() { vec![share, 1. - share] } else { vec![1. - share, share] };
+        let old = std::mem::replace(node, Node::Split(Split { axis: side.axis(), weights, children: Vec::new() }));
         if let Node::Split(s) = node {
             s.children = if side.before() { vec![pane, old] } else { vec![old, pane] };
         }

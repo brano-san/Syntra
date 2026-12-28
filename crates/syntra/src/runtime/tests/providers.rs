@@ -18,9 +18,9 @@ fn setup_and_link_errors_never_show_launch_paths() {
         let reason = updates
             .iter()
             .find_map(|update| match update {
-                Update::Setup { setup: ProviderSetup::Foreign { found }, .. } if kind == HostErrorKind::ForeignExecutable => Some(found),
-                Update::Setup { setup: ProviderSetup::Missing { searched }, .. } if kind == HostErrorKind::NotFound => Some(searched),
-                Update::Setup { setup: ProviderSetup::Failed { reason }, .. } if kind == HostErrorKind::PermissionDenied => Some(reason),
+                Update::Setup { login: None, setup: ProviderSetup::Foreign { found }, .. } if kind == HostErrorKind::ForeignExecutable => Some(found),
+                Update::Setup { login: None, setup: ProviderSetup::Missing { searched }, .. } if kind == HostErrorKind::NotFound => Some(searched),
+                Update::Setup { login: None, setup: ProviderSetup::Failed { reason }, .. } if kind == HostErrorKind::PermissionDenied => Some(reason),
                 _ => None,
             })
             .unwrap();
@@ -106,4 +106,52 @@ fn pending_default_never_opens_a_provider() {
     e.effect(Effect::Reconnect { session: A });
     assert!(log.host.lock().unwrap().is_empty());
     assert!(e.sessions[&A].connection().is_none());
+}
+
+fn install_provider(provider: ProviderKind, request: u64) -> Effect {
+    use syntra_core::maintenance::{Method, Ticket};
+    let ticket = Ticket { executable: "fixture".into(), provider, installed: "1.0.0".into(), latest: "1.1.0".into(), method: Method::Npm, channel: "latest".into() };
+    Effect::Maintain { request, target: Target::Local, provider, install: Some(Box::new(ticket)) }
+}
+
+#[test]
+fn shared_installation_cannot_be_updated_while_in_use_and_does_not_interrupt_work() {
+    use syntra_ui::effect::MaintenanceFailure;
+    for provider in ProviderKind::ALL {
+        let (mut e, log) = engine();
+        let connection = start(&mut e, &log, A, provider);
+        e.processes.get_mut(&connection).unwrap().scope.login = Some(77);
+        e.effect(install_provider(provider, 41));
+        event(&mut e, A, AgentEvent::TurnStarted { turn: "active".into(), origin: TurnOrigin::Unknown });
+        e.effect(install_provider(provider, 42));
+        assert_eq!(e.sessions[&A].connection(), Some(connection));
+        assert!(e.sessions[&A].state.status().turn.is_some());
+        assert_eq!(log.ui.lock().unwrap().iter().filter(|u| matches!(u, Update::Maintenance { result: Err(MaintenanceFailure::InUse), .. })).count(), 2);
+        assert!(log.host.lock().unwrap().iter().all(|cmd| !matches!(cmd, HostCommand::Kill { .. })));
+    }
+}
+
+#[test]
+fn maintenance_blocks_competing_installs_and_releases_the_target_after_failure() {
+    use syntra_ui::effect::MaintenanceFailure;
+    let (mut e, log) = engine();
+    e.connect(Target::Local);
+    ready(&mut e);
+    let provider = ProviderKind::Codex;
+    e.effect(install_provider(provider, 11));
+    assert!(e.updating(provider, &Target::Local));
+    assert!(!e.updating(provider, &Target::wsl("guid", "Ubuntu", "dev")));
+    assert!(!e.updating(ProviderKind::Claude, &Target::Local));
+    e.effect(install_provider(provider, 12));
+    e.effect(install_provider(ProviderKind::Claude, 13));
+    open(&mut e, A, provider);
+    e.effect(Effect::Reconnect { session: A });
+    assert!(e.sessions[&A].connection().is_none());
+    assert_eq!(log.ui.lock().unwrap().iter().filter(|u| matches!(u, Update::Maintenance { result: Err(MaintenanceFailure::Busy), .. })).count(), 2);
+    let done = e.pool.results.recv_timeout(Duration::from_secs(2)).unwrap();
+    e.completed(done);
+    assert!(!e.updating(provider, &Target::Local));
+    assert!(log.ui.lock().unwrap().iter().any(|u| matches!(u, Update::Maintenance { request: 11, result: Err(MaintenanceFailure::Unsupported) })));
+    e.effect(Effect::Reconnect { session: A });
+    assert!(e.sessions[&A].connection().is_some());
 }

@@ -48,6 +48,7 @@ pub trait Waker: Send + Sync {
 
 pub trait WindowCx {
     fn attention(&mut self) {}
+    fn activate(&mut self) {}
     fn request_frame(&mut self);
     fn set_cursor(&mut self, cursor: CursorIcon);
     fn capture_pointer(&mut self, on: bool);
@@ -57,17 +58,26 @@ pub trait WindowCx {
     fn toggle_maximize(&mut self);
     fn placement(&self) -> Option<Placement>;
     fn drag_threshold(&self) -> f32;
+    fn double_click_time(&self) -> Duration {
+        Duration::from_millis(500)
+    }
     fn start_dictation(&mut self, _token: u64) -> bool {
         false
     }
     fn stop_dictation(&mut self) {}
     fn request_clipboard(&mut self, token: u64);
+    fn paste_primary(&mut self, _token: u64) -> bool {
+        false
+    }
     fn set_clipboard_text(&mut self, text: &str) -> bool;
     fn set_clipboard_png(&mut self, png: &[u8]) -> bool;
     fn open_url(&mut self, url: &str) -> bool;
     fn open_path(&mut self, path: &Path) -> bool;
     fn reveal_path(&mut self, path: &Path) -> bool;
     fn pick_files(&mut self, token: u64, title: &str, folders: bool);
+    fn pick_file(&mut self, token: u64, title: &str, _extensions: &'static [&'static str]) {
+        self.pick_files(token, title, false);
+    }
     fn pick_save(&mut self, token: u64, title: &str, name: &str);
     fn announce(&mut self, text: &str, urgent: bool);
     fn quit(&mut self);

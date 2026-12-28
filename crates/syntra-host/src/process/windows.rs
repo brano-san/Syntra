@@ -69,9 +69,9 @@ pub(crate) struct Tree {
 }
 
 impl Tree {
-    pub fn start(exe: &str, launch: &Launch, quiet: bool) -> io::Result<Self> {
+    pub fn start(exe: &str, launch: &Launch, quiet: bool, isolated: bool) -> io::Result<Self> {
         let job = job()?;
-        let mut cmd = command(exe, launch);
+        let mut cmd = command(exe, launch, isolated);
         piped(&mut cmd, quiet);
         let mut child = cmd.creation_flags((CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP).0).spawn()?;
         if let Err(e) = resume(&child, &job) {

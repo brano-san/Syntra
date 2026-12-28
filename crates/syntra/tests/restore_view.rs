@@ -33,8 +33,9 @@ fn model_details_selection_and_draft_return_together() {
     s.click(Role::ToggleButton, "Effort · Low");
     s.key(Key::Escape, Mods::NONE);
     s.settle();
-    s.click(Role::ToggleButton, "Ran 1 command");
-    s.settle();
+    s.node(Role::ToggleButton, "Ran git --version");
+    s.click(Role::ToggleButton, "Edited 1 file");
+    s.wait("the expanded action has settled", |tree| nodes(tree, Role::ToggleButton).iter().any(|node| node.name == "sample.txt" && node.focusable && node.bounds.h >= 28.));
     s.text("draft that waits");
     let from = s.node(Role::Text, "Checking the project").bounds;
     let to = s.node(Role::Heading, "Проверка").bounds;

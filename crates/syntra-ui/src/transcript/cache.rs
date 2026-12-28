@@ -32,9 +32,11 @@ pub(super) fn take(id: u64, block: &Block) -> Cache {
     }
     cache.revision = block.revision;
     if let Body::Assistant { text, .. } = &block.body {
-        if text.len() > 65536 {
+        if text.len() > 65536 && !cache.large_table(text) {
             cache.length = text.len();
             cache.md = None;
+            cache.md_bytes = 0;
+            cache.tables.clear();
         }
     }
     cache.tick += 1;
@@ -42,7 +44,8 @@ pub(super) fn take(id: u64, block: &Block) -> Cache {
 }
 pub(super) fn put(id: u64, block: BlockId, mut cache: Cache) {
     cache.growing = false;
-    cache.text.retain(|_, (stamp, _)| *stamp == cache.tick);
+    let keep = if cache.pages.bytes() > 0 { 2 } else { 0 };
+    cache.text.retain(|_, (stamp, _)| cache.tick - *stamp <= keep);
     if cache.text.capacity() > cache.text.len() * 4 + 128 {
         cache.text.shrink_to_fit()
     }
@@ -71,6 +74,12 @@ pub(super) fn rewrap(id: u64) {
         }
     })
 }
+pub(super) fn table_geometry(id: u64) -> Option<Rc<table::Geometry>> {
+    STORE.with_borrow(|store| store.entries.get(&(id, BlockId(0)))?.2.tables.values().next().cloned())
+}
+pub(super) fn timeline(id: u64, block: BlockId) -> Option<Rc<work::Timeline>> {
+    STORE.with_borrow(|store| store.entries.get(&(id, block))?.2.summary.clone())
+}
 pub(super) fn release(id: u64) {
     let _ = STORE.try_with(|store| {
         let mut s = store.borrow_mut();
@@ -88,10 +97,17 @@ pub(super) fn discard(id: u64, block: BlockId) {
         s.take((id, block));
     })
 }
+pub(super) fn output_changed(id: u64, block: BlockId, index: u32) {
+    STORE.with_borrow_mut(|s| {
+        if let Some((_, _, cache)) = s.entries.get_mut(&(id, block)) {
+            cache.lines.retain(|(leaf, _), _| !matches!(leaf, Leaf::Operation { index: at, field: OperationField::Output, .. } if *at == index));
+        }
+    })
+}
 pub(super) fn grow(id: u64, block: BlockId, from: u64) {
     STORE.with_borrow_mut(|s| {
         if let Some((_, _, cache)) = s.entries.get_mut(&(id, block)) {
-            cache.growing = cache.growing || cache.length as u64 == from;
+            cache.growing = cache.growing || cache.presentation.as_deref().map_or(cache.length, |p| p.scanned()) as u64 == from;
         }
     })
 }
@@ -111,17 +127,23 @@ pub(super) struct Cache {
     growing: bool,
     length: usize,
     pub md: Option<Rc<Markdown>>,
-    pub summary: Option<Rc<work::Summary>>,
+    pub presentation: Option<Box<syntra_core::directives::Presentation>>,
+    projected: bool,
+    md_bytes: usize,
+    pub tables: HashMap<usize, Rc<table::Geometry>>,
+    pub large_table_len: Option<(usize, bool)>,
+    pub summary: Option<Rc<work::Timeline>>,
     text: HashMap<u64, (u64, Rc<Laid>)>,
     pub lines: HashMap<(Leaf, usize), code::Index>,
     pub tokens: crate::markdown::tokens::Tokens,
-    pub pages: BTreeMap<usize, f32>,
+    pub pages: super::pages::Pages,
     windows: HashMap<usize, (usize, Rc<Rich>)>,
     diagrams: HashMap<usize, (u64, Option<Rc<mermaid::Diagram>>)>,
 }
 
 pub(super) struct Laid {
     format: u64,
+    pub unit: selection::Unit,
     pub rich: Rich,
     pub layout: TextLayout,
     pub spans: Vec<Span>,
@@ -132,7 +154,8 @@ pub(super) struct Laid {
 pub(super) enum LayoutText<'a> {
     Styled(&'a Rich),
     Plain(&'a str, usize),
-    Code { line: &'a str, start: usize, tokens: &'a [(u32, u32, crate::markdown::syntax::Tone)], links: bool },
+    Title(&'a str, usize),
+    Code { line: &'a str, start: usize, bounds: (usize, usize), tokens: &'a [(u32, u32, crate::markdown::syntax::Tone)], links: bool },
     Wrapped { text: &'a str, base: usize, language: &'a str },
 }
 
@@ -140,8 +163,9 @@ impl<'a> LayoutText<'a> {
     fn rich(self, syntax: &mut crate::markdown::tokens::Tokens) -> Cow<'a, Rich> {
         Cow::Owned(match self {
             Self::Styled(rich) => return Cow::Borrowed(rich),
+            Self::Title(text, _) => Rich::plain(text, 0),
             Self::Plain(text, start) => Rich::plain(text, start),
-            Self::Code { line, start, tokens, links } => code::styled_line(line, start, tokens, links),
+            Self::Code { line, start, tokens, links, .. } => code::styled_line(line, start, tokens, links),
             Self::Wrapped { text, base, language } => code::styled_listing(text, base, language, syntax),
         })
     }
@@ -186,16 +210,50 @@ impl Cache {
         result
     }
 
+    pub fn assistant<'a>(&mut self, src: &'a str, codex: bool, streaming: bool) -> &'a str {
+        if !codex {
+            return src;
+        }
+        let presentation = self.presentation.get_or_insert_with(Default::default);
+        presentation.append(src, streaming);
+        &src[..presentation.visible_end]
+    }
+
+    pub fn assistant_range(&self, src: &str, range: Range<usize>) -> Markdown {
+        match self.presentation.as_deref() {
+            Some(presentation) => Markdown::with_activities(src, range, presentation),
+            None => Markdown::fragment(&src[range.clone()], range.start),
+        }
+    }
+
     pub fn markdown(&mut self, src: &str) -> Rc<Markdown> {
-        let md = self.md.get_or_insert_with(|| Rc::new(Markdown::default()));
-        if self.length != src.len() {
+        let presentation = self.presentation.as_deref().filter(|p| p.has_rows());
+        let projected = presentation.is_some();
+        if self.projected != projected {
+            self.md = None;
+            self.projected = projected;
+        }
+        let parse = self.length != src.len() || self.md.is_none();
+        let md = self.md.get_or_insert_with(Default::default);
+        if parse {
+            self.tables.clear();
             let _span = syntra_gfx::diagnostics::span("markdown");
+            let append = |doc: &mut Markdown| {
+                if let Some(presentation) = presentation {
+                    doc.append_activities(src, presentation);
+                } else {
+                    doc.append(src);
+                }
+            };
             if let Some(doc) = Rc::get_mut(md) {
-                doc.append(src)
+                append(doc);
             } else {
-                *md = Rc::new(Markdown::parse(src))
+                let mut doc = Markdown::default();
+                append(&mut doc);
+                *md = Rc::new(doc);
             }
             self.length = src.len();
+            self.md_bytes = md.heap();
         }
         md.clone()
     }
@@ -217,10 +275,13 @@ impl Cache {
     fn weight(&self) -> usize {
         size_of::<Self>()
             + 160
+            + self.tables.capacity() * 24
+            + self.tables.values().map(|t| t.weight()).sum::<usize>()
             + self.windows.values().map(|(_, r)| r.heap() + 128).sum::<usize>()
             + self.diagrams.capacity() * 48
             + self.diagrams.values().filter_map(|(_, d)| d.as_ref()).map(|d| d.heap() + 16).sum::<usize>()
-            + self.md.as_ref().map_or(0, |m| m.heap())
+            + self.md_bytes
+            + self.presentation.as_deref().map_or(0, |p| size_of_val(p) + p.heap())
             + self.summary.as_ref().map_or(0, |s| s.weight())
             + self.text.capacity() * 32
             + self.text.values().map(|(_, l)| l.formulas.capacity() * size_of::<math::Formula>() + l.formulas.iter().map(math::Formula::heap).sum::<usize>()).sum::<usize>()
@@ -228,13 +289,24 @@ impl Cache {
             + self.lines.values().map(code::Index::weight).sum::<usize>()
             + self.tokens.weight()
             + self.lines.capacity() * (size_of::<code::Index>() + 48)
-            + self.pages.len() * 48
+            + self.pages.bytes()
     }
 
     pub fn layout<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, source: LayoutText<'_>, format: Format, budget: Option<&LayoutBudget>, stats: &mut FrameStats) -> Rc<Laid> {
         let Format { role, width, color, wrap } = format;
-        let format = hash((width.to_bits(), color.0, ui.style(role), ui.line_height(role).to_bits(), ui.palette.dark, ui.russian, wrap));
+        let unit = match source {
+            LayoutText::Code { bounds: (start, end), .. } => selection::Unit::Line(start, end),
+            LayoutText::Title(_, end) => selection::Unit::Line(0, end),
+            _ if role == TextRole::Code => selection::Unit::Lines,
+            _ => selection::Unit::Block,
+        };
+        let format = hash((width.to_bits(), color.0, ui.style(role), ui.line_height(role).to_bits(), ui.palette.dark, ui.russian, wrap, unit));
         let key = hash((source, format));
+        if self.text.contains_key(&key) {
+            stats.layout_hits += 1;
+        } else {
+            stats.layout_misses += 1;
+        }
         let growing = (self.growing && !self.text.contains_key(&key)).then(|| source.rich(&mut self.tokens));
         if let Some(rich) = growing.as_deref().filter(|r| !r.runs.iter().any(|r| r.style.math.is_some())) {
             let previous = self.text.iter().find_map(|(&k, (_, l))| (l.format == format && l.formulas.is_empty() && l.rich.origin() == rich.origin()).then_some(k));
@@ -243,6 +315,9 @@ impl Cache {
                 if let Some(l) = Rc::get_mut(&mut cached).and_then(|l| l.layout.resume(shared, &rich.text).then_some(l)) {
                     l.rich.clone_from(rich);
                     l.spans = spans(ui, rich, role, color);
+                    if role != TextRole::Code && rich.runs.iter().any(|r| r.style.code) {
+                        l.layout.align_to(ui.gfx.metrics(ui.style(role)));
+                    }
                     self.text.insert(key, (self.tick, cached));
                 }
             }
@@ -252,12 +327,15 @@ impl Cache {
             let tab = if role == TextRole::Code { (ui.gfx.measure("0", code_font(ui)) * 256.).round() / 64. } else { code_font(ui).px() * 2.4 };
             let rich = growing.unwrap_or_else(|| source.rich(&mut self.tokens));
             let (rich, formulas, height) = math::prepare(ui, rich, role, width);
-            let layout = TextLayout::new(width, height, tab, wrap);
+            let mut layout = TextLayout::new(width, height, tab, wrap);
+            if role != TextRole::Code && rich.runs.iter().any(|r| r.style.code) {
+                layout.align_to(ui.gfx.metrics(ui.style(role)));
+            }
             let mut spans = spans(ui, &rich, role, color);
             for formula in &formulas {
                 spans[formula.span].object_width = Some(formula.width());
             }
-            (self.tick, Rc::new(Laid { format, rich, layout, spans, formulas }))
+            (self.tick, Rc::new(Laid { format, unit, rich, layout, spans, formulas }))
         });
         *tick = self.tick;
         if !cached.layout.is_complete() {

@@ -104,7 +104,7 @@ fn comparing_is_read_only_rechecks_account_and_host_and_never_opens_wsl() {
     let (mut e, log) = engine();
     let target = Target::wsl("fixture-history", "Test", "mock");
     let provider = ProviderKind::Claude;
-    let scope = QuotaScope { provider, target: target.clone() };
+    let scope = QuotaScope { login: None, provider, target: target.clone() };
     let roots = import::Roots::new(TargetPath { target: target.clone(), path: "/home/mock".into() }, provider).unwrap();
     let cancel = Cancellation::default();
     let listing = roots.scan(log.as_ref(), &cancel).unwrap();
@@ -176,7 +176,7 @@ fn failed_storage_operations_retain_the_action_and_safe_reason_in_both_languages
     use syntra_core::phrase::pick;
     use syntra_ui::effect::StoredSession;
     let (mut e, log) = engine();
-    e.write(Write::Icon { project: ProjectId(1), original: Some(vec![1]) });
+    e.write(Write::Icon { project: ProjectId(1), original: Some(vec![1]), source: None, icon: syntra_ui::effect::IconState::None, info: None });
     let ticket = log.ticket(|w| matches!(w, Write::Icon { .. }));
     e.ack(Ack { ticket, result: Err(Error::TooLarge) });
     let session = StoredSession { meta: meta(A, ProviderKind::Codex), revision: 1, blocks: 1, workers: Default::default(), draft: Default::default(), view: Default::default() };
@@ -185,7 +185,7 @@ fn failed_storage_operations_retain_the_action_and_safe_reason_in_both_languages
     let denial = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "private-token");
     e.ack(Ack { ticket, result: Err(syntra_store::Error::from(denial).into()) });
     let updates = log.ui.lock().unwrap();
-    assert!(updates.iter().any(|u| matches!(u, Update::Failure { message, .. } if pick(message, true).contains("4 МиБ") && pick(message, false).contains("4 MiB"))));
+    assert!(updates.iter().any(|u| matches!(u, Update::Failure { message, .. } if pick(message, true).contains("сохранить значок проекта") && pick(message, false).contains("save the project icon"))));
     let message = updates
         .iter()
         .find_map(|u| match u {

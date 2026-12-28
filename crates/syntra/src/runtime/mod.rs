@@ -15,6 +15,7 @@ mod routing;
 mod usage;
 mod work;
 mod image;
+mod icons;
 #[cfg(test)]
 mod tests;
 
@@ -38,10 +39,11 @@ use std::thread::{self, JoinHandle};
 use ports::*;
 use connections::{Process, Host};
 use storage::Storage;
+use work::maintenance_message;
 pub use work::Cancellation;
 pub(crate) use work::valid_path;
 pub use image::decode as decode_image;
-pub(crate) use image::icon as decode_icon;
+pub(crate) use image::{encode_png, icon as decode_icon};
 
 const FRAME: Duration = Duration::from_millis(8);
 const BACKGROUND_TEXT_FRAME: Duration = Duration::from_millis(64);
@@ -229,7 +231,7 @@ impl Session {
         SessionSpec { cwd: self.meta.root.clone(), settings: self.meta.settings.clone(), open: self.open.clone() }
     }
     fn scope(&self) -> QuotaScope {
-        QuotaScope { target: self.meta.root.target.clone(), provider: self.meta.provider }
+        QuotaScope { login: self.meta.history.login, target: self.meta.root.target.clone(), provider: self.meta.provider }
     }
     fn connection(&self) -> Option<ConnectionId> {
         self.state.status().connection
@@ -264,8 +266,10 @@ struct Engine {
     russian_system: bool,
     storage: Storage,
     run_id: NativeId,
+    icons: icons::Monitor,
     pool: work::Pool,
     closing: Option<Instant>,
+    capture_until: Option<Instant>,
     report: ShutdownReport,
 }
 
@@ -279,7 +283,9 @@ impl Engine {
         let mut queues = HashMap::new();
         for session in &mut snapshot.sessions {
             if !session.draft.queued.is_empty() {
-                queues.insert(session.meta.id, queue::Queue::restored(std::mem::take(&mut session.draft.queued)));
+                let mut queue = queue::Queue::restored(std::mem::take(&mut session.draft.queued));
+                queue.hold = session.draft.queued_edit.as_ref().map(|d| d.message.clone());
+                queues.insert(session.meta.id, queue);
             }
         }
         let saved = snapshot
@@ -287,7 +293,7 @@ impl Engine {
             .iter()
             .map(|s| {
                 let id = s.meta.id;
-                let resume = Resume { through: s.revision, next_block: s.blocks, workers: s.workers.clone(), streams: startup.streams.remove(&id).unwrap_or_default() };
+                let resume = Resume { failure: snapshot.failures.get(&id).copied(), through: s.revision, next_block: s.blocks, workers: s.workers.clone(), streams: startup.streams.remove(&id).unwrap_or_default() };
                 (id, (s.meta.clone(), resume))
             })
             .collect();
@@ -316,8 +322,10 @@ impl Engine {
             russian_system: startup.russian_system,
             storage: Storage::default(),
             run_id: NativeId::unique(),
+            icons: icons::Monitor::new(&snapshot.projects, Instant::now()),
             pool,
             closing: None,
+            capture_until: None,
             report: ShutdownReport { left_running: Some(0), ..Default::default() },
         };
         engine.emit(Update::Loaded(Box::new(snapshot)));
@@ -360,7 +368,6 @@ impl Engine {
                 if !stopping {
                     ui = crossbeam_channel::never();
                     closing = crossbeam_channel::never();
-                    jobs = crossbeam_channel::never();
                     stopping = true;
                 }
                 if self.storage.done || self.now >= deadline {
@@ -398,7 +405,9 @@ impl Engine {
                         Ok(Action::Effect(effect))=>self.effect(*effect),
                         Ok(Action::Publish(update))=>{
                             if let Update::Targets(targets)=&*update{self.targets.clone_from(targets);}
-                            self.emit(*update);
+                            if !matches!(&*update, Update::ProjectIcon {project,..} if !self.icons.restored(*project)) {
+                                self.emit(*update);
+                            }
                         }
                         Err(_)=>self.shutdown(),
                     }
@@ -434,6 +443,9 @@ impl Engine {
     }
 
     fn deadline(&self) -> Option<Instant> {
+        if self.capture_until.is_some() {
+            return self.capture_until;
+        }
         if let Some(end) = self.closing {
             return Some(if self.storage.flushing { end } else { end - FLUSH_RESERVE });
         }
@@ -447,6 +459,7 @@ impl Engine {
             .chain(self.idle_deadline())
             .chain(self.quota_deadline())
             .chain(self.git_deadline())
+            .chain(self.icon_deadline())
             .min()
     }
 
@@ -454,7 +467,10 @@ impl Engine {
         self.expire_sides();
         self.expire_reviews();
         if let Some(end) = self.closing {
-            if !self.storage.flushing && (self.hosts.is_empty() || self.now >= end - FLUSH_RESERVE) {
+            if self.capture_until.is_some_and(|until| self.now >= until || !self.pool.capturing()) {
+                self.shutdown_hosts(end);
+            }
+            if !self.storage.flushing && (self.hosts.is_empty() && !self.pool.capturing() || self.now >= end - FLUSH_RESERVE) {
                 if !self.hosts.is_empty() {
                     self.report.left_running = None;
                 }
@@ -475,6 +491,7 @@ impl Engine {
         self.idle();
         self.quotas();
         self.poll_git();
+        self.poll_icons();
     }
 
     fn shutdown(&mut self) {
@@ -492,6 +509,16 @@ impl Engine {
         let _ = self.ports.host.send(HostCommand::StdoutCredit(true));
         self.publish(true);
         self.commit();
+        let until = deadline - FLUSH_RESERVE - DRAIN_RESERVE - Duration::from_secs(1);
+        if self.pool.capturing() && !self.hosts.is_empty() && self.now < until {
+            self.capture_until = Some(until);
+        } else {
+            self.shutdown_hosts(deadline);
+        }
+    }
+
+    fn shutdown_hosts(&mut self, deadline: Instant) {
+        self.capture_until = None;
         let generations: Vec<_> = self.hosts.values().map(|h| h.generation).collect();
         for generation in generations {
             if let Err(e) = self.ports.host.send(HostCommand::Shutdown { generation, deadline: deadline - FLUSH_RESERVE - DRAIN_RESERVE }) {
@@ -545,7 +572,8 @@ impl Engine {
             Effect::PrepareCodex { target } => self.prepare_codex(target),
             Effect::ReleasePreparedCodex { target } => self.release_prepared_codex(&target),
             Effect::RefreshSetup { target } => self.setup(target),
-            Effect::RefreshQuota { target, provider, profile, request } => self.check_usage(QuotaScope { provider, target }, profile, request),
+            Effect::CheckProfile(scope) => self.check_profile(scope),
+            Effect::RefreshQuota { login, target, provider, profile, request } => self.check_usage(QuotaScope { login, provider, target }, profile, request),
             Effect::Submit(sub) => self.direct_submit(sub, None),
             Effect::ClaudeSlash { connection, submission } => self.direct_submit(submission, Some(connection)),
             Effect::Enqueue { session, item, during } => self.enqueue(session, item, during),
@@ -554,13 +582,14 @@ impl Engine {
                 self.failure(Some(session), syntra_core::phrase!("The message queue cannot be changed here. Open the chat and use its queue controls.", "Очередь сообщений нельзя изменить здесь. Откройте очередь в самом чате."))
             }
             Effect::Agent(cmd) => self.command(cmd),
-            Effect::Utility { .. } | Effect::CheckAttachments { .. } | Effect::FileSuggestions { .. } => self.job(effect),
+            Effect::Maintain { .. } | Effect::Utility { .. } | Effect::CheckAttachments { .. } | Effect::FileSuggestions { .. } => self.job(effect),
             Effect::CancelGallery { key, close } => {
                 self.pool.cancel_gallery(key, close);
                 self.storage.cancel_gallery(close);
             }
-            Effect::EmbeddedImage { .. } => self.job(effect),
+            Effect::EmbeddedImage { .. } | Effect::StoredImage { .. } => self.job(effect),
             Effect::GalleryIndex { session, .. }
+            | Effect::LocateImage { session, .. }
             | Effect::GalleryPage { session, .. }
             | Effect::LoadTurnUsage { session, .. }
             | Effect::InspectTurn { session, .. }
@@ -569,13 +598,18 @@ impl Engine {
             | Effect::LoadLeaf { session, .. }
             | Effect::CopyRange { session, .. }
             | Effect::FindInSession { session, .. } => self.after_commit(session, effect),
-            Effect::SearchHistory { .. }
+            Effect::Statistics { .. }
+            | Effect::SearchHistory { .. }
             | Effect::DecodeImage { .. }
+            | Effect::CheckImage { .. }
             | Effect::ResolveLink { .. }
             | Effect::OpenResource { .. }
             | Effect::OpenUrl { .. }
             | Effect::RestoreIcons(_)
             | Effect::SetProjectIcon { .. }
+            | Effect::RefreshIcon(_)
+            | Effect::DiscoverIcons { .. }
+            | Effect::ChooseIcon { .. }
             | Effect::StorePastedImage { .. }
             | Effect::AttachFiles { .. } => self.job(effect),
             Effect::AddWorkspace { project, target, path } => match work::picked(&self.targets, target, &path) {

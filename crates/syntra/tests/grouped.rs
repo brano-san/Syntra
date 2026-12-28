@@ -13,9 +13,9 @@ fn multiple_operations_collapse_as_one() {
     let summary = s.node(Role::ToggleButton, "5 commands");
     assert_eq!(summary.expanded, Some(false));
     s.hit(summary.bounds);
-    assert_eq!(count(&s.tree(), Role::ToggleButton, "Check Git version"), 5);
+    s.wait("all five commands expanded", |tree| nodes(tree, Role::ToggleButton).iter().filter(|n| n.name == "git --version" && n.focusable && n.bounds.h >= 26.).count() == 5);
     s.shot("five-commands");
     s.click(Role::ToggleButton, "5 commands");
-    assert_eq!(count(&s.tree(), Role::ToggleButton, "Check Git version"), 0);
+    s.wait("all five commands collapsed", |tree| count(tree, Role::ToggleButton, "git --version") == 0);
     s.close();
 }

@@ -49,6 +49,28 @@ fn residency_and_eviction() {
     assert_eq!(p.get(4), None);
 }
 #[test]
+fn background_previews_cannot_displace_visible_textures_between_frames() {
+    let mut pool = TexturePool::new(12);
+    let first = pool.insert_preview(1, 1, 1, vec![1; 4]).unwrap();
+    let second = pool.insert_preview(2, 1, 1, vec![2; 4]).unwrap();
+    for key in 3..103 {
+        assert_eq!(pool.touch(1), Some(first));
+        assert_eq!(pool.touch(2), Some(second));
+        pool.upload::<()>(|_| Ok(())).unwrap();
+        pool.begin_frame();
+        assert_eq!(pool.insert_preview(key, 1, 2, vec![3; 8]), Err(TextureError::Budget));
+        pool.insert_preview(key, 1, 1, vec![4; 4]).unwrap();
+        assert_eq!(pool.bytes(), 12);
+        assert!(!pool.evictions().any(|id| id == first || id == second));
+    }
+    pool.touch(2);
+    pool.begin_frame();
+    pool.insert_preview(200, 1, 2, vec![5; 8]).unwrap();
+    assert_eq!(pool.get(1), None);
+    assert_eq!(pool.get(2), Some(second));
+}
+
+#[test]
 fn cache_budget_and_clusters() {
     let mut g = Gfx::new(TestText, 128);
     let style = FontStyle::new(FontFamily::Ui, 10., false);

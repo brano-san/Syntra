@@ -1,5 +1,6 @@
 use crate::command::{Attachment, ProviderSettings};
 use crate::event::*;
+use crate::failure::FailureKind;
 use crate::git::{AgentEdit, EditDecision, GitStats, MAX_PATCH_BYTES, MAX_PATCHES};
 use crate::ids::{ApprovalId, ConnectionId, NativeId, SessionId};
 use crate::phrase;
@@ -19,6 +20,7 @@ pub struct SessionStatus {
     pub effective_model: Option<String>,
     pub turn: Option<Turn>,
     pub last_outcome: Option<TurnOutcome>,
+    pub failure: Option<FailureKind>,
     pub last_finished_turn: Option<NativeId>,
     pub approvals: Vec<PendingApproval>,
     pub context: Option<ContextUsage>,
@@ -133,6 +135,13 @@ pub enum Activity {
 }
 
 impl SessionStatus {
+    pub fn activity_with(&self, workers: &Workers) -> Activity {
+        match self.activity() {
+            Activity::Quiet if workers.has_running_agents() => Activity::Running,
+            state => state,
+        }
+    }
+
     pub fn turn_id(&self) -> Option<&NativeId> {
         self.turn.as_ref().map(|t| &t.id).or(self.last_finished_turn.as_ref())
     }
@@ -157,6 +166,14 @@ pub struct TurnRecord {
     pub completed: bool,
     #[serde(default)]
     pub usage: Option<TurnUsage>,
+    #[serde(default)]
+    pub summary: Option<Arc<crate::transcript::TurnSummary>>,
+    #[serde(default)]
+    pub interrupted: bool,
+    #[serde(default)]
+    pub failed: bool,
+    #[serde(default)]
+    pub user_prompt: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -181,7 +198,8 @@ impl Batch {
             .iter()
             .map(|change| match change {
                 Change::Block { patch, .. } => patch.weight(),
-                Change::Workers(_) | Change::Turn(_) => size_of::<Change>(),
+                Change::Workers(_) => size_of::<Change>(),
+                Change::Turn(turn) => size_of::<Change>() + turn.summary.as_ref().map_or(0, |summary| summary.weight()),
                 Change::Status(s) => size_of::<SessionStatus>() + s.turn_files.as_ref().map_or(0, |files| files.bytes + (files.files.len() + files.review.len()) * 64),
             })
             .sum()
@@ -195,11 +213,14 @@ const LIVE_BYTES: usize = 512 << 10;
 struct Stream {
     transcript: Transcript,
     turn: Option<NativeId>,
+    closed: std::collections::VecDeque<NativeId>,
+    errors: Vec<BlockId>,
+    run: Option<u32>,
 }
 
 impl Stream {
     fn at(next: u32) -> Self {
-        Self { transcript: Transcript::resume(BlockId(next)), turn: None }
+        Self { transcript: Transcript::resume(BlockId(next)), ..Self::default() }
     }
 
     fn end(&mut self, turn: &NativeId, left_running: OperationStatus) -> bool {
@@ -207,8 +228,12 @@ impl Stream {
             return false;
         }
         self.turn = None;
+        if self.closed.len() == 64 {
+            self.closed.pop_front();
+        }
+        self.closed.push_back(turn.clone());
         self.transcript.settle(left_running, None);
-        self.transcript.begin_turn();
+        self.transcript.close_turn();
         true
     }
 }
@@ -225,6 +250,9 @@ pub struct SessionState {
     recorded_end: u32,
     finished: Vec<TurnRecord>,
     usage: Option<TurnUsage>,
+    turn_settings: Option<ProviderSettings>,
+    reported_model: Option<String>,
+    multiple_models: bool,
     edits: Edits,
     closed_approvals: HashSet<ApprovalId>,
     unwritten_replies: HashSet<ApprovalId>,
@@ -237,6 +265,7 @@ pub struct SessionState {
 #[derive(Debug, Default)]
 pub struct Resume {
     pub through: u64,
+    pub failure: Option<FailureKind>,
     pub next_block: u32,
     pub streams: Vec<(NativeId, u32)>,
     pub workers: Workers,
@@ -249,12 +278,15 @@ impl SessionState {
             main: Stream::at(resume.next_block),
             streams: resume.streams.into_iter().map(|(worker, next)| (worker, Stream::at(next))).collect(),
             workers: resume.workers,
-            status: SessionStatus::default(),
+            status: SessionStatus { failure: resume.failure, ..SessionStatus::default() },
             first_turn_block: 0,
             turn_start: 0,
             recorded_end: resume.next_block,
             finished: vec![],
             usage: None,
+            turn_settings: None,
+            reported_model: None,
+            multiple_models: false,
             edits: Edits::default(),
             closed_approvals: HashSet::new(),
             unwritten_replies: HashSet::new(),
@@ -333,6 +365,10 @@ impl SessionState {
     }
 
     pub fn connecting(&mut self, connection: ConnectionId) {
+        for stream in self.streams.values_mut().chain([&mut self.main]) {
+            stream.closed.clear();
+            stream.errors.clear();
+        }
         self.status.link = Link::Connecting;
         self.status.worker_history.clear();
         self.status.connection = Some(connection);
@@ -388,6 +424,10 @@ impl SessionState {
                 self.status_dirty = true;
             }
             AgentEvent::EffectiveModel(id) => {
+                if foreground && self.main.turn.is_some() {
+                    self.multiple_models |= self.reported_model.as_ref().is_some_and(|model| *model != id);
+                    self.reported_model = Some(id.clone());
+                }
                 if foreground && self.status.effective_model.as_ref() != Some(&id) {
                     self.status.context = None;
                     self.status.effective_model = Some(id);
@@ -431,11 +471,11 @@ impl SessionState {
             AgentEvent::TurnStarted { turn, origin } => self.turn_started(at_ms, scope, turn, origin),
             AgentEvent::TurnEnded { turn, outcome } => self.turn_ended(at_ms, scope, &turn, outcome),
             AgentEvent::ApprovalRequested(request) => self.approval_requested(at_ms, scope, request),
-            AgentEvent::ApprovalResolved { id, resolution } => self.close_approval(id, resolution),
+            AgentEvent::ApprovalResolved { id, resolution } => self.close_approval(at_ms, id, resolution),
             AgentEvent::ApprovalReplyFailed { id, retryable: true } => {
                 self.mark_answered(id, false);
             }
-            AgentEvent::ApprovalReplyFailed { id, .. } => self.close_approval(id, ApprovalResolution::Withdrawn),
+            AgentEvent::ApprovalReplyFailed { id, .. } => self.close_approval(at_ms, id, ApprovalResolution::Withdrawn),
             AgentEvent::WorkerHistory { run, state } => {
                 if let Scope::Worker(id) = scope {
                     if self.workers.get(&id).is_some_and(|worker| worker.run == run) {
@@ -468,14 +508,36 @@ impl SessionState {
             AgentEvent::WorkersRunning { kind, workers } => {
                 self.reconcile_workers(at_ms, |current| current.reconcile(kind, workers, at_ms));
             }
+            AgentEvent::UserTurnConfirmed { turn, message } => {
+                if let Some(active) = self.status.turn.as_mut().filter(|a| foreground && a.id == turn && matches!(a.origin, TurnOrigin::Unknown)) {
+                    active.origin = TurnOrigin::User { message };
+                    self.status_dirty = true;
+                }
+            }
             AgentEvent::MessageSent { key } => self.main.transcript.delivered(&key, Delivery::Sent),
             AgentEvent::MessageAccepted { key } => self.main.transcript.delivered(&key, Delivery::Accepted),
-            AgentEvent::CommandRejected { message, detail, .. } => {
+            AgentEvent::CommandRejected { message, detail, reason } => {
+                let failed = foreground && message.is_some() && detail.is_some() && self.main.turn.is_none() && reason == crate::command::RejectReason::Refused;
                 if let Some(message) = message {
                     self.main.transcript.delivered(&message, Delivery::Rejected);
                 }
                 if let Some(detail) = detail {
-                    self.main.transcript.notice(at_ms, Severity::Warning, detail, None);
+                    if failed {
+                        self.status.failure = Some(FailureKind::classify(&detail));
+                        self.status_dirty = true;
+                    }
+                    self.main.transcript.notice(at_ms, if failed { Severity::Error } else { Severity::Warning }, detail, None);
+                }
+            }
+            AgentEvent::Notice { severity: Severity::Error, text, detail } => {
+                let stream = self.stream_mut(scope);
+                let message = stream.transcript.failure(at_ms, &mut stream.errors, text, detail);
+                if foreground && stream.turn.is_none() {
+                    self.status.failure = Some(FailureKind::classify(&message));
+                    if let Some(TurnOutcome::Failed { message: last }) = &mut self.status.last_outcome {
+                        *last = message;
+                    }
+                    self.status_dirty = true;
                 }
             }
             event => {
@@ -513,20 +575,35 @@ impl SessionState {
 
     fn turn_started(&mut self, at_ms: i64, scope: Scope, id: NativeId, origin: TurnOrigin) {
         let foreground = scope == Scope::Foreground;
+        if self.stream_mut(scope.clone()).closed.contains(&id) {
+            return;
+        }
         if let Some(previous) = self.stream_mut(scope.clone()).turn.clone() {
             if previous == id {
                 return;
             }
             self.turn_ended(at_ms, scope.clone(), &previous, TurnOutcome::Unknown);
         }
+        let run = match &scope {
+            Scope::Worker(worker) => self.workers.get(worker).map(|w| w.run),
+            Scope::Foreground => None,
+        };
         let stream = self.stream_mut(scope);
+        stream.run = run;
+        stream.errors.clear();
         stream.turn = Some(id.clone());
         stream.transcript.begin_turn();
         if foreground {
+            if let Some(ready) = &self.status.ready {
+                self.main.transcript.turn_cwd(&ready.cwd);
+            }
             if let TurnOrigin::User { message } = &origin {
                 self.main.transcript.delivered(message, Delivery::Accepted);
             }
             self.usage = None;
+            self.turn_settings = self.status.applied.clone();
+            self.reported_model = None;
+            self.multiple_models = false;
             self.first_turn_block = self.main.transcript.len();
             self.turn_start = match &origin {
                 TurnOrigin::User { message } => self.main.transcript.message_id(message).map(|id| id.0),
@@ -538,12 +615,13 @@ impl SessionState {
             self.status.turn_files = None;
             self.edits = Edits::default();
             self.status.turn = Some(Turn { id, origin, started_ms: at_ms, interrupting: false });
+            self.status.failure = None;
             self.status.last_finished_turn = None;
             self.status_dirty = true;
         }
     }
 
-    fn turn_ended(&mut self, at_ms: i64, scope: Scope, turn: &NativeId, outcome: TurnOutcome) {
+    fn turn_ended(&mut self, at_ms: i64, scope: Scope, turn: &NativeId, mut outcome: TurnOutcome) {
         let left_running = match outcome {
             TurnOutcome::Interrupted => OperationStatus::Cancelled,
             _ => OperationStatus::Unknown,
@@ -555,26 +633,74 @@ impl SessionState {
                 (Some(worker), stream)
             }
         };
+        if outcome != TurnOutcome::Completed && stream.turn.as_ref() == Some(turn) {
+            self.workers_dirty |= self.workers.lose(at_ms, |w| w.kind == WorkerKind::Task && w.parent == owner && !w.can_stop && w.operation.as_ref().is_some_and(|key| stream.transcript.foreground_operation(key)));
+        }
         if !stream.end(turn, left_running) {
             return;
         }
-        if let TurnOutcome::Failed { message } = &outcome {
-            stream.transcript.notice(at_ms, Severity::Error, message.clone(), None);
+        if let TurnOutcome::Failed { message } = &mut outcome {
+            *message = stream.transcript.failure(at_ms, &mut stream.errors, std::mem::take(message), None);
         }
         if outcome == TurnOutcome::Interrupted {
             stream.transcript.notice(at_ms, Severity::Info, phrase!("Stopped", "Остановлено").into(), None);
         }
+        let run = stream.run.take();
+        if let Some(worker) = owner.as_ref().and_then(|id| self.workers.get(id)).filter(|w| w.status == WorkerStatus::Running && Some(w.run) == run).cloned() {
+            let status = match outcome {
+                TurnOutcome::Completed => WorkerStatus::Completed,
+                TurnOutcome::Interrupted => WorkerStatus::Stopped,
+                TurnOutcome::Failed { .. } => WorkerStatus::Failed,
+                TurnOutcome::Unknown => WorkerStatus::Lost,
+            };
+            let worker = Worker { status, ended_ms: Some(at_ms), can_stop: false, ..worker };
+            self.reconcile_workers(at_ms, |current| current.upsert(worker));
+        }
         let withdrawn: Vec<ApprovalId> = self.status.approvals.iter().filter(|pending| pending.worker == owner).map(|pending| pending.request.id).collect();
         for id in withdrawn {
-            self.close_approval(id, ApprovalResolution::Withdrawn);
+            self.close_approval(at_ms, id, ApprovalResolution::Withdrawn);
         }
         if owner.is_none() {
+            let summary = self.status.turn.as_ref().and_then(|current| {
+                let duration = u64::try_from(at_ms.checked_sub(current.started_ms)?).ok()?;
+                let settings = self.turn_settings.as_ref();
+                let model = if self.multiple_models { None } else { self.reported_model.take().or_else(|| self.status.effective_model.clone()).or_else(|| settings.and_then(|s| s.model.clone())) };
+                let summary = self
+                    .main
+                    .transcript
+                    .turn_summary(duration, crate::transcript::TurnSummary { started_ms: current.started_ms, ended_ms: at_ms, model, effort: settings.and_then(|s| s.effort.clone()), fast: settings.map(|s| s.fast), usage: self.usage, ..Default::default() });
+                if outcome == TurnOutcome::Completed {
+                    self.main.transcript.finish_reply(self.first_turn_block as u32, duration, summary.clone());
+                }
+                Some(summary)
+            });
             let end = self.main.transcript.len() as u32;
             if end > self.turn_start {
                 self.recorded_end = end;
-                self.finished.push(TurnRecord { usage: self.usage.take(), turn: turn.clone(), source: self.status.ready.as_ref().map(|r| r.external_id.clone()), first: self.turn_start, end, completed: outcome == TurnOutcome::Completed });
+                let user_prompt = self.status.turn.as_ref().and_then(|current| match current.origin {
+                    TurnOrigin::User { .. } => Some(true),
+                    TurnOrigin::Worker { .. } => Some(false),
+                    TurnOrigin::Unknown => None,
+                });
+                self.finished.push(TurnRecord {
+                    usage: self.usage.take(),
+                    summary,
+                    user_prompt,
+                    interrupted: outcome == TurnOutcome::Interrupted,
+                    failed: matches!(outcome, TurnOutcome::Failed { .. }),
+                    turn: turn.clone(),
+                    source: self.status.ready.as_ref().map(|r| r.external_id.clone()),
+                    first: self.turn_start,
+                    end,
+                    completed: outcome == TurnOutcome::Completed,
+                });
             }
             self.status.turn = None;
+            self.status.failure = match &outcome {
+                TurnOutcome::Failed { message } => Some(FailureKind::classify(message)),
+                TurnOutcome::Unknown => Some(FailureKind::Session),
+                _ => None,
+            };
             self.status.last_finished_turn = Some(turn.clone());
             self.status.last_outcome = Some(outcome);
             self.status.finished_turns += 1;
@@ -591,11 +717,14 @@ impl SessionState {
             Scope::Worker(worker) => Some(worker),
         };
         let Some(block) = self.main.transcript.approval(at_ms, request.clone(), worker.clone()) else { return };
+        if worker.is_none() && request.blocking && self.main.turn.is_some() {
+            self.main.transcript.request_interval(at_ms, true);
+        }
         self.status.approvals.push(PendingApproval { request, worker, block, answered: false });
         self.status_dirty = true;
     }
 
-    fn close_approval(&mut self, id: ApprovalId, resolution: ApprovalResolution) {
+    fn close_approval(&mut self, at_ms: i64, id: ApprovalId, resolution: ApprovalResolution) {
         if self.closed_approvals.contains(&id) {
             return;
         }
@@ -603,6 +732,9 @@ impl SessionState {
             self.unwritten_replies.insert(id);
         }
         self.main.transcript.approval_resolved(id, resolution);
+        if self.status.approvals.iter().any(|p| p.request.id == id && p.request.blocking && p.worker.is_none()) {
+            self.main.transcript.request_interval(at_ms, false);
+        }
         self.status.approvals.retain(|pending| pending.request.id != id);
         self.closed_approvals.insert(id);
         self.status_dirty = true;
@@ -633,6 +765,8 @@ impl SessionState {
             Record::Assistant { key, text } => t.text_finished(at_ms, &key, &text),
             Record::Tool { key, operation } => t.operation_started(at_ms, &key, operation),
             Record::Result { key, result } => t.operation_finished(at_ms, &key, result),
+            Record::Image { key, image, alt, operation: None } => t.image(at_ms, key, image, alt),
+            Record::Image { key, image, alt, operation } => t.viewed(at_ms, key, image, alt, operation),
             Record::Notice(text) => t.notice(at_ms, Severity::Info, text, None),
         }
     }
@@ -663,6 +797,13 @@ impl SessionState {
         }
         self.reconcile_workers(at_ms, |current| current.lose(at_ms, |_| true));
         let quiet = reason == DisconnectReason::Requested;
+        if !quiet && self.status.failure.is_none() {
+            self.status.failure = Some(match reason {
+                DisconnectReason::SignedOut | DisconnectReason::AccountMismatch => FailureKind::Auth,
+                DisconnectReason::MissingHistory | DisconnectReason::HistoryUnverified => FailureKind::Session,
+                _ => FailureKind::classify(&detail),
+            });
+        }
         self.status.link = if quiet { Link::Idle } else { Link::Lost { reason, detail, resumable } };
         self.status.connection = None;
         self.status.last_finished_turn = None;

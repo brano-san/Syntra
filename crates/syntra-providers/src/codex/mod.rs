@@ -79,6 +79,7 @@ pub struct CodexAdapter {
     owner_epoch: u64,
     terminals_unavailable: bool,
     supports_177: bool,
+    supports_steer: bool,
     diagnostics: Diagnostics,
     warned_invalid_response: bool,
 }
@@ -129,6 +130,7 @@ impl CodexAdapter {
             owner_epoch: 0,
             terminals_unavailable: false,
             supports_177: false,
+            supports_steer: false,
             diagnostics: Default::default(),
             warned_invalid_response: false,
         }
@@ -186,6 +188,9 @@ impl Adapter for CodexAdapter {
     fn account_tag(&self) -> Option<u64> {
         self.account.tag
     }
+    fn legacy_account_tag(&self) -> Option<u64> {
+        self.account.legacy_tag
+    }
     fn provider(&self) -> ProviderKind {
         ProviderKind::Codex
     }
@@ -204,6 +209,7 @@ impl Adapter for CodexAdapter {
             return;
         }
         self.phase = Phase::Initializing;
+        out.account_check = Some(crate::AccountCheck::Pending);
         let params = json!({
             "clientInfo":{"name":"syntra","title":"Syntra","version":env!("CARGO_PKG_VERSION")},
             "capabilities":{"experimentalApi":true,"optOutNotificationMethods":IGNORED_NOTIFICATIONS}

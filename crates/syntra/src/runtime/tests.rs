@@ -3,6 +3,8 @@ use super::*;
 mod queue;
 mod claude_slash;
 mod login;
+mod owner;
+mod profiles;
 mod usage;
 mod preparation;
 mod side;
@@ -85,7 +87,13 @@ impl WorkPort for Log {
                 self.reads.fetch_add(1, Ordering::Relaxed);
                 Err(Error::Unsupported)
             }
-            Request::Read { path, .. } if !target.is_local() && path == "/icon.gif" => Ok(Reply::Bytes { bytes: syntra_host::proto::Payload(GIF.to_vec()), total: GIF.len() as u64 }),
+            Request::ReadImage { root, path, .. } if root == "C:/Work" && path == "alias.png" => {
+                self.reads.fetch_add(1, Ordering::Relaxed);
+                Err(Error::Unsupported)
+            }
+            Request::ReadImage { root, path, live: None, offset: 0, expected: None, .. } if !target.is_local() && path == "/icon.gif" && root == path => {
+                Ok(Reply::ImageBytes { bytes: syntra_host::proto::Payload(GIF.to_vec()), stamp: syntra_host::proto::ImageStamp { id: [1, 2], size: GIF.len() as u64, modified_ns: 1 } })
+            }
             _ => Err(Error::Unsupported),
         }
     }
@@ -108,7 +116,7 @@ impl WorkPort for Log {
         Ok(vec![Arc::new(Block { id: syntra_core::transcript::BlockId(range.start), revision: 0, at_ms: 0, body: Body::Boundary { compacted: false, automatic: false } })])
     }
     fn copy_text(&self) -> CopyText {
-        |blocks, _, _, out, russian, root| {
+        |blocks, _, _, out, russian, root, _| {
             for b in blocks {
                 out.push_str(&format!("{root}/{}/{}\n", if russian { "ru" } else { "en" }, b.id.0));
             }
@@ -291,6 +299,23 @@ fn start(e: &mut Engine, log: &Log, id: SessionId, provider: ProviderKind) -> Co
         ack(e, bind());
     }
     connection
+}
+
+#[test]
+fn adapter_process_exit_during_syntra_shutdown_is_not_a_terminal_failure() {
+    for provider in ProviderKind::ALL {
+        for closing in [false, true] {
+            let (mut e, log) = engine();
+            start(&mut e, &log, A, provider);
+            if closing {
+                e.shutdown();
+            }
+            event(&mut e, A, AgentEvent::Disconnected { reason: DisconnectReason::ProcessExited, detail: "CLI exited".into(), resumable: true });
+            let status = e.sessions[&A].state.status();
+            assert_eq!(status.failure.is_none(), closing);
+            assert_eq!(status.link == Link::Idle, closing);
+        }
+    }
 }
 
 fn exit(e: &mut Engine, connection: ConnectionId) {
@@ -497,7 +522,7 @@ fn idle_deadline_only_when_needed_and_wakes_coalesce() {
     assert_eq!(log.wakes.load(Ordering::Relaxed), 1);
     assert!(e.deadline().is_none());
     assert_eq!(log.refresh.load(Ordering::Relaxed), 1);
-    e.effect(Effect::RefreshQuota { provider: ProviderKind::Codex, target: Target::Local, profile: e.quota.profile(&e.sessions[&A].scope()), request: 42 });
+    e.effect(Effect::RefreshQuota { login: None, provider: ProviderKind::Codex, target: Target::Local, profile: e.quota.profile(&e.sessions[&A].scope()), request: 42 });
     assert_eq!(log.refresh.load(Ordering::Relaxed), 2);
     assert!(e.checks.is_empty());
     e.window = true;
@@ -609,6 +634,49 @@ fn update_checkpoint_defers_commands_and_rejects_unsaved_work() {
 }
 
 #[test]
+fn saturated_capture_queue_keeps_embedded_bytes_for_the_block_writer() {
+    let (mut e, log) = engine();
+    start(&mut e, &log, A, ProviderKind::Codex);
+    let mut retained = 0;
+    for i in 0..48 {
+        let payload = ImageSource::Encoded { media_type: "image/gif".into(), bytes: GIF.to_vec().into() };
+        let mut event = AgentEvent::ImageViewed { key: format!("image/{i}").into(), image: payload.clone(), alt: String::new(), operation: None };
+        e.capture_image(A, &mut event);
+        if let AgentEvent::ImageViewed { image: ImageSource::Encoded { bytes, .. }, .. } = event {
+            assert_eq!(bytes.as_ref(), GIF);
+            retained += 1;
+        }
+    }
+    assert!(retained > 0 && retained < 48);
+    while e.pool.capturing() {
+        e.completed(e.pool.results.recv_timeout(GRACE).unwrap());
+    }
+}
+
+#[test]
+fn shutdown_keeps_image_reads_connected_but_reserves_time_to_stop_hosts() {
+    for finish in [false, true] {
+        let (mut e, log) = engine();
+        start(&mut e, &log, A, ProviderKind::Codex);
+        let mut event = AgentEvent::ImageViewed { key: "image".into(), image: syntra_core::event::ImageSource::Path("photo.png".into()), alt: String::new(), operation: None };
+        e.capture_image(A, &mut event);
+        assert!(e.pool.capturing());
+        e.shutdown();
+        let shutdowns = || log.host.lock().unwrap().iter().filter(|cmd| matches!(cmd, HostCommand::Shutdown { .. })).count();
+        assert_eq!(shutdowns(), 0);
+        assert!(e.deadline().unwrap() < e.now + Duration::from_secs(1));
+        if finish {
+            e.completed(e.pool.results.recv_timeout(GRACE).unwrap());
+        } else {
+            advance(&mut e, 900);
+        }
+        e.tick();
+        assert_eq!(shutdowns(), 1);
+        assert!(!e.storage.flushing);
+    }
+}
+
+#[test]
 fn shutdown_ignoring_host_is_bounded_and_stops_work() {
     let (mut e, log) = engine();
     start(&mut e, &log, A, ProviderKind::Claude);
@@ -641,7 +709,7 @@ fn copy_pages_only_latest_result_published() {
     let (mut e, log) = engine();
     let pos = |n| TextPosition { block: syntra_core::transcript::BlockId(n), leaf: Default::default(), byte: 0, after: false };
     for request in [1, 2] {
-        e.effect(Effect::CopyRange { session: A, request, stream: Scope::Foreground, from: pos(3), to: pos(1), russian: request == 2, root: format!("/project-{request}").into() });
+        e.effect(Effect::CopyRange { session: A, request, stream: Scope::Foreground, from: pos(3), to: pos(1), russian: request == 2, root: format!("/project-{request}").into(), activity: None });
     }
     for _ in 0..2 {
         e.completed(e.pool.results.recv_timeout(GRACE).unwrap());
@@ -655,7 +723,7 @@ fn copy_pages_only_latest_result_published() {
 const GIF: &[u8] = b"GIF89a\x01\0\x01\0\x80\0\0\xff\0\0\0\0\0,\0\0\0\0\x01\0\x01\0\0\x02\x02D\x01\0;";
 
 #[test]
-fn unc_paths_use_actual_registration_and_icon_keeps_bytes() {
+fn unc_paths_use_actual_registration_and_icon_is_saved_as_png() {
     let (mut e, log) = engine();
     let target = Target::wsl("guid", "Ubuntu", "me");
     e.targets.push(target.clone());
@@ -664,8 +732,21 @@ fn unc_paths_use_actual_registration_and_icon_keeps_bytes() {
     }
     assert!(work::picked(&e.targets, Target::Local, r"\\wsl$\Other\dir").is_err());
     e.effect(Effect::SetProjectIcon { project: ProjectId(2), source: Some(r"\\wsl$\Ubuntu\icon.gif".into()) });
+    let generation = e.hosts[&target].generation;
+    e.host_event(HostEvent::Ready { generation, facts: TargetFacts { registration: Some("guid".into()), distro: Some("Ubuntu".into()), user: "me".into(), ..facts() } });
     e.completed(e.pool.results.recv_timeout(GRACE).unwrap());
-    assert!(log.store.lock().unwrap().iter().any(|(_, w)| matches!(w,Write::Icon{original:Some(bytes),..} if bytes==GIF)));
+    let writes = log.store.lock().unwrap();
+    let bytes = writes
+        .iter()
+        .find_map(|(_, w)| match w {
+            Write::Icon { project: ProjectId(2), original: Some(bytes), .. } => Some(bytes),
+            _ => None,
+        })
+        .unwrap();
+    assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+    let saved = image::icon(bytes).unwrap();
+    assert_eq!((saved.width, saved.height), (1, 1));
+    assert_eq!(saved.rgba, [255, 0, 0, 255]);
 }
 
 #[test]
@@ -1432,6 +1513,7 @@ fn codex_command_approvals_use_the_original_host_and_exact_server_decision_once(
         let input = |engine: &mut Engine, value: Value| engine.host_event(HostEvent::Line { connection, bytes: serde_json::to_vec(&value).unwrap() });
         e.written(connection, None);
         input(&mut e, json!({"id":1,"result":{}}));
+        input(&mut e, json!({"id":3,"result":{"account":{"type":"chatgpt","userId":"test"}}}));
         while e.processes[&connection].writing.is_some() {
             e.written(connection, None);
         }
@@ -1635,6 +1717,19 @@ fn hidden_text_batches_flush_on_visibility_or_control_events() {
     assert!(!e.sessions[&A].state.has_changes());
 }
 
+#[test]
+fn duplicate_thumbnail_requests_share_the_running_decode_but_allow_a_later_retry() {
+    let (mut e, log) = engine();
+    let preview = || Effect::DecodeImage { key: 1, target: Target::Local, base: "project".into(), source: ImageSource::Encoded { media_type: "image/gif".into(), bytes: GIF.into() }, max_side: 640 };
+    for pass in 1..=2 {
+        for _ in 0..50 {
+            e.job(preview());
+        }
+        e.completed(e.pool.results.recv_timeout(GRACE).unwrap());
+        assert_eq!(log.ui.lock().unwrap().iter().filter(|update| matches!(update, Update::Image { key: 1, image: Ok(_) })).count(), pass);
+    }
+}
+
 #[cfg(windows)]
 #[test]
 fn auto_preview_respects_resolved_root() {
@@ -1762,4 +1857,42 @@ fn changed_environment_never_classifies_an_unverified_history_as_deleted() {
 #[test]
 fn test_adapter_explicitly_declares_unsupported_history() {
     assert!(matches!(Fake::history(),syntra_providers::history::Capability::Unsupported { reason } if !reason.is_empty()));
+}
+
+#[test]
+fn manual_icon_supersedes_a_completed_background_result_and_archive_stops_checks() {
+    use syntra_core::records::{Project, Workspace};
+    let (mut e, log) = engine();
+    let id = ProjectId::fresh();
+    let dir = std::env::temp_dir().join(format!("syntra-race-{}", id.0));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("manual.gif");
+    std::fs::write(&path, GIF).unwrap();
+    std::fs::write(dir.join("icon.gif"), GIF).unwrap();
+    let mut project =
+        Project { id, name: "Test".into(), collapsed: false, archived: false, order: 1, icon_revision: 0, has_icon: false, workspaces: vec![Workspace { id: WorkspaceId::fresh(), root: TargetPath { target: Target::Local, path: dir.to_str().unwrap().into() } }] };
+    e.icons.track(&project, e.now);
+    e.window = true;
+    e.now += Duration::from_secs(1);
+    e.poll_icons();
+    let automatic = e.pool.results.recv_timeout(GRACE).unwrap();
+    e.effect(Effect::SetProjectIcon { project: id, source: Some(path.clone()) });
+    e.completed(automatic);
+    e.completed(e.pool.results.recv_timeout(GRACE).unwrap());
+    let writes = log.store.lock().unwrap();
+    let [(ticket, Write::Icon { info: Some(info), .. })] = writes.as_slice() else { panic!() };
+    assert!(info.manual && info.path == "manual.gif");
+    let ticket = *ticket;
+    drop(writes);
+    e.ack(Ack { ticket, result: Ok(vec![]) });
+    for archived in [true, false] {
+        project.archived = archived;
+        e.effect(Effect::SaveProject(project.clone()));
+        let ticket = log.store.lock().unwrap().last().unwrap().0;
+        e.ack(Ack { ticket, result: Ok(vec![]) });
+        assert_eq!(e.icons.deadline().is_none(), archived);
+    }
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_file(dir.join("icon.gif")).unwrap();
+    std::fs::remove_dir(dir).unwrap();
 }

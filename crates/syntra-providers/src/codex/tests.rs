@@ -64,6 +64,133 @@ fn apply(o: Outbox) -> SessionState {
     state
 }
 
+#[test]
+fn failed_parent_with_two_children_and_an_unfinished_command_settles_in_either_order() {
+    use syntra_core::failure::FailureKind;
+    for parent_first in [true, false] {
+        let (mut a, mut o) = ready();
+        feed(&mut a, &mut o, json!({"id":3,"result":{"account":{"type":"chatgpt"}}}));
+        feed(&mut a, &mut o, json!({"id":4,"result":{"accountId":"owner","rateLimits":{}}}));
+        feed(&mut a, &mut o, turn("main", "a", "inProgress"));
+        for id in ["one", "two"] {
+            feed(&mut a, &mut o, json!({"method":"thread/started","params":{"thread":{"id":id,"parentThreadId":"main"}}}));
+            feed(&mut a, &mut o, turn(id, "child", "inProgress"));
+        }
+        feed(&mut a, &mut o, item("main", "a", false, json!({"type":"commandExecution","id":"pending","command":"date"})));
+        let quota = json!({"method":"error","params":{"threadId":"main","turnId":"a","willRetry":false,"error":{"codexErrorInfo":"usageLimitExceeded","message":"private /home/secret"}}});
+        let wrapper = json!({"method":"thread/status/changed","params":{"threadId":"main","status":{"type":"systemError"}}});
+        let failed = turn("main", "a", "failed");
+        let mut state = apply(std::mem::take(&mut o));
+        for id in if parent_first { ["main", "one", "two"] } else { ["one", "two", "main"] } {
+            if id == "main" {
+                for event in [wrapper.clone(), quota.clone(), failed.clone(), wrapper.clone(), quota.clone(), failed.clone()] {
+                    feed(&mut a, &mut o, event);
+                }
+                assert!(o.account.iter().any(|e| matches!(e, AgentEvent::Quota(q) if q.blocked == Some(true))));
+            } else {
+                let mut child = turn(id, "child", "failed");
+                child["params"]["turn"]["error"] = json!({"codexErrorInfo":"usageLimitExceeded"});
+                feed(&mut a, &mut o, child.clone());
+                feed(&mut a, &mut o, child);
+            }
+            assert!(!format!("{o:?}").contains("private"));
+            for r in o.events.drain(..) {
+                state.apply(SessionEvent { session: SID, connection: CONN, at_ms: 100, event: r.event, scope: r.scope });
+            }
+            state.take_batch();
+            if id == "main" {
+                assert_eq!(state.workers().active().agents, if parent_first { 2 } else { 0 });
+                assert_eq!(state.workers().active().tasks, 0);
+            }
+        }
+        assert_eq!(state.status().failure, Some(FailureKind::Quota));
+        assert_eq!(state.workers().active(), Default::default());
+        for stream in [state.transcript(), state.stream(&"one".into()).unwrap(), state.stream(&"two".into()).unwrap()] {
+            let errors: Vec<_> = stream
+                .live()
+                .filter_map(|b| match &b.body {
+                    Body::Notice { severity: Severity::Error, text, .. } => Some(FailureKind::classify(text)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(errors, [FailureKind::Quota]);
+        }
+        feed(&mut a, &mut o, turn("main", "b", "inProgress"));
+        o.events.clear();
+        for event in [quota, failed, wrapper] {
+            feed(&mut a, &mut o, event);
+        }
+        assert!(o.events.is_empty());
+    }
+}
+
+#[test]
+fn explicit_region_and_quota_causes_take_precedence_over_http_status() {
+    use syntra_core::failure::FailureKind;
+    let tagged = json!({"message":"You've hit your usage limit","codexErrorInfo":"rateLimitExceeded"});
+    assert_eq!(FailureKind::classify(&rpc::cause(&tagged, false).unwrap()), FailureKind::Quota);
+    for (status, message, expected) in [(429, "insufficient_quota", FailureKind::Billing), (403, "unsupported_country_region_territory", FailureKind::Region), (429, "You've hit your usage limit", FailureKind::Quota), (429, "too many requests", FailureKind::RateLimit)] {
+        let value = json!({"message":message,"codexErrorInfo":{"httpConnectionFailed":{"httpStatusCode":status}}});
+        let cause = rpc::cause(&value, false).unwrap();
+        for russian in [true, false] {
+            assert_eq!(FailureKind::classify(&syntra_core::phrase::pick(&cause, russian)), expected);
+        }
+    }
+}
+
+#[test]
+fn terminal_error_without_turn_started_settles_only_the_observed_stream() {
+    use syntra_core::failure::FailureKind;
+    for (thread, observed) in [
+        ("child", json!({"method":"thread/started","params":{"thread":{"id":"child","parentThreadId":"main"}}})),
+        ("main", json!({"method":"thread/status/changed","params":{"threadId":"main","status":{"type":"active"}}})),
+        ("main", item("main", "work", false, json!({"type":"commandExecution","id":"i","command":"date"}))),
+    ] {
+        let (mut a, mut o) = ready();
+        feed(&mut a, &mut o, json!({"id":3,"result":{"account":{"type":"chatgpt"}}}));
+        feed(&mut a, &mut o, json!({"id":4,"result":{"accountId":"owner","rateLimits":{}}}));
+        o.account.clear();
+        feed(&mut a, &mut o, observed);
+        feed(&mut a, &mut o, json!({"method":"error","params":{"threadId":thread,"turnId":"work","willRetry":false,"error":{"codexErrorInfo":"usageLimitExceeded"}}}));
+        assert!(matches!(o.account.as_slice(), [AgentEvent::Quota(q)] if q.blocked == Some(true)));
+        let state = apply(o);
+        assert_eq!(state.workers().active(), Default::default());
+        assert_eq!(state.status().activity_with(state.workers()), syntra_core::session::Activity::Quiet);
+        let transcript = if thread == "child" {
+            assert_eq!(state.workers().get(&"child".into()).unwrap().status, WorkerStatus::Failed);
+            assert_eq!(state.status().finished_turns, 0);
+            assert_eq!(state.status().failure, None);
+            state.stream(&"child".into()).unwrap()
+        } else {
+            assert_eq!(state.status().finished_turns, 1);
+            assert_eq!(state.status().failure, Some(FailureKind::Quota));
+            state.transcript()
+        };
+        assert_eq!(transcript.live().filter(|b| matches!(&b.body, Body::Notice { severity: Severity::Error, text, .. } if FailureKind::classify(text) == FailureKind::Quota)).count(), 1);
+    }
+}
+
+#[test]
+fn terminal_error_before_completion_keeps_only_confirmed_background_processes() {
+    let (mut a, mut o) = ready();
+    feed(&mut a, &mut o, turn("main", "a", "inProgress"));
+    feed(&mut a, &mut o, item("main", "a", false, json!({"type":"commandExecution","id":"i","processId":"p","command":"date"})));
+    feed(&mut a, &mut o, json!({"method":"error","params":{"threadId":"main","turnId":"a","willRetry":false,"error":{"message":"connection refused"}}}));
+    assert!(o.events.iter().any(|r| matches!(&r.event, AgentEvent::TurnEnded { outcome: TurnOutcome::Failed { .. }, .. })));
+    feed(&mut a, &mut o, turn("main", "a", "failed"));
+    assert_eq!(o.events.iter().filter(|r| matches!(&r.event, AgentEvent::TurnEnded { .. })).count(), 1);
+    feed(&mut a, &mut o, json!({"id":6,"result":{"data":[{"itemId":"i","processId":"p","command":"date"}]}}));
+    let mut state = apply(std::mem::take(&mut o));
+    assert_eq!(state.workers().active().tasks, 1);
+    a.refresh_terminals(SID, &mut o);
+    feed(&mut a, &mut o, json!({"id":7,"result":{"data":[]}}));
+    for r in o.events {
+        state.apply(SessionEvent { session: SID, connection: CONN, at_ms: 110, event: r.event, scope: r.scope });
+    }
+    assert_eq!(state.workers().active().tasks, 0);
+    assert_eq!(state.status().failure, Some(syntra_core::failure::FailureKind::Network));
+}
+
 fn replay(chunk: usize, repeat: bool) -> Vec<Body> {
     let (mut a, mut o) = ready();
     let mut buf = Vec::new();
@@ -315,6 +442,19 @@ fn active_resume_fork_and_interrupt_race() {
 }
 
 #[test]
+fn advertise_steering_only_on_a_verified_server() {
+    for (agent, enabled) in [("syntra/0.177.4 (Windows)", true), ("syntra/0.99.0", true), ("unknown", false), ("syntra/0.98.0", false), ("syntra/0.177.3", true)] {
+        let mut a = CodexAdapter::new(CONN, Target::Local);
+        let mut out = Outbox::default();
+        a.attach(SID, new_chat(), &mut out);
+        a.started(10, &mut out);
+        feed(&mut a, &mut out, json!({"id":1,"result":{"userAgent":agent}}));
+        feed(&mut a, &mut out, json!({"id":5,"result":{"thread":{"id":"main"},"model":"m","reasoningEffort":"high"}}));
+        assert!(out.events.iter().any(|r| matches!(&r.event,AgentEvent::Ready(ready) if ready.capabilities.steer==enabled)));
+    }
+}
+
+#[test]
 fn fork_at_turn_verifies_new_thread_before_releasing_queued_command() {
     for version in ["0.177.4", "0.177.3"] {
         for latest in ["chosen", "too-late"] {
@@ -349,6 +489,25 @@ fn fork_at_turn_verifies_new_thread_before_releasing_queued_command() {
             assert_eq!(o.lines.iter().any(|l| parse(l)["method"] == "turn/start"), valid);
         }
     }
+}
+
+#[test]
+fn unscoped_error_is_reported_once_and_never_changes_chats_sharing_a_connection() {
+    let (mut a, mut o) = ready();
+    a.attach(SessionId(2), new_chat(), &mut o);
+    feed(&mut a, &mut o, json!({"id":6,"result":{"thread":{"id":"other"}}}));
+    for id in ["main", "other"] {
+        feed(&mut a, &mut o, turn(id, "first", "inProgress"));
+        feed(&mut a, &mut o, turn(id, "first", "completed"));
+    }
+    let state = apply(std::mem::take(&mut o));
+    assert_eq!(state.status().last_outcome, Some(TurnOutcome::Completed));
+    feed(&mut a, &mut o, json!({"method":"error","params":{"willRetry":false,"error":{"message":"connection refused private"}}}));
+    assert!(o.events.is_empty());
+    assert!(matches!(o.account.as_slice(), [AgentEvent::Notice {severity: Severity::Error, text, ..}] if text.contains("network") && !text.contains("private")));
+    feed(&mut a, &mut o, json!({"method":"error","params":{"threadId":"other","willRetry":false,"error":{"message":"connection refused"}}}));
+    assert_eq!(o.account.len(), 1);
+    assert!(matches!(o.events.as_slice(), [crate::Routed { session: SessionId(2), scope: Scope::Foreground, event: AgentEvent::Notice { severity: Severity::Error, .. } }]));
 }
 
 #[test]
@@ -1272,6 +1431,19 @@ fn review_steer_reply_confirms_only_the_requested_turn_even_without_echo() {
 }
 
 #[test]
+fn delayed_start_confirms_only_matching_active_user_turn() {
+    for returned in ["t", "other"] {
+        let (mut a, mut o) = ready();
+        a.command(1, SID, send(), &mut o);
+        feed(&mut a, &mut o, json!({"id":6,"result":{}}));
+        feed(&mut a, &mut o, turn("main", "t", "inProgress"));
+        feed(&mut a, &mut o, json!({"id":7,"result":{"turn":{"id":returned,"status":"inProgress"}}}));
+        assert_eq!(o.events.iter().any(|e| matches!(&e.event,AgentEvent::UserTurnConfirmed{turn,..} if turn.as_str()=="t")), returned == "t");
+        assert_eq!(o.events.iter().filter(|e| matches!(&e.event, AgentEvent::TurnStarted { .. })).count(), 1);
+    }
+}
+
+#[test]
 fn review_unsolicited_turn_before_refused_start_does_not_confirm_message() {
     let (mut a, mut o) = ready();
     a.command(1, SID, send(), &mut o);
@@ -1367,6 +1539,41 @@ fn empty_turn_completed_before_start_reply_waits_for_matching_rpc() {
         let state = apply(o);
         assert!(state.status().turn.is_none());
         assert_eq!(state.status().finished_turns, 1);
+    }
+}
+
+#[test]
+fn early_failed_completion_accepts_details_only_for_the_acknowledged_turn() {
+    for (notification, matches_ack) in [(true, true), (false, true), (true, false), (false, false)] {
+        let (mut a, mut o) = ready();
+        feed(&mut a, &mut o, json!({"id":3,"result":{"account":{"type":"chatgpt"}}}));
+        feed(&mut a, &mut o, json!({"id":4,"result":{"accountId":"owner","rateLimits":{}}}));
+        a.command(1, SID, send(), &mut o);
+        feed(&mut a, &mut o, json!({"id":6,"result":{}}));
+        o = Outbox::default();
+        for id in ["next", "other"] {
+            feed(&mut a, &mut o, turn("main", id, "failed"));
+        }
+        let id = if matches_ack { "next" } else { "other" };
+        let reason = json!({"codexErrorInfo":"usageLimitExceeded"});
+        let detail = if notification {
+            json!({"method":"error","params":{"threadId":"main","turnId":id,"willRetry":false,"error":reason}})
+        } else {
+            let mut detailed = turn("main", id, "failed");
+            detailed["params"]["turn"]["error"] = reason;
+            detailed
+        };
+        feed(&mut a, &mut o, detail.clone());
+        feed(&mut a, &mut o, turn("main", id, "failed"));
+        assert!(o.events.is_empty() && o.account.is_empty());
+        feed(&mut a, &mut o, json!({"id":7,"result":{"turn":{"id":"next"}}}));
+        feed(&mut a, &mut o, detail);
+        assert_eq!(o.account.iter().filter(|e| matches!(e, AgentEvent::Quota(q) if q.blocked == Some(true))).count(), usize::from(matches_ack));
+        let state = apply(o);
+        assert_eq!(state.status().finished_turns, 1);
+        assert_eq!(state.status().last_finished_turn.as_ref().map(NativeId::as_str), Some("next"));
+        assert_eq!(state.status().failure == Some(syntra_core::failure::FailureKind::Quota), matches_ack);
+        assert_eq!(state.transcript().len(), 1);
     }
 }
 
@@ -1692,6 +1899,37 @@ fn turn_usage_computes_deltas_within_each_turn_and_ignores_duplicates_and_stale_
 }
 
 #[test]
+fn usage_tracks_reasoning_and_cache_as_subsets_of_provider_totals() {
+    let mut m = usage::Meter::default();
+    let a = json!({"total":{"inputTokens":400,"outputTokens":50,"cachedInputTokens":170,"reasoningOutputTokens":24,"totalTokens":450},"last":{"inputTokens":100,"outputTokens":20,"cachedInputTokens":60,"reasoningOutputTokens":8,"totalTokens":120}});
+    let b = json!({"total":{"inputTokens":500,"outputTokens":65,"cachedInputTokens":240,"reasoningOutputTokens":34,"totalTokens":565},"last":{"inputTokens":100,"outputTokens":15,"cachedInputTokens":70,"reasoningOutputTokens":10,"totalTokens":115}});
+    for usage in [&a, &a, &b, &b, &a] {
+        m.observe(usage);
+    }
+    let u = m.result().unwrap();
+    assert_eq!((u.input, u.output, u.cached_input, u.reasoning, u.total), (Some(200), Some(35), Some(130), Some(18), Some(235)));
+    assert_eq!((u.token_count(), u.hit_rate()), (Some(235), Some(65.)));
+}
+
+#[test]
+fn current_usage_reports_effective_model_only_for_complete_request_counters() {
+    let (mut a, mut o) = ready();
+    feed(&mut a, &mut o, turn("main", "current", "inProgress"));
+    for (id, model, last) in [("old", "stale", json!({"inputTokens":3,"outputTokens":2})), ("current", "context-only", json!({"totalTokens":15})), ("current", "reported", json!({"inputTokens":10,"outputTokens":5}))] {
+        feed(&mut a, &mut o, json!({"method":"thread/tokenUsage/updated","params":{"threadId":"main","turnId":id,"tokenUsage":{"model":model,"last":last}}}));
+    }
+    let models = o
+        .events
+        .iter()
+        .filter_map(|e| match &e.event {
+            AgentEvent::EffectiveModel(id) => Some(id.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(models, ["reported"]);
+}
+
+#[test]
 fn context_accepts_only_the_current_turn_and_model_without_session_totals() {
     let (mut a, mut o) = ready();
     feed(&mut a, &mut o, turn("main", "current", "inProgress"));
@@ -1721,4 +1959,104 @@ fn turn_files_reject_late_edits_and_unconfirmed_file_changes() {
     let files = &state.status().turn_files.as_ref().unwrap().files;
     assert_eq!(files.len(), 1);
     assert!(files.contains_key("mine"));
+}
+
+#[test]
+fn captured_images_require_completed_view_or_image_tool_payload_and_prefer_returned_bytes() {
+    let (mut a, mut o) = ready();
+    feed(&mut a, &mut o, turn("main", "a", "inProgress"));
+    feed(&mut a, &mut o, item("main", "a", false, json!({"type":"imageView","id":"start","path":"not-yet.png"})));
+    for v in [
+        json!({"type":"imageView","id":"failed","path":"failed.png","status":"failed"}),
+        json!({"type":"imageView","id":"denied","path":"private.png","success":false}),
+        json!({"type":"imageView","id":"valid","path":"source.png","result":"data:image/png;base64,eA=="}),
+        json!({"type":"mcpToolCall","id":"m","server":"s","tool":"test","arguments":{"path":"forged.png"},"result":{"content":[{"type":"image","mimeType":"image/png","data":"eQ=="}]}}),
+        json!({"type":"dynamicToolCall","id":"dyn","tool":"inspect","contentItems":[{"type":"outputImage","imageUrl":"data:image/png;base64,eg=="}]}),
+        json!({"type":"mcpToolCall","id":"bad","tool":"view_image","result":{"isError":true,"content":[{"type":"image","mimeType":"image/png","data":"eQ=="}]}}),
+        json!({"type":"mcpToolCall","id":"text","tool":"view_image","arguments":{"path":"fake.png"},"result":{"content":[{"type":"text","text":"![fake](fake.png)"}]}}),
+    ] {
+        feed(&mut a, &mut o, item("main", "a", true, v));
+    }
+    let captures: Vec<_> = o
+        .events
+        .iter()
+        .filter_map(|r| match &r.event {
+            AgentEvent::ImageViewed { image: ImageSource::Encoded { bytes, .. }, .. } => Some(bytes[0]),
+            AgentEvent::ImageViewed { .. } => panic!(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(captures, b"xyz");
+}
+
+#[test]
+fn browser_failure_is_scoped_to_the_call_and_progress_to_its_lifetime() {
+    let (mut a, mut o) = ready();
+    feed(&mut a, &mut o, turn("main", "t", "inProgress"));
+    let call = json!({"type":"mcpToolCall","id":"browser","server":"cua_repl","tool":"js"});
+    feed(&mut a, &mut o, item("main", "t", false, call.clone()));
+    let progress = json!({"method":"item/mcpToolCall/progress","params":{"threadId":"main","turnId":"t","itemId":"browser","message":"Waiting"}});
+    feed(&mut a, &mut o, progress.clone());
+    let mut end = call;
+    end["status"] = json!("completed");
+    end["result"] = json!({"content":[{"type":"text","text":"The browser access host is unavailable"}]});
+    feed(&mut a, &mut o, item("main", "t", true, end));
+    feed(&mut a, &mut o, progress);
+    feed(&mut a, &mut o, item("main", "t", true, json!({"type":"mcpToolCall","id":"other","server":"other","tool":"read","status":"completed","result":{"isError":true}})));
+    feed(&mut a, &mut o, item("main", "t", true, json!({"type":"dynamicToolCall","id":"d","namespace":"lab","tool":"snapshot","contentItems":[{"type":"inputText","text":"sample"}],"success":true})));
+    feed(&mut a, &mut o, turn("main", "t", "completed"));
+    assert_eq!(o.events.iter().filter(|e| matches!(&e.event,AgentEvent::OperationOutput{chunk,..} if &**chunk=="Waiting\n")).count(), 1);
+    let results: Vec<_> = o.events.iter().filter_map(|e| if let AgentEvent::OperationFinished { result, .. } = &e.event { Some(result) } else { None }).collect();
+    assert_eq!(results.len(), 3);
+    assert_eq!(results[0].status, OperationStatus::Failed);
+    assert_eq!(results[1].status, OperationStatus::Failed);
+    assert_eq!(results[2].output.as_deref(), Some("sample"));
+    assert!(o.events.iter().any(|e| matches!(&e.event,AgentEvent::OperationStarted{operation,..} if operation.title=="lab/snapshot")));
+}
+
+#[test]
+fn structured_display_events_are_scoped_to_active_turns() {
+    let (mut a, mut o) = ready();
+    feed(&mut a, &mut o, turn("main", "t", "inProgress"));
+    for id in ["old", "t"] {
+        feed(&mut a, &mut o, json!({"method":"model/rerouted","params":{"threadId":"main","turnId":id,"toModel":"lab-model"}}));
+    }
+    feed(&mut a, &mut o, item("main", "t", true, json!({"type":"sleep","id":"sleep","durationMs":204})));
+    feed(&mut a, &mut o, item("main", "t", true, json!({"type":"webSearch","id":"search","action":{"type":"openPage","url":"https://example.org/doc"}})));
+    assert_eq!(o.events.iter().filter(|e| matches!(&e.event,AgentEvent::Notice{text,..} if text.contains("lab-model"))).count(), 1);
+    assert!(o.events.iter().any(|e| matches!(&e.event,AgentEvent::OperationFinished{result,..} if result.duration_ms==Some(204))));
+    assert!(o.events.iter().any(|e| matches!(&e.event,AgentEvent::OperationStarted{operation,..} if operation.kind==OperationKind::WebFetch && operation.title=="https://example.org/doc")));
+}
+
+#[test]
+fn mcp_diagnostics_do_not_repeat_credentials() {
+    let (mut a, mut o) = ready();
+    feed(&mut a, &mut o, turn("main", "t", "inProgress"));
+    feed(&mut a, &mut o, item("main", "t", true, json!({"type":"mcpToolCall","id":"m","server":"test","tool":"test","arguments":{"value":"Authorization: Bearer synthetic"},"result":{"content":[{"type":"text","text":"Authorization: Bearer synthetic"}]}})));
+    for event in &o.events {
+        match &event.event {
+            AgentEvent::OperationStarted { operation, .. } => assert!(operation.input.is_none()),
+            AgentEvent::OperationFinished { result, .. } => assert!(!result.output.as_deref().unwrap_or_default().contains("synthetic")),
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn review_summary_and_browser_metadata_do_not_create_duplicate_items() {
+    let (mut a, mut o) = ready();
+    feed(&mut a, &mut o, turn("main", "t", "inProgress"));
+    for value in [
+        json!({"id":"in","type":"enteredReviewMode","review":"Changes"}),
+        json!({"id":"assistant","type":"agentMessage","text":"Done"}),
+        json!({"id":"out","type":"exitedReviewMode","review":"Done"}),
+        json!({"id":"b","type":"mcpToolCall","server":"node_repl","tool":"js","result":{"_meta":{"codex/toolSurface":{"kind":"browserUse"}}}}),
+    ] {
+        feed(&mut a, &mut o, item("main", "t", false, value.clone()));
+        feed(&mut a, &mut o, item("main", "t", true, value.clone()));
+        feed(&mut a, &mut o, item("main", "t", true, value));
+    }
+    assert_eq!(o.events.iter().filter(|e| matches!(&e.event, AgentEvent::Notice { .. })).count(), 2);
+    assert!(!o.events.iter().any(|e| matches!(&e.event,AgentEvent::Notice{detail:Some(detail),..} if detail=="Done")));
+    assert_eq!(o.events.iter().filter(|e| matches!(&e.event,AgentEvent::OperationUpdated{operation,..} if operation.kind==OperationKind::Browser)).count(), 1);
 }

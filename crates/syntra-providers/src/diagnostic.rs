@@ -1,4 +1,4 @@
-use syntra_core::phrase;
+use syntra_core::{failure::FailureKind, phrase};
 
 const AUTH: &str = phrase!("The provider rejected your credentials. Sign in again.", "Провайдер отклонил данные входа. Войдите заново.");
 const ACCESS: &str = phrase!("Access denied. Check the permissions for this account.", "Доступ запрещён. Проверьте права этой учётной записи.");
@@ -20,15 +20,21 @@ pub(crate) fn http(status: u64) -> Option<&'static str> {
 }
 
 pub(crate) fn cause(text: &str) -> Option<&'static str> {
+    match FailureKind::classify(text) {
+        FailureKind::Billing => return Some(phrase!("Check billing and account credits before continuing.", "Проверьте оплату и остаток средств перед продолжением.")),
+        FailureKind::Quota => return Some(phrase!("Usage limit reached. Check usage to see when it resets.", "Лимит использования исчерпан. Проверьте время обновления в разделе лимитов.")),
+        FailureKind::Region => return Some(phrase!("This service is not available in your region. Check the provider’s availability.", "Сервис недоступен в этом регионе. Проверьте список поддерживаемых регионов у провайдера.")),
+        _ => {}
+    }
     let text = text.to_ascii_lowercase();
     let has = |patterns: &[&str]| patterns.iter().any(|pattern| text.contains(pattern));
     Some(if has(&["contextwindowexceeded", "context_length_exceeded", "context window", "prompt is too long", "too many input tokens"]) {
         phrase!("The conversation exceeds the model’s context window. Compact the history or start a new chat.", "История не помещается в контекст модели. Сожмите историю или начните новый чат.")
     } else if has(&["invalid api key", "unauthorized", "authentication_error", "not signed in", "authentication required", "invalid_api_key", "http 401", "status 401"]) {
         AUTH
-    } else if has(&["insufficient_quota", "credit balance", "billing_error", "out of credits"]) {
+    } else if has(&["credit balance", "billing_error"]) {
         phrase!("The account has no remaining credit. Check billing or switch accounts.", "На счёте закончились средства. Проверьте оплату или смените учётную запись.")
-    } else if has(&["usagelimitexceeded", "ratelimitexceeded", "rate_limit", "rate limit", "usage limit", "too many requests", "http 429", "status 429"]) {
+    } else if has(&["ratelimitexceeded", "rate_limit", "rate limit", "too many requests", "http 429", "status 429"]) {
         LIMIT
     } else if has(&["serveroverloaded", "overloaded", "service unavailable", "bad gateway", "internal server error"]) {
         UNAVAILABLE

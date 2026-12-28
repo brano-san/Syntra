@@ -1,6 +1,38 @@
 use super::*;
 use syntra_core::{event::ProviderKind, session::TurnRecord};
 
+pub(crate) fn restore_failures(db: &Connection) -> Result<()> {
+    use syntra_core::{event::Severity, failure::FailureKind};
+    let stream = encode(&Scope::Foreground)?;
+    let mut latest = db.prepare(
+        "SELECT s.id,t.data FROM sessions s JOIN finished_turns t ON t.session=s.id
+         AND t.next_block=(SELECT max(next_block) FROM finished_turns WHERE session=s.id)
+         WHERE s.turn_open=0 AND NOT EXISTS(SELECT 1 FROM blocks WHERE session=s.id AND stream=? AND block>=t.next_block AND kind=0)",
+    )?;
+    let mut rows = latest.query([&stream])?;
+    let mut notices = db.prepare("SELECT body FROM blocks WHERE session=? AND stream=? AND block>=? AND block<? AND kind=6 ORDER BY block DESC LIMIT 16")?;
+    let mut save = db.prepare("INSERT OR IGNORE INTO session_failures VALUES(?,?)")?;
+    while let Some(row) = rows.next()? {
+        let session = row.get::<_, u64>(0)?;
+        let turn: TurnRecord = from_record(&row.get::<_, Vec<u8>>(1)?)?;
+        if !turn.failed {
+            continue;
+        }
+        let mut failure = FailureKind::Other;
+        let mut blocks = notices.query((session, &stream, turn.first, turn.end))?;
+        while let Some(block) = blocks.next()? {
+            if let Body::Notice { severity: Severity::Error, text, .. } = body(&block.get::<_, Vec<u8>>(0)?)? {
+                failure = FailureKind::classify(&text);
+                if !matches!(failure, FailureKind::Other | FailureKind::Provider) {
+                    break;
+                }
+            }
+        }
+        save.execute((session, encode(&failure)?))?;
+    }
+    Ok(())
+}
+
 pub(crate) fn insert(db: &Connection, session: SessionId, turn: &TurnRecord) -> Result<()> {
     db.prepare_cached("INSERT INTO finished_turns VALUES(?,?,?,?)")?.execute((session.0, turn.first, turn.end, to_record(turn)?))?;
     Ok(())

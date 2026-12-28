@@ -14,7 +14,7 @@ fn pending_question_survives_tab_switch_and_only_clears_after_an_answer() {
     s.ctrl('t');
     let tab = s.node(Role::Tab, label);
     assert_eq!(tab.selected, Some(false));
-    assert_eq!(tab.help.as_deref(), Some(label));
+    assert_eq!(tab.help.as_deref(), Some("question\nReply required"));
     s.wait("new tab expanded", |t| nodes(t, Role::Tab).iter().any(|n| n.selected == Some(true) && n.bounds.w >= 220.));
     s.shot("question-background");
     s.click(Role::Tab, label);

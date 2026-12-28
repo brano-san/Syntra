@@ -17,6 +17,16 @@ impl Viewer {
 }
 
 impl App {
+    pub(in crate::app) fn close_gallery(&mut self, cx: &mut dyn WindowCx) {
+        if let Some(viewer) = self.gallery.viewer.take() {
+            if viewer.drag.is_some() {
+                cx.capture_pointer(false);
+            }
+            self.gallery.release(viewer.key, true, &mut self.effects);
+            self.refresh_docs = true;
+        }
+    }
+
     pub(in crate::app) fn gallery_event(&mut self, e: &Event, cx: &mut dyn WindowCx) -> bool {
         let Some(v) = &mut self.gallery.viewer else { return false };
         let mut action = None;
@@ -37,6 +47,8 @@ impl App {
                 cx.set_cursor(cursor);
             }
             Event::MouseLeave => self.pointer = None,
+            Event::MouseDown { button: MouseButton::Back, .. } => action = Some(Control::Previous),
+            Event::MouseDown { button: MouseButton::Forward, .. } => action = Some(Control::Next),
             Event::MouseDown { x, y, button: MouseButton::Left, clicks, .. } => {
                 self.pointer = Some((x, y));
                 if matches!(self.surface.at(x, y), Some((Action::Window(_), ..))) {
@@ -119,12 +131,7 @@ impl App {
             v.menu = false;
         }
         match a {
-            Control::Close => {
-                let key = v.key;
-                self.gallery.viewer = None;
-                self.gallery.release(key, true, &mut self.effects);
-                self.refresh_docs = true;
-            }
+            Control::Close => self.close_gallery(cx),
             Control::Next | Control::Previous => self.gallery.change(a == Control::Next, &mut self.effects),
             Control::More => v.menu = !v.menu,
             Control::Plus | Control::Minus => v.magnify(if a == Control::Plus { 1.25 } else { 0.8 }, v.body.x + v.body.w * 0.5, v.body.y + v.body.h * 0.5),

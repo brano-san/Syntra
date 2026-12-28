@@ -1,6 +1,6 @@
 use super::*;
 
-fn invoke(a: &mut App, command: &str) -> SessionId {
+pub(super) fn invoke(a: &mut App, command: &str) -> SessionId {
     let id = a.current().unwrap();
     a.popup = None;
     a.focus_field(Field::Composer(id));
@@ -158,7 +158,7 @@ fn persistent_requires_supported_model_and_preserves_permissions() {
         models[0].default_effort = Some("low".into());
         models[0].efforts.push("persistent".into());
     }
-    a.setup.insert((ProviderKind::Codex, Target::Local), setup);
+    a.setup.insert((ProviderKind::Codex, Target::Local, None), setup);
     invoke(&mut a, "/persistent");
     assert_eq!(a.chats[&id].meta.settings.effort.as_deref(), Some("persistent"));
     invoke(&mut a, "/persistent");

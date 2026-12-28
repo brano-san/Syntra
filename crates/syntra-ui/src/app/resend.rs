@@ -39,8 +39,8 @@ impl App {
         if self.resend.last.is_some_and(|(s, b, when)| s == id && b == block && when.elapsed() < Duration::from_secs(1)) {
             return;
         }
-        let Some(Body::User { text, attachments, delivery, steering: false, .. }) = chat.current().and_then(|s| s.document.block(block)).map(|b| &b.body) else { return };
-        if !matches!(delivery, Delivery::Rejected | Delivery::Accepted | Delivery::Unconfirmed) {
+        let Some(Body::User { text, attachments, delivery, steering, .. }) = chat.current().and_then(|s| s.document.block(block)).map(|b| &b.body) else { return };
+        if !matches!(delivery, Delivery::Rejected | Delivery::Accepted | Delivery::Unconfirmed) || *steering && *delivery == Delivery::Accepted {
             return;
         }
         if chat.meta.provider == ProviderKind::Claude && claude_slash_name(text).is_some() {
@@ -66,7 +66,7 @@ impl App {
             return;
         }
         let provider = chat.meta.provider;
-        if unavailable(self.setup.get(&(provider, target.clone()))) {
+        if unavailable(self.setup.get(&(provider, target.clone(), chat.meta.history.login))) {
             self.show(Panel::Setup(id), Rect::default());
             return;
         }
@@ -115,7 +115,7 @@ impl App {
             || turn.as_ref() != c.status.turn.as_ref().map(|t| &t.id)
             || provider != c.meta.provider
             || root != c.meta.root
-            || unavailable(self.setup.get(&(provider, root.target)))
+            || unavailable(self.setup.get(&(provider, root.target, c.meta.history.login)))
             || c.pending.is_some()
             || c.outbox.adding.is_some()
             || c.outbox.taking.is_some()

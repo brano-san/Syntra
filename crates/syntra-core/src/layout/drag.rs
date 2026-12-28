@@ -94,6 +94,10 @@ pub struct TabDrag {
 }
 
 impl TabDrag {
+    pub fn source(&self) -> Source {
+        self.source
+    }
+
     pub fn new(source: Source) -> Self {
         Self { source, phase: Phase::Idle }
     }
@@ -140,6 +144,23 @@ impl TabDrag {
 }
 
 impl Layout {
+    pub fn preview_split(&self, source: Source, destination: Destination, area: Area, minimum: MinSize, divider: f32) -> Result<Area, LayoutError> {
+        if matches!(destination, Destination::Strip { .. }) {
+            return Err(LayoutError::InvalidGeometry);
+        }
+        let mut projected = Self { version: self.version, root: self.root.clone(), focused: self.focused, history: Vec::new(), closed: VecDeque::new(), drafts: Vec::new() };
+        let tab = projected.apply_drop(Drop::Place { source, destination })?;
+        let pane = projected.home(tab).ok_or(LayoutError::UnknownTab(tab))?;
+        if self.pane(pane).is_ok() {
+            return Err(LayoutError::InvalidGeometry);
+        }
+        let solved = projected.solve(area, minimum, divider);
+        if solved.overflow {
+            return Err(LayoutError::InvalidGeometry);
+        }
+        solved.area(pane).ok_or(LayoutError::UnknownPane(pane))
+    }
+
     pub fn apply_drop(&mut self, action: Drop) -> Result<TabId, LayoutError> {
         match action {
             Drop::Click => self.open_tab(self.focused, self.pane(self.focused)?.tabs.len()),

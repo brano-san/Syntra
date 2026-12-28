@@ -1,6 +1,5 @@
 use super::*;
 use syntra_core::phrase;
-use base64::{engine::general_purpose::STANDARD, Engine};
 
 const CODEX_OUTPUT_CAP: usize = 1 << 20;
 pub(super) const TRUNCATED: &str = phrase!("\n[… truncated …]", "\n[… обрезано …]");
@@ -29,8 +28,9 @@ pub(super) struct Item {
     pub changes: Vec<FileChange>,
     pub incomplete_changes: bool,
     started: bool,
+    pub mcp: bool,
     finished: bool,
-    retired: bool,
+    pub retired: bool,
     output_len: usize,
     summary: String,
 }
@@ -74,7 +74,7 @@ impl Items {
             let key = self.key(turn, Some(id));
             let turn = NativeId::from(turn);
             self.latest.insert(id.into(), turn.clone());
-            self.turns.entry(turn.0.clone()).or_default().insert(id.into(), Item { key, started: false, finished: false, retired: false, command: None, process: None, changes: Vec::new(), incomplete_changes: false, output_len: 0, summary: String::new() });
+            self.turns.entry(turn.0.clone()).or_default().insert(id.into(), Item { key, started: false, mcp: false, finished: false, retired: false, command: None, process: None, changes: Vec::new(), incomplete_changes: false, output_len: 0, summary: String::new() });
         }
         self.turns.get_mut(turn)?.get_mut(id)
     }
@@ -132,6 +132,7 @@ impl Stream {
                     item.started = true;
                     let command = method == "item/commandExecution/outputDelta";
                     let operation = Operation {
+                        invocation: command.then_some(Invocation::CommandLine),
                         kind: if command { OperationKind::Command } else { OperationKind::Edit },
                         title: if command { phrase!("Command", "Команда") } else { phrase!("File change", "Изменение файла") }.into(),
                         input: None,
@@ -184,6 +185,7 @@ impl CodexAdapter {
         let started = item.started;
         item.started = true;
         item.finished = done;
+        item.mcp = kind == "mcpToolCall" && !done;
         let key = item.key.clone();
         let route = stream.route.clone();
         let mut list = false;
@@ -202,7 +204,18 @@ impl CodexAdapter {
                     }
                 }
             }
+            "enteredReviewMode" | "exitedReviewMode" => {
+                if done && stream.active.as_ref().map(NativeId::as_str) == Some(turn) {
+                    let entry = kind == "enteredReviewMode";
+                    let text = if entry { phrase!("Review started", "Проверка началась") } else { phrase!("Review ended", "Проверка завершена") };
+                    let detail = string(v, "review").filter(|s| !s.trim().is_empty() && !self.approvals.secret_sent && !crate::credential(s) && (entry || stream.review_answer != Some(answer_hash(s)))).map(|s| capped(&s.replace(['\u{1e}', '\u{1f}'], ""), MAX_INPUT));
+                    route.emit(out, AgentEvent::Notice { severity: Severity::Info, text: text.into(), detail });
+                }
+            }
             "agentMessage" if done => {
+                if stream.active.as_ref().map(NativeId::as_str) == Some(turn) {
+                    stream.review_answer = string(v, "text").map(answer_hash);
+                }
                 route.emit(
                     out,
                     match string(v, "text") {
@@ -229,12 +242,19 @@ impl CodexAdapter {
                 }
             }
             "contextCompaction" if done => stream.compacted(turn, out),
-            "collabAgentToolCall" | "subAgentActivity" | "commandExecution" | "fileChange" | "mcpToolCall" | "dynamicToolCall" | "webSearch" => {
+            "collabAgentToolCall" | "subAgentActivity" | "commandExecution" | "fileChange" | "mcpToolCall" | "dynamicToolCall" | "webSearch" | "sleep" => {
                 agents = matches!(kind, "collabAgentToolCall" | "subAgentActivity");
                 if kind == "fileChange" && !array(v, "changes").is_empty() {
                     item.update_changes(v);
                 }
                 let mut op = operation(kind, v, &item.changes);
+                let surface = kind == "mcpToolCall" && v["result"]["_meta"]["codex/toolSurface"]["kind"] == "browserUse";
+                if surface {
+                    op.kind = OperationKind::Browser;
+                }
+                if matches!(kind, "mcpToolCall" | "dynamicToolCall") && (self.approvals.secret_sent || op.input.as_deref().is_some_and(crate::credential)) {
+                    op.input = None;
+                }
                 if kind == "commandExecution" {
                     op.background = item.command.as_ref().is_some_and(|op| op.background);
                     item.process = string(v, "processId").map(NativeId::from).or(item.process.take());
@@ -244,11 +264,16 @@ impl CodexAdapter {
                 }
                 if !started {
                     route.emit(out, AgentEvent::OperationStarted { key: key.clone(), operation: op });
-                } else if early || kind == "fileChange" || kind == "webSearch" {
+                } else if early || kind == "fileChange" || kind == "webSearch" || surface {
                     route.emit(out, AgentEvent::OperationUpdated { key: key.clone(), operation: op });
                 }
                 if done {
                     let result = result(v, item, self.approvals.secret_sent);
+                    if matches!(kind, "mcpToolCall" | "dynamicToolCall") && result.status == OperationStatus::Succeeded && v["result"]["isError"] != true {
+                        for (i, image) in array(&v["result"], "content").iter().chain(array(v, "contentItems")).filter_map(crate::images::part).take(32).enumerate() {
+                            route.emit(out, AgentEvent::ImageViewed { key: format!("image/{i}/{}", key.as_str()).into(), image, alt: String::new(), operation: Some(key.clone()) });
+                        }
+                    }
                     if kind == "commandExecution" {
                         list = stream.terminals.command_done(id, item, &result, now, &route, out);
                         item.command = None;
@@ -271,40 +296,27 @@ impl CodexAdapter {
     }
 }
 
+fn answer_hash(text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hash = std::hash::DefaultHasher::new();
+    text.trim().hash(&mut hash);
+    hash.finish()
+}
+
 fn image(v: &Value) -> Option<ImageSource> {
-    if let Some(path) = string(v, "savedPath").or_else(|| string(v, "path")) {
-        return Some(ImageSource::Path(path.into()));
+    if string(v, "status").is_some_and(|s| !matches!(s, "completed" | "succeeded")) || v["success"] == false || !v["error"].is_null() || !v["failure"].is_null() {
+        return None;
     }
-    let result = string(v, "result")?;
-    if result.starts_with("https://") {
-        return Some(ImageSource::Remote(result.into()));
-    }
-    let (media_type, data) = result.strip_prefix("data:").and_then(|s| s.split_once(";base64,")).unwrap_or(("image/png", result));
-    let bytes = STANDARD.decode(data).ok()?;
-    (!bytes.is_empty()).then(|| ImageSource::Encoded { media_type: media_type.into(), bytes: bytes.into() })
+    let result = string(v, "result");
+    result
+        .and_then(|data| crate::images::encoded(data, "image/png"))
+        .or_else(|| array(&v["result"], "content").iter().find_map(crate::images::part))
+        .or_else(|| string(v, "savedPath").or_else(|| string(v, "path")).filter(|p| p.len() <= 32768 && !p.contains("://")).map(|p| ImageSource::Path(p.into())))
+        .or_else(|| result.filter(|s| s.starts_with("https://")).map(|s| ImageSource::Remote(s.into())))
 }
 
 pub(super) fn clean(command: &str) -> String {
-    if let Some(script) = shell::script(command) {
-        return capped(script.text.trim(), 512);
-    }
-    let command = command.trim();
-    let split = if let Some(rest) = command.strip_prefix('"') { rest.split_once('"') } else { command.split_once(char::is_whitespace) };
-    if let Some((path, args)) = split {
-        let shell = path.rsplit(['/', '\\']).next().unwrap_or(path).to_ascii_lowercase();
-        if matches!(shell.trim_end_matches(".exe"), "powershell" | "pwsh" | "cmd" | "sh" | "bash" | "zsh" | "fish" | "dash") {
-            let mut args = args.trim_start();
-            while let Some((flag, rest)) = args.split_once(char::is_whitespace) {
-                if matches!(flag.to_ascii_lowercase().as_str(), "-command" | "-c" | "-lc" | "-cl" | "/c") {
-                    let value = rest.trim();
-                    let inner = ['\'', '"'].into_iter().find_map(|q| value.strip_prefix(q)?.strip_suffix(q)).unwrap_or(value);
-                    return capped(inner, 512);
-                }
-                args = rest.trim_start();
-            }
-        }
-    }
-    capped(command, 512)
+    capped(&syntra_core::command_display::describe(command).command, 512)
 }
 
 fn operation(kind: &str, v: &Value, changes: &[FileChange]) -> Operation {
@@ -335,7 +347,24 @@ fn operation(kind: &str, v: &Value, changes: &[FileChange]) -> Operation {
             };
             (kind, paths.first().cloned().unwrap_or_else(|| "apply_patch".into()))
         }
-        "webSearch" => (OperationKind::WebSearch, field(v, "query").unwrap_or_default()),
+        "sleep" => (OperationKind::Tool, phrase!("Wait", "Пауза").into()),
+        "webSearch" => {
+            let action = &v["action"];
+            let queries = array(action, "queries");
+            let query = string(action, "pattern").or_else(|| string(action, "query")).or_else(|| string(v, "query").filter(|q| !q.is_empty())).or_else(|| queries.iter().find_map(Value::as_str)).filter(|q| !crate::credential(q)).unwrap_or_default();
+            if let Some(url) = string(action, "url").filter(|url| url.starts_with("https://") || url.starts_with("http://")).filter(|url| !url.contains('@') && !crate::credential(url)) {
+                input = Some(capped(url, MAX_INPUT).into());
+                (OperationKind::WebFetch, capped(if query.is_empty() { url } else { query }, 512))
+            } else {
+                if queries.len() > 1 {
+                    let list = queries.iter().take(32).filter_map(Value::as_str).filter(|s| !crate::credential(s)).map(|s| capped(s, 512)).collect::<Vec<_>>().join("\n");
+                    if !list.is_empty() {
+                        input = Some(capped(&list, MAX_INPUT).into());
+                    }
+                }
+                (OperationKind::WebSearch, capped(query, 512))
+            }
+        }
         "collabAgentToolCall" | "subAgentActivity" => {
             let tool = string(v, "tool").or_else(|| string(v, "kind")).unwrap_or_default();
             let kind = match tool {
@@ -359,10 +388,17 @@ fn operation(kind: &str, v: &Value, changes: &[FileChange]) -> Operation {
                 input = Some(capped(&v["arguments"].to_string(), MAX_INPUT).into());
             }
             let tool = string(v, "tool").unwrap_or_default();
-            (OperationKind::Tool, string(v, "server").map_or_else(|| tool.into(), |s| format!("{s}/{tool}")))
+            (OperationKind::Tool, string(v, "server").or_else(|| string(v, "namespace")).map_or_else(|| tool.into(), |s| format!("{s}/{tool}")))
         }
     };
-    Operation { kind, title: capped(&title, 512), input, cwd: field(v, "cwd"), paths, background: false }
+    let invocation = (v["type"] == "commandExecution").then_some(Invocation::CommandLine);
+    Operation { kind, invocation, title: capped(&title, 512), input, cwd: field(v, "cwd"), paths, background: false }
+}
+
+fn browser_host_unavailable(v: &Value) -> bool {
+    matches!(string(v, "server").or_else(|| string(v, "namespace")), Some("cua_repl" | "mcp__cua_repl"))
+        && v["tool"] == "js"
+        && array(&v["result"], "content").iter().chain(array(v, "contentItems")).filter_map(|c| string(c, "text")).chain(string(&v["error"], "message")).any(|line| line.trim() == "The browser access host is unavailable")
 }
 
 fn result(v: &Value, item: &mut Item, secret: bool) -> OperationResult {
@@ -371,7 +407,7 @@ fn result(v: &Value, item: &mut Item, secret: bool) -> OperationResult {
         Some("declined" | "denied") => OperationStatus::Denied,
         Some("cancelled" | "interrupted") => OperationStatus::Cancelled,
         Some("failed" | "errored") => OperationStatus::Failed,
-        _ if exit_code.is_some_and(|i| i != 0) || v["success"] == false || !v["error"].is_null() => OperationStatus::Failed,
+        _ if exit_code.is_some_and(|i| i != 0) || v["success"] == false || v["result"]["isError"] == true || !v["error"].is_null() || browser_host_unavailable(v) => OperationStatus::Failed,
         _ if v["type"] == "fileChange" && !matches!(string(v, "status"), Some("completed" | "succeeded")) => OperationStatus::Unknown,
         _ => OperationStatus::Succeeded,
     };
@@ -390,16 +426,31 @@ fn result(v: &Value, item: &mut Item, secret: bool) -> OperationResult {
         })
         .map(Arc::from)
         .or_else(|| {
-            let texts = array(&v["result"], "content").iter().filter_map(|v| string(v, "text")).collect::<Vec<_>>();
-            (!texts.is_empty()).then(|| texts.join("\n").into())
+            let texts = array(&v["result"], "content").iter().chain(array(v, "contentItems").iter().filter(|v| v["type"] == "inputText")).filter_map(|v| string(v, "text"));
+            let mut output = String::new();
+            for text in texts {
+                if !output.is_empty() {
+                    output.push('\n');
+                }
+                if secret || crate::credential(text) {
+                    output.push_str(phrase!("Sensitive tool output omitted", "Скрыты конфиденциальные данные инструмента"));
+                } else {
+                    output.push_str(text);
+                }
+            }
+            (!output.is_empty()).then(|| output.into())
         });
     OperationResult {
+        streams: None,
         status,
         exit_code,
         duration_ms: v["durationMs"].as_u64(),
         output,
         changes: std::mem::take(&mut item.changes),
         error: string(&v["error"], "message").map(|_| {
+            if browser_host_unavailable(v) {
+                return phrase!("Browser access host unavailable", "Хост доступа к браузеру недоступен").into();
+            }
             rpc::cause(&v["error"], secret).map(String::from).unwrap_or_else(|| {
                 match string(v, "type") {
                     Some("fileChange") => phrase!("Codex could not change the file. Check its current contents and write permissions.", "Codex не смог изменить файл. Проверьте текущее содержимое и права на запись."),

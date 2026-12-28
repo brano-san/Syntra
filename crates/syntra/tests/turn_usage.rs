@@ -20,6 +20,33 @@ fn usage_popup_for_each_provider_is_available_from_the_saved_turn_in_both_langua
                 s = s.restart(true, 1.);
                 s.event(Event::ReducedMotion(true));
                 s.wait_text("Checking the project");
+            }
+            let title = if ru { "Статистика хода" } else { "Turn metrics" };
+            s.wait(title, |tree| has(tree, Role::Button, title));
+            let metrics = s.node(Role::Button, title).bounds;
+            let copy = nodes(&s.tree(), Role::Button).into_iter().map(|n| n.bounds).find(|r| (r.y - metrics.y).abs() < 1. && (r.right() - metrics.x).abs() < 1.).unwrap();
+            assert_eq!(copy.h, metrics.h);
+            s.move_to(center(metrics));
+            if std::env::var_os("SYNTRA_SHOTS").is_some() {
+                std::thread::sleep(std::time::Duration::from_millis(330));
+                s.settle();
+                s.shot(&format!("metrics-compact-{codex}-{ru}"));
+            }
+            s.hit(metrics);
+            s.wait(title, |tree| has(tree, Role::Menu, title));
+            let label = if ru { "Всего" } else { "Total" };
+            assert_eq!(s.node(Role::Text, label).value.as_deref(), Some(if codex { "15" } else { "3" }));
+            s.move_to((30., 10.));
+            s.shot(&format!("metrics-details-{codex}-{ru}"));
+            s.click(Role::MenuItem, if ru { "Копировать точные" } else { "Copy exact" });
+            let clipboard = s.desk.clipboard.as_deref().unwrap();
+            let total = if codex { 15 } else { 3 };
+            assert!(clipboard.starts_with(&format!("{label}\t{total}\n")));
+            assert!(!clipboard.contains("Checking"));
+            if has(&s.tree(), Role::Menu, title) {
+                s.key(Key::Escape, Mods::NONE);
+            }
+            if ru {
                 s.resize(435, 510, 1.);
                 let viewport = s.node(Role::List, "mixed").bounds;
                 s.wheel(viewport, 500.);

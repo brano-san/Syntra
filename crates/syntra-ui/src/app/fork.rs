@@ -22,14 +22,7 @@ impl Review {
 
 impl App {
     fn branch_side(&self) -> Option<Side> {
-        let area = self.solved.area(self.layout.focused())?;
-        if area.w >= (2. * MIN.w + 4.) * self.scale {
-            Some(Side::Right)
-        } else if area.h >= (2. * MIN.h + 4.) * self.scale {
-            Some(Side::Bottom)
-        } else {
-            None
-        }
+        [Side::Right, Side::Bottom].into_iter().find(|&side| self.can_split(Source::New, self.layout.focused(), side))
     }
 
     pub(super) fn review_turn(&self, id: SessionId, block: BlockId) -> Option<Review> {
@@ -39,7 +32,7 @@ impl App {
         }
         let source = c.meta.external_id.clone()?;
         let native = c.status.connection.is_some() && c.status.link == Link::Ready && c.status.ready.as_ref().is_some_and(|r| r.capabilities.fork_at_turn && r.external_id == source);
-        let profile = self.quota.profile(&QuotaScope { provider: c.meta.provider, target: c.meta.root.target.clone() });
+        let profile = self.quota.profile(&QuotaScope { login: c.meta.history.login, provider: c.meta.provider, target: c.meta.root.target.clone() });
         Some(Review { id, block, native, source, connection: c.status.connection, root: c.meta.root.clone(), settings: c.meta.settings.clone(), profile, loading: true, preview: None })
     }
 

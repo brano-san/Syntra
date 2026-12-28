@@ -2,6 +2,15 @@ use super::*;
 use syntra_gfx::a11y::Tree;
 
 #[test]
+fn third_press_uses_native_message_time_and_double_click_rectangle() {
+    let press = |at, x, y| messages::third_press((u32::MAX - 20, 15., 40.), (at, x, y), 220, (6, 4));
+    assert!(press(199, 18., 38.));
+    assert!(!press(200, 15., 40.));
+    assert!(!press(10, 11., 40.));
+    assert!(!press(10, 15., 43.));
+}
+
+#[test]
 fn hardware_activation_ignores_passive_events_and_accepts_input() {
     let key = |pressed| Event::Key { key: Key::Enter, mods: Mods::NONE, pressed, repeat: false };
     for event in [Event::Wake, Event::Timer, Event::Visible(true), Event::Focus(true), Event::MouseMove { x: 1., y: 1., mods: Mods::NONE }, Event::A11yFocus(1), key(false)] {
@@ -211,13 +220,19 @@ impl Application for InputScene {
                 GetWindowRect(hwnd, &mut actual).unwrap();
                 assert_eq!(actual, area);
             }
+            SendMessageW(hwnd, WM_MBUTTONDOWN, Some(WPARAM(16)), Some(LPARAM(5)));
+            assert_eq!(GetCapture(), hwnd);
+            SendMessageW(hwnd, WM_MBUTTONUP, Some(WPARAM(0)), Some(LPARAM(5)));
+            assert!(GetCapture().is_invalid());
+            SendMessageW(hwnd, WM_MBUTTONDOWN, Some(WPARAM(16)), Some(LPARAM(5)));
+            ReleaseCapture().unwrap();
             for (msg, wp, lp) in [(WM_KEYDOWN, VK_LEFT.0 as usize, 1 << 30), (WM_CHAR, 0xd83d, 0), (WM_CHAR, 0xde42, 0), (WM_MOUSEWHEEL, 30 << 16, 0), (WM_LBUTTONDOWN, 1, 5)] {
                 PostMessageW(Some(hwnd), msg, WPARAM(wp), LPARAM(lp)).unwrap();
             }
         }
     }
     fn event(&mut self, e: Event, cx: &mut dyn WindowCx) {
-        if matches!(e, Event::MouseDown { .. }) {
+        if matches!(e, Event::MouseDown { button: MouseButton::Left, .. }) {
             cx.capture_pointer(true);
             cx.capture_pointer(true);
             // SAFETY: The test thread owns this window and its mouse capture.
@@ -251,7 +266,8 @@ impl Application for InputScene {
         assert!(self.events.contains(&Event::Text("🙂".into())));
         assert!(self.events.iter().any(|e| matches!(e, Event::Wheel { dy: 0.25, precise: true, .. })));
         let at = |predicate: fn(&Event) -> bool| self.events.iter().position(predicate).unwrap();
-        assert!(at(|e| matches!(e, Event::MouseDown { .. })) < at(|e| matches!(e, Event::MouseUp { .. })));
+        assert!(at(|e| matches!(e, Event::MouseDown { button: MouseButton::Left, .. })) < at(|e| matches!(e, Event::MouseUp { button: MouseButton::Left, .. })));
+        assert!(self.events.windows(3).any(|events| matches!(events, [Event::MouseUp { button: MouseButton::Middle, .. }, Event::MouseDown { button: MouseButton::Middle, .. }, Event::CaptureLost])), "{:?}", self.events);
         assert!(self.events.windows(2).any(|events| matches!(events, [Event::MouseUp { .. }, Event::CaptureLost])), "{:?}", self.events);
         assert!(self.events.windows(2).any(|events| events == [Event::Preedit(Preedit::default()), Event::Focus(false)]));
     }
@@ -279,6 +295,8 @@ fn shell_file_drop_reports_all_phases() -> Result<()> {
             minimum: (1., 1.),
             surrogate: Cell::default(),
             caption_press: Cell::default(),
+            double_press: Cell::default(),
+            releasing_middle: Cell::default(),
             access: RefCell::default(),
             ime: Cell::default(),
         });

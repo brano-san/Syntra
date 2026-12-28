@@ -4,6 +4,8 @@ use syntra_gfx::text::{FontFamily, FontStyle, Gfx, TextBackend};
 use std::time::Instant;
 
 pub struct Ui<'a, B: TextBackend> {
+    pub reading_width: f32,
+    pub activity_detail: syntra_core::records::ActivityDetail,
     pub gfx: &'a mut Gfx<B>,
     pub palette: Palette,
     pub scale: f32,
@@ -14,6 +16,12 @@ pub struct Ui<'a, B: TextBackend> {
     pub russian: bool,
     pub animate: bool,
     pub next_frame: Option<std::time::Duration>,
+}
+
+pub(crate) struct PromptRail {
+    pub inset: f32,
+    pub length: f32,
+    pub gap: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -104,16 +112,17 @@ impl<B: TextBackend> Ui<'_, B> {
         self.wake_in(std::time::Duration::ZERO);
     }
 
+    pub(crate) fn prompt_rail(&self, area: Rect) -> PromptRail {
+        let unit = ((area.w - 160. * self.scale) / 100.).clamp(0.5 * self.scale, self.scale);
+        let extra = ((area.w - 320. * self.scale) / 40.).clamp(0., 2. * self.scale);
+        PromptRail { inset: 12. * unit + extra, length: 22. * unit + extra, gap: 14. * unit + extra }
+    }
+
     pub(crate) fn reading_column(&self, area: Rect) -> Rect {
-        let gutter = if area.w < 240. * self.scale {
-            6.
-        } else if area.w < 460. * self.scale {
-            12.
-        } else {
-            24.
-        } * self.scale;
-        let left = (28. * self.scale).min(area.w * 0.14);
-        let width = (area.w - left - gutter).clamp(1., 760. * self.scale);
+        let rail = self.prompt_rail(area);
+        let left = rail.inset + rail.length + rail.gap;
+        let right = if area.w < 460. * self.scale { 12. } else { 24. } * self.scale;
+        let width = (area.w - left - right).clamp(1., self.reading_width * self.scale);
         Rect::new((area.x + left.max((area.w - width) / 2.)).round(), area.y, width, area.h)
     }
 

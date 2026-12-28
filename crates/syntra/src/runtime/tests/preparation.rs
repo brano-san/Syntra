@@ -52,6 +52,8 @@ fn codex_setup_uses_one_write_and_keeps_thread_open_cancellable() {
     e.host_event(HostEvent::Line { connection: conn, bytes: br#"{"id":1,"result":{}}"#.to_vec() });
     assert_eq!(log.lines().len(), 2);
     assert_eq!(log.requests().iter().map(|rpc| rpc["method"].as_str().unwrap()).collect::<Vec<_>>(), ["initialize", "initialized", "model/list", "account/read", "account/rateLimits/read"]);
+    assert!(e.processes[&conn].normal.is_empty());
+    e.host_event(HostEvent::Line { connection: conn, bytes: br#"{"id":3,"result":{"account":{"type":"chatgpt"}}}"#.to_vec() });
     assert_eq!(e.processes[&conn].normal.len(), 1);
     assert_eq!(e.processes[&conn].normal[0].session, Some(A));
     open(&mut e, B, ProviderKind::Codex);

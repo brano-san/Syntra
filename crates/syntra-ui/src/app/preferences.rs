@@ -4,7 +4,10 @@ use Action as A;
 mod catalog;
 mod controls;
 mod providers;
-use providers::{FieldKind, Value};
+mod applications;
+pub(super) use applications::Applications;
+pub(super) use providers::FieldKind;
+use providers::Value;
 mod shortcuts;
 mod updates;
 
@@ -52,6 +55,8 @@ impl Page {
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Select {
+    WorkLimit,
+    Activity,
     RefreshInterval,
     Send,
     Theme,
@@ -62,10 +67,21 @@ pub(super) enum Select {
     Category,
     Provider(FieldKind),
 }
+pub(super) fn work_label(limit: WorkingLimit, lang: Lang) -> &'static str {
+    match limit {
+        WorkingLimit::All if lang.0 => "Все",
+        WorkingLimit::All => "All",
+        WorkingLimit::Count(n) => ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12"].get(usize::from(n)).copied().unwrap_or("—"),
+    }
+}
+
 impl Select {
     fn options(self, l: Lang) -> Vec<&'static str> {
         let t = |key| l.t(key);
         match self {
+            Self::WorkLimit => WorkingLimit::OPTIONS.into_iter().map(|limit| work_label(limit, l)).collect(),
+            Self::Activity if l.0 => vec!["Компактная", "Стандартная", "Подробная"],
+            Self::Activity => vec!["Compact", "Standard", "Detailed"],
             Self::RefreshInterval if l.0 => vec![t(L::Off), "5 мин", "15 мин", "30 мин", "60 мин"],
             Self::RefreshInterval => vec![t(L::Off), "5 min", "15 min", "30 min", "60 min"],
             Self::Send => vec!["Enter", "Shift + Enter"],
@@ -92,6 +108,8 @@ impl Select {
     }
     fn index(self, s: &Settings, page: Page) -> usize {
         match self {
+            Self::WorkLimit => WorkingLimit::OPTIONS.iter().position(|v| *v == s.working_limit).unwrap_or_default(),
+            Self::Activity => s.activity_detail as usize,
             Self::RefreshInterval if !s.auto_refresh => 0,
             Self::RefreshInterval => Settings::REFRESH_INTERVALS.iter().position(|&n| n == s.refresh_interval()).unwrap_or(1) + 1,
             Self::Send => usize::from(!s.enter_sends),
@@ -107,6 +125,7 @@ impl Select {
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum RangeKind {
+    Width,
     Text,
     Window,
     Sidebar,
@@ -114,7 +133,9 @@ pub(super) enum RangeKind {
 }
 impl RangeKind {
     fn limits(self) -> (u8, u8, u8) {
-        if self == Self::Text {
+        if self == Self::Width {
+            (68, 110, 1)
+        } else if self == Self::Text {
             (80, 150, 5)
         } else {
             (65, 100, 1)
@@ -124,6 +145,7 @@ impl RangeKind {
         let (min, max, _) = self.limits();
         match self {
             Self::Text => (v.text_scale * 100.).round() as u8,
+            Self::Width => (v.reading_width / 10) as u8,
             Self::Window => v.appearance.background,
             Self::Sidebar => v.appearance.sidebar,
             Self::Chat => v.appearance.conversation,
@@ -140,6 +162,7 @@ impl RangeKind {
         let value = value.saturating_mul(step).clamp(min, max);
         match self {
             Self::Text => v.text_scale = value as f32 / 100.,
+            Self::Width => v.reading_width = u16::from(value) * 10,
             Self::Window => v.appearance.background = value,
             Self::Sidebar => v.appearance.sidebar = value,
             Self::Chat => v.appearance.conversation = value,
@@ -158,15 +181,27 @@ pub(super) enum Setting {
     NotifyReplies,
     NotifyErrors,
     NotifyApprovals,
+    NotifyDesktop,
+    NotifyQuestions,
+    NotifySounds,
+    NotifyPreviews,
+    NotifyBackground,
+    NotifyOthers,
+    NotifyQuiet,
+    NotifyTest,
+    NotifySettings,
     NotifyWorker(WorkerKind),
     PromptSuggestions,
     Restore,
     Motion,
     WindowAttention,
     Provider(ProviderKind),
+    CheckVersion(ProviderKind),
     Transparent,
     Compact,
     Shimmer,
+    CollapsePrompts,
+    Recent,
     Icons,
     AlwaysClose,
     Working,
@@ -198,6 +233,12 @@ pub(super) struct State {
 }
 impl App {
     pub(super) fn category(&mut self, page: Page) {
+        if page == Page::Providers {
+            self.maintenance.expire();
+        }
+        if page == Page::Alerts {
+            self.desktop.push(notifications::Request::Probe);
+        }
         self.preferences = State { page, transparent: self.preferences.transparent, ..State::default() };
         if let Some(p) = self.popup.as_mut() {
             p.editor = Editor::from_draft(Draft::default());
@@ -279,6 +320,22 @@ impl App {
             }
             Pick(Select::Font, n) => v.appearance.reading_font = n.min(2) as u8,
             Pick(Select::Line, n) => v.appearance.line_height = n.min(3) as u8,
+            Pick(Select::WorkLimit, n) => {
+                if let Some(&limit) = WorkingLimit::OPTIONS.get(n) {
+                    v.working_limit = limit;
+                    self.navigation.work_rows.clear();
+                    self.save_settings();
+                }
+                return;
+            }
+            Pick(Select::Activity, n) => {
+                use syntra_core::records::ActivityDetail;
+                v.activity_detail = match n {
+                    0 => ActivityDetail::Compact,
+                    2 => ActivityDetail::Detailed,
+                    _ => ActivityDetail::Standard,
+                };
+            }
             Pick(Select::Accent, n) => v.appearance.accent = n.min(3) as u8,
             Slider(k) => return self.setting(Step(k, 1)),
             Step(k, d) => k.change(v, k.read(v) as f32 + d as f32 * k.limits().2 as f32),
@@ -293,6 +350,15 @@ impl App {
                     self.effects.retain(|e| !matches!(e, Effect::SuggestPrompt { .. }));
                 }
             }
+            NotifyTest => return self.test_notification(),
+            NotifySettings => return self.desktop.push(notifications::Request::Settings),
+            NotifyDesktop => v.notifications.desktop = !v.notifications.desktop,
+            NotifyQuestions => v.notifications.questions = !v.notifications.questions,
+            NotifySounds => v.notifications.sounds = !v.notifications.sounds,
+            NotifyPreviews => v.notifications.previews = !v.notifications.previews,
+            NotifyBackground => v.notifications.background_only = !v.notifications.background_only,
+            NotifyOthers => v.notifications.other_chats = !v.notifications.other_chats,
+            NotifyQuiet => v.notifications.quiet = !v.notifications.quiet,
             NotifyReplies => v.notifications.replies = !v.notifications.replies,
             NotifyErrors => v.notifications.errors = !v.notifications.errors,
             NotifyApprovals => v.notifications.approvals = !v.notifications.approvals,
@@ -301,11 +367,17 @@ impl App {
             Restore => v.restore_workspace = !v.restore_workspace,
             Motion => v.reduce_motion = !v.reduce_motion,
             WindowAttention => v.window_attention = !v.window_attention,
+            CheckVersion(provider) => return self.maintain_provider(provider, None),
             Provider(provider) => return self.toggle_provider(provider),
             Transparent if !state.transparent => return,
             Transparent => v.appearance.transparent = !v.appearance.transparent,
             Compact => v.appearance.compact = !v.appearance.compact,
             Shimmer => v.appearance.shimmer = !v.appearance.shimmer,
+            CollapsePrompts => v.appearance.collapse_prompts = !v.appearance.collapse_prompts,
+            Recent => {
+                v.sidebar.recent = !v.sidebar.recent;
+                self.sidebar_dirty = true;
+            }
             Icons => v.project_icons = !v.project_icons,
             AlwaysClose => v.always_close = !v.always_close,
             Working => v.working = !v.working,
@@ -340,7 +412,7 @@ impl App {
         let (min, max, _) = k.limits();
         let fraction = ((x - r.x) / r.w.max(1.)).clamp(0., 1.);
         k.change(&mut self.settings, min as f32 + fraction * (max - min) as f32);
-        self.refresh_docs |= k == RangeKind::Text;
+        self.refresh_docs |= matches!(k, RangeKind::Text | RangeKind::Width);
     }
     pub(super) fn settings_key(&mut self, k: Key, m: Mods, repeat: bool) -> bool {
         if !self.popup.as_ref().is_some_and(|p| p.kind == Panel::Settings) {

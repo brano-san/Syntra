@@ -1,4 +1,5 @@
 use super::*;
+use crate::app::Tween;
 use syntra_core::ids::NativeId;
 use syntra_core::transcript::{BlockKind, Delivery};
 use syntra_gfx::input::Key;
@@ -23,8 +24,9 @@ struct Excerpt {
 #[derive(Default)]
 pub(super) struct Navigator {
     excerpt: Option<Excerpt>,
-    reach: crate::app::Tween,
-    position: f32,
+    strokes: Vec<Tween>,
+    opacity: Tween,
+    preview: Option<BlockId>,
     contracting: bool,
     window: Range<usize>,
     bounds: Rect,
@@ -39,7 +41,7 @@ pub(super) struct Navigator {
 
 impl Navigator {
     pub fn bytes(&self) -> usize {
-        (self.past.capacity() + self.future.capacity()) * size_of::<Scroll>() + self.excerpt.as_ref().map_or(0, |e| e.title.capacity() + e.answer.capacity())
+        (self.past.capacity() + self.future.capacity()) * size_of::<Scroll>() + self.strokes.capacity() * size_of::<Tween>() + self.excerpt.as_ref().map_or(0, |e| e.title.capacity() + e.answer.capacity())
     }
     pub fn changing(&self) -> bool {
         self.previewing() || self.contracting
@@ -211,21 +213,32 @@ impl TranscriptView {
         }
         false
     }
-    pub(super) fn draw_navigator<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, area: Rect, column: Rect, doc: &Document, status: &SessionStatus, out: &mut Vec<Effect>) {
+    pub(super) fn draw_navigator<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, area: Rect, doc: &Document, status: &SessionStatus, out: &mut Vec<Effect>) {
         let prompts = doc.prompts();
         let k = ui.scale;
         let pitch = 10. * k;
         let p = ui.palette;
         let count = (((area.h - 40. * k) / pitch) as usize).clamp(1, 38).min(prompts.len());
-        if prompts.len() < 2 || area.h < 42. * k || area.w < 100. * k {
+        if prompts.len() < 2 {
             self.navigator = Navigator::default();
             return;
         }
+        if area.h < 42. * k || area.w < 100. * k {
+            let nav = &mut self.navigator;
+            nav.close();
+            nav.bounds = Rect::default();
+            nav.preview = None;
+            nav.opacity = Tween::default();
+            nav.strokes.clear();
+            nav.contracting = false;
+            return;
+        }
         let current = self.current_prompt(doc);
-        let x = area.x + (16. * k).min(column.x - area.x - 8. * k);
+        let rail = ui.prompt_rail(area);
+        let x = (area.x + rail.inset).round();
         let left = area.x + 2. * k;
         let top = (area.y + (area.h - count as f32 * pitch) * 0.5).round();
-        let w = (column.x - left).min(42. * k);
+        let w = x + rail.length + rail.gap * 0.25 - left;
         let nav = &mut self.navigator;
         nav.bounds = Rect::new(left, top - pitch, w, (count + 2) as f32 * pitch);
         let hovering = ui.hovered(nav.bounds) && self.interact.drag.is_none() && !nav.dismissed;
@@ -257,31 +270,29 @@ impl TranscriptView {
             self.nav_button(Command::Page(down), rect, format_args!("{name}"), None);
         }
         let center = |i: usize| top + (i - window.start) as f32 * pitch + pitch * 0.5;
-        if let Some(i) = active {
-            self.navigator.position = pos.filter(|_| focused.is_none()).map_or((i - window.start) as f32, |y| y - 0.5);
-        }
-        let reach = self.navigator.reach.step(ui, if active.is_some() { 1. } else { 0. }, 95, true);
-        self.navigator.contracting = active.is_none() && reach > 0.;
+        let opacity = self.navigator.opacity.step(ui, f32::from(active.is_some()), if active.is_some() { 130 } else { 95 }, true);
+        self.navigator.contracting = active.is_none() && opacity > 0.;
+        self.navigator.strokes.resize_with(count, Tween::default);
         for i in window.clone() {
             let id = prompts[i];
             let y = center(i);
             let booked = self.state.bookmarks.contains(&(self.state.stream.clone(), id));
+            let target = active.map_or(0., |selected| [1., 0.62, 0.32, 0.12, 0.][selected.abs_diff(i).min(4)]);
+            let reach = self.navigator.strokes[i - window.start].follow(ui, target, 110);
+            self.navigator.contracting |= reach != target;
             let color = if booked {
                 p.accent
-            } else if Some(i) == active || i == current {
+            } else if i == current {
                 p.text
             } else {
-                p.decoration.alpha(145)
+                p.text.alpha((84. + 171. * reach).round() as u8)
             };
-            let distance = (self.navigator.position - (i - window.start) as f32).abs();
-            let length = (6. + reach * (length(distance) - 6.)) * k;
-            let h = (if i == current || booked || Some(i) == active { 2. * k } else { 1.35 * k }).round().max(1.);
-            if length > column.x - x && active.is_some() {
-                ui.gfx.dl.round_rect(Rect::new(x, y - h, length + 3. * k, h * 2.), p.background, h);
-            }
+            let rest = if i == current { 0.45 } else { 0.25 };
+            let length = rail.length * (rest + (1. - rest) * reach);
+            let h = (if i == current || booked { 2. } else { 1.25 + 0.75 * reach } * k).round().max(1.);
             ui.gfx.dl.round_rect(Rect::new(x, y - h * 0.5, length, h), color, h * 0.5);
             if booked {
-                ui.gfx.dl.circle(Rect::new(x - 6. * k, y - 1.6 * k, 3.2 * k, 3.2 * k), if i == current { p.text } else { p.accent });
+                ui.gfx.dl.circle(Rect::new(x - (6. * k).min(rail.inset), y - 1.6 * k, 3.2 * k, 3.2 * k), if i == current { p.text } else { p.accent });
             }
             let rect = Rect::new(left, y - pitch * 0.5, w, pitch);
             if focused == Some(i) {
@@ -289,19 +300,30 @@ impl TranscriptView {
             }
             self.nav_button(Command::Jump(id), rect, format_args!("{} {} / {}", ui.say("Prompt", "Запрос"), i + 1, prompts.len()), Some(booked));
         }
-        if let Some(i) = active {
-            let x = x + 32. * k;
-            let width = (area.right() - x - 6. * k).min(320. * k);
-            let height = (area.h - 6. * k).min(28. * k + ui.line_height(TextRole::Strong) + 3. * ui.line_height(TextRole::Caption));
-            let y = (center(i) - height * 0.5).clamp(area.y + 2. * k, area.bottom() - height - 2. * k);
-            let rect = Rect::new(x, y, width, height);
+        let (i, title, answer) = if let Some(i) = active {
+            self.navigator.preview = Some(prompts[i]);
             let (title, answer) = self.excerpt(doc, i, out, ui.russian, status);
-            let id = prompts[i];
-            let booked = self.state.bookmarks.contains(&(self.state.stream.clone(), id));
+            (i, title, answer)
+        } else if let Some(e) = self.navigator.excerpt.as_ref().filter(|e| opacity > 0. && self.navigator.preview == Some(e.prompt)) {
+            let Some(i) = prompts.binary_search(&e.prompt).ok().filter(|i| window.contains(i)) else { return };
+            (i, e.title.clone(), e.answer.clone())
+        } else {
+            return;
+        };
+        let id = prompts[i];
+        let booked = self.state.bookmarks.contains(&(self.state.stream.clone(), id));
+        let end = x + rail.length + rail.gap * 0.75;
+        let width = (area.right() - end - 12. * k).min(320. * k);
+        let height = (area.h - 6. * k).min(28. * k + ui.line_height(TextRole::Strong) + 3. * ui.line_height(TextRole::Caption));
+        let y = (center(i) - height * 0.5).clamp(area.y + 2. * k, area.bottom() - height - 2. * k);
+        let rect = Rect::new(end - (1. - opacity) * rail.gap * 0.375, y, width, height);
+        let start = ui.gfx.dl.instances.len();
+        let bookmark = draw_card(ui, rect, &title, &answer, booked);
+        ui.gfx.dl.fade(start, opacity);
+        if active.is_some() {
             let bridge = Rect::new(left + w, y, rect.right() - left - w, height);
             self.navigator.card = bridge;
             self.nav_button(Command::Jump(id), bridge, format_args!("{title}. {answer}"), None);
-            let bookmark = draw_card(ui, rect, &title, &answer, booked);
             let name = if booked { ui.say("Remove bookmark", "Убрать закладку") } else { ui.say("Bookmark prompt", "Добавить закладку") };
             self.nav_button(Command::Bookmark(id), bookmark, format_args!("{name}"), Some(booked));
         }
@@ -350,6 +372,10 @@ impl TranscriptView {
             _ => loading.into(),
         };
         let answer = match at.map(|a| doc.block(a).map(|b| &b.body)) {
+            Some(Some(Body::Assistant { text, complete, .. })) if self.interact.codex => {
+                let source = &text[..text.floor_char_boundary(text.len().min(4096))];
+                excerpt(Markdown::codex(source, !complete || source.len() < text.len()))
+            }
             Some(Some(Body::Assistant { text, .. })) => plain(text),
             Some(Some(Body::Notice { severity: Severity::Error, text, .. })) => format!("{} · {}", say("Error", "Ошибка"), plain(text)),
             Some(None) => loading.into(),
@@ -368,14 +394,11 @@ impl TranscriptView {
 
 fn plain(text: &str) -> String {
     let source = &text[..text.floor_char_boundary(text.len().min(2048))];
-    Markdown::parse(source).parts.iter().filter(|p| matches!(p.kind, Kind::Prose | Kind::Heading(_) | Kind::Cell { .. })).flat_map(|p| p.rich.text.split_whitespace()).take(96).collect::<Vec<_>>().join(" ")
+    excerpt(Markdown::parse(source))
 }
 
-fn length(distance: f32) -> f32 {
-    let lengths = [25., 18., 12., 8., 6.];
-    let i = (distance as usize).min(3);
-    let t = (distance - i as f32).min(1.);
-    lengths[i] + (lengths[i + 1] - lengths[i]) * t * t * (3. - 2. * t)
+fn excerpt(md: Markdown) -> String {
+    md.parts.iter().filter(|p| matches!(p.kind, Kind::Prose | Kind::Heading(_) | Kind::Cell { .. } | Kind::Activity(_))).flat_map(|p| p.rich.text.split_whitespace()).take(96).collect::<Vec<_>>().join(" ")
 }
 
 fn draw_card<B: TextBackend>(ui: &mut Ui<'_, B>, rect: Rect, title: &str, answer: &str, booked: bool) -> Rect {
@@ -387,7 +410,7 @@ fn draw_card<B: TextBackend>(ui: &mut Ui<'_, B>, rect: Rect, title: &str, answer
     ui.gfx.dl.outline(rect, p.outline, 11. * k, k);
     let pad = 12. * k;
     let line = ui.line_height(TextRole::Strong);
-    let bookmark = Rect::new(rect.right() - 36. * k, rect.y + pad + line * 0.5 - 15. * k, 30. * k, 30. * k);
+    let bookmark = Rect::new(rect.right() - 36. * k, (rect.y + pad + line * 0.5 - 15. * k).min(rect.bottom() - 30. * k), 30. * k, 30. * k);
     let title_area = Rect::new(rect.x + pad, rect.y + pad, bookmark.x - rect.x - pad, line);
     ui.label(title_area, title, TextRole::Strong, p.text);
     let role = TextRole::Caption;

@@ -4,6 +4,7 @@ use paint::{center, wrap_line};
 
 pub(super) struct Panel {
     pub connection: ConnectionId,
+    suspended: bool,
     root: TargetPath,
     state: Option<State>,
     dimensions: Option<(u16, u16)>,
@@ -47,7 +48,12 @@ impl App {
         ui.gfx.dl.circle(Rect::new(x - 3. * k, y - 3. * k, 6. * k, 6. * k), p.accent);
         ui.label(Rect::new(x + 13. * k, r.y, (r.w - 30. * k).max(0.), r.h), "Dot", Style::Control, p.text);
         if let Some(node) = self.surface.put(r, Action::ConnectDot, Role::Button, l.t(L::CodexDot)) {
-            node.help = Some(l.t(L::DotConnect).into());
+            node.help = Some(if let Some(dot) = self.dot.as_ref().filter(|dot| dot.suspended) {
+                let resume = if l.0 { "Вернуться в Dot" } else { "Resume Dot" };
+                format!("{resume} · {} · {}", l.target(&dot.root.target), dot.root.path)
+            } else {
+                l.t(L::DotConnect).into()
+            });
         }
     }
 
@@ -71,21 +77,53 @@ impl App {
     }
 
     pub(super) fn open_dot(&mut self, id: SessionId, cx: &mut dyn WindowCx) -> bool {
-        if self.dot.is_some() || self.closing {
+        if self.dot_visible() || self.closing {
             return false;
         }
         let Some(root) = self.dot_root(id) else {
             self.error(self.lang().t(L::Choose));
             return false;
         };
+        if self.dot.as_ref().is_some_and(|panel| panel.root != root) {
+            self.error(if self.lang().0 {
+                "Dot уже открыт в другой папке или среде. Вернитесь через кнопку Dot и закройте текущий сеанс."
+            } else {
+                "Dot is open in another folder or environment. Use the Dot button to return and close that session first."
+            });
+            return false;
+        }
         self.cancel_dictation(cx);
         self.popup = None;
         self.suggestions = None;
         self.links.clear();
         self.hover = None;
+        if self.resume_dot() {
+            return true;
+        }
         let opening = Some(Opening::Prompt(Instant::now() + Duration::from_secs(40)));
-        self.dot = Some(Panel { connection: ConnectionId::fresh(), root, state: None, dimensions: None, area: Rect::default(), paste: None, button: None, preedit: String::new(), opening, refusal: None, restore_command: None });
+        self.dot = Some(Panel { suspended: false, connection: ConnectionId::fresh(), root, state: None, dimensions: None, area: Rect::default(), paste: None, button: None, preedit: String::new(), opening, refusal: None, restore_command: None });
         true
+    }
+
+    pub(super) fn dot_visible(&self) -> bool {
+        self.dot.as_ref().is_some_and(|panel| !panel.suspended)
+    }
+
+    pub(super) fn suspend_dot(&mut self, cx: &mut dyn WindowCx) {
+        if let Some(panel) = &mut self.dot {
+            if panel.button.take().is_some() {
+                cx.capture_pointer(false);
+            }
+            panel.suspended = true;
+        }
+    }
+
+    pub(super) fn resume_dot(&mut self) -> bool {
+        if let Some(panel) = self.dot.as_mut().filter(|p| p.suspended) {
+            panel.suspended = false;
+            return true;
+        }
+        false
     }
 
     pub(super) fn close_dot(&mut self) {

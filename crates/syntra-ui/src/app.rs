@@ -33,14 +33,18 @@ mod phone;
 mod recovery;
 mod transfer;
 mod export;
+mod statistics;
 mod comparison;
 mod fork;
 mod turn_usage;
 mod import;
 mod state;
 mod attention;
+pub mod notifications;
 mod actions;
+mod docking;
 mod input;
+mod autoscroll;
 mod suggestions;
 mod utility;
 mod claude_slash;
@@ -50,6 +54,7 @@ mod side;
 mod paint;
 mod composer;
 mod navigation;
+mod sidebar;
 mod worktrees;
 mod diff;
 mod shared_folder;
@@ -58,8 +63,10 @@ mod workers;
 mod preferences;
 use preferences::Setting;
 mod menus;
+mod viewer;
 mod confirmation;
 mod quota;
+mod accounts;
 mod models;
 mod availability;
 mod tuning;
@@ -72,7 +79,7 @@ mod dot_panel;
 #[cfg(test)]
 mod tests;
 
-const MIN: MinSize = MinSize { w: 260., h: 220. };
+const MIN: MinSize = MinSize { w: 225., h: 220. };
 const BODY_LIMIT: usize = 64 << 20;
 fn now_ms() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |t| t.as_millis() as i64)
@@ -107,11 +114,13 @@ enum Region {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Field {
     Composer(SessionId),
+    Queue(SessionId, u64),
     Side(SessionId),
     Dialog(u64),
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Selector {
+    Composer,
     Project,
     Target,
     Model,
@@ -120,6 +129,7 @@ enum Selector {
 }
 #[derive(Clone, PartialEq, Debug)]
 enum Choice {
+    Login(Option<u64>),
     Workspace(ProjectId, WorkspaceId),
     Model(ProviderKind, Option<String>),
     Effort(Option<String>),
@@ -129,6 +139,8 @@ enum Choice {
 }
 #[derive(Clone, Debug, PartialEq)]
 enum Panel {
+    Mute(notifications::ScopeId),
+    PaneTools(PaneId),
     Phone,
     Utility(Arc<utility::Dialog>),
     ClaudeSlash(Arc<claude_slash::Review>),
@@ -151,13 +163,19 @@ enum Panel {
     Changes(TargetPath),
     Worktrees(Arc<worktrees::Browser>),
     Diff(Arc<diff::Review>),
-    Working,
+    Working(usize),
+    WorkOptions,
+    WorkLimit,
     AllWorkers { finished: bool, page: usize },
     SharedFolder(Arc<shared_folder::Review>),
     Chat(SessionId),
     Project(ProjectId),
+    ProjectIcons(ProjectId),
     Rename(SessionId),
     RenameProject(ProjectId),
+    Accounts(Option<SessionId>),
+    Login(QuotaScope),
+    RenameLogin(QuotaScope),
     Delete(SessionId),
     DeleteProject(ProjectId),
     Select(SessionId, Selector),
@@ -172,10 +190,13 @@ enum Panel {
     Link(Target, ResolvedLink),
     Attachments(SessionId),
     Preview(u64, TargetPath, Option<u32>),
+    Expanded(u64),
     Approval(SessionId, ApprovalId),
 }
 #[derive(Clone, Debug, PartialEq)]
 enum Action {
+    Stats(statistics::Op),
+    Mute(notifications::ScopeId, notifications::Period),
     Phone(PhoneRequest),
     PickExport(SessionId),
     CancelExport(u64),
@@ -206,11 +227,15 @@ enum Action {
     Disabled,
     Archive,
     Expand(ProjectId),
+    FoldSection(sidebar::Section),
+    Shortcut(sidebar::Section, SessionId),
+    Reorder(sidebar::Entry, bool),
     Reveal(SessionId, Option<BlockId>),
     Working(SessionId),
     InspectWorker(SessionId, WorkerRun),
     OpenBeside(SessionId, Side),
     InspectChange(TargetPath, String),
+    OpenChangedFile(TargetPath, String),
     Worktree(u64, worktrees::Step),
     Diff(u64, diff::Step),
     FoldWorking,
@@ -220,6 +245,8 @@ enum Action {
     ProjectFolder(TargetPath),
     Add(Option<ProjectId>),
     Icon(ProjectId, bool),
+    RefreshIcon(ProjectId),
+    ChooseIcon(ProjectId, String),
     Pin(SessionId, bool),
     ArchiveChat(SessionId, bool),
     ArchiveProject(ProjectId, bool),
@@ -242,6 +269,9 @@ enum Action {
     CloseDot(ConnectionId),
     CodexExtra(SessionId, &'static str, String),
     CopyCommand(String),
+    Account(accounts::Edit),
+    LoginRefresh(QuotaScope),
+    ProfileQuota(QuotaScope),
     Refresh(ProviderKind, Target),
     RefreshGroup(Option<ProviderKind>),
     QuotaReminder(Arc<quota::Reset>, bool),
@@ -254,6 +284,11 @@ enum Action {
     AddContext(u64, u64),
     Reload(SessionId),
     Queue(SessionId, NativeId, QueueAction),
+    QueueHandle(SessionId, NativeId),
+    QueueFiles(SessionId, NativeId),
+    QueueFold(SessionId),
+    QueueUndo(SessionId, NativeId),
+    QueueFinish(SessionId, bool),
     ScrollQueue(SessionId, bool),
     Field(Field),
     Complete(u64, usize),
@@ -274,6 +309,7 @@ enum Action {
     DocumentItem(SessionId, u64),
     Latest(SessionId),
     Answer(SessionId, ApprovalId, String),
+    Viewer(u64, viewer::Step),
     Resource(OpenAction),
     Visit,
     CopyLocation,
@@ -299,6 +335,7 @@ enum Decor {
     Stop,
     Heading,
     Diagnostic,
+    Metric,
     Command,
     DiffLine,
 }
@@ -330,6 +367,8 @@ impl Item {
     }
 }
 struct Popup {
+    viewer: Option<Box<viewer::Viewer>>,
+    icon_choices: Option<Vec<(IconInfo, resources::ProjectIcon)>>,
     kind: Panel,
     anchor: Rect,
     field: u64,
@@ -346,15 +385,23 @@ struct Popup {
 }
 impl Popup {
     fn editable(&self) -> bool {
-        matches!(&self.kind,Panel::Turn(r) if r.editable())
+        self.viewer.as_ref().is_some_and(|v| v.find)
+            || matches!(&self.kind,Panel::Turn(r) if r.editable())
             || matches!(&self.kind,Panel::Utility(d) if d.input)
-            || matches!(self.kind, Panel::Import | Panel::Context(_) | Panel::Transfer(_) | Panel::Settings | Panel::Palette | Panel::Find(_) | Panel::Rename(_) | Panel::RenameProject(_))
+            || matches!(self.kind, Panel::Import | Panel::Context(_) | Panel::Transfer(_) | Panel::Settings | Panel::Palette | Panel::Find(_) | Panel::Rename(_) | Panel::RenameProject(_) | Panel::RenameLogin(_))
     }
 }
+enum PrimaryTarget {
+    Editor(Field),
+    Question(SessionId, Scope, u64),
+}
+
 enum Request {
+    Stats(syntra_core::statistics::Dataset),
     Export(ExportChat),
     Clipboard(Field),
     Files(SessionId),
+    LocateImage(SessionId, NativeId),
     Folder(Option<ProjectId>, Option<SessionId>),
     Icon(ProjectId),
 }
@@ -364,9 +411,12 @@ struct Drag {
     moving: bool,
     dest: Option<Destination>,
     unavailable: bool,
+    preview: Option<Area>,
+    line: Option<Tween>,
     last_frame: Option<Instant>,
 }
 enum Capture {
+    Queue(SessionId, NativeId),
     Scroll { owner: Option<u64>, start: f32, offset: f32, ratio: f32 },
     SideResize(SessionId),
     SideDoc(SessionId),
@@ -408,6 +458,7 @@ impl Surface {
     }
 }
 struct Stream {
+    latest: composer::Latest,
     draw: Vec<syntra_gfx::render::Instance>,
     leaves: Vec<doc::LeafPage>,
     document: Document,
@@ -421,7 +472,7 @@ struct Stream {
 }
 impl Stream {
     fn new(id: SessionId, state: ViewState, loading: bool) -> Self {
-        Self { draw: Vec::new(), leaves: vec![], view: TranscriptView::new(id, state), document: Document::default(), through: 0, history_request: None, visible: 0..0, bounds: Rect::default(), shift: 0., loading }
+        Self { latest: Default::default(), draw: Vec::new(), leaves: vec![], view: TranscriptView::new(id, state), document: Document::default(), through: 0, history_request: None, visible: 0..0, bounds: Rect::default(), shift: 0., loading }
     }
 }
 struct Chat {
@@ -436,8 +487,11 @@ struct Chat {
     revision: u64,
     blocks: u32,
     status: SessionStatus,
+    operation: Option<crate::transcript::SidebarOperation>,
+    last_duration: Option<u64>,
     turn_git: Option<std::sync::Weak<syntra_core::git::GitStats>>,
     notice: attention::Notice,
+    alerts: notifications::Progress,
     command_result: Option<suggestions::CodexResult>,
     remote_command: Option<claude_extra::RemoteResult>,
     vim_normal: bool,
@@ -445,6 +499,7 @@ struct Chat {
     commands: Option<(ConnectionId, Vec<String>)>,
     workers: Workers,
     editor: Editor,
+    footer_mode: composer::FooterMode,
     prompt_suggestion: Option<composer::PromptSuggestion>,
     held_prompt: Option<(u64, ConnectionId, NativeId, String)>,
     scope: Scope,
@@ -459,6 +514,7 @@ struct Chat {
     pending: Option<Submission>,
     outbox: queue::PanelState,
     attaching: usize,
+    strip: composer::Strip,
     queued: Option<(NativeId, u64)>,
 }
 impl Chat {
@@ -479,7 +535,12 @@ impl Chat {
         Some((self.status.connection?, self.status.turn.as_ref()?.id.clone()))
     }
     fn can_steer(&self) -> bool {
-        self.status.ready.as_ref().is_some_and(|r| r.capabilities.steer)
+        self.meta.provider == ProviderKind::Codex
+            && self.status.link == Link::Ready
+            && self.status.ready.as_ref().is_some_and(|r| r.capabilities.steer)
+            && self.status.approvals.is_empty()
+            && self.interrupt.is_none()
+            && self.status.turn.as_ref().is_some_and(|t| !t.interrupting)
     }
 }
 struct PendingFolder {
@@ -493,6 +554,7 @@ struct PendingDeletion {
     restore_if_active: Option<TabId>,
 }
 pub struct App {
+    stats: statistics::Dashboard,
     russian_system: bool,
     dictation: Option<(u64, SessionId, u64)>,
     dark: bool,
@@ -512,16 +574,18 @@ pub struct App {
     deleting: HashMap<SessionId, PendingDeletion>,
     previous: Option<(SessionId, u64, Document)>,
     fresh: HashMap<TabId, SessionId>,
-    sidebar_rows: Vec<(ProjectId, Option<SessionId>)>,
+    sidebar_rows: Vec<sidebar::Row>,
     sidebar_dirty: bool,
     navigation: navigation::Navigation,
     diff_quotes: VecDeque<diff::Anchor>,
     importing: import::State,
     preferences: preferences::State,
     attention: attention::Window,
+    desktop: notifications::Inbox,
     hosts: HashMap<Target, HostStatus>,
     targets: Vec<Target>,
-    setup: HashMap<(ProviderKind, Target), ProviderSetup>,
+    maintenance: preferences::Applications,
+    setup: HashMap<(ProviderKind, Target, Option<u64>), ProviderSetup>,
     availability: availability::State,
     quota: QuotaCache,
     limits_bar: Option<quota::Toolbar>,
@@ -531,22 +595,29 @@ pub struct App {
     phone: PhoneStatus,
     exporting: Option<(SessionId, u64, u64)>,
     utc_offset_ms: i64,
-    icons: HashMap<ProjectId, u64>,
+    icons: HashMap<ProjectId, resources::ProjectIcon>,
+    icon_info: HashMap<ProjectId, IconInfo>,
+    icon_drop: Option<ProjectId>,
+    released_textures: Vec<u64>,
+    icon_previews: Vec<u64>,
     layout_budget: doc::LayoutBudget,
     refresh_docs: bool,
     doc_nodes: HashMap<u64, SessionId>,
     gallery: gallery::Gallery,
     dot: Option<dot_panel::Panel>,
     image_info: Vec<doc::ImageInfo>,
+    image_files: resources::ImageFiles,
     images: Vec<(u64, DecodedImage)>,
     links: HashMap<u64, (Target, Rect)>,
+    pending_link: Option<(Instant, input::PendingLink)>,
     link_source: Option<(SessionId, Scope, u64)>,
+    link_heading: Option<String>,
     copy_source: Option<(SessionId, Scope, u64)>,
     copy_anchor: Option<Rect>,
     copied: Option<(Rect, Instant)>,
     resend: resend::State,
     thumbnails: HashMap<TargetPath, u64>,
-    preview_text: Option<(u64, FilePreview)>,
+    attachment_preview: composer::Preview,
     copy: Option<u64>,
     clipboard: Option<Arc<str>>,
     history: Vec<HistoryHit>,
@@ -566,6 +637,10 @@ pub struct App {
     prepared_codex: Option<(Target, Instant)>,
     pointer: Option<(f32, f32)>,
     capture: Option<Capture>,
+    autoscroll: Option<autoscroll::AutoScroll>,
+    reset_scroll_cursor: bool,
+    menu_space: bool,
+    primary_paste: Option<(u64, PrimaryTarget)>,
     effort_motion: tuning::EffortMotion,
     hover: Option<Action>,
     hover_id: Option<u64>,
@@ -579,6 +654,7 @@ pub struct App {
     tabbed: bool,
     archive: bool,
     drop: Option<SessionId>,
+    drop_fade: Option<(SessionId, motion::Tween)>,
     requests: HashMap<u64, Request>,
     discovery: Option<Instant>,
     waiting_folders: Vec<(Option<ProjectId>, Option<SessionId>, String)>,
@@ -621,9 +697,12 @@ impl App {
             diff_quotes: VecDeque::new(),
             importing: import::State::default(),
             preferences: preferences::State::default(),
+            stats: Default::default(),
             attention: attention::Window::default(),
+            desktop: Default::default(),
             hosts: HashMap::new(),
             targets: vec![Target::Local],
+            maintenance: preferences::Applications::default(),
             setup: HashMap::new(),
             availability: availability::State::default(),
             quota: QuotaCache::default(),
@@ -635,21 +714,28 @@ impl App {
             exporting: None,
             utc_offset_ms: 0,
             icons: HashMap::new(),
+            icon_info: HashMap::new(),
+            icon_drop: None,
+            released_textures: Vec::new(),
+            icon_previews: Vec::new(),
             layout_budget: doc::LayoutBudget::default(),
             refresh_docs: true,
             doc_nodes: HashMap::new(),
             gallery: gallery::Gallery::default(),
             dot: None,
             image_info: vec![],
+            image_files: Default::default(),
             images: vec![],
             links: HashMap::new(),
+            pending_link: None,
             link_source: None,
+            link_heading: None,
             copy_source: None,
             copy_anchor: None,
             copied: None,
             resend: resend::State::default(),
             thumbnails: HashMap::new(),
-            preview_text: None,
+            attachment_preview: Default::default(),
             copy: None,
             clipboard: None,
             history: vec![],
@@ -669,6 +755,10 @@ impl App {
             prepared_codex: None,
             pointer: None,
             capture: None,
+            autoscroll: None,
+            reset_scroll_cursor: false,
+            menu_space: false,
+            primary_paste: None,
             effort_motion: Default::default(),
             hover: None,
             hover_id: None,
@@ -682,6 +772,7 @@ impl App {
             tabbed: false,
             archive: false,
             drop: None,
+            drop_fade: None,
             requests: HashMap::new(),
             discovery: cfg!(windows).then(|| Instant::now() + Duration::from_secs(30)),
             waiting_folders: vec![],
@@ -761,6 +852,12 @@ impl App {
         self.done
     }
     pub fn flush_window(&mut self, cx: &mut dyn WindowCx) {
+        self.validate_autoscroll(!self.attention.background());
+        if std::mem::take(&mut self.reset_scroll_cursor) {
+            cx.capture_pointer(false);
+            cx.set_cursor(CursorIcon::Default);
+            cx.request_frame();
+        }
         if !self.closing {
             self.attention.flush(self.settings.window_attention, cx);
         }

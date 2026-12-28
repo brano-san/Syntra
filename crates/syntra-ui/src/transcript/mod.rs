@@ -4,16 +4,26 @@ mod heights;
 mod scroll;
 mod navigator;
 mod cache;
+mod pages;
 mod math;
 mod mermaid;
 mod scene;
+mod table;
+mod expanded;
+pub(crate) use expanded::{Content, ContentType};
 mod code;
 mod frame;
+pub(crate) use frame::Search;
+mod progress;
+pub(crate) use progress::SidebarOperation;
 mod input;
+pub(crate) mod selection;
 mod work;
 mod activity;
 mod cards;
+mod prompts;
 mod messages;
+pub(crate) mod metrics;
 pub(crate) use messages::stamp;
 pub(crate) use work::relative;
 pub(crate) mod icons;
@@ -121,6 +131,10 @@ pub struct FrameStats {
     pub measured: usize,
     pub code_lines: usize,
     pub layout_bytes: usize,
+    pub layout_hits: usize,
+    pub layout_misses: usize,
+    pub missing_text: usize,
+    pub visible_text: usize,
     pub pending: bool,
     pub cursor: CursorIcon,
 }
@@ -135,8 +149,12 @@ pub struct Response {
     pub(crate) quote: Option<Result<String, Label>>,
     pub pending: Option<u64>,
     pub retry: Option<BlockId>,
+    pub(crate) metrics: Option<(BlockId, Arc<syntra_core::transcript::TurnSummary>)>,
+    pub(crate) content: Option<Content>,
     pub gallery: Option<GalleryImage>,
+    pub locate_image: Option<syntra_core::ids::NativeId>,
     pub worker: Option<syntra_core::ids::NativeId>,
+    pub(crate) quota: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -155,6 +173,8 @@ pub(crate) struct Quote(Arc<QuoteSelection>);
 #[derive(Debug)]
 struct QuoteSelection {
     range: (TextPosition, TextPosition),
+    activity: copy::ActivityView,
+    russian: bool,
     draft_revision: u64,
     blocks: Result<Vec<std::sync::Weak<Block>>, Label>,
 }
@@ -188,6 +208,10 @@ type Region = (BlockId, Leaf, usize);
 
 #[derive(Default)]
 struct Interactions {
+    codex: bool,
+    disclosure: Option<(Expanded, Instant)>,
+    prompt_motion: Option<prompts::Motion>,
+    prompt_search: Option<prompts::Search>,
     hits: Vec<Hit>,
     missing: Vec<(Rect, BlockId)>,
     texts: Vec<TextHit>,
@@ -207,6 +231,10 @@ struct Interactions {
     pages: HashMap<(BlockId, Leaf), u64>,
     questions: cards::Questions,
     images: HashSet<u64>,
+    image_details: Option<(BlockId, usize)>,
+    expanded_content: Option<expanded::Layout>,
+    turn_details: Option<BlockId>,
+    metrics: Option<metrics::Preview>,
     loading: HashSet<(BlockId, Leaf, u64, u32)>,
 }
 
@@ -215,13 +243,17 @@ pub struct TranscriptView {
     id: u64,
     state: ViewState,
     heights: heights::Heights,
-    metrics: [f32; 5],
+    metrics: [f32; 6],
+    detail: syntra_core::records::ActivityDetail,
     count: usize,
+    unread: (Range<usize>, usize),
     root: Arc<str>,
     russian: bool,
     pub(crate) utc_offset_ms: i64,
+    tab_focus: Option<u64>,
     idle: Option<frame::Idle>,
-    last_output: Option<Instant>,
+    progress: Option<progress::Progress>,
+    pub(crate) hidden: bool,
     scroll: scroll::Controller,
     navigator: navigator::Navigator,
     requests: HashSet<u32>,
@@ -230,19 +262,48 @@ pub struct TranscriptView {
 }
 
 impl TranscriptView {
+    pub fn set_provider(&mut self, provider: ProviderKind) -> bool {
+        let codex = provider == ProviderKind::Codex;
+        if self.interact.codex == codex {
+            return false;
+        }
+        self.release_layout();
+        self.interact.codex = codex;
+        true
+    }
+
+    pub(crate) fn set_tab_focus(&mut self, focus: Option<u64>) -> bool {
+        if self.tab_focus == focus {
+            return false;
+        }
+        self.tab_focus = focus;
+        self.idle = None;
+        true
+    }
+
+    pub(crate) fn image_changed(&mut self, key: u64) {
+        if self.interact.images.remove(&key) || self.interact.hits.iter().any(|hit| matches!(&hit.action, Action::RetryImage(pic) if pic.key == key)) {
+            self.idle = None;
+        }
+    }
+
     pub fn new(session: SessionId, view: ViewState) -> Self {
         Self {
             session,
             id: next(),
             state: view,
             heights: heights::Heights::default(),
-            metrics: [0.; 5],
+            metrics: [0.; 6],
+            detail: Default::default(),
             count: 0,
+            unread: (0..0, 0),
             root: "".into(),
             russian: false,
             utc_offset_ms: 0,
+            tab_focus: None,
             idle: None,
-            last_output: None,
+            progress: None,
+            hidden: false,
             scroll: scroll::Controller::default(),
             navigator: navigator::Navigator::default(),
             requests: HashSet::new(),
@@ -257,10 +318,12 @@ impl TranscriptView {
 
     pub fn sync(&mut self, applied: Applied, document: &Document) {
         self.idle = None;
-        self.last_output = matches!(applied, Applied::Output { .. }).then(Instant::now);
         self.count = document.len();
         match applied {
             Applied::Missing(id) | Applied::Appended(id) | Applied::Changed(id) => {
+                if self.unread.0.contains(&(id.0 as usize)) {
+                    self.unread = (0..0, 0);
+                }
                 self.navigator.invalidate(id);
                 if (id.0 as usize) < self.heights.len() {
                     self.scroll.invalidate(id);
@@ -280,7 +343,7 @@ impl TranscriptView {
                 self.scroll.invalidate(block);
                 cache::grow(self.id, block, from);
             }
-            Applied::Output { block, .. } => cache::discard(self.id, block),
+            Applied::Output { block, index } => cache::output_changed(self.id, block, index),
             Applied::Nothing => {}
         }
     }
@@ -288,6 +351,12 @@ impl TranscriptView {
     pub fn loaded(&mut self, requested: Range<u32>) {
         self.idle = None;
         self.requests.retain(|id| !requested.contains(id));
+    }
+
+    pub(crate) fn document_anchor(&mut self, scroll: Scroll) {
+        self.scroll = scroll::Controller::default();
+        self.state.scroll = scroll;
+        self.state.selection = None;
     }
 
     pub fn state(&self) -> ViewState {
@@ -300,8 +369,24 @@ impl TranscriptView {
         if self.following() {
             0
         } else {
-            self.count.saturating_sub(self.state.read_until.map_or(0, |b| b.0 as usize + 1))
+            self.unread.1
         }
+    }
+    pub(crate) fn remaining(&self) -> f64 {
+        self.scroll.max - self.scroll.top
+    }
+
+    fn count_replies(&mut self, doc: &Document) {
+        let start = self.state.read_until.map_or(0, |b| b.0 as usize + 1).min(doc.len());
+        let next = start..doc.len();
+        let (old, n) = &mut self.unread;
+        let replies = |range: Range<usize>| doc.metas()[range].iter().filter(|m| m.kind == syntra_core::transcript::BlockKind::Assistant && m.bytes > 0).count();
+        if start < old.start || start >= old.end || old.end > next.end || start - old.start > next.len() {
+            *n = replies(next.clone());
+        } else {
+            *n = n.saturating_sub(replies(old.start..start)) + replies(old.end..next.end);
+        }
+        *old = next;
     }
     pub fn takes_text(&self) -> bool {
         self.interact.questions.editing().is_some()
@@ -310,12 +395,12 @@ impl TranscriptView {
         self.idle = None;
         cache::release(self.id);
         self.heights = heights::Heights::default();
-        self.metrics = [0.; 5];
+        self.metrics = [0.; 6];
         self.requests = HashSet::new();
         self.scroll.clear_layout();
         self.navigator = navigator::Navigator::default();
         let questions = std::mem::take(&mut self.interact.questions);
-        self.interact = Interactions { questions, ..Interactions::default() };
+        self.interact = Interactions { codex: self.interact.codex, questions, ..Interactions::default() };
     }
 
     pub fn heap_bytes(&self) -> usize {
@@ -340,14 +425,26 @@ impl TranscriptView {
     pub fn copy(&mut self, document: &mut Document) -> CopyResult {
         self.queued = None;
         let Some((a, b)) = self.selection() else { return CopyResult::Empty };
-        self.copy_range(document, a.min(b), a.max(b))
+        if self.interact.expanded_content.as_ref().is_some_and(|layout| layout.kind != ContentType::Table) {
+            if let Some(Body::Plan { proposal: Some(text), .. }) = document.block(BlockId(0)).map(|block| &block.body) {
+                let range = selected(BlockId(0), Leaf::Text, (a.min(b), a.max(b)));
+                return CopyResult::Ready(copy::cut(text, 0, &range).to_owned());
+            }
+        }
+        let activity = self.activity_view(a.min(b), a.max(b));
+        self.copy_range(document, a.min(b), a.max(b), Some(activity))
+    }
+
+    fn activity_view(&self, from: TextPosition, to: TextPosition) -> copy::ActivityView {
+        copy::ActivityView::capture(&self.state, &self.interact, self.detail, from.block..=to.block)
     }
 
     pub(crate) fn quote_request(&self, document: &Document, draft_revision: u64) -> Option<Quote> {
         let (a, b) = self.selection()?;
         let range = (a.min(b), a.max(b));
-        let blocks = Self::copy_blocks(document, range.0, range.1).map(|blocks| blocks.iter().map(Arc::downgrade).collect());
-        Some(Quote(Arc::new(QuoteSelection { range, draft_revision, blocks })))
+        let activity = self.activity_view(range.0, range.1);
+        let blocks = self.copy_blocks(document, range.0, range.1, Some(&activity)).map(|blocks| blocks.iter().map(Arc::downgrade).collect());
+        Some(Quote(Arc::new(QuoteSelection { range, activity, russian: self.russian, draft_revision, blocks })))
     }
 
     fn quote_text(&self, document: &Document, quote: Quote) -> Result<String, Label> {
@@ -355,12 +452,15 @@ impl TranscriptView {
         if self.scope() != Scope::Foreground || self.selection().is_none_or(|(a, b)| (a.min(b), a.max(b)) != (from, to)) {
             return Err(Label::QuoteChanged);
         }
+        if self.russian != quote.0.russian || self.activity_view(from, to) != quote.0.activity {
+            return Err(Label::QuoteChanged);
+        }
         let captured = quote.0.blocks.as_ref().map_err(|e| *e)?;
-        let blocks = Self::copy_blocks(document, from, to)?;
+        let blocks = self.copy_blocks(document, from, to, Some(&quote.0.activity))?;
         if captured.iter().zip(&blocks).any(|(before, now)| !std::ptr::eq(before.as_ptr(), Arc::as_ptr(now))) {
             return Err(Label::QuoteChanged);
         }
-        let text = self.copy_loaded(&blocks, from, to);
+        let text = self.copy_loaded(&blocks, from, to, Some(&quote.0.activity));
         if text.trim().is_empty() {
             return Err(Label::QuoteEmpty);
         }
@@ -370,7 +470,7 @@ impl TranscriptView {
         Ok(text)
     }
 
-    fn copy_blocks(document: &Document, from: TextPosition, to: TextPosition) -> Result<Vec<Arc<Block>>, Label> {
+    fn copy_blocks(&self, document: &Document, from: TextPosition, to: TextPosition, activity: Option<&copy::ActivityView>) -> Result<Vec<Arc<Block>>, Label> {
         if to < from || to.block.0 - from.block.0 >= LOCAL_COPY_BLOCKS {
             return Err(Label::QuoteLimit);
         }
@@ -383,10 +483,11 @@ impl TranscriptView {
                 return Err(Label::QuoteLimit);
             }
             if let Body::Work(g) = &b.body {
-                if g.operations.iter().enumerate().any(|(i, r)| {
-                    let span = selected(b.id, operation(i as u32, OperationField::Output, 0), (from, to));
-                    !span.is_empty() && span.start < r.output.dropped
-                }) {
+                if g.operations.iter().any(|r| r.output.dropped > 0)
+                    && copy::work_ranges(g, b.id, (from, to), self.russian, &self.root, activity)
+                        .iter()
+                        .any(|span| matches!(span.leaf, Leaf::Operation { index, field: OperationField::Output, .. } if !span.range.is_empty() && span.range.start < g.operations[index as usize].output.dropped))
+                {
                     return Err(Label::QuoteMissing);
                 }
             }
@@ -395,21 +496,21 @@ impl TranscriptView {
         Ok(blocks)
     }
 
-    fn copy_loaded(&self, blocks: &[Arc<Block>], from: TextPosition, to: TextPosition) -> String {
+    fn copy_loaded(&self, blocks: &[Arc<Block>], from: TextPosition, to: TextPosition, activity: Option<&copy::ActivityView>) -> String {
         let mut out = String::new();
-        copy::copy_text(blocks, from, to, &mut out, self.russian, &self.root);
+        copy::copy_text(blocks, from, to, &mut out, self.russian, &self.root, activity);
         out
     }
 
-    fn copy_range(&mut self, document: &Document, from: TextPosition, to: TextPosition) -> CopyResult {
+    fn copy_range(&mut self, document: &Document, from: TextPosition, to: TextPosition, activity: Option<copy::ActivityView>) -> CopyResult {
         if from == to {
             return CopyResult::Empty;
         }
-        if let Ok(blocks) = Self::copy_blocks(document, from, to) {
-            return CopyResult::Ready(self.copy_loaded(&blocks, from, to));
+        if let Ok(blocks) = self.copy_blocks(document, from, to, activity.as_ref()) {
+            return CopyResult::Ready(self.copy_loaded(&blocks, from, to, activity.as_ref()));
         }
         let request = next();
-        self.queued = Some(Effect::CopyRange { request, session: self.session, stream: self.scope(), from, to, russian: self.russian, root: self.root.clone() });
+        self.queued = Some(Effect::CopyRange { request, session: self.session, stream: self.scope(), from, to, russian: self.russian, root: self.root.clone(), activity: activity.map(Arc::new) });
         CopyResult::Pending(request)
     }
 }

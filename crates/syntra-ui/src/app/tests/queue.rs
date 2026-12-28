@@ -39,7 +39,7 @@ fn refused_queue_add_leaves_composer_and_attachments() {
 }
 
 #[test]
-fn keyboard_reaches_last_page_and_returns_draft_by_id() {
+fn keyboard_reaches_last_page_and_edits_by_id() {
     let mut a = scene(3);
     let id = a.current().unwrap();
     let mut cx = Window::default();
@@ -62,12 +62,14 @@ fn keyboard_reaches_last_page_and_returns_draft_by_id() {
     let n = a.surface.actions.len();
     for _ in 0..n {
         key(&mut a, &mut cx, Key::Tab, Mods::NONE);
-        if matches!(&a.focused,Some(Action::Queue(_,m,QueueAction::Take(_))) if m.as_str()=="4") {
+        if matches!(&a.focused,Some(Action::Queue(_,m,QueueAction::Edit)) if m.as_str()=="4") {
             break;
         }
     }
+    frame(&mut a, 1280.);
+    assert!(a.surface.tree.nodes.iter().any(|n| n.role == Role::Text && n.name.contains("hidden line")));
     key(&mut a, &mut cx, Key::Enter, Mods::NONE);
-    assert!(a.take_effects().iter().any(|e| matches!(e,Effect::Queue{message,action:QueueAction::Take(_),..} if message.as_str()=="4")));
+    assert!(a.take_effects().iter().any(|e| matches!(e,Effect::Queue{message,action:QueueAction::Edit,..} if message.as_str()=="4")));
 }
 
 #[test]
@@ -189,7 +191,7 @@ fn review_codex_default_choices_override_previous_values_even_after_report() {
     if let ProviderSetup::Ready { models, .. } = &mut setup {
         models[0].id = "base".into();
     }
-    a.setup.insert((ProviderKind::Codex, Target::Local), setup);
+    a.setup.insert((ProviderKind::Codex, Target::Local, None), setup);
     let c = a.chats.get_mut(&id).unwrap();
     c.meta.provider = ProviderKind::Codex;
     c.status.turn = None;
@@ -323,7 +325,7 @@ fn codex_effort_menu_tracks_reported_model_and_persists_explicit_choices() {
             models[1].efforts = vec!["medium".into(), "xhigh".into()];
             models[1].default_effort = Some("medium".into());
         }
-        a.setup.insert((ProviderKind::Codex, Target::Local), setup);
+        a.setup.insert((ProviderKind::Codex, Target::Local, None), setup);
         let c = a.chats.get_mut(&id).unwrap();
         c.meta.provider = ProviderKind::Codex;
         c.meta.settings = ProviderSettings::default();

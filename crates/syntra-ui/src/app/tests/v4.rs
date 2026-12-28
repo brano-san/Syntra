@@ -14,7 +14,7 @@ fn side_question_preserves_parent_and_excludes_partial_or_foreign_content() {
         let blocks = [("partial", false), ("password=hidden", true), (["amber", "violet"][i], true)]
             .into_iter()
             .enumerate()
-            .map(|(i, (text, complete))| Arc::new(syntra_core::transcript::Block { id: BlockId(i as u32), at_ms: 0, revision: 1, body: Body::Assistant { key: "a".into(), text: text.into(), complete } }))
+            .map(|(i, (text, complete))| Arc::new(syntra_core::transcript::Block { id: BlockId(i as u32), at_ms: 0, revision: 1, body: Body::Assistant { key: "a".into(), text: text.into(), complete, summary: None, duration_ms: None } }))
             .collect::<Vec<_>>();
         s.document = Document::new(blocks.iter().map(|b| syntra_core::document::BlockMeta::of(b)).collect());
         s.document.supply(blocks);

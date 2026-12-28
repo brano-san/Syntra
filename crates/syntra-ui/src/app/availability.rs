@@ -25,11 +25,14 @@ pub(super) enum Step {
 }
 
 impl State {
-    pub(super) fn host_changed(&mut self, target: &Target, status: &HostStatus) {
+    pub(super) fn host_changed(&mut self, target: &Target, status: &HostStatus, profiles: &[SavedLogin]) {
         self.generation = token();
         if matches!(status, HostStatus::Lost { .. } | HostStatus::Idle) {
+            for entry in profiles.iter().filter(|p| &p.scope.target == target) {
+                self.stale.insert(entry.scope.clone(), L::StaleCatalogue);
+            }
             for provider in ProviderKind::ALL {
-                self.stale.insert(QuotaScope { provider, target: target.clone() }, L::StaleCatalogue);
+                self.stale.insert(QuotaScope { login: None, provider, target: target.clone() }, L::StaleCatalogue);
             }
         }
     }
@@ -40,12 +43,12 @@ impl State {
     }
 
     pub(super) fn is_stale(&self, target: &Target, provider: ProviderKind) -> bool {
-        self.stale.contains_key(&QuotaScope { provider, target: target.clone() })
+        self.stale.contains_key(&QuotaScope { login: None, provider, target: target.clone() })
     }
 
-    pub(super) fn setup_changed(&mut self, target: &Target, provider: ProviderKind) {
+    pub(super) fn setup_changed(&mut self, target: &Target, provider: ProviderKind, login: Option<u64>) {
         self.generation = token();
-        self.stale.remove(&QuotaScope { provider, target: target.clone() });
+        self.stale.remove(&QuotaScope { login, provider, target: target.clone() });
     }
 
     pub(super) fn accounts_changed(&mut self, old: &QuotaCache, next: &QuotaCache) {
@@ -65,13 +68,13 @@ impl App {
         }
         let original = &c.meta.root.target;
         let target = self.targets.iter().find(|t| *t == original);
-        let scope = QuotaScope { provider, target: target.unwrap_or(original).clone() };
+        let scope = QuotaScope { login: c.meta.history.login, provider, target: target.unwrap_or(original).clone() };
         let reason = match (target, self.hosts.get(original)) {
             (None, _) => L::NoDistro,
             (_, Some(HostStatus::Lost { .. } | HostStatus::Idle)) => L::HostUnavailable,
             (_, Some(HostStatus::Connecting)) => return None,
             (Some(t), Some(HostStatus::Ready(f))) if t.accepts(c.meta.facts.as_deref(), f).is_err() => L::HostMismatch,
-            _ => match self.setup.get(&(provider, original.clone())) {
+            _ => match self.setup.get(&(provider, original.clone(), c.meta.history.login)) {
                 Some(ProviderSetup::Missing { .. }) => L::CliMissing,
                 Some(ProviderSetup::Foreign { .. }) => L::CliForeign,
                 Some(ProviderSetup::SignedOut { .. }) => L::LoginRequired,
@@ -152,7 +155,10 @@ impl App {
                 return rows;
             }
         }
-        match self.setup.get(&(provider, target.clone())) {
+        if chat.meta.history.login.is_some() {
+            return self.login_rows(&chat.meta.quota_scope());
+        }
+        match self.setup.get(&(provider, target.clone(), None)) {
             Some(ProviderSetup::SignedOut { executable, command }) => {
                 let login = self.login_item(target, provider, executable, command);
                 if target.is_local() {

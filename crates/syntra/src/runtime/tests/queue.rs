@@ -53,6 +53,60 @@ fn committed(e: &mut Engine, log: &Log, id: SessionId, name: &str) {
 }
 
 #[test]
+fn steer_from_queue_is_targeted_and_committed_before_dispatch() {
+    for kind in [ProviderKind::Codex, ProviderKind::Claude] {
+        let (mut e, log) = engine();
+        let connection = start(&mut e, &log, A, kind);
+        begin(&mut e, A, "turn", "request");
+        committed(&mut e, &log, A, "first");
+        committed(&mut e, &log, A, "second");
+        e.queue_action(A, "second".into(), QueueAction::Steer(ConnectionId::fresh(), "turn".into()));
+        e.queue_action(A, "second".into(), QueueAction::Steer(connection, "prior".into()));
+        assert!(!view(&log, A).busy);
+        let steer = |e: &mut Engine| e.queue_action(A, "second".into(), QueueAction::Steer(connection, "turn".into()));
+        steer(&mut e);
+        assert!(log.lines().is_empty());
+        if kind == ProviderKind::Claude {
+            assert!(!view(&log, A).busy);
+            assert_eq!(view(&log, A).items.len(), 2);
+            continue;
+        }
+        assert!(view(&log, A).busy);
+        steer(&mut e);
+        let ticket = log.ticket(|w| matches!(w, Write::Submit { .. }));
+        ack(&mut e, ticket);
+        ack(&mut e, ticket);
+        steer(&mut e);
+        assert_eq!(log.lines(), [(connection, b"steer".to_vec())]);
+        assert_eq!(view(&log, A).items.len(), 1);
+        assert_eq!(view(&log, A).items[0].message.as_str(), "first");
+        assert!(matches!(e.sessions[&A].state.transcript().live().next().unwrap().body, Body::User { steering: true, .. }));
+    }
+}
+
+#[test]
+fn editing_holds_delivery_until_save_and_keeps_position() {
+    let (mut e, log) = engine();
+    start(&mut e, &log, A, ProviderKind::Codex);
+    begin(&mut e, A, "turn", "request");
+    committed(&mut e, &log, A, "first");
+    committed(&mut e, &log, A, "second");
+    e.queue_action(A, "first".into(), QueueAction::Edit);
+    finish(&mut e, A, "turn", TurnOutcome::Completed);
+    e.drive_queue(A);
+    e.queue_action(A, "first".into(), QueueAction::Remove);
+    assert!(!log.store.lock().unwrap().iter().any(|(_, w)| matches!(w, Write::Submit { .. })));
+    e.queue_action(A, "first".into(), QueueAction::Finish(Some(("changed".into(), 7))));
+    ack(&mut e, log.ticket(|w| matches!(w, Write::Save(Effect::EditSession { edit: SessionEdit::Queue(QueueEdit::Finish { .. }), .. }))));
+    assert_eq!(view(&log, A).items[0].draft.text, "changed");
+    assert_eq!(view(&log, A).items[1].message.as_str(), "second");
+    assert!(view(&log, A).busy);
+    assert!(log.lines().is_empty());
+    ack(&mut e, log.ticket(|w| matches!(w, Write::Submit { .. })));
+    assert_eq!(log.lines().len(), 1);
+}
+
+#[test]
 fn changed_fast_or_full_access_pauses_automatic_queue_delivery() {
     for settings in [ProviderSettings { fast: true, ..Default::default() }, ProviderSettings { permissions: syntra_core::command::PermissionMode::Full, ..Default::default() }] {
         let (mut e, log) = engine();
@@ -208,6 +262,37 @@ fn queued_turn() -> (Engine, Arc<Log>, ConnectionId) {
     begin(&mut e, A, "turn", "user");
     committed(&mut e, &log, A, "queued");
     (e, log, conn)
+}
+
+#[test]
+fn rejected_steer_pauses_the_rest_without_retry() {
+    let (mut e, log, conn) = queued_turn();
+    committed(&mut e, &log, A, "later");
+    e.queue_action(A, "queued".into(), QueueAction::Steer(conn, "turn".into()));
+    ack(&mut e, log.ticket(|w| matches!(w, Write::Submit { .. })));
+    e.written(conn, Some("queued".into()));
+    event(&mut e, A, AgentEvent::CommandRejected { message: Some("queued".into()), reason: RejectReason::Refused, detail: None });
+    finish(&mut e, A, "turn", TurnOutcome::Completed);
+    assert_eq!(view(&log, A).pause, Some(QueuePause::Rejected));
+    assert_eq!(sent(&e, A), Delivery::Rejected);
+    assert_eq!(view(&log, A).items.len(), 1);
+    assert_eq!(log.lines().len(), 1);
+}
+
+#[test]
+fn steer_does_not_cross_a_turn_boundary_during_commit() {
+    for approval in [true, false] {
+        let (mut e, log, conn) = queued_turn();
+        e.queue_action(A, "queued".into(), QueueAction::Steer(conn, "turn".into()));
+        if approval {
+            event(&mut e, A, AgentEvent::ApprovalRequested(question(conn)));
+        } else {
+            finish(&mut e, A, "turn", TurnOutcome::Completed);
+        }
+        ack(&mut e, log.ticket(|w| matches!(w, Write::Submit { .. })));
+        assert_eq!(sent(&e, A), Delivery::Rejected);
+        assert!(log.lines().is_empty());
+    }
 }
 
 fn worker_turn(e: &mut Engine) {

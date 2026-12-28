@@ -22,7 +22,7 @@ fn conversation(delivery: Delivery, attachments: Vec<Attachment>, busy: bool) ->
     }
     let blocks = [
         Arc::new(Block { id: BlockId(0), revision: 1, at_ms: 1_709_251_140_000, body: Body::User { key: "original".into(), text: PROMPT.into(), attachments, steering: false, delivery } }),
-        Arc::new(Block { id: BlockId(1), revision: 1, at_ms: 1_709_251_200_000, body: Body::Assistant { key: "reply".into(), text: markdown(), complete: true } }),
+        Arc::new(Block { id: BlockId(1), revision: 1, at_ms: 1_709_251_200_000, body: Body::Assistant { key: "reply".into(), text: markdown(), complete: true, summary: None, duration_ms: None } }),
     ];
     let mut doc = Document::new(blocks.iter().map(|b| BlockMeta::of(b)).collect());
     doc.supply(blocks);
@@ -35,6 +35,62 @@ fn conversation(delivery: Delivery, attachments: Vec<Attachment>, busy: bool) ->
 
 fn control(a: &App, name: &str) -> Node {
     a.surface.tree.nodes.iter().find(|n| n.name == name && n.focusable && a.doc_nodes.contains_key(&n.id)).unwrap().clone()
+}
+
+#[test]
+fn external_files_ignore_side_questions_and_worker_inspectors() {
+    let (mut a, id) = conversation(Delivery::Accepted, vec![], false);
+    let mut cx = Window::default();
+    a.settings.reduce_motion = true;
+    assert!(a.open_side(id, ""));
+    frame(&mut a, 1500.);
+    let side = a.sides[&id].bounds;
+    assert!(side.w > 0.);
+    let drop = |a: &mut App, x, y, cx: &mut Window| {
+        a.take_effects();
+        for phase in [DropPhase::Over, DropPhase::Drop] {
+            a.event(Event::Files { x, y, phase, paths: vec!["side.png".into()] }, cx);
+            assert!(a.drop.is_none());
+        }
+        assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::AttachFiles { .. } | Effect::Submit(_))));
+    };
+    drop(&mut a, side.x + side.w / 2., side.y + side.h / 2., &mut cx);
+    a.chats.get_mut(&id).unwrap().scope = Scope::Worker("builder".into());
+    drop(&mut a, 510., 250., &mut cx);
+}
+
+#[test]
+fn tab_focus_paints_the_hidden_copy_icon_without_moving_the_message() {
+    let (mut a, _) = conversation(Delivery::Accepted, vec![], false);
+    let mut cx = Window::default();
+    a.pointer = None;
+    a.settings.reduce_motion = true;
+    let before = frame(&mut a, 1280.);
+    let copy = control(&a, "Копировать сообщение");
+    let ink = |g: &Gfx<TestText>| g.dl.instances.iter().filter(|v| copy.bounds.contains(v.rect[0], v.rect[1]) && v.rect[2] < copy.bounds.w - 4.).count();
+    for _ in 0..a.surface.actions.len() {
+        key(&mut a, &mut cx, Key::Tab, Mods::NONE);
+        if a.focus_node == Some(copy.id) {
+            break;
+        }
+    }
+    assert_eq!(a.focus_node, Some(copy.id));
+    let after = frame(&mut a, 1280.);
+    assert_eq!(control(&a, "Копировать сообщение").bounds, copy.bounds);
+    assert!(ink(&after) > ink(&before));
+}
+
+#[test]
+fn rejected_steer_only_retries_as_a_new_message_after_confirmation() {
+    let (mut a, id) = conversation(Delivery::Rejected, vec![], true);
+    let block = Arc::new(Block { id: BlockId(0), revision: 2, at_ms: 1_709_251_140_000, body: Body::User { key: "original".into(), text: PROMPT.into(), attachments: vec![], steering: true, delivery: Delivery::Rejected } });
+    a.chats.get_mut(&id).unwrap().current_mut().unwrap().document.apply(syntra_core::transcript::Patch::Put { meta: BlockMeta::of(&block), block });
+    let draft = a.chats[&id].editor.draft.clone();
+    a.repeat_prompt(id, BlockId(0), None);
+    assert!(a.take_effects().is_empty());
+    a.run(Action::Resend(id, BlockId(0), true), Rect::default(), &mut Window::default());
+    assert!(matches!(a.take_effects().as_slice(), [Effect::Enqueue{item,..}] if item.message.as_str()!="original" && item.draft.text==PROMPT));
+    assert_eq!(a.chats[&id].editor.draft, draft);
 }
 
 #[test]
@@ -122,7 +178,7 @@ fn times_show_local_day_and_zone_only_for_dated_prompts_and_finished_answers() {
         a.set_utc_offset(Duration::from_secs(3 * 3600 + 30 * 60), behind);
         let doc = &mut a.chats.get_mut(&id).unwrap().current_mut().unwrap().document;
         for (index, time, complete) in [(2, 0, true), (3, 1_709_251_300_000, false)] {
-            let block = Arc::new(Block { id: BlockId(index), revision: 1, at_ms: time, body: Body::Assistant { key: index.to_string().into(), text: "more".into(), complete } });
+            let block = Arc::new(Block { id: BlockId(index), revision: 1, at_ms: time, body: Body::Assistant { key: index.to_string().into(), text: "more".into(), complete, summary: None, duration_ms: None } });
             doc.apply(Patch::Put { meta: BlockMeta::of(&block), block });
         }
         frame(&mut a, 1280.);
@@ -270,7 +326,7 @@ fn resend_revalidates_the_session_after_attachment_checks() {
         let draft = a.chats[&id].editor.draft.clone();
         let request = check_request(&mut a, id, busy);
         let chat = a.chats.get_mut(&id).unwrap();
-        let scope = (chat.meta.provider, Target::Local);
+        let scope = (chat.meta.provider, Target::Local, None);
         match change {
             "connection" => chat.status.connection = Some(ConnectionId::fresh()),
             "host" => chat.meta.root.target = Target::wsl("guid", "Ubuntu", "dev"),

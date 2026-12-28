@@ -5,11 +5,11 @@ fn key(name: &str) -> NativeId {
 }
 
 fn operation(kind: OperationKind, title: &str) -> Operation {
-    Operation { kind, title: title.into(), input: None, cwd: None, paths: Vec::new(), background: false }
+    Operation { invocation: None, kind, title: title.into(), input: None, cwd: None, paths: Vec::new(), background: false }
 }
 
 fn done(status: OperationStatus) -> OperationResult {
-    OperationResult { status, exit_code: Some(0), duration_ms: Some(5), output: None, changes: Vec::new(), error: None }
+    OperationResult { streams: None, status, exit_code: Some(0), duration_ms: Some(5), output: None, changes: Vec::new(), error: None }
 }
 
 fn change(path: &str, added: u32, removed: u32) -> FileChange {
@@ -41,6 +41,52 @@ fn group(transcript: &Transcript, id: u32) -> &WorkGroup {
 }
 
 #[test]
+fn reply_metadata_counts_each_successful_file_and_command_once_after_replay() {
+    let mut t = Transcript::default();
+    t.begin_turn();
+    t.turn_cwd("/work");
+    t.text_finished(2, &key("mid"), "progress");
+    for (name, path) in [("edit1", "src/lib.rs"), ("edit2", "/work/src/lib.rs"), ("edit3", "src/main.rs")] {
+        t.operation_started(3, &key(name), operation(OperationKind::Edit, "edit"));
+        let mut result = done(OperationStatus::Succeeded);
+        result.changes.push(change(path, 2, 1));
+        t.operation_finished(4, &key(name), result.clone());
+        t.operation_finished(4, &key(name), result);
+    }
+    for _ in 0..2 {
+        t.operation_started(5, &key("test"), operation(OperationKind::Command, "cargo test"));
+        t.operation_finished(6, &key("test"), done(OperationStatus::Failed));
+    }
+    t.text_finished(7, &key("reply"), "done");
+    t.close_turn();
+    let summary = t.turn_summary(72000, TurnSummary { started_ms: 1, ended_ms: 72001, ..Default::default() });
+    t.finish_reply(0, 72000, summary);
+    t.begin_turn();
+    assert!(matches!(&t.block(BlockId(0)).unwrap().body, Body::Assistant { summary: None, .. }));
+    assert!(matches!(&t.block(BlockId(2)).unwrap().body,Body::Assistant{summary:Some(stats),duration_ms:Some(72000),..} if stats.files==Some(2) && stats.added==6 && stats.removed==3 && stats.commands==1 && stats.failed==1));
+}
+
+#[test]
+fn metrics_merge_parallel_tools_and_ignore_duplicate_images_and_results() {
+    let mut t = Transcript::default();
+    t.begin_turn();
+    t.turn_cwd("/repo");
+    for (at, id, path) in [(5, "a", "file.txt"), (12, "b", "/repo/file.txt")] {
+        let mut read = operation(OperationKind::Read, "file");
+        read.paths.push(path.into());
+        t.operation_started(at, &key(id), read);
+    }
+    for (at, id) in [(21, "a"), (23, "a"), (25, "b")] {
+        t.operation_finished(at, &key(id), done(OperationStatus::Succeeded));
+    }
+    for at in 31..33 {
+        t.viewed(at, key("shot"), ImageSource::Path("example.png".into()), String::new(), None);
+    }
+    let s = t.turn_summary(45, TurnSummary::default());
+    assert_eq!((s.tool_ms, s.reads, s.images, s.tools), (Some(20), Some(1), Some(1), Some(2)));
+}
+
+#[test]
 fn operations_between_messages_share_one_row() {
     let mut t = Transcript::default();
     t.text_delta(1, &key("m1"), "Looking.");
@@ -51,6 +97,26 @@ fn operations_between_messages_share_one_row() {
     t.text_finished(4, &key("m2"), "Found it.");
     t.operation_started(5, &key("d"), operation(OperationKind::Edit, "d"));
     assert_eq!(shape(&t), "A W3 A W1");
+}
+
+#[test]
+fn commands_stay_ordered_across_folders_failures_approvals_and_turns() {
+    let mut t = Transcript::default();
+    let run = |t: &mut Transcript, name: &str, cwd: &str, status| {
+        t.operation_started(1, &key(name), Operation { cwd: Some(cwd.into()), ..operation(OperationKind::Command, name) });
+        t.operation_finished(2, &key(name), done(status));
+    };
+    run(&mut t, "a", "/a", OperationStatus::Succeeded);
+    run(&mut t, "b", "/a", OperationStatus::Failed);
+    run(&mut t, "c", "/a", OperationStatus::Succeeded);
+    run(&mut t, "d", "/b", OperationStatus::Succeeded);
+    let request = ApprovalRequest { id: ApprovalId { connection: crate::ids::ConnectionId(1), serial: 1 }, operation: None, blocking: true, subject: ApprovalSubject::Questions(Vec::new()), reason: None, options: Vec::new() };
+    t.approval(3, request, None);
+    run(&mut t, "e", "/b", OperationStatus::Succeeded);
+    t.begin_turn();
+    run(&mut t, "f", "/b", OperationStatus::Succeeded);
+    assert_eq!(shape(&t), "W4 ? W1 W1");
+    assert_eq!(group(&t, 0).summary().failed, 1);
 }
 
 #[test]
@@ -108,17 +174,17 @@ fn final_text_replaces_deltas_and_later_deltas_are_ignored() {
 }
 
 #[test]
-fn plan_does_not_split_work_and_updates_in_place() {
+fn plan_retains_its_place_between_activities_and_updates_in_place() {
     let mut t = Transcript::default();
     let step = |status| vec![PlanStep { text: "one".into(), status }];
     t.operation_started(1, &key("a"), operation(OperationKind::Command, "a"));
     t.plan(2, key("p"), step(PlanStatus::Active));
     t.operation_started(3, &key("b"), operation(OperationKind::Command, "b"));
     t.plan(4, key("p2"), step(PlanStatus::Done));
-    assert_eq!(shape(&t), "W2 P");
+    assert_eq!(shape(&t), "W1 P W1");
     t.begin_turn();
     t.plan(5, key("p3"), step(PlanStatus::Pending));
-    assert_eq!(shape(&t), "W2 P P");
+    assert_eq!(shape(&t), "W1 P W1 P");
 }
 
 #[test]
@@ -223,7 +289,7 @@ fn a_proposal_and_the_steps_share_the_plan_block() {
     t.plan_proposed(2, key("p"), "First read, then write".into());
     t.plan(3, key("p"), vec![PlanStep { text: "read".into(), status: PlanStatus::Active }]);
     t.operation_started(4, &key("b"), operation(OperationKind::Read, "b"));
-    assert_eq!(shape(&t), "W2 P");
+    assert_eq!(shape(&t), "W1 P W1");
     assert!(matches!(&t.block(BlockId(1)).unwrap().body, Body::Plan { steps, proposal: Some(_), .. } if steps.len() == 1));
 }
 
@@ -321,7 +387,8 @@ fn activity_boundaries_and_path_only_edits() {
         t.viewed(6, key(id), ImageSource::Path(id.into()), id.into(), None);
     }
     t.text_finished(7, &key("message"), "Checked.");
-    assert_eq!(shape(&t), "W3 W1 W1 W0 A");
-    assert_eq!(group(&t, 3).images.len(), 2);
-    assert_eq!(group(&t, 3).images[1].key, key("two"));
+    assert_eq!(shape(&t), "W3 W2 A");
+    assert_eq!(group(&t, 1).images.len(), 2);
+    assert_eq!(group(&t, 1).images[1].key, key("two"));
+    assert_eq!(group(&t, 1).order, [WorkItem::Operation, WorkItem::Operation, WorkItem::Image, WorkItem::Image]);
 }

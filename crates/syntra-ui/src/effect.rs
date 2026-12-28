@@ -69,6 +69,7 @@ pub enum ExportResult {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
+    Statistics { request: u64, query: Box<syntra_core::statistics::Query>, task: syntra_core::statistics::Task },
     ExportChat { request: u64, chat: ExportChat, path: PathBuf },
     CancelExport(u64),
     Phone(PhoneRequest),
@@ -107,32 +108,41 @@ pub enum Effect {
     ConnectTarget { target: Target },
     PrepareCodex { target: Target },
     ReleasePreparedCodex { target: Target },
+    CheckProfile(syntra_core::quota::QuotaScope),
+    Maintain { request: u64, target: Target, provider: ProviderKind, install: Option<Box<syntra_core::maintenance::Ticket>> },
     RefreshSetup { target: Target },
-    RefreshQuota { provider: ProviderKind, target: Target, profile: syntra_core::quota::QuotaProfile, request: u64 },
+    RefreshQuota { login: Option<u64>, provider: ProviderKind, target: Target, profile: syntra_core::quota::QuotaProfile, request: u64 },
     LoadIndex { session: SessionId, stream: Scope },
     LoadBlocks { session: SessionId, stream: Scope, blocks: Range<u32> },
     LoadLeaf { session: SessionId, stream: Scope, block: BlockId, leaf: Leaf, from: u64, limit: u32 },
-    CopyRange { request: u64, session: SessionId, stream: Scope, from: TextPosition, to: TextPosition, russian: bool, root: Arc<str> },
+    CopyRange { request: u64, session: SessionId, stream: Scope, from: TextPosition, to: TextPosition, russian: bool, root: Arc<str>, activity: Option<Arc<crate::transcript::copy::ActivityView>> },
     SearchHistory { query: String },
     FileSuggestions { request: u64, root: TargetPath, query: String, refresh: bool },
     FindInSession { session: SessionId, query: String },
     EditSession { session: SessionId, edit: SessionEdit },
     DeleteSession { session: SessionId },
     SaveProject(Project),
+    OrderProjects(Vec<ProjectId>),
     DeleteProject { project: ProjectId },
     AddWorkspace { project: Option<ProjectId>, target: Target, path: String },
     RestoreIcons(Vec<(ProjectId, u64)>),
     SetProjectIcon { project: ProjectId, source: Option<PathBuf> },
+    DiscoverIcons { project: ProjectId },
+    ChooseIcon { project: ProjectId, path: String },
+    RefreshIcon(ProjectId),
     SaveDraft { session: SessionId, draft: Draft },
     SavePendingDraft { session: SessionId, operation: DraftOperation, stored: Draft, fallback: Draft },
     SaveView { session: SessionId, at_revision: u64, view: ViewState },
     SaveLayout(Layout),
     SaveSettings(Settings),
-    GalleryIndex { session: SessionId, request: u64, stream: Scope, blocks: u32 },
-    GalleryPage { session: SessionId, request: u64, stream: Scope, root: TargetPath, locations: Vec<ImageLocation>, prefetch: bool },
+    GalleryIndex { session: SessionId, request: u64, stream: Scope, codex: bool, blocks: u32 },
+    GalleryPage { session: SessionId, request: u64, stream: Scope, codex: bool, root: TargetPath, locations: Vec<ImageLocation>, prefetch: bool },
     CancelGallery { key: u64, close: bool },
     EmbeddedImage { bytes: Arc<[u8]>, action: OpenAction },
+    StoredImage { session: SessionId, key: NativeId, action: OpenAction },
+    LocateImage { session: SessionId, key: NativeId, path: PathBuf },
     DecodeImage { key: u64, target: Target, base: String, source: ImageSource, max_side: u32 },
+    CheckImage { key: u64, file: Arc<ImageFile> },
     ResolveLink { request: u64, target: Target, base: String, link: String },
     OpenResource { target: Target, path: String, line: Option<u32>, action: OpenAction },
     OpenUrl { url: String },
@@ -182,8 +192,21 @@ pub enum FilePreview {
     Failed(String),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MaintenanceFailure {
+    InUse,
+    Busy,
+    Environment,
+    Missing,
+    Permission,
+    Unsupported,
+    Interrupted,
+}
+
 #[derive(Clone, Debug)]
 pub enum Update {
+    Maintenance { request: u64, result: Result<Box<syntra_core::maintenance::Report>, MaintenanceFailure> },
+    Statistics { request: u64, report: Option<Arc<syntra_core::statistics::Report>> },
     Exported { request: u64, result: ExportResult },
     Phone(PhoneStatus),
     Dot { connection: ConnectionId, state: crate::dot::State },
@@ -201,6 +224,9 @@ pub enum Update {
     Git { root: TargetPath, stats: Option<Arc<syntra_core::git::GitStats>> },
     GitData { request: u64, data: Result<syntra_core::git::GitData, String> },
     Queue { session: SessionId, state: QueueView },
+    QueueEditStarted { session: SessionId, item: Arc<syntra_core::records::QueueItem> },
+    QueueEditFinished { session: SessionId, message: NativeId, success: bool },
+    QueueRemoved { session: SessionId, item: Arc<syntra_core::records::QueueItem>, index: usize },
     SubmissionResult { session: SessionId, message: NativeId, stored: bool },
     AttachmentsChecked { request: u64, available: bool },
     DeleteResult { session: SessionId, deleted: bool },
@@ -225,9 +251,11 @@ pub enum Update {
     WorkspaceAdded { project: ProjectId, workspace: WorkspaceId },
     RestoredIcons(Vec<(ProjectId, u64, IconState)>),
     ProjectIcon { project: ProjectId, icon: IconState },
+    IconChoices { project: ProjectId, choices: Vec<IconChoice> },
+    IconSource { project: ProjectId, info: Option<IconInfo> },
     Host { target: Target, status: HostStatus },
     Targets(Vec<Target>),
-    Setup { provider: ProviderKind, target: Target, setup: ProviderSetup },
+    Setup { login: Option<u64>, provider: ProviderKind, target: Target, setup: ProviderSetup },
     Quota(QuotaCache),
     QuotaPolling { scope: syntra_core::quota::QuotaScope, request: u64 },
     QuotaCooldown { scope: syntra_core::quota::QuotaScope, until: std::time::Instant },
@@ -235,6 +263,9 @@ pub enum Update {
     GalleryIndex { request: u64, entries: Option<Vec<ImageLocation>> },
     GalleryPage { request: u64, pictures: Vec<GalleryImage> },
     Image { key: u64, image: Result<DecodedImage, String> },
+    FileImage { key: u64, file: Arc<ImageFile>, image: DecodedImage },
+    AttachmentPreview { key: u64, bytes: usize, image: Result<DecodedImage, String> },
+    ImageStored { session: SessionId, key: NativeId, error: Option<String> },
     Link { request: u64, link: ResolvedLink },
     Preview { key: u64, preview: FilePreview },
     Attached { session: SessionId, attachments: Vec<Attachment> },
@@ -244,6 +275,7 @@ pub enum Update {
 
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
+    pub failures: std::collections::BTreeMap<SessionId, syntra_core::failure::FailureKind>,
     pub projects: Vec<Project>,
     pub sessions: Vec<StoredSession>,
     pub layout: Option<Layout>,
@@ -284,6 +316,17 @@ pub struct GalleryImage {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct ImageFile {
+    pub target: Target,
+    pub base: String,
+    pub path: String,
+    pub identity: [u64; 2],
+    pub bytes: u64,
+    pub modified_ns: u64,
+    pub max_side: u32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct DecodedImage {
     pub width: u32,
     pub height: u32,
@@ -292,9 +335,24 @@ pub struct DecodedImage {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct IconChoice {
+    pub info: IconInfo,
+    pub preview: DecodedImage,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct IconInfo {
+    pub manual: bool,
+    pub path: String,
+    pub format: String,
+    pub original: (u32, u32),
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum IconState {
     None,
     Ready(DecodedImage),
+    Scaled(Vec<DecodedImage>),
     Missing,
     Corrupt(String),
 }
@@ -356,10 +414,16 @@ pub enum DraftOperation {
     Take(NativeId),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum QueueAction {
     Up,
     Down,
+    Reorder(NativeId),
+    Restore(Arc<syntra_core::records::QueueItem>, usize),
+    Edit,
+    SaveDraft(Arc<str>, usize),
+    Finish(Option<(Arc<str>, usize)>),
+    Steer(ConnectionId, NativeId),
     Remove,
     Take(u64),
     Continue,

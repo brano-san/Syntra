@@ -42,6 +42,55 @@ fn an_even_row_stays_even_and_a_resized_one_keeps_its_neighbours() {
 }
 
 #[test]
+fn split_preview_uses_the_entire_row_and_survives_restore() {
+    let mut l = row(4);
+    let min = MinSize { w: 225., h: 220. };
+    let space = area(2033., 600.);
+    for (count, (slot, side)) in [(0, Side::Left), (1, Side::Right), (5, Side::Right), (3, Side::Left), (7, Side::Right)].into_iter().enumerate() {
+        let before = l.solve(space, min, 1.);
+        let pane = before.panes[slot].0;
+        let dest = Destination::Edge { pane, side };
+        let preview = l.preview_split(Source::New, dest, space, min, 1.).unwrap();
+        let tab = l.open_at(dest).unwrap();
+        let solved = l.solve(space, min, 1.);
+        assert_eq!(solved.panes.len(), count + 5);
+        assert_eq!(solved.panes[slot + usize::from(side == Side::Right)], (l.home(tab).unwrap(), preview));
+        assert!(!solved.overflow);
+        assert!(solved.panes.iter().all(|(_, r)| r.w >= min.w && (r.w - preview.w).abs() <= 1.));
+    }
+    let restored: Layout = serde_json::from_slice(&serde_json::to_vec(&l).unwrap()).unwrap();
+    assert_eq!(l, restored);
+    let dest = Destination::Root { side: Side::Right };
+    assert_eq!(l.preview_split(Source::New, dest, space, min, 1.), Err(LayoutError::InvalidGeometry));
+    let tab = l.pane(l.solve(space, min, 1.).panes[0].0).unwrap().active.unwrap();
+    let preview = l.preview_split(Source::Existing(tab), dest, space, min, 1.).unwrap();
+    l.move_tab(tab, dest).unwrap();
+    assert_eq!(l.solve(space, min, 1.).area(l.focused()), Some(preview));
+    l.close_tab(tab).unwrap();
+    assert_eq!(l.solve(space, min, 1.).panes.len(), 8);
+}
+
+#[test]
+fn split_preview_borrows_through_nested_groups_and_preserves_relative_weights() {
+    let mut l = row(3);
+    l.set_weights(&[], &[0.5, 0.3, 0.2]).unwrap();
+    let top = l.focused();
+    let bottom = l.split_with_new(top, Side::Bottom).unwrap();
+    let dest = Destination::Edge { pane: top, side: Side::Left };
+    let space = area(606., 400.);
+    let before = l.clone();
+    let preview = l.preview_split(Source::New, dest, space, MIN, 2.).unwrap();
+    assert_eq!(l, before);
+    l.open_at(dest).unwrap();
+    let s = l.solve(space, MIN, 2.);
+    assert_eq!(s.area(l.focused()), Some(preview));
+    assert_eq!(s.area(top).unwrap().w, 100.);
+    assert_eq!(s.area(bottom).unwrap().w, 202.);
+    assert_eq!(widths(&l, space), [250., 150., 100., 100., 202.]);
+    assert!(l.preview_split(Source::New, dest, area(500., 400.), MIN, 2.).is_err());
+}
+
+#[test]
 fn four_panes_push_subsequent_neighbours_in_both_directions() {
     let mut l = row(4);
     let bounds = area(806.0, 400.0);

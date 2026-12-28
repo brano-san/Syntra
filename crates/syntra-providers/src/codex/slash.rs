@@ -142,7 +142,39 @@ impl Query {
                     }
                 }
             }
-            Op::Plugins | Op::Hooks | Op::Apps | Op::Experimental | Op::Mcp => {
+            Op::Mcp => {
+                for entry in v["data"].as_array()?.iter().take(100) {
+                    let Some(name) = string(entry, "name").filter(|s| !crate::credential(s)) else { continue };
+                    let name: String = name.chars().filter(|c| !c.is_control()).take(96).collect();
+                    let tools = &entry["tools"];
+                    let browser = tools.get("browser_navigate").is_some() && tools.get("browser_snapshot").is_some();
+                    let host = name == "cua_repl" && tools.get("js").is_some();
+                    let status = match string(entry, "runtimeStatus") {
+                        Some("failed") => phrase!("MCP startup failed", "Ошибка запуска MCP"),
+                        Some("disabled") => phrase!("Disabled", "Отключён"),
+                        Some("cancelled") => phrase!("Cancelled", "Запуск отменён"),
+                        Some("authenticationRequired") => phrase!("Sign-in required", "Требуется вход"),
+                        Some("starting") => phrase!("Starting", "Запускается"),
+                        Some("notStarted") => phrase!("Not started", "Не запущен"),
+                        _ if entry["toolsError"].is_string() => phrase!("Tool discovery failed", "Ошибка загрузки инструментов"),
+                        Some("connected") if browser || host => phrase!("MCP connected · Browser untested", "MCP подключён · Браузер не проверен"),
+                        Some("connected") => phrase!("MCP connected", "MCP подключён"),
+                        _ if browser || host => phrase!("Tools listed · Browser untested", "Инструменты найдены · Браузер не проверен"),
+                        _ => phrase!("Connection unknown", "Состояние неизвестно"),
+                    };
+                    let auth = match string(entry, "authStatus") {
+                        Some("notLoggedIn") if entry["runtimeStatus"] != "authenticationRequired" => phrase!(" · Signed out", " · Вход не выполнен"),
+                        Some("bearerToken") => phrase!(" · Token authentication", " · Вход по токену"),
+                        Some("oAuth") => " · OAuth",
+                        _ => "",
+                    };
+                    rows.push(format!("{name} · {status}{auth}"));
+                }
+                if v["nextCursor"].is_string() || v["data"].as_array()?.len() > 100 {
+                    rows.push(phrase!("Partial list", "Показана часть списка").into());
+                }
+            }
+            Op::Plugins | Op::Hooks | Op::Apps | Op::Experimental => {
                 let key = match self.op {
                     Op::Plugins => "marketplaces",
                     Op::Apps => "apps",

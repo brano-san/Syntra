@@ -17,7 +17,7 @@ fn transport(e: frame::FrameError) -> io::Error {
 }
 
 impl Tree {
-    pub fn start(exe: &str, launch: &Launch, quiet: bool) -> io::Result<Self> {
+    pub fn start(exe: &str, launch: &Launch, quiet: bool, isolated: bool) -> io::Result<Self> {
         let (mut control, peer) = UnixStream::pair()?;
         control.set_read_timeout(Some(Duration::from_secs(5)))?;
         control.set_write_timeout(Some(Duration::from_secs(5)))?;
@@ -37,7 +37,7 @@ impl Tree {
         let mut child = cmd.spawn()?;
         drop(peer);
         let mut buf = Vec::new();
-        let result = frame::write_frame(&mut control, &(exe, launch), &mut buf).and_then(|_| frame::read_frame::<Result<u32, i32>>(&mut control, &mut buf)).map_err(transport).and_then(|pid| pid.map_err(io::Error::from_raw_os_error));
+        let result = frame::write_frame(&mut control, &(exe, launch, isolated), &mut buf).and_then(|_| frame::read_frame::<Result<u32, i32>>(&mut control, &mut buf)).map_err(transport).and_then(|pid| pid.map_err(io::Error::from_raw_os_error));
         match result {
             Ok(pid) => Ok(Self { child, pid, control }),
             Err(e) => {
@@ -178,8 +178,8 @@ pub fn reap() -> io::Result<()> {
         UnixStream::from_raw_fd(fd)
     };
     let mut buf = Vec::new();
-    let (exe, launch): (String, Launch) = frame::read_frame(&mut control, &mut buf).map_err(transport)?;
-    let mut cmd = command(&exe, &launch);
+    let (exe, launch, isolated): (String, Launch, bool) = frame::read_frame(&mut control, &mut buf).map_err(transport)?;
+    let mut cmd = command(&exe, &launch, isolated);
     let parent = std::process::id() as i32;
     // SAFETY: Only raw system calls run in the forked child before exec.
     unsafe {

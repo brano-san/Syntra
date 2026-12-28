@@ -92,6 +92,49 @@ fn submit(s: &mut SessionState, i: &QueueItem) -> Batch {
 }
 
 #[test]
+fn queue_editor_restarts_without_touching_composer_and_steering_is_atomic() {
+    let tmp = Temp::new();
+    let db = tmp.setup();
+    let [a, b, c] = ["a", "b", "c"].map(item);
+    for i in [&a, &b, &c] {
+        edit(&db, QueueEdit::Add(i.clone())).unwrap();
+    }
+    let composer = Draft { revision: 12, text: "keep this".into(), cursor: 2, attachments: b.draft.attachments.clone(), ..Default::default() };
+    run(db.save_draft(S, composer.clone()));
+    edit(&db, QueueEdit::Reorder { message: a.message.clone(), target: c.message.clone() }).unwrap();
+    edit(&db, QueueEdit::Remove(c.message.clone())).unwrap();
+    edit(&db, QueueEdit::Restore { item: c.clone(), index: 1 }).unwrap();
+    let staged = syntra_core::records::QueueDraft { message: c.message.clone(), text: "проверка".into(), cursor: 2 };
+    edit(&db, QueueEdit::Draft(staged.clone())).unwrap();
+    drop(db);
+    let db = tmp.open();
+    let mut loaded = run(db.load(S)).draft;
+    assert_eq!(loaded.queued_edit.take(), Some(staged.clone()));
+    assert_eq!(std::mem::take(&mut loaded.queued), [b.clone(), c.clone(), a.clone()]);
+    assert_eq!(loaded, composer);
+    let mut session = state();
+    session.queue_message(10, c.message.clone(), c.draft.text.as_str().into(), c.draft.attachments.clone(), true);
+    assert!(matches!(db.submit(session.take_batch().unwrap(), 0).unwrap().wait(), Err(Error::InvalidPatch)));
+    let finish = |text: Arc<str>| QueueEdit::Finish { message: c.message.clone(), replacement: Some((text, 2)) };
+    assert!(matches!(edit(&db, finish("z".repeat(MAX_QUEUE_TEXT).into())), Err(Error::TooLarge)));
+    assert_eq!(run(db.load(S)).draft.queued_edit, Some(staged.clone()));
+    edit(&db, finish(staged.text.clone())).unwrap();
+    let after = run(db.load(S)).draft;
+    assert_eq!(after.queued[1].draft.text, "проверка");
+    assert_eq!(after.queued[1].draft.attachments, c.draft.attachments);
+    assert!(after.queued_edit.is_none());
+    let mut session = state();
+    session.queue_message(10, c.message.clone(), staged.text, c.draft.attachments.clone(), true);
+    run(db.submit(session.take_batch().unwrap(), 0));
+    drop(db);
+    let db = tmp.open();
+    let mut loaded = run(db.load(S)).draft;
+    assert_eq!(std::mem::take(&mut loaded.queued), [b, a]);
+    assert_eq!(loaded, composer);
+    assert!(matches!(edit(&db, QueueEdit::Restore { item: c, index: 1 }), Err(Error::DuplicateMessage)));
+}
+
+#[test]
 fn migrate_three_order_take_preserve_newer_draft_and_trash() {
     let tmp = Temp::new();
     let db = tmp.setup();

@@ -1,7 +1,64 @@
 use super::*;
 use super::paint::{center, wrap_line};
 
-const PREVIEW_LINE: usize = 4096;
+#[derive(Default)]
+pub(super) struct ImageFiles {
+    files: HashMap<u64, (Arc<ImageFile>, Instant)>,
+    visible: HashSet<u64>,
+}
+
+impl ImageFiles {
+    const INTERVAL: Duration = Duration::from_secs(5);
+
+    pub(super) fn insert(&mut self, key: u64, file: Arc<ImageFile>) {
+        self.files.insert(key, (file, Instant::now() + Self::INTERVAL));
+        self.visible.insert(key);
+    }
+
+    pub(super) fn forget(&mut self, key: u64) {
+        self.files.remove(&key);
+        self.visible.remove(&key);
+    }
+
+    pub(super) fn tracks(&self, key: u64) -> bool {
+        self.files.contains_key(&key)
+    }
+
+    pub(super) fn invalidate(&mut self) {
+        for (_, due) in self.files.values_mut() {
+            *due = Instant::now();
+        }
+    }
+
+    pub(super) fn visible(&self, key: u64) -> bool {
+        self.visible.contains(&key)
+    }
+
+    pub(super) fn check<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, effects: &mut Vec<Effect>) {
+        let mut next = None;
+        let mut sent = 0;
+        for key in ui.gfx.textures.visible_keys() {
+            let Some((file, due)) = self.files.get_mut(&key) else { continue };
+            if !self.visible.contains(&key) || ui.now >= *due {
+                if sent == 8 {
+                    *due = ui.now;
+                    next = Some(Duration::from_millis(250));
+                    continue;
+                }
+                effects.push(Effect::CheckImage { key, file: file.clone() });
+                *due = ui.now + Self::INTERVAL;
+                sent += 1;
+            }
+            let delay = due.saturating_duration_since(ui.now);
+            next = Some(next.map_or(delay, |d: Duration| d.min(delay)));
+        }
+        self.visible.clear();
+        self.visible.extend(ui.gfx.textures.visible_keys());
+        if let Some(delay) = next {
+            ui.wake_in(delay);
+        }
+    }
+}
 
 pub(super) fn filename(path: &str) -> &str {
     let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
@@ -11,18 +68,26 @@ pub(super) fn filename(path: &str) -> &str {
         name
     }
 }
-fn image_path(path: &str) -> bool {
+pub(super) fn image_path(path: &str) -> bool {
     path.rsplit_once('.').is_some_and(|(_, ext)| ["png", "jpg", "jpeg", "ico", "gif", "webp"].iter().any(|e| ext.eq_ignore_ascii_case(e)))
 }
 pub(super) fn decode(key: u64, source: &TargetPath, max_side: u32) -> Effect {
     Effect::DecodeImage { key, target: source.target.clone(), base: source.path.to_string(), source: ImageSource::Path(source.path.to_string()), max_side }
 }
+
+mod project;
+pub(super) use project::{ProjectIcon, ICON_EXTENSIONS};
+
+fn fit_rect(width: u32, height: u32, r: Rect) -> Rect {
+    let scale = (r.w / width as f32).min(r.h / height as f32);
+    let w = width as f32 * scale;
+    let h = height as f32 * scale;
+    Rect::new(r.x + (r.w - w) * 0.5, r.y + (r.h - h) * 0.5, w, h)
+}
+
 pub(super) fn fit(images: &[doc::ImageInfo], key: u64, r: Rect) -> Option<Rect> {
     let info = images.iter().find(|i| i.key == key && i.width > 0 && i.height > 0)?;
-    let scale = (r.w / info.width as f32).min(r.h / info.height as f32);
-    let w = info.width as f32 * scale;
-    let h = info.height as f32 * scale;
-    Some(Rect::new(r.x + (r.w - w) * 0.5, r.y + (r.h - h) * 0.5, w, h))
+    Some(fit_rect(info.width, info.height, r))
 }
 pub(super) fn preview_message<B: TextBackend>(ui: &mut Ui<'_, B>, body: Rect, message: &str, color: Color) {
     let line = ui.line_height(Style::Control).max(1.);
@@ -46,14 +111,15 @@ impl App {
     pub(super) fn inspect_attachment(&mut self, session: SessionId, index: usize) {
         let Some(a) = self.chats.get(&session).and_then(|c| c.editor.draft.attachments.get(index)) else { return };
         let source = a.source.clone();
-        if a.image || a.media_type.starts_with("text/") {
+        if a.image {
+            self.open_draft_gallery(session, index);
+        } else if a.media_type.starts_with("text/") {
             self.preview_file(source, None);
         } else {
             self.show(Panel::Link(source.target, ResolvedLink::File { path: source.path.to_string(), line: None, column: None, directory: false, outside: false }), Rect::default());
         }
     }
     fn preview_file(&mut self, source: TargetPath, line: Option<u32>) {
-        self.preview_text = None;
         if image_path(&source.path) {
             let picture = GalleryImage { location: ImageLocation { block: BlockId(0), index: 0 }, source: ImageSource::Path(source.path.to_string()), root: source, prefetched: None };
             self.open_gallery(picture, None);
@@ -129,86 +195,15 @@ impl App {
                 }
             }
             (Action::Visit, ResolvedLink::Url(url)) => self.effects.push(Effect::OpenUrl { url }),
-            (Action::Resource(OpenAction::Preview(_)), ResolvedLink::File { path, line, .. }) => self.preview_file(TargetPath { target, path: path.into() }, line),
+            (Action::Resource(OpenAction::Preview(_)), ResolvedLink::File { path, line, .. }) => {
+                let anchor = self.link_heading.take();
+                self.preview_file(TargetPath { target, path: path.into() }, line);
+                if let Some(v) = self.popup.as_mut().and_then(|p| p.viewer.as_mut()) {
+                    v.anchor = anchor;
+                }
+            }
             (Action::Resource(action), ResolvedLink::File { path, line, .. }) => self.effects.push(Effect::OpenResource { target, path, line, action }),
             _ => {}
         }
-    }
-    pub(super) fn draw_preview<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, key: u64, source: &TargetPath, line: Option<u32>, scroll: &mut f32, reveal: &mut bool) {
-        let k = ui.scale;
-        let l = self.lang();
-        let p = ui.palette;
-        let r = self.size.inset((self.size.w * 0.08).max((self.size.w - 1000. * k) * 0.5), self.size.h * 0.08);
-        let sf = &mut self.surface;
-        sf.hits.set_layer(3);
-        sf.group(Role::Dialog, l.t(L::Preview), r, Region::Menu, key);
-        sf.put(self.size, Action::Dismiss, Role::Pane, l.t(L::Close));
-        sf.put(r, Action::Disabled, Role::Pane, &source.path);
-        ui.gfx.dl.shadow(r, p.shadow, 12. * k, 16. * k);
-        ui.gfx.dl.round_rect(r, p.input, 12. * k);
-        ui.gfx.dl.outline(r, p.border, 12. * k, k);
-        ui.label(Rect::new(r.x + 16. * k, r.y, r.w - 60. * k, 42. * k), filename(&source.path), Style::Strong, p.text);
-        sf.button(ui, Rect::new(r.right() - 36. * k, r.y + 6. * k, 30. * k, 30. * k), Action::Dismiss, l.t(L::Close), "×");
-        let body = Rect::new(r.x + 16. * k, r.y + 44. * k, r.w - 32. * k, r.h - 60. * k);
-        let preview = self.preview_text.as_ref().filter(|(id, _)| *id == key).map(|(_, result)| result);
-        if let Some(size) = fit(&self.image_info, key, body) {
-            if ui.gfx.image(key, size) {
-                sf.tree.nodes.push(Node::new(key ^ 1 << 62, Some(key), Role::Image, filename(&source.path), size));
-                return;
-            }
-        } else if let Some(FilePreview::Text { text, truncated }) = preview {
-            let h = ui.line_height(Style::Code);
-            let lines = text.lines().count();
-            let count = lines + usize::from(*truncated);
-            if *reveal {
-                if let Some(line) = line {
-                    *scroll = (line.saturating_sub(1) as f32 - (body.h * 0.4 / h).floor()).max(0.) * h
-                }
-                *reveal = false;
-            }
-            *scroll = scroll.clamp(0., (count as f32 * h - body.h).max(0.));
-            if count as f32 * h > body.h {
-                let total = count as f32 * h;
-                let thumb = (body.h * body.h / total).max(24. * k).min(body.h);
-                let y = body.y + *scroll / (total - body.h) * (body.h - thumb);
-                let thumb_bounds = Rect::new(body.right() + 6. * k, y, 3. * k, thumb);
-                ui.gfx.dl.round_rect(thumb_bounds, p.track, 2. * k);
-                sf.feedback.thumb(ui, thumb_bounds);
-            }
-            let skip = (*scroll / h) as usize;
-            let first = ui.gfx.dl.instances.len();
-            let digits = ui.measure(&"0".repeat(lines.max(1).to_string().len()), Style::Code);
-            let gutter = digits + 14. * k;
-            for (i, s) in text.lines().chain(truncated.then_some(l.t(L::Truncated))).enumerate().skip(skip).take((body.h / h).ceil() as usize + 1) {
-                let row = Rect::new(body.x, body.y + i as f32 * h - *scroll, body.w, h);
-                if line == Some(i as u32 + 1) && i < lines {
-                    ui.gfx.dl.round_rect(row, p.selection, 3. * k)
-                }
-                let s = &s[..s.floor_char_boundary(PREVIEW_LINE)];
-                if i < lines {
-                    let number = (i + 1).to_string();
-                    let w = ui.measure(&number, Style::Code);
-                    ui.label(Rect::new(row.x + digits - w, row.y, w + 1., h), &number, Style::Code, p.secondary);
-                }
-                ui.label(Rect::new(row.x + gutter, row.y, (row.w - gutter).max(1.), h), s, Style::Code, p.text);
-                sf.tree.nodes.push(Node::new(key.wrapping_add(i as u64 + 1) ^ 1 << 62, Some(key), Role::Text, s, overlap(row, body)));
-            }
-            ui.gfx.dl.confine(first, body);
-            return;
-        }
-        let message = match preview {
-            Some(FilePreview::Empty) => l.t(L::PreviewEmpty).into(),
-            Some(FilePreview::Binary) => l.t(L::PreviewBinary).into(),
-            Some(FilePreview::Failed(reason)) => format!("{}. {}", l.t(L::PreviewError), l.pick(reason)),
-            _ => match self.image_info.iter().find(|i| i.key == key) {
-                Some(info) => info.error.as_ref().map_or_else(|| l.t(L::ImageDisplayFailed).to_owned(), |error| l.image_reason(error).into_owned()),
-                None => {
-                    center(ui, body, "…", Style::Control, p.secondary);
-                    return;
-                }
-            },
-        };
-        preview_message(ui, body, &message, p.secondary);
-        sf.put(body, Action::Disabled, Role::Status, &message);
     }
 }

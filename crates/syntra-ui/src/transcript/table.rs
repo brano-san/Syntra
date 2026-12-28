@@ -1,0 +1,219 @@
+use super::*;
+use crate::markdown::Part;
+use cache::Format;
+use pulldown_cmark::Alignment;
+
+pub(super) struct Geometry {
+    key: u64,
+    starts: Vec<usize>,
+    widths: Vec<f32>,
+    numeric: Vec<bool>,
+    rows: Vec<usize>,
+    tops: Vec<f32>,
+}
+
+impl Geometry {
+    pub(super) fn cells(&self) -> usize {
+        self.starts.len()
+    }
+
+    pub fn weight(&self) -> usize {
+        size_of::<Self>() + self.starts.capacity() * size_of::<usize>() + 16 + self.widths.capacity() * 4 + self.numeric.capacity() + self.rows.capacity() * size_of::<usize>() + self.tops.capacity() * 4
+    }
+}
+
+impl TranscriptView {
+    pub(crate) fn table_anchor(&mut self, byte: usize, viewport: Rect) -> Option<Scroll> {
+        let geometry = cache::table_geometry(self.id)?;
+        let index = geometry.starts.partition_point(|&start| start <= byte).saturating_sub(1);
+        let row = geometry.rows.partition_point(|&start| start <= index).saturating_sub(1);
+        let column = index - geometry.rows[row];
+        let x = geometry.widths[..column].iter().sum::<f32>();
+        let width = geometry.widths[column];
+        let max = (geometry.widths.iter().sum::<f32>() - self.metrics[0]).max(0.);
+        let aim = (x - (self.metrics[0] - width).max(0.) * 0.5).clamp(0., max);
+        self.interact.pan.insert((BlockId(0), Leaf::Text, 0), (aim, 0.));
+        let y = (geometry.tops[row] - viewport.h * 0.4).max(0.) / self.metrics[1].max(0.01);
+        Some(Scroll::Reading { at: first(BlockId(0)), offset: (y as f64).min(self.scroll.max) })
+    }
+}
+
+impl cache::Cache {
+    pub(super) fn large_table(&mut self, text: &str) -> bool {
+        if let Some((_, yes)) = self.large_table_len.filter(|&(n, _)| n == text.len()) {
+            return yes;
+        }
+        let yes = text.len() <= 512 * 1024
+            && text[..text.floor_char_boundary(2048)].lines().any(|line| {
+                let line = line.trim();
+                line.contains('|') && line.contains('-') && line.bytes().all(|c| b"|-: \t".contains(&c)) && line.split('|').filter(|col| col.contains('-')).count().saturating_mul(memchr::memchr_iter(b'\n', text.as_bytes()).count()) <= 24_000
+            });
+        self.large_table_len = Some((text.len(), yes));
+        yes
+    }
+}
+
+impl<B: TextBackend> Builder<'_, '_, '_, B> {
+    fn table_geometry(&mut self, cells: &[Part], table: usize, available: f32, wrap: bool, pad: f32) -> Rc<Geometry> {
+        let role = TextRole::Control;
+        let key = cache::hash((available.to_bits(), self.ui.style(role), self.ui.style(TextRole::Code), wrap, pad.to_bits(), cells.len()));
+        if let Some(geometry) = self.cache.tables.get(&table).filter(|g| g.key == key) {
+            return geometry.clone();
+        }
+        let _span = syntra_gfx::diagnostics::span("table.measure");
+        let mut widths = Vec::<f32>::new();
+        let mut numeric = Vec::new();
+        let mut rows = vec![];
+        let mut starts = Vec::with_capacity(cells.len());
+        let mut measured = Vec::with_capacity(cells.len());
+        let mut seen = HashMap::new();
+        for (i, cell) in cells.iter().enumerate() {
+            if let Kind::Cell { column, row, at, .. } = cell.kind {
+                starts.push(at);
+                if column == 0 {
+                    rows.push(i);
+                }
+                if widths.len() <= column {
+                    widths.resize(column + 1, self.px(60.));
+                    numeric.resize(column + 1, true);
+                }
+                let text = cell.rich.text.trim();
+                if row > 0 && !text.is_empty() {
+                    let value = text.trim_end_matches(char::is_alphabetic).trim_end();
+                    numeric[column] &= value.chars().any(|c| c.is_ascii_digit()) && value.chars().all(|c| c.is_ascii_digit() || c.is_whitespace() || "+-−,%.eE".contains(c));
+                }
+                let mut width = 0.;
+                for run in &cell.rich.runs {
+                    let font = cache::run_font(self.ui, role, &run.style);
+                    let text = &cell.rich.text[run.shown.clone()];
+                    width += *seen.entry((text, font)).or_insert_with(|| self.ui.gfx.measure(text, font));
+                }
+                let outer = width.ceil() + 2. * pad + 2.;
+                measured.push(outer);
+                widths[column] = widths[column].max(outer);
+            }
+        }
+        rows.push(cells.len());
+        let total: f32 = widths.iter().sum();
+        if wrap && total > available {
+            let mut min = self.px(124. * self.ui.text_scale);
+            let mut max = total;
+            for _ in 0..18 {
+                let cap = (min + max) * 0.5;
+                if widths.iter().map(|w| w.min(cap)).sum::<f32>() > available {
+                    max = cap
+                } else {
+                    min = cap
+                }
+            }
+            for w in &mut widths {
+                *w = w.min(min.floor());
+            }
+        } else {
+            let extra = (available - total).max(0.) / widths.len().max(1) as f32;
+            for w in &mut widths {
+                *w += extra;
+            }
+        }
+        let h = self.ui.line_height(role) + pad;
+        let mut tops = vec![0.];
+        let mut top = 0.;
+        for pair in rows.windows(2) {
+            let mut height = h;
+            if wrap {
+                for (column, index) in (pair[0]..pair[1]).enumerate() {
+                    let width = widths[column];
+                    if measured[index] > width {
+                        let format = Format { role, width: (width - 2. * pad).max(1.), color: self.ui.palette.text, wrap: true };
+                        let layout = self.cache.layout(self.ui, LayoutText::Styled(&cells[index].rich), format, None, self.stats);
+                        height = height.max(layout.layout.height() + pad);
+                    }
+                }
+            }
+            top += height;
+            tops.push(top);
+        }
+        let geometry = Rc::new(Geometry { key, starts, widths, numeric, rows, tops });
+        self.cache.tables.insert(table, geometry.clone());
+        geometry
+    }
+
+    pub(super) fn table(&mut self, cells: &[Part], table: usize) {
+        let Some(Kind::Cell { end, .. }) = cells.first().map(|cell| &cell.kind) else { return };
+        let expanded = self.interact.expanded_content.as_ref();
+        let wrap = expanded.is_some_and(|layout| layout.wrap);
+        let role = TextRole::Control;
+        let pad = self.px(11.);
+        let button = self.px(27.);
+        let area = if expanded.is_some() { self.w } else { (self.w - button - self.px(2.)).max(1.) };
+        let geo = self.table_geometry(cells, table, area, wrap, pad);
+        let n = geo.rows.len().saturating_sub(1);
+        if n == 0 {
+            return;
+        }
+        let region = (self.block.id, Leaf::Text, table);
+        let max = (geo.widths.iter().sum::<f32>() - area).max(0.);
+        let scroll = self.interact.pan.get(&region).map_or(0., |p| p.0.min(max));
+        let y = self.y;
+        let height = geo.tops[n];
+        let top = self.window.start + (self.window.end - self.window.start) / 3. - self.px(12.);
+        let sticky = if expanded.is_some() { (top - y).clamp(0., (height - geo.tops[1]).max(0.)) } else { 0. };
+        let first = geo.tops.partition_point(|&t| t + y < self.window.start).saturating_sub(1).max(1);
+        let last = geo.tops.partition_point(|&t| t + y <= self.window.end).min(n);
+        for row in (first..last).chain(std::iter::once(0)) {
+            let h = geo.tops[row + 1] - geo.tops[row];
+            let dy = y + if row == 0 { sticky } else { geo.tops[row] };
+            let clip_top = if row == 0 { dy } else { dy.max(y + sticky + geo.tops[1]) };
+            let clip = Rect::new(0., clip_top, area, dy + h - clip_top);
+            if clip.h <= 0. || dy + h < self.window.start || dy > self.window.end {
+                continue;
+            }
+            let mut x = -scroll;
+            for cell in &cells[geo.rows[row]..geo.rows[row + 1]] {
+                let Kind::Cell { column, alignment, .. } = cell.kind else { continue };
+                let w = geo.widths[column];
+                let rect = Rect::new(x, dy, w, h);
+                x += w;
+                if rect.right() < 0. || rect.x > area {
+                    continue;
+                }
+                let first = self.scene.items.len();
+                if row == 0 {
+                    self.item(rect, Draw::Fill(if expanded.is_some() { self.ui.palette.selected } else { self.ui.palette.input }, 0.), None);
+                }
+                self.item(Rect::new(rect.x, rect.bottom() - 1., rect.w, 1.), Draw::Fill(self.ui.palette.border, 0.), None);
+                if column != 0 {
+                    self.item(Rect::new(rect.x, rect.y, 1., rect.h), Draw::Fill(self.ui.palette.border, 0.), None);
+                }
+                let mut cell_rect = rect.inset(pad, pad / 2.);
+                let format = Format { role, width: cell_rect.w.max(1.), color: self.ui.palette.text, wrap };
+                let layout = self.cache.layout(self.ui, LayoutText::Styled(&cell.rich), format, None, self.stats);
+                let align = match alignment {
+                    Alignment::Right => 1.,
+                    Alignment::Center => 0.5,
+                    Alignment::None if geo.numeric[column] => 1.,
+                    _ => 0.,
+                };
+                if align != 0. {
+                    let text_width = layout.layout.lines().iter().map(|line| line.width).fold(0., f32::max);
+                    let shift = ((cell_rect.w - text_width).max(0.) * align).floor();
+                    cell_rect.x += shift;
+                    cell_rect.w -= shift;
+                }
+                self.item(cell_rect, Draw::Text(Leaf::Text, layout), None);
+                for item in &mut self.scene.items[first..] {
+                    item.clip = Some(clip);
+                }
+            }
+        }
+        self.item(Rect::new(0., y, area, height), Draw::Border(self.ui.palette.border, self.px(5.)), None);
+        if expanded.is_none() {
+            self.expand_icon(Rect::new(self.w - button, y + ((geo.tops[1] - button) * 0.5).max(0.), button, button), icons::Glyph::ExpandTable, expanded::Source::Table(table..*end));
+        }
+        self.y += height;
+        if max > 0. {
+            self.y += self.px(6.);
+            self.bar(Rect::new(0., y, area, self.y - y), Some(region), true, scroll as f64, max as f64);
+        }
+    }
+}

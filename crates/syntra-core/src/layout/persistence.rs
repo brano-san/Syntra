@@ -15,6 +15,8 @@ pub(super) fn weights<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Resu
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TabDraft {
+    #[serde(default)]
+    pub login: Option<u64>,
     pub tab: TabId,
     pub provider: crate::event::ProviderKind,
     pub target: crate::target::Target,

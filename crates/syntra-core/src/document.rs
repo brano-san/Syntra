@@ -181,6 +181,28 @@ impl Document {
                     Applied::Changed(id)
                 }
             }
+            Patch::FinishReply { block: id, revision, duration, summary } => {
+                if self.known_revision(id).is_some_and(|known| known >= revision) {
+                    return Applied::Nothing;
+                }
+                let Some(loaded) = self.loaded.get_mut(&id.0) else {
+                    self.required.insert(id.0, revision);
+                    return Applied::Missing(id);
+                };
+                let block = Arc::make_mut(&mut loaded.block);
+                let Body::Assistant { complete: true, duration_ms, summary: slot, .. } = &mut block.body else {
+                    self.forget(id);
+                    self.required.insert(id.0, revision);
+                    return Applied::Missing(id);
+                };
+                *duration_ms = Some(duration);
+                *slot = Some(summary);
+                block.revision = revision;
+                let weight = block.weight();
+                self.bytes = self.bytes - loaded.weight + weight;
+                loaded.weight = weight;
+                Applied::Changed(id)
+            }
             Patch::AppendText { block, revision, at, text, lines } => self.append_text(block, revision, at, &text, lines),
             Patch::Output { block, index, generation, at, text, .. } => {
                 let Some(loaded) = self.loaded.get_mut(&block.0) else { return Applied::Nothing };

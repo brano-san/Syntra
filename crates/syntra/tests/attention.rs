@@ -53,9 +53,10 @@ fn background_priority_focus_and_restart() {
     s.ctrl('k');
     s.click(Role::MenuItem, "Next chat needing attention");
     s.wait_text("request failed");
-    s.node(Role::TreeItem, "Orchard · Finished");
+    s.node(Role::TreeItem, "Orchard · Failed");
+    s.node(Role::Tab, "text Ready · Finished");
     s.key(Key::F(8), Mods::NONE);
-    s.wait("finished chat", |t| count(t, Role::Text, "Ready") == 1 && count(t, Role::TreeItem, "Orchard") == 1);
+    s.wait("finished chat", |t| count(t, Role::Text, "Ready") == 1 && count(t, Role::TreeItem, "Orchard · Failed") == 1);
     s.ctrl('t');
     assert!(!has(&s.tree(), Role::Tab, " · Finished"));
     s.click(Role::TreeItem, "Orchard");
@@ -84,7 +85,7 @@ fn background_priority_focus_and_restart() {
     s.resize(1280, 720, 1.);
     themes(&mut s, "four-panes-1280x720");
     s.event(Event::Focus(true));
-    s.wait("all visible panes acknowledged", |t| !has(t, Role::Tab, " · Finished") && !has(t, Role::Tab, " · Failed") && has(t, Role::Tab, "question · Needs an answer"));
+    s.wait("visible result read, failure unresolved", |t| !has(t, Role::Tab, " · Finished") && has(t, Role::Tab, "fail · Failed") && has(t, Role::Tab, "question · Needs an answer"));
     s.key(Key::F(8), Mods::NONE);
     s.settle();
     s.text("typed next to the question");
@@ -100,7 +101,7 @@ fn background_priority_focus_and_restart() {
     let mut s = s.restart(true, 1.);
     s.wait_text("Before restart");
     assert!(!has(&s.tree(), Role::TreeItem, " · Завершено"));
-    assert!(!has(&s.tree(), Role::Tab, " · Ошибка"));
+    assert!(has(&s.tree(), Role::Tab, "fail · Ошибка"));
     assert!(!has(&s.tree(), Role::Tab, " · Нужен ответ"));
     s.click(Role::Button, "Настройки");
     assert_eq!(s.node(Role::MenuItem, "Подсвечивать окно").value.as_deref(), Some("Выкл"));

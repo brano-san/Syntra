@@ -293,7 +293,11 @@ impl Hosts {
     pub fn request(&self, target: &Target, request: Request, cancel: &Cancellation) -> Result<Reply> {
         cancel.check()?;
         let (handle, requests) = self.reach(target)?;
-        let timeout = if matches!(request, Request::Utility { operation: syntra_core::command::Utility::Cloud { .. }, .. }) { Duration::from_secs(610) } else { REPLY_WAIT };
+        let timeout = match &request {
+            Request::Utility { operation: syntra_core::command::Utility::Cloud { .. }, .. } => Duration::from_secs(610),
+            Request::Maintenance { .. } => Duration::from_secs(240),
+            _ => REPLY_WAIT,
+        };
         let id = handle.request(request);
         Self::wait(&handle, id, &requests.expect(id), cancel, timeout)
     }

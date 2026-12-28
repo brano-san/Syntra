@@ -88,7 +88,7 @@ impl App {
         if c.meta.root.path.is_empty() {
             return Err(l.t(L::Choose));
         }
-        match self.setup.get(&(c.meta.provider, c.meta.root.target.clone())) {
+        match self.setup.get(&(c.meta.provider, c.meta.root.target.clone(), c.meta.history.login)) {
             Some(ProviderSetup::SignedOut { .. }) => return Err(l.t(L::Login)),
             Some(ProviderSetup::Missing { .. }) => return Err(l.t(L::Install)),
             Some(ProviderSetup::Foreign { .. }) => return Err(l.t(L::Foreign)),
@@ -126,7 +126,7 @@ impl App {
             _ => return Err(expired),
         };
         let settings = c.next_settings(models::catalogue(&self.setup, &c.meta));
-        let profile = self.quota.profile(&QuotaScope { provider: c.meta.provider, target: c.meta.root.target.clone() });
+        let profile = self.quota.profile(&QuotaScope { login: c.meta.history.login, provider: c.meta.provider, target: c.meta.root.target.clone() });
         let (model, _) = self.model_names(c);
         Ok(Review { id, connection, root: c.meta.root.clone(), settings, model, profile, revision: draft.revision, name: name.into(), text })
     }

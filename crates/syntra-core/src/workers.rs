@@ -60,6 +60,10 @@ impl Workers {
         self.entries.iter().filter(move |worker| worker.kind == kind && worker.status == WorkerStatus::Running)
     }
 
+    pub fn has_running_agents(&self) -> bool {
+        self.running(WorkerKind::Agent).next().is_some()
+    }
+
     pub fn finished(&self, kind: WorkerKind) -> impl Iterator<Item = &Worker> {
         self.entries.iter().rev().filter(move |worker| worker.kind == kind && worker.status != WorkerStatus::Running)
     }
@@ -135,6 +139,8 @@ impl Workers {
         let mut changed = false;
         for worker in self.entries.iter_mut().filter(|worker| worker.status == WorkerStatus::Running && gone(worker)) {
             worker.status = WorkerStatus::Lost;
+            worker.can_stop = false;
+            worker.can_message = false;
             worker.ended_ms = Some(at_ms);
             changed = true;
         }

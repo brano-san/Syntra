@@ -13,9 +13,13 @@ use OperationField::{Diff, Input, Output};
 mod tests;
 pub(super) mod turns;
 
-const BODY_VERSION: u8 = 2;
+const BODY_VERSION: u8 = 5;
 const BASE: i64 = -1;
 const KINDS: [BlockKind; 8] = [BlockKind::User, BlockKind::Assistant, BlockKind::Work, BlockKind::Plan, BlockKind::Approval, BlockKind::Image, BlockKind::Notice, BlockKind::Boundary];
+
+pub(super) fn assistant(kind: usize) -> bool {
+    KINDS.get(kind) == Some(&BlockKind::Assistant)
+}
 
 fn key(leaf: Leaf) -> i64 {
     match leaf {
@@ -27,16 +31,114 @@ fn op(index: u32, field: OperationField, part: u16) -> Leaf {
     Leaf::Operation { index, field, part }
 }
 
+#[derive(serde::Deserialize)]
+struct LegacyOperation {
+    key: syntra_core::ids::NativeId,
+    kind: syntra_core::event::OperationKind,
+    title: String,
+    input: Option<Arc<str>>,
+    cwd: Option<String>,
+    paths: Vec<String>,
+    background: bool,
+    started_ms: i64,
+    status: OperationStatus,
+    exit_code: Option<i32>,
+    duration_ms: Option<u64>,
+    output: Option<Arc<str>>,
+    changes: Vec<syntra_core::event::FileChange>,
+    error: Option<String>,
+    tail: OutputTail,
+}
+
+impl LegacyOperation {
+    fn upgrade(self) -> Arc<OperationRecord> {
+        let Self { key, kind, title, input, cwd, paths, background, started_ms, status, exit_code, duration_ms, output, changes, error, tail } = self;
+        let operation = syntra_core::event::Operation { kind, title, input, cwd, paths, background, invocation: None };
+        let result = syntra_core::event::OperationResult { status, exit_code, duration_ms, output, changes, error, streams: None };
+        Arc::new(OperationRecord { key, operation, started_ms, result, output: tail })
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct LegacySummary {
+    started_ms: i64,
+    ended_ms: i64,
+    model: Option<String>,
+    effort: Option<String>,
+    usage: Option<LegacyUsage>,
+    commands: u32,
+    succeeded: u32,
+    failed: u32,
+    files: Option<u32>,
+    added: u64,
+    removed: u64,
+    agents: Option<u32>,
+}
+
+#[derive(serde::Deserialize)]
+struct LegacyUsage {
+    input: Option<u64>,
+    output: Option<u64>,
+    cached_input: Option<u64>,
+    cache_write: Option<u64>,
+    api_list_usd_micros: Option<u64>,
+    partial: bool,
+}
+
+impl LegacySummary {
+    fn upgrade(self) -> Arc<syntra_core::transcript::TurnSummary> {
+        let Self { started_ms, ended_ms, model, effort, usage, commands, succeeded, failed, files, added, removed, agents } = self;
+        let usage = usage.map(|LegacyUsage { input, output, cached_input, cache_write, api_list_usd_micros, partial }| syntra_core::event::TurnUsage { input, output, cached_input, cache_write, api_list_usd_micros, partial, ..Default::default() });
+        Arc::new(syntra_core::transcript::TurnSummary { started_ms, ended_ms, model, effort, usage, commands, succeeded, failed, files, added, removed, agents, ..Default::default() })
+    }
+}
+
+pub fn historical_summary(db: &Connection, session: SessionId, turn: &syntra_core::session::TurnRecord) -> Result<Option<Arc<syntra_core::transcript::TurnSummary>>> {
+    if turn.summary.is_some() || !turn.completed {
+        return Ok(turn.summary.clone());
+    }
+    let mut query = db.prepare_cached("SELECT body FROM blocks WHERE session=? AND stream=? AND block>=? AND block<? AND kind=1 AND pending=0 ORDER BY block DESC LIMIT 4")?;
+    let mut rows = query.query((session.0, encode(&Scope::Foreground)?, turn.first, turn.end))?;
+    while let Some(row) = rows.next()? {
+        if let Body::Assistant { summary: Some(summary), .. } = body(row.get_ref(0)?.as_blob().map_err(|_| Error::InvalidData)?)? {
+            return Ok(Some(summary));
+        }
+    }
+    Ok(None)
+}
+
 pub fn body(bytes: &[u8]) -> Result<Body> {
     let (&version, data) = bytes.split_first().ok_or(Error::InvalidData)?;
-    if version == 1 {
+    if version == 4 {
+        let (kind, fields) = postcard::take_from_bytes::<u32>(data)?;
+        if matches!(KINDS.get(kind as usize), Some(BlockKind::Assistant)) {
+            let (key, text, complete, duration_ms, summary): (_, String, bool, Option<u64>, Option<LegacySummary>) = decode(fields)?;
+            return Ok(Body::Assistant { key, text, complete, duration_ms, summary: summary.map(LegacySummary::upgrade) });
+        }
+        return decode(data);
+    }
+    if matches!(version, 1..=3) {
         let (kind, fields) = postcard::take_from_bytes::<u32>(data)?;
         return match KINDS.get(kind as usize) {
             Some(BlockKind::Work) => {
-                let (operations, reasoning) = decode(fields)?;
-                Ok(Body::Work(syntra_core::transcript::WorkGroup { operations, reasoning, ..Default::default() }))
+                let (operations, rest) = if version == 3 {
+                    postcard::take_from_bytes(fields)?
+                } else {
+                    let (records, rest) = postcard::take_from_bytes::<Vec<LegacyOperation>>(fields)?;
+                    (records.into_iter().map(LegacyOperation::upgrade).collect(), rest)
+                };
+                let (reasoning, agents, images) = if version == 1 { (decode(rest)?, Vec::new(), Vec::new()) } else { decode(rest)? };
+                Ok(Body::Work(syntra_core::transcript::WorkGroup { operations, reasoning, agents, images, order: Vec::new() }))
             }
-            Some(BlockKind::Boundary) => Ok(Body::Boundary { compacted: decode(fields)?, automatic: false }),
+            Some(BlockKind::Assistant) if version == 3 => {
+                let (key, text, complete, duration_ms) = decode(fields)?;
+                Ok(Body::Assistant { key, text, complete, duration_ms, summary: None })
+            }
+            Some(BlockKind::Assistant) if version < 3 => {
+                let (key, text, complete) = decode(fields)?;
+                Ok(Body::Assistant { key, text, complete, summary: None, duration_ms: None })
+            }
+            Some(BlockKind::Boundary) if version == 1 => Ok(Body::Boundary { compacted: decode(fields)?, automatic: false }),
             _ => decode(data),
         };
     }
@@ -67,6 +169,7 @@ pub fn queued(batch: &Batch) -> Option<&str> {
 struct Updates<'a> {
     put: Option<(&'a Block, BlockMeta)>,
     text: Vec<&'a Patch>,
+    reply: Option<&'a Patch>,
     output: Vec<&'a Patch>,
 }
 pub fn apply<'a>(db: &Connection, batches: impl Iterator<Item = &'a Batch>) -> Result<()> {
@@ -79,12 +182,20 @@ pub fn apply<'a>(db: &Connection, batches: impl Iterator<Item = &'a Batch>) -> R
         let mut turn_open = None;
         for change in batch.changes.iter() {
             match change {
-                Change::Turn(turn) => turns::insert(db, session, turn)?,
+                Change::Turn(turn) => {
+                    turns::insert(db, session, turn)?;
+                    crate::statistics::index(db, session, turn, false)?;
+                }
                 Change::Workers(w) => {
                     workers.insert(session, w);
                 }
                 Change::Status(s) => {
                     turn_open = Some(s.turn.is_some());
+                    if let Some(failure) = s.failure {
+                        db.prepare_cached("INSERT INTO session_failures VALUES(?,?) ON CONFLICT(session) DO UPDATE SET data=excluded.data")?.execute((session.0, encode(&failure)?))?;
+                    } else {
+                        db.prepare_cached("DELETE FROM session_failures WHERE session=?")?.execute([session.0])?;
+                    }
                     if let Some(c) = s.connection {
                         highest = highest.max(c.0)
                     }
@@ -102,6 +213,7 @@ pub fn apply<'a>(db: &Connection, batches: impl Iterator<Item = &'a Batch>) -> R
                                 updates.text.retain(|p| matches!(p,Patch::AppendText{revision,..} if *revision>block.revision));
                             }
                         }
+                        Patch::FinishReply { .. } => updates.reply = Some(patch),
                         Patch::AppendText { .. } => updates.text.push(patch),
                         Patch::Output { .. } => updates.output.push(patch),
                     }
@@ -139,6 +251,16 @@ pub fn apply<'a>(db: &Connection, batches: impl Iterator<Item = &'a Batch>) -> R
                 append(db, owner, Leaf::Text, 0, *at, text)?;
             }
         }
+        if let Some(Patch::FinishReply { revision, duration, summary, .. }) = updates.reply {
+            let (old, bytes): (u32, Vec<u8>) = db.prepare_cached("SELECT revision,body FROM blocks WHERE id=? AND kind=1")?.query_row([owner], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            if *revision > old {
+                let mut reply = body(&bytes)?;
+                let Body::Assistant { complete: true, duration_ms, summary: slot, .. } = &mut reply else { return Err(Error::InvalidPatch) };
+                *duration_ms = Some(*duration);
+                *slot = Some(summary.clone());
+                db.prepare_cached("UPDATE blocks SET revision=?,body=? WHERE id=?")?.execute((*revision, encode(&(BODY_VERSION, reply))?, owner))?;
+            }
+        }
         for patch in updates.output {
             if let Patch::Output { index, generation, at, text, .. } = patch {
                 output(db, owner, *index, *generation, *at, text)?;
@@ -168,6 +290,9 @@ fn put(db: &Connection, s: SessionId, stream: &[u8], block: &Block, meta: BlockM
     let compact = match &block.body {
         Body::Work(group) => {
             let mut work = group.clone();
+            for viewed in &mut work.images {
+                images::compact(db, s, &viewed.key, &mut viewed.image)?;
+            }
             for (i, item) in work.operations.iter_mut().enumerate() {
                 let index = i as u32;
                 let original = &group.operations[i];
@@ -191,9 +316,16 @@ fn put(db: &Connection, s: SessionId, stream: &[u8], block: &Block, meta: BlockM
             slim = Body::Work(work);
             &slim
         }
-        Body::Assistant { key, text, complete } if text.len() > CHUNK_SIZE => {
+        Body::Image { .. } => {
+            slim = block.body.clone();
+            if let Body::Image { key, image, .. } = &mut slim {
+                images::compact(db, s, key, image)?;
+            }
+            &slim
+        }
+        Body::Assistant { key, text, complete, duration_ms, summary } if text.len() > CHUNK_SIZE => {
             spills.push((Leaf::Text, text.as_str()));
-            slim = Body::Assistant { key: key.clone(), text: String::new(), complete: *complete };
+            slim = Body::Assistant { key: key.clone(), text: String::new(), complete: *complete, summary: summary.clone(), duration_ms: *duration_ms };
             &slim
         }
         Body::User { text, .. } if text.len() > CHUNK_SIZE => {
@@ -222,6 +354,7 @@ fn put(db: &Connection, s: SessionId, stream: &[u8], block: &Block, meta: BlockM
         ON CONFLICT(session,stream,block) DO UPDATE SET revision=excluded.revision,kind=excluded.kind,bytes=excluded.bytes,lines=excluded.lines,words=excluded.words,in_word=excluded.in_word,at_ms=excluded.at_ms,body=excluded.body,pending=excluded.pending RETURNING id",
         )?
         .query_row(params![s.0, stream, id, block.revision, kind, meta.bytes, meta.lines, words(text), in_word(text), block.at_ms, encode(&(BODY_VERSION, compact))?, !block.is_settled()], |r| r.get(0))?;
+    images::bind(db, s, owner, compact)?;
     if !base.is_empty() {
         part(db, owner, BASE, 0, 0, None, &base)?;
     }
@@ -321,6 +454,14 @@ pub fn fork(db: &Connection, parent: SessionId, child: SessionId, count: u32) ->
     while let Some(row) = rows.next()? {
         let owner = row.get(1)?;
         let content = body(&row.get::<_, Vec<u8>>(2)?)?;
+        if matches!(content, Body::Image { .. } | Body::Work(_)) {
+            db.prepare_cached(
+                "INSERT INTO session_images(session,image,owner,digest,failure)
+                SELECT ?1,CASE WHEN image LIKE 'legacy/%' THEN 'legacy/' || ?2 || substr(image,length('legacy/' || owner)+1) ELSE image END,
+                ?2,digest,failure FROM session_images WHERE owner=?3 AND session=?4",
+            )?
+            .execute((child.0, owner, row.get::<_, i64>(0)?, parent.0))?;
+        }
         if let Body::User { attachments, .. } = &content {
             trash::remember(db, child, attachments)?;
         }
@@ -363,7 +504,7 @@ pub fn index(db: &Connection, s: SessionId, scope: &Scope) -> Result<Index> {
     Ok(Index { through, metas })
 }
 
-fn range(db: &Connection, owner: i64, leaf: Leaf, from: u64, to: u64) -> Result<String> {
+pub(super) fn range(db: &Connection, owner: i64, leaf: Leaf, from: u64, to: u64) -> Result<String> {
     if from >= to {
         return Ok(String::new());
     }
@@ -454,6 +595,7 @@ pub fn read(db: &Connection, s: SessionId, scope: &Scope, requested: Range<u32>)
             break;
         }
         let mut b = body(data)?;
+        images::scope(s, owner, &mut b);
         let mut previews = Vec::new();
         match &mut b {
             Body::Assistant { text, .. } if (text.len() as u64) < bytes => {

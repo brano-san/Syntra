@@ -18,11 +18,12 @@ pub(super) struct Heights {
     pub revision: u64,
     columns: u32,
     line: f32,
+    collapse_prompts: bool,
 }
 
 impl Heights {
-    pub fn build(metas: &[BlockMeta], width: f32, scale: f32) -> Self {
-        let mut h = Self::default();
+    pub fn build(metas: &[BlockMeta], width: f32, scale: f32, collapse_prompts: bool) -> Self {
+        let mut h = Self { collapse_prompts, ..Self::default() };
         h.rebuild(metas, width, scale);
         h
     }
@@ -63,7 +64,24 @@ impl Heights {
                     BlockKind::Assistant => 46.,
                     _ => 12.,
                 };
-                meta.lines.max(meta.bytes.div_ceil(self.columns)).max(1) as f32 * self.line + chrome
+                let lines = meta.lines.max(meta.bytes.div_ceil(self.columns)).max(1);
+                if self.collapse_prompts && meta.kind == BlockKind::User && lines > super::prompts::LIMIT as u32 {
+                    super::prompts::PREVIEW as f32 * self.line + chrome + 26.
+                } else {
+                    lines as f32 * self.line + chrome
+                }
+            }
+        }
+    }
+
+    pub fn restore_expanded(&mut self, metas: &[BlockMeta], expanded: &[crate::model::Expanded]) {
+        if self.collapse_prompts {
+            for entry in expanded {
+                let i = entry.block.0 as usize;
+                if let Some(meta) = metas.get(i).filter(|m| m.kind == BlockKind::User) {
+                    let height = meta.lines.max(meta.bytes.div_ceil(self.columns)).max(1) as f32 * self.line + 78.;
+                    self.update(i, height, false);
+                }
             }
         }
     }

@@ -1,9 +1,12 @@
 use syntra_core::phrase::pick;
 use crate::markdown::{Markdown, Kind};
-use crate::model::{Leaf, OperationField, TextPosition};
+use crate::model::{Expanded, Leaf, OperationField, TextPosition, ViewState};
+use super::work::{self, Entry, Timeline};
 use syntra_core::event::{ApprovalSubject, ChangeKind, FileChange};
 use syntra_core::phrase;
-use syntra_core::transcript::{Block, BlockId, Body};
+use syntra_core::records::ActivityDetail;
+use syntra_core::transcript::{Block, BlockId, Body, WorkGroup};
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::ops::Range;
 
@@ -13,11 +16,127 @@ pub(super) fn pos(block: BlockId, leaf: Leaf, byte: u64) -> TextPosition {
 pub(super) fn first(block: BlockId) -> TextPosition {
     pos(block, Leaf::Text, 0)
 }
+pub(super) fn selection_start(block: BlockId) -> TextPosition {
+    TextPosition { after: true, ..first(block) }
+}
 pub(super) fn last(block: BlockId) -> TextPosition {
     pos(block, operation(u32::MAX, OperationField::Error, u16::MAX), u64::MAX)
 }
 pub(super) fn operation(index: u32, field: OperationField, part: u16) -> Leaf {
     Leaf::Operation { index, field, part }
+}
+
+#[derive(Debug, PartialEq)]
+pub struct ActivityView {
+    codex: bool,
+    detail: ActivityDetail,
+    expanded: Vec<Expanded>,
+    folded: HashSet<(BlockId, Leaf)>,
+    more: HashSet<(BlockId, u32)>,
+}
+
+pub(super) struct Span {
+    pub leaf: Leaf,
+    pub range: Range<u64>,
+    note: Option<(usize, u64)>,
+}
+
+impl Span {
+    fn field(leaf: Leaf) -> Self {
+        Self { leaf, range: 0..u64::MAX, note: None }
+    }
+
+    pub(super) fn includes(&self, leaf: Leaf, origin: u64) -> bool {
+        self.leaf == leaf && self.note.is_none_or(|(_, base)| base <= origin && origin <= self.range.end)
+    }
+}
+
+impl ActivityView {
+    pub(super) fn capture(state: &ViewState, interact: &super::Interactions, detail: ActivityDetail, blocks: std::ops::RangeInclusive<BlockId>) -> Self {
+        Self {
+            codex: interact.codex,
+            detail,
+            expanded: state.expanded.iter().copied().filter(|e| blocks.contains(&e.block)).collect(),
+            folded: interact.folded_files.iter().copied().filter(|(id, _)| blocks.contains(id)).collect(),
+            more: interact.more.iter().copied().filter(|(id, _)| blocks.contains(id)).collect(),
+        }
+    }
+
+    pub(super) fn ranges(&self, timeline: &Timeline, group: &WorkGroup, block: BlockId, range: (TextPosition, TextPosition), ru: bool) -> Vec<Span> {
+        let mut spans = Vec::new();
+        timeline.visible(block, &self.expanded, |entry| match entry {
+            Entry::Reasoning(i, offset) => {
+                let base = offset as u64;
+                let end = base + pick(&group.reasoning[i], ru).len() as u64;
+                spans.push(Span { leaf: Leaf::Text, range: base..end, note: Some((i, base)) });
+            }
+            Entry::Operation(i) => {
+                use OperationField::*;
+                let record = &group.operations[i];
+                let index = i as u32;
+                let field = |kind| Span::field(operation(index, kind, 0));
+                let changes = &record.result.changes;
+                let edit = work::is_edit(record);
+                let single = edit && changes.len() == 1;
+                spans.push(field(Title));
+                let expand = Expanded::new(block, work::solo(group).is_none().then_some(index));
+                if !self.expanded.contains(&expand) {
+                    return;
+                }
+                if record.operation.input.is_some() && !(edit && changes.iter().any(|c| c.diff.is_some())) {
+                    spans.push(field(Input));
+                }
+                if record.output.end() > 0 {
+                    spans.push(field(Output));
+                }
+                let limit = if self.more.contains(&(block, index)) { changes.len() } else { 6 };
+                for (part, change) in changes.iter().take(limit).enumerate() {
+                    let leaf = operation(index, Diff, part as u16);
+                    if let Some(diff) = change.diff.as_deref().filter(|_| single || !self.folded.contains(&(block, leaf))) {
+                        let mut span = Span::field(leaf);
+                        span.range.start = (diff.len() - changed_lines(diff).len()) as u64;
+                        spans.push(span);
+                    }
+                }
+                if work::separate_error(record).is_some() {
+                    spans.push(field(Error));
+                }
+            }
+            _ => {}
+        });
+        if spans.is_empty() {
+            return spans;
+        }
+        let locate = |p: TextPosition| {
+            if p.block < block || p == selection_start(block) {
+                Some((0, 0))
+            } else if p.block > block || p == last(block) {
+                Some((spans.len() - 1, u64::MAX))
+            } else {
+                spans.iter().position(|span| span.includes(p.leaf, p.byte)).map(|i| (i, p.byte))
+            }
+        };
+        let (Some(a), Some(b)) = (locate(range.0), locate(range.1)) else { return Vec::new() };
+        let (start, from) = a.min(b);
+        let (end, to) = a.max(b);
+        spans[start].range.start = spans[start].range.start.max(from);
+        spans[end].range.end = spans[end].range.end.min(to);
+        spans.truncate(end + 1);
+        spans.drain(..start);
+        spans
+    }
+}
+
+pub(super) fn work_ranges(group: &WorkGroup, block: BlockId, range: (TextPosition, TextPosition), ru: bool, root: &str, activity: Option<&ActivityView>) -> Vec<Span> {
+    if let Some(view) = activity {
+        let timeline = Timeline::new(group, view.detail, root, ru);
+        return view.ranges(&timeline, group, block, range, ru);
+    }
+    let (a, b) = range;
+    if a.block == b.block && a.leaf == b.leaf && matches!(a.leaf, Leaf::Operation { index, .. } if (index as usize) < group.operations.len()) {
+        return vec![Span { leaf: a.leaf, range: a.byte..b.byte, note: None }];
+    }
+    Vec::new()
 }
 
 pub(super) fn selected(block: BlockId, leaf: Leaf, range: (TextPosition, TextPosition)) -> Range<u64> {
@@ -31,7 +150,7 @@ pub(super) fn selected(block: BlockId, leaf: Leaf, range: (TextPosition, TextPos
     start..end
 }
 
-fn cut<'a>(text: &'a str, offset: u64, range: &Range<u64>) -> &'a str {
+pub(super) fn cut<'a>(text: &'a str, offset: u64, range: &Range<u64>) -> &'a str {
     let start = text.ceil_char_boundary((range.start.saturating_sub(offset) as usize).min(text.len()));
     let end = text.floor_char_boundary((range.end.saturating_sub(offset) as usize).min(text.len()));
     text.get(start..end).unwrap_or_default()
@@ -73,7 +192,7 @@ pub(crate) fn markdown_text(doc: &Markdown, src: &str, range: Range<u64>, out: &
                 if !out.is_empty() && !out.ends_with('\n') {
                     out.push('\n')
                 }
-                if a == 0 {
+                if a == 0 && r.origin().is_some_and(|origin| range.start < origin as u64) {
                     for _ in 0..part.quote {
                         out.push_str("> ")
                     }
@@ -112,7 +231,7 @@ pub(super) fn approval_text(subject: &ApprovalSubject) -> String {
     }
 }
 
-pub fn copy_text(blocks: &[Arc<Block>], from: TextPosition, to: TextPosition, out: &mut String, ru: bool, root: &str) {
+pub fn copy_text(blocks: &[Arc<Block>], from: TextPosition, to: TextPosition, out: &mut String, ru: bool, root: &str, activity: Option<&ActivityView>) {
     let range = (from.min(to), from.max(to));
     for block in blocks.iter().filter(|b| b.id >= range.0.block && b.id <= range.1.block) {
         let selection = |leaf| selected(block.id, leaf, range);
@@ -120,6 +239,7 @@ pub fn copy_text(blocks: &[Arc<Block>], from: TextPosition, to: TextPosition, ou
         let plain = |out: &mut String, s: &str| write(out, cut(s, 0, &text_range), "\n");
         match &block.body {
             Body::User { text, .. } => plain(out, text),
+            Body::Assistant { text, complete, .. } if activity.is_some_and(|view| view.codex) => markdown_text(&Markdown::codex(text, !complete), text, text_range, out),
             Body::Assistant { text, .. } => markdown_text(&Markdown::parse(text), text, text_range, out),
             Body::Notice { text, detail, .. } => {
                 let text = pick(text, ru);
@@ -166,26 +286,28 @@ pub fn copy_text(blocks: &[Arc<Block>], from: TextPosition, to: TextPosition, ou
                 }
             }
             Body::Work(group) => {
-                let mut offset = 0;
-                for note in &group.reasoning {
-                    let note = pick(note, ru);
-                    write(out, cut(&note, offset, &text_range), "\n");
-                    offset += note.len() as u64 + 1;
-                }
-                for (i, record) in group.operations.iter().enumerate() {
-                    let mut field = |kind, part, base, s: &str| write(out, cut(s, base, &selection(operation(i as u32, kind, part))), "\n");
-                    field(OperationField::Title, 0, 0, super::work::relative(&pick(&record.operation.title, ru), root));
-                    if record.operation.input.is_some() {
-                        field(OperationField::Input, 0, 0, &super::work::input(&record.operation, root, ru))
+                for span in work_ranges(group, block.id, range, ru, root, activity) {
+                    let mut append = |base, text: &str| write(out, cut(text, base, &span.range), "\n");
+                    if let Some((i, base)) = span.note {
+                        append(base, &pick(&group.reasoning[i], ru));
                     }
-                    field(OperationField::Output, 0, record.output.dropped, &pick(&record.output.text, ru));
-                    for (n, change) in record.result.changes.iter().enumerate() {
-                        if let Some(diff) = &change.diff {
-                            field(OperationField::Diff, n as u16, 0, diff)
+                    if let Leaf::Operation { index, field, part } = span.leaf {
+                        let r = &group.operations[index as usize];
+                        match field {
+                            OperationField::Title => append(0, &work::row_title(r, root, ru)),
+                            OperationField::Input => append(0, &work::input(&r.operation, root, ru)),
+                            OperationField::Output => append(r.output.dropped, &pick(&r.output.text, ru)),
+                            OperationField::Diff => {
+                                if let Some(diff) = r.result.changes.get(part as usize).and_then(|c| c.diff.as_deref()) {
+                                    append(0, diff);
+                                }
+                            }
+                            OperationField::Error => {
+                                if let Some(error) = &r.result.error {
+                                    append(0, &pick(error, ru));
+                                }
+                            }
                         }
-                    }
-                    if let Some(error) = &record.result.error {
-                        field(OperationField::Error, 0, 0, &pick(error, ru))
                     }
                 }
             }

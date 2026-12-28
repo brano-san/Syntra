@@ -35,15 +35,15 @@ fn simultaneous_streams_and_rich_replies() {
     for cell in ["Stage", "Result", "Build", "OK", "rust", "let value = 42;"] {
         assert_eq!(count(&s.tree(), Role::Text, cell), 1);
     }
-    s.click(Role::ToggleButton, "Ran");
-
-    s.click(Role::ToggleButton, "Check Git version");
+    s.click(Role::ToggleButton, "Ran git --version");
     s.wait_text("git version");
     s.shot("operations");
-    s.click(Role::ToggleButton, "Ran");
-    assert!(!has(&s.tree(), Role::Text, "git version"));
+    s.click(Role::ToggleButton, "Ran git --version");
+    s.wait("command collapsed", |tree| !has(tree, Role::Text, "git version"));
     s.click(Role::ToggleButton, "Edited");
+    s.wait("edit expanded", |tree| has(tree, Role::ToggleButton, "sample.txt"));
     s.click(Role::ToggleButton, "sample.txt");
+    s.wait_text("+gamma");
     assert_eq!(count(&s.tree(), Role::Text, "Changes"), 0);
     assert_eq!(count(&s.tree(), Role::Button, "Copy diff"), 1);
     assert_eq!(count(&s.tree(), Role::Text, "sample.txt"), 1);

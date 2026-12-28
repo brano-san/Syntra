@@ -89,12 +89,12 @@ fn imported() -> (App, SessionId) {
     c.editor.insert("draft", false);
     let attachment = Attachment { source: TargetPath { target: Target::Local, path: "D:/private.png".into() }, media_type: "image/png".into(), image: true };
     let blocks: Vec<_> = [
-        Body::Assistant { key: "missing".into(), text: "unloaded".into(), complete: true },
+        Body::Assistant { key: "missing".into(), text: "unloaded".into(), complete: true, summary: None, duration_ms: None },
         Body::User { key: "first".into(), text: "проверка".into(), attachments: vec![attachment], steering: false, delivery: Delivery::Accepted },
         Body::Notice { text: "private notice".into(), detail: Some("private detail".into()), severity: Severity::Info },
         Body::User { key: "failed".into(), text: "rejected".into(), attachments: vec![], steering: false, delivery: Delivery::Rejected },
-        Body::Assistant { key: "partial".into(), text: "unfinished".into(), complete: false },
-        Body::Assistant { key: "last".into(), text: "ответ".into(), complete: true },
+        Body::Assistant { key: "partial".into(), text: "unfinished".into(), complete: false, summary: None, duration_ms: None },
+        Body::Assistant { key: "last".into(), text: "ответ".into(), complete: true, summary: None, duration_ms: None },
     ]
     .into_iter()
     .enumerate()
@@ -206,7 +206,7 @@ fn transfer_creates_an_isolated_draft_only_with_the_confirmed_text() {
         c.editor.draft.attachments.push(Attachment { source: TargetPath { target: Target::Local, path: "private.png".into() }, media_type: "image/png".into(), image: true });
         let original = c.editor.draft.clone();
         a.settings.project_models.push(ProjectModel { project: c.meta.project, target: c.meta.root.target.clone(), provider: dest, model: "id2".into(), effort: Some("low".into()) });
-        a.setup.insert((dest, c.meta.root.target.clone()), model_setup("Recipient"));
+        a.setup.insert((dest, c.meta.root.target.clone(), c.meta.history.login), model_setup("Recipient"));
         frame(&mut a, width);
         let confirm = reviewed_transfer(&mut a, id, &mut cx);
         let expected = format!("Вы\nпроверка\n\n{}\nответ!", provider.label());
@@ -301,7 +301,7 @@ fn comparison_rejects_late_reports_and_hides_text_when_the_account_changes() {
     frame(&mut a, 1280.);
     assert!(a.surface.tree.nodes.iter().any(|n| n.role == Role::Text && n.name.contains("Отдельный результат")));
     a.event(Event::Text("Не в черновик".into()), &mut cx);
-    let account = (a.chats[&id].meta.provider, a.chats[&id].meta.root.target.clone());
+    let account = (a.chats[&id].meta.provider, a.chats[&id].meta.root.target.clone(), None);
     let setup = a.setup.insert(account.clone(), ProviderSetup::SignedOut { executable: "mock".into(), command: "login".into() });
     frame(&mut a, 380.);
     assert!(a.surface.tree.nodes.iter().any(|n| n.name.contains("Перед сверкой войдите")));

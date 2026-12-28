@@ -1,4 +1,8 @@
 use super::*;
+mod draw;
+mod preview;
+pub(super) use draw::{Context, draw};
+use syntra_core::records::QueueDraft;
 
 #[derive(Default)]
 pub(super) struct PanelState {
@@ -9,9 +13,108 @@ pub(super) struct PanelState {
     offset: usize,
     visible: usize,
     area: Rect,
+    collapsed: bool,
+    editing: Option<Editing>,
+    removed: Option<(Arc<QueueItem>, usize, Instant)>,
+    preview: Option<preview::Preview>,
+    motion: draw::Motion,
+    drag_scroll: Option<Instant>,
+}
+
+struct Editing {
+    message: NativeId,
+    generation: u64,
+    editor: Editor,
+    saving: bool,
 }
 
 impl PanelState {
+    pub(super) fn restored(draft: Option<QueueDraft>) -> Self {
+        let editing = draft.map(|d| Editing { message: d.message, generation: token(), saving: false, editor: Editor::from_draft(Draft { text: d.text.to_string(), cursor: d.cursor, ..Default::default() }) });
+        Self { editing, ..Default::default() }
+    }
+
+    pub(super) fn start(&mut self, item: &QueueItem) -> u64 {
+        let generation = token();
+        let draft = Draft { text: item.draft.text.clone(), cursor: item.draft.cursor, ..Default::default() };
+        self.editing = Some(Editing { message: item.message.clone(), generation, saving: false, editor: Editor::from_draft(draft) });
+        self.collapsed = false;
+        generation
+    }
+
+    pub(super) fn finish(&mut self, message: &NativeId, success: bool) -> bool {
+        let Some(edit) = self.editing.as_mut().filter(|e| e.message == *message) else { return false };
+        if success {
+            self.editing = None;
+        } else {
+            edit.saving = false;
+        }
+        success
+    }
+
+    pub(super) fn active(&self, generation: u64) -> bool {
+        self.editing.as_ref().is_some_and(|e| e.generation == generation && !e.saving)
+    }
+
+    pub(super) fn can_edit(&self, generation: u64, key: char) -> bool {
+        self.editing.as_ref().is_some_and(|e| e.generation == generation && !e.saving && e.editor.can_edit(key))
+    }
+
+    pub(super) fn editor(&mut self, generation: u64) -> Option<&mut Editor> {
+        self.editing.as_mut().filter(|e| e.generation == generation && !e.saving).map(|e| &mut e.editor)
+    }
+
+    pub(super) fn save_due(&mut self, session: SessionId, now: Instant, force: bool, effects: &mut Vec<Effect>) -> Option<Duration> {
+        if self.removed.as_ref().is_some_and(|(_, _, until)| *until <= now) {
+            self.removed = None;
+        }
+        let edit = self.editing.as_mut().filter(|e| !e.saving)?;
+        let due = edit.editor.due?;
+        if !force && due > now {
+            return Some(due - now);
+        }
+        edit.editor.due = None;
+        let d = &edit.editor.draft;
+        effects.push(Effect::Queue { session, message: edit.message.clone(), action: QueueAction::SaveDraft(d.text.as_str().into(), d.cursor) });
+        None
+    }
+
+    pub(super) fn toggle(&mut self) {
+        if self.editing.is_none() {
+            self.collapsed = !self.collapsed;
+        }
+    }
+
+    pub(super) fn removed(&mut self, item: Arc<QueueItem>, index: usize) {
+        self.removed = Some((item, index, Instant::now() + Duration::from_secs(8)));
+    }
+
+    pub(super) fn undo(&self, message: &NativeId) -> Option<QueueAction> {
+        let (item, index, until) = self.removed.as_ref()?;
+        (item.message == *message && *until > Instant::now() && !self.state.busy).then(|| QueueAction::Restore(item.clone(), *index))
+    }
+
+    pub(super) fn update(&mut self, state: QueueView) {
+        if state.items.is_empty() && !state.busy {
+            self.collapsed = false;
+        }
+        if !state.busy && self.removed.as_ref().is_some_and(|(item, ..)| state.items.iter().any(|i| i.message == item.message)) {
+            self.removed = None;
+        }
+        if state.items != self.state.items {
+            self.preview = None;
+        }
+        self.state = state;
+    }
+
+    pub(super) fn drop_index(&self, x: f32, y: f32) -> Option<usize> {
+        if !self.area.contains(x, y) || self.visible == 0 || self.collapsed || self.state.busy || self.editing.is_some() {
+            return None;
+        }
+        let relative = ((y - self.area.y) * self.visible as f32 / self.area.h) as usize;
+        Some(self.offset + relative.min(self.visible - 1))
+    }
+
     pub fn contains(&self, x: f32, y: f32) -> bool {
         self.state.items.len() > self.visible && x >= self.area.x && y >= self.area.y && x < self.area.right() && y < self.area.bottom()
     }
@@ -100,7 +203,13 @@ fn merge_input(draft: &mut Draft, current: &Draft) {
 
 impl App {
     pub(super) fn queue_action(&mut self, id: SessionId, message: NativeId, action: QueueAction) {
-        let Some(c) = self.chats.get_mut(&id).filter(|c| !c.outbox.state.busy && c.outbox.taking.is_none()) else { return };
+        if let QueueAction::Steer(conn, turn) = &action {
+            if self.chats.get(&id).and_then(|c| self.queue_steer(c)).as_ref() != Some(&(*conn, turn.clone())) {
+                self.error(if self.lang().0 { "Ход изменился. Проверьте очередь." } else { "The turn changed. Check the queue." });
+                return;
+            }
+        }
+        let Some(c) = self.chats.get_mut(&id).filter(|c| !c.outbox.state.busy && c.outbox.taking.is_none() && c.outbox.editing.is_none()) else { return };
         let Some(item) = c.outbox.state.items.iter().find(|i| i.message == message) else { return };
         if let QueueAction::Take(revision) = action {
             let draft = &c.editor.draft;
@@ -135,6 +244,110 @@ impl App {
         }
         self.effects.push(Effect::Queue { session: id, message, action });
     }
+
+    pub(super) fn queue_steer(&self, c: &Chat) -> Option<(ConnectionId, NativeId)> {
+        if c.outbox.state.items.is_empty() || c.status.turn.is_none() {
+            return None;
+        }
+        let target = &c.meta.root.target;
+        let ready = matches!(self.hosts.get(target),Some(HostStatus::Ready(facts)) if target.accepts(c.meta.facts.as_deref(),facts).is_ok())
+            && self.targets.contains(target)
+            && matches!(self.setup.get(&(c.meta.provider, target.clone(), c.meta.history.login)), Some(ProviderSetup::Ready { .. }));
+        let wanted = &c.meta.settings;
+        let matches = c.status.applied.as_ref().is_some_and(|a| wanted.permissions == a.permissions && wanted.fast == a.fast && (wanted.model.is_none() || wanted.model == a.model) && (wanted.effort.is_none() || wanted.effort == a.effort));
+        if c.meta.provider != ProviderKind::Codex
+            || !self.settings.enabled(c.meta.provider)
+            || c.status.link != Link::Ready
+            || !matches
+            || c.meta.archived
+            || c.meta.history.issue.is_some()
+            || c.meta.settings.awaiting_catalog
+            || c.save_failed
+            || c.saving_settings > 0
+            || !c.can_steer()
+            || !ready
+            || !c.status.approvals.is_empty()
+            || c.status.turn.as_ref().is_none_or(|t| t.interrupting)
+            || c.pending.is_some()
+            || c.interrupt.is_some()
+            || c.outbox.adding.is_some()
+            || c.outbox.taking.is_some()
+            || c.outbox.state.pause.is_some()
+            || c.outbox.state.busy
+            || c.outbox.editing.is_some()
+        {
+            return None;
+        }
+        c.live()
+    }
+
+    pub(super) fn finish_queue_edit(&mut self, session: SessionId, save: bool) {
+        let Some(q) = self.chats.get_mut(&session).map(|c| &mut c.outbox).filter(|q| !q.state.busy) else { return };
+        let Some(edit) = q.editing.as_ref().filter(|e| !e.saving && e.editor.preedit.text.is_empty()) else { return };
+        if save && edit.editor.draft.text.trim().is_empty() && !q.state.items.iter().any(|i| i.message == edit.message && !i.draft.attachments.is_empty()) {
+            self.error(if self.lang().0 { "Введите сообщение или удалите его из очереди." } else { "Enter a message or remove it from the queue." });
+            return;
+        }
+        q.save_due(session, Instant::now(), true, &mut self.effects);
+        let Some(edit) = q.editing.as_mut() else { return };
+        edit.saving = true;
+        let draft = &edit.editor.draft;
+        let action = QueueAction::Finish(save.then(|| (draft.text.as_str().into(), draft.cursor)));
+        self.effects.push(Effect::Queue { session, message: edit.message.clone(), action });
+    }
+
+    pub(super) fn queue_key(&mut self, k: Key, m: Mods, repeat: bool, cx: &mut dyn WindowCx) -> bool {
+        use Key::*;
+        if self.capture.is_some() {
+            return false;
+        }
+        if let Some(f @ Field::Queue(id, _)) = self.field() {
+            match k {
+                Tab | F(6) => return false,
+                Escape
+                    if self.chats.get_mut(&id).and_then(|c| c.outbox.editing.as_mut()).is_some_and(|e| {
+                        let active = !e.editor.preedit.text.is_empty();
+                        e.editor.preedit = Preedit::default();
+                        active
+                    }) => {}
+                Enter if m.shift => self.insert(f, "\n", false),
+                Enter | Escape => {
+                    if !repeat {
+                        self.finish_queue_edit(id, k == Enter)
+                    }
+                }
+                Char(c) if m.ctrl && !matches!(c, 'v' | 'x' | 'a' | 'c' | 'z' | 'y') => return false,
+                _ => self.edit_key(f, k, m, cx),
+            }
+            return true;
+        }
+        let Some(Action::Queue(id, key, _) | Action::QueueFiles(id, key) | Action::QueueHandle(id, key)) = self.focused.clone() else { return false };
+        match k {
+            Up | Down if m.alt => {
+                let Some(q) = self.chats.get(&id).map(|c| &c.outbox) else { return false };
+                let Some(i) = q.state.items.iter().position(|i| i.message == key) else { return false };
+                if (k == Up && i > 0) || (k == Down && i + 1 < q.state.items.len()) {
+                    if let Some(c) = self.chats.get_mut(&id) {
+                        let q = &mut c.outbox;
+                        if k == Up && i == q.offset || k == Down && i + 1 == q.offset + q.visible {
+                            q.scroll(k == Down)
+                        }
+                    }
+                    self.queue_action(id, key, if k == Up { QueueAction::Up } else { QueueAction::Down });
+                }
+            }
+            Delete if !repeat => self.queue_action(id, key, QueueAction::Remove),
+            Enter if m.ctrl => {}
+            Escape => self.focus_field(Field::Composer(id)),
+            PageUp | PageDown => {
+                if let Some(c) = self.chats.get_mut(&id) {
+                    c.outbox.page(&key, k == PageDown);
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
 }
 
 fn heading(pause: Option<QueuePause>) -> L {
@@ -151,81 +364,4 @@ fn heading(pause: Option<QueuePause>) -> L {
         Some(QueuePause::Storage) => L::QueueStorage,
         Some(QueuePause::ChangedTurn) => L::QueueChanged,
     }
-}
-
-pub(super) fn draw<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Surface, c: &mut Chat, enabled: bool, r: Rect) -> f32 {
-    let q = &mut c.outbox;
-    let count = q.state.items.len();
-    if count == 0 {
-        return r.bottom();
-    }
-    let p = ui.palette;
-    let k = ui.scale;
-    let l = Lang(ui.russian);
-    let id = c.meta.id;
-    let row = 26. * k;
-    q.visible = (((r.h - 80. * k) / row) as usize).clamp(1, 3).min(count);
-    q.offset = q.offset.min(count - q.visible);
-    let h = (q.visible + 1) as f32 * row;
-    let y = r.bottom() - h - 4. * k;
-    q.area = Rect::new(r.x, y, r.w, h);
-    let mut end = r.right();
-    if enabled && q.state.pause.is_some() && !c.meta.archived && c.status.turn.is_none() && c.status.approvals.is_empty() && !q.state.busy {
-        let name = l.t(L::QueueContinue);
-        let width = (ui.measure(name, Style::Control) + 14. * k).min(r.w * 0.43);
-        end -= width;
-        let b = Rect::new(end, y, width, row);
-        ui.gfx.dl.round_rect(b.inset(0., 2. * k), p.input, 6. * k);
-        surface.button(ui, b, Action::Queue(id, q.state.items[0].message.clone(), QueueAction::Continue), name, name);
-    }
-    for (down, visible, label, glyph) in [(true, q.offset + q.visible < count, L::QueueLater, "⌄"), (false, q.offset > 0, L::QueueEarlier, "⌃")] {
-        if visible {
-            end -= row;
-            surface.button(ui, Rect::new(end, y, row, row), Action::ScrollQueue(id, down), l.t(label), glyph);
-        }
-    }
-    let label = format!("{} · {count}", l.t(heading(q.state.pause)));
-    let title = Rect::new(r.x + 5. * k, y, (end - r.x - 7. * k).max(0.), row);
-    ui.label(title, &label, Style::Caption, if q.state.pause.is_some() { p.amber } else { p.secondary });
-    surface.tree.nodes.push(Node::new(id.0 ^ 0x3200000000000000, Some(surface.parent), Role::Text, label, title));
-    for (index, item) in q.state.items.iter().enumerate().skip(q.offset).take(q.visible) {
-        let y = y + row * (index - q.offset + 1) as f32;
-        let d = &item.draft;
-        let line = d.text[..d.text.floor_char_boundary(256.min(d.text.len()))].lines().next().unwrap_or_default();
-        let name = format!("{} · {}", index + 1, if line.is_empty() && !d.attachments.is_empty() { l.t(L::Attachments) } else { line });
-        let mut right = r.right();
-        let area = Rect::new(r.x, y, r.w, row);
-        ui.gfx.dl.rect(Rect::new(r.x, y, r.w, k), p.border);
-        if !q.state.busy {
-            for (action, show, label, glyph) in [(QueueAction::Remove, true, L::QueueRemove, "×"), (QueueAction::Down, index + 1 < count, L::QueueDown, "↓"), (QueueAction::Up, index > 0, L::QueueUp, "↑")] {
-                if show {
-                    right -= row;
-                    surface.button(ui, Rect::new(right, y, row, row), Action::Queue(id, item.message.clone(), action), &format!("{} · {name}", l.t(label)), glyph);
-                }
-            }
-        }
-        if !d.attachments.is_empty() {
-            let files = format!("+{}", d.attachments.len());
-            right -= 36. * k;
-            paint::center(ui, Rect::new(right, y, 36. * k, row), &files, Style::Caption, p.secondary);
-        }
-        let text = Rect::new(area.x, y, (right - area.x).max(0.), row);
-        if !q.state.busy {
-            if ui.hovered(text) {
-                ui.gfx.dl.round_rect(text.inset(k, k), p.hover, 5. * k);
-            }
-            let edit = format!("{} · {name} · {} {}", l.t(L::QueueEdit), l.t(L::Attachments), d.attachments.len());
-            surface.put(text, Action::Queue(id, item.message.clone(), QueueAction::Take(c.editor.draft.revision.saturating_add(1))), Role::Button, &edit);
-        }
-        let mut label = text.inset(5. * k, 0.);
-        if !q.state.busy {
-            let x = text.right() - 19. * k;
-            let y = text.y + 7. * k;
-            let pencil = [(0., 12.), (1., 8.), (9., 0.), (12., 3.), (4., 11.), (0., 12.)].map(|(dx, dy)| (x + dx * k, y + dy * k));
-            ui.gfx.dl.polyline(&pencil, 1.2 * k, p.secondary);
-            label.w = (label.w - 21. * k).max(0.);
-        }
-        ui.label(label, &name, Style::Control, p.text);
-    }
-    y
 }

@@ -257,7 +257,7 @@ impl Engine {
             self.emit(Update::Imported { request, session: None, warnings: 0 });
             return;
         }
-        stamp.account = self.history_account(&QuotaScope { provider, target: target.clone() });
+        stamp.account = self.history_account(&QuotaScope { login: None, provider, target: target.clone() });
         let id = SessionId::fresh();
         let mut meta = SessionMeta {
             id,

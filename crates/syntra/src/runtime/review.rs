@@ -73,7 +73,7 @@ impl Engine {
         let mut meta = SessionMeta {
             id,
             external_id: None,
-            history: Arc::new(SessionHistory { review: Some(ReviewOrigin { parent, thread: source }), account: s.meta.history.account, ..Default::default() }),
+            history: Arc::new(SessionHistory { login: s.meta.history.login, review: Some(ReviewOrigin { parent, thread: source }), account: s.meta.history.account, ..Default::default() }),
             pinned: false,
             title: format!("{label} · {}", s.meta.title.chars().take(80).collect::<String>()),
             titled_by_user: true,
@@ -118,7 +118,7 @@ impl Engine {
         match &routed.event {
             AgentEvent::Ready(ready) if routed.scope == Scope::Foreground && matches!(review.phase, Phase::Opening) => {
                 let key = &ready.external_id;
-                let scope = QuotaScope { provider: ProviderKind::Codex, target: review.meta.root.target.clone() };
+                let scope = QuotaScope { login: review.meta.history.login, provider: ProviderKind::Codex, target: review.meta.root.target.clone() };
                 if !review.valid(self)
                     || !ready.capabilities.separate_review
                     || ready.settings.permissions != PermissionMode::ReadOnly

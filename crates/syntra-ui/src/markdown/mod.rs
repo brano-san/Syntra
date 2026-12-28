@@ -141,17 +141,20 @@ fn is_link(link: &str, code: bool) -> bool {
         && (extension || ["./", "../"].iter().any(|p| path.starts_with(p)) || path.strip_prefix('/').is_some_and(|rest| rest.trim_end_matches('/').contains('/')) || link.trim_start_matches('\\').contains('\\') || path.contains('/') && (path != link || nested))
 }
 
-#[derive(Default, Debug, PartialEq, Eq)]
+#[derive(Default, Debug, PartialEq)]
 pub(crate) enum Kind {
     #[default]
     Prose,
     Heading(u8),
     Formula,
+    Activity(syntra_core::directives::Kind),
     Cell {
         row: usize,
         column: usize,
         table: usize,
         at: usize,
+        end: usize,
+        alignment: pulldown_cmark::Alignment,
     },
     Code {
         language: String,
@@ -161,7 +164,7 @@ pub(crate) enum Kind {
     Rule,
 }
 
-#[derive(Default, Debug, PartialEq, Eq)]
+#[derive(Default, Debug, PartialEq)]
 pub(crate) struct Part {
     pub kind: Kind,
     pub quote: u8,
@@ -281,6 +284,59 @@ impl Markdown {
             + self.unresolved.iter().map(String::capacity).sum::<usize>()
     }
 
+    pub fn codex(src: &str, streaming: bool) -> Self {
+        let presentation = syntra_core::directives::parse(src, streaming);
+        Self::with_activities(src, 0..presentation.visible_end, &presentation)
+    }
+
+    pub fn with_activities(src: &str, range: Range<usize>, presentation: &syntra_core::directives::Presentation) -> Self {
+        let mut doc = Self { tail: range.start, ..Self::default() };
+        doc.append_activities(&src[..range.end], presentation);
+        doc
+    }
+
+    pub fn append_activities(&mut self, src: &str, presentation: &syntra_core::directives::Presentation) {
+        if self.tail == 0 || (!self.unresolved.is_empty() && src[self.tail..].contains("]:")) || self.definitions.values().any(|(at, _)| *at >= self.tail) {
+            self.tail = 0;
+            self.committed = 0;
+            self.fence = None;
+            self.definitions.clear();
+            self.unresolved.clear();
+        }
+        if self.tail == 0 && src.contains("]:") {
+            let mut last = 0;
+            for end in presentation.rows(0..src.len()).map(|(r, _)| r).chain(std::iter::once(src.len()..src.len())) {
+                let fragment = &src[last..end.start];
+                if fragment.contains("]:") {
+                    let parser = Parser::new(fragment);
+                    for (key, value) in parser.reference_definitions().iter() {
+                        self.definitions.entry(key.to_lowercase()).or_insert_with(|| (last + value.span.start, value.dest.to_string()));
+                    }
+                }
+                last = end.end;
+            }
+        }
+        let mut start = self.tail;
+        for (range, activity) in presentation.rows(start..src.len()) {
+            self.append_segment(&src[..range.start], true);
+            self.fence = None;
+            self.parts.push(match activity {
+                Some(activity) => Part { kind: Kind::Activity(activity.kind), rich: Rich::plain(&activity.title, activity.title_start), ..Part::default() },
+                None => Part { rich: Rich::plain(&src[range.clone()], range.start), ..Part::default() },
+            });
+            start = range.end;
+            if src[start..].starts_with('\n') || src[start..].starts_with("\r\n") {
+                self.committed = self.parts.len();
+                self.tail = start;
+            }
+        }
+        if start < src.len() || start == self.tail {
+            self.append_segment(src, true);
+        } else {
+            self.length = src.len();
+        }
+    }
+
     pub fn fragment(src: &str, base: usize) -> Self {
         let mut doc = Self::parse(src);
         for p in &mut doc.parts {
@@ -291,6 +347,11 @@ impl Markdown {
             if let Kind::Code { content, .. } = &mut p.kind {
                 content.start += base;
                 content.end += base;
+            }
+            if let Kind::Cell { table, at, end, .. } = &mut p.kind {
+                *table += base;
+                *at += base;
+                *end += base;
             }
         }
         doc
@@ -323,7 +384,11 @@ impl Markdown {
     }
 
     pub fn append(&mut self, src: &str) {
-        if self.length > src.len() {
+        self.append_segment(src, false);
+    }
+
+    fn append_segment(&mut self, src: &str, projected: bool) {
+        if !projected && self.length > src.len() {
             *self = Self::default()
         }
         if let Some(mut fence) = self.fence.take() {
@@ -344,12 +409,12 @@ impl Markdown {
         }
         let mut start = self.tail;
         let options = Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_GFM | Options::ENABLE_MATH;
-        if self.definitions.values().any(|(at, _)| *at >= start) || (!self.unresolved.is_empty() && src[start..].contains("]:")) {
+        if !projected && (self.definitions.values().any(|(at, _)| *at >= start) || (!self.unresolved.is_empty() && src[start..].contains("]:"))) {
             self.committed = 0;
             self.tail = 0;
             start = 0;
         }
-        if start == 0 {
+        if !projected && start == 0 {
             self.unresolved.clear();
             self.definitions.clear()
         }
@@ -429,6 +494,9 @@ struct Builder {
     marker: Option<(String, Range<usize>)>,
     quotes: usize,
     table: usize,
+    table_end: usize,
+    alignment: Vec<pulldown_cmark::Alignment>,
+    table_images: Vec<(Option<Arc<str>>, usize)>,
     row: usize,
     col: usize,
 }
@@ -505,18 +573,32 @@ impl Builder {
             End(TagEnd::Strikethrough) => self.style.strike = false,
             Start(Tag::Link { dest_url, .. }) => self.style.link = Some(dest_url.as_ref().into()),
             End(TagEnd::Link) => self.style.link = None,
+            Start(Tag::Image { dest_url, .. }) if matches!(self.part.kind, Kind::Cell { .. }) => {
+                self.table_images.push((self.style.link.clone(), self.part.rich.text.len()));
+                self.style.link.get_or_insert_with(|| dest_url.as_ref().into());
+            }
+            End(TagEnd::Image) if matches!(self.part.kind, Kind::Cell { .. }) => {
+                if let Some((parent, start)) = self.table_images.pop() {
+                    if start == self.part.rich.text.len() {
+                        self.part.rich.push("◩", range, &self.style);
+                    }
+                    self.style.link = parent;
+                }
+            }
             Start(Tag::Image { dest_url, .. }) => {
                 self.finish(parts);
                 self.part.kind = Kind::Image(dest_url.as_ref().into())
             }
             End(TagEnd::Image) => self.finish(parts),
-            Start(Tag::Table(_)) => {
+            Start(Tag::Table(alignment)) => {
+                self.alignment = alignment;
+                self.table_end = range.end;
                 self.finish(parts);
                 self.table = range.start;
                 self.row = 0;
                 self.col = 0
             }
-            Start(Tag::TableCell) => self.part.kind = Kind::Cell { row: self.row, column: self.col, table: self.table, at: range.start },
+            Start(Tag::TableCell) => self.part.kind = Kind::Cell { row: self.row, column: self.col, table: self.table, at: range.start, end: self.table_end, alignment: self.alignment.get(self.col).copied().unwrap_or(pulldown_cmark::Alignment::None) },
             End(TagEnd::TableCell) => {
                 self.finish(parts);
                 self.col += 1

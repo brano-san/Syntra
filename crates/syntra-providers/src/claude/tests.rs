@@ -213,15 +213,18 @@ fn full_fragmented_and_duplicated_recordings() {
 
 #[test]
 fn run1_transcript_worker_history_and_quota() {
+    use syntra_core::transcript::WorkItem;
     let r = replay(FIXTURES[0], 1, 2);
-    assert_eq!(rows(r.state.transcript()), ["user", "text", "Read", "text", "Command", "text", "user", "SpawnAgent", "Command", "Completed", "text", "text", "text"]);
+    assert_eq!(rows(r.state.transcript()), ["user", "text", "Read", "text", "Command", "text", "user", "SpawnAgent+Command", "text", "text", "text"]);
     let state = &r.state;
     let Body::Work(group) = &state.transcript().live().nth(7).unwrap().body else { panic!() };
     assert!(group.operations.iter().all(|op| op.operation.background && op.result.status == OperationStatus::Succeeded));
     let workers = state.workers().all();
-    assert_eq!(group.agents.len(), 1);
-    assert_eq!(group.agents[0].id, workers[0].id);
+    assert_eq!(group.order, [WorkItem::Operation, WorkItem::Agent, WorkItem::Operation, WorkItem::Agent]);
+    assert_eq!(group.agents.len(), 2);
+    assert!(group.agents.iter().all(|agent| agent.id == workers[0].id && agent.run == 1));
     assert_eq!(group.agents[0].status, WorkerStatus::Running);
+    assert_eq!(group.agents[1].status, WorkerStatus::Completed);
     assert_eq!(workers.len(), 2);
     assert!(workers.iter().all(|w| w.run == 1 && w.status == WorkerStatus::Completed && w.operation.is_some() && w.output_path.is_some()));
     let agent = &workers[0];
@@ -610,6 +613,8 @@ fn nested_workers_scoped_approval_and_late_tool_result() {
     assert_eq!(work.operations[0].operation.title, "one");
     assert_eq!(work.operations[0].result.exit_code, Some(3));
     assert_eq!(work.operations[0].output.text, "out\nerr");
+    assert_eq!(work.operations[0].operation.invocation, Some(Invocation::Bash));
+    assert_eq!(work.operations[0].result.streams, Some(CommandStreams { stdout_end: 3, stderr_start: 4 }));
     let done = input(&mut a, result("nested", json!("ok"), Value::Null));
     assert!(done.events.iter().any(|e| matches!(&e.event,AgentEvent::WorkerUpserted(w) if w.id.as_str()=="nested" && w.status==WorkerStatus::Completed)));
 }
@@ -712,6 +717,8 @@ fn diagnostics_errors_and_redaction() {
     assert_eq!(parsed(&out.lines[0])["response"]["subtype"], "error");
     assert_eq!(a.unknown_count(), 2);
     let out = input(&mut a, json!({"type":"result","subtype":"error_during_execution","api_error_status":429}));
+    assert!(out.account.is_empty());
+    let out = input(&mut a, json!({"type":"result","subtype":"error_during_execution","api_error_status":429,"errors":["Usage limit reached"]}));
     assert!(matches!(&out.account[0],AgentEvent::Quota(q) if q.blocked==Some(true)));
     let out = input(&mut a, json!({"type":"result","is_error":true,"errors":["model not available"]}));
     assert!(matches!(&out.events.last().unwrap().event,AgentEvent::TurnEnded{outcome:TurnOutcome::Failed{message},..} if message.contains("Model")));
@@ -796,7 +803,7 @@ fn same_type_blocks_and_final_snapshot_are_matched_without_delta_replay() {
             state.apply(SessionEvent { session: SESSION, connection: CONNECTION, at_ms: 3, scope: event.scope, event: event.event });
         }
     }
-    let texts: Vec<_> = state.transcript().live().filter_map(|b| if let Body::Assistant { key, text, complete: true } = &b.body { Some((key.as_str(), text.as_str())) } else { None }).collect();
+    let texts: Vec<_> = state.transcript().live().filter_map(|b| if let Body::Assistant { key, text, complete: true, .. } = &b.body { Some((key.as_str(), text.as_str())) } else { None }).collect();
     assert_eq!(texts, [("c12/t1/m#1", "first"), ("c12/t1/m#3", "second")]);
 }
 
@@ -1293,7 +1300,7 @@ fn turn_usage_uses_result_not_session_or_context_and_only_prices_metered_api() {
         "model_usage_since_last_result":{"m":{"provider":"firstParty","costBasis":basis,"costUSD":0.001234,"inputTokens":input_count,"cacheReadInputTokens":3,"cacheCreationInputTokens":5,"outputTokens":4}}});
         let out = input(&mut a, result.clone());
         let Some(AgentEvent::TurnUsage { usage, turn }) = out.events.iter().map(|e| &e.event).find(|e| matches!(e, AgentEvent::TurnUsage { .. })) else { panic!() };
-        assert_eq!(*usage, TurnUsage { input: Some(18), output: Some(4), cached_input: Some(3), cache_write: Some(5), api_list_usd_micros: price, partial: false });
+        assert_eq!(*usage, TurnUsage { input: Some(18), output: Some(4), cached_input: Some(3), cache_write: Some(5), api_list_usd_micros: price, partial: false, ..Default::default() });
         assert!(out.events.iter().any(|e| matches!(&e.event,AgentEvent::TurnEnded{turn:id,..} if id==turn)));
         assert!(input(&mut a, result).events.is_empty());
     }
@@ -1364,4 +1371,21 @@ fn turn_files_use_successful_structured_edits_not_claude_input_paths() {
     let files = &state.status().turn_files.as_ref().unwrap().files;
     assert_eq!(files.len(), 1);
     assert!(files.contains_key("confirmed"));
+}
+
+#[test]
+fn captured_images_use_claude_image_result_once_and_ignore_failed_or_textual_reads() {
+    let mut a = initialized();
+    input(&mut a, assistant("m", json!([tool("r1", "Read", json!({"file_path":"one.png"})), tool("r2", "Read", json!({"file_path":"two.png"})), tool("r3", "Read", json!({"file_path":"three.png"}))])));
+    let data = json!({"type":"image","file":{"base64":"eA==","type":"image/png"}});
+    let out = input(&mut a, result("r1", json!(""), data.clone()));
+    assert!(matches!(&out.events[0].event,AgentEvent::ImageViewed{image:ImageSource::Encoded{bytes,..},operation:Some(_),..} if &**bytes==b"x"));
+    let out = input(&mut a, result("r2", json!([{"type":"image","source":{"data":"eQ==","media_type":"image/png"}}]), data.clone()));
+    assert_eq!(out.events.iter().filter(|e| matches!(e.event, AgentEvent::ImageViewed { .. })).count(), 1);
+    let mut failed = result("r3", json!([{"type":"image","source":{"data":"eQ==","media_type":"image/png"}}]), data);
+    failed["message"]["content"][0]["is_error"] = json!(true);
+    let out = input(&mut a, failed);
+    assert!(!out.events.iter().any(|e| matches!(e.event, AgentEvent::ImageViewed { .. })));
+    let out = input(&mut a, result("no-tool", json!("![unverified](text.png)"), json!({"path":"unsafe.png"})));
+    assert!(!out.events.iter().any(|e| matches!(e.event, AgentEvent::ImageViewed { .. })));
 }

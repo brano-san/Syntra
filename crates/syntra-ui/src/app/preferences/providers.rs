@@ -3,6 +3,7 @@ use super::*;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(in crate::app) enum FieldKind {
     Preferred,
+    Application(ProviderKind),
     Environment,
     Access,
     Model(ProviderKind),
@@ -12,6 +13,9 @@ pub(in crate::app) enum FieldKind {
 #[derive(Clone, PartialEq)]
 pub(super) enum Value {
     Preferred(ProviderKind),
+    Install(Target, Box<syntra_core::maintenance::Ticket>),
+    Check,
+    NoAction,
     Environment(Target),
     Access(DefaultAccess),
     Model(DefaultModel),
@@ -24,12 +28,12 @@ fn picker(field: FieldKind, name: impl Into<String>, value: &str, detail: impl I
 }
 
 impl App {
-    fn settings_target(&self) -> Target {
+    pub(super) fn settings_target(&self) -> Target {
         self.preferences.environment.clone().filter(|t| self.targets.contains(t)).or_else(|| self.current().and_then(|id| self.chats.get(&id)).map(|c| c.meta.root.target.clone())).unwrap_or(Target::Local)
     }
 
     fn settings_models(&self, provider: ProviderKind) -> &[ModelInfo] {
-        match self.setup.get(&(provider, self.settings_target())) {
+        match self.setup.get(&(provider, self.settings_target(), None)) {
             Some(ProviderSetup::Ready { models, .. }) => models,
             _ => &[],
         }
@@ -39,6 +43,21 @@ impl App {
         let l = self.lang();
         let mut choices = Vec::new();
         let current = match field {
+            FieldKind::Application(p) => {
+                let target = self.settings_target();
+                if let Some(ticket) = self.maintenance.ticket(p, &target) {
+                    let label = if l.0 { "Установить" } else { "Install" };
+                    let title = if ticket.method == syntra_core::maintenance::Method::Native {
+                        let label = if l.0 { "Обновить канал" } else { "Update channel" };
+                        format!("{label} {}", ticket.channel)
+                    } else {
+                        format!("{label} {}", ticket.latest)
+                    };
+                    choices.push((title, Value::Install(target, Box::new(ticket.clone()))));
+                }
+                choices.push((if l.0 { "Проверить ещё раз" } else { "Check again" }.into(), Value::Check));
+                Value::NoAction
+            }
             FieldKind::Preferred => {
                 choices.extend(self.settings.enabled_providers().map(|p| (p.label().into(), Value::Preferred(p))));
                 Value::Preferred(self.settings.preferred_provider().unwrap_or(self.settings.preferred))
@@ -97,6 +116,8 @@ impl App {
             return;
         }
         match (field, value) {
+            (FieldKind::Application(p), Value::Check) => return self.maintain_provider(p, None),
+            (FieldKind::Application(p), Value::Install(_, ticket)) => return self.maintain_provider(p, Some(ticket)),
             (FieldKind::Environment, Value::Environment(target)) => {
                 self.preferences.environment = Some(target);
                 return;
@@ -170,6 +191,7 @@ impl App {
         } else {
             rows.push(Item::new(l.t(L::EnableProvider), A::Disabled).decor(Decor::Heading));
         }
+        rows.push(Item::new(l.t(L::Accounts), Action::Open(Panel::Accounts(None))).help(say("CLI profiles, sign-in and defaults", "Профили CLI, вход и выбор по умолчанию")));
         if self.targets.len() > 1 {
             rows.push(picker(
                 FieldKind::Environment,
@@ -180,7 +202,13 @@ impl App {
         }
         for p in ProviderKind::ALL {
             let on = self.settings.enabled(p);
-            let status = if on { self.provider_summary(&target, p).0 } else { l.t(L::Off).into() };
+            let status = if !on {
+                l.t(L::Off).into()
+            } else if matches!(self.setup.get(&(p, target.clone(), None)), Some(ProviderSetup::Ready { .. })) {
+                l.t(L::Ready).into()
+            } else {
+                self.provider_summary(&target, p).0
+            };
             let name = p.display_name();
             let mut item = Item::new(name, A::Setting(Setting::Provider(p))).help(format!("{} · {status}", l.target(&target))).value(l.t(if on { L::On } else { L::Off }));
             item.checked = Some(on);
@@ -188,6 +216,7 @@ impl App {
             if !on {
                 continue;
             }
+            rows.push(self.application_row(p, &target));
             let catalogue = self.settings_models(p);
             let current = self.settings.for_new_chat(p, catalogue);
             let (mut model, level) = models::names(l, catalogue, &current);

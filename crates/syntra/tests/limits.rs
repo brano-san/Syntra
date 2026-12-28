@@ -99,6 +99,12 @@ fn both_usage_windows() {
         let rows = nodes(&tree, Role::MenuItem).iter().filter_map(|n| n.help.as_deref()).filter(|h| h.contains(&format!("Source {provider}"))).collect::<Vec<_>>().join("\n");
         verify(&rows, start, end);
     }
+    if std::env::var_os("SYNTRA_SHOTS").is_some() {
+        let start = std::time::Instant::now();
+        while start.elapsed() < std::time::Duration::from_millis(220) {
+            s.step(std::time::Duration::from_millis(10));
+        }
+    }
     s.shot("limits-menu");
     let remind = "Remind me at reset while Syntra is open";
     s.click(Role::MenuItem, remind);

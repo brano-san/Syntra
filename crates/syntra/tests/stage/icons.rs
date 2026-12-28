@@ -9,7 +9,7 @@ pub fn assign(s: &mut Stage, shop: &Workshop, project: &str, name: &str, bytes: 
     let at = center(s.node(Role::TreeItem, project).bounds);
     s.press(at, MouseButton::Right);
     s.release(at, MouseButton::Right);
-    s.click(Role::MenuItem, "Change icon");
+    s.click(Role::MenuItem, "Choose icon");
     s.pick(vec![path]);
 }
 

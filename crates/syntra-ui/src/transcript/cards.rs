@@ -42,6 +42,9 @@ impl Questions {
             self.input.insert((block, index), value.to_owned());
         }
     }
+    pub fn is_editing(&self, block: BlockId, index: usize) -> bool {
+        self.focus == Some((block, index))
+    }
     pub fn editing(&self) -> Option<BlockId> {
         self.focus.map(|(b, _)| b)
     }
@@ -163,7 +166,7 @@ pub(super) fn unavailable<B: TextBackend>(ui: &Ui<'_, B>, error: &str) -> &'stat
 
 impl<B: TextBackend> Builder<'_, '_, '_, B> {
     pub fn picture(&mut self, image: ImageSource, alt: &str, x: f32, w: f32, index: usize) {
-        let key = cache::hash((self.session, &self.state.stream, self.block.id, self.block.revision, index));
+        let key = self.texture_key(&image, index);
         let info = self.context.images.iter().rev().find(|j| j.key == key);
         let alt = pick(alt.trim(), self.ui.russian);
         if let Some(error) = info.and_then(|j| j.error.as_deref()) {
@@ -179,13 +182,27 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
             self.y += gap;
             self.descriptive_text(&label, TextRole::Control, self.ui.palette.text, x + gap, width);
             self.descriptive_text(&reason, TextRole::Caption, self.ui.palette.secondary, x + gap, width);
+            if matches!(image, ImageSource::Stored { .. } | ImageSource::Path(_)) {
+                let retry = self.say("Retry", "Повторить");
+                let link = Rect::new(x + gap, self.y, width, self.px(26.));
+                let source = pictures::image(self.block, self.context.root, index, image.clone());
+                let pic = Rc::new(scene::Picture { key, image: source, alt: label });
+                self.item(link, Draw::Label(retry.into(), TextRole::Caption, self.ui.palette.blue), Some(Action::RetryImage(pic)));
+                self.y += link.h;
+                if let ImageSource::Stored { key: stored, path: Some(_), .. } = &image {
+                    let locate = self.say("Locate original", "Указать исходный файл");
+                    self.item(Rect { y: self.y, ..link }, Draw::Label(locate.into(), TextRole::Caption, self.ui.palette.blue), Some(Action::LocateImage(stored.clone())));
+                    self.y += link.h;
+                }
+            }
             self.y += gap;
             self.scene.items[bg].rect.h = self.y - top;
             self.y += self.px(4.);
             return;
         }
         let ratio = info.map_or_else(|| encoded_ratio(&image).unwrap_or(1.6), |j| j.width.max(1) as f32 / j.height.max(1) as f32);
-        let width = w.min(self.px(280.)).min(self.px(156.) * ratio);
+        let native = info.filter(|_| matches!(self.block.body, Body::User { .. })).map_or(f32::MAX, |j| self.px(j.width as f32));
+        let width = w.min(self.px(280.)).min(self.px(156.) * ratio).min(native);
         let height = width / ratio;
         let path = match &image {
             ImageSource::Path(s) => Some(s.clone()),
@@ -213,7 +230,8 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
         match body {
             Body::User { text, attachments, delivery, .. } => {
                 let max = self.w * if self.w < self.px(340.) { 0.94 } else { 0.85 };
-                let width = if text.len() <= MEASURED_MESSAGE && attachments.is_empty() {
+                let pad = self.px(12.).min(max * 0.18);
+                let width = if text.len() <= MEASURED_MESSAGE {
                     let mut widest = 0f32;
                     for line in text.lines() {
                         widest = widest.max(self.ui.measure(line, TextRole::Prose));
@@ -221,7 +239,26 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
                             break;
                         }
                     }
-                    (widest + 2. * gap + 1.).max(self.px(40.)).min(max)
+                    if self.ui.palette.collapse_prompts && text.lines().nth(prompts::LIMIT).is_some() {
+                        widest = widest.max(self.ui.measure(prompts::label(self.ui, false), TextRole::Caption) + self.px(20.));
+                    }
+                    for (i, a) in attachments.iter().enumerate() {
+                        let path = a.source.path.as_ref();
+                        let w = if a.image {
+                            let key = self.texture_key(&ImageSource::Path(path.to_string()), i);
+                            let info = self.context.images.iter().rev().find(|j| j.key == key);
+                            let ratio = info.map_or(1.6, |j| j.width.max(1) as f32 / j.height.max(1) as f32);
+                            if info.is_some_and(|j| j.error.is_some()) {
+                                self.px(240.)
+                            } else {
+                                self.px(280.).min(self.px(156.) * ratio).min(info.map_or(f32::MAX, |j| self.px(j.width as f32))).max(self.px(24.))
+                            }
+                        } else {
+                            self.ui.measure(path.rsplit(['/', '\\']).next().unwrap_or(path), role)
+                        };
+                        widest = widest.max(w);
+                    }
+                    (widest.ceil() + 2. * pad + 1.).max(self.px(38.)).min(max)
                 } else {
                     max
                 };
@@ -229,18 +266,22 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
                 self.item(Rect::new(x, 0., width, 0.), Draw::Fill(p.input, self.px(12.)), None);
                 self.y = gap;
                 if !text.is_empty() {
-                    self.plain(text, TextRole::Prose, p.text, x + gap, width - 2. * gap, 0)
+                    self.prompt(text, x + pad, width - 2. * pad)
                 }
                 for (i, a) in attachments.iter().enumerate() {
-                    if i == 0 && !text.is_empty() {
-                        self.y += self.px(6.);
+                    if i != 0 || !text.is_empty() {
+                        self.y += self.px(8.);
                     }
                     let path = a.source.path.to_string();
                     if a.image {
-                        self.picture(ImageSource::Path(path.clone()), &path, x + gap, width - 2. * gap, i)
+                        self.picture(ImageSource::Path(path.clone()), "", x + pad, width - 2. * pad, i);
+                        if matches!(self.scene.items.last().map(|v| &v.draw), Some(Draw::Picture(..))) {
+                            self.y -= self.px(4.);
+                        }
                     } else {
                         let h = self.px(22.);
-                        self.item(Rect::new(x + gap, self.y, width - 2. * gap, h), Draw::Label(path.clone(), role, p.blue), Some(Action::Link(path, None)));
+                        let name = path.rsplit(['/', '\\']).next().unwrap_or(&path).to_owned();
+                        self.item(Rect::new(x + pad, self.y, width - 2. * pad, h), Draw::Label(name, role, p.blue), Some(Action::Link(path, None)));
                         self.y += h;
                     }
                 }
@@ -271,6 +312,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
                 self.y += h;
             }
             Body::Notice { severity, text, detail } => {
+                let quota = *severity == Severity::Error && syntra_core::failure::FailureKind::classify(text) == syntra_core::failure::FailureKind::Quota;
                 let c = match severity {
                     Severity::Info => p.secondary,
                     Severity::Warning => p.amber,
@@ -280,6 +322,14 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
                 self.plain(&text, role, c, 0., self.w, 0);
                 if let Some(detail) = detail {
                     self.plain(&pick(detail, self.ui.russian), TextRole::Caption, p.secondary, 0., self.w, text.len() + 1)
+                }
+                if quota {
+                    let label = self.say("View usage limits", "Показать лимиты");
+                    let row = self.rect(24.);
+                    let area = Rect::new(0., row.y, self.ui.measure(label, TextRole::Caption).min(self.w), row.h);
+                    self.label(area, label, TextRole::Caption, p.blue);
+                    self.item(area, Draw::Target(label.into(), Some(label.into()), None), Some(Action::Quota));
+                    self.y += row.h;
                 }
             }
             Body::Boundary { compacted: true, automatic } => {
@@ -339,7 +389,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
                     },
                 };
                 let width = (self.w - 2. * gap).max(1.);
-                let toggle = Expanded { block, operation: None };
+                let toggle = Expanded::new(block, None);
                 if resolution.is_some() {
                     let expanded = self.state.expanded.contains(&toggle);
                     let subject = match &request.subject {

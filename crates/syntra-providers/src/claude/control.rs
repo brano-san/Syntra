@@ -69,6 +69,13 @@ impl ClaudeAdapter {
             .find(|s| !s.is_empty() && s.len() <= 128 && s.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')))
             .map(str::to_owned);
         self.plan = account["subscriptionType"].as_str().map(str::to_owned);
+        let org = [&data["stored_login_organization_uuid"], &account["organizationUuid"], &account["organization_uuid"], &account["organization"]["uuid"]].into_iter().find_map(Value::as_str);
+        let user = [&account["accountId"], &account["account_id"], &account["id"], &data["account_id"]].into_iter().find_map(Value::as_str);
+        if let (Some(user), Some(org), Some(plan)) = (user, org, self.plan.as_deref()) {
+            if let Some(identity) = syntra_core::quota::verified_scope(user, org, plan) {
+                self.account = Some(identity);
+            }
+        }
         self.metered_api = account["apiProvider"] == "firstParty" && account["subscriptionType"].is_null() && account["tokenSource"] == "none" && account["apiKeySource"] == "ANTHROPIC_API_KEY";
         self.no_login_source = account["apiProvider"] == "firstParty" && account["tokenSource"] == "none" && account["apiKeySource"].is_null() && account["email"].is_null() && self.account.is_none() && self.plan.is_none();
         self.quota_read = items(&data["capabilities"]).iter().any(|v| v == "get_usage_detached_v1" || v == "get_usage");

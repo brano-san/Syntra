@@ -58,7 +58,7 @@ fn opacity_drag_previews_and_saves_once_even_if_capture_is_lost() {
 }
 
 #[test]
-fn shimmer_changes_glyphs_only_and_sleeps_when_hidden_or_reduced() {
+fn shimmer_and_pulse_only_change_the_title_and_indicator_and_sleep_when_hidden_or_reduced() {
     let mut a = scene(1);
     let mut cx = Window::default();
     let mut gfx = Gfx::new(TestText, 1024);
@@ -80,8 +80,13 @@ fn shimmer_changes_glyphs_only_and_sleeps_when_hidden_or_reduced() {
         for (old, new) in first.iter().zip(next) {
             assert_eq!((old.0, old.1, old.2), (new.0, new.1, new.2));
             if old.3 != new.3 {
-                assert!(matches!(old.0, kind::GLYPH | kind::LCD_GLYPH));
-                colors = true
+                if matches!(old.0, kind::GLYPH | kind::LCD_GLYPH) {
+                    colors = true;
+                } else {
+                    assert_eq!(old.0, kind::SOLID);
+                    assert!(old.1[0] > area.right() - 24. && old.1[2] <= 9. && old.1[2] == old.1[3]);
+                    assert_eq!(old.3 & 0x00ff_ffff, new.3 & 0x00ff_ffff);
+                }
             }
         }
     }
@@ -97,8 +102,10 @@ fn shimmer_changes_glyphs_only_and_sleeps_when_hidden_or_reduced() {
     a.settings.sidebar_open = false;
     assert!(draw(&mut a, &mut gfx, 2400).next.is_none());
     a.settings.sidebar_open = true;
+    a.run(Action::FoldSection(sidebar::Section::Pinned), Rect::default(), &mut cx);
     a.run(Action::Expand(a.chats[&id].meta.project), Rect::default(), &mut cx);
-    assert!(draw(&mut a, &mut gfx, 2500).next.is_none());
+    draw(&mut a, &mut gfx, 2500);
+    assert!(draw(&mut a, &mut gfx, 2800).next.is_none());
     assert!(a.navigation.waves.is_empty());
 }
 
@@ -118,17 +125,25 @@ fn notify_only_for_a_confirmed_completion_of_the_same_run() {
 }
 
 #[test]
-fn background_work_keeps_a_chat_active_and_approval_takes_priority() {
+fn only_subagents_keep_a_chat_active_and_approval_takes_priority() {
     let mut a = scene(1);
     let id = a.current().unwrap();
     a.chats.get_mut(&id).unwrap().status.turn = None;
     frame(&mut a, 1280.);
     assert_eq!(a.navigation.working, vec![id]);
     assert!(a.navigation.waves.contains_key(&id));
-    a.chats.get_mut(&id).unwrap().workers = Workers::default();
+    let chat = a.chats.get_mut(&id).unwrap();
+    chat.workers = Workers::restore(vec![worker("server", "Server", WorkerKind::Task, None)]);
+    chat.editor.draft.text = "next".into();
     a.sidebar_dirty = true;
-    frame(&mut a, 1280.);
+    let mut gfx = Gfx::new(TestText, 65536);
+    a.frame(&mut gfx, FrameInfo { now: Instant::now() + Duration::from_secs(2), ..info(1280., 800.) });
     assert!(a.navigation.working.is_empty());
+    assert!(a.navigation.counts.is_empty());
+    assert!(!a.navigation.waves.contains_key(&id));
+    assert!(a.chats[&id].using_resources());
+    assert!(a.surface.actions.iter().any(|(_, action, _)| *action == Action::Submit(id, None)));
+    assert!(a.surface.actions.iter().any(|(_, action, _)| *action == Action::Open(Panel::Workers(id, None))));
 
     let mut a = scene(3);
     a.settings.sidebar_open = true;
@@ -186,8 +201,8 @@ fn turn_files_are_separate_from_git_and_from_other_chats_in_the_same_folder() {
         let changes = ["shared.rs", name, &format!("{}/shared.rs", root.path)].map(|path| FileChange { path: path.into(), moved_to: None, kind: ChangeKind::Modify, added: 1, removed: 0, diff: None }).to_vec();
         for event in [
             AgentEvent::TurnStarted { turn: "t".into(), origin: TurnOrigin::Unknown },
-            AgentEvent::OperationStarted { key: "edit".into(), operation: Operation { kind: OperationKind::Edit, title: "edit".into(), input: None, cwd: None, paths: vec![], background: false } },
-            AgentEvent::OperationFinished { key: "edit".into(), result: OperationResult { status: OperationStatus::Succeeded, exit_code: Some(0), duration_ms: None, output: None, changes, error: None } },
+            AgentEvent::OperationStarted { key: "edit".into(), operation: Operation { invocation: None, kind: OperationKind::Edit, title: "edit".into(), input: None, cwd: None, paths: vec![], background: false } },
+            AgentEvent::OperationFinished { key: "edit".into(), result: OperationResult { streams: None, status: OperationStatus::Succeeded, exit_code: Some(0), duration_ms: None, output: None, changes, error: None } },
         ] {
             state.apply(SessionEvent { session, connection, at_ms: 0, scope: Scope::Foreground, event });
         }

@@ -8,6 +8,8 @@ pub(super) struct Controller {
     pub top: f64,
     pub max: f64,
     pub motion: f64,
+    pub middle_tick: bool,
+    pub(super) horizontal: Option<(Bar, f64, Option<Instant>)>,
     pub last_tick: Option<Instant>,
     pub pinned: bool,
     pub end_visible: bool,
@@ -17,7 +19,7 @@ pub(super) struct Controller {
     scale: f32,
     pub sequence: u64,
     revision: u64,
-    direction: f64,
+    pub direction: f64,
     pub settling: Option<(Rect, Instant)>,
     pub local: Option<(BlockId, f64)>,
 }
@@ -43,6 +45,7 @@ impl Controller {
 
     pub fn clear_layout(&mut self) {
         self.motion = 0.;
+        self.horizontal = None;
         self.direction = 0.;
         self.last_tick = None;
         self.end_visible = false;
@@ -120,6 +123,23 @@ impl BarDrag {
 }
 
 impl TranscriptView {
+    pub(crate) fn autoscroll_area(&self) -> Option<Rect> {
+        (self.heights.len() != 0 && self.scroll.max > 0.).then_some(self.scroll.area)
+    }
+
+    pub(crate) fn can_autoscroll(&self, velocity: f64) -> bool {
+        if velocity < 0. {
+            self.scroll.top > 0.
+        } else {
+            velocity > 0. && (self.scroll.top < self.scroll.max || !matches!(self.state.scroll, Scroll::Follow))
+        }
+    }
+
+    pub(crate) fn autoscroll_by(&mut self, delta: f64) {
+        self.scroll.middle_tick = true;
+        self.seek(self.scroll.top + delta, delta > 0., Input::new("middle", "tick.middle", delta))
+    }
+
     fn captured_bar(&self) -> Option<BarDrag> {
         match self.interact.drag {
             Some(Drag::Bar(drag)) => Some(drag),
@@ -243,8 +263,18 @@ impl TranscriptView {
         let scale = self.scroll.scale.max(0.01) as f64;
         let y = self.scroll.area.y as f64 + (top - self.scroll.painted_top) * scale;
         let fallback = Scroll::Reading { at: first(block), offset: top - self.heights.top(i) };
-        if top == 0. || y < self.scroll.area.y as f64 || y >= self.scroll.area.bottom() as f64 {
+        if self.interact.expanded_content.as_ref().is_some_and(|layout| layout.kind == ContentType::Table) || top == 0. || y < self.scroll.area.y as f64 || y >= self.scroll.area.bottom() as f64 {
             return fallback;
+        }
+        for hit in &self.interact.hits {
+            if let Action::Expand(Expanded { block: id, operation: Some(index), .. }) = hit.action {
+                if id == block && hit.rect.y as f64 <= y && y < hit.rect.bottom() as f64 {
+                    let at = pos(block, operation(index, OperationField::Title, 0), 0);
+                    if !self.interact.texts.iter().any(|text| text.block == block && text.leaf == at.leaf) {
+                        return Scroll::Reading { at, offset: (y - hit.rect.y as f64) / scale };
+                    }
+                }
+            }
         }
         let distance = |t: &TextHit| (y - t.rect.bottom() as f64).max(t.rect.y as f64 - y).max(0.);
         let nested =
@@ -406,18 +436,64 @@ impl TranscriptView {
         old != applied
     }
 
+    pub(super) fn pan_selection(&mut self, drag: selection::Drag<TextPosition>, scale: f32, dt: f64) -> bool {
+        let mut moved = false;
+        for horizontal in [false, true] {
+            let Some(bar) = self.interact.bars.iter().rev().find(|b| b.region.is_some() && b.horizontal == horizontal && b.area.contains(drag.x, drag.y)).copied() else { continue };
+            let speed = if horizontal { drag.edge_speed(drag.x, bar.area.x, bar.area.w, scale) } else { drag.speed(bar.area.y, bar.area.h, scale) };
+            if speed != 0. {
+                let delta = f64::from(speed * scale) * dt;
+                moved |= self.pan(bar, bar.position + delta, Input::new("selection", "nested.autoscroll", delta));
+            }
+        }
+        moved
+    }
+
+    pub(super) fn advance_pan<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>) {
+        let Some((last, target, tick)) = self.scroll.horizontal.take() else { return };
+        let Some(bar) = self.interact.bars.iter().find(|b| b.horizontal && b.region == last.region).copied() else { return };
+        let to = target.clamp(0., bar.max);
+        let dt = tick.map_or(0., |start| ui.now.saturating_duration_since(start).as_secs_f64());
+        let pos = bar.region.and_then(|key| self.interact.pan.get(&key)).map_or(bar.position, |&(px, _)| f64::from(px));
+        let delta = to - pos;
+        let step = if !ui.animate || delta.abs() < 0.45 || dt > 0.14 { delta } else { delta * (1. - (-dt * 32.).exp()) };
+        self.pan(bar, pos + step, Input::new("wheel", "tick.horizontal", step));
+        if step != delta {
+            self.scroll.horizontal = Some((bar, to, Some(ui.now)));
+            ui.animate();
+        }
+    }
+
     pub(super) fn wheel(&mut self, x: f32, y: f32, dx: f32, dy: f32, precise: bool) {
         let source = if precise { "precision_wheel" } else { "wheel" };
-        if let Some(bar) = self.interact.bars.iter().find(|bar| bar.region.is_some() && bar.area.contains(x, y) && (if bar.horizontal { dx != 0. } else { dy != 0. })).copied() {
+        let pending = self.scroll.horizontal.take();
+        if !dx.is_finite() || !dy.is_finite() {
+            return;
+        }
+        let horizontal = dx != 0. && dx.abs() >= dy.abs();
+        if let Some(bar) = self.interact.bars.iter().rev().find(|bar| bar.region.is_some() && bar.area.contains(x, y) && (if bar.horizontal { horizontal } else { !horizontal && dy != 0. })).copied() {
             let delta = if bar.horizontal { dx } else { -dy };
             let input = Input { source, reason: "nested.wheel", delta: delta as f64, units: "notches" };
             let pos = bar.region.and_then(|key| self.interact.pan.get(&key)).map_or(bar.position, |&(px, py)| if bar.horizontal { px as f64 } else { py as f64 });
-            if self.pan(bar, pos + delta as f64 * 57. * self.metrics[1] as f64, input) {
+            let amount = delta as f64 * 57. * self.metrics[1] as f64;
+            if bar.horizontal && !precise {
+                let (base, tick) = pending.filter(|(b, to, _)| b.region == bar.region && (to - pos) * amount > 0.).map_or((pos, None), |(_, to, t)| (to, t));
+                let reach = f64::from(bar.area.w.max(120.));
+                let to = (base + amount).clamp(pos - reach, pos + reach).clamp(0., bar.max);
+                let first = if tick.is_none() { (to - pos) * 0.12 } else { 0. };
+                self.pan(bar, pos + first, input);
+                self.scroll.motion = 0.;
+                if to != pos {
+                    self.scroll.horizontal = Some((bar, to, tick));
+                }
+                return;
+            }
+            if self.pan(bar, pos + amount, input) || bar.horizontal {
                 self.scroll.motion = 0.;
                 return;
             }
         }
-        if dy == 0. || !dy.is_finite() {
+        if horizontal || dy == 0. {
             return;
         }
         let delta = -dy as f64 * 66.;

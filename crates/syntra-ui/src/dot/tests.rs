@@ -136,7 +136,7 @@ fn draw_preserves_colors_cell_alignment_and_clips_to_panel_at_both_scales() {
     for (palette, scale) in [(DARK, 1.), (LIGHT, 1.5)] {
         let mut gfx = Gfx::new(TestText, 512);
         gfx.begin(palette.background);
-        let mut ui = Ui { gfx: &mut gfx, palette, scale, text_scale: 1., now: Instant::now(), now_ms: 0, pointer: None, russian: false, animate: false, next_frame: None };
+        let mut ui = Ui { reading_width: 760., activity_detail: Default::default(), gfx: &mut gfx, palette, scale, text_scale: 1., now: Instant::now(), now_ms: 0, pointer: None, russian: false, animate: false, next_frame: None };
         let area = Rect::new(10., 5., 210., 128.);
         assert_eq!(viewport(&mut ui, area), area);
         let large = viewport(&mut ui, Rect::new(20., 30., 5000., 4000.));

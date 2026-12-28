@@ -17,6 +17,9 @@ impl App {
         let page = page.min(pages - 1);
         let select = |finished, page| A::Open(Panel::AllWorkers { finished, page });
         let mut rows = vec![];
+        if !self.navigation.working.is_empty() {
+            rows.push(Item::new(if l.0 { "Активные чаты и непрочитанные результаты" } else { "Active chats and unread results" }, A::Open(Panel::Working(0))).value(&self.navigation.working.len().to_string()));
+        }
         if finished || counts[1] > 0 {
             let label = match (finished, l.0) {
                 (true, true) => "Показать активных",

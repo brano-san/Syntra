@@ -55,7 +55,7 @@ impl Engine {
         let host = self.hosts.get(target).filter(|h| h.ready && (target.is_local() || self.targets.contains(target))).ok_or(Problem::Offline)?;
         let facts = self.facts.get(target).ok_or(Problem::Offline)?;
         target.accepts(meta.facts.as_deref(), facts).map_err(|_| Problem::ProfileChanged)?;
-        let scope = QuotaScope { provider, target: target.clone() };
+        let scope = QuotaScope { login: None, provider, target: target.clone() };
         if self.quota.entry(&scope).is_some_and(|q| q.availability == QuotaAvailability::SignedOut) || self.processes.values().any(|p| p.scope == scope && p.signed_out) {
             return Err(Problem::SignedOut);
         }

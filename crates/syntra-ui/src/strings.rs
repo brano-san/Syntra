@@ -20,6 +20,7 @@ macro_rules! catalogue {
 catalogue! {
 Phone:"Phone summary","Сводка на телефоне";
 TurnUsage:"Token usage for this turn","Расход за ход";
+TurnMetrics:"Turn metrics","Статистика хода";
 ForkAt:"Fork after this turn…","Ветка после этого хода…";
 ForkChat:"Fork conversation","Создать ветку чата";
 BranchChat:"Fork with a name [name]","Создать ветку чата [название]";
@@ -134,7 +135,7 @@ CodexMemory:"Thread memory summary","Память чата";
 CodexHooks:"Registered hooks","Зарегистрированные хуки";
 CodexApps:"Installed apps","Установленные приложения";
 CodexPlugins:"Installed plugins","Установленные плагины";
-CodexMcp:"Connected MCP servers","Серверы MCP";
+CodexMcp:"MCP servers","Серверы MCP";
 CodexFeatures:"Experimental features","Экспериментальные функции";
 CodexRemote:"Remote control status","Состояние удалённого управления";
 CodexSandbox:"Windows sandbox readiness","Готовность песочницы Windows";
@@ -218,6 +219,7 @@ DiffStale:"File or HEAD changed. Select lines again.","Файл или HEAD из
 DiffInsert:"Add to draft","Добавить в черновик";
 ExistingTree:"Connect existing worktree","Подключить рабочую копию";
 Settings:"Settings","Настройки";
+Statistics:"Statistics","Статистика";
 Archive:"Archive","Архив";
 ToArchive:"Archive chat","В архив";
 Unarchive:"Restore from archive","Из архива";
@@ -234,7 +236,10 @@ RemoveWarning:"This removes the project from Syntra.","Проект исчезн
 KeepHistory:"Projects with chat history move to the archive.","Проекты с историей чатов попадут в архив.";
 ArchiveProject:"Archive project","В архив";
 ConfirmDelete:"Confirm deletion","Подтвердить удаление";
-ChangeIcon:"Change icon","Сменить значок";
+ChangeIcon:"Choose icon","Выбрать значок";
+ProjectIcon:"Project icon","Значок проекта";
+DetectIcon:"Detect automatically","Определить автоматически";
+RefreshIcon:"Refresh icon","Обновить значок";
 ResetIcon:"Reset icon","Сбросить значок";
 IconError:"Could not display the project icon. Try a smaller image.","Не удалось отобразить значок проекта. Выберите изображение поменьше.";
 ImageDisplayFailed:"Could not display the image. Try opening a smaller copy.","Не удалось отобразить изображение. Откройте копию меньшего размера.";
@@ -358,6 +363,7 @@ NoDistro:"WSL distribution unavailable","Дистрибутив WSL недост
 HostUnavailable:"Host unavailable","Среда недоступна";
 HostMismatch:"Target identity changed","Среда изменилась";
 StaleCatalogue:"Model list is out of date","Список моделей устарел";
+Accounts:"Accounts","Аккаунты";
 AccountChanged:"Account changed. Check models","Аккаунт сменился. Проверьте модели";
 CliMissing:"CLI not found","CLI не найден";
 CliForeign:"Windows CLI found in WSL","В WSL найден CLI Windows";

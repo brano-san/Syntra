@@ -272,6 +272,7 @@ fn context_button_opens_the_same_local_report_by_mouse_keyboard_and_slash() {
                 let r = button(&a, &action);
                 assert!(r.w > 30.);
                 assert!(a.surface.tree.nodes.iter().any(|n| n.role == Role::Button && n.bounds == r && n.focusable && n.name.contains(label)));
+                assert!(a.surface.tree.nodes.iter().any(|n| n.role == Role::Button && n.bounds == r && n.help.as_deref().is_some_and(|s| s.contains("82%") && s.contains("82 / 100"))));
                 assert!(button(&a, &Action::Open(Panel::Select(id, Selector::Effort))).right() <= r.x);
                 assert!(button(&a, &Action::Open(Panel::Select(id, Selector::Permission))).x >= r.right());
                 if keyboard {

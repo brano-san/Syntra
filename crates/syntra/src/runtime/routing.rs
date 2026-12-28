@@ -46,6 +46,7 @@ impl Engine {
             _ => {}
         }
         self.queue_event(id, &scope, &event);
+        self.capture_image(id, &mut event);
         let Some(slot) = self.sessions.get_mut(&id) else { return };
         if let Some(connection) = slot.connection() {
             if scope == Scope::Foreground {
@@ -94,7 +95,9 @@ impl Engine {
             self.reject_with(id, None, RejectReason::Refused, MISSING_SESSION);
             return;
         };
-        let refusal = if s.failed {
+        let refusal = if self.updating(s.meta.provider, &s.meta.root.target) {
+            Some(maintenance_message())
+        } else if s.failed {
             Some(SAVE_FAILED)
         } else if !self.settings.enabled(s.meta.provider) {
             Some(DISABLED)
@@ -125,6 +128,8 @@ impl Engine {
                 Some(RejectReason::StaleConnection)
             } else if !s.during(turn) || s.state.status().turn.as_ref().is_some_and(|t| t.interrupting) {
                 Some(RejectReason::StaleTurn)
+            } else if s.meta.archived || !s.state.status().approvals.is_empty() {
+                Some(RejectReason::Busy)
             } else if !s.state.status().ready.as_ref().is_some_and(|r| r.capabilities.steer) {
                 Some(RejectReason::Unsupported)
             } else {
@@ -194,6 +199,10 @@ impl Engine {
         if !s.bound || s.failed || s.state.status().link != Link::Ready || !s.pending.as_ref().is_some_and(|p| p.acknowledged) {
             return;
         }
+        if let Some(reason) = self.processes.get(&conn).and_then(|p| p.account_error(s.meta.history.account)) {
+            self.disconnect(id, reason, String::new());
+            return;
+        }
         if let Some(p) = self.processes.get_mut(&conn).filter(|p| p.writing.is_some()) {
             if !p.deferred.contains(&id) {
                 if p.deferred.len() + p.normal.len() + p.urgent.len() >= 1024 {
@@ -208,6 +217,10 @@ impl Engine {
         let command = if let Some((expected, turn)) = steer {
             if expected != conn || !s.during(&turn) || s.state.status().turn.as_ref().is_some_and(|t| t.interrupting) {
                 self.reject(id, Some(message), RejectReason::StaleTurn);
+                return;
+            }
+            if s.meta.archived || !s.state.status().approvals.is_empty() || !s.state.status().ready.as_ref().is_some_and(|r| r.capabilities.steer) {
+                self.reject(id, Some(message), RejectReason::Busy);
                 return;
             }
             AgentCommand::Steer { turn, message: message.clone(), text, attachments }
@@ -315,6 +328,9 @@ impl Engine {
         let mut attached = Vec::new();
         for event in out.account {
             self.account(conn, event);
+        }
+        if let Some(check) = out.account_check {
+            self.account_check(conn, check);
         }
         if let Some(frame) = out.sample {
             self.sample_event(conn, frame);
@@ -462,6 +478,10 @@ impl Engine {
 
     fn attached(&mut self, conn: ConnectionId, id: SessionId, ready: SessionReady) {
         let Some(slot) = self.sessions.get(&id) else { return };
+        if let Some(reason) = self.processes.get(&conn).and_then(|p| p.account_error(slot.meta.history.account)) {
+            self.disconnect(id, reason, String::new());
+            return;
+        }
         let scope = slot.scope();
         let external = ready.external_id.clone();
         if slot.replacing {
@@ -484,10 +504,7 @@ impl Engine {
             self.disconnect(id, DisconnectReason::ProtocolError, CONFLICT.into());
             return;
         }
-        if !self.history_ready(conn, id) {
-            self.disconnect(id, DisconnectReason::AccountMismatch, String::new());
-            return;
-        }
+        self.history_ready(conn, id);
         self.describe(conn, &ready);
         self.apply(id, Scope::Foreground, AgentEvent::Ready(ready));
         self.bind(id, external);
@@ -506,7 +523,7 @@ impl Engine {
         let scope = p.scope.clone();
         if p.catalog_owner && p.probe_until.is_none() {
             let setup = p.setup_status();
-            self.emit(Update::Setup { target: scope.target.clone(), provider: scope.provider, setup });
+            self.emit(Update::Setup { login: scope.login, target: scope.target.clone(), provider: scope.provider, setup });
         }
         if scope.provider == ProviderKind::Claude {
             self.refresh_scope(scope);
@@ -524,6 +541,12 @@ impl Engine {
             let Some(p) = self.processes.get_mut(&conn).filter(|p| p.writing.is_none() && p.launched && p.executable.is_some()) else { return };
             if p.urgent.front().is_some_and(|line| line.session.zip(line.approval.as_ref()).is_some_and(|(session, (id, _))| self.storage.awaiting_decisions.contains(&(session, *id)))) {
                 return;
+            }
+            if let Some(id) = p.urgent.front().or_else(|| p.normal.front()).filter(|line| line.message.is_some()).and_then(|line| line.session) {
+                if let Some(reason) = self.sessions.get(&id).filter(|s| s.connection() == Some(conn)).and_then(|s| p.account_error(s.meta.history.account)) {
+                    self.disconnect(id, reason, String::new());
+                    continue;
+                }
             }
             let Some(line) = p.next_write() else { return };
             if let Some((session, (approval, _))) = line.session.zip(line.approval.as_ref()) {
@@ -576,7 +599,11 @@ impl Engine {
             }
             if let Some(turn) = &line.only_during {
                 let Some(id) = line.session else { continue };
-                if !self.sessions.get(&id).is_some_and(|s| s.connection() == Some(conn) && s.state.during(&line.scope, turn)) {
+                if !self
+                    .sessions
+                    .get(&id)
+                    .is_some_and(|s| s.connection() == Some(conn) && s.state.during(&line.scope, turn) && (line.message.is_none() || !s.meta.archived && s.state.status().approvals.is_empty() && s.state.status().turn.as_ref().is_some_and(|t| !t.interrupting)))
+                {
                     p.adapter.discard(&line);
                     if let Some((approval, _)) = line.approval {
                         if let Some(session) = self.sessions.get_mut(&id) {
@@ -638,7 +665,7 @@ impl Engine {
                 let complete = p.probe_until.is_some() && p.probe_authenticated && scope.provider == ProviderKind::Codex;
                 if p.catalog_owner && p.initialized && (p.probe_until.is_none() || complete) {
                     let setup = if complete { p.setup.clone() } else { p.setup_status() };
-                    self.emit(Update::Setup { provider: scope.provider, target: scope.target, setup });
+                    self.emit(Update::Setup { login: scope.login, provider: scope.provider, target: scope.target, setup });
                 }
                 if complete {
                     self.finish_probe(conn);

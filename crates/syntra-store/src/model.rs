@@ -22,6 +22,7 @@ pub struct Snapshot {
 
 #[derive(Debug)]
 pub struct StoredSession {
+    pub failure: Option<syntra_core::failure::FailureKind>,
     pub meta: SessionMeta,
     pub revision: u64,
     pub blocks: u32,
@@ -34,7 +35,7 @@ pub struct StoredSession {
 
 impl StoredSession {
     pub fn resume(&self) -> Resume {
-        Resume { through: self.revision, next_block: self.blocks, streams: self.streams.clone(), workers: self.workers.clone() }
+        Resume { failure: self.failure, through: self.revision, next_block: self.blocks, streams: self.streams.clone(), workers: self.workers.clone() }
     }
 }
 

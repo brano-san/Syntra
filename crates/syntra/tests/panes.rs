@@ -47,6 +47,7 @@ fn split_move_resize_reopen_without_dimming() {
         s.release(at, MouseButton::Left);
         assert_eq!(layout(&mut s), before);
     }
+    s.event(Event::ReducedMotion(true));
     split(&mut s, 0, false);
     split(&mut s, 1, true);
     split(&mut s, 0, true);

@@ -1,5 +1,5 @@
 use crate::uri;
-use syntra_gfx::input::{Event, DropPhase};
+use syntra_gfx::input::{ClipboardContent, Event, DropPhase};
 mod requests;
 pub use requests::Requests;
 use std::sync::{Arc, Weak};
@@ -16,7 +16,7 @@ struct Payload {
 #[derive(Default)]
 pub struct Clipboard {
     owned: Weak<Payload>,
-    primary: Option<AsyncRequestSerial>,
+    primary: Option<(AsyncRequestSerial, u64)>,
     drop: Option<(AsyncRequestSerial, (f32, f32))>,
 }
 
@@ -36,8 +36,9 @@ impl Clipboard {
     pub fn cancel(&mut self) {
         self.primary = None;
     }
-    pub fn primary(&mut self, el: &dyn ActiveEventLoop) {
-        self.primary = el.primary_selection_ext().and_then(|ext| ext.primary_selection().ok().flatten()).and_then(|id| el.fetch_data_transfer(id, &TypeHint::Plaintext).ok());
+    pub fn primary(&mut self, el: &dyn ActiveEventLoop, token: u64) -> bool {
+        self.primary = el.primary_selection_ext().and_then(|ext| ext.primary_selection().ok().flatten()).and_then(|id| el.fetch_data_transfer(id, &TypeHint::Plaintext).ok()).map(|serial| (serial, token));
+        self.primary.is_some()
     }
     pub fn accepts(el: &dyn ActiveEventLoop, id: DataTransferId) -> bool {
         el.data_transfer(id).is_ok_and(|d| d.has_type(&TypeHint::UriList)) && el.set_valid_dnd_actions(id, &[DndAction::Copy]).is_ok()
@@ -48,9 +49,10 @@ impl Clipboard {
     }
     pub fn received(&mut self, serial: AsyncRequestSerial, value: &dyn TypedData) -> [Option<Event>; 2] {
         let mut events = [None, None];
-        if self.primary == Some(serial) {
+        if let Some((_, token)) = self.primary.filter(|(s, _)| *s == serial) {
             self.primary = None;
-            events[0] = value.try_as_string().ok().filter(|s| s.len() <= MAX_BYTES).map(Event::Text);
+            let text = value.try_as_string().ok().filter(|s| s.len() <= MAX_BYTES);
+            events[0] = Some(Event::Clipboard { token, content: ClipboardContent { text, ..Default::default() } });
         } else if let Some((_, (x, y))) = self.drop.filter(|(s, _)| *s == serial) {
             self.drop = None;
             let paths: Vec<_> = value.try_as_uris().unwrap_or_default().iter().filter_map(|uri| uri::local_path(uri)).collect();

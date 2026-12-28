@@ -16,6 +16,36 @@ fn result(outcome: TurnOutcome) -> Change {
     Change::Status(Box::new(SessionStatus { finished_turns: 1, last_outcome: Some(outcome), ..Default::default() }))
 }
 
+#[test]
+fn selected_failure_remains_red_until_restarted_and_only_live_workers_count() {
+    use syntra_core::failure::FailureKind;
+    let (mut a, [id, ..]) = panes();
+    let mut children = vec![worker("a", "Review", WorkerKind::Agent, None), worker("b", "Check", WorkerKind::Agent, None)];
+    let status = SessionStatus { failure: Some(FailureKind::Quota), finished_turns: 1, last_outcome: Some(TurnOutcome::Failed { message: "Usage limit reached".into() }), ..Default::default() };
+    update(&mut a, id, vec![Change::Workers(Workers::restore(children.clone())), Change::Status(Box::new(status.clone()))]);
+    for remaining in (0..=2).rev() {
+        frame(&mut a, 1280.);
+        let c = &a.chats[&id];
+        assert_eq!(a.current(), Some(id));
+        assert_eq!(c.work_group(), WorkGroup::Failed);
+        assert!(c.failure_label(Lang(true)).unwrap().contains("Лимит использования"));
+        assert_eq!(c.workers.active().agents, remaining);
+        assert_eq!(a.navigation.working.contains(&id), remaining > 0);
+        assert_eq!(a.navigation.counts.values().sum::<usize>(), usize::from(remaining > 0));
+        if remaining > 0 {
+            children[remaining - 1].status = WorkerStatus::Failed;
+            update(&mut a, id, vec![Change::Workers(Workers::restore(children.clone()))]);
+        }
+    }
+    assert!(a.chats[&id].work_start().is_none());
+    assert_eq!(a.chats[&id].work_activity(), Activity::Quiet);
+    let turn = syntra_core::session::Turn { id: "next".into(), origin: TurnOrigin::Unknown, started_ms: 10, interrupting: false };
+    update(&mut a, id, vec![Change::Status(Box::new(SessionStatus { turn: Some(turn), failure: None, ..status }))]);
+    frame(&mut a, 1280.);
+    assert_eq!(a.chats[&id].work_group(), WorkGroup::Running);
+    assert_eq!(a.navigation.working, vec![id]);
+}
+
 fn click(a: &mut App, cx: &mut Window, action: Action) {
     let r = button(a, &action);
     let (x, y) = (r.x + r.w / 2., r.y + r.h / 2.);
@@ -65,7 +95,7 @@ fn panes_reveal_the_request_and_unread_result_without_consuming_a_draft() {
     };
     let pending = PendingApproval { request: request.clone(), block: BlockId(1), worker: None, answered: false };
     let status = SessionStatus { connection: Some(request.id.connection), approvals: vec![pending], ..Default::default() };
-    let reply = Arc::new(Block { id: BlockId(0), at_ms: 20, revision: 1, body: Body::Assistant { key: "answer".into(), text: "Готово".into(), complete: true } });
+    let reply = Arc::new(Block { id: BlockId(0), at_ms: 20, revision: 1, body: Body::Assistant { key: "answer".into(), text: "Готово".into(), complete: true, summary: None, duration_ms: None } });
     let meta = BlockMeta::of(&reply);
     let chat = a.chats.get_mut(&done).unwrap();
     chat.saved.scroll = Scroll::Reading { at: TextPosition { block: BlockId(0), leaf: Leaf::Text, byte: 0, after: false }, offset: 0. };
@@ -78,8 +108,8 @@ fn panes_reveal_the_request_and_unread_result_without_consuming_a_draft() {
     frame(&mut a, 1280.);
     assert_eq!(a.navigation.working, vec![waiting, error, done]);
     assert_eq!(a.next_attention(), Some((waiting, Some(BlockId(1)))));
-    let items = a.working_items();
-    assert_eq!(items.iter().map(|item| item.name.as_str()).collect::<Vec<_>>(), ["Нужен ответ · 1", "Сборка Linux", "Ошибки · 1", "Метрики проекта", "Готово · 1", "История сообщений"]);
+    let items = a.working_items(0);
+    assert_eq!(items.iter().map(|item| item.name.as_str()).collect::<Vec<_>>(), ["Нужно разрешение · 1", "Сборка Linux", "Ошибки · 1", "Метрики проекта", "Готово · 1", "История сообщений"]);
     assert!(items.iter().all(|i| !i.detail.contains("private error") && !i.detail.contains("cargo test")));
     assert!(items[5].detail.contains("Syntra · WSL · dev@Ubuntu · Завершено"));
     assert!(!items[5].detail.contains("мин"));
@@ -89,6 +119,11 @@ fn panes_reveal_the_request_and_unread_result_without_consuming_a_draft() {
     assert!(matches!(a.chats[&waiting].current().unwrap().view.state().scroll, Scroll::Reading { at, .. } if at.block == BlockId(1)));
     frame(&mut a, 1280.);
     assert!(a.take_effects().iter().all(|effect| !matches!(effect, Effect::Agent(_) | Effect::Submit(_))));
+    let review = Action::Open(Panel::Approval(waiting, request.id));
+    if a.surface.actions.iter().any(|(_, action, _)| *action == review) {
+        click(&mut a, &mut cx, review);
+        frame(&mut a, 1280.);
+    }
     click(&mut a, &mut cx, Action::Answer(waiting, request.id, "allow".into()));
     assert_eq!(a.take_effects().iter().filter(|e| matches!(e, Effect::Agent(CommandEnvelope { session, connection, command: AgentCommand::ResolveApproval { id, .. } }) if *session == waiting && *id == request.id && *connection == request.id.connection)).count(), 1);
     frame(&mut a, 1280.);
@@ -102,7 +137,7 @@ fn panes_reveal_the_request_and_unread_result_without_consuming_a_draft() {
     a.update(Update::Index { session: done, stream: Scope::Foreground, through: a.chats[&done].revision, metas: vec![meta] });
     frame(&mut a, 1280.);
     assert!(a.navigation.working.contains(&done));
-    a.show(Panel::Working, Rect::default());
+    a.show(Panel::Working(0), Rect::default());
     a.update(Update::Blocks { session: done, stream: Scope::Foreground, requested: 0..1, blocks: vec![reply] });
     frame(&mut a, 1280.);
     assert_eq!(a.navigation.working, vec![error, done]);
@@ -132,7 +167,7 @@ fn completed_group_folds_and_the_popup_tracks_the_selected_session_across_change
     frame(&mut a, 1280.);
     assert!(!a.surface.actions.iter().any(|(_, action, _)| *action == Action::Working(done)));
     assert!(a.surface.tree.nodes.iter().any(|n| n.name == "Done · 1" && n.expanded == Some(false)));
-    click(&mut a, &mut cx, Action::Open(Panel::Working));
+    click(&mut a, &mut cx, Action::Open(Panel::Working(0)));
     update(&mut a, error, vec![result(TurnOutcome::Unknown)]);
     frame(&mut a, 1280.);
     let popup = a.popup.as_ref().unwrap();
@@ -140,8 +175,12 @@ fn completed_group_folds_and_the_popup_tracks_the_selected_session_across_change
     key(&mut a, &mut cx, Key::Enter, Mods::NONE);
     frame(&mut a, 1280.);
     assert_eq!(a.current(), Some(done));
-    assert_eq!(a.navigation.working, vec![error, done]);
-    assert_eq!(a.navigation.work_groups().last().unwrap().0, WorkGroup::Running);
+    assert_eq!(a.navigation.working, vec![error]);
+    assert_eq!(a.navigation.work_groups().last().unwrap().0, WorkGroup::Failed);
+    assert!(a.navigation.counts.is_empty());
+    assert_eq!(a.chats[&done].workers.active().tasks, 1);
+    assert_eq!(a.chats[&done].work_start(), None);
+    assert!(a.has_working_workers());
     task.status = WorkerStatus::Completed;
     update(&mut a, done, vec![Change::Workers(Workers::restore(vec![task]))]);
     frame(&mut a, 1280.);
@@ -212,4 +251,69 @@ fn project_workers_paging_keeps_every_child_and_hides_unsupported_stops() {
         }
     }
     assert_eq!(seen.len(), 133);
+}
+
+#[test]
+fn work_preferences_and_sidebar_share_checked_value_keyboard_and_dismissal() {
+    use preferences::{Page, Select};
+    let (mut a, [draft, _, _, done]) = panes();
+    let mut cx = Window::default();
+    let original = a.chats[&draft].editor.draft.clone();
+    update(&mut a, done, vec![result(TurnOutcome::Completed)]);
+    frame(&mut a, 1280.);
+    a.take_effects();
+    let settings = Action::Open(Panel::WorkOptions);
+    click(&mut a, &mut cx, settings.clone());
+    frame(&mut a, 1280.);
+    assert!(a.settings.working_open);
+    let menu = a.popup.as_ref().unwrap();
+    assert_eq!(menu.entries.len(), 2);
+    assert_eq!(menu.entries[1].value.as_deref(), Some("6"));
+    let origin = button(&a, &settings);
+    let submenu = Action::Open(Panel::WorkLimit);
+    let row = button(&a, &submenu);
+    assert!(row.bottom() <= origin.y && row.w <= 260.);
+    key(&mut a, &mut cx, Key::Down, Mods::NONE);
+    key(&mut a, &mut cx, Key::Right, Mods::NONE);
+    frame(&mut a, 1280.);
+    assert_eq!(button(&a, &submenu), row);
+    assert_eq!(a.popup.as_ref().unwrap().selected, 5);
+    key(&mut a, &mut cx, Key::Escape, Mods::NONE);
+    frame(&mut a, 1280.);
+    assert_eq!(a.popup.as_ref().unwrap().kind, Panel::WorkOptions);
+    click(&mut a, &mut cx, submenu.clone());
+    frame(&mut a, 1280.);
+    for _ in 0..4 {
+        key(&mut a, &mut cx, Key::Down, Mods::NONE);
+    }
+    a.event(Event::Key { key: Key::Space, pressed: true, repeat: false, mods: Mods::NONE }, &mut cx);
+    a.event(Event::Text(" ".into()), &mut cx);
+    a.event(Event::Key { key: Key::Space, pressed: false, repeat: false, mods: Mods::NONE }, &mut cx);
+    assert_eq!(a.chats[&draft].editor.draft, original);
+    frame(&mut a, 1280.);
+    assert!(a.popup.is_none());
+    assert_eq!(a.settings.working_limit, WorkingLimit::All);
+    a.show(Panel::Settings, Rect::default());
+    a.setting(Setting::Page(Page::Workspace));
+    frame(&mut a, 1280.);
+    let action = Action::Setting(Setting::Menu(Select::WorkLimit));
+    assert!(a.popup.as_ref().unwrap().entries.iter().any(|i| i.action == action && i.value.as_deref() == Some("Все")));
+    click(&mut a, &mut cx, action);
+    frame(&mut a, 1280.);
+    key(&mut a, &mut cx, Key::Down, Mods::NONE);
+    key(&mut a, &mut cx, Key::Enter, Mods::NONE);
+    assert_eq!(a.settings.working_limit.maximum(), Some(1));
+    key(&mut a, &mut cx, Key::Escape, Mods::NONE);
+    frame(&mut a, 1280.);
+    click(&mut a, &mut cx, settings);
+    frame(&mut a, 1280.);
+    assert_eq!(a.popup.as_ref().unwrap().entries[1].value.as_deref(), Some("1"));
+    let (x, y) = (800., 200.);
+    a.event(Event::MouseDown { x, y, button: MouseButton::Left, clicks: 1, mods: Mods::NONE }, &mut cx);
+    a.event(Event::MouseUp { x, y, button: MouseButton::Left, mods: Mods::NONE }, &mut cx);
+    assert!(a.popup.is_none());
+    assert_eq!(a.chats[&draft].editor.draft, original);
+    let effects = a.take_effects();
+    assert!(effects.iter().any(|e| matches!(e, Effect::SaveSettings(s) if s.working_limit.maximum() == Some(1))));
+    assert!(effects.iter().all(|e| !matches!(e, Effect::Agent(_) | Effect::Submit(_))));
 }

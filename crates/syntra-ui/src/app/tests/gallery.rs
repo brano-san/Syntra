@@ -1,6 +1,76 @@
 use super::*;
 
-fn entry(block: u32) -> GalleryImage {
+#[test]
+fn visible_files_are_checked_after_focus_and_failures_remove_old_and_pending_textures() {
+    let mut app = scene(1);
+    let id = app.current().unwrap();
+    let stream = app.chats.get_mut(&id).unwrap().current_mut().unwrap();
+    let block = Arc::new(syntra_core::transcript::Block { id: BlockId(0), revision: 1, at_ms: 0, body: Body::Assistant { key: "photo".into(), text: "![Photo](photo.png)".into(), complete: true, summary: None, duration_ms: None } });
+    stream.document = Document::new(vec![syntra_core::document::BlockMeta::of(&block)]);
+    stream.document.supply([block]);
+    stream.view = TranscriptView::new(id, ViewState::default());
+    let mut gfx = frame(&mut app, 1280.);
+    let key = app.take_effects().into_iter().find_map(|e| if let Effect::DecodeImage { key, .. } = e { Some(key) } else { None }).unwrap();
+    let file = Arc::new(ImageFile { target: Target::Local, base: "/project".into(), path: "photo.png".into(), identity: [1, 2], bytes: 42, modified_ns: 1, max_side: 640 });
+    let success = || Update::FileImage { key, file: file.clone(), image: original(8, 8) };
+    let failure = || Update::Image { key, image: Err("PermissionDenied".into()) };
+    app.update(success());
+    let first = info(1280., 720.);
+    for frame in 0..50 {
+        app.frame(&mut gfx, FrameInfo { now: first.now + Duration::from_millis(frame * 50), ..first });
+        assert!(gfx.textures.visible_keys().any(|k| k == key));
+        assert!(!app.take_effects().iter().any(|e| matches!(e, Effect::DecodeImage { .. } | Effect::CheckImage { .. })));
+    }
+    let resident = gfx.textures.get(key).unwrap();
+    for other in 1..1100 {
+        app.update(Update::Image { key: key ^ other, image: Err("NotFound".into()) });
+    }
+    while !app.queue.is_empty() {
+        app.drain();
+    }
+    app.frame(&mut gfx, info(1280., 720.));
+    assert_eq!(app.image_info.len(), 1024);
+    assert_eq!(gfx.textures.get(key), Some(resident));
+    app.event(Event::Focus(true), &mut Window::default());
+    app.frame(&mut gfx, info(1280., 720.));
+    assert!(app.take_effects().iter().any(|e| matches!(e, Effect::CheckImage { key: k, .. } if *k == key)));
+    app.update(success());
+    app.update(failure());
+    app.frame(&mut gfx, info(1280., 720.));
+    assert!(gfx.textures.get(key).is_none());
+    assert!(!app.image_files.tracks(key));
+    assert!(!app.surface.tree.nodes.iter().any(|n| n.role == Role::Image && n.name == "Photo"));
+    app.update(failure());
+    app.update(success());
+    app.frame(&mut gfx, info(1280., 720.));
+    assert!(gfx.textures.visible_keys().any(|k| k == key));
+    assert!(app.image_files.tracks(key));
+}
+
+#[test]
+fn stored_image_arriving_after_preview_failure_reloads_only_its_session() {
+    let mut app = scene(1);
+    let session = app.current().unwrap();
+    let key = NativeId::from("storage-key");
+    let mut picture = entry(0);
+    picture.source = ImageSource::Stored { session, key: key.clone(), path: None };
+    let texture = crate::transcript::pictures::stored_key(session, &key);
+    app.open_gallery(picture, None);
+    let viewer = take_original(&mut app);
+    for id in [viewer, texture] {
+        app.update(Update::Image { key: id, image: Err("missing".into()) });
+    }
+    app.update(Update::ImageStored { session: SessionId(session.0 + 1), key: key.clone(), error: None });
+    app.drain();
+    assert!(app.image_info.iter().any(|i| i.key == texture && i.error.is_some()));
+    assert!(app.take_effects().is_empty());
+    app.update(Update::ImageStored { session, key, error: None });
+    app.drain();
+    assert!(!app.image_info.iter().any(|i| i.key == texture));
+    assert_eq!(take_original(&mut app), viewer);
+}
+
+pub(super) fn entry(block: u32) -> GalleryImage {
     let path = format!("/work/{block}.png");
     GalleryImage { location: ImageLocation { block: BlockId(block), index: 0 }, root: TargetPath { target: Target::wsl("fixture", "Linux", "dev"), path: "/work".into() }, source: ImageSource::Path(path), prefetched: None }
 }
@@ -77,7 +147,7 @@ fn gallery_neighbors_cross_unloaded_history_and_late_results_are_discarded() {
     let mut a = scene(1);
     let mut cx = Window::default();
     let id = a.current().unwrap();
-    let from = crate::app::gallery::Conversation { session: id, stream: Scope::Foreground, root: entry(11).root, blocks: 5000 };
+    let from = crate::app::gallery::Conversation { session: id, stream: Scope::Foreground, root: entry(11).root, blocks: 5000, codex: false };
     a.open_gallery(entry(11), Some(from));
     let out = a.take_effects();
     let request = out.iter().find_map(|e| if let Effect::GalleryIndex { request, blocks: 5000, .. } = e { Some(*request) } else { None }).unwrap();
@@ -114,6 +184,9 @@ fn gallery_neighbors_cross_unloaded_history_and_late_results_are_discarded() {
     a.update(Update::Image { key: second, image: Ok(original(600, 400)) });
     a.update(Update::Image { key: first, image: Ok(original(100, 50)) });
     a.update(Update::Image { key: third, image: Ok(original(320, 180)) });
+    while !a.queue.is_empty() {
+        a.drain();
+    }
     let mut g = frame(&mut a, 1100.);
     assert_eq!(g.textures.get(first), None);
     assert_eq!(g.textures.get(second), None);

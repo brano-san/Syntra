@@ -1,6 +1,6 @@
 use crate::hosts::Hosts;
 use crate::library::Shelf;
-use crate::runtime::Cancellation;
+use crate::runtime::{Cancellation, encode_png};
 use crate::runtime::ports::{CopyText, Error, Result, WorkPort};
 use crossbeam_channel::Sender;
 use syntra_core::event::Scope;
@@ -28,7 +28,7 @@ const DOCUMENTS: &[&str] = &["png", "jpg", "jpeg", "webp", "gif", "bmp", "ico", 
 
 pub enum SaveSource {
     File(TargetPath),
-    Png(Vec<u8>),
+    Image(Vec<u8>),
 }
 
 pub enum Ask {
@@ -94,19 +94,6 @@ fn upload_name(name: &str) -> Result<String> {
     Ok(format!("{}-{short}", id.as_str()))
 }
 
-fn encode_png(image: &DecodedImage) -> Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    let mut encoder = png::Encoder::new(&mut bytes, image.width, image.height);
-    encoder.set_color(png::ColorType::Rgba);
-    encoder.set_depth(png::BitDepth::Eight);
-    encoder.set_compression(png::Compression::Fast);
-    let failed = |_| Error::Service(phrase!("Could not convert the image to PNG. Reopen the original image and try again.", "Не удалось преобразовать изображение в PNG. Откройте исходное изображение заново и повторите попытку.").into());
-    let mut writer = encoder.write_header().map_err(failed)?;
-    writer.write_image_data(&image.rgba).map_err(failed)?;
-    writer.finish().map_err(failed)?;
-    Ok(bytes)
-}
-
 pub fn save_copy(hosts: &Hosts, source: &SaveSource, destination: &Path) -> Result<()> {
     let service = Error::from;
     let cancel = Cancellation::default();
@@ -115,7 +102,7 @@ pub fn save_copy(hosts: &Hosts, source: &SaveSource, destination: &Path) -> Resu
     let mut expected = None;
     let mut offset = 0;
     let outcome = match source {
-        SaveSource::Png(bytes) => file.write_all(bytes).map_err(service),
+        SaveSource::Image(bytes) => file.write_all(bytes).map_err(service),
         SaveSource::File(source) => loop {
             let reply = hosts.request(&source.target, Request::Read { path: source.path.to_string(), offset, limit: READ_STEP }, &cancel);
             let (bytes, total) = match reply {
@@ -165,6 +152,14 @@ fn opened(success: bool, message: &'static str) -> Result<()> {
 }
 
 impl WorkPort for Desktop {
+    fn image_store(&self) -> Result<Arc<syntra_store::Store>> {
+        self.store.upgrade().ok_or(Error::Closed)
+    }
+
+    fn save_original(&self, bytes: Vec<u8>, extension: &'static str) -> Result<()> {
+        self.ask(Ask::SaveAs { source: SaveSource::Image(bytes), name: format!("image.{extension}") })
+    }
+
     fn request(&self, target: &Target, request: Request, cancel: &Cancellation) -> Result<Reply> {
         self.hosts.request(target, request, cancel)
     }
@@ -202,6 +197,9 @@ impl WorkPort for Desktop {
 
     fn read(&self, effect: Effect, cancel: &Cancellation) -> Result<Update> {
         cancel.check()?;
+        if let Effect::Statistics { request, query, task } = effect {
+            return self.shelf.statistics(request, &query, &task, || cancel.check().is_err());
+        }
         if let Effect::ExportChat { request, chat, path } = effect {
             let result = self.shelf.export_chat(chat, &path, cancel);
             return Ok(Update::Exported { request, result });
@@ -222,7 +220,7 @@ impl WorkPort for Desktop {
         let bytes = encode_png(&image)?;
         cancel.check()?;
         match action {
-            OpenAction::Save => self.ask(Ask::SaveAs { source: SaveSource::Png(bytes), name: "image.png".into() }),
+            OpenAction::Save => self.save_original(bytes, "png"),
             OpenAction::CopyImage => self.ask(Ask::CopyPng(bytes)),
             _ => Err(Error::Unsupported),
         }

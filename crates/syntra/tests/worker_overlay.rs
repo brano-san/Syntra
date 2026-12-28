@@ -16,7 +16,7 @@ fn workers_completed_and_running_in_the_same_pane() {
         }
         let pane = usize::from(split);
         s.say(pane, "agents 3");
-        let (active, finished, summary) = if russian { ("3 агента · 0 задач", "0 агентов · 0 задач", "Завершённые агенты · 3") } else { ("3 agents · 0 tasks", "0 agents · 0 tasks", "Finished agents · 3") };
+        let (active, finished, summary) = if russian { ("3 агента · 0 задач", "Завершено · 3", "Завершённые агенты · 3") } else { ("3 agents · 0 tasks", "Completed · 3", "Finished agents · 3") };
         s.wait("agents", |t| has(t, Role::Button, active));
         let input = s.in_pane(pane, Role::Edit, "").bounds;
         s.click(Role::Button, active);

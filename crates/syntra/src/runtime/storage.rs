@@ -29,13 +29,14 @@ pub(super) struct Storage {
     pub done: bool,
     broken: bool,
     failed_drafts: HashSet<SessionId>,
+    failed_queue_drafts: HashSet<SessionId>,
     failed_settings: bool,
     failed_layout: bool,
 }
 
 impl Storage {
     fn saved(&self) -> bool {
-        !self.broken && !self.failed_layout && !self.failed_settings && self.failed_drafts.is_empty()
+        !self.broken && !self.failed_layout && !self.failed_settings && self.failed_drafts.is_empty() && self.failed_queue_drafts.is_empty()
     }
 
     pub(super) fn cancel_gallery(&mut self, close: bool) {
@@ -85,15 +86,16 @@ enum Receipt {
     Preferences,
     Layout,
     Flush,
-    Icon { removing: bool },
+    Icon { project: ProjectId, removing: bool },
+    Archive(ProjectId, bool),
     Other(&'static str),
 }
 
 impl Receipt {
     fn failure(&self, error: &Error) -> String {
         let action = match self {
-            Self::Icon { removing: true } => phrase!("Cannot remove the project icon.", "Не удалось удалить значок проекта."),
-            Self::Icon { removing: false } => phrase!("Cannot save the project icon.", "Не удалось сохранить значок проекта."),
+            Self::Icon { removing: true, .. } => phrase!("Cannot remove the project icon.", "Не удалось удалить значок проекта."),
+            Self::Icon { removing: false, .. } => phrase!("Cannot save the project icon.", "Не удалось сохранить значок проекта."),
             Self::Decision(..) => phrase!("Cannot save the permission decision.", "Не удалось сохранить решение по запросу разрешения."),
             Self::Fork { .. } => phrase!("Cannot save the new chat branch.", "Не удалось сохранить новую ветку чата."),
             Self::Settings(..) => phrase!("Cannot save the chat settings.", "Не удалось сохранить настройки чата."),
@@ -108,10 +110,10 @@ impl Receipt {
             Self::Checkpoint | Self::Flush => phrase!("Cannot finish saving history.", "Не удалось завершить запись истории."),
             Self::Preferences => phrase!("Cannot save Syntra settings.", "Не удалось сохранить настройки Syntra."),
             Self::Layout => phrase!("Cannot save the pane layout.", "Не удалось сохранить расположение панелей."),
+            Self::Archive(..) => phrase!("Cannot save the project.", "Не удалось сохранить проект."),
             Self::Other(action) => action,
         };
         match (self, error) {
-            (Self::Icon { removing: false }, Error::TooLarge) => phrase!("The project icon exceeds 4 MiB. Choose a smaller image.", "Значок проекта превышает 4 МиБ. Выберите изображение поменьше.").into(),
             (Self::Queue(..), Error::TooLarge) => phrase!("Reduce the queue to 32 messages and 1 MiB of text, with at most 64 attachments per message.", "Сократите очередь до 32 сообщений и 1 МиБ текста. В одном сообщении допускается до 64 вложений.").into(),
             (_, Error::Busy) => format!("{action} {}", syntra_store::Error::Busy),
             (_, Error::Closed) => format!("{action} {}", syntra_store::Error::Closed),
@@ -288,9 +290,10 @@ impl Engine {
             Write::Save(Effect::SaveSettings(_)) => Receipt::Preferences,
             Write::Save(Effect::SaveLayout(_)) => Receipt::Layout,
             Write::Flush => Receipt::Flush,
-            Write::Icon { original, .. } => Receipt::Icon { removing: original.is_none() },
+            Write::Icon { project, original, .. } => Receipt::Icon { project: *project, removing: original.is_none() },
             Write::Save(Effect::AddWorkspace { .. }) => Receipt::Other(phrase!("Cannot save the project folder.", "Не удалось сохранить папку проекта.")),
-            Write::Save(Effect::SaveProject(_)) => Receipt::Other(phrase!("Cannot save the project.", "Не удалось сохранить проект.")),
+            Write::Save(Effect::SaveProject(p)) => Receipt::Archive(p.id, p.archived),
+            Write::Save(Effect::OrderProjects(_)) => Receipt::Other(phrase!("Cannot save the project order.", "Не удалось сохранить порядок проектов.")),
             Write::Save(Effect::DeleteProject { .. }) => Receipt::Other(phrase!("Cannot remove the project.", "Не удалось удалить проект.")),
             Write::Save(Effect::SaveView { .. }) => Receipt::Other(phrase!("Cannot save the reading position.", "Не удалось сохранить позицию чтения.")),
             Write::Quota(_) => Receipt::Other(phrase!("Cannot save the provider limits.", "Не удалось сохранить лимиты провайдера.")),
@@ -335,8 +338,20 @@ impl Engine {
         let Some(receipt) = self.storage.tickets.remove(&ack.ticket) else { return };
         let success = ack.result.is_ok();
         match &receipt {
+            Receipt::Archive(id, archived) if success => self.icons.archive(*id, *archived, self.now),
+            Receipt::Icon { project, .. } => self.icons.written(*project, success, self.now),
             Receipt::Preferences => self.storage.failed_settings = !success,
             Receipt::Layout => self.storage.failed_layout = !success,
+            Receipt::Queue(id, QueueEdit::Draft(_)) if !success => {
+                if self.storage.failed_queue_drafts.len() >= 1024 {
+                    self.storage.broken = true;
+                } else {
+                    self.storage.failed_queue_drafts.insert(*id);
+                }
+            }
+            Receipt::Queue(id, QueueEdit::Draft(_) | QueueEdit::Finish { .. }) if success => {
+                self.storage.failed_queue_drafts.remove(id);
+            }
             Receipt::Draft(id) if !success => {
                 if self.storage.failed_drafts.len() >= 1024 {
                     self.storage.broken = true;
@@ -346,6 +361,9 @@ impl Engine {
             }
             Receipt::Draft(id) | Receipt::Delete(id) if success => {
                 self.storage.failed_drafts.remove(id);
+                if matches!(receipt, Receipt::Delete(_)) {
+                    self.storage.failed_queue_drafts.remove(id);
+                }
             }
             _ => {}
         }
@@ -380,6 +398,8 @@ impl Engine {
                     match &update {
                         Update::SessionMeta(_) => continue,
                         Update::Targets(targets) => self.targets.clone_from(targets),
+                        Update::Project(project) => self.icons.track(project, self.now),
+                        Update::ProjectDeleted(project) => self.forget_icon(*project),
                         _ => {}
                     }
                     self.emit(update);
@@ -549,7 +569,7 @@ impl Engine {
                     || !self.storage.submitting.is_empty()
                     || self.sessions.values().any(|session| {
                         let status = session.state.status();
-                        session.pending.is_some() || session.waiting.is_some() || session.resuming.is_some() || session.replacing || status.turn.is_some() || !status.approvals.is_empty()
+                        session.pending.is_some() || session.waiting.is_some() || session.resuming.is_some() || session.replacing || status.turn.is_some() || session.state.workers().active() != Default::default() || !status.approvals.is_empty()
                     });
                 let result = if !success || !self.storage.saved() {
                     Err(Failure::Save)
@@ -562,7 +582,7 @@ impl Engine {
             }
             Receipt::Flush => {
                 self.storage.done = true;
-                self.report.store_flushed = success && !self.storage.broken && self.storage.failed_drafts.is_empty();
+                self.report.store_flushed = success && !self.storage.broken && self.storage.failed_drafts.is_empty() && self.storage.failed_queue_drafts.is_empty();
                 self.report.workspace_saved = success && self.storage.saved();
             }
             _ => {}

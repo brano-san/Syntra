@@ -64,7 +64,8 @@ fn editor_paste_in_either_direction() {
     s.ctrl('l');
     s.say(0, "edit");
     s.answer("edited");
-    s.click(Role::ToggleButton, "Show operations");
+    s.click(Role::ToggleButton, "Edited 1 file");
+    s.wait("the file row is visible", |tree| nodes(tree, Role::ToggleButton).iter().any(|node| node.name.contains("sample.txt") && node.focusable && node.bounds.h >= 26.));
     s.click(Role::ToggleButton, "sample.txt");
     s.wait_text("+gamma");
     s.key(Key::End, Mods::CTRL);

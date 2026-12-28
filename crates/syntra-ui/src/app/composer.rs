@@ -2,7 +2,9 @@ use super::*;
 use super::paint::{center, notice_lines};
 mod footer;
 mod prompt;
-pub(super) use footer::provider;
+mod attachments;
+pub(super) use attachments::{Preview, Strip};
+pub(super) use footer::{FooterMode, provider};
 pub(super) use prompt::PromptSuggestion;
 impl App {
     pub(super) fn body<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, id: SessionId, r: Rect, focused: bool, ime: &mut Option<Rect>) {
@@ -28,7 +30,6 @@ impl App {
             }
         }
         let new = !c.started;
-        let chip = if c.editor.draft.attachments.is_empty() { 0. } else { 42. * k };
         let project = self.projects.iter().find(|p| p.id == c.meta.project).map_or(l.t(L::Project), |p| &p.name);
         let toolbar = footer::Footer::new(ui, self, c, project, column);
         let status = self.codex_status(c, l);
@@ -36,16 +37,19 @@ impl App {
         let status_height = if status.is_empty() && !pet { 0. } else { ui.line_height(Style::Caption).max(24. * k) };
         let startup = self.before_send(c);
         let startup_height = if startup.is_some() { (ui.line_height(Style::Caption) + 4. * k).max(22. * k) } else { 0. };
-        let show_prompt = focused && self.prompt_suggestion_visible(id);
+        let show_prompt = self.prompt_suggestion_visible(id);
         let shared = self.shared_folder(c);
+        let queue_steer = self.queue_steer(c);
         let Some(c) = self.chats.get_mut(&id) else { return };
+        c.footer_mode = toolbar.mode;
+        let chip = c.strip.height(ui, &c.editor.draft.attachments);
         let footer = toolbar.height(k) + status_height + startup_height;
         if c.scope != Scope::Foreground {
             let input = Rect::new(x, r.bottom() - footer - 36. * k, w, 36. * k);
             self.surface.worker_space.insert(id, Rect::new(r.x, r.y, r.w, (input.y - r.y).max(0.)));
             workers::read_history(c, self.settings.enabled(c.meta.provider), &mut self.effects);
             let start = workers::inspector(ui, &mut self.surface, c, column, input, self.utc_offset_ms);
-            toolbar.draw(ui, &mut self.surface, self.popup.as_ref(), input);
+            toolbar.draw(ui, &mut self.surface, self.popup.as_ref(), input, self.focused.as_ref());
             let document = Rect::new(r.x, start, r.w, (input.y - start).max(0.));
             self.transcript_area(ui, id, document, input.y);
             return;
@@ -56,7 +60,7 @@ impl App {
         let spacious = new && r.h >= footer + chip + (if suggesting { 186. } else { 124. }) * k;
         let live = c.live();
         let sending = c.pending.is_some() || c.outbox.adding.is_some() || c.outbox.taking.is_some();
-        let filled = !sending && c.attaching == 0 && (!c.editor.draft.text.trim().is_empty() || chip > 0.);
+        let filled = !sending && c.attaching == 0 && (!c.editor.draft.text.trim().is_empty() || !c.editor.draft.attachments.is_empty());
         let steer = live.is_some() && c.can_steer() && filled;
         let padding = if spacious { 60. } else { 22. } * k;
         let edit_width = (w - if spacious {
@@ -93,7 +97,7 @@ impl App {
             ui.text_scale = scale;
             self.surface.node(id.0 ^ 0x2000000000000000, Some(self.surface.parent), Role::Heading, l.t(L::Greeting), rect);
         }
-        let focus = focused && self.focus == Region::Composer && self.popup.is_none() && self.focused.as_ref().is_none_or(|a| matches!(a, Action::Field(_)));
+        let focus = focused && self.focus == Region::Composer && self.popup.is_none() && self.focused.as_ref().is_none_or(|a| matches!(a, Action::Field(Field::Composer(_))));
         ui.gfx.dl.round_rect(input, p.input, 14. * k);
         ui.gfx.dl.outline(
             input,
@@ -112,58 +116,13 @@ impl App {
             c.editor.describe(node, 4096);
             if let Some(text) = suggestion {
                 node.help = Some(format!("{text} · {}", ui.say("Tab to insert · Esc to dismiss", "Tab — вставить · Esc — скрыть")));
+            } else if live.is_some() {
+                node.help = Some(ui.say("Messages wait for the next turn", "Сообщения ждут следующего хода").into());
             }
         }
-        let n = c.editor.draft.attachments.len();
-        if n > 0 {
-            let capacity = (((w - 16. * k) / (124. * k)) as usize).max(1);
-            let visible = if n > capacity { capacity.saturating_sub(1) } else { n };
-            let width = ((w - 16. * k) / n.min(capacity) as f32).min(200. * k);
-            let chip_rect = |i: usize| Rect::new(x + 8. * k + i as f32 * width, top + 6. * k, (width - 4. * k).max(1.), 34. * k);
-            for (i, a) in c.editor.draft.attachments.iter().take(visible).enumerate() {
-                let r = chip_rect(i);
-                ui.gfx.dl.round_rect(r, if ui.hovered(r) { p.hover } else { p.track }, 6. * k);
-                let name = resources::filename(&a.source.path);
-                let mut left = r.x + 6. * k;
-                let mut preview_error = None;
-                if a.image {
-                    let key = if let Some(key) = self.thumbnails.get(&a.source) {
-                        *key
-                    } else {
-                        if self.thumbnails.len() >= 256 {
-                            self.thumbnails.clear()
-                        }
-                        let key = token();
-                        self.thumbnails.insert(a.source.clone(), key);
-                        self.effects.push(resources::decode(key, &a.source, 96));
-                        key
-                    };
-                    if let Some(size) = resources::fit(&self.image_info, key, Rect::new(r.x + 3. * k, r.y + 3. * k, 28. * k, 28. * k)) {
-                        if ui.gfx.image(key, size) {
-                            self.surface.tree.nodes.push(Node::new(key ^ id.0.rotate_left(20) ^ (i as u64) << 40, Some(self.surface.parent), Role::Image, name, size));
-                        } else {
-                            self.thumbnails.remove(&a.source);
-                            ui.wake_in(Duration::ZERO);
-                        }
-                    } else if let Some(error) = self.image_info.iter().find(|i| i.key == key).and_then(|i| i.error.as_deref()) {
-                        center(ui, Rect::new(r.x, r.y, 30. * k, r.h), "!", Style::Strong, p.red);
-                        preview_error = Some(l.image_reason(error).into_owned());
-                    }
-                    left += 30. * k;
-                }
-                let remove = Rect::new(r.right() - 26. * k, r.y, 26. * k, r.h);
-                ui.label(Rect::new(left, r.y, (remove.x - left).max(1.), r.h), name, Style::Caption, p.text);
-                if let Some(node) = self.surface.put(Rect::new(r.x, r.y, (r.w - remove.w).max(1.), r.h), Action::Inspect(id, i, c.editor.draft.revision), Role::Button, &format!("{} · {name}", l.t(L::Preview))) {
-                    node.help = Some(preview_error.unwrap_or_else(|| a.source.path.to_string()));
-                }
-                self.surface.button(ui, remove, Action::Remove(id, i, c.editor.draft.revision), &format!("{} · {name}", l.t(L::Remove)), "×");
-            }
-            if n > visible {
-                let r = chip_rect(visible);
-                ui.gfx.dl.round_rect(r, p.track, 6. * k);
-                let name = format!("{} · {}", l.t(L::Attachments), n);
-                self.surface.button(ui, r, Action::Open(Panel::Attachments(id)), &name, &name)
-            }
+        if chip > 0. || !c.editor.draft.attachments.is_empty() {
+            let mut strip = attachments::Renderer { surface: &mut self.surface, thumbnails: &mut self.thumbnails, info: &self.image_info, effects: &mut self.effects };
+            strip.draw(ui, &mut c.strip, &c.editor.draft, id, input, chip);
         }
         let bottom = input.bottom() - 38. * k;
         let attach = Rect::new(x + 7. * k, bottom, 30. * k, 30. * k);
@@ -206,7 +165,9 @@ impl App {
                 let pt = |(x, y): (f32, f32)| (b.x + x * k, b.y + y * k);
                 ui.gfx.dl.polyline(&[(9., 21.), (21., 9.)].map(pt), 1.7 * k, p.text);
                 ui.gfx.dl.polyline(&[(11., 9.), (21., 9.), (21., 19.)].map(pt), 1.7 * k, p.text);
-                self.surface.put(b, Action::Submit(id, Some((conn, turn.clone()))), Role::Button, l.t(L::Steer));
+                if let Some(node) = self.surface.put(b, Action::Submit(id, Some((conn, turn.clone()))), Role::Button, l.t(L::Steer)) {
+                    node.help = Some(ui.say("Steer the active turn without stopping it", "Уточнить текущий ход без остановки").into());
+                }
             }
             if interrupting {
                 (Action::Disabled, L::Stop)
@@ -262,9 +223,11 @@ impl App {
         if let Some(node) = self.surface.put(send, a, Role::Button, l.t(hint)) {
             if interrupting {
                 node.help = Some(ui.say("Stopping…", "Остановка…").into());
+            } else if generating && enabled {
+                node.help = Some(ui.say("Stop the current conversation turn · Esc in the composer", "Остановить текущий ход чата · Esc в поле ввода").into());
             }
         }
-        toolbar.draw(ui, &mut self.surface, self.popup.as_ref(), input);
+        toolbar.draw(ui, &mut self.surface, self.popup.as_ref(), input, self.focused.as_ref());
         if let Some(startup) = startup {
             availability::draw(ui, &mut self.surface, startup, Rect::new(x, input.bottom() + footer - status_height - startup_height, w, startup_height));
         }
@@ -282,12 +245,13 @@ impl App {
                 self.surface.put(row, Action::Open(Panel::CodexExtra(id, L::CodexStatusline)), Role::Status, &status);
             }
         }
-        let mut y = queue::draw(ui, &mut self.surface, c, self.settings.enabled(c.meta.provider), Rect::new(x, r.y, w, top - r.y));
+        let queue = queue::Context { enabled: self.settings.enabled(c.meta.provider), steer: queue_steer, focus: self.focused.as_ref().filter(|_| focused && self.popup.is_none()), capture: self.capture.as_ref(), ime };
+        let mut y = queue::draw(ui, &mut self.surface, c, queue, Rect::new(x, r.y, w, top - r.y));
         if new {
             return;
         }
         let target = &c.meta.root.target;
-        let setup = self.setup.get(&(c.meta.provider, target.clone()));
+        let setup = self.setup.get(&(c.meta.provider, target.clone(), c.meta.history.login));
         let login = !target.is_local() && matches!(setup, Some(ProviderSetup::SignedOut { .. }));
         let recovery = c.meta.history.issue.filter(|_| c.status.connection.is_none() && self.settings.enabled(c.meta.provider));
         if self.settings.enabled(c.meta.provider) && (recovery.is_some() || login || matches!(c.status.link, Link::Lost { .. })) {
@@ -298,6 +262,9 @@ impl App {
             };
             let reason = l.pick(detail);
             let mut msg = match setup {
+                Some(ProviderSetup::SignedOut { .. }) if c.meta.history.login.is_some() => {
+                    if l.0 { "Войдите в профиль через Настройки → Провайдеры → Аккаунты" } else { "Sign in via Settings → Providers → Accounts" }.into()
+                }
                 Some(ProviderSetup::SignedOut { command, .. }) if login => {
                     let current = self.targets.iter().find(|t| *t == target).unwrap_or(target);
                     format!("{} · {} · {command}", l.t(L::SignedOut), l.target(current))
@@ -385,8 +352,15 @@ impl App {
         let approval_space = if c.scope != Scope::Foreground && c.status.approvals.iter().any(|a| !a.answered && !c.answered.contains(&a.request.id)) { 30. * k } else { 0. };
         let viewport = Rect::new(r.x, r.y + 8. * k, r.w, (y - r.y - 18. * k - approval_space).max(0.));
         let (doc, shift) = self.transitions.document(s.bounds, viewport);
+        let moving = self.autoscroll.as_mut().is_some_and(|scroll| scroll.advance(ui.now, id, viewport, s));
         s.shift = shift;
-        let reuse = !self.refresh_docs && s.bounds == doc && !s.draw.is_empty();
+        let tab_focus = match self.focused {
+            Some(Action::DocumentItem(owner, key)) if owner == id && self.popup.is_none() => Some(key),
+            _ => None,
+        };
+        let changed = s.view.set_provider(c.meta.provider) | s.view.set_tab_focus(tab_focus);
+        let reuse = !changed && !self.refresh_docs && s.bounds == doc && !s.draw.is_empty() && s.view.hidden == self.navigation.hidden;
+        s.view.hidden = self.navigation.hidden;
         s.bounds = doc;
         let title = match &c.scope {
             Scope::Foreground if c.meta.title.is_empty() => l.t(L::Main),
@@ -408,9 +382,12 @@ impl App {
                 let pointer = ui.pointer;
                 ui.pointer = pointer.filter(|&(x, y)| viewport.contains(x, y)).map(|(x, y)| (x - shift, y));
                 s.view.utc_offset_ms = self.utc_offset_ms;
-                let stats = s.view.frame(ui, doc, &mut s.document, &context, &mut effects);
+                let stats = s.view.content_frame(ui, doc, &mut s.document, &context, &mut effects);
+                if self.navigation.hidden {
+                    ui.next_frame = None;
+                }
                 ui.pointer = pointer;
-                let idle = ui.next_frame.is_none() && !stats.pending;
+                let idle = !moving && ui.next_frame.is_none() && !stats.pending;
                 if let Some(delay) = previous {
                     ui.wake_in(delay)
                 }
@@ -431,6 +408,7 @@ impl App {
                     s.draw.extend_from_slice(instances)
                 }
             }
+            s.view.paint_progress(ui, doc, &s.document, &c.status);
             if shift != 0. {
                 ui.gfx.dl.shift(first, shift, 0.);
             }
@@ -455,6 +433,9 @@ impl App {
                 self.doc_nodes.insert(node.id, id);
                 self.surface.tree.nodes.push(node);
             }
+        }
+        if c.scope == Scope::Foreground && c.status.turn.is_some() {
+            y -= 26. * k;
         }
         let pending = c.status.approvals.iter().find(|a| !a.answered && !c.answered.contains(&a.request.id) && (!doc::INLINE_APPROVALS || c.scope != Scope::Foreground || !s.visible.contains(&a.block.0) || s.document.block(a.block).is_none()));
         if let Some(a) = pending {
@@ -491,21 +472,61 @@ impl App {
             }
             y -= 30. * k;
         }
-        if !s.view.following() && y - r.y >= 36. * k {
-            let jump = Rect::new(x + w - 36. * k, y - 36. * k, 32. * k, 32. * k);
-            ui.gfx.dl.circle(jump, p.input);
-            ui.gfx.dl.ring(jump, p.border, k);
+        let threshold = if s.latest.shown { 12. } else { 42. };
+        s.latest.shown = !s.view.following() && s.view.remaining() > threshold && y - r.y >= 54. * k;
+        let opacity = s.latest.opacity.follow(ui, f32::from(s.latest.shown), 155);
+        if opacity > 0. && y - r.y >= 54. * k {
+            let first = ui.gfx.dl.instances.len();
+            let jump = Rect::new(x + w - 44. * k, y - 42. * k, 32. * k, 32. * k);
+            let pressed = s.latest.pressed.is_some_and(|at| ui.now.saturating_duration_since(at) < Duration::from_millis(100));
+            let hit = jump.inset(-6. * k, -5. * k);
+            ui.gfx.dl.circle(jump, p.raised.alpha(255));
+            if let Some(hover) = self.surface.feedback.hover(ui, jump, ui.hovered(hit)) {
+                ui.gfx.dl.circle(jump, hover);
+            }
+            if pressed {
+                ui.gfx.dl.circle(jump, p.selected);
+            }
+            ui.gfx.dl.ring(jump, p.outline, k);
             ui.gfx.dl.round_rect(Rect::new(jump.x + 15.2 * k, jump.y + 9. * k, 1.6 * k, 14. * k), p.text, k);
             ui.gfx.dl.polyline(&[(10., 17.), (16., 23.), (22., 17.)].map(|(x, y)| (jump.x + x * k, jump.y + y * k)), 1.6 * k, p.text);
             let n = s.view.unread_below();
-            let label = format!("{} · {n}", l.t(L::Latest));
+            let mut label = l.t(L::Latest).to_string();
             if n > 0 {
-                ui.label(Rect::new(jump.x - 36. * k, jump.y, 36. * k, jump.h), &n.to_string(), Style::Caption, p.blue);
+                let text = if n > 99 { "99+".to_string() } else { n.to_string() };
+                let width = (ui.measure(&text, Style::Caption).ceil() + 7. * k).max(17. * k);
+                let badge = Rect::new((jump.right() + 8. * k - width).round(), (jump.y - 5. * k).round(), width, 17. * k);
+                ui.gfx.dl.round_rect(badge.inset(-1.5 * k, -1.5 * k), p.background.alpha(255), 10. * k);
+                ui.gfx.dl.round_rect(badge, p.blue, 8.5 * k);
+                center(ui, badge, &text, Style::Caption, p.background.alpha(255));
+                let noun = if ui.russian {
+                    match (n % 100, n % 10) {
+                        (11..=14, _) => "новых сообщений",
+                        (_, 1) => "новое сообщение",
+                        (_, 2..=4) => "новых сообщения",
+                        _ => "новых сообщений",
+                    }
+                } else if n == 1 {
+                    "new message"
+                } else {
+                    "new messages"
+                };
+                label = format!("{label} · {n} {noun}");
             }
-            self.surface.put(jump, Action::Latest(id), Role::Button, &label);
+            ui.gfx.dl.fade(first, opacity);
+            if s.latest.shown {
+                self.surface.put(hit, Action::Latest(id), Role::Button, &label);
+            }
         }
         for e in effects {
             self.route(e)
         }
     }
+}
+
+#[derive(Default)]
+pub(super) struct Latest {
+    shown: bool,
+    opacity: motion::Tween,
+    pub(super) pressed: Option<Instant>,
 }

@@ -51,6 +51,10 @@ impl Offscreen {
         self.renderer.wait_for_gpu()
     }
 
+    pub fn capture(&mut self) -> Result<Rgba, WindowsError> {
+        self.renderer.capture()
+    }
+
     pub fn shot<A: Application>(&mut self, app: &mut A) -> Result<Rgba, WindowsError> {
         for pass in 0..4 {
             let outcome = self.prepare(app);

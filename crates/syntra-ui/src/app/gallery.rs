@@ -8,6 +8,7 @@ pub(super) struct Conversation {
     pub stream: Scope,
     pub root: TargetPath,
     pub blocks: u32,
+    pub codex: bool,
 }
 
 #[derive(Default)]
@@ -85,7 +86,7 @@ impl Viewer {
         }
         let request = token();
         self.page = Some(request);
-        out.push(Effect::GalleryPage { session: from.session, stream: from.stream.clone(), root: from.root.clone(), request, locations, prefetch })
+        out.push(Effect::GalleryPage { session: from.session, stream: from.stream.clone(), codex: from.codex, root: from.root.clone(), request, locations, prefetch })
     }
 
     fn fit(&self) -> f32 {
@@ -126,6 +127,14 @@ impl Viewer {
 }
 
 impl Gallery {
+    pub(super) fn stored(&mut self, session: SessionId, key: &NativeId, out: &mut Vec<Effect>) {
+        if let Some(v) = &mut self.viewer {
+            if v.picture().is_some_and(|p| matches!(&p.source, ImageSource::Stored { session: s, key: k, .. } if *s == session && k == key)) && v.original.is_none() {
+                v.decode(out);
+            }
+        }
+    }
+
     pub(super) fn visible(&self) -> bool {
         self.viewer.is_some()
     }
@@ -236,6 +245,26 @@ impl Gallery {
 }
 
 impl App {
+    pub(super) fn open_draft_gallery(&mut self, session: SessionId, index: usize) {
+        let Some(chat) = self.chats.get(&session) else { return };
+        let pictures: Vec<_> = chat
+            .editor
+            .draft
+            .attachments
+            .iter()
+            .enumerate()
+            .filter(|(_, file)| file.image)
+            .map(|(index, file)| GalleryImage { location: ImageLocation { block: BlockId(0), index }, root: file.source.clone(), source: ImageSource::Path(file.source.path.to_string()), prefetched: None })
+            .collect();
+        let Some(position) = pictures.iter().position(|p| p.location.index == index) else { return };
+        self.open_gallery(pictures[position].clone(), None);
+        if let Some(viewer) = &mut self.gallery.viewer {
+            viewer.position = position;
+            viewer.entries = pictures.iter().map(|p| p.location).collect();
+            viewer.pictures = pictures;
+        }
+    }
+
     pub(super) fn open_gallery(&mut self, picture: GalleryImage, from: Option<Conversation>) {
         if let Some(old) = self.gallery.viewer.take() {
             self.gallery.release(old.key, true, &mut self.effects)
@@ -245,7 +274,7 @@ impl App {
         self.links.clear();
         let id = token();
         if let Some(c) = &from {
-            self.effects.push(Effect::GalleryIndex { session: c.session, stream: c.stream.clone(), request: id, blocks: c.blocks });
+            self.effects.push(Effect::GalleryIndex { session: c.session, stream: c.stream.clone(), codex: c.codex, request: id, blocks: c.blocks });
         }
         let mut viewer = Viewer {
             id,

@@ -1,0 +1,138 @@
+use super::*;
+#[test]
+fn calendar_boundaries() {
+    let now = "2026-03-08T14:00-04:00[America/New_York]".parse::<Zoned>().unwrap();
+    let q = Query { range: Range::Today, ..Query::default() };
+    let w = dates::window(&q, now.clone(), 0).unwrap();
+    assert_eq!(w.end - w.start, 23 * 3600000);
+    assert_eq!(w.buckets().unwrap().len(), 23);
+    let w = dates::window(&Query { range: Range::Month, shift: -1, ..q }, now, 0).unwrap();
+    assert_eq!(w.from.to_string(), "2026-02-01");
+    assert_eq!(w.to.to_string(), "2026-02-28");
+}
+
+use syntra_core::{
+    event::{TurnUsage, ProviderKind},
+    transcript::TurnSummary,
+};
+
+fn fixture(i: u64, at: i64) -> Entry {
+    let provider = if i.is_multiple_of(2) { ProviderKind::Codex } else { ProviderKind::Claude };
+    let tokens = TurnUsage { input: Some(1000 + i % 11), cached_input: Some(900), output: Some(100), reasoning: Some(45), ..Default::default() };
+    Entry {
+        prompt: Some(true),
+        provider,
+        project: i % 250 + 1,
+        session: i % 1000 + 1,
+        block: i as u32,
+        environment: "Local".into(),
+        account: None,
+        status: "completed".into(),
+        at,
+        date: String::new(),
+        activity_known: true,
+        summary: TurnSummary { model: Some(format!("Model {}", i % 37)), effort: Some("high".into()), started_ms: at - 3600000, ended_ms: at, usage: Some(tokens), commands: 4, files: Some(2), ..Default::default() },
+    }
+}
+fn make(count: usize) -> Connection {
+    let mut db = Connection::open_in_memory().unwrap();
+    db.execute_batch("CREATE TABLE finished_turns(block INTEGER);CREATE TABLE schema_version(version INTEGER);CREATE TABLE sessions(id INTEGER PRIMARY KEY, title TEXT,project INTEGER,deleted_ms INTEGER);CREATE TABLE projects(id INTEGER PRIMARY KEY,name TEXT);")
+        .unwrap();
+    db.execute_batch(include_str!("schema.sql")).unwrap();
+    let tx = db.transaction().unwrap();
+    for i in 1..=250 {
+        tx.execute("INSERT INTO projects VALUES(?,?)", (i, format!("Project {i}"))).unwrap();
+    }
+    for i in 1..=1000 {
+        tx.execute("INSERT INTO sessions VALUES(?,?,?,NULL)", (i, format!("Chat {i}"), (i - 1) % 250 + 1)).unwrap();
+    }
+    let now = dates::day(&Zoned::now().yesterday().unwrap().with().hour(12).build().unwrap());
+    {
+        let mut stmt = tx.prepare("INSERT INTO statistics(session,block,stamp,data) VALUES(?,?,?,?)").unwrap();
+        for i in 0..count as u64 {
+            let mut entry = fixture(i, now - (i / 4) as i64 * 3600000);
+            if i % 31 == 30 {
+                entry.summary.usage = None;
+            }
+            if i % 23 == 22 {
+                if let Some(usage) = entry.summary.usage.as_mut() {
+                    usage.partial = true;
+                }
+            }
+            stmt.execute((entry.session, entry.block, entry.at, encode(&entry).unwrap())).unwrap();
+        }
+    }
+    tx.commit().unwrap();
+    db
+}
+#[test]
+fn cache_is_weighted_and_parallel_intervals_are_merged() {
+    let db = make(4);
+    let q = Query { range: Range::All, ..Default::default() };
+    let r = query(&db, &q, &Task::Load, || false).unwrap();
+    assert_eq!(r.total.milliseconds, 14400000);
+    assert_eq!(r.wall_ms, 3600000);
+    assert_eq!(r.total.tokens, Some(4406));
+    assert_eq!(r.total.cached, Some(3600));
+    assert_eq!(r.total.value(Metric::Hit), Some(360000. / 4006.));
+    assert_eq!(r.total.reasoning, Some(180));
+    assert_eq!(r.providers.len(), 2);
+    let mut filter = q.clone();
+    filter.filters.insert(Dimension::Provider, BTreeSet::from(["Claude".into()]));
+    let r = query(&db, &filter, &Task::Load, || false).unwrap();
+    assert_eq!(r.total.turns, 2);
+    assert_eq!(r.total.tokens, Some(2204));
+    assert!(matches!(query(&db, &filter, &Task::Load, || true), Err(Error::Cancelled)));
+    db.execute("UPDATE sessions SET deleted_ms=1 WHERE id=2", []).unwrap();
+    assert_eq!(query(&db, &filter, &Task::Load, || false).unwrap().total.turns, 1);
+}
+#[test]
+#[ignore = "isolated 100k aggregate workload"]
+fn statistics_large() {
+    let db = make(100000);
+    let mut q = Query { range: Range::All, ..Default::default() };
+    for mode in 0..4 {
+        if mode == 1 {
+            q.range = Range::Thirty;
+        }
+        if mode == 2 {
+            q.range = Range::All;
+            q.filters.insert(Dimension::Provider, BTreeSet::from(["Claude".into()]));
+        }
+        if mode == 3 {
+            q.filters.insert(Dimension::Model, BTreeSet::from(["Model 3".into(), "Model 9".into()]));
+        }
+        let now = std::time::Instant::now();
+        let r = query(&db, &q, &Task::Load, || false).unwrap();
+        println!("mode={mode} elapsed_ms={:.2} turns={} bins={} models={} projects={} output_bytes={}", now.elapsed().as_secs_f64() * 1000., r.total.turns, r.chart.len(), r.models.len(), r.projects.len(), to_record(&r).unwrap().len());
+        assert!(r.history.len() <= PAGE);
+        assert_eq!(r.total.turns, r.chart.iter().map(|b| b.totals.turns).sum::<u64>());
+        if mode == 0 {
+            assert_eq!(r.total.turns, 100000);
+            assert_eq!(r.projects.len(), 250);
+        }
+        if mode == 2 {
+            assert_eq!(r.total.turns, 50000);
+        }
+    }
+}
+
+#[test]
+fn partial_coverage_and_time_windows() {
+    let now = "2026-11-01T14:00-05:00[America/New_York]".parse::<Zoned>().unwrap();
+    let q = Query { range: Range::Today, ..Default::default() };
+    let w = dates::window(&q, now.clone(), 0).unwrap();
+    assert_eq!(w.buckets().unwrap().len(), 25);
+    let w = dates::window(&Query { range: Range::Hours, ..q.clone() }, now.clone(), 0).unwrap();
+    assert_eq!(w.buckets().unwrap().len(), 24);
+    let w = dates::window(&Query { range: Range::Custom("1927-01-01".into(), "2026-12-31".into()), ..q }, now, 0).unwrap();
+    assert_eq!(w.buckets().unwrap().len(), 1200);
+    let mut t = Totals::default();
+    let mut e = fixture(0, 0);
+    aggregate::record(&mut t, &e);
+    e.summary.usage.as_mut().unwrap().cached_input = None;
+    aggregate::record(&mut t, &e);
+    assert_eq!(t.value(Metric::Hit), Some(90.));
+    assert_eq!(t.input, Some(2000));
+    assert_eq!(t.cache_base, Some(1000));
+}

@@ -88,7 +88,7 @@ impl Thread {
             blocks.push(Arc::new(Block { id, revision: self.revision, at_ms: 0, body }));
             if !answer.is_empty() {
                 let id = BlockId(blocks.len() as u32);
-                let body = Body::Assistant { key: format!("side-a-{}", id.0).into(), text: answer.to_owned(), complete };
+                let body = Body::Assistant { key: format!("side-a-{}", id.0).into(), text: answer.to_owned(), complete, summary: None, duration_ms: None };
                 blocks.push(Arc::new(Block { id, revision: self.revision, at_ms: 0, body }));
             }
         };
@@ -165,14 +165,16 @@ fn context(doc: &Document) -> String {
 impl App {
     pub(super) fn sync_sides(&mut self) {
         self.parked.retain(|(id, _), t| {
-            self.chats.get(id).is_some_and(|c| self.settings.enabled(c.meta.provider) && t.root == c.meta.root && t.provider == c.meta.provider && t.profile == self.quota.profile(&QuotaScope { provider: t.provider, target: t.root.target.clone() }))
+            self.chats
+                .get(id)
+                .is_some_and(|c| self.settings.enabled(c.meta.provider) && t.root == c.meta.root && t.provider == c.meta.provider && t.profile == self.quota.profile(&QuotaScope { login: c.meta.history.login, provider: t.provider, target: t.root.target.clone() }))
         });
         self.sides.retain(|id, t| {
             let Some(c) = self.chats.get(id) else { return false };
             if !self.settings.enabled(c.meta.provider) || t.root != c.meta.root || t.provider != c.meta.provider {
                 return false;
             }
-            let profile = self.quota.profile(&QuotaScope { provider: t.provider, target: t.root.target.clone() });
+            let profile = self.quota.profile(&QuotaScope { login: c.meta.history.login, provider: t.provider, target: t.root.target.clone() });
             if t.profile != profile || t.parent != c.status.connection {
                 if let Some(request) = t.pending.take() {
                     self.effects.push(Effect::SideCancel { session: *id, request });
@@ -223,7 +225,7 @@ impl App {
             self.error(if self.lang().0 { "Открыто 16 обсуждений по чатам. Продолжите одно из них." } else { "Limit of 16 side conversations reached. Continue an existing one." });
             return false;
         }
-        let t = self.sides.entry(id).or_insert_with(|| Thread::new(c, self.quota.profile(&QuotaScope { provider: c.meta.provider, target: c.meta.root.target.clone() })));
+        let t = self.sides.entry(id).or_insert_with(|| Thread::new(c, self.quota.profile(&QuotaScope { login: c.meta.history.login, provider: c.meta.provider, target: c.meta.root.target.clone() })));
         t.visible = true;
         if !question.trim().is_empty() {
             if t.pending.is_some() {
@@ -268,7 +270,7 @@ impl App {
                     t.rebuild("");
                 }
                 if op == Op::Clear {
-                    *t = Thread::new(c, self.quota.profile(&QuotaScope { provider: c.meta.provider, target: c.meta.root.target.clone() }));
+                    *t = Thread::new(c, self.quota.profile(&QuotaScope { login: c.meta.history.login, provider: c.meta.provider, target: c.meta.root.target.clone() }));
                 }
                 self.focus_field(Field::Side(id));
             }
@@ -290,7 +292,11 @@ impl App {
                             return;
                         }
                     } else {
-                        c.editor.insert(answer, false);
+                        if t.provider == ProviderKind::Codex {
+                            c.editor.insert(&syntra_core::directives::readable(answer), false);
+                        } else {
+                            c.editor.insert(answer, false);
+                        }
                     }
                     self.focus_field(Field::Composer(id));
                 }
@@ -390,6 +396,10 @@ impl App {
         if response.capture {
             self.capture = Some(Capture::SideDoc(id));
         }
+        if let Some(content) = response.content {
+            let root = t.root.clone();
+            self.open_content(content, root);
+        }
         if let Some(text) = response.clipboard {
             self.copy_source = None;
             self.copy_anchor = hit.map(|(_, r)| r);
@@ -470,10 +480,11 @@ impl App {
             let side_status = syntra_core::session::SessionStatus::default();
             let context = doc::DocContext { root: &t.root, status: &side_status, find: "", budget: &self.layout_budget, leaves: &[], images: &self.image_info };
             let idx = ui.gfx.dl.instances.len();
+            s.view.set_provider(t.provider);
             s.view.frame(ui, body, &mut s.document, &context, &mut vec![]);
             ui.gfx.dl.confine(idx, body);
             if let Some(node) = sf.put(body, Action::Side(id, Op::Body), Role::List, title) {
-                node.value = t.history.back().filter(|_| t.pending.is_none()).map(|(_, a)| a.chars().take(4096).collect());
+                node.value = t.history.back().filter(|_| t.pending.is_none()).map(|(_, a)| if codex { syntra_core::directives::readable(a).chars().take(4096).collect() } else { a.chars().take(4096).collect() });
             }
         }
         if let Some((_, _, key)) = snapshot {

@@ -84,7 +84,7 @@ impl WorkPort for Files {
         self.forbidden()
     }
     fn copy_text(&self) -> CopyText {
-        |_, _, _, _, _, _| unreachable!()
+        |_, _, _, _, _, _, _| unreachable!()
     }
 }
 

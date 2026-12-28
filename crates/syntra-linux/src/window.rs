@@ -250,6 +250,16 @@ struct Cx<'a> {
     el: &'a dyn ActiveEventLoop,
 }
 impl WindowCx for Cx<'_> {
+    fn double_click_time(&self) -> std::time::Duration {
+        input::double_click_time()
+    }
+
+    fn activate(&mut self) {
+        self.state.window.set_visible(true);
+        self.state.window.set_minimized(false);
+        self.state.window.focus_window();
+    }
+
     fn attention(&mut self) {
         if !self.state.focused && !self.state.attention {
             self.state.window.request_user_attention(Some(winit::window::UserAttentionType::Informational));
@@ -295,11 +305,17 @@ impl WindowCx for Cx<'_> {
     fn request_clipboard(&mut self, token: u64) {
         self.state.requests.request(token, self.el, &self.state.clipboard);
     }
+    fn paste_primary(&mut self, token: u64) -> bool {
+        self.state.clipboard.primary(self.el, token)
+    }
     fn pick_files(&mut self, token: u64, title: &str, folders: bool) {
-        self.state.requests.pick(token, &self.state.parent, title, folders, None);
+        self.state.requests.pick(token, &self.state.parent, title, folders, None, &[]);
+    }
+    fn pick_file(&mut self, token: u64, title: &str, extensions: &'static [&'static str]) {
+        self.state.requests.pick(token, &self.state.parent, title, false, None, extensions);
     }
     fn pick_save(&mut self, token: u64, title: &str, name: &str) {
-        self.state.requests.pick(token, &self.state.parent, title, false, Some(name));
+        self.state.requests.pick(token, &self.state.parent, title, false, Some(name), &[]);
     }
     fn set_clipboard_text(&mut self, text: &str) -> bool {
         self.state.clipboard.write(self.el, TypeHint::Plaintext, text.as_bytes())
@@ -440,9 +456,6 @@ impl Cx<'_> {
             self.state.pressed |= 1 << (button as u8);
             self.capture_pointer(true);
             self.emit(app, Event::MouseDown { x, y, button, clicks, mods });
-            if button == MouseButton::Middle {
-                self.state.clipboard.primary(self.el);
-            }
         } else {
             if button == MouseButton::Left {
                 if let Some(area) = self.state.button.take() {
@@ -464,7 +477,11 @@ impl Cx<'_> {
             self.state.pressed &= !mask;
             self.emit(app, Event::MouseUp { x, y, button, mods });
             if self.state.pressed == 0 {
-                self.lose_capture(app);
+                if button == MouseButton::Middle {
+                    self.capture_pointer(false);
+                } else {
+                    self.lose_capture(app);
+                }
                 if self.state.outside {
                     self.emit(app, Event::MouseLeave);
                 }

@@ -3,6 +3,9 @@ pub use boot::data_folder;
 #[cfg(windows)]
 pub use boot::activate_running;
 mod desktop;
+mod notifications;
+#[cfg(windows)]
+pub use notifications::identity as notification_identity;
 #[cfg(windows)]
 mod helper;
 mod hosts;

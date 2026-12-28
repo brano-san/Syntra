@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 pub const MAGIC: [u8; 4] = *b"SYNT";
 pub const OLDEST_VERSION: u16 = 1;
-pub const NEWEST_VERSION: u16 = 5;
+pub const NEWEST_VERSION: u16 = 7;
 pub const MAX_FRAME: usize = 1 << 20;
 pub const MAX_CHUNK: usize = 64 << 10;
 pub const STDOUT_WINDOW: u32 = 960 << 10;
@@ -98,6 +98,8 @@ pub enum Request {
     Utility { cwd: String, operation: syntra_core::command::Utility },
     ReadGit { cwd: String, query: syntra_core::git::GitQuery },
     ReviewEdit { cwd: String, edit: Box<syntra_core::git::AgentEdit>, action: syntra_core::git::EditAction },
+    ReadImage { root: String, path: String, live: Option<(syntra_core::event::ProviderKind, Option<String>)>, at_ms: i64, offset: u64, expected: Option<ImageStamp> },
+    Maintenance { launch: Launch, provider: syntra_core::event::ProviderKind, install: Option<Box<syntra_core::maintenance::Ticket>> },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -113,6 +115,15 @@ pub enum Reply {
     GitChanges { index: u32, revision: u64, stats: Option<syntra_core::git::GitStats> },
     GitIdle,
     GitData(syntra_core::git::GitData),
+    ImageBytes { bytes: Payload, stamp: ImageStamp },
+    Maintenance(Box<syntra_core::maintenance::Report>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageStamp {
+    pub id: [u64; 2],
+    pub size: u64,
+    pub modified_ns: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

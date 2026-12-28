@@ -27,10 +27,32 @@ pub(super) struct Starting {
     pub completions: HashMap<Arc<str>, TurnOutcome>,
 }
 
+impl Starting {
+    fn enrich(&mut self, id: &str, outcome: &TurnOutcome) -> bool {
+        let Some(previous) = self.completions.get_mut(id) else { return false };
+        if let (TurnOutcome::Failed { message: old }, TurnOutcome::Failed { message }) = (previous, outcome) {
+            use syntra_core::failure::FailureKind;
+            let category = FailureKind::classify(message);
+            if old == TURN_FAILED {
+                *old = items::capped(message, 4096);
+            } else if let Some(status) = ["HTTP 429", "HTTP 403"].into_iter().find(|code| old.contains(code)) {
+                if matches!(category, FailureKind::Quota | FailureKind::Billing | FailureKind::Region) && !matches!(FailureKind::classify(old), FailureKind::Quota | FailureKind::Billing | FailureKind::Region) {
+                    let prefix = if message.contains("HTTP ") { String::new() } else { format!("{status}. ") };
+                    *old = items::capped(&format!("{prefix}{message}"), 4096);
+                }
+            }
+        }
+        true
+    }
+}
+
 pub(super) struct Stream {
     pub route: Route,
     pub settings: ProviderSettings,
     pub active: Option<NativeId>,
+    pub failed: Option<NativeId>,
+    pub(super) reported: Option<String>,
+    pub(super) review_answer: Option<u64>,
     usage: usage::Meter,
     pub starting: Option<Starting>,
     pub unknown_turn: bool,
@@ -58,6 +80,9 @@ impl Stream {
             retried: None,
             preparing: None,
             active: None,
+            failed: None,
+            reported: None,
+            review_answer: None,
             usage: Default::default(),
             starting: None,
             unknown_turn: false,
@@ -80,6 +105,11 @@ impl Stream {
         let automatic = !self.compacting && self.active.is_some();
         self.compacting = false;
         self.route.emit(out, AgentEvent::HistoryBoundary { compacted: true, automatic });
+    }
+
+    fn missing_start(&self, id: &str) -> bool {
+        let first_child = self.closed.is_empty() && self.agent.as_ref().is_some_and(|agent| agent.status == WorkerStatus::Running);
+        self.active.is_none() && (self.unknown_turn || first_child || self.items.observed(id)) && !self.closed.iter().any(|v| v.as_str() == id)
     }
 
     fn remember_end(&mut self, turn: NativeId) {
@@ -239,7 +269,20 @@ impl CodexAdapter {
                 cwd: string(result, "cwd").or_else(|| string(thread, "cwd")).unwrap_or(&state.spec.cwd.path).into(),
                 executable: None,
                 provider_version: field(thread, "cliVersion"),
-                capabilities: Capabilities { separate_review, fork_at_turn: self.supports_177, steer: true, interrupt: true, resume: true, fork: true, approvals: true, stop_worker: true, message_worker: false, quota_read: true, images: true, ..Capabilities::default() },
+                capabilities: Capabilities {
+                    separate_review,
+                    fork_at_turn: self.supports_177,
+                    steer: self.supports_steer,
+                    interrupt: true,
+                    resume: true,
+                    fork: true,
+                    approvals: true,
+                    stop_worker: true,
+                    message_worker: false,
+                    quota_read: true,
+                    images: true,
+                    ..Capabilities::default()
+                },
             }),
         );
         if let Some(model) = field(result, "model").or_else(|| field(thread, "model")) {
@@ -361,6 +404,8 @@ impl CodexAdapter {
         params["input"] = Value::Array(input);
         params["clientUserMessageId"] = json!(message);
         if matches!(p, Pending::Start(..)) {
+            stream.failed = None;
+            stream.reported = None;
             stream.starting = Some(Starting { message: message.clone(), completions: HashMap::new() });
         }
         if stream.messages.len() >= 256 {
@@ -380,6 +425,9 @@ impl CodexAdapter {
         stream.compacting = false;
         stream.preparing = None;
         stream.active = Some(turn.clone());
+        stream.failed = None;
+        stream.reported = None;
+        stream.review_answer = None;
         stream.usage = usage::Meter::default();
         if stream.route.scope == Scope::Foreground {
             let session = stream.route.session;
@@ -397,7 +445,7 @@ impl CodexAdapter {
             return;
         }
         let Some(stream) = self.streams.get_mut(thread) else { return };
-        if stream.active.is_none() && (stream.unknown_turn || stream.items.observed(id)) && !stream.closed.iter().any(|v| v.as_str() == id) {
+        if stream.missing_start(id) {
             self.begin(now, thread, id, TurnOrigin::Unknown, out);
         }
         let Some(stream) = self.streams.get_mut(thread) else { return };
@@ -405,12 +453,28 @@ impl CodexAdapter {
             Some("completed") => TurnOutcome::Completed,
             Some("interrupted") => TurnOutcome::Interrupted,
             Some("failed") => {
-                let message = rpc::cause(&value["error"], self.approvals.secret_sent).unwrap_or_else(|| TURN_FAILED.into());
+                let message = rpc::cause(&value["error"], self.approvals.secret_sent).or_else(|| stream.reported.as_ref().filter(|_| stream.active.as_ref().is_some_and(|turn| turn.as_str() == id)).cloned().map(Into::into)).unwrap_or_else(|| TURN_FAILED.into());
                 TurnOutcome::Failed { message: message.into() }
             }
             _ => TurnOutcome::Unknown,
         };
         if stream.active.as_ref().map(NativeId::as_str) != Some(id) {
+            if stream.active.is_none() && stream.starting.as_mut().is_some_and(|start| start.enrich(id, &outcome)) {
+                return;
+            }
+            if stream.failed.as_ref().is_some_and(|turn| turn.as_str() == id) {
+                if let TurnOutcome::Failed { message } = outcome {
+                    if message != TURN_FAILED && stream.reported.as_ref() != Some(&message) {
+                        let quota = stream.child_owner == self.owner_epoch && account::exhausted(&message);
+                        stream.reported = Some(message.clone());
+                        stream.route.emit(out, notice(Severity::Error, message));
+                        if quota {
+                            self.quota_exhausted(out);
+                        }
+                    }
+                }
+                return;
+            }
             if !stream.closed.iter().any(|old| old.as_str() == id) {
                 let turn = NativeId::from(id);
                 if let Some(start) = stream.starting.as_mut().filter(|_| stream.active.is_none()) {
@@ -425,7 +489,14 @@ impl CodexAdapter {
             return;
         }
         let Some(turn) = stream.active.take() else { return };
-        stream.background(now, &turn, out);
+        let mut quota = false;
+        if outcome == TurnOutcome::Completed {
+            stream.background(now, &turn, out);
+        } else if let TurnOutcome::Failed { message } = &outcome {
+            stream.failed = Some(turn.clone());
+            quota = stream.child_owner == self.owner_epoch && account::exhausted(message);
+            stream.reported = Some(message.clone());
+        }
         stream.remember_end(turn.clone());
         self.approvals.end(thread, &turn, out);
         stream.agent_ended(now, &outcome, out);
@@ -435,6 +506,9 @@ impl CodexAdapter {
             }
         }
         stream.route.emit(out, AgentEvent::TurnEnded { turn, outcome });
+        if quota {
+            self.quota_exhausted(out);
+        }
         self.list_terminals(thread, out);
     }
 
@@ -485,6 +559,8 @@ impl CodexAdapter {
                 | "thread/settings/updated"
                 | "thread/tokenUsage/updated"
                 | "turn/plan/updated"
+                | "model/rerouted"
+                | "item/mcpToolCall/progress"
                 | "item/started"
                 | "item/completed"
                 | "item/fileChange/patchUpdated"
@@ -507,7 +583,11 @@ impl CodexAdapter {
         let thread_data = &params["thread"];
         let parent = string(thread_data, "parentThreadId").or_else(|| string(&thread_data["source"]["subAgent"]["thread_spawn"], "parent_thread_id"));
         let target = if method == "thread/started" { parent.or_else(|| string(thread_data, "id")) } else { string(&params, "threadId") };
-        if target.is_none() && matches!(method, "warning" | "configWarning" | "deprecationNotice" | "guardianWarning" | "error") {
+        if method == "error" && target.is_none_or(str::is_empty) {
+            out.account.push(warning(&params, method, self.approvals.secret_sent));
+            return;
+        }
+        if target.is_none() && matches!(method, "warning" | "configWarning" | "deprecationNotice" | "guardianWarning") {
             self.diagnostics.deprecated += u64::from(method == "deprecationNotice");
             self.broadcast(warning(&params, method, self.approvals.secret_sent), out);
             return;
@@ -527,6 +607,22 @@ impl CodexAdapter {
             return;
         }
         match method {
+            "model/rerouted" => {
+                if stream.active.as_ref().map(NativeId::as_str) == Some(turn) {
+                    if let Some(model) = string(&params, "toModel").filter(|s| !s.is_empty() && s.len() <= 128 && s.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_/.".contains(&c)) && !crate::credential(s)) {
+                        route.emit(out, notice(Severity::Info, format!("{} {model}", phrase!("Codex routed this turn to", "Codex направил этот ход в"))));
+                    }
+                }
+            }
+            "item/mcpToolCall/progress" => {
+                if stream.active.as_ref().map(NativeId::as_str) == Some(turn) && !self.approvals.secret_sent {
+                    if let Some(item) = string(&params, "itemId").and_then(|id| stream.items.lookup(turn, id)).filter(|item| item.mcp && !item.retired) {
+                        if let Some(msg) = string(&params, "message").filter(|s| !s.trim().is_empty() && s.len() <= 2048 && !crate::credential(s)) {
+                            route.emit(out, AgentEvent::OperationOutput { key: item.key.clone(), chunk: format!("{msg}\n").into() });
+                        }
+                    }
+                }
+            }
             "thread/started" if parent.is_some() => self.child_started(now, thread, thread_data, out),
             "thread/started" => {}
             "turn/started" => {
@@ -546,9 +642,14 @@ impl CodexAdapter {
                         stream.agent_status(now, WorkerStatus::Idle, out);
                     }
                 }
-                Some("systemError") => {
+                Some("systemError") if stream.active.is_none() && stream.closed.is_empty() => {
+                    stream.unknown_turn = false;
                     stream.agent_status(now, WorkerStatus::Failed, out);
                     route.emit(out, notice(Severity::Error, TURN_FAILED));
+                }
+                Some("systemError") if stream.active.as_ref().is_some_and(|active| active.as_str() == turn || (turn.is_empty() && stream.closed.is_empty())) => {
+                    let failed = json!({"id":stream.active, "status":"failed"});
+                    self.end(now, thread, &failed, out);
                 }
                 _ => {}
             },
@@ -573,6 +674,11 @@ impl CodexAdapter {
                 stream.usage.observe(usage);
                 let model = stream.settings.model.as_deref().filter(|id| !id.is_empty() && *id != "default");
                 let reported = string(usage, "model").or_else(|| string(&params, "model"));
+                if let Some(id) = reported.filter(|id| !id.is_empty() && *id != "default" && id.len() <= 256 && !id.chars().any(char::is_control)) {
+                    if usage["last"]["inputTokens"].is_u64() && usage["last"]["outputTokens"].is_u64() {
+                        route.emit(out, AgentEvent::EffectiveModel(id.to_owned()));
+                    }
+                }
                 if let Some(used_tokens) = usage["last"]["totalTokens"].as_u64().filter(|_| reported.is_none() || reported == model) {
                     let window_tokens = usage["modelContextWindow"].as_u64().filter(|n| *n > 0 && model.is_some());
                     route.emit(out, AgentEvent::Context(ContextUsage { used_tokens, window_tokens }));
@@ -608,6 +714,13 @@ impl CodexAdapter {
                 self.diagnostics.deprecated += 1;
                 stream.compacted(turn, out);
             }
+            "error" if params["willRetry"] == false && !turn.is_empty() && stream.active.as_ref().map_or_else(|| stream.starting.is_some() || stream.missing_start(turn), |active| active.as_str() == turn) => {
+                let failed = json!({"id":turn,"status":"failed","error":params["error"]});
+                self.end(now, thread, &failed, out);
+            }
+            "error" if !turn.is_empty() && stream.active.as_ref().is_none_or(|active| active.as_str() != turn) && (params["willRetry"] == true || stream.failed.as_ref().is_none_or(|failed| failed.as_str() != turn)) => {
+                self.diagnostics.dropped += 1;
+            }
             "error" if params["willRetry"] == true && !self.approvals.secret_sent => {
                 let turn = NativeId::from(turn);
                 if stream.retried.as_ref() != Some(&turn) {
@@ -621,7 +734,17 @@ impl CodexAdapter {
             }
             "error" | "warning" | "guardianWarning" | "configWarning" | "deprecationNotice" => {
                 self.diagnostics.deprecated += u64::from(method == "deprecationNotice");
-                route.emit(out, warning(&params, method, self.approvals.secret_sent));
+                let event = warning(&params, method, self.approvals.secret_sent);
+                if let AgentEvent::Notice { severity: Severity::Error, text, .. } = &event {
+                    if stream.reported.as_ref() == Some(text) {
+                        return;
+                    }
+                    stream.reported = Some(text.clone());
+                    if stream.active.is_none() && stream.child_owner == self.owner_epoch && account::exhausted(text) {
+                        self.quota_exhausted(out);
+                    }
+                }
+                route.emit(out, event);
             }
             "thread/closed" if route.scope == Scope::Foreground => self.disconnect(route.session, DisconnectReason::ProcessExited, phrase!("Codex closed the chat. Reconnect to continue.", "Codex закрыл чат. Подключитесь заново, чтобы продолжить.").into(), out),
             "thread/closed" => {

@@ -146,7 +146,7 @@ pub enum Write {
     Facts { target: Target, facts: TargetFacts },
     Create(SessionMeta),
     Save(Effect),
-    Icon { project: ProjectId, original: Option<Vec<u8>> },
+    Icon { project: ProjectId, original: Option<Vec<u8>>, source: Option<Vec<u8>>, icon: syntra_ui::effect::IconState, info: Option<syntra_ui::effect::IconInfo> },
     Quota(QuotaCache),
     Checkpoint,
     Flush,
@@ -157,9 +157,15 @@ pub struct Ack {
     pub result: Result<Vec<Update>>,
 }
 
-pub type CopyText = fn(&[Arc<Block>], TextPosition, TextPosition, &mut String, bool, &str);
+pub type CopyText = fn(&[Arc<Block>], TextPosition, TextPosition, &mut String, bool, &str, Option<&syntra_ui::transcript::copy::ActivityView>);
 
 pub trait WorkPort: Send + Sync {
+    fn image_store(&self) -> Result<Arc<syntra_store::Store>> {
+        Err(Error::Unsupported)
+    }
+    fn save_original(&self, _: Vec<u8>, _: &'static str) -> Result<()> {
+        Err(Error::Unsupported)
+    }
     fn request(&self, target: &Target, request: Request, cancel: &Cancellation) -> Result<Reply>;
     fn upload(&self, root: &TargetPath, name: &str, bytes: Vec<u8>, cancel: &Cancellation) -> Result<TargetPath>;
     fn read(&self, effect: Effect, cancel: &Cancellation) -> Result<Update>;

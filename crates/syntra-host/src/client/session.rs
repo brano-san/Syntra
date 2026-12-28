@@ -194,6 +194,12 @@ impl Session {
                 self.message(msg)?;
             } else if Some(index) == command {
                 match op.recv(&commands) {
+                    Ok(Action::Frame(ToHost::Request { id, request: Request::Maintenance { .. } })) if transport.version.load(Ordering::Acquire) < 7 => {
+                        self.message(FromHost::Reply { id, result: Err(HostError::new(HostErrorKind::Unsupported, "CLI maintenance requires host protocol 7")) })?;
+                    }
+                    Ok(Action::Frame(ToHost::Request { id, request: Request::ReadImage { .. } })) if transport.version.load(Ordering::Acquire) < 6 => {
+                        self.message(FromHost::Reply { id, result: Err(HostError::new(HostErrorKind::Unsupported, "Image capture requires host protocol 6")) })?;
+                    }
                     Ok(Action::Frame(ToHost::Request { id, request: Request::ReviewEdit { .. } })) if transport.version.load(Ordering::Acquire) < 5 => {
                         self.message(FromHost::Reply { id, result: Err(HostError::new(HostErrorKind::Unsupported, "File review requires host protocol 5")) })?;
                     }

@@ -118,6 +118,19 @@ impl Writer<'_> {
             }),
             V::Refs(rs) => self.container(b'a', Some("(so)"), |s| rs.iter().try_for_each(|r| s.put(me, &V::Ref(r.clone())))),
             V::Strs(v) => self.container(b'a', Some("s"), |s| v.iter().try_for_each(|x| s.string(x))),
+            V::FileFilter(label, patterns) => self.container(b'a', Some("(sa(us))"), |filters| {
+                filters.container(b'r', None, |filter| {
+                    filter.string(label)?;
+                    filter.container(b'a', Some("(us)"), |items| {
+                        patterns.iter().try_for_each(|pattern| {
+                            items.container(b'r', None, |entry| {
+                                entry.basic(Basic::Uint(0))?;
+                                entry.string(pattern)
+                            })
+                        })
+                    })
+                })
+            }),
             V::Words(w) => self.container(b'a', Some("u"), |s| w.iter().try_for_each(|&x| s.basic(Basic::Uint(x)))),
             V::Dict(d) => self.container(b'a', Some("{ss}"), |s| {
                 d.iter().try_for_each(|(k, x)| {

@@ -29,6 +29,32 @@ const MIGRATIONS: &[&str] = &[
        first_block INTEGER NOT NULL, next_block INTEGER NOT NULL, data BLOB NOT NULL,
        PRIMARY KEY(session, next_block), CHECK(next_block > first_block)) WITHOUT ROWID;
      UPDATE schema_version SET version=7;",
+    "CREATE TABLE IF NOT EXISTS queue_edit(
+       session INTEGER PRIMARY KEY, message TEXT NOT NULL, data BLOB NOT NULL,
+       FOREIGN KEY(session,message) REFERENCES message_queue(session,message) ON DELETE CASCADE);
+     UPDATE schema_version SET version=8;",
+    "CREATE TABLE IF NOT EXISTS image_blobs(
+       digest BLOB PRIMARY KEY CHECK(length(digest)=32),
+       original BLOB NOT NULL CHECK(length(original) BETWEEN 1 AND 67108864),
+       preview BLOB CHECK(length(preview)<=4194304), width INTEGER, height INTEGER);
+     CREATE TABLE IF NOT EXISTS session_images(
+       session INTEGER REFERENCES sessions ON DELETE CASCADE,
+       image TEXT, owner INTEGER REFERENCES blocks ON DELETE CASCADE,
+       digest BLOB REFERENCES image_blobs, failure TEXT,
+       PRIMARY KEY(session,image)) WITHOUT ROWID;
+     CREATE INDEX IF NOT EXISTS image_owner ON session_images(owner);
+     CREATE INDEX IF NOT EXISTS image_digest ON session_images(digest);
+     CREATE TRIGGER IF NOT EXISTS remove_image AFTER DELETE ON session_images WHEN old.digest IS NOT NULL BEGIN
+       DELETE FROM image_blobs WHERE digest=old.digest AND NOT EXISTS(SELECT 1 FROM session_images WHERE digest=old.digest);
+     END;
+     UPDATE schema_version SET version=9;",
+    "CREATE TABLE IF NOT EXISTS icon_sources(
+       project INTEGER PRIMARY KEY REFERENCES icons(project) ON DELETE CASCADE,
+       source BLOB NOT NULL CHECK(length(source)<=131072));
+     UPDATE schema_version SET version=10;",
+    include_str!("statistics/schema.sql"),
+    "CREATE TABLE IF NOT EXISTS session_failures(session INTEGER PRIMARY KEY REFERENCES sessions ON DELETE CASCADE, data BLOB NOT NULL);
+     UPDATE schema_version SET version=12;",
 ];
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 
@@ -111,6 +137,9 @@ fn open(path: &Path) -> Result<(Connection, u64)> {
     for (i, migration) in MIGRATIONS.iter().enumerate().skip(version as usize) {
         let tx = db.transaction()?;
         tx.execute_batch(migration)?;
+        if i == 11 {
+            blocks::turns::restore_failures(&tx)?;
+        }
         if i == 2 {
             let mut query = tx.prepare("SELECT session,body FROM blocks WHERE kind=0")?;
             let mut rows = query.query([])?;
@@ -128,6 +157,7 @@ fn open(path: &Path) -> Result<(Connection, u64)> {
     tx.execute("UPDATE sessions SET interrupted=0 WHERE interrupted=1", [])?;
     tx.execute("UPDATE sessions SET interrupted=1,turn_open=0 WHERE turn_open=1 OR id IN (SELECT session FROM blocks WHERE pending=1 UNION SELECT session FROM workers WHERE running=1)", [])?;
     tx.execute("UPDATE blocks SET pending=2 WHERE pending=1", [])?;
+    tx.execute("DELETE FROM session_images WHERE owner IS NULL", [])?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |t| t.as_millis() as i64);
     {
         let mut stmt = tx.prepare("SELECT session,data FROM workers WHERE running=1")?;

@@ -1,6 +1,38 @@
 use super::*;
+
+pub(super) enum PendingLink {
+    Chat { effect: Box<Effect>, source: (SessionId, Scope, u64), anchor: Rect },
+    Viewer(u64, String),
+}
+
 impl App {
+    pub(super) fn follow_link<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>) {
+        let Some((deadline, _)) = &self.pending_link else { return };
+        if ui.now < *deadline {
+            ui.wake_in(*deadline - ui.now);
+            return;
+        }
+        let Some((_, link)) = self.pending_link.take() else { return };
+        match link {
+            PendingLink::Viewer(key, link) => self.follow_viewer_link(key, link),
+            PendingLink::Chat { effect, source: (id, scope, key), anchor } => {
+                if self.popup.is_some() || !self.visible_session_ids().any(|session| session == id) || !self.chats.get(&id).filter(|c| c.scope == scope).and_then(Chat::current).is_some_and(|s| s.view.still_visible(key)) {
+                    return;
+                }
+                let Effect::ResolveLink { request, .. } = *effect else { return };
+                self.route(*effect);
+                if let Some((_, r)) = self.links.get_mut(&request) {
+                    *r = anchor;
+                    self.link_source = Some((id, scope, key));
+                }
+            }
+        }
+    }
+
     pub fn hit_area(&self, x: f32, y: f32) -> HitArea {
+        if self.autoscroll.is_some() {
+            return HitArea::Client;
+        }
         match self.surface.at(x, y) {
             Some((Action::Window(h), ..)) => h,
             _ if self.gallery.visible() => HitArea::Client,
@@ -87,7 +119,29 @@ impl App {
             self.effects.push(effect);
         }
     }
-    fn clipboard(&mut self, token: u64, c: ClipboardContent) {
+    fn primary_selection(&mut self, target: PrimaryTarget, cx: &mut dyn WindowCx) -> bool {
+        let request = token();
+        if !cx.paste_primary(request) {
+            return false;
+        }
+        self.primary_paste = Some((request, target));
+        true
+    }
+
+    fn clipboard(&mut self, token: u64, c: ClipboardContent, cx: &mut dyn WindowCx) {
+        if self.primary_paste.as_ref().is_some_and(|(request, _)| *request == token) {
+            let (Some((_, target)), Some(text)) = (self.primary_paste.take(), c.text) else { return };
+            match target {
+                PrimaryTarget::Editor(f) if self.field() == Some(f) => self.insert(f, &text, false),
+                PrimaryTarget::Question(id, scope, node)
+                    if self.current() == Some(id) && self.popup.is_none() && self.focus == Region::Document && self.chats.get(&id).is_some_and(|chat| chat.scope == scope && chat.current().is_some_and(|s| s.view.editing_node(node))) =>
+                {
+                    self.doc_event(id, &Event::Text(text), cx);
+                }
+                _ => {}
+            }
+            return;
+        }
         let Some(Request::Clipboard(f)) = self.requests.remove(&token) else { return };
         if let Field::Composer(id) = f {
             if let Some(png) = c.png {
@@ -108,13 +162,19 @@ impl App {
         }
     }
     pub(super) fn field(&self) -> Option<Field> {
-        if self.dot.is_some() {
+        if self.dot_visible() {
             return None;
         }
         if let Some(p) = &self.popup {
             return p.editable().then_some(Field::Dialog(p.field));
         }
+        if self.stats.open {
+            return None;
+        }
         if self.focus == Region::Composer && self.focused.as_ref().is_none_or(|a| matches!(a, Action::Field(_))) {
+            if let Some(Action::Field(f @ Field::Queue(id, generation))) = self.focused {
+                return (self.current() == Some(id) && self.chats[&id].outbox.active(generation)).then_some(f);
+            }
             if let Some(Action::Field(Field::Side(id))) = self.focused {
                 if self.current() == Some(id) && self.sides.get(&id).is_some_and(|s| s.visible) {
                     return Some(Field::Side(id));
@@ -126,13 +186,14 @@ impl App {
     }
     fn editor(&mut self, f: Field) -> Option<&mut Editor> {
         match f {
+            Field::Queue(id, generation) => self.chats.get_mut(&id).filter(|c| c.scope == Scope::Foreground).and_then(|c| c.outbox.editor(generation)),
             Field::Side(id) => self.sides.get_mut(&id).filter(|s| s.visible).map(|s| &mut s.editor),
             Field::Composer(id) => self.chats.get_mut(&id).filter(|c| c.scope == Scope::Foreground).map(|c| &mut c.editor),
             Field::Dialog(id) => self.popup.as_mut().filter(|p| p.field == id).map(|p| &mut p.editor),
         }
     }
     pub(super) fn focus_field(&mut self, f: Field) {
-        if let Field::Side(id) = f {
+        if let Field::Side(id) | Field::Queue(id, _) = f {
             self.focus_session(id);
             self.focus = Region::Composer;
             self.focused = Some(Action::Field(f));
@@ -155,7 +216,7 @@ impl App {
             }
         }
     }
-    fn insert(&mut self, f: Field, text: &str, typing: bool) {
+    pub(super) fn insert(&mut self, f: Field, text: &str, typing: bool) {
         let summary = matches!(f,Field::Dialog(token) if self.popup.as_ref().is_some_and(|p| matches!(p.kind,Panel::Context(_) | Panel::Transfer(_) | Panel::Turn(_)) && p.field==token));
         if let Some(e) = self.editor(f) {
             if summary {
@@ -169,6 +230,9 @@ impl App {
             } else if matches!(f, Field::Dialog(_)) {
                 let limit = 4096usize.saturating_sub(e.draft.text.len() - e.selection().len());
                 e.insert(&text[..text.floor_char_boundary(limit.min(text.len()))].replace(['\n', '\r'], " "), typing)
+            } else if matches!(f, Field::Queue(..)) && e.draft.text.len() - e.selection().len() + text.len() > syntra_core::records::MAX_QUEUE_TEXT {
+                self.error(if self.lang().0 { "Максимальный размер сообщения в очереди — 1 МиБ." } else { "A queued message can contain up to 1 MiB of text." });
+                return;
             } else {
                 e.insert(text, typing)
             }
@@ -176,9 +240,9 @@ impl App {
         }
     }
     pub(super) fn prepare_current_composer(&mut self) {
-        let active = self.current().filter(|_| !self.navigation.hidden && self.dot.is_none());
+        let active = self.current().filter(|_| !self.navigation.hidden && !self.dot_visible());
         if let Some((target, _)) = &self.prepared_codex {
-            let same = active.and_then(|id| self.chats.get(&id)).is_some_and(|c| c.meta.provider == ProviderKind::Codex && c.meta.root.target == *target && !c.meta.root.path.is_empty() && self.settings.enabled(ProviderKind::Codex));
+            let same = active.and_then(|id| self.chats.get(&id)).is_some_and(|c| c.meta.history.login.is_none() && c.meta.provider == ProviderKind::Codex && c.meta.root.target == *target && !c.meta.root.path.is_empty() && self.settings.enabled(ProviderKind::Codex));
             if !same {
                 self.effects.push(Effect::ReleasePreparedCodex { target: target.clone() });
                 self.prepared_codex = None;
@@ -193,6 +257,7 @@ impl App {
         let Some(chat) = self.chats.get(&id) else { return };
         let target = &chat.meta.root.target;
         if self.navigation.hidden
+            || chat.meta.history.login.is_some()
             || chat.meta.provider != ProviderKind::Codex
             || chat.status.connection.is_some()
             || !matches!(chat.status.link, Link::Idle)
@@ -217,7 +282,7 @@ impl App {
             None | Some(HostStatus::Connecting) if target.is_local() => {}
             _ => return,
         }
-        if !matches!(self.setup.get(&(ProviderKind::Codex, target.clone())), None | Some(ProviderSetup::Unknown | ProviderSetup::Checking | ProviderSetup::Ready { .. })) {
+        if !matches!(self.setup.get(&(ProviderKind::Codex, target.clone(), None)), None | Some(ProviderSetup::Unknown | ProviderSetup::Checking | ProviderSetup::Ready { .. })) {
             return;
         }
         self.prepared_codex = Some((target.clone(), Instant::now()));
@@ -236,6 +301,9 @@ impl App {
         }
         if let Field::Dialog(id) = f {
             if let Some(p) = self.popup.as_mut().filter(|p| p.field == id) {
+                if p.viewer.is_some() {
+                    return;
+                }
                 self.found.clear();
                 self.history.clear();
                 p.scroll = 0.;
@@ -351,6 +419,9 @@ impl App {
             Char(c) => Char(c.to_ascii_lowercase()),
             _ => k,
         };
+        if self.popup.is_none() && self.queue_key(k, m, repeat, cx) {
+            return;
+        }
         if self.popup.is_none() && self.capture.is_none() {
             if k == Escape {
                 if let Some(Action::Doc(id)) = self.hover {
@@ -425,7 +496,7 @@ impl App {
             }
             return;
         }
-        if self.settings_key(k, m, repeat) {
+        if self.work_options_key(k, repeat, cx) || self.settings_key(k, m, repeat) {
             return;
         }
         if k == Escape {
@@ -506,16 +577,6 @@ impl App {
                 p.reveal = true;
                 return;
             }
-            if matches!(p.kind, Panel::Preview(..)) && matches!(k, Up | Down | PageUp | PageDown | Home | End) {
-                let step = if matches!(k, Up | Down) { 24. * self.scale } else { self.size.h * 0.65 };
-                p.scroll = match k {
-                    Home => 0.,
-                    End => f32::MAX,
-                    Up | PageUp => (p.scroll - step).max(0.),
-                    _ => p.scroll + step,
-                };
-                return;
-            }
             if let Panel::Select(id, Selector::Model) = p.kind {
                 if matches!(k, Left | Right) {
                     let choice = if k == Left { self.settings.enabled_providers().next() } else { self.settings.enabled_providers().last() };
@@ -525,7 +586,7 @@ impl App {
                     return;
                 }
             }
-            if (p.confirmation() || matches!(p.kind, Panel::Workers(..))) && matches!(k, Left | Right | Tab | Up | Down | PageUp | PageDown) {
+            if (p.confirmation() || matches!(p.kind, Panel::Workers(..) | Panel::Select(_, Selector::Effort))) && matches!(k, Left | Right | Tab | Up | Down | PageUp | PageDown) {
                 self.tabbed = true;
             }
             if (matches!(k, Up | Down | Tab | PageDown | PageUp) || p.confirmation() && matches!(k, Left | Right)) && !p.entries.is_empty() {
@@ -565,6 +626,9 @@ impl App {
             }
             return;
         }
+        if self.sidebar_key(k, m, repeat, cx) {
+            return;
+        }
         let Some((k, m)) = self.shortcut_keys(k, m) else { return };
         let old = self.active();
         let pane = self.layout.focused();
@@ -576,6 +640,10 @@ impl App {
             _ => None,
         };
         self.tabbed |= matches!(k, Tab | F(6));
+        if k == F(3) && !m.ctrl && !m.alt && !repeat && self.current().and_then(|id| self.chats.get_mut(&id)).and_then(Chat::current_mut).is_some_and(|s| s.view.next_prompt_match(m.shift)) {
+            self.refresh_docs = true;
+            return;
+        }
         if k == F(8) && m == Mods::NONE {
             if !repeat {
                 self.run(Action::NextAttention, Rect::default(), cx)
@@ -623,21 +691,22 @@ impl App {
                 return;
             }
             if let Some(side) = side.filter(|_| m.alt || m.shift) {
-                if self.zoomed.take().is_some() {
+                let full = self.zoomed.map(|_| {
                     let k = self.scale;
-                    self.layout.solve_into(self.space, MinSize { w: MIN.w * k, h: MIN.h * k }, k, &mut self.solved);
-                }
+                    self.layout.solve(self.space, MinSize { w: MIN.w * k, h: MIN.h * k }, k)
+                });
+                let solved = full.as_ref().unwrap_or(&self.solved);
                 if m.alt {
-                    if self.layout.move_focus(side, &self.solved).is_ok() {
+                    if self.layout.move_focus(side, solved).is_ok() {
                         self.changed_layout(old)
                     }
                 } else if let Some(t) = old {
-                    if self.layout.move_focus(side, &self.solved).is_ok() {
+                    if self.layout.move_focus(side, solved).is_ok() {
                         let dest = self.layout.focused();
                         let index = self.layout.pane(dest).map_or(0, |p| p.tabs.len());
                         let _ = self.layout.move_tab(t, Destination::Strip { pane: dest, index });
-                    } else {
-                        let _ = self.layout.move_tab(t, Destination::Edge { pane, side });
+                    } else if !self.allow_split(Source::Existing(t), pane, side) || self.layout.move_tab(t, Destination::Edge { pane, side }).is_err() {
+                        return;
                     }
                     self.changed_layout(old)
                 }
@@ -723,7 +792,7 @@ impl App {
     fn context(&mut self, a: &Action, r: Rect) {
         let p = match a {
             Action::Tab(t) => self.session(*t).filter(|id| self.chats[id].persisted).map(Panel::Chat),
-            Action::Reveal(id, _) | Action::Working(id) => Some(Panel::Chat(*id)),
+            Action::Reveal(id, _) | Action::Working(id) | Action::Shortcut(_, id) => Some(Panel::Chat(*id)),
             Action::Expand(p) => Some(Panel::Project(*p)),
             Action::Field(f) => Some(Panel::Edit(*f)),
             Action::Doc(id) => {
@@ -789,6 +858,12 @@ impl App {
                 None
             }
         });
+        if let (Some((request, anchor, scope)), Some((key, _)), Event::MouseUp { button: MouseButton::Left, .. }) = (&link, hit, e) {
+            if let Some(index) = effects.iter().position(|effect| matches!(effect, Effect::ResolveLink { request: r, .. } if r == request)) {
+                let action = PendingLink::Chat { effect: Box::new(effects.remove(index)), source: (id, scope.clone(), key), anchor: *anchor };
+                self.pending_link = Some((Instant::now() + cx.double_click_time(), action));
+            }
+        }
         if response.clipboard.is_some() || response.pending.is_some() {
             self.copy_source = hit.map(|(key, _)| (id, c.scope.clone(), key));
             self.copy_anchor = hit.map(|(_, rect)| rect);
@@ -797,19 +872,36 @@ impl App {
             s.draw.clear()
         }
         let retry = response.retry;
+        let metrics = response.metrics.take().map(|(block, summary)| (block, summary, c.meta.provider, c.meta.root.target.clone()));
         if response.capture {
             self.capture = Some(Capture::Doc(id));
         }
+        let content = response.content.take().map(|content| (content, c.meta.root.clone()));
         if let Some(picture) = response.gallery.take() {
-            let from = gallery::Conversation { session: id, stream: c.scope.clone(), root: c.meta.root.clone(), blocks: s.document.len() as u32 };
+            let from = gallery::Conversation { session: id, stream: c.scope.clone(), root: c.meta.root.clone(), blocks: s.document.len() as u32, codex: c.meta.provider == ProviderKind::Codex };
             self.open_gallery(picture, Some(from));
+        }
+        if let Some((content, root)) = content {
+            self.open_content(content, root);
+        }
+        if let Some(key) = response.locate_image.take() {
+            if let Some(token) = self.request(Request::LocateImage(id, key)) {
+                let title = if self.lang().0 { "Выберите исходное изображение для сохранения в чате" } else { "Choose the original image to save in this chat" };
+                cx.pick_files(token, title, false);
+            }
         }
         if let Some(worker) = response.worker.take() {
             self.run(Action::Stream(id, Some(worker)), Rect::default(), cx);
         }
+        if response.quota {
+            self.run(Action::Open(Panel::Quota), Rect::default(), cx);
+        }
         cx.set_cursor(response.cursor);
         let redraw = response.redraw;
         self.doc_result(response, effects);
+        if let Some((block, summary, provider, target)) = metrics {
+            self.show_turn_metrics(id, block, provider, &target, summary, hit.map_or(Rect::default(), |(_, rect)| rect));
+        }
         if let Some(block) = retry {
             self.repeat_prompt(id, block, None)
         }
@@ -888,7 +980,7 @@ impl App {
         self.copied = None;
         let owner = self.popup.as_ref().map(|p| p.field);
         if let Some(ratio) = self.surface.feedback.grab(x, y, owner).filter(|_| button == MouseButton::Left) {
-            let offset = self.popup.as_ref().map_or(self.side_scroll, |p| p.scroll);
+            let offset = self.popup.as_ref().map_or(self.side_scroll, |p| p.viewer.as_ref().map_or(p.scroll, |v| v.source_offset()));
             self.capture = Some(Capture::Scroll { owner, start: y, offset, ratio });
             cx.capture_pointer(true);
             return;
@@ -910,7 +1002,7 @@ impl App {
             return;
         };
         if let Action::Doc(id) = a {
-            if button == MouseButton::Left && self.chats.get(&id).and_then(Chat::current).is_some_and(|s| s.view.picture_at(x - s.shift, y)) {
+            if button == MouseButton::Left && self.chats.get(&id).and_then(Chat::current).is_some_and(|s| s.view.viewer_at(x - s.shift, y)) {
                 self.doc_event(id, e, cx);
                 if self.capture.is_some() {
                     cx.capture_pointer(true);
@@ -919,6 +1011,15 @@ impl App {
             }
         }
         if clicks == 2 && button == MouseButton::Left && self.popup.is_none() {
+            if matches!(a, Action::Queue(..) | Action::QueueFinish(..) | Action::QueueUndo(..)) {
+                return;
+            }
+            if let Action::Tab(tab) = a {
+                if let Some(pane) = self.layout.home(tab).filter(|p| self.layout.focus_history().len() > 1 && self.layout.pane(*p).is_ok_and(|pane| pane.active == Some(tab))) {
+                    self.run(Action::ZoomPane(pane), r, cx);
+                    return;
+                }
+            }
             if let Action::Divider(i, _) = a {
                 let k = self.scale;
                 if self.solved.dividers.get(i).is_some_and(|d| self.layout.equalize(d, self.space, MinSize { w: MIN.w * k, h: MIN.h * k }, k).is_ok()) {
@@ -943,12 +1044,31 @@ impl App {
             return;
         }
         if button == MouseButton::Middle {
-            if let Action::Tab(t) = a {
-                self.run(Action::Close(t), r, cx)
+            match a {
+                Action::Tab(t) => self.run(Action::Close(t), r, cx),
+                Action::Field(f) if self.primary_selection(PrimaryTarget::Editor(f), cx) => {
+                    self.focus_field(f);
+                    if let Some(editor) = self.editor(f) {
+                        editor.pointer(x, y, false, 1);
+                    }
+                }
+                Action::Doc(id) if self.popup.is_none() && self.capture.is_none() => {
+                    if let Some(node) = self.chats.get(&id).and_then(Chat::current).and_then(|s| s.view.edit_at(x - s.shift, y)) {
+                        if self.primary_selection(PrimaryTarget::Question(id, self.chats[&id].scope.clone(), node), cx) {
+                            self.focus_session(id);
+                            self.focus = Region::Document;
+                            self.focused = None;
+                            self.doc_event(id, &Event::A11yInvoke(node), cx);
+                        }
+                    } else if let Some(pane) = self.pane_at(x, y) {
+                        self.begin_autoscroll(pane, id, x, y, cx);
+                    }
+                }
+                _ => {}
             }
             return;
         }
-        if self.popup.is_none() && !matches!(a, Action::Tab(_) | Action::New(_) | Action::Divider(..) | Action::Resize) {
+        if !self.stats.open && self.popup.is_none() && !matches!(a, Action::Tab(_) | Action::New(_) | Action::Divider(..) | Action::Resize) {
             if let Some(p) = self.pane_at(x, y).filter(|_| x >= self.space.x && !self.on_side(x, y)) {
                 if p != self.layout.focused() {
                     let old = self.active();
@@ -957,13 +1077,17 @@ impl App {
                 }
             }
         }
-        match a {
-            Action::Tab(_) | Action::New(_) if self.popup.is_none() => {
-                let source = if let Action::Tab(t) = a { Source::Existing(t) } else { Source::New };
-                let mut tab = TabDrag::new(source);
-                tab.press(Point { x, y });
-                self.capture = Some(Capture::Drag(Drag { tab, origin: a, moving: false, dest: None, unavailable: false, last_frame: None }))
+        if matches!(self.popup.as_ref().map(|p| &p.kind), Some(Panel::Select(_, Selector::Effort))) {
+            match &a {
+                Action::Pick(_, Choice::Fast(_)) => self.effort_motion.press_button(0),
+                Action::Pick(_, Choice::ResetModel) => self.effort_motion.press_button(1),
+                _ => {}
             }
+        }
+        match a {
+            Action::Expand(_) if self.popup.is_none() && !self.archive => self.begin_drag(a, x, y),
+            Action::Tab(_) | Action::New(_) | Action::NewIn(..) if self.popup.is_none() => self.begin_drag(a, x, y),
+            _ if self.popup.is_none() && self.on_side(x, y) && a.drag_session().is_some() => self.begin_drag(a, x, y),
             Action::Pick(id, Choice::Effort(_)) => {
                 if self.effort_motion.press(x) {
                     self.capture = Some(Capture::Effort(id));
@@ -980,6 +1104,11 @@ impl App {
             }
             Action::Resize => self.capture = Some(Capture::Resize { width: self.transitions.side_width() / self.scale, open: self.settings.sidebar_open }),
             Action::Divider(i, _) => self.capture = self.solved.dividers.get(i).cloned().map(Capture::Divider),
+            Action::QueueHandle(id, message) => {
+                self.focus_session(id);
+                self.capture = Some(Capture::Queue(id, message));
+                cx.set_cursor(CursorIcon::Grabbing);
+            }
             Action::Field(f) => {
                 if self.popup.as_ref().is_some_and(|p| p.kind == Panel::Settings) {
                     self.settings_search()
@@ -1008,42 +1137,24 @@ impl App {
     pub(super) fn on_side(&self, x: f32, y: f32) -> bool {
         y >= 36. * self.scale && x < self.transitions.side_width()
     }
-    pub(super) fn drag_target(&mut self, p: Point) -> f32 {
-        let Some(Capture::Drag(d)) = &mut self.capture else { return 0. };
-        let strips: Vec<_> = self
-            .solved
-            .panes
-            .iter()
-            .filter_map(|&(pane, _)| {
-                let r = self.rails.get(&pane)?;
-                Some(Strip { pane, area: r.strip, body: r.body, tabs: &r.tabs })
-            })
-            .collect();
-        let home = if let Action::Tab(t) = d.origin { self.layout.home(t) } else { None };
-        let geometry = StripGeometry { strips: &strips, root_targets: &[], home };
-        d.dest = d.tab.target_scaled(p, &geometry, self.scale);
-        d.unavailable = match d.dest {
-            Some(Destination::Edge { pane, side }) => {
-                let sole = home == Some(pane) && self.layout.pane(pane).is_ok_and(|pane| pane.tabs.len() <= 1);
-                sole || self.solved.area(pane).is_none_or(|a| match side {
-                    Side::Left | Side::Right => a.w < 2. * MIN.w * self.scale + self.scale.round(),
-                    Side::Top | Side::Bottom => a.h < 2. * MIN.h * self.scale + self.scale.round(),
-                })
-            }
-            _ => false,
-        };
-        geometry.auto_scroll_velocity(p)
-    }
     fn moved(&mut self, e: &Event, cx: &mut dyn WindowCx) -> bool {
         let Event::MouseMove { x, y, .. } = *e else { return false };
         let (ox, oy) = self.pointer.replace((x, y)).unwrap_or((x, y));
         let p = Point { x, y };
         match &mut self.capture {
+            Some(Capture::Queue(id, _)) => {
+                let over = self.chats.get(id).is_some_and(|c| c.outbox.drop_index(x, y).is_some());
+                cx.set_cursor(if over { CursorIcon::Grabbing } else { CursorIcon::NotAllowed });
+            }
             Some(Capture::Scroll { owner, start, offset, ratio }) => {
                 let value = (*offset + (y - *start) * *ratio).max(0.);
                 if let Some(field) = owner {
                     if let Some(p) = self.popup.as_mut().filter(|p| p.field == *field) {
-                        p.scroll = value;
+                        if let Some(viewer) = &mut p.viewer {
+                            viewer.scroll_source(value);
+                        } else {
+                            p.scroll = value;
+                        }
                         p.reveal = false;
                         p.follow_check = false;
                     }
@@ -1061,12 +1172,13 @@ impl App {
                 self.side_event(id, e, cx);
             }
             Some(Capture::Drag(d)) => {
-                d.moving = d.tab.moved(p, cx.drag_threshold());
+                d.moving = d.tab.moved(p, cx.drag_threshold().clamp(4. * self.scale, 6. * self.scale));
                 if !d.moving {
                     return false;
                 }
                 self.drag_target(p);
-                cx.set_cursor(if matches!(&self.capture,Some(Capture::Drag(d)) if d.unavailable) { CursorIcon::NotAllowed } else { CursorIcon::Grabbing })
+                let accepted = matches!(&self.capture, Some(Capture::Drag(d)) if !d.unavailable && (d.dest.is_some() || d.entry().and_then(|entry| self.sidebar_target(entry, x, y)).is_some()));
+                cx.set_cursor(if accepted { CursorIcon::Grabbing } else { CursorIcon::NotAllowed })
             }
             Some(Capture::Effort(id)) => {
                 let id = *id;
@@ -1098,7 +1210,11 @@ impl App {
                 let hit = self.surface.at(x, y);
                 cx.set_cursor(hit.as_ref().map_or(CursorIcon::Default, |h| h.2));
                 let a = hit.map(|h| h.0);
+                let mut focus_changed = false;
                 if let Some(p) = self.popup.as_mut().filter(|p| !p.confirmation()) {
+                    if matches!(p.kind, Panel::Select(_, Selector::Effort)) && (x, y) != (ox, oy) {
+                        focus_changed = std::mem::take(&mut self.tabbed);
+                    }
                     if let Some(index) = p.entries.iter().position(|item| item.action != Action::Disabled && Some(&item.action) == a.as_ref()) {
                         p.selected = index
                     }
@@ -1106,7 +1222,7 @@ impl App {
                 let doc_changed = if let Some(Action::Doc(id)) = a { self.doc_event(id, e, cx) } else { false };
                 let hover_id = self.surface.hits.at(x, y).map(|h| self.surface.actions[h.action].0);
                 if hover_id == self.hover_id && a == self.hover {
-                    return doc_changed || self.surface.feedback.crossed((ox, oy), (x, y));
+                    return focus_changed || doc_changed || self.stats.open && self.popup.is_none() && self.stats.area.contains(x, y) || self.surface.feedback.crossed((ox, oy), (x, y));
                 }
                 if let Some(Action::Doc(id)) = self.hover {
                     self.doc_event(id, &Event::MouseLeave, cx);
@@ -1125,21 +1241,15 @@ impl App {
         }
         self.pointer = self.size.contains(x, y).then_some((x, y));
         match self.capture.take() {
-            Some(Capture::SideDoc(id)) => self.side_event(id, e, cx),
-            Some(Capture::Drag(mut d)) => {
-                let old = self.active();
-                if d.moving {
-                    if !self.on_side(x, y) && !d.unavailable {
-                        if let Some(action) = d.tab.drop() {
-                            if self.layout.apply_drop(action).is_ok() {
-                                self.changed_layout(old)
-                            }
-                        }
+            Some(Capture::Queue(id, message)) => {
+                if let Some(target) = self.chats.get(&id).and_then(|c| c.outbox.drop_index(x, y).and_then(|i| c.outbox.state.items.get(i))) {
+                    if message != target.message {
+                        self.queue_action(id, message, QueueAction::Reorder(target.message.clone()));
                     }
-                } else if self.surface.at(x, y).is_some_and(|h| h.0 == d.origin) {
-                    self.run(d.origin, Rect::default(), cx)
                 }
             }
+            Some(Capture::SideDoc(id)) => self.side_event(id, e, cx),
+            Some(Capture::Drag(d)) => self.finish_drag(d, x, y, cx),
             Some(Capture::Resize { width, open }) => {
                 self.transitions.toggle_sidebar();
                 if open && (width >= 220. || self.settings.sidebar_open) {
@@ -1160,10 +1270,20 @@ impl App {
         cx.capture_pointer(false);
     }
     pub fn event(&mut self, e: Event, cx: &mut dyn WindowCx) {
+        if matches!(e, Event::Focus(true) | Event::Visible(true)) {
+            self.image_files.invalidate();
+        }
+        if matches!(e, Event::MouseDown { .. } | Event::Wheel { .. } | Event::Key { pressed: true, .. } | Event::Focus(false) | Event::Visible(false) | Event::A11yInvoke(_)) {
+            self.pending_link = None;
+        }
         if let Event::Visible(visible) = &e {
             self.navigation.hidden = !visible;
             self.prepare_composer = true;
             if !visible {
+                self.pointer = None;
+                self.hover = None;
+                self.hover_id = None;
+                self.effort_motion = Default::default();
                 self.cancel(cx);
                 self.navigation.sleep(&mut self.effects);
             }
@@ -1173,7 +1293,36 @@ impl App {
         if self.closing {
             return;
         }
-        if self.dot.is_some() && self.dot_event(&e, cx) || self.gallery.visible() && self.gallery_event(&e, cx) {
+        if matches!(e, Event::MouseDown { .. } | Event::Focus(false) | Event::Visible(false) | Event::Key { pressed: true, .. } | Event::Text(_)) {
+            self.primary_paste = None;
+        }
+        match &e {
+            Event::Key { key: Key::Escape, pressed: true, .. } if matches!(self.capture, Some(Capture::Drag(_))) => {
+                self.cancel(cx);
+                cx.request_frame();
+                return;
+            }
+            Event::Key { key: Key::Escape, pressed: true, repeat: true, .. } => return,
+            Event::Key { key: Key::Space, pressed: true, repeat: false, .. } => {
+                self.menu_space = self.popup.as_ref().is_some_and(|p| !p.editable()) || self.ignore_settings_text();
+            }
+            Event::Text(text) if self.menu_space && text == " " => return,
+            Event::Key { key: Key::Space, pressed: true, repeat: true, .. } if self.menu_space => return,
+            Event::Key { .. } | Event::MouseDown { .. } | Event::Focus(false) | Event::Text(_) => self.menu_space = false,
+            _ => {}
+        }
+        if self.autoscroll_event(&e, cx) {
+            return;
+        }
+        if self.dot_visible() && self.dot_event(&e, cx) || self.gallery.visible() && self.gallery_event(&e, cx) {
+            cx.request_frame();
+            return;
+        }
+        if self.popup.as_ref().is_some_and(|p| p.viewer.is_some()) && self.viewer_event(&e, cx) {
+            cx.request_frame();
+            return;
+        }
+        if self.stats.open && self.popup.is_none() && self.stats_event(&e, cx) {
             cx.request_frame();
             return;
         }
@@ -1229,7 +1378,13 @@ impl App {
                             self.scroll_tabs(p, by)
                         }
                     } else if let Some(id) = self.layout.pane(p).ok().and_then(|p| p.active).and_then(|t| self.session(t)) {
-                        if let Some(c) = self.chats.get_mut(&id).filter(|c| c.outbox.contains(x, y)) {
+                        if let Some((Action::Field(f @ Field::Queue(..)), ..)) = self.surface.at(x, y) {
+                            if let Some(editor) = self.editor(f) {
+                                editor.scroll(by);
+                            }
+                        } else if self.chats.get_mut(&id).is_some_and(|c| c.outbox.scroll_preview(x, y, by > 0.)) {
+                            cx.request_frame();
+                        } else if let Some(c) = self.chats.get_mut(&id).filter(|c| c.outbox.contains(x, y)) {
                             c.outbox.scroll(by > 0.);
                         } else if matches!(self.surface.at(x, y), Some((Action::Field(_), ..))) {
                             if let Some(c) = self.chats.get_mut(&id) {
@@ -1251,7 +1406,9 @@ impl App {
                     self.cancel_dictation(cx);
                     self.links.clear();
                     self.suggestions = None;
-                    self.popup = None;
+                    if !self.popup.as_ref().is_some_and(|p| p.viewer.is_some()) {
+                        self.popup = None;
+                    }
                     self.save_due(Instant::now(), true);
                 }
             }
@@ -1260,13 +1417,13 @@ impl App {
             Event::Dictated { token, text } => self.dictated(token, text),
             Event::Text(ref s) if s == " " && self.current().and_then(|id| self.chats.get(&id)).and_then(Chat::current).is_some_and(|s| s.view.keyboard_preview()) => {}
             Event::Text(_) if self.ignore_settings_text() => {}
-            Event::Text(ref s) if self.vim_text(s) => {}
+            Event::Text(ref s) if !self.stats.open && self.vim_text(s) => {}
             Event::Text(s) => {
                 if let Some(f) = self.field() {
                     if !s.chars().all(char::is_control) {
                         self.insert(f, &s, true)
                     }
-                } else if self.focus == Region::Document {
+                } else if !self.stats.open && self.popup.is_none() && self.focus == Region::Document {
                     if let Some(id) = self.current() {
                         let answering = self.chats.get_mut(&id).and_then(Chat::current_mut).is_some_and(|stream| stream.view.takes_text());
                         if answering {
@@ -1292,9 +1449,18 @@ impl App {
                 }
             }
             Event::Files { x, y, phase, paths } => {
-                self.drop = self.pane_at(x, y).filter(|_| self.popup.is_none() && !self.on_side(x, y)).and_then(|p| self.layout.pane(p).ok()?.active).and_then(|t| self.session(t));
+                self.icon_drop = self.icon_drop_target(x, y).filter(|_| phase != DropPhase::Leave);
+                self.drop = self
+                    .pane_at(x, y)
+                    .filter(|_| self.capture.is_none() && self.popup.is_none() && !self.on_side(x, y) && !self.dot_visible())
+                    .and_then(|p| self.layout.pane(p).ok()?.active)
+                    .and_then(|t| self.session(t))
+                    .filter(|id| self.chats.get(id).is_some_and(|c| c.scope == Scope::Foreground) && !self.sides.get(id).is_some_and(|s| s.visible && s.bounds.contains(x, y)));
                 if phase == DropPhase::Drop {
-                    if let Some(id) = self.drop.take() {
+                    if let Some(id) = self.icon_drop.take() {
+                        self.drop = None;
+                        self.drop_icon(id, &paths);
+                    } else if let Some(id) = self.drop.take() {
                         if self.persist(id) {
                             self.attach(id, Effect::AttachFiles { session: id, paths })
                         }
@@ -1304,13 +1470,15 @@ impl App {
                     self.drop = None
                 }
             }
-            Event::Clipboard { token, content } => self.clipboard(token, content),
+            Event::Clipboard { token, content } => self.clipboard(token, content, cx),
             Event::Picked { token, paths } => {
                 if let Some(path) = paths.first() {
                     match self.requests.remove(&token) {
                         Some(Request::Folder(project, session)) => self.add_folder(project, session, path.to_string_lossy().into_owned()),
+                        Some(Request::Stats(data)) => self.stats_request(syntra_core::statistics::Task::Export(path.clone(), data)),
                         Some(Request::Export(chat)) => self.start_export(token, chat, path.clone()),
                         Some(Request::Files(session)) => self.attach(session, Effect::AttachFiles { session, paths }),
+                        Some(Request::LocateImage(session, key)) if self.chats.contains_key(&session) => self.effects.push(Effect::LocateImage { session, key, path: path.clone() }),
                         Some(Request::Icon(project)) => self.effects.push(Effect::SetProjectIcon { project, source: Some(path.clone()) }),
                         _ => {}
                     }
@@ -1348,7 +1516,7 @@ impl App {
                             }
                         }
                         _ => {
-                            if let Some(pop) = self.popup.as_mut().filter(|p| matches!(p.kind, Panel::Select(_, Selector::Model | Selector::Effort) | Panel::Workers(..) | Panel::AllWorkers { .. })) {
+                            if let Some(pop) = self.popup.as_mut().filter(|p| matches!(p.kind, Panel::Select(_, Selector::Model | Selector::Effort) | Panel::Workers(..) | Panel::AllWorkers { .. } | Panel::WorkLimit | Panel::WorkOptions | Panel::Working(_))) {
                                 if let Some(index) = pop.entries.iter().position(|i| i.action == a && a != Action::Disabled) {
                                     pop.selected = index;
                                     pop.reveal = true;
@@ -1375,11 +1543,16 @@ impl App {
                     self.doc_event(session, &e, cx);
                 }
             }
-            Event::CloseRequested | Event::SessionEnding => self.shutdown(),
+            Event::CloseRequested => self.shutdown(),
+            Event::SessionEnding => self.finish_shutdown(),
             Event::ThemeChanged { dark } => self.dark = dark,
             Event::ReducedMotion(value) => self.motion = !value,
             Event::DeviceLost => {
-                let icons = self.icons.iter().map(|(&id, &key)| (id, key)).collect::<Vec<_>>();
+                if let Some(Popup { kind: Panel::ProjectIcons(project), icon_choices, .. }) = &mut self.popup {
+                    *icon_choices = None;
+                    self.effects.push(Effect::DiscoverIcons { project: *project });
+                }
+                let icons = self.icons.iter().map(|(&id, icon)| (id, icon.key)).collect::<Vec<_>>();
                 self.effects.extend(icons.chunks(8).map(|batch| Effect::RestoreIcons(batch.to_vec())));
                 if let Some(Panel::Preview(key, source, _)) = self.popup.as_ref().map(|p| &p.kind) {
                     if self.image_info.iter().any(|i| i.key == *key && i.width > 0) {
@@ -1387,6 +1560,7 @@ impl App {
                     }
                 }
                 self.image_info.clear();
+                self.image_files = Default::default();
                 self.thumbnails.clear();
                 for c in self.chats.values_mut() {
                     if let Some(s) = c.current_mut() {
@@ -1402,11 +1576,11 @@ impl App {
                 redraw = settings || !self.queue.is_empty() || self.toast.is_some()
             }
             Event::Resized { .. } | Event::ScaleChanged(_) => {
-                if let Some(p) = self
-                    .popup
-                    .as_mut()
-                    .filter(|p| p.kind == Panel::Settings || p.confirmation() || matches!(p.kind, Panel::Compare(..) | Panel::Workers(..) | Panel::AllWorkers { .. } | Panel::Diff(_) | Panel::Worktrees(_) | Panel::Select(_, Selector::Model | Selector::Effort)))
-                {
+                if let Some(p) = self.popup.as_mut().filter(|p| {
+                    p.kind == Panel::Settings
+                        || p.confirmation()
+                        || matches!(p.kind, Panel::Preview(..) | Panel::Expanded(_) | Panel::Compare(..) | Panel::Workers(..) | Panel::AllWorkers { .. } | Panel::Diff(_) | Panel::Worktrees(_) | Panel::Select(_, Selector::Model | Selector::Effort))
+                }) {
                     p.reveal = true;
                     if matches!(p.kind, Panel::Select(..)) {
                         p.anchor = Rect::default();

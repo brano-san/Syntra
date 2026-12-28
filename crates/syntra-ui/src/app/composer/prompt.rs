@@ -15,6 +15,7 @@ impl App {
             && c.scope == Scope::Foreground
             && c.status.link == Link::Ready
             && c.status.activity() == Activity::Quiet
+            && c.status.failure.is_none()
             && c.status.last_outcome == Some(TurnOutcome::Completed)
             && c.pending.is_none()
             && c.queued.is_none()
@@ -67,16 +68,12 @@ impl App {
     }
 
     pub(super) fn prompt_suggestion_visible(&self, id: SessionId) -> bool {
-        self.field() == Some(Field::Composer(id))
-            && self.suggestions.is_none()
-            && self.capture.is_none()
-            && self.can_suggest_prompt(id)
-            && self.chats.get(&id).is_some_and(|c| c.prompt_suggestion.as_ref().is_some_and(|s| s.revision == c.editor.draft.revision && s.text.is_some()))
+        self.can_suggest_prompt(id) && self.chats.get(&id).is_some_and(|c| c.prompt_suggestion.as_ref().is_some_and(|s| s.revision == c.editor.draft.revision && s.text.is_some()))
     }
 
     pub(in crate::app) fn prompt_suggestion_key(&mut self, key: Key, repeat: bool) -> bool {
         let Some(Field::Composer(id)) = self.field() else { return false };
-        if !self.prompt_suggestion_visible(id) {
+        if self.suggestions.is_some() || self.capture.is_some() || !self.prompt_suggestion_visible(id) {
             return false;
         }
         if !repeat {

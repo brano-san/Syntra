@@ -1,5 +1,6 @@
 use super::*;
 use Action as A;
+mod work_options;
 
 fn powershell_literal(value: &str) -> Option<String> {
     if value.is_empty() || value.starts_with('-') || value.trim() != value || !value.chars().all(|c| c.is_alphanumeric() || " ._+-@/()'".contains(c)) {
@@ -39,9 +40,13 @@ impl App {
     }
 
     pub(super) fn show(&mut self, kind: Panel, anchor: Rect) {
+        self.hover = None;
+        self.hover_id = None;
         self.links.clear();
+        let link_session = self.link_source.as_ref().map(|(id, ..)| *id);
         if !matches!(kind, Panel::Link(..)) {
             self.link_source = None;
+            self.link_heading = None;
         }
         if kind == Panel::Settings {
             self.preferences = preferences::State::default();
@@ -54,6 +59,7 @@ impl App {
         let text = match kind {
             Panel::Transfer(id) => self.selected_transfer(id),
             Panel::Rename(s) => self.chats.get(&s).map(|c| self.lang().pick(&c.meta.title).into_owned()),
+            Panel::RenameLogin(ref scope) => Some(self.login_name(scope)),
             Panel::RenameProject(id) => self.projects.iter().find(|p| p.id == id).map(|p| p.name.clone()),
             _ => None,
         }
@@ -67,7 +73,18 @@ impl App {
         self.history.clear();
         self.found.clear();
         let context = self.context_review(&kind);
-        let mut popup = Popup { kind, anchor, field: token(), context, filters: Default::default(), editor, entries: vec![], selected: 0, scroll: 0., reveal: true, follow_check: false, workers_changed: false, provider_scroll: HashMap::new() };
+        let viewer = match &kind {
+            Panel::Preview(key, source, line) => {
+                let root = link_session.or_else(|| self.current()).and_then(|id| self.chats.get(&id)).map(|c| &c.meta.root);
+                Some(Box::new(viewer::Viewer::new(*key, source.clone(), *line, root)))
+            }
+            _ => None,
+        };
+        let mut popup =
+            Popup { viewer, kind, anchor, field: token(), context, icon_choices: None, filters: Default::default(), editor, entries: vec![], selected: 0, scroll: 0., reveal: true, follow_check: false, workers_changed: false, provider_scroll: HashMap::new() };
+        if let Panel::ProjectIcons(project) = popup.kind {
+            self.effects.push(Effect::DiscoverIcons { project });
+        }
         if let Panel::TurnUsage(session, block, turn_usage::Report::Loading) = popup.kind {
             self.effects.push(Effect::LoadTurnUsage { session, block, request: popup.field });
         }
@@ -89,6 +106,9 @@ impl App {
         }
         if popup.kind == Panel::Shortcuts {
             popup.selected = 0;
+        }
+        if matches!(popup.kind, Panel::TurnUsage(_, _, turn_usage::Report::Detailed(..))) {
+            popup.reveal = false;
         }
         self.popup = Some(popup);
     }
@@ -207,6 +227,7 @@ impl App {
                     rows.extend(
                         [
                             if self.settings.preferred_provider().is_some() { row(L::New, A::New(self.layout.focused())) } else { row(L::EnableProvider, A::ManageProviders) },
+                            row(L::Statistics, A::Stats(statistics::Op::Toggle)),
                             row(L::Settings, A::Open(Panel::Settings)),
                             row(L::Shortcuts, A::Open(Panel::Shortcuts)).value("F1"),
                             row(L::Add, A::Add(None)),
@@ -255,7 +276,7 @@ impl App {
                     rows.push(Item::new(format!("#{}   {}", b.0 + 1, p.editor.draft.text), A::Reveal(id, Some(*b))))
                 }
             }
-            Panel::Rename(_) | Panel::RenameProject(_) => rows.push(row(L::Save, if p.editor.draft.text.trim().is_empty() { A::Disabled } else { A::Save })),
+            Panel::Rename(_) | Panel::RenameProject(_) | Panel::RenameLogin(_) => rows.push(row(L::Save, if p.editor.draft.text.trim().is_empty() { A::Disabled } else { A::Save })),
             Panel::FullDefault => {
                 rows.push(Item::new(if l.0 { "Все новые чаты · локально и в WSL" } else { "All new chats · Local and WSL" }, A::Disabled).decor(Decor::Heading));
                 rows.push(row(L::FullWarning, A::Disabled));
@@ -291,6 +312,18 @@ impl App {
                     rows.push(row(L::ConfirmDelete, A::DeleteProject(id)));
                 }
             }
+            Panel::PaneTools(id) => {
+                if self.layout.focused() == id {
+                    for (label, action) in self.pane_commands() {
+                        let mut item = row(label, action);
+                        if let Some(hint) = self.pane_hint(if label == L::RestorePanes { L::ZoomPane } else { label }) {
+                            item = item.value(&hint)
+                        }
+                        rows.push(item);
+                    }
+                }
+            }
+            Panel::Mute(target) => return self.mute_entries(target),
             Panel::Chat(id) => {
                 if let Some(c) = self.chats.get(&id) {
                     let open = self.layout.session_tab(id);
@@ -322,14 +355,19 @@ impl App {
                     rows.extend(self.review_links(c));
                     rows.extend(self.comparison_item(id));
                     rows.extend(self.dot_item(id));
+                    if c.meta.pinned && !c.meta.archived {
+                        self.reorder_items(&mut rows, sidebar::Entry::Pin(id));
+                    }
                     rows.extend([
                         row(L::Rename, A::Open(Panel::Rename(id))),
                         row(if c.meta.pinned { L::Unpin } else { L::Pin }, A::Pin(id, !c.meta.pinned)),
+                        self.mute_item(notifications::ScopeId::Chat(id)),
                         row(if c.meta.archived { L::Unarchive } else { L::ToArchive }, A::ArchiveChat(id, !c.meta.archived)),
                         row(L::Delete, A::Open(Panel::Delete(id))),
                     ])
                 }
             }
+            Panel::ProjectIcons(id) => return self.icon_entries(p, id),
             Panel::Project(id) => {
                 if self.settings.enabled_providers().next().is_some() {
                     rows.push(row(L::Import, A::OpenImport(Some(id))));
@@ -364,11 +402,17 @@ impl App {
                     rows.extend([
                         row(L::Rename, A::Open(Panel::RenameProject(id))),
                         row(L::AddFolder, A::Add(Some(id))),
+                        row(L::ProjectIcon, A::Open(Panel::ProjectIcons(id))).value(self.icon_mode(id)).help(if l.0 {
+                            "Предпросмотр, обновление и автоматический поиск значков"
+                        } else {
+                            "Preview, refresh and discover project icons"
+                        }),
                         row(L::ChangeIcon, A::Icon(id, false)),
-                        row(L::ResetIcon, if pr.has_icon || self.icons.contains_key(&id) { A::Icon(id, true) } else { A::Disabled }),
+                        self.mute_item(notifications::ScopeId::Project(id)),
                         row(if pr.archived { L::Unarchive } else { L::ArchiveProject }, A::ArchiveProject(id, !pr.archived)),
                     ]);
                     if !pr.archived {
+                        self.reorder_items(&mut rows, sidebar::Entry::Project(id));
                         rows.push(row(L::Delete, A::Open(Panel::DeleteProject(id))))
                     }
                 }
@@ -398,7 +442,11 @@ impl App {
             }
             Panel::Edit(f) => {
                 for (k, key) in [(L::Undo, 'z'), (L::Redo, 'y'), (L::Cut, 'x'), (L::Copy, 'c'), (L::Paste, 'v'), (L::All, 'a')] {
-                    let enabled = matches!(f,Field::Composer(id) if self.chats.get(&id).is_some_and(|c|c.editor.can_edit(key)));
+                    let enabled = match f {
+                        Field::Composer(id) => self.chats.get(&id).is_some_and(|c| c.editor.can_edit(key)),
+                        Field::Queue(id, generation) => self.chats.get(&id).is_some_and(|c| c.outbox.can_edit(generation, key)),
+                        _ => false,
+                    };
                     rows.push(row(k, if enabled { A::Edit(f, Key::Char(key)) } else { A::Disabled }))
                 }
             }
@@ -413,11 +461,15 @@ impl App {
             }
             Panel::Diff(view) => return view.rows(self, p.field),
             Panel::Worktrees(view) => return view.rows(self, p.field),
-            Panel::Working => return self.working_items(),
+            Panel::Working(page) => return self.working_items(page),
+            Panel::WorkOptions => return self.work_options().into(),
+            Panel::WorkLimit => return self.work_limits(),
             Panel::AllWorkers { finished, page } => return self.all_workers(finished, page),
             Panel::SharedFolder(review) => return self.shared_folder_items(review),
             Panel::Settings => return self.settings_entries(p),
             Panel::Phone => return self.phone_items(),
+            Panel::Accounts(id) => return self.account_rows(id),
+            Panel::Login(scope) => return self.login_rows(&scope),
             Panel::Quota => return std::iter::once(self.usage_header()).chain(self.quotas()).collect(),
             Panel::Workers(id, expanded) => return self.workers(id, expanded),
             Panel::Confirm(id, conn, kind, runs) => {
@@ -431,7 +483,7 @@ impl App {
                 }
             }
             Panel::Link(target, link) => return self.resource_entries(&target, &link),
-            Panel::Preview(..) => rows.push(row(L::Close, A::Dismiss)),
+            Panel::Preview(..) | Panel::Expanded(_) => rows.push(row(L::Close, A::Dismiss)),
             Panel::Attachments(id) => {
                 if let Some(chat) = self.chats.get(&id) {
                     for (i, a) in chat.editor.draft.attachments.iter().enumerate() {
@@ -446,6 +498,7 @@ impl App {
                     let m = &c.meta;
                     let pick = |name: String, v| Item::new(name, A::Pick(id, v));
                     match selector {
+                        Selector::Composer => return self.composer_options(c),
                         Selector::Project | Selector::Target => {
                             if selector == Selector::Project && m.root.path.is_empty() {
                                 rows.push(row(L::Choose, A::Disabled))
@@ -513,10 +566,7 @@ impl App {
         rows
     }
     pub(super) fn draw_popup<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, ime: &mut Option<Rect>) {
-        let Some(mut pop) = self.popup.take() else {
-            self.preview_text = None;
-            return;
-        };
+        let Some(mut pop) = self.popup.take() else { return };
         let l = self.lang();
         self.preferences.transparent = ui.gfx.supports_transparency;
         let p = ui.palette;
@@ -526,12 +576,13 @@ impl App {
             self.popup = Some(pop);
             return;
         }
-        if let Panel::Preview(key, ref source, line) = pop.kind {
-            self.draw_preview(ui, key, source, line, &mut pop.scroll, &mut pop.reveal);
-            self.popup = Some(pop);
+        if pop.viewer.is_some() {
+            let first = ui.gfx.dl.instances.len();
+            self.draw_preview(ui, &mut pop, ime);
+            self.popup = pop.viewer.as_mut().and_then(|v| v.finish_content(ui, first)).unwrap_or(Some(pop));
             return;
         }
-        let refreshing = matches!(pop.kind, Panel::Select(id, Selector::Effort) if pop.entries.len()>3 && self.chats.get(&id).is_some_and(|c|self.settings.enabled(c.meta.provider)&&matches!(self.setup.get(&(c.meta.provider,c.meta.root.target.clone())),Some(ProviderSetup::Checking))));
+        let refreshing = matches!(pop.kind, Panel::Select(id, Selector::Effort) if pop.entries.len()>3 && self.chats.get(&id).is_some_and(|c|self.settings.enabled(c.meta.provider)&&matches!(self.setup.get(&(c.meta.provider,c.meta.root.target.clone(), c.meta.history.login)),Some(ProviderSetup::Checking))));
         if pop.workers_changed {
             let previous = pop.entries.get(pop.selected).map(|i| i.action.clone());
             self.expand_finished(&mut pop, previous.as_ref());
@@ -554,20 +605,25 @@ impl App {
             pop.entries = next;
             pop.workers_changed = false;
         } else if !refreshing && !matches!(pop.kind, Panel::Workers(..) | Panel::AllWorkers { .. }) && !matches!(&pop.kind, Panel::Diff(view) if view.valid(self)) {
+            if let Panel::Working(page) = &mut pop.kind {
+                if let Some(A::Working(id)) = pop.entries.get(pop.selected).map(|item| &item.action) {
+                    *page = self.working_page(*id, *page);
+                }
+            }
             let next = self.entries(&pop);
-            if matches!(pop.kind, Panel::Working | Panel::Palette | Panel::Quota | Panel::Settings | Panel::Setup(_) | Panel::Select(_, Selector::Model | Selector::Effort)) {
+            if matches!(pop.kind, Panel::Working(_) | Panel::Palette | Panel::Accounts(_) | Panel::Login(_) | Panel::Quota | Panel::Settings | Panel::Setup(_) | Panel::Select(_, Selector::Model | Selector::Effort)) {
                 if let Some(previous) = pop.entries.get(pop.selected).map(|i| &i.action).filter(|a| **a != A::Disabled) {
                     let position = next.iter().position(|i| i.action == *previous).or_else(|| {
                         let A::Connect(target) = previous else { return None };
                         next.iter().position(|i| matches!(&i.action, A::Check(t) if t == target))
                     });
                     if let Some(index) = position {
-                        pop.reveal |= index != pop.selected && (matches!(pop.kind, Panel::Working | Panel::Palette) || pop.follow_check && matches!(next[index].action, A::Check(_)));
+                        pop.reveal |= index != pop.selected && (matches!(pop.kind, Panel::Working(_) | Panel::Palette) || pop.follow_check && matches!(next[index].action, A::Check(_)));
                         pop.selected = index;
                     }
                 }
             }
-            if matches!(pop.kind, Panel::Working | Panel::Select(_, Selector::Model | Selector::Effort)) && next.get(pop.selected).is_none_or(|i| i.action == A::Disabled) {
+            if matches!(pop.kind, Panel::Working(_) | Panel::Select(_, Selector::Model | Selector::Effort)) && next.get(pop.selected).is_none_or(|i| i.action == A::Disabled) {
                 pop.selected = next.iter().position(|v| v.checked == Some(true) && v.action != A::Disabled).or_else(|| next.iter().position(|v| v.action != A::Disabled)).unwrap_or_default();
             }
             pop.entries = next;
@@ -596,6 +652,11 @@ impl App {
             self.popup = Some(pop);
             return;
         }
+        if matches!(pop.kind, Panel::WorkOptions | Panel::WorkLimit) {
+            self.draw_work_options(ui, &mut pop);
+            self.popup = Some(pop);
+            return;
+        }
         let editable = pop.editable();
         let (title, width, center) = match pop.kind {
             Panel::CodexExtra(_, kind) => (kind, 540., true),
@@ -607,6 +668,7 @@ impl App {
             Panel::Context(_) => (L::RecoverySummary, 620., true),
             Panel::Transfer(_) => (L::TransferContext, 620., true),
             Panel::Turn(_) => (L::ForkAt, 620., true),
+            Panel::TurnUsage(_, _, turn_usage::Report::Detailed(..)) => (L::TurnMetrics, 428., false),
             Panel::TurnUsage(..) => (L::TurnUsage, 470., true),
             Panel::Compare(..) => (L::CompareHistory, 680., true),
             Panel::Setup(_) => (L::Setup, 540., true),
@@ -626,19 +688,22 @@ impl App {
             ),
             Panel::Shortcuts => (L::Shortcuts, 620., true),
             Panel::Palette => (L::Search, 580., true),
+            Panel::PaneTools(_) => (L::ChatActions, 300., false),
+            Panel::ProjectIcons(_) => (L::ProjectIcon, 508., true),
             Panel::Find(_) => (L::Find, 500., true),
             Panel::Phone => (L::Phone, 490., true),
+            Panel::Login(_) | Panel::Accounts(_) => (L::Accounts, 520., true),
             Panel::Quota => (L::Quota, 560., false),
             Panel::Transcript(..) => (L::Context, 240., false),
             Panel::Resend(..) => (L::Review, 460., true),
             Panel::Changes(_) => (L::GitChanges, 540., false),
             Panel::Worktrees(_) => (L::GitWorktrees, 620., true),
             Panel::Diff(ref view) => (view.title(), 760., true),
-            Panel::Working => (L::Running, 460., false),
+            Panel::Working(_) => (L::Running, 460., true),
             Panel::AllWorkers { .. } => (L::AllWorkers, 590., true),
             Panel::SharedFolder(_) => (L::Project, 460., false),
             Panel::Approval(..) => (L::Review, 480., false),
-            Panel::Rename(_) | Panel::RenameProject(_) => (L::Rename, 440., true),
+            Panel::Rename(_) | Panel::RenameProject(_) | Panel::RenameLogin(_) => (L::Rename, 440., true),
             Panel::Link(..) => (L::Open, 296., false),
             Panel::Attachments(..) => (L::Attachments, 470., true),
             Panel::Select(_, Selector::Model) => (L::Model, 320., false),
@@ -666,13 +731,20 @@ impl App {
             42. * k
         } else if editable {
             54. * k + filter_height
-        } else if center || matches!(pop.kind, Panel::Quota | Panel::Approval(..)) {
+        } else if center || matches!(pop.kind, Panel::Quota | Panel::Approval(..) | Panel::TurnUsage(..)) {
             42. * k + qr_size
         } else {
             6. * k
         };
-        let line = if providers.is_some() || pop.kind == Panel::Working { 46. * k } else { 30. * k };
-        let pinned = usize::from(pop.kind == Panel::Quota);
+        let metrics = matches!(pop.kind, Panel::TurnUsage(_, _, turn_usage::Report::Detailed(..)));
+        let line = if metrics {
+            25. * k
+        } else if providers.is_some() || matches!(pop.kind, Panel::Working(_) | Panel::ProjectIcons(_)) {
+            46. * k
+        } else {
+            30. * k
+        };
+        let pinned = if metrics { pop.entries.iter().take_while(|item| matches!(item.action, A::CopyCommand(_))).count() } else { usize::from(pop.kind == Panel::Quota) };
         let rows_h = pop.entries.iter().skip(pinned).filter(|i| !matches!(i.decor, Decor::Stop)).count() as f32 * line;
         if let Panel::Select(session, Selector::Model) = pop.kind {
             if pop.anchor == Rect::default() {
@@ -691,7 +763,7 @@ impl App {
         let above = anchor.y - 10. * k;
         let below = self.size.h - anchor.bottom() - 10. * k;
         let prefer_up = if providers.is_some() { above >= below } else { matches!(pop.kind, Panel::Select(..)) && (above >= header + line + 6. * k || above >= below) };
-        let max = if center || anchor == Rect::default() {
+        let max = if center || metrics || anchor == Rect::default() {
             self.size.h - 24. * k
         } else if prefer_up {
             above
@@ -700,12 +772,22 @@ impl App {
         };
         let available = ((max - header - 6. * k) / line).floor().max(1.) * line;
         let body = if providers.is_some() { 360. * k } else { rows_h };
-        let h = body.min(available).min(if center || pop.kind == Panel::Quota { rows_h } else { 360. * k }) + header + 6. * k;
+        let h = body.min(available).min(if center || metrics || pop.kind == Panel::Quota { rows_h } else { 360. * k }) + header + 6. * k;
         let (x, y) = if matches!(pop.kind, Panel::Link(..)) && anchor != Rect::default() {
             let gap = 8. * k;
             let x = if anchor.right() + gap + width > self.size.w - 6. * k { anchor.x - width - gap } else { anchor.right() + gap };
             let y = if anchor.bottom() + gap + h > self.size.h - 6. * k { anchor.y - h - gap } else { anchor.bottom() + gap };
             (x, y)
+        } else if metrics && anchor != Rect::default() {
+            let gap = 8. * k;
+            let x = if anchor.right() + width + gap <= self.size.w - gap {
+                anchor.right() + gap
+            } else if anchor.x >= width + 2. * gap {
+                anchor.x - width - gap
+            } else {
+                (self.size.w - width) / 2.
+            };
+            (x, anchor.y + (anchor.h - h) / 2.)
         } else if center || anchor == Rect::default() {
             ((self.size.w - width) / 2., (88. * k).min((self.size.h - h) / 2.))
         } else {
@@ -721,6 +803,9 @@ impl App {
         ui.gfx.dl.shadow(r, p.shadow, 12. * k, 16. * k);
         ui.gfx.dl.round_rect(r, p.input, 12. * k);
         ui.gfx.dl.outline(r, p.border, 12. * k, k);
+        if matches!(pop.kind,Panel::ProjectIcons(id) if self.icon_drop == Some(id)) {
+            ui.gfx.dl.outline(r, p.accent, 12. * k, 2. * k);
+        }
         if let Some(c) = providers {
             sf.put(r, A::Disabled, Role::Pane, l.t(L::Model));
             let back = Rect::new(r.x + 6. * k, r.y + 6. * k, 30. * k, 30. * k);
@@ -777,6 +862,25 @@ impl App {
                 sf.row(ui, Rect::new(r.x + 6. * k, r.y + 6. * k, r.w - 46. * k, 30. * k), item, pop.selected == 0, None);
             }
             sf.button(ui, Rect::new(r.right() - 36. * k, r.y + 6. * k, 30. * k, 30. * k), A::Dismiss, l.t(L::Close), "×")
+        } else if metrics {
+            let available = (r.w - (54. + 32. * pinned as f32) * k).max(0.);
+            ui.label(Rect::new(r.x + 16. * k, r.y, available, header), l.t(title), Style::Strong, p.text);
+            for (i, item) in pop.entries.iter().take(pinned).enumerate() {
+                let button = Rect::new(r.right() - (36. + (pinned - i) as f32 * 32.) * k, r.y + 6. * k, 30. * k, 30. * k);
+                if ui.hovered(button) || i == pop.selected && self.tabbed {
+                    ui.gfx.dl.round_rect(button, p.hover, 6. * k);
+                }
+                let color = if ui.hovered(button) { p.text } else { p.secondary };
+                if i == 0 {
+                    crate::transcript::icons::Glyph::Copy.draw(ui, button, color, false);
+                } else {
+                    paint::center(ui, button, "123", Style::Code, color);
+                }
+                if let Some(node) = sf.put(button, item.action.clone(), Role::MenuItem, &item.name) {
+                    node.selected = Some(i == pop.selected);
+                }
+            }
+            sf.button(ui, Rect::new(r.right() - 36. * k, r.y + 6. * k, 30. * k, 30. * k), A::Dismiss, l.t(L::Close), "×");
         } else if header > 10. * k {
             phone::draw(ui, &self.phone, Rect::new(r.x + (r.w - qr_size) * 0.5, r.y + 42. * k, qr_size, qr_size));
             ui.label(Rect::new(r.x + 16. * k, r.y, r.w - 52. * k, header - qr_size), l.t(title), Style::Strong, p.text);
@@ -810,9 +914,13 @@ impl App {
                 break;
             }
             let check = match &item.action {
-                A::Refresh(provider, target) => self.checks.get(&QuotaScope { provider: *provider, target: target.clone() }).copied(),
+                A::ProfileQuota(scope) => self.checks.get(scope).copied(),
+                A::Refresh(provider, target) => self.checks.get(&QuotaScope { login: None, provider: *provider, target: target.clone() }).copied(),
                 _ => None,
             };
+            if metrics && rr.bottom() > viewport.y && matches!(item.decor, Decor::Heading) {
+                ui.gfx.dl.rect(Rect::new(rr.x + 10. * k, rr.y, rr.w - 20. * k, k), p.border);
+            }
             if rr.bottom() <= viewport.y || sf.row(ui, rr, item, i == pop.selected, check) {
                 continue;
             }
@@ -840,11 +948,30 @@ impl App {
                 ui.gfx.dl.round_rect(rr, if ui.hovered(rr) { p.pressed } else { p.hover }, 6. * k)
             }
             let mut indent = (12. + item.indent as f32 * 14.) * k;
-            if let A::Pick(_, Choice::Workspace(project, _)) | A::NewIn(project, _) = &item.action {
-                if let Some(key) = self.icons.get(project) {
-                    if ui.gfx.image(*key, Rect::new(rr.x + indent, rr.y + 7. * k, 16. * k, 16. * k)) {
-                        indent += 22. * k
+            let project = match &item.action {
+                A::Pick(_, Choice::Workspace(project, _)) | A::NewIn(project, _) | A::Filter(palette::Choice::Project(Some(project))) | A::Open(Panel::ProjectIcons(project)) => Some(*project),
+                A::Reveal(id, _) | A::Working(id) if matches!(pop.kind, Panel::Palette | Panel::Working(_)) => self.chats.get(id).map(|c| c.meta.project),
+                _ => None,
+            };
+            if let Some(icon) = project.filter(|_| self.settings.project_icons).and_then(|id| self.icons.get(&id)) {
+                if icon.draw(ui, Rect::new(rr.x + indent, rr.y + rr.h / 2. - 8. * k, 16. * k, 16. * k)) {
+                    indent += 22. * k;
+                }
+            }
+            if let Panel::ProjectIcons(id) = pop.kind {
+                let icon = match &item.action {
+                    A::ChooseIcon(_, path) => pop.icon_choices.as_ref().and_then(|icons| icons.iter().find(|(info, _)| &info.path == path)).map(|(_, icon)| icon),
+                    _ if i == 0 => self.icons.get(&id),
+                    _ => None,
+                };
+                if i == 0 || icon.is_some() {
+                    if let Some(icon) = icon {
+                        icon.draw(ui, Rect::new(rr.x + indent, rr.y + rr.h / 2. - 16. * k, 32. * k, 32. * k));
                     }
+                    indent += 44. * k;
+                }
+                if i == 1 || i == 4 {
+                    ui.gfx.dl.rect(Rect::new(rr.x + 10. * k, rr.y, rr.w - 20. * k, k), p.border);
                 }
             }
             let color = if !enabled {
@@ -866,9 +993,19 @@ impl App {
                     ui.gfx.dl.check(Rect::new(rr.right() - 25. * k, rr.y + rr.h / 2. - 7. * k, 14. * k, 14. * k), p.accent)
                 }
             }
-            if matches!(item.action, A::Working(_) | A::Pick(_, Choice::Model(..)) | A::ProjectModel(..)) && !item.detail.is_empty() {
+            if matches!(pop.kind, Panel::ProjectIcons(_)) && !item.detail.is_empty() {
+                let top = Rect::new(text.x, text.y + 2. * k, text.w, text.h / 2.);
+                let size = item.value.as_ref().map_or(0., |v| (ui.measure(v, Style::Caption) + 10. * k).min(text.w * 0.57));
+                let title = rows::middle(ui, &item.name, top.w - size, Style::Control);
+                ui.label(Rect::new(top.x, top.y, top.w - size, top.h), &title, Style::Control, p.text);
+                if let Some(value) = &item.value {
+                    ui.label(Rect::new(top.right() - size + 6. * k, top.y, size - 6. * k, top.h), value, Style::Caption, p.secondary);
+                }
+                let source = rows::middle(ui, &item.detail, text.w, Style::Caption);
+                ui.label(Rect::new(text.x, text.y + text.h / 2., text.w, text.h / 2. - 2. * k), &source, Style::Caption, p.secondary);
+            } else if matches!(item.action, A::Working(_) | A::Pick(_, Choice::Model(..)) | A::ProjectModel(..)) && !item.detail.is_empty() {
                 ui.label(Rect::new(text.x, text.y + 2. * k, text.w, text.h / 2.), &item.name, Style::Control, color);
-                ui.label(Rect::new(text.x, text.y + text.h / 2., text.w, text.h / 2. - 2. * k), &item.detail, Style::Caption, p.secondary);
+                ui.label(Rect::new(text.x, text.y + text.h / 2., text.w, text.h / 2. - 2. * k), item.detail.lines().next().unwrap_or_default(), Style::Caption, p.secondary);
             } else if matches!(pop.kind, Panel::Worktrees(_) | Panel::Diff(_)) {
                 let width = item.value.as_ref().map_or(0., |v| (ui.measure(v, Style::Caption) + 10. * k).min(text.w * 0.4));
                 let short = rows::middle(ui, &item.name, text.w - width, Style::Control);

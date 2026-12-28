@@ -29,7 +29,7 @@ fn turn_usage_ignores_stale_replies_formats_complete_api_estimates_and_marks_mis
         let id = a.current().unwrap();
         a.settings.language = Language::Russian;
         a.chats.get_mut(&id).unwrap().meta.provider = provider;
-        let usage = TurnUsage { input: Some(1_234_567), output: (!partial).then_some(20), cached_input: Some(500), cache_write: Some(10), api_list_usd_micros: Some(1234), partial };
+        let usage = TurnUsage { input: Some(1_234_567), output: (!partial).then_some(20), cached_input: Some(500), cache_write: Some(10), api_list_usd_micros: Some(1234), partial, ..Default::default() };
         a.show(Panel::TurnUsage(id, BlockId(1), turn_usage::Report::Loading), Rect::default());
         let request = a.popup.as_ref().unwrap().field;
         a.update(Update::TurnUsage { request: request + 1, usage: None });
@@ -41,6 +41,36 @@ fn turn_usage_ignores_stale_replies_formats_complete_api_estimates_and_marks_mis
         assert_eq!(rows.iter().any(|i| i.value.as_deref() == Some("0,001234 USD")), priced);
         assert_eq!(rows.iter().any(|i| i.value.as_deref() == Some("—")), partial);
         assert_eq!(rows.iter().any(|i| i.name.contains("недоступна")), partial);
+    }
+}
+
+#[test]
+fn metrics_are_available_for_closed_chats_and_copy_exact_counts_without_prompt_content() {
+    let mut a = scene(0);
+    a.settings.language = Language::Russian;
+    let usage = TurnUsage { input: Some(60_213_487), output: Some(76_502), cached_input: Some(59_700_010), reasoning: Some(12_402), ..Default::default() };
+    let summary = syntra_core::transcript::TurnSummary { usage: Some(usage), commands: 20, succeeded: 19, failed: 1, started_ms: 1000, ended_ms: 100500, tool_ms: Some(30400), fast: Some(true), ..Default::default() };
+    let id = SessionId(700);
+    a.show_turn_metrics(id, BlockId(77), ProviderKind::Codex, &Target::Local, Arc::new(summary), Rect::default());
+    frame(&mut a, 410.);
+    let rows = &a.popup.as_ref().unwrap().entries;
+    let input = rows.iter().find(|row| row.name == "Входящие").unwrap();
+    assert_eq!(input.value.as_deref(), Some("60,2 млн"));
+    assert!(input.detail.contains("60\u{202f}213\u{202f}487"));
+    assert!(rows.iter().any(|r| r.name == "Попадание в кеш" && r.value.as_deref() == Some("99,1%")));
+    assert!(rows.iter().any(|r| r.name == "Выход за весь ход"));
+    assert!(!rows.iter().any(|r| r.name.contains("генерации") || r.name.contains("USD")));
+    let copies = rows
+        .iter()
+        .filter_map(|row| match &row.action {
+            Action::CopyCommand(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(copies.len(), 2);
+    for text in copies {
+        assert!(text.contains("Входящие\t60213487"));
+        assert!(text.contains("Всего\t60289989"));
     }
 }
 
@@ -77,7 +107,7 @@ fn usage_clicks_join_only_requested_rows_and_keep_partial_results() {
     frame(&mut a, 1280.);
     assert!(a.surface.tree.nodes.iter().any(|node| node.name.contains("4/4") && node.name.contains("Failed 1")));
     assert_eq!(a.checks.values().filter(|s| matches!(s, Check::Done(_))).count(), 3);
-    assert_eq!(a.checks[&QuotaScope { provider: ProviderKind::Codex, target: wsl }], Check::Failed);
+    assert_eq!(a.checks[&QuotaScope { login: None, provider: ProviderKind::Codex, target: wsl }], Check::Failed);
     assert!(a.surface.tree.nodes.iter().any(|node| node.name.contains("Stale data")));
     assert!(calls(&mut a).is_empty());
 }
@@ -85,7 +115,7 @@ fn usage_clicks_join_only_requested_rows_and_keep_partial_results() {
 #[test]
 fn usage_refresh_all_skips_disconnected_signed_out_missing_and_disabled() {
     let mut a = scene(0);
-    a.setup.insert((ProviderKind::Claude, Target::Local), ProviderSetup::SignedOut { executable: "cli".into(), command: "login".into() });
+    a.setup.insert((ProviderKind::Claude, Target::Local, None), ProviderSetup::SignedOut { executable: "cli".into(), command: "login".into() });
     a.refresh_group(None);
     let calls_local = calls(&mut a);
     assert_eq!(calls_local.len(), 1);
@@ -93,7 +123,7 @@ fn usage_refresh_all_skips_disconnected_signed_out_missing_and_disabled() {
     a.settings.codex = false;
     a.usage_tick(Instant::now());
     assert!(a.checks.is_empty());
-    a.setup.insert((ProviderKind::Claude, Target::Local), ProviderSetup::Missing { searched: "cli".into() });
+    a.setup.insert((ProviderKind::Claude, Target::Local, None), ProviderSetup::Missing { searched: "cli".into() });
     a.refresh_group(None);
     assert!(calls(&mut a).is_empty());
     assert_eq!(a.usage_header().action, Action::Disabled);
@@ -102,7 +132,7 @@ fn usage_refresh_all_skips_disconnected_signed_out_missing_and_disabled() {
 #[test]
 fn usage_backs_off_only_the_failed_row_and_drops_indicators_on_account_change() {
     let mut a = scene(0);
-    let scope = QuotaScope { provider: ProviderKind::Codex, target: Target::Local };
+    let scope = QuotaScope { login: None, provider: ProviderKind::Codex, target: Target::Local };
     let end = Instant::now() + Duration::from_secs(60);
     a.update(Update::QuotaPolling { scope: scope.clone(), request: 91 });
     a.drain();

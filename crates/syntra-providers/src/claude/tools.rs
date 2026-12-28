@@ -1,5 +1,4 @@
 use super::*;
-use base64::{engine::general_purpose::STANDARD, Engine};
 use std::fmt::Write;
 
 pub(super) struct Call {
@@ -66,7 +65,12 @@ fn operation(name: &str, input: &Value, path: Option<String>) -> Operation {
         _ => path.as_deref().and_then(|p| p.rsplit(['/', '\\']).next()).unwrap_or(name),
     };
     let title = if let Some(mcp) = name.strip_prefix("mcp__") { capped(&mcp.replace("__", " / "), 180) } else { capped(if title.is_empty() { name } else { title }, 180) };
-    Operation { kind, title, input: Some(capped_input(input).into()), cwd: input["cwd"].as_str().map(str::to_owned), paths: path.into_iter().collect(), background: input["run_in_background"] == true }
+    let invocation = match name {
+        "Bash" => Some(Invocation::Bash),
+        "PowerShell" | "Powershell" => Some(Invocation::PowerShell),
+        _ => None,
+    };
+    Operation { kind, invocation, title, input: Some(capped_input(input).into()), cwd: input["cwd"].as_str().map(str::to_owned), paths: path.into_iter().collect(), background: input["run_in_background"] == true }
 }
 
 fn plan_status(s: &str) -> PlanStatus {
@@ -191,9 +195,8 @@ impl ClaudeAdapter {
 
     pub(super) fn image(&self, scope: &Scope, key: NativeId, b: &Value, operation: Option<&NativeId>, out: &mut Outbox) {
         let source = &b["source"];
-        let image = if let Some(data) = source["data"].as_str() {
-            let Ok(bytes) = STANDARD.decode(data) else { return };
-            ImageSource::Encoded { media_type: string(source, "media_type").into(), bytes: bytes.into() }
+        let image = if let Some(image) = crate::images::part(b) {
+            image
         } else if let Some(url) = source["url"].as_str() {
             ImageSource::Remote(url.into())
         } else {
@@ -258,10 +261,16 @@ impl ClaudeAdapter {
         let mut text = std::borrow::Cow::Borrowed("");
         let content = &b["content"];
         for (i, part) in items(content).iter().enumerate() {
-            if part["type"] == "image" {
+            if status == OperationStatus::Succeeded && part["type"] == "image" {
                 self.image(scope, format!("image/{i}/{}", key.as_str()).into(), part, Some(&key), out)
             } else if let Some(s) = part["text"].as_str() {
                 append(text.to_mut(), s)
+            }
+        }
+        if status == OperationStatus::Succeeded && !items(content).iter().any(|part| part["type"] == "image") && data["type"] == "image" {
+            let path = call.as_ref().filter(|c| c.name == "Read").and_then(|c| c.path.as_deref());
+            if let Some(image) = crate::images::claude_result(data).or_else(|| path.map(|p| ImageSource::Path(p.into()))) {
+                out.emit(self.session, scope.clone(), AgentEvent::ImageViewed { key: format!("image/0/{}", key.as_str()).into(), image, alt: path.unwrap_or_default().into(), operation: Some(key.clone()) });
             }
         }
         if let Some(s) = content.as_str() {
@@ -291,7 +300,8 @@ impl ClaudeAdapter {
             Some(text.as_ref().into())
         };
         let changes = change(data, call.as_ref().and_then(|c| c.path.as_deref())).into_iter().collect();
-        let result = OperationResult { status, exit_code, duration_ms: data["durationMs"].as_u64().or(data["duration_ms"].as_u64()), output, changes, error };
+        let streams = (!incomplete && (!stdout.is_empty() || !stderr.is_empty())).then(|| CommandStreams { stdout_end: stdout.len() as u64, stderr_start: (text.len() - stderr.len()) as u64 });
+        let result = OperationResult { streams, status, exit_code, duration_ms: data["durationMs"].as_u64().or(data["duration_ms"].as_u64()), output, changes, error };
         self.agent_result(now, &key, status == OperationStatus::Succeeded, result.output.as_deref(), out);
         out.emit(self.session, scope.clone(), AgentEvent::OperationFinished { key, result })
     }

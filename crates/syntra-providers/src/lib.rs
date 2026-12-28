@@ -1,10 +1,11 @@
 pub mod claude;
 pub mod codex;
 mod diagnostic;
+mod images;
 pub mod history;
 
 use syntra_core::command::{AgentCommand, SessionSpec, WorkerRun};
-use syntra_core::event::{AgentEvent, ProviderKind, Scope};
+use syntra_core::event::{AgentEvent, DisconnectReason, ProviderKind, Scope};
 use syntra_core::ids::{ApprovalId, ConnectionId, NativeId, SessionId};
 use std::fmt;
 
@@ -53,10 +54,17 @@ pub enum Sharing {
     PerTarget,
 }
 
+pub enum AccountCheck {
+    Pending,
+    Verified,
+    Invalidated(DisconnectReason),
+}
+
 #[derive(Default)]
 pub struct Outbox {
     pub events: Vec<Routed>,
     pub account: Vec<AgentEvent>,
+    pub account_check: Option<AccountCheck>,
     pub lines: Vec<Line>,
     pub withdrawn: Vec<ReplyKey>,
     pub sample: Option<codex::sample::Frame>,
@@ -137,6 +145,9 @@ pub trait Adapter: Send {
     where
         Self: Sized;
     fn account_tag(&self) -> Option<u64> {
+        None
+    }
+    fn legacy_account_tag(&self) -> Option<u64> {
         None
     }
     fn provider(&self) -> ProviderKind;

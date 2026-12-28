@@ -67,6 +67,12 @@ enum Kind {
         stage: &'static str,
         elapsed_us: u64,
     },
+    Transcript {
+        view: u64,
+        session: u64,
+        #[serde(flatten)]
+        stats: Transcript,
+    },
     Submit,
     Display {
         present: u32,
@@ -257,6 +263,26 @@ pub fn worker(stage: &'static str, provider: &'static str, host: impl std::hash:
     }
 }
 
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct Transcript {
+    pub visible_messages: usize,
+    pub visible_text: usize,
+    pub missing_text: usize,
+    pub layout_hits: usize,
+    pub layout_misses: usize,
+    pub layout_bytes: usize,
+    pub glyph_misses: usize,
+    pub pending_jobs: usize,
+    pub movement_px: f64,
+    pub prep_us: u64,
+    pub invalidation: &'static str,
+}
+
+pub fn transcript(view: u64, session: u64, stats: Transcript) {
+    if let Some(log) = LOG.get() {
+        log.emit(Kind::Transcript { view: log.hash.hash_one((0u8, view)), session: log.hash.hash_one((1u8, session)), stats });
+    }
+}
 pub fn scroll(view: u64, session: u64, data: impl FnOnce() -> Scroll) {
     if active() {
         if let Some(log) = LOG.get() {

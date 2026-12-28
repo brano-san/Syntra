@@ -14,13 +14,19 @@ use syntra_core::{
 };
 use syntra_ui::effect::{Snapshot, StoredSession, Update};
 
-fn layout(four: bool) -> Layout {
+fn layout(case: Case) -> Layout {
     let pane = |i| {
         let tab = Tab { id: TabId(i), session: Some(SessionId(i)), pinned: false };
         Node::Pane(Pane { id: PaneId(i), active: Some(tab.id), tabs: vec![tab] })
     };
     let pair = |axis, a, b| Node::Split(Split { axis, children: vec![a, b], weights: vec![0.5; 2] });
-    let root = if four { pair(Axis::Vertical, pair(Axis::Horizontal, pane(1), pane(2)), pair(Axis::Horizontal, pane(3), pane(4))) } else { pane(1) };
+    let root = if matches!(case, Case::Scroll(_)) {
+        pair(Axis::Horizontal, pane(1), pane(2))
+    } else if case == Case::Four {
+        pair(Axis::Vertical, pair(Axis::Horizontal, pane(1), pane(2)), pair(Axis::Horizontal, pane(3), pane(4)))
+    } else {
+        pane(1)
+    };
     Layout::try_from(LayoutState { root: Some(root), focused: Some(PaneId(1)), ..Default::default() }).unwrap()
 }
 
@@ -52,11 +58,31 @@ fn batch(meta: &SessionMeta, case: Case, running: bool, view: &mut ViewState) ->
     state.connecting(connection);
     let mut emit = |event| assert!(state.apply(SessionEvent { session, connection, at_ms: meta.active_ms, scope: Scope::Foreground, event }));
     emit(Ready(SessionReady { external_id: meta.external_id.clone().unwrap(), cwd: meta.root.path.to_string(), settings: meta.settings.clone(), executable: None, provider_version: None, capabilities: Capabilities { interrupt: true, ..Default::default() } }));
-    emit(UserMessage { key: "request".into(), text: format!("Check the latest changes for {}.", meta.title).into(), steering: false });
+    emit(UserMessage {
+        key: "request".into(),
+        text: match case {
+            Case::Scroll(0 | 1) if session == SessionId(1) => "Проверь изменения и собери таблицу.".into(),
+            Case::Scroll(words) if session == SessionId(1) => "Inspect each frame before drawing.\nCheck the next line too.\n".repeat(words / 10),
+            _ => format!("Check the latest changes for {}.", meta.title),
+        }
+        .into(),
+        steering: false,
+    });
     emit(TurnStarted { turn: "turn".into(), origin: TurnOrigin::User { message: "request".into() } });
-    emit(TextFinished { key: "answer".into(), text: "### Review\n\nThe lookup now uses a **prefix index**.\n\n| Metric | Before | After |\n|---|---:|---:|\n| Search | 82 ms | 7 ms |\n\n```rust\nlet rows = index.search(prefix);\n```".into() });
+    if case == Case::Scroll(1) && session == SessionId(1) {
+        let header = "| Column ".repeat(20) + "|\n" + &"|---".repeat(20) + "|\n";
+        let row = "| 1234".repeat(20) + "|\n";
+        emit(TextFinished { key: "answer".into(), text: (header + &row.repeat(1000)).into() });
+    } else if case == Case::Scroll(0) && session == SessionId(1) {
+        let header = "Изменения отправлены в `master`, коммит `33bda89`. Рабочее дерево чистое.\n\nЗапусти `cargo test` и затем `cargo clippy`. Открой файл `src/main.rs`.\n\n**Важно:** используй `--release` при сборке. Значение `true` отличается от `false`.\n\n";
+        let table = "| Приоритет | Задача | Почему | Результат | Статус | Исполнитель | Комментарий | Запуск |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n".to_string()
+            + &"| 1 | Проверить `cargo test` | Новая версия | Сборка | В работе | Команда | [Документы](https://example.org) | Windows |\n".repeat(4);
+        emit(TextFinished { key: "answer".into(), text: format!("{header}{table}").into() });
+    } else {
+        emit(TextFinished { key: "answer".into(), text: "### Review\n\nThe lookup now uses a **prefix index**.\n\n| Metric | Before | After |\n|---|---:|---:|\n| Search | 82 ms | 7 ms |\n\n```rust\nlet rows = index.search(prefix);\n```".into() });
+    }
     if session == SessionId(1) && case == Case::Diff {
-        emit(OperationStarted { key: "edit".into(), operation: Operation { kind: OperationKind::Edit, title: "src/index.rs".into(), input: None, cwd: None, paths: vec![], background: false } });
+        emit(OperationStarted { key: "edit".into(), operation: Operation { invocation: None, kind: OperationKind::Edit, title: "src/index.rs".into(), input: None, cwd: None, paths: vec![], background: false } });
         emit(OperationFinished { key: "edit".into(), result: OperationResult { status: OperationStatus::Succeeded, changes: vec![diff()], ..OperationResult::running() } });
     }
     if session == SessionId(1) && case == Case::Image {
@@ -66,14 +92,21 @@ fn batch(meta: &SessionMeta, case: Case, running: bool, view: &mut ViewState) ->
         emit(TurnEnded { turn: "turn".into(), outcome: TurnOutcome::Completed });
     }
     if let Some(block) = state.transcript().live().find(|block| matches!(block.body, Body::Work(_))) {
-        view.expanded = [None, Some(0)].map(|operation| Expanded { block: block.id, operation }).to_vec();
+        view.expanded = [None, Some(0)].map(|operation| Expanded::new(block.id, operation)).to_vec();
     }
     state.take_batch().unwrap()
 }
 
 pub(super) fn workspace(case: Case) -> (Scene, Vec<Update>) {
-    let settings = Settings { language: Language::English, theme: ThemeChoice::Dark, appearance: Appearance { transparent: case == Case::Transparent, shimmer: case != Case::StaticTen, ..Default::default() }, ..Default::default() };
-    let mut snapshot = Snapshot { settings, layout: Some(layout(case == Case::Four)), targets: vec![Target::Local], ..Default::default() };
+    workspace_at(case, Language::English, 10_000)
+}
+
+pub(super) fn workspace_at(case: Case, language: Language, elapsed_ms: i64) -> (Scene, Vec<Update>) {
+    workspace_fixture(case, language, elapsed_ms, false)
+}
+pub(super) fn workspace_fixture(case: Case, language: Language, elapsed_ms: i64, offers: bool) -> (Scene, Vec<Update>) {
+    let settings = Settings { language, theme: ThemeChoice::Dark, appearance: Appearance { collapse_prompts: false, transparent: case == Case::Transparent, shimmer: case != Case::StaticTen, ..Default::default() }, ..Default::default() };
+    let mut snapshot = Snapshot { settings, layout: Some(layout(case)), targets: vec![Target::Local], ..Default::default() };
     let mut updates = vec![];
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as i64;
     for (i, name) in ["Atlas", "Relay", "Harbor"].into_iter().enumerate() {
@@ -101,12 +134,26 @@ pub(super) fn workspace(case: Case) -> (Scene, Vec<Update>) {
                 settings: Default::default(),
                 pinned: false,
                 archived: false,
-                created_ms: now - 60_000,
-                active_ms: now - 10_000,
+                created_ms: now - elapsed_ms - 50_000,
+                active_ms: now - elapsed_ms,
             };
             let mut view = ViewState::default();
-            let running = if matches!(case, Case::One | Case::Four) { n <= case.running() } else { n > 1 && n <= case.running() + 1 };
-            updates.push(Update::Session(batch(&meta, case, running, &mut view)));
+            let running = if matches!(case, Case::Scroll(_)) {
+                n == 2
+            } else if matches!(case, Case::One | Case::Four) {
+                n <= case.running()
+            } else {
+                n > 1 && n <= case.running() + 1
+            };
+            if running || n == 1 {
+                let batch = batch(&meta, case, running && !offers, &mut view);
+                let connection = batch.changes.iter().find_map(|c| if let syntra_core::session::Change::Status(status) = c { status.connection } else { None });
+                updates.push(Update::Session(batch));
+                if offers {
+                    let text = ["Проверь поиск в адресах", "Сравни размеры кеша", "Пересобери индекс", "Запусти тест оформления"][n - 1].to_owned();
+                    updates.push(Update::PromptSuggestion { session: meta.id, connection: connection.unwrap(), turn: "turn".into(), text });
+                }
+            }
             snapshot.sessions.push(StoredSession { meta, revision: 0, blocks: 0, workers: Default::default(), draft: Default::default(), view });
         }
     }

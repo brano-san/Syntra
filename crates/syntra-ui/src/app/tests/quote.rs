@@ -19,7 +19,7 @@ fn conversation() -> (App, SessionId, Window) {
     let at = |i: usize| TextPosition { block: BlockId(0), leaf: Leaf::Text, byte: i as u64, after: false };
     let selection = Some((at(start + CODE.len()), at(start)));
     s.view = TranscriptView::new(id, ViewState { selection, ..Default::default() });
-    let block = Arc::new(Block { id: BlockId(0), revision: 1, at_ms: 0, body: Body::Assistant { key: "code".into(), text: src, complete: true } });
+    let block = Arc::new(Block { id: BlockId(0), revision: 1, at_ms: 0, body: Body::Assistant { key: "code".into(), text: src, complete: true, summary: None, duration_ms: None } });
     s.document = Document::new(vec![BlockMeta::of(&block)]);
     s.document.supply([block]);
     a.focused = Some(Action::Doc(id));

@@ -129,6 +129,7 @@ pub(crate) enum V {
     Ref(Ref),
     Refs(Vec<Ref>),
     Strs(Vec<String>),
+    FileFilter(String, Vec<String>),
     Words([u32; 2]),
     Dict(Vec<(String, String)>),
     Tuple(Vec<V>),
@@ -151,6 +152,7 @@ impl V {
             V::Ref(_) => "(so)".into(),
             V::Refs(_) => "a(so)".into(),
             V::Strs(_) => "as".into(),
+            V::FileFilter(..) => "a(sa(us))".into(),
             V::Words(_) => "au".into(),
             V::Dict(_) => "a{ss}".into(),
             V::Tuple(vs) => format!("({})", vs.iter().map(V::sig).collect::<String>()),
@@ -1008,6 +1010,7 @@ pub fn start(post: impl Fn(Event) + Send + 'static) -> Option<Desktop> {
     std::thread::Builder::new()
         .name("syntra-desktop".into())
         .spawn(move || {
+            crate::input::load_mouse_settings();
             run(&address, &|| post(Event::Wake), &|_, event| post(event));
         })
         .map_err(|e| eprintln!("Desktop integration: {e}"))

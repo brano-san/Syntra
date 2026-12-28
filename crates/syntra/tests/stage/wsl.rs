@@ -131,7 +131,11 @@ home = Path(folder).parent
 fakes = {(home / ".local/bin" / name).resolve() for name in ("claude", "codex")}
 def matches(p):
     try:
-        return os.readlink(p / "cwd") == folder and (p / "exe").readlink() in fakes
+        if (p / "exe").readlink() not in fakes:
+            return False
+        if action == "observe":
+            return (parent(parent(p)) / "exe").readlink() == home / "syntra-hostd"
+        return os.readlink(p / "cwd") == folder
     except OSError:
         return False
 def parent(p):

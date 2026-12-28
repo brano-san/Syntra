@@ -113,6 +113,13 @@ impl Shelf {
                     Body::Assistant { complete: false, .. } => return Ok(ExportResult::Incomplete),
                     _ => continue,
                 };
+                let visible;
+                let text = if stored.meta.provider == syntra_core::event::ProviderKind::Codex && matches!(block.body, Body::Assistant { .. }) {
+                    visible = syntra_core::directives::markdown(text);
+                    visible.as_ref()
+                } else {
+                    text
+                };
                 if text.contains('\0') {
                     return Ok(ExportResult::Incomplete);
                 }

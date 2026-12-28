@@ -54,7 +54,7 @@ impl std::fmt::Debug for Dialog {
 }
 
 fn profile(app: &App, c: &Chat) -> QuotaProfile {
-    app.quota.profile(&QuotaScope { provider: c.meta.provider, target: c.meta.root.target.clone() })
+    app.quota.profile(&QuotaScope { login: c.meta.history.login, provider: c.meta.provider, target: c.meta.root.target.clone() })
 }
 
 impl Dialog {
@@ -147,6 +147,10 @@ impl App {
             }
             "fork" | "branch" | "bg" | "background" | "stop" | "restart" | "update" => return self.run_fork_command(id, if name == "update" { "restart" } else { name }, args),
             _ => {}
+        }
+        if c.meta.history.login.is_some() {
+            self.show(Panel::Login(c.meta.quota_scope()), Rect::default());
+            return;
         }
         let profile = profile(self, c);
         let root = c.meta.root.clone();

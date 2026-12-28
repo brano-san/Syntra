@@ -1,6 +1,9 @@
 use crate::boot::{Boot, Outlets, prepare};
 use crate::desktop::{Ask, save_copy};
 use crate::hosts::Hosts;
+pub use crate::notifications::Response as NotificationResponse;
+use crate::notifications::Desktop;
+use syntra_ui::app::notifications::Request as NotificationRequest;
 use crate::locale;
 use crate::runtime::Runtime;
 use crossbeam_channel::{Receiver, Sender, bounded};
@@ -30,6 +33,7 @@ const ASK_PROVIDERS_AFTER: Duration = Duration::from_millis(1200);
 
 pub struct Shell {
     app: App,
+    desktop: Option<Desktop>,
     updater: Option<crate::update::Port>,
     runtime: Option<Runtime>,
     hosts: Option<Hosts>,
@@ -61,6 +65,7 @@ impl Shell {
     pub fn new(russian_system: bool) -> Self {
         Self {
             app: App::new(russian_system),
+            desktop: None,
             updater: None,
             runtime: None,
             hosts: None,
@@ -87,6 +92,15 @@ impl Shell {
             hidden: false,
             waker: None,
         }
+    }
+
+    pub fn with_notifications(mut self) -> Self {
+        self.desktop = Some(Desktop::default());
+        self
+    }
+
+    pub fn connect_notifications(&mut self, requests: Sender<NotificationRequest>, responses: Receiver<NotificationResponse>) {
+        self.desktop = Some(Desktop::connected(requests, responses));
     }
 
     pub fn with_updates(mut self, port: crate::update::Port) -> Self {
@@ -304,6 +318,10 @@ impl Shell {
                         self.app.update(Update::SubmissionResult { session: *session, message: message.clone(), stored: false });
                         Some(*session)
                     }
+                    Effect::Queue { session, message, action: syntra_ui::effect::QueueAction::Finish(_) } => {
+                        self.app.update(Update::QueueEditFinished { session: *session, message: message.clone(), success: false });
+                        Some(*session)
+                    }
                     Effect::DeleteSession { session } => {
                         self.app.update(Update::DeleteResult { session: *session, deleted: false });
                         Some(*session)
@@ -393,6 +411,10 @@ impl Shell {
         if self.app.should_hide() && !self.hidden {
             self.hidden = true;
             cx.hide();
+        }
+        if let Some(desktop) = &mut self.desktop {
+            desktop.post(&mut self.app, self.waker.as_ref());
+            desktop.receive(&mut self.app, cx);
         }
         self.app.flush_window(cx);
     }
@@ -485,6 +507,9 @@ impl Application for Shell {
         self.initialized |= self.loaded;
         if self.drain_updates() {
             outcome.next = Some(Duration::ZERO);
+        }
+        if let Some(desktop) = &mut self.desktop {
+            desktop.post(&mut self.app, self.waker.as_ref());
         }
         if self.app.attention_pending() {
             if let Some(waker) = &self.waker {

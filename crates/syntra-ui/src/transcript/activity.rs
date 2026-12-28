@@ -1,23 +1,6 @@
 use super::*;
 use icons::Glyph;
-use syntra_core::transcript::{AgentActivity, ViewedImage, WorkGroup};
-
-pub(super) fn icon(group: &WorkGroup) -> Glyph {
-    use OperationKind::*;
-    if !group.images.is_empty() {
-        return Glyph::Photograph;
-    }
-    if group.operations.iter().any(|r| matches!(r.operation.kind, Edit | Create | Delete)) {
-        return Glyph::Pencil;
-    }
-    match group.operations.first().map(|r| r.operation.kind) {
-        Some(Command) => Glyph::Terminal,
-        Some(Read | List) => Glyph::Document,
-        Some(Search | WebSearch | WebFetch | Tool) => Glyph::Search,
-        Some(SpawnAgent | AgentMessage | TaskControl) => Glyph::Agent(0),
-        _ => Glyph::Context,
-    }
-}
+use syntra_core::transcript::{AgentActivity, ViewedImage};
 
 fn wording(status: WorkerStatus, many: bool, ru: bool) -> &'static str {
     let (en, one, several) = match status {
@@ -162,7 +145,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
         }
     }
 
-    pub fn thumbnails(&mut self, images: &[ViewedImage]) {
+    pub fn thumbnails(&mut self, images: &[ViewedImage], first: usize) {
         if images.is_empty() {
             return;
         }
@@ -176,24 +159,37 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
         let rows = images.len().div_ceil(columns);
         self.y = start + rows as f32 * (height + gap);
         self.item(Rect::new(self.px(8.), start, self.px(1.).max(1.), self.y - start - gap), Draw::Fill(p.border, 0.), None);
-        for (index, view) in images.iter().enumerate() {
-            let y = start + (index / columns) as f32 * (height + gap);
-            let key = cache::hash((self.session, &self.state.stream, self.block.id, &view.key, index));
+        let mut errors = Vec::new();
+        for (local, view) in images.iter().enumerate() {
+            let index = first + local;
+            let y = start + (local / columns) as f32 * (height + gap);
+            let key = self.texture_key(&view.image, index);
             let info = self.context.images.iter().rev().find(|j| j.key == key);
             let error = info.and_then(|j| j.error.as_deref());
             if let Some(error) = error {
-                let reason = crate::strings::Lang(self.ui.russian).image_reason(error);
-                let label = format!("{} {} · {reason}", self.say("Image", "Изображение"), index + 1);
-                self.descriptive_text(&label, TextRole::Caption, p.secondary, left, (self.w - left).max(1.));
+                errors.push((index, error));
             }
             if y + height < self.window.start || y > self.window.end {
                 continue;
             }
-            let x = left + (index % columns) as f32 * (width + gap);
+            let x = left + (local % columns) as f32 * (width + gap);
             let area = Rect::new(x, y, width, height);
             self.item(area, Draw::Fill(p.code, self.px(6.)), None);
-            if let Some(error) = error {
-                self.label(area.inset(gap, 0.), format!("{} · {}", index + 1, cards::unavailable(self.ui, error)), TextRole::Caption, p.secondary);
+            if error.is_some() {
+                let image = pictures::image(self.block, self.context.root, index, view.image.clone());
+                let pic = Rc::new(scene::Picture { key, image, alt: view.alt.clone() });
+                let icon = Rect::new(x + (width - self.px(18.)) * 0.5, y + self.px(9.), self.px(18.), self.px(18.));
+                self.item(icon, Draw::Glyph(Glyph::Photograph, p.decoration), None);
+                let label = format!("{} {}", self.say("Image", "Изображение"), index + 1);
+                let cx = |s: &str, ui: &mut Ui<'_, B>| {
+                    let w = ui.measure(s, TextRole::Caption).min(width);
+                    Rect::new(x + (width - w) * 0.5, y + height * 0.36, w + 1., height * 0.26)
+                };
+                let caption = cx(&label, self.ui);
+                self.label(caption, label, TextRole::Caption, p.secondary);
+                let retry = self.say("Retry", "Повторить");
+                let rect = cx(retry, self.ui);
+                self.item(Rect { y: rect.bottom(), h: height * 0.33, ..rect }, Draw::Label(retry.into(), TextRole::Caption, p.blue), Some(Action::RetryImage(pic)));
                 continue;
             }
             let ratio = info.map_or_else(|| cards::encoded_ratio(&view.image).unwrap_or(width / height), |j| j.width.max(1) as f32 / j.height.max(1) as f32);
@@ -204,6 +200,36 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
             let pic = Rc::new(scene::Picture { key, image, alt });
             let picture = Rect::new(x + (width - w) * 0.5, y + (height - h) * 0.5, w, h);
             self.item(picture, Draw::Picture(pic.clone(), w, h), Some(Action::Picture(pic)));
+        }
+        if !errors.is_empty() {
+            let count = errors.len();
+            let summary = if self.ui.russian {
+                format!("Не удалось загрузить {count} {}", ["изображение", "изображения", "изображений"][work::plural(count as u32)])
+            } else {
+                format!("Could not load {count} image{}", if count == 1 { "" } else { "s" })
+            };
+            let expanded = self.interact.image_details == Some((self.block.id, first));
+            let row = Rect::new(left, self.y, (self.w - left).max(1.), self.px(26.));
+            let disclosure = Rect::new(left, row.y, self.px(14.), row.h);
+            self.item(disclosure, Draw::Toggle(expanded, p.secondary), None);
+            self.label(Rect::new(disclosure.right() + gap, row.y, (row.w - gap - disclosure.w).max(1.), row.h), &summary, TextRole::Caption, p.secondary);
+            self.item(row, Draw::Target(summary, Some(self.say("Show details", "Показать подробности").into()), None), Some(Action::ImageDetails((self.block.id, first))));
+            self.y += row.h;
+            if expanded {
+                for (index, error) in errors {
+                    let reason = crate::strings::Lang(self.ui.russian).image_reason(error);
+                    let label = format!("{} {} · {reason}", self.say("Image", "Изображение"), index + 1);
+                    self.descriptive_text(&label, TextRole::Caption, p.secondary, left, row.w);
+                    if let ImageSource::Stored { key, path, .. } = &images[index - first].image {
+                        let locate = self.say("Locate original", "Указать исходный файл");
+                        let name = path.as_deref().and_then(|p| p.rsplit(['/', '\\']).next()).filter(|s| !s.is_empty());
+                        let text = name.map_or_else(|| locate.to_owned(), |file| format!("{locate} · {file}"));
+                        let link = Rect::new(left, self.y, row.w, self.px(26.));
+                        self.item(link, Draw::Label(text, TextRole::Caption, p.blue), Some(Action::LocateImage(key.clone())));
+                        self.y += link.h;
+                    }
+                }
+            }
         }
     }
 }

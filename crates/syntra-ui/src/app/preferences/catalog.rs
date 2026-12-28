@@ -46,7 +46,10 @@ impl App {
             item
         };
         let menu = |name: &str, hint: &str, kind: Select| Item::new(name, A::Setting(Setting::Menu(kind))).help(hint).value(kind.options(l)[kind.index(v, page)]);
-        let range = |name: &str, hint: &str, kind: RangeKind| Item::new(name, A::Setting(Setting::Slider(kind))).help(hint).value(&format!("{}%", kind.read(v)));
+        let range = |name: &str, hint: &str, kind: RangeKind| {
+            let value = if kind == RangeKind::Width { v.reading_width.to_string() } else { format!("{}%", kind.read(v)) };
+            Item::new(name, A::Setting(Setting::Slider(kind))).help(hint).value(&value)
+        };
         match page {
             Page::General => vec![
                 menu(t(L::Language), say("Menus, actions and status messages", "Меню, команды и сообщения о состоянии"), Select::Language),
@@ -93,11 +96,16 @@ impl App {
                 ),
                 menu(say("Reading font", "Шрифт сообщений"), say("Text in the conversation", "Основной текст переписки"), Select::Font),
                 menu(say("Line height", "Высота строки"), say("At 100% text size", "При размере текста 100%"), Select::Line),
+                menu(say("Activity detail", "Детализация активности"), say("Group commands, files and images in the conversation", "Группировка команд, файлов и изображений в переписке"), Select::Activity),
+                switch(say("Collapse long user messages", "Сворачивать длинные сообщения"), say("Show the beginning of prompts longer than 10 lines", "Показывать начало ваших сообщений длиннее 10 строк"), v.appearance.collapse_prompts, Setting::CollapsePrompts),
+                range(say("Conversation width", "Ширина переписки"), say("Maximum width in logical pixels, default 760", "Максимальная ширина в логических пикселях, по умолчанию 760"), RangeKind::Width),
             ],
             Page::Workspace => vec![
                 switch(say("Project icons", "Значки проектов"), say("Use custom icons in the sidebar and tabs", "Значки проектов на панели и вкладках"), v.project_icons, Setting::Icons),
                 switch(say("Keep close buttons visible", "Всегда показывать кнопку закрытия"), say("Show a close button on every tab", "Кнопка закрытия на каждой вкладке"), v.always_close, Setting::AlwaysClose),
                 switch(say("Working chats", "В работе"), say("Show active chats and unread results below projects", "Показывать активные чаты и непросмотренные результаты под списком проектов"), v.working, Setting::Working),
+                menu(say("Visible chats in the Active section", "Количество чатов в разделе «В работе»"), say("Maximum number of active chats shown in the sidebar", "Максимальное количество одновременно отображаемых чатов в боковой панели"), Select::WorkLimit),
+                switch(say("Recent chats", "Недавние чаты"), say("Show recently opened conversations in the sidebar", "Показать недавно открытые чаты в боковой панели"), v.sidebar.recent, Setting::Recent),
             ],
             Page::Providers => self.provider_rows(),
             Page::Permissions => vec![self.access_item()],
@@ -113,10 +121,19 @@ impl App {
                 switch(say("Include untracked files", "Учитывать неотслеживаемые файлы"), say("Count new files unless Git ignores them", "Учитывать новые файлы за исключением игнорируемых Git"), v.git_untracked, Setting::Untracked),
             ],
             Page::Alerts => vec![
+                switch(say("Desktop notifications", "Системные уведомления"), say("Notify about events in live conversations", "Только о новых событиях в чатах"), v.notifications.desktop, Setting::NotifyDesktop),
+                self.notification_status_item(),
+                Item::new(say("Send test notification", "Отправить тестовое уведомление"), A::Setting(Setting::NotifyTest)).value(say("Send", "Отправить")).help(say("Try delivery even if disabled above", "Проверка доставки даже при отключённых уведомлениях")),
+                switch(say("Only in the background", "Только в фоновом режиме"), say("When the window is minimized or out of focus", "Когда окно свёрнуто или не в фокусе"), v.notifications.background_only, Setting::NotifyBackground),
+                switch(say("Other chats", "Другие чаты"), say("When Syntra is focused and the chat is hidden, unless background only", "Если Syntra в фокусе и чат скрыт, кроме режима «Только в фоне»"), v.notifications.other_chats, Setting::NotifyOthers),
+                switch(say("Sounds", "Звуки"), say("Use the system notification sound", "Системный звук уведомления"), v.notifications.sounds, Setting::NotifySounds),
+                switch(say("Message previews", "Предпросмотр сообщений"), say("Show status and duration, never message or command text", "Статус и время работы без текста сообщений и команд"), v.notifications.previews, Setting::NotifyPreviews),
+                switch(say("Respect Do Not Disturb", "Учитывать режим «Не беспокоить»"), say("Skip delivery if detectable. System restrictions always apply.", "Пропускать при обнаружении. Ограничения ОС действуют всегда."), v.notifications.quiet, Setting::NotifyQuiet),
                 switch(t(L::WindowAttention), say("Only when Syntra is in the background. Chat indicators stay visible.", "Только когда Syntra в фоне. Метки в чатах остаются видны."), v.window_attention, Setting::WindowAttention),
                 switch(say("Reply finished", "Ответ готов"), say("The main conversation has finished a turn", "Завершён ход в основном чате"), v.notifications.replies, Setting::NotifyReplies),
                 switch(say("Errors", "Ошибки"), say("Failed replies, delivery issues and lost connections", "Сбой ответа, отправки или соединения"), v.notifications.errors, Setting::NotifyErrors),
-                switch(say("Answer or approval required", "Нужен ответ или разрешение"), say("The agent asks a question or requests permission", "Агент задал вопрос или запросил разрешение"), v.notifications.approvals, Setting::NotifyApprovals),
+                switch(say("Answer required", "Нужен ответ"), say("The agent asked a question", "Агент задал вопрос"), v.notifications.questions, Setting::NotifyQuestions),
+                switch(say("Permission required", "Нужно разрешение"), say("The agent requests permission", "Агент запросил разрешение"), v.notifications.approvals, Setting::NotifyApprovals),
                 switch(say("Subagent finished", "Подагент завершил работу"), say("When the provider confirms completion", "Когда провайдер подтвердит завершение"), v.notifications.agents, Setting::NotifyWorker(WorkerKind::Agent)),
                 switch(say("Background task finished", "Фоновая задача завершена"), say("When a running task completes successfully", "При успешном завершении запущенной задачи"), v.notifications.tasks, Setting::NotifyWorker(WorkerKind::Task)),
             ],
@@ -165,7 +182,7 @@ impl App {
     pub(super) fn provider_summary(&self, target: &Target, provider: ProviderKind) -> (String, Option<String>) {
         let l = self.lang();
         let t = |k| l.t(k);
-        match self.setup.get(&(provider, target.clone())) {
+        match self.setup.get(&(provider, target.clone(), None)) {
             Some(ProviderSetup::Ready { version, executable, .. }) => (version.as_ref().map_or_else(|| t(L::Ready).into(), |v| format!("{} · {v}", t(L::Ready))), Some(executable.clone())),
             Some(ProviderSetup::SignedOut { executable, .. }) => (t(L::SignedOut).into(), Some(executable.clone())),
             Some(ProviderSetup::Missing { searched }) => (t(L::Missing).into(), Some(l.pick(searched).into_owned())),
@@ -200,7 +217,7 @@ impl App {
                 if let Some(diag) = diag.filter(|_| open) {
                     more.push(Item::new(provider.label(), A::Disabled).help(diag).value(&summary));
                 }
-                match self.setup.get(&(provider, target.clone())) {
+                match self.setup.get(&(provider, target.clone(), None)) {
                     Some(ProviderSetup::SignedOut { executable, command }) => {
                         if open {
                             more.push(self.login_item(target, provider, executable, command));

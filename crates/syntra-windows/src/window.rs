@@ -56,6 +56,8 @@ pub struct Shared {
     minimum: (f32, f32),
     surrogate: Cell<Option<u16>>,
     caption_press: Cell<Option<HitArea>>,
+    double_press: Cell<Option<(u32, f32, f32)>>,
+    releasing_middle: Cell<bool>,
     pub access: RefCell<Option<Rc<crate::uia::Access>>>,
     ime: Cell<Option<syntra_gfx::render::Rect>>,
 }
@@ -203,7 +205,9 @@ unsafe extern "system" fn procedure<A: Application>(hwnd: HWND, msg: u32, wp: WP
         }
         WM_CAPTURECHANGED => {
             s.caption_press.set(None);
-            s.send(Event::CaptureLost);
+            if !s.releasing_middle.get() || lp.0 != 0 {
+                s.send(Event::CaptureLost);
+            }
             return LRESULT(0);
         }
         WM_CANCELMODE => s.caption_press.set(None),
@@ -236,6 +240,7 @@ unsafe extern "system" fn procedure<A: Application>(hwnd: HWND, msg: u32, wp: WP
         WM_SETFOCUS | WM_KILLFOCUS => {
             s.surrogate.set(None);
             if msg == WM_KILLFOCUS {
+                s.double_press.set(None);
                 s.send(Event::Preedit(Preedit::default()));
             }
             s.send(Event::Focus(msg == WM_SETFOCUS));
@@ -409,6 +414,8 @@ pub fn run_when_ready<A: Application>(app: A, options: WindowOptions, ready_to_s
                 preferences: Cell::default(),
                 surrogate: Cell::default(),
                 caption_press: Cell::default(),
+                double_press: Cell::default(),
+                releasing_middle: Cell::default(),
                 access: RefCell::default(),
                 ime: Cell::default(),
                 hwnd,

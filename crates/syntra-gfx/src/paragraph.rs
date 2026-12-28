@@ -55,6 +55,7 @@ struct Unit {
 }
 
 pub struct TextLayout {
+    baseline: Option<f32>,
     fallback: Span,
     width: f32,
     line_height: f32,
@@ -79,12 +80,21 @@ fn hard(g: &str) -> bool {
 }
 
 impl TextLayout {
+    pub fn align_to(&mut self, metrics: crate::text::FontMetrics) {
+        self.baseline = Some((self.line_height + metrics.ascent - metrics.descent) * 0.5);
+    }
+
+    pub fn baseline(&self, metrics: crate::text::FontMetrics) -> f32 {
+        self.baseline.unwrap_or((self.line_height + metrics.ascent - metrics.descent) * 0.5)
+    }
+
     pub fn new(width: f32, line_height: f32, tab_width: f32, wrap: bool) -> Self {
         Self {
             width: width.max(0.),
             line_height: line_height.max(1.),
             tab_width: tab_width.max(1.),
             wrap,
+            baseline: None,
             fallback: Span::new(0..usize::MAX, FontStyle::new(FontFamily::Ui, 14., false), Color::rgb(0)),
             lines: Vec::new(),
             runs: Vec::new(),
@@ -422,6 +432,10 @@ impl TextLayout {
         let mut best = (run.range.start, false);
         let mut distance = f32::INFINITY;
         self.stops(run, |range, a, b| {
+            if (a.min(b)..a.max(b)).contains(&x) {
+                best = if (x - a).abs() <= (x - b).abs() { (range.start, false) } else { (range.end, true) };
+                return true;
+            }
             for (p, i) in [(a, (range.start, false)), (b, (range.end, true))] {
                 if (p - x).abs() < distance {
                     distance = (p - x).abs();
@@ -531,7 +545,7 @@ impl TextLayout {
                     gfx.dl.rect(Rect::new(left, top, r.width, self.line_height), bg);
                 }
                 let metrics = gfx.metrics(span.style);
-                let baseline = top + (self.line_height + metrics.ascent - metrics.descent) * 0.5;
+                let baseline = top + self.baseline(metrics);
                 let part = &text[r.range.clone()];
                 if span.object_width.is_none() && part != "\t" {
                     gfx.text(left, baseline, part, span.style, span.color, f32::INFINITY);

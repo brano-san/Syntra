@@ -68,24 +68,46 @@ pub struct QueueItem {
 #[derive(Clone, Debug, PartialEq)]
 pub enum QueueEdit {
     Add(Arc<QueueItem>),
+    Restore { item: Arc<QueueItem>, index: usize },
     Remove(MessageId),
     Move { message: MessageId, up: bool },
+    Reorder { message: MessageId, target: MessageId },
+    Draft(QueueDraft),
+    Finish { message: MessageId, replacement: Option<(Arc<str>, usize)> },
     Take { message: MessageId, revision: u64 },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct QueueDraft {
+    pub message: MessageId,
+    pub text: Arc<str>,
+    pub cursor: usize,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Draft {
     #[serde(skip)]
     pub queued: Vec<Arc<QueueItem>>,
+    #[serde(skip)]
+    pub queued_edit: Option<QueueDraft>,
     pub revision: u64,
     pub text: String,
     pub attachments: Vec<Attachment>,
     pub cursor: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnreadResult {
+    Completed,
+    Failed,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ViewState {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unread_result: Option<UnreadResult>,
     pub stream: Option<NativeId>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent: Option<Box<ViewState>>,
@@ -111,6 +133,14 @@ pub enum Scroll {
 pub struct Expanded {
     pub block: BlockId,
     pub operation: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section: Option<u32>,
+}
+
+impl Expanded {
+    pub fn new(block: BlockId, operation: Option<u32>) -> Self {
+        Self { block, operation, section: None }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -158,9 +188,85 @@ impl ProjectModel {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivityDetail {
+    Compact,
+    #[default]
+    Standard,
+    Detailed,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SidebarPreferences {
+    pub pinned_open: bool,
+    pub projects_open: bool,
+    pub recent_open: bool,
+    pub recent: bool,
+    pub pins: Vec<SessionId>,
+    pub history: Vec<SessionId>,
+}
+
+impl Default for SidebarPreferences {
+    fn default() -> Self {
+        Self { pinned_open: true, projects_open: true, recent_open: true, recent: true, pins: Vec::new(), history: Vec::new() }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "serde_json::Value", into = "serde_json::Value")]
+pub enum WorkingLimit {
+    Count(u8),
+    All,
+}
+
+impl WorkingLimit {
+    pub const OPTIONS: [Self; 10] = [Self::Count(1), Self::Count(2), Self::Count(3), Self::Count(4), Self::Count(5), Self::Count(6), Self::Count(8), Self::Count(10), Self::Count(12), Self::All];
+
+    pub fn maximum(self) -> Option<usize> {
+        match self {
+            Self::Count(n) => Some(usize::from(n)),
+            Self::All => None,
+        }
+    }
+}
+
+impl Default for WorkingLimit {
+    fn default() -> Self {
+        Self::Count(6)
+    }
+}
+
+impl From<serde_json::Value> for WorkingLimit {
+    fn from(value: serde_json::Value) -> Self {
+        Self::OPTIONS
+            .into_iter()
+            .find(|&v| match v {
+                Self::Count(n) => value.as_u64() == Some(u64::from(n)),
+                Self::All => value.as_str() == Some("all"),
+            })
+            .unwrap_or_default()
+    }
+}
+
+impl From<WorkingLimit> for serde_json::Value {
+    fn from(value: WorkingLimit) -> Self {
+        match value {
+            WorkingLimit::Count(n) => Self::from(n),
+            WorkingLimit::All => Self::from("all"),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    pub logins: Vec<crate::quota::SavedLogin>,
+    pub statistics_range: crate::statistics::Range,
+    pub sidebar: SidebarPreferences,
+    pub activity_detail: ActivityDetail,
+    pub reading_width: u16,
     pub theme: ThemeChoice,
     pub language: Language,
     pub enter_sends: bool,
@@ -178,11 +284,14 @@ pub struct Settings {
     pub reduce_motion: bool,
     pub window_attention: bool,
     pub notifications: Notifications,
+    pub muted_projects: std::collections::BTreeMap<ProjectId, i64>,
+    pub muted_chats: std::collections::BTreeMap<SessionId, i64>,
     pub appearance: Appearance,
     pub git_stats: bool,
     pub git_untracked: bool,
     pub working: bool,
     pub working_open: bool,
+    pub working_limit: WorkingLimit,
     pub show_limits: bool,
     pub reset_times: bool,
     pub auto_refresh: bool,
@@ -213,6 +322,11 @@ impl Default for CodexUi {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            logins: Vec::new(),
+            statistics_range: Default::default(),
+            sidebar: SidebarPreferences::default(),
+            activity_detail: ActivityDetail::Standard,
+            reading_width: 760,
             theme: ThemeChoice::System,
             language: Language::System,
             enter_sends: true,
@@ -230,11 +344,14 @@ impl Default for Settings {
             reduce_motion: false,
             window_attention: true,
             notifications: Notifications::default(),
+            muted_projects: Default::default(),
+            muted_chats: Default::default(),
             appearance: Appearance::default(),
             git_stats: true,
             git_untracked: true,
             working: true,
             working_open: true,
+            working_limit: WorkingLimit::default(),
             show_limits: true,
             reset_times: true,
             auto_refresh: true,
@@ -251,6 +368,13 @@ impl Default for Settings {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Notifications {
+    pub desktop: bool,
+    pub questions: bool,
+    pub sounds: bool,
+    pub previews: bool,
+    pub background_only: bool,
+    pub other_chats: bool,
+    pub quiet: bool,
     pub replies: bool,
     pub errors: bool,
     pub approvals: bool,
@@ -260,7 +384,7 @@ pub struct Notifications {
 
 impl Default for Notifications {
     fn default() -> Self {
-        Self { replies: true, errors: true, approvals: true, agents: false, tasks: false }
+        Self { desktop: true, questions: true, sounds: true, previews: false, background_only: false, other_chats: true, quiet: true, replies: true, errors: true, approvals: true, agents: false, tasks: false }
     }
 }
 
@@ -276,10 +400,11 @@ pub struct Appearance {
     pub compact: bool,
     pub reading_font: u8,
     pub line_height: u8,
+    pub collapse_prompts: bool,
 }
 impl Default for Appearance {
     fn default() -> Self {
-        Self { transparent: false, background: 90, sidebar: 88, conversation: 92, accent: 0, shimmer: true, compact: false, reading_font: 0, line_height: 0 }
+        Self { transparent: false, background: 90, sidebar: 88, conversation: 92, accent: 0, shimmer: true, compact: false, reading_font: 0, line_height: 0, collapse_prompts: true }
     }
 }
 
@@ -321,6 +446,8 @@ pub enum Language {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SessionHistory {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login: Option<u64>,
     pub review: Option<ReviewOrigin>,
     pub forked_from: Option<NativeId>,
     #[serde(skip_serializing_if = "Option::is_none")]

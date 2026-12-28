@@ -30,7 +30,7 @@ fn unavailable_suggestions_hold_drafts_until_explicit_choice_or_real_discovery()
         key(&mut a, &mut cx, Key::Enter, Mods::NONE);
         assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Submit(_))));
         assert_eq!(a.chats[&id].editor.draft.text, "held");
-        let setup = |target, setup| Update::Setup { provider: kind, target, setup };
+        let setup = |target, setup| Update::Setup { login: None, provider: kind, target, setup };
         a.update(setup(Target::wsl("guid", "Ubuntu", "dev"), discovery(kind)));
         a.update(setup(Target::Local, model_setup("Other")));
         frame(&mut a, 1280.);
@@ -71,7 +71,7 @@ fn stable_model_tabs_scroll_and_async_status() {
     let mut a = scene(0);
     let id = a.current().unwrap();
     let mut cx = Window::default();
-    a.setup.insert((ProviderKind::Claude, Target::Local), model_setup("Opus"));
+    a.setup.insert((ProviderKind::Claude, Target::Local, None), model_setup("Opus"));
     frame(&mut a, 1280.);
     a.show(Panel::Select(id, Selector::Model), Rect::default());
     let bounds = |a: &App| {
@@ -82,10 +82,10 @@ fn stable_model_tabs_scroll_and_async_status() {
     frame(&mut a, 1280.);
     let original = bounds(&a);
     a.popup.as_mut().unwrap().scroll = 66.;
-    a.update(Update::Setup { provider: ProviderKind::Claude, target: Target::Local, setup: ProviderSetup::Checking });
+    a.update(Update::Setup { login: None, provider: ProviderKind::Claude, target: Target::Local, setup: ProviderSetup::Checking });
     frame(&mut a, 1280.);
     assert_eq!(bounds(&a), original);
-    a.update(Update::Setup { provider: ProviderKind::Claude, target: Target::Local, setup: model_setup("Opus") });
+    a.update(Update::Setup { login: None, provider: ProviderKind::Claude, target: Target::Local, setup: model_setup("Opus") });
     frame(&mut a, 1280.);
     assert_eq!(a.popup.as_ref().unwrap().scroll, 66.);
     for i in 0..20 {
@@ -94,7 +94,7 @@ fn stable_model_tabs_scroll_and_async_status() {
             1 => ProviderSetup::Failed { reason: "fixture".into() },
             _ => ProviderSetup::Missing { searched: "test".into() },
         };
-        a.setup.insert((ProviderKind::Codex, Target::Local), setup);
+        a.setup.insert((ProviderKind::Codex, Target::Local, None), setup);
         key(&mut a, &mut cx, if i % 2 == 0 { Key::Right } else { Key::Left }, Mods::NONE);
         frame(&mut a, 1280.);
         assert_eq!(bounds(&a), original);
@@ -134,7 +134,7 @@ fn provider_discovery_between_arrow_and_enter_preserves_the_highlight() {
     let Action::Setting(Setting::Menu(field @ Select::Provider(_))) = a.popup.as_ref().unwrap().entries[0].action else { panic!() };
     a.setting(Setting::Menu(field));
     key(&mut a, &mut cx, Key::Down, Mods::NONE);
-    a.update(Update::Setup { provider: ProviderKind::Codex, target: Target::Local, setup: discovery(ProviderKind::Codex) });
+    a.update(Update::Setup { login: None, provider: ProviderKind::Codex, target: Target::Local, setup: discovery(ProviderKind::Codex) });
     frame(&mut a, 1280.);
     key(&mut a, &mut cx, Key::Enter, Mods::NONE);
     assert_eq!(a.settings.preferred_provider(), Some(ProviderKind::Codex));
@@ -148,7 +148,7 @@ fn refreshing_a_reordered_catalogue_keeps_the_highlight_on_the_same_model() {
     let provider = ProviderKind::Codex;
     a.settings.provider_defaults.entry(provider).or_default().model = DefaultModel::Provider;
     let mut setup = model_setup("Demo");
-    a.update(Update::Setup { provider, target: Target::Local, setup: setup.clone() });
+    a.update(Update::Setup { login: None, provider, target: Target::Local, setup: setup.clone() });
     a.show(Panel::Settings, Rect::default());
     a.category(Page::Providers);
     frame(&mut a, 1280.);
@@ -159,7 +159,7 @@ fn refreshing_a_reordered_catalogue_keeps_the_highlight_on_the_same_model() {
     if let ProviderSetup::Ready { models, .. } = &mut setup {
         models.swap(1, 3);
     }
-    a.update(Update::Setup { provider, target: Target::Local, setup });
+    a.update(Update::Setup { login: None, provider, target: Target::Local, setup });
     frame(&mut a, 1280.);
     key(&mut a, &mut cx, Key::Enter, Mods::NONE);
     assert_eq!(a.settings.defaults(provider).model, DefaultModel::Id("id0".into()));
@@ -202,7 +202,9 @@ fn default_access_is_explicit_scoped_and_reversible() {
     a.setting(Setting::Menu(field));
     a.setting(Setting::Pick(field, 0));
     key(&mut a, &mut cx, Key::Escape, Mods::NONE);
+    frame(&mut a, 1280.);
     a.run(Action::Split(Side::Right), Rect::default(), &mut cx);
+    assert_ne!(a.current(), Some(wsl));
     assert_eq!(a.chats[&a.current().unwrap()].meta.settings.permissions, PermissionMode::Ask);
 }
 
@@ -216,7 +218,7 @@ fn switching_disabled_provider_does_not_elevate_an_existing_chat() {
     a.setting(Setting::Provider(ProviderKind::Codex));
     assert_eq!(a.chats[&id].meta.provider, ProviderKind::Claude);
     assert_eq!(a.chats[&id].meta.settings.permissions, PermissionMode::Plan);
-    a.update(Update::Setup { provider: ProviderKind::Codex, target: Target::Local, setup: discovery(ProviderKind::Codex) });
+    a.update(Update::Setup { login: None, provider: ProviderKind::Codex, target: Target::Local, setup: discovery(ProviderKind::Codex) });
     assert!(a.chats[&id].meta.settings.awaiting_catalog);
 }
 
@@ -232,7 +234,7 @@ fn unavailable_suggested_model_remains_in_the_settings_menu() {
             m.label = name.into();
         }
     }
-    a.update(Update::Setup { provider: ProviderKind::Claude, target: Target::Local, setup });
+    a.update(Update::Setup { login: None, provider: ProviderKind::Claude, target: Target::Local, setup });
     a.show(Panel::Settings, Rect::default());
     a.category(Page::Providers);
     frame(&mut a, 1280.);
@@ -253,7 +255,7 @@ fn offline_alias_survives_restore_then_resolves_once_and_unknown_model_is_select
     let p = ProviderKind::Claude;
     let settings = &mut a.chats.get_mut(&id).unwrap().meta.settings;
     settings.model = Some("opus".into());
-    let update = |setup| Update::Setup { provider: p, target: Target::Local, setup };
+    let update = |setup| Update::Setup { login: None, provider: p, target: Target::Local, setup };
     a.update(update(ProviderSetup::Failed { reason: "offline".into() }));
     frame(&mut a, 1280.);
     assert_eq!(a.chats[&id].meta.settings.model.as_deref(), Some("opus"));
@@ -283,7 +285,7 @@ fn effort_preview_commits_once_and_cancels_on_loss_or_model_change() {
     let mut cx = Window::default();
     let id = a.current().unwrap();
     a.chats.get_mut(&id).unwrap().meta.settings.model = Some("id1".into());
-    a.setup.insert((ProviderKind::Claude, Target::Local), model_setup("Lab"));
+    a.setup.insert((ProviderKind::Claude, Target::Local, None), model_setup("Lab"));
     a.show(Panel::Select(id, Selector::Effort), Rect::default());
     frame(&mut a, 1280.);
     let low = button(&a, &Action::Pick(id, Choice::Effort(Some("low".into()))));
@@ -338,7 +340,7 @@ fn project_model_only_affects_new_chats_for_the_same_provider_project_and_target
         let wsl = Target::wsl("guid", "Ubuntu", "dev");
         for target in [Target::Local, wsl.clone()] {
             for p in ProviderKind::ALL {
-                a.setup.insert((p, target.clone()), discovery(p));
+                a.setup.insert((p, target.clone(), None), discovery(p));
             }
         }
         let source = new_chat(&mut a, &mut cx, provider);
@@ -384,7 +386,7 @@ fn project_model_only_affects_new_chats_for_the_same_provider_project_and_target
         a.run(clear, Rect::default(), &mut cx);
         assert!(a.settings.project_models.is_empty());
         assert_eq!(a.chats[&new].meta.settings.model.as_deref(), Some("id2"));
-        a.setup.remove(&(provider, Target::Local));
+        a.setup.remove(&(provider, Target::Local, None));
         a.run(save, Rect::default(), &mut cx);
         assert!(a.settings.project_models.is_empty());
     }
@@ -404,7 +406,7 @@ fn missing_project_model_or_effort_holds_the_draft_until_a_user_selection() {
                 models.iter_mut().for_each(|m| m.efforts.retain(|v| v != "low"));
             }
         }
-        a.setup.insert((provider, Target::Local), setup);
+        a.setup.insert((provider, Target::Local, None), setup);
         a.settings.project_models.push(ProjectModel { project: ProjectId(1), target: Target::Local, provider, model: "id2".into(), effort: Some("low".into()) });
         let id = new_chat(&mut a, &mut cx, provider);
         assert_eq!(a.chats[&id].meta.settings.model.as_deref(), Some("id2"));
@@ -417,4 +419,39 @@ fn missing_project_model_or_effort_holds_the_draft_until_a_user_selection() {
         assert!(a.model_available(id));
         assert_eq!(a.settings.project_models[0].model, "id2");
     }
+}
+
+#[test]
+fn provider_install_requires_explicit_selection_and_blocks_ordinary_exit() {
+    use syntra_core::maintenance::{Method, Report, Ticket};
+    use crate::effect::MaintenanceFailure;
+    let mut a = scene(0);
+    let provider = ProviderKind::Codex;
+    let mut cx = Window::default();
+    a.take_effects();
+    a.setting(Setting::CheckVersion(provider));
+    a.setting(Setting::CheckVersion(provider));
+    let effects = a.take_effects();
+    let [Effect::Maintain { request, target: Target::Local, install: None, .. }] = effects.as_slice() else { panic!("{effects:?}") };
+    let ticket = Ticket { executable: "C:/Program Files/CLI".into(), provider, method: Method::Npm, installed: "1.0.0".into(), latest: "2.0.0".into(), channel: "latest".into() };
+    let report = Report { executable: ticket.executable.clone(), installed: Some(ticket.installed.clone()), latest: Some(ticket.latest.clone()), method: Method::Npm, channel: Some("latest".into()), ticket: Some(ticket.clone()), issue: None };
+    a.update(Update::Maintenance { request: *request, result: Ok(Box::new(report)) });
+    a.drain();
+    let field = Select::Provider(preferences::FieldKind::Application(provider));
+    a.setting(Setting::Menu(field));
+    assert!(a.take_effects().is_empty());
+    a.setting(Setting::Pick(field, 0));
+    let effects = a.take_effects();
+    let [Effect::Maintain { request, install: Some(confirmed), .. }] = effects.as_slice() else { panic!("{effects:?}") };
+    assert_eq!(**confirmed, ticket);
+    a.update(Update::Maintenance { request: request + 1, result: Err(MaintenanceFailure::Interrupted) });
+    a.drain();
+    assert!(a.maintenance.installing() && a.update_busy());
+    a.event(Event::CloseRequested, &mut cx);
+    assert!(!a.closing);
+    a.update(Update::Maintenance { request: *request, result: Err(MaintenanceFailure::InUse) });
+    a.drain();
+    assert!(!a.maintenance.installing());
+    a.event(Event::CloseRequested, &mut cx);
+    assert!(a.closing);
 }

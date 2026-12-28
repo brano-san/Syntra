@@ -1,7 +1,38 @@
 use super::*;
+impl App {
+    fn apply_image(&mut self, key: u64, image: Result<DecodedImage, String>) {
+        self.image_files.forget(key);
+        self.images.retain(|(pending, _)| *pending != key);
+        for id in self.visible_session_ids().collect::<Vec<_>>() {
+            if let Some(stream) = self.chats.get_mut(&id).and_then(Chat::current_mut) {
+                stream.view.image_changed(key);
+            }
+        }
+        self.image_info.retain(|i| i.key != key);
+        if self.image_info.len() >= 1024 {
+            let oldest_hidden = self.image_info.iter().position(|i| !self.image_files.visible(i.key)).unwrap_or(0);
+            let expired = self.image_info.remove(oldest_hidden);
+            self.image_files.forget(expired.key);
+            self.released_textures.push(expired.key);
+            self.thumbnails.retain(|_, key| *key != expired.key);
+        }
+        match image {
+            Ok(im) => {
+                self.released_textures.retain(|&retired| retired != key);
+                self.image_info.push(doc::ImageInfo { key, width: im.original.0, height: im.original.1, error: None });
+                self.images.push((key, im))
+            }
+            Err(reason) => {
+                self.released_textures.push(key);
+                self.image_info.push(doc::ImageInfo { key, width: 0, height: 0, error: Some(reason) });
+            }
+        }
+    }
+}
 impl Chat {
     pub(super) fn stored(mut s: StoredSession) -> Self {
         let scope = s.view.stream.clone().map_or(Scope::Foreground, Scope::Worker);
+        let outbox = queue::PanelState::restored(s.draft.queued_edit.take());
         Self {
             persisted: true,
             inherited_access: false,
@@ -14,8 +45,11 @@ impl Chat {
             revision: s.revision,
             blocks: s.blocks,
             status: SessionStatus::default(),
+            operation: None,
+            last_duration: None,
             turn_git: None,
-            notice: attention::Notice::default(),
+            notice: attention::Notice::restore(s.view.unread_result),
+            alerts: Default::default(),
             command_result: None,
             remote_command: None,
             vim_normal: false,
@@ -23,6 +57,7 @@ impl Chat {
             commands: None,
             workers: s.workers,
             editor: Editor::from_draft(s.draft),
+            footer_mode: Default::default(),
             prompt_suggestion: None,
             held_prompt: None,
             scope,
@@ -35,8 +70,9 @@ impl Chat {
             interrupt: None,
             fork_revision: None,
             pending: None,
-            outbox: queue::PanelState::default(),
+            outbox,
             attaching: 0,
+            strip: Default::default(),
             queued: None,
         }
     }
@@ -80,8 +116,18 @@ impl Chat {
         self.weight = 0;
     }
     fn save_view(&mut self, out: &mut Vec<Effect>) {
-        let Some(s) = self.current().filter(|s| !s.loading) else { return };
+        let unread = self.notice.unread();
+        let Some(s) = self.current().filter(|s| !s.loading) else {
+            if unread != self.saved.unread_result {
+                self.saved.unread_result = unread;
+                if self.persisted {
+                    out.push(Effect::SaveView { session: self.meta.id, at_revision: self.revision, view: self.saved.clone() });
+                }
+            }
+            return;
+        };
         let mut state = s.view.state();
+        state.unread_result = unread;
         if self.scope == Scope::Foreground && s.view.following() {
             state.read_until = self.blocks.checked_sub(1).map(BlockId)
         } else if self.scope != Scope::Foreground {
@@ -106,7 +152,14 @@ impl Chat {
                     if *stream == Scope::Foreground {
                         self.blocks = self.blocks.max(patch.block().0.saturating_add(1));
                         self.started = true;
+                        if let Patch::FinishReply { duration, .. } = patch {
+                            self.last_duration = Some(*duration);
+                        }
                         if let Patch::Put { block, .. } = patch {
+                            self.operation = crate::transcript::SidebarOperation::updated(self.operation.take(), block, &self.meta.root.path);
+                            if let Body::Assistant { duration_ms: Some(ms), .. } = block.body {
+                                self.last_duration = Some(ms);
+                            }
                             self.meta.active_ms = self.meta.active_ms.max(block.at_ms);
                             if let Body::User { key, delivery, text, attachments, .. } = &block.body {
                                 if self.outbox.awaiting_slash && *delivery != Delivery::Queued && self.pending.as_ref().is_some_and(|p| p.message == *key) {
@@ -148,12 +201,17 @@ impl Chat {
                 }
                 Change::Turn(_) => {}
                 Change::Workers(w) => {
-                    notify |= attention::worker_completed(&self.workers, w, prefs);
+                    notify |= self.status.failure.is_none() && attention::worker_completed(&self.workers, w, prefs);
                     self.workers.clone_from(w);
                 }
                 Change::Status(st) => {
-                    notify |= self.notice.status(&self.status, st, prefs);
-                    if self.status.connection != st.connection || self.status.last_finished_turn != st.last_finished_turn || st.activity() != Activity::Quiet || st.link != Link::Ready {
+                    if st.turn.is_none() {
+                        self.operation = None;
+                    } else if self.status.turn.as_ref().map(|t| &t.id) != st.turn.as_ref().map(|t| &t.id) {
+                        self.last_duration = None;
+                    }
+                    notify |= self.notice.session(&self.status, st, &self.workers, prefs);
+                    if self.status.connection != st.connection || self.status.last_finished_turn != st.last_finished_turn || st.activity() != Activity::Quiet || st.failure.is_some() || st.link != Link::Ready {
                         self.prompt_suggestion = None;
                     }
                     if st.turn_files.is_none() {
@@ -173,6 +231,7 @@ impl Chat {
                 }
             }
         }
+        notify |= self.notice.agents_updated(&self.workers, prefs);
         self.revision = b.through;
         notify
     }
@@ -232,6 +291,7 @@ impl App {
                 | Update::QuotaPolling { .. }
                 | Update::QuotaCooldown { .. }
                 | Update::QuotaChecked { .. }
+                | Update::Maintenance { .. }
                 | Update::Setup { .. }
                 | Update::Host { .. }
                 | Update::SessionHits { .. }
@@ -240,6 +300,7 @@ impl App {
                 | Update::Dot { .. }
         );
         match u {
+            Update::Maintenance { request, result } => self.maintenance.finished(request, result),
             Update::Phone(state) => self.phone = state,
             Update::Exported { request, result } => self.finish_export(request, result),
             Update::Git { root, stats } => {
@@ -272,6 +333,7 @@ impl App {
                 self.close_dot();
                 self.settings = s.settings;
                 self.settings.sidebar_width = if self.settings.sidebar_width.is_finite() { self.settings.sidebar_width.clamp(220., 420.) } else { Settings::default().sidebar_width };
+                self.settings.reading_width = self.settings.reading_width.clamp(680, 1100);
                 self.settings.text_scale = if self.settings.text_scale.is_finite() { self.settings.text_scale.clamp(0.8, 1.5) } else { 1. };
                 let restore = std::mem::take(&mut self.restore_after_update);
                 self.layout = s.layout.unwrap_or_default();
@@ -281,9 +343,15 @@ impl App {
                 self.fresh.clear();
                 self.deleting.clear();
                 self.chats = s.sessions.into_iter().map(|s| (s.meta.id, Chat::stored(s))).collect();
+                for (id, failure) in s.failures {
+                    if let Some(chat) = self.chats.get_mut(&id) {
+                        chat.status.failure = Some(failure);
+                    }
+                }
                 self.quota = s.quota;
                 self.limits_bar = None;
                 self.projects = s.projects;
+                self.restore_sidebar();
                 self.set_targets(s.targets);
                 for saved in self.layout.take_drafts() {
                     let id = self.blank(saved.tab, None);
@@ -292,6 +360,7 @@ impl App {
                         c.meta.workspace = WorkspaceId(0);
                         c.meta.root = TargetPath { target: saved.target, path: "".into() };
                         c.meta.provider = saved.provider;
+                        Arc::make_mut(&mut c.meta.history).login = saved.login;
                         c.meta.settings = saved.settings;
                         c.inherited_access = saved.inherited_access;
                         c.inherited_model = saved.inherited_model;
@@ -304,18 +373,39 @@ impl App {
             }
             Update::Forked { parent, revision, created, background, prompt } => self.forked(parent, revision, created, background, prompt),
             Update::DeleteResult { session, deleted } => self.deletion_result(session, deleted),
+            Update::QueueEditStarted { session, item } => {
+                if let Some(c) = self.chat_for_update(session) {
+                    let generation = c.outbox.start(&item);
+                    if self.current() == Some(session) && self.popup.is_none() {
+                        self.focus_field(Field::Queue(session, generation));
+                    }
+                }
+            }
+            Update::QueueEditFinished { session, message, success } => {
+                if let Some(c) = self.chat_for_update(session) {
+                    if c.outbox.finish(&message, success) && matches!(self.focused, Some(Action::Field(Field::Queue(id,_)) | Action::QueueFinish(id,_)) if id == session) {
+                        self.focused = None;
+                    }
+                }
+            }
+            Update::QueueRemoved { session, item, index } => {
+                if let Some(c) = self.chat_for_update(session) {
+                    c.outbox.removed(item, index);
+                }
+            }
             Update::Queue { session, state } => {
                 if let Some(c) = self.chat_for_update(session) {
                     c.started |= !state.items.is_empty();
                     if !state.items.is_empty() || state.busy {
                         c.prompt_suggestion = None;
                     }
-                    c.outbox.state = state;
+                    c.outbox.update(state);
                 }
             }
             Update::ImportListing { request, listing } => self.import_listing(request, listing),
             Update::Compared { request, result } => self.compared(request, result),
             Update::TurnDetails { request, preview } => self.turn_details(request, preview),
+            Update::Statistics { request, report } => self.receive_stats(request, report),
             Update::TurnUsage { request, usage } => self.turn_usage(request, usage),
             Update::ImportFailed { request, message } => self.import_failed(request, message),
             Update::Imported { request, session, warnings } => {
@@ -329,9 +419,10 @@ impl App {
             Update::SubmissionResult { session, message, stored } => {
                 let hidden = self.deleting.contains_key(&session);
                 if let Some(c) = self.chat_for_update(session) {
-                    c.submission_result(message, stored);
+                    c.submission_result(message.clone(), stored);
                     if !stored && !hidden {
                         c.notice.fail();
+                        self.delivery_failure(session, message);
                         self.sidebar_dirty = true;
                         if self.settings.notifications.errors {
                             self.attention.notify();
@@ -345,18 +436,26 @@ impl App {
                 }
             }
             Update::Session(b) => {
+                if self.stats.open && b.changes.iter().any(|change| matches!(change, Change::Turn(_))) {
+                    self.stats.refresh = Some(Instant::now() + Duration::from_secs(1));
+                }
                 let id = b.session;
                 if let Some(pending) = self.deleting.get_mut(&id) {
                     pending.chat.publish(b, self.settings.notifications, self.navigation.stats.get(&pending.chat.meta.root));
                     return;
                 }
+                self.desktop_events(&b);
                 if let Some(p) = self.popup.as_mut().filter(|p| matches!(p.kind,Panel::Workers(s,_) if id==s) || matches!(p.kind, Panel::AllWorkers { .. })) {
                     p.workers_changed |= b.changes.iter().any(|change| matches!(change, Change::Workers(_) | Change::Status(_)));
                 }
                 if let Some(c) = self.chats.get_mut(&id) {
+                    if b.through <= c.waiting.back().map_or(c.revision, |last| last.through) {
+                        return;
+                    }
                     let before = c.notice;
                     let finished = c.status.finished_turns;
                     let activity = c.work_activity();
+                    let group = c.work_group();
                     let notify = if c.streams.values().any(|s| s.loading) {
                         c.weight += b.weight();
                         c.waiting.push_back(b);
@@ -374,7 +473,7 @@ impl App {
                     } else {
                         c.publish(b, self.settings.notifications, self.navigation.stats.get(&c.meta.root))
                     };
-                    self.sidebar_dirty |= before.mark() != c.notice.mark() || activity != c.work_activity();
+                    self.sidebar_dirty |= before.mark() != c.notice.mark() || activity != c.work_activity() || group != c.work_group();
                     if c.status.finished_turns > finished {
                         self.prepare_prompt_suggestion(id);
                     }
@@ -497,7 +596,11 @@ impl App {
                 if self.settings.project_models.len() != before {
                     self.save_settings();
                 }
-                self.icons.remove(&project);
+                self.clear_icon(project);
+                self.icon_info.remove(&project);
+                if self.popup.as_ref().is_some_and(|p| p.kind == Panel::ProjectIcons(project)) {
+                    self.popup = None;
+                }
                 self.sidebar_dirty = true;
             }
             Update::Project(project) => {
@@ -518,33 +621,26 @@ impl App {
             }
             Update::RestoredIcons(icons) => {
                 for (id, key, icon) in icons {
-                    if self.icons.get(&id) != Some(&key) {
+                    if self.icons.get(&id).map(|icon| icon.key) != Some(key) {
                         continue;
                     }
-                    match icon {
-                        IconState::Ready(image) => self.images.push((key, image)),
-                        IconState::Corrupt(reason) => self.error(reason),
-                        IconState::None | IconState::Missing => self.error(self.lang().t(L::IconMissing)),
-                    }
+                    self.install_icon(id, icon);
                 }
             }
-            Update::ProjectIcon { project, icon } => match icon {
-                IconState::Ready(im) => {
-                    let key = token();
-                    self.icons.insert(project, key);
-                    self.images.push((key, im))
+            Update::ProjectIcon { project, icon } => self.install_icon(project, icon),
+            Update::IconChoices { project, choices } => self.icon_choices(project, choices),
+            Update::IconSource { project, info } => {
+                if let Some(info) = info {
+                    self.icon_info.insert(project, info);
+                } else {
+                    self.icon_info.remove(&project);
                 }
-                IconState::Missing => self.error(self.lang().t(L::IconMissing)),
-                IconState::Corrupt(m) => self.error(m),
-                IconState::None => {
-                    self.icons.remove(&project);
-                }
-            },
+            }
             Update::Host { target, status } => {
                 if !target.is_local() && matches!(status, HostStatus::Ready(_)) && self.current().and_then(|id| self.chats.get(&id)).is_some_and(|c| c.meta.root.target == target) {
                     self.prepare_composer = true;
                 }
-                self.availability.host_changed(&target, &status);
+                self.availability.host_changed(&target, &status, &self.settings.logins);
                 self.hosts.insert(target, status);
             }
             Update::Targets(t) => {
@@ -552,13 +648,13 @@ impl App {
                 self.finish_discovery();
             }
             Update::Setup { provider, .. } if !self.settings.enabled(provider) => {}
-            Update::Setup { provider, target, setup } => {
+            Update::Setup { login, provider, target, setup } => {
                 let online = !matches!(self.hosts.get(&target), Some(HostStatus::Lost { .. } | HostStatus::Idle));
                 if online {
-                    self.availability.setup_changed(&target, provider);
+                    self.availability.setup_changed(&target, provider, login);
                 }
                 if let ProviderSetup::Ready { models, .. } = &setup {
-                    for chat in self.chats.values_mut().filter(|c| c.meta.provider == provider && c.meta.root.target == target) {
+                    for chat in self.chats.values_mut().filter(|c| c.meta.provider == provider && c.meta.root.target == target && c.meta.history.login == login) {
                         if !online && !chat.started {
                             continue;
                         }
@@ -577,10 +673,12 @@ impl App {
                         }
                     }
                 }
-                if self.popup.as_ref().is_some_and(|p| matches!(p.kind,Panel::Select(id,Selector::Effort) if self.chats.get(&id).is_some_and(|c|c.meta.provider==provider && c.meta.root.target==target))) && self.setup.get(&(provider, target.clone())) != Some(&setup) {
+                if self.popup.as_ref().is_some_and(|p| matches!(p.kind,Panel::Select(id,Selector::Effort) if self.chats.get(&id).is_some_and(|c|c.meta.provider==provider && c.meta.root.target==target)))
+                    && self.setup.get(&(provider, target.clone(), login)) != Some(&setup)
+                {
                     self.effort_motion.cancel();
                 }
-                self.setup.insert((provider, target), setup);
+                self.setup.insert((provider, target, login), setup);
                 self.prune_reminders();
                 self.reload_provider_choices(provider);
             }
@@ -602,21 +700,39 @@ impl App {
             Update::QuotaChecked { request, success } => self.usage_checked(request, success),
             Update::GalleryIndex { request, entries } => self.gallery.index(request, entries, &mut self.effects),
             Update::GalleryPage { request, pictures } => self.gallery.page(request, pictures, &mut self.effects),
-            Update::Image { key, image } if self.gallery.owns(key) => self.gallery.receive(key, image),
-            Update::Image { key, image } => {
-                self.image_info.retain(|i| i.key != key);
-                if self.image_info.len() >= 1024 {
-                    self.image_info.remove(0);
-                }
-                match image {
-                    Ok(im) => {
-                        self.image_info.push(doc::ImageInfo { key, width: im.original.0, height: im.original.1, error: None });
-                        self.images.push((key, im))
+            Update::ImageStored { session, key, error } => {
+                let texture = crate::transcript::pictures::stored_key(session, &key);
+                if let Some(chat) = self.chats.get_mut(&session) {
+                    for stream in chat.streams.values_mut() {
+                        stream.view.image_changed(texture);
                     }
-                    Err(reason) => self.image_info.push(doc::ImageInfo { key, width: 0, height: 0, error: Some(reason) }),
+                }
+                if let Some(reason) = error {
+                    if let Some(info) = self.image_info.iter_mut().find(|i| i.key == texture && i.error.is_some()) {
+                        info.error = Some(reason);
+                    }
+                } else {
+                    self.image_info.retain(|i| i.key != texture || i.error.is_none());
+                    self.gallery.stored(session, &key, &mut self.effects);
                 }
             }
+            Update::Image { key, image } if self.gallery.owns(key) => self.gallery.receive(key, image),
+            Update::FileImage { key, file, image } => {
+                if file.path == file.base && file.max_side == 480 {
+                    self.attachment_preview.record(key, file.bytes as usize);
+                }
+                self.apply_image(key, Ok(image));
+                self.image_files.insert(key, file);
+            }
+            Update::AttachmentPreview { key, bytes, image } => {
+                self.attachment_preview.record(key, bytes);
+                self.apply_image(key, image);
+            }
+            Update::Image { key, image } => self.apply_image(key, image),
             Update::Link { request, link } => {
+                if self.viewer_link(request, &link) {
+                    return;
+                }
                 if let Some((target, anchor)) = self.links.remove(&request) {
                     match link {
                         ResolvedLink::Url(_) | ResolvedLink::File { .. } | ResolvedLink::Missing { .. } => self.show(Panel::Link(target, link), anchor),
@@ -625,11 +741,14 @@ impl App {
                 }
             }
             Update::Preview { key, preview } => {
-                if self.popup.as_ref().is_some_and(|p| matches!(p.kind,Panel::Preview(id,_,_) if id==key)) {
-                    self.preview_text = Some((key, preview));
+                if let Some(viewer) = self.popup.as_mut().and_then(|p| p.viewer.as_mut()) {
+                    viewer.loaded(key, preview);
                 }
             }
             Update::Attached { session, attachments } => {
+                for file in attachments.iter().filter(|file| file.image) {
+                    self.thumbnails.remove(&file.source);
+                }
                 if let Some(c) = self.chat_for_update(session) {
                     c.attaching = c.attaching.saturating_sub(1);
                     if attachments.is_empty() {
@@ -658,8 +777,12 @@ impl App {
                 self.error(message)
             }
             Update::Leaf { session, stream, block, leaf, revision, from, text, total } => {
+                let page = doc::LeafPage { block, leaf, revision, from, text, total };
+                if let Some(viewer) = self.popup.as_mut().and_then(|p| p.viewer.as_mut()) {
+                    viewer.receive_range(session, &stream, &page);
+                }
                 if let Some(s) = self.chats.get_mut(&session).and_then(|c| c.streams.get_mut(&stream)) {
-                    s.leaves.push(doc::LeafPage { block, leaf, revision, from, text, total });
+                    s.leaves.push(page);
                     while s.leaves.len() > 64 || s.leaves.iter().map(|p| p.text.len()).sum::<usize>() > 4 << 20 {
                         s.leaves.remove(0);
                     }
@@ -719,7 +842,7 @@ impl App {
         });
         self.rails.retain(|p, _| self.layout.pane(*p).is_ok())
     }
-    fn blank(&mut self, tab: TabId, previous: Option<SessionId>) -> SessionId {
+    pub(super) fn blank(&mut self, tab: TabId, previous: Option<SessionId>) -> SessionId {
         let id = SessionId::fresh();
         let current = previous
             .and_then(|id| self.chats.get(&id))
@@ -747,6 +870,7 @@ impl App {
             created_ms: now_ms(),
             active_ms: now_ms(),
         };
+        Arc::make_mut(&mut meta.history).login = self.settings.default_login(provider, &meta.root.target);
         meta.settings = self.settings.for_project(&meta, models::catalogue(&self.setup, &meta));
         let mut c = Chat::stored(StoredSession { meta, revision: 0, blocks: 0, workers: Workers::default(), draft: Draft::default(), view: ViewState::default() });
         c.persisted = false;
@@ -778,6 +902,9 @@ impl App {
             c.editor.due = None;
         }
         self.sidebar_dirty = true;
+        if self.current() == Some(id) {
+            self.remember_opened();
+        }
         self.save_layout();
         true
     }
@@ -793,7 +920,16 @@ impl App {
                 if c.persisted || !c.meta.root.path.is_empty() || (draft.text.is_empty() && draft.attachments.is_empty()) {
                     return None;
                 }
-                Some(syntra_core::layout::TabDraft { tab, provider: c.meta.provider, target: c.meta.root.target.clone(), settings: c.meta.settings.clone(), inherited_access: c.inherited_access, inherited_model: c.inherited_model, draft: draft.clone() })
+                Some(syntra_core::layout::TabDraft {
+                    login: c.meta.history.login,
+                    tab,
+                    provider: c.meta.provider,
+                    target: c.meta.root.target.clone(),
+                    settings: c.meta.settings.clone(),
+                    inherited_access: c.inherited_access,
+                    inherited_model: c.inherited_model,
+                    draft: draft.clone(),
+                })
             })
             .collect();
         drafts.sort_unstable_by_key(|d| d.tab.0);
@@ -804,6 +940,9 @@ impl App {
         let mut next = None;
         let mut due = vec![];
         for (&id, c) in &mut self.chats {
+            if let Some(delay) = c.outbox.save_due(id, now, force, &mut self.effects) {
+                next = Some(next.map_or(delay, |n: Duration| n.min(delay)));
+            }
             if let Some(t) = c.editor.due {
                 if force || t <= now {
                     due.push(id);
@@ -813,7 +952,7 @@ impl App {
                     next = Some(next.map_or(d, |n: Duration| n.min(d)))
                 }
             }
-            if !c.streams.is_empty() {
+            if !c.streams.is_empty() || c.saved.unread_result != c.notice.unread() {
                 c.save_view(&mut self.effects)
             }
         }
@@ -858,6 +997,7 @@ fn weight(u: &Update) -> usize {
         Update::GitData { data: Ok(data), .. } => data.weight(),
         Update::FileSuggestions { paths: Some(paths), .. } => paths.iter().map(|p| p.capacity() + 24).sum(),
         Update::Queue { state, .. } => state.items.iter().map(|i| i.draft.text.len()).sum(),
+        Update::QueueRemoved { item, .. } | Update::QueueEditStarted { item, .. } => item.draft.text.len(),
         Update::Taken { draft, .. } => draft.text.len(),
         Update::Session(b) => b.weight(),
         Update::CommandResult { rows, .. } => rows.iter().flatten().map(|s| s.capacity() + 24).sum(),
@@ -866,15 +1006,22 @@ fn weight(u: &Update) -> usize {
         Update::GalleryIndex { entries: Some(entries), .. } => entries.capacity() * size_of::<ImageLocation>(),
         Update::GalleryPage { pictures, .. } => pictures.iter().map(GalleryImage::bytes).sum(),
         Update::Preview { preview: FilePreview::Text { text, .. }, .. } => text.len(),
-        Update::RestoredIcons(icons) => icons
-            .iter()
-            .map(|(_, _, icon)| match icon {
-                IconState::Ready(image) => image.rgba.len(),
-                _ => size_of::<IconState>(),
-            })
-            .sum(),
-        Update::ProjectIcon { icon: IconState::Ready(i), .. } | Update::Image { image: Ok(i), .. } => i.rgba.len(),
+        Update::RestoredIcons(icons) => icons.iter().map(|(_, _, icon)| icon_weight(icon)).sum(),
+        Update::ProjectIcon { icon, .. } => icon_weight(icon),
+        Update::IconChoices { choices, .. } => choices.iter().map(|choice| choice.preview.rgba.len() + choice.info.path.len() + choice.info.format.len()).sum(),
+        Update::IconSource { info: Some(info), .. } => info.path.len() + info.format.len() + size_of::<IconInfo>(),
+        Update::FileImage { image, file, .. } => image.rgba.len() + file.path.len() + file.base.len(),
+        Update::AttachmentPreview { image: Ok(i), .. } | Update::Image { image: Ok(i), .. } => i.rgba.len(),
         Update::Index { metas, .. } => metas.len() * 12,
         _ => size_of::<Update>(),
+    }
+}
+
+fn icon_weight(icon: &IconState) -> usize {
+    match icon {
+        IconState::Ready(image) => image.rgba.len(),
+        IconState::Scaled(variants) => variants.iter().map(|i| i.rgba.len()).sum(),
+        IconState::Corrupt(message) => message.len(),
+        _ => size_of::<IconState>(),
     }
 }

@@ -37,7 +37,9 @@ fn main() -> ExitCode {
             (Shell::new(locale::russian_system()).without_updates(error), None)
         }
     };
-    let shell = shell.preload();
+    #[cfg(windows)]
+    syntra::notification_identity();
+    let shell = shell.with_notifications().preload();
     #[cfg(windows)]
     let outcome = syntra_windows::run_when_ready(shell, options, Shell::ready_to_show);
     #[cfg(target_os = "linux")]

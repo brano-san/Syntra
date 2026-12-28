@@ -11,7 +11,8 @@ fn open_command_receives_output_during_the_next_turn() {
     s.select(0, "Codex");
     s.say(0, "late");
     s.answer("started");
-    s.click(Role::ToggleButton, "Show operations");
+    assert!(!has(&s.tree(), Role::ToggleButton, "Show operations"));
+    s.wait("the command row is visible", |tree| nodes(tree, Role::ToggleButton).iter().any(|node| node.name == "git --version" && node.focusable && node.bounds.h >= 26.));
     s.click(Role::ToggleButton, "git --version");
     assert!(!has(&s.tree(), Role::Text, "git version 2.50.0"));
     s.say(0, "slow 20");

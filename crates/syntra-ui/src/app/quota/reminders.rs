@@ -28,7 +28,7 @@ pub(in crate::app) struct Reminders {
 
 impl App {
     fn valid_reset(&self, key: &Reset) -> bool {
-        self.settings.enabled(key.scope.provider) && !matches!(self.setup.get(&(key.scope.provider, key.scope.target.clone())), Some(ProviderSetup::SignedOut { .. })) && key.current(&self.quota).is_some()
+        self.settings.enabled(key.scope.provider) && !matches!(self.setup.get(&(key.scope.provider, key.scope.target.clone(), key.scope.login)), Some(ProviderSetup::SignedOut { .. })) && key.current(&self.quota).is_some()
     }
 
     pub(super) fn reminder_row(&self, e: &QuotaEntry, m: &Measured, detail: String, now: i64, failed: bool) -> Item {
@@ -71,7 +71,7 @@ impl App {
     pub(in crate::app) fn check_reset(&mut self, reset: Arc<Reset>) {
         if self.resets.notice.as_ref().is_some_and(|(key, until)| key == &reset && *until > Instant::now()) && self.valid_reset(&reset) && self.usage_ready(&reset.scope, Instant::now()) {
             self.resets.notice = None;
-            self.request_usage(reset.scope.provider, reset.scope.target.clone());
+            self.request_scope(reset.scope.clone());
         }
     }
 
@@ -117,7 +117,7 @@ impl App {
         if self.resets.pending.is_empty() && self.resets.notice.is_none() {
             return;
         }
-        let available = self.popup.is_none() && !self.gallery.visible() && self.toast.is_none() && self.dot.is_none();
+        let available = self.popup.is_none() && !self.gallery.visible() && self.toast.is_none() && !self.dot_visible();
         if let Some(delay) = self.poll_resets(ui.now_ms, ui.now, available) {
             ui.wake_in(delay);
         }
@@ -154,7 +154,7 @@ impl App {
 }
 
 fn fresh(e: &QuotaEntry, m: &Measured, now: i64) -> bool {
-    e.availability == QuotaAvailability::Reported && now.saturating_sub(m.at_ms) <= STALE_AFTER_MS && m.bucket.resets_at_ms.is_some_and(|t| t > now)
+    e.availability == QuotaAvailability::Reported && !matches!(e.reading(m, now), Reading::Percent { stale: true, .. }) && now.saturating_sub(m.at_ms) <= STALE_AFTER_MS && m.bucket.resets_at_ms.is_some_and(|t| t > now)
 }
 
 #[cfg(test)]

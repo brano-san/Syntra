@@ -55,6 +55,7 @@ impl App {
         let l = self.lang();
         if self.closing
             || self.done
+            || self.maintenance.installing()
             || self.dictation.is_some()
             || !self.deleting.is_empty()
             || !self.requests.is_empty()

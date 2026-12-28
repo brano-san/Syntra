@@ -45,7 +45,10 @@ fn two_providers_queue_and_restart() {
     s.wait_text("streaming");
     enqueue(&mut s, 1, "text Review the changes");
     enqueue(&mut s, 1, "text Check the migration");
-    s.click(Role::Button, "Move up");
+    s.settle();
+    let from = s.node(Role::Button, "Drag to reorder · Alt+↑/↓ · 2");
+    let to = s.node(Role::Button, "Drag to reorder · Alt+↑/↓ · 1");
+    s.drag(center(from.bounds), center(to.bounds));
     s.wait("moved", |t| has(t, Role::Button, "Edit queued message · 1 · text Check"));
     s.click(Role::Button, "Stop");
     s.wait("paused", |t| has(t, Role::Button, "Continue") && has(t, Role::Text, "Paused · stopped"));

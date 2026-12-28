@@ -102,10 +102,15 @@ impl Engine {
                 title: format!("{} · {}", self.local(syntra_core::phrase!("Fork", "Ветка")), original.title.chars().take(80).collect::<String>()),
                 created_ms: self.ms,
                 active_ms: self.ms,
-                history: Arc::new(SessionHistory { forked_from: Some(source), branch: Some(point), account: original.history.account, ..Default::default() }),
+                history: Arc::new(SessionHistory { login: original.history.login, forked_from: Some(source), branch: Some(point), account: original.history.account, ..Default::default() }),
                 ..original.clone()
             };
             self.store_fork((parent, connection, revision), background, meta, blocks, prompt);
+            return;
+        }
+        if self.pool.capturing_session(parent) {
+            self.finish_fork(parent, connection, revision, background, None);
+            self.failure(Some(parent), syntra_core::phrase!("Images are still being saved. Try creating the fork again shortly.", "Изображения ещё сохраняются. Повторите создание ветки чуть позже."));
             return;
         }
         let Some((original, blocks)) = self.fork_parent(parent, connection, &source).filter(|(m, _)| {
@@ -131,7 +136,7 @@ impl Engine {
         let meta = SessionMeta {
             id: SessionId::fresh(),
             external_id: None,
-            history: Arc::new(SessionHistory { forked_from: Some(source), account: original.history.account, ..Default::default() }),
+            history: Arc::new(SessionHistory { login: original.history.login, forked_from: Some(source), account: original.history.account, ..Default::default() }),
             pinned: false,
             title,
             titled_by_user: true,

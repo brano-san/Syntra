@@ -71,7 +71,7 @@ impl App {
         if self.current() != Some(id) || c.scope != Scope::Foreground || c.meta.history.source.is_none() {
             return None;
         }
-        let profile = self.quota.profile(&QuotaScope { provider: c.meta.provider, target: c.meta.root.target.clone() });
+        let profile = self.quota.profile(&QuotaScope { login: c.meta.history.login, provider: c.meta.provider, target: c.meta.root.target.clone() });
         Some(Item::new(self.lang().t(L::CompareHistory), Action::Open(Panel::Compare(id, profile))))
     }
 
@@ -86,12 +86,12 @@ impl App {
 
     fn comparison_problem(&self, id: SessionId, profile: QuotaProfile) -> Option<Problem> {
         let Some(c) = self.chats.get(&id).filter(|c| c.scope == Scope::Foreground && c.meta.history.source.is_some() && self.current() == Some(id)) else { return Some(Problem::IdentityChanged) };
-        let scope = QuotaScope { provider: c.meta.provider, target: c.meta.root.target.clone() };
+        let scope = QuotaScope { login: c.meta.history.login, provider: c.meta.provider, target: c.meta.root.target.clone() };
         if !self.settings.enabled(scope.provider) {
             Some(Problem::Disabled)
         } else if !self.targets.contains(&scope.target) || !scope.target.is_local() && matches!(self.hosts.get(&scope.target), Some(HostStatus::Lost { .. } | HostStatus::Idle)) {
             Some(Problem::Offline)
-        } else if self.quota.entry(&scope).is_some_and(|q| q.availability == QuotaAvailability::SignedOut) || matches!(self.setup.get(&(scope.provider, scope.target.clone())), Some(ProviderSetup::SignedOut { .. })) {
+        } else if self.quota.entry(&scope).is_some_and(|q| q.availability == QuotaAvailability::SignedOut) || matches!(self.setup.get(&(scope.provider, scope.target.clone(), scope.login)), Some(ProviderSetup::SignedOut { .. })) {
             Some(Problem::SignedOut)
         } else if self.quota.profile(&scope) != profile || c.meta.history.issue == Some(DisconnectReason::AccountMismatch) {
             Some(Problem::AccountChanged)

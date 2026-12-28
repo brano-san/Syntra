@@ -140,16 +140,17 @@ enum Stage {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Review {
-    id: SessionId,
+    composer: Option<(SessionId, u64)>,
     project: ProjectId,
     root: TargetPath,
-    draft: u64,
     stage: Stage,
 }
 
 impl Review {
     pub(super) fn title(&self) -> L {
-        if matches!(self.stage, Stage::Edits(_)) {
+        if self.composer.is_none() {
+            L::GitChanges
+        } else if matches!(self.stage, Stage::Edits(_)) {
             L::ReviewEdits
         } else {
             L::DiscussLine
@@ -157,7 +158,10 @@ impl Review {
     }
 
     pub(super) fn valid(&self, app: &App) -> bool {
-        app.diff_chat(&self.root) == Some(self.id) && app.chats.get(&self.id).is_some_and(|c| c.meta.project == self.project && c.editor.draft.revision == self.draft && !matches!(&self.stage, Stage::Edits(view) if !view.valid(c)))
+        let Some((id, draft)) = self.composer else {
+            return !app.closing && app.projects.iter().any(|p| p.id == self.project && p.workspaces.iter().any(|w| w.root == self.root));
+        };
+        app.diff_chat(&self.root) == Some(id) && app.chats.get(&id).is_some_and(|c| c.meta.project == self.project && c.editor.draft.revision == draft && !matches!(&self.stage, Stage::Edits(view) if !view.valid(c)))
     }
 
     pub(super) fn rows(&self, app: &App, field: u64) -> Vec<Item> {
@@ -174,7 +178,9 @@ impl Review {
         let mut rows = vec![Item::new(format!("{} · {}", l.target(&self.root.target), self.root.path), Action::Disabled).help(self.root.path.as_ref())];
         match &self.stage {
             Stage::Edits(view) => {
-                view.rows(app, self.id, field, &mut rows);
+                if let Some((id, _)) = self.composer {
+                    view.rows(app, id, field, &mut rows);
+                }
                 return rows;
             }
             Stage::Loading(..) => {
@@ -207,8 +213,16 @@ impl Review {
             Stage::Lines(diff, start) => {
                 let label = paths(diff);
                 rows.push(Item::new(&label, Action::Disabled).value(&format!("HEAD {}", diff.head.get(..10).unwrap_or_default())).help(label));
+                if self.composer.is_none() {
+                    rows.push(Item::new(l.t(L::Back), Action::Open(Panel::Changes(self.root.clone()))));
+                }
+                if diff.stamp.is_some() && app.navigation.stats.get(&self.root).is_some_and(|stats| stats.worktree == diff.worktree && stats.files.iter().any(|file| file.path == diff.path)) {
+                    rows.push(Item::new(say("Open file", "Открыть файл"), Action::OpenChangedFile(self.root.clone(), diff.path.clone())));
+                }
                 if let Some(start) = start {
                     rows.push(Item::new(say("Select the last line on the same side", "Выберите конец диапазона на той же стороне"), Action::Disabled).value(&start.label(l)));
+                } else if self.composer.is_none() {
+                    rows.push(note(say("HEAD → working tree", "HEAD → рабочая папка")));
                 } else {
                     rows.push(note(say("Select a line. You can extend the range next.", "Выберите строку. Затем можно расширить диапазон.")));
                 }
@@ -230,7 +244,8 @@ impl Review {
                         previous = Some(n);
                     }
                     let name = code(line, start.is_some_and(|s| s.old));
-                    let row = Item::new(&name, if allowed { action(Step::Line(i)) } else { Action::Disabled }).help(name).decor(Decor::DiffLine);
+                    let row = if self.composer.is_none() { Item::new(&name, Action::Disabled) } else { Item::new(&name, if allowed { action(Step::Line(i)) } else { Action::Disabled }).help(name) };
+                    let row = row.decor(Decor::DiffLine);
                     rows.push(row);
                 }
                 if diff.partial {
@@ -276,6 +291,27 @@ impl Review {
 }
 
 impl App {
+    pub(super) fn inspect_change(&mut self, root: TargetPath, path: String) {
+        let Some(stats) = self.navigation.stats.get(&root) else { return };
+        let Some(file) = stats.files.iter().find(|f| f.path == path) else { return };
+        let Some(base) = stats.baseline.as_ref().filter(|_| !file.binary) else {
+            self.open_changed_file(root, path);
+            return;
+        };
+        let Some(project) = self.projects.iter().find(|p| p.workspaces.iter().any(|w| w.root == root)) else { return };
+        let composer = self.diff_chat(&root).filter(|id| self.chats[id].meta.project == project.id).map(|id| (id, self.chats[&id].editor.draft.revision));
+        let mut view = Review { composer, project: project.id, root, stage: Stage::Failed(L::GitPatchFailed) };
+        let read = Read::Patch { worktree: stats.worktree.clone(), path, base: base.clone() };
+        view.load(self, read);
+        self.show(Panel::Diff(Arc::new(view)), Rect::default());
+    }
+
+    pub(super) fn open_changed_file(&mut self, root: TargetPath, file: String) {
+        if let Some(stats) = self.navigation.stats.get(&root).filter(|stats| stats.files.iter().any(|f| f.path == file && !f.status.contains('D'))) {
+            self.route(Effect::ResolveLink { request: token(), target: root.target, base: stats.worktree.clone(), link: file });
+        }
+    }
+
     pub(super) fn check_diff_quotes(&mut self, root: &TargetPath) {
         if self.diff_quotes.is_empty() || self.closing {
             return;
@@ -338,19 +374,21 @@ impl App {
         let mut view = match (&p.kind, step) {
             (Panel::Changes(root), Step::Browse(id) | Step::Edits(id)) if self.diff_chat(root) == Some(id) => {
                 let Some(c) = self.chats.get(&id) else { return };
-                Review { id, root: root.clone(), project: c.meta.project, draft: c.editor.draft.revision, stage: Stage::Failed(L::GitFilesFailed) }
+                Review { composer: Some((id, c.editor.draft.revision)), root: root.clone(), project: c.meta.project, stage: Stage::Failed(L::GitFilesFailed) }
             }
             (Panel::Diff(view), _) if view.valid(self) => (**view).clone(),
             _ => return,
         };
         match (&view.stage, step) {
             (_, Step::Edits(_)) => {
-                let Some(edits) = self.chats.get(&view.id).and_then(edits::View::new) else { return };
+                let Some((id, _)) = view.composer else { return };
+                let Some(edits) = self.chats.get(&id).and_then(edits::View::new) else { return };
                 view.stage = Stage::Edits(edits);
             }
             (Stage::Edits(edits), _) => {
+                let Some((id, _)) = view.composer else { return };
                 let mut edits = edits.clone();
-                if !edits.step(self, view.id, step) {
+                if !edits.step(self, id, step) {
                     return;
                 }
                 view.stage = Stage::Edits(edits);
@@ -403,7 +441,7 @@ impl App {
             (Read::Patch { worktree, path, base }, Some(GitData::Diff(diff))) if diff.path == *path && diff.worktree == *worktree && !base.is_empty() && diff.head.starts_with(base) => Stage::Lines(diff.into(), None),
             (Read::Check(expected, selection), Some(GitData::Diff(diff))) if **expected == *diff => {
                 let Some(text) = selection.quote(&diff, self.lang(), &view.root.target) else { return };
-                let id = view.id;
+                let Some((id, _)) = view.composer else { return };
                 let Some(chat) = self.chats.get_mut(&id) else { return };
                 let offset = chat.editor.draft.text.len();
                 chat.editor.append_quote(&text);

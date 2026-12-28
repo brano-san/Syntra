@@ -3,6 +3,8 @@ use super::*;
 #[derive(Clone, Copy)]
 pub(crate) enum Glyph {
     Terminal,
+    Globe,
+    Template,
     Pencil,
     Context,
     Photograph,
@@ -10,6 +12,7 @@ pub(crate) enum Glyph {
     Agent(u8),
     Copy,
     CopyMessage,
+    Metrics,
     SendAgain,
     CopyPath,
     CopyDiff,
@@ -18,6 +21,12 @@ pub(crate) enum Glyph {
     Document,
     Source,
     Shield,
+    ExpandTable,
+    ExpandCode,
+    ExpandDiff,
+    ExpandOutput,
+    ExpandFormula,
+    ExpandDiagram,
     ZoomIn,
     ZoomOut,
     Numbers,
@@ -29,11 +38,18 @@ impl Glyph {
         let (en, ru) = match self {
             Self::Copy => ("Copy", "Копировать"),
             Self::CopyMessage => ("Copy message", "Копировать сообщение"),
+            Self::Metrics => ("Turn metrics", "Статистика хода"),
             Self::SendAgain => ("Send again", "Отправить снова"),
             Self::CopyPath => ("Copy path", "Копировать путь"),
             Self::CopyDiff => ("Copy diff", "Копировать изменения"),
             Self::Open => ("Open file", "Открыть файл"),
             Self::Menu => ("File actions", "Действия с файлом"),
+            Self::ExpandTable => ("Expand table", "Развернуть таблицу"),
+            Self::ExpandCode => ("Expand code", "Развернуть код"),
+            Self::ExpandDiff => ("Expand diff", "Развернуть изменения"),
+            Self::ExpandOutput => ("Expand output", "Развернуть вывод"),
+            Self::ExpandFormula => ("Expand equation", "Развернуть формулу"),
+            Self::ExpandDiagram => ("Expand diagram", "Развернуть схему"),
             Self::ZoomIn => ("Zoom in", "Увеличить"),
             Self::ZoomOut => ("Zoom out", "Уменьшить"),
             Self::Numbers => ("Line numbers", "Номера строк"),
@@ -64,6 +80,31 @@ impl Glyph {
             c
         };
         match self {
+            Self::Metrics => {
+                dl.polyline(&[(1.5, 1.5), (1.5, 14.), (14.5, 14.)].map(point), stroke, color);
+                for (a, top) in [(4.5, 8.), (8.5, 3.), (12.5, 6.)] {
+                    dl.round_rect(rect(a - 0.75, top, 1.5, 11.5 - top), color, 0.75 * k);
+                }
+            }
+            Self::ExpandCode | Self::ExpandDiff | Self::ExpandTable | Self::ExpandOutput | Self::ExpandFormula | Self::ExpandDiagram => {
+                for (left, top, sx, sy) in [(2., 2., 1., 1.), (14., 2., -1., 1.), (2., 14., 1., -1.), (14., 14., -1., -1.)] {
+                    dl.polyline(&[(left + 4. * sx, top), (left, top), (left, top + 4. * sy)].map(point), stroke, color);
+                }
+            }
+            Self::Globe => {
+                dl.outline(rect(1., 1., 14., 14.), color, 7. * k, stroke);
+                let meridian: [(f32, f32); 29] = std::array::from_fn(|i| {
+                    let a = i as f32 * std::f32::consts::TAU / 28.;
+                    point((8. + 3. * a.cos(), 8. + 6.5 * a.sin()))
+                });
+                dl.polyline(&meridian, stroke, color);
+                dl.rect(rect(1.5, 7.4, 13., 1.2), color);
+            }
+            Self::Template => {
+                dl.outline(rect(1., 1.5, 14., 13.), color, 2. * k, stroke);
+                dl.rect(rect(1.5, 5., 13., 1.25), color);
+                dl.rect(rect(6., 6., 1.25, 8.), color);
+            }
             Self::Terminal => {
                 dl.outline(rect(1., 2.5, 14., 11.), color, 2. * k, stroke);
                 dl.polyline(&[(4., 5.5), (6.5, 8.), (4., 10.5)].map(point), stroke, color);

@@ -95,7 +95,13 @@ impl Viewer {
         let ready = self.original.is_some();
         let first = ui.gfx.dl.instances.len();
         if ready && ui.gfx.image(self.key, self.rect) {
-            let name = self.picture().and_then(|pic| if let ImageSource::Path(p) = &pic.source { Some(resources::filename(p)) } else { None }).unwrap_or(label);
+            let name = self
+                .picture()
+                .and_then(|pic| match &pic.source {
+                    ImageSource::Path(p) | ImageSource::Stored { path: Some(p), .. } => Some(resources::filename(p)),
+                    _ => None,
+                })
+                .unwrap_or(label);
             tree.nodes.push(Node::new(self.key, Some(self.id), Role::Image, name, overlap(self.rect, self.body)));
         } else if let Some(error) = &self.error {
             let title = ui.say("Cannot display this image", "Не удалось показать изображение");

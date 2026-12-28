@@ -12,17 +12,27 @@ const LIMIT: usize = 64 << 20;
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
 type Size = (u32, u32);
 
-pub(super) const ICON_LIMIT: usize = syntra_store::PAGE_LIMIT;
+const ICON_SIDE: u32 = 256;
+
+pub(crate) fn encode_png(image: &DecodedImage) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let mut encoder = png::Encoder::new(&mut bytes, image.width, image.height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_compression(png::Compression::Fast);
+    let failed = |_| Error::Service(phrase!("Could not convert the image to PNG. Reopen the original image and try again.", "Не удалось преобразовать изображение в PNG. Откройте исходное изображение заново и повторите попытку.").into());
+    let mut writer = encoder.write_header().map_err(failed)?;
+    writer.write_image_data(&image.rgba).map_err(failed)?;
+    writer.finish().map_err(failed)?;
+    Ok(bytes)
+}
 
 pub(crate) fn icon(bytes: &[u8]) -> Result<DecodedImage> {
-    if bytes.len() > ICON_LIMIT {
-        return Err(Error::Service(phrase!("The project icon file exceeds 4 MiB. Compress it or select a smaller file.", "Файл значка проекта больше 4 МиБ. Сожмите его или выберите файл поменьше.").into()));
-    }
     if bytes.is_empty() {
         return Err(Error::Service(phrase!("The project icon file is empty. Choose another image.", "Файл значка проекта пуст. Выберите другое изображение.").into()));
     }
-    decode(bytes, 128).map_err(|error| match error {
-        Error::Unsupported => Error::Service(phrase!("Unrecognized project icon format. Choose PNG, JPEG, GIF, WebP or ICO up to 4 MiB.", "Формат значка проекта не распознан. Выберите PNG, JPEG, GIF, WebP или ICO до 4 МиБ.").into()),
+    decode(bytes, ICON_SIDE).map_err(|error| match error {
+        Error::Unsupported => Error::Service(phrase!("Unrecognized project icon format. Choose PNG, SVG, JPEG, GIF, WebP, ICO or Android XML.", "Формат значка проекта не распознан. Выберите PNG, SVG, JPEG, GIF, WebP, ICO или Android XML.").into()),
         Error::TooLarge => {
             Error::Service(phrase!("Decoding the project icon would exceed 64 MiB. Reduce the image dimensions or export a smaller PNG.", "Для распаковки значка проекта требуется больше 64 МиБ. Уменьшите разрешение или сохраните значок в PNG меньшего размера.").into())
         }
@@ -85,42 +95,8 @@ fn invalid<T>(_: T) -> Error {
     Error::InvalidData
 }
 
-fn finish(mut rgba: Vec<u8>, source: Size, original: Size, side: u32) -> Result<DecodedImage> {
+pub(super) fn finish(rgba: Vec<u8>, source: Size, original: Size, side: u32) -> Result<DecodedImage> {
     let (width, height) = dimensions(original, side)?;
-    let (w, h) = source;
-    if w < width || h < height || rgba.len() != w as usize * h as usize * 4 {
-        return Err(Error::InvalidData);
-    }
-    if source != (width, height) {
-        let pixels = rgba.as_chunks_mut::<4>().0;
-        for y in 0..height {
-            for x in 0..width {
-                let mut color = [0u64; 3];
-                let mut alpha = 0u64;
-                for (row, dy) in overlaps(y, h, height) {
-                    for (column, dx) in overlaps(x, w, width) {
-                        let pixel = pixels[row * w as usize + column];
-                        let weight = u64::from(pixel[3]) * dx * dy;
-                        for c in 0..3 {
-                            color[c] += u64::from(pixel[c]) * weight;
-                        }
-                        alpha += weight;
-                    }
-                }
-                let rgb = color.map(|v| ((v + alpha / 2) / alpha.max(1)) as u8);
-                let area = u64::from(w) * u64::from(h);
-                pixels[(y * width + x) as usize] = [rgb[0], rgb[1], rgb[2], ((alpha + area / 2) / area) as u8];
-            }
-        }
-        rgba.truncate((width * height * 4) as usize);
-        rgba.shrink_to_fit();
-    }
+    let rgba = syntra_ui::resize_rgba(rgba, source, (width, height)).ok_or(Error::InvalidData)?;
     Ok(DecodedImage { width, height, original, rgba })
-}
-
-fn overlaps(index: u32, from: u32, to: u32) -> impl Iterator<Item = (usize, u64)> {
-    let unit = u64::from(to);
-    let start = u64::from(index) * u64::from(from);
-    let end = start + u64::from(from);
-    (start / unit..end.div_ceil(unit)).map(move |i| (i as usize, end.min((i + 1) * unit) - start.max(i * unit)))
 }

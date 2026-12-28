@@ -118,7 +118,7 @@ impl App {
             return vec![Item::new(l.t(L::SlashExpired), Action::Dismiss)];
         };
         let target = &c.meta.root.target;
-        let scope = QuotaScope { provider: ProviderKind::Claude, target: target.clone() };
+        let scope = c.meta.quota_scope();
         let ready = c.status.ready.as_ref().filter(|_| c.status.connection.is_some() && c.status.link == Link::Ready);
         let caps = ready.map(|r| r.capabilities).unwrap_or_default();
         let status = |flag| match flag {

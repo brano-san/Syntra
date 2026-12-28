@@ -3,13 +3,14 @@ use std::borrow::Cow;
 
 #[derive(Clone, Copy)]
 enum Icon {
-    Folder(Option<u64>),
+    Folder(Option<resources::ProjectIcon>),
     Desktop,
     Terminal,
     Model(ProviderKind),
     Context(Option<f32>),
-    Work(bool),
+    Work(bool, bool, bool),
     Shield(bool),
+    More(bool),
 }
 
 fn draw_icon<B: TextBackend>(ui: &mut Ui<'_, B>, icon: Icon, x: f32, y: f32, color: Color) {
@@ -20,7 +21,7 @@ fn draw_icon<B: TextBackend>(ui: &mut Ui<'_, B>, icon: Icon, x: f32, y: f32, col
     let stroke = 1.3 * k;
     match icon {
         Icon::Folder(image) => {
-            if image.is_some_and(|key| ui.gfx.image(key, rect(-8., -8., 16., 16.))) {
+            if image.is_some_and(|icon| icon.draw(ui, rect(-8., -8., 16., 16.))) {
                 return;
             }
             let dl = &mut ui.gfx.dl;
@@ -55,18 +56,33 @@ fn draw_icon<B: TextBackend>(ui: &mut Ui<'_, B>, icon: Icon, x: f32, y: f32, col
                         let (s, c) = (std::f32::consts::TAU * fraction * i as f32 / 24.).sin_cos();
                         pt((5.85 * s, -5.85 * c))
                     });
-                    dl.polyline(&arc, 2. * k, color);
+                    dl.polyline(
+                        &arc,
+                        2. * k,
+                        if fraction >= 0.95 {
+                            ui.palette.red
+                        } else if fraction >= 0.8 {
+                            ui.palette.amber
+                        } else {
+                            color
+                        },
+                    );
                 }
             } else {
                 dl.round_rect(rect(-3., -0.75, 6., 1.5), color, k * 0.6);
             }
         }
-        Icon::Work(active) => {
-            let dot = rect(-4., -4., 8., 8.);
+        Icon::Work(active, _, _) => {
+            let dot = rect(-3.5, -3.5, 7., 7.);
             if active {
                 dl.circle(dot, color)
             } else {
                 dl.ring(dot, color, stroke)
+            }
+        }
+        Icon::More(_) => {
+            for dx in [-5., 0., 5.] {
+                dl.circle(rect(dx - 1.3, -1.3, 2.6, 2.6), color)
             }
         }
         Icon::Shield(_) => {
@@ -113,20 +129,71 @@ impl Control<'_> {
             _ => l.t(L::NoData).into(),
         };
         let name = format!("{} · {label}", l.t(L::SlashTokens));
-        let icon = Some(Icon::Context(remaining.map(|(_, percent)| (percent / 100.) as f32)));
-        Self { icon, label: label.into(), name: name.clone(), action: suggestions::Report::Context.open(id), help: Some(name), width: 0. }
+        let icon = Some(Icon::Context(remaining.map(|(_, percent)| (1. - percent / 100.) as f32)));
+        let help = if let (Some((_, free)), Some(ContextUsage { used_tokens, window_tokens: Some(total) })) = (remaining, usage) {
+            let used = format!("{:.1}", 100. - free);
+            let used = used.trim_end_matches(".0");
+            let grouped = |value: u64| {
+                let mut out = String::new();
+                let digits = value.to_string();
+                for (i, c) in digits.chars().enumerate() {
+                    if i > 0 && (digits.len() - i).is_multiple_of(3) {
+                        out.push(' ');
+                    }
+                    out.push(c);
+                }
+                out
+            };
+            let counts = format!("{} / {}", grouped(used_tokens), grouped(total));
+            if l.0 {
+                format!(
+                    "Контекст
+Использовано {used}% · {label}
+{counts} токенов"
+                )
+            } else {
+                format!(
+                    "Context window
+{used}% used · {label}
+{counts} tokens"
+                )
+            }
+        } else {
+            name.clone()
+        };
+        Self { icon, label: label.into(), name, action: suggestions::Report::Context.open(id), help: Some(help), width: 0. }
     }
 
-    fn measure<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, limit: f32) {
-        let pad = 12. + if self.icon.is_some() { 20. } else { 0. } + if matches!(self.action, Action::Open(Panel::Select(..) | Panel::Workers(..))) { 13. } else { 0. };
-        self.width = (ui.measure(&self.label, Style::Control).ceil() + pad * ui.scale).min(limit)
+    fn badge(&self) -> bool {
+        matches!(self.icon, Some(Icon::Work(_, _, true)))
     }
 
-    fn draw<B: TextBackend>(self, ui: &mut Ui<'_, B>, surface: &mut Surface, popup: Option<&Popup>, r: Rect) {
+    fn chevron(&self) -> bool {
+        !self.badge() && self.icon.is_some() && !self.label.is_empty() && matches!(self.action, Action::Open(Panel::Select(..) | Panel::Workers(..)))
+    }
+
+    fn measure<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>) {
+        let pad =
+            12. + if self.badge() {
+                12.
+            } else if self.icon.is_some() {
+                20.
+            } else {
+                0.
+            } + if self.chevron() { 13. } else { 0. };
+        self.width = (ui.measure(&self.label, Style::Control).ceil() + pad * ui.scale).max(26. * ui.scale)
+    }
+
+    fn icon_only(&mut self, k: f32) {
+        self.width = 26. * k;
+        self.label = Cow::Borrowed("");
+    }
+
+    fn draw<B: TextBackend>(self, ui: &mut Ui<'_, B>, surface: &mut Surface, popup: Option<&Popup>, r: Rect, keyboard: bool) {
         let k = ui.scale;
         let p = ui.palette;
         let locked = self.action == Action::Disabled;
-        let work = matches!(self.icon, Some(Icon::Work(_)));
+        let work = matches!(self.icon, Some(Icon::Work(..)));
         let pressed = matches!(&self.action,Action::Open(panel) if popup.is_some_and(|pop| &pop.kind==panel));
         let hover = surface.feedback.hover(ui, r, !locked && ui.hovered(r));
         if work {
@@ -134,38 +201,68 @@ impl Control<'_> {
         } else if let Some(color) = if pressed { Some(p.pressed) } else { hover } {
             ui.gfx.dl.round_rect(r.inset(0., k), color, 6. * k)
         }
-        let color = if matches!(self.icon, Some(Icon::Shield(true))) {
+        let color = if matches!(self.icon, Some(Icon::Shield(true) | Icon::More(true))) {
             p.amber
-        } else if pressed || !locked && ui.hovered(r) || matches!(self.icon, Some(Icon::Model(_))) {
+        } else if pressed || !locked && ui.hovered(r) || matches!(self.icon, Some(Icon::Model(_)) | None) {
             p.text
         } else {
             p.secondary
         };
         let center = r.y + r.h / 2.;
         let mut text = r.inset(5. * k, 0.);
-        if !self.label.is_empty() && (work || matches!(&self.action, Action::Open(Panel::Select(..)))) && r.w > 36. * k {
-            ui.gfx.dl.chevron((r.right() - 9. * k, center + k), 7. * k, if work { -90. } else { 90. }, 1.25 * k, p.decoration);
+        if self.chevron() {
+            if pressed || work || ui.hovered(r) || keyboard {
+                ui.gfx.dl.chevron((r.right() - 9. * k, center + k), 7. * k, if work { -90. } else { 90. }, 1.25 * k, p.decoration);
+            }
             text.w -= 13. * k;
         }
-        if let Some(icon) = self.icon.filter(|_| text.w > 34. * k || self.label.is_empty()) {
-            draw_icon(ui, icon, if self.label.is_empty() { r.x + r.w / 2. } else { text.x + 7. * k }, center, if matches!(icon, Icon::Work(true)) { p.green } else { color });
-            text.x += 20. * k;
-            text.w -= 20. * k;
+        if let Some(icon) = self.icon {
+            let ink = match icon {
+                Icon::Work(true, true, _) => crate::duration::working(ui),
+                Icon::Work(true, false, _) => p.blue,
+                Icon::Work(false, true, _) => p.green,
+                _ => color,
+            };
+            draw_icon(ui, icon, if self.label.is_empty() { r.x + r.w / 2. } else { text.x + if self.badge() { 4. } else { 7. } * k }, center, ink);
+            let advance = if self.badge() { 12. } else { 20. } * k;
+            text.x += advance;
+            text.w -= advance;
         }
         if !self.label.is_empty() {
-            let label = rows::middle(ui, &self.label, text.w, Style::Control);
-            ui.label(text, &label, Style::Control, color);
+            ui.label(text, &self.label, Style::Control, color);
         }
         if let Some(node) = surface.put(r, self.action, Role::Button, &self.name) {
-            node.help = self.help
+            node.help = self.help.or_else(|| (self.label.is_empty() || self.icon.is_none()).then_some(self.name))
         }
     }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub(in crate::app) enum FooterMode {
+    #[default]
+    Full,
+    Tight,
+    Short,
+    Target,
+    Project,
+    Context,
+    Permission,
+    Count,
+    Speed,
+    Effort,
+    Name,
+    Compact,
+    More,
+    Menu,
 }
 
 pub(super) struct Footer<'a> {
     left: Vec<Control<'a>>,
     right: Vec<Control<'a>>,
-    split: bool,
+    pub(super) mode: FooterMode,
+    count: usize,
+    model: String,
+    effort: String,
     line: f32,
 }
 
@@ -174,10 +271,9 @@ fn width(controls: &[Control]) -> f32 {
 }
 
 impl<'a> Footer<'a> {
-    pub(super) fn new<B: TextBackend>(ui: &mut Ui<'_, B>, app: &App, c: &Chat, project: &'a str, r: Rect) -> Self {
+    fn controls(app: &App, c: &Chat, project: &'a str, now: i64) -> Self {
         let models = models::catalogue(&app.setup, &c.meta);
-        let l = Lang(ui.russian);
-        let k = ui.scale;
+        let l = app.lang();
         let id = c.meta.id;
         let applied = c.applied();
         let next = c.next_settings(models);
@@ -195,7 +291,7 @@ impl<'a> Footer<'a> {
             let help = if let Some(current) = current {
                 Some([&name, "\n", l.t(L::Pending), "\n", l.t(L::Applied), " · ", current].concat())
             } else if c.scope != Scope::Foreground {
-                Some([&name, " · ", ui.say("Read only", "Только чтение")].concat())
+                Some([&name, " · ", l.t(L::Read)].concat())
             } else if locked {
                 Some([&name, " · ", l.t(L::Locked)].concat())
             } else {
@@ -204,21 +300,28 @@ impl<'a> Footer<'a> {
             Control { icon: Some(icon), label, name, help, action: if locked { Action::Disabled } else { Action::Open(Panel::Select(id, sel)) }, width: 0. }
         };
         let (env_icon, env) = match &c.meta.root.target {
-            Target::Local => (Icon::Desktop, if r.w < 280. * k { l.t(L::LocalShort).into() } else { target.clone() }),
+            Target::Local => (Icon::Desktop, target.clone()),
             Target::Wsl(w) => (Icon::Terminal, format!("WSL · {}", w.distro).into()),
         };
-        let mut left = vec![select(Selector::Project, Icon::Folder(app.icons.get(&c.meta.project).copied()), L::Project, project.into(), None, None), select(Selector::Target, env_icon, L::Target, env, Some(&target), None)];
+        let project_icon = app.icons.get(&c.meta.project).filter(|_| app.settings.project_icons).copied();
+        let mut left = vec![select(Selector::Project, Icon::Folder(project_icon), L::Project, project.into(), None, None), select(Selector::Target, env_icon, L::Target, env, Some(&target), None)];
+        let mut count = 0;
         if !c.workers.all().is_empty() || c.scope != Scope::Foreground {
             let active = c.workers.active();
             let a = l.count(WorkerKind::Agent, active.agents);
             let t = l.count(WorkerKind::Task, active.tasks);
-            let label = match active.indicator() {
-                Some(Indicator::Agents(_)) => &a,
-                Some(Indicator::Tasks(_)) => &t,
-                None => l.t(L::Finished),
+            let completed = c.workers.all().iter().filter(|w| w.status == WorkerStatus::Completed).count();
+            let done = if completed == 0 { format!("{} · {}", if l.0 { "История" } else { "History" }, c.workers.all().len()) } else { format!("{} · {completed}", if l.0 { "Завершено" } else { "Completed" }) };
+            let (label, amount) = match active.indicator() {
+                Some(Indicator::Agents(n)) => (&a, n),
+                Some(Indicator::Tasks(n)) => (&t, n),
+                None => (&done, if completed > 0 { completed } else { c.workers.all().len() }),
             };
-            let name = format!("{a} · {t}");
-            left.push(Control { icon: Some(Icon::Work(active.indicator().is_some())), label: label.to_owned().into(), name: name.clone(), action: Action::Open(Panel::Workers(id, None)), help: Some(name), width: 0. });
+            count = amount;
+            let name = if active.indicator().is_some() { format!("{a} · {t}") } else { done.clone() };
+            let active = active.indicator().is_some();
+            let accent = if active { app.settings.appearance.shimmer && c.work_activity() == Activity::Running && c.work_start().is_none_or(|start| (0..365 * 86400000_i64).contains(&now.saturating_sub(start))) } else { completed == c.workers.all().len() };
+            left.push(Control { icon: Some(Icon::Work(active, accent, false)), label: label.to_owned().into(), name: name.clone(), action: Action::Open(Panel::Workers(id, None)), help: Some(name), width: 0. });
         }
         let combined = |name: &str, level: &str| {
             let name = if name == l.t(L::DefaultModel) { c.meta.provider.label() } else { name };
@@ -246,74 +349,209 @@ impl<'a> Footer<'a> {
             }
         }
         if !app.settings.enabled(c.meta.provider) {
-            let enable = ui.say("Enable a provider", "Включить провайдера");
+            let enable = l.t(L::EnableProvider);
             let name = if c.started { format!("{} · {enable}", c.meta.provider.label()) } else { enable.to_owned() };
-            right = vec![Control { icon: None, label: name.clone().into(), name, action: Action::ManageProviders, help: Some(enable.into()), width: 0. }];
+            right = vec![Control { icon: Some(Icon::Model(c.meta.provider)), label: name.clone().into(), name, action: Action::ManageProviders, help: Some(enable.into()), width: 0. }];
         }
-        for control in left.iter_mut().chain(&mut right) {
-            control.measure(ui, (r.w * 0.72).min(304. * k))
+        Self { left, right, mode: FooterMode::Full, count, model, effort, line: 0. }
+    }
+
+    pub(super) fn new<B: TextBackend>(ui: &mut Ui<'_, B>, app: &App, c: &Chat, project: &'a str, r: Rect) -> Self {
+        let mut row = Self::controls(app, c, project, ui.now_ms);
+        let k = ui.scale;
+        row.line = (ui.line_height(Style::Control) + 8. * k).max(28. * k);
+        for control in row.left.iter_mut().chain(&mut row.right) {
+            control.measure(ui);
         }
-        let gap = 12. * k;
-        let compact = |item: &mut Control| {
-            item.width = 30. * k;
-            item.label = Cow::Borrowed("");
-        };
-        let permission = right.len() - 1;
-        if width(&left) + width(&right) + gap > r.w && permission > 0 {
-            if next.permissions == PermissionMode::Ask {
-                right[permission].label = l.t(L::ShortAsk).into();
-                right[permission].measure(ui, 148. * k);
+        let l = app.lang();
+        let enabled = app.settings.enabled(c.meta.provider);
+        let full = c.meta.settings.permissions == PermissionMode::Full;
+        let settings = ui.say("Chat settings", "Параметры чата");
+        let more = |only: bool| Control { icon: Some(Icon::More(only && full)), label: Cow::Borrowed(""), name: settings.to_owned(), action: Action::Open(Panel::Select(c.meta.id, Selector::Composer)), help: None, width: (26. * k).min(r.w) };
+        use FooterMode::*;
+        loop {
+            let gap = if row.mode == Full { 12. } else { 3. } * k;
+            let spare = if row.mode < c.footer_mode { 6. * k } else { 0. };
+            let available = r.w - width(&row.left) - width(&row.right[1..]) - gap - spare;
+            if row.right[0].width <= available {
+                break;
             }
-            if effort == l.t(L::ExtraHigh) {
-                right[0].label = combined(&model, l.t(L::ExtraHighShort)).into();
-                right[0].measure(ui, 304. * k);
-            }
+            row.mode = match row.mode {
+                Full => Tight,
+                Tight => {
+                    if c.meta.root.target.is_local() {
+                        row.left[1].label = l.t(L::LocalShort).into();
+                        row.left[1].measure(ui);
+                    }
+                    if enabled && c.meta.settings.permissions == PermissionMode::Ask {
+                        if let Some(permission) = row.right.last_mut() {
+                            permission.label = l.t(L::ShortAsk).into();
+                            permission.measure(ui);
+                        }
+                    }
+                    if enabled && row.effort == l.t(L::ExtraHigh) {
+                        row.effort = l.t(L::ExtraHighShort).to_owned();
+                        row.right[0].label = format!("{} · {}", row.model, row.effort).into();
+                        row.right[0].measure(ui);
+                    }
+                    Short
+                }
+                Short => {
+                    row.left[1].icon_only(k);
+                    Target
+                }
+                Target => {
+                    row.left[0].icon_only(k);
+                    Project
+                }
+                Project => {
+                    if row.right.len() == 3 {
+                        row.right[1].icon_only(k);
+                    }
+                    Context
+                }
+                Context => {
+                    if enabled {
+                        if let Some(permission) = row.right.last_mut() {
+                            permission.icon_only(k);
+                        }
+                    }
+                    Permission
+                }
+                Permission => {
+                    if let Some(work) = row.left.get_mut(2) {
+                        if let Some(Icon::Work(_, _, badge)) = &mut work.icon {
+                            *badge = true;
+                        }
+                        work.label = row.count.to_string().into();
+                        work.measure(ui);
+                    }
+                    Count
+                }
+                Count => {
+                    if !enabled {
+                        row.right[0].icon_only(k);
+                    } else if c.meta.settings.fast && row.model.ends_with(" · Fast") {
+                        row.model.truncate(row.model.len() - " · Fast".len());
+                        row.right[0].label = if row.effort == l.t(L::DefaultEffort) { row.model.clone() } else { format!("{} · {}", row.model, row.effort) }.into();
+                        row.right[0].measure(ui);
+                    }
+                    Speed
+                }
+                Speed => {
+                    if enabled {
+                        if row.model == l.t(L::DefaultModel) {
+                            row.model = c.meta.provider.label().to_owned();
+                        }
+                        row.right[0].label = row.model.clone().into();
+                        row.right[0].measure(ui);
+                    }
+                    Effort
+                }
+                Effort => {
+                    if enabled {
+                        row.right[0].icon = None;
+                        row.right[0].measure(ui);
+                    }
+                    Name
+                }
+                Name => Compact,
+                Compact | More => {
+                    if enabled && available >= 56. * k {
+                        let label = compact_model(ui, &row.model, available - 12. * k, app, c);
+                        row.right[0].label = label.into();
+                        row.right[0].measure(ui);
+                        if row.right[0].width <= available {
+                            break;
+                        }
+                    }
+                    if row.mode == More {
+                        row.left.clear();
+                        row.right = vec![more(true)];
+                        Menu
+                    } else {
+                        row.left.drain(..2);
+                        row.left.insert(0, more(false));
+                        if row.right.len() == 3 {
+                            row.right.remove(1);
+                        }
+                        More
+                    }
+                }
+                Menu => break,
+            };
         }
-        let split = width(&left) + width(&right) + gap > r.w && r.w < 430. * k && r.h > 210. * k;
-        let excess = |left: &[Control], right: &[Control]| if split { width(left).max(width(right)) > r.w } else { width(left) + width(right) + gap > r.w };
-        if excess(&left, &right) && (!split || width(&right) > r.w) && right.len() == 3 {
-            compact(&mut right[1]);
-        }
-        if excess(&left, &right) && !split {
-            compact(&mut left[1]);
-        }
-        if excess(&left, &right) && (!split || width(&left) > r.w) {
-            compact(&mut left[0]);
-        }
-        if excess(&left, &right) && (!split || width(&right) > r.w) && permission > 0 {
-            compact(&mut right[permission]);
-        }
-        if excess(&left, &right) && (!split || width(&left) > r.w) {
-            compact(&mut left[1]);
-        }
-        if excess(&left, &right) && (!split || width(&right) > r.w) {
-            right[0].width = (r.w - width(&right[1..]) - if split { 0. } else { width(&left) + gap }).max(30. * k);
-            if right[0].width < 66. * k && right[0].icon.is_some() {
-                compact(&mut right[0]);
-            }
-        }
-        let line = if r.h <= 210. * k { ui.line_height(Style::Control) + 3. * k } else { (ui.line_height(Style::Control) + 8. * k).max(28. * k) };
-        Self { left, right, split, line }
+        row
     }
 
     pub(super) fn height(&self, k: f32) -> f32 {
-        self.line * if self.split { 2. } else { 1. } + 9. * k
+        self.line + 9. * k
     }
 
-    pub(super) fn draw<B: TextBackend>(self, ui: &mut Ui<'_, B>, surface: &mut Surface, popup: Option<&Popup>, input: Rect) {
-        let left = width(&self.left);
-        let right = width(&self.right);
-        let ratio = if self.split { 1. } else { (input.w / (left + right)).min(1.) };
+    pub(super) fn draw<B: TextBackend>(self, ui: &mut Ui<'_, B>, surface: &mut Surface, popup: Option<&Popup>, input: Rect, focused: Option<&Action>) {
+        let right = input.right() - width(&self.right);
         let y = input.bottom() + 3. * ui.scale;
-        for (items, total, align) in [(self.left, left, false), (self.right, right, true)] {
-            let scale = ratio.min(input.w / total);
-            let mut x = if align { input.right() - total * scale } else { input.x };
-            let y = if align && self.split { y + self.line } else { y };
+        for (items, mut x) in [(self.left, input.x), (self.right, right)] {
             for item in items {
-                let zone = Rect::new(x, y, item.width * scale, self.line);
-                item.draw(ui, surface, popup, zone);
+                let zone = Rect::new(x, y, item.width, self.line);
+                let keyboard = Some(&item.action) == focused;
+                item.draw(ui, surface, popup, zone, keyboard);
                 x = zone.right();
             }
         }
     }
+}
+
+impl App {
+    pub(in crate::app) fn composer_options(&self, c: &Chat) -> Vec<Item> {
+        let project = self.projects.iter().find(|p| p.id == c.meta.project).map_or(self.lang().t(L::Project), |p| &p.name);
+        let row = Footer::controls(self, c, project, now_ms());
+        row.left
+            .into_iter()
+            .chain(row.right)
+            .map(|item| {
+                let help = item.help.unwrap_or_else(|| item.name.clone());
+                Item::new(item.name, item.action).help(help)
+            })
+            .collect()
+    }
+}
+
+fn compact_model<B: TextBackend>(ui: &mut Ui<'_, B>, name: &str, width: f32, app: &App, c: &Chat) -> String {
+    let abbreviate = |label: &str| {
+        let (warning, base) = label.strip_prefix("⚠ ").map_or(("", label), |base| ("⚠ ", base));
+        for (prefix, short) in [("GPT-", "G"), ("Opus ", "O"), ("Sonnet ", "S"), ("Haiku ", "H")] {
+            if let Some(version) = base.strip_prefix(prefix).filter(|v| v.starts_with(|c: char| c.is_ascii_digit())) {
+                return format!("{warning}{short}{version}");
+            }
+        }
+        label.to_owned()
+    };
+    let short = abbreviate(name);
+    let compact = rows::middle(ui, &short, width, Style::Control);
+    let models = models::catalogue(&app.setup, &c.meta);
+    let Some(active) = ModelInfo::lookup(models, c.next_settings(models).model.as_deref()) else { return compact.into_owned() };
+    let (left, right) = compact.split_once('…').unwrap_or((&compact, ""));
+    let conflict = models.iter().filter(|model| model.id != active.id).any(|model| {
+        let other = abbreviate(&models::label(app.lang(), model));
+        if right.is_empty() {
+            other == left
+        } else {
+            other.starts_with(left) && other.ends_with(right)
+        }
+    });
+    if conflict {
+        if ui.measure(&active.id, Style::Control) <= width {
+            return active.id.clone();
+        }
+        if let Some(index) = models.iter().position(|model| model.id == active.id) {
+            let suffix = format!(" #{}", index + 1);
+            let remaining = width - ui.measure(&suffix, Style::Control);
+            if remaining > ui.measure("…", Style::Control) {
+                return format!("{}{suffix}", rows::middle(ui, &short, remaining, Style::Control));
+            }
+            return suffix.trim_start().to_owned();
+        }
+    }
+    compact.into_owned()
 }

@@ -7,15 +7,17 @@ const FLOOR: Duration = Duration::from_millis(REFRESH_FLOOR_MS as u64);
 
 pub(super) struct Refresh {
     last: Instant,
+    last_read_ms: Option<i64>,
     failures: u8,
     automatic: Option<u64>,
     flight: Option<(ConnectionId, i64, Instant)>,
+    shared_with: Option<QuotaScope>,
     obsolete: Option<(ConnectionId, i64)>,
 }
 
 impl Refresh {
     fn new(now: Instant) -> Self {
-        Self { last: now, failures: 0, automatic: None, flight: None, obsolete: None }
+        Self { last: now, last_read_ms: None, failures: 0, automatic: None, flight: None, shared_with: None, obsolete: None }
     }
 
     fn cancel(&mut self, now: Instant) {
@@ -46,6 +48,8 @@ impl Refresh {
 impl Engine {
     fn usage_available(&self, scope: &QuotaScope) -> bool {
         self.settings.enabled(scope.provider)
+            && !self.updating(scope.provider, &scope.target)
+            && self.settings.accepts_login(scope)
             && self.closing.is_none()
             && (scope.target.is_local() || self.hosts.get(&scope.target).is_some_and(|host| host.ready))
             && !self.quota.entry(scope).is_some_and(|q| matches!(q.availability, QuotaAvailability::SignedOut | QuotaAvailability::Unsupported))
@@ -60,6 +64,12 @@ impl Engine {
         if self.refresh.get(&scope).is_some_and(|state| state.flight.is_some()) {
             return;
         }
+        if let Some(entry) = self.quota.entry(&scope) {
+            if let Some(peer) = self.quota.entries().iter().find(|peer| self.refresh.get(&peer.scope).is_some_and(|r| r.flight.is_some()) && entry.equivalent(peer)) {
+                self.refresh.entry(scope).or_insert_with(|| Refresh::new(self.now)).shared_with = Some(peer.scope.clone());
+                return;
+            }
+        }
         if self.processes.values().any(|p| p.scope == scope && p.can_refresh() && !p.signed_out) {
             self.read_usage(scope, true);
         } else if !self.processes.values().any(|p| p.scope == scope) {
@@ -68,6 +78,24 @@ impl Engine {
     }
 
     fn usage_done(&mut self, scope: &QuotaScope, success: bool) {
+        if let Some(state) = self.refresh.get_mut(scope) {
+            state.shared_with = None;
+        }
+        let joined: Vec<_> = self
+            .refresh
+            .iter_mut()
+            .filter(|(_, r)| r.shared_with.as_ref() == Some(scope))
+            .map(|(key, r)| {
+                r.shared_with = None;
+                key.clone()
+            })
+            .collect();
+        for key in joined {
+            if let Some((request, _)) = self.checks.remove(&key) {
+                let equivalent = self.quota.entry(scope).zip(self.quota.entry(&key)).is_some_and(|(a, b)| a.equivalent(b));
+                self.emit(Update::QuotaChecked { request, success: success && equivalent });
+            }
+        }
         if let Some(request) = self.refresh.get_mut(scope).and_then(|state| state.automatic.take()) {
             self.emit(Update::QuotaChecked { request, success });
         }
@@ -83,12 +111,12 @@ impl Engine {
 
     pub(super) fn disable_usage(&mut self) {
         for (scope, state) in &mut self.refresh {
-            if !self.settings.enabled(scope.provider) {
+            if !self.settings.enabled(scope.provider) || !self.settings.accepts_login(scope) {
                 state.cancel(self.now);
                 state.failures = 0;
             }
         }
-        let disabled: HashSet<_> = self.checks.keys().chain(self.refresh.keys()).filter(|s| !self.settings.enabled(s.provider)).cloned().collect();
+        let disabled: HashSet<_> = self.checks.keys().chain(self.refresh.keys()).filter(|s| !self.settings.enabled(s.provider) || !self.settings.accepts_login(s)).cloned().collect();
         for scope in disabled {
             self.usage_done(&scope, false);
         }
@@ -101,12 +129,17 @@ impl Engine {
     }
 
     pub(super) fn read_usage(&mut self, scope: QuotaScope, immediate: bool) {
-        if !self.settings.enabled(scope.provider) || self.closing.is_some() || self.refresh.get(&scope).is_some_and(|r| r.flight.is_some() || (!immediate && self.now < r.last + FLOOR.max(r.retry_after()))) {
+        if !self.settings.enabled(scope.provider)
+            || !self.settings.accepts_login(&scope)
+            || self.closing.is_some()
+            || self.refresh.get(&scope).is_some_and(|r| r.flight.is_some() || r.shared_with.is_some() || (!immediate && self.now < r.last + FLOOR.max(r.retry_after())))
+        {
             return;
         }
         let Some((&conn, _)) = self.processes.iter().filter(|(_, p)| p.scope == scope && p.can_refresh()).min_by_key(|(_, p)| p.signed_out) else { return };
         let now = self.ms;
         let state = self.refresh.entry(scope).or_insert_with(|| Refresh::new(self.now));
+        state.last_read_ms = Some(now);
         state.flight = Some((conn, now, self.now + TIMEOUT));
         self.call(conn, |a, out| a.refresh_account(now, out));
     }
@@ -124,16 +157,48 @@ impl Engine {
         }
     }
 
+    fn timer(&self, scope: &QuotaScope, state: &Refresh) -> Option<Instant> {
+        if let Some((_, _, deadline)) = state.flight {
+            return Some(deadline);
+        }
+        if state.shared_with.is_some() || !self.window || !self.settings.auto_refresh || !self.usage_available(scope) || !self.processes.values().any(|p| p.scope == *scope && !p.members.is_empty() && !p.signed_out && p.probe_until.is_none() && p.can_refresh()) {
+            return None;
+        }
+        let regular = state.due(scope, self.settings.refresh_interval());
+        let Some(entry) = self.quota.entry(scope) else { return Some(regular) };
+        let mut checked = state.last_read_ms;
+        let mut earliest = state.last + FLOOR.max(state.retry_after());
+        for peer in self.quota.entries().iter().filter(|other| other.scope != *scope && entry.equivalent(other)) {
+            if let Some(other) = self.refresh.get(&peer.scope) {
+                if other.flight.is_some() {
+                    return None;
+                }
+                checked = checked.max(other.last_read_ms);
+                earliest = earliest.max(other.last + FLOOR.max(other.retry_after()));
+            }
+        }
+        let reset = entry.buckets.iter().filter_map(|m| m.bucket.resets_at_ms).filter(|at| Some(*at) > checked).min();
+        let reset_due = reset.and_then(|at| self.now.checked_add(Duration::from_millis(at.saturating_sub(self.ms).max(0) as u64)));
+        Some(regular.min(reset_due.unwrap_or(regular)).max(earliest))
+    }
+
     fn timers(&self) -> impl Iterator<Item = (&QuotaScope, Instant)> {
-        self.refresh.iter().filter_map(|(scope, state)| {
-            if let Some((_, _, deadline)) = state.flight {
-                return Some((scope, deadline));
+        self.refresh.iter().filter_map(|(scope, state)| self.timer(scope, state).map(|due| (scope, due)))
+    }
+
+    fn usage_timeout(&mut self, scope: &QuotaScope) {
+        let state = self.refresh.entry(scope.clone()).or_insert_with(|| Refresh::new(self.now));
+        let asked_ms = state.flight.map_or(self.ms, |(_, asked, _)| asked);
+        state.cancel(self.now);
+        if self.usage_available(scope) && self.quota.entry(scope).is_some_and(|q| !q.buckets.is_empty()) {
+            let reason = self.local(syntra_core::phrase!("Usage check timed out.", "Время проверки лимитов истекло."));
+            let failed = QuotaObservation { account: None, plan: None, availability: QuotaAvailability::Failed { reason }, buckets: Vec::new(), coverage: QuotaCoverage::Full { asked_ms }, blocked: None };
+            if self.quota.observe(scope.clone(), self.ms, failed) {
+                self.write(Write::Quota(self.quota.clone()));
+                self.emit(Update::Quota(self.quota.clone()));
             }
-            if !self.window || !self.settings.auto_refresh || !self.usage_available(scope) || !self.processes.values().any(|p| p.scope == *scope && !p.signed_out && p.probe_until.is_none() && p.can_refresh()) {
-                return None;
-            }
-            Some((scope, state.due(scope, self.settings.refresh_interval())))
-        })
+        }
+        self.usage_done(scope, false);
     }
 
     pub(super) fn quota_deadline(&self) -> Option<Instant> {
@@ -143,9 +208,10 @@ impl Engine {
     pub(super) fn quotas(&mut self) {
         let due: Vec<_> = self.timers().filter(|(_, at)| *at <= self.now).map(|(scope, _)| scope.clone()).collect();
         for scope in due {
-            if let Some(state) = self.refresh.get_mut(&scope).filter(|r| r.flight.is_some()) {
-                state.cancel(self.now);
-                self.usage_done(&scope, false);
+            if self.refresh.get(&scope).is_some_and(|state| state.flight.is_some()) {
+                self.usage_timeout(&scope);
+            } else if self.refresh.get(&scope).and_then(|state| self.timer(&scope, state)).is_none_or(|at| at > self.now) {
+                continue;
             } else {
                 let request = ids::WindowId::fresh().0;
                 if let Some(state) = self.refresh.get_mut(&scope) {
@@ -157,13 +223,12 @@ impl Engine {
         }
         let expired: Vec<_> = self.checks.iter().filter(|(_, (_, at))| self.now >= *at).map(|(s, _)| s.clone()).collect();
         for scope in expired {
-            self.refresh.entry(scope.clone()).or_insert_with(|| Refresh::new(self.now)).cancel(self.now);
-            self.usage_done(&scope, false);
+            self.usage_timeout(&scope);
         }
     }
 
     pub(super) fn observe_usage(&mut self, conn: ConnectionId, scope: QuotaScope, seen: QuotaObservation) {
-        if !self.settings.enabled(scope.provider) {
+        if !self.settings.enabled(scope.provider) || !self.settings.accepts_login(&scope) {
             return;
         }
         let full = matches!(seen.coverage, QuotaCoverage::Full { .. });
@@ -185,15 +250,36 @@ impl Engine {
                 finished = true;
             }
         }
+        let complete_read = full || !seen.buckets.is_empty() && previous.is_none_or(|q| q.buckets.iter().all(|m| seen.buckets.iter().any(|b| b.id == m.bucket.id && b.window_minutes == m.bucket.window_minutes && b.used_percent.is_some())));
+        let coverage = seen.coverage;
+        if !self.quota.observe(scope.clone(), self.ms, seen) {
+            if finished {
+                self.usage_done(&scope, false);
+            }
+            return;
+        }
         if changed {
             state.cancel(self.now);
             state.failures = 0;
+            state.last_read_ms = None;
         }
-        if full || !seen.buckets.is_empty() && previous.is_none_or(|q| q.buckets.iter().all(|m| seen.buckets.iter().any(|b| b.id == m.bucket.id && b.window_minutes == m.bucket.window_minutes && b.used_percent.is_some()))) {
+        if let QuotaCoverage::Full { asked_ms } = coverage {
+            state.last_read_ms = state.last_read_ms.max(Some(asked_ms));
+        }
+        if complete_read {
             state.last = self.now;
             state.failures = if success { 0 } else { state.failures.saturating_add(1) };
+            if success {
+                if let Some(entry) = self.quota.entry(&scope) {
+                    for peer in self.quota.entries().iter().filter(|other| other.scope != scope && entry.equivalent(other)) {
+                        if let Some(other) = self.refresh.get_mut(&peer.scope) {
+                            other.last = self.now;
+                            other.failures = 0;
+                        }
+                    }
+                }
+            }
         }
-        self.quota.observe(scope.clone(), self.ms, seen);
         let Some(p) = self.processes.get_mut(&conn) else { return };
         if changed && p.initialized && p.probe_until.is_none() {
             if let ProviderSetup::Ready { models, .. } = &mut p.setup {
@@ -211,7 +297,7 @@ impl Engine {
         }
         if p.catalog_owner && publish_setup {
             let setup = if complete && !signed_out { p.setup.clone() } else { p.setup_status() };
-            self.emit(Update::Setup { provider: scope.provider, target: scope.target.clone(), setup });
+            self.emit(Update::Setup { login: scope.login, provider: scope.provider, target: scope.target.clone(), setup });
         }
         self.write(Write::Quota(self.quota.clone()));
         self.emit(Update::Quota(self.quota.clone()));

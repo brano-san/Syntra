@@ -47,7 +47,7 @@ pub fn workspace(db: &Connection, p: ProjectId, w: Workspace) -> Result<()> {
     high(db, w.id.0)
 }
 
-pub fn set_icon(db: &Connection, p: ProjectId, revision: u32, bytes: Option<Vec<u8>>) -> Result<()> {
+pub fn set_icon(db: &Connection, p: ProjectId, revision: u32, bytes: Option<Vec<u8>>, source: Option<Vec<u8>>) -> Result<()> {
     if bytes.as_ref().is_some_and(|b| b.len() > PAGE_LIMIT) {
         return Err(Error::TooLarge);
     }
@@ -58,6 +58,11 @@ pub fn set_icon(db: &Connection, p: ProjectId, revision: u32, bytes: Option<Vec<
     db.execute("UPDATE projects SET icon_revision=? WHERE id=?", (revision, p.0))?;
     if let Some(bytes) = bytes {
         db.execute("INSERT INTO icons VALUES(?,?,?) ON CONFLICT(project) DO UPDATE SET revision=excluded.revision,original=excluded.original", (p.0, revision, bytes))?;
+        if let Some(source) = source {
+            db.execute("INSERT INTO icon_sources VALUES(?,?) ON CONFLICT(project) DO UPDATE SET source=excluded.source", (p.0, source))?;
+        } else {
+            db.execute("DELETE FROM icon_sources WHERE project=?", [p.0])?;
+        }
     } else {
         db.execute("DELETE FROM icons WHERE project=?", [p.0])?;
     }
@@ -73,6 +78,7 @@ pub fn create(db: &Connection, m: SessionMeta) -> Result<()> {
             || parent.workspace != m.workspace
             || parent.external_id.as_ref() != Some(&review.thread)
             || m.external_id.as_ref().is_none_or(|id| id == &review.thread)
+            || m.history.login != parent.history.login
             || m.history.account != parent.history.account
             || m.settings.permissions != syntra_core::command::PermissionMode::ReadOnly
         {
@@ -124,6 +130,7 @@ pub fn fork(db: &Connection, parent: SessionId, child: SessionMeta) -> Result<()
         || source.project != child.project
         || source.workspace != child.workspace
         || source.provider != child.provider
+        || source.history.login != child.history.login
         || source.history.account != child.history.account
         || source.history.issue.is_some()
         || source.facts != child.facts
@@ -230,7 +237,9 @@ pub fn load(db: &Connection, id: SessionId) -> Result<StoredSession> {
     }
     let mut draft: Draft = optional(db, "SELECT data FROM drafts WHERE session=?", id.0)?.as_deref().map(from_record).transpose()?.unwrap_or_default();
     draft.queued = queue::load(db, id)?;
+    draft.queued_edit = queue::load_edit(db, id)?;
     Ok(StoredSession {
+        failure: optional(db, "SELECT data FROM session_failures WHERE session=?", id.0)?.as_deref().map(decode).transpose()?,
         meta,
         revision,
         blocks,
@@ -276,7 +285,7 @@ pub fn snapshot(db: &Connection) -> Result<Snapshot> {
 
 pub fn history(db: &Connection, meta: SessionMeta, expected: Option<NativeId>) -> Result<()> {
     let mut m = metadata(db, meta.id)?;
-    if m.external_id != expected || m.provider != meta.provider || meta.root != m.root || m.history.forked_from != meta.history.forked_from || m.history.branch != meta.history.branch || m.history.source != meta.history.source {
+    if m.external_id != expected || m.provider != meta.provider || meta.root != m.root || m.history.login != meta.history.login || m.history.forked_from != meta.history.forked_from || m.history.branch != meta.history.branch || m.history.source != meta.history.source {
         return Err(Error::AlreadyBound);
     }
     if let Some(facts) = meta.facts {

@@ -1,6 +1,6 @@
 use super::*;
 use syntra_core::phrase;
-use syntra_core::records::{Draft, QueueEdit, QueueItem, MAX_QUEUE_ITEMS, MAX_QUEUE_TEXT};
+use syntra_core::records::{Draft, QueueDraft, QueueEdit, QueueItem, MAX_QUEUE_ITEMS, MAX_QUEUE_TEXT};
 
 const ARCHIVED: &str = phrase!("Restore the chat from the archive before sending messages.", "Верните чат из архива, чтобы отправлять сообщения.");
 const APPROVAL: &str = phrase!("Answer the pending approval request in the chat before continuing.", "Ответьте на запрос разрешения в чате, чтобы продолжить.");
@@ -27,11 +27,12 @@ pub(super) struct Queue {
     gate: Gate,
     editing: bool,
     sending: Option<NativeId>,
+    pub(super) hold: Option<NativeId>,
 }
 
 impl Queue {
     pub fn restored(items: Vec<Arc<QueueItem>>) -> Self {
-        Self { items, gate: Gate::Paused(QueuePause::Restart), editing: false, sending: None }
+        Self { items, gate: Gate::Paused(QueuePause::Restart), editing: false, sending: None, hold: None }
     }
 
     pub fn validating(&self) -> bool {
@@ -89,6 +90,7 @@ impl Engine {
             Some(s) if !self.settings.enabled(s.meta.provider) => Some(routing::DISABLED),
             Some(s) if s.meta.settings.awaiting_catalog || sub.settings.awaiting_catalog => Some(routing::CATALOG),
             Some(s) if s.meta.archived => Some(ARCHIVED),
+            Some(_) if self.queues.get(&id).is_some_and(|q| q.items.iter().any(|i| i.message == sub.message)) => Some(routing::DUPLICATE),
             Some(s) if sub.steer.is_none() && !s.state.status().approvals.is_empty() => Some(APPROVAL),
             Some(_) if sub.steer.is_none() && self.queues.contains_key(&id) => {
                 Some(phrase!("This chat has a message queue. Add the message there or wait for the queue to finish.", "В чате есть очередь сообщений. Добавьте сообщение в неё или дождитесь отправки очереди."))
@@ -208,7 +210,7 @@ impl Engine {
 
     fn change_queue(&mut self, id: SessionId, edit: QueueEdit) {
         let Some(q) = self.queues.get_mut(&id) else { return };
-        if !matches!(edit, QueueEdit::Add(_)) && matches!(q.gate, Gate::Validating(_) | Gate::Ready(_)) {
+        if !matches!(edit, QueueEdit::Add(_) | QueueEdit::Finish { .. }) && matches!(q.gate, Gate::Validating(_) | Gate::Ready(_)) {
             q.gate = Gate::Paused(QueuePause::ChangedTurn);
         }
         q.editing = true;
@@ -217,9 +219,32 @@ impl Engine {
     }
 
     pub(super) fn queue_action(&mut self, id: SessionId, message: NativeId, action: QueueAction) {
+        if let QueueAction::Restore(item, index) = action {
+            let Some(meta) = self.sessions.get(&id).map(|s| &s.meta).or_else(|| self.saved.get(&id).map(|s| &s.0)) else { return };
+            if item.message != message || meta.archived || item.draft.attachments.iter().any(|a| a.source.target != meta.root.target) {
+                self.failure(Some(id), QUEUE_CHANGED);
+                return;
+            }
+            let q = self.queues.entry(id).or_insert_with(|| Queue { gate: Gate::Paused(QueuePause::ChangedTurn), ..Queue::restored(Vec::new()) });
+            if q.busy() || q.items.iter().any(|i| i.message == message) {
+                self.failure(Some(id), QUEUE_BUSY);
+                return;
+            }
+            self.change_queue(id, QueueEdit::Restore { item, index });
+            return;
+        }
+        if let QueueAction::SaveDraft(text, cursor) = action {
+            if self.queues.get(&id).is_some_and(|q| q.hold.as_ref() == Some(&message)) {
+                let edit = QueueEdit::Draft(QueueDraft { message, text, cursor });
+                self.write(Write::Save(Effect::EditSession { session: id, edit: SessionEdit::Queue(edit) }));
+            }
+            return;
+        }
         let Some(q) = self.queues.get(&id).filter(|q| !q.busy()) else {
             if matches!(action, QueueAction::Take(_)) {
                 self.submit_result(id, message, false);
+            } else if matches!(action, QueueAction::Finish(_)) {
+                self.emit(Update::QueueEditFinished { session: id, message, success: false });
             }
             self.failure(Some(id), if self.queues.contains_key(&id) { QUEUE_BUSY } else { QUEUE_CHANGED });
             return;
@@ -227,11 +252,81 @@ impl Engine {
         let Some(index) = q.items.iter().position(|i| i.message == message) else {
             if matches!(action, QueueAction::Take(_)) {
                 self.submit_result(id, message, false);
+            } else if matches!(action, QueueAction::Finish(_)) {
+                self.emit(Update::QueueEditFinished { session: id, message, success: false });
             }
             self.failure(Some(id), QUEUE_CHANGED);
             return;
         };
+        if q.hold.is_some() && !matches!(action, QueueAction::Finish(_)) {
+            self.failure(Some(id), QUEUE_BUSY);
+            return;
+        }
         let edit = match action {
+            QueueAction::SaveDraft(..) | QueueAction::Restore(..) => return,
+            QueueAction::Edit => {
+                let item = q.items[index].clone();
+                if let Some(q) = self.queues.get_mut(&id) {
+                    q.hold = Some(message.clone());
+                }
+                let draft = QueueDraft { message, text: item.draft.text.as_str().into(), cursor: item.draft.cursor };
+                self.emit(Update::QueueEditStarted { session: id, item });
+                self.write(Write::Save(Effect::EditSession { session: id, edit: SessionEdit::Queue(QueueEdit::Draft(draft)) }));
+                return;
+            }
+            QueueAction::Finish(replacement) => {
+                if q.hold.as_ref() != Some(&message) {
+                    self.emit(Update::QueueEditFinished { session: id, message, success: false });
+                    self.failure(Some(id), QUEUE_CHANGED);
+                    return;
+                }
+                QueueEdit::Finish { message, replacement }
+            }
+            QueueAction::Steer(connection, turn) => {
+                let Some(s) = self.sessions.get(&id) else { return };
+                let status = s.state.status();
+                let target = &s.meta.root.target;
+                let ready = self.hosts.get(target).is_some_and(|h| h.ready) && self.facts.get(target).is_some_and(|facts| target.accepts(s.meta.facts.as_deref(), facts).is_ok());
+                if !matches!(&q.gate, Gate::Turn(conn, key) if *conn == connection && key == &turn)
+                    || s.connection() != Some(connection)
+                    || !s.during(&turn)
+                    || status.turn.as_ref().is_none_or(|t| t.interrupting)
+                    || s.meta.provider != ProviderKind::Codex
+                    || s.meta.archived
+                    || s.meta.settings.awaiting_catalog
+                    || !self.settings.enabled(s.meta.provider)
+                    || !status.approvals.is_empty()
+                    || status.link != Link::Ready
+                    || !status.ready.as_ref().is_some_and(|r| r.capabilities.steer)
+                    || s.failed
+                    || !s.bound
+                    || s.replacing
+                    || s.resuming.is_some()
+                    || !ready
+                    || !settings_applied(s)
+                    || s.meta.history.issue.is_some()
+                    || s.pending.is_some()
+                    || s.waiting.is_some()
+                    || self.reviews.contains_key(&id)
+                {
+                    self.failure(Some(id), phrase!("Cannot steer this turn. Check the chat and queue.", "Нельзя отправить уточнение в этот ход. Проверьте чат и очередь."));
+                    return;
+                }
+                let item = &q.items[index];
+                let sub = Submission { session: id, message: message.clone(), draft_revision: 0, text: item.draft.text.as_str().into(), attachments: item.draft.attachments.clone(), settings: s.meta.settings.clone(), steer: Some((connection, turn)) };
+                if let Some(q) = self.queues.get_mut(&id) {
+                    q.sending = Some(message);
+                }
+                self.show_queue(id);
+                self.submit(sub);
+                return;
+            }
+            QueueAction::Reorder(target) => {
+                if target == message || !q.items.iter().any(|i| i.message == target) {
+                    return;
+                }
+                QueueEdit::Reorder { message, target }
+            }
             QueueAction::Up | QueueAction::Down => QueueEdit::Move { message, up: action == QueueAction::Up },
             QueueAction::Remove => QueueEdit::Remove(message),
             QueueAction::Take(revision) => QueueEdit::Take { message, revision },
@@ -274,11 +369,34 @@ impl Engine {
 
     pub(super) fn queue_saved(&mut self, id: SessionId, edit: QueueEdit, success: bool) {
         let Some(q) = self.queues.get_mut(&id) else { return };
-        q.editing = false;
+        if !matches!(edit, QueueEdit::Draft(_)) {
+            q.editing = false;
+        }
         if !success {
             q.gate = Gate::Paused(QueuePause::Storage);
         }
         match edit {
+            QueueEdit::Draft(_) if success => return,
+            QueueEdit::Finish { message, replacement } => {
+                if success {
+                    q.hold = None;
+                    if let Some((text, cursor)) = replacement {
+                        if let Some(item) = q.items.iter_mut().find(|i| i.message == message) {
+                            let draft = &mut Arc::make_mut(item).draft;
+                            draft.text = text.to_string();
+                            draft.cursor = cursor;
+                        }
+                    }
+                }
+                self.emit(Update::QueueEditFinished { session: id, message, success });
+            }
+            QueueEdit::Reorder { message, target } if success => {
+                if let (Some(i), Some(j)) = (q.items.iter().position(|i| i.message == message), q.items.iter().position(|i| i.message == target)) {
+                    let item = q.items.remove(i);
+                    q.items.insert(j, item);
+                }
+            }
+            QueueEdit::Restore { item, index } if success => q.items.insert(index.min(q.items.len()), item),
             QueueEdit::Add(item) => {
                 if success {
                     q.items.push(item.clone());
@@ -301,7 +419,12 @@ impl Engine {
                 }
             }
             QueueEdit::Take { message, .. } => self.submit_result(id, message, false),
-            QueueEdit::Remove(message) if success => q.items.retain(|i| i.message != message),
+            QueueEdit::Remove(message) if success => {
+                if let Some(index) = q.items.iter().position(|i| i.message == message) {
+                    let item = q.items.remove(index);
+                    self.emit(Update::QueueRemoved { session: id, item, index });
+                }
+            }
             _ => {}
         }
         self.show_queue(id);
@@ -413,7 +536,7 @@ impl Engine {
         if self.closing.is_some() {
             return;
         }
-        let Some(q) = self.queues.get_mut(&id).filter(|q| !q.busy()) else { return };
+        let Some(q) = self.queues.get_mut(&id).filter(|q| !q.busy() && q.hold.is_none()) else { return };
         let (conn, validating) = match q.gate {
             Gate::Ready(conn) => (conn, false),
             Gate::Validating(conn) => (conn, true),

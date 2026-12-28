@@ -318,6 +318,11 @@ impl App {
         items
     }
 
+    pub(in crate::app) fn pane_hint(&self, label: L) -> Option<String> {
+        let index = SHORTCUTS.iter().position(|s| s.label == label)?;
+        Some(if self.settings.shortcuts.is_empty() { SHORTCUTS[index].default } else { bindings(&self.settings)[index] }.label())
+    }
+
     pub(in crate::app) fn close_hint(&self) -> String {
         SHORTCUTS.iter().zip(bindings(&self.settings)).find_map(|(s, key)| (s.id == "close").then(|| key.label())).unwrap_or_default()
     }

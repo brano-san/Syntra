@@ -22,8 +22,16 @@ pub(crate) struct Exit {
     pub cleanup: Cleanup,
 }
 
-fn command(exe: &str, launch: &Launch) -> Command {
+fn command(exe: &str, launch: &Launch, isolated: bool) -> Command {
     let mut cmd = Command::new(exe);
+    if isolated {
+        cmd.env_clear();
+        for key in ["HOME", "USER", "TMPDIR", "TMP", "TEMP", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "SystemRoot", "ProgramFiles", "PATHEXT", "ComSpec"] {
+            if let Some(value) = std::env::var_os(key) {
+                cmd.env(key, value);
+            }
+        }
+    }
     cmd.args(&launch.args).current_dir(&launch.cwd);
     for (name, value) in &launch.env {
         if let Some(value) = value {
@@ -44,10 +52,21 @@ pub(crate) fn capture(exe: &str, launch: &Launch, limit: usize, timeout: Duratio
 }
 
 pub(crate) fn capture_with_input(exe: &str, launch: &Launch, limit: usize, timeout: Duration, cancel: &AtomicBool, input: Option<Vec<u8>>) -> Result<(Vec<u8>, bool), HostError> {
+    capture_command(exe, launch, limit, timeout, cancel, input, false)
+}
+
+pub(crate) fn isolated(exe: &str, launch: &Launch, limit: usize, timeout: Duration, cancel: &AtomicBool) -> Result<Vec<u8>, HostError> {
+    match capture_command(exe, launch, limit, timeout, cancel, None, true)? {
+        (bytes, false) => Ok(bytes),
+        (_, true) => Err(HostError::new(HostErrorKind::TooLarge, "command output too large")),
+    }
+}
+
+fn capture_command(exe: &str, launch: &Launch, limit: usize, timeout: Duration, cancel: &AtomicBool, input: Option<Vec<u8>>, isolated: bool) -> Result<(Vec<u8>, bool), HostError> {
     if cancel.load(Ordering::Acquire) {
         return Err(HostError::cancelled());
     }
-    let mut tree = Tree::start(exe, launch, true)?;
+    let mut tree = Tree::start(exe, launch, true, isolated)?;
     let mut stdin = tree.child.stdin.take().ok_or_else(|| io::Error::other("no stdin"))?;
     let writer = if let Some(input) = input {
         Some(std::thread::Builder::new().name("host-upload".into()).spawn(move || std::io::Write::write_all(&mut stdin, &input))?)

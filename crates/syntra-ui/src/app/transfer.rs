@@ -38,8 +38,8 @@ impl App {
             return None;
         }
         self.projects.iter().find(|p| p.id == c.meta.project && !p.archived)?.workspaces.iter().find(|w| w.id == c.meta.workspace && w.root == c.meta.root)?;
-        let scope = QuotaScope { provider, target: target.clone() };
-        let models = match self.setup.get(&(provider, target.clone())) {
+        let scope = QuotaScope { login: None, provider, target: target.clone() };
+        let models = match self.setup.get(&(provider, target.clone(), None)) {
             Some(ProviderSetup::Ready { models, .. }) => models.as_slice(),
             _ => &[],
         };
@@ -75,7 +75,7 @@ impl App {
     pub(super) fn create_transfer(&mut self, recipient: Recipient, text: String) {
         let old = self.active();
         let pane = self.layout.focused();
-        let space = self.solved.area(pane).is_some_and(|a| a.w >= (2. * MIN.w + 4.) * self.scale);
+        let space = self.can_split(Source::New, pane, Side::Right);
         if !space || self.layout.split_with_new(pane, Side::Right).is_err() {
             let Ok(current) = self.layout.pane(pane) else { return };
             let index = current.tabs.iter().position(|t| Some(t.id) == old).map_or(current.tabs.len(), |i| i + 1);
@@ -95,6 +95,7 @@ impl App {
         chat.meta.project = recipient.project;
         chat.meta.workspace = recipient.workspace;
         chat.meta.provider = recipient.provider;
+        Arc::make_mut(&mut chat.meta.history).login = None;
         chat.meta.settings = recipient.settings;
         chat.inherited_access = false;
         chat.editor.insert(&text, false);

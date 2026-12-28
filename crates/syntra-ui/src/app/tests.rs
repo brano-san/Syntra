@@ -11,9 +11,13 @@ mod redesign;
 mod worktrees;
 mod diff;
 mod working;
+mod activity_cards;
+mod sidebar_sections;
+mod docking;
 mod shared_folders;
 mod palette_filters;
 mod motion;
+mod autoscroll;
 mod interactions;
 mod usage;
 mod updates;
@@ -30,7 +34,10 @@ mod native;
 mod fork;
 mod codex_extra;
 mod gallery;
+mod notification_routes;
+mod icons;
 mod providers;
+mod accounts;
 mod history;
 use syntra_core::session::{SessionState, Resume};
 use syntra_gfx::testing::TestText;
@@ -41,6 +48,8 @@ struct Window {
     frames: usize,
     quit: usize,
     captured: bool,
+    primary: usize,
+    cursor: CursorIcon,
     token: u64,
     copied: String,
     clipboard_failed: bool,
@@ -51,7 +60,13 @@ impl WindowCx for Window {
     fn request_frame(&mut self) {
         self.frames += 1
     }
-    fn set_cursor(&mut self, _: CursorIcon) {}
+    fn set_cursor(&mut self, cursor: CursorIcon) {
+        self.cursor = cursor
+    }
+    fn paste_primary(&mut self, _token: u64) -> bool {
+        self.primary += 1;
+        true
+    }
     fn capture_pointer(&mut self, v: bool) {
         self.captured = v
     }
@@ -142,7 +157,11 @@ fn quotas() -> QuotaCache {
             .map(|(minutes, used, after)| QuotaBucket { id: minutes.to_string(), name: None, window_minutes: Some(minutes), used_percent: Some(used), status: BucketStatus::Normal, resets_at_ms: Some(now + after * 60000) })
             .to_vec();
         for target in [Target::Local, Target::wsl("guid", "Ubuntu", "dev")] {
-            q.observe(QuotaScope { provider: p, target }, now, QuotaObservation { account: Some("Demo".into()), plan: Some("Pro".into()), availability: QuotaAvailability::Reported, buckets: buckets.clone(), coverage: QuotaCoverage::Patch, blocked: Some(false) })
+            q.observe(
+                QuotaScope { login: None, provider: p, target },
+                now,
+                QuotaObservation { account: Some("Demo".into()), plan: Some("Pro".into()), availability: QuotaAvailability::Reported, buckets: buckets.clone(), coverage: QuotaCoverage::Patch, blocked: Some(false) },
+            );
         }
     }
     q
@@ -220,8 +239,8 @@ fn scene(index: usize) -> App {
             ][i]
                 .into(),
         });
-        emit(AgentEvent::OperationStarted { key: "op".into(), operation: Operation { kind: OperationKind::Command, title: "cargo test --workspace".into(), input: None, cwd: None, paths: vec![], background: false } });
-        emit(AgentEvent::OperationFinished { key: "op".into(), result: OperationResult { status: OperationStatus::Succeeded, exit_code: Some(0), duration_ms: Some(1820), output: Some("Tests passed".into()), changes: vec![], error: None } });
+        emit(AgentEvent::OperationStarted { key: "op".into(), operation: Operation { invocation: None, kind: OperationKind::Command, title: "cargo test --workspace".into(), input: None, cwd: None, paths: vec![], background: false } });
+        emit(AgentEvent::OperationFinished { key: "op".into(), result: OperationResult { streams: None, status: OperationStatus::Succeeded, exit_code: Some(0), duration_ms: Some(1820), output: Some("Tests passed".into()), changes: vec![], error: None } });
         emit(AgentEvent::TextFinished {
             key: "second".into(),
             text: "**Что уже проверено**\n\n- Открытие проекта и выбор среды\n- Возврат к последнему сообщению\n- Сохранение черновика после перезапуска\n\nВсе проверки прошли. Осталось проверить работу при потере соединения.".into(),
@@ -250,6 +269,7 @@ fn scene(index: usize) -> App {
     }
     layout.focus(layout.focus_history()[0]).unwrap();
     app.update(Update::Loaded(Box::new(Snapshot {
+        failures: Default::default(),
         projects,
         sessions,
         layout: Some(layout),
@@ -534,6 +554,10 @@ fn no_auto_replay_and_shutdown_once() {
     let mut a = scene(1);
     let mut c = Window::default();
     let id = a.current().unwrap();
+    let chat = a.chats.get_mut(&id).unwrap();
+    chat.meta.provider = ProviderKind::Codex;
+    chat.meta.settings.model = Some("Codex".into());
+    chat.status.ready.as_mut().unwrap().capabilities.steer = true;
     a.event(Event::Text("fix".into()), &mut c);
     key(&mut a, &mut c, Key::Enter, Mods::NONE);
     let effects = a.take_effects();
@@ -651,16 +675,16 @@ fn hover_idle_overlay_and_dialog_ownership() {
     assert_eq!(a.chats[&a.current().unwrap()].meta.project, ProjectId(1));
     let mut a = scene(3);
     a.settings.sidebar_open = true;
-    frame(&mut a, 1280.);
+    frame(&mut a, 1120.);
     assert!(a.crowded && !a.overlay);
     a.run(Action::Sidebar, Rect::default(), &mut c);
-    frame(&mut a, 1280.);
+    frame(&mut a, 1120.);
     assert!(a.overlay && a.settings.sidebar_open);
-    assert!(a.solved.panes.iter().all(|(_, p)| p.w >= 319. && p.w <= 320.));
+    assert!(a.solved.panes.iter().all(|(_, p)| p.w >= 279. && p.w <= 280.));
     a.event(Event::MouseDown { x: 900., y: 400., button: MouseButton::Left, clicks: 1, mods: Mods::NONE }, &mut c);
-    frame(&mut a, 1280.);
+    frame(&mut a, 1120.);
     assert!(!a.overlay && a.settings.sidebar_open);
-    frame(&mut a, 1920.);
+    frame(&mut a, 1280.);
     assert!(!a.overlay && !a.crowded);
 }
 #[test]
@@ -803,8 +827,8 @@ fn model_header_survives_scroll_switches_only_enabled_and_locks_at_submit() {
     let mut a = scene(0);
     let id = a.current().unwrap();
     let mut cx = Window::default();
-    a.setup.insert((ProviderKind::Claude, Target::Local), model_setup("Opus 5.5"));
-    a.setup.insert((ProviderKind::Codex, Target::Local), model_setup("GPT"));
+    a.setup.insert((ProviderKind::Claude, Target::Local, None), model_setup("Opus 5.5"));
+    a.setup.insert((ProviderKind::Codex, Target::Local, None), model_setup("GPT"));
     frame(&mut a, 1200.);
     a.show(Panel::Select(id, Selector::Model), Rect::default());
     let rows = &a.popup.as_ref().unwrap().entries;
@@ -825,7 +849,7 @@ fn model_header_survives_scroll_switches_only_enabled_and_locks_at_submit() {
     a.settings.codex = true;
     key(&mut a, &mut cx, Key::Right, Mods::NONE);
     assert_eq!(a.chats[&id].meta.provider, ProviderKind::Codex);
-    assert!(a.popup.as_ref().unwrap().entries.iter().all(|i| i.name.contains("GPT")));
+    assert!(a.popup.as_ref().unwrap().entries.iter().all(|i| i.name.contains("GPT") || matches!(i.action,Action::Open(Panel::Accounts(Some(chat))) if chat==id)));
     a.show(Panel::Select(id, Selector::Effort), Rect::default());
     let rows = &a.popup.as_ref().unwrap().entries;
     let levels: Vec<_> = rows.iter().filter(|i| matches!(i.action, Action::Pick(_, Choice::Effort(_)))).map(|i| i.name.as_str()).collect();
@@ -860,7 +884,7 @@ fn localized_display_search_approval_diagnostics_and_copy() {
     request.reason = Some(text.into());
     request.options[0].detail = Some(text.into());
     a.hosts.insert(Target::Local, HostStatus::Lost { reason: text.into() });
-    a.setup.insert((ProviderKind::Claude, Target::Local), ProviderSetup::SignedOut { executable: text.into(), command: "claude auth login".into() });
+    a.setup.insert((ProviderKind::Claude, Target::Local, None), ProviderSetup::SignedOut { executable: text.into(), command: "claude auth login".into() });
     a.error(text);
     a.show(Panel::Settings, Rect::default());
     a.setting(Setting::Page(preferences::Page::Hosts));
@@ -1059,7 +1083,7 @@ fn signed_out_explains_login_and_keeps_the_unconfirmed_message() {
     state.connecting(connection);
     state.queue_message(0, sub.message, sub.text, vec![], false);
     state.apply(SessionEvent { session: id, connection, at_ms: 1, scope: Scope::Foreground, event: AgentEvent::Disconnected { reason: DisconnectReason::SignedOut, detail: "auth".into(), resumable: true } });
-    a.update(Update::Setup { provider: ProviderKind::Claude, target: Target::Local, setup: ProviderSetup::SignedOut { executable: "claude".into(), command: "claude auth login".into() } });
+    a.update(Update::Setup { login: None, provider: ProviderKind::Claude, target: Target::Local, setup: ProviderSetup::SignedOut { executable: "claude".into(), command: "claude auth login".into() } });
     a.update(Update::Session(state.take_batch().unwrap()));
     frame(&mut a, 1280.);
     assert!(a.surface.tree.nodes.iter().any(|n| n.role == Role::Alert && n.name.contains("claude auth login")));

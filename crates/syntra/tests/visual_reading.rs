@@ -44,7 +44,7 @@ impl Application for Reading {
 }
 
 fn prose(text: impl Into<String>) -> Body {
-    Body::Assistant { key: NativeId::unique(), text: text.into(), complete: true }
+    Body::Assistant { key: NativeId::unique(), text: text.into(), complete: true, summary: None, duration_ms: None }
 }
 
 fn user(text: &str, delivery: Delivery) -> Body {
@@ -53,14 +53,21 @@ fn user(text: &str, delivery: Delivery) -> Body {
 
 fn article() -> Vec<Body> {
     vec![
-        user("Как меняется время запуска при повторном открытии проекта?",Delivery::Accepted),
-        prose("# Открытие проекта\n\nПри первом запуске **индекс** ещё пуст. Читаем дерево каталогов, сохраняем список и только потом открываем редактор. При повторном запуске достаточно сверить время изменения.\n\n## Что проверить\n\n1. Закрыть все окна.\n   - Сохранить черновик.\n   - Оставить выбранной вторую вкладку.\n2. Открыть [отчёт](docs/report.md) и проверить `src/main.rs:22:4`.\n\n> The first frame should be ready before the background scan finishes.\n> Keep the cursor in the last active file.\n\n- [x] Снять профиль запуска\n- [ ] Повторить замер на холодном диске"),
+        user("Как меняется время запуска при повторном открытии проекта?", Delivery::Accepted),
+        prose(
+            "# Открытие проекта\n\nПри первом запуске **индекс** ещё пуст. Читаем дерево каталогов, сохраняем список и только потом открываем редактор. При повторном запуске достаточно сверить время изменения.\n\n## Что проверить\n\n1. Закрыть все окна.\n   - Сохранить черновик.\n   - Оставить выбранной вторую вкладку.\n2. Открыть [отчёт](docs/report.md) и проверить `src/main.rs:22:4`.\n\n> The first frame should be ready before the background scan finishes.\n> Keep the cursor in the last active file.\n\n- [x] Снять профиль запуска\n- [ ] Повторить замер на холодном диске",
+        ),
         prose("### Методика\n\n#### Cold start\n\n##### Sample size\n\n###### Notes\n\nCost ≈ O(n log n), $x_i = \\sqrt{n}$, <span>draft</span> and [^1].\n\n---\n\n[^1] Median of seven runs."),
     ]
 }
 
 fn table() -> Body {
-    prose(format!("## Startup times\n\n| Project | Cache | Files | Median | p95 | Memory | Result | Profile | Notes |\n|---|---|---:|---:|---:|---:|---|---|---|\n| Orchard | warm | 12 300 | 28 | 39 | 43 | **passed** | `release-optimized-sampling` | no reindex required |\n| Сад | | 4 | 51 | 74 | 28 | check | `debug` | first launch after migration |\n\nTry `workspace.{}.last_opened` next.\n\n{}\n\nhttps://example.org/reports/{}?view=compare", "latest_project_".repeat(9), "НепрерывнаяСтрока".repeat(10),"startup-traces/".repeat(10)))
+    prose(format!(
+        "## Startup times\n\n| Project | Cache | Files | Median | p95 | Memory | Result | Profile | Notes |\n|---|---|---:|---:|---:|---:|---|---|---|\n| Orchard | warm | 12 300 | 28 | 39 | 43 | **passed** | `release-optimized-sampling` | no reindex required |\n| Сад | | 4 | 51 | 74 | 28 | check | `debug` | first launch after migration |\n\nTry `workspace.{}.last_opened` next.\n\n{}\n\nhttps://example.org/reports/{}?view=compare",
+        "latest_project_".repeat(9),
+        "НепрерывнаяСтрока".repeat(10),
+        "startup-traces/".repeat(10)
+    ))
 }
 
 fn samples() -> Vec<Body> {
@@ -108,7 +115,7 @@ fn operation(kind: OperationKind, status: OperationStatus) -> Arc<OperationRecor
         SpawnAgent => "Review migration",
         AgentMessage => "Check indexes",
         TaskControl => "Benchmark cold start",
-        Tool => "Inspect trace",
+        Browser | Tool => "Inspect trace",
     };
     let mut result = OperationResult { status, ..OperationResult::running() };
     if status != Running {
@@ -125,7 +132,7 @@ fn operation(kind: OperationKind, status: OperationStatus) -> Arc<OperationRecor
     Arc::new(OperationRecord {
         key: NativeId::unique(),
         started_ms: 0,
-        operation: Operation { kind, title: title.into(), input: (kind == Command).then(|| title.into()), cwd: (kind == Command).then(|| "/work/orchard".into()), paths: vec![], background: false },
+        operation: Operation { invocation: None, kind, title: title.into(), input: (kind == Command).then(|| title.into()), cwd: (kind == Command).then(|| "/work/orchard".into()), paths: vec![], background: false },
         result,
         output,
     })
@@ -179,7 +186,7 @@ fn images() -> Vec<Body> {
 }
 
 fn stream(s: &str) -> Body {
-    Body::Assistant { key: NativeId::unique(), text: s.into(), complete: false }
+    Body::Assistant { key: NativeId::unique(), text: s.into(), complete: false, summary: None, duration_ms: None }
 }
 
 fn analysis(ru: bool) -> Body {
@@ -202,13 +209,17 @@ struct Page {
     blocks: Vec<Body>,
     expanded: Vec<Expanded>,
     selection: Option<(TextPosition, TextPosition)>,
+    detail: ActivityDetail,
 }
 
 fn page(blocks: Vec<Body>) -> Page {
     Page { blocks, ..Page::default() }
 }
 fn open(body: Body, operations: &[u32]) -> Page {
-    let expanded = std::iter::once(None).chain(operations.iter().copied().map(Some)).map(|operation| Expanded { operation, block: BlockId(0) }).collect();
+    let mut expanded: Vec<_> = std::iter::once(None).chain(operations.iter().copied().map(Some)).map(|operation| Expanded::new(BlockId(0), operation)).collect();
+    if let Body::Work(group) = &body {
+        expanded.extend(operations.iter().map(|&index| index + group.reasoning.len() as u32).filter(|&i| i > 0).map(|i| Expanded { block: BlockId(0), operation: None, section: Some(i) }));
+    }
     Page { expanded, ..page(vec![body]) }
 }
 
@@ -257,6 +268,8 @@ fn render(stage: &mut Stage, pages: Vec<Page>, ru: bool, dark: bool, name: &str,
     let root = TargetPath { target: Target::Local, path: "/work/orchard".into() };
     let project = Project { id: ProjectId(1), name: "Orchard".into(), workspaces: vec![Workspace { id: WorkspaceId(1), root: root.clone() }], icon_revision: 0, has_icon: false, collapsed: false, archived: false, order: 0 };
     let mut snap = Snapshot { projects: vec![project], settings: Settings { sidebar_open: false, reduce_motion: true, theme: if dark { ThemeChoice::Dark } else { ThemeChoice::Light }, ..Settings::default() }, ..Snapshot::default() };
+    snap.settings.activity_detail = pages[0].detail;
+    snap.settings.sidebar_open = name.starts_with("quota-error");
     let mut children = vec![];
     let mut batches = vec![];
     let count = pages.len();
@@ -270,7 +283,7 @@ fn render(stage: &mut Stage, pages: Vec<Page>, ru: bool, dark: bool, name: &str,
             project: ProjectId(1),
             workspace: WorkspaceId(1),
             root: root.clone(),
-            provider: ProviderKind::ALL[i % 2],
+            provider: if name.starts_with("quota-error") { ProviderKind::Codex } else { ProviderKind::ALL[i % 2] },
             title: ["Startup", "Cache", "Trace", "Review"][i].into(),
             facts: None,
             external_id: Some("orchard".into()),
@@ -283,6 +296,20 @@ fn render(stage: &mut Stage, pages: Vec<Page>, ru: bool, dark: bool, name: &str,
         };
         let view = ViewState { expanded: page.expanded, selection: page.selection, ..ViewState::default() };
         snap.sessions.push(StoredSession { meta, view, revision: 0, blocks: 0, workers: Default::default(), draft: Default::default() });
+        if name.starts_with("quota-error") {
+            let connection = ConnectionId(2);
+            let mut state = syntra_core::session::SessionState::new(session, Default::default());
+            state.connecting(connection);
+            let mut emit = |event| state.apply(SessionEvent { session, connection, scope: Scope::Foreground, at_ms: 100, event });
+            let quota = syntra_core::phrase!("Usage limit reached. Check usage to see when it resets.", "Лимит использования исчерпан. Проверьте время обновления в разделе лимитов.");
+            emit(AgentEvent::TurnStarted { turn: "a".into(), origin: TurnOrigin::Unknown });
+            emit(AgentEvent::UserMessage { key: "prompt".into(), text: syntra_core::phrase::pick(syntra_core::phrase!("Check the startup time.", "Проверь время запуска."), ru).into_owned().into(), steering: false });
+            emit(AgentEvent::Notice { severity: Severity::Error, text: "Codex could not finish the turn".into(), detail: None });
+            emit(AgentEvent::Notice { severity: Severity::Error, text: quota.into(), detail: None });
+            emit(AgentEvent::TurnEnded { turn: "a".into(), outcome: TurnOutcome::Failed { message: quota.into() } });
+            batches.push(state.take_batch().unwrap());
+            continue;
+        }
         let mut status = SessionStatus { connection: Some(ConnectionId(2)), ..SessionStatus::default() };
         let mut changes = vec![];
         for (n, body) in page.blocks.into_iter().enumerate() {
@@ -349,6 +376,45 @@ fn render(stage: &mut Stage, pages: Vec<Page>, ru: bool, dark: bool, name: &str,
     let tree = reading.accessibility().unwrap();
     assert_eq!(nodes(&tree, Role::List).len(), count);
     assert!(nodes(&tree, Role::ListItem).len() >= count, "{name}");
+    if name.starts_with("prompt-") {
+        let more = if ru { "Показать полностью" } else { "Show more" };
+        let less = if ru { "Свернуть" } else { "Show less" };
+        let toggle = nodes(&tree, Role::ToggleButton).into_iter().find(|n| n.name == more).unwrap();
+        assert_eq!(toggle.expanded, Some(false));
+        assert!(toggle.bounds.w > 72.);
+        assert!(!stage::has(&tree, Role::Text, "timings.csv"));
+        if name.starts_with("prompt-expanded") {
+            let (x, y) = stage::center(toggle.bounds);
+            for event in [Event::MouseMove { x, y, mods: Mods::NONE }, Event::MouseDown { x, y, button: MouseButton::Left, clicks: 1, mods: Mods::NONE }, Event::MouseUp { x, y, button: MouseButton::Left, mods: Mods::NONE }] {
+                reading.event(event, &mut stage.desk);
+                stage.screen.prepare(&mut reading);
+            }
+            let opened = reading.accessibility().unwrap();
+            assert!(nodes(&opened, Role::ToggleButton).iter().any(|n| n.name == less && n.expanded == Some(true)));
+            assert!(stage::has(&opened, Role::Text, "timings.csv"));
+            assert!((nodes(&tree, Role::ListItem)[0].bounds.y - nodes(&opened, Role::ListItem)[0].bounds.y).abs() < 0.01);
+        }
+    }
+    if name.starts_with("timeline-") {
+        let headings = nodes(&tree, Role::ToggleButton);
+        let title = |label: &str| headings.iter().find(|node| node.name.contains(label)).unwrap_or_else(|| panic!("{name} / {label}")).bounds;
+        if name.ends_with("detailed") {
+            assert!(title("git status").y < title("до.png").y);
+            assert!(title("до.png").y < title("git diff").y);
+            assert!(title("git diff").y < title("после.png").y);
+        } else {
+            let commands = title("Выполнил 4 команды");
+            let images = title("Просмотрел 2 изображения");
+            let changes = title("Изменил 2 файла");
+            assert!(!stage::has(&tree, Role::Text, "1 ошибка"));
+            if name.ends_with("compact") {
+                assert_eq!(commands, images);
+                assert_eq!(commands, changes);
+            } else {
+                assert!(commands.y < images.y && images.y < changes.y);
+            }
+        }
+    }
     if name.ends_with("-images") {
         assert!(nodes(&tree, Role::Image).iter().any(|n| n.bounds.w == 24.));
         assert!(nodes(&tree, Role::Image).iter().any(|n| n.bounds.h == 24.));
@@ -397,6 +463,18 @@ fn render(stage: &mut Stage, pages: Vec<Page>, ru: bool, dark: bool, name: &str,
         let pixels = image.pixels;
         stage::png(fs::File::create(dir.join(format!("{name}.png"))).unwrap(), size.0, size.1, &pixels);
     }
+    if name.starts_with("quota-error") {
+        let label = if ru { "Показать лимиты" } else { "View usage limits" };
+        assert_eq!(stage::count(&tree, Role::Button, label), 1);
+        assert!(!stage::has(&tree, Role::Text, "Codex could not finish the turn"));
+        assert!(!stage::has(&tree, Role::Button, if ru { "В работе" } else { "Working" }));
+        let tab = nodes(&tree, Role::Tab).into_iter().find(|n| n.selected == Some(true)).unwrap();
+        assert!(tab.help.as_ref().is_some_and(|s| s.contains(if ru { "Лимит использования исчерпан" } else { "Usage limit reached" })));
+        let button = nodes(&tree, Role::Button).into_iter().find(|n| n.name == label).unwrap();
+        reading.event(Event::A11yInvoke(button.id), &mut stage.desk);
+        stage.screen.prepare(&mut reading);
+        assert!(!nodes(&reading.accessibility().unwrap(), Role::Menu).is_empty());
+    }
     if name.ends_with("-questions") {
         let current = reading.accessibility().unwrap();
         let reply = nodes(&current, Role::Button).into_iter().find(|n| n.name == if ru { "Ответить" } else { "Answer" }).unwrap();
@@ -416,10 +494,87 @@ fn render(stage: &mut Stage, pages: Vec<Page>, ru: bool, dark: bool, name: &str,
     }
 }
 
+fn timeline_modes(stage: &mut Stage) {
+    stage.resize(1280, 900, 1.);
+    let mut group = WorkGroup::default();
+    for (i, cmd) in ["git status", "git diff --stat", "cargo test --test startup", "cargo fmt --check"].into_iter().enumerate() {
+        let mut op = operation(OperationKind::Command, if i == 2 { OperationStatus::Failed } else { OperationStatus::Succeeded });
+        let command = &mut Arc::make_mut(&mut op).operation;
+        command.title = cmd.to_owned();
+        command.input = Some(format!("bash -lc '{cmd}'").into());
+        command.invocation = Some(Invocation::CommandLine);
+        group.operations.push(op);
+        group.order.push(WorkItem::Operation);
+        if let Some(&name) = ["до.png", "после.png"].get(i) {
+            group.images.push(ViewedImage { at_ms: 0, key: name.into(), operation: None, image: ImageSource::Path(name.into()), alt: name.into() });
+            group.order.push(WorkItem::Image);
+        }
+    }
+    for path in ["src/cache.rs", "tests/startup.rs"] {
+        let mut op = operation(OperationKind::Edit, OperationStatus::Succeeded);
+        Arc::make_mut(&mut op).result.changes.push(FileChange {
+            kind: ChangeKind::Modify,
+            path: path.into(),
+            moved_to: None,
+            added: 4,
+            removed: 1,
+            diff: Some("@@ -1 +1,4 @@\n-let ttl = 15;\n+let ttl = 60;\n+let now = Instant::now();\n+let cache = Cache::new(ttl);\n+cache.warm(now);".into()),
+        });
+        group.operations.push(op);
+        group.order.push(WorkItem::Operation);
+    }
+    let mut verify = operation(OperationKind::Command, OperationStatus::Succeeded);
+    Arc::make_mut(&mut verify).output.text = "test cold ... ok".into();
+    let history = vec![
+        user("Проверь время запуска после прогрева кэша и исправь тест холодного старта.", Delivery::Accepted),
+        prose("Сравню два профиля запуска и проверю, когда тест создаёт новый индекс."),
+        Body::Work(group),
+        prose("Тест повторно использовал прогретый индекс. Теперь перед замером создаётся пустой кэш. Запускаю проверку ещё раз."),
+        Body::Work(WorkGroup { operations: vec![verify], ..Default::default() }),
+        prose("Тест прошёл. Холодный запуск занимает **82 мс**, повторный — **28 мс**."),
+    ];
+    for (name, detail) in [("compact", ActivityDetail::Compact), ("standard", ActivityDetail::Standard), ("detailed", ActivityDetail::Detailed)] {
+        let page = Page { detail, ..page(history.clone()) };
+        render(stage, vec![page], true, true, &format!("timeline-{name}"), (1280, 900));
+    }
+}
+
+fn prompt_folding_surface(stage: &mut Stage) {
+    let ru = "Проверь время запуска приложения.\n\n1. Сравни два профиля\n   • Новый проект с пустой базой\n   • Рабочий проект с историей\n\n2. Замерь время до первого кадра\n   • Холодный запуск\n   • Повторный запуск\n\n3. Сравни расход памяти после загрузки.\n4. Сохрани результаты в timings.csv.";
+    let en = "Measure application startup time.\n\n1. Compare two profiles\n   • New project with an empty database\n   • Existing project with chat history\n\n2. Measure time to first frame\n   • Cold start\n   • Warm start\n\n3. Compare memory usage after opening the project.\n4. Save the results to timings.csv.";
+    for (russian, scale, lang, prompt, answer) in [
+        (true, 1., "ru", ru, "Замерил оба профиля. При повторном запуске окно открывается за **28 мс**. Подробные результаты сохранил в таблице."),
+        (false, 1.25, "en", en, "I measured both profiles. A warm start took **28 ms**. I saved the results in the spreadsheet."),
+    ] {
+        stage.resize(1280, 900, scale);
+        for state in ["folded", "expanded"] {
+            render(stage, vec![page(vec![user(prompt, Delivery::Accepted), prose(answer)])], russian, russian, &format!("prompt-{state}-{lang}"), (1280, 900));
+        }
+    }
+}
+
+fn terminal_quota_error_surface(stage: &mut Stage) {
+    for (ru, w, name) in [(true, 1280, "quota-error-ru"), (false, 820, "quota-error-en")] {
+        stage.resize(w, 720, 1.);
+        render(stage, vec![page(Vec::new())], ru, ru, name, (w, 720));
+    }
+}
+
 #[test]
 fn reading_surface() {
     let _shop = Workshop::new();
     let mut stage = Stage::open(false, 1280, 720, 1.);
+    terminal_quota_error_surface(&mut stage);
+    if std::env::var_os("SYNTRA_QUOTA_SHOTS_ONLY").is_some() {
+        stage.close();
+        return;
+    }
+    prompt_folding_surface(&mut stage);
+    if std::env::var_os("SYNTRA_PROMPT_SHOTS_ONLY").is_some() {
+        stage.close();
+        return;
+    }
+    timeline_modes(&mut stage);
     for (w, h) in [(1280, 720), (1366, 768), (1920, 1080)] {
         for scale in [1., 1.5] {
             stage.resize(w, h, scale);

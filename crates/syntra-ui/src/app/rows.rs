@@ -171,11 +171,7 @@ impl Surface {
                         if running {
                             ui.wake_in(Duration::from_secs(if seconds >= 3600 { 60 } else { 1 }))
                         }
-                        if seconds >= 3600 {
-                            quota::duration(l, (seconds / 60) as u32)
-                        } else {
-                            format!("{}:{:02}", seconds / 60, seconds % 60)
-                        }
+                        crate::duration::elapsed((end - start) as u64, ui.russian)
                     })
                     .unwrap_or_default();
                 r.w = (r.w - 30. * k).max(0.);
@@ -183,15 +179,15 @@ impl Surface {
                 let x = r.x + 13. * k;
                 let y = r.y + r.h / 2.;
                 let color = match state {
-                    WorkerStatus::Running => p.green,
-                    WorkerStatus::Completed => p.blue,
+                    WorkerStatus::Running => crate::duration::working(ui),
+                    WorkerStatus::Completed => p.green,
                     WorkerStatus::Failed | WorkerStatus::Lost => p.red,
                     _ => p.secondary,
                 };
                 ui.gfx.dl.circle(Rect::new(x - 3.5 * k, y - 3.5 * k, 7. * k, 7. * k), color);
                 let status = item.value.as_deref().unwrap_or_default();
                 let unit = ui.measure("0", Style::Caption).max(6. * k);
-                let time_w = if r.w > 148. * k { unit * 8. + 6. * k } else { 0. };
+                let time_w = if r.w > 148. * k { (unit * 8.).max(ui.measure(&elapsed, Style::Caption).ceil()) + 6. * k } else { 0. };
                 let time_x = r.right() - time_w - 23. * k;
                 let min_space = if running && matches!(item.action, Action::InspectWorker(..)) { 300. } else { 196. };
                 let status_w = if time_x - x > min_space * k * ui.text_scale { 104. * k * ui.text_scale } else { 0. };
@@ -229,6 +225,18 @@ impl Surface {
             Decor::Heading => {
                 role = Role::Heading;
                 ui.label(r.inset(10. * k, 0.), name, Style::Strong, p.text);
+            }
+            Decor::Metric => {
+                hot(r, ui);
+                let area = r.inset(10. * k, 0.);
+                let value = item.value.as_deref().unwrap_or_default();
+                let width = ui.measure(value, Style::Code).ceil().min(area.w * 0.66);
+                let label = Rect::new(area.x, area.y, (area.w - width - 8. * k).max(0.), area.h);
+                let text = middle(ui, name, label.w, Style::Control);
+                ui.label(label, &text, Style::Control, p.secondary);
+                let right = Rect::new(area.right() - width, area.y, width + 1., area.h);
+                let text = middle(ui, value, right.w, Style::Code);
+                ui.label(right, &text, Style::Code, p.text);
             }
             Decor::Diagnostic | Decor::Command => {
                 hot(r, ui);

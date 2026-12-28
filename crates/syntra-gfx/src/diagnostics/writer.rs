@@ -58,12 +58,14 @@ impl Ring {
         let mut scrolls = 0usize;
         let mut anomalies = 0usize;
         let mut last = None;
+        let mut missing_text = 0;
         let mut longest = 0;
         let mut missed = 0;
         let mut budget = 0.;
         let mut gaps = Vec::new();
         for entry in &self.entries {
             match entry.event {
+                Kind::Transcript { stats, .. } => missing_text += stats.missing_text,
                 Kind::Scroll { data, .. } => {
                     scrolls += 1;
                     anomalies += usize::from(data.reversal || data.reset || data.large_correction);
@@ -87,7 +89,7 @@ impl Ring {
         }
         gaps.sort_unstable();
         let p = |pct| gaps.get(gaps.len() * pct / 100usize).copied();
-        let summary = serde_json::json!({"kind":"summary","format":1,"version":env!("CARGO_PKG_VERSION"),"platform":std::env::consts::OS,"arch":std::env::consts::ARCH,"build":if cfg!(debug_assertions){"debug"}else{"release"},"dropped":dropped(),"evicted":self.discarded,"events":self.entries.len(),"frames":frames,"scrolls":scrolls,"anomalies":anomalies,"submit_interval_us":{"p50":p(50),"p95":p(95),"p99":p(99),"max":longest,"over_budget":missed,"exclude_gaps_us":250000}});
+        let summary = serde_json::json!({"kind":"summary","format":1,"version":env!("CARGO_PKG_VERSION"),"platform":std::env::consts::OS,"arch":std::env::consts::ARCH,"build":if cfg!(debug_assertions){"debug"}else{"release"},"dropped":dropped(),"evicted":self.discarded,"events":self.entries.len(),"frames":frames,"scrolls":scrolls,"missing_text":missing_text,"anomalies":anomalies,"submit_interval_us":{"p50":p(50),"p95":p(95),"p99":p(99),"max":longest,"over_budget":missed,"exclude_gaps_us":250000}});
         writeln!(w, "{summary}")?;
         for entry in &self.entries {
             serde_json::to_writer(&mut *w, entry)?;

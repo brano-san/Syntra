@@ -3,7 +3,7 @@ use super::*;
 
 fn cache(who: &str, observed: i64, deadline: Option<i64>) -> QuotaCache {
     let mut q = QuotaCache::default();
-    let scope = QuotaScope { provider: ProviderKind::Codex, target: Target::Local };
+    let scope = QuotaScope { login: None, provider: ProviderKind::Codex, target: Target::Local };
     let bucket = QuotaBucket { id: "main".into(), name: None, window_minutes: Some(300), used_percent: Some(90.), status: BucketStatus::Warning, resets_at_ms: deadline };
     q.observe(scope, observed, QuotaObservation { account: Some(who.into()), plan: None, availability: QuotaAvailability::Reported, buckets: vec![bucket], coverage: QuotaCoverage::Patch, blocked: None });
     q

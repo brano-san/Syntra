@@ -1,7 +1,7 @@
 use super::*;
 
-pub(super) fn catalogue<'a>(setup: &'a HashMap<(ProviderKind, Target), ProviderSetup>, meta: &SessionMeta) -> &'a [ModelInfo] {
-    match setup.get(&(meta.provider, meta.root.target.clone())) {
+pub(super) fn catalogue<'a>(setup: &'a HashMap<(ProviderKind, Target, Option<u64>), ProviderSetup>, meta: &SessionMeta) -> &'a [ModelInfo] {
+    match setup.get(&(meta.provider, meta.root.target.clone(), meta.history.login)) {
         Some(ProviderSetup::Ready { models, .. }) => models,
         _ => &[],
     }
@@ -237,7 +237,7 @@ impl App {
             add(label(l, model), Choice::Model(m.provider, Some(model.id.clone())), current == Some(&model.id), &model.description)
         }
         if models.is_empty() {
-            let status = match self.setup.get(&(m.provider, m.root.target.clone())) {
+            let status = match self.setup.get(&(m.provider, m.root.target.clone(), m.history.login)) {
                 Some(ProviderSetup::SignedOut { .. }) => L::SignedOut,
                 Some(ProviderSetup::Missing { .. }) => L::Missing,
                 Some(ProviderSetup::Foreign { .. }) => L::Foreign,
@@ -246,7 +246,8 @@ impl App {
                 _ => L::NoData,
             };
             rows.insert(0, Item::new(l.t(status), Action::Disabled).decor(Decor::Diagnostic));
-            rows.push(Item::new(l.t(L::Setup), Action::Check(m.root.target.clone())));
+            let check = if m.history.login.is_some() { Action::LoginRefresh(m.quota_scope()) } else { Action::Check(m.root.target.clone()) };
+            rows.push(Item::new(l.t(L::Setup), check));
         }
         if next.awaiting_catalog || next.model.is_some() && models.is_empty() || !models.is_empty() && !next.available(models) {
             let (name, level) = self.model_names(c);
@@ -255,6 +256,7 @@ impl App {
             rows.insert(0, Item::new(format!("{name} · {level} · {diagnosis}"), Action::Disabled).decor(Decor::Heading));
         }
         rows.extend(self.project_model_items(c));
+        rows.push(Item::new(format!("{} · {}", l.t(L::Accounts), self.login_name(&m.quota_scope())), Action::Open(Panel::Accounts(Some(m.id)))));
         rows
     }
 

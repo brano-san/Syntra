@@ -139,6 +139,15 @@ impl Writer {
             Effect::AddWorkspace { project, target, path } => return self.add_workspace(project, TargetPath { target, path: path.into() }),
             Effect::EditSession { session, edit } => return Ok((Some(self.store.edit_session(session, edit)?), After::Meta(session))),
             Effect::DeleteSession { session } => self.store.delete_session(session, now_ms())?,
+            Effect::OrderProjects(ids) => {
+                self.store.order_projects(ids.clone())?.wait()?;
+                for (index, id) in ids.iter().enumerate() {
+                    if let Some(project) = self.projects.get_mut(id) {
+                        project.order = index as i64 + 1;
+                    }
+                }
+                return Ok((None, After::Nothing));
+            }
             Effect::SaveProject(mut project) => {
                 if let Some(known) = self.projects.get(&project.id) {
                     project.icon_revision = known.icon_revision;
@@ -169,11 +178,12 @@ impl Writer {
         Ok((Some(ticket), After::Nothing))
     }
 
-    fn icon(&mut self, project: ProjectId, original: Option<Vec<u8>>) -> Result<(Option<Ticket<()>>, After)> {
+    fn icon(&mut self, project: ProjectId, original: Option<Vec<u8>>, source: Option<Vec<u8>>, icon: IconState, info: Option<syntra_ui::effect::IconInfo>) -> Result<(Option<Ticket<()>>, After)> {
         let mut known = self.projects.get(&project).cloned().ok_or_else(missing_project)?;
         known.icon_revision = known.icon_revision.checked_add(1).ok_or_else(|| Error::Service(phrase!("This project has reached the icon revision limit.", "Достигнут предел числа версий значка этого проекта.").into()))?;
         known.has_icon = original.is_some();
-        Ok((Some(self.store.set_icon(project, known.icon_revision, original)?), After::Updates(vec![Update::Project(known)])))
+        let ticket = self.store.set_icon_source(project, known.icon_revision, original, source)?;
+        Ok((Some(ticket), After::Updates(vec![Update::Project(known), Update::IconSource { project, info }, Update::ProjectIcon { project, icon }])))
     }
 }
 
@@ -190,7 +200,7 @@ impl Writer {
             Write::Fork { parent, session, .. } => (Some(self.store.fork_session(parent, session.meta, session.blocks, session.draft)?), After::Nothing),
             Write::Create(meta) => (Some(self.store.create_session(meta)?), After::Nothing),
             Write::Save(effect) => self.save(effect)?,
-            Write::Icon { project, original } => self.icon(project, original)?,
+            Write::Icon { project, original, source, icon, info } => self.icon(project, original, source, icon, info)?,
             Write::Decision(decision) => (Some(self.store.decision(decision)?), After::Nothing),
             Write::Quota(quota) => (Some(self.store.save_quota(quota)?), After::Nothing),
             Write::Checkpoint | Write::Flush => (Some(self.store.request_flush()?), After::Nothing),
@@ -255,6 +265,10 @@ impl Shelf {
         Ok(found.blocks)
     }
 
+    pub fn statistics(&self, request: u64, query: &syntra_core::statistics::Query, task: &syntra_core::statistics::Task, cancelled: impl Fn() -> bool) -> Result<Update> {
+        Ok(Update::Statistics { request, report: Some(Arc::new(self.0.statistics(query, task, cancelled)?)) })
+    }
+
     pub fn answer(&self, effect: Effect) -> Result<Update> {
         let _read = syntra_gfx::diagnostics::span("storage");
         Ok(match effect {
@@ -295,7 +309,7 @@ impl Shelf {
         match self.0.icon(project).and_then(Ticket::wait) {
             Ok(None) => IconState::Missing,
             Ok(Some(icon)) => match crate::runtime::decode_icon(&icon.original) {
-                Ok(image) => IconState::Ready(image),
+                Ok(image) => syntra_ui::prepare_icon(image),
                 Err(error) => IconState::Corrupt(error.to_string()),
             },
             Err(error) => IconState::Corrupt(Error::from(error).context(phrase!("Could not read the saved project icon.", "Не удалось прочитать сохранённый значок проекта.")).to_string()),

@@ -27,11 +27,14 @@ fn actions_and_images_survive_restart_and_agent_links_open_the_child() {
     s.wait("Claude thumbnail", |tree| has(tree, Role::Image, "Image 1"));
     s.say(1, "activity");
     s.answer("Both renderings checked.");
-    s.node(Role::ToggleButton, "Edited 1 file · Ran 3 commands");
+    assert!(s.node(Role::ToggleButton, "Edited 1 file").bounds.y < s.node(Role::ToggleButton, "Ran 3 commands").bounds.y);
     assert!(!has(&s.tree(), Role::Image, "before.png"));
     s.click(Role::ToggleButton, "Viewed 2 images");
     s.wait("Codex thumbnails", |tree| has(tree, Role::Image, "after.png"));
-    s.wait("decoded thumbnails", |tree| nodes(tree, Role::Image).iter().any(|node| node.name == "after.png" && node.bounds.h < 70.));
+    s.wait("decoded thumbnails", |tree| {
+        let images = nodes(tree, Role::Image);
+        [("before.png", 80.), ("after.png", 60.)].into_iter().all(|(name, height)| images.iter().any(|n| n.name == name && n.focusable && (n.bounds.h - height).abs() < 0.5))
+    });
     let before = s.node(Role::Image, "before.png").bounds;
     let after = s.node(Role::Image, "after.png").bounds;
     assert!(before.right() < after.x && before.y < after.y && before.w == after.w);
@@ -49,10 +52,10 @@ fn actions_and_images_survive_restart_and_agent_links_open_the_child() {
     s.resize(2000, 1200, 1.25);
     s.shot("agents-125");
     let mut s = s.restart(true, 1.25);
-    s.wait_text("Просмотрено 2 изображения");
-    s.wait_text("Просмотрено 1 изображение");
+    s.wait_text("Просмотрел 2 изображения");
+    s.wait_text("Просмотрел 1 изображение");
     s.wait_text("завершил");
-    s.node(Role::ToggleButton, "Изменил файл · Выполнил 3 команды");
+    assert!(s.node(Role::ToggleButton, "Изменил файл").bounds.y < s.node(Role::ToggleButton, "Выполнил 3 команды").bounds.y);
     s.wait("restored images", |tree| has(tree, Role::Image, "after.png"));
     s.resize(2100, 1350, 1.5);
     s.shot("restored-150");

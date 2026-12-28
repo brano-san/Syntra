@@ -40,6 +40,7 @@ impl From<FrameError> for HostError {
 impl fmt::Display for HostError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self.message.as_str() {
+            "CLI maintenance requires host protocol 7" => phrase!("Update the Syntra helper to check CLI versions.", "Обновите помощник Syntra для проверки версий CLI."),
             "file not found" => phrase!("File or folder not found. Check whether it was moved or deleted.", "Файл или папка не найдены. Проверьте, не переместили ли их или не удалили."),
             "working folder unavailable" => phrase!("Cannot open the working folder. Check its location and permissions in the selected environment.", "Рабочая папка недоступна. Проверьте её расположение и права в выбранной среде."),
             "storage full" => phrase!("No space left. Free space on the destination drive or check your quota.", "Нет места для записи. Освободите место на целевом диске или проверьте квоту."),

@@ -93,7 +93,7 @@ enum Command {
 }
 pub struct Store {
     pub highest_id: u64,
-    writer: Option<Sender<Command>>,
+    writer: Option<Arc<Sender<Command>>>,
     bytes: Arc<AtomicUsize>,
     reader: Reads,
     stop: Sender<()>,
@@ -155,6 +155,7 @@ impl Store {
         let (background, back) = bounded(32);
         let (stop, shutdown) = bounded(1);
         let (ready, opened) = reply();
+        let stats_path = Arc::new(path.clone());
         let read = thread::Builder::new().name("store-read".into()).spawn(move || {
             let _guard = lock;
             match schema::reader(&path) {
@@ -182,7 +183,8 @@ impl Store {
             let _ = write.join();
             return Err(error);
         }
-        let reader = Reads { screen, background, view: None, active: Arc::default() };
+        let writer = Arc::new(writer);
+        let reader = Reads { stats_path, actions: Arc::downgrade(&writer), screen, background, view: None, active: Arc::default() };
         Ok(Self { highest_id, writer: Some(writer), reader, stop, bytes, threads: vec![write, read] })
     }
     fn send(&self, c: Command) -> Result<()> {
@@ -281,6 +283,17 @@ impl Store {
     pub fn edit_project(&self, p: Project) -> Result<Ticket<()>> {
         self.action(move |db| catalog::project(db, p, false))
     }
+    pub fn order_projects(&self, ids: Vec<ProjectId>) -> Result<Ticket<()>> {
+        self.transaction(true, move |db| {
+            let mut statement = db.prepare_cached("UPDATE projects SET ordinal=? WHERE id=?")?;
+            for (index, id) in ids.iter().enumerate() {
+                if statement.execute((index as i64 + 1, id.0))? == 0 {
+                    return Err(Error::Missing);
+                }
+            }
+            Ok(())
+        })
+    }
     pub fn add_workspace(&self, p: ProjectId, w: Workspace) -> Result<Ticket<()>> {
         self.action(move |db| catalog::workspace(db, p, w))
     }
@@ -288,6 +301,7 @@ impl Store {
         self.transaction(true, move |db| {
             if db.prepare_cached("SELECT 1 FROM sessions WHERE project=?1 AND deleted_ms IS NOT NULL AND NOT EXISTS(SELECT 1 FROM sessions WHERE project=?1 AND deleted_ms IS NULL)")?.exists([p.0])? {
                 db.execute("INSERT INTO removed_projects VALUES(?)", [p.0])?;
+                db.execute("DELETE FROM icons WHERE project=?", [p.0])?;
                 return Ok(());
             }
             if db.execute("DELETE FROM projects WHERE id=?", [p.0])? == 0 {
@@ -300,13 +314,35 @@ impl Store {
         self.transaction(true, move |db| trash::register(db, &path))
     }
     pub fn set_icon(&self, p: ProjectId, revision: u32, bytes: Option<Vec<u8>>) -> Result<Ticket<()>> {
-        if bytes.as_ref().is_some_and(|b| b.len() > PAGE_LIMIT) {
+        self.set_icon_source(p, revision, bytes, None)
+    }
+    pub fn set_icon_source(&self, p: ProjectId, revision: u32, bytes: Option<Vec<u8>>, source: Option<Vec<u8>>) -> Result<Ticket<()>> {
+        if bytes.as_ref().is_some_and(|b| b.len() > PAGE_LIMIT) || source.as_ref().is_some_and(|b| b.len() > 128 << 10) {
             return Err(Error::TooLarge);
         }
-        self.action(move |db| catalog::set_icon(db, p, revision, bytes))
+        self.action(move |db| catalog::set_icon(db, p, revision, bytes, source))
     }
     pub fn create_session(&self, m: SessionMeta) -> Result<Ticket<()>> {
         self.action(move |db| catalog::create(db, m))
+    }
+    pub fn save_image(&self, session: SessionId, key: NativeId, data: std::result::Result<ImageData, String>) -> Result<Ticket<()>> {
+        self.transaction(true, move |db| images::save(db, session, &key, data))
+    }
+    pub fn cache_image_preview(&self, session: SessionId, key: NativeId, preview: ImagePreview) -> Result<Ticket<()>> {
+        if preview.bytes.len() > PAGE_LIMIT {
+            return Err(Error::TooLarge);
+        }
+        self.action(move |db| {
+            revision(db, session)?;
+            db.prepare_cached("UPDATE image_blobs SET preview=?,width=?,height=? WHERE preview IS NULL AND digest=(SELECT digest FROM session_images WHERE session=? AND image=?)")?.execute((
+                preview.bytes,
+                preview.original_size.0,
+                preview.original_size.1,
+                session.0,
+                key.as_str(),
+            ))?;
+            Ok(())
+        })
     }
     pub fn fork_session(&self, parent: SessionId, meta: SessionMeta, blocks: u32, draft: Draft) -> Result<Ticket<()>> {
         self.transaction(true, move |db| {
@@ -402,7 +438,9 @@ fn imported_change(change: &syntra_core::session::Change) -> bool {
         transcript::{Body, Delivery, Patch},
     };
     match change {
-        Change::Block { stream: Scope::Foreground, patch: Patch::Put { block, .. } } => matches!(&block.body, Body::User { delivery: Delivery::Accepted, steering: false, .. } | Body::Assistant { complete: true, .. } | Body::Work(_) | Body::Notice { .. }),
+        Change::Block { stream: Scope::Foreground, patch: Patch::Put { block, .. } } => {
+            matches!(&block.body, Body::User { delivery: Delivery::Accepted, steering: false, .. } | Body::Assistant { complete: true, .. } | Body::Work(_) | Body::Image { image: syntra_core::event::ImageSource::Encoded { .. }, .. } | Body::Notice { .. })
+        }
         Change::Block { stream: Scope::Foreground, patch: Patch::Output { .. } } => true,
         _ => false,
     }
@@ -459,7 +497,7 @@ fn persist(db: &mut Connection, writes: &mut [Write]) -> Result<()> {
     TRANSACTIONS.fetch_add(1, Ordering::Relaxed);
     Ok(())
 }
-fn wait_or_erase(db: &mut Connection, input: &Receiver<Command>, trash: &mut Option<trash::Trash>) -> Option<Command> {
+fn wait_or_erase(db: &mut Connection, input: &Receiver<Command>, trash: &mut Option<trash::Trash>, indexing: &mut bool) -> Option<Command> {
     while let Some(old) = trash.as_mut() {
         match input.recv_deadline(old.deadline) {
             Ok(command) => return Some(command),
@@ -474,12 +512,26 @@ fn wait_or_erase(db: &mut Connection, input: &Receiver<Command>, trash: &mut Opt
             },
         }
     }
+    while *indexing {
+        match input.recv_timeout(Duration::from_millis(32)) {
+            Ok(command) => return Some(command),
+            Err(RecvTimeoutError::Disconnected) => return None,
+            Err(RecvTimeoutError::Timeout) => match statistics::backfill(db) {
+                Ok(more) => *indexing = more,
+                Err(e) => {
+                    eprintln!("Syntra: statistics indexing interrupted: {e}");
+                    *indexing = false;
+                }
+            },
+        }
+    }
     input.recv().ok()
 }
 fn write_loop(db: &mut Connection, input: Receiver<Command>, pending: Arc<AtomicUsize>, mut trash: Option<trash::Trash>) {
     let mut next = None;
     let mut failure = None;
-    while let Some(command) = next.take().or_else(|| wait_or_erase(db, &input, &mut trash)) {
+    let mut indexing = true;
+    while let Some(command) = next.take().or_else(|| wait_or_erase(db, &input, &mut trash, &mut indexing)) {
         match command {
             Command::Write(first) => {
                 let deadline = Instant::now() + WINDOW;
@@ -549,12 +601,27 @@ struct Job(Box<ReadAction>);
 
 #[derive(Clone)]
 pub struct Reads {
+    stats_path: Arc<PathBuf>,
+    actions: Weak<Sender<Command>>,
     screen: Sender<Job>,
     background: Sender<Job>,
     view: Option<u64>,
     active: Arc<Mutex<Requests>>,
 }
 impl Reads {
+    pub fn statistics(&self, query: &syntra_core::statistics::Query, task: &syntra_core::statistics::Task, cancelled: impl Fn() -> bool) -> Result<syntra_core::statistics::Report> {
+        let writer = self.actions.upgrade().ok_or(Error::Closed)?;
+        if matches!(task, syntra_core::statistics::Task::Clear) {
+            statistics::validate_range(query)?;
+            let (done, ticket) = reply();
+            enqueue(writer.as_ref(), Command::Action(Box::new(statistics::clear), done, true))?;
+            ticket.wait()?;
+        }
+        let db = schema::reader(&self.stats_path)?;
+        let tx = db.unchecked_transaction()?;
+        statistics::query(&tx, query, task, cancelled)
+    }
+
     pub fn view(&self, id: u64) -> Self {
         Self { view: Some(id), ..self.clone() }
     }
@@ -620,6 +687,15 @@ impl Reads {
     }
     pub fn icon(&self, p: ProjectId) -> Result<Ticket<Option<Icon>>> {
         self.request(Kind::Other, move |db| Ok(db.query_row("SELECT revision,original FROM icons WHERE project=?", [p.0], |r| Ok(Icon { revision: r.get(0)?, original: r.get(1)? })).optional()?))
+    }
+    pub fn icon_source(&self, p: ProjectId) -> Result<Ticket<Option<Vec<u8>>>> {
+        self.request(Kind::Other, move |db| Ok(db.query_row("SELECT source FROM icon_sources WHERE project=?", [p.0], |r| r.get(0)).optional()?))
+    }
+    pub fn image(&self, session: SessionId, key: NativeId, preview: bool) -> Result<Ticket<StoredImage>> {
+        self.request(Kind::Other, move |db| images::read(db, session, &key, preview))
+    }
+    pub fn missing_image(&self, session: SessionId, key: NativeId) -> Result<Ticket<ImageOrigin>> {
+        self.request(Kind::Other, move |db| images::missing(db, session, &key))
     }
     pub fn usage(&self, s: SessionId, block: BlockId) -> Result<Ticket<Option<syntra_core::event::TurnUsage>>> {
         self.request(Kind::Other, move |db| {

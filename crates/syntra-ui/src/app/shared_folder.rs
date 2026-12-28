@@ -8,10 +8,14 @@ pub(super) struct Review {
     revision: u64,
     filled: bool,
     owners: Vec<SessionId>,
+    includes_background: bool,
 }
 
 impl Review {
     fn warning(&self, l: Lang) -> String {
+        if self.includes_background {
+            return if l.0 { "Эту папку используют фоновые задачи других чатов" } else { "Background tasks from other chats are using this folder" }.into();
+        }
         match (l.0, self.owners.len()) {
             (true, 1) => "В этой папке работает ещё один чат".into(),
             (false, 1) => "Another chat is active in this folder".into(),
@@ -38,14 +42,19 @@ impl App {
         if c.started || c.scope != Scope::Foreground || c.meta.root.path.is_empty() || !self.settings.enabled(c.meta.provider) {
             return None;
         }
-        let mut owners: Vec<_> = self.chats.values().filter(|other| other.meta.id != c.meta.id && other.meta.root == c.meta.root && other.work_activity() != Activity::Quiet).map(|other| other.meta.id).collect();
+        let mut owners = Vec::new();
+        let mut includes_background = false;
+        for owner in self.chats.values().filter(|other| other.meta.id != c.meta.id && other.meta.root == c.meta.root && other.using_resources()) {
+            includes_background |= owner.work_activity() == Activity::Quiet;
+            owners.push(owner.meta.id);
+        }
         if owners.is_empty() {
             return None;
         }
         owners.sort_unstable();
         let draft = &c.editor.draft;
         let filled = c.attaching == 0 && (!draft.text.trim().is_empty() || !draft.attachments.is_empty());
-        Some(Review { session: c.meta.id, root: c.meta.root.clone(), provider: c.meta.provider, revision: draft.revision, filled, owners })
+        Some(Review { session: c.meta.id, root: c.meta.root.clone(), provider: c.meta.provider, revision: draft.revision, filled, owners, includes_background })
     }
 
     pub(super) fn shared_folder_items(&self, review: Arc<Review>) -> Vec<Item> {

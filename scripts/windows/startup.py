@@ -48,6 +48,7 @@ kernel.WaitForSingleObject.argtypes = [w.HANDLE, w.DWORD]
 kernel.CloseHandle.argtypes = [w.HANDLE]
 kernel.TerminateProcess.argtypes = [w.HANDLE, w.UINT]
 kernel.GetExitCodeProcess.argtypes = [w.HANDLE, c.POINTER(w.DWORD)]
+kernel.GetProcessTimes.argtypes = [w.HANDLE] + [c.POINTER(c.c_uint64)] * 4
 kernel.K32GetProcessMemoryInfo.argtypes = [w.HANDLE, c.POINTER(Memory), w.DWORD]
 kernel.CopyFileExW.argtypes = [w.LPCWSTR, w.LPCWSTR, c.c_void_p, c.c_void_p, c.c_void_p, w.DWORD]
 kernel.CreateProcessW.argtypes = [
@@ -70,7 +71,13 @@ def environment(home, data, bin_dir):
     return c.create_unicode_buffer("".join(f"{k}={env[k]}\0" for k in sorted(env, key=str.upper)))
 
 
-def launch(desktop, name, exe, env):
+def process_time(handle):
+    times = [c.c_uint64() for _ in range(4)]
+    checked(kernel.GetProcessTimes(handle, *(c.byref(t) for t in times)))
+    return (times[2].value + times[3].value) / 10**7
+
+
+def launch(desktop, name, exe, env, icons=False):
     proc = Process()
     info = Startup(size=c.sizeof(Startup), desktop=name)
     hwnd = None
@@ -110,6 +117,11 @@ def launch(desktop, name, exe, env):
             row[f"ws_{ms}_mib"] = memory.working_set / 2**20
             row[f"private_{ms}_mib"] = memory.private / 2**20
         row["peak_ws_mib"] = memory.peak / 2**20
+        if icons:
+            begin = time.perf_counter()
+            used = process_time(proc.handle)
+            time.sleep(3.2)
+            row["idle_core_pct"] = 100 * (process_time(proc.handle) - used) / (time.perf_counter() - begin)
     finally:
         try:
             if kernel.WaitForSingleObject(proc.handle, 0) == 258:
@@ -130,6 +142,24 @@ def copy_unbuffered(source, dest):
     checked(kernel.CopyFileExW(str(source), str(dest), None, None, None, 0x1000 | 1))
 
 
+def seed_icons(seed):
+    capsule = Path(__file__).resolve().parents[2] / "crates/syntra/tests/fixtures/capsule.xml"
+    ns = 'xmlns:android="http://schemas.android.com/apk/res/android"'
+    for i, color in enumerate(("3970d4", "129b86", "9260b2", "b45b32")):
+        main = seed / f"Lab-{i}" / "app/src/main"
+        res = main / "res"
+        for folder in ("drawable", "mipmap-anydpi-v26", "values"):
+            (res / folder).mkdir(parents=True)
+        shutil.copyfile(capsule, res / "drawable/capsule.xml")
+        (main / "AndroidManifest.xml").write_text(
+            f'<manifest {ns}><application android:icon="@mipmap/launcher"/></manifest>', encoding="utf8")
+        (res / "mipmap-anydpi-v26/launcher.xml").write_text(
+            f'<adaptive-icon {ns}><background android:drawable="@color/bg"/>'
+            '<foreground android:drawable="@drawable/capsule"/></adaptive-icon>', encoding="utf8")
+        (res / "values/colors.xml").write_text(
+            f'<resources><color name="bg">#{color}</color></resources>', encoding="utf8")
+
+
 def run(args, desktop, name, work):
     bin_dir = work / "bin"
     bin_dir.mkdir()
@@ -137,6 +167,8 @@ def run(args, desktop, name, work):
         shutil.copyfile(args.bin / f"fake-{provider}.exe", bin_dir / f"{provider}.exe")
     seed = work / "seed"
     subprocess.run([args.bin / "syntra-lab.exe", "seed", seed, "--words", "1000000", "--sessions", "24"], check=True)
+    if args.icons:
+        seed_icons(seed)
     with closing(sqlite3.connect(seed / "syntra.db")) as db:
         if db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
             raise RuntimeError("Seed has uncheckpointed WAL")
@@ -155,7 +187,17 @@ def run(args, desktop, name, work):
                     copy_unbuffered(args.bin / "syntra.exe", exe)
                 env = environment(home, data, bin_dir)
                 for phase in ("fresh_data" if args.reuse_exe else "first_copy", "warm"):
-                    row = launch(desktop, name, exe, env)
+                    row = launch(desktop, name, exe, env, args.icons)
+                    if args.icons and profile == "history":
+                        with closing(sqlite3.connect((data / "syntra.db").as_uri() + "?mode=ro", uri=True)) as db:
+                            cached = db.execute(
+                                "SELECT revision, original, source FROM icons JOIN icon_sources USING(project) ORDER BY project"
+                            ).fetchall()
+                        if len(cached) != 4 or len({png for _, png, _ in cached}) != 4:
+                            raise RuntimeError("Expected four distinct cached icons")
+                        if phase == "warm" and cached != first:
+                            raise RuntimeError("Unchanged icons were rewritten on restart")
+                        first = cached
                     group = f"{profile}.{phase}"
                     groups.setdefault(group, []).append(row)
                     print(json.dumps(dict(group=group, trial=trial + 1, **row)), flush=True)
@@ -178,6 +220,7 @@ def main():
     parser.add_argument("bin", type=Path, help="Cargo profile containing Syntra and syntra-lab binaries")
     parser.add_argument("--count", type=int, default=20, help="Paired trials per profile")
     parser.add_argument("--reuse-exe", action="store_true", help="Run the same executable with each fresh data directory")
+    parser.add_argument("--icons", action="store_true", help="Seed four Android launchers and verify unchanged cached icons on restart")
     args = parser.parse_args()
     args.bin = args.bin.resolve(strict=True)
     if args.count < 1:

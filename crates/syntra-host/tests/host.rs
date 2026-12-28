@@ -58,6 +58,33 @@ fn shutdown(host: &HostHandle, rx: &Receiver<HostEvent>) {
 }
 
 #[test]
+fn maintenance_probes_the_selected_program_without_forwarding_session_arguments() {
+    use syntra_core::event::ProviderKind;
+    use syntra_core::maintenance::{Issue, Method, Ticket};
+    let (host, rx) = start(true);
+    let mut plan = launch(&["flood"]);
+    plan.env.push(("SYNTRA_TEST_EXTRA".into(), Some("ignored".into())));
+    let Reply::Resolved { executable, .. } = reply(&rx, host.request(Request::Resolve { launch: plan.clone() })).unwrap() else { panic!("wrong reply") };
+    let request = |provider, install| {
+        let op = Request::Maintenance { launch: plan.clone(), provider, install };
+        let Reply::Maintenance(report) = reply(&rx, host.request(op)).unwrap() else { panic!("wrong reply") };
+        report
+    };
+    let report = request(ProviderKind::Codex, None);
+    assert_eq!(report.executable, executable);
+    assert_eq!(report.installed.as_deref(), Some("0.177.4"));
+    assert_eq!(report.method, Method::Other);
+    assert_eq!(report.issue, Some(Issue::Manual));
+    assert!(report.ticket.is_none());
+    let ticket = Ticket { provider: ProviderKind::Codex, executable, installed: "0.177.4".into(), latest: "0.178.0".into(), channel: "latest".into(), method: Method::Npm };
+    assert_eq!(request(ProviderKind::Codex, Some(Box::new(ticket))).issue, Some(Issue::Changed));
+    let wrong = request(ProviderKind::Claude, None);
+    assert_eq!(wrong.issue, Some(Issue::Version));
+    assert!(wrong.installed.is_none());
+    shutdown(&host, &rx);
+}
+
+#[test]
 #[ignore = "reports local start and write latencies"]
 fn local_send_timing() {
     use std::time::Instant;

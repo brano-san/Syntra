@@ -28,6 +28,7 @@ pub(super) struct Process {
     pub deferred: VecDeque<SessionId>,
     pub samples: VecDeque<(Option<ConnectionId>, Vec<u8>)>,
     idle_since: Option<Instant>,
+    account_until: Option<Instant>,
     prepared_until: Option<Instant>,
     pub probe_until: Option<Instant>,
     pub initialized: bool,
@@ -36,6 +37,18 @@ pub(super) struct Process {
 }
 
 impl Process {
+    pub(super) fn account_error(&self, expected: Option<u64>) -> Option<DisconnectReason> {
+        if self.signed_out {
+            return Some(DisconnectReason::SignedOut);
+        }
+        let expected = expected?;
+        match self.adapter.account_tag() {
+            Some(current) if expected == current || self.adapter.legacy_account_tag() == Some(expected) => None,
+            Some(_) => Some(DisconnectReason::AccountMismatch),
+            None => Some(DisconnectReason::HistoryUnverified),
+        }
+    }
+
     pub(super) fn setup_status(&self) -> ProviderSetup {
         if self.signed_out {
             let command = match self.scope.provider {
@@ -98,7 +111,7 @@ impl Engine {
         } else if let Some(source) = &meta.history.forked_from {
             open = super::fork::opening(&meta, source.clone());
         }
-        let scope = QuotaScope { provider: meta.provider, target: meta.root.target.clone() };
+        let scope = QuotaScope { login: meta.history.login, provider: meta.provider, target: meta.root.target.clone() };
         let key = match &open {
             Open::Resume(key) => Some(key),
             Open::New { wanted } if meta.provider == ProviderKind::Claude => Some(wanted),
@@ -122,7 +135,7 @@ impl Engine {
         self.publish_one(id);
         self.commit();
         if let Some(s) = self.sessions.remove(&id) {
-            let resume = Resume { through: s.published, next_block: s.state.transcript().len() as u32, workers: s.state.workers().clone(), streams: s.streams.into_iter().collect() };
+            let resume = Resume { failure: s.state.status().failure, through: s.published, next_block: s.state.transcript().len() as u32, workers: s.state.workers().clone(), streams: s.streams.into_iter().collect() };
             self.saved.insert(id, (s.meta, resume));
         }
     }
@@ -163,17 +176,28 @@ impl Engine {
         }
     }
 
+    pub(super) fn check_profile(&mut self, scope: QuotaScope) {
+        if !self.settings.accepts_login(&scope) || !self.settings.enabled(scope.provider) || self.closing.is_some() {
+            return;
+        }
+        if self.processes.values().any(|p| p.scope == scope && p.can_refresh()) {
+            self.read_usage(scope, true);
+        } else if !self.processes.values().any(|p| p.scope == scope && (!p.initialized || p.probe_until.is_some())) {
+            self.start(scope, None);
+        }
+    }
+
     pub(super) fn setup(&mut self, target: Target) {
         for provider in ProviderKind::ALL {
             if !self.settings.enabled(provider) {
                 continue;
             }
-            let scope = QuotaScope { provider, target: target.clone() };
+            let scope = QuotaScope { login: None, provider, target: target.clone() };
             let process = self.processes.values().find(|p| p.scope == scope && p.reusable() && p.catalog_owner && (provider == ProviderKind::Codex || p.probe_until.is_some() || !p.initialized));
             if let Some(p) = process {
                 let signed_out = p.signed_out;
                 let setup = p.setup_status();
-                self.emit(Update::Setup { provider, target: target.clone(), setup });
+                self.emit(Update::Setup { login: scope.login, provider, target: target.clone(), setup });
                 if provider == ProviderKind::Codex {
                     if let Some(conn) = self.processes.iter().find_map(|(id, p)| (p.scope == scope).then_some(*id)) {
                         self.call(conn, |a, out| a.refresh_models(out));
@@ -202,7 +226,7 @@ impl Engine {
         if self.closing.is_some() || !self.settings.enabled(ProviderKind::Codex) || !target.is_local() && !self.hosts.get(&target).is_some_and(|h| h.ready) {
             return;
         }
-        let scope = QuotaScope { provider: ProviderKind::Codex, target };
+        let scope = QuotaScope { login: None, provider: ProviderKind::Codex, target };
         if let Some(p) = self.processes.values_mut().find(|p| p.prepared_until.is_some()) {
             if p.scope == scope && !p.signed_out {
                 p.prepared_until = Some(self.now + PREPARE);
@@ -242,6 +266,18 @@ impl Engine {
         if self.closing.is_some() || !self.settings.enabled(scope.provider) {
             return;
         }
+        if self.updating(scope.provider, &scope.target) {
+            if let Some(id) = session {
+                self.reject_with(id, None, RejectReason::Busy, maintenance_message());
+            }
+            return;
+        }
+        if !self.settings.accepts_login(&scope) {
+            if let Some(id) = session {
+                self.reject_with(id, None, RejectReason::Refused, phrase!("This login profile is unavailable. Select a saved profile in a new chat.", "Этот профиль недоступен. Выберите сохранённый профиль в новом чате."));
+            }
+            return;
+        }
         let shared = self.processes.iter().find(|(_, p)| scope.provider == ProviderKind::Codex && p.scope == scope).map(|(c, _)| *c);
         let conn = shared.unwrap_or_else(ConnectionId::fresh);
         let spec = session.and_then(|id| {
@@ -255,7 +291,7 @@ impl Engine {
                 Ok(adapter) if adapter.connection() == conn && adapter.provider() == scope.provider => adapter,
                 result => {
                     let e = result.err().unwrap_or(Error::InvalidData).context(phrase!("Could not prepare the provider connection.", "Не удалось подготовить подключение к провайдеру."));
-                    self.emit(Update::Setup { provider: scope.provider, target: scope.target, setup: ProviderSetup::Failed { reason: e.to_string() } });
+                    self.emit(Update::Setup { login: scope.login, provider: scope.provider, target: scope.target, setup: ProviderSetup::Failed { reason: e.to_string() } });
                     if let Some(id) = session {
                         self.disconnect(id, DisconnectReason::ProtocolError, e.to_string());
                     }
@@ -282,6 +318,7 @@ impl Engine {
                     deferred: VecDeque::new(),
                     samples: VecDeque::new(),
                     idle_since: None,
+                    account_until: None,
                     prepared_until: prepare.then_some(self.now + PREPARE),
                     probe_until: session.is_none().then_some(self.now + PROBE),
                     initialized: false,
@@ -290,7 +327,7 @@ impl Engine {
                 },
             );
             if !prepare {
-                self.emit(Update::Setup { provider: scope.provider, target: scope.target.clone(), setup: ProviderSetup::Checking });
+                self.emit(Update::Setup { login: scope.login, provider: scope.provider, target: scope.target.clone(), setup: ProviderSetup::Checking });
             }
         }
         if let Some(id) = session {
@@ -326,6 +363,17 @@ impl Engine {
         true
     }
 
+    pub(super) fn profile_launch(&self, p: &Process) -> Option<syntra_providers::LaunchPlan> {
+        let mut launch = p.adapter.launch();
+        if p.scope.login.is_some() {
+            if !self.settings.accepts_login(&p.scope) {
+                return None;
+            }
+            launch.env.extend(p.scope.isolated_env(&self.facts.get(&p.scope.target)?.home)?);
+        }
+        Some(launch)
+    }
+
     pub(super) fn launch(&mut self, conn: ConnectionId) {
         if self.closing.is_some() {
             return;
@@ -354,7 +402,11 @@ impl Engine {
         if p.scope.provider == ProviderKind::Claude && p.probe_until.is_none() {
             p.adapter.set_prompt_suggestions(self.settings.prompt_suggestions);
         }
-        let mut launch = p.adapter.launch();
+        let Some(mut launch) = self.processes.get(&conn).and_then(|p| self.profile_launch(p)) else {
+            self.stop(conn, DisconnectReason::TargetMismatch, Error::TargetMismatch.to_string());
+            return;
+        };
+        let Some(p) = self.processes.get(&conn) else { return };
         if p.scope.provider == ProviderKind::Claude && p.probe_until.is_none() && p.members.iter().any(|id| self.sessions.get(id).is_some_and(|s| s.enforce_sandbox)) {
             launch.args.extend(["--settings".into(), r#"{"sandbox":{"enabled":true,"autoAllowBashIfSandboxed":false,"allowUnsandboxedCommands":false,"failIfUnavailable":true}}"#.into()]);
         }
@@ -374,8 +426,36 @@ impl Engine {
 
     fn attach(&mut self, conn: ConnectionId, id: SessionId) {
         let Some(slot) = self.sessions.get(&id).filter(|s| s.connection() == Some(conn)) else { return };
+        let Some(p) = self.processes.get(&conn).filter(|p| p.account_until.is_none()) else { return };
+        if p.scope.provider == ProviderKind::Codex {
+            if let Some(reason) = p.account_error(slot.meta.history.account) {
+                self.disconnect(id, reason, String::new());
+                return;
+            }
+        }
         let spec = slot.spec();
         self.call(conn, |a, out| a.attach(id, spec, out));
+    }
+
+    pub(super) fn account_check(&mut self, conn: ConnectionId, check: syntra_providers::AccountCheck) {
+        use syntra_providers::AccountCheck;
+        let Some(p) = self.processes.get_mut(&conn) else { return };
+        match check {
+            AccountCheck::Pending => p.account_until = Some(self.now + PROBE),
+            AccountCheck::Verified => {
+                if p.account_until.take().is_some() {
+                    let sessions: Vec<_> = p.members.iter().copied().collect();
+                    for id in sessions {
+                        self.attach(conn, id);
+                    }
+                }
+            }
+            AccountCheck::Invalidated(reason) => {
+                if !p.members.is_empty() || p.prepared_until.is_some() {
+                    self.stop(conn, reason, String::new());
+                }
+            }
+        }
     }
 
     pub(super) fn disconnect(&mut self, id: SessionId, reason: DisconnectReason, detail: String) {
@@ -415,7 +495,7 @@ impl Engine {
 
     fn mark_lost(&mut self, id: SessionId, conn: ConnectionId, reason: DisconnectReason, detail: String, resumable: bool, unwritten: &HashSet<(SessionId, NativeId)>) {
         self.abort_review(id);
-        let reason = self.history_lost(id, conn, reason);
+        let reason = if self.closing.is_some() && reason == DisconnectReason::ProcessExited { DisconnectReason::Requested } else { self.history_lost(id, conn, reason) };
         let detail = self.local(&detail);
         let Some(slot) = self.sessions.get_mut(&id).filter(|s| s.connection() == Some(conn)) else { return };
         slot.replacing = false;
@@ -438,8 +518,8 @@ impl Engine {
 
     pub(super) fn stop(&mut self, conn: ConnectionId, reason: DisconnectReason, detail: String) {
         if !matches!(reason, DisconnectReason::Requested | DisconnectReason::SignedOut) && !detail.is_empty() {
-            if let Some(p) = self.processes.get(&conn).filter(|p| p.catalog_owner && p.probe_until.is_some()) {
-                self.emit(Update::Setup { provider: p.scope.provider, target: p.scope.target.clone(), setup: ProviderSetup::Failed { reason: detail.clone() } });
+            if let Some(p) = self.processes.get(&conn).filter(|p| p.catalog_owner && (p.probe_until.is_some() || p.account_until.is_some())) {
+                self.emit(Update::Setup { login: p.scope.login, provider: p.scope.provider, target: p.scope.target.clone(), setup: ProviderSetup::Failed { reason: detail.clone() } });
             }
         }
         if let Some(process) = self.processes.get(&conn).filter(|p| p.launched && self.closing.is_none()) {
@@ -469,7 +549,7 @@ impl Engine {
         let ids: Vec<_> = self.processes.iter().filter(|(_, p)| p.scope.target == target).map(|(id, _)| *id).collect();
         for id in ids {
             if let Some(p) = self.processes.get(&id).filter(|_| reason != DisconnectReason::Requested) {
-                self.emit(Update::Setup { target: target.clone(), provider: p.scope.provider, setup: ProviderSetup::Failed { reason: detail.clone() } });
+                self.emit(Update::Setup { login: p.scope.login, target: target.clone(), provider: p.scope.provider, setup: ProviderSetup::Failed { reason: detail.clone() } });
             }
             self.remove(id, reason, detail.clone());
         }
@@ -571,7 +651,7 @@ impl Engine {
                     _ => (DisconnectReason::ProcessExited, ProviderSetup::Failed { reason: error.to_string() }),
                 };
                 if p.catalog_owner {
-                    self.emit(Update::Setup { target: p.scope.target.clone(), provider: p.scope.provider, setup });
+                    self.emit(Update::Setup { login: p.scope.login, target: p.scope.target.clone(), provider: p.scope.provider, setup });
                 }
                 self.remove(connection, reason, error.to_string());
             }
@@ -622,7 +702,7 @@ impl Engine {
                 };
                 if probing && self.closing.is_none() && self.processes.contains_key(&connection) {
                     let reason = format!("{detail} {}", phrase!("Setup could not finish. Check the CLI installation and sign-in.", "Проверка прервалась. Проверьте установку CLI и вход в аккаунт."));
-                    self.emit(Update::Setup { target: scope.target, provider: scope.provider, setup: ProviderSetup::Failed { reason } });
+                    self.emit(Update::Setup { login: scope.login, target: scope.target, provider: scope.provider, setup: ProviderSetup::Failed { reason } });
                 }
                 let reason = if self.closing.is_some() { DisconnectReason::Requested } else { DisconnectReason::ProcessExited };
                 self.remove(connection, reason, detail);
@@ -637,7 +717,7 @@ impl Engine {
     }
 
     pub(super) fn idle_deadline(&self) -> Option<Instant> {
-        self.processes.values().filter_map(|p| p.probe_until.or(p.prepared_until).or_else(|| p.idle_since.map(|s| s + IDLE))).chain(self.hosts.values().filter(|h| !h.ready).map(|h| h.connecting_until)).min()
+        self.processes.values().filter_map(|p| p.probe_until.or(p.account_until).or(p.prepared_until).or_else(|| p.idle_since.map(|s| s + IDLE))).chain(self.hosts.values().filter(|h| !h.ready).map(|h| h.connecting_until)).min()
     }
 
     pub(super) fn idle(&mut self) {
@@ -657,7 +737,7 @@ impl Engine {
         }
         let mut stop = Vec::new();
         for (conn, p) in &mut self.processes {
-            if let Some(end) = p.probe_until.or(p.prepared_until) {
+            if let Some(end) = p.probe_until.or(p.account_until).or(p.prepared_until) {
                 if self.now >= end {
                     stop.push(*conn);
                 }
@@ -687,9 +767,14 @@ impl Engine {
             }
         }
         for conn in stop {
+            if self.processes.get(&conn).is_some_and(|p| p.account_until.is_some() && !p.members.is_empty()) {
+                let detail = self.local(phrase!("Codex did not confirm the account in time. Check sign-in before reconnecting.", "Codex не подтвердил аккаунт вовремя. Проверьте вход перед повторным подключением."));
+                self.stop(conn, DisconnectReason::HistoryUnverified, detail);
+                continue;
+            }
             if let Some(p) = self.processes.get(&conn).filter(|p| p.catalog_owner && p.probe_until.is_some()) {
                 let reason = format!("{} {} {}", phrase!("The provider did not respond within", "Провайдер не ответил за"), PROBE.as_secs(), phrase!("s. Check network access and CLI sign-in, then retry.", "с. Проверьте сеть и вход в CLI, затем повторите попытку."));
-                self.emit(Update::Setup { target: p.scope.target.clone(), provider: p.scope.provider, setup: ProviderSetup::Failed { reason } });
+                self.emit(Update::Setup { login: p.scope.login, target: p.scope.target.clone(), provider: p.scope.provider, setup: ProviderSetup::Failed { reason } });
             }
             self.stop(conn, DisconnectReason::Requested, String::new());
         }

@@ -4,6 +4,7 @@ use std::process::{Command, ExitCode, Stdio};
 fn main() -> io::Result<ExitCode> {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
+        Some("--version") if args.next().is_none() && std::env::var_os("SYNTRA_TEST_EXTRA").is_none() => println!("codex-cli 0.177.4"),
         Some("echo") => {
             io::copy(&mut io::stdin().lock(), &mut io::stdout().lock())?;
             io::stderr().write_all(&vec![b'x'; 128 << 10])?;

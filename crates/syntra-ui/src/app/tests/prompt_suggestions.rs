@@ -174,3 +174,39 @@ fn suggestions_default_on_explain_usage_and_only_request_for_idle_empty_composer
         assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::SuggestPrompt { .. })));
     }
 }
+
+#[test]
+fn four_panes_keep_offers_while_only_the_active_editor_accepts_tab() {
+    let mut a = scene(3);
+    let mut cx = Window::default();
+    let ids = a.chats.iter().filter_map(|(&id, c)| c.status.connection.map(|link| (id, link))).collect::<Vec<_>>();
+    assert_eq!(ids.len(), 4);
+    for &(id, connection) in &ids {
+        publish(&mut a, id, |s| {
+            s.approvals.clear();
+        });
+        finish(&mut a, id, "end");
+        a.update(Update::PromptSuggestion { session: id, connection, turn: "end".into(), text: format!("Suggestion {}", id.0) });
+        a.drain();
+    }
+    let active = a.current().unwrap();
+    a.take_effects();
+    let count = |app: &App| app.surface.tree.nodes.iter().filter(|n| n.role == Role::Edit && n.help.as_deref().is_some_and(|s| s.starts_with("Suggestion "))).count();
+    frame(&mut a, 2140.);
+    assert_eq!(count(&a), 4);
+    a.event(Event::Focus(false), &mut cx);
+    let mut gfx = Gfx::new(TestText, 1024);
+    a.frame(&mut gfx, FrameInfo { focused: false, ..info(2140., 1100.) });
+    assert_eq!(count(&a), 4);
+    a.event(Event::Focus(true), &mut cx);
+    a.show(Panel::Settings, Rect::default());
+    frame(&mut a, 2140.);
+    assert_eq!(count(&a), 4);
+    key(&mut a, &mut cx, Key::Escape, Mods::NONE);
+    a.focus_field(Field::Composer(active));
+    key(&mut a, &mut cx, Key::Tab, Mods::NONE);
+    for &(id, _) in &ids {
+        assert_eq!(a.chats[&id].editor.draft.text.is_empty(), id != active);
+    }
+    assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::SuggestPrompt { .. } | Effect::Submit(_))));
+}

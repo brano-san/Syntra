@@ -42,8 +42,9 @@ impl SnapshotData {
         let mut rows = std::collections::BinaryHeap::new();
         for session in sessions.values().filter(|s| !s.meta.archived && settings.enabled(s.meta.provider)) {
             let state = session.state.status();
-            let kind = match state.activity() {
+            let kind = match state.activity_with(session.state.workers()) {
                 Activity::NeedsAnswer => 1,
+                _ if state.failure.is_some() => 3,
                 Activity::Running => 2,
                 Activity::Quiet => match state.last_outcome {
                     Some(TurnOutcome::Failed { .. }) => 3,

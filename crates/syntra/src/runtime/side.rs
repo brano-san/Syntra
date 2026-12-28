@@ -176,7 +176,10 @@ impl Engine {
             self.write_sample(connection, parent, bytes);
             return;
         }
-        let mut launch = process.adapter.launch();
+        let Some(mut launch) = self.profile_launch(process) else {
+            self.emit(Update::SideReply { session, request, text: String::new(), done: true, failed: true });
+            return;
+        };
         launch.args = options();
         if let Some(model) = &self.sessions[&session].meta.settings.model {
             launch.args.extend(["--model".into(), model.clone()]);

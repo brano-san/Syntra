@@ -57,6 +57,10 @@ unsafe fn composition(hwnd: HWND, kind: IME_COMPOSITION_STRING) -> Preedit {
     preedit_from_utf16(&units, cursor)
 }
 
+pub(super) fn third_press(previous: (u32, f32, f32), current: (u32, f32, f32), interval: u32, bounds: (i32, i32)) -> bool {
+    current.0.wrapping_sub(previous.0) <= interval && (current.1 - previous.1).abs() * 2. <= bounds.0 as f32 && (current.2 - previous.2).abs() * 2. <= bounds.1 as f32
+}
+
 fn mouse_button(msg: u32, wp: WPARAM) -> Option<MouseButton> {
     match msg {
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_LBUTTONUP => Some(MouseButton::Left),
@@ -172,10 +176,21 @@ pub(super) unsafe fn handle(s: &Shared, hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             if matches!(msg, WM_LBUTTONUP | WM_MBUTTONUP | WM_RBUTTONUP | WM_XBUTTONUP) {
                 s.send(Event::MouseUp { x, y, button, mods: mods() });
                 if wp.0 & 0x73 == 0 && GetCapture() == hwnd {
+                    s.releasing_middle.set(button == MouseButton::Middle);
                     let _ = ReleaseCapture();
+                    s.releasing_middle.set(false);
                 }
             } else {
-                let clicks = if matches!(msg, WM_LBUTTONDBLCLK | WM_MBUTTONDBLCLK | WM_RBUTTONDBLCLK | WM_XBUTTONDBLCLK) { 2 } else { 1 };
+                let previous = s.double_press.take();
+                let clicks = match msg {
+                    WM_LBUTTONDBLCLK => {
+                        s.double_press.set(Some((GetMessageTime() as u32, x, y)));
+                        2
+                    }
+                    WM_LBUTTONDOWN if previous.is_some_and(|p| third_press(p, (GetMessageTime() as u32, x, y), GetDoubleClickTime(), (GetSystemMetrics(SM_CXDOUBLECLK), GetSystemMetrics(SM_CYDOUBLECLK)))) => 3,
+                    WM_MBUTTONDBLCLK | WM_RBUTTONDBLCLK | WM_XBUTTONDBLCLK => 2,
+                    _ => 1,
+                };
                 if GetCapture() != hwnd {
                     SetCapture(hwnd);
                 }

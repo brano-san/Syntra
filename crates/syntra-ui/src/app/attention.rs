@@ -1,4 +1,5 @@
 use super::*;
+use syntra_core::records::UnreadResult;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub(super) enum Mark {
@@ -21,26 +22,54 @@ impl Mark {
 pub(super) struct Notice {
     answer: Option<BlockId>,
     result: Option<Mark>,
+    waiting_for_agents: bool,
 }
 
 impl Notice {
+    pub(super) fn restore(result: Option<UnreadResult>) -> Self {
+        Self {
+            result: result.map(|r| match r {
+                UnreadResult::Completed => Mark::Finished,
+                UnreadResult::Failed => Mark::Failed,
+            }),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn unread(self) -> Option<UnreadResult> {
+        match self.result {
+            Some(Mark::Failed) => Some(UnreadResult::Failed),
+            Some(Mark::Finished) => Some(UnreadResult::Completed),
+            _ => None,
+        }
+    }
+
     pub(super) fn mark(self) -> Option<Mark> {
         self.answer.map(|_| Mark::Answer).or(self.result)
     }
 
     pub(super) fn status(&mut self, before: &SessionStatus, after: &SessionStatus, prefs: Notifications) -> bool {
+        self.session(before, after, &Workers::default(), prefs)
+    }
+
+    pub(super) fn session(&mut self, before: &SessionStatus, after: &SessionStatus, workers: &Workers, prefs: Notifications) -> bool {
         let mut new = false;
         let mut answer = None;
         for a in after.approvals.iter().filter(|a| !a.answered) {
             let added = !before.approvals.iter().any(|b| !b.answered && b.request.id == a.request.id);
-            new |= added && prefs.approvals;
+            new |= added && if matches!(a.request.subject, ApprovalSubject::Questions(_)) { prefs.questions } else { prefs.approvals };
             if answer.is_none() && (added || self.answer.is_some_and(|first| a.block >= first)) {
                 answer = Some(a.block);
             }
         }
         self.answer = answer;
-        if after.finished_turns > before.finished_turns {
+        if after.turn.is_some() && after.turn_id() != before.turn_id() || after.finished_turns > before.finished_turns {
+            self.result = None;
+            self.waiting_for_agents = false;
+        }
+        if after.turn.is_none() && after.finished_turns > before.finished_turns {
             match after.last_outcome {
+                Some(TurnOutcome::Completed) if workers.has_running_agents() => self.waiting_for_agents = true,
                 Some(TurnOutcome::Completed) => {
                     self.result = Some(Mark::Finished);
                     new |= prefs.replies;
@@ -52,7 +81,11 @@ impl Notice {
                 _ => {}
             }
         }
-        if matches!(after.link, Link::Lost { .. }) && before.link != after.link {
+        if matches!(after.link, Link::Lost { .. }) && before.link != after.link && before.failure.is_none() {
+            self.fail();
+            new |= prefs.errors;
+        }
+        if after.failure.is_some() && before.failure.is_none() {
             self.fail();
             new |= prefs.errors;
         }
@@ -60,7 +93,17 @@ impl Notice {
     }
 
     pub(super) fn fail(&mut self) {
+        self.waiting_for_agents = false;
         self.result = Some(Mark::Failed);
+    }
+
+    pub(super) fn agents_updated(&mut self, workers: &Workers, prefs: Notifications) -> bool {
+        if !self.waiting_for_agents || workers.has_running_agents() {
+            return false;
+        }
+        self.waiting_for_agents = false;
+        self.result = Some(Mark::Finished);
+        prefs.replies
     }
 }
 
@@ -149,7 +192,20 @@ impl Chat {
     }
 
     pub(super) fn mark(&self) -> Option<Mark> {
-        self.waits_for_answer().then_some(Mark::Answer).or(self.notice.mark())
+        self.waits_for_answer().then_some(Mark::Answer).or(self.status.failure.map(|_| Mark::Failed)).or(self.notice.mark())
+    }
+
+    pub(super) fn failure_label(&self, lang: Lang) -> Option<String> {
+        let failure = self.status.failure?;
+        let mut label = syntra_core::phrase::pick(failure.label(), lang.0).into_owned();
+        let active = self.workers.active();
+        for (kind, count) in [(WorkerKind::Agent, active.agents), (WorkerKind::Task, active.tasks)] {
+            if count > 0 {
+                label.push_str(" · ");
+                label.push_str(&lang.count(kind, count));
+            }
+        }
+        Some(label)
     }
 }
 
@@ -182,7 +238,7 @@ impl App {
     }
 
     pub(super) fn acknowledge(&mut self, id: SessionId) {
-        if self.attention.background() || self.popup.is_some() {
+        if self.attention.background() || self.popup.is_some() || self.gallery.visible() || self.dot_visible() {
             return;
         }
         if let Some(c) = self.chats.get_mut(&id) {

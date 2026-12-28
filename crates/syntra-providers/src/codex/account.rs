@@ -1,10 +1,14 @@
 use super::*;
+use crate::AccountCheck;
 use syntra_core::phrase;
 
 #[derive(Default)]
 pub(super) struct Account {
     id: Option<String>,
+    user: Option<String>,
+    checked: bool,
     pub(super) tag: Option<u64>,
+    pub(super) legacy_tag: Option<u64>,
     plan: Option<String>,
     published: bool,
     pub(super) signed_out: bool,
@@ -52,7 +56,11 @@ fn quota(value: &Value, coverage: QuotaCoverage) -> QuotaObservation {
         }
     }
     let availability = if unlimited && buckets.is_empty() { QuotaAvailability::Unlimited } else { QuotaAvailability::Reported };
-    QuotaObservation { account: field(value, "accountId"), plan, availability, buckets, coverage, blocked }
+    QuotaObservation { account: field(value, "accountId").filter(|s| !s.starts_with("verified:")), plan, availability, buckets, coverage, blocked }
+}
+
+pub(super) fn exhausted(message: &str) -> bool {
+    syntra_core::failure::FailureKind::classify(message) == syntra_core::failure::FailureKind::Quota
 }
 
 pub(super) fn fast_tier(tier: &str) -> bool {
@@ -117,6 +125,7 @@ impl CodexAdapter {
     }
 
     fn signed_out(&mut self, out: &mut Outbox) {
+        out.account_check = Some(AccountCheck::Invalidated(DisconnectReason::SignedOut));
         self.invalidate_models();
         self.owner_epoch = self.owner_epoch.wrapping_add(1);
         self.clear_skills(out);
@@ -139,16 +148,20 @@ impl CodexAdapter {
         let owner = self.account.tag;
         let switched = self.account.signed_out || self.owner_epoch != 0 && !self.account.published;
         self.account.signed_out = false;
-        self.account.tag = string(&value["account"], "email").filter(|s| !s.is_empty()).map(|email| {
-            use std::hash::{Hash, Hasher};
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            email.hash(&mut h);
-            h.finish()
-        });
-        if switched || owner.is_some() && self.account.tag != owner {
+        let user = field(value, "userId").filter(|s| !s.trim().is_empty());
+        self.account.legacy_tag = account_tag(&value["account"], None);
+        self.account.tag = account_tag(&value["account"], user.as_deref());
+        let changed = self.account.checked && (owner != self.account.tag || self.account.user.is_some() && self.account.user != user);
+        out.account_check = Some(if changed { AccountCheck::Invalidated(if self.account.tag.is_some() { DisconnectReason::AccountMismatch } else { DisconnectReason::HistoryUnverified }) } else { AccountCheck::Verified });
+        self.account.checked = true;
+        if switched || changed {
             self.invalidate_models();
             self.call(Pending::Models(Vec::new(), 0), "model/list", json!({}), out);
         }
+        if user != self.account.user || owner != self.account.tag {
+            self.account.id = None;
+        }
+        self.account.user = user;
         self.account.plan = field(&value["account"], "planType");
         if let Some(observation) = self.account.deferred.take() {
             self.publish(observation, out);
@@ -157,6 +170,12 @@ impl CodexAdapter {
 
     pub(super) fn limits(&mut self, asked_ms: i64, value: &Value, out: &mut Outbox) {
         self.publish(quota(value, QuotaCoverage::Full { asked_ms }), out);
+    }
+
+    pub(super) fn quota_exhausted(&mut self, out: &mut Outbox) {
+        if !self.account.signed_out && !self.account.stale {
+            self.patch_quota(QuotaObservation { blocked: Some(true), ..quota(&Value::Null, QuotaCoverage::Patch) }, out);
+        }
     }
 
     fn publish(&mut self, mut observation: QuotaObservation, out: &mut Outbox) {
@@ -170,11 +189,12 @@ impl CodexAdapter {
         if self.account.signed_out {
             return;
         }
-        if observation.account.is_some() {
-            self.account.id = observation.account.clone();
+        observation.plan = observation.plan.or_else(|| self.account.plan.clone());
+        if let Some(id) = observation.account.take() {
+            let verified = self.account.user.as_deref().zip(observation.plan.as_deref()).and_then(|(user, plan)| syntra_core::quota::verified_scope(user, &id, plan));
+            self.account.id = verified.or(Some(id));
         }
         observation.account = self.account.id.clone();
-        observation.plan = observation.plan.or_else(|| self.account.plan.clone());
         self.account.published = true;
         out.account.push(AgentEvent::Quota(observation));
         for mut patch in self.account.patches.drain(..) {
@@ -190,6 +210,7 @@ impl CodexAdapter {
             } else {
                 let same_owner = value["reason"] == "workspaceRoutingReady";
                 if !same_owner {
+                    out.account_check = Some(AccountCheck::Invalidated(DisconnectReason::HistoryUnverified));
                     self.owner_epoch = self.owner_epoch.wrapping_add(1);
                     self.clear_skills(out);
                     self.invalidate_models();
@@ -208,18 +229,21 @@ impl CodexAdapter {
                 }
             }
         } else if !self.account.signed_out && !self.account.stale {
-            let mut observed = quota(&value, QuotaCoverage::Patch);
-            observed.account = self.account.id.clone();
-            if observed.account.is_none() && self.pending.values().any(|p| matches!(p, Pending::Limits(_) | Pending::Account)) {
-                if self.account.patches.len() == 64 {
-                    self.account.patches.pop_front();
-                    self.diagnostics.dropped += 1;
-                }
-                self.account.patches.push_back(observed);
-            } else {
-                self.account.published = true;
-                out.account.push(AgentEvent::Quota(observed));
+            self.patch_quota(quota(&value, QuotaCoverage::Patch), out);
+        }
+    }
+
+    fn patch_quota(&mut self, mut observed: QuotaObservation, out: &mut Outbox) {
+        observed.account = self.account.id.clone();
+        if observed.account.is_none() && self.pending.values().any(|p| matches!(p, Pending::Limits(_) | Pending::Account)) {
+            if self.account.patches.len() == 64 {
+                self.account.patches.pop_front();
+                self.diagnostics.dropped += 1;
             }
+            self.account.patches.push_back(observed);
+        } else {
+            self.account.published = true;
+            out.account.push(AgentEvent::Quota(observed));
         }
     }
 
@@ -252,4 +276,15 @@ impl CodexAdapter {
             self.publish(observed, out);
         }
     }
+}
+
+fn account_tag(account: &Value, user: Option<&str>) -> Option<u64> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut tag = DefaultHasher::new();
+    if let Some(id) = user {
+        ("userId", id).hash(&mut tag);
+    } else {
+        string(account, "email").filter(|s| !s.trim().is_empty())?.hash(&mut tag);
+    }
+    Some(tag.finish())
 }

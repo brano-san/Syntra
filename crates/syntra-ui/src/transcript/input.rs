@@ -1,12 +1,11 @@
 use super::*;
 use syntra_gfx::input::{Key, MouseButton};
-use unicode_segmentation::UnicodeSegmentation;
 use scene::Bar;
 use scroll::{BarDrag, Input};
 
 #[derive(Clone, Copy)]
 pub(super) enum Drag {
-    Text { anchor: TextPosition, x: f32, y: f32 },
+    Text(selection::Drag<TextPosition>),
     Bar(BarDrag),
 }
 
@@ -49,12 +48,12 @@ impl Interactions {
         self.bars.iter().rev().copied().find(|b| if b.horizontal { b.area.contains(x, y) && y >= b.thumb.y - 3. } else { b.area.contains(x, y) && x >= b.thumb.x - 4. })
     }
 
-    fn spot(&self, x: f32, y: f32, clicks: u8) -> Option<(TextPosition, TextPosition)> {
+    fn spot(&self, x: f32, y: f32, clicks: u8, doc: &Document, ctx: &DocContext, ru: bool) -> Option<(TextPosition, TextPosition)> {
         if let Some((r, id)) = self.missing.iter().find(|(r, _)| r.y <= y && r.bottom() > y) {
             if clicks >= 2 {
-                return Some((first(*id), last(*id)));
+                return Some((copy::selection_start(*id), last(*id)));
             }
-            let point = if y < r.y + r.h / 2. { first(*id) } else { last(*id) };
+            let point = if y < r.y + r.h / 2. { copy::selection_start(*id) } else { last(*id) };
             return Some((point, point));
         }
         let dist = |t: &TextHit| {
@@ -65,25 +64,93 @@ impl Interactions {
         };
         let t = self.texts.iter().min_by(|a, b| dist(a).total_cmp(&dist(b)))?;
         let rich = &t.laid.rich;
+        if let selection::Unit::Line(start, _) = t.laid.unit {
+            if rich.text.is_empty() {
+                let at = pos(t.block, t.leaf, start as u64);
+                return Some((at, at));
+            }
+        }
         let (byte, after) = t.laid.layout.hit(&rich.text, x - t.rect.x, y - t.rect.y);
         let point = |i, end| TextPosition { block: t.block, leaf: t.leaf, byte: rich.source(i, end) as u64, after: end };
-        if clicks >= 3 {
-            return Some((point(0, false), point(rich.text.len(), true)));
-        }
-        if clicks == 2 {
-            let at = byte.saturating_sub(usize::from(after));
-            if let Some((i, word)) = rich.text.split_word_bound_indices().find(|(i, w)| (*i..*i + w.len()).contains(&at)) {
-                return Some((point(i, false), point(i + word.len(), true)));
+        if clicks >= 2 {
+            let range = match (clicks, t.laid.unit) {
+                (2, selection::Unit::Line(start, end)) if end - start > rich.text.len() => {
+                    let at = rich.source(byte, after).checked_sub(start)?;
+                    let range = self.line_word(t, start..end, (at, after), doc, ctx, ru)?;
+                    let from = pos(t.block, t.leaf, (start + range.start) as u64);
+                    return Some((from, TextPosition { byte: (start + range.end) as u64, after: true, ..from }));
+                }
+                (2, _) => selection::word(&rich.text, byte, after),
+                (_, selection::Unit::Line(start, end)) => {
+                    let start = pos(t.block, t.leaf, start as u64);
+                    return Some((start, TextPosition { byte: end as u64, after: true, ..start }));
+                }
+                (_, selection::Unit::Lines) => selection::line(&rich.text, byte),
+                (_, selection::Unit::Block) => 0..rich.text.len(),
+            };
+            if !range.is_empty() {
+                return Some((point(range.start, false), point(range.end, true)));
             }
         }
         let p = point(byte, after);
         Some((p, p))
     }
+
+    fn line_word(&self, hit: &TextHit, bounds: Range<usize>, (byte, after): (usize, bool), doc: &Document, ctx: &DocContext, ru: bool) -> Option<Range<usize>> {
+        let block = doc.block(hit.block)?;
+        let word = |text: &str, base: u64| {
+            let base = base as usize;
+            let line = text.get(bounds.start.checked_sub(base)?..bounds.end.checked_sub(base)?)?;
+            Some(selection::word(line, byte, after))
+        };
+        match &block.body {
+            Body::Assistant { text, .. } => word(text, 0),
+            Body::Plan { proposal: Some(text), .. } => word(text, 0),
+            Body::Approval { request, .. } => word(&pick(&copy::approval_text(&request.subject), ru), 0),
+            Body::Work(group) => {
+                let Leaf::Operation { index, field, part } = hit.leaf else { return None };
+                if let Some(page) = self.pages.get(&(hit.block, hit.leaf)).and_then(|&from| ctx.page(hit.block, hit.leaf, block.revision, from)) {
+                    return word(&page.text, page.from);
+                }
+                let record = group.operations.get(index as usize)?;
+                match field {
+                    OperationField::Input => word(&work::input(&record.operation, &ctx.root.path, ru), 0),
+                    OperationField::Output => word(&pick(&record.output.text, ru), record.output.dropped),
+                    OperationField::Error => word(&pick(record.result.error.as_deref()?, ru), 0),
+                    OperationField::Diff => word(record.result.changes.get(part as usize)?.diff.as_deref()?, 0),
+                    OperationField::Title => word(&work::row_title(record, &ctx.root.path, ru), 0),
+                }
+            }
+            _ => None,
+        }
+    }
 }
 
 impl TranscriptView {
-    pub(crate) fn picture_at(&self, x: f32, y: f32) -> bool {
-        self.interact.hit(x, y).is_some_and(|h| matches!(h.action, Action::Picture(_)))
+    pub(crate) fn editing_node(&self, id: u64) -> bool {
+        self.interact.hits.iter().any(|h| h.id == id && matches!(h.action, Action::Edit(block, q) if self.interact.questions.is_editing(block, q)))
+    }
+
+    pub(crate) fn edit_at(&self, x: f32, y: f32) -> Option<u64> {
+        self.interact.hit(x, y).filter(|h| matches!(h.action, Action::Edit(..))).map(|h| h.id)
+    }
+
+    pub(crate) fn begin_autoscroll(&mut self, x: f32, y: f32) -> bool {
+        if self.autoscroll_area().is_none_or(|area| !area.contains(x, y)) || self.interact.drag.is_some() || self.interact.hit(x, y).is_some() || self.interact.bar(x, y).is_some() {
+            return false;
+        }
+        self.scroll.motion = 0.;
+        self.scroll.horizontal = None;
+        self.scroll.settling = None;
+        self.interact.hover = None;
+        self.interact.hint = None;
+        self.dismiss_navigation();
+        self.scroll.sequence = self.scroll.sequence.wrapping_add(1);
+        true
+    }
+
+    pub(crate) fn viewer_at(&self, x: f32, y: f32) -> bool {
+        self.interact.hit(x, y).is_some_and(|h| matches!(h.action, Action::Picture(_) | Action::Enlarge(..)))
     }
 
     pub(crate) fn allows_text_menu(&self) -> bool {
@@ -125,10 +192,10 @@ impl TranscriptView {
                 r.quote = Some(self.quote_text(doc, quote));
                 return r;
             }
-            TextCommand::CopyMessage(block) => messages::original(doc, block),
+            TextCommand::CopyMessage(block) => messages::original(doc, block, self.interact.codex),
             TextCommand::SelectAll => {
                 if !doc.is_empty() {
-                    self.state.selection = Some((first(BlockId(0)), last(BlockId(doc.len() as u32 - 1))));
+                    self.state.selection = Some((copy::selection_start(BlockId(0)), last(BlockId(doc.len() as u32 - 1))));
                 }
                 return r;
             }
@@ -137,7 +204,8 @@ impl TranscriptView {
         r
     }
 
-    pub(super) fn tick<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, area: Rect) {
+    pub(super) fn tick<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, area: Rect) -> Option<selection::Drag<TextPosition>> {
+        self.advance_pan(ui);
         let dt = self.scroll.last_tick.replace(ui.now).map_or(0.016, |last| ui.now.saturating_duration_since(last).as_secs_f64().clamp(0.001, 0.04));
         if self.scroll.motion != 0. {
             let dy = if !ui.animate || self.scroll.motion.abs() < 0.5 { self.scroll.motion } else { self.scroll.motion * (1. - (-dt * 22.).exp()) };
@@ -151,18 +219,61 @@ impl TranscriptView {
                 ui.animate()
             }
         }
-        if let Some(Drag::Text { anchor, x, y }) = self.interact.drag {
-            let speed = (y - area.bottom()).max(0.) - (area.y - y).max(0.);
+        if let Some(Drag::Text(drag)) = self.interact.drag {
+            if self.pan_selection(drag, ui.scale, dt) {
+                ui.animate();
+                return Some(drag);
+            }
+            let speed = drag.speed(area.y, area.h, ui.scale);
             if speed != 0. {
-                let target = self.scroll.top + speed.clamp(-90., 90.) as f64 * dt * 14.;
+                let target = self.scroll.top + speed as f64 * dt;
                 let old = self.scroll.top;
                 self.seek(target, false, Input::new("selection", "tick.autoscroll", target - old));
                 if old != self.scroll.top {
-                    if let Some((_, end)) = self.interact.spot(x, y, 1) {
-                        self.state.selection = Some((anchor, end))
-                    }
                     ui.animate();
                 }
+                return Some(drag);
+            }
+        }
+        None
+    }
+
+    fn selection_order(&self, a: TextPosition, b: TextPosition, doc: &Document) -> std::cmp::Ordering {
+        if a.block != b.block || a.leaf == b.leaf || a == copy::selection_start(a.block) || b == copy::selection_start(b.block) {
+            return a.cmp(&b);
+        }
+        let Some(Body::Work(group)) = doc.block(a.block).map(|block| &block.body) else { return a.cmp(&b) };
+        let timeline = cache::timeline(self.id, a.block).unwrap_or_else(|| Rc::new(work::Timeline::new(group, self.detail, &self.root, self.russian)));
+        let mut positions = [None, None];
+        let mut row = 0;
+        timeline.visible(a.block, &self.state.expanded, |entry| {
+            for (p, index) in [a, b].into_iter().zip(&mut positions) {
+                match (entry, p.leaf) {
+                    (work::Entry::Operation(i), Leaf::Operation { index: at, .. }) if i == at as usize => *index = Some(row),
+                    (work::Entry::Reasoning(_, offset), Leaf::Text) if offset as u64 <= p.byte => *index = Some(row),
+                    _ => {}
+                }
+            }
+            row += 1;
+        });
+        match positions {
+            [Some(left), Some(right)] => left.cmp(&right).then_with(|| a.cmp(&b)),
+            _ => a.cmp(&b),
+        }
+    }
+
+    pub(super) fn extend_drag(&mut self, drag: selection::Drag<TextPosition>, doc: &Document, ctx: &DocContext) {
+        if let Some(range) = self.interact.spot(drag.x, drag.y, drag.clicks, doc, ctx, self.russian) {
+            self.state.selection = Some(drag.extend_by(range, |a, b| self.selection_order(a, b, doc)));
+        }
+    }
+
+    fn move_drag(&mut self, mut drag: selection::Drag<TextPosition>, x: f32, y: f32, doc: &Document, ctx: &DocContext) {
+        if drag.update(x, y) {
+            self.extend_drag(drag, doc, ctx);
+            self.interact.drag = Some(Drag::Text(drag));
+            if self.selection().is_some() {
+                self.interact.pressed = None;
             }
         }
     }
@@ -171,11 +282,23 @@ impl TranscriptView {
         match a {
             Action::Navigate(command) => self.navigate(command, doc),
             Action::Expand(e) => {
-                self.pin_header(e.block);
+                let work = doc.block(e.block).and_then(|block| if let Body::Work(group) = &block.body { Some(group) } else { None });
+                if work.is_some() {
+                    self.interact.disclosure = Some((e, Instant::now()));
+                }
+                if doc.block(e.block).is_some_and(|b| matches!(b.body, Body::User { .. })) {
+                    self.prompt_toggle(e);
+                } else {
+                    self.pin_header(e.block);
+                }
                 if self.state.expanded.contains(&e) {
                     self.state.expanded.retain(|v| *v != e)
                 } else {
-                    self.state.expanded.push(e)
+                    self.state.expanded.push(e);
+                    let nested = Expanded::new(e.block, Some(0));
+                    if e.operation.is_none() && work.and_then(work::solo).is_some() && !self.state.expanded.contains(&nested) {
+                        self.state.expanded.push(nested)
+                    }
                 }
             }
             Action::FoldFile(block, leaf) => {
@@ -183,6 +306,11 @@ impl TranscriptView {
                     self.interact.folded_files.remove(&(block, leaf));
                 }
                 self.pin_header(block);
+            }
+            Action::Enlarge(block, revision, source) => {
+                if let Some(b) = doc.block(block).filter(|b| b.revision == revision) {
+                    r.content = source.resolve(b, ctx, self);
+                }
             }
             Action::CodeOption(region, key) => {
                 if !self.interact.code_options.insert((region, key)) {
@@ -221,13 +349,36 @@ impl TranscriptView {
                 }
             }
             Action::Timestamp(_) => {}
-            Action::CopyMessage(id) => self.complete(messages::original(doc, id), r, out),
+            Action::Quota => r.quota = true,
+            Action::Metrics(block) => {
+                if let Some(Body::Assistant { summary: Some(summary), .. }) = doc.block(block).map(|b| &b.body) {
+                    r.metrics = Some((block, summary.clone()));
+                    self.interact.metrics = None;
+                }
+            }
+            Action::CopyMessage(id) => self.complete(messages::original(doc, id, self.interact.codex), r, out),
             Action::Copy(from, to) => {
-                let copy = messages::source(doc, from, to).unwrap_or_else(|| self.copy_range(doc, from, to));
+                let copy = messages::source(doc, from, to).unwrap_or_else(|| self.copy_range(doc, from, to, None));
                 self.complete(copy, r, out)
             }
             Action::Link(link, cwd) => out.push(Effect::ResolveLink { request: next(), target: ctx.root.target.clone(), base: cwd.unwrap_or_else(|| ctx.root.path.to_string()), link }),
             Action::Picture(pic) => r.gallery = Some(Rc::unwrap_or_clone(pic).image),
+            Action::RetryImage(pic) => {
+                out.push(pic.image.decode(pic.key, 480));
+            }
+            Action::TurnDetails(block) => {
+                if self.following() && block.0 as usize + 1 == doc.len() {
+                    self.jump_to_latest();
+                } else {
+                    self.pin_header(block);
+                }
+                self.interact.turn_details = (self.interact.turn_details != Some(block)).then_some(block);
+            }
+            Action::ImageDetails(block) => {
+                self.pin_header(block.0);
+                self.interact.image_details = (self.interact.image_details != Some(block)).then_some(block);
+            }
+            Action::LocateImage(key) => r.locate_image = Some(key),
             Action::Agent(id) => r.worker = Some(id),
             Action::Retry(id) => r.retry = Some(id),
             Action::Choice(id, q, i) => {
@@ -303,7 +454,8 @@ impl TranscriptView {
                         && if answering {
                             matches!(h.action, Action::Choice(..) | Action::Edit(..) | Action::Reply(..))
                         } else {
-                            matches!(h.action, Action::Link(..) | Action::Agent(_) | Action::CopyMessage(_) | Action::Copy(..) | Action::Retry(_) | Action::CopyPath(_))
+                            matches!(h.action, Action::Link(..) | Action::Enlarge(..) | Action::Agent(_) | Action::CopyMessage(_) | Action::Metrics(_) | Action::Copy(..) | Action::Retry(_) | Action::CopyPath(_))
+                                || matches!(h.action, Action::Expand(e) if doc.block(e.block).is_some_and(|b| matches!(b.body, Body::User { .. })))
                         }
                 });
                 let count = targets.clone().count();
@@ -364,6 +516,7 @@ impl TranscriptView {
                 self.activate(action, doc, ctx, out, &mut r);
             }
             Event::MouseDown { x, y, button: MouseButton::Left, clicks, mods } if area.contains(x, y) => {
+                self.scroll.horizontal = None;
                 self.scroll.motion = 0.;
                 self.interact.hint = None;
                 self.interact.keyboard = None;
@@ -375,16 +528,15 @@ impl TranscriptView {
                     self.begin_bar(bar, x, y);
                 } else {
                     let selectable = action.is_none() || matches!(action, Some(Action::Link(..) | Action::Expand(..)));
-                    if clicks == 1 {
+                    if clicks == 1 && !(selectable && mods.shift) {
                         self.interact.pressed = action.map(|a| (a, x, y))
                     }
                     if selectable {
-                        if let Some((a, b)) = self.interact.spot(x, y, clicks) {
-                            let anchor = if mods.shift { self.state.selection.map_or(a, |s| s.0) } else { a };
-                            self.state.selection = Some((anchor, b));
-                            if clicks == 1 {
-                                self.interact.drag = Some(Drag::Text { anchor, x, y })
-                            }
+                        if let Some(range) = self.interact.spot(x, y, clicks, doc, ctx, self.russian) {
+                            let anchor = self.state.selection.filter(|_| mods.shift).map_or(range, |(a, _)| (a, a));
+                            let drag = selection::Drag::new(anchor, clicks, x, y);
+                            self.state.selection = Some(drag.extend_by(range, |a, b| self.selection_order(a, b, doc)));
+                            self.interact.drag = Some(Drag::Text(drag));
                         }
                     }
                 }
@@ -397,12 +549,7 @@ impl TranscriptView {
                 }
                 match self.interact.drag {
                     Some(Drag::Bar(drag)) => self.drag_bar(drag, x, y),
-                    Some(Drag::Text { anchor, .. }) => {
-                        self.interact.drag = Some(Drag::Text { anchor, x, y });
-                        if let Some((_, end)) = self.interact.spot(x, y, 1) {
-                            self.state.selection = Some((anchor, end))
-                        }
-                    }
+                    Some(Drag::Text(drag)) => self.move_drag(drag, x, y, doc, ctx),
                     None => {
                         let hover = self.interact.hit(x, y).map(|h| h.id);
                         if self.interact.hover == hover && !self.navigator.tracking(x, y) {
@@ -417,10 +564,9 @@ impl TranscriptView {
                     self.drag_bar(drag, x, y);
                     self.finish_bar("release")
                 }
-                if let Some(Drag::Text { anchor, .. }) = self.interact.drag.take() {
-                    if let Some((_, end)) = self.interact.spot(x, y, 1) {
-                        self.state.selection = Some((anchor, end));
-                    }
+                if let Some(Drag::Text(drag)) = self.interact.drag {
+                    self.move_drag(drag, x, y, doc, ctx);
+                    self.interact.drag = None;
                 }
                 if let Some((a, sx, sy)) = self.interact.pressed.take() {
                     if (x - sx).hypot(y - sy) <= 4. * self.metrics[1] && self.interact.hit(x, y).is_some_and(|hit| hit.action == a) {
@@ -452,6 +598,7 @@ impl TranscriptView {
                 self.wheel(x, y, dx, dy, precise)
             }
             Event::Key { key, mods, pressed: true, .. } => {
+                self.scroll.horizontal = None;
                 self.scroll.motion = 0.;
                 match key {
                     Key::Home => self.seek(0., false, Input::new("keyboard", "home", -self.scroll.top)),

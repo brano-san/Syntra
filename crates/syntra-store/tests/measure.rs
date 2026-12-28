@@ -4,7 +4,7 @@ use syntra_core::{ids::NativeId, transcript::Body};
 #[test]
 #[ignore]
 fn formats() {
-    let bodies: Vec<_> = [1, 8, 64].map(|n| Body::Assistant { key: NativeId::from("m1"), text: "Слово и текст with spaces\n".repeat(n), complete: true }).into();
+    let bodies: Vec<_> = [1, 8, 64].map(|n| Body::Assistant { key: NativeId::from("m1"), text: "Слово и текст with spaces\n".repeat(n), complete: true, summary: None, duration_ms: None }).into();
     for json in [true, false] {
         let start = Instant::now();
         let mut size = 0;

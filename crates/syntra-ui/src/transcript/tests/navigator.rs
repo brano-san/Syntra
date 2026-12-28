@@ -13,15 +13,106 @@ fn press(t: &mut Test, key: Key, alt: bool) {
 
 fn hover(t: &mut Test, x: f32, y: f32) {
     t.event(Event::MouseMove { x, y, mods: Mods::NONE });
+    assert!(draw(t, Some((x, y)), Instant::now(), false, 760.).is_none());
+}
+
+fn draw(t: &mut Test, pointer: Option<(f32, f32)>, now: Instant, animate: bool, reading_width: f32) -> Option<Duration> {
     t.gfx.begin(DARK.background);
-    let mut ui = Ui { gfx: &mut t.gfx, palette: DARK, scale: 1., text_scale: 1., now: Instant::now(), now_ms: 0, pointer: Some((x, y)), russian: t.ru, animate: false, next_frame: None };
+    let mut ui = Ui { reading_width, activity_detail: Default::default(), gfx: &mut t.gfx, palette: DARK, scale: 1., text_scale: 1., now, now_ms: 0, pointer, russian: t.ru, animate, next_frame: None };
     let ctx = DocContext { root: &t.root, status: &t.status, budget: &t.budget, find: &t.find, images: &[], leaves: &[] };
     t.view.frame(&mut ui, t.area, &mut t.doc, &ctx, &mut t.out);
-    assert!(ui.next_frame.is_none());
+    ui.next_frame
 }
 
 fn hit(t: &Test, command: Command) -> Rect {
     t.view.interact.hits.iter().rev().find(|h| h.action == Action::Navigate(command)).unwrap().rect
+}
+
+#[test]
+fn rail_hover_animates_only_strokes_and_card_and_settles_without_motion() {
+    let mut t = Test::new((0..10).flat_map(|i| [prompt(2 * i, "Prompt"), prose(2 * i + 1, "Reply")]).collect());
+    let start = Instant::now();
+    t.frame();
+    let tick = hit(&t, Command::Jump(BlockId(6)));
+    let y = tick.y + tick.h / 2.;
+    let pointer = Some((16., y));
+    let stroke = |t: &Test, y| {
+        let i = t.gfx.dl.instances.iter().find(|i| i.rect[0] == 14. && i.rect[1] <= y && i.rect[1] + i.rect[3] >= y).unwrap();
+        (i.rect[2], i.color >> 24)
+    };
+    let rest = stroke(&t, y);
+    let positions = |t: &Test| t.view.interact.texts.iter().map(|h| h.rect).collect::<Vec<_>>();
+    let before = positions(&t);
+    let thumb = |t: &Test| t.view.interact.bars.iter().find(|b| b.region.is_none()).unwrap().thumb;
+    let bar = thumb(&t);
+    assert_eq!(draw(&mut t, pointer, start, true, 760.), Some(Duration::ZERO));
+    assert_eq!(stroke(&t, y), rest);
+    assert_eq!(draw(&mut t, pointer, start + Duration::from_millis(32), true, 760.), Some(Duration::ZERO));
+    let mid = stroke(&t, y);
+    let neighbor = stroke(&t, y + tick.h);
+    let card = hit(&t, Command::Jump(BlockId(6)));
+    assert!(neighbor.0 > rest.0 && neighbor.0 < mid.0 && neighbor.1 > rest.1 && neighbor.1 < mid.1);
+    assert!(draw(&mut t, pointer, start + Duration::from_millis(150), true, 760.).is_none());
+    let full = stroke(&t, y);
+    assert!(full.0 > mid.0 && full.1 > mid.1);
+    assert_eq!(full, (24., 255));
+    assert!(card.right() < hit(&t, Command::Jump(BlockId(6))).right());
+    assert_eq!(before, positions(&t));
+    assert_eq!(bar, thumb(&t));
+    assert_eq!(draw(&mut t, None, start + Duration::from_millis(165), true, 760.), Some(Duration::ZERO));
+    assert!(!t.view.has_preview());
+    assert!(!t.view.interact.hits.iter().any(|h| matches!(h.action, Action::Navigate(Command::Bookmark(_)))));
+    assert!(draw(&mut t, None, start + Duration::from_millis(185), false, 760.).is_none());
+    assert_eq!(stroke(&t, y), rest);
+    for frame in 0..4 {
+        let next = y + frame as f32 * tick.h;
+        draw(&mut t, Some((16., next)), start + Duration::from_millis(200 + frame * 16), true, 760.);
+        if frame > 0 {
+            assert!(stroke(&t, next).0 > rest.0);
+        }
+    }
+    hover(&mut t, 16., y);
+    assert_eq!(stroke(&t, y), full);
+}
+
+#[test]
+fn narrow_rail_card_and_bookmark_stay_inside_the_pane_and_leave_the_scrollbar_free() {
+    let mut t = Test::new((0..60).flat_map(|i| [prompt(2 * i, "Prompt"), prose(2 * i + 1, "Reply")]).collect());
+    for (w, h) in [(100., 42.), (190., 120.), (260., 240.), (320., 400.)] {
+        t.area = Rect::new(410., 281., w, h);
+        t.frame();
+        let last = hit(&t, Command::Jump(BlockId(118)));
+        let top = t.view.interact.hits.iter().find(|h| matches!(h.action, Action::Navigate(Command::Jump(_)))).unwrap().rect;
+        assert!(((last.bottom() + top.y) - (t.area.y + t.area.bottom())).abs() <= 1.);
+        hover(&mut t, last.x + 7., last.y + 5.);
+        let card = hit(&t, Command::Jump(BlockId(118)));
+        let bookmark = hit(&t, Command::Bookmark(BlockId(118)));
+        let scroll = t.view.interact.bars.iter().find(|b| b.region.is_none()).unwrap().thumb;
+        assert!(card.x >= last.right() && card.right() < scroll.x);
+        assert!(card.y >= t.area.y && card.bottom() <= t.area.bottom());
+        assert!(bookmark.x >= card.x && bookmark.right() <= card.right() && bookmark.y >= card.y && bookmark.bottom() <= card.bottom());
+        assert!(t.view.interact.texts.iter().all(|text| text.clip.x > last.right()));
+    }
+}
+
+#[test]
+fn changing_reading_width_preserves_the_visible_source_and_fixed_rail() {
+    let mut t = Test::new(vec![prompt(0, "Question"), prose(1, &"A long paragraph with various words. ".repeat(120)), prompt(2, "Next")]);
+    t.area = Rect::new(243., 79., 1320., 310.);
+    t.frame();
+    t.view.seek(480., false, scroll::Input::new("wheel", "read", 480.));
+    t.frame();
+    let anchor = t.view.state().scroll;
+    assert!(matches!(anchor, Scroll::Reading { at, .. } if at.block == BlockId(1) && at.byte > 0));
+    let tick = hit(&t, Command::Jump(BlockId(0)));
+    for width in [680., 1100., 760.] {
+        draw(&mut t, None, Instant::now(), false, width);
+        assert_eq!(t.view.state().scroll, anchor);
+        let item = t.view.interact.nodes.iter().find(|n| n.role == Role::ListItem).unwrap().bounds;
+        assert_eq!(item.w, width);
+        assert_eq!(item.x, t.area.x + (t.area.w - width) / 2.);
+        assert_eq!(tick, hit(&t, Command::Jump(BlockId(0))));
+    }
 }
 
 #[test]
@@ -45,6 +136,10 @@ fn hover_crosses_card_and_bookmark_never_scrolls() {
     t.frame();
     assert_eq!(t.view.scroll.top, 0.);
     assert!(!t.view.following());
+    t.area.h = 32.;
+    t.frame();
+    assert!(!t.view.interact.hits.iter().any(|h| matches!(h.action, Action::Navigate(_))));
+    t.area.h = 280.;
     assert!(t.view.navigate_history(true));
     t.frame();
     assert_eq!(before, t.view.state().scroll);

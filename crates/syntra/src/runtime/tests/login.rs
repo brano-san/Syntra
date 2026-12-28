@@ -12,7 +12,7 @@ fn last_status(log: &Log, provider: ProviderKind, target: &Target) -> ProviderSe
         .iter()
         .rev()
         .find_map(|u| match u {
-            Update::Setup { provider: p, target: t, setup } if *p == provider && t == target => Some(setup.clone()),
+            Update::Setup { login: None, provider: p, target: t, setup } if *p == provider && t == target => Some(setup.clone()),
             _ => None,
         })
         .unwrap()

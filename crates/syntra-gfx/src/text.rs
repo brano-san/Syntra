@@ -219,6 +219,10 @@ impl<B: TextBackend> Gfx<B> {
         }
     }
 
+    pub fn glyph_entries(&self) -> usize {
+        self.glyphs.len()
+    }
+
     pub fn glyph_mode(&self) -> GlyphMode {
         self.mode
     }
