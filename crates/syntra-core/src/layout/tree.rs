@@ -22,7 +22,7 @@ impl Node {
         }
     }
 
-    fn depth(&self) -> usize {
+    pub(super) fn depth(&self) -> usize {
         match self {
             Self::Pane(_) => 0,
             Self::Split(s) => 1 + s.children.iter().map(Self::depth).fold(0, usize::max),
@@ -107,7 +107,7 @@ impl Split {
         self.weights.fill(1.0 / self.children.len() as f32);
     }
 
-    fn normalise(&mut self) {
+    pub(super) fn normalise(&mut self) {
         if !self.valid(&self.weights) {
             self.equalise();
             return;

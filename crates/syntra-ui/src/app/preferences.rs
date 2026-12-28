@@ -110,7 +110,7 @@ impl Select {
         match self {
             Self::WorkLimit => WorkingLimit::OPTIONS.iter().position(|v| *v == s.working_limit).unwrap_or_default(),
             Self::Activity => s.activity_detail as usize,
-            Self::RefreshInterval if !s.auto_refresh => 0,
+
             Self::RefreshInterval => Settings::REFRESH_INTERVALS.iter().position(|&n| n == s.refresh_interval()).unwrap_or(1) + 1,
             Self::Send => usize::from(!s.enter_sends),
             Self::Theme => s.theme as usize,
@@ -191,14 +191,19 @@ pub(super) enum Setting {
     NotifyTest,
     NotifySettings,
     NotifyWorker(WorkerKind),
+    ModelTitles,
+    ClaudeModelTitles,
     PromptSuggestions,
     Restore,
     Motion,
     WindowAttention,
     Provider(ProviderKind),
+    AddAgent(ProviderKind),
     CheckVersion(ProviderKind),
     Transparent,
+    Blur,
     Compact,
+    ProcessUsage,
     Shimmer,
     CollapsePrompts,
     Recent,
@@ -229,6 +234,7 @@ pub(super) struct State {
     selected: Option<usize>,
     keys: shortcuts::Capture,
     pub(super) transparent: bool,
+    pub(super) blur: bool,
     pub(super) query: bool,
 }
 impl App {
@@ -239,7 +245,7 @@ impl App {
         if page == Page::Alerts {
             self.desktop.push(notifications::Request::Probe);
         }
-        self.preferences = State { page, transparent: self.preferences.transparent, ..State::default() };
+        self.preferences = State { page, transparent: self.preferences.transparent, blur: self.preferences.blur, environment: self.preferences.environment.take(), ..State::default() };
         if let Some(p) = self.popup.as_mut() {
             p.editor = Editor::from_draft(Draft::default());
             p.selected = 0;
@@ -268,9 +274,42 @@ impl App {
         state.query = false;
     }
 
+    fn inactive_reason(&self, s: Setting) -> Option<&'static str> {
+        use Setting::*;
+        let v = &self.settings;
+        let prefs = &v.notifications;
+        let (en, ru) = match s {
+            Countdown if !v.show_limits => ("Available when Usage limits is on", "Доступно, когда включены «Лимиты провайдеров»"),
+            Menu(Select::RefreshInterval) | Pick(Select::RefreshInterval, _) if !v.auto_refresh => ("Turn on automatic refresh to change the interval", "Доступно, когда включено автообновление лимитов"),
+            Menu(Select::WorkLimit) | Pick(Select::WorkLimit, _) if !v.working => ("Turn on Working chats in the sidebar", "Включите раздел «В работе» в боковой панели"),
+            Shimmer if v.reduce_motion || !self.motion => ("Unavailable while motion is reduced in the app or system", "Недоступно при уменьшении движения в приложении или системе"),
+            Blur if !self.preferences.blur => ("Requires a compatible compositor with system transparency enabled", "Нужна поддержка размытия в системе и включённая прозрачность"),
+            Blur if !v.appearance.transparent => ("Turn on transparent backgrounds", "Включите прозрачный фон"),
+            Transparent if !self.preferences.transparent => ("Requires a compatible compositor", "Нужна поддержка прозрачности окна"),
+            Slider(RangeKind::Window | RangeKind::Sidebar | RangeKind::Chat) | Step(RangeKind::Window | RangeKind::Sidebar | RangeKind::Chat, _) if !self.preferences.transparent || !v.appearance.transparent => {
+                ("Turn on transparent backgrounds", "Включите прозрачный фон")
+            }
+            NotifyBackground | NotifyOthers | NotifySounds | NotifyPreviews | NotifyQuiet if !prefs.desktop => ("Turn on desktop notifications", "Включите системные уведомления"),
+            NotifyOthers if prefs.background_only => ("Turn off Only in the background", "Отключите режим «Только в фоновом режиме»"),
+            NotifyApprovals | NotifyReplies | NotifyErrors | NotifyQuestions | NotifyWorker(_) if !prefs.desktop && !v.window_attention => ("Turn on desktop notifications or window highlighting", "Включите системные уведомления или подсветку окна"),
+            Diagnostics(syntra_gfx::diagnostics::Command::Incident) if !syntra_gfx::diagnostics::active() => ("Start a performance trace first", "Сначала включите трассировку производительности"),
+            _ => return None,
+        };
+        Some(if self.lang().0 { ru } else { en })
+    }
     pub(super) fn setting(&mut self, s: Setting) {
+        if self.inactive_reason(s).is_some() {
+            self.preferences.menu = None;
+            return;
+        }
         if let Setting::Menu(Select::Provider(field)) = s {
             self.open_provider_choices(field, None);
+            if let Some(popup) = self.popup.as_mut() {
+                if let Some(index) = popup.entries.iter().position(|i| matches!(i.action, A::Setting(Setting::Menu(Select::Provider(k))) if k == field)) {
+                    popup.selected = index;
+                    popup.reveal = true;
+                }
+            }
             return;
         }
         let state = &mut self.preferences;
@@ -340,6 +379,8 @@ impl App {
             Slider(k) => return self.setting(Step(k, 1)),
             Step(k, d) => k.change(v, k.read(v) as f32 + d as f32 * k.limits().2 as f32),
             Pick(Select::Send, i) => v.enter_sends = i == 0,
+            ModelTitles => v.model_titles = !v.model_titles,
+            ClaudeModelTitles => v.claude_model_titles = !v.claude_model_titles,
             PromptSuggestions => {
                 v.prompt_suggestions = !v.prompt_suggestions;
                 if !v.prompt_suggestions {
@@ -368,9 +409,25 @@ impl App {
             Motion => v.reduce_motion = !v.reduce_motion,
             WindowAttention => v.window_attention = !v.window_attention,
             CheckVersion(provider) => return self.maintain_provider(provider, None),
+            AddAgent(provider) => {
+                if self.popup.as_ref().is_some_and(|p| p.kind == Panel::ProviderList(None)) && provider.is_acp() && !self.settings.enabled(provider) {
+                    let environment = self.preferences.environment.clone();
+                    self.toggle_provider(provider);
+                    self.show(Panel::Settings, Rect::default());
+                    self.category(self::Page::Providers);
+                    self.preferences.environment = environment;
+                    self.refresh_choices();
+                    if let Some(popup) = self.popup.as_mut() {
+                        popup.selected = popup.entries.iter().position(|i| i.action == A::Setting(Provider(provider))).unwrap_or_default();
+                        popup.reveal = true;
+                    }
+                }
+                return;
+            }
             Provider(provider) => return self.toggle_provider(provider),
             Transparent if !state.transparent => return,
             Transparent => v.appearance.transparent = !v.appearance.transparent,
+            Blur => v.appearance.blur = !v.appearance.blur,
             Compact => v.appearance.compact = !v.appearance.compact,
             Shimmer => v.appearance.shimmer = !v.appearance.shimmer,
             CollapsePrompts => v.appearance.collapse_prompts = !v.appearance.collapse_prompts,
@@ -384,6 +441,7 @@ impl App {
             Stats => v.git_stats = !v.git_stats,
             Untracked => v.git_untracked = !v.git_untracked,
             Limits => v.show_limits = !v.show_limits,
+            ProcessUsage => v.show_process_usage = !v.show_process_usage,
             AutoRefresh => v.auto_refresh = !v.auto_refresh,
             Notes(offset) => {
                 state.notes = offset;
@@ -409,6 +467,9 @@ impl App {
         self.save_settings()
     }
     pub(super) fn adjust_slider(&mut self, k: RangeKind, r: Rect, x: f32) {
+        if self.inactive_reason(Setting::Slider(k)).is_some() {
+            return;
+        }
         let (min, max, _) = k.limits();
         let fraction = ((x - r.x) / r.w.max(1.)).clamp(0., 1.);
         k.change(&mut self.settings, min as f32 + fraction * (max - min) as f32);

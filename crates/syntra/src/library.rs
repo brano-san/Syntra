@@ -138,6 +138,7 @@ impl Writer {
         let ticket = match effect {
             Effect::AddWorkspace { project, target, path } => return self.add_workspace(project, TargetPath { target, path: path.into() }),
             Effect::EditSession { session, edit } => return Ok((Some(self.store.edit_session(session, edit)?), After::Meta(session))),
+            Effect::ClearSession { session, revision, .. } => self.store.clear_session(session, revision)?,
             Effect::DeleteSession { session } => self.store.delete_session(session, now_ms())?,
             Effect::OrderProjects(ids) => {
                 self.store.order_projects(ids.clone())?.wait()?;
@@ -172,7 +173,7 @@ impl Writer {
             Effect::SaveDraft { session, draft } => self.store.save_draft(session, draft)?,
             Effect::SaveView { session, at_revision, view } => self.store.save_view(session, at_revision, view)?,
             Effect::SaveLayout(layout) => self.store.save_layout(WINDOW, layout)?,
-            Effect::SaveSettings(settings) => self.store.save_settings(settings)?,
+            Effect::SaveSettings(settings) => self.store.save_settings(*settings)?,
             _ => return Err(Error::Unsupported),
         };
         Ok((Some(ticket), After::Nothing))
@@ -189,7 +190,7 @@ impl Writer {
 
 impl Writer {
     fn apply(&mut self, write: Write) -> Result<Vec<Update>> {
-        let forgiving = matches!(&write, Write::Save(Effect::SaveDraft { .. } | Effect::SaveView { .. } | Effect::DeleteSession { .. }));
+        let forgiving = matches!(&write, Write::Save(Effect::SaveDraft { .. } | Effect::SaveView { .. } | Effect::DeleteSession { .. } | Effect::ClearSession { .. }));
         let (written, after) = match write {
             Write::Import { session, batches, .. } => (Some(self.store.import_session(session.meta, batches)?), After::Nothing),
             Write::History { meta, expected, boundary } => (Some(self.store.set_history(*meta, expected, boundary)?), After::Nothing),

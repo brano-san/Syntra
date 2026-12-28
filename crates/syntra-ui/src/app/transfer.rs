@@ -11,11 +11,12 @@ pub(super) struct Recipient {
     profile: QuotaProfile,
 }
 
-fn other(provider: ProviderKind) -> ProviderKind {
-    match provider {
+fn other(provider: ProviderKind) -> Option<ProviderKind> {
+    Some(match provider {
+        ProviderKind::Acp(_) => return None,
         ProviderKind::Claude => ProviderKind::Codex,
         ProviderKind::Codex => ProviderKind::Claude,
-    }
+    })
 }
 
 impl App {
@@ -24,7 +25,7 @@ impl App {
         if self.current() != Some(id) || !c.started || c.scope != Scope::Foreground || c.meta.archived {
             return None;
         }
-        let dest = other(c.meta.provider).label();
+        let dest = other(c.meta.provider)?.label();
         let name = if self.lang().0 { format!("Черновик для {dest}…") } else { format!("Draft for {dest}…") };
         let action = if self.transfer_recipient(id).is_some() { Action::Open(Panel::Transfer(id)) } else { Action::Disabled };
         Some(Item::new(name, action))
@@ -32,7 +33,7 @@ impl App {
 
     pub(super) fn transfer_recipient(&self, id: SessionId) -> Option<Recipient> {
         let c = self.chats.get(&id)?;
-        let provider = other(c.meta.provider);
+        let provider = other(c.meta.provider)?;
         let target = &c.meta.root.target;
         if self.current() != Some(id) || !c.started || c.scope != Scope::Foreground || c.meta.archived || c.meta.history.issue == Some(DisconnectReason::AccountMismatch) || !self.settings.enabled(provider) || !self.targets.contains(target) {
             return None;

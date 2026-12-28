@@ -250,3 +250,34 @@ fn failed_read_then_partial_success_leaves_the_other_window_stale() {
     assert_eq!(entry.blocked, Some(true));
     assert_eq!(entry.reading(&entry.buckets[0], 30), Reading::Percent { used: 32., stale: true });
 }
+
+#[test]
+fn feedback31_anonymous_full_read_splits_verified_pool_after_restart_and_drops_pin() {
+    let local = scope(Target::Local);
+    let wsl = scope(Target::wsl("guid", "Ubuntu", "dev"));
+    let owner = verified_scope("user", "workspace", "plus").unwrap();
+    let mut before = QuotaCache::default();
+    let windows = |short, week| vec![bucket(300, Some(short), None), bucket(10080, Some(week), None)];
+    for target in [&local, &wsl] {
+        before.observe(target.clone(), 2, QuotaObservation { plan: Some("plus".into()), ..seen(Some(&owner), full(1), windows(12., 34.)) });
+    }
+    let old_pin = before.entry(&local).unwrap().pin().unwrap();
+    let mut cache: QuotaCache = serde_json::from_slice(&serde_json::to_vec(&before).unwrap()).unwrap();
+    assert!(cache.observe(local.clone(), 3, seen(None, QuotaCoverage::Patch, vec![bucket(300, Some(15.), None)])));
+    assert_eq!(cache.entry(&local).unwrap().pin().as_ref(), Some(&old_pin));
+    assert!(cache.observe(local.clone(), 5, QuotaObservation { availability: QuotaAvailability::Failed { reason: "offline".into() }, ..seen(None, full(4), vec![]) }));
+    let entry = cache.entry(&local).unwrap();
+    assert_eq!(entry.pin().as_ref(), Some(&old_pin));
+    assert_eq!(entry.reading(&entry.buckets[0], 6), Reading::Percent { used: 15., stale: true });
+    let prior = cache.entry(&wsl).unwrap().clone();
+    assert!(cache.observe(local.clone(), 9, seen(None, full(8), windows(91., 78.))));
+    let anonymous = cache.entry(&local).unwrap();
+    assert!(anonymous.pin().is_none() && anonymous.plan.is_none());
+    assert!(!anonymous.equivalent(&prior));
+    assert_eq!(used(&cache), [(Some(91.), None), (Some(78.), None)]);
+    assert_eq!(cache.entry(&wsl), Some(&prior));
+    assert!(!cache.observe(local.clone(), 10, seen(Some(&owner), full(7), windows(55., 20.))));
+    assert!(cache.observe(local.clone(), 11, seen(None, QuotaCoverage::Patch, vec![bucket(300, Some(95.), None)])));
+    assert_eq!(cache.entry(&wsl), Some(&prior));
+    assert_ne!(cache.entry(&local).unwrap().pin().as_ref(), Some(&old_pin));
+}

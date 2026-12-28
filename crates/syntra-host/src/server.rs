@@ -59,6 +59,7 @@ fn send_interruptible(output: &Sender<FromHost>, msg: FromHost, abort: &Receiver
 
 #[derive(Clone)]
 struct Outbox {
+    usage: crate::usage::Registry,
     control: Sender<FromHost>,
     bulk: Sender<FromHost>,
     abort: Receiver<()>,
@@ -81,7 +82,7 @@ fn dispatch(input: Receiver<ToHost>, mut send: impl FnMut(FromHost, &Receiver<()
     let (control, high) = bounded(128);
     let (bulk, low) = bounded(0);
     let (cancel, abort) = bounded(0);
-    let out = Outbox { control, bulk, abort: abort.clone() };
+    let out = Outbox { usage: pool.usage.clone(), control, bulk, abort: abort.clone() };
     let (closed, loss) = bounded::<()>(0);
     let mut cancel = Some(cancel);
     let writer = thread::Builder::new().name("host-writer".into()).spawn(move || {

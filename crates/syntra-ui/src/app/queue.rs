@@ -7,6 +7,7 @@ use syntra_core::records::QueueDraft;
 #[derive(Default)]
 pub(super) struct PanelState {
     pub awaiting_slash: bool,
+    pub restore_expanded: bool,
     pub state: QueueView,
     pub adding: Option<Arc<QueueItem>>,
     pub taking: Option<(Arc<QueueItem>, u64)>,
@@ -29,6 +30,17 @@ struct Editing {
 }
 
 impl PanelState {
+    pub(super) fn composer_clearance(&self, k: f32) -> f32 {
+        if self.editing.is_some() {
+            return 132. * k;
+        }
+        if self.state.items.is_empty() && self.removed.is_none() {
+            return 0.;
+        }
+        let count = if self.collapsed { 0 } else { self.state.items.len().min(3) };
+        (52. + 34. * count as f32) * k
+    }
+
     pub(super) fn restored(draft: Option<QueueDraft>) -> Self {
         let editing = draft.map(|d| Editing { message: d.message, generation: token(), saving: false, editor: Editor::from_draft(Draft { text: d.text.to_string(), cursor: d.cursor, ..Default::default() }) });
         Self { editing, ..Default::default() }
@@ -169,6 +181,7 @@ impl Chat {
             }
             self.outbox.awaiting_slash = false;
             if let Some(p) = self.pending.take().filter(|p| stored && p.draft_revision != 0) {
+                self.outbox.restore_expanded = self.editor.expanded;
                 self.queued = Some((message, p.draft_revision));
                 self.editor.recorded(p.draft_revision, &p.text, &p.attachments);
             }

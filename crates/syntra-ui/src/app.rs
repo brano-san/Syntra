@@ -42,6 +42,7 @@ mod state;
 mod attention;
 pub mod notifications;
 mod actions;
+mod titles;
 mod docking;
 mod input;
 mod autoscroll;
@@ -66,16 +67,17 @@ mod menus;
 mod viewer;
 mod confirmation;
 mod quota;
+mod process_usage;
 mod accounts;
 mod models;
 mod availability;
 mod tuning;
 mod motion;
+mod split_motion;
 pub(crate) use motion::Tween;
 mod rows;
 mod resources;
 mod gallery;
-mod dot_panel;
 #[cfg(test)]
 mod tests;
 
@@ -131,6 +133,8 @@ enum Selector {
 enum Choice {
     Login(Option<u64>),
     Workspace(ProjectId, WorkspaceId),
+    Projectless,
+    Isolated(WorkspaceId, TargetPath),
     Model(ProviderKind, Option<String>),
     Effort(Option<String>),
     Fast(bool),
@@ -143,11 +147,12 @@ enum Panel {
     PaneTools(PaneId),
     Phone,
     Utility(Arc<utility::Dialog>),
-    ClaudeSlash(Arc<claude_slash::Review>),
+    ConfirmedSlash(Arc<claude_slash::Review>),
     ClaudeExtra(SessionId, claude_extra::View),
     Commands(SessionId, suggestions::Listing),
     CodexExtra(SessionId, L),
     Palette,
+    ProviderList(Option<SessionId>),
     Shortcuts,
     Setup(SessionId),
     Recover(SessionId),
@@ -176,6 +181,7 @@ enum Panel {
     Accounts(Option<SessionId>),
     Login(QuotaScope),
     RenameLogin(QuotaScope),
+    Clear(SessionId),
     Delete(SessionId),
     DeleteProject(ProjectId),
     Select(SessionId, Selector),
@@ -183,6 +189,7 @@ enum Panel {
     FullDefault,
     Workers(SessionId, Option<WorkerKind>),
     Quota,
+    ProcessUsage,
     Edit(Field),
     Transcript(SessionId, Scope, Option<BlockId>, Option<crate::transcript::Quote>),
     Resend(SessionId, BlockId, bool),
@@ -205,7 +212,7 @@ enum Action {
     CreateBranch(u64, u64),
     RunUtility(u64),
     SelectPrompt(u64, String),
-    RunClaude(u64),
+    RunSlash(u64),
     RunRemote(u64),
     Window(HitArea),
     Sidebar,
@@ -213,6 +220,8 @@ enum Action {
     New(PaneId),
     NewIn(ProjectId, WorkspaceId),
     Reopen,
+    EqualiseAll,
+    ExpandComposer(SessionId),
     NextAttention,
     Split(Side),
     ZoomPane(PaneId),
@@ -238,6 +247,7 @@ enum Action {
     OpenChangedFile(TargetPath, String),
     Worktree(u64, worktrees::Step),
     Diff(u64, diff::Step),
+    ClearFinished,
     FoldWorking,
     FoldWorkGroup(navigation::WorkGroup),
     SendShared(Arc<shared_folder::Review>),
@@ -251,6 +261,7 @@ enum Action {
     ArchiveChat(SessionId, bool),
     ArchiveProject(ProjectId, bool),
     DeleteProject(ProjectId),
+    Clear(SessionId, u64, Option<ConnectionId>),
     Delete(SessionId),
     Save,
     Pick(SessionId, Choice),
@@ -263,15 +274,12 @@ enum Action {
     Diagnose(Arc<availability::Review>, availability::Step),
     RunCodex(SessionId, u64),
     RunSeparateReview(SessionId, u64),
-    OpenDot(SessionId, TargetPath),
-    ConnectDot,
-    InsertDot(ConnectionId, &'static str),
-    CloseDot(ConnectionId),
     CodexExtra(SessionId, &'static str, String),
     CopyCommand(String),
     Account(accounts::Edit),
     LoginRefresh(QuotaScope),
     ProfileQuota(QuotaScope),
+    PinQuota(Option<QuotaPin>),
     Refresh(ProviderKind, Target),
     RefreshGroup(Option<ProviderKind>),
     QuotaReminder(Arc<quota::Reset>, bool),
@@ -336,6 +344,7 @@ enum Decor {
     Heading,
     Diagnostic,
     Metric,
+    Process(Resources),
     Command,
     DiffLine,
 }
@@ -388,7 +397,7 @@ impl Popup {
         self.viewer.as_ref().is_some_and(|v| v.find)
             || matches!(&self.kind,Panel::Turn(r) if r.editable())
             || matches!(&self.kind,Panel::Utility(d) if d.input)
-            || matches!(self.kind, Panel::Import | Panel::Context(_) | Panel::Transfer(_) | Panel::Settings | Panel::Palette | Panel::Find(_) | Panel::Rename(_) | Panel::RenameProject(_) | Panel::RenameLogin(_))
+            || matches!(self.kind, Panel::Import | Panel::Context(_) | Panel::Transfer(_) | Panel::Settings | Panel::Palette | Panel::ProviderList(_) | Panel::Find(_) | Panel::Rename(_) | Panel::RenameProject(_) | Panel::RenameLogin(_))
     }
 }
 enum PrimaryTarget {
@@ -410,6 +419,8 @@ struct Drag {
     origin: Action,
     moving: bool,
     dest: Option<Destination>,
+    pair: Option<syntra_core::layout::PairTarget>,
+    needs_frame: bool,
     unavailable: bool,
     preview: Option<Area>,
     line: Option<Tween>,
@@ -446,9 +457,11 @@ struct Surface {
     actions: Vec<(u64, Action, Region)>,
     tree: Tree,
     node_names: Vec<String>,
+    visible_hint: Option<u64>,
     composer_layout: Option<syntra_gfx::paragraph::TextLayout>,
     parent: u64,
     region: Option<Region>,
+    pane_clip: Option<Rect>,
     clip: Option<Rect>,
 }
 impl Surface {
@@ -476,6 +489,7 @@ impl Stream {
     }
 }
 struct Chat {
+    clearing: bool,
     meta: SessionMeta,
     persisted: bool,
     inherited_access: bool,
@@ -488,7 +502,11 @@ struct Chat {
     blocks: u32,
     status: SessionStatus,
     operation: Option<crate::transcript::SidebarOperation>,
+    provisional: bool,
+    title_excerpt: Option<String>,
+    title_request: Option<(u64, ConnectionId)>,
     last_duration: Option<u64>,
+    work_result: Option<syntra_core::records::WorkResult>,
     turn_git: Option<std::sync::Weak<syntra_core::git::GitStats>>,
     notice: attention::Notice,
     alerts: notifications::Progress,
@@ -497,9 +515,11 @@ struct Chat {
     vim_normal: bool,
     effort_before_persistent: Option<(String, String)>,
     commands: Option<(ConnectionId, Vec<String>)>,
+    command_revision: u64,
     workers: Workers,
     editor: Editor,
     footer_mode: composer::FooterMode,
+    pending_workspace: Option<WorkspaceId>,
     prompt_suggestion: Option<composer::PromptSuggestion>,
     held_prompt: Option<(u64, ConnectionId, NativeId, String)>,
     scope: Scope,
@@ -559,6 +579,7 @@ pub struct App {
     dictation: Option<(u64, SessionId, u64)>,
     dark: bool,
     motion: bool,
+    splits: split_motion::SplitMotion,
     transitions: motion::Transitions,
     settings: Settings,
     updates: syntra_core::update::Status,
@@ -585,10 +606,12 @@ pub struct App {
     hosts: HashMap<Target, HostStatus>,
     targets: Vec<Target>,
     maintenance: preferences::Applications,
+    installation: HashMap<(ProviderKind, Target), Option<Instant>>,
     setup: HashMap<(ProviderKind, Target, Option<u64>), ProviderSetup>,
     availability: availability::State,
     quota: QuotaCache,
     limits_bar: Option<quota::Toolbar>,
+    process_usage: Option<ProcessUsage>,
     checks: HashMap<QuotaScope, quota::Check>,
     usage_batch: Option<quota::Progress>,
     resets: quota::Reminders,
@@ -604,7 +627,6 @@ pub struct App {
     refresh_docs: bool,
     doc_nodes: HashMap<u64, SessionId>,
     gallery: gallery::Gallery,
-    dot: Option<dot_panel::Panel>,
     image_info: Vec<doc::ImageInfo>,
     image_files: resources::ImageFiles,
     images: Vec<(u64, DecodedImage)>,
@@ -676,6 +698,7 @@ impl App {
             dictation: None,
             dark: true,
             motion: true,
+            splits: Default::default(),
             transitions: Default::default(),
             settings: Settings::default(),
             updates: syntra_core::update::Status::default(),
@@ -703,9 +726,11 @@ impl App {
             hosts: HashMap::new(),
             targets: vec![Target::Local],
             maintenance: preferences::Applications::default(),
+            installation: Default::default(),
             setup: HashMap::new(),
             availability: availability::State::default(),
             quota: QuotaCache::default(),
+            process_usage: None,
             limits_bar: None,
             checks: HashMap::new(),
             usage_batch: None,
@@ -722,7 +747,6 @@ impl App {
             refresh_docs: true,
             doc_nodes: HashMap::new(),
             gallery: gallery::Gallery::default(),
-            dot: None,
             image_info: vec![],
             image_files: Default::default(),
             images: vec![],
@@ -815,9 +839,6 @@ impl App {
         self.toast = Some((message, Instant::now() + Duration::from_secs(seconds)))
     }
     pub fn hold(&mut self, message: Option<String>) {
-        if message.is_some() {
-            self.close_dot();
-        }
         self.held = message
     }
     pub fn take_effects(&mut self) -> Vec<Effect> {

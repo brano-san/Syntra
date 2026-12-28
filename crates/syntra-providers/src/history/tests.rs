@@ -5,8 +5,59 @@ use syntra_core::target::Target;
 const ID: &str = "12345678-1000-4000-8000-000000000001";
 
 #[test]
+fn agent_discovery_excludes_other_logs_profiles_and_nested_agents() {
+    for (f, file) in [
+        (Format::Qwen, "projects/-work/chats/auth.jsonl"),
+        (Format::Kimi, "sessions/work/session_demo/agents/sub/wire.jsonl"),
+        (Format::Kimi, "sessions/work/session_demo/agents/main/config.jsonl"),
+        (Format::Vibe, "logs/session/session_20260101_100000_1234abcd/meta.json"),
+        (Format::Vibe, "logs/session/session_20260230_100000_1234abcd/messages.jsonl"),
+    ] {
+        assert!(!f.discover(file, false), "{file}");
+    }
+    let file = TargetPath { target: Target::Local, path: format!("projects/-work/chats/{ID}.jsonl").into() };
+    let mut parser = Format::Qwen.preview(file, 1, 0);
+    parser.line(QWEN.lines().next().unwrap().as_bytes()).unwrap();
+    assert!(parser.line(QWEN.lines().last().unwrap().replace(ID, "12345678-1000-4000-8000-000000000009").as_bytes()).is_err());
+}
+
+#[test]
+fn kimi_only_publishes_closed_steps_without_replaying_final_messages() {
+    for definitive in [false, true] {
+        let file = TargetPath { target: Target::Local, path: "sessions/work/session_demo/agents/main/wire.jsonl".into() };
+        let mut parser = Format::Kimi.preview(file, 1, 0);
+        for line in [
+            r#"{"type":"metadata","protocol_version":"1.1","created_at":1767261600123}"#,
+            r#"{"type":"context.append_loop_event","event":{"type":"step.begin","uuid":"a"}}"#,
+            r#"{"type":"context.append_loop_event","event":{"type":"content.part","stepUuid":"a","part":{"type":"text","text":"Authorization: Bea"}}}"#,
+            r#"{"type":"context.append_loop_event","event":{"type":"content.part","stepUuid":"a","part":{"type":"text","text":"rer fixture-placeholder"}}}"#,
+            r#"{"type":"context.append_loop_event","event":{"type":"step.end","uuid":"a"}}"#,
+        ] {
+            parser.line(line.as_bytes()).unwrap();
+        }
+        if definitive {
+            parser.line(KIMI.lines().last().unwrap().as_bytes()).unwrap();
+        }
+        let archive = parser.import().unwrap();
+        assert!(matches!(archive.records.as_slice(), [(_,Record::Assistant{text,..})] if !text.contains("fixture-placeholder") && (text=="_Answer_")==definitive));
+    }
+}
+const QWEN: &str = r#"{"type":"user","uuid":"12345678-1000-4000-8000-000000000003","sessionId":"12345678-1000-4000-8000-000000000001","cwd":"/work/Пример","timestamp":"2026-01-01T10:00:00.123Z","message":{"role":"user","parts":[{"text":"private hooks"}]},"systemPayload":{"displayText":"**Hello**"}}
+{"type":"assistant","uuid":"12345678-1000-4000-8000-000000000004","sessionId":"12345678-1000-4000-8000-000000000001","timestamp":"2026-01-01T10:00:02Z","message":{"role":"model","parts":[{"thought":true,"text":"private"},{"functionCall":{"args":{"secret":"private"}}},{"text":"_Answer_"}]}}"#;
+const KIMI: &str = r#"{"type":"metadata","protocol_version":"1.5","created_at":1767261600123}
+{"type":"config.update","cwd":"/work/Пример","systemPrompt":"private"}
+{"type":"agent.message.appended","message":{"message":{"role":"user","content":[{"type":"text","text":"**Hello**"}]}}}
+{"type":"agent.message.appended","message":{"role":"tool","content":[{"type":"text","text":"private"}]}}
+{"type":"agent.message.appended","message":{"role":"assistant","content":[{"type":"think","text":"private"},{"type":"text","text":"_Answer_"}]}}"#;
+const VIBE: &str = r#"{"role":"system","content":"private"}
+{"role":"user","input_text":"**Hello**","content":"private"}
+{"role":"user","injected":true,"content":"private"}
+{"role":"assistant","content":"_Answer_","reasoning_content":"private","tool_calls":[{"args":"private"}]}"#;
+
+#[test]
 fn every_provider_decides_how_history_is_handled() {
-    for provider in ProviderKind::ALL {
+    for provider in ProviderKind::ALL.into_iter().chain(syntra_core::event::AcpAgent::ALL.iter().copied().map(ProviderKind::Acp)) {
+        assert_eq!(provider.has_local_history(), matches!(capability(provider), Capability::Local { .. }));
         let Capability::Local { format, resume: Resume::NewThread } = capability(provider) else {
             assert!(matches!(capability(provider), Capability::Unsupported { reason } if !reason.trim().is_empty()));
             continue;
@@ -14,6 +65,9 @@ fn every_provider_decides_how_history_is_handled() {
         let (file, data) = match format {
             Format::Claude => (format!("projects/-sandbox-project/{ID}.jsonl"), include_str!("../../fixtures/claude/history.jsonl")),
             Format::Codex => (format!("sessions/2026/01/01/rollout-2026-01-01T10-00-00-{ID}.jsonl"), include_str!("../../fixtures/codex/history.jsonl")),
+            Format::Qwen => (format!("projects/-work/chats/{ID}.jsonl"), QWEN),
+            Format::Kimi => ("sessions/work/session_demo/agents/main/wire.jsonl".into(), KIMI),
+            Format::Vibe => ("logs/session/session_20260101_100000_1234abcd/messages.jsonl".into(), VIBE),
         };
         assert!(format.discover(&file, false));
         assert!(!format.discover("projects/../auth.json", false));
@@ -27,8 +81,13 @@ fn every_provider_decides_how_history_is_handled() {
         assert_eq!(archive.preview.provider, provider);
         assert_eq!(archive.preview.title, "**Hello**");
         assert_eq!(archive.preview.count, Some(2));
-        assert_eq!(archive.preview.at_ms, 1767261600123);
+        assert_eq!(archive.preview.at_ms, if format == Format::Vibe { 1767261600000 } else { 1767261600123 });
         assert_eq!(archive.warnings, 1);
+        if provider.is_acp() {
+            assert_eq!(archive.preview.date.as_deref(), Some("2026-01-01"));
+            assert!(matches!(archive.records.as_slice(), [(_,Record::User{text:prompt,attachments,..}),(_,Record::Assistant{text,..})] if &**prompt=="**Hello**" && attachments.is_empty() && text=="_Answer_"));
+            continue;
+        }
         assert!(matches!(archive.records.as_slice(), [(_,Record::User{..}),(_,Record::Tool{..}),(_,Record::Result{..}),(_,Record::Assistant{text,..})] if text == "_Answer_"));
     }
 }

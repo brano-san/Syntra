@@ -89,7 +89,7 @@ impl Engine {
         self.submit_kind(sub, None);
     }
 
-    pub(super) fn submit_kind(&mut self, sub: Submission, claude_slash: Option<ConnectionId>) {
+    pub(super) fn submit_kind(&mut self, sub: Submission, confirmed_slash: Option<(ConnectionId, u64)>) {
         let id = sub.session;
         let Some(s) = self.sessions.get(&id) else {
             self.reject_with(id, None, RejectReason::Refused, MISSING_SESSION);
@@ -151,7 +151,7 @@ impl Engine {
         let Some(s) = self.sessions.get_mut(&id).filter(|s| s.connection().is_some()) else { return };
         let target = &s.meta.root.target;
         if (s.meta.facts.is_some() || self.facts.contains_key(target) || !target.is_local()) && !self.hosts.get(target).is_some_and(|h| h.ready) {
-            if claude_slash.is_some() {
+            if confirmed_slash.is_some() {
                 self.submit_result(id, sub.message, false);
                 self.reject(id, None, RejectReason::StaleConnection);
                 return;
@@ -166,7 +166,7 @@ impl Engine {
         }
         s.messages.push_back(sub.message.clone());
         let through = s.state.queue_message(self.ms, sub.message.clone(), sub.text.clone(), sub.attachments.clone(), sub.steer.is_some());
-        s.pending = Some(Pending { submission: sub, claude_slash, through, submitted: false, acknowledged: false });
+        s.pending = Some(Pending { submission: sub, confirmed_slash, through, submitted: false, acknowledged: false });
         self.publish_one(id);
     }
 
@@ -213,7 +213,7 @@ impl Engine {
             }
             return;
         }
-        let Some(Pending { submission: Submission { steer, text, attachments, message, mut settings, .. }, claude_slash, .. }) = s.pending.take() else { return };
+        let Some(Pending { submission: Submission { steer, text, attachments, message, mut settings, .. }, confirmed_slash, .. }) = s.pending.take() else { return };
         let command = if let Some((expected, turn)) = steer {
             if expected != conn || !s.during(&turn) || s.state.status().turn.as_ref().is_some_and(|t| t.interrupting) {
                 self.reject(id, Some(message), RejectReason::StaleTurn);
@@ -232,12 +232,12 @@ impl Engine {
             if s.meta.provider == ProviderKind::Codex && settings.model.is_none() && s.meta.settings.effort.is_none() {
                 settings.effort = None;
             }
-            if let Some(connection) = claude_slash {
-                if connection != conn || s.meta.provider != ProviderKind::Claude || !self.settings.enabled(ProviderKind::Claude) {
+            if let Some((connection, revision)) = confirmed_slash {
+                if connection != conn || self.processes.get(&conn).is_none_or(|p| p.adapter.slash_revision() != revision) || s.meta.provider == ProviderKind::Codex || !self.settings.enabled(s.meta.provider) {
                     self.reject(id, Some(message), RejectReason::StaleConnection);
                     return;
                 }
-                AgentCommand::ClaudeSlash { message: message.clone(), connection, text, settings }
+                AgentCommand::ConfirmedSlash { message: message.clone(), connection, text, settings }
             } else {
                 AgentCommand::Send { message: message.clone(), text, attachments, settings }
             }
@@ -259,7 +259,7 @@ impl Engine {
             return;
         }
         let reason = match &command {
-            AgentCommand::Send { .. } | AgentCommand::Steer { .. } | AgentCommand::ClaudeSlash { .. } => Some(RejectReason::Refused),
+            AgentCommand::Send { .. } | AgentCommand::Steer { .. } | AgentCommand::ConfirmedSlash { .. } => Some(RejectReason::Refused),
             AgentCommand::ClaudeRemote { request, profile, enabled }
                 if s.meta.provider != ProviderKind::Claude
                     || self.quota.profile(&s.scope()) != *profile
@@ -326,6 +326,14 @@ impl Engine {
     pub(super) fn route(&mut self, conn: ConnectionId, out: Outbox) {
         let mut journal = Vec::new();
         let mut attached = Vec::new();
+        if out.retrying {
+            syntra_gfx::diagnostics::event("provider.retry", conn.0);
+        }
+        if let Some(value) = out.version {
+            if let Some(ProviderSetup::Ready { version, .. }) = self.processes.get_mut(&conn).map(|p| &mut p.setup) {
+                *version = Some(value);
+            }
+        }
         for event in out.account {
             self.account(conn, event);
         }
@@ -380,7 +388,8 @@ impl Engine {
                         continue;
                     }
                     AgentEvent::CommandsListed { names } => {
-                        self.emit(Update::ProviderCommands { session: id, connection: conn, names });
+                        let Some(p) = self.processes.get(&conn) else { continue };
+                        self.emit(Update::ProviderCommands { session: id, connection: conn, revision: p.adapter.slash_revision(), names });
                         continue;
                     }
                     AgentEvent::Quota(_) | AgentEvent::ModelsListed { .. } => {
@@ -394,6 +403,11 @@ impl Engine {
                 attached.push(id);
             }
             self.apply(id, routed.scope, routed.event);
+        }
+        if let Some((session, title)) = out.title {
+            if self.sessions.get(&session).is_some_and(|s| s.connection() == Some(conn) && !s.meta.titled_by_user) {
+                self.emit(Update::SuggestedTitle { session, connection: conn, title });
+            }
         }
         if let Some((id, turn, text)) = out.prompt_suggestion {
             if self.sessions.get(&id).is_some_and(|s| s.meta.provider == ProviderKind::Claude) {
@@ -517,10 +531,20 @@ impl Engine {
         let Some(p) = self.processes.get_mut(&conn) else { return };
         p.initialized = true;
         if let ProviderSetup::Ready { version, capabilities, .. } = &mut p.setup {
-            *version = ready.provider_version.clone();
+            if ready.provider_version.is_some() {
+                version.clone_from(&ready.provider_version);
+            }
             *capabilities = ready.capabilities;
         }
         let scope = p.scope.clone();
+        if scope.provider.is_acp() && p.probe_until.is_some() {
+            if p.catalog_owner {
+                let setup = p.setup.clone();
+                self.emit(Update::Setup { login: None, target: scope.target, provider: scope.provider, setup });
+            }
+            self.finish_probe(conn);
+            return;
+        }
         if p.catalog_owner && p.probe_until.is_none() {
             let setup = p.setup_status();
             self.emit(Update::Setup { login: scope.login, target: scope.target.clone(), provider: scope.provider, setup });
@@ -566,7 +590,7 @@ impl Engine {
                         id,
                         line.message,
                         RejectReason::Unsupported,
-                        phrase!("This Claude command is no longer available. Check sign-in and reopen the command list.", "Эта команда Claude больше недоступна. Проверьте вход в аккаунт и заново откройте список команд."),
+                        phrase!("This agent command is no longer available. Check sign-in and reopen the command list.", "Эта команда агента больше недоступна. Проверьте вход в аккаунт и заново откройте список команд."),
                     );
                 }
                 continue;
@@ -636,7 +660,8 @@ impl Engine {
                     session.state.approval_written(approval);
                     self.decision(id, approval, DecisionStep::Written);
                 } else {
-                    self.apply(id, Scope::Foreground, AgentEvent::MessageSent { key });
+                    self.apply(id, Scope::Foreground, AgentEvent::MessageSent { key: key.clone() });
+                    self.call(conn, |a, out| a.written(&key, out));
                 }
             }
         }
@@ -648,6 +673,15 @@ impl Engine {
     }
 
     pub(super) fn sign_out(&mut self, conn: ConnectionId) {
+        if let Some(p) = self.processes.get_mut(&conn).filter(|p| p.scope.provider.is_acp()) {
+            p.signed_out = true;
+            if p.catalog_owner {
+                let scope = p.scope.clone();
+                let setup = p.setup_status();
+                self.emit(Update::Setup { login: None, target: scope.target, provider: scope.provider, setup });
+            }
+            return;
+        }
         self.account(conn, AgentEvent::Quota(QuotaObservation { account: None, plan: None, availability: QuotaAvailability::SignedOut, buckets: Vec::new(), coverage: QuotaCoverage::Patch, blocked: None }));
     }
 

@@ -314,7 +314,9 @@ fn context_handles_unknown_zero_overflow_pending_and_reported_models() {
             let name = &a.surface.tree.nodes.iter().find(|n| n.bounds == rect && n.role == Role::Button).unwrap().name;
             let rows = a.command_entries(id, Listing::Native(suggestions::Report::Context));
             if let Some(percent) = percent {
-                assert!(name.contains(&percent.replace(".0%", "%")));
+                let compact = percent.replace(".0%", "%");
+                let compact = if a.lang().0 { compact.replace('.', ",") } else { compact };
+                assert!(name.contains(&compact));
                 assert!(rows[1].value.as_ref().unwrap().ends_with(percent));
             } else {
                 assert!(name.contains("82") && !name.contains('%'));

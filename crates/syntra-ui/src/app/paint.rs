@@ -6,14 +6,34 @@ pub(super) fn center<B: TextBackend>(ui: &mut Ui<'_, B>, r: Rect, text: &str, ro
     let w = ui.measure(text, role);
     ui.label(Rect::new(r.x + (r.w - w).max(0.) * 0.5, r.y, r.w, r.h), text, role, color);
 }
-pub(super) fn toggle<B: TextBackend>(ui: &mut Ui<'_, B>, button: Rect, on: bool) {
+#[derive(Clone, Copy)]
+pub(super) enum ButtonTone {
+    Primary,
+    Secondary,
+    Warning(Color),
+    Busy,
+}
+pub(super) fn dialog_button<B: TextBackend>(ui: &mut Ui<'_, B>, area: Rect, label: &str, tone: ButtonTone, focus: bool) {
+    let (p, k) = (ui.palette, ui.scale);
+    let hover = ui.hovered(area);
+    let (fill, ink, border) = match tone {
+        ButtonTone::Primary => (if hover { navigation::mix(p.accent, p.on_accent, 0.12) } else { p.accent }, p.on_accent, p.accent),
+        ButtonTone::Secondary => (if hover { p.pressed } else { p.raised }, p.text, p.outline),
+        ButtonTone::Warning(color) => (color.alpha(if hover { 58 } else { 32 }), color, color.alpha(125)),
+        ButtonTone::Busy => (p.input, p.secondary, p.border),
+    };
+    ui.gfx.dl.round_rect(area, fill, 7. * k);
+    ui.gfx.dl.outline(area, if focus { p.focus } else { border }, 7. * k, if focus { 1.5 * k } else { k });
+    center(ui, area.inset(6. * k, 0.), label, Style::Control, ink);
+}
+pub(super) fn toggle<B: TextBackend>(ui: &mut Ui<'_, B>, button: Rect, position: f32) {
     let (k, p) = (ui.scale, ui.palette);
     let pill = Rect::new(button.right() - 38. * k, button.y + button.h / 2. - 10. * k, 38. * k, 20. * k);
-    ui.gfx.dl.round_rect(pill, if on { p.accent } else { p.track }, 10. * k);
-    if !on {
-        ui.gfx.dl.outline(pill, p.neutral, 10. * k, k)
+    ui.gfx.dl.round_rect(pill, navigation::mix(p.track, p.accent, position), 10. * k);
+    if position < 1. {
+        ui.gfx.dl.outline(pill, p.neutral.alpha(((1. - position) * 255.) as u8), 10. * k, k)
     }
-    ui.gfx.dl.circle(Rect::new(pill.x + if on { 21. } else { 3. } * k, pill.y + 3. * k, 14. * k, 14. * k), if on { p.on_accent } else { p.secondary });
+    ui.gfx.dl.circle(Rect::new(pill.x + (3. + 18. * position) * k, pill.y + 3. * k, 14. * k, 14. * k), navigation::mix(p.secondary, p.on_accent, position));
 }
 impl Surface {
     fn begin_tree(&mut self) {
@@ -35,10 +55,15 @@ impl Surface {
 
     pub(super) fn node(&mut self, id: u64, parent: Option<u64>, role: Role, name: &str, bounds: Rect) {
         let name = self.node_name(name);
+        let bounds = self.pane_clip.map_or(bounds, |pane| overlap(bounds, pane));
         self.tree.nodes.push(Node::new(id, parent, role, name, bounds));
     }
 
     pub(super) fn clip(&mut self, clip: Option<Rect>) {
+        let clip = match self.pane_clip {
+            Some(pane) => Some(clip.map_or(pane, |c| overlap(c, pane))),
+            None => clip,
+        };
         self.clip = clip;
         self.hits.set_clip(clip)
     }
@@ -93,7 +118,7 @@ impl Surface {
             Action::Stop(id, conn, turn) => (id, conn, turn).hash(&mut hasher),
             Action::Remove(id, i, revision) | Action::Inspect(id, i, revision) => (id, i, revision).hash(&mut hasher),
             Action::Answer(id, approval, option) => (id, approval, option).hash(&mut hasher),
-            Action::New(_) | Action::ManageProviders | Action::Open(Panel::Palette | Panel::Settings) | Action::Add(None) | Action::Archive | Action::ConnectDot | Action::Resize if self.region == Some(Region::Sidebar) => name.hash(&mut hasher),
+            Action::New(_) | Action::ManageProviders | Action::Open(Panel::Palette | Panel::Settings) | Action::Add(None) | Action::Archive | Action::Resize if self.region == Some(Region::Sidebar) => name.hash(&mut hasher),
             Action::Disabled if self.region == Some(Region::Sidebar) && role == Role::Pane => name.hash(&mut hasher),
             _ => {
                 name.hash(&mut hasher);
@@ -172,11 +197,18 @@ impl App {
             _ => p.accent,
         };
         let alpha = look.transparent && gfx.supports_transparency;
+        gfx.request_blur = alpha && look.blur && gfx.supports_blur;
         let opacity = |percent: u8| if alpha { ((percent.clamp(65, 100) as u16 * 255 + 50) / 100) as u8 } else { 255 };
         let window = p.window.alpha(opacity(look.background));
         let chat = p.background.alpha(opacity(look.conversation));
         p.tabs = p.tabs.alpha(opacity(look.background));
         self.refresh_docs |= gfx.atlas_reset || gfx.cache_bytes() == 0;
+        let show_panes = self.held.is_none() && !self.stats.open;
+        if show_panes {
+            self.splits.capture(gfx, &self.layout, self.zoomed);
+        } else {
+            self.splits = Default::default();
+        }
         gfx.begin(if alpha { Color::rgba(0) } else { p.background });
         self.refresh_docs |= gfx.atlas_reset;
         self.sync_sides();
@@ -263,41 +295,84 @@ impl App {
                 self.rebuild_sidebar();
             }
         }
+        if show_panes && self.splits.advance(&mut self.solved, self.space, ui.now, ui.animate && !resizing) {
+            ui.animate();
+        }
         let navigation = self.current().and_then(|id| self.chats.get(&id)).and_then(Chat::current).map(|s| s.view.history_available()).unwrap_or_default();
-        let dot_visible = self.dot_visible();
         let surface = &mut self.surface;
         surface.feedback.begin();
         surface.hits.clear();
         surface.worker_space.clear();
         surface.clip = None;
         surface.actions.clear();
+        surface.visible_hint = None;
         surface.begin_tree();
         surface.node(1, None, Role::Window, "Syntra", self.size);
         surface.parent = 1;
         surface.region = Some(Region::Title);
         ui.gfx.dl.rect(Rect::new(0., 0., w, bar), window);
-        if !dot_visible {
-            for (i, (hint, label, a)) in [(L::Sidebar, "◫", Action::Sidebar), (L::Back, "←", Action::Back(true)), (L::Forward, "→", Action::Back(false))].into_iter().enumerate() {
-                let r = Rect::new((6. + i as f32 * 32.) * k, 2. * k, 32. * k, 32. * k);
-                let unavailable = matches!(a,Action::Back(true) if self.past.is_empty() && !navigation.0) || matches!(a,Action::Back(false) if self.future.is_empty() && !navigation.1);
+        let controls_right = self.process_toolbar(&mut ui, w, bar);
+        let available = self.update_available();
+        let surface = &mut self.surface;
+        for (i, (hint, label, a)) in [(L::Sidebar, "◫", Action::Sidebar), (L::Settings, "", Action::Open(Panel::Settings)), (L::Back, "←", Action::Back(true)), (L::Forward, "→", Action::Back(false))].into_iter().enumerate() {
+            if i > 1 && controls_right < 350. * k {
+                break;
+            }
+            let r = Rect::new((6. + i as f32 * 32.) * k, 2. * k, 32. * k, 32. * k);
+            let unavailable = matches!(a,Action::Back(true) if self.past.is_empty() && !navigation.0) || matches!(a,Action::Back(false) if self.future.is_empty() && !navigation.1);
+            if hint == L::Settings {
+                let pointer_over = ui.hovered(r);
+                if let Some(color) = surface.feedback.hover(&mut ui, r, pointer_over) {
+                    ui.gfx.dl.round_rect(r.inset(1., 2.), color, 5. * k)
+                }
+                sidebar_icon(&mut ui, hint, r.x + 16. * k, r.y + 16. * k);
+                if available {
+                    ui.gfx.dl.circle(Rect::new(r.right() - 8. * k, r.y + 3. * k, 6. * k, 6. * k), p.accent);
+                }
+                if let Some(n) = surface.put(r, a, Role::Button, l.t(hint)) {
+                    if available {
+                        n.help = Some(ui.say("Update available in About Syntra", "Доступно обновление в разделе «О Syntra»").into());
+                    }
+                }
+            } else {
                 surface.button(&mut ui, r, if unavailable { Action::Disabled } else { a }, l.t(hint), label)
             }
-            let reserve = if w >= 410. * k {
-                164.
-            } else if w >= 350. * k {
-                194.
+        }
+        let left = if controls_right < 350. * k { 74. } else { 138. } * k;
+        let mut right = controls_right - 146. * k;
+        let reserve = if self.settings.show_limits && self.settings.quota_providers().next().is_some() { 24. * k } else { 0. };
+        if self.held.is_none() && right - left >= 68. * k + reserve {
+            right -= 30. * k;
+            let area = Rect::new(right, 3. * k, 30. * k, 30. * k);
+            let active = self.layout.focus_history().len() > 1 && !self.stats.open;
+            surface.button(&mut ui, area, if active { Action::EqualiseAll } else { Action::Disabled }, l.t(L::EqualiseAll), "");
+            let ink = if !active {
+                p.decoration
+            } else if ui.hovered(area) {
+                p.text
             } else {
-                142.
+                p.secondary
             };
-            let edge = self.quota_toolbar(&mut ui, Rect::new(106. * k, 0., (w - (106. + reserve) * k).max(0.), bar));
-            if self.held.is_none() {
-                self.pane_toolbar(&mut ui, edge + 8. * k, w - 146. * k);
+            let pt = |(x, y): (f32, f32)| (area.x + x * k, area.y + y * k);
+            for x in [7., 15., 23.] {
+                ui.gfx.dl.polyline(&[(x, 7.), (x, 23.)].map(pt), 1.35 * k, ink);
             }
+            for x in [11., 19.] {
+                for y in [13., 17.] {
+                    ui.gfx.dl.polyline(&[(x - 1.7, y), (x + 1.7, y)].map(pt), 1.35 * k, ink);
+                }
+            }
+        }
+        let tools = if self.layout.focus_history().len() > 1 && w >= 1000. * k && right - w * 0.5 >= 154. * k { 98. } else { 38. };
+        let quota_end = right - tools * k;
+        let edge = self.quota_toolbar(&mut ui, Rect::new(left, 0., (quota_end - left).max(0.), bar));
+        if self.held.is_none() {
+            self.pane_toolbar(&mut ui, edge + 8. * k, right);
         }
         let surface = &mut self.surface;
         surface.hits.set_layer(5);
         for (i, (hit, hint, label)) in [(HitArea::Close, L::Close, "×"), (HitArea::Maximize, if info.maximized { L::Restore } else { L::Maximize }, if info.maximized { "❐" } else { "□" }), (HitArea::Minimize, L::Minimize, "−")].into_iter().enumerate() {
-            let r = Rect::new(w - (i + 1) as f32 * 46. * k, 0., 46. * k, bar);
+            let r = Rect::new(controls_right - (i + 1) as f32 * 46. * k, 0., 46. * k, bar);
             surface.button(&mut ui, r, Action::Window(hit), l.t(hint), label)
         }
         surface.hits.set_layer(0);
@@ -312,36 +387,41 @@ impl App {
             self.surface.node_names.clear();
             return FrameOutcome { next: ui.next_frame, ime: None };
         }
-        if dot_visible {
-            let ime = self.draw_dot(&mut ui);
-            return self.finish_frame(ui, ime);
-        }
         let pointer = ui.pointer;
         ui.pointer = pointer.filter(|&(x, y)| x >= side || y < bar);
         if self.stats.open {
             self.draw_stats(&mut ui, Rect::new(inset, bar, w - inset, h - bar));
         } else {
+            self.splits.exits(&mut ui, chat);
             for i in 0..self.solved.panes.len() {
                 let (id, area) = self.solved.panes[i];
-                let r = rect(area);
-                if r.w < 1. || r.h < 1. {
+                let visible = rect(area);
+                if visible.w < 1. || visible.h < 1. {
                     continue;
                 }
-                let first = ui.gfx.dl.instances.len();
+                let (target, opacity) = self.splits.pane(i);
+                let r = Rect { w: visible.w.max(target.w.min(min.w)), h: visible.h.max(target.h.min(min.h)), ..visible };
+                let pane_pointer = ui.pointer;
+                ui.pointer = pane_pointer.filter(|&(x, y)| visible.contains(x, y));
+                self.surface.pane_clip = (r != visible).then_some(visible);
                 self.surface.clip(Some(r));
                 self.surface.group(Role::Pane, l.t(L::Pane), r, Region::Tabs, id.0);
                 self.surface.put(r, Action::Focus(id), Role::Pane, l.t(L::Pane));
                 let session = self.layout.pane(id).ok().and_then(|p| p.active).and_then(|t| self.session(t));
-                if let Some(s) = session.filter(|_| focused && r.h > 34. * k && r.right() > side) {
+                if let Some(s) = session.filter(|_| focused && visible.h > 34. * k && visible.right() > side && opacity >= 0.9) {
                     self.acknowledge(s);
                 }
                 if alpha {
-                    ui.gfx.dl.rect(Rect::new(r.x, r.y + 34. * k, r.w, (r.h - 34. * k).max(0.)), chat);
+                    ui.gfx.dl.rect(Rect::new(visible.x, visible.y + 34. * k, visible.w, (visible.h - 34. * k).max(0.)), chat);
                 }
+                let first = ui.gfx.dl.instances.len();
                 self.tabs(&mut ui, id, r);
                 self.surface.parent = id.0;
                 if let Some(s) = session {
                     let body = self.split_side(s, Rect::new(r.x, r.y + 34. * k, r.w, (r.h - 34. * k).max(0.)), k * ui.text_scale.max(1.));
+                    if body.w != r.w {
+                        self.splits.column = None;
+                    }
                     if body.h > 0. {
                         self.surface.clip(Some(body));
                         self.body(&mut ui, s, body, focused && id == self.layout.focused() && self.field() != Some(Field::Side(s)), &mut ime);
@@ -351,13 +431,22 @@ impl App {
                     }
                     self.draw_side(&mut ui, s, &mut ime);
                 }
-                ui.gfx.dl.confine(first, r);
+                ui.gfx.dl.confine(first, visible);
+                self.splits.record(i, first..ui.gfx.dl.instances.len());
+                if opacity < 1. {
+                    ui.gfx.dl.fade(first, opacity);
+                }
+                ui.pointer = pane_pointer;
+                self.surface.pane_clip = None;
                 self.surface.clip(None)
             }
             self.navigation.badges.retain(|_, badge| badge.last == ui.now);
             self.surface.parent = 1;
             for (i, d) in self.solved.dividers.iter().enumerate() {
                 let r = rect(d.area);
+                if r.w < 1. || r.h < 1. {
+                    continue;
+                }
                 let horiz = d.axis == Axis::Horizontal;
                 ui.gfx.dl.rect(r, if self.hover == Some(Action::Divider(i, d.axis)) { p.accent } else { p.border });
                 let zone = if horiz { r.inset(-3. * k, 0.) } else { r.inset(0., -3. * k) };
@@ -563,6 +652,9 @@ impl App {
             return;
         };
         let (id, a, _) = &self.surface.actions[hit.action];
+        if self.surface.visible_hint == Some(*id) {
+            return;
+        }
         if self.hover_id != Some(*id) || self.hover.as_ref() != Some(a) {
             self.hover = None;
             self.hover_id = None;
@@ -576,6 +668,9 @@ impl App {
         }
         let Some(n) = self.surface.tree.nodes.iter().find(|n| n.id == *id) else { return };
         if matches!(n.role, Role::Window | Role::Pane | Role::Tree | Role::Menu | Role::Dialog | Role::TabList | Role::List | Role::Heading) || n.help.is_none() && (!n.enabled || matches!(n.role, Role::Text | Role::Status | Role::Alert | Role::ProgressBar)) {
+            return;
+        }
+        if (n.role == Role::MenuItem || (n.role == Role::Tab && matches!(a, Action::Setting(_)))) && n.help.as_deref().is_none_or(|s| s == n.name) && n.value.is_none() && ui.measure(&n.name, Style::Control) <= n.bounds.w - 44. * ui.scale {
             return;
         }
         let delay = Duration::from_millis(550);
@@ -659,12 +754,17 @@ impl App {
         });
         let prompt_width = request.as_ref().map_or(0., |v| v.3);
         let available = r.w - zoom_width - prompt_width;
-        let dot = self.settings.codex && self.layout.focused() == id && (!self.settings.sidebar_open || self.crowded && !self.drawer) && available >= 200. * k;
-        let dot_width = if dot { ui.measure("Dot", Style::Control) + 42. * k } else { 0. };
-        let over = count > 1. && count * 128. * k > available - 36. * k - dot_width;
-        let room = (available - dot_width - if over { 84. * k } else { 36. * k }).max(1.);
-        let cap = 220.;
-        let tw = (room / count).clamp(128. * k, cap * k).min(room);
+        let over = count > 1. && count * 128. * k > available - 36. * k;
+        let room = (available - if over { 84. * k } else { 36. * k }).max(1.);
+        let cap = if let [tab] = pane.tabs.as_slice() {
+            let chat = self.session(tab.id).and_then(|id| self.chats.get(&id));
+            let title = chat.map_or(l.t(L::New).into(), |c| self.codex_tab_title(c, l));
+            let preferred = ui.measure(&title, Style::Control).ceil() + if tab.pinned { 91. } else { 77. } * k;
+            preferred.clamp(220. * k, 380. * k).min((room - 28. * k).max(220. * k))
+        } else {
+            220. * k
+        };
+        let tw = (room / count).clamp(128. * k, cap).min(room);
         let rail = self.rails.entry(id).or_default();
         rail.max = (count * tw - room).max(0.);
         if pane.active != rail.shown || rail.strip.w != strip.w {
@@ -766,9 +866,6 @@ impl App {
         }
         let (action, label) = if self.settings.preferred_provider().is_some() { (Action::New(id), L::New) } else { (Action::ManageProviders, L::EnableProvider) };
         self.surface.button(ui, Rect::new(x, r.y, 36. * k, h), action, l.t(label), "＋");
-        if dot {
-            self.dot_button(ui, Rect::new(x + 36. * k, r.y + k, dot_width, h - 2. * k));
-        }
         if let Some((session, label, name, width, text)) = request {
             let area = Rect::new(r.right() - zoom_width - width, r.y, width, h);
             self.surface.button(ui, area, Action::Working(session), &name, "");
@@ -795,6 +892,9 @@ impl App {
         let mut target = None;
         let k = ui.scale;
         let p = ui.palette;
+        if let Some(Capture::Drag(d)) = &mut self.capture {
+            d.needs_frame = false;
+        }
         let speed = self.drag_target(Point { x, y });
         let Some(Capture::Drag(d)) = &mut self.capture else { return };
         let dt = d.last_frame.replace(ui.now).map_or(0., |last| ui.now.saturating_duration_since(last).as_secs_f32().min(0.05));
@@ -824,15 +924,26 @@ impl App {
                         }
                     }
                 }
-                Some(Destination::Edge { .. } | Destination::Root { .. }) => target = d.preview.map(rect),
-                _ => {}
+                _ => target = d.preview.map(rect),
             }
         }
-        self.transitions.preview(ui, target);
+        if d.unavailable {
+            self.transitions.clear_preview();
+        } else {
+            self.transitions.preview(ui, target);
+        }
+        if let (Some(pair), Some(r)) = (d.pair, target) {
+            let label = if pair.above { ui.say("Above two chats", "Над двумя чатами") } else { ui.say("Below two chats", "Под двумя чатами") };
+            let w = (ui.measure(label, Style::Control) + 24. * k).min(r.w);
+            let hint = Rect::new(r.x + (r.w - w) * 0.5, r.y + (r.h - 32. * k) * 0.5, w, 32. * k);
+            ui.gfx.dl.round_rect(hint, p.pressed, 6. * k);
+            center(ui, hint, label, Style::Control, p.text);
+        }
         let width = (ui.measure(&title, Style::Control) + 22. * k).clamp(104. * k, 212. * k).min(self.size.w);
         let right = self.size.w - width - 4. * k;
         let bottom = self.size.h - 34. * k;
-        let ghost = Rect::new((x + 10. * k).min(right).max(0.), (y + 12. * k).min(bottom).max(0.), width, 30. * k);
+        let ghost_y = if y + 46. * k > self.size.h { y - 42. * k } else { y + 12. * k };
+        let ghost = Rect::new((x + 10. * k).min(right).max(0.), ghost_y.min(bottom).max(0.), width, 30. * k);
         ui.gfx.dl.round_rect(ghost, p.pressed.alpha(220), 6. * k);
         center(ui, ghost.inset(8. * k, 0.), &title, Style::Control, if d.unavailable { p.red } else { p.text })
     }
@@ -851,21 +962,21 @@ pub(super) fn copy_alpha(elapsed: Duration, animate: bool) -> f32 {
 }
 
 pub(super) fn brand<B: TextBackend>(ui: &mut Ui<'_, B>, r: Rect) {
-    const KEY: u64 = 0xf867_bb96_41c5_09a7;
-    if ui.gfx.image(KEY, r) {
+    let (key, data): (u64, &[u8]) = if r.w > 96. { (0xd9c7_99a3_2b59_8ff1, include_bytes!(concat!(env!("OUT_DIR"), "/about.png"))) } else { (0xf867_bb96_41c5_09a7, include_bytes!("../../../../assets/icon/hicolor/96x96/apps/syntra.png")) };
+    if ui.gfx.image(key, r) {
         return;
     }
-    let data = include_bytes!("../../../../assets/icon/hicolor/96x96/apps/syntra.png");
     let Ok(mut decoder) = png::Decoder::new(std::io::Cursor::new(data)).read_info() else { return };
-    let mut bytes = vec![0; 96 * 96 * 4];
+    let Some(len) = decoder.output_buffer_size() else { return };
+    let mut bytes = vec![0; len];
     let Ok(info) = decoder.next_frame(&mut bytes) else { return };
     let pixels = match info.color_type {
         png::ColorType::Rgb => bytes[..info.buffer_size()].as_chunks::<3>().0.iter().flat_map(|rgb| [rgb[0], rgb[1], rgb[2], 255]).collect(),
         png::ColorType::Rgba => bytes,
         _ => return,
     };
-    if ui.gfx.textures.insert(KEY, info.width, info.height, pixels).is_ok() {
-        ui.gfx.image(KEY, r);
+    if ui.gfx.textures.insert(key, info.width, info.height, pixels).is_ok() {
+        ui.gfx.image(key, r);
     }
 }
 

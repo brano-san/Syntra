@@ -189,3 +189,29 @@ fn captured_images_are_read_offline_for_wsl_and_cannot_be_restored_from_another_
     drop(store);
     fs::remove_dir_all(&tmp).unwrap();
 }
+
+#[test]
+fn feedback08_local_file_url_decodes_existing_screenshot_only_when_present() {
+    let tmp = std::env::temp_dir().join(NativeId::unique().as_str());
+    fs::create_dir(&tmp).unwrap();
+    let store = Arc::new(Store::open(tmp.join("history.sqlite")).unwrap());
+    let (desk, _) = desktop(&store);
+    let bytes = original();
+    let path = tmp.join("Окно JEMU.png");
+    let base = tmp.to_str().unwrap();
+    let url = format!("file://{}{}", if cfg!(windows) { "/" } else { "" }, path.to_str().unwrap().replace('\\', "/").replace(' ', "%20"));
+    let load = || super::super::image_bytes(&desk, &Target::Local, base, &url, 1 << 20, &Cancellation::default());
+    let missing = || super::super::inline_image_error(load().err().unwrap()).to_string();
+    assert!(missing().contains("not found"));
+    fs::write(&path, &bytes).unwrap();
+    assert_eq!(load().unwrap().0, bytes);
+    let root = TargetPath { target: Target::Local, path: base.into() };
+    assert_eq!(read_source(&desk, &root, &url, None, i64::MAX, &Cancellation::default()).unwrap(), bytes);
+    fs::remove_file(&path).unwrap();
+    assert!(missing().contains("not found"));
+    fs::write(&path, &bytes).unwrap();
+    assert_eq!(load().unwrap().0, bytes);
+    drop(desk);
+    drop(store);
+    fs::remove_dir_all(tmp).unwrap();
+}

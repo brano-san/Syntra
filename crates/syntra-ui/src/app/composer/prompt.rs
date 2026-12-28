@@ -5,6 +5,12 @@ pub(in crate::app) struct PromptSuggestion {
     pub(super) text: Option<String>,
 }
 
+impl Chat {
+    pub(in crate::app) fn invalidate_pending_suggestion(&mut self) {
+        self.prompt_suggestion = self.prompt_suggestion.take().filter(|s| s.text.is_some());
+    }
+}
+
 impl App {
     fn can_suggest_prompt(&self, id: SessionId) -> bool {
         let Some(c) = self.chats.get(&id) else { return false };
@@ -68,7 +74,7 @@ impl App {
     }
 
     pub(super) fn prompt_suggestion_visible(&self, id: SessionId) -> bool {
-        self.can_suggest_prompt(id) && self.chats.get(&id).is_some_and(|c| c.prompt_suggestion.as_ref().is_some_and(|s| s.revision == c.editor.draft.revision && s.text.is_some()))
+        self.can_suggest_prompt(id) && self.chats.get(&id).is_some_and(|c| c.prompt_suggestion.as_ref().is_some_and(|s| s.text.is_some()))
     }
 
     pub(in crate::app) fn prompt_suggestion_key(&mut self, key: Key, repeat: bool) -> bool {

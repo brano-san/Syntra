@@ -239,7 +239,7 @@ pub fn copy_text(blocks: &[Arc<Block>], from: TextPosition, to: TextPosition, ou
         let plain = |out: &mut String, s: &str| write(out, cut(s, 0, &text_range), "\n");
         match &block.body {
             Body::User { text, .. } => plain(out, text),
-            Body::Assistant { text, complete, .. } if activity.is_some_and(|view| view.codex) => markdown_text(&Markdown::codex(text, !complete), text, text_range, out),
+            Body::Assistant { text, complete, .. } if activity.is_some_and(|view| view.codex) => markdown_text(&Markdown::codex_localized(text, !complete, ru), text, text_range, out),
             Body::Assistant { text, .. } => markdown_text(&Markdown::parse(text), text, text_range, out),
             Body::Notice { text, detail, .. } => {
                 let text = pick(text, ru);

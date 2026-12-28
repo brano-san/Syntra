@@ -64,8 +64,8 @@ fn copy_and_accessibility_use_plain_titles_with_source_preserved() {
     t.event(key(Key::Char('A')));
     let copied = t.event(key(Key::Char('C'))).clipboard.unwrap();
     assert_eq!(copied, format!("Before\n{TITLE}\n{TITLE}\nAfter"));
-    assert_eq!(messages::original(&t.doc, BlockId(0), true), CopyResult::Ready(format!("**Before**\n{TITLE}\n{TITLE}\nAfter")));
-    assert_eq!(messages::original(&t.doc, BlockId(0), false), CopyResult::Ready(text));
+    assert_eq!(messages::original(&t.doc, BlockId(0), true, false), CopyResult::Ready(format!("**Before**\n{TITLE}\n{TITLE}\nAfter")));
+    assert_eq!(messages::original(&t.doc, BlockId(0), false, false), CopyResult::Ready(text));
 }
 
 #[test]
@@ -173,5 +173,28 @@ fn measure_codex_projection() {
     for (name, mut times) in ["plain", "projected", "stream_1KiB"].into_iter().zip(samples) {
         times.sort_unstable();
         eprintln!("projection={name} bytes={} samples=31 p50_us={} p95_us={}", text.len(), times[15], times[29]);
+    }
+}
+
+#[test]
+fn feedback02_automation_reference_is_localized_without_exposing_provider_ids() {
+    let marker = "\u{e200}genui\u{e202}{\"name\":\"display_automation\",\"jawbone_id\":\"reference_42\"}\u{e201}";
+    let mut t = codex(live(""));
+    t.ru = true;
+    let mut text = String::new();
+    t.frame();
+    for (i, c) in format!("Обзор {marker} {marker} завтра").chars().enumerate() {
+        append(&mut t, &mut text, i as u32 + 2, &c.to_string());
+        assert!(!t.view.interact.texts.iter().any(|t| t.laid.rich.text.contains(['\u{e200}', '\u{e202}', '\u{e201}'])));
+    }
+    let mut restored = codex(prose(0, &text));
+    restored.ru = true;
+    restored.frame();
+    for view in [&mut t, &mut restored] {
+        assert_eq!(view.view.interact.texts.iter().filter(|h| h.laid.rich.text.contains("Автоматизация")).count(), 1);
+        view.event(key(Key::Char('A')));
+        let copy = view.event(key(Key::Char('C'))).clipboard.unwrap();
+        assert!(copy.contains("Обзор") && copy.contains("завтра") && copy.contains("Автоматизация"));
+        assert!(!copy.contains("reference_42"));
     }
 }

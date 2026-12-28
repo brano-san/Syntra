@@ -47,7 +47,8 @@ impl Refresh {
 
 impl Engine {
     fn usage_available(&self, scope: &QuotaScope) -> bool {
-        self.settings.enabled(scope.provider)
+        !scope.provider.is_acp()
+            && self.settings.enabled(scope.provider)
             && !self.updating(scope.provider, &scope.target)
             && self.settings.accepts_login(scope)
             && self.closing.is_none()
@@ -235,7 +236,7 @@ impl Engine {
         let success = matches!(seen.availability, QuotaAvailability::Reported | QuotaAvailability::Unlimited);
         let signed_out = seen.availability == QuotaAvailability::SignedOut;
         let previous = self.quota.entry(&scope);
-        let changed = signed_out || previous.and_then(|q| q.account.as_ref()).zip(seen.account.as_ref()).is_some_and(|(old, new)| old != new);
+        let changed = signed_out || seen.updates_owner() && previous.is_some_and(|q| q.account.is_some() && q.account != seen.account);
         let state = self.refresh.entry(scope.clone()).or_insert_with(|| Refresh::new(self.now));
         let mut finished = false;
         if let QuotaCoverage::Full { asked_ms } = seen.coverage {

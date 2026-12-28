@@ -1,0 +1,317 @@
+use super::*;
+
+struct Pending {
+    rpc: Value,
+    scope: Scope,
+    params: Value,
+    operation: Option<NativeId>,
+    form: bool,
+    options: Vec<ApprovalOption>,
+}
+
+#[derive(Default)]
+pub(super) struct Approvals {
+    seen: HashSet<Value>,
+    active: HashMap<ApprovalId, Pending>,
+    queued: HashMap<Value, Option<NativeId>>,
+}
+
+fn invalid(id: &Value, code: i64) -> Vec<u8> {
+    let message = match code {
+        -32601 => "Method not found",
+        -32800 => "Request cancelled",
+        _ => "Invalid params",
+    };
+    encode(json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}}))
+}
+
+fn cancelled(rpc: &Value, form: bool) -> Vec<u8> {
+    let result = if form { json!({"action":"cancel"}) } else { json!({"outcome":{"outcome":"cancelled"}}) };
+    encode(json!({"jsonrpc":"2.0","id":rpc,"result":result}))
+}
+
+fn options(params: &Value) -> Option<Vec<ApprovalOption>> {
+    let mut ids = HashSet::new();
+    let mut choices = vec![];
+    for option in params["options"].as_array()? {
+        let id = identifier(field(option, "optionId"))?;
+        if !ids.insert(id) {
+            return None;
+        }
+        let kind = match field(option, "kind") {
+            "allow_once" => ApprovalChoice::AllowOnce,
+            "reject_once" => ApprovalChoice::Deny,
+            _ => continue,
+        };
+        let name = identifier(field(option, "name"))?;
+        choices.push(ApprovalOption { id: id.into(), kind, detail: Some(name.into()) });
+    }
+    (choices.len() <= 8 && choices.iter().any(|o| o.kind == ApprovalChoice::Deny)).then_some(choices)
+}
+
+fn subject(tool: &Value, op: &Operation) -> Option<ApprovalSubject> {
+    if !tool["rawInput"].is_null() && op.input.is_none() {
+        return None;
+    }
+    let changes = tools::changes(tool);
+    if changes.len() != items(&tool["content"]).iter().filter(|item| item["type"] == "diff").count() {
+        return None;
+    }
+    let input = op.input.as_deref().unwrap_or_default();
+    if !changes.is_empty() {
+        if op.kind == OperationKind::Command || serde_json::from_str::<Value>(input).is_ok_and(|raw| !raw["command"].is_null()) {
+            return None;
+        }
+        return Some(ApprovalSubject::Edit { changes });
+    }
+    if op.kind == OperationKind::Command {
+        let raw: Value = serde_json::from_str(input).unwrap_or_default();
+        let command = raw["command"].as_str().or_else(|| raw.as_str()).unwrap_or(input);
+        if !command.trim().is_empty() {
+            return Some(ApprovalSubject::Command { command: command.into(), cwd: op.cwd.clone(), kind: CommandRequest::Run, extra: op.paths.clone() });
+        }
+    }
+    let input = if !input.is_empty() {
+        input.to_owned()
+    } else if !op.paths.is_empty() {
+        op.paths.join("\n")
+    } else {
+        identifier(field(tool, "title"))?.into()
+    };
+    Some(ApprovalSubject::Tool { name: op.title.clone(), input })
+}
+
+fn sensitive(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    crate::credential(&lower) || ["api key", "api_key", "api-key", "access token", "private key", "passphrase", "secret", "пароль", "токен", "ключ api"].iter().any(|name| lower.contains(name))
+}
+
+fn choices(schema: &Value) -> Option<Vec<(String, String)>> {
+    let mut choices = vec![];
+    let mut labels = HashSet::new();
+    if let Some(values) = schema["enum"].as_array() {
+        for value in values {
+            let value = identifier(value.as_str()?)?;
+            if !labels.insert(value) {
+                return None;
+            }
+            choices.push((value.to_string(), value.to_string()));
+        }
+    } else if let Some(values) = schema["oneOf"].as_array().or_else(|| schema["anyOf"].as_array()) {
+        for value in values {
+            let value_id = identifier(field(value, "const"))?;
+            let label = identifier(field(value, "title")).unwrap_or(value_id);
+            if !labels.insert(label) {
+                return None;
+            }
+            choices.push((label.to_string(), value_id.to_string()));
+        }
+    }
+    (choices.len() <= 32).then_some(choices)
+}
+
+fn form(params: &Value) -> Option<ApprovalSubject> {
+    let message = params["message"].as_str()?;
+    let schema = &params["requestedSchema"];
+    if params["mode"] != "form" || schema["type"] != "object" || message.trim().is_empty() || sensitive(message) || sensitive(&schema.to_string()) {
+        return None;
+    }
+    let properties = schema["properties"].as_object()?;
+    let required = schema["required"].as_array()?;
+    if required.is_empty() || required.len() > 12 {
+        return None;
+    }
+    let mut fields = HashSet::new();
+    let mut questions = vec![];
+    for name in required {
+        let name = identifier(name.as_str()?)?;
+        if !fields.insert(name) {
+            return None;
+        }
+        let property = properties.get(name)?;
+        let multiple = property["type"] == "array";
+        let value = if multiple { &property["items"] } else { property };
+        if value["type"] != "string" || ["format", "pattern", "const", "minLength", "maxLength"].iter().any(|k| value.get(k).is_some()) || property.get("maxItems").is_some() || property.get("minItems").is_some() {
+            return None;
+        }
+        let choices = choices(value)?.into_iter().map(|(label, id)| QuestionChoice { description: if id == label { String::new() } else { id }, label }).collect::<Vec<_>>();
+        let free_text = choices.is_empty();
+        if free_text && (multiple || ["enum", "oneOf", "anyOf"].iter().any(|k| value.get(k).is_some())) {
+            return None;
+        }
+        let header = identifier(field(property, "title")).unwrap_or(name);
+        let text = identifier(field(property, "description")).unwrap_or(message);
+        questions.push(Question { id: name.into(), header: header.into(), text: text.into(), choices, multiple, free_text, secret: false });
+    }
+    Some(ApprovalSubject::Questions(questions))
+}
+
+fn form_result(params: &Value, answers: Answers) -> Option<Value> {
+    let schema = &params["requestedSchema"];
+    if answers.0.len() != items(&schema["required"]).len() {
+        return None;
+    }
+    let mut values = json!({});
+    for field in items(&schema["required"]) {
+        let id = field.as_str()?;
+        let property = &schema["properties"][id];
+        let multiple = property["type"] == "array";
+        let choices = choices(if multiple { &property["items"] } else { property })?;
+        let selected = answers.0.get(id)?;
+        if selected.is_empty() || !multiple && selected.len() != 1 {
+            return None;
+        }
+        let mut seen = HashSet::new();
+        let mut result = vec![];
+        for s in selected {
+            if s.trim().is_empty() || s.len() > 16 << 10 || !seen.insert(s) || sensitive(s) {
+                return None;
+            }
+            if choices.is_empty() {
+                result.push(s)
+            } else {
+                result.push(&choices.iter().find(|(label, _)| label == s)?.1)
+            }
+        }
+        values[id] = if multiple { json!(result) } else { json!(result.first()?) };
+    }
+    Some(json!({"action":"accept","content":values}))
+}
+
+impl AcpAdapter {
+    pub(super) fn incoming(&mut self, method: &str, rpc: &Value, params: &Value, out: &mut Outbox) {
+        let is_form = method == "elicitation/create";
+        let supported = is_form || method == "session/request_permission";
+        if self.approvals.seen.contains(rpc) {
+            if self.approvals.queued.contains_key(rpc) || self.approvals.active.values().any(|p| p.rpc == *rpc && (!supported || p.params != *params || p.form != is_form)) {
+                self.withdraw(rpc, out);
+            }
+            return;
+        }
+        if !supported {
+            out.write_urgent(self.session, None, invalid(rpc, -32601));
+            return;
+        }
+        if self.approvals.seen.len() >= 4096 || self.approvals.active.len() >= 16 {
+            self.disconnect(DisconnectReason::ProtocolError, LIMIT, out);
+            return;
+        }
+        self.approvals.seen.insert(rpc.clone());
+        if self.probe || !self.same_session(params) || self.turn.as_ref().is_none_or(|t| t.cancelling) {
+            out.write_urgent(self.session, None, cancelled(rpc, is_form));
+            return;
+        }
+        if params.to_string().len() > 256 << 10 || is_form && params["mode"] != "form" {
+            out.write_urgent(self.session, None, invalid(rpc, -32602));
+            return;
+        }
+        self.begin(out);
+        let tool = &params["toolCall"];
+        let Some(scope) = self.scope(if is_form { params } else { tool }, out) else {
+            out.write_urgent(self.session, None, cancelled(rpc, is_form));
+            return;
+        };
+        let Some((subject, options, operation)) = self.request_fields(params, &scope, is_form, out) else {
+            out.write_urgent(self.session, None, cancelled(rpc, is_form));
+            self.emit(out, AgentEvent::Notice { severity: Severity::Warning, text: phrase!("Unsupported ACP request declined.", "Неподдерживаемый запрос ACP отклонён.").into(), detail: None });
+            return;
+        };
+        let id = ApprovalId { connection: self.connection, serial: self.approvals.seen.len() as u32 };
+        let reason = if is_form { params["message"].as_str().map(str::to_owned) } else { identifier(field(tool, "title")).map(str::to_owned) };
+        let request = ApprovalRequest { id, subject, operation: operation.clone(), blocking: true, options: options.clone(), reason };
+        self.approvals.active.insert(id, Pending { rpc: rpc.clone(), scope: scope.clone(), params: params.clone(), operation, form: is_form, options });
+        out.emit(self.session, scope, AgentEvent::ApprovalRequested(request))
+    }
+
+    fn request_fields(&mut self, params: &Value, scope: &Scope, is_form: bool, out: &mut Outbox) -> Option<(ApprovalSubject, Vec<ApprovalOption>, Option<NativeId>)> {
+        if is_form {
+            let operation = self.turn.as_ref()?.tools.get(field(params, "toolCallId")).map(|t| t.key.clone());
+            let choices = vec![ApprovalOption { id: "accept".into(), kind: ApprovalChoice::Answer, detail: None }, ApprovalOption { id: "decline".into(), kind: ApprovalChoice::Deny, detail: None }];
+            return Some((form(params)?, choices, operation));
+        }
+        let options = options(params)?;
+        let tool = &params["toolCall"];
+        let bare = params.get("toolCallId").is_some();
+        if bare && (self.agent != AcpAgent::DeepSeek || params.get("toolCall").is_some() || ["rawInput", "kind", "locations", "content"].iter().any(|field| params.get(*field).is_some())) {
+            return None;
+        }
+        if bare || tool.as_object().is_some_and(|obj| obj.len() == 1 && obj.contains_key("toolCallId")) {
+            let id = tool_id(field(if bare { params } else { tool }, "toolCallId"))?;
+            let previous = self.turn.as_ref()?.tools.get(id)?;
+            if &previous.scope != scope || previous.operation.input.is_none() || previous.denied || previous.invalid_diff {
+                return None;
+            }
+            return Some((subject(tool, &previous.operation)?, options, Some(previous.key.clone())));
+        }
+        let key = self.tool(scope.clone(), tool, true, out)?;
+        let op = &self.turn.as_ref()?.tools.get(field(tool, "toolCallId"))?.operation;
+        Some((subject(tool, op)?, options, Some(key)))
+    }
+
+    pub(super) fn resolve(&mut self, id: ApprovalId, option: &str, answers: Answers, out: &mut Outbox) {
+        let Some(p) = self.approvals.active.get(&id) else {
+            self.reject(out, None, RejectReason::StaleApproval, None);
+            return;
+        };
+        let Some(choice) = p.options.iter().find(|o| o.id == option) else {
+            self.reject(out, None, RejectReason::Unsupported, None);
+            return;
+        };
+        let (resolution, result) = match &choice.kind {
+            ApprovalChoice::Answer => {
+                let Some(content) = form_result(&p.params, answers) else {
+                    self.reject(out, None, RejectReason::Refused, Some(phrase!("Check the answers. Do not send secrets.", "Проверьте ответы. Не отправляйте секреты.")));
+                    self.emit(out, AgentEvent::ApprovalReplyFailed { id, retryable: true });
+                    return;
+                };
+                (ApprovalResolution::Answered, content)
+            }
+            ApprovalChoice::Deny if p.form => (ApprovalResolution::Denied, json!({"action":"decline"})),
+            kind => {
+                let resolution = if *kind == ApprovalChoice::AllowOnce { ApprovalResolution::Allowed } else { ApprovalResolution::Denied };
+                (resolution, json!({"outcome":{"outcome":"selected","optionId":option}}))
+            }
+        };
+        let Some(p) = self.approvals.active.remove(&id) else { return };
+        if !p.form && resolution == ApprovalResolution::Denied {
+            if let Some(tool) = self.turn.as_mut().and_then(|turn| turn.tools.values_mut().find(|tool| Some(&tool.key) == p.operation.as_ref())) {
+                tool.denied = true
+            }
+        }
+        let bytes = encode(json!({"jsonrpc":"2.0","id":p.rpc,"result":result}));
+        self.approvals.queued.insert(p.rpc.clone(), p.operation);
+        out.emit(self.session, p.scope.clone(), AgentEvent::ApprovalResolved { id, resolution });
+        out.write_scoped(self.session, p.scope, self.turn.as_ref().map(|t| t.id.clone()), Some((id, ReplyKey::Acp(p.rpc))), bytes)
+    }
+
+    pub(super) fn withdraw(&mut self, rpc: &Value, out: &mut Outbox) {
+        if !valid_rpc(rpc) {
+            return;
+        }
+        if self.approvals.queued.remove(rpc).is_some() {
+            out.withdrawn.push(ReplyKey::Acp(rpc.clone()));
+        }
+        let Some(id) = self.approvals.active.iter().find_map(|(&id, p)| (p.rpc == *rpc).then_some(id)) else { return };
+        if let Some(p) = self.approvals.active.remove(&id) {
+            out.emit(self.session, p.scope, AgentEvent::ApprovalResolved { id, resolution: ApprovalResolution::Withdrawn });
+            out.write_urgent(self.session, None, invalid(rpc, -32800));
+        }
+    }
+
+    pub(super) fn tool_closed(&mut self, key: &NativeId, out: &mut Outbox) {
+        let ids = self.approvals.active.values().filter(|p| p.operation.as_ref() == Some(key)).map(|p| &p.rpc).chain(self.approvals.queued.iter().filter_map(|(rpc, op)| (op.as_ref() == Some(key)).then_some(rpc))).cloned().collect::<Vec<_>>();
+        for id in ids {
+            self.withdraw(&id, out)
+        }
+    }
+
+    pub(super) fn cancel_requests(&mut self, notify: bool, out: &mut Outbox) {
+        out.withdrawn.extend(self.approvals.queued.drain().map(|(rpc, _)| ReplyKey::Acp(rpc)));
+        for (id, p) in self.approvals.active.drain() {
+            out.emit(self.session, p.scope, AgentEvent::ApprovalResolved { id, resolution: ApprovalResolution::Withdrawn });
+            if notify {
+                out.write_urgent(self.session, None, cancelled(&p.rpc, p.form));
+            }
+        }
+    }
+}

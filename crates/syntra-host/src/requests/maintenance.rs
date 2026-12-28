@@ -73,6 +73,7 @@ fn prepare(mut launch: Launch, provider: ProviderKind) -> Result<(String, Launch
 fn parse_version(provider: ProviderKind, output: &[u8]) -> Option<String> {
     let line = std::str::from_utf8(output).ok()?.trim();
     let value = match provider {
+        ProviderKind::Acp(_) => return None,
         ProviderKind::Codex => line.strip_prefix("codex-cli ").or_else(|| line.strip_prefix("codex "))?,
         ProviderKind::Claude => line.strip_suffix(" (Claude Code)")?,
     };
@@ -121,6 +122,9 @@ fn verify(mut report: Report, same: bool, ticket: &Ticket, succeeded: bool) -> R
 }
 
 pub(super) fn run(launch: Launch, provider: ProviderKind, install: Option<&Ticket>, stop: &AtomicBool) -> Result<Report, HostError> {
+    if provider.is_acp() {
+        return Err(HostError::new(HostErrorKind::Unsupported, "unsupported installation"));
+    }
     let (mut report, installation, prepared) = inspect(launch.clone(), provider, stop)?;
     let (Some(installed), Some(channel)) = (&report.installed, &report.channel) else {
         if install.is_some() && report.issue == Some(Issue::Manual) {

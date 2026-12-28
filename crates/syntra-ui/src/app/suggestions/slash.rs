@@ -38,15 +38,24 @@ pub(super) fn choices(chat: &Chat, pane: PaneId, l: Lang, query: &str) -> Vec<Co
             list.push(Command::Local(name, label, action));
         }
     };
+    let acp = chat.meta.provider.is_acp();
     let codex = chat.meta.provider == ProviderKind::Codex;
     add("new", L::New, Action::New(pane));
     add("model", L::Model, Action::Open(Panel::Select(session, Selector::Effort)));
-    add("effort", L::Effort, Action::Open(Panel::Select(session, Selector::Effort)));
+    if !acp {
+        add("effort", L::Effort, Action::Open(Panel::Select(session, Selector::Effort)));
+    }
     add("permissions", L::Permissions, Action::Open(Panel::Select(session, Selector::Permission)));
-    add("btw", L::SideQuestion, Action::Side(session, side::Op::Open));
-    add("usage", L::Quota, Action::Open(Panel::Quota));
+    if !acp {
+        add("btw", L::SideQuestion, Action::Side(session, side::Op::Open));
+    }
+    if !acp {
+        add("usage", L::Quota, Action::Open(Panel::Quota));
+    }
     add("config", L::Settings, Action::Open(Panel::Settings));
-    add("fast", L::FastUsage, Action::Open(Panel::Select(session, Selector::Effort)));
+    if !acp {
+        add("fast", L::FastUsage, Action::Open(Panel::Select(session, Selector::Effort)));
+    }
     add("theme", L::Theme, Action::Open(Panel::Settings));
     if chat.persisted {
         add("copy", L::Copy, Action::Disabled);
@@ -54,9 +63,13 @@ pub(super) fn choices(chat: &Chat, pane: PaneId, l: Lang, query: &str) -> Vec<Co
     add("help", L::SlashCommands, Action::Open(Panel::Commands(session, Listing::Help)));
     add("resume", L::Find, Action::Open(Panel::Palette));
     add("status", L::SessionInfo, Action::Open(Panel::Commands(session, Listing::Status)));
-    add("plan", L::Permissions, Action::Open(Panel::Select(session, Selector::Permission)));
-    add("clear", L::New, Action::New(pane));
-    add("import", L::Import, Action::OpenImport(Some(chat.meta.project)));
+    if !acp {
+        add("plan", L::Permissions, Action::Open(Panel::Select(session, Selector::Permission)));
+    }
+    add("clear", L::ClearChat, Action::Open(Panel::Clear(session)));
+    if !acp {
+        add("import", L::Import, Action::OpenImport(Some(chat.meta.project)));
+    }
     if !chat.meta.root.path.is_empty() {
         add("diff", L::GitChanges, Action::Open(Panel::Changes(chat.meta.root.clone())));
     }
@@ -76,7 +89,7 @@ pub(super) fn choices(chat: &Chat, pane: PaneId, l: Lang, query: &str) -> Vec<Co
                 add(name, L::SlashPath, Action::Open(Panel::Commands(session, Listing::Path)));
             }
         }
-    } else {
+    } else if !acp {
         add("reset", L::New, Action::New(pane));
         add("notifications", L::Settings, Action::Open(Panel::Settings));
         add("doctor", L::Setup, Action::Open(Panel::Settings));
@@ -110,14 +123,24 @@ pub(super) fn choices(chat: &Chat, pane: PaneId, l: Lang, query: &str) -> Vec<Co
             }
         }
     }
-    super::native::extend(chat, pane, l, query, &mut list);
-    super::external::extend(chat, l, query, &mut list);
+    if !acp {
+        super::native::extend(chat, pane, l, query, &mut list);
+        super::external::extend(chat, l, query, &mut list);
+    }
     if let Some(conn) = chat.status.connection.filter(|_| codex && chat.status.link == Link::Ready && "compact".starts_with(query)) {
         list.push(Command::Provider(conn, "compact".into()));
     }
     if let Some((conn, names)) = chat.commands.as_ref().filter(|(conn, _)| chat.status.connection == Some(*conn) && chat.status.link == Link::Ready) {
         for name in names.iter().filter(|name| name.to_lowercase().starts_with(query)) {
-            if !list.iter().any(|cmd| cmd.name() == name) && (if codex { name.starts_with('$') } else { syntra_core::command::claude_slash_allowed(name) }) {
+            if !list.iter().any(|cmd| cmd.name() == name)
+                && (if codex {
+                    name.starts_with('$')
+                } else if acp {
+                    syntra_core::command::acp_slash_allowed(name)
+                } else {
+                    syntra_core::command::claude_slash_allowed(name)
+                })
+            {
                 list.push(Command::Provider(*conn, name.clone()));
             }
         }

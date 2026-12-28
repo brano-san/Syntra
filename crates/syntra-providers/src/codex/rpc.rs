@@ -314,6 +314,7 @@ impl CodexAdapter {
             Pending::Initialize => {
                 self.phase = Phase::Ready;
                 let version = string(&result, "userAgent").and_then(|s| s.split_ascii_whitespace().next()).and_then(|s| s.split_once('/')).map(|(_, version)| version);
+                out.version = version.filter(|s| syntra_core::maintenance::version(s).is_some()).map(str::to_owned);
                 self.supports_177 = version.and_then(|v| v.strip_prefix("0.177.")).and_then(|patch| patch.parse::<u32>().ok()).is_some_and(|patch| patch >= 4);
                 self.supports_steer = version.is_some_and(|v| {
                     let mut parts = v.split('.');

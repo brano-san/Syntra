@@ -11,8 +11,9 @@ use stage::*;
 #[test]
 #[ignore = "needs SYNTRA_WSL, SYNTRA_WSL_FAKES, and a private build with SYNTRA_HOSTD pointing to stage/wsl-host.sh"]
 fn four_panes_two_providers_two_hosts() {
-    let remote = wsl::Project::new("Orchard", "from pathlib import Path\nPath('src').mkdir()\nPath('src/main.rs').write_text('fn main() { linux }')");
+    let remote = wsl::Project::new("Orchard", "from pathlib import Path\n(Path.home() / '.local/bin/.syntra-lab-verified-user').touch()\nPath('src').mkdir()\nPath('src/main.rs').write_text('fn main() { linux }')");
     let shop = Workshop::new();
+    std::fs::write(shop.0.join(".local/bin/.syntra-lab-verified-user"), "").unwrap();
     let distro = &remote.distro;
     let mut s = shop.start(false, 1920, 1080, 1.0);
     s.click(Role::Button, "Settings");
@@ -55,6 +56,19 @@ fn four_panes_two_providers_two_hosts() {
         s.wait("approved", |t| count(t, Role::Text, "approved") == pane + 1 && count(t, Role::Button, "Stop") == 0);
     }
     s.shot("matrix-approved");
+    s.key(Key::Escape, Mods::NONE);
+    s.click(Role::Button, "Usage limits");
+    s.wait("one confirmed Codex pool for both hosts", |tree| nodes(tree, Role::Heading).iter().any(|node| node.name.starts_with("Codex ·") && node.name.contains("Local") && node.name.contains(distro)));
+    assert_eq!(nodes(&s.tree(), Role::Heading).iter().filter(|n| n.name.starts_with("Codex ·")).count(), 1);
+    s.settle();
+    s.shot("feedback31-wsl-pool");
+    let pins: Vec<_> = nodes(&s.tree(), Role::MenuItem).into_iter().filter(|n| n.name.starts_with("Pin #")).map(|n| n.name.clone()).collect();
+    assert_eq!(pins.len(), 1);
+    s.click(Role::MenuItem, &pins[0]);
+    let alias = pins[0].strip_prefix("Pin ").unwrap();
+    s.wait("one selected quota", |tree| has(tree, Role::MenuItem, &format!("Unpin {alias}")));
+    s.settle();
+    s.shot("feedback31-wsl-pinned");
     s.key(Key::Escape, Mods::NONE);
     println!("{}", describe(&s.tree()));
     s.close();

@@ -1,10 +1,10 @@
 use super::*;
 use syntra_core::transcript::Delivery;
 
-pub(super) fn original(doc: &Document, id: BlockId, codex: bool) -> CopyResult {
+pub(super) fn original(doc: &Document, id: BlockId, codex: bool, ru: bool) -> CopyResult {
     match doc.block(id).map(|b| &b.body) {
         Some(Body::User { text, .. }) if !text.is_empty() => CopyResult::Ready(text.to_string()),
-        Some(Body::Assistant { text, .. }) if !text.is_empty() => CopyResult::Ready(if codex { syntra_core::directives::readable(text).into_owned() } else { text.clone() }),
+        Some(Body::Assistant { text, .. }) if !text.is_empty() => CopyResult::Ready(if codex { syntra_core::directives::readable_localized(text, ru).into_owned() } else { text.clone() }),
         _ => CopyResult::Empty,
     }
 }
@@ -53,7 +53,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
             Kind::CodeComment => icons::Glyph::Source,
             Kind::GitStage | Kind::GitCommit | Kind::GitCreateBranch | Kind::GitPush | Kind::GitCreatePr => icons::Glyph::Terminal,
             Kind::FileCitation => icons::Glyph::Document,
-            Kind::Followup => icons::Glyph::Context,
+            Kind::Automation | Kind::Followup => icons::Glyph::Context,
         };
         let role = TextRole::Control;
         let color = self.ui.palette.secondary;

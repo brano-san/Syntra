@@ -92,7 +92,7 @@ fn subpixel_motion_is_independent_of_refresh_rate() {
 }
 
 #[test]
-fn latched_scroll_sleeps_in_dead_zone_and_at_end_and_stays_with_its_pane() {
+fn feedback27_cursor_only_latched_scroll_sleeps_in_dead_zone_and_at_end_and_stays_with_its_pane() {
     for split in [Side::Right, Side::Bottom] {
         let mut t = Test::new(Some(split));
         let other = t.app.visible_session_ids().find(|&id| id != t.id).unwrap();
@@ -100,7 +100,8 @@ fn latched_scroll_sleeps_in_dead_zone_and_at_end_and_stays_with_its_pane() {
         t.moved(600., 8.);
         t.up();
         assert_eq!(t.frame(0.), None);
-        assert!(t.gfx.dl.instances.iter().any(|i| i.rect == [t.x - 13., t.y - 13., 26., 26.] && i.color == DARK.raised.0));
+        assert_eq!(t.cx.cursor, CursorIcon::ResizeVertical);
+        assert!(!t.gfx.dl.instances.iter().any(|i| i.rect == [t.x - 13., t.y - 13., 26., 26.] && i.color == DARK.raised.0));
         let frames = t.cx.frames;
         t.moved(350., -8.);
         assert_eq!(t.cx.frames, frames);

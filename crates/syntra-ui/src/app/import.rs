@@ -3,6 +3,10 @@ use syntra_core::history::{Listing, PAGE};
 
 #[derive(Default)]
 pub(super) struct State {
+    source: Option<Target>,
+    destinations: bool,
+    projectless: bool,
+    results: HashMap<usize, (Option<SessionId>, u32)>,
     request: Option<u64>,
     destination: Option<(ProjectId, WorkspaceId)>,
     provider: Option<ProviderKind>,
@@ -11,6 +15,7 @@ pub(super) struct State {
     matches: Vec<usize>,
     remaining: VecDeque<usize>,
     current: Option<usize>,
+    cancelled_item: Option<(u64, usize)>,
     errors: Vec<(String, String)>,
     added: usize,
     skipped: usize,
@@ -22,6 +27,10 @@ pub(super) struct State {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Choice {
+    Source(Target),
+    Destinations,
+    Projectless,
+    Add,
     Destination(ProjectId, WorkspaceId),
     Provider(ProviderKind),
     Select(usize),
@@ -33,6 +42,17 @@ pub(super) enum Choice {
 }
 
 impl State {
+    fn cancel_batch(&mut self) {
+        self.cancelled = true;
+        self.cancelled_item = self.request.take().zip(self.current);
+        self.selected.extend(self.current.take());
+        self.selected.extend(self.remaining.drain(..));
+    }
+
+    fn target(&self) -> &Target {
+        self.source.as_ref().unwrap_or(&Target::Local)
+    }
+
     pub(super) fn blocks_restart(&self) -> bool {
         self.request.is_some() || self.current.is_some()
     }
@@ -48,8 +68,13 @@ impl App {
     pub(super) fn open_import(&mut self, project: Option<ProjectId>) {
         self.close_import();
         let wanted = project.or_else(|| self.current().and_then(|id| self.chats.get(&id).map(|c| c.meta.project)));
-        let destination = self.projects.iter().filter(|p| !p.archived).flat_map(|p| p.workspaces.iter().map(move |w| (p.id, w.id))).max_by_key(|(id, _)| Some(*id) == wanted);
-        self.importing = State { destination, ..Default::default() };
+        let mut target = self.current().and_then(|id| self.chats.get(&id)).map(|c| c.meta.root.target.clone()).filter(|t| self.targets.contains(t)).unwrap_or(Target::Local);
+        let destination = self.projects.iter().find(|p| !p.archived && Some(p.id) == wanted).and_then(|p| {
+            let workspace = p.workspaces.iter().find(|w| w.root.target == target).or_else(|| project.and_then(|_| p.workspaces.first()))?;
+            target = workspace.root.target.clone();
+            Some((p.id, workspace.id))
+        });
+        self.importing = State { projectless: destination.is_none() && target.is_local(), source: Some(target), destination, ..Default::default() };
         self.show(Panel::Import, Rect::default());
     }
 
@@ -63,7 +88,16 @@ impl App {
     fn import_destination(&self) -> Option<(ProjectId, Workspace)> {
         let (project, workspace) = self.importing.destination?;
         let p = self.projects.iter().find(|p| p.id == project && !p.archived)?;
-        Some((project, p.workspaces.iter().find(|w| w.id == workspace)?.clone()))
+        Some((project, p.workspaces.iter().find(|w| w.id == workspace && &w.root.target == self.importing.target())?.clone()))
+    }
+
+    pub(super) fn import_folder_added(&mut self, project: ProjectId, workspace: WorkspaceId) {
+        if self.importing.request.is_none() && self.projects.iter().any(|p| p.id == project && !p.archived && p.workspaces.iter().any(|w| w.id == workspace && &w.root.target == self.importing.target())) {
+            self.importing.destination = Some((project, workspace));
+            self.importing.projectless = false;
+            self.importing.destinations = false;
+        }
+        self.refresh_choices();
     }
 
     pub(super) fn choose_import(&mut self, choice: Choice) {
@@ -74,17 +108,30 @@ impl App {
             return;
         }
         match choice {
+            Choice::Source(target) => {
+                if self.targets.contains(&target) && self.importing.target() != &target {
+                    self.importing = State { projectless: target.is_local(), source: Some(target), ..Default::default() };
+                }
+            }
+            Choice::Destinations => self.importing.destinations = !self.importing.destinations,
+            Choice::Projectless if self.importing.target().is_local() => {
+                self.importing.projectless = true;
+                self.importing.destination = None;
+                self.importing.destinations = false;
+            }
+            Choice::Projectless | Choice::Add => return,
             Choice::Destination(id, work) => {
-                self.importing = State { destination: Some((id, work)), ..Default::default() };
+                self.import_folder_added(id, work);
+                return;
             }
             Choice::Provider(provider) => {
-                let Some((_, w)) = self.import_destination() else { return };
-                if !self.settings.enabled(provider) {
+                let target = self.importing.target().clone();
+                if !provider.has_local_history() || !self.settings.enabled(provider) || !self.targets.contains(&target) {
                     return;
                 }
                 let request = token();
-                self.importing = State { destination: self.importing.destination, provider: Some(provider), request: Some(request), ..Default::default() };
-                self.effects.push(Effect::BrowseImport { request, provider, target: w.root.target });
+                self.importing = State { source: Some(target.clone()), projectless: self.importing.projectless, destination: self.importing.destination, provider: Some(provider), request: Some(request), ..Default::default() };
+                self.effects.push(Effect::BrowseImport { request, provider, target });
             }
             Choice::Select(i) => {
                 if !self.importing.selected.remove(&i) {
@@ -97,6 +144,9 @@ impl App {
             Choice::Clear => self.importing.selected.clear(),
             Choice::Page(n) => self.importing.page = n,
             Choice::Import => {
+                if !self.importing.projectless && self.import_destination().is_none() {
+                    return;
+                }
                 let s = &mut self.importing;
                 s.remaining = s.selected.drain().collect();
                 s.remaining.make_contiguous().sort_unstable();
@@ -110,12 +160,10 @@ impl App {
             }
             Choice::Cancel => {
                 let s = &mut self.importing;
-                if let Some(request) = s.request.take() {
+                if let Some(request) = s.request {
                     self.effects.push(Effect::CancelImport { request });
                 }
-                s.cancelled = true;
-                s.current = None;
-                s.remaining.clear();
+                s.cancel_batch();
             }
         }
         self.refresh_choices();
@@ -124,20 +172,36 @@ impl App {
     fn next_import(&mut self) {
         self.importing.current = None;
         self.importing.request = None;
-        let Some((project, workspace)) = self.import_destination() else { return };
+        if self.importing.remaining.is_empty() {
+            return;
+        }
+        let destination = if self.importing.projectless && self.importing.target().is_local() {
+            let id = WorkspaceId::fresh();
+            Some((ProjectId(id.0), Workspace { id, root: TargetPath { target: Target::Local, path: "".into() } }))
+        } else {
+            self.import_destination()
+        };
+        let Some((project, workspace)) = destination else {
+            self.importing.cancel_batch();
+            return;
+        };
         let s = &mut self.importing;
         if let Some(index) = s.remaining.pop_front() {
-            let Some(entry) = s.listing.rows.get(index).filter(|e| self.settings.enabled(e.provider)).cloned() else { return };
+            s.current = Some(index);
+            let Some(entry) = s.listing.rows.get(index).filter(|e| self.settings.enabled(e.provider) && Some(e.provider) == s.provider && &e.file.target == s.target()).cloned() else {
+                s.cancel_batch();
+                return;
+            };
             let request = token();
             s.request = Some(request);
-            s.current = Some(index);
             self.effects.push(Effect::ImportOne { request, entry, project, workspace });
         }
     }
 
-    pub(super) fn import_listing(&mut self, request: u64, listing: Listing) {
+    pub(super) fn import_listing(&mut self, request: u64, mut listing: Listing) {
         let s = &mut self.importing;
         if s.request == Some(request) {
+            listing.rows.retain(|row| Some(row.provider) == s.provider && &row.file.target == s.target());
             s.listing = listing;
             if let Some(popup) = &self.popup {
                 s.filter(popup);
@@ -146,11 +210,26 @@ impl App {
         }
     }
 
-    pub(super) fn imported(&mut self, request: u64, added: bool, warnings: u32) {
+    pub(super) fn imported(&mut self, request: u64, id: Option<SessionId>, warnings: u32) {
         let s = &mut self.importing;
+        if let Some((_, index)) = s.cancelled_item.filter(|(cancelled, _)| *cancelled == request && id.is_some()) {
+            s.cancelled_item = None;
+            s.results.insert(index, (id, warnings));
+            if s.cancelled {
+                s.selected.remove(&index);
+                s.added += 1;
+                s.warnings += warnings;
+            }
+            return;
+        }
         if s.request == Some(request) {
-            s.added += usize::from(added);
-            s.skipped += usize::from(!added);
+            s.added += usize::from(id.is_some());
+            s.skipped += usize::from(id.is_none());
+            if let Some(i) = s.current {
+                if id.is_some() || !s.results.contains_key(&i) {
+                    s.results.insert(i, (id, warnings));
+                }
+            }
             s.warnings += warnings;
             self.next_import();
         }
@@ -160,6 +239,9 @@ impl App {
         let s = &mut self.importing;
         if s.request == Some(request) {
             let title = s.current.and_then(|i| s.listing.rows.get(i)).map_or_else(String::new, |row| row.title.clone());
+            if let Some(i) = s.current {
+                s.selected.insert(i);
+            }
             s.errors.push((title, message));
             self.next_import();
         }
@@ -170,17 +252,61 @@ impl App {
         let l = self.lang();
         let say = |en, ru| if l.0 { ru } else { en };
         let row = |name, choice| Item::new(name, Action::Import(choice));
-        let mut rows = vec![Item::new(say("Local CLI history only · Cloud-only chats are unavailable", "Только локальная история CLI · Облачные чаты недоступны"), Action::Disabled).decor(Decor::Heading)];
+        let target = s.target();
+        let mut rows = vec![Item::new(say("Source · CLI files in the selected environment", "Источник · Файлы CLI в выбранной среде"), Action::Disabled).decor(Decor::Heading)];
         if s.request.is_some() {
+            rows.push(Item::new(l.target(target), Action::Disabled).value(s.provider.map_or("", |p| p.label())));
             let label = if let Some(i) = s.current {
                 let title = &s.listing.rows[i].title;
                 format!("{} / {}   ·   {title}", s.total - s.remaining.len(), s.total)
+            } else if matches!(self.hosts.get(target), Some(HostStatus::Connecting)) {
+                say("Connecting to the environment…", "Подключение к среде…").to_owned()
             } else {
                 say("Reading conversation previews…", "Чтение списка чатов…").to_owned()
             };
             rows.push(Item::new(label, Action::Disabled));
             rows.push(row(l.t(L::Cancel), Choice::Cancel));
             return rows;
+        }
+        for t in self.targets.iter().chain(std::iter::once(target).filter(|t| !self.targets.contains(t))) {
+            let mut item = Item::new(l.target(t), Action::Import(Choice::Source(t.clone())));
+            item.checked = Some(target == t);
+            if !t.is_local() {
+                item = item.value(match self.hosts.get(t) {
+                    Some(HostStatus::Ready(_)) => say("Connected", "Подключено"),
+                    Some(HostStatus::Connecting) => say("Connecting…", "Подключение…"),
+                    _ => say("Not connected", "Нет подключения"),
+                });
+            }
+            rows.push(item);
+        }
+        let offline = !target.is_local() && !matches!(self.hosts.get(target), Some(HostStatus::Ready(_)));
+        if offline {
+            rows.push(
+                Item::new(say("Connect to WSL", "Подключиться к WSL"), if self.targets.contains(target) && !matches!(self.hosts.get(target), Some(HostStatus::Connecting)) { Action::Connect(target.clone()) } else { Action::Disabled }).value(l.target(target).as_str()),
+            );
+        }
+        for provider in self.settings.enabled_providers().filter(|p| p.has_local_history()) {
+            let selected = s.provider == Some(provider);
+            let label = if offline {
+                say("Connect and browse", "Подключиться и открыть")
+            } else if selected && (!s.errors.is_empty() || s.cancelled) {
+                say("Retry scan", "Повторить поиск")
+            } else if selected {
+                l.t(L::Refresh)
+            } else if provider.is_acp() {
+                say("Browse local messages", "Открыть текст сообщений")
+            } else {
+                say("Browse CLI history", "Открыть историю CLI")
+            };
+            let mut item = Item::new(provider.label(), if self.targets.contains(target) { Action::Import(Choice::Provider(provider)) } else { Action::Disabled }).value(label);
+            item.checked = Some(selected);
+            rows.push(item);
+        }
+        if s.provider.is_some_and(ProviderKind::is_acp) {
+            rows.push(Item::new(say("Only saved user and assistant text. Tools and attachments are omitted.", "Только сохранённый текст диалога. Без инструментов и вложений."), Action::Disabled).decor(Decor::Footnote));
+        } else if s.provider.is_none() {
+            rows.push(Item::new(say("Cloud chats without local CLI files are unavailable.", "Без файлов истории CLI чаты из облака недоступны."), Action::Disabled).decor(Decor::Footnote));
         }
         if s.cancelled || s.total > 0 {
             let state = if s.cancelled { say("Cancelled", "Отменено") } else { say("Complete", "Готово") };
@@ -195,25 +321,35 @@ impl App {
         for (title, error) in s.errors.iter().take(32) {
             rows.push(Item::new(error, Action::Disabled).value(title));
         }
-        rows.push(Item::new(say("Destination project and target", "Проект и среда назначения"), Action::Disabled).decor(Decor::Heading));
-        for p in self.projects.iter().filter(|p| !p.archived) {
-            for w in &p.workspaces {
-                let tail = w.root.path.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or_default();
-                let mut item = Item::new(format!("{}  ·  {}", p.name, l.target(&w.root.target)), Action::Import(Choice::Destination(p.id, w.id))).value(tail).help(w.root.path.as_ref());
-                item.checked = Some(s.destination == Some((p.id, w.id)));
-                rows.push(item);
-            }
-        }
-        if self.import_destination().is_none() {
-            rows.push(Item::new(say("Add a project first", "Сначала добавьте проект"), Action::Disabled));
+        let destination = self.import_destination();
+        let standalone = s.projectless && target.is_local();
+        let name = if standalone {
+            l.t(L::Projectless).to_string()
+        } else if let Some((id, w)) = &destination {
+            let label = self.projects.iter().find(|p| p.id == *id).map_or_else(String::new, |p| self.project_label(p));
+            format!("{label} · {}", w.root.path)
         } else {
-            for provider in self.settings.enabled_providers() {
-                let mut item = Item::new(provider.label(), Action::Import(Choice::Provider(provider))).value(say("Browse local profile", "Открыть локальный профиль"));
-                item.checked = Some(s.provider == Some(provider));
+            say("Choose a folder in this environment", "Выберите папку в этой среде").into()
+        };
+        rows.push(row(say("Destination", "Куда импортировать"), Choice::Destinations).value(&name));
+        if s.destinations || (!standalone && destination.is_none()) || self.projects.is_empty() {
+            if target.is_local() {
+                let mut item = row(l.t(L::Projectless), Choice::Projectless);
+                item.checked = Some(standalone);
                 rows.push(item);
+            } else {
+                rows.push(Item::new(say("WSL imports require a project folder for the same Linux user.", "Для импорта из WSL нужна папка проекта того же пользователя Linux."), Action::Disabled).decor(Decor::Footnote));
+            }
+            rows.push(row(say("Add project folder", "Добавить папку проекта"), Choice::Add));
+            for p in self.projects.iter().filter(|p| !p.archived) {
+                for w in p.workspaces.iter().filter(|w| &w.root.target == target) {
+                    let mut item = Item::new(self.project_label(p), Action::Import(Choice::Destination(p.id, w.id))).value(w.root.path.as_ref()).help(w.root.path.as_ref());
+                    item.checked = Some(s.destination == Some((p.id, w.id)));
+                    rows.push(item);
+                }
             }
         }
-        if s.provider.is_some_and(|p| self.settings.enabled(p)) && !s.cancelled {
+        if s.provider.is_some_and(|p| self.settings.enabled(p)) && (!s.cancelled || !s.listing.rows.is_empty()) {
             if s.listing.unreadable > 0 || s.listing.truncated {
                 rows.push(Item::new(format!("{} {} · {}", say("Unreadable", "Не прочитано"), s.listing.unreadable, if s.listing.truncated { say("Listing limit reached", "Достигнут лимит списка") } else { "" }), Action::Disabled));
             }
@@ -224,16 +360,28 @@ impl App {
             } else {
                 rows.push(row(say("Select filtered", "Выбрать найденные"), Choice::SelectAll).value(&filtered.len().to_string()));
                 rows.push(row(say("Clear selection", "Снять выделение"), Choice::Clear));
-                rows.push(Item::new(say("Import selected", "Импортировать выбранные"), if s.selected.is_empty() { Action::Disabled } else { Action::Import(Choice::Import) }).value(&s.selected.len().to_string()));
-                rows.push(Item::new(say("Local copies · Choose messages before starting a new thread", "Локальные копии · Перед началом новой ветки можно выбрать реплики"), Action::Disabled).decor(Decor::Footnote));
+                let blocked = s.selected.is_empty() || (!standalone && destination.is_none()) || !self.targets.contains(target);
+                rows.push(Item::new(say("Import selected", "Импортировать выбранные"), if blocked { Action::Disabled } else { Action::Import(Choice::Import) }).value(&s.selected.len().to_string()));
+                rows.push(Item::new(say("Read-only copies. Sending starts a new conversation.", "Копии для чтения. Отправка начнёт новую беседу."), Action::Disabled).decor(Decor::Footnote));
                 for &i in filtered.iter().skip(page * PAGE).take(PAGE) {
                     let e = &s.listing.rows[i];
                     let count = e.count.map_or_else(|| "…".into(), |n| n.to_string());
-                    let label = format!("{}  ·  {count} {}{}", e.date.as_deref().unwrap_or("—"), say("messages", "сообщ."), if e.damaged { "  ⚠" } else { "" });
+                    let mut label = format!("{}  ·  {count} {}{}", e.date.as_deref().unwrap_or("—"), say("messages", "сообщ."), if e.damaged { "  ⚠" } else { "" });
+                    if let Some((id, warnings)) = s.results.get(&i) {
+                        label.push_str(if id.is_some() { say(" · Imported", " · Добавлено") } else { say(" · Duplicate", " · Дубль") });
+                        if *warnings > 0 {
+                            label.push_str(&format!(" ⚠ {warnings}"));
+                        }
+                    }
                     let mut item = Item::new(&e.title, Action::Import(Choice::Select(i))).value(&label).help(&e.source.directory);
                     item.checked = Some(s.selected.contains(&i));
                     rows.push(item);
-                    rows.push(Item::new(format!("№{}  ·  {}  ·  {}  ·  {}", i + 1, e.provider.label(), l.target(&e.file.target), e.source.directory), Action::Disabled).decor(Decor::Footnote));
+                    let source = format!("№{}  ·  {}  ·  {}  ·  {}", i + 1, e.provider.label(), l.target(&e.file.target), e.source.directory);
+                    if let Some((Some(id), _)) = s.results.get(&i).filter(|(id, _)| id.is_some_and(|id| self.chats.contains_key(&id))) {
+                        rows.push(Item::new(say("Open imported chat", "Открыть импортированный чат"), Action::Reveal(*id, None)).value(&source));
+                    } else {
+                        rows.push(Item::new(source, Action::Disabled).decor(Decor::Footnote));
+                    }
                 }
                 if page > 0 {
                     rows.push(row(say("Previous page", "Предыдущая страница"), Choice::Page(page - 1)));

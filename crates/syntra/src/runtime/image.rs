@@ -53,7 +53,7 @@ pub(super) fn for_display(bytes: &[u8], side: u32) -> Result<DecodedImage> {
 }
 
 pub fn decode(bytes: &[u8], side: u32) -> Result<DecodedImage> {
-    let _decode = syntra_gfx::diagnostics::span("image_decode");
+    let _decode = syntra_gfx::diagnostics::workload("image_decode", bytes.len());
     if bytes.len() > LIMIT {
         return Err(Error::TooLarge);
     }

@@ -1,5 +1,5 @@
 use super::*;
-use crate::app::sidebar::Row;
+use crate::app::sidebar::{Row, Section};
 use crate::transcript::icons::Glyph;
 
 fn muted_icon<B: TextBackend>(ui: &mut Ui<'_, B>, label: &mut Rect) {
@@ -42,40 +42,20 @@ impl App {
             if self.settings.preferred_provider().is_some() { (L::New, Action::New(self.layout.focused()), side.y + 8. * k) } else { (L::EnableProvider, Action::ManageProviders, side.y + 8. * k) },
             (L::Search, Action::Open(Panel::Palette), side.y + 40. * k),
             (L::Add, Action::Add(None), side.y + 72. * k),
-            (L::Statistics, Action::Stats(statistics::Op::Toggle), side.bottom() - 104. * k),
-            (L::Archive, Action::Archive, side.bottom() - 72. * k),
-            (L::Settings, Action::Open(Panel::Settings), side.bottom() - 40. * k),
+            (L::Statistics, Action::Stats(statistics::Op::Toggle), side.bottom() - 72. * k),
+            (L::Archive, Action::Archive, side.bottom() - 40. * k),
         ] {
-            let mut r = Rect::new(side.x + 8. * k, y, side.w - 16. * k, 32. * k);
-            let dot = if hint == L::New && self.settings.codex {
-                let width = (ui.measure("Dot", Style::Control) + 42. * k).min(r.w * 0.4);
-                let button = Rect::new(r.right() - width, y, width, r.h);
-                r.w = (r.w - width - 4. * k).max(0.);
-                Some(button)
-            } else {
-                None
-            };
+            let r = Rect::new(side.x + 8. * k, y, side.w - 16. * k, 32. * k);
             let hover = if a == Action::Archive && self.archive || hint == L::Statistics && self.stats.open { Some(p.hover) } else { self.surface.feedback.hover(ui, r, ui.hovered(r)) };
             if let Some(color) = hover {
                 ui.gfx.dl.round_rect(r, color, 6. * k)
             }
             sidebar_icon(ui, hint, r.x + 16. * k, y + 16. * k);
             ui.label(Rect::new(r.x + 36. * k, y, r.w - 40. * k, r.h), l.t(hint), Style::Control, p.text);
-            let available = hint == L::Settings && self.update_available();
-            if available {
-                ui.gfx.dl.circle(Rect::new(r.right() - 18. * k, r.y + r.h / 2. - 3. * k, 6. * k, 6. * k), p.accent);
-            }
-            if let Some(node) = self.surface.put(r, a, Role::Button, l.t(hint)) {
-                if available {
-                    node.help = Some(ui.say("Update available in About Syntra", "Доступно обновление в разделе «О Syntra»").into());
-                }
-            }
-            if let Some(button) = dot {
-                self.dot_button(ui, button);
-            }
+            self.surface.put(r, a, Role::Button, l.t(hint));
         }
         let offset = 108. * k;
-        let mut view = Rect::new(side.x, side.y + offset, side.w, (side.h - offset - 104. * k).max(0.));
+        let mut view = Rect::new(side.x, side.y + offset, side.w, (side.h - offset - 72. * k).max(0.));
         let h = (if self.settings.appearance.compact { 26. } else { 30. } * k).max(ui.line_height(Style::Control) + 4. * k);
         view.h -= self.working_section(ui, view, h);
         self.side_max = (self.sidebar_rows.len() as f32 * h - view.h).max(0.);
@@ -91,11 +71,13 @@ impl App {
 
         self.navigation.sidebar_view = (view, h);
         self.navigation.waves.retain(|id, _| self.sidebar_rows[start..end].iter().any(|row| matches!(row, Row::Chat(s) if s == id)));
+        let current = self.current();
+        let primary = current.is_some_and(|id| self.sidebar_rows[start..end].contains(&Row::Chat(id)));
         for i in start..end {
             let row = self.sidebar_rows[i];
             let session = row.session();
             let r = Rect::new(side.x + 8. * k, view.y + i as f32 * h - self.side_scroll, side.w - 16. * k, h);
-            let sel = session.is_some() && session == self.current();
+            let sel = session.is_some() && session == current && !(primary && matches!(row, Row::Shortcut(Section::Recent, _)));
             let context = matches!(self.popup.as_ref().map(|popup|&popup.kind), Some(Panel::Chat(id)) if session==Some(*id));
             let hover = if sel { Some(p.pressed) } else { self.surface.feedback.hover(ui, r, ui.hovered(r) && ui.hovered(view)) };
             if let Some(color) = hover {
@@ -131,7 +113,14 @@ impl App {
                 }
                 ui.animate = animate;
                 let (action, role) = if let Row::Shortcut(section, _) = row {
-                    self.icon(ui, c.meta.project, Rect::new(side.x + 17. * k, r.y + h / 2. - 8. * k, 16. * k, 16. * k));
+                    let art = Rect::new(side.x + 17. * k, r.y + h / 2. - 8. * k, 16. * k, 16. * k);
+                    if !self.settings.project_icons {
+                        label.x -= 18. * k;
+                        label.w += 18. * k;
+                    } else if !self.icons.get(&c.meta.project).is_some_and(|icon| icon.draw(ui, art)) {
+                        let pt = |x: f32, y: f32| (art.x + x * k, art.y + y * k);
+                        ui.gfx.dl.polyline(&[pt(4., 11.), pt(2., 11.), pt(1., 10.), pt(1., 3.), pt(2., 2.), pt(14., 2.), pt(15., 3.), pt(15., 10.), pt(14., 11.), pt(8., 11.), pt(4., 14.), pt(4., 11.)], 1.2 * k, p.secondary);
+                    }
                     ui.label(label, &title, Style::Control, p.text);
                     (Action::Shortcut(section, id), Role::ListItem)
                 } else {
@@ -319,8 +308,27 @@ impl App {
             let mut first_line = Rect::new(r.x + 34. * k, r.y + 4. * k, r.w - 43. * k, title_height);
             let motion = ui.animate;
             ui.animate &= open && !self.navigation.hidden && self.settings.appearance.shimmer && r.y < view.bottom() && r.bottom() > view.y;
-            mark(ui, Some(state), first_line.right() - 5. * k, first_line.y + title_height * 0.5);
-            first_line.w -= 18. * k;
+            let stopped = state == L::ChatFinished && c.work_result == Some(syntra_core::records::WorkResult::Stopped);
+            let pill = match state {
+                L::Running => ui.say("Working", "В работе"),
+                L::NeedsPermission => ui.say("Needs approval", "Разрешение"),
+                L::NeedsReply => ui.say("Needs input", "Нужен ответ"),
+                L::ChatFailed => ui.say("Error", "Ошибка"),
+                _ if stopped => ui.say("Stopped", "Остановлено"),
+                _ => ui.say("Done", "Готово"),
+            };
+            let ink = if stopped {
+                p.secondary
+            } else if state == L::Running {
+                p.blue
+            } else {
+                mark_color(ui, Some(state))
+            };
+            let w = (ui.measure(pill, Style::Caption) + 12. * k).min((first_line.w - 32. * k).max(0.));
+            let bounds = Rect::new(first_line.right() - w, first_line.y + (title_height - caption_height) * 0.5, w, caption_height);
+            ui.gfx.dl.round_rect(bounds, ink.alpha(32), caption_height * 0.5);
+            center(ui, bounds, pill, Style::Caption, ink);
+            first_line.w = (first_line.w - w - 6. * k).max(0.);
             ui.label(first_line, &title, Style::Control, p.text);
             let operation = Rect::new(first_line.x, first_line.bottom() + k, r.w - 42. * k, caption_height);
             let epoch = *self.navigation.clock.get_or_insert(ui.now);
@@ -371,22 +379,7 @@ impl App {
         let show = active || ui.hovered(r) || self.popup.as_ref().is_some_and(|p| p.kind == Panel::Project(pr.id));
         let new = self.project_root(pr).and_then(|root| pr.workspaces.iter().find(|w| w.root == *root)).filter(|_| !pr.archived && self.settings.preferred_provider().is_some());
         let l = self.lang();
-        let mut add = |button: Action, label: &str, text: &str| {
-            let rect = Rect::new(right - 23. * k, r.y + 2. * k, 23. * k, r.h - 4. * k);
-            right = rect.x - 2. * k;
-            if show {
-                if ui.hovered(rect) {
-                    ui.gfx.dl.round_rect(rect, p.selected, 4. * k)
-                }
-                center(ui, rect, text, Style::Strong, p.text);
-                let label = format!("{label} · {}", pr.name);
-                out.push((rect, button, label.clone(), label));
-            }
-        };
-        add(menu, l.t(L::ProjectActions), "…");
-        if let Some(workspace) = new {
-            add(Action::NewIn(pr.id, workspace.id), l.t(L::New), "+");
-        }
+        let actions = if new.is_some() { 50. * k } else { 25. * k };
         if let Some((root, stats)) = self.project_root(pr).and_then(|root| self.navigation.stats.get(root).map(|s| (root, s))).filter(|(_, s)| s.changed > 0) {
             let full = format!("+{} −{}", stats.additions, stats.deletions);
             let compact = |n: u64| match n {
@@ -399,7 +392,7 @@ impl App {
             let a = ui.measure(&added, Style::Code).ceil();
             let d = ui.measure(&removed, Style::Code).ceil();
             let width = a + d + 6. * k;
-            let x = if right - width - name.x >= 28. * k {
+            let x = if right - width - name.x >= 28. * k + actions {
                 let x = right - width;
                 ui.label(Rect::new(x, r.y, a, r.h), &added, Style::Code, p.green);
                 ui.label(Rect::new(right - d, r.y, d, r.h), &removed, Style::Code, p.red);
@@ -414,7 +407,23 @@ impl App {
             out.push((zone, Action::Open(Panel::Changes(root.clone())), format!("{} · {} {full}", pr.name, l.t(L::GitChanges)), detail));
             right = x;
         }
-        if let Some(n) = self.navigation.counts.get(&pr.id).filter(|n| **n > 1 && right - name.x > 100. * k) {
+        if show {
+            let mut add = |button: Action, label: &str, text: &str| {
+                let rect = Rect::new(right - 23. * k, r.y + 2. * k, 23. * k, r.h - 4. * k);
+                right = rect.x - 2. * k;
+                if ui.hovered(rect) {
+                    ui.gfx.dl.round_rect(rect, p.selected, 4. * k)
+                }
+                center(ui, rect, text, Style::Strong, p.text);
+                let label = format!("{label} · {}", pr.name);
+                out.push((rect, button, label.clone(), label));
+            };
+            add(menu, l.t(L::ProjectActions), "…");
+            if let Some(workspace) = new {
+                add(Action::NewIn(pr.id, workspace.id), l.t(L::New), "+");
+            }
+        }
+        if let Some(n) = self.navigation.counts.get(&pr.id).filter(|n| **n > 1 && right - name.x > (100. * k).max(ui.measure(&pr.name, Style::Control) + 26. * k)) {
             right -= 22. * k;
             center(ui, Rect::new(right, r.y, 20. * k, r.h), &n.to_string(), Style::Caption, p.secondary);
         }

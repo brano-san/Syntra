@@ -55,3 +55,17 @@ fn windows_device_components_are_not_documents() {
         assert!(!valid_path(&Target::Local, name), "{name}");
     }
 }
+
+#[test]
+fn feedback08_image_paths_follow_origin_and_reject_cross_environment_lookups() {
+    let target = Target::wsl("guid", "Ubuntu", "user");
+    assert_eq!(image_path(&target, "file:///project/%D0%AF%20a.png").unwrap(), "/project/Я a.png");
+    assert_eq!(image_path(&target, r"\\wsl.localhost\Ubuntu\project\win.png").unwrap(), "/project/win.png");
+    for source in [r"\\wsl.localhost\Debian\project\win.png", "file://remote/path.png", "sandbox:/mnt/data/expired.png", ""] {
+        assert!(image_path(&target, source).is_err());
+    }
+    #[cfg(windows)]
+    for source in ["/E:/JEMU/main window.png", "file:///E:/JEMU/main%20window.png"] {
+        assert_eq!(image_path(&Target::Local, source).unwrap(), "E:/JEMU/main window.png");
+    }
+}

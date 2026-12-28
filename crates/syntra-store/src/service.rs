@@ -422,6 +422,31 @@ impl Store {
             Ok(())
         })
     }
+    pub fn clear_session(&self, s: SessionId, expected: u64) -> Result<Ticket<()>> {
+        self.transaction(true, move |db| {
+            if revision(db, s)? != expected || db.prepare_cached("SELECT 1 FROM message_queue WHERE session=?")?.exists([s.0])? {
+                return Err(Error::InvalidPatch);
+            }
+            let mut meta = catalog::metadata(db, s)?;
+            meta.clear_context();
+            if db.execute("UPDATE sessions SET external_id=NULL,meta=?,revision=revision+1,interrupted=0 WHERE id=? AND turn_open=0", (to_record(&meta)?, s.0))? != 1 {
+                return Err(Error::InvalidPatch);
+            }
+            for sql in [
+                "DELETE FROM blocks WHERE session=?",
+                "DELETE FROM streams WHERE session=?",
+                "DELETE FROM workers WHERE session=?",
+                "DELETE FROM session_failures WHERE session=?",
+                "DELETE FROM finished_turns WHERE session=?",
+                "DELETE FROM statistics WHERE session=?",
+                "DELETE FROM session_images WHERE session=?",
+            ] {
+                db.execute(sql, [s.0])?;
+            }
+            catalog::view(db, s, expected + 1, ViewState::default())
+        })
+    }
+
     pub fn delete_session(&self, s: SessionId, now_ms: i64) -> Result<Ticket<()>> {
         self.transaction(true, move |db| {
             revision(db, s)?;

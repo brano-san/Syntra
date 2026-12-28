@@ -7,7 +7,6 @@ pub use windows_core::Error as WindowsError;
 use syntra_gfx::{
     shell::{Application, FrameInfo, FrameOutcome},
     text::Gfx,
-    render::Color,
 };
 use d3d::{D3dDevice, D3dRenderer};
 use std::time::Instant;
@@ -38,8 +37,7 @@ impl Offscreen {
     }
 
     pub fn prepare<A: Application>(&mut self, app: &mut A) -> FrameOutcome {
-        self.gfx.begin(Color::default());
-        app.frame(&mut self.gfx, FrameInfo { width: self.width as f32, height: self.height as f32, scale: self.scale, now: Instant::now(), maximized: false, focused: true })
+        app.render_frame(&mut self.gfx, FrameInfo { width: self.width as f32, height: self.height as f32, scale: self.scale, now: Instant::now(), maximized: false, focused: true })
     }
 
     pub fn draw(&mut self) -> Result<(), WindowsError> {

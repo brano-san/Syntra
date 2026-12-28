@@ -2,6 +2,20 @@ use syntra_core::event::{Capabilities, ModelInfo, ProviderKind};
 pub use syntra_core::records::*;
 use syntra_core::target::{Target, TargetFacts};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Resources {
+    pub cpu_percent: Option<u8>,
+    pub ram_mb: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProcessUsage {
+    pub total: Resources,
+    pub syntra: Resources,
+    pub agents: Vec<(ProviderKind, Resources)>,
+    pub partial: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum HostStatus {
     Idle,

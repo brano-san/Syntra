@@ -1355,3 +1355,54 @@ fn statistics_backfill_skips_inherited_turns_and_clear_only_removes_index() {
     assert_eq!(db.statistics(&q, &Task::Load, || false).unwrap().total.turns, 0);
     assert_eq!(run(db.blocks(S, MAIN, 0..2)).blocks.len(), 2);
 }
+
+#[test]
+fn editor_feedback_projectless_session_restores_without_registering_a_visible_folder() {
+    let tmp = Temp::new();
+    let db = tmp.setup();
+    let mut m = meta();
+    for n in [41, 42] {
+        m.id = SessionId(100 + n);
+        m.workspace = WorkspaceId(n);
+        m.project = ProjectId(n);
+        m.root.path = tmp.0.join("chats").join(n.to_string()).to_string_lossy().to_string().into();
+        assert!(m.projectless());
+        run(db.create_session(m.clone()));
+    }
+    drop(db);
+    let snapshot = run(tmp.open().snapshot());
+    assert_eq!(snapshot.projects, vec![project()]);
+    assert_eq!(snapshot.sessions.iter().filter(|s| s.meta.projectless()).count(), 2);
+    assert!(snapshot.sessions.iter().any(|s| s.meta == m));
+}
+
+#[test]
+fn feedback25_clear_is_atomic_preserves_other_chats_and_advances_epoch_after_restart() {
+    let tmp = Temp::new();
+    let db = tmp.setup();
+    let other = SessionId(4);
+    run(db.create_session(SessionMeta { id: other, ..meta() }));
+    run(db.bind_external(S, "old-thread".into(), None));
+    run(db.commit(vec![batch(0, 1, "uniquemarkerxyz"), Batch { session: other, ..batch(0, 1, "keepme") }], |_, _| {}));
+    let before = run(db.snapshot()).sessions.into_iter().find(|m| m.meta.id == S).unwrap();
+    assert!(db.clear_session(S, 0).unwrap().wait().is_err());
+    assert_eq!(run(db.search("uniquemarkerxyz", 10)).len(), 1);
+    run(db.clear_session(S, before.revision));
+    run(db.save_view(S, before.revision, ViewState { work_duration: Some(777), ..Default::default() }));
+    drop(db);
+    let db = tmp.open();
+    let snapshot = run(db.snapshot());
+    assert_eq!(snapshot.sessions.len(), 2);
+    let cleared = snapshot.sessions.iter().find(|s| s.meta.id == S).unwrap();
+    assert_eq!(cleared.blocks, 0);
+    assert!(cleared.view.work_duration.is_none());
+    assert_eq!(cleared.revision, before.revision + 1);
+    assert!(cleared.meta.external_id.is_none());
+    assert_eq!(cleared.meta.root, before.meta.root);
+    assert_eq!(cleared.meta.provider, before.meta.provider);
+    assert!(run(db.search("uniquemarkerxyz", 10)).is_empty());
+    assert_eq!(run(db.search("keepme", 10)).len(), 1);
+    run(db.bind_external(S, "new-thread".into(), None));
+    run(db.commit(vec![Batch { from: cleared.revision, through: cleared.revision + 1, ..batch(0, 1, "newcontext") }], |_, _| {}));
+    assert_eq!(run(db.search("newcontext", 10)).len(), 1);
+}

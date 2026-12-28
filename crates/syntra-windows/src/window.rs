@@ -6,7 +6,7 @@ use crate::{
     context::{cursor, wide, Context},
     D3dDevice, D3dRenderer, DWriteText, WindowsError, ATLAS,
 };
-use syntra_gfx::{shell::*, input::*, render::Color, text::Gfx};
+use syntra_gfx::{shell::*, input::*, text::Gfx};
 use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
@@ -53,7 +53,8 @@ pub struct Shared {
     pub cursor: Cell<CursorIcon>,
     queue: RefCell<VecDeque<Event>>,
     overflow: Cell<bool>,
-    minimum: (f32, f32),
+    pub(crate) minimum: (f32, f32),
+    pub(crate) start_maximized: Cell<bool>,
     surrogate: Cell<Option<u16>>,
     caption_press: Cell<Option<HitArea>>,
     double_press: Cell<Option<(u32, f32, f32)>>,
@@ -66,6 +67,7 @@ struct Preferences {
     dark: bool,
     contrast: bool,
     reduced_motion: bool,
+    allow_transparency: bool,
 }
 impl Preferences {
     fn read() -> Self {
@@ -81,7 +83,9 @@ impl Preferences {
             let dark = RegGetValueW(HKEY_CURRENT_USER, w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"), w!("AppsUseLightTheme"), RRF_RT_REG_DWORD, None, Some((&mut light as *mut u32).cast()), Some(&mut bytes)).is_ok() && light == 0;
             let reduced_motion = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some((&mut animation as *mut BOOL).cast()), Default::default()).is_ok() && !animation.as_bool();
             let contrast = SystemParametersInfoW(SPI_GETHIGHCONTRAST, contrast.cbSize, Some((&mut contrast as *mut HIGHCONTRASTW).cast()), Default::default()).is_ok() && contrast.dwFlags.0 & HCF_HIGHCONTRASTON.0 != 0;
-            Self { dark, contrast, reduced_motion }
+            let mut transparency = 1u32;
+            let _ = RegGetValueW(HKEY_CURRENT_USER, w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"), w!("EnableTransparency"), RRF_RT_REG_DWORD, None, Some((&mut transparency as *mut u32).cast()), Some(&mut bytes));
+            Self { dark, contrast, reduced_motion, allow_transparency: !contrast && transparency != 0 }
         }
     }
 
@@ -102,6 +106,9 @@ impl Shared {
             }
         }
         if let Some(old) = old {
+            if old.allow_transparency != p.allow_transparency {
+                self.dirty.set(true);
+            }
             for (event, prev) in p.events().into_iter().zip(old.events()) {
                 if event != prev {
                     self.send(event);
@@ -425,6 +432,7 @@ pub fn run_when_ready<A: Application>(app: A, options: WindowOptions, ready_to_s
                 queue: RefCell::default(),
                 overflow: Cell::new(false),
                 minimum: (options.min_width, options.min_height),
+                start_maximized: Cell::new(p.is_some_and(|p| p.maximized)),
             }),
         };
         let _window = Window { hwnd, instance, class };
@@ -466,6 +474,8 @@ unsafe fn message_loop<A: Application>(host: &Host<A>, gfx: &mut Gfx<DWriteText>
     let hwnd = state.hwnd;
     let mut deadline: Option<Instant> = None;
     let mut shown = false;
+    let mut blurred = false;
+    let mut native_blur = DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &DWMSBT_NONE as *const _ as _, size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32).is_ok();
     let mut gpu: Option<D3dRenderer> = None;
     let mut acceleration = Acceleration::Idle;
     let mut interacted = false;
@@ -538,7 +548,6 @@ unsafe fn message_loop<A: Application>(host: &Host<A>, gfx: &mut Gfx<DWriteText>
         if (gpu.is_none() || ready) && active && state.dirty.replace(false) {
             prepared = None;
             let (width, height) = client_size(hwnd)?;
-            gfx.begin(Color::default());
             let info = FrameInfo { width: width as f32, height: height as f32, scale: GetDpiForWindow(hwnd) as f32 / 96., now: Instant::now(), maximized: IsZoomed(hwnd).as_bool(), focused: GetFocus() == hwnd };
             if syntra_gfx::diagnostics::active() {
                 let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
@@ -551,8 +560,12 @@ unsafe fn message_loop<A: Application>(host: &Host<A>, gfx: &mut Gfx<DWriteText>
                 }
                 syntra_gfx::diagnostics::frame(info.scale, display.map_or(0., |(_, _, hz)| hz), gpu.as_ref().map_or("d3d11", D3dRenderer::renderer_name));
             }
+            let allow_alpha = state.preferences.get().is_none_or(|prefs| prefs.allow_transparency);
+            gfx.supports_transparency = allow_alpha && gpu.as_ref().is_none_or(D3dRenderer::supports_transparency);
+            gfx.supports_blur = gfx.supports_transparency && native_blur;
+            gfx.request_blur = false;
             let prep = syntra_gfx::diagnostics::span("prepare");
-            let outcome = host.app.borrow_mut().frame(gfx, info);
+            let outcome = host.app.borrow_mut().render_frame(gfx, info);
             drop(prep);
             deadline = outcome.next.and_then(|d| info.now.checked_add(d));
             if gfx.atlas_full() && (!retry_atlas || gfx.atlas_size() < ATLAS) {
@@ -584,6 +597,17 @@ unsafe fn message_loop<A: Application>(host: &Host<A>, gfx: &mut Gfx<DWriteText>
                     acceleration = Acceleration::Done;
                     state.dirty.set(true);
                     continue;
+                }
+            }
+            let blur = gfx.supports_blur && gfx.request_blur;
+            if blurred != blur {
+                let mode = if blur { DWMSBT_TRANSIENTWINDOW } else { DWMSBT_NONE };
+                if DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &mode as *const _ as _, size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32).is_ok() {
+                    blurred = blur;
+                } else {
+                    native_blur = false;
+                    blurred = false;
+                    state.dirty.set(true);
                 }
             }
             let access = state.access.borrow().clone();
@@ -622,7 +646,7 @@ unsafe fn message_loop<A: Application>(host: &Host<A>, gfx: &mut Gfx<DWriteText>
             release_at = (matches!(acceleration, Acceleration::Idle) && !interacted).then(|| Instant::now() + IDLE_BUFFER_DELAY);
             if !shown && options.visible {
                 shown = true;
-                let _ = ShowWindow(hwnd, if options.placement.is_some_and(|p| p.maximized) { SW_MAXIMIZE } else { SW_SHOW });
+                let _ = ShowWindow(hwnd, if state.start_maximized.get() { SW_MAXIMIZE } else { SW_SHOW });
             }
             continue;
         }

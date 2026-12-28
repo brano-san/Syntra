@@ -45,7 +45,7 @@ impl App {
     pub(super) fn begin_drag(&mut self, origin: Action, x: f32, y: f32) {
         let mut tab = TabDrag::new(self.drag_source(&origin));
         tab.press(Point { x, y });
-        self.capture = Some(Capture::Drag(Drag { tab, origin, moving: false, dest: None, unavailable: false, preview: None, line: None, last_frame: None }));
+        self.capture = Some(Capture::Drag(Drag { tab, origin, moving: false, dest: None, pair: None, needs_frame: false, unavailable: false, preview: None, line: None, last_frame: None }));
     }
 
     pub(super) fn drag_target(&mut self, p: Point) -> f32 {
@@ -53,11 +53,21 @@ impl App {
         let Some(Capture::Drag(d)) = &mut self.capture else { return 0. };
         d.preview = None;
         d.unavailable = false;
-        if over_sidebar || self.stats.open || !self.space.contains(p) || matches!(d.origin, Action::Expand(_)) {
+        if d.needs_frame || over_sidebar || self.stats.open || !self.space.contains(p) || matches!(d.origin, Action::Expand(_)) {
             d.dest = None;
+            d.pair = None;
             return 0.;
         }
         let source = d.tab.source();
+        let k = self.scale;
+        d.pair = self.solved.pair_target(p, k, d.pair);
+        if let Some(pair) = d.pair {
+            d.dest = None;
+            let min = MinSize { w: MIN.w * k, h: MIN.h * k };
+            d.preview = self.layout.propose_pair(source, pair, self.space, min, k).ok().map(|(_, _, bounds)| bounds);
+            d.unavailable = d.preview.is_none();
+            return 0.;
+        }
         let strips: Vec<_> = self
             .solved
             .panes
@@ -68,7 +78,6 @@ impl App {
             })
             .collect();
         let home = if let Action::Tab(t) = d.origin { self.layout.home(t) } else { None };
-        let k = self.scale;
         let outer = outer_targets(self.space, k);
         let root_targets = if strips.len() > 1 && !strips.iter().any(|strip| strip.area.contains(p)) { &outer[..] } else { &[] };
         let geometry = StripGeometry { strips: &strips, root_targets, home };
@@ -121,29 +130,61 @@ impl App {
             }
             return;
         }
-        let Some(destination) = d.dest.filter(|_| !d.unavailable && self.drag_source(&d.origin) == d.tab.source()) else { return };
+        if d.unavailable || d.needs_frame || self.drag_source(&d.origin) != d.tab.source() {
+            return;
+        }
+        if let Action::NewIn(project, workspace) = d.origin {
+            if !self.projects.iter().any(|p| p.id == project && !p.archived && p.workspaces.iter().any(|w| w.id == workspace)) {
+                return;
+            }
+        }
         let old = self.active();
-        if let Some(id) = d.origin.drag_session() {
-            let Some(chat) = self.chats.get(&id).filter(|c| c.persisted) else { return };
-            if self.layout.place_session(id, chat.meta.pinned, destination).is_err() {
+        let mut blank = None;
+        if let Some(pair) = d.pair {
+            let k = self.scale;
+            let min = MinSize { w: MIN.w * k, h: MIN.h * k };
+            let current = self.layout.solve(self.space, min, k);
+            if current.pair_target(Point { x, y }, k, Some(pair)) != Some(pair) {
                 return;
             }
-        } else if let Action::Tab(tab) = d.origin {
-            if self.layout.move_tab(tab, destination).is_err() {
+            let Ok((mut layout, tab, area)) = self.layout.propose_pair(d.tab.source(), pair, self.space, min, k) else { return };
+            if d.preview != Some(area) {
                 return;
             }
-        } else {
-            if let Action::NewIn(project, workspace) = d.origin {
-                if !self.projects.iter().any(|p| p.id == project && !p.archived && p.workspaces.iter().any(|w| w.id == workspace)) {
+            if let Some(id) = d.origin.drag_session() {
+                let Some(chat) = self.chats.get(&id).filter(|c| c.persisted) else { return };
+                if layout.set_session(tab, Some(id)).is_err() || layout.pin(tab, chat.meta.pinned).is_err() {
                     return;
                 }
+            } else if d.tab.source() == Source::New {
+                let pane = if self.layout.focused() == pair.right { pair.right } else { pair.left };
+                let previous = self.layout.pane(pane).ok().and_then(|p| p.active).and_then(|tab| self.session(tab));
+                blank = Some((previous, tab));
             }
-            let pane = match destination {
-                Destination::Strip { pane, .. } | Destination::Edge { pane, .. } => pane,
-                Destination::Root { .. } => self.solved.panes.iter().find(|(_, area)| area.contains(Point { x, y })).map_or(self.layout.focused(), |p| p.0),
-            };
-            let previous = self.layout.pane(pane).ok().and_then(|p| p.active).and_then(|tab| self.session(tab));
-            let Ok(tab) = self.layout.open_at(destination) else { return };
+            self.layout = layout;
+        } else if let Some(destination) = d.dest {
+            if let Some(id) = d.origin.drag_session() {
+                let Some(chat) = self.chats.get(&id).filter(|c| c.persisted) else { return };
+                if self.layout.place_session(id, chat.meta.pinned, destination).is_err() {
+                    return;
+                }
+            } else if let Action::Tab(tab) = d.origin {
+                if self.layout.move_tab(tab, destination).is_err() {
+                    return;
+                }
+            } else {
+                let pane = match destination {
+                    Destination::Strip { pane, .. } | Destination::Edge { pane, .. } => pane,
+                    Destination::Root { .. } => self.solved.panes.iter().find(|(_, area)| area.contains(Point { x, y })).map_or(self.layout.focused(), |p| p.0),
+                };
+                let previous = self.layout.pane(pane).ok().and_then(|p| p.active).and_then(|tab| self.session(tab));
+                let Ok(tab) = self.layout.open_at(destination) else { return };
+                blank = Some((previous, tab));
+            }
+        } else {
+            return;
+        }
+        if let Some((previous, tab)) = blank {
             let id = self.blank(tab, previous.or_else(|| old.and_then(|t| self.session(t))));
             if let Action::NewIn(project, workspace) = d.origin {
                 self.choose(id, Choice::Workspace(project, workspace));

@@ -142,7 +142,7 @@ fn both_usage_windows() {
     if s.find(Role::Button, "Settings").is_none() {
         s.ctrl('b');
     }
-    s.wait("settings reachable after reopening the sidebar", |t| nodes(t, Role::Button).iter().any(|n| n.name == "Settings" && n.bounds.w >= 200.));
+    s.wait("settings reachable in the upper toolbar", |t| nodes(t, Role::Button).iter().any(|n| n.name == "Settings" && n.bounds.w >= 28. && n.bounds.y < 12.));
     s.click(Role::Button, "Settings");
     s.click(Role::Tab, "Usage and limits");
     s.click(Role::MenuItem, "Refresh interval");

@@ -113,15 +113,16 @@ impl<B: TextBackend> Ui<'_, B> {
     }
 
     pub(crate) fn prompt_rail(&self, area: Rect) -> PromptRail {
-        let unit = ((area.w - 160. * self.scale) / 100.).clamp(0.5 * self.scale, self.scale);
-        let extra = ((area.w - 320. * self.scale) / 40.).clamp(0., 2. * self.scale);
-        PromptRail { inset: 12. * unit + extra, length: 22. * unit + extra, gap: 14. * unit + extra }
+        let k = self.scale;
+        let narrow = ((area.w / k - 400.) / 80.).clamp(0., 1.);
+        let wide = ((area.w / k - 480.) / 120.).clamp(0., 1.);
+        PromptRail { inset: (7. + 7. * wide) * k, length: (13. + 2. * narrow + 9. * wide) * k, gap: (6. + 10. * wide) * k }
     }
 
     pub(crate) fn reading_column(&self, area: Rect) -> Rect {
         let rail = self.prompt_rail(area);
         let left = rail.inset + rail.length + rail.gap;
-        let right = if area.w < 460. * self.scale { 12. } else { 24. } * self.scale;
+        let right = (12. + ((area.w / self.scale - 400.) / 20.).clamp(0., 12.)) * self.scale;
         let width = (area.w - left - right).clamp(1., self.reading_width * self.scale);
         Rect::new((area.x + left.max((area.w - width) / 2.)).round(), area.y, width, area.h)
     }

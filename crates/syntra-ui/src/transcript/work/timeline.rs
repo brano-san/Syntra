@@ -182,7 +182,7 @@ impl Timeline {
             let detailed = detail == ActivityDetail::Detailed;
             let category = item.category(group, &inspected);
             let active = matches!(item, Entry::Operation(i) if group.operations[i].result.status == OperationStatus::Running);
-            if active || detailed {
+            if active || detailed || matches!(item,Entry::Operation(i) if is_sleep(&group.operations[i].operation) || is_automation(&group.operations[i].operation)) {
                 flush(&mut groups, &mut rows);
                 rows.push(match item {
                     Entry::Operation(i) => Row::Operation(i),

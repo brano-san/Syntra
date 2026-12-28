@@ -35,6 +35,22 @@ impl App {
         items
     }
     fn options(&self, page: Page) -> Vec<Item> {
+        let mut rows = self.page_rows(page);
+        for row in &mut rows {
+            if let A::Setting(s) = row.action {
+                if matches!(s, Setting::Countdown | Setting::Menu(Select::RefreshInterval | Select::WorkLimit)) {
+                    row.indent = 1;
+                }
+                if let Some(reason) = self.inactive_reason(s) {
+                    row.detail = reason.into();
+                    row.action = A::Disabled;
+                    row.indent = 1;
+                }
+            }
+        }
+        rows
+    }
+    fn page_rows(&self, page: Page) -> Vec<Item> {
         let l = self.lang();
         let t = |k| l.t(k);
         let say = |en: &'static str, ru: &'static str| if l.0 { ru } else { en };
@@ -59,7 +75,6 @@ impl App {
                     v.restore_workspace,
                     Setting::Restore,
                 ),
-                switch(t(L::WindowAttention), say("Choose events under Notifications", "Выберите события в разделе «Уведомления»"), v.window_attention, Setting::WindowAttention),
                 Item::new(t(L::Phone), A::Open(Panel::Phone)).value(self.phone_label()).help(say("Read-only status on Android over a private network", "Только чтение статусов на Android по локальной сети")),
                 Item::new(Page::Shortcuts.label(l), A::Setting(Setting::Page(Page::Shortcuts))).value(say("Customize", "Настроить")).help(say("Change key bindings or restore the defaults", "Изменить сочетания или вернуть исходные")),
             ],
@@ -69,6 +84,7 @@ impl App {
                     menu(say("Accent color", "Цвет акцента"), say("Primary actions and switches", "Основные действия и переключатели"), Select::Accent),
                     range(t(L::TextSize), say("Scale controls and messages", "Размер текста интерфейса и сообщений"), RangeKind::Text),
                     switch(say("Compact sidebar", "Компактная боковая панель"), say("Reduce spacing between chats", "Уменьшить расстояние между чатами"), look.compact, Setting::Compact),
+                    switch(t(L::ProcessUsage), say("Show CPU and RAM for Syntra and its agents in the title bar", "Показывать нагрузку на процессор и память Syntra и агентов в заголовке окна"), v.show_process_usage, Setting::ProcessUsage),
                     switch(t(L::Motion), say("Disable motion throughout the interface", "Отключить анимацию в интерфейсе"), v.reduce_motion, Setting::Motion),
                     switch(say("Running chat highlight", "Подсветка активных чатов"), say("Move a soft highlight across the title", "Плавный блик на названии во время работы"), look.shimmer, Setting::Shimmer),
                 ];
@@ -80,6 +96,17 @@ impl App {
                             range(say("Sidebar opacity", "Непрозрачность панели"), say("Projects and chat list", "Список проектов и чатов"), RangeKind::Sidebar),
                             range(say("Chat opacity", "Непрозрачность чата"), say("Conversation background", "Фон переписки"), RangeKind::Chat),
                         ]);
+                        let blur = say("Backdrop blur", "Размытие фона");
+                        if self.preferences.blur {
+                            let hint = if cfg!(target_os = "linux") {
+                                say("Request blur behind transparent areas. The effect depends on your compositor", "Запрашивает размытие за прозрачными областями окна. Эффект зависит от поддержки в оконной системе")
+                            } else {
+                                say("Soften the desktop behind transparent areas", "Размывает рабочий стол за прозрачными областями окна")
+                            };
+                            rows.push(switch(blur, hint, look.blur, Setting::Blur));
+                        } else {
+                            rows.push(Item::new(blur, A::Disabled).help(say("Native blur is unavailable with this compositor or system appearance", "Система или текущие параметры оформления не поддерживают размытие")));
+                        }
                     }
                 } else {
                     rows.push(Item::new(say("Transparent backgrounds", "Прозрачный фон"), A::Disabled).help(say("Unavailable with the current window compositor", "Текущий оконный композитор не поддерживает прозрачность")))
@@ -88,6 +115,18 @@ impl App {
             }
             Page::Chat => vec![
                 menu(t(L::Enter), if v.enter_sends { say("Shift + Enter inserts a line break", "Shift + Enter переносит строку") } else { say("Enter inserts a line break", "Enter переносит строку") }, Select::Send),
+                switch(
+                    say("Generate titles with Codex", "Названия чатов через Codex"),
+                    say("One extra model request after the first turn if there is no provider title. Uses quota.", "Один дополнительный запрос к модели после первого хода, если нет названия от провайдера. Расходует лимит."),
+                    v.model_titles,
+                    Setting::ModelTitles,
+                ),
+                switch(
+                    say("Generate titles with Claude Code", "Названия чатов через Claude Code"),
+                    say("Uses quota for one extra request with an excerpt of the first prompt. No tools or attachments.", "Один дополнительный запрос с фрагментом первого сообщения расходует лимит. Без инструментов и вложений."),
+                    v.claude_model_titles,
+                    Setting::ClaudeModelTitles,
+                ),
                 switch(
                     say("Prompt suggestions", "Подсказки следующего сообщения"),
                     say("Background requests to Claude or Codex may count toward your usage limits. Tab inserts a suggestion, Esc dismisses it.", "Фоновые запросы к Claude или Codex могут расходовать лимит. Tab вставляет подсказку, Esc скрывает её."),
@@ -112,16 +151,27 @@ impl App {
             Page::Hosts => self.environments(),
             Page::Usage => vec![
                 switch(say("Usage limits", "Лимиты провайдеров"), say("Show available limits for the current environment", "Показывать доступные лимиты текущей среды"), v.show_limits, Setting::Limits),
-                switch(say("Reset time", "Время обновления"), say("Show when the allowance resets", "Показывать, когда обновится лимит"), v.reset_times, Setting::Countdown),
-                switch(say("Automatic refresh", "Автообновление лимитов"), say("Use active connections while the window is visible", "Только при видимом окне и активном подключении"), v.auto_refresh, Setting::AutoRefresh),
+                switch(say("Show reset time", "Показывать время сброса"), say("Show when the allowance resets", "Показывать, когда обновится лимит"), v.reset_times, Setting::Countdown),
+                switch(
+                    say("Automatic refresh", "Автообновление лимитов"),
+                    say("Update account data and reminders even when the toolbar is hidden. Uses active connections in visible windows.", "Обновлять данные аккаунтов и напоминания даже без индикатора. Только при видимом окне и активном подключении."),
+                    v.auto_refresh,
+                    Setting::AutoRefresh,
+                ),
                 menu(say("Refresh interval", "Интервал обновления"), say("New readings from the provider postpone the next check", "Новые данные провайдера откладывают следующую проверку"), Select::RefreshInterval),
             ],
             Page::Git => vec![
                 switch(say("Project changes", "Изменения проектов"), say("Lines added and removed since HEAD in the active worktree", "Добавленные и удалённые строки относительно HEAD в текущем рабочем дереве"), v.git_stats, Setting::Stats),
-                switch(say("Include untracked files", "Учитывать неотслеживаемые файлы"), say("Count new files unless Git ignores them", "Учитывать новые файлы за исключением игнорируемых Git"), v.git_untracked, Setting::Untracked),
+                switch(
+                    say("Include untracked files", "Учитывать неотслеживаемые файлы"),
+                    say("Applies to the changes list and project counts. Git exclusions still apply.", "Для списка изменений и счётчиков проектов. Исключения Git сохраняются."),
+                    v.git_untracked,
+                    Setting::Untracked,
+                ),
             ],
             Page::Alerts => vec![
                 switch(say("Desktop notifications", "Системные уведомления"), say("Notify about events in live conversations", "Только о новых событиях в чатах"), v.notifications.desktop, Setting::NotifyDesktop),
+                switch(t(L::WindowAttention), say("Only when Syntra is in the background. Chat indicators stay visible.", "Только когда Syntra в фоне. Метки в чатах остаются видны."), v.window_attention, Setting::WindowAttention),
                 self.notification_status_item(),
                 Item::new(say("Send test notification", "Отправить тестовое уведомление"), A::Setting(Setting::NotifyTest)).value(say("Send", "Отправить")).help(say("Try delivery even if disabled above", "Проверка доставки даже при отключённых уведомлениях")),
                 switch(say("Only in the background", "Только в фоновом режиме"), say("When the window is minimized or out of focus", "Когда окно свёрнуто или не в фокусе"), v.notifications.background_only, Setting::NotifyBackground),
@@ -129,7 +179,6 @@ impl App {
                 switch(say("Sounds", "Звуки"), say("Use the system notification sound", "Системный звук уведомления"), v.notifications.sounds, Setting::NotifySounds),
                 switch(say("Message previews", "Предпросмотр сообщений"), say("Show status and duration, never message or command text", "Статус и время работы без текста сообщений и команд"), v.notifications.previews, Setting::NotifyPreviews),
                 switch(say("Respect Do Not Disturb", "Учитывать режим «Не беспокоить»"), say("Skip delivery if detectable. System restrictions always apply.", "Пропускать при обнаружении. Ограничения ОС действуют всегда."), v.notifications.quiet, Setting::NotifyQuiet),
-                switch(t(L::WindowAttention), say("Only when Syntra is in the background. Chat indicators stay visible.", "Только когда Syntra в фоне. Метки в чатах остаются видны."), v.window_attention, Setting::WindowAttention),
                 switch(say("Reply finished", "Ответ готов"), say("The main conversation has finished a turn", "Завершён ход в основном чате"), v.notifications.replies, Setting::NotifyReplies),
                 switch(say("Errors", "Ошибки"), say("Failed replies, delivery issues and lost connections", "Сбой ответа, отправки или соединения"), v.notifications.errors, Setting::NotifyErrors),
                 switch(say("Answer required", "Нужен ответ"), say("The agent asked a question", "Агент задал вопрос"), v.notifications.questions, Setting::NotifyQuestions),
@@ -149,20 +198,21 @@ impl App {
                     Status::Error => say("Check log folder", "Проверьте папку журналов"),
                 };
                 vec![
-                    Item::new(say("Warnings and errors", "Предупреждения и ошибки"), A::Disabled).help(say("Logs never include messages, paths or account data.", "Без сообщений, путей и данных учётных записей.")).value(state),
+                    Item::new(say("Application log", "Журнал приложения"), A::Disabled).help(say("Up to five 10 MB files. No messages, paths or account data.", "До пяти файлов по 10 МБ. Без сообщений, путей и данных учётных записей.")).value(state),
                     switch(
                         say("Performance trace", "Трассировка производительности"),
                         if active { say("Stop capture", "Остановить запись") } else { say("Start capture · keep up to 15 seconds in memory", "Начать запись · до 15 секунд в памяти") },
                         active,
                         Setting::Diagnostics(if active { Command::Stop } else { Command::Start }),
                     ),
-                    Item::new(say("Mark incident", "Отметить сбой"), if active { action(Command::Incident) } else { A::Disabled }).help(say("Save recent events and the next 3 seconds.", "Сохранить предыдущие события и следующие 3 секунды.")),
-                    Item::new(say("Export recent trace", "Экспортировать трассировку"), action(Command::Export)).help(say("Keep the last five reports in the log folder.", "В папке журналов остаются пять последних отчётов.")),
+                    Item::new(say("Mark incident", "Отметить сбой"), action(Command::Incident)).help(say("Save recent events and the next 3 seconds.", "Сохранить предыдущие события и следующие 3 секунды.")),
+                    Item::new(say("Export recent trace", "Экспортировать трассировку"), action(Command::Export))
+                        .help(say("Export the latest capture, even after stopping. Keeps five reports.", "Последнюю запись можно сохранить и после остановки. Хранятся пять отчётов.")),
                     Item::new(say("Open log folder", "Открыть папку журналов"), action(Command::Folder)).help(format!("{} {}", say("Dropped events", "Пропущено событий"), diagnostics::dropped())).value(l.t(L::Open)),
                 ]
             }
             Page::About => {
-                let mut rows = vec![Item::new("Syntra", A::Disabled).value(env!("CARGO_PKG_VERSION")).help(say("Native workspace for Claude Code and Codex", "Нативное приложение для Claude Code и Codex"))];
+                let mut rows = vec![Item::new("Syntra", A::Disabled).value(env!("CARGO_PKG_VERSION")).help(say("A native workspace for coding agents", "Нативное рабочее пространство для ИИ-агентов"))];
                 rows.extend(self.update_rows());
                 rows.extend([
                     Item::new(say("Application details", "Сведения о приложении"), A::Disabled).decor(Decor::Heading),
@@ -182,6 +232,24 @@ impl App {
     pub(super) fn provider_summary(&self, target: &Target, provider: ProviderKind) -> (String, Option<String>) {
         let l = self.lang();
         let t = |k| l.t(k);
+        if let Some(pending) = self.installation.get(&(provider, target.clone())) {
+            return (
+                if pending.is_some() {
+                    t(L::Checking)
+                } else if l.0 {
+                    "Время проверки истекло"
+                } else {
+                    "Check timed out"
+                }
+                .into(),
+                None,
+            );
+        }
+        match self.hosts.get(target) {
+            Some(HostStatus::Lost { .. } | HostStatus::Idle) => return (t(L::HostUnavailable).into(), None),
+            Some(HostStatus::Connecting) => return (t(L::Connecting).into(), None),
+            _ => {}
+        }
         match self.setup.get(&(provider, target.clone(), None)) {
             Some(ProviderSetup::Ready { version, executable, .. }) => (version.as_ref().map_or_else(|| t(L::Ready).into(), |v| format!("{} · {v}", t(L::Ready))), Some(executable.clone())),
             Some(ProviderSetup::SignedOut { executable, .. }) => (t(L::SignedOut).into(), Some(executable.clone())),
@@ -244,7 +312,9 @@ impl App {
             if !matches!(host, Some(HostStatus::Ready(_) | HostStatus::Connecting)) {
                 rows.push(Item::new(t(L::Connect), A::Connect(target.clone())).value(&name));
             }
-            if self.settings.preferred_provider().is_some() {
+            if self.checking_install(target) {
+                rows.push(Item::new(t(L::Checking), A::Check(target.clone())).value(&name));
+            } else if self.settings.enabled_providers().next().is_some() {
                 rows.push(Item::new(t(check), A::Check(target.clone())).value(&name));
             }
         }

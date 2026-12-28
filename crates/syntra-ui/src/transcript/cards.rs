@@ -315,6 +315,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
                 let quota = *severity == Severity::Error && syntra_core::failure::FailureKind::classify(text) == syntra_core::failure::FailureKind::Quota;
                 let c = match severity {
                     Severity::Info => p.secondary,
+                    Severity::Recovered => p.green,
                     Severity::Warning => p.amber,
                     Severity::Error => p.red,
                 };

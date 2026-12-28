@@ -72,6 +72,7 @@ impl OperationLine {
                 if l.0 { "Ожидает разрешения" } else { "Waiting for approval" }.into()
             }
             L::NeedsReply => if l.0 { "Требуется ответ" } else { "Reply needed" }.into(),
+            L::ChatFinished if chat.work_result == Some(syntra_core::records::WorkResult::Stopped) => if l.0 { "Работа остановлена" } else { "Work stopped" }.into(),
             L::ChatFinished => if l.0 { "Работа завершена" } else { "Work complete" }.into(),
             L::ChatFailed => chat.failure_label(l).unwrap_or_else(|| l.t(state).into()),
             _ => l.t(state).into(),
@@ -95,7 +96,7 @@ impl OperationLine {
         let text = ui.gfx.dl.instances.len();
         let width = ui.label(r, &self.label, Style::Caption, color).min(r.w);
         if self.active && ui.animate && width > 0. {
-            sweep(ui, text, r.x, width, phase, color, 0.85);
+            sweep(ui, text, r.x, width, phase, color, 1.0);
         }
         if alpha < 1. {
             ui.gfx.dl.fade(first, alpha);
@@ -165,7 +166,7 @@ pub(super) fn sweep<B: TextBackend>(ui: &mut Ui<'_, B>, first: usize, left: f32,
         ui.wake_in(Duration::from_secs_f32((2.1 - t).max(0.01)));
         return;
     }
-    let half = (width * 0.20).max(12. * ui.scale);
+    let half = (width * 0.24).max(12. * ui.scale);
     let pos = left - half + (width + 2. * half) * t / 1.8;
     for glyph in &mut ui.gfx.dl.instances[first..] {
         if matches!(glyph.kind, kind::GLYPH | kind::LCD_GLYPH) {

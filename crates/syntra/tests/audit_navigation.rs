@@ -20,12 +20,14 @@ fn keyboard_controls_follow_the_focused_pane() {
     s.key(Key::Tab, Mods::CTRL);
     assert_eq!(text(&mut s), "alpha");
     s.key(Key::Tab, Mods::CTRL_SHIFT);
+    s.key(Key::F(6), Mods::NONE);
     s.key(Key::PageUp, Mods::CTRL_SHIFT);
     s.ctrl('1');
     assert_eq!(text(&mut s), "beta");
     s.ctrl('d');
     s.text("gamma");
     s.key(Key::Left, Mods { ctrl: true, ..alt });
+    s.key(Key::F(6), Mods::NONE);
     s.key(Key::Right, Mods::CTRL_SHIFT);
     assert_eq!(s.in_pane(1, Role::Edit, "").value.as_deref(), Some("beta"));
     s.ctrl('w');

@@ -71,7 +71,7 @@ fn pulse_tracks_elapsed_time_and_activity_survives_output_and_approval() {
     t.status.approvals.push(syntra_core::session::PendingApproval { request: pending(), block: BlockId(1), answered: false, worker: None });
     t.ru = true;
     let (_, next) = t.render_at(1., true, 65_200, false, &[]);
-    assert_eq!(status(&t).name, "Работаю · 1 мин 5 с · Жду разрешения");
+    assert_eq!(status(&t).name, "Ход · 1 мин 5 с · Жду разрешения");
     assert_eq!(color(&t), DARK.amber.0);
     assert_eq!(status(&t).bounds, row);
     assert_eq!(next, Some(Duration::from_millis(800)));
@@ -159,4 +159,54 @@ fn nested_ambiguous_commands_keep_the_original_and_precise_duration_in_details()
         let id = t.action(|a| matches!(a, Action::Copy(..)));
         assert_eq!(t.event(Event::A11yInvoke(id)).clipboard.unwrap(), raw);
     }
+}
+
+#[test]
+fn feedback01_completed_sleep_uses_its_own_frozen_clock() {
+    let mut g = group(1);
+    let op = Arc::make_mut(&mut g.operations[0]);
+    op.operation.kind = OperationKind::Tool;
+    op.operation.title = syntra_core::phrase!("Wait", "Пауза").into();
+    op.result.duration_ms = Some(157_000);
+    let mut t = Test::new(vec![block(0, Body::Work(g))]);
+    t.ru = true;
+    t.status.turn = Some(syntra_core::session::Turn { id: "t".into(), origin: TurnOrigin::Unknown, started_ms: 0, interrupting: false });
+    for now in [684_000, 698_000] {
+        t.render_at(1., true, now, false, &[]);
+        assert!(t.view.interact.texts.iter().any(|h| h.laid.rich.text == "Ожидание заняло 2 мин 37 с"));
+        assert!(!t.contains("Пауза"));
+        assert!(status(&t).name.contains("Работаю · 11 мин"));
+    }
+}
+
+#[test]
+fn feedback34_status_follows_document_end_and_stays_out_of_reading_history() {
+    let mut t = running();
+    t.frame();
+    assert!(status(&t).bounds.y < t.area.h / 2.);
+    let mut long = Test::new((0..100).map(|i| prose(i, "test")).collect());
+    long.status.turn = t.status.turn;
+    long.frame();
+    assert!(status(&long).bounds.y > long.area.h * 0.8);
+    long.view.document_anchor(Scroll::Reading { at: first(BlockId(7)), offset: 0. });
+    long.frame();
+    assert!(!long.view.nodes().iter().any(|n| n.role == Role::Status));
+    let before = long.view.scroll.top;
+    long.status.turn = None;
+    long.frame();
+    assert_eq!(before, long.view.scroll.top);
+}
+
+#[test]
+fn feedback01_active_sleep_shows_total_time_separately() {
+    let mut g = group(1);
+    let op = Arc::make_mut(&mut g.operations[0]);
+    op.operation.kind = OperationKind::Tool;
+    op.operation.title = syntra_core::phrase!("Wait", "Пауза").into();
+    op.result = OperationResult::running();
+    let mut t = Test::new(vec![block(0, Body::Work(g))]);
+    t.ru = true;
+    t.status.turn = Some(syntra_core::session::Turn { id: "t".into(), origin: TurnOrigin::Unknown, started_ms: 0, interrupting: false });
+    t.render_at(1., true, 684_000, false, &[]);
+    assert!(status(&t).name.contains("Весь ход") && !status(&t).name.contains("Работаю"));
 }

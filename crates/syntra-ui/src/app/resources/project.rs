@@ -163,7 +163,7 @@ impl App {
     }
 
     pub(in crate::app) fn icon_drop_target(&self, x: f32, y: f32) -> Option<ProjectId> {
-        if self.capture.is_some() || self.dot.is_some() || self.gallery.visible() {
+        if self.capture.is_some() || self.gallery.visible() {
             return None;
         }
         if let Some(popup) = &self.popup {

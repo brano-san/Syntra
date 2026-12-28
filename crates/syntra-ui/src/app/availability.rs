@@ -31,7 +31,7 @@ impl State {
             for entry in profiles.iter().filter(|p| &p.scope.target == target) {
                 self.stale.insert(entry.scope.clone(), L::StaleCatalogue);
             }
-            for provider in ProviderKind::ALL {
+            for provider in ProviderKind::ALL.into_iter().chain(syntra_core::event::AcpAgent::ALL.iter().copied().map(ProviderKind::Acp)) {
                 self.stale.insert(QuotaScope { login: None, provider, target: target.clone() }, L::StaleCatalogue);
             }
         }
@@ -81,7 +81,9 @@ impl App {
                 Some(ProviderSetup::Failed { .. }) => L::CheckFailed,
                 Some(ProviderSetup::Ready { models, .. }) => {
                     let settings = &c.meta.settings;
-                    if let Some(reason) = self.availability.stale.get(&scope) {
+                    if provider.requires_model() && settings.model.is_none() {
+                        L::UnverifiedModel
+                    } else if let Some(reason) = self.availability.stale.get(&scope) {
                         *reason
                     } else if settings.awaiting_catalog || settings.model.is_some() && models.is_empty() || !models.is_empty() && !settings.available(models) {
                         match ModelInfo::lookup(models, settings.model.as_deref()) {
@@ -93,10 +95,30 @@ impl App {
                         return None;
                     }
                 }
+                _ if provider.is_acp() => L::Setup,
                 _ => return None,
             },
         };
         Some(Arc::new(Review { id: c.meta.id, model: c.meta.settings.model.clone(), profile: self.quota.profile(&scope), scope, generation: self.availability.generation, reason }))
+    }
+
+    pub(super) fn checking_install(&self, target: &Target) -> bool {
+        self.installation.iter().any(|((_, t), at)| t == target && at.is_some())
+    }
+    pub(super) fn check_install(&mut self, target: Target) {
+        if self.checking_install(&target) || !self.targets.contains(&target) {
+            return;
+        }
+        let until = Instant::now() + Duration::from_secs(45);
+        for provider in self.settings.enabled_providers() {
+            self.installation.insert((provider, target.clone()), Some(until));
+            if provider.is_acp() {
+                self.effects.push(Effect::CheckProfile(QuotaScope { provider, target: target.clone(), login: None }));
+            }
+        }
+        if self.settings.quota_providers().next().is_some() {
+            self.effects.push(Effect::RefreshSetup { target });
+        }
     }
 
     pub(super) fn diagnose(&mut self, review: Arc<Review>, step: Step) {
@@ -117,7 +139,8 @@ impl App {
         }
         match step {
             Step::Connect => self.effects.push(Effect::ConnectTarget { target }),
-            Step::Check => self.effects.push(Effect::RefreshSetup { target }),
+            Step::Check if review.scope.provider.is_acp() => self.check_login(review.scope.clone()),
+            Step::Check => self.check_install(target),
             Step::Model => self.show(Panel::Select(id, Selector::Model), Rect::default()),
             Step::Inspect => {}
         }
@@ -136,6 +159,11 @@ impl App {
         }
         if !chat.started && matches!(self.hosts.get(target), Some(HostStatus::Connecting)) {
             rows.push(row(L::Connecting, Action::Disabled));
+            return rows;
+        }
+        if self.checking_install(target) {
+            rows.push(row(L::Checking, Action::Disabled));
+            rows.push(row(L::Settings, Action::Open(Panel::Settings)));
             return rows;
         }
         let review = self.before_send(chat);
@@ -184,7 +212,7 @@ impl App {
             Some(ProviderSetup::Failed { reason }) => rows.push(Item::new(l.pick(reason), Action::Disabled).decor(Decor::Footnote)),
             _ => rows.push(row(L::Checking, Action::Disabled)),
         }
-        rows.push(row(check, review.map_or_else(|| Action::Check(target.clone()), |r| Action::Diagnose(r, Step::Check))));
+        rows.push(row(check, review.map_or_else(|| if provider.is_acp() { Action::LoginRefresh(chat.meta.quota_scope()) } else { Action::Check(target.clone()) }, |r| Action::Diagnose(r, Step::Check))));
         rows.push(row(L::Settings, Action::Open(Panel::Settings)));
         rows
     }

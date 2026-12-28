@@ -1,3 +1,4 @@
+use syntra_gfx::render::Color;
 use super::*;
 use syntra_gfx::a11y::Tree;
 
@@ -284,6 +285,7 @@ fn shell_file_drop_reports_all_phases() -> Result<()> {
         let _apartment = Apartment;
         let hwnd = CreateWindowExW(Default::default(), windows::core::w!("STATIC"), None, WS_CHILD, 0, 0, 100, 100, Some(HWND_MESSAGE), None, None, None)?;
         let shared = Rc::new(Shared {
+            start_maximized: Cell::default(),
             jobs: jobs::Jobs::new()?,
             preferences: Cell::default(),
             hwnd,
@@ -614,4 +616,60 @@ fn native_dialogs_on_one_sta_keep_painting_and_reject_second_request() {
 fn punctuation_used_by_shortcuts_has_a_key() {
     let typed = [VK_OEM_5, VK_OEM_102, VK_OEM_2, VK_OEM_COMMA].map(|vk| messages::map_key(vk.0));
     assert_eq!(typed, ['\\', '\\', '/', ','].map(Key::Char));
+}
+
+#[derive(Default)]
+struct RestoreScene {
+    active: bool,
+    blur: bool,
+}
+
+impl Application for RestoreScene {
+    fn start(&mut self, _: Arc<dyn Waker>, cx: &mut dyn WindowCx) {
+        cx.restore_placement(Placement { x: 50, y: 80, width: 720, height: 480, maximized: true, monitor: [0; 2], dpi: 96 });
+    }
+    fn event(&mut self, e: Event, cx: &mut dyn WindowCx) {
+        if e == Event::CloseRequested {
+            let placement = cx.placement().unwrap();
+            assert!(placement.maximized);
+            assert!(placement.width >= 160 && placement.height >= 100);
+            cx.quit();
+        }
+    }
+    fn frame<B: syntra_gfx::text::TextBackend>(&mut self, gfx: &mut Gfx<B>, info: FrameInfo) -> FrameOutcome {
+        gfx.begin(Color::rgb(0x303030).alpha(200));
+        gfx.request_blur = gfx.supports_blur;
+        // SAFETY: The class is registered for the test thread, and the DWM output buffer is a single native enum.
+        unsafe {
+            let hwnd = FindWindowW(PCWSTR(wide(&format!("Syntra-{}", GetCurrentThreadId())).as_ptr()), None).unwrap();
+            if IsWindowVisible(hwnd).as_bool() {
+                assert!(info.maximized);
+                self.active = true;
+                if self.blur && gfx.supports_blur {
+                    let mut mode = DWMSBT_NONE;
+                    DwmGetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &mut mode as *mut _ as _, size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32).unwrap();
+                    assert_eq!(mode, DWMSBT_TRANSIENTWINDOW);
+                }
+                eprintln!("Restored maximized, compositor blur available: {}", gfx.supports_blur);
+                PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)).unwrap();
+            }
+            self.blur = gfx.supports_blur;
+        }
+        FrameOutcome::default()
+    }
+    fn accessibility(&mut self) -> Option<Tree> {
+        None
+    }
+    fn hit_area(&self, _: f32, _: f32) -> HitArea {
+        HitArea::Client
+    }
+    fn stop(&mut self) {
+        assert!(self.active);
+    }
+}
+
+#[test]
+fn editor_feedback_native_maximized_first_show_preserves_normal_bounds() {
+    let options = WindowOptions { title: "Restore test".into(), width: 780., height: 520., min_width: 100., min_height: 100., placement: None, visible: true };
+    run(RestoreScene::default(), options).unwrap();
 }

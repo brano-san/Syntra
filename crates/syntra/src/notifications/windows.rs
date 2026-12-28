@@ -39,13 +39,22 @@ fn register() -> windows::core::Result<()> {
     Ok(())
 }
 
-fn show(alert: Alert, sink: Sink) -> windows::core::Result<ToastNotification> {
+fn prepare(alert: &Alert) -> windows::core::Result<ToastNotification> {
     let doc = XmlDocument::new()?;
     let title = escape(&alert.title);
     let body = escape(&alert.body);
     let audio = if alert.sound { "" } else { r#"<audio silent="true"/>"# };
     doc.LoadXml(&HSTRING::from(format!(r#"<toast><visual><binding template="ToastGeneric"><text>{title}</text><text>{body}</text></binding></visual>{audio}</toast>"#)))?;
     let toast = ToastNotification::CreateToastNotification(&doc)?;
+    if let Some(dest) = alert.destination {
+        toast.SetGroup(&HSTRING::from(format!("{:016x}", dest.session.0)))?;
+        toast.SetTag(&HSTRING::from(&syntra_core::ids::NativeId::unique().as_str()[..16]))?;
+    }
+    Ok(toast)
+}
+
+fn show(alert: Alert, sink: Sink) -> windows::core::Result<ToastNotification> {
+    let toast = prepare(&alert)?;
     let failed = sink.clone();
     toast.Activated(&TypedEventHandler::<ToastNotification, IInspectable>::new(move |_, _| {
         sink.activate(alert.destination);
@@ -110,3 +119,7 @@ pub(super) fn run(rx: Receiver<Request>, sink: Sink) {
         sink.access(state);
     }
 }
+
+#[cfg(test)]
+#[path = "windows/tests.rs"]
+mod tests;

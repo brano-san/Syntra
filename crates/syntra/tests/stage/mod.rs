@@ -128,12 +128,16 @@ impl Stage {
     }
 
     pub fn step(&mut self, wait: Duration) {
+        self.prepare(wait);
+    }
+
+    fn prepare(&mut self, wait: Duration) -> bool {
         if self.wakes.recv_timeout(wait).is_ok() {
             while self.wakes.try_recv().is_ok() {}
             self.event(Event::Wake);
         }
         self.event(Event::Timer);
-        self.screen.prepare(&mut self.shell);
+        self.screen.prepare(&mut self.shell).next == Some(Duration::ZERO)
     }
 
     pub fn settle(&mut self) {
@@ -182,7 +186,15 @@ impl Stage {
     pub fn key(&mut self, key: Key, mods: Mods) {
         self.event(Event::Key { key, mods, pressed: true, repeat: false });
         self.event(Event::Key { key, mods, pressed: false, repeat: false });
-        self.settle();
+        if mods.ctrl && matches!(key, Key::Char('d' | '\\')) || mods == Mods::CTRL_SHIFT && key == Key::Char('m') {
+            let start = Instant::now();
+            let mut pending = self.prepare(Duration::ZERO);
+            while pending && start.elapsed() < Duration::from_millis(250) {
+                pending = self.prepare(Duration::from_millis(12));
+            }
+        } else {
+            self.settle();
+        }
     }
 
     pub fn text(&mut self, text: &str) {

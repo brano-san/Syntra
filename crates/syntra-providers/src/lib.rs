@@ -1,3 +1,4 @@
+pub mod acp;
 pub mod claude;
 pub mod codex;
 mod diagnostic;
@@ -62,6 +63,9 @@ pub enum AccountCheck {
 
 #[derive(Default)]
 pub struct Outbox {
+    pub retrying: bool,
+    pub version: Option<String>,
+    pub title: Option<(SessionId, String)>,
     pub events: Vec<Routed>,
     pub account: Vec<AgentEvent>,
     pub account_check: Option<AccountCheck>,
@@ -86,6 +90,7 @@ pub struct Routed {
 
 #[derive(PartialEq, Eq)]
 pub enum ReplyKey {
+    Acp(serde_json::Value),
     Claude(serde_json::Value),
     Codex { thread: String, rpc: serde_json::Value },
 }
@@ -158,10 +163,15 @@ pub trait Adapter: Send {
         false
     }
     fn launch(&self) -> LaunchPlan;
+    fn set_probe_cwd(&mut self, _cwd: &str) {}
     fn started(&mut self, now_ms: i64, out: &mut Outbox);
+    fn written(&mut self, _message: &NativeId, _out: &mut Outbox) {}
     fn attach(&mut self, session: SessionId, spec: SessionSpec, out: &mut Outbox);
     fn detach(&mut self, session: SessionId, out: &mut Outbox);
     fn discard(&mut self, _line: &Line) {}
+    fn slash_revision(&self) -> u64 {
+        0
+    }
     fn supports_slash(&self, _name: &str) -> bool {
         false
     }
@@ -170,5 +180,9 @@ pub trait Adapter: Send {
     fn refresh_account(&mut self, now_ms: i64, out: &mut Outbox);
     fn line(&mut self, now_ms: i64, line: &[u8], out: &mut Outbox);
     fn exited(&mut self, code: Option<i32>, stderr_tail: &str, out: &mut Outbox);
+    fn response_deadline(&self) -> Option<std::time::Instant> {
+        None
+    }
+    fn expire_response(&mut self, _now: std::time::Instant, _out: &mut Outbox) {}
     fn is_idle(&self) -> bool;
 }

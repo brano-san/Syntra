@@ -170,6 +170,34 @@ fn selective_import_and_missing_thread_preserve_local_content() {
     for provider in [ProviderKind::Codex, ProviderKind::Claude] {
         continue_imported(&shop, provider);
     }
+    let third = "12345678-1000-4000-8000-000000000003";
+    let original = archive.replace(ID, third).replace("**Hello**", "Projectless example");
+    let path = codex.join(format!("rollout-2026-01-01T10-00-00-{third}.jsonl"));
+    fs::write(&path, &original).unwrap();
+    let mut s = Stage::open(false, 1366, 900, 1.);
+    s.wait("project for import", |t| has(t, Role::TreeItem, "Orchard"));
+    menu(&mut s);
+    s.click(Role::MenuItem, "Destination");
+    s.click(Role::MenuItem, "Chat without a project");
+    s.click(Role::MenuItem, "Codex");
+    s.wait_text("Projectless example");
+    s.click(Role::MenuItem, "Projectless example");
+    s.click(Role::MenuItem, "Import selected");
+    s.wait_text("1 imported");
+    capture(&mut s, "feedback35-projectless");
+    s.click(Role::MenuItem, "Open imported chat");
+    s.wait("opened isolated copy", |tree| has(tree, Role::Text, "Projectless example") && has(tree, Role::Button, "Local copy"));
+    s = s.restart(false, 1.);
+    s.wait("restored isolated copy", |tree| has(tree, Role::Text, "Projectless example") && has(tree, Role::Button, "Local copy"));
+    s.close();
+    assert_eq!(fs::read_to_string(path).unwrap(), original);
+    let db = syntra_store::Store::open(shop.0.join("data/syntra.db")).unwrap();
+    let snapshot = db.snapshot().unwrap().wait().unwrap();
+    let isolated = snapshot.sessions.iter().find(|c| c.meta.history.source.as_ref().is_some_and(|s| s.session.as_str() == third)).unwrap();
+    assert!(isolated.meta.projectless());
+    assert_eq!(isolated.meta.settings.permissions, PermissionMode::Ask);
+    assert!(isolated.meta.external_id.is_none());
+    assert!(!snapshot.projects.iter().any(|p| p.id == isolated.meta.project));
 }
 
 fn continue_imported(shop: &Workshop, provider: ProviderKind) {

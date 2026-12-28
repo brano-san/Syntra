@@ -18,7 +18,7 @@ enum Phase {
 }
 
 pub(super) struct Call {
-    session: SessionId,
+    pub(super) session: SessionId,
     parent: ConnectionId,
     request: Option<u64>,
     profile: QuotaProfile,
@@ -186,9 +186,19 @@ impl Engine {
         }
         call.input = json!({"type":"user","message":{"role":"user","content":prompt},"session_id":"","parent_tool_use_id":null}).to_string();
         self.sides.insert(connection, call);
-        if self.ports.host.send(HostCommand::Spawn { generation, connection, launch }).is_err() {
+        if self.ports.host.send(HostCommand::Spawn { generation, connection, provider: process.scope.provider, launch }).is_err() {
             self.finish_side(connection, true)
         }
+    }
+
+    pub(super) fn stop_prompt_sample_for_clear(&mut self, session: SessionId) -> bool {
+        if self.sides.values().any(|q| q.session == session && q.request.is_some()) {
+            return false;
+        }
+        if let Some(id) = self.sides.iter().find_map(|(&k, q)| (q.session == session && q.request.is_none()).then_some(k)) {
+            self.abort_side(id);
+        }
+        true
     }
 
     pub(super) fn cancel_side(&mut self, id: SessionId, req: u64) {

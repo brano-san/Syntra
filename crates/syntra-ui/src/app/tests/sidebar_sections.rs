@@ -10,6 +10,51 @@ fn focus(a: &mut App, cx: &mut Window, target: Action) {
 }
 
 #[test]
+fn recent_shortcut_only_carries_selection_if_the_primary_row_is_hidden() {
+    let mut a = scene(0);
+    let mut cx = Window::default();
+    let id = a.chats.values().find(|c| c.persisted && !c.meta.pinned && c.meta.project == a.projects[0].id).unwrap().meta.id;
+    a.run(Action::Reveal(id, None), Rect::default(), &mut cx);
+    a.settings.sidebar.recent = true;
+    a.settings.sidebar.recent_open = true;
+    a.projects.truncate(1);
+    for collapsed in [false, true] {
+        a.projects[0].collapsed = collapsed;
+        a.sidebar_dirty = true;
+        frame(&mut a, 1280.);
+        let selected = |action| {
+            let node = a.surface.actions.iter().find(|(_, act, region)| *act == action && *region == Region::Sidebar).unwrap().0;
+            a.surface.tree.nodes.iter().find(|n| n.id == node).unwrap().selected
+        };
+        assert_eq!(selected(Action::Shortcut(Section::Recent, id)), Some(collapsed));
+        if !collapsed {
+            assert_eq!(selected(Action::Reveal(id, None)), Some(true));
+        }
+    }
+}
+
+#[test]
+fn project_git_counter_stays_put_as_actions_appear() {
+    let mut a = scene(0);
+    let mut cx = Window::default();
+    a.projects[0].name = "Приложение".into();
+    let project = a.projects[0].id;
+    let folder = a.projects[0].workspaces[0].clone();
+    let changes = Action::Open(Panel::Changes(folder.root.clone()));
+    a.navigation.stats.insert(folder.root, Arc::new(GitStats { changed: 1, deletions: 157, ..Default::default() }));
+    frame(&mut a, 1280.);
+    let counter = button(&a, &changes);
+    let row = button(&a, &Action::Expand(project));
+    assert!(counter.right() > row.right() - 24.);
+    a.event(Event::MouseMove { x: counter.x + 5., y: counter.y + 5., mods: Mods::NONE }, &mut cx);
+    frame(&mut a, 1280.);
+    assert_eq!(counter, button(&a, &changes));
+    let menu = button(&a, &Action::Open(Panel::Project(project)));
+    let new = button(&a, &Action::NewIn(project, folder.id));
+    assert!(new.w >= 23. && new.right() <= menu.x && menu.w >= 23. && menu.right() <= counter.x);
+}
+
+#[test]
 fn pins_are_by_id_and_recency_tracks_openings_but_not_background_output() {
     let mut a = scene(0);
     let mut cx = Window::default();

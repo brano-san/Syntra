@@ -7,7 +7,6 @@ mod fork;
 mod import;
 mod queue;
 mod side;
-mod dot;
 mod phone;
 mod connections;
 mod files;
@@ -44,6 +43,45 @@ pub use work::Cancellation;
 pub(crate) use work::valid_path;
 pub use image::decode as decode_image;
 pub(crate) use image::{encode_png, icon as decode_icon};
+
+pub(crate) fn projectless_root(workspace: ids::WorkspaceId) -> Option<TargetPath> {
+    create_chat_folder(&crate::data_folder()?, workspace)
+}
+
+fn create_chat_folder(base: &std::path::Path, workspace: ids::WorkspaceId) -> Option<TargetPath> {
+    if !base.is_absolute() || workspace.0 == 0 {
+        return None;
+    }
+    let chats = base.join("chats");
+    let builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    let builder = {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = builder;
+        builder.mode(0o700);
+        builder
+    };
+    if let Err(e) = builder.create(&chats) {
+        if e.kind() != std::io::ErrorKind::AlreadyExists {
+            return None;
+        }
+    }
+    let metadata = chats.symlink_metadata().ok()?;
+    if !metadata.is_dir() || metadata.is_symlink() {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if metadata.file_attributes() & 0x400 != 0 {
+            return None;
+        }
+    }
+    let path = chats.join(workspace.0.to_string());
+    let root = TargetPath { target: Target::Local, path: path.to_str()?.into() };
+    builder.create(path).ok()?;
+    Some(root)
+}
 
 const FRAME: Duration = Duration::from_millis(8);
 const BACKGROUND_TEXT_FRAME: Duration = Duration::from_millis(64);
@@ -171,7 +209,7 @@ impl Runtime {
 
 struct Pending {
     submission: Submission,
-    claude_slash: Option<ConnectionId>,
+    confirmed_slash: Option<(ConnectionId, u64)>,
     through: u64,
     submitted: bool,
     acknowledged: bool,
@@ -256,7 +294,6 @@ struct Engine {
     hosts: HashMap<Target, Host>,
     sides: HashMap<ConnectionId, side::Call>,
     reviews: HashMap<SessionId, review::Review>,
-    dot: Option<dot::Panel>,
     phone: Option<phone::Panel>,
     processes: HashMap<ConnectionId, Process>,
     quota: QuotaCache,
@@ -312,7 +349,6 @@ impl Engine {
             hosts: HashMap::new(),
             sides: HashMap::new(),
             reviews: HashMap::new(),
-            dot: None,
             phone: None,
             processes: HashMap::new(),
             quota: snapshot.quota.clone(),
@@ -352,6 +388,7 @@ impl Engine {
     }
 
     fn failure(&mut self, session: Option<SessionId>, error: impl ToString) {
+        syntra_gfx::diagnostics::warn("runtime.failure");
         self.emit(Update::Failure { session, message: error.to_string() });
     }
 
@@ -454,7 +491,6 @@ impl Engine {
             .chain(self.phone.as_ref().map(|p| p.next))
             .chain(self.reviews.values().filter_map(|r| r.deadline))
             .chain(self.sides.values().map(|s| s.deadline))
-            .chain(self.dot.as_ref().and_then(dot::Panel::deadline))
             .chain(self.storage.due)
             .chain(self.idle_deadline())
             .chain(self.quota_deadline())
@@ -483,7 +519,6 @@ impl Engine {
             return;
         }
         self.publish(false);
-        self.tick_dot();
         self.tick_phone();
         if self.storage.due.is_some_and(|due| due <= self.now) {
             self.commit();
@@ -504,7 +539,6 @@ impl Engine {
         }
         self.closing = Some(deadline);
         self.phone = None;
-        self.stop_dot();
         self.pool.cancel_all();
         let _ = self.ports.host.send(HostCommand::StdoutCredit(true));
         self.publish(true);
@@ -536,10 +570,6 @@ impl Engine {
             Effect::Phone(request) => self.phone(request),
             Effect::ExportChat { .. } => self.job(effect),
             Effect::CancelExport(request) => self.pool.cancel_export(request),
-            Effect::OpenDot { connection, root, rows, cols } => self.open_dot(connection, root, rows, cols),
-            Effect::DotInput { connection, input } => self.dot_input(connection, input),
-            Effect::ResizeDot { connection, rows, cols } => self.resize_dot(connection, rows, cols),
-            Effect::CloseDot { connection } => self.close_dot(connection),
             Effect::SuggestPrompt { session, connection, turn } => self.suggest_prompt(session, connection, turn),
             Effect::SideAsk { session, parent, request, prompt, profile, codex } => self.ask_side(session, parent, request, &prompt, profile, codex),
             Effect::SideCancel { session, request } => self.cancel_side(session, request),
@@ -554,7 +584,9 @@ impl Engine {
             Effect::CancelImport { request } => self.pool.cancel_import(Some(request)),
             Effect::WatchGit { roots, include_untracked } => self.watch_git(roots, include_untracked),
             Effect::ReadGit { .. } | Effect::ReviewEdit { .. } => self.job(effect),
+            Effect::ClearSession { session, connection, revision } => self.clear_session(session, connection, revision),
             Effect::OpenSession { ref meta, .. } if self.storage.deleting(meta.id) => {}
+            Effect::SaveDraft { session, .. } if self.storage.clearing(session) => self.write(Write::Save(effect)),
             Effect::DeleteSession { session } | Effect::Queue { session, .. } | Effect::EditSession { session, .. } | Effect::SaveDraft { session, .. } | Effect::SavePendingDraft { session, .. } if self.storage.deleting(session) => {}
             Effect::OpenSession { meta, open } => self.open(meta, open),
             Effect::ForkSession(request) => self.fork_session(*request),
@@ -569,13 +601,16 @@ impl Engine {
                 self.write(Write::Save(effect));
             }
             Effect::ConnectTarget { target } => self.connect(target),
+            Effect::PrepareChat { session, workspace } => {
+                self.emit(Update::ChatRoot { session, workspace, root: projectless_root(workspace) });
+            }
             Effect::PrepareCodex { target } => self.prepare_codex(target),
             Effect::ReleasePreparedCodex { target } => self.release_prepared_codex(&target),
             Effect::RefreshSetup { target } => self.setup(target),
             Effect::CheckProfile(scope) => self.check_profile(scope),
             Effect::RefreshQuota { login, target, provider, profile, request } => self.check_usage(QuotaScope { login, provider, target }, profile, request),
             Effect::Submit(sub) => self.direct_submit(sub, None),
-            Effect::ClaudeSlash { connection, submission } => self.direct_submit(submission, Some(connection)),
+            Effect::ConfirmedSlash { connection, revision, submission } => self.direct_submit(submission, Some((connection, revision))),
             Effect::Enqueue { session, item, during } => self.enqueue(session, item, during),
             Effect::Queue { session, message, action } => self.queue_action(session, message, action),
             Effect::EditSession { session, edit: SessionEdit::Queue(_) } => {
@@ -618,10 +653,7 @@ impl Engine {
             },
             Effect::SaveSettings(ref settings) => {
                 let disabled = self.settings.enabled_providers().any(|p| !settings.enabled(p));
-                self.settings = settings.clone();
-                if !self.settings.codex {
-                    self.stop_dot();
-                }
+                self.settings = settings.as_ref().clone();
                 if disabled {
                     self.disable_usage();
                     self.pool.cancel_import(None);

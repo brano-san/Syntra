@@ -8,7 +8,6 @@ mod profiles;
 mod usage;
 mod preparation;
 mod side;
-mod dot;
 mod providers;
 mod fork;
 mod review;
@@ -601,7 +600,7 @@ fn git_watches_coalesce_cancel_and_never_start_offline_wsl() {
 #[test]
 fn update_checkpoint_is_ordered_after_saved_work_and_does_not_close_the_store() {
     let (mut e, log) = engine();
-    e.effect(Effect::SaveSettings(e.settings.clone()));
+    e.effect(Effect::SaveSettings(Box::new(e.settings.clone())));
     e.effect(Effect::Update(syntra_core::update::Request::Restart));
     let settings = log.ticket(|w| matches!(w, Write::Save(Effect::SaveSettings(_))));
     let checkpoint = log.ticket(|w| matches!(w, Write::Checkpoint));
@@ -1123,7 +1122,7 @@ fn shutdown_bypasses_a_full_ui_queue_and_preserves_pending_writes() {
     for _ in 0..256 {
         runtime.visible(false, HashSet::new()).unwrap();
     }
-    let effect = runtime.offer(Effect::SaveSettings(Settings::default())).unwrap();
+    let effect = runtime.offer(Effect::SaveSettings(Box::default())).unwrap();
     let now = Instant::now();
     runtime.finish(VecDeque::from([effect])).unwrap();
     runtime.finish(VecDeque::new()).unwrap();
@@ -1299,6 +1298,7 @@ fn install_codex(e: &mut Engine, conn: ConnectionId) {
 
 fn approval_request(e: &mut Engine, connection: ConnectionId, provider: ProviderKind) -> ApprovalRequest {
     let line: &[u8] = match provider {
+        ProviderKind::Acp(_) => unreachable!(),
         ProviderKind::Codex => {
             install_codex(e, connection);
             br#"{"id":"req","method":"item/commandExecution/requestApproval","params":{"threadId":"thread-1","turnId":"turn","itemId":"command","command":"git status"}}"#
@@ -1434,12 +1434,14 @@ fn approval_withdrawn_while_another_write_is_in_progress_never_reaches_the_cli()
         e.command(answer.clone());
         assert_eq!(e.processes[&connection].urgent.len(), 1);
         let unrelated: &[u8] = match provider {
+            ProviderKind::Acp(_) => unreachable!(),
             ProviderKind::Claude => br#"{"type":"control_cancel_request","request_id":"other"}"#,
             ProviderKind::Codex => br#"{"method":"serverRequest/resolved","params":{"threadId":"thread-1","requestId":"other"}}"#,
         };
         e.call(connection, |a, out| a.line(4, unrelated, out));
         assert_eq!(e.processes[&connection].urgent.len(), 1);
         let cancel: &[u8] = match provider {
+            ProviderKind::Acp(_) => unreachable!(),
             ProviderKind::Claude => br#"{"type":"control_cancel_request","request_id":"req"}"#,
             ProviderKind::Codex => br#"{"method":"serverRequest/resolved","params":{"threadId":"thread-1","requestId":"req"}}"#,
         };

@@ -175,6 +175,8 @@ const ELLIPSIS: &str = "…";
 pub struct Gfx<B: TextBackend> {
     pub text: B,
     pub supports_transparency: bool,
+    pub supports_blur: bool,
+    pub request_blur: bool,
     pub dl: DrawList,
     pub uploads: Uploads,
     atlas: Atlas,
@@ -202,6 +204,8 @@ impl<B: TextBackend> Gfx<B> {
         Self {
             text,
             supports_transparency: true,
+            supports_blur: false,
+            request_blur: false,
             dl: DrawList::default(),
             uploads: Uploads::default(),
             atlas: Atlas::new(atlas_size),

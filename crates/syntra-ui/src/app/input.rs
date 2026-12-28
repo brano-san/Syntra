@@ -98,13 +98,27 @@ impl App {
     pub(super) fn folder_status(&self, id: SessionId) -> Option<L> {
         if self.waiting_folders.iter().any(|(_, s, _)| *s == Some(id)) {
             Some(L::Discover)
-        } else if self.folders.iter().any(|f| f.session == Some(id)) {
+        } else if self.folders.iter().any(|f| f.session == Some(id)) || self.chats.get(&id).is_some_and(|c| c.pending_workspace.is_some()) {
             Some(L::OpeningFolder)
         } else {
             None
         }
     }
+    pub(super) fn can_attach(&mut self, id: SessionId, image: bool) -> bool {
+        let Some(c) = self.chats.get(&id) else {
+            return false;
+        };
+        let m = &c.meta;
+        if m.provider.supports_file_references() && (!image || !m.provider.is_acp() || matches!(self.setup.get(&(m.provider,m.root.target.clone(),None)),Some(ProviderSetup::Ready{capabilities,..}) if capabilities.images)) {
+            return true;
+        }
+        self.error(if self.lang().0 { "Поддержка этого вложения агентом не подтверждена." } else { "This agent has not confirmed support for this attachment." });
+        false
+    }
     fn attach(&mut self, id: SessionId, effect: Effect) {
+        if !self.can_attach(id, matches!(effect, Effect::StorePastedImage { .. })) {
+            return;
+        }
         if let Some(status) = self.folder_status(id) {
             self.error(self.lang().t(status));
             return;
@@ -145,13 +159,13 @@ impl App {
         let Some(Request::Clipboard(f)) = self.requests.remove(&token) else { return };
         if let Field::Composer(id) = f {
             if let Some(png) = c.png {
-                if self.persist(id) {
+                if self.can_attach(id, true) && self.persist(id) {
                     self.attach(id, Effect::StorePastedImage { session: id, png })
                 }
                 return;
             }
             if !c.files.is_empty() {
-                if self.persist(id) {
+                if self.can_attach(id, false) && self.persist(id) {
                     self.attach(id, Effect::AttachFiles { session: id, paths: c.files })
                 }
                 return;
@@ -162,9 +176,6 @@ impl App {
         }
     }
     pub(super) fn field(&self) -> Option<Field> {
-        if self.dot_visible() {
-            return None;
-        }
         if let Some(p) = &self.popup {
             return p.editable().then_some(Field::Dialog(p.field));
         }
@@ -240,7 +251,7 @@ impl App {
         }
     }
     pub(super) fn prepare_current_composer(&mut self) {
-        let active = self.current().filter(|_| !self.navigation.hidden && !self.dot_visible());
+        let active = self.current().filter(|_| !self.navigation.hidden);
         if let Some((target, _)) = &self.prepared_codex {
             let same = active.and_then(|id| self.chats.get(&id)).is_some_and(|c| c.meta.history.login.is_none() && c.meta.provider == ProviderKind::Codex && c.meta.root.target == *target && !c.meta.root.path.is_empty() && self.settings.enabled(ProviderKind::Codex));
             if !same {
@@ -292,7 +303,7 @@ impl App {
     fn edited(&mut self, f: Field, inserted: usize) {
         if let Field::Composer(id) = f {
             if let Some(chat) = self.chats.get_mut(&id) {
-                chat.prompt_suggestion = None;
+                chat.invalidate_pending_suggestion();
             }
             if inserted != 0 {
                 self.prepare_codex(id);
@@ -446,6 +457,20 @@ impl App {
                 }
             }
         }
+        let editor_key = !m.alt
+            && (matches!(k, Home | End | Left | Right | Backspace | Delete)
+                || matches!(k, Up | Down | PageUp | PageDown) && (self.popup.is_none() || m.shift || m.ctrl || self.popup.as_ref().is_some_and(|p| matches!(p.kind, Panel::Context(_) | Panel::Transfer(_) | Panel::Turn(_))))
+                || m.ctrl && matches!(k, Char('a' | 'c' | 'x' | 'v' | 'y' | 'z') | Insert)
+                || m.shift && k == Insert);
+        if editor_key && self.capture.is_none() {
+            if let Some(field) = self.field().filter(|f| !matches!(f, Field::Side(_))) {
+                let workspace_move = m == Mods::CTRL_SHIFT && matches!(k, Up | Down | Left | Right | PageUp | PageDown) && matches!(field, Field::Composer(id) if self.chats[&id].editor.draft.text.is_empty() && self.chats[&id].editor.preedit.text.is_empty());
+                if !workspace_move {
+                    self.edit_key(field, k, m, cx);
+                    return;
+                }
+            }
+        }
         if self.popup.is_none() && self.shortcut_keys(k, m) == Some((Char('m'), Mods::CTRL_SHIFT)) {
             if !repeat && self.capture.is_none() {
                 self.run(Action::ZoomPane(self.layout.focused()), Rect::default(), cx);
@@ -526,6 +551,10 @@ impl App {
                     return;
                 }
                 if let Field::Composer(id) = f {
+                    if self.chats[&id].editor.expanded {
+                        self.run(Action::ExpandComposer(id), Rect::default(), cx);
+                        return;
+                    }
                     if let Some((conn, t)) = self.chats[&id].live() {
                         self.run(Action::Stop(id, conn, t), Rect::default(), cx)
                     }
@@ -668,6 +697,7 @@ impl App {
                 }
                 Some(Action::Divider(i, _)) => {
                     if let Some(d) = self.solved.dividers.get(i) {
+                        self.splits.manual = true;
                         let _ = self.layout.resize_divider(&d.path, d.index, delta * self.scale, self.space, MinSize { w: MIN.w * self.scale, h: MIN.h * self.scale }, self.scale);
                         self.save_layout()
                     }
@@ -821,6 +851,9 @@ impl App {
         }
     }
     fn cancel(&mut self, cx: &mut dyn WindowCx) {
+        if matches!(self.capture, Some(Capture::Drag(_))) {
+            self.transitions.clear_preview();
+        }
         if matches!(self.capture, Some(Capture::Effort(_))) {
             self.effort_motion.cancel();
         }
@@ -1103,7 +1136,19 @@ impl App {
                 self.side_event(id, e, cx);
             }
             Action::Resize => self.capture = Some(Capture::Resize { width: self.transitions.side_width() / self.scale, open: self.settings.sidebar_open }),
-            Action::Divider(i, _) => self.capture = self.solved.dividers.get(i).cloned().map(Capture::Divider),
+            Action::Divider(i, _) => {
+                if let Some(d) = self.solved.dividers.get(i).cloned() {
+                    let min = MinSize { w: MIN.w * self.scale, h: MIN.h * self.scale };
+                    if let Some(target) = self.layout.solve(self.space, min, self.scale).dividers.get(i) {
+                        let delta = if d.axis == Axis::Horizontal { d.area.x - target.area.x } else { d.area.y - target.area.y };
+                        if delta != 0. {
+                            let _ = self.layout.resize_divider(&d.path, d.index, delta, self.space, min, self.scale);
+                        }
+                    }
+                    self.splits.manual = true;
+                    self.capture = Some(Capture::Divider(d));
+                }
+            }
             Action::QueueHandle(id, message) => {
                 self.focus_session(id);
                 self.capture = Some(Capture::Queue(id, message));
@@ -1177,7 +1222,7 @@ impl App {
                     return false;
                 }
                 self.drag_target(p);
-                let accepted = matches!(&self.capture, Some(Capture::Drag(d)) if !d.unavailable && (d.dest.is_some() || d.entry().and_then(|entry| self.sidebar_target(entry, x, y)).is_some()));
+                let accepted = matches!(&self.capture, Some(Capture::Drag(d)) if !d.unavailable && (d.pair.is_some() || d.dest.is_some() || d.entry().and_then(|entry| self.sidebar_target(entry, x, y)).is_some()));
                 cx.set_cursor(if accepted { CursorIcon::Grabbing } else { CursorIcon::NotAllowed })
             }
             Some(Capture::Effort(id)) => {
@@ -1193,6 +1238,7 @@ impl App {
                 *open = *width >= if *open { 112. } else { 164. };
             }
             Some(Capture::Divider(d)) => {
+                self.splits.manual = true;
                 let delta = if d.axis == Axis::Horizontal { x - ox } else { y - oy };
                 let _ = self.layout.resize_divider(&d.path, d.index, delta, self.space, MinSize { w: MIN.w * self.scale, h: MIN.h * self.scale }, self.scale);
             }
@@ -1236,8 +1282,16 @@ impl App {
     }
     fn up(&mut self, e: &Event, cx: &mut dyn WindowCx) {
         let Event::MouseUp { x, y, button: MouseButton::Left, .. } = *e else { return };
-        if matches!(&self.capture,Some(Capture::Drag(d)) if d.moving) {
-            self.drag_target(Point { x, y });
+        if let Some(Capture::Drag(d)) = &self.capture {
+            if d.moving {
+                let previous = d.pair;
+                self.drag_target(Point { x, y });
+                if let Some(Capture::Drag(d)) = &mut self.capture {
+                    if previous.is_some() && d.pair != previous {
+                        d.unavailable = true
+                    }
+                }
+            }
         }
         self.pointer = self.size.contains(x, y).then_some((x, y));
         match self.capture.take() {
@@ -1249,7 +1303,10 @@ impl App {
                 }
             }
             Some(Capture::SideDoc(id)) => self.side_event(id, e, cx),
-            Some(Capture::Drag(d)) => self.finish_drag(d, x, y, cx),
+            Some(Capture::Drag(d)) => {
+                self.transitions.clear_preview();
+                self.finish_drag(d, x, y, cx);
+            }
             Some(Capture::Resize { width, open }) => {
                 self.transitions.toggle_sidebar();
                 if open && (width >= 220. || self.settings.sidebar_open) {
@@ -1270,6 +1327,9 @@ impl App {
         cx.capture_pointer(false);
     }
     pub fn event(&mut self, e: Event, cx: &mut dyn WindowCx) {
+        if matches!(e, Event::Focus(false) | Event::Visible(false) | Event::CloseRequested | Event::SessionEnding) {
+            self.remember_window(cx);
+        }
         if matches!(e, Event::Focus(true) | Event::Visible(true)) {
             self.image_files.invalidate();
         }
@@ -1314,7 +1374,7 @@ impl App {
         if self.autoscroll_event(&e, cx) {
             return;
         }
-        if self.dot_visible() && self.dot_event(&e, cx) || self.gallery.visible() && self.gallery_event(&e, cx) {
+        if self.gallery.visible() && self.gallery_event(&e, cx) {
             cx.request_frame();
             return;
         }
@@ -1440,7 +1500,7 @@ impl App {
                 if let Some(f) = self.field() {
                     if let Field::Composer(id) = f {
                         if let Some(chat) = self.chats.get_mut(&id).filter(|_| !p.text.is_empty()) {
-                            chat.prompt_suggestion = None;
+                            chat.invalidate_pending_suggestion();
                         }
                     }
                     if let Some(ed) = self.editor(f) {
@@ -1452,7 +1512,7 @@ impl App {
                 self.icon_drop = self.icon_drop_target(x, y).filter(|_| phase != DropPhase::Leave);
                 self.drop = self
                     .pane_at(x, y)
-                    .filter(|_| self.capture.is_none() && self.popup.is_none() && !self.on_side(x, y) && !self.dot_visible())
+                    .filter(|_| self.capture.is_none() && self.popup.is_none() && !self.on_side(x, y))
                     .and_then(|p| self.layout.pane(p).ok()?.active)
                     .and_then(|t| self.session(t))
                     .filter(|id| self.chats.get(id).is_some_and(|c| c.scope == Scope::Foreground) && !self.sides.get(id).is_some_and(|s| s.visible && s.bounds.contains(x, y)));
@@ -1576,6 +1636,9 @@ impl App {
                 redraw = settings || !self.queue.is_empty() || self.toast.is_some()
             }
             Event::Resized { .. } | Event::ScaleChanged(_) => {
+                if let Some(Capture::Drag(d)) = &mut self.capture {
+                    d.needs_frame = true;
+                }
                 if let Some(p) = self.popup.as_mut().filter(|p| {
                     p.kind == Panel::Settings
                         || p.confirmation()

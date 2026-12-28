@@ -232,8 +232,10 @@ impl App {
         };
         let separate_default = m.provider == ProviderKind::Claude && first.is_some_and(|v| v.id != "default");
         let automatic = current.is_none() || current == Some("default") || !separate_default && find(models, current).is_some_and(is_default);
-        add(default(first.filter(|_| !separate_default).map(|v| label(l, v)).unwrap_or_default()), Choice::Model(m.provider, None), !next.awaiting_catalog && automatic, description);
-        for model in models.iter().filter(|v| !v.unavailable && (!is_default(v) || separate_default && v.id != "default")) {
+        if !m.provider.requires_model() {
+            add(default(first.filter(|_| !separate_default).map(|v| label(l, v)).unwrap_or_default()), Choice::Model(m.provider, None), !next.awaiting_catalog && automatic, description);
+        }
+        for model in models.iter().filter(|v| !v.unavailable && (m.provider.requires_model() || !is_default(v) || separate_default && v.id != "default")) {
             add(label(l, model), Choice::Model(m.provider, Some(model.id.clone())), current == Some(&model.id), &model.description)
         }
         if models.is_empty() {
@@ -246,7 +248,7 @@ impl App {
                 _ => L::NoData,
             };
             rows.insert(0, Item::new(l.t(status), Action::Disabled).decor(Decor::Diagnostic));
-            let check = if m.history.login.is_some() { Action::LoginRefresh(m.quota_scope()) } else { Action::Check(m.root.target.clone()) };
+            let check = if m.provider.is_acp() || m.history.login.is_some() { Action::LoginRefresh(m.quota_scope()) } else { Action::Check(m.root.target.clone()) };
             rows.push(Item::new(l.t(L::Setup), check));
         }
         if next.awaiting_catalog || next.model.is_some() && models.is_empty() || !models.is_empty() && !next.available(models) {
@@ -256,6 +258,9 @@ impl App {
             rows.insert(0, Item::new(format!("{name} · {level} · {diagnosis}"), Action::Disabled).decor(Decor::Heading));
         }
         rows.extend(self.project_model_items(c));
+        if m.provider.is_acp() {
+            return rows;
+        }
         rows.push(Item::new(format!("{} · {}", l.t(L::Accounts), self.login_name(&m.quota_scope())), Action::Open(Panel::Accounts(Some(m.id)))));
         rows
     }
@@ -312,7 +317,11 @@ impl App {
 
     pub(super) fn switch_provider(&mut self, id: SessionId, provider: ProviderKind) {
         let Some(p) = self.popup.as_ref() else { return };
-        let Panel::Select(session, selector @ (Selector::Model | Selector::Effort)) = p.kind else { return };
+        let (session, selector) = match p.kind {
+            Panel::ProviderList(Some(id)) => (id, Selector::Model),
+            Panel::Select(id, s @ (Selector::Model | Selector::Effort)) => (id, s),
+            _ => return,
+        };
         if session != id || !self.settings.enabled(provider) || !self.chats.get(&id).is_some_and(|c| !c.started && c.meta.provider != provider) {
             return;
         }

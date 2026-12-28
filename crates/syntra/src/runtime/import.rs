@@ -32,6 +32,7 @@ struct Parsed {
 
 pub(super) struct Roots {
     root: TargetPath,
+    project: Option<TargetPath>,
     format: Format,
     profile: u64,
 }
@@ -42,10 +43,6 @@ fn path_eq(target: &Target, left: &str, right: &str) -> bool {
     } else {
         left == right
     }
-}
-
-fn local_reference(path: &str) -> bool {
-    !path.replace('\\', "/").starts_with("//") && !path.split(['\\', '/']).any(|s| s == "..") && !path.chars().any(char::is_control)
 }
 
 fn parse_error(issue: Issue) -> Error {
@@ -59,7 +56,9 @@ impl Roots {
     pub(super) fn new(home: TargetPath, provider: ProviderKind) -> Result<Self> {
         let Capability::Local { format, .. } = capability(provider) else { return Err(Error::Unsupported) };
         let (variable, directory, _) = format.location();
-        let base = home.target.is_local().then(|| std::env::var(variable).ok()).flatten().filter(|s| !s.is_empty()).unwrap_or_else(|| format!("{}/{directory}", home.path.trim_end_matches(['/', '\\'])));
+        let configured = |name| std::env::var(name).ok().filter(|s| !s.is_empty());
+        let override_dir = home.target.is_local().then(|| (format == Format::Qwen).then(|| configured("QWEN_RUNTIME_DIR")).flatten().or_else(|| configured(variable))).flatten();
+        let base = override_dir.unwrap_or_else(|| format!("{}/{directory}", home.path.trim_end_matches(['/', '\\'])));
         let base = base.trim_end_matches(['/', '\\']);
         if base.starts_with("//") || base.starts_with("\\\\") || base.chars().any(char::is_control) || !(base.starts_with('/') || cfg!(windows) && home.target.is_local() && std::path::Path::new(base).is_absolute()) {
             return Err(Error::InvalidData);
@@ -67,7 +66,60 @@ impl Roots {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         home.hash(&mut h);
         base.hash(&mut h);
-        Ok(Self { root: TargetPath { target: home.target, path: base.into() }, format, profile: h.finish() >> 1 })
+        Ok(Self { root: TargetPath { target: home.target, path: base.into() }, project: None, format, profile: h.finish() >> 1 })
+    }
+
+    pub(super) fn for_project(mut self, root: Option<&TargetPath>) -> Self {
+        self.project = root.filter(|p| p.target == self.root.target && work::valid_path(&p.target, &p.path)).cloned();
+        self
+    }
+
+    fn attachment(&self, port: &dyn WorkPort, cancel: &Cancellation, directory: &str, file: &TargetPath) -> Result<Option<String>> {
+        let Some(root) = &self.project else { return Ok(None) };
+        let target = &root.target;
+        if target != &file.target || !work::valid_path(target, &file.path) || file.path.split(['/', '\\']).any(|part| part == "..") {
+            return Ok(None);
+        }
+        let path = if file.path.starts_with(['/', '\\']) || file.path.contains(':') {
+            file.path.to_string()
+        } else if path_eq(target, &root.path, directory) {
+            format!("{}/{}", root.path.trim_end_matches(['/', '\\']), file.path)
+        } else {
+            return Ok(None);
+        };
+        if !work::within(target, &root.path, &path) {
+            return Ok(None);
+        }
+        match port.request(target, Request::Stat { path, base: None }, cancel) {
+            Ok(Reply::Stat(stat)) if !stat.directory && stat.size <= work::LIMIT as u64 && work::valid_path(target, &stat.path) && work::within(target, &root.path, &stat.path) => Ok(Some(stat.path)),
+            Err(Error::Cancelled) => Err(Error::Cancelled),
+            _ => Ok(None),
+        }
+    }
+
+    fn filter_attachments(&self, port: &dyn WorkPort, cancel: &Cancellation, archive: &mut Archive) -> Result<()> {
+        let mut references = 0;
+        for (_, record) in &mut archive.records {
+            let Record::User { attachments, text, .. } = record else { continue };
+            let count = attachments.len();
+            for mut a in std::mem::take(attachments) {
+                cancel.check()?;
+                references += 1;
+                if references > 128 {
+                    continue;
+                }
+                if let Some(path) = self.attachment(port, cancel, &archive.preview.source.directory, &a.source)? {
+                    a.source.path = path.into();
+                    attachments.push(a);
+                }
+            }
+            if count > attachments.len() {
+                archive.warnings += (count - attachments.len()) as u32;
+                let note = syntra_core::phrase!("[Attachment unavailable]", "[Вложение недоступно]");
+                *text = if text.is_empty() { note.into() } else { format!("{text}\n{note}").into() };
+            }
+        }
+        Ok(())
     }
 
     fn file(&self, relative: &str) -> TargetPath {
@@ -84,6 +136,7 @@ impl Roots {
     }
 
     pub(super) fn scan(&self, port: &dyn WorkPort, cancel: &Cancellation) -> Result<Listing> {
+        let _span = syntra_gfx::diagnostics::span("history.scan");
         self.scan_matching(port, cancel, None)
     }
 
@@ -208,30 +261,17 @@ impl Roots {
     }
 
     pub(super) fn load(&self, port: &dyn WorkPort, cancel: &Cancellation, row: &Preview) -> Result<(Archive, ImportStamp)> {
+        let _span = syntra_gfx::diagnostics::span("history.load");
         let relative = row.file.path.strip_prefix(self.root.path.as_ref()).and_then(|s| s.strip_prefix('/')).ok_or(Error::InvalidData)?;
         if row.source.profile != self.profile || self.root.target != row.file.target {
             return Err(Error::TargetMismatch);
         }
         let Parsed { parser, stat, digest, .. } = self.parse(port, cancel, relative, false, None)?;
         let mut archive = parser.import().map_err(parse_error)?;
-        if archive.preview.source.session != row.source.session || archive.preview.size != row.size {
+        if archive.preview.provider != row.provider || archive.preview.source.session != row.source.session || archive.preview.size != row.size {
             return Err(Error::InvalidData);
         }
-        let mut references = 0;
-        for (_, record) in &archive.records {
-            let Record::User { attachments, .. } = record else { continue };
-            for a in attachments {
-                cancel.check()?;
-                references += 1;
-                if references > 128
-                    || !local_reference(&a.source.path)
-                    || !local_reference(&row.source.directory)
-                    || !matches!(port.request(&a.source.target, Request::Stat { path: a.source.path.to_string(), base: Some(row.source.directory.clone()) }, cancel),Ok(Reply::Stat(s)) if !s.directory)
-                {
-                    archive.warnings += 1;
-                }
-            }
-        }
+        self.filter_attachments(port, cancel, &mut archive)?;
         let stamp = ImportStamp { relative: relative.into(), size: stat.size, modified_ms: stat.modified_ms, digest, records: archive.records.len(), account: None };
         Ok((archive, stamp))
     }
@@ -239,23 +279,40 @@ impl Roots {
 
 impl Engine {
     pub(super) fn import_archive(&mut self, imported: Imported) {
-        let Imported { request, project, workspace, mut stamp, archive: Archive { preview, records, warnings } } = imported;
+        let Imported { request, project, mut workspace, mut stamp, archive: Archive { preview, records, warnings } } = imported;
         let target = &preview.file.target;
         let provider = preview.provider;
         if !self.settings.enabled(provider) || &workspace.root.target != target || !self.hosts.get(target).is_some_and(|h| h.ready) {
             self.emit(Update::ImportFailed { request, message: Error::TargetMismatch.to_string() });
             return;
         }
-        let duplicate = self.saved.values().map(|(m, _)| m).chain(self.sessions.values().map(|s| &s.meta)).any(|meta| {
+        let same_source = |meta: &SessionMeta| {
             &meta.root.target == target
                 && meta.provider == provider
                 && (meta.history.source.as_ref().is_some_and(|s| s.session == preview.source.session && s.profile == preview.source.profile)
                     || meta.external_id.as_ref() == Some(&preview.source.session)
                     || meta.history.previous.iter().any(|(key, _)| key == &preview.source.session))
-        });
-        if duplicate {
+        };
+        if self.saved.values().map(|(m, _)| m).chain(self.sessions.values().map(|s| &s.meta)).any(same_source) {
             self.emit(Update::Imported { request, session: None, warnings: 0 });
             return;
+        }
+        if self.storage.pending_imports().any(same_source) {
+            self.emit(Update::ImportFailed {
+                request, message: syntra_core::phrase!("This conversation is still being saved. Wait for it to finish before retrying.", "Этот чат ещё сохраняется. Дождитесь окончания записи и повторите попытку.").into()
+            });
+            return;
+        }
+        if workspace.root.path.is_empty() {
+            if !target.is_local() || workspace.id.0 == 0 || project.0 != workspace.id.0 {
+                self.emit(Update::ImportFailed { request, message: Error::TargetMismatch.to_string() });
+                return;
+            }
+            let Some(root) = projectless_root(workspace.id) else {
+                self.emit(Update::ImportFailed { request, message: syntra_core::phrase!("Could not create an isolated chat folder.", "Не удалось создать отдельную папку чата.").into() });
+                return;
+            };
+            workspace.root = root;
         }
         stamp.account = self.history_account(&QuotaScope { login: None, provider, target: target.clone() });
         let id = SessionId::fresh();
@@ -270,7 +327,7 @@ impl Engine {
             external_id: None,
             title: preview.title,
             titled_by_user: true,
-            settings: syntra_core::command::ProviderSettings { model: preview.model, ..Default::default() },
+            settings: syntra_core::command::ProviderSettings { model: preview.model, permissions: syntra_core::command::PermissionMode::Ask, ..Default::default() },
             pinned: false,
             archived: false,
             created_ms: preview.at_ms,

@@ -16,12 +16,33 @@ const DIRECTIVES: &[(&str, Kind)] = &[
     (":::codex-file-citation{", Kind::FileCitation),
     (":codex-followup[", Kind::Followup),
 ];
+const GENUI: &str = "\u{e200}genui\u{e202}";
+const GENUI_END: char = '\u{e201}';
 const MAX_LINE: usize = 4096;
 const MAX_ACTIVITIES: usize = 256;
 const MAX_ATTRIBUTES: usize = 32;
 
+pub const AUTOMATION: &str = crate::phrase!("Automation", "Автоматизация");
+
+fn automation_reference(body: &str, ru: bool) -> Option<&'static str> {
+    if !body.contains("display_automation") && !body.contains("jawbone_id") && !body.contains("list_automations") {
+        return None;
+    }
+    if let Some(json) = (body.len() <= MAX_LINE).then(|| serde_json::from_str::<serde_json::Value>(body).ok()).flatten() {
+        if json.get("list_automations").is_some() {
+            return Some(if ru { "Список автоматизаций недоступен" } else { "Automation list unavailable" });
+        }
+        let known = json.get("display_automation").is_some() || json.get("jawbone_id").is_some() || ["name", "command", "type"].iter().any(|key| json[*key] == "display_automation");
+        if !known {
+            return None;
+        }
+    }
+    Some(if ru { "Автоматизация · нет данных" } else { "Automation · details unavailable" })
+}
+
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum Kind {
+    Automation,
     BrowserComplete,
     ArtifactTemplate,
     CodeComment,
@@ -55,7 +76,7 @@ pub struct Presentation {
     literal: Literal,
 }
 
-#[derive(Default, Debug)]
+#[derive(Default, Debug, Clone)]
 struct Literal {
     fence: Option<(u8, usize)>,
     code_span: usize,
@@ -195,13 +216,26 @@ impl Presentation {
     }
 
     pub fn append(&mut self, text: &str, streaming: bool) {
+        self.append_localized(text, streaming, false);
+    }
+
+    pub fn append_localized(&mut self, text: &str, streaming: bool, ru: bool) {
         if self.scanned == text.len() && self.streaming == streaming {
             return;
         }
         if self.scanned > text.len() || !self.streaming || !text.is_char_boundary(self.scanned) {
             *self = Self::default();
         }
-        if self.activities.last().is_some_and(|a| a.source.start == self.line_start) {
+        let added = &text[self.scanned..];
+        if streaming && text.len() - self.line_start > MAX_LINE && !text[self.line_start..].starts_with(':') && !added.contains(['\n', '\u{e200}', '\u{e201}']) {
+            if self.visible_end == self.scanned {
+                self.visible_end = text.len();
+            }
+            self.scanned = text.len();
+            self.streaming = true;
+            return;
+        }
+        while self.activities.last().is_some_and(|a| a.source.start >= self.line_start) {
             self.activities.pop();
         }
         if self.literals.last().is_some_and(|r| r.start == self.line_start) {
@@ -210,12 +244,12 @@ impl Presentation {
         self.visible_end = text.len();
         for (i, _) in text[self.scanned..].match_indices('\n') {
             let end = self.scanned + i;
-            self.line(&text[self.line_start..end], false);
+            self.line(text, &text[self.line_start..end], false, ru);
             self.line_start = end + 1;
         }
         let tail = &text[self.line_start..];
-        if tail.len() <= MAX_LINE || tail.starts_with(':') {
-            self.line(tail, streaming);
+        if tail.len() <= MAX_LINE || tail.starts_with(':') || tail.contains('\u{e200}') || !streaming {
+            self.line(text, tail, streaming, ru);
         }
         self.scanned = text.len();
         self.streaming = streaming;
@@ -229,7 +263,56 @@ impl Presentation {
         }
     }
 
-    fn line(&mut self, line: &str, pending: bool) {
+    fn automation(&mut self, text: &str, line: &str, pending: bool, ru: bool) {
+        let mut cursor = 0;
+        let mut context = self.literal.clone();
+        while let Some(i) = line[cursor..].find('\u{e200}') {
+            let at = cursor + i;
+            let rest = &line[at..];
+            let prefix = &line[cursor..at];
+            if prefix.trim_start().starts_with('>') || prefix.starts_with("    ") || prefix.starts_with('\t') {
+                return;
+            }
+            if !prefix.is_empty() {
+                context.consume(prefix);
+            }
+            cursor = at + '\u{e200}'.len_utf8();
+            if context.active() || prefix.ends_with('\\') {
+                continue;
+            }
+            let start = self.line_start + at;
+            let Some(payload) = rest.strip_prefix(GENUI) else {
+                if pending && GENUI.starts_with(rest) {
+                    self.visible_end = start;
+                    return;
+                }
+                continue;
+            };
+            let (body, size) = if let Some((body, _)) = payload.split_once(GENUI_END) {
+                (body, GENUI.len() + body.len() + GENUI_END.len_utf8())
+            } else if pending {
+                self.visible_end = start;
+                return;
+            } else {
+                let bounded = &payload[..payload.floor_char_boundary(MAX_LINE.min(payload.len()))];
+                let mut values = serde_json::Deserializer::from_str(bounded).into_iter::<serde_json::Value>();
+                let len = if matches!(values.next(), Some(Ok(serde_json::Value::Object(_)))) { values.byte_offset() } else { payload.len() };
+                (&payload[..len], GENUI.len() + len)
+            };
+            let Some(label) = automation_reference(body, ru) else {
+                continue;
+            };
+            cursor = at + size;
+            if self.activities.len() >= MAX_ACTIVITIES {
+                return;
+            }
+            let same = self.activities.last().is_some_and(|a| a.kind == Kind::Automation && text[a.source.end..start].trim().is_empty() && text[a.source.clone()] == rest[..size]);
+            let title = if same { "" } else { label };
+            self.activities.push(Activity { kind: Kind::Automation, source: start..start + size, title_start: start, title: title.to_owned() });
+        }
+    }
+
+    fn line(&mut self, text: &str, line: &str, pending: bool, ru: bool) {
         if self.plain_tail.is_some() {
             if !pending && unknown(line) {
                 self.unknown = self.unknown.saturating_add(1);
@@ -241,6 +324,13 @@ impl Presentation {
             return;
         }
         let line = line.strip_suffix('\r').unwrap_or(line);
+        if !self.literal.active() && !self.literal.example && line.contains('\u{e200}') {
+            self.automation(text, line, pending, ru);
+            if !pending {
+                self.literal.consume(line);
+            }
+            return;
+        }
         if !self.literal.active() && line.starts_with(':') && line.len() <= MAX_LINE && self.activities.len() < MAX_ACTIVITIES {
             if self.literal.example {
                 self.literal_row(line);
@@ -380,6 +470,7 @@ fn attributes(body: &str, kind: Kind, prefix: usize) -> Option<(usize, String)> 
     }
     let field = |name| values.iter().find(|(k, _, text)| *k == name && valid(text)).map(|(_, _, v)| v.as_str());
     let title = match kind {
+        Kind::Automation => return None,
         Kind::BrowserComplete => {
             let (_, offset, title) = values.iter().find(|(k, _, title)| *k == "title" && valid(title))?;
             return Some((prefix + *offset, title.clone()));
@@ -423,18 +514,23 @@ pub fn parse(text: &str, streaming: bool) -> Presentation {
 }
 
 pub fn readable(text: &str) -> Cow<'_, str> {
-    render(text, false)
+    readable_localized(text, false)
+}
+
+pub fn readable_localized(text: &str, ru: bool) -> Cow<'_, str> {
+    render(text, false, ru)
 }
 
 pub fn markdown(text: &str) -> Cow<'_, str> {
-    render(text, true)
+    render(text, true, false)
 }
 
-fn render(text: &str, escape_markdown: bool) -> Cow<'_, str> {
-    if !text.contains(':') {
+fn render(text: &str, escape_markdown: bool, ru: bool) -> Cow<'_, str> {
+    if !text.contains([':', '\u{e200}']) {
         return Cow::Borrowed(text);
     }
-    let parsed = parse(text, false);
+    let mut parsed = Presentation::default();
+    parsed.append_localized(text, false, ru);
     if parsed.activities.is_empty() {
         return Cow::Borrowed(text);
     }

@@ -241,7 +241,7 @@ fn working_header_options_and_more_are_distinct_from_project_and_footer_actions(
             assert!(projects.h >= row && projects.bottom() < fold.y);
             let more = button(&a, &Action::Open(Panel::Working(0)));
             assert!(fold.bottom() <= more.y && more.bottom() <= button(&a, &Action::Stats(statistics::Op::Toggle)).y);
-            assert!(more.bottom() < button(&a, &Action::Archive).y && more.bottom() < button(&a, &Action::Open(Panel::Settings)).y);
+            assert!(more.bottom() < button(&a, &Action::Archive).y && button(&a, &Action::Open(Panel::Settings)).bottom() <= fold.y);
             let visible = a.navigation.work_lines.len();
             assert!(visible <= 6);
             if height == 1200. {
@@ -330,4 +330,32 @@ fn all_work_pages_keep_every_session_reachable() {
         }));
     }
     assert_eq!(seen, a.navigation.working);
+}
+
+#[test]
+fn feedback_20_21_main_chats_retained_after_reading_and_explicitly_cleared() {
+    let mut a = scene(2);
+    let ids: Vec<_> = a.chats.values().filter(|c| c.status.turn.is_some()).map(|c| c.meta.id).collect();
+    assert_eq!(ids.len(), 2);
+    for id in &ids {
+        a.chats.get_mut(id).unwrap().workers = Default::default();
+    }
+    a.rebuild_sidebar();
+    let before = a.navigation.work_preview(620., 26., 65., None);
+    let rows = a.all_workers(false, 0);
+    for id in &ids {
+        assert!(rows.iter().any(|r| r.action == Action::Working(*id)));
+    }
+    let id = ids[0];
+    let c = a.chats.get_mut(&id).unwrap();
+    c.status = SessionStatus::default();
+    c.notice = Default::default();
+    c.work_result = Some(syntra_core::records::WorkResult::Done);
+    a.rebuild_sidebar();
+    let after = a.navigation.work_preview(620., 26., 65., None);
+    assert_eq!(before, after);
+    assert_eq!(a.navigation.counts.values().sum::<usize>(), 1);
+    a.run(Action::ClearFinished, Rect::default(), &mut Window::default());
+    a.rebuild_sidebar();
+    assert_eq!(a.navigation.working, vec![ids[1]]);
 }

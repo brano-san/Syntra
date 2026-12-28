@@ -15,6 +15,9 @@ pub(super) fn reply(request: Request, fixture: Option<&Result<Vec<u8>>>, growing
     let directory = format!("{ROOT}/-project");
     let file = format!("{directory}/{FILE}");
     Ok(match request {
+        Request::Stat { path, base: None } if path == "/project/missing" => return Err(Error::InvalidData),
+        Request::Stat { path, base: None } if path == "/project/link" => Reply::Stat(FileStat { directory: false, path: "/outside/media".into(), size: 1, modified_ms: 0 }),
+        Request::Stat { path, base: None } if path.starts_with("/project/media-") && path != "/project/media-128" => Reply::Stat(FileStat { directory: false, path, size: 1, modified_ms: 0 }),
         Request::Stat { path, base: None } if path == ROOT || path == directory || path == file => Reply::Stat(FileStat { directory: path != file, path, size: content.len() as u64, modified_ms: 0 }),
         Request::List { path, .. } if path == ROOT || path == directory => {
             let folder = path == ROOT;
@@ -27,6 +30,52 @@ pub(super) fn reply(request: Request, fixture: Option<&Result<Vec<u8>>>, growing
         }
         other => panic!("unexpected history access: {other:?}"),
     })
+}
+
+#[test]
+fn import_and_comparison_keep_only_verified_project_attachments_within_the_lookup_budget() {
+    let (_, log) = engine();
+    let target = Target::wsl("fixture-history", "Test", "mock");
+    let project = TargetPath { target: target.clone(), path: "/project".into() };
+    let roots = || import::Roots::new(TargetPath { target: target.clone(), path: "/home/mock".into() }, ProviderKind::Claude).unwrap();
+    let cancel = Cancellation::default();
+    let mut rows = Vec::new();
+    for group in 0..3 {
+        let content = (group * 64..((group + 1) * 64).min(129))
+            .map(|n| {
+                let path = match n {
+                    0 => "/project-other/private".to_owned(),
+                    1 => "/project/missing".to_owned(),
+                    2 => "/project/link".to_owned(),
+                    3 => "relative".to_owned(),
+                    4 => "/project/../secret".to_owned(),
+                    _ => format!("/project/media-{n}"),
+                };
+                serde_json::json!({"type":"document","source":{"path":path}})
+            })
+            .collect::<Vec<_>>();
+        let row = serde_json::json!({"sessionId":"12345678-1000-4000-8000-000000000001","cwd":"/project-other","uuid":format!("u{group}"),"type":"user","message":{"role":"user","content":content}});
+        rows.extend_from_slice(row.to_string().as_bytes());
+        rows.push(b'\n');
+    }
+    *log.history_file.lock().unwrap() = Some(Ok(rows));
+    let entry = roots().scan(log.as_ref(), &cancel).unwrap().rows.remove(0);
+    let note = syntra_core::phrase!("[Attachment unavailable]", "[Вложение недоступно]");
+    for (root, warnings, retained) in [(Some(&project), 6, 123), (None, 129, 0)] {
+        let source = roots().for_project(root);
+        let (archive, _) = source.load(log.as_ref(), &cancel, &entry).unwrap();
+        assert_eq!(archive.warnings, warnings);
+        let mut count = 0;
+        for (_, record) in archive.records {
+            let Record::User { attachments, .. } = record else { panic!("unexpected record") };
+            count += attachments.len();
+            assert!(attachments.iter().all(|a| a.source.path.starts_with("/project/media-") && a.source.path.as_ref() != "/project/media-128"));
+        }
+        assert_eq!(count, retained);
+        let comparison = source.compare(log.as_ref(), &cancel, A, &entry.source, None).unwrap();
+        assert_eq!(comparison.warnings, warnings);
+        assert_eq!(comparison.messages.last().unwrap().text, note);
+    }
 }
 
 #[test]
@@ -168,6 +217,40 @@ fn wsl_import_stays_in_its_original_profile_and_ignores_stale_work() {
     e.settings.claude = false;
     e.effect(Effect::BrowseImport { request: 3, provider: ProviderKind::Claude, target: wsl.clone() });
     assert!(!e.hosts.contains_key(&wsl));
+    assert!(log.commands.lock().unwrap().is_empty());
+}
+
+#[test]
+fn feedback35_wsl_retry_while_saving_then_duplicate_after_commit_keeps_local_session_separate() {
+    use syntra_core::records::{SessionHistory, Workspace};
+    let (mut e, log) = engine();
+    let target = Target::wsl("fixture-history", "Test", "mock");
+    let provider = ProviderKind::Claude;
+    let roots = import::Roots::new(TargetPath { target: target.clone(), path: "/home/mock".into() }, provider).unwrap();
+    let cancel = Cancellation::default();
+    let listing = roots.scan(log.as_ref(), &cancel).unwrap();
+    let entry = &listing.rows[0];
+    let mut stored = meta(A, provider);
+    stored.history = Arc::new(SessionHistory { source: Some(entry.source.clone()), ..Default::default() });
+    e.saved.insert(A, (stored, Resume::default()));
+    e.targets.push(target.clone());
+    e.connect(target.clone());
+    let generation = e.hosts[&target].generation;
+    e.host_event(HostEvent::Ready { generation, facts: TargetFacts { os: "linux".into(), registration: Some("fixture-history".into()), user: "mock".into(), home: "/home/mock".into(), distro: Some("Test".into()), ..facts() } });
+    let load = |request| {
+        let (archive, stamp) = roots.load(log.as_ref(), &cancel, entry).unwrap();
+        import::Imported { request, project: ProjectId(2), workspace: Workspace { id: WorkspaceId(2), root: TargetPath { target: target.clone(), path: "/home/mock/Мой проект".into() } }, archive, stamp }
+    };
+    e.import_archive(load(1));
+    let ticket = log.ticket(|w| matches!(w, Write::Import { request: 1, .. }));
+    e.import_archive(load(2));
+    assert!(log.ui.lock().unwrap().iter().any(|u| matches!(u, Update::ImportFailed { request: 2, .. })));
+    ack(&mut e, ticket);
+    e.import_archive(load(3));
+    let updates = log.ui.lock().unwrap();
+    assert!(updates.iter().any(|u| matches!(u, Update::Imported{request:1,session:Some(s),..} if s.meta.root.target==target && s.meta.external_id.is_none())));
+    assert!(updates.iter().any(|u| matches!(u, Update::Imported { request: 3, session: None, .. })));
+    assert_eq!(log.store.lock().unwrap().iter().filter(|(_, w)| matches!(w, Write::Import { .. })).count(), 1);
     assert!(log.commands.lock().unwrap().is_empty());
 }
 

@@ -35,11 +35,8 @@ impl App {
             return if l.0 { "Профиль удалён" } else { "Removed profile" }.into();
         }
         let label = if l.0 { "Основной CLI" } else { "CLI profile" };
-        if let Some(id) = self.quota.entry(scope).and_then(|q| q.account.as_deref()).filter(|s| s.starts_with("verified:")) {
-            use std::hash::{DefaultHasher, Hash, Hasher};
-            let mut h = DefaultHasher::new();
-            id.hash(&mut h);
-            format!("{label} · #{:06x}", h.finish() & 0xffffff)
+        if let Some(pin) = self.quota.entry(scope).filter(|q| q.account.as_deref().is_some_and(|s| s.starts_with("verified:"))).and_then(QuotaEntry::pin) {
+            format!("{label} · {}", pin.alias())
         } else {
             label.into()
         }
@@ -60,7 +57,7 @@ impl App {
         if chat.is_some_and(|c| c.started) {
             rows.push(Item::new(say("This session is bound to its profile. Choose another profile in a new chat.", "Сессия закреплена за профилем. Сменить его можно в новом чате."), Action::Disabled).decor(Decor::Footnote));
         }
-        for provider in self.settings.enabled_providers().filter(|p| chat.is_none_or(|c| c.meta.provider == *p)) {
+        for provider in self.settings.quota_providers().filter(|p| chat.is_none_or(|c| c.meta.provider == *p)) {
             for target in &targets {
                 let scopes = self.login_scopes(provider, target);
                 let preferred = self.settings.default_login(provider, target);

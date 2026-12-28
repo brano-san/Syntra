@@ -5,7 +5,7 @@ const SIDEBAR: u64 = 185;
 const TABS: u64 = 155;
 const SELECTION: u64 = 135;
 const HOVER: u64 = 95;
-const REVEAL: u64 = 115;
+const REVEAL: u64 = 135;
 
 fn progress<B: TextBackend>(ui: &mut Ui<'_, B>, since: Instant, ms: u64) -> f32 {
     let elapsed = ui.now.saturating_duration_since(since);
@@ -71,6 +71,13 @@ pub(super) struct Transitions {
 }
 
 impl Transitions {
+    pub(super) fn clear_preview(&mut self) {
+        self.preview = None;
+        self.previous = None;
+        self.fade = Tween::default();
+        self.inset = Tween::default();
+    }
+
     pub(super) fn preview<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, target: Option<Rect>) {
         if let Some(r) = target {
             if self.preview != target {
@@ -211,12 +218,49 @@ pub(super) struct Feedback {
     thumbs: Vec<Rect>,
     scroll: Option<(Rect, Option<u64>, f32)>,
     hovers: Vec<(Rect, Tween, bool)>,
+    switches: Vec<(Setting, Tween, bool)>,
+    page: Option<(u64, preferences::Page, Instant)>,
+    choices: Option<(preferences::Select, Instant, bool)>,
 }
 impl Feedback {
     pub(super) fn begin(&mut self) {
+        self.switches.retain_mut(|(_, _, seen)| std::mem::take(seen));
+        self.choices = self.choices.take().filter(|c| c.2).map(|(key, since, _)| (key, since, false));
         self.thumbs.clear();
         self.scroll = None;
         self.hovers.retain_mut(|(_, tween, seen)| std::mem::take(seen) && (tween.target > 0. || tween.shown > 0.));
+    }
+
+    pub(super) fn switch<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, key: Setting, on: bool) -> f32 {
+        let target = f32::from(on);
+        if let Some((_, tween, seen)) = self.switches.iter_mut().find(|(k, _, _)| *k == key) {
+            *seen = true;
+            return tween.follow(ui, target, 110);
+        }
+        if self.switches.len() < 48 {
+            self.switches.push((key, Tween::at(target), true));
+        }
+        target
+    }
+    pub(super) fn page<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, key: u64, page: preferences::Page, first: usize) {
+        let Some((field, old, since)) = self.page else {
+            self.page = Some((key, page, ui.now));
+            return;
+        };
+        let since = if page == old && field == key { since } else { ui.now };
+        self.page = Some((key, page, since));
+        let t = progress(ui, since, 150);
+        if t < 1. {
+            ui.gfx.dl.fade(first, 0.8 + 0.2 * t);
+        }
+    }
+    pub(super) fn dropdown<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, kind: preferences::Select, first: usize) {
+        let since = self.choices.filter(|c| c.0 == kind).map_or(ui.now, |c| c.1);
+        self.choices = Some((kind, since, true));
+        let t = progress(ui, since, 125);
+        if t < 1. {
+            ui.gfx.dl.fade(first, 0.62 + 0.38 * t);
+        }
     }
 
     pub(super) fn crossed(&self, from: (f32, f32), to: (f32, f32)) -> bool {
@@ -259,7 +303,7 @@ impl Feedback {
         };
         let (_, tween, seen) = &mut self.hovers[index];
         *seen = true;
-        let alpha = tween.step(ui, f32::from(hot), HOVER, true);
+        let alpha = tween.follow(ui, f32::from(hot), HOVER);
         (alpha > 0.).then(|| color.alpha((alpha * 255.).round() as u8))
     }
 }

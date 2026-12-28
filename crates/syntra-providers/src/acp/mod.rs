@@ -1,0 +1,439 @@
+use crate::{Adapter, LaunchPlan, Outbox, ReplyKey, Sharing};
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use syntra_core::command::*;
+use syntra_core::event::*;
+use syntra_core::ids::{ApprovalId, ConnectionId, NativeId, SessionId};
+use syntra_core::phrase;
+
+mod config;
+mod delegation;
+mod requests;
+mod stream;
+mod tools;
+
+pub(crate) fn credentials(text: &str) -> bool {
+    tools::credentials(text)
+}
+#[cfg(test)]
+mod tests;
+
+const PROTOCOL: &str = phrase!("Invalid ACP response. Check the CLI version and reconnect.", "Некорректный ответ ACP. Проверьте версию CLI и подключитесь заново.");
+const ACCESS: &str = phrase!("Unsafe or unsupported access mode. Check the agent settings.", "Небезопасный или неподдерживаемый режим доступа. Проверьте настройки агента.");
+const HISTORY: &str = phrase!("The agent cannot reopen this session. Its saved transcript is still available.", "Агент не может открыть эту сессию. Сохранённая переписка доступна.");
+const AUTH: &str = phrase!("Sign in with the agent CLI in this environment and reconnect.", "Войдите через CLI агента в этой среде и подключитесь заново.");
+const LIMIT: &str = phrase!("The ACP session exceeded a safety limit. Reconnect to continue.", "Сессия ACP превысила безопасный лимит. Подключитесь заново для продолжения.");
+const FAILED: &str = phrase!("The agent rejected the ACP request. Check the CLI and model settings.", "Агент отклонил запрос ACP. Проверьте настройки CLI и модели.");
+
+fn field<'a>(v: &'a Value, key: &str) -> &'a str {
+    v[key].as_str().unwrap_or_default()
+}
+
+fn items(v: &Value) -> &[Value] {
+    v.as_array().map_or(&[], Vec::as_slice)
+}
+
+fn identifier(s: &str) -> Option<&str> {
+    (!s.trim().is_empty() && s.len() <= 512 && !s.contains(char::is_control) && !crate::credential(s) && !tools::credentials(s)).then_some(s)
+}
+
+fn tool_id(s: &str) -> Option<&str> {
+    identifier(s.strip_prefix("task-").unwrap_or(s)).filter(|_| s.len() <= 512).map(|_| s)
+}
+
+fn encode(frame: Value) -> Vec<u8> {
+    let mut line = frame.to_string().into_bytes();
+    line.push(b'\n');
+    line
+}
+
+fn valid_rpc(id: &Value) -> bool {
+    id.is_i64() || id.is_u64() || id.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 512 && !s.contains(char::is_control))
+}
+
+enum Request {
+    Initialize,
+    Open,
+    Options,
+    Configure(config::Step, config::Prompt),
+    Prompt,
+}
+
+pub struct AcpAdapter {
+    agent: AcpAgent,
+    connection: ConnectionId,
+    session: SessionId,
+    spec: SessionSpec,
+    probe: bool,
+    closed: bool,
+    serial: u64,
+    request: Option<Request>,
+    deadline: Option<Instant>,
+    external: Option<NativeId>,
+    version: Option<String>,
+    capabilities: Capabilities,
+    config: config::Catalog,
+    commands: Vec<String>,
+    command_revision: u64,
+    opening_commands: Option<(NativeId, Vec<String>)>,
+    opening_context: Option<(NativeId, ContextUsage)>,
+    turn: Option<stream::Turn>,
+    approvals: requests::Approvals,
+    completed_tools: HashSet<String>,
+}
+
+impl AcpAdapter {
+    pub fn new(agent: AcpAgent, connection: ConnectionId, session: SessionId, spec: SessionSpec) -> Self {
+        Self {
+            agent,
+            connection,
+            session,
+            spec,
+            probe: false,
+            closed: false,
+            serial: 0,
+            request: None,
+            deadline: None,
+            external: None,
+            version: None,
+            capabilities: Capabilities::default(),
+            config: config::Catalog::default(),
+            commands: vec![],
+            command_revision: 0,
+            opening_commands: None,
+            opening_context: None,
+            turn: None,
+            approvals: requests::Approvals::default(),
+            completed_tools: HashSet::new(),
+        }
+    }
+
+    pub fn probe(agent: AcpAgent, connection: ConnectionId, session: SessionId, spec: SessionSpec) -> Self {
+        Self { probe: true, ..Self::new(agent, connection, session, spec) }
+    }
+
+    fn emit(&self, out: &mut Outbox, event: AgentEvent) {
+        out.emit(self.session, Scope::Foreground, event)
+    }
+
+    fn reject(&self, out: &mut Outbox, message: Option<NativeId>, reason: RejectReason, detail: Option<&str>) {
+        self.emit(out, AgentEvent::CommandRejected { message, reason, detail: detail.map(str::to_owned) });
+    }
+
+    fn disconnect(&mut self, reason: DisconnectReason, detail: &str, out: &mut Outbox) {
+        if self.closed {
+            return;
+        }
+        self.closed = true;
+        self.deadline = None;
+        if let Some(Request::Configure(_, prompt)) = self.request.take() {
+            self.reject(out, Some(prompt.message), RejectReason::Refused, Some(detail));
+        }
+        self.finish(TurnOutcome::Unknown, out);
+        let resumable = self.capabilities.resume && (self.external.is_some() || matches!(self.spec.open, Open::Resume(_))) && !matches!(reason, DisconnectReason::MissingHistory | DisconnectReason::TargetMismatch);
+        let event = AgentEvent::Disconnected { reason, detail: detail.into(), resumable };
+        if self.probe {
+            out.account.push(event)
+        } else {
+            self.emit(out, event)
+        }
+    }
+
+    fn call(&mut self, request: Request, method: &str, params: Value, out: &mut Outbox) {
+        self.deadline = match request {
+            Request::Prompt => None,
+            Request::Open => Some(Instant::now() + Duration::from_secs(60)),
+            Request::Initialize | Request::Options | Request::Configure(..) => Some(Instant::now() + Duration::from_secs(30)),
+        };
+        self.serial += 1;
+        let bytes = encode(json!({"jsonrpc":"2.0","id":self.serial,"method":method,"params":params}));
+        if let Some(turn) = &self.turn {
+            if let Some((name, _)) = &turn.slash {
+                out.write_slash(self.session, Some(turn.message.clone()), name, bytes);
+            } else {
+                out.write_message(self.session, turn.message.clone(), None, bytes);
+            }
+        } else {
+            out.write(Some(self.session), bytes);
+        }
+        self.request = Some(request);
+    }
+
+    fn initialized(&mut self, result: &Value, out: &mut Outbox) {
+        if result["protocolVersion"] != 1 {
+            self.disconnect(DisconnectReason::ProtocolError, phrase!("This CLI does not support ACP version 1.", "Эта версия CLI не поддерживает ACP версии 1."), out);
+            return;
+        }
+        let caps = &result["agentCapabilities"];
+        let session = &caps["sessionCapabilities"];
+        let resume = session["resume"].is_object();
+        self.version = identifier(field(&result["agentInfo"], "version")).map(str::to_owned);
+        self.capabilities =
+            Capabilities { interrupt: true, approvals: true, resume: resume || caps["loadSession"] == true, fork: session["fork"].is_object(), images: self.agent == AcpAgent::OpenCode && caps["promptCapabilities"]["image"] == true, ..Capabilities::default() };
+        let cwd = self.spec.cwd.path.as_ref();
+        if !config::absolute(cwd) {
+            self.disconnect(DisconnectReason::TargetMismatch, phrase!("ACP requires an absolute working directory.", "ACP требует абсолютный путь к рабочей папке."), out);
+            return;
+        }
+        if self.probe && session["options"].is_object() {
+            self.call(Request::Options, "session/options", json!({"cwd":cwd}), out);
+            return;
+        }
+        let mut params = json!({"cwd":cwd,"mcpServers":[]});
+        let method = match &self.spec.open {
+            _ if self.probe => "session/new",
+            Open::New { .. } => "session/new",
+            Open::Resume(id) if self.capabilities.resume && identifier(id.as_str()).is_some() => {
+                params["sessionId"] = json!(id);
+                if resume {
+                    "session/resume"
+                } else {
+                    "session/load"
+                }
+            }
+            Open::Fork { source, last_turn: None } if self.capabilities.fork && identifier(source.as_str()).is_some() => {
+                params["sessionId"] = json!(source);
+                "session/fork"
+            }
+            _ => {
+                self.disconnect(DisconnectReason::MissingHistory, HISTORY, out);
+                return;
+            }
+        };
+        self.call(Request::Open, method, params, out);
+    }
+
+    fn opened(&mut self, result: &Value, options: bool, out: &mut Outbox) {
+        let id = identifier(field(result, "sessionId")).map(NativeId::from);
+        let external = match &self.spec.open {
+            _ if options && self.probe && result["configOptions"].is_array() => Some(NativeId::unique()),
+            Open::Resume(expected) if !self.probe => {
+                if result.get("sessionId").is_some() && id.as_ref() != Some(expected) {
+                    None
+                } else {
+                    Some(expected.clone())
+                }
+            }
+            Open::Fork { source, .. } if id.as_ref() == Some(source) => None,
+            _ => id,
+        };
+        let Some(external_id) = external else {
+            self.disconnect(DisconnectReason::ProtocolError, PROTOCOL, out);
+            return;
+        };
+        self.external = Some(external_id.clone());
+        self.catalog(result, out);
+        if self.closed {
+            return;
+        }
+        let early = self.opening_commands.take().filter(|(id, _)| id == &external_id);
+        let context = self.opening_context.take().filter(|(id, _)| id == &external_id);
+        self.emit(out, AgentEvent::Ready(SessionReady { external_id, settings: self.config.settings.clone(), cwd: self.spec.cwd.path.to_string(), executable: None, provider_version: self.version.clone(), capabilities: self.capabilities }));
+        if let Some((_, commands)) = early {
+            self.set_commands(commands, out);
+        }
+        if let Some((_, usage)) = context {
+            self.emit(out, AgentEvent::Context(usage));
+        }
+    }
+
+    fn failure(&mut self, request: Request, error: &Value, out: &mut Outbox) {
+        let code = error["code"].as_i64();
+        let http = error["data"]["status"].as_u64();
+        let auth = code == Some(-32000) || http == Some(401);
+        let cause = if auth { AUTH } else { http.and_then(crate::diagnostic::http).or_else(|| crate::diagnostic::cause(field(error, "message"))).unwrap_or(FAILED) };
+        match request {
+            Request::Configure(_, prompt) => self.reject(out, Some(prompt.message), RejectReason::Refused, Some(cause)),
+            Request::Prompt => self.finish(TurnOutcome::Failed { message: cause.into() }, out),
+            Request::Open if !self.probe && !matches!(self.spec.open, Open::New { .. }) && code == Some(-32002) => {
+                self.disconnect(DisconnectReason::MissingHistory, HISTORY, out);
+                return;
+            }
+            _ if !auth => {
+                self.disconnect(DisconnectReason::ProtocolError, cause, out);
+                return;
+            }
+            _ => {}
+        }
+        if auth {
+            self.disconnect(DisconnectReason::SignedOut, AUTH, out)
+        }
+    }
+
+    fn receive(&mut self, v: Value, out: &mut Outbox) {
+        if v["jsonrpc"] != "2.0" || crate::hidden_text(&v) {
+            self.disconnect(DisconnectReason::ProtocolError, PROTOCOL, out);
+            return;
+        }
+        if let Some(method) = v["method"].as_str() {
+            let params = &v["params"];
+            if let Some(id) = v.get("id") {
+                if valid_rpc(id) {
+                    self.incoming(method, id, params, out)
+                } else {
+                    self.disconnect(DisconnectReason::ProtocolError, PROTOCOL, out)
+                }
+            } else if method == "session/update" && !self.probe && self.same_session(params) {
+                self.update(&params["update"], out);
+            } else if method == "session/update" && !self.probe && matches!(self.request, Some(Request::Open)) {
+                self.opening_update(params);
+            } else if method == "$/cancel_request" {
+                self.withdraw(params.get("requestId").unwrap_or(&params["id"]), out);
+            }
+            return;
+        }
+        if v["id"].as_u64() != Some(self.serial) {
+            return;
+        }
+        let Some(request) = self.request.take() else { return };
+        self.deadline = None;
+        let result = &v["result"];
+        if v["error"].is_object() && v.get("result").is_none() {
+            self.failure(request, &v["error"], out);
+        } else if !result.is_object() || v.get("error").is_some() {
+            self.request = Some(request);
+            self.disconnect(DisconnectReason::ProtocolError, PROTOCOL, out);
+        } else {
+            match request {
+                Request::Initialize => self.initialized(result, out),
+                Request::Open => self.opened(result, false, out),
+                Request::Options => self.opened(result, true, out),
+                Request::Configure(step, prompt) => self.configured(step, prompt, result, out),
+                Request::Prompt => self.completed(result, out),
+            }
+        }
+    }
+
+    fn same_session(&self, params: &Value) -> bool {
+        self.external.as_ref().is_some_and(|id| id.as_str() == field(params, "sessionId"))
+    }
+}
+
+impl Adapter for AcpAdapter {
+    fn history() -> crate::history::Capability {
+        crate::history::Capability::Unsupported { reason: phrase!("ACP history import is unavailable.", "Импорт истории ACP недоступен.") }
+    }
+    fn provider(&self) -> ProviderKind {
+        ProviderKind::Acp(self.agent)
+    }
+    fn sharing(&self) -> Sharing {
+        Sharing::PerSession
+    }
+    fn connection(&self) -> ConnectionId {
+        self.connection
+    }
+    fn launch(&self) -> LaunchPlan {
+        LaunchPlan { program: self.agent.program().into(), args: self.agent.args().iter().map(|arg| (*arg).into()).collect(), env: vec![], cwd: self.spec.cwd.path.to_string() }
+    }
+    fn set_probe_cwd(&mut self, cwd: &str) {
+        if self.probe && self.serial == 0 {
+            self.spec.cwd.path = cwd.into();
+        }
+    }
+    fn started(&mut self, _: i64, out: &mut Outbox) {
+        if !self.closed && self.serial == 0 {
+            self.call(Request::Initialize, "initialize", json!({"protocolVersion":1,"clientCapabilities":{"elicitation":{"form":{}},"session":{"configOptions":{"boolean":{}}}},"clientInfo":{"name":"syntra","version":env!("CARGO_PKG_VERSION")}}), out);
+        }
+    }
+    fn written(&mut self, message: &NativeId, out: &mut Outbox) {
+        if self.turn.as_ref().is_some_and(|t| t.message == *message) {
+            self.begin(out);
+        }
+    }
+    fn attach(&mut self, session: SessionId, spec: SessionSpec, out: &mut Outbox) {
+        if self.probe || self.closed || self.session != session || self.spec != spec {
+            out.emit(session, Scope::Foreground, AgentEvent::CommandRejected { message: None, reason: RejectReason::StaleConnection, detail: None });
+        }
+    }
+    fn detach(&mut self, session: SessionId, out: &mut Outbox) {
+        if self.session == session {
+            self.disconnect(DisconnectReason::Requested, "", out)
+        }
+    }
+    fn slash_revision(&self) -> u64 {
+        self.command_revision
+    }
+    fn supports_slash(&self, name: &str) -> bool {
+        !self.closed && !self.probe && self.external.is_some() && self.commands.iter().any(|command| command == name) && self.turn.as_ref().and_then(|turn| turn.slash.as_ref()).is_none_or(|(_, revision)| *revision == self.command_revision)
+    }
+    fn discard(&mut self, line: &crate::Line) {
+        if self.turn.as_ref().is_some_and(|turn| !turn.started && line.message.as_ref() == Some(&turn.message)) {
+            self.turn = None;
+            self.request = None;
+            self.deadline = None;
+        }
+    }
+    fn command(&mut self, _: i64, session: SessionId, command: AgentCommand, out: &mut Outbox) {
+        let message = match &command {
+            AgentCommand::Send { message, .. } | AgentCommand::Steer { message, .. } | AgentCommand::ConfirmedSlash { message, .. } => Some(message.clone()),
+            _ => None,
+        };
+        if self.session != session || self.closed || self.probe || self.external.is_none() {
+            out.emit(session, Scope::Foreground, AgentEvent::CommandRejected { message, reason: RejectReason::StaleConnection, detail: None });
+            return;
+        }
+        match command {
+            AgentCommand::Send { message, text, attachments, settings } => {
+                if claude_slash_name(text.trim_start()).is_some() {
+                    self.reject(out, Some(message), RejectReason::Unsupported, None);
+                } else {
+                    self.send(message, text, attachments, settings, out);
+                }
+            }
+            AgentCommand::ConfirmedSlash { connection, message, text, settings } => {
+                if connection != self.connection {
+                    self.reject(out, Some(message), RejectReason::StaleConnection, None);
+                } else if confirmed_slash_invocation(self.provider(), &text).is_some_and(|name| self.supports_slash(name)) {
+                    self.send(message, text, Vec::new(), settings, out);
+                } else {
+                    self.reject(out, Some(message), RejectReason::Unsupported, None);
+                }
+            }
+            AgentCommand::Interrupt { turn } => self.interrupt(turn, out),
+            AgentCommand::ResolveApproval { id, option, answers, note } if note.is_none() => self.resolve(id, &option, answers, out),
+            AgentCommand::Steer { turn, .. } if !self.turn.as_ref().is_some_and(|t| t.id == turn) => self.reject(out, message, RejectReason::StaleTurn, None),
+            _ => self.reject(out, message, RejectReason::Unsupported, None),
+        }
+    }
+    fn refresh_models(&mut self, out: &mut Outbox) {
+        if !self.closed && self.external.is_some() {
+            out.account.push(AgentEvent::ModelsListed { models: self.config.models.clone() });
+        }
+    }
+    fn refresh_account(&mut self, _: i64, _: &mut Outbox) {}
+    fn line(&mut self, _: i64, line: &[u8], out: &mut Outbox) {
+        if self.closed || line.iter().all(u8::is_ascii_whitespace) {
+            return;
+        }
+        if line.len() > 8 << 20 {
+            self.disconnect(DisconnectReason::ProtocolError, LIMIT, out);
+            return;
+        }
+        match serde_json::from_slice(line) {
+            Ok(frame) => self.receive(frame, out),
+            Err(_) => self.disconnect(DisconnectReason::ProtocolError, PROTOCOL, out),
+        }
+    }
+    fn exited(&mut self, code: Option<i32>, stderr_tail: &str, out: &mut Outbox) {
+        let detail = crate::diagnostic::exit(self.agent.label(), code, crate::diagnostic::cause(stderr_tail));
+        self.disconnect(DisconnectReason::ProcessExited, &detail, out)
+    }
+    fn response_deadline(&self) -> Option<Instant> {
+        self.deadline
+    }
+    fn expire_response(&mut self, now: Instant, out: &mut Outbox) {
+        if self.deadline.is_some_and(|end| now >= end) {
+            let detail = match &self.request {
+                Some(Request::Configure(..)) => phrase!("The agent did not confirm the settings in time. No message was sent.", "Агент не подтвердил настройки вовремя. Сообщение не отправлено."),
+                Some(Request::Prompt) => phrase!("The agent did not confirm cancellation. Check the result before continuing.", "Агент не подтвердил отмену. Проверьте результат перед продолжением."),
+                _ => phrase!("The agent did not connect in time. Check the CLI and reconnect.", "Агент не подключился вовремя. Проверьте CLI и подключитесь заново."),
+            };
+            self.disconnect(DisconnectReason::ProtocolError, detail, out)
+        }
+    }
+    fn is_idle(&self) -> bool {
+        self.closed || (self.external.is_some() && self.request.is_none() && self.turn.is_none())
+    }
+}

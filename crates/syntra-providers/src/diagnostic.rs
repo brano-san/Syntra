@@ -65,3 +65,7 @@ pub(crate) fn exit(name: &str, code: Option<i32>, cause: Option<&str>) -> String
         None => format!("{name} {exited}. {reason}"),
     }
 }
+
+pub(crate) fn recovered() -> syntra_core::event::AgentEvent {
+    syntra_core::event::AgentEvent::Notice { severity: syntra_core::event::Severity::Recovered, text: phrase!("Connection restored", "Соединение восстановлено").into(), detail: None }
+}

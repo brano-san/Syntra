@@ -1,5 +1,7 @@
 # Матрица событий Codex 0.177.4 в Syntra
 
+> Исторический срез до удаления терминала. Упоминания Dot и тестов его моста относятся к версии 0.2.0. В текущей рабочей версии этот канал отсутствует.
+
 Приложение к [аудиту возможностей](codex-capability-audit.md). Дата, методика подсчёта и сравнение с main указаны в аудите. Все строки ниже относятся к локальному экспорту `generate-ts --experimental` установленного app-server 0.177.4. Ссылки на исходники OpenAI закреплены за тегом той же версии. Примеры — искусственные фрагменты JSON. Если не сказано иначе, опущены поля адресации `threadId="t"`, `turnId="u"`, `itemId="i"`, идентификаторы, время и прочие обязательные поля. Их нельзя использовать для воспроизведения команд.
 
 **Статусы.** «Полно» означает, что покрыто описанное действие. «Часть» указывает на конкретную потерю. «Потеря» означает, что информация пропадает до UI. «Отключено» означает явную отписку. «Внутр.» означает служебные данные, которые не следует публиковать. «Интеграция» требует отдельной функции или подписки, без неё интерфейса и действий сейчас нет. «Отказ» означает ошибку RPC. Если вместо текущего действия дано предложение, оно находится в столбце «Представление и действие». Его реализация не подразумевается.
@@ -7,12 +9,12 @@
 **Покрытие.** Буквы указывают, где найден сценарий для события, а не утверждают, что тесты прошли в данном окружении. Частичное покрытие не проверяет все поля и состояния.
 
 - **А** — [тесты адаптера](../crates/syntra-providers/src/codex/tests.rs), **З** — [обезличенный обмен](../crates/syntra-providers/fixtures/codex/run1.jsonl) и `recorded_stream_whole_fragmented_and_repeated`.
-- **П** — [побочный вопрос](../crates/syntra/src/runtime/tests/side.rs), **Д** — [канал Dot](../crates/syntra-providers/src/codex/dot/tests.rs), **И** — [импорт](../crates/syntra-providers/src/history/tests.rs).
+- **П** — [побочный вопрос](../crates/syntra/src/runtime/tests/side.rs), **Д** — [канал Dot](https://github.com/brano-san/syntra/blob/05691583c7a0e080e3f08f4230b4d6f66cf9b411b0c0eeb88666dd22a236732d/crates/syntra-providers/src/codex/dot/tests.rs), **И** — [импорт](../crates/syntra-providers/src/history/tests.rs).
 - **М** — событие посылает [имитатор](../tools/syntra-lab/src/fake/codex.rs), без утверждения про проверку отображения. **О** — только общая проверка отказа `review_unknown_rpc_with_unexpected_params_and_unknown_thread`. Прочерк — специальный тест не найден. Реальная доставка всех событий **не проверена**.
 
 ## Уведомления сервера
 
-[ServerNotification.ts](https://github.com/openai/codex/blob/50c90d2e9294930c2a5ee77eb106498f1e2a096e/codex-rs/app-server-protocol/schema/typescript/ServerNotification.ts) определяет 90 имён. Канал — строка `{"method":"skills/changed","params":{}}` без `id`. В примерах указаны только `params`. Поле `emittedAtMs` конверта Syntra не учитывает. В [rpc.rs](../crates/syntra-providers/src/codex/rpc.rs) выделены быстрый путь дельт, аккаунт, подсказки, навыки и отписки. Остальные события проходят через [threads.rs](../crates/syntra-providers/src/codex/threads.rs). Dot использует [отдельное соединение](../crates/syntra-providers/src/codex/dot.rs).
+[ServerNotification.ts](https://github.com/openai/codex/blob/50c90d2e9294930c2a5ee77eb106498f1e2a096e/codex-rs/app-server-protocol/schema/typescript/ServerNotification.ts) определяет 90 имён. Канал — строка `{"method":"skills/changed","params":{}}` без `id`. В примерах указаны только `params`. Поле `emittedAtMs` конверта Syntra не учитывает. В [rpc.rs](../crates/syntra-providers/src/codex/rpc.rs) выделены быстрый путь дельт, аккаунт, подсказки, навыки и отписки. Остальные события проходят через [threads.rs](../crates/syntra-providers/src/codex/threads.rs). Dot использует [отдельное соединение](https://github.com/brano-san/syntra/blob/05691583c7a0e080e3f08f4230b4d6f66cf9b411b0c0eeb88666dd22a236732d/crates/syntra-providers/src/codex/dot.rs).
 
 ### Поток, каталог, окружение
 
@@ -27,7 +29,7 @@
 | `thread/closed` | `{"threadId":"t"}` | Полно. Закрытие основного потока отключает его, для дочернего отдельная ветка | Переподключаться вручную, без отправки старого сообщения | — |
 | `thread/reverted` | `{"threadId":"t"}` | Потеря. Внешний откат не сверяется с локальной лентой | Показать расхождение и предложить перечитать историю | — |
 | `skills/changed` | `{}` | Полно. Запускается обновление каталога открытых сессий с объединением запросов | Выбрать актуальный навык для своего каталога | А |
-| `thread/name/updated` | `{"threadName":"Тест"}` | Потеря. Внешнее имя не переносится | Показывать как предложение, сохранять локальную правку | — |
+| `thread/name/updated` | `{"threadName":"Тест"}` | Название применяется к текущему временному заголовку своего соединения | Ручные и восстановленные имена защищены | feedback_06_22 |
 | `thread/section/changed` | `{"sectionId":"s"}` | Интеграция. Раздел провайдера не связан с панелями | Метка внешнего раздела без перестановки вкладок | — |
 | `thread/attachment/updated` | `{"attachmentId":"a","operation":"created"}` | Интеграция. Постоянные вложения потока не обновляются | Перечитать список вложений, открывать по выбору | — |
 | `thread/goal/updated` | `{"goal":{"status":"active","objective":"Сборка"}}` | Потеря. `/goal` даёт снимок, фоновые изменения и бюджет не видны | Обновлять цель, паузу и бюджет в текущем чате | — |
@@ -198,7 +200,7 @@
 | [Фоновые процессы](../crates/syntra-providers/src/codex/workers.rs) | — | `thread/backgroundTerminals/list`, `thread/backgroundTerminals/terminate` |
 | [Подсказки и побочный вопрос](../crates/syntra-providers/src/codex/sample.rs) | Также `thread/turns/list` | `thread/sample`, `thread/sample/cancel` |
 | [Навыки](../crates/syntra-providers/src/codex/skills.rs) и [команды](../crates/syntra-providers/src/codex/slash.rs) | `skills/list`, `hooks/list`, `plugin/installed`, `app/installed`, `mcpServerStatus/list`, `experimentalFeature/list`, `windowsSandbox/readiness`, `feedback/upload`, `review/start`, `thread/goal/set`, `thread/goal/get`, `thread/goal/clear`, `thread/metadata/update` | `thread/memory/read`, `remoteControl/status/read` |
-| [Отдельный мост Dot](../crates/syntra-providers/src/codex/dot.rs) | Также `initialize` | `process/spawn`, `process/writeStdin`, `process/kill`, `process/resizePty` |
+| [Отдельный мост Dot](https://github.com/brano-san/syntra/blob/05691583c7a0e080e3f08f4230b4d6f66cf9b411b0c0eeb88666dd22a236732d/crates/syntra-providers/src/codex/dot.rs) | Также `initialize` | `process/spawn`, `process/writeStdin`, `process/kill`, `process/resizePty` |
 
 Единственное исходящее уведомление, [`initialized`](https://github.com/openai/codex/blob/50c90d2e9294930c2a5ee77eb106498f1e2a096e/codex-rs/app-server-protocol/schema/typescript/ClientNotification.ts), отправляется без ID после успешного `initialize`. Это внутренний этап установления соединения, он не требует действий в чате. Покрытие — А и Д.
 

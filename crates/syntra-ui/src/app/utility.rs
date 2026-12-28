@@ -20,7 +20,7 @@ pub(super) fn label(provider: ProviderKind, name: &str) -> Option<L> {
         "cloud" => L::UtilityCloud,
         "cloud-environment" => L::UtilityEnvironment,
         "daemon" => L::UtilityDaemon,
-        "pet" | "pets" | "statusline" | "title" | "tui" | "vim" | "voice" | "ide" | "ide-context" | "presets" | "persistent" | "dot" | "approve" | "app" | "chat" | "init" => codex_extra::label(name),
+        "pet" | "pets" | "statusline" | "title" | "tui" | "vim" | "voice" | "ide" | "ide-context" | "presets" | "persistent" | "approve" | "app" | "chat" | "init" => codex_extra::label(name),
         _ => return None,
     })
 }

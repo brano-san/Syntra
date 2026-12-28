@@ -7,6 +7,7 @@ pub(super) struct Geometry {
     key: u64,
     starts: Vec<usize>,
     widths: Vec<f32>,
+    intrinsic: Vec<f32>,
     numeric: Vec<bool>,
     rows: Vec<usize>,
     tops: Vec<f32>,
@@ -18,7 +19,7 @@ impl Geometry {
     }
 
     pub fn weight(&self) -> usize {
-        size_of::<Self>() + self.starts.capacity() * size_of::<usize>() + 16 + self.widths.capacity() * 4 + self.numeric.capacity() + self.rows.capacity() * size_of::<usize>() + self.tops.capacity() * 4
+        size_of::<Self>() + (self.starts.capacity() + self.rows.capacity()) * size_of::<usize>() + 16 + (self.widths.capacity() + self.intrinsic.capacity() + self.tops.capacity()) * 4 + self.numeric.capacity()
     }
 }
 
@@ -54,9 +55,9 @@ impl cache::Cache {
 }
 
 impl<B: TextBackend> Builder<'_, '_, '_, B> {
-    fn table_geometry(&mut self, cells: &[Part], table: usize, available: f32, wrap: bool, pad: f32) -> Rc<Geometry> {
+    fn table_geometry(&mut self, cells: &[Part], table: usize, available: f32, wrap: bool, pad: f32, expanded: bool) -> Rc<Geometry> {
         let role = TextRole::Control;
-        let key = cache::hash((available.to_bits(), self.ui.style(role), self.ui.style(TextRole::Code), wrap, pad.to_bits(), cells.len()));
+        let key = cache::hash((available.to_bits(), self.ui.style(role), self.ui.style(TextRole::Code), wrap, pad.to_bits(), expanded, cells.len()));
         if let Some(geometry) = self.cache.tables.get(&table).filter(|g| g.key == key) {
             return geometry.clone();
         }
@@ -65,7 +66,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
         let mut numeric = Vec::new();
         let mut rows = vec![];
         let mut starts = Vec::with_capacity(cells.len());
-        let mut measured = Vec::with_capacity(cells.len());
+        let mut intrinsic = Vec::with_capacity(cells.len());
         let mut seen = HashMap::new();
         for (i, cell) in cells.iter().enumerate() {
             if let Kind::Cell { column, row, at, .. } = cell.kind {
@@ -80,7 +81,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
                 let text = cell.rich.text.trim();
                 if row > 0 && !text.is_empty() {
                     let value = text.trim_end_matches(char::is_alphabetic).trim_end();
-                    numeric[column] &= value.chars().any(|c| c.is_ascii_digit()) && value.chars().all(|c| c.is_ascii_digit() || c.is_whitespace() || "+-−,%.eE".contains(c));
+                    numeric[column] &= value.chars().any(|c| c.is_ascii_digit()) && value.chars().all(|c| c.is_ascii_digit() || c.is_whitespace() || "+-−,%.eE→".contains(c));
                 }
                 let mut width = 0.;
                 for run in &cell.rich.runs {
@@ -88,14 +89,25 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
                     let text = &cell.rich.text[run.shown.clone()];
                     width += *seen.entry((text, font)).or_insert_with(|| self.ui.gfx.measure(text, font));
                 }
-                let outer = width.ceil() + 2. * pad + 2.;
-                measured.push(outer);
+                let inner = width.ceil() + 2.;
+                let outer = inner + 2. * pad;
+                intrinsic.push(inner);
                 widths[column] = widths[column].max(outer);
             }
         }
         rows.push(cells.len());
+        if expanded && wrap {
+            let cap = self.px(448. * self.ui.text_scale);
+            for width in &mut widths {
+                *width = width.min(cap);
+            }
+        }
         let total: f32 = widths.iter().sum();
-        if wrap && total > available {
+        if wrap && !expanded && widths.len() == 2 && total > available {
+            let value = widths[1].min((available * 0.58).max(available - widths[0])).ceil();
+            widths[0] = available - value;
+            widths[1] = value;
+        } else if wrap && total > available {
             let mut min = self.px(124. * self.ui.text_scale);
             let mut max = total;
             for _ in 0..18 {
@@ -109,7 +121,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
             for w in &mut widths {
                 *w = w.min(min.floor());
             }
-        } else {
+        } else if !expanded {
             let extra = (available - total).max(0.) / widths.len().max(1) as f32;
             for w in &mut widths {
                 *w += extra;
@@ -122,9 +134,9 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
             let mut height = h;
             if wrap {
                 for (column, index) in (pair[0]..pair[1]).enumerate() {
-                    let width = widths[column];
-                    if measured[index] > width {
-                        let format = Format { role, width: (width - 2. * pad).max(1.), color: self.ui.palette.text, wrap: true };
+                    let width = (widths[column] - 2. * pad).max(1.);
+                    if intrinsic[index] > width {
+                        let format = Format { role, width, color: self.ui.palette.text, wrap: true };
                         let layout = self.cache.layout(self.ui, LayoutText::Styled(&cells[index].rich), format, None, self.stats);
                         height = height.max(layout.layout.height() + pad);
                     }
@@ -133,7 +145,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
             top += height;
             tops.push(top);
         }
-        let geometry = Rc::new(Geometry { key, starts, widths, numeric, rows, tops });
+        let geometry = Rc::new(Geometry { key, starts, widths, intrinsic, numeric, rows, tops });
         self.cache.tables.insert(table, geometry.clone());
         geometry
     }
@@ -141,12 +153,14 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
     pub(super) fn table(&mut self, cells: &[Part], table: usize) {
         let Some(Kind::Cell { end, .. }) = cells.first().map(|cell| &cell.kind) else { return };
         let expanded = self.interact.expanded_content.as_ref();
-        let wrap = expanded.is_some_and(|layout| layout.wrap);
+        let pair = matches!(cells.get(2).map(|p| &p.kind), Some(Kind::Cell { column: 0, row: 1, .. }));
+        let wrap = expanded.map_or(pair && cells.len() <= 256 && self.w >= self.px(270.), |layout| layout.wrap);
         let role = TextRole::Control;
-        let pad = self.px(11.);
-        let button = self.px(27.);
-        let area = if expanded.is_some() { self.w } else { (self.w - button - self.px(2.)).max(1.) };
-        let geo = self.table_geometry(cells, table, area, wrap, pad);
+        let pad = if expanded.is_some() { self.px(11.) } else { (self.w * 0.022).clamp(self.px(8.), self.px(11.)) };
+        let expanded = expanded.is_some();
+        let geo = self.table_geometry(cells, table, self.w, wrap, pad, expanded);
+        let area = self.w.min(geo.widths.iter().sum::<f32>());
+        let left = ((self.w - area) * 0.5).floor();
         let n = geo.rows.len().saturating_sub(1);
         if n == 0 {
             return;
@@ -154,39 +168,50 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
         let region = (self.block.id, Leaf::Text, table);
         let max = (geo.widths.iter().sum::<f32>() - area).max(0.);
         let scroll = self.interact.pan.get(&region).map_or(0., |p| p.0.min(max));
+        if !expanded {
+            let size = self.px(27.).min(self.w / 3.);
+            let slot = |i: f32| Rect::new(self.w - size * i, self.y, size, size);
+            let [markdown, sheets, expand] = [3., 2., 1.].map(slot);
+            for (rect, glyph, tsv) in [(markdown, icons::Glyph::CopyMarkdown, false), (sheets, icons::Glyph::CopyTsv, true)] {
+                self.icon(rect, glyph, Action::CopyTable(self.block.id, self.block.revision, table..*end, tsv));
+            }
+            self.expand_icon(expand, icons::Glyph::ExpandTable, expanded::Source::Table(table..*end));
+            self.y += size;
+        }
         let y = self.y;
         let height = geo.tops[n];
         let top = self.window.start + (self.window.end - self.window.start) / 3. - self.px(12.);
-        let sticky = if expanded.is_some() { (top - y).clamp(0., (height - geo.tops[1]).max(0.)) } else { 0. };
+        let sticky = if expanded { (top - y).clamp(0., (height - geo.tops[1]).max(0.)) } else { 0. };
         let first = geo.tops.partition_point(|&t| t + y < self.window.start).saturating_sub(1).max(1);
         let last = geo.tops.partition_point(|&t| t + y <= self.window.end).min(n);
         for row in (first..last).chain(std::iter::once(0)) {
             let h = geo.tops[row + 1] - geo.tops[row];
             let dy = y + if row == 0 { sticky } else { geo.tops[row] };
             let clip_top = if row == 0 { dy } else { dy.max(y + sticky + geo.tops[1]) };
-            let clip = Rect::new(0., clip_top, area, dy + h - clip_top);
+            let clip = Rect::new(left, clip_top, area, dy + h - clip_top);
             if clip.h <= 0. || dy + h < self.window.start || dy > self.window.end {
                 continue;
             }
-            let mut x = -scroll;
+            let mut x = left - scroll;
             for cell in &cells[geo.rows[row]..geo.rows[row + 1]] {
                 let Kind::Cell { column, alignment, .. } = cell.kind else { continue };
                 let w = geo.widths[column];
                 let rect = Rect::new(x, dy, w, h);
                 x += w;
-                if rect.right() < 0. || rect.x > area {
+                if rect.right() < left || rect.x > area + left {
                     continue;
                 }
                 let first = self.scene.items.len();
                 if row == 0 {
-                    self.item(rect, Draw::Fill(if expanded.is_some() { self.ui.palette.selected } else { self.ui.palette.input }, 0.), None);
+                    self.item(rect, Draw::Fill(if expanded { self.ui.palette.selected } else { self.ui.palette.input }, 0.), None);
                 }
                 self.item(Rect::new(rect.x, rect.bottom() - 1., rect.w, 1.), Draw::Fill(self.ui.palette.border, 0.), None);
                 if column != 0 {
                     self.item(Rect::new(rect.x, rect.y, 1., rect.h), Draw::Fill(self.ui.palette.border, 0.), None);
                 }
                 let mut cell_rect = rect.inset(pad, pad / 2.);
-                let format = Format { role, width: cell_rect.w.max(1.), color: self.ui.palette.text, wrap };
+                let width = cell_rect.w.min(geo.intrinsic[geo.rows[row] + column]).max(1.);
+                let format = Format { role, width, color: self.ui.palette.text, wrap };
                 let layout = self.cache.layout(self.ui, LayoutText::Styled(&cell.rich), format, None, self.stats);
                 let align = match alignment {
                     Alignment::Right => 1.,
@@ -206,12 +231,15 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
                 }
             }
         }
-        self.item(Rect::new(0., y, area, height), Draw::Border(self.ui.palette.border, self.px(5.)), None);
-        if expanded.is_none() {
-            self.expand_icon(Rect::new(self.w - button, y + ((geo.tops[1] - button) * 0.5).max(0.), button, button), icons::Glyph::ExpandTable, expanded::Source::Table(table..*end));
-        }
+        self.item(Rect::new(left, y, area, height), Draw::Border(self.ui.palette.border, self.px(5.)), None);
         self.y += height;
-        if max > 0. {
+        if max > 0.5 {
+            let edge = self.px(2.);
+            for (show, x) in [(scroll > 0.5, 0.), (max - scroll > 0.5, area - edge)] {
+                if show {
+                    self.item(Rect::new(x, y, edge, height), Draw::Fill(self.ui.palette.secondary.alpha(90), 0.), None);
+                }
+            }
             self.y += self.px(6.);
             self.bar(Rect::new(0., y, area, self.y - y), Some(region), true, scroll as f64, max as f64);
         }

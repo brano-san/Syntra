@@ -135,10 +135,19 @@ fn rail_and_reading_column_follow_each_pane_at_every_scale() {
                     .iter()
                     .find(|i| {
                         let [x, top, w, h] = i.rect;
-                        (12. * scale - 0.5..=16. * scale + 0.5).contains(&(x - pane.x)) && top <= y && y <= top + h && (22. * scale - 0.5..=26. * scale + 0.5).contains(&w)
+                        let at = if pane.w <= 480. * scale {
+                            (7., 7., 13., 15.)
+                        } else if pane.w >= 600. * scale {
+                            (14., 14., 24., 24.)
+                        } else {
+                            (7., 14., 15., 24.)
+                        };
+                        (at.0 * scale - 0.5..=at.1 * scale + 0.5).contains(&(x - pane.x)) && top <= y && y <= top + h && (at.2 * scale - 0.5..=at.3 * scale + 0.5).contains(&w)
                     })
                     .unwrap();
-                assert!(input.x >= stroke.rect[0] + stroke.rect[2] + 14. * scale - 1.);
+                let gap = if pane.w >= 600. * scale { 16. } else { 6. };
+                assert!(input.x >= stroke.rect[0] + stroke.rect[2] + gap * scale - 1.);
+                assert!(tick.right() >= stroke.rect[0] + stroke.rect[2] && tick.right() < input.x);
                 let view = &a.chats[&id].current().unwrap().view;
                 for node in view.nodes().iter().filter(|n| n.role == Role::ListItem) {
                     assert_eq!(node.bounds.x, input.x);

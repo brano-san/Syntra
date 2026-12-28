@@ -289,6 +289,7 @@ impl App {
         }
         if let Some(picture) = response.gallery {
             if let ImageSource::Path(path) = picture.source {
+                let path = if path.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("file:")) { path } else { path.replace('%', "%25").replace('#', "%23") };
                 v.link(path, &mut self.effects);
             }
         }

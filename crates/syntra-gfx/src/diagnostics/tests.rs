@@ -11,9 +11,9 @@ fn capture_is_opt_in_redacted_and_preserves_a_mark_across_stop_and_rotation() {
     fs::write(folder.join("warnings.jsonl"), vec![b' '; 256 * 1024]).unwrap();
     fs::write(folder.join("trace-not-mine.jsonl"), "keep").unwrap();
     let recorder = Recorder::start(folder.clone()).unwrap();
-    assert!(LOG.get().unwrap().writer.get().is_none());
+    assert!(LOG.get().unwrap().writer.get().is_some());
     assert!(!command(Command::Incident));
-    assert!(LOG.get().unwrap().writer.get().is_none());
+    assert!(LOG.get().unwrap().writer.get().is_some());
     warn("offline");
     assert!(LOG.get().unwrap().writer.get().unwrap().is_some());
     assert!(!command(Command::Incident));
@@ -34,8 +34,10 @@ fn capture_is_opt_in_redacted_and_preserves_a_mark_across_stop_and_rotation() {
     scroll(9, 8, || panic!("stopped"));
     recorder.finish();
     assert_eq!(status(), Status::Saved);
-    assert!(folder.join("warnings.old.jsonl").exists());
-    assert!(fs::read_to_string(folder.join("warnings.jsonl")).unwrap().contains("offline"));
+    assert_eq!(folder.join("warnings.jsonl").metadata().unwrap().len(), 256 * 1024);
+    let path = fs::read_dir(&folder).unwrap().filter_map(Result::ok).find(|f| f.path().extension().is_some_and(|e| e == "log")).unwrap();
+    let data = fs::read_to_string(path.path()).unwrap();
+    assert!(data.contains("offline") && data.contains("app.start") && data.contains("app.shutdown") && !data.contains("private-payload"));
     let mut files = fs::read_dir(&folder).unwrap().map(|f| f.unwrap().path()).filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("trace-")).collect::<Vec<_>>();
     files.sort();
     assert_eq!(files.len(), 6);

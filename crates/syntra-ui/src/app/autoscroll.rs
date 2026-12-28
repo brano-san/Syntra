@@ -59,26 +59,6 @@ impl AutoScroll {
         stream.draw.clear();
         true
     }
-
-    fn paint<B: TextBackend>(&self, ui: &mut Ui<'_, B>) {
-        let (k, p) = (ui.scale, ui.palette);
-        let Point { x, y } = self.anchor;
-        let disk = Rect::new(x - 13. * k, y - 13. * k, 26. * k, 26. * k);
-        let dl = &mut ui.gfx.dl;
-        dl.shadow(disk, p.shadow, 13. * k, 5. * k);
-        dl.circle(disk, p.raised);
-        dl.ring(disk, p.secondary, k);
-        dl.circle(disk.inset(11. * k, 11. * k), p.text);
-        let rows = (4. * k).round().max(1.);
-        for dir in [-1., 1.] {
-            let color = if self.velocity * f64::from(dir) > 0. { p.accent } else { p.text };
-            for i in 0..rows as usize {
-                let half = (i as f32 + 0.5) * 4. * k / rows;
-                let top = y + dir * (9. * k - i as f32 - 0.5) - 0.5;
-                dl.rect(Rect::new(x - half, top, half * 2., 1.), color);
-            }
-        }
-    }
 }
 
 impl App {
@@ -138,7 +118,6 @@ impl App {
             || self.navigation.hidden
             || self.closing
             || self.held.is_some()
-            || self.dot_visible()
             || self.gallery.visible()
             || self.popup.is_some()
             || self.stats.open
@@ -163,7 +142,7 @@ impl App {
             self.reset_scroll_cursor = true;
             return;
         }
-        scroll.paint(ui);
+
         if stream.view.can_autoscroll(scroll.velocity) {
             ui.animate();
         } else {

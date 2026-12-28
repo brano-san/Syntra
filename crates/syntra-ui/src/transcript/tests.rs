@@ -966,8 +966,8 @@ fn progress_uses_turn_clock_reuses_layout_and_stops_when_hidden() {
     assert_eq!(last_y, t.view.interact.texts.last().unwrap().rect.y);
     t.status.turn = Some(turn.clone());
     t.event(key(Key::Home));
-    assert!(t.render_at(1., true, 16000, true, &[]).1.is_some());
-    assert!(t.contains("Working"));
+    t.render_at(1., true, 16000, true, &[]);
+    assert!(!t.contains("Working"));
     t.view.hidden = true;
     assert_eq!(t.render_at(1., true, 16000, true, &[]).1, None);
     assert!(!t.contains("Working"));

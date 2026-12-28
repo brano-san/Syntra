@@ -1,0 +1,154 @@
+use super::*;
+
+#[test]
+fn expand_escape_and_editor_shortcuts_do_not_touch_another_pane_or_transcript() {
+    let mut a = scene(2);
+    let id = a.current().unwrap();
+    let mut cx = Window::default();
+    let text = "первое второе третье\n".repeat(90);
+    a.event(Event::Text(text.clone()), &mut cx);
+    let action = Action::ExpandComposer(id);
+    let field = Action::Field(Field::Composer(id));
+    a.chats.get_mut(&id).unwrap().current_mut().unwrap().view.reveal(BlockId(0));
+    frame(&mut a, 1440.);
+    let normal = button(&a, &field);
+    let r = button(&a, &action);
+    a.run(action.clone(), r, &mut cx);
+    frame(&mut a, 1440.);
+    let expanded = button(&a, &field);
+    assert!(expanded.h > normal.h * 2.);
+    assert!(a.chats.iter().all(|(other, c)| *other == id || !c.editor.expanded));
+    key(&mut a, &mut cx, Key::Home, Mods::CTRL);
+    assert_eq!(a.chats[&id].editor.draft.cursor, 0);
+    key(&mut a, &mut cx, Key::Right, Mods::CTRL_SHIFT);
+    assert_eq!(a.chats[&id].editor.selection(), 0.."первое".len());
+    key(&mut a, &mut cx, Key::End, Mods::CTRL);
+    assert_eq!(a.chats[&id].editor.draft.cursor, text.len());
+    assert!(!a.chats[&id].current().unwrap().view.following());
+    assert_eq!(a.current(), Some(id));
+    key(&mut a, &mut cx, Key::Escape, Mods::NONE);
+    frame(&mut a, 1440.);
+    assert!(!a.chats[&id].editor.expanded);
+    assert_eq!(button(&a, &field), normal);
+    key(&mut a, &mut cx, Key::Char('z'), Mods::CTRL);
+    frame(&mut a, 1440.);
+    assert!(a.chats[&id].editor.draft.text.is_empty());
+    assert!(!a.surface.actions.iter().any(|(_, act, _)| act == &action));
+}
+
+#[test]
+fn submission_closes_expanded_editor_only_when_accepted() {
+    for queue in [true, false] {
+        for stored in [true, false] {
+            let mut a = scene(1);
+            let id = a.current().unwrap();
+            let mut cx = Window::default();
+            if !queue {
+                a.chats.get_mut(&id).unwrap().status.turn = None;
+            }
+            let draft = "long line\n".repeat(50);
+            a.event(Event::Text(draft.clone()), &mut cx);
+            a.run(Action::ExpandComposer(id), Rect::default(), &mut cx);
+            key(&mut a, &mut cx, Key::Enter, Mods::NONE);
+            let message = a
+                .take_effects()
+                .iter()
+                .find_map(|e| match e {
+                    Effect::Submit(s) if !queue => Some(s.message.clone()),
+                    Effect::Enqueue { item, .. } if queue => Some(item.message.clone()),
+                    _ => None,
+                })
+                .unwrap();
+            a.update(Update::SubmissionResult { session: id, message, stored });
+            a.drain();
+            assert_eq!(a.chats[&id].editor.expanded, !stored);
+            assert_eq!(a.chats[&id].editor.draft.text, if stored { "" } else { draft.as_str() });
+        }
+    }
+}
+
+#[test]
+fn choosing_projectless_never_inherits_a_directory_or_full_access() {
+    let mut a = App::new(false);
+    let id = a.current().unwrap();
+    a.projects.push(project(1, "Project"));
+    a.choose(id, Choice::Workspace(ProjectId(1), WorkspaceId(1)));
+    a.chats.get_mut(&id).unwrap().meta.settings.permissions = PermissionMode::Full;
+    a.choose(id, Choice::Projectless);
+    let workspace = a.chats[&id].pending_workspace.unwrap();
+    let root = Some(TargetPath { target: Target::Local, path: format!("/data/chats/{}", workspace.0).into() });
+    assert_eq!(a.folder_status(id), Some(L::OpeningFolder));
+    a.update(Update::ChatRoot { session: id, workspace, root: root.clone() });
+    a.drain();
+    let c = &a.chats[&id];
+    assert!(c.meta.projectless());
+    assert_eq!(c.meta.settings.permissions, PermissionMode::Ask);
+    assert_eq!(a.projects.len(), 1);
+    assert_eq!(a.folder_status(id), None);
+    a.choose(id, Choice::Workspace(ProjectId(1), WorkspaceId(1)));
+    a.update(Update::ChatRoot { session: id, workspace, root });
+    a.drain();
+    assert_eq!(a.chats[&id].meta.project, ProjectId(1));
+}
+
+#[test]
+fn project_menu_tracks_footer_after_resize() {
+    let mut a = App::new(false);
+    let id = a.current().unwrap();
+    let menu = Panel::Select(id, Selector::Project);
+    frame(&mut a, 1500.);
+    a.show(menu.clone(), Rect::new(900., 440., 120., 22.));
+    for w in [1500., 910., 1220.] {
+        frame(&mut a, w);
+        assert_eq!(a.popup.as_ref().unwrap().anchor, button(&a, &Action::Open(menu.clone())));
+    }
+}
+
+#[test]
+fn normal_bounds_survive_maximize_tray_shutdown_dpi_and_display_removal() {
+    let mut a = scene(0);
+    let bounds = Placement { x: -1450, y: 170, width: 1200, height: 810, maximized: true, monitor: [-1920, 0], dpi: 144 };
+    let mut cx = Window { placement: Some(bounds), ..Window::default() };
+    a.event(Event::Visible(false), &mut cx);
+    let saved = a.settings.window.unwrap();
+    assert!(saved.maximized);
+    assert_eq!((saved.x, saved.width), (-1450, 1200));
+    cx.placement = Some(Placement { width: 0, height: 0, maximized: false, ..bounds });
+    a.event(Event::SessionEnding, &mut cx);
+    let persisted = a.take_effects().into_iter().find_map(|e| if let Effect::SaveSettings(s) = e { Some(s) } else { None }).unwrap();
+    let settings: Settings = serde_json::from_slice(&serde_json::to_vec(&persisted).unwrap()).unwrap();
+    assert_eq!(settings.window, Some(saved));
+    let normal = Placement { maximized: false, ..bounds };
+    let restored = normal.fit([0, 0], [0, 32, 1024, 740], 96, (640., 480.)).unwrap();
+    assert_eq!((restored.width, restored.height), (800, 540));
+    assert!(!restored.maximized);
+    assert_eq!(restored.x, 224);
+    assert!(restored.y >= 32 && restored.y + restored.height as i32 <= 740);
+    assert!(Placement { width: 0, ..bounds }.fit([0, 0], [0, 32, 1024, 740], 96, (640., 480.)).is_none());
+}
+
+#[test]
+fn blur_is_opt_in_and_only_requested_with_transparent_native_support() {
+    let mut a = scene(0);
+    let mut gfx = Gfx::new(TestText, 1024);
+    a.settings.appearance.transparent = true;
+    a.show(Panel::Settings, Rect::default());
+    a.category(preferences::Page::Appearance);
+    a.frame(&mut gfx, info(1140., 960.));
+    assert!(!gfx.request_blur);
+    a.setting(preferences::Setting::Blur);
+    assert!(!a.settings.appearance.blur);
+    gfx.supports_blur = true;
+    a.frame(&mut gfx, info(1140., 960.));
+    a.setting(preferences::Setting::Blur);
+    a.frame(&mut gfx, info(1140., 960.));
+    assert!(gfx.request_blur);
+    gfx.supports_transparency = false;
+    a.frame(&mut gfx, info(1140., 960.));
+    assert!(!gfx.request_blur);
+    assert!(a.settings.appearance.blur);
+    gfx.supports_transparency = true;
+    a.settings.appearance.transparent = false;
+    a.frame(&mut gfx, info(1140., 960.));
+    assert!(!gfx.request_blur);
+}

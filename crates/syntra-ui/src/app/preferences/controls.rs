@@ -22,6 +22,15 @@ fn wrap<'a, B: TextBackend>(ui: &mut Ui<'_, B>, mut value: &'a str, w: f32, styl
 fn geometry<'a, B: TextBackend>(ui: &mut Ui<'_, B>, item: &'a Item, width: f32, top: f32) -> Card<'a> {
     let k = ui.scale;
     let large = ui.text_scale.max(1.);
+    if item.name == "Syntra" && item.action == A::Disabled {
+        let stack = width < 340. * k * large;
+        let size = ((width / k - 240.) * 0.52).clamp(96., 152.) * k;
+        let w = (width - 32. * k - if stack { 0. } else { size + 20. * k }).max(40. * k);
+        let hint = wrap(ui, &item.detail, w, Style::Control, 4);
+        let text = ui.line_height(Style::Heading(2)) + ui.line_height(Style::Caption) + 12. * k + ui.line_height(Style::Control) * hint.len() as f32;
+        let height = if stack { size + text + 32. * k } else { size.max(text) + 24. * k };
+        return Card { name: vec![], hint, control: size, top, height: height.round(), stack };
+    }
     let control = if item.checked.is_some() {
         60.
     } else if item.value.is_some() {
@@ -31,7 +40,7 @@ fn geometry<'a, B: TextBackend>(ui: &mut Ui<'_, B>, item: &'a Item, width: f32, 
     };
     let stack = width < 420. * k * large && control > 90.;
     let control = (control * k * large).min(width * if stack { 0.94 } else { 0.45 }).round();
-    let w = (width - 32. * k - if item.name == "Syntra" { 52. * k } else { 0. } - if !stack && control > 0. { control + 18. * k } else { 0. }).max(40. * k);
+    let w = (width - 32. * k - item.indent as f32 * 14. * k - if !stack && control > 0. { control + 18. * k } else { 0. }).max(40. * k);
     let name = wrap(ui, if matches!(item.action, A::Connect(_) | A::Check(_)) { item.value.as_deref().unwrap_or_default() } else { &item.name }, w, Style::Control, 4);
     let hint = wrap(ui, &item.detail, w, Style::Caption, if matches!(item.decor, Decor::Footnote) { 640 } else { 4 });
     let content = ui.line_height(Style::Control) * name.len() as f32 + ui.line_height(Style::Caption) * hint.len() as f32;
@@ -101,8 +110,10 @@ impl App {
                 let row = Rect::new(r.x + 12. * k, start + i as f32 * step, nav - 24. * k, step - 3. * k);
                 let label = category.label(l);
                 let current = category == page && !filter;
-                if current || ui.hovered(row) {
-                    ui.gfx.dl.round_rect(row, if current { p.selected } else { p.hover }, 7. * k)
+                if current {
+                    ui.gfx.dl.round_rect(row, p.selected, 7. * k)
+                } else if let Some(color) = sf.feedback.hover(ui, row, ui.hovered(row)) {
+                    ui.gfx.dl.round_rect(row, color, 7. * k)
                 }
                 ui.label(row.inset(11. * k, 0.), label, Style::Control, if current { p.text } else { p.secondary });
                 let available = category == Page::About && update_available;
@@ -160,6 +171,9 @@ impl App {
                 }
             }
         }
+        if !filter {
+            sf.feedback.page(ui, pop.field, page, start);
+        }
         ui.gfx.dl.confine(start, view);
         sf.clip(None);
         if total > view.h {
@@ -171,7 +185,9 @@ impl App {
         }
         if let Some((kind, selected)) = self.preferences.menu {
             if let Some(a) = menu_anchor {
-                self.draw_choices(ui, a, kind, selected)
+                let first = ui.gfx.dl.instances.len();
+                self.draw_choices(ui, a, kind, selected);
+                self.surface.feedback.dropdown(ui, kind, first);
             } else {
                 self.preferences.menu = None
             }
@@ -212,8 +228,10 @@ impl App {
         }
         for (i, value) in options.iter().enumerate().skip(start).take(count) {
             let row = Rect::new(b.x + 4. * k, b.y + head + 4. * k + step * (i - start) as f32, b.w - 8. * k, step);
-            if i == selected || ui.hovered(row) {
+            if i == selected {
                 ui.gfx.dl.round_rect(row, p.selected, 5. * k)
+            } else if let Some(color) = sf.feedback.hover(ui, row, ui.hovered(row)) {
+                ui.gfx.dl.round_rect(row, color, 5. * k)
             }
             let mut label = row.inset(8. * k, 0.);
             if kind == Select::Accent {
@@ -261,14 +279,45 @@ fn draw_card<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface, row: Rect, ca
         sf.put(row, A::Disabled, Role::Heading, &item.name);
         return row;
     }
-    let enabled = item.action != A::Disabled;
+    let enabled = item.action != A::Disabled && !(matches!(item.action, A::Check(_)) && item.name == Lang(ui.russian).t(L::Checking));
     let hovered = enabled && ui.hovered(row);
     let mut at = row.inset(16. * k, 0.);
-    let brand = item.name == "Syntra" && !enabled;
-    if brand {
-        at.x += 52. * k;
-        at.w -= 52. * k;
+    if item.name == "Syntra" && !enabled {
+        let size = card.control;
+        let icon = if card.stack { Rect::new((row.x + (row.w - size) * 0.5).round(), row.y + 12. * k, size, size) } else { Rect::new(at.x, (row.y + (row.h - size) / 2.).round(), size, size) };
+        paint::brand(ui, icon);
+        if !card.stack {
+            at.x += size + 20. * k;
+            at.w -= size + 20. * k;
+        }
+        let head = ui.line_height(Style::Heading(2));
+        let sub = ui.line_height(Style::Caption);
+        let line = ui.line_height(Style::Control);
+        let h = head + sub + 12. * k + line * card.hint.len() as f32;
+        let mut y = if card.stack { icon.bottom() + 8. * k } else { (row.y + (row.h - h) * 0.5).round() };
+        let mut label = |ui: &mut Ui<'_, B>, s: &str, style, color, height| {
+            let bounds = Rect::new(at.x, y, at.w, height);
+            if card.stack {
+                center(ui, bounds, s, style, color)
+            } else {
+                ui.label(bounds, s, style, color);
+            }
+            y += height;
+        };
+        label(ui, &item.name, Style::Heading(2), p.text, head);
+        label(ui, env!("CARGO_PKG_VERSION"), Style::Caption, p.secondary, sub + 12. * k);
+        for text in &card.hint {
+            label(ui, text, Style::Control, p.secondary, line);
+        }
+        if let Some(node) = sf.put(row, A::Disabled, Role::Text, &item.name) {
+            node.value.clone_from(&item.value);
+            node.help = Some(item.detail.clone());
+        }
+        return row;
     }
+    let inset = item.indent as f32 * 14. * k;
+    at.x += inset;
+    at.w -= inset;
     let height = 32. * k * ui.text_scale.max(1.);
     let mut button = if card.stack { Rect::new(at.x, row.bottom() - 10. * k - height, at.w, height) } else { Rect::new(at.right() - card.control, row.y + (row.h - height) / 2., card.control, height) };
     let width = if card.stack || card.control == 0. { at.w } else { button.x - at.x - 18. * k };
@@ -276,15 +325,12 @@ fn draw_card<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface, row: Rect, ca
     let heading = ui.line_height(Style::Control);
     let sub = ui.line_height(Style::Caption);
     let mut y = row.y + (text_h - heading * card.name.len() as f32 - sub * card.hint.len() as f32) * 0.5;
-    ui.gfx.dl.round_rect(row, if hovered { p.hover } else { p.sidebar }, 7. * k);
-    if !p.dark && !hovered {
-        ui.gfx.dl.round_rect(row, p.input, 7. * k)
+    ui.gfx.dl.round_rect(row, if p.dark { p.sidebar } else { p.input }, 7. * k);
+    if let Some(color) = sf.feedback.hover(ui, row, hovered) {
+        ui.gfx.dl.round_rect(row, color, 7. * k);
     }
     if active && enabled {
         ui.gfx.dl.outline(row, p.outline, 7. * k, k);
-    }
-    if brand {
-        crate::app::paint::brand(ui, Rect::new(row.x + 16. * k, row.y + (row.h - 40. * k) / 2., 40. * k, 40. * k));
     }
     for label in &card.name {
         ui.label(Rect::new(at.x, y, width, heading), label, Style::Control, p.text);
@@ -297,16 +343,21 @@ fn draw_card<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface, row: Rect, ca
     let value = if matches!(item.action, A::Connect(_) | A::Check(_)) { &item.name } else { item.value.as_deref().unwrap_or_default() };
     let slider = matches!(item.action, A::Setting(Setting::Slider(_)));
     if !slider {
-        if let Some(n) = sf.put(row, item.action.clone(), if enabled { Role::MenuItem } else { Role::Text }, &item.name) {
+        if let Some(n) = sf.put(row, if enabled { item.action.clone() } else { A::Disabled }, if enabled { Role::MenuItem } else { Role::Text }, &item.name) {
             n.selected = item.checked.or(Some(active));
             n.value.clone_from(&item.value);
             if !item.detail.is_empty() {
                 n.help = Some(item.detail.clone());
             }
+            if hovered && n.bounds == row && card.name.as_slice() == [item.name.as_str()] && (item.detail.is_empty() || card.hint.as_slice() == [item.detail.as_str()]) {
+                sf.visible_hint = Some(n.id);
+            }
         }
     }
+    let first = ui.gfx.dl.instances.len();
     if let Some(on) = item.checked {
-        paint::toggle(ui, button, on);
+        let position = if let A::Setting(key) = item.action { sf.feedback.switch(ui, key, on) } else { f32::from(on) };
+        paint::toggle(ui, button, position);
     } else if let A::Setting(Setting::Slider(kind)) = item.action {
         let val = (55. * k * ui.text_scale.max(1.)).min(button.w * 0.4);
         let hit = Rect::new(button.x + 7. * k, button.y, (button.w - val - 18. * k).max(1.), height);
@@ -323,6 +374,8 @@ fn draw_card<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface, row: Rect, ca
         }
     } else if matches!(item.action, A::Setting(Setting::Menu(_))) {
         draw_combo(ui, button, value);
+    } else if matches!(item.action, A::Check(_) | A::Connect(_)) || !enabled && value == Lang(ui.russian).t(L::Checking) {
+        paint::dialog_button(ui, button, value, if enabled { paint::ButtonTone::Primary } else { paint::ButtonTone::Busy }, active);
     } else if !value.is_empty() {
         if let A::Setting(Setting::Bind(id)) = item.action {
             let reset = Rect::new(button.right() - 32. * k, button.y, 32. * k, button.h);
@@ -334,6 +387,9 @@ fn draw_card<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface, row: Rect, ca
             ui.gfx.dl.outline(button, p.outline, 6. * k, k);
         }
         center(ui, button.inset(6. * k, 0.), value, Style::Control, if enabled { p.text } else { p.secondary });
+    }
+    if !enabled && item.indent > 0 {
+        ui.gfx.dl.fade(first, 0.5);
     }
     button
 }

@@ -4,7 +4,7 @@ members = ["crates/*", "tools/syntra-lab"]
 default-members = ["crates/syntra"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "MIT"
 rust-version = "1.98"
@@ -43,7 +43,6 @@ serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.10.9"
 smallvec = "1.15"
 unicode-segmentation = "1.12"
-vt100 = { version = "0.18.1", default-features = false }
 unicode-bidi = "0.3"
 unicode-linebreak = "0.1"
 windows = "0.101"

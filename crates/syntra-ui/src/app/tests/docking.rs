@@ -1,6 +1,8 @@
 use super::*;
 use sidebar::Section;
 
+mod pair_drop;
+
 fn sidebar_press(a: &mut App, cx: &mut Window, origin: Action) -> Point {
     let r = a.surface.hits.iter().find(|h| a.surface.actions[h.action].1 == origin && a.surface.actions[h.action].2 == Region::Sidebar).unwrap().area;
     let at = Point { x: r.x + r.w * 0.5, y: r.y + r.h * 0.5 };
@@ -174,4 +176,44 @@ fn zoomed_split_checks_all_hidden_columns_and_rejects_overflow() {
     assert_eq!(a.layout, before);
     drag(&mut a, &mut cx, Action::New(first), 1110., 300., None);
     assert_eq!(a.layout, before);
+}
+
+#[test]
+fn closing_split_replays_glyphs_without_live_controls_and_never_resurrects_the_tab() {
+    let mut a = scene(1);
+    a.motion = true;
+    a.settings.reduce_motion = false;
+    a.settings.sidebar_open = false;
+    let mut gfx = Gfx::new(TestText, 2048);
+    let mut cx = Window::default();
+    let base = info(1280., 820.);
+    let render = |app: &mut App, g: &mut Gfx<TestText>, ms| app.frame(g, FrameInfo { now: base.now + Duration::from_millis(ms), ..base });
+    render(&mut a, &mut gfx, 0);
+    let survivor = a.layout.focused();
+    a.run(Action::Split(Side::Right), Rect::default(), &mut cx);
+    let new = a.layout.focused();
+    let tab = a.layout.pane(new).unwrap().active.unwrap();
+    render(&mut a, &mut gfx, 5);
+    assert_eq!(a.solved.area(new).unwrap().w, 0.);
+    render(&mut a, &mut gfx, 61);
+    let mid = a.solved.area(new).unwrap();
+    assert!(mid.w > 0. && mid.w < 640.);
+    render(&mut a, &mut gfx, 245);
+    let target = a.solved.area(new).unwrap();
+    assert!(target.w > mid.w);
+    a.run(Action::Close(tab), Rect::default(), &mut cx);
+    render(&mut a, &mut gfx, 250);
+    render(&mut a, &mut gfx, 323);
+    assert!(a.layout.tab(tab).is_err());
+    assert!(a.solved.area(new).is_none());
+    let live = a.solved.area(survivor).unwrap();
+    assert!(live.w > 640. && live.w < 1280.);
+    assert!(gfx.dl.instances.iter().any(|i| i.rect[0] > live.w && i.clip[0] >= live.w && i.uv[2] > 0. && i.rect[1] > 40. && i.rect[1] < 800.));
+    assert!(!a.surface.actions.iter().any(|(_, act, _)| *act == Action::Focus(new)));
+    render(&mut a, &mut gfx, 465);
+    assert_eq!(a.solved.area(survivor).unwrap().w, 1280.);
+    a.settings.reduce_motion = true;
+    a.run(Action::Split(Side::Bottom), Rect::default(), &mut cx);
+    render(&mut a, &mut gfx, 470);
+    assert_eq!(a.solved.panes, a.layout.solve(a.space, MIN, 1.).panes);
 }

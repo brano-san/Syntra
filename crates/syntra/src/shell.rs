@@ -1,6 +1,7 @@
 use crate::boot::{Boot, Outlets, prepare};
 use crate::desktop::{Ask, save_copy};
 use crate::hosts::Hosts;
+use crate::hosts::monitor::Monitor;
 pub use crate::notifications::Response as NotificationResponse;
 use crate::notifications::Desktop;
 use syntra_ui::app::notifications::Request as NotificationRequest;
@@ -37,11 +38,14 @@ pub struct Shell {
     updater: Option<crate::update::Port>,
     runtime: Option<Runtime>,
     hosts: Option<Hosts>,
+    monitor: Option<Monitor>,
+    monitoring: bool,
     updates: Option<Receiver<Update>>,
     finished: Option<Receiver<Option<u32>>>,
     loaded: bool,
     initial_reads: usize,
     ready_to_show: bool,
+    pending_window: Option<syntra_gfx::shell::Placement>,
     began: Instant,
     asked: HashSet<Target>,
     local_due: Option<Instant>,
@@ -69,11 +73,14 @@ impl Shell {
             updater: None,
             runtime: None,
             hosts: None,
+            monitor: None,
+            monitoring: false,
             updates: None,
             finished: None,
             loaded: false,
             initial_reads: 0,
             ready_to_show: !cfg!(windows),
+            pending_window: None,
             began: Instant::now(),
             asked: HashSet::new(),
             local_due: None,
@@ -122,7 +129,7 @@ impl Shell {
     }
 
     pub fn ready_to_show(&self) -> bool {
-        self.ready_to_show
+        self.ready_to_show && self.pending_window.is_none()
     }
 
     fn drain_updates(&mut self) -> bool {
@@ -133,6 +140,14 @@ impl Shell {
         while self.app.accepts_updates() && start.elapsed() < Duration::from_millis(2) {
             let Ok(update) = updates.try_recv() else { break };
             if let Update::Loaded(snapshot) = &update {
+                if !self.loaded {
+                    self.pending_window = snapshot.settings.window.map(|w| syntra_gfx::shell::Placement { x: w.x, y: w.y, width: w.width, height: w.height, maximized: w.maximized, monitor: w.monitor, dpi: w.dpi }).filter(|w| w.valid());
+                    if self.pending_window.is_some() {
+                        if let Some(waker) = &self.waker {
+                            waker.wake();
+                        }
+                    }
+                }
                 self.loaded = true;
                 self.app.hold(None);
                 self.local_due = Some(Instant::now() + ASK_PROVIDERS_AFTER);
@@ -178,6 +193,10 @@ impl Shell {
     }
 
     fn receive(&mut self, cx: &mut dyn WindowCx) {
+        if let Some(reading) = self.monitor.as_ref().and_then(Monitor::receive) {
+            self.app.set_process_usage(Some(reading));
+            cx.request_frame();
+        }
         match self.boot.as_ref().and_then(|boot| boot.try_recv().ok()) {
             Some(Boot::Running(runtime, hosts)) => {
                 self.runtime = Some(runtime);
@@ -306,7 +325,7 @@ impl Shell {
                         self.app.update(Update::QuotaChecked { request: *request, success: false });
                         None
                     }
-                    Effect::Submit(sub) | Effect::ClaudeSlash { submission: sub, .. } => {
+                    Effect::Submit(sub) | Effect::ConfirmedSlash { submission: sub, .. } => {
                         self.app.update(Update::SubmissionResult { session: sub.session, message: sub.message.clone(), stored: false });
                         Some(sub.session)
                     }
@@ -320,6 +339,10 @@ impl Shell {
                     }
                     Effect::Queue { session, message, action: syntra_ui::effect::QueueAction::Finish(_) } => {
                         self.app.update(Update::QueueEditFinished { session: *session, message: message.clone(), success: false });
+                        Some(*session)
+                    }
+                    Effect::ClearSession { session, .. } => {
+                        self.app.update(Update::ClearResult { session: *session, revision: None, released: false });
                         Some(*session)
                     }
                     Effect::DeleteSession { session } => {
@@ -396,7 +419,29 @@ impl Shell {
         }
     }
 
+    fn sync_monitor(&mut self) {
+        let enabled = self.loaded && self.runtime.is_some() && self.shown && !self.hidden && self.app.show_process_usage();
+        if self.monitoring == enabled {
+            return;
+        }
+        self.monitoring = enabled;
+        self.monitor = None;
+        self.app.set_process_usage(None);
+        if enabled {
+            if let (Some(hosts), Some(waker)) = (&self.hosts, &self.waker) {
+                match Monitor::start(hosts.clone(), waker.clone()) {
+                    Ok(monitor) => self.monitor = Some(monitor),
+                    Err(_) => self.app.set_process_usage(Some(syntra_ui::model::ProcessUsage { partial: true, ..Default::default() })),
+                }
+            }
+        }
+    }
+
     fn settle(&mut self, cx: &mut dyn WindowCx) {
+        if let Some(window) = self.pending_window.take() {
+            cx.restore_placement(window);
+            cx.request_frame();
+        }
         if let Some(folder) = syntra_gfx::diagnostics::take_folder() {
             if !cx.open_path(folder) {
                 syntra_gfx::diagnostics::folder_failed()
@@ -412,6 +457,7 @@ impl Shell {
             self.hidden = true;
             cx.hide();
         }
+        self.sync_monitor();
         if let Some(desktop) = &mut self.desktop {
             desktop.post(&mut self.app, self.waker.as_ref());
             desktop.receive(&mut self.app, cx);
@@ -421,6 +467,8 @@ impl Shell {
 }
 
 impl Application for Shell {
+    const MANAGES_FRAME: bool = true;
+
     fn prefers_hardware(&self) -> bool {
         self.visible.1.iter().any(|&id| self.app.has_history(id))
     }
@@ -485,6 +533,7 @@ impl Application for Shell {
         let waiting = SHOW_WITHIN.checked_sub(self.began.elapsed()).filter(|left| !left.is_zero());
         if !self.loaded && (self.boot.is_some() || self.runtime.is_some()) {
             if waiting.is_some() && !self.ready_to_show {
+                gfx.begin(Default::default());
                 return FrameOutcome { next: waiting, ..Default::default() };
             }
             if waiting.is_none() {
@@ -505,6 +554,7 @@ impl Application for Shell {
             }
         }
         self.initialized |= self.loaded;
+        self.sync_monitor();
         if self.drain_updates() {
             outcome.next = Some(Duration::ZERO);
         }
@@ -534,6 +584,7 @@ impl Application for Shell {
     }
 
     fn stop(&mut self) {
+        self.monitor = None;
         if let Some(port) = self.updater.take() {
             if port.restarting && self.app.shutdown_complete() {
                 if let Some(runtime) = self.runtime.take() {

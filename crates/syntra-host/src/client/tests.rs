@@ -87,6 +87,8 @@ fn edit_review_is_refused_locally_on_protocol_four_without_breaking_git_inspecti
     let launch = Launch { program: Program::Named("codex".into()), cwd: "/repo".into(), args: vec![], env: vec![] };
     let id = host.request(Request::Maintenance { launch, provider: syntra_core::event::ProviderKind::Codex, install: None });
     assert!(matches!(seen.recv_timeout(wait), Ok(HostEvent::Reply { id: got, result: Err(HostError { kind: HostErrorKind::Unsupported, .. }) }) if got == id));
+    let id = host.request(Request::ProcessUsage);
+    assert!(matches!(seen.recv_timeout(wait), Ok(HostEvent::Reply { id: got, result: Err(HostError { kind: HostErrorKind::Unsupported, .. }) }) if got == id));
     let id = host.request(Request::ReadGit { cwd: "/repo".into(), query: GitQuery::Worktrees });
     assert!(matches!(commands.recv_timeout(wait), Ok(ToHost::Request { id: got, request: Request::ReadGit { .. } }) if got == id));
 }

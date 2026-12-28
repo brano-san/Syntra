@@ -38,7 +38,7 @@ pub struct CommandEnvelope {
 #[derive(Clone, Debug, PartialEq)]
 pub enum AgentCommand {
     Send { message: NativeId, text: Arc<str>, attachments: Vec<Attachment>, settings: ProviderSettings },
-    ClaudeSlash { connection: ConnectionId, message: NativeId, text: Arc<str>, settings: ProviderSettings },
+    ConfirmedSlash { connection: ConnectionId, message: NativeId, text: Arc<str>, settings: ProviderSettings },
     Steer { turn: NativeId, message: NativeId, text: Arc<str>, attachments: Vec<Attachment> },
     Interrupt { turn: NativeId },
     ResolveApproval { id: ApprovalId, option: String, answers: Answers, note: Option<String> },
@@ -83,6 +83,19 @@ pub fn claude_slash_allowed(name: &str) -> bool {
             | "remote-control" | "rc" | "permissions" | "allowed-tools" | "sandbox" | "background" | "bg" | "fork" | "branch" | "access" | "passes" | "rate-limit-options" | "usage-credits" => false,
             _ => true,
         }
+}
+
+pub fn acp_slash_allowed(name: &str) -> bool {
+    matches!(name, "compact" | "review" | "usage" | "session-stats" | "stats" | "context" | "summary" | "explain" | "test" | "web")
+}
+
+pub fn confirmed_slash_invocation(provider: crate::event::ProviderKind, text: &str) -> Option<&str> {
+    use crate::event::ProviderKind;
+    match provider {
+        ProviderKind::Claude => claude_slash_invocation(text),
+        ProviderKind::Acp(_) => claude_slash_name(text).filter(|name| acp_slash_allowed(name) && !text.contains(['\0', '\u{1e}', '\u{1f}'])),
+        ProviderKind::Codex => None,
+    }
 }
 
 pub fn claude_slash_invocation(text: &str) -> Option<&str> {

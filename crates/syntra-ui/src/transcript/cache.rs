@@ -210,12 +210,12 @@ impl Cache {
         result
     }
 
-    pub fn assistant<'a>(&mut self, src: &'a str, codex: bool, streaming: bool) -> &'a str {
+    pub fn assistant<'a>(&mut self, src: &'a str, codex: bool, streaming: bool, ru: bool) -> &'a str {
         if !codex {
             return src;
         }
         let presentation = self.presentation.get_or_insert_with(Default::default);
-        presentation.append(src, streaming);
+        presentation.append_localized(src, streaming, ru);
         &src[..presentation.visible_end]
     }
 

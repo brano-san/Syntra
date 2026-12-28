@@ -184,7 +184,7 @@ fn countdown(l: Lang, reset: i64, now: i64) -> String {
 }
 
 pub(super) struct Toolbar {
-    target: Target,
+    pins: Vec<QuotaPin>,
     russian: bool,
     offset: i64,
     at: i64,
@@ -194,8 +194,8 @@ pub(super) struct Toolbar {
 }
 
 impl Toolbar {
-    fn setup(app: &App, provider: ProviderKind, target: &Target) -> Option<L> {
-        match app.setup.get(&(provider, target.clone(), app.selected_scope(provider, target).login)) {
+    fn setup(app: &App, scope: &QuotaScope) -> Option<L> {
+        match app.setup.get(&(scope.provider, scope.target.clone(), scope.login)) {
             Some(ProviderSetup::Checking) => Some(L::Checking),
             Some(ProviderSetup::SignedOut { .. }) => Some(L::SignedOut),
             _ => None,
@@ -203,16 +203,18 @@ impl Toolbar {
     }
 
     fn current(&self, app: &App, l: Lang, now: i64) -> bool {
-        let target = app.quota_target();
-        if self.russian != l.0 || self.offset != app.utc_offset_ms || self.target != *target || matches!((&self.target, target), (Target::Wsl(old), Target::Wsl(new)) if old.distro != new.distro) {
+        if self.russian != l.0 || self.offset != app.utc_offset_ms || self.pins != app.settings.quota_pins {
             return false;
         }
         let day = |t: i64| t.saturating_add(self.offset).div_euclid(86_400_000);
-        if day(self.at) != day(now) || !self.groups.iter().map(|g| g.provider).eq(app.settings.enabled_providers()) {
+        let follow = !self.pins.iter().take(QUOTA_PIN_LIMIT).any(|p| app.settings.enabled(p.scope.provider));
+        let unchanged = if follow { self.groups.iter().map(|g| g.provider).eq(app.settings.quota_providers()) } else { self.groups.iter().filter_map(|g| g.pin.as_ref()).eq(self.pins.iter().take(QUOTA_PIN_LIMIT).filter(|p| app.settings.enabled(p.scope.provider))) };
+        if day(self.at) != day(now) || !unchanged {
             return false;
         }
         self.groups.iter().all(|g| {
-            if g.scope != app.selected_scope(g.provider, target) || g.setup != Self::setup(app, g.provider, target) {
+            let (scope, available) = app.bar_scope(g.provider, g.pin.as_ref());
+            if g.scope != scope || g.available != available || g.setup != Self::setup(app, &scope) || g.offline != app.quota_offline(&scope) {
                 return false;
             }
             let Some(q) = app.quota.entry(&g.scope) else { return true };
@@ -224,27 +226,44 @@ impl Toolbar {
     }
 
     fn new(app: &App, l: Lang, now: i64) -> Self {
-        let target = app.quota_target();
         let mut ticking = false;
         let mut help = String::new();
         let mut groups = Vec::with_capacity(2);
-        for provider in app.settings.enabled_providers() {
+        let pins = &app.settings.quota_pins;
+        let mut sources: Vec<_> = pins.iter().take(QUOTA_PIN_LIMIT).filter(|p| app.settings.enabled(p.scope.provider)).map(|p| (p.scope.provider, Some(p))).collect();
+        if sources.is_empty() {
+            sources.extend(app.settings.quota_providers().map(|p| (p, None)));
+        }
+        for (provider, pin) in sources {
             if !groups.is_empty() {
                 help.push('\n');
             }
-            let setup = Self::setup(app, provider, target);
-            let scope = app.selected_scope(provider, target);
-            let q = app.quota.entry(&scope);
-            if scope.login.is_some() || !app.settings.logins.is_empty() {
+            let (scope, available) = app.bar_scope(provider, pin);
+            let target = &scope.target;
+            let setup = Self::setup(app, &scope);
+            let offline = app.quota_offline(&scope);
+            let q = app.quota.entry(&scope).filter(|_| available && setup != Some(L::SignedOut));
+            let alias = pin.map(QuotaPin::alias);
+            if let Some(alias) = &alias {
+                help.push_str(&format!("{} · {alias}\n", provider.label()));
+            } else if scope.login.is_some() || !app.settings.logins.is_empty() {
                 help.push_str(&format!("{} · {} · {}\n", provider.label(), app.login_name(&scope), l.target(target)));
             }
+            if offline && q.is_some() {
+                help.push_str(if l.0 { "Нет подключения\n" } else { "Not connected\n" });
+            }
             let mut gauges = vec![];
-            if q.is_some_and(|e| e.blocked == Some(true)) {
+            if !available {
+                help.push_str(if l.0 { "Аккаунт недоступен" } else { "Account unavailable" });
+            } else if q.is_some_and(|e| e.blocked == Some(true)) {
                 help.push_str(&format!("{} · {}", provider.label(), l.t(L::Blocked)));
                 gauges.push(Gauge { window: String::new(), reading: Reading::Threshold(BucketStatus::Exhausted), value: "!".into(), reset: String::new() });
             } else if let Some(q) = q.filter(|q| !q.buckets.is_empty()) {
                 for m in q.ordered().into_iter().take(2) {
-                    let reading = q.reading(m, now);
+                    let reading = match q.reading(m, now) {
+                        Reading::Percent { used, .. } if offline => Reading::Percent { used, stale: true },
+                        r => r,
+                    };
                     let reset = m.bucket.resets_at_ms.filter(|t| *t > now).map(|t| countdown(l, t, now)).unwrap_or_default();
                     if !reset.is_empty() || matches!(reading, Reading::Percent { stale: false, .. }) {
                         ticking = true;
@@ -265,9 +284,9 @@ impl Toolbar {
                 let state = setup.filter(|s| *s != L::Checking || q.is_none()).map_or_else(|| reason(l, q), |s| l.t(s));
                 help.push_str(&format!("{} · {} · {}", provider.label(), l.target(target), l.pick(state)));
             }
-            groups.push(Group { scope, provider, gauges, setup })
+            groups.push(Group { scope, provider, gauges, setup, pin: pin.cloned(), available, offline, alias })
         }
-        Self { target: target.clone(), at: now, offset: app.utc_offset_ms, russian: l.0, groups, help, ticking }
+        Self { pins: pins.clone(), at: now, offset: app.utc_offset_ms, russian: l.0, groups, help, ticking }
     }
 }
 
@@ -279,6 +298,10 @@ struct Gauge {
 }
 
 struct Group {
+    pin: Option<QuotaPin>,
+    available: bool,
+    offline: bool,
+    alias: Option<String>,
     scope: QuotaScope,
     provider: ProviderKind,
     gauges: Vec<Gauge>,
@@ -301,6 +324,9 @@ impl Group {
     fn width<B: TextBackend>(&self, ui: &mut Ui<'_, B>, layout: Layout) -> f32 {
         let k = ui.scale;
         let mut w = if layout.icons { 20. * k } else { 0. };
+        if let Some(alias) = &self.alias {
+            w += ui.measure(alias, Style::Caption) + 5. * k;
+        }
         if layout.names {
             w += ui.measure(self.provider.label(), Style::Control) + 6. * k;
         }
@@ -334,6 +360,9 @@ impl Group {
         if layout.names {
             x += label(ui, x, self.provider.label(), Style::Control, p.text) + 6. * k;
         }
+        if let Some(alias) = &self.alias {
+            x += label(ui, x, alias, Style::Caption, p.secondary) + 5. * k;
+        }
         if self.gauges.is_empty() {
             label(ui, x, "—", Style::Caption, p.secondary);
         }
@@ -361,8 +390,52 @@ impl Group {
 }
 
 impl App {
+    fn quota_offline(&self, scope: &QuotaScope) -> bool {
+        match self.hosts.get(&scope.target) {
+            Some(HostStatus::Ready(_)) => false,
+            None => !scope.target.is_local(),
+            _ => true,
+        }
+    }
+
+    fn bar_scope(&self, provider: ProviderKind, pin: Option<&QuotaPin>) -> (QuotaScope, bool) {
+        let scope = pin.map_or_else(|| self.selected_scope(provider, self.quota_target()), |p| p.scope.clone());
+        let Some(entry) = self.quota.entry(&scope) else { return (scope, pin.is_none()) };
+        if pin.is_some() && (entry.pin().as_ref() != pin || !self.settings.accepts_login(&scope)) {
+            return (scope, false);
+        }
+        if Toolbar::setup(self, &scope) == Some(L::SignedOut) {
+            return (scope, true);
+        }
+        let peer = self.quota.entries().iter().filter(|q| self.settings.accepts_login(&q.scope) && entry.equivalent(q) && Toolbar::setup(self, &q.scope) != Some(L::SignedOut)).min_by_key(|q| (self.quota_offline(&q.scope), !q.scope.target.is_local(), q.scope.login));
+        (peer.map_or(scope, |q| q.scope.clone()), true)
+    }
+
+    fn pinned_group(&self, group: &[QuotaScope]) -> Option<&QuotaPin> {
+        self.settings.quota_pins.iter().find(|pin| group.contains(&pin.scope) && self.quota.entry(&pin.scope).and_then(QuotaEntry::pin).as_ref() == Some(*pin))
+    }
+
+    pub(super) fn toggle_quota_pin(&mut self, choice: Option<QuotaPin>) {
+        let pins = &mut self.settings.quota_pins;
+        if let Some(pin) = choice {
+            if let Some(index) = pins.iter().position(|p| *p == pin) {
+                pins.remove(index);
+            } else if pins.len() < QUOTA_PIN_LIMIT && self.quota.entry(&pin.scope).and_then(QuotaEntry::pin).as_ref() == Some(&pin) {
+                pins.push(pin);
+            } else {
+                return;
+            }
+        } else {
+            pins.clear();
+        }
+        self.limits_bar = None;
+        self.save_settings();
+        self.refresh_choices();
+    }
+
     pub(super) fn can_check_usage(&self, scope: &QuotaScope) -> bool {
-        self.settings.enabled(scope.provider)
+        !scope.provider.is_acp()
+            && self.settings.enabled(scope.provider)
             && !matches!(self.checks.get(scope), Some(Check::Cooldown(_)))
             && (scope.target.is_local() || matches!(self.hosts.get(&scope.target), Some(HostStatus::Ready(_))))
             && !matches!(self.setup.get(&(scope.provider, scope.target.clone(), scope.login)), Some(ProviderSetup::SignedOut { .. } | ProviderSetup::Missing { .. } | ProviderSetup::Foreign { .. }))
@@ -499,16 +572,19 @@ impl App {
         let k = ui.scale;
         let settings = &self.settings;
         let title = ui.measure("Syntra", Style::Control) + 24. * k;
-        if self.held.is_some() || !settings.show_limits || settings.enabled_providers().next().is_none() || area.w < 48. * k {
+        if self.held.is_some() || !settings.show_limits || settings.quota_providers().next().is_none() || area.w < 24. * k {
             if area.w >= title {
                 let x = area.x + 4. * k;
                 paint::brand(ui, Rect::new(x, area.y + (area.h - 17. * k) / 2., 17. * k, 17. * k));
                 ui.label(Rect::new(x + 24. * k, area.y, title - 23. * k, area.h), "Syntra", Style::Control, ui.palette.secondary);
+                return area.x + title;
             }
-            return area.x + title + 8. * k;
+            return area.x;
         }
-        let drag = (area.w - 48. * k).min(64. * k);
-        let r = area.inset(drag * 0.5, 4. * k);
+        let centered = 2. * area.right() - self.size.w;
+        let available = if centered >= 112. * k { centered.min(area.w) } else { area.w };
+        let drag = (available - 48. * k).clamp(0., 64. * k);
+        let r = Rect::new(area.right() - available, area.y, available, area.h).inset(drag * 0.5, 4. * k);
         let l = Lang(ui.russian);
         let p = ui.palette;
         let now = ui.now_ms;
@@ -555,7 +631,9 @@ impl App {
         layout.bar += ((available - total(ui, groups, layout)).max(0.) / count as f32).min(24. * k);
         let content = total(ui, groups, layout);
         let mini = content > available;
-        let strip_w = if mini { 24. * k * groups.len() as f32 } else { content + 2. * pad + gap * groups.len().saturating_sub(1) as f32 };
+        let slots = ((r.w / (24. * k)).floor() as usize).max(1);
+        let overflow = groups.len().saturating_sub(slots);
+        let strip_w = if mini { 24. * k * groups.len().min(slots) as f32 } else { content + 2. * pad + gap * groups.len().saturating_sub(1) as f32 };
         let strip = Rect::new(((self.size.w - strip_w) * 0.5).clamp(r.x, (r.right() - strip_w).max(r.x)), r.y, strip_w, r.h);
         let open = self.popup.as_ref().is_some_and(|pop| pop.kind == Panel::Quota);
         let background = if open {
@@ -570,6 +648,10 @@ impl App {
         let mut x = strip.x + pad;
         for (i, group) in groups.iter().enumerate() {
             if mini {
+                if overflow > 0 && i + 1 == slots {
+                    ui.label(Rect::new(strip.right() - 23. * k, strip.y, 22. * k, strip.h), &format!("+{}", overflow + 1), Style::Caption, p.secondary);
+                    break;
+                }
                 let mid = strip.x + (12. + i as f32 * 24.) * k;
                 composer::provider(ui, group.provider, mid, strip.y + 11. * k);
                 bar(ui, Rect::new(mid - 8. * k, strip.y + 21. * k, 16. * k, 3. * k), group.gauges.first().map_or(Reading::Unavailable, |g| g.reading));
@@ -601,13 +683,25 @@ impl App {
                 title.push_str(&format!(" · {} {}", if l.0 { "Ошибок" } else { "Failed" }, progress.failed));
             }
         }
-        let active = self.settings.enabled_providers().any(|provider| self.usage_groups(provider).iter().any(|g| self.can_check_usage(&g[0])));
+        let active = self.settings.quota_providers().any(|provider| self.usage_groups(provider).iter().any(|g| self.can_check_usage(&g[0])));
         let action = if active { Action::RefreshGroup(None) } else { Action::Disabled };
         Item::new(if l.0 { "Обновить все" } else { "Refresh all" }, action).decor(Decor::Header(title))
     }
 
     pub(super) fn quotas(&self) -> Vec<Item> {
+        let ru = self.lang().0;
+        let mut follow = Item::new(if ru { "Следовать за активной вкладкой" } else { "Follow active tab" }, Action::PinQuota(None));
+        if self.settings.quota_pins.is_empty() {
+            follow.value = Some(if ru { "Включено" } else { "On" }.into());
+        }
         let mut rows = self.quota_rows(None);
+        rows.push(follow);
+        for pin in &self.settings.quota_pins {
+            if !self.settings.accepts_login(&pin.scope) || !self.settings.enabled(pin.scope.provider) || self.quota.entry(&pin.scope).filter(|q| !q.buckets.is_empty()).and_then(QuotaEntry::pin).as_ref() != Some(pin) {
+                let label = if ru { "Открепить недоступный аккаунт" } else { "Unpin unavailable account" };
+                rows.push(Item::new(format!("{label} · {} {}", pin.scope.provider.label(), pin.alias()), Action::PinQuota(Some(pin.clone()))));
+            }
+        }
         rows.push(self.account_link());
         rows
     }
@@ -617,7 +711,7 @@ impl App {
         let l = self.lang();
         let now = now_ms();
 
-        for provider in self.settings.enabled_providers().filter(|p| only.is_none_or(|scope| scope.provider == *p)) {
+        for provider in self.settings.quota_providers().filter(|p| only.is_none_or(|scope| scope.provider == *p)) {
             let groups = only.map_or_else(|| self.usage_groups(provider), |s| vec![vec![s.clone()]]);
             let eligible = groups.iter().filter(|g| self.can_check_usage(&g[0])).count();
             if eligible > 1 {
@@ -726,7 +820,25 @@ impl App {
                     if !prefix.is_empty() {
                         foot = format!("{prefix} · {foot}")
                     }
-                    rows.push(Item::new(foot, Action::Disabled).decor(Decor::Footnote));
+                    let mut row = Item::new(foot, Action::Disabled).decor(Decor::Footnote);
+                    if only.is_none() {
+                        let pinned = self.pinned_group(&group);
+                        if let Some(pin) = pinned.cloned().or_else(|| e.pin()) {
+                            let label = match (pinned.is_some(), l.0) {
+                                (false, true) => "Закрепить",
+                                (true, true) => "Открепить",
+                                (false, false) => "Pin",
+                                (true, false) => "Unpin",
+                            };
+                            let value = format!("{label} {}", pin.alias());
+                            if pinned.is_some() || self.settings.quota_pins.len() < QUOTA_PIN_LIMIT {
+                                row.action = Action::PinQuota(Some(pin));
+                                row.detail = if l.0 { "Показывать в заголовке" } else { "Show in title bar" }.into();
+                                row.value = Some(value);
+                            }
+                        }
+                    }
+                    rows.push(row);
                 } else {
                     let hint = if matches!(check, Some(Check::Pending(..) | Check::Cooldown(_))) {
                         label

@@ -53,6 +53,30 @@ fn import_paging_selected_filter_cancel_and_late_results() {
     frame(&mut a, 800.);
     assert!(a.popup.as_ref().unwrap().entries.iter().all(|entry| entry.name != "stale"));
     assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::ImportOne { .. })));
+    let remaining = |app: &App, n: usize| app.popup.as_ref().unwrap().entries.iter().any(|i| i.action == Action::Import(Pick::Import) && i.value.as_ref() == Some(&n.to_string()));
+    assert!(remaining(&a, 9));
+    choose(&mut a, Pick::Import);
+    let next = |app: &mut App, wanted: &str| {
+        app.take_effects()
+            .into_iter()
+            .find_map(|e| match e {
+                Effect::ImportOne { request, entry, .. } if entry.source.session.as_str() == wanted => Some(request),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let first = next(&mut a, "0");
+    a.update(Update::Imported { request: first, session: None, warnings: 0 });
+    frame(&mut a, 800.);
+    let second = next(&mut a, "1");
+    choose(&mut a, Pick::Cancel);
+    assert!(remaining(&a, 8));
+    a.imported(second, Some(SessionId(91)), 0);
+    frame(&mut a, 800.);
+    assert!(remaining(&a, 7));
+    assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::ImportOne { .. })));
+    choose(&mut a, Pick::Import);
+    assert_ne!(next(&mut a, "2"), second);
 }
 
 #[test]
@@ -332,4 +356,102 @@ fn import_context_button_fits_narrow_panes_and_disappears_after_binding() {
     a.chats.get_mut(&id).unwrap().meta.external_id = Some("new-thread".into());
     a.frame(&mut g, info(1100., 768.));
     assert!(!a.surface.tree.nodes.iter().any(|n| n.name == a.lang().t(L::ImportMessages)));
+}
+
+#[test]
+fn feedback35_source_scoped_listing_mapping_and_projectless_retry() {
+    let mut a = scene(1);
+    let linux = Target::wsl("guid", "Ubuntu", "dev");
+    let provider = ProviderKind::Codex;
+    let mut linux_only = project(42, "Работа");
+    linux_only.workspaces.retain(|w| w.root.target == linux);
+    let project_id = linux_only.id;
+    a.projects.push(linux_only);
+    a.open_import(Some(project_id));
+    assert!(a.popup.as_ref().unwrap().entries.iter().any(|i| i.action == Action::Import(Pick::Source(linux.clone())) && i.checked == Some(true)));
+    assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::BrowseImport { .. } | Effect::ConnectTarget { .. })));
+    a.projects.clear();
+    a.take_effects();
+    a.open_import(None);
+    let choose = |app: &mut App, pick| {
+        app.choose_import(pick);
+        frame(app, 1100.);
+    };
+    let has = |app: &App, choice: Pick| app.popup.as_ref().unwrap().entries.iter().any(|item| item.action == Action::Import(choice.clone()));
+    let browse = |app: &mut App, wanted: &Target| {
+        choose(app, Pick::Provider(provider));
+        let request = app
+            .take_effects()
+            .into_iter()
+            .find_map(|e| match e {
+                Effect::BrowseImport { request, target, .. } if &target == wanted => Some(request),
+                _ => None,
+            })
+            .unwrap();
+        let mut listing = Listing::default();
+        for target in [linux.clone(), Target::Local] {
+            listing.rows.push(Arc::new(Preview {
+                provider,
+                file: TargetPath { target, path: "folder/история чатов.jsonl".into() },
+                source: HistorySource { session: "same".into(), profile: 0, directory: "/home/dev/Проект с пробелами".into(), agent: None },
+                size: 11,
+                title: "Разбор".into(),
+                model: None,
+                date: None,
+                at_ms: 0,
+                count: Some(1),
+                damaged: false,
+            }));
+        }
+        app.update(Update::ImportListing { request, listing });
+        frame(app, 1100.);
+        assert!(has(app, Pick::Select(0)));
+        assert!(!has(app, Pick::Select(1)));
+        choose(app, Pick::Select(0));
+    };
+    choose(&mut a, Pick::Source(linux.clone()));
+    assert!(!has(&a, Pick::Projectless));
+    assert!(has(&a, Pick::Add));
+    assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::BrowseImport { .. } | Effect::ConnectTarget { .. })));
+    browse(&mut a, &linux);
+    assert!(!has(&a, Pick::Import));
+    let p = project(7, "Пример");
+    let w = p.workspaces[1].clone();
+    let id = p.id;
+    a.projects.push(p);
+    a.import_folder_added(id, w.id);
+    assert!(has(&a, Pick::Import));
+    choose(&mut a, Pick::Import);
+    assert!(a.take_effects().into_iter().any(|e| matches!(e,Effect::ImportOne { workspace,entry,.. } if entry.file.target==linux && workspace.id==w.id)));
+    choose(&mut a, Pick::Cancel);
+    choose(&mut a, Pick::Source(Target::Local));
+    assert!(!has(&a, Pick::Select(0)));
+    a.projects.clear();
+    browse(&mut a, &Target::Local);
+    assert!(has(&a, Pick::Projectless));
+    let import = |app: &mut App| {
+        choose(app, Pick::Import);
+        app.take_effects()
+            .into_iter()
+            .find_map(|e| match e {
+                Effect::ImportOne { request, project, workspace, entry } => {
+                    assert!(entry.file.target.is_local());
+                    assert!(workspace.root.path.is_empty());
+                    assert_eq!(project.0, workspace.id.0);
+                    Some(request)
+                }
+                _ => None,
+            })
+            .unwrap()
+    };
+    let request = import(&mut a);
+    a.update(Update::ImportFailed { request, message: "retry".into() });
+    frame(&mut a, 1100.);
+    assert!(has(&a, Pick::Import));
+    assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::ImportOne { .. })));
+    let retry = import(&mut a);
+    assert_ne!(request, retry);
+    a.update(Update::Imported { request: retry, session: None, warnings: 0 });
+    frame(&mut a, 1100.);
+    assert!(!has(&a, Pick::Import));
 }

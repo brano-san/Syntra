@@ -1279,6 +1279,18 @@ fn review_sparse_patch_during_owner_refresh_uses_new_account() {
 }
 
 #[test]
+fn feedback31_codex_missing_account_id_does_not_reuse_the_last_verified_workspace() {
+    let (mut a, mut o) = ready();
+    feed(&mut a, &mut o, json!({"id":3,"result":{"userId":"demo","account":{"type":"chatgpt","planType":"plus"}}}));
+    feed(&mut a, &mut o, json!({"id":4,"result":{"accountId":"A","rateLimits":{"primary":{"usedPercent":11}}}}));
+    assert!(matches!(o.account.last(),Some(AgentEvent::Quota(q)) if q.account.as_deref()==Some("verified:demo:A:plus")));
+    a.limits(110, &json!({"rateLimits":{"primary":{"usedPercent":55}}}), &mut o);
+    assert!(matches!(o.account.last(),Some(AgentEvent::Quota(q)) if q.account.is_none() && q.buckets[0].used_percent==Some(55.)));
+    feed(&mut a, &mut o, json!({"method":"account/rateLimits/updated","params":{"rateLimits":{"primary":{"usedPercent":77}}}}));
+    assert!(matches!(o.account.last(),Some(AgentEvent::Quota(q)) if q.account.is_none() && q.buckets[0].used_percent==Some(77.)));
+}
+
+#[test]
 fn review_compaction_without_turn_and_dual_boundaries() {
     let (mut a, mut o) = ready();
     a.command(1, SID, AgentCommand::Compact, &mut o);
@@ -2059,4 +2071,51 @@ fn review_summary_and_browser_metadata_do_not_create_duplicate_items() {
     assert_eq!(o.events.iter().filter(|e| matches!(&e.event, AgentEvent::Notice { .. })).count(), 2);
     assert!(!o.events.iter().any(|e| matches!(&e.event,AgentEvent::Notice{detail:Some(detail),..} if detail=="Done")));
     assert_eq!(o.events.iter().filter(|e| matches!(&e.event,AgentEvent::OperationUpdated{operation,..} if operation.kind==OperationKind::Browser)).count(), 1);
+}
+
+#[test]
+fn feedback_06_22_scoped_titles_and_separate_outages() {
+    let (mut a, mut out) = ready();
+    feed(&mut a, &mut out, json!({"method":"thread/name/updated","params":{"threadId":"main","threadName":"Исправить восстановление"}}));
+    assert_eq!(out.title.take().unwrap().1, "Исправить восстановление");
+    feed(&mut a, &mut out, turn("main", "a", "inProgress"));
+    let retry = json!({"method":"error","params":{"threadId":"main","turnId":"a","willRetry":true,"error":{"message":"stream closed"}}});
+    for i in 0..2 {
+        feed(&mut a, &mut out, retry.clone());
+        feed(&mut a, &mut out, retry.clone());
+        assert_eq!(out.events.iter().filter(|r| matches!(r.event, AgentEvent::Notice { severity: Severity::Recovered, .. })).count(), i);
+        feed(&mut a, &mut out, json!({"method":"item/agentMessage/delta","params":{"threadId":"main","turnId":"a","itemId":"answer","delta":"data"}}));
+    }
+    feed(&mut a, &mut out, retry.clone());
+    feed(&mut a, &mut out, turn("main", "a", "interrupted"));
+    feed(&mut a, &mut out, retry);
+    assert_eq!(out.events.iter().filter(|r| matches!(r.event, AgentEvent::Notice { severity: Severity::Recovered, .. })).count(), 2);
+    assert_eq!(out.events.iter().filter(|r| matches!(r.event, AgentEvent::Notice { severity: Severity::Warning, .. })).count(), 3);
+}
+
+#[test]
+fn feedback02_only_matching_structured_automation_results_expose_safe_fields() {
+    for case in 0..7 {
+        let (mut a, mut o) = ready();
+        feed(&mut a, &mut o, turn("main", "t", "inProgress"));
+        let mut obj = json!({"type":"mcpToolCall","id":"automation","server":"codex_apps","tool":"automations_update","status":"completed","arguments":{"jawbone_id":"internal-only","prompt":"private text"},"result":{"content":[{"type":"text","text":"private text"}],"structuredContent":{"success":true,"automation":{"id":"internal-only","title":"Morning checks","is_enabled":true,"display_schedule":"09:00","default_timezone":"Europe/Moscow"}}}});
+        let data = &mut obj["result"]["structuredContent"];
+        match case {
+            1 => data["success"] = json!(false),
+            2 => data["display_to_user"] = json!(false),
+            3 => data["automation"]["id"] = json!("invalid"),
+            4 => data["automation"]["title"] = json!("Authorization: Bearer synthetic"),
+            5 => data["automation"]["title"] = json!("a".repeat(9000)),
+            6 => data["status"] = json!("ERROR"),
+            _ => {}
+        }
+        feed(&mut a, &mut o, item("main", "t", true, obj));
+        let op = o.events.iter().find_map(|e| if let AgentEvent::OperationStarted { operation, .. } = &e.event { Some(operation) } else { None }).unwrap();
+        assert!(op.input.is_none());
+        let title = syntra_core::phrase::pick(&op.title, true);
+        assert_eq!(title, if case == 0 { "Автоматизация · Morning checks · Включена\n09:00 · Europe/Moscow" } else { "Автоматизация" }, "case {case}");
+        let result = o.events.iter().find_map(|e| if let AgentEvent::OperationFinished { result, .. } = &e.event { Some(result) } else { None }).unwrap();
+        assert!(result.output.is_none());
+        assert_eq!(result.status == OperationStatus::Failed, matches!(case, 1 | 6));
+    }
 }

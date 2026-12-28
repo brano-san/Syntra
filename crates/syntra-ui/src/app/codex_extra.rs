@@ -12,7 +12,6 @@ pub(in crate::app) fn label(name: &str) -> L {
         "ide" | "ide-context" => L::CodexIde,
         "presets" => L::CodexPresets,
         "persistent" => L::CodexPersistent,
-        "dot" => L::CodexDot,
         "approve" => L::CodexApprove,
         "app" => L::CodexApp,
         "chat" => L::CodexChats,
@@ -347,15 +346,6 @@ impl App {
                 self.suggest(id, text.len());
             }
             L::CodexPersistent if args.is_empty() => self.toggle_persistent(id),
-            L::CodexDot if args.is_empty() && chat.editor.draft.attachments.is_empty() && chat.attaching == 0 => {
-                let command = chat.editor.draft.text.clone();
-                if self.open_dot(id, cx) {
-                    self.extra_draft(id, "");
-                    if let (Some(panel), Some(c)) = (&mut self.dot, self.chats.get(&id)) {
-                        panel.restore_command = Some((id, c.editor.draft.revision, command));
-                    }
-                }
-            }
             L::CodexApprove if args.is_empty() => {
                 let Some(request) = chat.status.approvals.iter().find(|q| !q.answered && !chat.answered.contains(&q.request.id) && chat.status.connection == Some(q.request.id.connection)) else {
                     self.error(if l.0 { "Нет ожидающих запросов в этом чате." } else { "No pending requests in this chat." });
@@ -384,7 +374,6 @@ impl App {
             L::CodexChats => self.error(if l.0 { "Введите запрос для поиска чатов в одну строку длиной до 512 байт." } else { "Enter a single-line chat search of up to 512 bytes." }),
             L::CodexVoice if matches!(args, "stop" | "mute") => self.error(if l.0 { "Голосовой ввод уже выключен. Для запуска откройте /voice." } else { "Dictation is already off. Open /voice to start it." }),
             L::CodexVoice => self.error(if l.0 { "Введите /voice для настроек или /voice stop для остановки записи." } else { "Use /voice for settings or /voice stop to end recording." }),
-            L::CodexDot if args.is_empty() => self.error(l.t(if chat.attaching > 0 { L::WaitAttachments } else { L::SlashAttachments })),
             _ => self.error(l.t(L::SlashNoArgs)),
         }
     }

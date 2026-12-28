@@ -65,7 +65,7 @@ fn resume(child: &Child, job: &OwnedHandle) -> io::Result<()> {
 pub(crate) struct Tree {
     pub child: Child,
     pub pid: u32,
-    job: OwnedHandle,
+    pub(crate) job: OwnedHandle,
 }
 
 impl Tree {

@@ -314,8 +314,8 @@ fn review_project_archive_pauses_its_chats() {
 fn review_disabling_and_reenabling_provider_requires_continue() {
     let (mut e, log, _) = queued_turn();
     let settings = e.settings.clone();
-    e.effect(Effect::SaveSettings(Settings { codex: false, ..settings.clone() }));
-    e.effect(Effect::SaveSettings(settings));
+    e.effect(Effect::SaveSettings(Box::new(Settings { codex: false, ..settings.clone() })));
+    e.effect(Effect::SaveSettings(Box::new(settings)));
     finish(&mut e, A, "turn", TurnOutcome::Completed);
     assert_eq!(view(&log, A).pause, Some(QueuePause::Settings));
 }
@@ -795,4 +795,36 @@ fn earlier_settings_failure_cannot_undo_newer_saved_effort() {
     e.ack(Ack { ticket: failed, result: Err(Error::Busy) });
     assert_eq!(e.sessions[&A].meta.settings.effort.as_deref(), Some("high"));
     assert!(log.ui.lock().unwrap().iter().any(|u| matches!(u,Update::SettingsSaved{session:A,settled:Some(s),success:false} if s.effort.as_deref()==Some("high"))));
+}
+
+#[test]
+fn feedback25_clear_refuses_running_or_queued_sessions_and_drops_old_remote_binding_only_on_success() {
+    for success in [false, true] {
+        let (mut e, log) = engine();
+        let mut old = meta(A, ProviderKind::Codex);
+        old.external_id = Some("old-session".into());
+        e.saved.insert(A, (old.clone(), Resume { through: 9, next_block: 4, ..Default::default() }));
+        let clear = || Effect::ClearSession { session: A, connection: None, revision: 9 };
+        e.queues.insert(A, super::super::queue::Queue::restored(vec![Arc::new(QueueItem { message: "queued".into(), draft: Default::default() })]));
+        e.effect(clear());
+        assert!(!e.storage.clearing(A));
+        e.queues.remove(&A);
+        e.effect(Effect::ClearSession { session: A, connection: Some(ConnectionId(55)), revision: 9 });
+        assert!(!e.storage.clearing(A));
+        e.effect(clear());
+        assert!(e.storage.clearing(A));
+        e.effect(clear());
+        let ticket = log.ticket(|w| matches!(w, Write::Save(Effect::ClearSession { session: A, revision: 9, .. })));
+        e.ack(Ack { ticket, result: if success { Ok(vec![]) } else { Err(Error::Closed) } });
+        assert!(!e.storage.clearing(A));
+        if success {
+            e.effect(Effect::OpenSession { meta: old.clone(), open: Open::Resume("old-session".into()) });
+            assert!(!e.sessions.contains_key(&A));
+        }
+        e.effect(Effect::OpenSession { meta: old, open: Open::New { wanted: "next".into() } });
+        assert_eq!(matches!(e.sessions[&A].open, Open::New { .. }), success);
+        assert_eq!(e.sessions[&A].state.transcript().len(), if success { 0 } else { 4 });
+        assert_eq!(e.sessions[&A].published, if success { 10 } else { 9 });
+        assert!(log.lines().is_empty());
+    }
 }

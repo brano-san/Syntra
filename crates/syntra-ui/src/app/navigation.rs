@@ -32,7 +32,7 @@ impl WorkGroup {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum WorkRow {
     Heading(WorkGroup, usize),
     Chat(SessionId),
@@ -62,6 +62,8 @@ pub(super) struct Navigation {
     pub sections: [Option<Tween>; 3],
     pub hidden: bool,
     pub working: Vec<SessionId>,
+    order: Vec<SessionId>,
+    retained: bool,
     work_counts: [usize; WorkGroup::ALL.len()],
     folded: [bool; WorkGroup::ALL.len()],
     pub stats: HashMap<TargetPath, Arc<GitStats>>,
@@ -87,6 +89,7 @@ impl Chat {
             Some(attention::Mark::Answer) => WorkGroup::Answer,
             Some(attention::Mark::Failed) => WorkGroup::Failed,
             _ if self.work_activity() == Activity::Running => WorkGroup::Running,
+            _ if self.work_result == Some(syntra_core::records::WorkResult::Failed) => WorkGroup::Failed,
             _ => WorkGroup::Finished,
         }
     }
@@ -158,9 +161,15 @@ impl Navigation {
         self.working.clear();
         self.counts.clear();
         self.work_counts.fill(0);
+        self.retained = false;
         for c in chats.values().filter(|c| c.persisted) {
             if c.work_activity() != Activity::Quiet {
                 *self.counts.entry(c.meta.project).or_default() += 1;
+            } else if let Some(result) = c.work_result {
+                if result == syntra_core::records::WorkResult::Dismissed {
+                    continue;
+                }
+                self.retained = true;
             } else if c.notice.mark().is_none() || c.status.failure.is_some() {
                 continue;
             }
@@ -171,6 +180,9 @@ impl Navigation {
             self.work_rows.clear();
         }
         self.working.sort_unstable_by_key(|s| (chats[s].work_group(), *s));
+        let mut current: std::collections::HashSet<_> = self.working.iter().copied().collect();
+        self.order.retain(|id| current.remove(id));
+        self.order.extend(self.working.iter().copied().filter(|id| current.contains(id)));
     }
 
     pub(super) fn work_groups(&self) -> impl Iterator<Item = (WorkGroup, &[SessionId])> {
@@ -193,6 +205,15 @@ impl Navigation {
         let expanded = self.work_groups().filter(|(group, _)| !self.folded(*group)).count();
         let folded = groups - expanded;
         let limit = maximum.unwrap_or(total).min(total);
+        if self.retained && total > 1 && folded == 0 {
+            let more = total > limit || total as f32 * card > height;
+            let visible = limit.min(((height - if more { heading } else { 0. }) / card) as usize);
+            rows.extend(self.order.iter().copied().take(visible).map(WorkRow::Chat));
+            if total > visible {
+                rows.push(WorkRow::More(total - visible))
+            }
+            return rows;
+        }
         let show_groups = folded > 0 || (total > 4 || total == 1) && self.work_counts[WorkGroup::Running as usize] != total;
         let representatives = expanded.min(limit);
         let headings = (folded + representatives) as f32 * heading;

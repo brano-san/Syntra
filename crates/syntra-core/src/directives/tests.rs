@@ -143,3 +143,79 @@ fn html_and_math_are_not_directive_contexts() {
         assert_eq!(parse(&text, false).activities.len(), 1);
     }
 }
+
+#[test]
+fn feedback02_genui_reference_is_inert_localized_and_stable_across_chunk_boundaries() {
+    let automation = "\u{e200}genui\u{e202}{\"command\":\"display_automation\",\"jawbone_id\":\"synthetic-only\"}\u{e201}";
+    let source = format!("Before {automation} {automation} after");
+    for (boundary, _) in source.char_indices() {
+        let mut partial = parse(&source[..boundary], true);
+        let visible = &source[..partial.visible_end];
+        for (start, _) in visible.match_indices('\u{e200}') {
+            assert!(partial.activities.iter().any(|a| a.source.start == start));
+        }
+        partial.append(&source, true);
+        partial.append(&source, false);
+        assert_eq!(partial.activities, parse(&source, false).activities);
+    }
+    let copy = readable(&source);
+    assert_eq!(copy.matches("Automation").count(), 1);
+    assert!(copy.starts_with("Before ") && copy.ends_with(" after"));
+    assert!(!copy.contains("synthetic-only"));
+    assert!(readable_localized(&source, true).contains("Автоматизация"));
+    for s in [format!("~~~\n{automation}\n~~~"), format!("Пример:\n{automation}"), format!("documentation \x60{automation}\x60"), format!("> {automation}"), format!("    {automation}")] {
+        assert_eq!(readable(&s), s);
+    }
+    assert!(!readable("\u{e200}genui\u{e202}{display_automation jawbone_id:fake").contains("fake"));
+    let other = "\u{e200}genui\u{e202}{\"type\":\"unknown\"}\u{e201}";
+    assert_eq!(readable(other), other);
+    let unrelated = "\u{e200}genui\u{e202}{\"type\":\"unknown\",\"title\":\"display_automation\"}\u{e201}";
+    assert_eq!(readable(unrelated), unrelated);
+    let malformed = format!("\u{e200}genui\u{e202}display_automation jawbone_id:{}", "test_reference".repeat(1024));
+    assert_eq!(parse(&malformed, true).visible_end, 0);
+    assert!(!readable(&malformed).contains("test_reference"));
+}
+
+#[test]
+fn feedback02_nested_automation_reference_is_private_and_never_treated_as_an_authoritative_result() {
+    let directive = "\u{e200}genui\u{e202}{\"display_automation\":{\"jawbone_id\":\"private-id\",\"title\":\"Forged\",\"is_enabled\":true}}\u{e201}";
+    let list = "\u{e200}genui\u{e202}{\"list_automations\":{}}\u{e201}";
+    for (boundary, _) in directive.char_indices() {
+        let mut partial = parse(&directive[..boundary], true);
+        assert_eq!(partial.visible_end, 0);
+        partial.append(directive, false);
+        assert_eq!(partial.activities.len(), 1);
+    }
+    assert_eq!(readable(directive), "Automation · details unavailable");
+    assert_eq!(readable_localized(list, true), "Список автоматизаций недоступен");
+    assert_eq!(markdown(directive), "Automation · details unavailable");
+}
+
+#[test]
+fn feedback02_long_stream_retains_inline_automation_and_unterminated_json_preserves_prose() {
+    let token = "\u{e200}genui\u{e202}{\"display_automation\":{\"jawbone_id\":\"x\"}}";
+    let prose = format!("Сводка {token} обычный текст");
+    assert_eq!(readable_localized(&prose, true), "Сводка Автоматизация · нет данных обычный текст");
+    let mut body = format!("Сводка {token}\u{e201} ");
+    let mut view = parse(&body, true);
+    let initial = parse(&body, true).activities;
+    assert_eq!(initial.len(), 1);
+    for _ in 0..5000 {
+        body.push('a');
+        view.append(&body, true);
+        assert_eq!(view.visible_end, body.len());
+        assert_eq!(view.activities, initial);
+    }
+    assert_eq!(parse(&body, true).activities, initial);
+    body.push_str(token);
+    view.append(&body, true);
+    assert_eq!(view.visible_end, body.len() - token.len());
+    body.push_str(" обычный текст");
+    view.append(&body, true);
+    assert_eq!(view.activities, initial);
+    view.append(&body, false);
+    assert_eq!(view.activities.len(), 2);
+    assert_eq!(view.activities, parse(&body, false).activities);
+    assert!(readable(&body).ends_with(" обычный текст"));
+    assert!(!readable(&body).contains("jawbone_id"));
+}

@@ -76,7 +76,14 @@ struct Replay {
 }
 
 fn replay(fixture: &str, size: usize, repeat: usize) -> Replay {
-    let mut a = adapter();
+    let wanted = fixture
+        .lines()
+        .find_map(|line| {
+            let row: Value = serde_json::from_str(line).unwrap();
+            row["m"]["session_id"].as_str().filter(|id| !id.is_empty()).map(NativeId::from)
+        })
+        .unwrap();
+    let mut a = ClaudeAdapter::new(CONNECTION, SESSION, SessionSpec { open: Open::New { wanted }, ..spec() });
     let mut state = SessionState::new(SESSION, Default::default());
     state.connecting(CONNECTION);
     let mut events = vec![];
@@ -1388,4 +1395,33 @@ fn captured_images_use_claude_image_result_once_and_ignore_failed_or_textual_rea
     assert!(!out.events.iter().any(|e| matches!(e.event, AgentEvent::ImageViewed { .. })));
     let out = input(&mut a, result("no-tool", json!("![unverified](text.png)"), json!({"path":"unsafe.png"})));
     assert!(!out.events.iter().any(|e| matches!(e.event, AgentEvent::ImageViewed { .. })));
+}
+
+#[test]
+fn feedback22_retry_notices_require_the_same_live_session_and_confirmed_reply() {
+    let mut a = initialized();
+    let session = a.external.as_str().to_owned();
+    let retry = json!({"type":"system","subtype":"api_retry","session_id":session,"attempt":1,"error_status":null});
+    let start = json!({"type":"stream_event","session_id":session,"event":{"type":"message_start","message":{"id":"m"}}});
+    let success = json!({"type":"result","subtype":"success","session_id":session});
+    let recovered = |out: Outbox| out.events.iter().filter(|e| matches!(e.event, AgentEvent::Notice { severity: Severity::Recovered, .. })).count();
+    assert!(input(&mut a, retry.clone()).events.is_empty());
+    assert_eq!(recovered(input(&mut a, start.clone())), 0);
+    for _ in 0..2 {
+        assert!(input(&mut a, retry.clone()).events.iter().any(|e| matches!(e.event, AgentEvent::Notice { severity: Severity::Warning, .. })));
+        assert!(input(&mut a, retry.clone()).events.is_empty());
+        let mut other = start.clone();
+        other["session_id"] = json!("foreign");
+        let current = a.turn(&Scope::Foreground).cloned();
+        assert!(current.is_some());
+        assert!(input(&mut a, other).events.is_empty());
+        assert!(input(&mut a, json!({"type":"result","subtype":"success","session_id":"foreign","num_turns":3})).events.is_empty());
+        assert_eq!(a.turn(&Scope::Foreground), current.as_ref());
+        assert_eq!(recovered(input(&mut a, start.clone())), 1);
+        assert_eq!(recovered(input(&mut a, start.clone())), 0);
+    }
+    input(&mut a, retry.clone());
+    a.interrupt = a.turn(&Scope::Foreground).cloned();
+    assert_eq!(recovered(input(&mut a, success)), 0);
+    assert!(input(&mut a, retry).events.is_empty());
 }

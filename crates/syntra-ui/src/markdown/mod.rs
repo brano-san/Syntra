@@ -29,6 +29,23 @@ pub(crate) struct Rich {
     pub runs: Vec<Run>,
 }
 
+pub(crate) fn decoded(link: &str) -> String {
+    let mut bytes = vec![];
+    let mut remaining = link.as_bytes();
+    while let Some((&b, tail)) = remaining.split_first() {
+        if let [b'%', a, b, suffix @ ..] = remaining {
+            if let (Some(a), Some(b)) = ((*a as char).to_digit(16), (*b as char).to_digit(16)) {
+                bytes.push((a * 16 + b) as u8);
+                remaining = suffix;
+                continue;
+            }
+        }
+        bytes.push(b);
+        remaining = tail;
+    }
+    String::from_utf8(bytes).unwrap_or_else(|_| link.into())
+}
+
 impl Rich {
     pub fn plain(text: &str, start: usize) -> Self {
         if text.is_empty() {
@@ -285,7 +302,12 @@ impl Markdown {
     }
 
     pub fn codex(src: &str, streaming: bool) -> Self {
-        let presentation = syntra_core::directives::parse(src, streaming);
+        Self::codex_localized(src, streaming, false)
+    }
+
+    pub fn codex_localized(src: &str, streaming: bool, ru: bool) -> Self {
+        let mut presentation = syntra_core::directives::Presentation::default();
+        presentation.append_localized(src, streaming, ru);
         Self::with_activities(src, 0..presentation.visible_end, &presentation)
     }
 
@@ -320,12 +342,15 @@ impl Markdown {
         for (range, activity) in presentation.rows(start..src.len()) {
             self.append_segment(&src[..range.start], true);
             self.fence = None;
-            self.parts.push(match activity {
-                Some(activity) => Part { kind: Kind::Activity(activity.kind), rich: Rich::plain(&activity.title, activity.title_start), ..Part::default() },
-                None => Part { rich: Rich::plain(&src[range.clone()], range.start), ..Part::default() },
-            });
+            let automation = activity.is_some_and(|a| a.kind == syntra_core::directives::Kind::Automation);
+            if !activity.is_some_and(|a| a.title.is_empty()) {
+                self.parts.push(match activity {
+                    Some(activity) => Part { kind: Kind::Activity(activity.kind), rich: Rich::plain(&activity.title, activity.title_start), ..Part::default() },
+                    None => Part { rich: Rich::plain(&src[range.clone()], range.start), ..Part::default() },
+                });
+            }
             start = range.end;
-            if src[start..].starts_with('\n') || src[start..].starts_with("\r\n") {
+            if automation || src[start..].starts_with('\n') || src[start..].starts_with("\r\n") {
                 self.committed = self.parts.len();
                 self.tail = start;
             }

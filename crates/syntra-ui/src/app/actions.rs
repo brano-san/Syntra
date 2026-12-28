@@ -59,9 +59,11 @@ impl App {
             SessionEdit::Queue(_) => return,
             SessionEdit::Title(s) => {
                 c.meta.title.clone_from(s);
+                c.provisional = false;
                 c.meta.titled_by_user = true
             }
-            SessionEdit::SuggestedTitle(s) => c.meta.title.clone_from(s),
+            SessionEdit::SuggestedTitle(s) if !c.meta.titled_by_user => c.meta.title.clone_from(s),
+            SessionEdit::SuggestedTitle(_) => return,
             SessionEdit::Archived(v) => c.meta.archived = *v,
             SessionEdit::Pinned(v) => {
                 c.meta.pinned = *v;
@@ -98,7 +100,31 @@ impl App {
         let mut inherited_model = c.inherited_model;
         let mut inherited_access = c.inherited_access;
         match choice {
+            Choice::Projectless => {
+                if !c.started && !binding.projectless() && c.pending_workspace.is_none() {
+                    let workspace = WorkspaceId::fresh();
+                    c.pending_workspace = Some(workspace);
+                    self.effects.push(Effect::PrepareChat { session: id, workspace });
+                }
+                return;
+            }
+            Choice::Isolated(workspace, root) => {
+                binding.project = ProjectId(workspace.0);
+                binding.workspace = workspace;
+                binding.root = root;
+                if !binding.projectless() {
+                    return;
+                }
+                if binding.root.target != c.meta.root.target {
+                    Arc::make_mut(&mut binding.history).login = self.settings.default_login(binding.provider, &binding.root.target);
+                }
+                settings = self.settings.for_project(&binding, models::catalogue(&self.setup, &binding));
+                settings.permissions = PermissionMode::Ask;
+                inherited_access = false;
+                inherited_model = true;
+            }
             Choice::Workspace(p, w) => {
+                c.pending_workspace = None;
                 let Some(ws) = self.projects.iter().find(|it| it.id == p).and_then(|it| it.workspaces.iter().find(|it| it.id == w)) else { return };
                 if binding.root != ws.root && settings.permissions == PermissionMode::Full && (!inherited_access || self.settings.default_access != DefaultAccess::Full) {
                     settings.permissions = PermissionMode::Ask;
@@ -247,6 +273,10 @@ impl App {
     }
     fn submit(&mut self, id: SessionId, steer: Option<(ConnectionId, NativeId)>) {
         let Some(c) = self.chats.get(&id).filter(|c| c.scope == Scope::Foreground) else { return };
+        if c.clearing {
+            self.error(self.lang().t(L::ClearBusy));
+            return;
+        }
         if !self.settings.enabled(c.meta.provider) {
             self.manage_providers();
             return;
@@ -307,7 +337,15 @@ impl App {
         }
         let d = &c.editor.draft;
         let p = Submission { session: id, message: NativeId::unique(), draft_revision: d.revision, text: d.text.as_str().into(), attachments: d.attachments.clone(), settings: c.next_settings(models::catalogue(&self.setup, &c.meta)), steer };
-        let title = if !c.started && !c.meta.titled_by_user { p.text.trim().lines().next().map(|s| s.chars().take(80).collect()) } else { None };
+        let title = if !c.started && !c.meta.titled_by_user && c.meta.title.trim().is_empty() {
+            c.provisional = true;
+            if c.meta.provider == ProviderKind::Claude && self.settings.claude_model_titles {
+                c.title_excerpt = titles::claude_excerpt(&p.text);
+            }
+            titles::local(&p.text)
+        } else {
+            None
+        };
         c.started = true;
         c.pending = Some(p.clone());
         self.effects.push(Effect::Submit(p));
@@ -361,7 +399,7 @@ impl App {
                             return;
                         }
                     }
-                    AgentCommand::Send { .. } | AgentCommand::Steer { .. } | AgentCommand::ClaudeSlash { .. } => return,
+                    AgentCommand::Send { .. } | AgentCommand::Steer { .. } | AgentCommand::ConfirmedSlash { .. } => return,
                     _ => {}
                 }
                 self.effects.push(Effect::Agent(CommandEnvelope { session, connection, command }))
@@ -411,6 +449,7 @@ impl App {
                 }
                 let bookmarks = c.current().map(|s| s.view.state().bookmarks);
                 c.streams.retain(|key, _| *key == Scope::Foreground);
+                let finished = c.status.finished_turns;
                 if !c.streams.values().any(|s| s.loading) {
                     c.flush_held();
                 }
@@ -423,6 +462,9 @@ impl App {
                 self.focused = None;
                 self.focus = if c.scope == Scope::Foreground { Region::Composer } else { Region::Document };
                 self.refresh_docs = true;
+                if c.status.finished_turns > finished {
+                    self.request_title(id);
+                }
             }
         }
     }
@@ -483,8 +525,21 @@ impl App {
     }
     pub(super) fn save_settings(&mut self) {
         self.effects.retain(|e| !matches!(e, Effect::SaveSettings(_)));
-        self.effects.push(Effect::SaveSettings(self.settings.clone()))
+        self.effects.push(Effect::SaveSettings(Box::new(self.settings.clone())))
     }
+    pub(super) fn remember_window(&mut self, cx: &dyn WindowCx) {
+        if self.closing || self.held.is_some() {
+            return;
+        }
+        if let Some(w) = cx.placement().filter(|w| w.valid()) {
+            let next = syntra_core::records::WindowState { x: w.x, y: w.y, width: w.width, height: w.height, maximized: w.maximized, monitor: w.monitor, dpi: w.dpi };
+            if self.settings.window != Some(next) {
+                self.settings.window = Some(next);
+                self.save_settings();
+            }
+        }
+    }
+
     pub(super) fn shutdown(&mut self) {
         if self.maintenance.installing() {
             self.error(if self.lang().0 { "Обновление провайдера ещё идёт. Дождитесь завершения перед выходом." } else { "A provider update is in progress. Wait for it to finish before closing Syntra." });
@@ -494,7 +549,6 @@ impl App {
     }
     pub(super) fn finish_shutdown(&mut self) {
         if !self.closing {
-            self.close_dot();
             self.closing = true;
             self.save_due(Instant::now(), true);
             self.save_layout();
@@ -503,9 +557,7 @@ impl App {
     }
     pub(super) fn run(&mut self, a: Action, r: Rect, cx: &mut dyn WindowCx) {
         use Action as A;
-        if self.stats.open
-            && matches!(a, A::New(_) | A::NewIn(..) | A::Reveal(..) | A::Shortcut(..) | A::Archive | A::NextAttention | A::Back(_) | A::Reopen | A::Split(_) | A::Tab(_) | A::Working(_) | A::InspectWorker(..) | A::OpenBeside(..) | A::Close(_) | A::ConnectDot)
-        {
+        if self.stats.open && matches!(a, A::New(_) | A::NewIn(..) | A::Reveal(..) | A::Shortcut(..) | A::Archive | A::NextAttention | A::Back(_) | A::Reopen | A::Split(_) | A::Tab(_) | A::Working(_) | A::InspectWorker(..) | A::OpenBeside(..) | A::Close(_)) {
             self.close_stats();
         }
         if let A::Viewer(key, step) = a {
@@ -541,8 +593,8 @@ impl App {
             self.run_remote(token);
             return;
         }
-        if let A::RunClaude(token) = a {
-            self.execute_claude_slash(token);
+        if let A::RunSlash(token) = a {
+            self.execute_slash(token);
             return;
         }
         let old = self.active();
@@ -551,7 +603,7 @@ impl App {
             if !self.popup.as_ref().is_some_and(|p| p.entries.iter().any(|i| i.action == a)) {
                 return;
             }
-        } else if matches!(a, A::ApplySandbox(..) | A::CopyCommand(_) | A::Transcript(..) | A::Resend(..) | A::CodexExtra(..) | A::OpenDot(..)) && !self.popup.as_ref().is_some_and(|p| self.entries(p).iter().any(|i| i.action == a)) {
+        } else if matches!(a, A::ApplySandbox(..) | A::CopyCommand(_) | A::Transcript(..) | A::Resend(..) | A::CodexExtra(..)) && !self.popup.as_ref().is_some_and(|p| self.entries(p).iter().any(|i| i.action == a)) {
             return;
         }
         if matches!(a, A::New(_) | A::NewIn(..) | A::Split(_)) && self.settings.preferred_provider().is_none() {
@@ -566,14 +618,14 @@ impl App {
                 return;
             }
         }
-        if matches!(a, A::StopGroup(..) | A::Delete(_) | A::DeleteProject(_) | A::Resource(..) | A::CopyLocation | A::Visit) && !self.popup.as_ref().is_some_and(|p| p.entries.iter().any(|i| i.action == a)) {
+        if matches!(a, A::StopGroup(..) | A::Clear(..) | A::Delete(_) | A::DeleteProject(_) | A::Resource(..) | A::CopyLocation | A::Visit) && !self.popup.as_ref().is_some_and(|p| p.entries.iter().any(|i| i.action == a)) {
             return;
         }
         if matches!(a, A::Resource(..) | A::Visit | A::CopyLocation) {
             self.resource_action(a, cx);
             return;
         }
-        if self.popup.as_ref().is_some_and(|p| p.kind == Panel::Import) && matches!(a, A::Dismiss) {
+        if self.popup.as_ref().is_some_and(|p| p.kind == Panel::Import) && matches!(a, A::Dismiss | A::Reveal(..)) {
             self.close_import();
         }
         if let A::Recover(id, restart) = a {
@@ -637,6 +689,7 @@ impl App {
                 | A::Connect(_)
                 | A::Check(_)
                 | A::ProfileQuota(_)
+                | A::PinQuota(_)
                 | A::LoginRefresh(_)
                 | A::Refresh(..)
                 | A::RefreshGroup(_)
@@ -651,21 +704,6 @@ impl App {
             A::ApplySandbox(session, connection, enforce) => self.effects.push(Effect::SandboxClaude { session, connection, enforce }),
             A::RunCodex(id, key) => self.run_codex(id, key, false),
             A::RunSeparateReview(id, key) => self.run_codex(id, key, true),
-            A::OpenDot(id, _) => {
-                self.open_dot(id, cx);
-            }
-            A::ConnectDot if self.resume_dot() => {}
-            A::ConnectDot => {
-                if let Some(id) = self.current().filter(|_| self.settings.codex) {
-                    self.open_dot(id, cx);
-                }
-            }
-            A::InsertDot(connection, command) => self.insert_dot(connection, command),
-            A::CloseDot(connection) => {
-                if self.dot.as_ref().is_some_and(|p| p.connection == connection) {
-                    self.close_dot();
-                }
-            }
             A::CodexExtra(id, name, args) => self.apply_codex_extra(id, name, &args, cx, false),
             A::Prefill(id, name) => {
                 self.focus_field(Field::Composer(id));
@@ -678,7 +716,10 @@ impl App {
             A::Stats(op) => self.stats_action(op, r, cx),
             A::Window(HitArea::Minimize) => cx.minimize(),
             A::Window(HitArea::Maximize) => cx.toggle_maximize(),
-            A::Window(HitArea::Close) => self.shutdown(),
+            A::Window(HitArea::Close) => {
+                self.remember_window(cx);
+                self.shutdown();
+            }
             A::Sidebar => {
                 self.transitions.toggle_sidebar();
                 if self.settings.sidebar_open && self.crowded {
@@ -717,6 +758,19 @@ impl App {
                 }
             }
             A::Mute(id, period) => self.mute(id, period),
+            A::ExpandComposer(id) => {
+                if let Some(chat) = self.chats.get_mut(&id).filter(|c| c.scope == Scope::Foreground) {
+                    chat.editor.toggle_expansion();
+                    self.focus_field(Field::Composer(id));
+                }
+            }
+            A::EqualiseAll => {
+                if self.layout.focus_history().len() > 1 {
+                    self.zoomed = None;
+                    self.layout.equalise_all(self.space, self.scale);
+                    self.save_layout();
+                }
+            }
             A::NextAttention => {
                 if let Some((id, block)) = self.next_attention() {
                     self.reveal_attention(id, block);
@@ -760,6 +814,14 @@ impl App {
             A::ArchiveProject(p, v) => self.project_edit(p, |p| p.archived = v),
             A::Pin(id, v) => self.edit_meta(id, SessionEdit::Pinned(v)),
             A::ArchiveChat(id, v) => self.edit_meta(id, SessionEdit::Archived(v)),
+            A::ClearFinished => {
+                for chat in self.chats.values_mut().filter(|c| c.persisted && c.work_activity() == Activity::Quiet && (c.work_result.is_some() || c.notice.mark().is_some())) {
+                    chat.work_result = Some(syntra_core::records::WorkResult::Dismissed);
+                    chat.save_view(&mut self.effects);
+                }
+                self.sidebar_dirty = true;
+                self.popup = None;
+            }
             A::FoldWorking => {
                 self.settings.working_open = !self.settings.working_open;
                 self.save_settings();
@@ -826,7 +888,25 @@ impl App {
             A::Icon(project, true) => self.effects.push(Effect::SetProjectIcon { project, source: None }),
             A::RefreshIcon(project) => self.effects.push(Effect::RefreshIcon(project)),
             A::ChooseIcon(project, path) => self.effects.push(Effect::ChooseIcon { project, path }),
+            A::Clear(session, revision, connection) => {
+                if !self.can_clear(session) || self.chats.get(&session).is_none_or(|c| c.status.connection != connection || c.revision != revision) {
+                    self.error(self.lang().t(L::ClearBusy));
+                    return;
+                }
+                let Some(c) = self.chats.get_mut(&session) else { return };
+                c.clearing = true;
+                if let Some((request, _)) = c.title_request.take() {
+                    self.effects.push(Effect::SideCancel { session, request });
+                }
+                if c.editor.due.is_some() {
+                    self.effects.push(c.save_draft());
+                }
+                self.effects.push(Effect::ClearSession { session, connection, revision });
+            }
             A::Delete(session) => {
+                if self.chats.get(&session).is_some_and(|c| c.clearing) {
+                    return;
+                }
                 let active = self.current() == Some(session);
                 let Some(mut chat) = self.chats.remove(&session) else { return };
                 chat.hide(&mut self.effects);
@@ -879,7 +959,7 @@ impl App {
             }
             A::Pick(id, c) => {
                 self.focus_field(Field::Composer(id));
-                if matches!(c, Choice::Workspace(..)) {
+                if matches!(c, Choice::Workspace(..) | Choice::Projectless) {
                     self.waiting_folders.retain(|(_, s, _)| *s != Some(id));
                     self.folders.retain(|f| f.session != Some(id));
                     self.requests.retain(|_, r| !matches!(r, Request::Folder(_, Some(s)) if *s == id));
@@ -911,10 +991,11 @@ impl App {
                     self.error(l.t(L::Clipboard))
                 }
             }
-            A::Check(target) => self.effects.push(Effect::RefreshSetup { target }),
+            A::Check(target) => self.check_install(target),
             A::Account(edit) => self.edit_account(edit),
             A::LoginRefresh(scope) => self.check_login(scope),
             A::ProfileQuota(scope) => self.request_scope(scope),
+            A::PinQuota(pin) => self.toggle_quota_pin(pin),
             A::Refresh(provider, target) => self.request_usage(provider, target),
             A::RefreshGroup(provider) => self.refresh_group(provider),
             A::QuotaReminder(reset, enable) => self.set_reminder(reset, enable, now_ms()),
@@ -946,8 +1027,15 @@ impl App {
                     c.outbox.scroll(down);
                 }
             }
-            A::CreateBranch(..) | A::Recover(..) | A::Include(..) | A::AddContext(..) | A::Diagnose(..) | A::SelectPrompt(..) | A::RunUtility(_) | A::RunClaude(_) | A::RunRemote(_) | A::Worktree(..) | A::Diff(..) => {}
+            A::CreateBranch(..) | A::Recover(..) | A::Include(..) | A::AddContext(..) | A::Diagnose(..) | A::SelectPrompt(..) | A::RunUtility(_) | A::RunSlash(_) | A::RunRemote(_) | A::Worktree(..) | A::Diff(..) => {}
             A::OpenImport(project) => self.open_import(project),
+            A::Import(import::Choice::Add) => {
+                if self.popup.as_ref().is_some_and(|p| p.kind == Panel::Import) && !self.importing.blocks_restart() {
+                    if let Some(t) = self.request(Request::Folder(None, None)) {
+                        cx.pick_files(t, l.t(L::AddFolder), true)
+                    }
+                }
+            }
             A::Import(choice) => self.choose_import(choice),
             A::Reconnect(session) => {
                 if self.model_available(session) {
@@ -957,7 +1045,7 @@ impl App {
             A::Field(f) => self.focus_field(f),
             A::Edit(f, k) => self.edit_key(f, k, Mods::CTRL, cx),
             A::Attach(id) => {
-                if self.persist(id) {
+                if self.can_attach(id, false) && self.persist(id) {
                     if let Some(t) = self.request(Request::Files(id)) {
                         cx.pick_files(t, l.t(L::Attach), false)
                     }

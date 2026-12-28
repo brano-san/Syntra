@@ -1,0 +1,44 @@
+use serde_json::{json, Value};
+use std::io::{self, BufRead, Write};
+
+fn main() -> io::Result<()> {
+    let mut output = io::stdout().lock();
+    let mut turns = 0;
+    let mut session = String::new();
+    for line in io::stdin().lock().lines() {
+        let frame: Value = serde_json::from_str(&line?)?;
+        let params = &frame["params"];
+        let result = match frame["method"].as_str() {
+            Some("initialize") => json!({"protocolVersion":1,"agentInfo":{"name":"Fixture","version":"1.0.0"},"agentCapabilities":{"sessionCapabilities":{"resume":{}}}}),
+            Some("session/new" | "session/resume") => {
+                if !std::path::Path::new(params["cwd"].as_str().unwrap_or_default()).is_absolute() {
+                    return Err(io::ErrorKind::InvalidInput.into());
+                }
+                if frame["method"] == "session/resume" {
+                    turns = 2;
+                }
+                session = params["sessionId"].as_str().map_or_else(|| format!("lab-{}", std::process::id()), str::to_owned);
+                json!({"sessionId":session,"configOptions":[{"type":"select","category":"model","id":"model","currentValue":"ollama/test","options":[{"value":"ollama/test","name":"Test"},{"value":"lmstudio/test","name":"Test"}]}]})
+            }
+            Some("session/prompt") if params["sessionId"] == session && !session.is_empty() => {
+                turns += 1;
+                if turns == 2 && params["prompt"][0]["text"] != "/review пример" {
+                    return Err(io::ErrorKind::InvalidInput.into());
+                }
+                writeln!(
+                    output,
+                    "{}",
+                    json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":session,"update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"review","description":"Review a change"},{"name":"login","description":"Log in"}]}}})
+                )?;
+                for data in ["Verified ".into(), format!("turn {turns}")] {
+                    writeln!(output, "{}", json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":session,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":data}}}}))?;
+                }
+                json!({"stopReason":"end_turn"})
+            }
+            _ => return Err(io::ErrorKind::InvalidInput.into()),
+        };
+        writeln!(output, "{}", json!({"jsonrpc":"2.0","id":frame["id"],"result":result}))?;
+        output.flush()?;
+    }
+    Ok(())
+}

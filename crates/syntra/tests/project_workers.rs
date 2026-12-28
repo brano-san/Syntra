@@ -33,7 +33,8 @@ fn inspect_a_hidden_owner_and_stop_just_one_task() {
     s.click(Role::Button, "Working section options");
     assert_eq!(s.node(Role::MenuItem, "Visible chats").value.as_deref(), Some("8"));
     s.click(Role::MenuItem, "Agents and tasks");
-    assert!(has(&s.tree(), Role::MenuItem, "Active chats and unread results"));
+    assert!(has(&s.tree(), Role::MenuItem, "All chats in Working"));
+    assert!(has(&s.tree(), Role::MenuItem, "agents 2"));
     let t = s.tree();
     assert!(has(&t, Role::Heading, "Orchard"));
     assert_eq!(nodes(&t, Role::MenuItem).iter().filter(|n| n.name.starts_with("Agent · Review changes")).count(), 2);

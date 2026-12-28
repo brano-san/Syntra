@@ -1,5 +1,5 @@
 use super::*;
-use crate::markdown::{Kind, Markdown};
+use crate::markdown::{Kind, Markdown, decoded};
 use crate::transcript::Search;
 use syntra_core::document::BlockMeta;
 use syntra_core::transcript::Block;
@@ -63,23 +63,6 @@ fn path_from(file: &str, link: &str) -> String {
     }
     let dir = file.rfind(['/', '\\']).map_or("", |i| &file[..=i]);
     format!("{dir}{link}")
-}
-
-fn decoded(link: &str) -> String {
-    let mut bytes = vec![];
-    let mut remaining = link.as_bytes();
-    while let Some((&b, tail)) = remaining.split_first() {
-        if let [b'%', a, b, suffix @ ..] = remaining {
-            if let (Some(a), Some(b)) = ((*a as char).to_digit(16), (*b as char).to_digit(16)) {
-                bytes.push((a * 16 + b) as u8);
-                remaining = suffix;
-                continue;
-            }
-        }
-        bytes.push(b);
-        remaining = tail;
-    }
-    String::from_utf8(bytes).unwrap_or_else(|_| link.into())
 }
 
 fn heading(text: &str, slug: &str) -> Option<usize> {

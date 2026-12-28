@@ -6,7 +6,7 @@ use syntra_core::command::Attachment;
 use syntra_core::git::{AgentEdit, EditAction, EditResult, GitData};
 use std::path::Path;
 
-const LIMIT: usize = 64 << 20;
+pub(super) const LIMIT: usize = 64 << 20;
 const PREVIEW_LIMIT: usize = 1 << 20;
 
 mod git;
@@ -55,6 +55,7 @@ enum Key {
     Image(u64),
     CheckImage(u64),
     Capture(SessionId),
+    Transcript(SessionId),
     GalleryIndex(u64),
     GalleryPage(u64),
     Attach(SessionId),
@@ -101,8 +102,7 @@ impl Key {
             }),
             Effect::ResolveLink { .. } => Self::Other(phrase!("Could not resolve the link.", "Не удалось определить, куда ведёт ссылка.")),
             Effect::OpenUrl { .. } => Self::Other(phrase!("Could not open the link.", "Не удалось открыть ссылку.")),
-            Effect::LoadIndex { .. } => Self::Other(phrase!("Could not load the message list.", "Не удалось загрузить список сообщений.")),
-            Effect::LoadLeaf { .. } | Effect::LoadBlocks { .. } => Self::Other(phrase!("Could not load part of the chat history.", "Не удалось загрузить часть истории чата.")),
+            Effect::LoadIndex { session, .. } | Effect::LoadLeaf { session, .. } | Effect::LoadBlocks { session, .. } => Self::Transcript(*session),
             _ => Self::Other(phrase!("Could not load the requested data.", "Не удалось загрузить запрошенные данные.")),
         }
     }
@@ -258,7 +258,7 @@ impl Pool {
             (Effect::RefreshIcon(project), Some(Check::Icon(task))) if task.automatic => Key::AutoIcon(*project),
             _ => Key::of(&effect),
         };
-        if !matches!(key, Key::Other(_) | Key::Attach(_)) {
+        if !matches!(key, Key::Other(_) | Key::Attach(_) | Key::Transcript(_)) {
             self.cancel(key);
         }
         let bytes = match &effect {
@@ -409,6 +409,7 @@ impl Engine {
             Key::InspectTurn(_) => phrase!("Could not load turn details.", "Не удалось загрузить подробности хода."),
             Key::Statistics(_) => phrase!("Cannot load statistics.", "Не удалось загрузить статистику."),
             Key::TurnUsage(_) => phrase!("Could not load token usage for this turn.", "Не удалось загрузить расход токенов за этот ход."),
+            Key::Transcript(_) => phrase!("Could not load the conversation.", "Не удалось загрузить историю чата."),
             Key::Other(action) => action,
             _ => return self.failure(None, error),
         };
@@ -621,6 +622,8 @@ impl Engine {
     }
 
     pub(super) fn forget_jobs(&mut self, session: SessionId) {
+        self.pool.cancel(Key::Transcript(session));
+        self.pool.cancel(Key::Find(session));
         self.pool.cancel(Key::Capture(session));
         self.pool.deferred.retain(|(_, effect, _)| !matches!(effect,Effect::LocateImage{session:id,..}|Effect::AttachFiles{session:id,..}|Effect::StorePastedImage{session:id,..} if session==*id));
     }
@@ -817,7 +820,48 @@ fn device(part: &str) -> bool {
         || stem.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("COM") || p.eq_ignore_ascii_case("LPT")) && matches!(&stem[3..], "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")
 }
 
+fn image_path<'a>(target: &Target, path: &'a str) -> Result<std::borrow::Cow<'a, str>> {
+    let invalid = || Error::Service(phrase!("The image path is incomplete or invalid. Use a project-relative path or a local file URL.", "Путь к изображению неполный или некорректный. Укажите путь от папки проекта или локальную ссылку на файл.").into());
+    if path.len() > 32768 || path.is_empty() {
+        return Err(invalid());
+    }
+    if path.starts_with("sandbox:") {
+        return Err(Error::Service(phrase!("This image belongs to a remote sandbox. Save a copy in the project folder.", "Изображение находится в удалённой среде. Сохраните копию в папке проекта.").into()));
+    }
+    if path.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("file:")) {
+        return file_uri(target, path).map(std::borrow::Cow::Owned).ok_or_else(invalid);
+    }
+    if !target.is_local() && (path.starts_with("\\\\") || path.starts_with("//")) {
+        let local = picked(std::slice::from_ref(target), target.clone(), path)?;
+        if local.target != *target {
+            return Err(Error::TargetMismatch);
+        }
+        return Ok(local.path.to_string().into());
+    }
+    if cfg!(windows) && target.is_local() && path.starts_with('/') && path.as_bytes().get(2) == Some(&b':') {
+        return Ok((&path[1..]).into());
+    }
+    if cfg!(windows) && target.is_local() && Path::new(path).has_root() && !Path::new(path).is_absolute() {
+        return Err(invalid());
+    }
+    Ok(path.into())
+}
+
+fn inline_image_error(error: Error) -> Error {
+    let message = match &error {
+        Error::Host(host) if host.kind == HostErrorKind::NotFound => phrase!("Image not found. Check the path or restore the file and retry.", "Изображение не найдено. Проверьте путь или восстановите файл и повторите попытку."),
+        Error::Host(host) if host.kind == HostErrorKind::PermissionDenied => phrase!("Access denied. Check image permissions and project location.", "Нет доступа к изображению. Проверьте права и расположение файла в проекте."),
+        Error::TargetMismatch => phrase!("The image belongs to a different environment.", "Файл изображения находится в другой среде."),
+        Error::TooLarge => phrase!("The image exceeds 64 MiB. Compress the file to preview it.", "Изображение больше 64 МиБ. Сожмите файл для предпросмотра."),
+        Error::Service(_) => return error,
+        _ => return error.context(phrase!("Could not read the image.", "Не удалось прочитать изображение.")),
+    };
+    Error::Service(message.into())
+}
+
 fn image_file(port: &dyn WorkPort, target: &Target, base: &str, path: &str, limit: usize, cancel: &Cancellation) -> Result<(TargetPath, String, u64)> {
+    let name = image_path(target, path)?;
+    let path = name.as_ref();
     if !valid_path(target, path) || !valid_path(target, base) {
         return Err(Error::Service(phrase!("Invalid image path. Use a file in the project folder.", "Недопустимый путь к изображению. Выберите файл в папке проекта.").into()));
     }
@@ -877,7 +921,7 @@ fn inside(port: &dyn WorkPort, target: &Target, base: &str, path: &str, cancel: 
     }
 }
 
-fn within(target: &Target, root: &str, path: &str) -> bool {
+pub(super) fn within(target: &Target, root: &str, path: &str) -> bool {
     if cfg!(windows) && target.is_local() {
         return Path::new(root).is_absolute() && Path::new(path).starts_with(root);
     }
@@ -1016,7 +1060,7 @@ impl Job {
             Effect::CheckImage { key, file } => match image_changed(port, &file, c) {
                 Ok(false) | Err(Error::Busy) => return Ok(Output::default()),
                 Ok(true) => Effect::DecodeImage { key, target: file.target.clone(), base: file.base.clone(), source: ImageSource::Path(file.path.clone()), max_side: file.max_side },
-                Err(error) => return Ok(Update::Image { key, image: Err(error.context(phrase!("Could not read the image.", "Не удалось прочитать изображение.")).to_string()) }.into()),
+                Err(error) => return Ok(Update::Image { key, image: Err(inline_image_error(error).to_string()) }.into()),
             },
             effect => effect,
         };
@@ -1031,7 +1075,7 @@ impl Job {
                 Update::ImportListing { request, listing }
             }
             Effect::ImportOne { request, entry, project, workspace } => {
-                let (archive, stamp) = import::Roots::new(self.root.ok_or(Error::InvalidData)?, entry.provider)?.load(port, c, &entry).map_err(import_error)?;
+                let (archive, stamp) = import::Roots::new(self.root.ok_or(Error::InvalidData)?, entry.provider)?.for_project(Some(&workspace.root)).load(port, c, &entry).map_err(import_error)?;
                 return Ok(Output { archive: Some(Box::new(import::Imported { request, project, workspace, archive, stamp })), ..Output::default() });
             }
             Effect::WatchGit { roots, include_untracked } => {
@@ -1207,10 +1251,7 @@ impl Job {
                     ImageSource::Remote(_) => Err(Error::Service(phrase!("Syntra does not download remote images. Open the link in your browser.", "Syntra не загружает изображения по внешним ссылкам. Откройте ссылку в браузере.").into())),
                     ImageSource::Path(path) => {
                         let requested = path == base && max_side == 480;
-                        let (bytes, info) = image_bytes(port, &target, &base, &path, LIMIT, c).map_err(|error| match error {
-                            Error::TooLarge => Error::Service(phrase!("The image exceeds 64 MiB. Compress the file to preview it.", "Изображение больше 64 МиБ. Сожмите файл для предпросмотра.").into()),
-                            other => other.context(phrase!("Could not read the image.", "Не удалось прочитать изображение.")),
-                        })?;
+                        let (bytes, info) = image_bytes(port, &target, &base, &path, LIMIT, c).map_err(inline_image_error)?;
                         if requested {
                             attachment = Some(bytes.len());
                         }

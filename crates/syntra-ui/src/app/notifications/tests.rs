@@ -284,3 +284,38 @@ fn stale_activation_preserves_draft_and_never_issues_a_provider_command() {
     assert_eq!(app.chats[&id].editor.draft.text, "draft");
     assert!(app.take_effects().is_empty());
 }
+
+#[test]
+fn feedback_29_notification_title_is_scoped_and_respects_privacy() {
+    for (previews, title, allowed) in [(false, "Обновление драйвера", false), (true, "Обновление драйвера", true), (true, "Доступ token=UNITTEST", false)] {
+        let (mut app, id, mut state) = live();
+        app.settings.notifications.previews = previews;
+        app.chats.get_mut(&id).unwrap().meta.title = title.into();
+        start(&mut state, id);
+        publish(&mut app, &mut state);
+        app.update(Update::Session(finish(&mut state, id, TurnOutcome::Completed)));
+        app.drain_background();
+        let notice = take(&mut app);
+        assert_eq!(notice.title.contains(title), allowed);
+        assert_eq!(notice.destination.unwrap().session, id);
+    }
+}
+
+#[test]
+fn feedback29_long_and_unnamed_chat_notifications_keep_their_destinations() {
+    for name in [String::new(), "Чат на проверке ".repeat(20)] {
+        let (mut app, id, mut state) = live();
+        app.settings.notifications.previews = true;
+        app.chats.get_mut(&id).unwrap().meta.title = name.clone();
+        let project = app.chats[&id].meta.project;
+        start(&mut state, id);
+        publish(&mut app, &mut state);
+        app.update(Update::Session(finish(&mut state, id, TurnOutcome::Completed)));
+        app.drain_background();
+        let notice = take(&mut app);
+        let destination = notice.destination.unwrap();
+        assert_eq!((destination.session, destination.project), (id, project));
+        assert_eq!(notice.title.starts_with("Syntra"), name.is_empty());
+        assert!(notice.title.chars().count() <= 154);
+    }
+}

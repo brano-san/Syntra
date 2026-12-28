@@ -71,6 +71,15 @@ pub(super) struct Stream {
 }
 
 impl Stream {
+    pub(super) fn retried_pending(&self) -> bool {
+        self.retried.is_some()
+    }
+    pub(super) fn recovered(&mut self, turn: &str, out: &mut Outbox) {
+        if self.retried.as_ref().is_some_and(|t| t.as_str() == turn) && self.active.as_ref() == self.retried.as_ref() {
+            self.retried = None;
+            self.route.emit(out, crate::diagnostic::recovered());
+        }
+    }
     pub fn new(connection: ConnectionId, thread: &str, route: Route, settings: ProviderSettings) -> Self {
         Self {
             route,
@@ -310,7 +319,7 @@ impl CodexAdapter {
         let Some(stream) = self.streams.get(&thread.0) else { return };
         let busy = stream.busy() || self.pending.values().any(|p| matches!(p,Pending::Compact(s)|Pending::Configure(s,_) if *s==session));
         match command {
-            AgentCommand::ClaudeSlash { message, .. } => reject(out, session, Some(message), RejectReason::Unsupported, None),
+            AgentCommand::ConfirmedSlash { message, .. } => reject(out, session, Some(message), RejectReason::Unsupported, None),
             AgentCommand::Send { message, .. } if busy => reject(out, session, Some(message), RejectReason::Busy, None),
             AgentCommand::Interrupt { ref turn } | AgentCommand::Steer { ref turn, .. } if stream.active.as_ref() != Some(turn) => reject(out, session, message_key(&command), RejectReason::StaleTurn, None),
             AgentCommand::Send { message, text, attachments, mut settings } => {
@@ -488,6 +497,10 @@ impl CodexAdapter {
             }
             return;
         }
+        if outcome == TurnOutcome::Completed {
+            stream.recovered(id, out);
+        }
+        stream.retried = None;
         let Some(turn) = stream.active.take() else { return };
         let mut quota = false;
         if outcome == TurnOutcome::Completed {
@@ -556,6 +569,7 @@ impl CodexAdapter {
                 | "turn/started"
                 | "turn/completed"
                 | "thread/status/changed"
+                | "thread/name/updated"
                 | "thread/settings/updated"
                 | "thread/tokenUsage/updated"
                 | "turn/plan/updated"
@@ -621,6 +635,11 @@ impl CodexAdapter {
                             route.emit(out, AgentEvent::OperationOutput { key: item.key.clone(), chunk: format!("{msg}\n").into() });
                         }
                     }
+                }
+            }
+            "thread/name/updated" if route.scope == Scope::Foreground && !self.approvals.secret_sent => {
+                if let Some(name) = string(&params, "threadName").filter(|s| s.len() <= 1024 && !crate::credential(s)) {
+                    out.title = Some((route.session, name.to_owned()));
                 }
             }
             "thread/started" if parent.is_some() => self.child_started(now, thread, thread_data, out),
@@ -722,9 +741,10 @@ impl CodexAdapter {
                 self.diagnostics.dropped += 1;
             }
             "error" if params["willRetry"] == true && !self.approvals.secret_sent => {
-                let turn = NativeId::from(turn);
+                let Some(turn) = stream.active.clone() else { return };
                 if stream.retried.as_ref() != Some(&turn) {
                     stream.retried = Some(turn);
+                    out.retrying = true;
                     let mut retry = notice(Severity::Warning, phrase!("Codex lost its connection and is trying again", "Codex потерял связь и повторяет попытку"));
                     if let AgentEvent::Notice { detail, .. } = &mut retry {
                         *detail = rpc::cause(&params["error"], false).map(String::from);

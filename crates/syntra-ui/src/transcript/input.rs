@@ -25,7 +25,9 @@ impl Interactions {
         self.hits.iter().rev().find(|h| h.rect.contains(x, y))
     }
     pub fn cursor(&self, x: f32, y: f32) -> CursorIcon {
-        if self.hit(x, y).is_some() {
+        if matches!(self.drag, Some(Drag::Bar(_))) || self.bar(x, y).is_some() {
+            CursorIcon::Default
+        } else if self.hit(x, y).is_some() {
             CursorIcon::Hand
         } else if self.texts.iter().any(|t| t.rect.contains(x, y) && t.clip.contains(x, y)) {
             CursorIcon::Text
@@ -45,7 +47,7 @@ impl Interactions {
         pan
     }
     fn bar(&self, x: f32, y: f32) -> Option<Bar> {
-        self.bars.iter().rev().copied().find(|b| if b.horizontal { b.area.contains(x, y) && y >= b.thumb.y - 3. } else { b.area.contains(x, y) && x >= b.thumb.x - 4. })
+        self.bars.iter().rev().copied().find(|b| if b.horizontal { Rect::new(b.area.x, b.thumb.y - b.thumb.h * 0.75, b.area.w, b.thumb.h * 2.5).contains(x, y) } else { b.area.contains(x, y) && x >= b.thumb.x - 4. })
     }
 
     fn spot(&self, x: f32, y: f32, clicks: u8, doc: &Document, ctx: &DocContext, ru: bool) -> Option<(TextPosition, TextPosition)> {
@@ -192,7 +194,7 @@ impl TranscriptView {
                 r.quote = Some(self.quote_text(doc, quote));
                 return r;
             }
-            TextCommand::CopyMessage(block) => messages::original(doc, block, self.interact.codex),
+            TextCommand::CopyMessage(block) => messages::original(doc, block, self.interact.codex, self.russian),
             TextCommand::SelectAll => {
                 if !doc.is_empty() {
                     self.state.selection = Some((copy::selection_start(BlockId(0)), last(BlockId(doc.len() as u32 - 1))));
@@ -307,6 +309,11 @@ impl TranscriptView {
                 }
                 self.pin_header(block);
             }
+            Action::CopyTable(block, revision, range, tsv) => {
+                if let Some(content) = doc.block(block).filter(|b| b.revision == revision).and_then(|b| expanded::Source::Table(range).resolve(b, ctx, self)) {
+                    self.complete(CopyResult::Ready(if tsv { content.copy(true) } else { content.source.to_string() }), r, out);
+                }
+            }
             Action::Enlarge(block, revision, source) => {
                 if let Some(b) = doc.block(block).filter(|b| b.revision == revision) {
                     r.content = source.resolve(b, ctx, self);
@@ -356,7 +363,7 @@ impl TranscriptView {
                     self.interact.metrics = None;
                 }
             }
-            Action::CopyMessage(id) => self.complete(messages::original(doc, id, self.interact.codex), r, out),
+            Action::CopyMessage(id) => self.complete(messages::original(doc, id, self.interact.codex, self.russian), r, out),
             Action::Copy(from, to) => {
                 let copy = messages::source(doc, from, to).unwrap_or_else(|| self.copy_range(doc, from, to, None));
                 self.complete(copy, r, out)
@@ -454,7 +461,7 @@ impl TranscriptView {
                         && if answering {
                             matches!(h.action, Action::Choice(..) | Action::Edit(..) | Action::Reply(..))
                         } else {
-                            matches!(h.action, Action::Link(..) | Action::Enlarge(..) | Action::Agent(_) | Action::CopyMessage(_) | Action::Metrics(_) | Action::Copy(..) | Action::Retry(_) | Action::CopyPath(_))
+                            matches!(h.action, Action::Link(..) | Action::CopyTable(..) | Action::Enlarge(..) | Action::Agent(_) | Action::CopyMessage(_) | Action::Metrics(_) | Action::Copy(..) | Action::Retry(_) | Action::CopyPath(_))
                                 || matches!(h.action, Action::Expand(e) if doc.block(e.block).is_some_and(|b| matches!(b.body, Body::User { .. })))
                         }
                 });

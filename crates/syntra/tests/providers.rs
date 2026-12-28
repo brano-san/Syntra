@@ -59,6 +59,8 @@ fn simultaneous_streams_and_rich_replies() {
     }
     s.say(1, "image");
     s.wait("image", |t| has(t, Role::Image, ""));
+    let transcript = s.in_pane(1, Role::List, "");
+    s.event(syntra_gfx::input::Event::A11yFocus(transcript.id));
     s.key(syntra_gfx::input::Key::End, syntra_gfx::input::Mods::CTRL);
     s.wait("square PNG", |t| nodes(t, Role::Image).iter().any(|n| n.bounds.w == n.bounds.h));
     let image = s.node(Role::Image, "").bounds;

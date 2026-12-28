@@ -221,7 +221,11 @@ fn row<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Surface, r: Rect, data:
         right -= 39. * k;
         Some(Rect::new(right, r.y, 39. * k, r.h))
     };
-    let label = Rect::new(grip.right() + k, r.y, (right - grip.right() - 3. * k).max(0.), r.h);
+    let index_w = if right - grip.right() >= 78. * k { 20. * k } else { 0. };
+    if index_w > 0. {
+        paint::center(ui, Rect::new(grip.right(), r.y, index_w, r.h), &(index + 1).to_string(), Style::Caption, p.secondary);
+    }
+    let label = Rect::new(grip.right() + k + index_w, r.y, (right - grip.right() - index_w - 3. * k).max(0.), r.h);
     if !busy {
         let area = Rect::new(grip.right(), r.y, (edit.right() - grip.right()).max(0.), r.h);
         if let Some(node) = surface.put(area, Action::Queue(id, key.clone(), QueueAction::Edit), Role::Button, &format!("{} · {name}", l.t(L::QueueEdit))) {
@@ -281,7 +285,8 @@ pub(in crate::app) fn draw<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Sur
     let h = 34. * k;
     let shown = count > 0 || q.removed.is_some();
     let previous = q.visible;
-    q.visible = if q.collapsed { 0 } else { (((r.h - header - 80. * k) / h) as usize).clamp(1, 3).min(count) };
+    let reserve = if c.editor.expanded { 24. } else { 94. } * k;
+    q.visible = if q.collapsed { 0 } else { (((r.h - header - reserve) / h).round() as usize).clamp(1, 3).min(count) };
     q.offset = q.offset.min(count.saturating_sub(q.visible.max(1)));
     let dragging = match ctx.capture {
         Some(Capture::Queue(s, key)) if *s == id => Some(key),
@@ -303,7 +308,7 @@ pub(in crate::app) fn draw<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Sur
     } else {
         q.drag_scroll = None
     }
-    let target = if shown { header + q.visible as f32 * h + 4. * k } else { 0. };
+    let target = if shown { header + q.visible as f32 * h + 24. * k } else { 0. };
     let animate = q.motion.initialized;
     let height = q.motion.height.step(ui, target, 160, animate);
     q.motion.initialized = true;
@@ -312,7 +317,15 @@ pub(in crate::app) fn draw<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Sur
         q.area = Rect::default();
         return r.bottom();
     }
-    let y = (r.bottom() - height).max(r.y);
+    let top = (r.bottom() - height).max(r.y);
+    let edge = (top - 6. * k).max(r.y);
+    let bounds = Rect::new(r.x, top, r.w, (r.bottom() - top - 8. * k).max(0.));
+    if bounds.h > 0. {
+        ui.gfx.dl.round_rect(bounds, p.input, 10. * k);
+        ui.gfx.dl.outline(bounds, p.outline, 10. * k, k);
+    }
+    let r = bounds.inset(8. * k, (8. * k).min(bounds.h * 0.5));
+    let y = r.y;
     q.area = Rect::new(r.x, y + header, r.w, h * q.visible as f32);
     let start = ui.gfx.dl.instances.len();
     let before = surface.clip;
@@ -359,5 +372,5 @@ pub(in crate::app) fn draw<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Sur
     }
     ui.gfx.dl.confine(start, visible);
     surface.clip(before);
-    y
+    edge
 }

@@ -170,7 +170,6 @@ impl App {
         if self.gallery.visible() {
             self.close_gallery(cx);
         }
-        self.suspend_dot(cx);
         if self.popup.as_ref().is_some_and(|p| p.kind == Panel::Import || p.editable() && !p.editor.draft.text.is_empty()) {
             self.desktop.deferred = Some(dest);
             self.error(if self.lang().0 { "Переход к чату после закрытия диалога." } else { "The chat will open when this dialog closes." });
@@ -180,7 +179,7 @@ impl App {
     }
 
     pub(super) fn resume_notification(&mut self) {
-        if self.popup.is_none() && !self.gallery.visible() && !self.dot_visible() && !self.closing {
+        if self.popup.is_none() && !self.gallery.visible() && !self.closing {
             if let Some(dest) = self.desktop.deferred.take() {
                 self.open_notification(dest);
             }
@@ -290,12 +289,18 @@ impl App {
             if prefs.background_only || (!visible && !prefs.other_chats) {
                 return;
             }
-            if visible && !self.stats.open && c.scope == Scope::Foreground && self.popup.is_none() && !self.gallery.visible() && !self.dot_visible() && c.current().is_some_and(|s| !s.loading && (s.view.following() || block.is_some_and(|b| s.visible.contains(&b.0)))) {
+            if visible && !self.stats.open && c.scope == Scope::Foreground && self.popup.is_none() && !self.gallery.visible() && c.current().is_some_and(|s| !s.loading && (s.view.following() || block.is_some_and(|b| s.visible.contains(&b.0)))) {
                 return;
             }
         }
         let name: String = self.projects.iter().find(|p| p.id == project).map_or("", |p| &p.name).chars().filter(|ch| !ch.is_control()).take(64).collect();
         let title = if name.is_empty() { "Syntra".into() } else { format!("Syntra · {name}") };
+        let title = if prefs.previews && !c.meta.title.trim().is_empty() && !titles::private(&c.meta.title) {
+            let subtitle: String = c.title(self.lang()).chars().filter(|ch| !ch.is_control()).take(72).collect();
+            format!("{subtitle} · {title}")
+        } else {
+            title
+        };
         self.desktop.push(Request::Show(Alert { destination: Some(Destination { session, project, block }), title, body: kind.text(self.lang().0, prefs.previews), sound: prefs.sounds, quiet: prefs.quiet }));
     }
 

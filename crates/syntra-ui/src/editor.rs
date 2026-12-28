@@ -27,6 +27,8 @@ struct Edit {
 #[derive(Default)]
 pub(crate) struct Editor {
     pub draft: Draft,
+    pub expanded: bool,
+    original_position: Option<(u64, usize, f32, Option<usize>)>,
     pub preedit: Preedit,
     pub due: Option<Instant>,
     anchor: usize,
@@ -64,6 +66,17 @@ impl Editor {
         draft.cursor = floor(&draft.text, draft.cursor);
         Self { anchor: draft.cursor, draft, reveal: true, ..Self::default() }
     }
+    pub fn toggle_expansion(&mut self) {
+        self.expanded = !self.expanded;
+        if self.expanded {
+            self.original_position = Some((self.draft.revision, self.draft.cursor, self.scroll, self.page));
+        } else if let Some((_, _, scroll, page)) = self.original_position.take().filter(|(rev, pos, ..)| (*rev, *pos) == (self.draft.revision, self.draft.cursor)) {
+            self.scroll = scroll;
+            self.page = page;
+            self.reveal = false;
+        }
+    }
+
     pub fn recorded(&mut self, revision: u64, text: &str, attachments: &[syntra_core::command::Attachment]) {
         if self.draft.revision == revision {
             *self = Self::from_draft(Draft { revision, ..Default::default() });

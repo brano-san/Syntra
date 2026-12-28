@@ -159,7 +159,7 @@ impl Viewer {
         if table {
             button(ui, Step::More, Glyph::Menu, ui.say("Copy options", "Варианты копирования"), self.more, size);
         }
-        button(ui, Step::Content(Command::CopySource), Glyph::Copy, if table { ui.say("Copy as Markdown", "Копировать как Markdown") } else { Glyph::Copy.label(ui.russian) }, false, size);
+        button(ui, Step::Content(Command::CopySource), Glyph::Copy, if table { ui.say("Copy Markdown", "Копировать Markdown") } else { Glyph::Copy.label(ui.russian) }, false, size);
         button(ui, Step::Find, Glyph::Search, if table { ui.say("Find in table", "Найти в таблице") } else { ui.say("Find", "Найти") }, self.find, size);
         if wrap {
             button(ui, Step::Content(Command::Wrap), Glyph::Wrap, Glyph::Wrap.label(ui.russian), expanded.wrap, size);
@@ -170,7 +170,7 @@ impl Viewer {
         y += size + 6. * k;
         if self.more && table {
             let mut x = r.x + 12. * k;
-            for (command, label) in [(Command::CopyPlain, ui.say("Copy as plain text", "Копировать как текст")), (Command::CopyTsv, ui.say("Copy as TSV", "Копировать как TSV"))] {
+            for (command, label) in [(Command::CopyPlain, ui.say("Copy as plain text", "Копировать как текст")), (Command::CopyTsv, ui.say("Copy for spreadsheets", "Копировать для таблиц"))] {
                 let w = ui.measure(label, Style::Control).ceil() + 18. * k;
                 if x + w > r.right() - 8. * k {
                     y += size;
@@ -229,6 +229,9 @@ impl App {
             Command::Wrap if expanded.can_wrap() => expanded.wrap = !expanded.wrap,
             Command::CopySource | Command::CopyPlain | Command::CopyTsv => {
                 let text = if command == Command::CopySource { cx.set_clipboard_text(&expanded.block.source) } else { cx.set_clipboard_text(&expanded.block.copy(command == Command::CopyTsv)) };
+                let action = Action::Viewer(v.page.key, Step::Content(command));
+                self.copy_source = None;
+                self.copied = self.surface.hits.iter().find(|h| text && self.surface.actions[h.action].1 == action).map(|h| (h.area, Instant::now()));
                 if text {
                     cx.announce(self.lang().t(L::Copied), false);
                 } else {

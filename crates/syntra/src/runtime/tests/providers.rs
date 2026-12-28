@@ -63,7 +63,7 @@ fn disabling_blocks_new_work_and_preserves_live_interrupts() {
         open(&mut e, B, provider);
         let mut settings = e.settings.clone();
         settings.toggle_provider(provider);
-        e.effect(Effect::SaveSettings(settings.clone()));
+        e.effect(Effect::SaveSettings(Box::new(settings.clone())));
         e.effect(Effect::Reconnect { session: B });
         e.effect(Effect::Submit(submit(B)));
         e.effect(Effect::Agent(CommandEnvelope { session: A, connection, command: AgentCommand::Compact }));
@@ -73,7 +73,7 @@ fn disabling_blocks_new_work_and_preserves_live_interrupts() {
         e.effect(Effect::Agent(CommandEnvelope { session: A, connection, command: AgentCommand::Interrupt { turn: "active".into() } }));
         assert_eq!(log.lines(), vec![(connection, b"stop".to_vec())]);
         settings.toggle_provider(provider);
-        e.effect(Effect::SaveSettings(settings));
+        e.effect(Effect::SaveSettings(Box::new(settings)));
         assert!(e.sessions[&B].connection().is_none());
         e.effect(Effect::Reconnect { session: B });
         assert!(e.sessions[&B].connection().is_some());
@@ -88,9 +88,9 @@ fn disabling_while_submit_is_being_persisted_never_replays_it() {
     let ticket = log.ticket(|w| matches!(w, Write::Submit { .. }));
     let mut settings = e.settings.clone();
     settings.codex = false;
-    e.effect(Effect::SaveSettings(settings.clone()));
+    e.effect(Effect::SaveSettings(Box::new(settings.clone())));
     settings.codex = true;
-    e.effect(Effect::SaveSettings(settings));
+    e.effect(Effect::SaveSettings(Box::new(settings)));
     ack(&mut e, ticket);
     assert!(log.lines().is_empty());
     assert_eq!(sent(&e, A), Delivery::Rejected);

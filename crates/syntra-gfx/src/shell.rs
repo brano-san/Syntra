@@ -24,6 +24,36 @@ pub struct Placement {
     pub width: u32,
     pub height: u32,
     pub maximized: bool,
+    pub monitor: [i32; 2],
+    pub dpi: u32,
+}
+
+impl Placement {
+    pub fn valid(self) -> bool {
+        (160..=65536).contains(&self.width) && (100..=65536).contains(&self.height) && (48..=960).contains(&self.dpi) && self.x != i32::MIN && self.y != i32::MIN
+    }
+
+    pub fn fit(mut self, origin: [i32; 2], work: [i32; 4], dpi: u32, minimum: (f32, f32)) -> Option<Self> {
+        if !self.valid() || !(48..=960).contains(&dpi) {
+            return None;
+        }
+        let ratio = f64::from(dpi) / f64::from(self.dpi);
+        let dimension = |offset: i32, size: u32, axis: usize, min: f32| {
+            let from = work[axis];
+            let to = work[axis + 2];
+            let limit = to.checked_sub(from).filter(|n| *n > 0)?;
+            let floor = ((min * dpi as f32 / 96.).ceil() as i32).clamp(1, limit);
+            let scaled = ((f64::from(size) * ratio).round() as i32).clamp(floor, limit);
+            let relative = f64::from(offset.saturating_sub(self.monitor[axis]));
+            let start = origin[axis].saturating_add((relative * ratio).round() as i32).clamp(from, to - scaled);
+            Some((start, scaled as u32))
+        };
+        (self.x, self.width) = dimension(self.x, self.width, 0, minimum.0)?;
+        (self.y, self.height) = dimension(self.y, self.height, 1, minimum.1)?;
+        self.monitor = origin;
+        self.dpi = dpi;
+        Some(self)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -57,6 +87,7 @@ pub trait WindowCx {
     fn minimize(&mut self);
     fn toggle_maximize(&mut self);
     fn placement(&self) -> Option<Placement>;
+    fn restore_placement(&mut self, _placement: Placement) {}
     fn drag_threshold(&self) -> f32;
     fn double_click_time(&self) -> Duration {
         Duration::from_millis(500)
@@ -84,6 +115,15 @@ pub trait WindowCx {
 }
 
 pub trait Application {
+    const MANAGES_FRAME: bool = false;
+
+    fn render_frame<B: TextBackend>(&mut self, gfx: &mut Gfx<B>, info: FrameInfo) -> FrameOutcome {
+        if !Self::MANAGES_FRAME {
+            gfx.begin(Default::default());
+        }
+        self.frame(gfx, info)
+    }
+
     fn prefers_hardware(&self) -> bool {
         true
     }

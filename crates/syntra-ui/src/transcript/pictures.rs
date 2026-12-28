@@ -36,8 +36,10 @@ pub(super) fn image(block: &Block, root: &TargetPath, index: usize, source: Imag
 pub(super) fn markdown_source(url: &str) -> ImageSource {
     if url.starts_with("https://") || url.starts_with("http://") {
         ImageSource::Remote(url.to_owned())
-    } else {
+    } else if url.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("file:")) {
         ImageSource::Path(url.to_owned())
+    } else {
+        ImageSource::Path(crate::markdown::decoded(url))
     }
 }
 

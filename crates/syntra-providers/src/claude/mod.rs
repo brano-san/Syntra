@@ -95,6 +95,7 @@ enum Control {
 
 #[derive(Default)]
 struct Stream {
+    retrying: bool,
     turn: Option<NativeId>,
     model: Option<String>,
     assistant_tokens: Option<u64>,
@@ -463,7 +464,7 @@ impl Adapter for ClaudeAdapter {
     fn command(&mut self, _: i64, session: SessionId, command: AgentCommand, out: &mut Outbox) {
         if session != self.session || self.closed {
             let message = match command {
-                AgentCommand::Send { message, .. } | AgentCommand::Steer { message, .. } | AgentCommand::ClaudeSlash { message, .. } => Some(message),
+                AgentCommand::Send { message, .. } | AgentCommand::Steer { message, .. } | AgentCommand::ConfirmedSlash { message, .. } => Some(message),
                 _ => None,
             };
             out.emit(session, Scope::Foreground, AgentEvent::CommandRejected { message, reason: RejectReason::StaleConnection, detail: None });
@@ -471,7 +472,7 @@ impl Adapter for ClaudeAdapter {
         }
         let active = self.turn(&Scope::Foreground);
         match command {
-            AgentCommand::ClaudeSlash { connection, message, text, settings } => {
+            AgentCommand::ConfirmedSlash { connection, message, text, settings } => {
                 if self.connection != connection {
                     self.reject(out, Some(message), RejectReason::StaleConnection, None)
                 } else if self.slash_messages.contains(&message) {

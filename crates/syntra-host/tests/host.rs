@@ -257,6 +257,88 @@ fn tree(host: &HostHandle, rx: &Receiver<HostEvent>) -> (ProcessId, TcpStream) {
     (spawned(host, rx, launch), accept())
 }
 
+#[test]
+#[ignore = "measure four live process trees and compare resident memory"]
+fn process_usage_sampling_cost() {
+    let (host, rx) = start(false);
+    let tasks: Vec<_> = (0..4).map(|_| tree(&host, &rx)).collect();
+    let mut times = Vec::new();
+    let mut members = Vec::new();
+    for _ in 0..100 {
+        let at = std::time::Instant::now();
+        let Reply::ProcessUsage(snapshot) = reply(&rx, host.request(Request::ProcessUsage)).unwrap() else { panic!("missing counters") };
+        times.push(at.elapsed().as_micros());
+        members = snapshot.members;
+    }
+    times.sort();
+    eprintln!("{} processes, median {} us, p95 {} us", members.len(), times[50], times[95]);
+    #[cfg(windows)]
+    {
+        let ids = members.iter().map(|(_, c)| c.pid.to_string()).collect::<Vec<_>>().join(",");
+        let status = format!("Get-Process -Id {ids} -ErrorAction Stop | ForEach-Object {{ '{{0}} {{1}} {{2}}' -f $_.Id,$_.WorkingSet64,$_.TotalProcessorTime.Ticks }}");
+        let ps = Command::new("powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command", &status]).output().unwrap();
+        assert!(ps.status.success());
+        let lines = String::from_utf8(ps.stdout).unwrap();
+        assert_eq!(lines.lines().count(), members.len());
+        for line in lines.lines() {
+            let values = line.split_whitespace().map(|n| n.parse::<u64>().unwrap()).collect::<Vec<_>>();
+            let (_, process) = members.iter().find(|(_, c)| u64::from(c.pid) == values[0]).unwrap();
+            let ram_delta = values[1].abs_diff(process.resident.unwrap());
+            let cpu_delta = (100 * values[2]).abs_diff(process.cpu_ns);
+            eprintln!("Get-Process difference: {ram_delta} bytes, {cpu_delta} ns");
+            assert!(ram_delta <= 1024 * 1024 && cpu_delta <= 50_000_000);
+        }
+    }
+    #[cfg(unix)]
+    for (_, process) in members {
+        let ps = Command::new("/usr/bin/ps").args(["-p", &process.pid.to_string(), "-o", "rss="]).output().unwrap();
+        assert!(ps.status.success());
+        let bytes = String::from_utf8(ps.stdout).unwrap().trim().parse::<u64>().unwrap() * 1024;
+        eprintln!("ps={bytes} sample={:?}", process.resident);
+        assert!(bytes.abs_diff(process.resident.unwrap()) <= 1024 * 1024);
+    }
+    for (process, stream) in tasks {
+        drop(stream);
+        assert!(matches!(next(&rx), HostEvent::Exited { process: id, cleanup: Cleanup::Complete, .. } if id == process));
+    }
+    shutdown(&host, &rx);
+}
+
+#[test]
+fn process_usage_follows_only_owned_trees_and_removes_exits() {
+    let (other, events) = start(false);
+    let (unrelated, outside) = tree(&other, &events);
+    let (host, rx) = start(false);
+    let mut tasks: Vec<_> = (0..4).map(|_| tree(&host, &rx)).collect();
+    let sample = |host: &HostHandle, rx: &Receiver<HostEvent>| {
+        let Reply::ProcessUsage(snapshot) = reply(rx, host.request(Request::ProcessUsage)).unwrap() else { panic!("missing counters") };
+        snapshot.members
+    };
+    let external = sample(&other, &events);
+    assert!(external.len() >= 2 && external.iter().all(|(id, _)| *id == unrelated));
+    for left in (1..=4).rev() {
+        let mut rows = sample(&host, &rx);
+        assert_eq!(tasks.len(), left);
+        assert!(rows.iter().all(|(id, _)| tasks.iter().any(|(running, _)| running == id)));
+        for (id, _) in &tasks {
+            assert!(rows.iter().filter(|(p, _)| p == id).count() >= 2);
+        }
+        assert!(rows.iter().all(|(_, c)| c.resident.is_some() && c.started > 0 && !external.iter().any(|(_, e)| e.pid == c.pid)));
+        let members = rows.len();
+        rows.sort_by_key(|(_, c)| c.pid);
+        rows.dedup_by_key(|(_, c)| c.pid);
+        assert_eq!(rows.len(), members);
+        let (process, stream) = tasks.pop().unwrap();
+        drop(stream);
+        assert!(matches!(next(&rx), HostEvent::Exited { process: id, cleanup: Cleanup::Complete, .. } if id == process));
+    }
+    assert!(sample(&host, &rx).is_empty());
+    shutdown(&host, &rx);
+    drop(outside);
+    assert!(matches!(next(&events), HostEvent::Exited { process, cleanup: Cleanup::Complete, .. } if process == unrelated));
+    shutdown(&other, &events);
+}
+
 fn disconnected(mut conn: TcpStream) {
     match conn.read(&mut [0]) {
         Ok(0) => {}
@@ -637,4 +719,47 @@ fn hostd_stalled_pipe_does_not_hold_goodbye() {
     drop(reader);
     assert!(!exit.unwrap().unwrap().success());
     disconnected(socket);
+}
+
+#[test]
+fn acp_commands_do_not_resolve_from_the_workspace() {
+    let temp = Temp::new("shadow");
+    fs::copy(child_path(), temp.0.join(format!("opencode{}", std::env::consts::EXE_SUFFIX))).unwrap();
+    let (host, rx) = start(false);
+    for dir in [".".into(), temp.0.to_string_lossy().to_string()] {
+        let mut plan = launch(&["acp"]);
+        plan.program = Program::Named("opencode".into());
+        plan.cwd = temp.0.to_string_lossy().into();
+        plan.env.push(("PATH".into(), Some(dir)));
+        assert!(reply(&rx, host.request(Request::Resolve { launch: plan })).is_err());
+    }
+    shutdown(&host, &rx);
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "uses the absolute SYNTRA_TEST_NODE path and a private Qwen npm fixture"]
+fn qwen_npm_uses_node_and_never_executes_the_command_script() {
+    let temp = Temp::new("qwen shim");
+    let node = PathBuf::from(std::env::var_os("SYNTRA_TEST_NODE").unwrap());
+    assert!(node.is_absolute() && node.is_file());
+    let package = temp.0.join("node_modules/@qwen-code/qwen-code");
+    fs::create_dir_all(&package).unwrap();
+    fs::write(package.join("cli-entry.js"), "console.log(JSON.stringify(process.argv.slice(2)))").unwrap();
+    fs::write(
+        temp.0.join("qwen.cmd"),
+        r#"@exit /b 92
+@"%dp0%\node.exe" "%dp0%\node_modules\@qwen-code\qwen-code\cli-entry.js" %*"#,
+    )
+    .unwrap();
+    let (host, rx) = start(false);
+    let mut plan = launch(&["--acp"]);
+    plan.program = Program::Named("qwen".into());
+    let path = std::env::join_paths([temp.0.as_path(), node.parent().unwrap()]).unwrap();
+    plan.env.push(("Path".into(), Some(path.into_string().unwrap())));
+    let id = host.spawn(plan);
+    assert!(matches!(next(&rx),HostEvent::Spawned{process,executable,..} if process==id && std::path::Path::new(executable.as_str())==node));
+    assert!(matches!(next(&rx),HostEvent::Line{bytes,..} if bytes==br#"["--acp"]"#));
+    assert!(matches!(next(&rx), HostEvent::Exited { code: Some(0), .. }));
+    shutdown(&host, &rx);
 }

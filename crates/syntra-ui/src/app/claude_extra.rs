@@ -94,7 +94,7 @@ impl App {
                         });
                         return;
                     }
-                    self.confirm_claude_slash(id, connection, resolved, cx);
+                    self.confirm_slash(id, connection, resolved, cx);
                     return;
                 }
                 clear = true;

@@ -32,6 +32,7 @@ fn managed(path: &Path, provider: ProviderKind, session: &str) -> bool {
         return false;
     }
     let (var, folder, images) = match provider {
+        ProviderKind::Acp(_) => return false,
         ProviderKind::Codex => ("CODEX_HOME", ".codex", "generated_images"),
         ProviderKind::Claude => ("CLAUDE_CONFIG_DIR", ".claude", "image-cache"),
     };

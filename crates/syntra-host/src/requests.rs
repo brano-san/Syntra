@@ -34,6 +34,7 @@ struct Pending {
 }
 
 pub(crate) struct Pool {
+    pub usage: crate::usage::Registry,
     tasks: Sender<Task>,
     uploads: Sender<Task>,
     pending: HashMap<RequestId, Pending>,
@@ -47,20 +48,22 @@ impl Pool {
         let (uploads, uploads_rx) = bounded::<Task>(2);
         let files = Arc::new(files::Cache::default());
         let changes = Arc::new(changes::Cache::default());
+        let usage = crate::usage::Registry::default();
         for rx in [rx.clone(), rx, uploads_rx.clone(), uploads_rx] {
+            let usage = usage.clone();
             let files = files.clone();
             let changes = changes.clone();
             let tx = tx.clone();
             std::thread::Builder::new().name("host-request".into()).spawn(move || {
                 for task in rx {
-                    let result = run(task.request, &task.stop, task.chunks, &files, &changes);
+                    let result = run(task.request, &task.stop, task.chunks, &files, &changes, &usage);
                     if tx.send((task.id, result)).is_err() {
                         break;
                     }
                 }
             })?;
         }
-        Ok(Self { tasks, uploads, pending: HashMap::new(), results })
+        Ok(Self { usage, tasks, uploads, pending: HashMap::new(), results })
     }
     pub fn submit(&mut self, id: RequestId, request: Request) -> Result<(), HostError> {
         let write = matches!(request, Request::Write { .. });
@@ -117,9 +120,10 @@ fn check(stop: &AtomicBool) -> Result<(), HostError> {
     }
 }
 
-fn run(request: Request, stop: &AtomicBool, chunks: Receiver<(u64, Payload)>, files: &files::Cache, changes: &changes::Cache) -> Result<Reply, HostError> {
+fn run(request: Request, stop: &AtomicBool, chunks: Receiver<(u64, Payload)>, files: &files::Cache, changes: &changes::Cache, usage: &crate::usage::Registry) -> Result<Reply, HostError> {
     check(stop)?;
     let result = match request {
+        Request::ProcessUsage => Reply::ProcessUsage(usage.snapshot(stop)),
         Request::Resolve { mut launch } => Reply::Resolved { executable: resolve::prepare(&mut launch)?, version: None },
         Request::Maintenance { launch, provider, install } => Reply::Maintenance(Box::new(maintenance::run(launch, provider, install.as_deref(), stop)?)),
         Request::ReadImage { root, path, live, at_ms, offset, expected } => image::read(&root, &path, live, at_ms, offset, expected)?,

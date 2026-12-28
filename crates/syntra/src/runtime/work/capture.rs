@@ -106,7 +106,8 @@ fn file_error(error: Error) -> Error {
 }
 
 pub(in crate::runtime) fn read_source(port: &dyn WorkPort, root: &TargetPath, path: &str, live: Option<(ProviderKind, Option<String>)>, at_ms: i64, cancel: &Cancellation) -> Result<Vec<u8>> {
-    read_stamped(port, root, path, live, at_ms, LIMIT, cancel).map(|(bytes, _)| bytes).map_err(file_error)
+    let path = super::image_path(&root.target, path)?;
+    read_stamped(port, root, &path, live, at_ms, LIMIT, cancel).map(|(bytes, _)| bytes).map_err(file_error)
 }
 
 pub(super) fn read_stamped(port: &dyn WorkPort, root: &TargetPath, path: &str, live: Option<(ProviderKind, Option<String>)>, at_ms: i64, limit: usize, cancel: &Cancellation) -> Result<(Vec<u8>, syntra_host::proto::ImageStamp)> {

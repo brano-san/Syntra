@@ -45,6 +45,17 @@ pub struct SessionMeta {
     pub active_ms: i64,
 }
 
+impl SessionMeta {
+    pub fn clear_context(&mut self) {
+        self.external_id = None;
+        self.history = Arc::new(SessionHistory { login: self.history.login, account: self.history.account, ..Default::default() });
+    }
+
+    pub fn projectless(&self) -> bool {
+        self.workspace.0 != 0 && self.project.0 == self.workspace.0 && self.root.target.is_local() && std::path::Path::new(self.root.path.as_ref()).ends_with(std::path::Path::new("chats").join(self.workspace.0.to_string()))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum SessionEdit {
     Title(String),
@@ -103,9 +114,22 @@ pub enum UnreadResult {
     Failed,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkResult {
+    Done,
+    Stopped,
+    Failed,
+    Dismissed,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ViewState {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub work_result: Option<WorkResult>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub work_duration: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unread_result: Option<UnreadResult>,
     pub stream: Option<NativeId>,
@@ -259,10 +283,25 @@ impl From<WorkingLimit> for serde_json::Value {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowState {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub maximized: bool,
+    pub monitor: [i32; 2],
+    pub dpi: u32,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window: Option<WindowState>,
     pub logins: Vec<crate::quota::SavedLogin>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub quota_pins: Vec<crate::quota::QuotaPin>,
     pub statistics_range: crate::statistics::Range,
     pub sidebar: SidebarPreferences,
     pub activity_detail: ActivityDetail,
@@ -270,11 +309,16 @@ pub struct Settings {
     pub theme: ThemeChoice,
     pub language: Language,
     pub enter_sends: bool,
+    #[serde(default)]
+    pub model_titles: bool,
+    #[serde(default)]
+    pub claude_model_titles: bool,
     pub prompt_suggestions: bool,
     pub sidebar_open: bool,
     pub sidebar_width: f32,
     pub text_scale: f32,
     pub claude: bool,
+    pub acp: std::collections::BTreeSet<crate::event::AcpAgent>,
     pub codex: bool,
     pub codex_ui: CodexUi,
     pub preferred: ProviderKind,
@@ -293,6 +337,7 @@ pub struct Settings {
     pub working_open: bool,
     pub working_limit: WorkingLimit,
     pub show_limits: bool,
+    pub show_process_usage: bool,
     pub reset_times: bool,
     pub auto_refresh: bool,
     pub auto_updates: bool,
@@ -322,7 +367,9 @@ impl Default for CodexUi {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            window: None,
             logins: Vec::new(),
+            quota_pins: Vec::new(),
             statistics_range: Default::default(),
             sidebar: SidebarPreferences::default(),
             activity_detail: ActivityDetail::Standard,
@@ -330,11 +377,14 @@ impl Default for Settings {
             theme: ThemeChoice::System,
             language: Language::System,
             enter_sends: true,
+            model_titles: false,
+            claude_model_titles: false,
             prompt_suggestions: true,
             sidebar_open: true,
             sidebar_width: 276.0,
             text_scale: 1.0,
             claude: true,
+            acp: Default::default(),
             codex: true,
             codex_ui: CodexUi::default(),
             preferred: ProviderKind::Claude,
@@ -353,6 +403,7 @@ impl Default for Settings {
             working_open: true,
             working_limit: WorkingLimit::default(),
             show_limits: true,
+            show_process_usage: true,
             reset_times: true,
             auto_refresh: true,
             auto_updates: true,
@@ -392,6 +443,7 @@ impl Default for Notifications {
 #[serde(default)]
 pub struct Appearance {
     pub transparent: bool,
+    pub blur: bool,
     pub background: u8,
     pub sidebar: u8,
     pub conversation: u8,
@@ -404,7 +456,7 @@ pub struct Appearance {
 }
 impl Default for Appearance {
     fn default() -> Self {
-        Self { transparent: false, background: 90, sidebar: 88, conversation: 92, accent: 0, shimmer: true, compact: false, reading_font: 0, line_height: 0, collapse_prompts: true }
+        Self { transparent: false, blur: false, background: 90, sidebar: 88, conversation: 92, accent: 0, shimmer: true, compact: false, reading_font: 0, line_height: 0, collapse_prompts: true }
     }
 }
 
@@ -423,6 +475,7 @@ impl Settings {
         match provider {
             ProviderKind::Claude => self.claude,
             ProviderKind::Codex => self.codex,
+            ProviderKind::Acp(agent) => self.acp.contains(&agent),
         }
     }
 }

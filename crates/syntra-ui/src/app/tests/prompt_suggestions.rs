@@ -39,6 +39,42 @@ fn shown(a: &App) -> bool {
 }
 
 #[test]
+fn latest_button_has_clearance_for_suggestions_and_multiline_drafts_in_short_panes() {
+    let (mut a, id, connection) = running(ProviderKind::Claude);
+    a.settings.sidebar_open = false;
+    a.settings.reduce_motion = true;
+    finish(&mut a, id, "turn-1");
+    offer(&mut a, id, connection, "turn-1");
+    let mut gfx = Gfx::new(TestText, 1024);
+    let mut cx = Window::default();
+    for (height, draft) in [(400., ""), (400., "one\ntwo\nthree"), (240., "one\ntwo\nthree\nfour\nfive")] {
+        let c = a.chats.get_mut(&id).unwrap();
+        c.editor.insert(draft, false);
+        c.current_mut().unwrap().view.reveal(BlockId(0));
+        for _ in 0..3 {
+            a.frame(&mut gfx, info(418., height));
+        }
+        assert_eq!(shown(&a), draft.is_empty());
+        let doc = a.chats[&id].current().unwrap().bounds;
+        let input = button(&a, &Action::Field(Field::Composer(id)));
+        let jump = a.surface.hits.iter().find(|h| a.surface.actions[h.action].1 == Action::Latest(id));
+        if height > 300. {
+            let area = jump.unwrap().area;
+            assert!(doc.bottom() <= area.y && area.bottom() < input.y);
+            assert_eq!(a.surface.at(area.x + area.w / 2., area.y + area.h / 2.).unwrap().0, Action::Latest(id));
+            a.run(Action::Latest(id), area, &mut cx);
+            for _ in 0..3 {
+                a.frame(&mut gfx, info(418., height));
+            }
+            assert!(a.chats[&id].current().unwrap().view.following());
+            assert!(!a.surface.actions.iter().any(|(_, act, _)| *act == Action::Latest(id)));
+        } else if let Some(hit) = jump {
+            assert!(doc.bottom() <= hit.area.y && hit.area.bottom() < input.y);
+        }
+    }
+}
+
+#[test]
 fn claude_suggestion_waits_for_the_turn_while_the_index_is_loading() {
     let (mut a, id, connection) = running(ProviderKind::Claude);
     let c = a.chats.get_mut(&id).unwrap();
@@ -209,4 +245,36 @@ fn four_panes_keep_offers_while_only_the_active_editor_accepts_tab() {
         assert_eq!(a.chats[&id].editor.draft.text.is_empty(), id != active);
     }
     assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::SuggestPrompt { .. } | Effect::Submit(_))));
+}
+
+#[test]
+fn editor_feedback_cached_suggestion_returns_without_another_request() {
+    for case in 0..4 {
+        let (mut a, id, connection) = running(ProviderKind::Codex);
+        let mut cx = Window::default();
+        finish(&mut a, id, "turn-1");
+        offer(&mut a, id, connection, "turn-1");
+        a.take_effects();
+        if case == 3 {
+            a.event(Event::Preedit(Preedit { text: "あ".into(), ..Default::default() }), &mut cx);
+        } else {
+            a.event(Event::Text("Я".into()), &mut cx);
+        }
+        frame(&mut a, 1080.);
+        assert!(!shown(&a));
+        match case {
+            0 => key(&mut a, &mut cx, Key::Backspace, Mods::NONE),
+            1 => key(&mut a, &mut cx, Key::Char('z'), Mods::CTRL),
+            2 => {
+                key(&mut a, &mut cx, Key::Char('a'), Mods::CTRL);
+                key(&mut a, &mut cx, Key::Char('x'), Mods::CTRL);
+            }
+            _ => a.event(Event::Preedit(Preedit::default()), &mut cx),
+        }
+        frame(&mut a, 1080.);
+        assert!(shown(&a), "{case}");
+        assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::SuggestPrompt { .. })));
+        key(&mut a, &mut cx, Key::Tab, Mods::NONE);
+        assert_eq!(a.chats[&id].editor.draft.text, TEXT);
+    }
 }

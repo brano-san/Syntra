@@ -52,6 +52,7 @@ impl Process {
     pub(super) fn setup_status(&self) -> ProviderSetup {
         if self.signed_out {
             let command = match self.scope.provider {
+                ProviderKind::Acp(a) => return ProviderSetup::SignedOut { executable: self.executable.clone().unwrap_or_default(), command: a.login_command() },
                 ProviderKind::Claude => "claude auth login",
                 ProviderKind::Codex => "codex login",
             };
@@ -110,6 +111,9 @@ impl Engine {
             open = Open::Resume(external.clone());
         } else if let Some(source) = &meta.history.forked_from {
             open = super::fork::opening(&meta, source.clone());
+        } else if stored.is_some() && matches!(open, Open::Resume(_) | Open::Fork { .. }) {
+            self.failure(Some(id), self.local(syntra_core::phrase!("The conversation context changed. Reopen this chat.", "Контекст изменился. Откройте чат заново.")));
+            return;
         }
         let scope = QuotaScope { login: meta.history.login, provider: meta.provider, target: meta.root.target.clone() };
         let key = match &open {
@@ -180,7 +184,7 @@ impl Engine {
         if !self.settings.accepts_login(&scope) || !self.settings.enabled(scope.provider) || self.closing.is_some() {
             return;
         }
-        if self.processes.values().any(|p| p.scope == scope && p.can_refresh()) {
+        if !scope.provider.is_acp() && self.processes.values().any(|p| p.scope == scope && p.can_refresh()) {
             self.read_usage(scope, true);
         } else if !self.processes.values().any(|p| p.scope == scope && (!p.initialized || p.probe_until.is_some())) {
             self.start(scope, None);
@@ -188,6 +192,7 @@ impl Engine {
     }
 
     pub(super) fn setup(&mut self, target: Target) {
+        syntra_gfx::diagnostics::event(if target.is_local() { "provider.check" } else { "wsl.provider_check" }, 0);
         for provider in ProviderKind::ALL {
             if !self.settings.enabled(provider) {
                 continue;
@@ -211,6 +216,7 @@ impl Engine {
     }
 
     pub(super) fn connect(&mut self, target: Target) {
+        syntra_gfx::diagnostics::event(if target.is_local() { "host.connect" } else { "wsl.connect" }, 0);
         if self.hosts.contains_key(&target) {
             return;
         }
@@ -252,6 +258,9 @@ impl Engine {
 
     pub(super) fn finish_probe(&mut self, conn: ConnectionId) {
         if let Some(p) = self.processes.get_mut(&conn).filter(|p| !p.signed_out && p.prepared_until.is_some_and(|end| end > self.now)) {
+            if let Some(due) = p.probe_until {
+                syntra_gfx::diagnostics::slow("provider.probe", conn.0, self.now.saturating_duration_since(due - PROBE), 1000, 1);
+            }
             p.probe_until = None;
         } else {
             self.stop(conn, DisconnectReason::Requested, String::new());
@@ -332,6 +341,9 @@ impl Engine {
         }
         if let Some(id) = session {
             if let Some(p) = self.processes.get_mut(&conn) {
+                if let Some(due) = p.probe_until {
+                    syntra_gfx::diagnostics::slow("provider.probe", conn.0, self.now.saturating_duration_since(due - PROBE), 1000, 1);
+                }
                 p.probe_until = None;
                 p.prepared_until = None;
                 p.members.insert(id);
@@ -399,6 +411,11 @@ impl Engine {
         }
         let Some(p) = self.processes.get_mut(&conn) else { return };
         p.launched = true;
+        if p.probe_until.is_some() {
+            if let Some(facts) = self.facts.get(&p.scope.target) {
+                p.adapter.set_probe_cwd(&facts.home);
+            }
+        }
         if p.scope.provider == ProviderKind::Claude && p.probe_until.is_none() {
             p.adapter.set_prompt_suggestions(self.settings.prompt_suggestions);
         }
@@ -419,7 +436,7 @@ impl Engine {
                 launch.args.push("--no-session-persistence".into());
             }
         }
-        if let Err(e) = self.ports.host.send(HostCommand::Spawn { generation, connection: conn, launch }) {
+        if let Err(e) = self.ports.host.send(HostCommand::Spawn { generation, connection: conn, provider: p.scope.provider, launch }) {
             self.stop(conn, DisconnectReason::ProcessExited, e.context(phrase!("Could not start the provider CLI.", "Не удалось запустить CLI провайдера.")).to_string());
         }
     }
@@ -532,6 +549,10 @@ impl Engine {
 
     fn remove(&mut self, conn: ConnectionId, reason: DisconnectReason, detail: String) {
         let Some(process) = self.processes.remove(&conn) else { return };
+        if process.catalog_owner && process.scope.provider.is_acp() && !process.initialized && !process.signed_out && process.executable.is_some() && process.probe_until.is_none() && self.closing.is_none() && reason != DisconnectReason::SignedOut {
+            let reason = if detail.is_empty() { self.local(phrase!("The agent did not open the session. Check the CLI and sign-in.", "Агент не открыл сессию. Проверьте CLI и авторизацию.")) } else { detail.clone() };
+            self.emit(Update::Setup { login: process.scope.login, provider: process.scope.provider, target: process.scope.target.clone(), setup: ProviderSetup::Failed { reason } });
+        }
         let unwritten = process.unwritten();
         for id in process.members {
             let resumable = self.sessions.get(&id).is_some_and(|s| s.meta.external_id.is_some());
@@ -543,7 +564,6 @@ impl Engine {
     pub(super) fn lost(&mut self, generation: ConnectionId, reason: DisconnectReason, detail: String) {
         let Some(target) = self.hosts.iter().find(|(_, h)| h.generation == generation).map(|(t, _)| t.clone()) else { return };
         self.hosts.remove(&target);
-        self.dot_lost(&target);
         self.resume_work(&target, false);
         self.git_connection(&target, false);
         let ids: Vec<_> = self.processes.iter().filter(|(_, p)| p.scope.target == target).map(|(id, _)| *id).collect();
@@ -581,6 +601,7 @@ impl Engine {
         }
         let target = target.clone();
         self.ports.host.activate(generation);
+        syntra_gfx::diagnostics::slow(if target.is_local() { "host.connect" } else { "wsl.connect" }, generation.0, self.now.saturating_duration_since(host.connecting_until - CONNECT), 1000, 1);
         host.ready = true;
         if self.facts.insert(target.clone(), facts.clone()).is_none() {
             self.write(Write::Facts { target: target.clone(), facts: facts.clone() });
@@ -588,7 +609,6 @@ impl Engine {
         self.emit(Update::Host { target: target.clone(), status: HostStatus::Ready(facts) });
         self.resume_work(&target, true);
         self.git_connection(&target, true);
-        self.launch_dot(&target);
         let ids: Vec<_> = self.processes.iter().filter(|(_, p)| p.scope.target == target).map(|(id, _)| *id).collect();
         for id in ids {
             self.launch(id);
@@ -596,6 +616,7 @@ impl Engine {
     }
 
     fn spawned(&mut self, conn: ConnectionId, executable: String) {
+        syntra_gfx::diagnostics::event("provider.spawned", conn.0);
         if self.closing.is_some() {
             return;
         }
@@ -623,15 +644,13 @@ impl Engine {
     }
 
     pub(super) fn host_event(&mut self, event: HostEvent) {
-        if self.dot.is_some() && self.dot_event(&event) {
-            return;
-        }
         if !self.sides.is_empty() && self.side_event(&event) {
             return;
         }
         match event {
             HostEvent::Ready { generation, facts } => self.ready(generation, facts),
             HostEvent::Lost { generation, reason } => {
+                syntra_gfx::diagnostics::warn("host.lost");
                 if self.hosts.values().any(|h| h.generation == generation) {
                     self.report.left_running = None;
                 }
@@ -643,6 +662,13 @@ impl Engine {
             }
             HostEvent::Spawned { connection, executable } => self.spawned(connection, executable),
             HostEvent::SpawnFailed { connection, error } => {
+                syntra_gfx::diagnostics::warn(match error.kind {
+                    HostErrorKind::NotFound => "provider.spawn.missing",
+                    HostErrorKind::ForeignExecutable => "provider.spawn.foreign",
+                    HostErrorKind::TargetMismatch => "provider.spawn.target",
+                    HostErrorKind::PermissionDenied => "provider.spawn.permission",
+                    _ => "provider.spawn.failed",
+                });
                 let Some(p) = self.processes.get(&connection) else { return };
                 let (reason, setup) = match error.kind {
                     HostErrorKind::NotFound => (DisconnectReason::ExecutableMissing, ProviderSetup::Missing { searched: error.to_string() }),
@@ -717,7 +743,14 @@ impl Engine {
     }
 
     pub(super) fn idle_deadline(&self) -> Option<Instant> {
-        self.processes.values().filter_map(|p| p.probe_until.or(p.account_until).or(p.prepared_until).or_else(|| p.idle_since.map(|s| s + IDLE))).chain(self.hosts.values().filter(|h| !h.ready).map(|h| h.connecting_until)).min()
+        self.processes
+            .values()
+            .flat_map(|p| {
+                let idle = p.probe_until.or(p.account_until).or(p.prepared_until).or_else(|| p.idle_since.map(|s| s + IDLE));
+                idle.into_iter().chain(p.adapter.response_deadline())
+            })
+            .chain(self.hosts.values().filter(|h| !h.ready).map(|h| h.connecting_until))
+            .min()
     }
 
     pub(super) fn idle(&mut self) {
@@ -735,8 +768,14 @@ impl Engine {
                 ),
             );
         }
+        let now = self.now;
+        let mut timed_out = Vec::new();
         let mut stop = Vec::new();
         for (conn, p) in &mut self.processes {
+            if p.adapter.response_deadline().is_some_and(|end| now >= end) {
+                timed_out.push(*conn);
+                continue;
+            }
             if let Some(end) = p.probe_until.or(p.account_until).or(p.prepared_until) {
                 if self.now >= end {
                     stop.push(*conn);
@@ -766,6 +805,9 @@ impl Engine {
                 stop.push(*conn);
             }
         }
+        for conn in timed_out {
+            self.call(conn, |adapter, out| adapter.expire_response(now, out));
+        }
         for conn in stop {
             if self.processes.get(&conn).is_some_and(|p| p.account_until.is_some() && !p.members.is_empty()) {
                 let detail = self.local(phrase!("Codex did not confirm the account in time. Check sign-in before reconnecting.", "Codex не подтвердил аккаунт вовремя. Проверьте вход перед повторным подключением."));
@@ -773,6 +815,7 @@ impl Engine {
                 continue;
             }
             if let Some(p) = self.processes.get(&conn).filter(|p| p.catalog_owner && p.probe_until.is_some()) {
+                syntra_gfx::diagnostics::warn("provider.probe.timeout");
                 let reason = format!("{} {} {}", phrase!("The provider did not respond within", "Провайдер не ответил за"), PROBE.as_secs(), phrase!("s. Check network access and CLI sign-in, then retry.", "с. Проверьте сеть и вход в CLI, затем повторите попытку."));
                 self.emit(Update::Setup { login: p.scope.login, target: p.scope.target.clone(), provider: p.scope.provider, setup: ProviderSetup::Failed { reason } });
             }

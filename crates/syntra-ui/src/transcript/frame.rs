@@ -160,7 +160,7 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
 
     fn arrange(&mut self, view: &mut TranscriptView) -> Vec<Positioned> {
         let scale = self.ui.scale as f64;
-        let gap = if view.working(self.ctx.status).is_some() { 0. } else { self.ui.px(26.) };
+        let gap = self.ui.px(26.);
         let screen = (self.area.h - gap).max(1.) as f64 / scale;
         let (index, anchor, offset) = match view.state.scroll {
             Scroll::Reading { at, offset } => (at.block.0 as usize, Some(at), offset),
@@ -314,7 +314,7 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
                                 let op = &record.operation;
                                 let path = op.paths.first().or_else(|| record.result.changes.first().map(|c| &c.path));
                                 help = path.map(|path| work::full(path, op.cwd.as_deref().unwrap_or(&self.ctx.root.path)));
-                                name = work::title(op, &self.ctx.root.path, ui.russian).chars().take(512).collect();
+                                name = if work::is_sleep(op) { work::row_title(record, &self.ctx.root.path, ui.russian) } else { work::title(op, &self.ctx.root.path, ui.russian).chars().take(512).collect() };
                             }
                         } else {
                             name = ui.say("Show operations", "Показать операции").to_string()
@@ -381,8 +381,7 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
                     name = s;
                 }
                 Draw::Glyph(icon, color) => {
-                    let contextual = matches!(icon, icons::Glyph::CopyMessage | icons::Glyph::Metrics | icons::Glyph::SendAgain);
-                    if on && (!contextual || ui.hovered(bounds) || view.tab_focus == Some(key) || view.interact.keyboard.as_ref() == action.as_ref()) {
+                    if on {
                         icon.draw(ui, rect, color, action.is_some());
                     }
                     if action.is_some() {
@@ -692,8 +691,6 @@ impl TranscriptView {
         if working.is_none() {
             self.progress = None;
         }
-        let height = ui.px(26.).min(area.h);
-        let area = if working.is_some() { Rect { h: area.h - height, ..area } } else { area };
         let column = Rect { h: area.h, ..column };
         let w = column.w;
         let metrics = [w, ui.scale, ui.text_scale, ui.palette.reading_font as f32, ui.palette.line_height as f32, f32::from(ui.palette.collapse_prompts)];
@@ -832,7 +829,7 @@ impl TranscriptView {
                 let tip = hovered.and_then(|h| match &h.action {
                     Action::Timestamp(_) | Action::CopyMessage(_) | Action::Retry(_) | Action::Agent(_) => self.interact.nodes.iter().find(|n| n.id == h.id)?.help.as_deref(),
                     Action::Link(path, _) => Some(self.interact.nodes.iter().find(|n| n.id == h.id).and_then(|n| n.help.as_deref()).unwrap_or(path.as_str())),
-                    Action::Expand(Expanded { operation: Some(_), .. }) | Action::FoldFile(..) | Action::Enlarge(..) | Action::CodeOption(..) | Action::Copy(..) | Action::CopyPath(_) | Action::RawInput(..) => {
+                    Action::Expand(Expanded { operation: Some(_), .. }) | Action::FoldFile(..) | Action::CopyTable(..) | Action::Enlarge(..) | Action::CodeOption(..) | Action::Copy(..) | Action::CopyPath(_) | Action::RawInput(..) => {
                         self.interact.nodes.iter().find(|n| n.id == h.id)?.help.as_deref()
                     }
                     _ => None,

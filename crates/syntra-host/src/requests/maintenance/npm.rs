@@ -11,11 +11,12 @@ struct Package {
     optional: BTreeMap<String, String>,
 }
 
-fn package(provider: ProviderKind) -> (&'static str, &'static str, &'static str) {
-    match provider {
+fn package(provider: ProviderKind) -> Option<(&'static str, &'static str, &'static str)> {
+    Some(match provider {
+        ProviderKind::Acp(_) => return None,
         ProviderKind::Codex => ("@openai/codex", "codex", "bin/codex.js"),
         ProviderKind::Claude => ("@anthropic-ai/claude-code", "claude", "bin/claude.exe"),
-    }
+    })
 }
 
 fn platform(provider: ProviderKind) -> String {
@@ -27,9 +28,10 @@ fn platform(provider: ProviderKind) -> String {
 
 pub(super) fn published(provider: ProviderKind, bytes: &[u8]) -> Option<String> {
     let pkg: Package = serde_json::from_slice(bytes).ok()?;
-    let (name, bin, entry) = package(provider);
+    let (name, bin, entry) = package(provider)?;
     let platform = platform(provider);
     let dependency = match provider {
+        ProviderKind::Acp(_) => return None,
         ProviderKind::Codex => format!("npm:{name}@{}-{platform}", pkg.version),
         ProviderKind::Claude => pkg.version.clone(),
     };
@@ -47,7 +49,7 @@ fn manifest(root: &Path) -> Option<Package> {
 #[cfg(windows)]
 fn matches_executable(provider: ProviderKind, root: &Path, path: &Path) -> bool {
     if provider == ProviderKind::Claude {
-        return path == root.join(package(provider).2);
+        return package(provider).is_some_and(|p| path == root.join(p.2));
     }
     let triple = if cfg!(target_arch = "aarch64") { "aarch64-pc-windows-msvc" } else { "x86_64-pc-windows-msvc" };
     let package_dir = root.join(format!("node_modules/@openai/codex-{}", platform(provider)));
@@ -56,11 +58,11 @@ fn matches_executable(provider: ProviderKind, root: &Path, path: &Path) -> bool 
 
 #[cfg(unix)]
 fn matches_executable(provider: ProviderKind, root: &Path, path: &Path) -> bool {
-    path == root.join(package(provider).2)
+    package(provider).is_some_and(|p| path == root.join(p.2))
 }
 
 pub(super) fn prefix(provider: ProviderKind, path: &Path, installed: &str, launch: &Launch) -> Option<PathBuf> {
-    let (name, bin, entry) = package(provider);
+    let (name, bin, entry) = package(provider)?;
     let modules = path.ancestors().take(14).find(|p| p.ends_with("node_modules") && matches_executable(provider, &p.join(name), path))?;
     let root = modules.join(name);
     let package = manifest(&root)?;
@@ -125,7 +127,7 @@ fn tools(launch: &Launch) -> Option<(String, PathBuf)> {
 
 pub(super) fn command(prefix: &Path, ticket: &Ticket, launch: &Launch) -> Option<(String, Launch)> {
     let (node, cli) = tools(launch)?;
-    let (name, _, _) = package(ticket.provider);
+    let (name, _, _) = package(ticket.provider)?;
     let home = Path::new(&launch.cwd);
     if !prefix.is_absolute() || prefix.parent().is_none() || prefix.metadata().ok()?.permissions().readonly() || home.join(".npmrc").try_exists().ok()? || std::env::var_os("NPM_CONFIG_REGISTRY").is_some() {
         return None;

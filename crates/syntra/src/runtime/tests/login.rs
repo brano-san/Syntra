@@ -35,6 +35,7 @@ fn wsl_installation_probe_waits_for_login_and_rechecks_immediately_without_a_cha
         for provider in ProviderKind::ALL {
             let connection = *e.processes.iter().find(|(_, p)| p.scope.provider == provider).unwrap().0;
             let executable = match provider {
+                ProviderKind::Acp(_) => unreachable!(),
                 ProviderKind::Claude => "/opt/cli/claude",
                 ProviderKind::Codex => "/opt/cli/codex",
             };
@@ -42,6 +43,7 @@ fn wsl_installation_probe_waits_for_login_and_rechecks_immediately_without_a_cha
             e.written(connection, None);
             assert_eq!(last_status(&log, provider, &target), ProviderSetup::Checking);
             match provider {
+                ProviderKind::Acp(_) => unreachable!(),
                 ProviderKind::Claude => {
                     let source = if authenticated { "oauth" } else { "none" };
                     let init = json!({"account":{"apiProvider":"firstParty","tokenSource":source},"capabilities":["get_usage_detached_v1"],"claude_code_version":"2.1"});
@@ -92,6 +94,7 @@ fn failed_initialization_reports_an_actionable_setup_error_immediately() {
         e.host_event(HostEvent::Spawned { connection, executable: "/bin/cli".into() });
         e.written(connection, None);
         match provider {
+            ProviderKind::Acp(_) => unreachable!(),
             ProviderKind::Claude => reply(&mut e, connection, json!({"type":"control_response","response":{"request_id":"init","subtype":"error","error":"private test detail"}})),
             ProviderKind::Codex => reply(&mut e, connection, json!({"id":1,"error":{"code":-32601,"message":"private test detail"}})),
         }
@@ -112,6 +115,7 @@ fn failed_sign_in_checks_never_show_ready_or_echo_provider_error_contents() {
         e.host_event(HostEvent::Spawned { connection, executable: "/bin/cli".into() });
         e.written(connection, None);
         match provider {
+            ProviderKind::Acp(_) => unreachable!(),
             ProviderKind::Claude => {
                 let init = json!({"account":{"apiProvider":"firstParty","tokenSource":"none"},"capabilities":["get_usage_detached_v1"]});
                 reply(&mut e, connection, json!({"type":"control_response","response":{"request_id":"init","subtype":"success","response":init}}));

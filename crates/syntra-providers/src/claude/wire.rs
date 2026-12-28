@@ -55,6 +55,7 @@ pub(super) struct Frame<'a> {
     result: Option<String>,
     result_index: Option<u64>,
     api_error_status: Option<u16>,
+    attempt: Option<u64>,
     error: Value,
 }
 
@@ -187,10 +188,13 @@ impl ClaudeAdapter {
             self.prompt_suggestion(&f, size, out);
             return;
         }
+        let scope = self.workers.scope(self.connection, f.parent_tool_use_id, f.agent_id);
+        if scope == Scope::Foreground && matches!((f.kind, f.subtype), ("stream_event" | "assistant" | "result", _) | ("system", "api_retry")) && f.session_id.is_some_and(|id| !id.is_empty() && id != self.external.as_str()) {
+            return;
+        }
         if f.uuid.is_some_and(|uuid| !self.new_uuid(uuid)) {
             return;
         }
-        let scope = self.workers.scope(self.connection, f.parent_tool_use_id, f.agent_id);
         if self.streams.len() >= LIMIT && !self.streams.contains_key(&scope) {
             self.overflow(out);
             return;
@@ -216,6 +220,17 @@ impl ClaudeAdapter {
                 }
             }
             "system" => match f.subtype {
+                "api_retry" => {
+                    if scope == Scope::Foreground && self.interrupt.is_none() && f.session_id == Some(self.external.as_str()) && f.attempt.is_some_and(|n| n > 0) {
+                        if self.turn(&scope).is_none() && self.sent.is_some() {
+                            self.begin(&scope, out);
+                        }
+                        if let Some(stream) = self.streams.get_mut(&scope).filter(|s| s.turn.is_some() && !s.retrying) {
+                            stream.retrying = true;
+                            out.emit(self.session, scope, AgentEvent::Notice { severity: Severity::Warning, text: phrase!("Claude Code is retrying the request.", "Claude Code повторяет запрос.").into(), detail: None });
+                        }
+                    }
+                }
                 "init" | "status" => {
                     if let Some(mode) = f.mode.filter(|_| scope == Scope::Foreground) {
                         let reported = permission(mode);
@@ -247,7 +262,12 @@ impl ClaudeAdapter {
                 "thinking_tokens" | "commands_changed" | "hook_started" | "hook_response" | "hook_progress" | "files_persisted" => {}
                 _ => self.unknown += 1,
             },
-            "stream_event" => self.stream(scope, f.api_message_id, f.event, out),
+            "stream_event" => {
+                if f.event.kind == "message_start" && f.event.message.id.or(f.api_message_id).is_some_and(|id| !id.is_empty()) {
+                    self.recovered(&scope, f.session_id, out);
+                }
+                self.stream(scope, f.api_message_id, f.event, out)
+            }
             "assistant" => {
                 self.begin(&scope, out);
                 if f.is_error || f.error.is_object() || f.error.as_str().is_some_and(|error| !error.is_empty()) {
@@ -263,6 +283,9 @@ impl ClaudeAdapter {
                     self.unknown += 1;
                     return;
                 };
+                if f.message["content"].as_array().is_some_and(|v| !v.is_empty()) {
+                    self.recovered(&scope, f.session_id, out);
+                }
                 if let Some(stream) = self.streams.get_mut(&scope) {
                     stream.assistant_tokens = message_tokens(&f.message["usage"]);
                 }
@@ -278,6 +301,12 @@ impl ClaudeAdapter {
             "result" => self.result(now, scope, &f, out),
             "keep_alive" | "tool_progress" | "tool_use_summary" | "auth_status" => {}
             _ => self.unknown += 1,
+        }
+    }
+
+    fn recovered(&mut self, scope: &Scope, session: Option<&str>, out: &mut Outbox) {
+        if *scope == Scope::Foreground && session == Some(self.external.as_str()) && self.interrupt.is_none() && self.streams.get_mut(scope).is_some_and(|s| s.turn.is_some() && std::mem::take(&mut s.retrying)) {
+            self.emit(out, crate::diagnostic::recovered());
         }
     }
 
@@ -320,6 +349,7 @@ impl ClaudeAdapter {
                 out.emit(self.session, scope.clone(), AgentEvent::TextClosed { key: block.key.clone() })
             }
         }
+        stream.retrying = false;
         stream.messages.clear();
         stream.snapshots.clear();
         stream.current = None;
@@ -532,6 +562,9 @@ impl ClaudeAdapter {
             if let Some(text) = f.result.as_deref().filter(|s| !s.trim().is_empty()) {
                 self.emit(out, AgentEvent::TextFinished { key: self.turn_operation(&scope, "slash-result"), text: capped(text, FIELD_BYTES).into() });
             }
+        }
+        if outcome == TurnOutcome::Completed {
+            self.recovered(&scope, f.session_id, out);
         }
         self.settle_agents(now, &scope, outcome == TurnOutcome::Interrupted, out);
         self.end(&scope, outcome, out);

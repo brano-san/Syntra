@@ -12,9 +12,9 @@ fn review() -> (App, SessionId, Action) {
     c.commands = Some((conn, vec!["orchard:check".into()]));
     c.editor.insert(TEXT, false);
     a.take_effects();
-    a.confirm_claude_slash(id, conn, "orchard:check", &mut Window::default());
+    a.confirm_slash(id, conn, "orchard:check", &mut Window::default());
     let p = a.popup.as_ref().unwrap();
-    assert!(matches!(p.kind, Panel::ClaudeSlash(_)));
+    assert!(matches!(p.kind, Panel::ConfirmedSlash(_)));
     assert_eq!(p.entries[p.selected].action, Action::Dismiss);
     assert!(p.entries.iter().any(|e| e.name.contains("Выполнить один раз")));
     let confirm = p.entries.last().unwrap().action.clone();
@@ -36,12 +36,12 @@ fn command_refusal_reports_the_specific_blocker_and_preserves_input() {
                 2 => chat.outbox.state.busy = true,
                 _ => chat.attaching = 1,
             }
-            a.confirm_claude_slash(id, conn, "orchard:check", &mut Window::default());
+            a.confirm_slash(id, conn, "orchard:check", &mut Window::default());
             let text = &a.toast.as_ref().unwrap().0;
             assert!(text.contains(if russian { ru } else { en }), "{text}");
             assert!(!text.contains("--local") && a.popup.is_none());
             assert_eq!(a.chats[&id].editor.draft.text, TEXT);
-            assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::ClaudeSlash { .. })));
+            assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::ConfirmedSlash { .. })));
         }
     }
 }
@@ -63,7 +63,7 @@ fn slash_confirmation_expires_on_content_or_session_change() {
         }
         a.run(confirm, Rect::default(), &mut Window::default());
         assert!(a.chats[&id].editor.draft.text.starts_with(TEXT));
-        assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Submit(_) | Effect::Agent(_) | Effect::ClaudeSlash { .. } | Effect::Enqueue { .. })));
+        assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Submit(_) | Effect::Agent(_) | Effect::ConfirmedSlash { .. } | Effect::Enqueue { .. })));
     }
 }
 
@@ -74,7 +74,7 @@ fn confirmation_can_be_consumed_once_and_storage_alone_does_not_clear_draft() {
         a.run(confirm.clone(), Rect::default(), &mut Window::default());
     }
     let effects = a.take_effects();
-    let [Effect::ClaudeSlash { connection, submission }] = effects.as_slice() else { panic!() };
+    let [Effect::ConfirmedSlash { connection, submission, .. }] = effects.as_slice() else { panic!() };
     assert_eq!(a.chats[&id].status.connection, Some(*connection));
     assert_eq!(submission.text.as_ref(), TEXT);
     assert_eq!(submission.session, id);
@@ -86,4 +86,30 @@ fn confirmation_can_be_consumed_once_and_storage_alone_does_not_clear_draft() {
     a.drain();
     assert_eq!(a.chats[&id].editor.draft.text, TEXT);
     assert!(a.chats[&id].pending.is_none());
+}
+
+#[test]
+fn restored_catalog_does_not_restore_consent() {
+    let (mut a, id, confirm) = review();
+    let connection = a.chats[&id].status.connection.unwrap();
+    for (revision, names) in [(1, vec![]), (2, vec!["orchard:check".into()])] {
+        a.update(Update::ProviderCommands { session: id, connection, revision, names });
+        a.drain();
+    }
+    a.run(confirm, Rect::default(), &mut Window::default());
+    assert_eq!(a.chats[&id].editor.draft.text, TEXT);
+    assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::ConfirmedSlash { .. })));
+}
+
+#[test]
+fn acp_slash_with_leading_whitespace_never_reaches_submission() {
+    let mut app = scene(1);
+    let id = app.current().unwrap();
+    let c = app.chats.get_mut(&id).unwrap();
+    c.meta.provider = ProviderKind::Acp(syntra_core::event::AcpAgent::Qwen);
+    c.editor.insert("  /review", false);
+    app.take_effects();
+    assert!(app.dispatch_slash(id, &mut Window::default()));
+    assert_eq!(app.chats[&id].editor.draft.text, "  /review");
+    assert!(app.toast.is_some() && app.chats[&id].pending.is_none());
 }

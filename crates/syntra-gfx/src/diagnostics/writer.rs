@@ -98,19 +98,18 @@ impl Ring {
         Ok(())
     }
 }
-fn warning(folder: &Path, entry: &Entry) -> io::Result<()> {
-    fs::create_dir_all(folder)?;
-    let path = folder.join("warnings.jsonl");
-    if path.metadata().is_ok_and(|m| m.len() >= 256 * 1024) {
-        fs::rename(&path, folder.join("warnings.old.jsonl"))?;
+fn journal_event(log: &mut Option<journal::Journal>, code: &'static str, warning: bool, id: u64, elapsed: u64, threshold: u64, size: usize) {
+    if log.as_mut().is_some_and(|j| j.event(code, warning, id, elapsed, threshold, size).is_err()) {
+        *log = None;
+        FAILED.store(true, Ordering::Release);
     }
-    let mut file = File::options().append(true).create(true).open(path)?;
-    writeln!(file, "{}", serde_json::to_string(entry)?)
 }
 fn result(out: io::Result<()>) {
     STATE.store(if out.is_ok() { 2 } else { 3 }, Ordering::Release)
 }
 pub(super) fn run(folder: PathBuf, rx: Receiver<Work>) {
+    let mut log = journal::Journal::open(&folder).ok();
+    FAILED.store(log.is_none(), Ordering::Release);
     let mut ring = Ring::default();
     let mut incident: Option<(Instant, Ring)> = None;
     loop {
@@ -133,15 +132,20 @@ pub(super) fn run(folder: PathBuf, rx: Receiver<Work>) {
             rx.recv().unwrap_or(Work::Quit)
         };
         match next {
+            Work::Log(code, id, elapsed, threshold, size) => {
+                journal_event(&mut log, code, threshold > 0, id, elapsed, threshold, size);
+                continue;
+            }
             Work::Quit => {
+                journal_event(&mut log, "app.shutdown", false, 0, 0, 0, 0);
                 if let Some((_, snapshot)) = incident {
                     result(snapshot.save(&folder))
                 }
                 break;
             }
             Work::Entry(entry) => {
-                if matches!(entry.event, Kind::Warning { .. }) && warning(&folder, &entry).is_err() {
-                    STATE.store(3, Ordering::Release)
+                if let Kind::Warning { code } = entry.event {
+                    journal_event(&mut log, code, true, entry.frame, 0, 0, 0);
                 }
                 if let Some((_, snapshot)) = &mut incident {
                     snapshot.append_after(entry)

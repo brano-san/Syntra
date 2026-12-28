@@ -88,10 +88,16 @@ impl ModelInfo {
 }
 
 impl ProviderKind {
+    pub fn has_local_history(self) -> bool {
+        use crate::event::AcpAgent;
+        matches!(self, Self::Claude | Self::Codex | Self::Acp(AcpAgent::Qwen | AcpAgent::Kimi | AcpAgent::Vibe))
+    }
+
     pub fn display_name(self) -> &'static str {
         match self {
             Self::Claude => "Claude Code",
             Self::Codex => "Codex",
+            Self::Acp(a) => a.label(),
         }
     }
 
@@ -99,6 +105,7 @@ impl ProviderKind {
         match self {
             Self::Claude => "auth login",
             Self::Codex => "login",
+            Self::Acp(_) => "--help",
         }
     }
 
@@ -106,6 +113,7 @@ impl ProviderKind {
         match self {
             Self::Claude => "npm install -g @anthropic-ai/claude-code@latest",
             Self::Codex => "npm install -g @openai/codex",
+            Self::Acp(_) => "",
         }
     }
 
@@ -113,15 +121,19 @@ impl ProviderKind {
         match self {
             Self::Claude => RECOMMENDATIONS_V1[0],
             Self::Codex => RECOMMENDATIONS_V1[1],
+            Self::Acp(_) => "",
         }
     }
 
     pub fn supports_permission(self, permission: PermissionMode) -> bool {
+        if self.is_acp() {
+            return permission == PermissionMode::Ask;
+        }
         !matches!((self, permission), (Self::Claude, PermissionMode::ReadOnly))
     }
 
     pub fn switched_access(self, current: PermissionMode, inherited_full: bool) -> PermissionMode {
-        if current == PermissionMode::Full && !inherited_full {
+        if self.is_acp() || current == PermissionMode::Full && !inherited_full {
             PermissionMode::Ask
         } else if self.supports_permission(current) {
             current
@@ -135,6 +147,9 @@ impl ProviderKind {
     }
 
     pub fn suggestion(self, models: &[ModelInfo]) -> Option<&ModelInfo> {
+        if self.is_acp() {
+            return None;
+        }
         let normalize = |value: &str| {
             let lower = value.trim().to_ascii_lowercase();
             let text = lower.strip_prefix("default (").and_then(|v| v.strip_suffix(')')).unwrap_or(&lower);
@@ -150,6 +165,10 @@ impl ProviderKind {
 
 impl Settings {
     pub fn enabled_providers(&self) -> impl Iterator<Item = ProviderKind> + Clone + '_ {
+        self.quota_providers().chain(self.acp.iter().copied().map(ProviderKind::Acp))
+    }
+
+    pub fn quota_providers(&self) -> impl Iterator<Item = ProviderKind> + Clone + '_ {
         ProviderKind::ALL.into_iter().filter(|p| self.enabled(*p))
     }
 
@@ -161,6 +180,12 @@ impl Settings {
         let enabled = match provider {
             ProviderKind::Claude => &mut self.claude,
             ProviderKind::Codex => &mut self.codex,
+            ProviderKind::Acp(agent) => {
+                if !self.acp.remove(&agent) {
+                    self.acp.insert(agent);
+                }
+                return;
+            }
         };
         *enabled = !*enabled;
     }
@@ -170,7 +195,7 @@ impl Settings {
     }
 
     pub fn defaults(&self, provider: ProviderKind) -> ProviderDefaults {
-        self.provider_defaults.get(&provider).cloned().unwrap_or_default()
+        self.provider_defaults.get(&provider).cloned().unwrap_or_else(|| if provider.is_acp() { ProviderDefaults { model: DefaultModel::Provider, effort: None } } else { ProviderDefaults::default() })
     }
 
     pub fn project_model(&self, meta: &SessionMeta) -> Option<&ProjectModel> {
@@ -195,7 +220,7 @@ impl Settings {
                 _ => None,
             },
             effort: profile.effort,
-            permissions: self.default_access.into(),
+            permissions: if provider.is_acp() { PermissionMode::Ask } else { self.default_access.into() },
             fast: false,
         };
         settings.resolve_model(provider, models);

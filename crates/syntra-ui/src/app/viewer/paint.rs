@@ -167,9 +167,9 @@ impl Viewer {
 
     pub(super) fn image(&self, effect: Effect) -> Effect {
         let Effect::DecodeImage { key, target, base, source: ImageSource::Path(path), max_side } = effect else { return effect };
-        let path = path_from(&self.page.source.path, &decoded(&path));
+        let path = path_from(&self.page.source.path, &path);
         if let Some(root) = &self.root {
-            if !(path.starts_with("//") || path.starts_with("\\\\")) && !path.contains("://") {
+            if !(path.starts_with("//") || path.starts_with("\\\\")) && (!path.contains("://") || path.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("file:"))) {
                 return Effect::DecodeImage { key, target, base: root.path.to_string(), source: ImageSource::Path(path), max_side };
             }
         }

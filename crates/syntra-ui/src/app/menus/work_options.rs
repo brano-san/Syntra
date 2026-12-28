@@ -3,12 +3,16 @@ use crate::transcript::icons::Glyph;
 use preferences::{Select, work_label};
 
 impl App {
-    pub(super) fn work_options(&self) -> [Item; 2] {
+    pub(super) fn work_options(&self) -> Vec<Item> {
         let lang = self.lang();
-        [
+        let mut items = vec![
             Item::new(if lang.0 { "Агенты и задачи" } else { "Agents and tasks" }, A::Open(Panel::AllWorkers { finished: false, page: 0 })),
             Item::new(if lang.0 { "Показывать чатов" } else { "Visible chats" }, A::Open(Panel::WorkLimit)).value(work_label(self.settings.working_limit, lang)),
-        ]
+        ];
+        if self.navigation.working.len() > self.navigation.counts.values().sum::<usize>() {
+            items.push(Item::new(if lang.0 { "Убрать завершённые" } else { "Clear finished" }, A::ClearFinished));
+        }
+        items
     }
 
     pub(super) fn work_limits(&self) -> Vec<Item> {
@@ -69,12 +73,13 @@ impl App {
         let gap = 5. * k;
         let item_h = (32. * k).max(ui.line_height(Style::Control) + 8. * k);
         let width = (248. * k * ui.text_scale.max(1.)).min((self.size.w - 2. * gap).max(k));
-        let height = 2. * item_h + 16. * k;
+        let items = self.work_options();
+        let height = items.len() as f32 * item_h + 16. * k;
         let above = pop.anchor.y - gap - height;
         let y = if above >= gap { above } else { pop.anchor.bottom() + gap };
         let menu = Rect::new((pop.anchor.right() - width).clamp(gap, (self.size.w - gap - width).max(gap)), y.clamp(gap, (self.size.h - gap - height).max(gap)), width, height);
         let nested = pop.kind == Panel::WorkLimit;
-        let items = self.work_options();
+
         let sf = &mut self.surface;
         sf.hits.set_layer(3);
         sf.group(Role::Menu, ui.say("Working section options", "Настроить раздел «В работе»"), menu, Region::Menu, pop.field);
@@ -86,9 +91,9 @@ impl App {
         };
         surface(ui, menu);
         sf.put(menu, A::Disabled, Role::Pane, "");
-        ui.gfx.dl.rect(Rect::new(menu.x + 10. * k, (menu.y + menu.h / 2.).floor(), menu.w - 20. * k, k), p.outline);
+        ui.gfx.dl.rect(Rect::new(menu.x + 10. * k, (menu.y + item_h + 8. * k).floor(), menu.w - 20. * k, k), p.outline);
         for (i, item) in items.iter().enumerate() {
-            let row = Rect::new(menu.x + gap, menu.y + gap + i as f32 * (item_h + 6. * k), width - 2. * gap, item_h);
+            let row = Rect::new(menu.x + gap, menu.y + gap + i as f32 * item_h + if i == 0 { 0. } else { 6. * k }, width - 2. * gap, item_h);
             let selected = if nested { i == 1 } else { pop.selected == i };
             if selected || ui.hovered(row) {
                 ui.gfx.dl.round_rect(row, if ui.hovered(row) { p.pressed } else { p.hover }, 5. * k);
@@ -97,6 +102,8 @@ impl App {
             let icon = Rect::new(row.x + 9. * k, cy - 8. * k, 16. * k, 16. * k);
             if i == 0 {
                 Glyph::Agent(1).draw(ui, icon, p.secondary, false);
+            } else if i == 2 {
+                ui.gfx.dl.check(icon, p.secondary);
             } else {
                 for dy in [-4.5, 0., 4.5] {
                     let top = cy + dy * k;
@@ -112,7 +119,9 @@ impl App {
                 right -= w + 8. * k;
             }
             ui.label(Rect::new(x, row.y, (right - x).max(0.), row.h), &item.name, Style::Control, p.text);
-            ui.gfx.dl.chevron((row.right() - 13. * k, cy), 7. * k, 0., 1.3 * k, p.secondary);
+            if i < 2 {
+                ui.gfx.dl.chevron((row.right() - 13. * k, cy), 7. * k, 0., 1.3 * k, p.secondary);
+            }
             if let Some(node) = sf.put(row, item.action.clone(), Role::MenuItem, &item.name) {
                 node.value.clone_from(&item.value);
                 node.selected = Some(selected);

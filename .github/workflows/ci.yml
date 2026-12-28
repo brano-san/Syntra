@@ -3,6 +3,17 @@ name: CI
 on:
   push:
   pull_request:
+  merge_group:
+
+concurrency:
+  group: >-
+    ci-${{ github.event_name }}-${{
+      (github.event_name == 'pull_request' ||
+      (github.event_name == 'push' && github.ref_type == 'branch' &&
+      github.ref != 'refs/heads/master' && !github.ref_protected &&
+      !startsWith(github.ref, 'refs/heads/gh-readonly-queue/'))) &&
+      github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref_type == 'branch' && github.ref != 'refs/heads/master' && !github.ref_protected) }}
 
 permissions:
   contents: read
@@ -18,56 +29,90 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
       - name: Install Rust stable with rust-toolchain from 2026-12-10
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: stable
           components: clippy, rustfmt
           targets: x86_64-unknown-linux-musl
-      - name: Restore the build cache with rust-cache 2.9.3
+      - run: cargo fmt --all --check
+      - name: Restore Windows test dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
-          save-if: ${{ github.ref == 'refs/heads/master' }}
-      - run: cargo fmt --all --check
+          key: msvc-musl-dev-test-default-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', 'tools/*/Cargo.toml', '.cargo/config.toml', 'crates/*/build.rs') }}
+          cache-bin: false
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo build --locked -p syntra -p syntra-lab --bins
       - run: cargo test --workspace --locked -- --test-threads=2
-      - run: ./scripts/package-windows.ps1
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+
+  windows-package:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          name: windows
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
+          targets: x86_64-unknown-linux-musl
+      - name: Restore Windows package dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          key: msvc-musl-dist-default-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', 'tools/*/Cargo.toml', '.cargo/config.toml', 'crates/*/build.rs') }}
+          cache-bin: false
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
+      - run: ./scripts/package-windows.ps1
+      - id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: x86_64-pc-windows-msvc-dist-default-${{ github.sha }}-${{ github.run_attempt }}
           path: target/packages/syntra-*-x86_64-windows.zip
+          compression-level: 0
           if-no-files-found: error
 
   linux:
     runs-on: ubuntu-22.04
     timeout-minutes: 45
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
       - name: Install Rust stable with rust-toolchain from 2026-12-10
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: stable
           components: clippy
           targets: x86_64-unknown-linux-musl
-      - name: Restore the build cache with rust-cache 2.9.3
+      - name: Restore Linux dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
-          save-if: ${{ github.ref == 'refs/heads/master' }}
+          key: gnu-musl-dev-test-dist-default-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', 'tools/*/Cargo.toml', '.cargo/config.toml', 'crates/*/build.rs') }}
+          cache-bin: false
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Install window system and font packages
         run: |
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends dpkg-dev desktop-file-utils xvfb xauth weston libegl1 libgl1-mesa-dri libfontconfig1 fontconfig fonts-dejavu-core fonts-noto-color-emoji libxkbcommon-x11-0 libwayland-client0
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo build --locked -p syntra -p syntra-lab --bins
       - run: xvfb-run --auto-servernum cargo test --workspace --locked -- --test-threads=2
       - name: Build the static WSL helper
         run: cargo build --profile dist --locked -p syntra-host --bin syntra-hostd --target x86_64-unknown-linux-musl
       - run: bash scripts/package-linux.sh
       - run: bash scripts/package-deb.sh
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      - id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: linux
+          name: x86_64-unknown-linux-gnu-dist-default-${{ github.sha }}-${{ github.run_attempt }}
+          compression-level: 0
           path: |
             target/packages/syntra-*-x86_64-linux.tar.gz
             target/packages/syntra_*_amd64.deb
@@ -75,7 +120,7 @@ jobs:
 
   release:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.repository == 'brano-san/syntra'
-    needs: [windows, linux]
+    needs: [windows, windows-package, linux]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -87,8 +132,17 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
+      - name: Require both package IDs
+        shell: bash
+        env:
+          WINDOWS_ID: ${{ needs.windows-package.outputs.artifact }}
+          LINUX_ID: ${{ needs.linux.outputs.artifact }}
+        run: |
+          [[ $WINDOWS_ID =~ ^[0-9]+$ && $LINUX_ID =~ ^[0-9]+$ && $WINDOWS_ID != "$LINUX_ID" ]]
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
+          artifact-ids: ${{ needs.windows-package.outputs.artifact }},${{ needs.linux.outputs.artifact }}
+          digest-mismatch: error
           path: packages
           merge-multiple: true
       - run: bash .github/release/check.sh

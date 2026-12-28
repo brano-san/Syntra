@@ -34,10 +34,14 @@ fn expand_table_and_restore_document_without_losing_draft() {
     s.hit(origin);
     s.node(Role::Button, "Найти в таблице");
     s.shot("expanded-table");
-    s.click(Role::Button, "Копировать как Markdown");
+    let click_viewer = |s: &mut Stage, label: &str| {
+        let control = nodes(&s.tree(), Role::Button).into_iter().rev().find(|n| n.name == label && n.focusable).unwrap().bounds;
+        s.hit(control);
+    };
+    click_viewer(&mut s, "Копировать Markdown");
     assert_eq!(s.desk.clipboard.as_deref().unwrap().trim(), TABLE);
     s.click(Role::Button, "Варианты копирования");
-    s.click(Role::Button, "Копировать как TSV");
+    click_viewer(&mut s, "Копировать для таблиц");
     assert!(s.desk.clipboard.as_ref().unwrap().contains("Приоритет\tЗадача\tПочему"));
     assert!(s.desk.clipboard.as_ref().unwrap().contains("через cargo test\t"));
     s.key(Key::Tab, Mods::NONE);

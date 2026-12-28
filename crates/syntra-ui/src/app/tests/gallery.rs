@@ -303,3 +303,56 @@ fn failed_thumbnails_keep_the_attachment_and_show_the_localized_reason_on_inspec
     assert_eq!(button.help.as_deref(), Some("Данные PNG неполные."));
     assert_eq!(a.chats[&id].editor.draft.attachments.len(), 1);
 }
+
+#[test]
+fn split_during_streaming_keeps_resident_images_and_following() {
+    let mut app = scene(1);
+    app.settings.reduce_motion = false;
+    app.settings.appearance.transparent = true;
+    let id = app.current().unwrap();
+    let stream = app.chats.get_mut(&id).unwrap().current_mut().unwrap();
+    let table = format!("| Header | Header | Header |\n|---|---|---|\n{}", "| A | B | C |\n".repeat(1500));
+    let blocks = [table, "![one](one.png)".into(), "![two](two.png)".into(), "Output".into()]
+        .into_iter()
+        .enumerate()
+        .map(|(i, text)| Arc::new(syntra_core::transcript::Block { id: BlockId(i as u32), revision: 1, at_ms: 0, body: Body::Assistant { key: format!("test{i}").into(), text, complete: i < 3, summary: None, duration_ms: None } }))
+        .collect::<Vec<_>>();
+    stream.document = Document::new(blocks.iter().map(|b| syntra_core::document::BlockMeta::of(b)).collect());
+    stream.document.supply(blocks);
+    stream.view = TranscriptView::new(id, ViewState::default());
+    stream.view.jump_to_latest();
+    let mut gfx = Gfx::new(TestText, 2048);
+    gfx.supports_transparency = true;
+    let base = info(1520., 1100.);
+    app.frame(&mut gfx, base);
+    let keys = app.take_effects().into_iter().filter_map(|e| if let Effect::DecodeImage { key, .. } = e { Some(key) } else { None }).collect::<Vec<_>>();
+    assert_eq!(keys.len(), 2);
+    for &key in &keys {
+        app.update(Update::Image { key, image: Ok(original(128, 64)) });
+    }
+    app.frame(&mut gfx, base);
+    let resident = keys.iter().map(|&k| gfx.textures.get(k).unwrap()).collect::<Vec<_>>();
+    let mut cx = Window::default();
+    app.run(Action::Split(Side::Right), Rect::default(), &mut cx);
+    let tab = app.layout.pane(app.layout.focused()).unwrap().active.unwrap();
+    for frame in 1..=64 {
+        if frame == 24 {
+            app.run(Action::Close(tab), Rect::default(), &mut cx);
+        }
+        if frame == 8 {
+            app.run(Action::Sidebar, Rect::default(), &mut cx);
+        }
+        if frame % 5 == 1 {
+            let stream = app.chats.get_mut(&id).unwrap().current_mut().unwrap();
+            let block = Arc::new(syntra_core::transcript::Block { id: BlockId(3), revision: frame + 1, at_ms: 0, body: Body::Assistant { key: "test3".into(), text: format!("Output {}", ".".repeat(frame as usize)), complete: false, duration_ms: None, summary: None } });
+            let patch = stream.document.apply(Patch::Put { meta: syntra_core::document::BlockMeta::of(&block), block });
+            stream.view.sync(patch, &stream.document);
+        }
+        app.frame(&mut gfx, FrameInfo { now: base.now + Duration::from_millis(frame as u64 * 8), ..base });
+        assert!(app.chats[&id].current().unwrap().view.following());
+        assert!(!app.take_effects().iter().any(|e| matches!(e, Effect::DecodeImage { .. })));
+        for &texture in &resident {
+            assert!(gfx.dl.instances.iter().any(|i| i.texture_id() == Some(texture)), "frame {frame}");
+        }
+    }
+}

@@ -181,3 +181,102 @@ fn usage_preferences_restore_interval_after_off_and_restart() {
     assert_eq!(a.settings.refresh_interval(), 30);
     assert!(calls(&mut a).is_empty());
 }
+
+#[test]
+fn process_usage_keeps_caption_hits_and_details_at_all_scales() {
+    let mut a = scene(3);
+    let mut g = Gfx::new(TestText, 1024);
+    let action = Action::Open(Panel::ProcessUsage);
+    let row = Resources { cpu_percent: Some(4), ram_mb: Some(612) };
+    for scale in [1., 1.25, 1.5, 1.75, 2.] {
+        for width in [320., 324., 344., 360., 386., 405., 418., 480., 640., 1366., 1920.] {
+            let frame = FrameInfo { scale, ..info(width * scale, 720. * scale) };
+            a.set_process_usage(None);
+            a.frame(&mut g, frame);
+            let initial = button(&a, &action);
+            a.set_process_usage(Some(ProcessUsage { total: row, syntra: row, agents: vec![(ProviderKind::Claude, row), (ProviderKind::Codex, row)], partial: false }));
+            a.frame(&mut g, frame);
+            let usage = button(&a, &action);
+            let close = button(&a, &Action::Window(HitArea::Close));
+            let maximize = button(&a, &Action::Window(HitArea::Maximize));
+            let minimize = button(&a, &Action::Window(HitArea::Minimize));
+            let quota = button(&a, &Action::Open(Panel::Quota));
+            let tools = button(&a, &Action::Open(Panel::PaneTools(a.layout.focused())));
+            assert!(tools.right() < minimize.x && tools.x > quota.right());
+            assert_eq!(initial, usage);
+            assert!(usage.x >= close.right() && close.x >= maximize.right() && maximize.x >= minimize.right() && quota.right() < minimize.x);
+            assert_eq!(a.hit_area(usage.x + 2. * scale, usage.y + 8. * scale), HitArea::Client);
+            assert_eq!(a.hit_area(maximize.x + 10. * scale, maximize.y + 8. * scale), HitArea::Maximize);
+            assert_eq!(a.hit_area(quota.x - scale, 18. * scale), HitArea::Caption);
+            assert_eq!(usage.w <= 36. * scale, width <= 640.);
+            if width >= 1366. {
+                assert!((quota.x * 2. + quota.w - frame.width).abs() <= 1.);
+                let zoom = button(&a, &Action::ZoomPane(a.layout.focused()));
+                assert!(zoom.x >= quota.right() && zoom.right() <= tools.x);
+            }
+        }
+    }
+    let mut cx = Window::default();
+    frame(&mut a, 1280.);
+    click(&mut a, &mut cx, action.clone());
+    assert!(a.popup.as_ref().is_some_and(|p| p.kind == Panel::ProcessUsage));
+    for label in ["Syntra", "Claude Code", "Codex", "Всего"] {
+        assert!(a.surface.tree.nodes.iter().any(|node| node.name == label && node.value.as_deref().is_some_and(|v| v.contains("612 МБ"))));
+    }
+    key(&mut a, &mut cx, Key::Escape, Mods::NONE);
+    assert!(a.popup.is_none());
+    a.focused = Some(action);
+    a.tabbed = true;
+    a.focus = Region::Title;
+    frame(&mut a, 1280.);
+    key(&mut a, &mut cx, Key::Enter, Mods::NONE);
+    assert!(a.popup.as_ref().is_some_and(|p| p.kind == Panel::ProcessUsage));
+    frame(&mut a, 1280.);
+    a.event(Event::MouseDown { x: 100., y: 460., button: MouseButton::Left, clicks: 1, mods: Mods::NONE }, &mut cx);
+    a.event(Event::MouseUp { x: 100., y: 460., button: MouseButton::Left, mods: Mods::NONE }, &mut cx);
+    assert!(a.popup.is_none());
+}
+
+#[test]
+fn process_usage_appearance_setting_survives_reload_independently_of_quota() {
+    let mut a = scene(0);
+    a.settings = serde_json::from_str("{}").unwrap();
+    assert!(a.show_process_usage());
+    a.show(Panel::Settings, Rect::default());
+    a.category(preferences::Page::Appearance);
+    a.setting(Setting::ProcessUsage);
+    let saved = a.take_effects().into_iter().find_map(|e| if let Effect::SaveSettings(s) = e { Some(s) } else { None }).unwrap();
+    a.settings = serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
+    assert!(a.settings.show_limits && !a.show_process_usage());
+    a.popup = None;
+    frame(&mut a, 1280.);
+    assert!(!a.surface.actions.iter().any(|v| v.1 == Action::Open(Panel::ProcessUsage)));
+    assert!(a.surface.actions.iter().any(|v| v.1 == Action::Open(Panel::Quota)));
+}
+
+#[test]
+fn unavailable_settings_cannot_mutate_saved_preferences() {
+    let mut a = scene(0);
+    a.settings.show_limits = false;
+    a.settings.auto_refresh = false;
+    let reset = a.settings.reset_times;
+    let interval = a.settings.refresh_interval();
+    a.setting(Setting::Countdown);
+    a.setting(Setting::Pick(Select::RefreshInterval, 30));
+    assert_eq!(a.settings.reset_times, reset);
+    assert_eq!(a.settings.refresh_interval(), interval);
+    assert!(!a.settings.auto_refresh);
+    a.settings.show_limits = true;
+    a.setting(Setting::Countdown);
+    assert_ne!(a.settings.reset_times, reset);
+    for (desktop, window) in [(false, false), (true, false), (false, true), (true, true)] {
+        a.settings.window_attention = window;
+        a.settings.notifications.desktop = desktop;
+        a.settings.notifications.questions = false;
+        a.settings.notifications.tasks = false;
+        a.setting(Setting::NotifyQuestions);
+        a.setting(Setting::NotifyWorker(syntra_core::event::WorkerKind::Task));
+        assert_eq!(a.settings.notifications.questions, window || desktop);
+        assert_eq!(a.settings.notifications.tasks, window || desktop);
+    }
+}

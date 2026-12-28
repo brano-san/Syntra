@@ -223,6 +223,31 @@ impl Solver<'_> {
 }
 
 impl Layout {
+    pub fn equalise_all(&mut self, area: Area, divider: f32) {
+        fn reset(node: &mut Node, metrics: &[Metrics], index: usize, size: [f64; 2], gap: f64) {
+            let Node::Split(split) = node else { return };
+            let d = split.axis.dimension();
+            let columns = metrics[index].minimum[d];
+            let unit = (size[d] + gap) / columns;
+            let mut child = index + 1;
+            for (weight, node) in split.weights.iter_mut().zip(&mut split.children) {
+                let span = metrics[child].minimum[d];
+                let mut bounds = size;
+                bounds[d] = if unit > gap { unit * span - gap } else { span };
+                *weight = bounds[d] as f32;
+                reset(node, metrics, child, bounds, gap);
+                child = metrics[child].next;
+            }
+            split.normalise();
+        }
+        if area.is_valid() && divider.is_finite() && divider >= 0. {
+            let mut out = Solved::default();
+            let mut solver = Solver { out: &mut out, path: [0; tree::MAX_DEPTH], written: 0, minimum: [1., 1.], divider: 0., scale: 1. };
+            solver.measure(&self.root);
+            reset(&mut self.root, &out.metrics, 0, [f64::from(area.w.round()), f64::from(area.h.round())], f64::from(divider.round()));
+        }
+    }
+
     pub fn solve(&self, area: Area, minimum: MinSize, divider: f32) -> Solved {
         self.solve_scaled(area, minimum, divider, 1.0)
     }

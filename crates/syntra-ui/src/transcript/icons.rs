@@ -11,6 +11,8 @@ pub(crate) enum Glyph {
     Search,
     Agent(u8),
     Copy,
+    CopyMarkdown,
+    CopyTsv,
     CopyMessage,
     Metrics,
     SendAgain,
@@ -37,6 +39,8 @@ impl Glyph {
     pub fn label(self, russian: bool) -> &'static str {
         let (en, ru) = match self {
             Self::Copy => ("Copy", "Копировать"),
+            Self::CopyMarkdown => ("Copy Markdown", "Копировать Markdown"),
+            Self::CopyTsv => ("Copy for spreadsheets", "Копировать для таблиц"),
             Self::CopyMessage => ("Copy message", "Копировать сообщение"),
             Self::Metrics => ("Turn metrics", "Статистика хода"),
             Self::SendAgain => ("Send again", "Отправить снова"),
@@ -166,6 +170,19 @@ impl Glyph {
                 if matches!(self, Self::CopyDiff) {
                     dl.rect(rect(7., 8., 5., 1.2), color);
                     dl.rect(rect(7., 11., 5., 1.2), color);
+                }
+            }
+            Self::CopyMarkdown => {
+                dl.outline(rect(0.5, 2.5, 15., 11.), color, 2. * k, stroke);
+                dl.polyline(&[(3., 11.), (3., 5.), (6., 8.5), (9., 5.), (9., 11.)].map(point), stroke, color);
+                dl.polyline(&[(12., 5.), (12., 10.)].map(point), stroke, color);
+                dl.polyline(&[(10.5, 8.5), (12., 10.5), (13.5, 8.5)].map(point), stroke, color);
+            }
+            Self::CopyTsv => {
+                dl.outline(rect(1., 2., 14., 12.), color, 2. * k, stroke);
+                dl.rect(rect(6., 2., 1.2, 12.), color);
+                for y in [5.5, 9.5] {
+                    dl.rect(rect(1., y, 14., 1.2), color);
                 }
             }
             Self::CopyPath => {

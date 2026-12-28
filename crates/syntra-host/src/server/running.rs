@@ -177,6 +177,7 @@ fn supervise(process: ProcessId, mut launch: Launch, out: &Outbox, shared: Arc<S
         return Err(HostError::cancelled());
     }
     let mut tree = Tree::start(&executable, &launch, false, false)?;
+    let _registration = out.usage.register(process, &tree);
     let missing = || io::Error::other("missing child pipe");
     let stdin = tree.child.stdin.take().ok_or_else(missing)?;
     let stdout = tree.child.stdout.take().ok_or_else(missing)?;

@@ -4,6 +4,7 @@ use crate::markdown::Part;
 
 #[derive(Clone, PartialEq)]
 pub(super) enum Action {
+    CopyTable(BlockId, u32, Range<usize>, bool),
     Enlarge(BlockId, u32, expanded::Source),
     Navigate(navigator::Command),
     Expand(Expanded),
@@ -127,7 +128,9 @@ pub(super) struct Builder<'a, 'd, 'g, B: TextBackend> {
 }
 
 pub(super) fn gap(body: &Body, before_work: bool) -> f32 {
-    if before_work || matches!(body, Body::Work(_) | Body::Approval { resolution: Some(_), .. }) {
+    if before_work && matches!(body, Body::User { .. } | Body::Assistant { duration_ms: Some(_), .. } | Body::Assistant { summary: Some(_), .. }) {
+        12.
+    } else if before_work || matches!(body, Body::Work(_) | Body::Approval { resolution: Some(_), .. }) {
         7.
     } else {
         16.
@@ -182,7 +185,7 @@ impl<'d, B: TextBackend> Builder<'_, 'd, '_, B> {
                 }
             }
             Body::Assistant { text, complete, .. } => {
-                let text = self.cache.assistant(text, self.interact.codex, !complete);
+                let text = self.cache.assistant(text, self.interact.codex, !complete, self.ui.russian);
                 if text.len() > 65536 && !self.cache.large_table(text) {
                     if let Some(f) = code::large_fence(text, self.meta.lines) {
                         if f.prefix > 0 {

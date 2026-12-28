@@ -42,6 +42,11 @@ fn draw_icon<B: TextBackend>(ui: &mut Ui<'_, B>, icon: Icon, x: f32, y: f32, col
             dl.chevron((x - 2. * k, y), 4.5 * k, 0., stroke, color);
             dl.rect(rect(0., 1.5, 3.5, 1.25), color)
         }
+        Icon::Model(ProviderKind::Acp(_)) => {
+            dl.polyline(&[(-3., -4.), (-7., 0.), (-3., 4.)].map(pt), stroke, color);
+            dl.polyline(&[(3., -4.), (7., 0.), (3., 4.)].map(pt), stroke, color);
+            dl.polyline(&[(1.5, -6.), (-1.5, 6.)].map(pt), stroke, color);
+        }
         Icon::Model(ProviderKind::Claude) => {
             for i in 0..6 {
                 let (s, c) = (i as f32 * std::f32::consts::FRAC_PI_6 + 0.17).sin_cos();
@@ -59,9 +64,9 @@ fn draw_icon<B: TextBackend>(ui: &mut Ui<'_, B>, icon: Icon, x: f32, y: f32, col
                     dl.polyline(
                         &arc,
                         2. * k,
-                        if fraction >= 0.95 {
+                        if fraction <= 0.05 {
                             ui.palette.red
-                        } else if fraction >= 0.8 {
+                        } else if fraction <= 0.2 {
                             ui.palette.amber
                         } else {
                             color
@@ -109,30 +114,27 @@ struct Control<'a> {
 impl Control<'_> {
     fn context(id: SessionId, l: Lang, usage: Option<ContextUsage>) -> Self {
         let remaining = usage.and_then(ContextUsage::remaining);
+        let format_percent = |value: f64| {
+            let percent = format!("{value:.1}");
+            let digits = percent.trim_end_matches(".0");
+            if l.0 {
+                format!("{}%", digits.replace('.', ","))
+            } else {
+                format!("{digits}%")
+            }
+        };
+        let compact = remaining.map_or_else(|| "—".into(), |(_, percent)| format_percent(percent));
         let label = match (remaining, usage) {
-            (Some((_, percent)), _) => {
-                let percent = format!("{percent:.1}");
-                let percent = percent.trim_end_matches(".0");
-                if l.0 {
-                    format!("Свободно {percent}%")
-                } else {
-                    format!("{percent}% free")
-                }
-            }
-            (_, Some(usage)) => {
-                if l.0 {
-                    format!("Контекст · {}", usage.used_tokens)
-                } else {
-                    format!("Context · {}", usage.used_tokens)
-                }
-            }
+            (Some(_), _) if l.0 => format!("Свободно {compact}"),
+            (Some(_), _) => format!("{compact} free"),
+            (_, Some(usage)) if l.0 => format!("Контекст · {}", usage.used_tokens),
+            (_, Some(usage)) => format!("Context · {}", usage.used_tokens),
             _ => l.t(L::NoData).into(),
         };
         let name = format!("{} · {label}", l.t(L::SlashTokens));
-        let icon = Some(Icon::Context(remaining.map(|(_, percent)| (1. - percent / 100.) as f32)));
+        let icon = Some(Icon::Context(remaining.map(|(_, percent)| (percent / 100.) as f32)));
         let help = if let (Some((_, free)), Some(ContextUsage { used_tokens, window_tokens: Some(total) })) = (remaining, usage) {
-            let used = format!("{:.1}", 100. - free);
-            let used = used.trim_end_matches(".0");
+            let used = format_percent(100. - free);
             let grouped = |value: u64| {
                 let mut out = String::new();
                 let digits = value.to_string();
@@ -148,20 +150,20 @@ impl Control<'_> {
             if l.0 {
                 format!(
                     "Контекст
-Использовано {used}% · {label}
+Использовано {used} · {label}
 {counts} токенов"
                 )
             } else {
                 format!(
                     "Context window
-{used}% used · {label}
+{used} used · {label}
 {counts} tokens"
                 )
             }
         } else {
             name.clone()
         };
-        Self { icon, label: label.into(), name, action: suggestions::Report::Context.open(id), help: Some(help), width: 0. }
+        Self { icon, label: compact.into(), name, action: suggestions::Report::Context.open(id), help: Some(help), width: 0. }
     }
 
     fn badge(&self) -> bool {
@@ -341,7 +343,7 @@ impl<'a> Footer<'a> {
             let usage = c.context_usage(models);
             let visible = match (c.meta.provider, app.settings.codex_ui.statusline.as_str()) {
                 (ProviderKind::Codex, "context" | "all") => true,
-                (ProviderKind::Codex, "auto") | (ProviderKind::Claude, _) => usage.is_some(),
+                (ProviderKind::Codex, "auto") | (ProviderKind::Claude | ProviderKind::Acp(_), _) => usage.is_some(),
                 _ => false,
             };
             if visible {
@@ -356,24 +358,45 @@ impl<'a> Footer<'a> {
         Self { left, right, mode: FooterMode::Full, count, model, effort, line: 0. }
     }
 
+    fn shorten_effort(&mut self, l: Lang) {
+        self.effort = l.t(L::ExtraHighShort).to_owned();
+        self.right[0].label = format!("{} · {}", self.model, self.effort).into();
+    }
+
     pub(super) fn new<B: TextBackend>(ui: &mut Ui<'_, B>, app: &App, c: &Chat, project: &'a str, r: Rect) -> Self {
         let mut row = Self::controls(app, c, project, ui.now_ms);
         let k = ui.scale;
+        use FooterMode::*;
+        let narrow = r.w <= 460. * k || c.footer_mode >= Count && r.w < 466. * k;
         row.line = (ui.line_height(Style::Control) + 8. * k).max(28. * k);
-        for control in row.left.iter_mut().chain(&mut row.right) {
-            control.measure(ui);
-        }
         let l = app.lang();
         let enabled = app.settings.enabled(c.meta.provider);
+        if narrow {
+            row.left[0].icon_only(k);
+            row.left[1].icon_only(k);
+            for control in row.right.iter_mut().skip(1) {
+                control.icon_only(k);
+            }
+            if enabled && row.effort == l.t(L::ExtraHigh) {
+                row.shorten_effort(l);
+            }
+            row.right[0].measure(ui);
+            row.mode = Permission;
+        } else {
+            for control in row.left.iter_mut().chain(&mut row.right) {
+                control.measure(ui);
+            }
+        }
         let full = c.meta.settings.permissions == PermissionMode::Full;
         let settings = ui.say("Chat settings", "Параметры чата");
         let more = |only: bool| Control { icon: Some(Icon::More(only && full)), label: Cow::Borrowed(""), name: settings.to_owned(), action: Action::Open(Panel::Select(c.meta.id, Selector::Composer)), help: None, width: (26. * k).min(r.w) };
-        use FooterMode::*;
+        let reserve = if narrow { ui.measure("888", Style::Control).ceil() + 24. * k } else { 0. };
         loop {
             let gap = if row.mode == Full { 12. } else { 3. } * k;
-            let spare = if row.mode < c.footer_mode { 6. * k } else { 0. };
-            let available = r.w - width(&row.left) - width(&row.right[1..]) - gap - spare;
-            if row.right[0].width <= available {
+            let spare = if !narrow && row.mode < c.footer_mode { 6. * k } else { 0. };
+            let left = if narrow && row.mode < More { width(&row.left[..2]) + reserve.max(row.left.get(2).map_or(0., |c| c.width)) } else { width(&row.left) };
+            let available = r.w - left - width(&row.right[1..]) - gap - spare;
+            if (!narrow || row.mode >= Count) && row.right[0].width <= available {
                 break;
             }
             row.mode = match row.mode {
@@ -390,8 +413,7 @@ impl<'a> Footer<'a> {
                         }
                     }
                     if enabled && row.effort == l.t(L::ExtraHigh) {
-                        row.effort = l.t(L::ExtraHighShort).to_owned();
-                        row.right[0].label = format!("{} · {}", row.model, row.effort).into();
+                        row.shorten_effort(l);
                         row.right[0].measure(ui);
                     }
                     Short
@@ -504,7 +526,7 @@ impl<'a> Footer<'a> {
 
 impl App {
     pub(in crate::app) fn composer_options(&self, c: &Chat) -> Vec<Item> {
-        let project = self.projects.iter().find(|p| p.id == c.meta.project).map_or(self.lang().t(L::Project), |p| &p.name);
+        let project = if c.meta.projectless() { self.lang().t(L::Projectless) } else { self.projects.iter().find(|p| p.id == c.meta.project).map_or(self.lang().t(L::Project), |p| &p.name) };
         let row = Footer::controls(self, c, project, now_ms());
         row.left
             .into_iter()
@@ -555,3 +577,6 @@ fn compact_model<B: TextBackend>(ui: &mut Ui<'_, B>, name: &str, width: f32, app
     }
     compact.into_owned()
 }
+
+#[cfg(test)]
+mod tests;

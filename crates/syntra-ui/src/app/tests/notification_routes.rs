@@ -39,24 +39,3 @@ fn notification_activation_dismisses_gallery_without_losing_draft() {
     assert!(app.refresh_docs);
     assert_eq!(app.chats[&session].editor.draft.text, "a local draft");
 }
-
-#[test]
-fn notification_activation_temporarily_hides_dot_without_closing_its_connection() {
-    let mut app = scene(1);
-    let mut window = Window::default();
-    let session = codex_extra::invoke(&mut app, "/dot");
-    let project = app.chats[&session].meta.project;
-    frame(&mut app, 1080.);
-    let connection = app.dot.as_ref().unwrap().connection;
-    app.take_effects();
-    app.activate_notification(Destination { session, project, block: None }, &mut window);
-    assert!(!app.dot_visible());
-    assert!(app.take_effects().iter().all(|effect| !matches!(effect, Effect::DotInput { .. } | Effect::CloseDot { .. })));
-    let other = app.chats.iter().find_map(|(&id, chat)| (chat.meta.project != app.chats[&session].meta.project).then_some(id)).unwrap();
-    assert!(!app.open_dot(other, &mut window));
-    assert!(app.toast.is_some());
-    assert!(!app.dot_visible());
-    codex_extra::invoke(&mut app, "/dot");
-    assert!(app.dot_visible());
-    assert_eq!(app.dot.as_ref().unwrap().connection, connection);
-}

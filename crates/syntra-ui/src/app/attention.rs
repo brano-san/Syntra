@@ -238,7 +238,7 @@ impl App {
     }
 
     pub(super) fn acknowledge(&mut self, id: SessionId) {
-        if self.attention.background() || self.popup.is_some() || self.gallery.visible() || self.dot_visible() {
+        if self.attention.background() || self.popup.is_some() || self.gallery.visible() {
             return;
         }
         if let Some(c) = self.chats.get_mut(&id) {

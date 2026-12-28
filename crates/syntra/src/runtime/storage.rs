@@ -17,6 +17,7 @@ pub(super) struct Storage {
     published: HashMap<SessionId, u64>,
     submitting: HashMap<SessionId, u64>,
     draft_changes: HashMap<SessionId, DraftChange>,
+    clearing: HashSet<SessionId>,
     deleting: HashMap<SessionId, Option<Draft>>,
     flush_pending: bool,
     outstanding: usize,
@@ -43,8 +44,19 @@ impl Storage {
         self.reads.retain(|(_, _, e)| !matches!(e, Effect::GalleryPage { .. }) && (!close || !matches!(e, Effect::GalleryIndex { .. })));
     }
 
+    pub(super) fn clearing(&self, session: SessionId) -> bool {
+        self.clearing.contains(&session)
+    }
+
     pub(super) fn deleting(&self, session: SessionId) -> bool {
-        self.deleting.contains_key(&session)
+        self.clearing.contains(&session) || self.deleting.contains_key(&session)
+    }
+
+    pub(super) fn pending_imports(&self) -> impl Iterator<Item = &SessionMeta> {
+        self.tickets.values().filter_map(|receipt| match receipt {
+            Receipt::Import(_, session, _) => Some(&session.meta),
+            _ => None,
+        })
     }
 
     pub(super) fn depths(&self) -> [usize; 6] {
@@ -79,6 +91,7 @@ enum Receipt {
     Import(u64, Box<syntra_ui::effect::StoredSession>, u32),
     History(Box<SessionMeta>, Vec<Batch>),
     Create(SessionId),
+    Clear(SessionId, u64),
     Delete(SessionId),
     Draft(SessionId),
     Queue(SessionId, syntra_core::records::QueueEdit),
@@ -104,6 +117,7 @@ impl Receipt {
             Self::Bind(..) => phrase!("Cannot save the link to the provider conversation.", "Не удалось сохранить связь с беседой провайдера."),
             Self::Import(..) => phrase!("Cannot save the imported chat.", "Не удалось сохранить импортированный чат."),
             Self::Create(_) => phrase!("Cannot create the chat.", "Не удалось создать чат."),
+            Self::Clear(..) => phrase!("Could not clear this conversation. The original history was kept.", "Не удалось очистить чат. Исходная история сохранена."),
             Self::Delete(_) => phrase!("Could not delete the chat.", "Не удалось удалить чат."),
             Self::Draft(_) => phrase!("Cannot save the draft.", "Не удалось сохранить черновик."),
             Self::Queue(..) => phrase!("Cannot update the message queue.", "Не удалось изменить очередь сообщений."),
@@ -123,6 +137,35 @@ impl Receipt {
 }
 
 impl Engine {
+    pub(super) fn clear_session(&mut self, id: SessionId, connection: Option<ConnectionId>, revision: u64) {
+        if self.storage.clearing(id) {
+            return;
+        }
+        let eligible = if let Some(s) = self.sessions.get(&id) {
+            super::fork::idle(s) && s.published == revision && !s.state.has_changes() && s.connection() == connection && !matches!(s.state.status().link, Link::Connecting) && s.state.workers().active() == Default::default()
+        } else {
+            connection.is_none() && self.saved.get(&id).is_some_and(|(_, resume)| resume.through == revision && resume.workers.active() == Default::default())
+        };
+        if !eligible
+            || self.storage.deleting(id)
+            || self.storage.broken
+            || self.storage.submitting.contains_key(&id)
+            || self.storage.awaiting_decisions.iter().any(|(s, _)| *s == id)
+            || self.storage.settings.get(&id).is_some_and(|s| s.pending != 0)
+            || self.queues.get(&id).is_some_and(queue::Queue::prevents_clear)
+            || self.reviews.contains_key(&id)
+            || !self.stop_prompt_sample_for_clear(id)
+        {
+            self.emit(Update::ClearResult { session: id, revision: None, released: false });
+            self.failure(Some(id), self.local(phrase!("The chat changed or still has pending work. Finish it and try again.", "Чат изменился или в нём осталась работа. Завершите её и повторите попытку.")));
+            return;
+        }
+        self.release(id);
+        if let Some((_, resume)) = self.saved.get(&id) {
+            self.write(Write::Save(Effect::ClearSession { session: id, connection, revision: resume.through }));
+        }
+    }
+
     pub(super) fn publish(&mut self, force: bool) {
         let mut dirty: Vec<_> = self.sessions.iter().filter(|(id, s)| s.state.has_changes() && (force || self.now >= self.frame_deadline(**id, s) || s.state.spooled_bytes() >= 256 << 10)).map(|(&id, _)| id).collect();
         dirty.sort_unstable_by_key(|s| !self.visible.contains(s));
@@ -185,6 +228,9 @@ impl Engine {
     }
 
     pub(super) fn save_view(&mut self, session: SessionId, at_revision: u64, view: syntra_ui::model::ViewState) {
+        if self.storage.clearing(session) {
+            return;
+        }
         if self.storage.views.get(&session).is_some_and(|(revision, _)| *revision > at_revision) {
             return;
         }
@@ -246,7 +292,7 @@ impl Engine {
                 };
                 Write::Save(Effect::SaveDraft { session, draft })
             }
-            Write::Flush if !self.storage.deleting.is_empty() || self.storage.draft_changes.values().any(|c| c.waiting.is_some()) => {
+            Write::Flush if !self.storage.deleting.is_empty() || !self.storage.clearing.is_empty() || self.storage.draft_changes.values().any(|c| c.waiting.is_some()) => {
                 self.storage.flush_pending = true;
                 return;
             }
@@ -268,6 +314,10 @@ impl Engine {
             Write::Submit { batch, .. } => Receipt::Data { items: vec![record(batch)], submit: self.sessions.get(&batch.session).and_then(|s| s.pending.as_ref()).map(|p| SubmitReceipt { message: p.submission.message.clone(), updates: vec![batch.clone()] }) },
             Write::BindExternal { session, external, facts } => Receipt::Bind(*session, external.clone(), facts.clone()),
             Write::Create(meta) => Receipt::Create(meta.id),
+            Write::Save(Effect::ClearSession { session, revision, .. }) => {
+                self.storage.clearing.insert(*session);
+                Receipt::Clear(*session, *revision)
+            }
             Write::Save(Effect::DeleteSession { session }) => {
                 self.storage.deleting.insert(*session, None);
                 Receipt::Delete(*session)
@@ -413,7 +463,7 @@ impl Engine {
                     Receipt::History(meta, _) => Some(meta.id),
                     Receipt::Fork { parent, .. } => Some(*parent),
                     Receipt::Data { items, .. } if items.len() == 1 => Some(items[0].0),
-                    Receipt::Queue(id, _) | Receipt::Create(id) | Receipt::Bind(id, ..) | Receipt::Draft(id) | Receipt::Delete(id) => Some(*id),
+                    Receipt::Queue(id, _) | Receipt::Create(id) | Receipt::Bind(id, ..) | Receipt::Draft(id) | Receipt::Clear(id, _) | Receipt::Delete(id) => Some(*id),
                     _ => None,
                 };
                 self.failure(session, &reason);
@@ -545,6 +595,23 @@ impl Engine {
             }
             Receipt::Create(id) if self.reviews.contains_key(&id) => self.review_saved(id, success),
             Receipt::Create(id) if !success => self.store_failed(id, &reason),
+            Receipt::Clear(session, previous) => {
+                self.storage.clearing.remove(&session);
+                let revision = success.then(|| previous.saturating_add(1));
+                if let Some(through) = revision {
+                    self.forget_jobs(session);
+                    self.queues.remove(&session);
+                    self.storage.reads.retain(|(id, _, _)| *id != session);
+                    self.storage.views.remove(&session);
+                    self.storage.published.remove(&session);
+                    if let Some((meta, resume)) = self.saved.get_mut(&session) {
+                        meta.clear_context();
+                        *resume = Resume { through, ..Default::default() };
+                    }
+                }
+                self.emit(Update::ClearResult { session, revision, released: true });
+                self.resume_flush();
+            }
             Receipt::Delete(session) => {
                 let pending = self.storage.deleting.remove(&session).flatten();
                 if success {
@@ -563,9 +630,9 @@ impl Engine {
                 let busy = !self.storage.awaiting_decisions.is_empty()
                     || !self.sides.is_empty()
                     || !self.reviews.is_empty()
-                    || self.dot.is_some()
                     || self.pool.blocks_restart()
                     || !self.storage.deleting.is_empty()
+                    || !self.storage.clearing.is_empty()
                     || !self.storage.submitting.is_empty()
                     || self.sessions.values().any(|session| {
                         let status = session.state.status();

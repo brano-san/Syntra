@@ -13,7 +13,8 @@ impl App {
         let p = ui.palette;
         let k = ui.scale;
         let l = Lang(ui.russian);
-        let column = ui.reading_column(r);
+        let expanded = c.editor.expanded && c.scope == Scope::Foreground;
+        let column = if expanded { r.inset((14. * k).min(r.w / 6.), 0.) } else { ui.reading_column(r) };
         let (x, w) = (column.x, column.w);
 
         self.surface.region = Some(Region::Composer);
@@ -30,7 +31,7 @@ impl App {
             }
         }
         let new = !c.started;
-        let project = self.projects.iter().find(|p| p.id == c.meta.project).map_or(l.t(L::Project), |p| &p.name);
+        let project = if c.meta.projectless() { l.t(L::Projectless) } else { self.projects.iter().find(|p| p.id == c.meta.project).map_or(l.t(L::Project), |p| &p.name) };
         let toolbar = footer::Footer::new(ui, self, c, project, column);
         let status = self.codex_status(c, l);
         let pet = c.meta.provider == ProviderKind::Codex && c.scope == Scope::Foreground && matches!(self.settings.codex_ui.pet.as_str(), "cat" | "dog" | "owl");
@@ -57,14 +58,17 @@ impl App {
         let suggesting = self.suggestions.as_ref().is_some_and(|s| s.session == id);
         let compact = r.h < 240. * k || self.settings.appearance.compact;
         let line = ui.line_height(Style::Prose);
-        let spacious = new && r.h >= footer + chip + (if suggesting { 186. } else { 124. }) * k;
+        let spacious = expanded || new && r.h >= footer + chip + (if suggesting { 186. } else { 124. }) * k;
         let live = c.live();
         let sending = c.pending.is_some() || c.outbox.adding.is_some() || c.outbox.taking.is_some();
         let filled = !sending && c.attaching == 0 && (!c.editor.draft.text.trim().is_empty() || !c.editor.draft.attachments.is_empty());
         let steer = live.is_some() && c.can_steer() && filled;
         let padding = if spacious { 60. } else { 22. } * k;
-        let edit_width = (w - if spacious {
+        let attachments = c.meta.provider.supports_file_references();
+        let mut edit_width = (w - if spacious {
             28.
+        } else if !attachments {
+            58.
         } else if steer {
             126.
         } else {
@@ -73,9 +77,19 @@ impl App {
             .max(1.);
         let minimum = if spacious { 80. * k } else { (line + padding).max(46. * k) };
         let max_height = (r.h * 0.40).min(248. * k).min(r.h - footer - chip - 68. * k).max(minimum);
-        let (content, measured) = c.editor.measure(ui, edit_width, max_height - padding, &mut self.surface.composer_layout);
-        let height = (content + padding).max(minimum) + chip;
-        let greeting = if shared.is_some() && !suggesting {
+        let limit = max_height - padding;
+        let (content, mut measured) = if expanded { (line, None) } else { c.editor.measure(ui, edit_width, limit, &mut self.surface.composer_layout) };
+        let toggle = expanded || (content >= limit && (!c.editor.draft.text.is_empty() || !c.editor.preedit.text.is_empty()) && measured.as_ref().is_none_or(|layout| layout.height() > limit));
+        let height = if expanded { (r.h - footer - 14. * k - c.outbox.composer_clearance(k)).max(minimum + chip) } else { (content + padding).max(minimum) + chip };
+        let mut left = if spacious || !attachments { 14. } else { 42. } * k;
+        if toggle && (spacious || !attachments || height - chip < 72. * k) {
+            left += 28. * k;
+            edit_width = (edit_width - 28. * k).max(1.);
+            measured = None;
+        }
+        let greeting = if expanded {
+            0.
+        } else if shared.is_some() && !suggesting {
             (r.h - height - footer).clamp(0., 66. * k)
         } else if spacious && r.h - height - footer > 68. * k {
             66. * k
@@ -83,7 +97,7 @@ impl App {
             0.
         };
         let available = (r.h - height - footer).max(0.);
-        let top = if new { r.y + ((available + greeting) * 0.5).max(if suggesting { 70. * k } else { 0. }).min(available) } else { r.bottom() - height - footer };
+        let top = if new && !expanded { r.y + ((available + greeting) * 0.5).max(if suggesting { 70. * k } else { 0. }).min(available) } else { r.bottom() - height - footer };
         let input = Rect::new(x, top, w, height);
         self.surface.worker_space.insert(id, Rect::new(r.x, r.y, r.w, (top - r.y).max(0.)));
         if let Some(review) = shared.filter(|_| !suggesting && greeting >= 22. * k) {
@@ -125,16 +139,22 @@ impl App {
             strip.draw(ui, &mut c.strip, &c.editor.draft, id, input, chip);
         }
         let bottom = input.bottom() - 38. * k;
-        let attach = Rect::new(x + 7. * k, bottom, 30. * k, 30. * k);
-        if ui.hovered(attach) && folder.is_none() {
-            ui.gfx.dl.circle(attach, p.track)
+        if attachments {
+            let attach = Rect::new(x + 7. * k, bottom, 30. * k, 30. * k);
+            if ui.hovered(attach) && folder.is_none() {
+                ui.gfx.dl.circle(attach, p.track)
+            }
+            let color = if folder.is_some() { p.decoration } else { p.text };
+            for (dx, dy) in [(8., 14.2), (14.2, 8.)] {
+                ui.gfx.dl.round_rect(Rect::new(attach.x + dx * k, attach.y + dy * k, (30. - 2. * dx) * k, (30. - 2. * dy) * k), color, k)
+            }
+            self.surface.put(attach, if folder.is_some() { Action::Disabled } else { Action::Attach(id) }, Role::Button, l.t(L::Attach));
         }
-        let color = if folder.is_some() { p.decoration } else { p.text };
-        for (dx, dy) in [(8., 14.2), (14.2, 8.)] {
-            ui.gfx.dl.round_rect(Rect::new(attach.x + dx * k, attach.y + dy * k, (30. - 2. * dx) * k, (30. - 2. * dy) * k), color, k)
+        if toggle {
+            let b = Rect::new(x + if left > 42. * k { 40. } else { 8. } * k, top + chip + 7. * k, 26. * k, 26. * k);
+            expansion_button(ui, &mut self.surface, id, b, expanded);
         }
-        self.surface.put(attach, if folder.is_some() { Action::Disabled } else { Action::Attach(id) }, Role::Button, l.t(L::Attach));
-        let edit = Rect::new(x + if spacious { 14. } else { 42. } * k, top + if spacious { 12. * k } else { (height - chip - content) * 0.5 } + chip, edit_width, height - padding - chip);
+        let edit = Rect::new(x + left, top + if spacious { 12. * k } else { (height - chip - content) * 0.5 } + chip, edit_width, height - padding - chip);
         let hint = if let Some(text) = suggestion {
             prompt::draw(ui, edit, text);
             ""
@@ -247,7 +267,12 @@ impl App {
         }
         let queue = queue::Context { enabled: self.settings.enabled(c.meta.provider), steer: queue_steer, focus: self.focused.as_ref().filter(|_| focused && self.popup.is_none()), capture: self.capture.as_ref(), ime };
         let mut y = queue::draw(ui, &mut self.surface, c, queue, Rect::new(x, r.y, w, top - r.y));
-        if new {
+        if new || expanded {
+            if expanded {
+                if let Some(stream) = c.current_mut() {
+                    stream.bounds = Rect::default();
+                }
+            }
             return;
         }
         let target = &c.meta.root.target;
@@ -342,16 +367,29 @@ impl App {
         let p = ui.palette;
         let k = ui.scale;
         let l = Lang(ui.russian);
-        let column = ui.reading_column(r);
+        let expanded = c.editor.expanded && c.scope == Scope::Foreground;
+        let column = if expanded { r.inset((14. * k).min(r.w / 6.), 0.) } else { ui.reading_column(r) };
         let (x, w) = (column.x, column.w);
         self.surface.region = Some(Region::Document);
         let Some(s) = c.streams.get_mut(&c.scope) else {
             self.surface.button(ui, Rect::new(x, r.y + 12. * k, w, 32. * k), Action::Reload(id), l.t(L::Reload), l.t(L::Reload));
             return;
         };
-        let approval_space = if c.scope != Scope::Foreground && c.status.approvals.iter().any(|a| !a.answered && !c.answered.contains(&a.request.id)) { 30. * k } else { 0. };
-        let viewport = Rect::new(r.x, r.y + 8. * k, r.w, (y - r.y - 18. * k - approval_space).max(0.));
-        let (doc, shift) = self.transitions.document(s.bounds, viewport);
+        let approval = c.status.approvals.iter().any(|a| !a.answered && !c.answered.contains(&a.request.id));
+        let threshold = if s.latest.shown { 12. } else { 42. };
+        let can_jump = y - r.y >= if approval { 118. } else { 88. } * k;
+        let jump_space = if can_jump && !s.view.following() && s.view.remaining() > threshold { 42. * k } else { 0. };
+        let approval_space = if approval && (c.scope != Scope::Foreground || jump_space > 0.) { 30. * k } else { 0. };
+        let viewport = Rect::new(r.x, r.y + 8. * k, r.w, (y - r.y - 18. * k - approval_space - jump_space).max(0.));
+        let (doc, shift) = if let Some(width) = self.splits.column {
+            let current = ui.reading_column(viewport);
+            let target = ui.reading_column(Rect { w: width, ..viewport });
+            let reflow = s.bounds.w <= 0. || (current.w - target.w).abs() <= 24. * k;
+            let doc = Rect { x: if s.bounds.w > 0. { s.bounds.x } else { viewport.x }, w: if reflow { width } else { s.bounds.w }, ..viewport };
+            (doc, current.x - ui.reading_column(doc).x)
+        } else {
+            self.transitions.document(s.bounds, viewport)
+        };
         let moving = self.autoscroll.as_mut().is_some_and(|scroll| scroll.advance(ui.now, id, viewport, s));
         s.shift = shift;
         let tab_focus = match self.focused {
@@ -412,6 +450,9 @@ impl App {
             if shift != 0. {
                 ui.gfx.dl.shift(first, shift, 0.);
             }
+            if doc != viewport {
+                ui.gfx.dl.confine(first, viewport);
+            }
             for mut thumb in s.view.scroll_thumbs() {
                 thumb.x += shift;
                 self.surface.feedback.thumb(ui, thumb);
@@ -421,6 +462,9 @@ impl App {
                 if viewport != doc {
                     node.bounds.x += shift;
                     node.bounds = overlap(node.bounds, viewport);
+                }
+                if let Some(pane) = self.surface.pane_clip {
+                    node.bounds = overlap(node.bounds, pane);
                 }
                 for text in std::iter::once(&mut node.name).chain(node.value.iter_mut()).chain(node.help.iter_mut()) {
                     if let std::borrow::Cow::Owned(chosen) = l.pick(text) {
@@ -433,9 +477,6 @@ impl App {
                 self.doc_nodes.insert(node.id, id);
                 self.surface.tree.nodes.push(node);
             }
-        }
-        if c.scope == Scope::Foreground && c.status.turn.is_some() {
-            y -= 26. * k;
         }
         let pending = c.status.approvals.iter().find(|a| !a.answered && !c.answered.contains(&a.request.id) && (!doc::INLINE_APPROVALS || c.scope != Scope::Foreground || !s.visible.contains(&a.block.0) || s.document.block(a.block).is_none()));
         if let Some(a) = pending {
@@ -472,10 +513,12 @@ impl App {
             }
             y -= 30. * k;
         }
-        let threshold = if s.latest.shown { 12. } else { 42. };
-        s.latest.shown = !s.view.following() && s.view.remaining() > threshold && y - r.y >= 54. * k;
+        s.latest.shown = can_jump && !s.view.following() && s.view.remaining() > threshold;
+        if s.latest.shown != (jump_space > 0.) {
+            ui.animate();
+        }
         let opacity = s.latest.opacity.follow(ui, f32::from(s.latest.shown), 155);
-        if opacity > 0. && y - r.y >= 54. * k {
+        if opacity > 0. && jump_space > 0. {
             let first = ui.gfx.dl.instances.len();
             let jump = Rect::new(x + w - 44. * k, y - 42. * k, 32. * k, 32. * k);
             let pressed = s.latest.pressed.is_some_and(|at| ui.now.saturating_duration_since(at) < Duration::from_millis(100));
@@ -529,4 +572,26 @@ pub(super) struct Latest {
     shown: bool,
     opacity: motion::Tween,
     pub(super) pressed: Option<Instant>,
+}
+
+fn expansion_button<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Surface, id: SessionId, area: Rect, expanded: bool) {
+    let (p, k) = (ui.palette, ui.scale);
+    let name = if expanded { ui.say("Collapse composer · Esc", "Свернуть поле ввода · Esc") } else { ui.say("Expand composer", "Развернуть поле ввода") };
+    if let Some(node) = surface.put(area, Action::ExpandComposer(id), Role::Button, name) {
+        node.expanded = Some(expanded);
+    }
+    let hover = ui.hovered(area);
+    if expanded || hover {
+        ui.gfx.dl.round_rect(area, if expanded { p.pressed } else { p.track }, 6. * k);
+    }
+    let ink = if expanded || hover { p.text } else { p.secondary };
+    let center = (area.x + area.w * 0.5, area.y + area.h * 0.5);
+    for sign in [-1., 1.] {
+        let map = |(x, y): (f32, f32)| (center.0 + sign * x * k, center.1 - sign * y * k);
+        let corner = if expanded { [(2., 7.), (2., 2.), (7., 2.)] } else { [(1., 6.), (6., 6.), (6., 1.)] };
+        ui.gfx.dl.polyline(&corner.map(map), 1.4 * k, ink);
+        if !expanded {
+            ui.gfx.dl.polyline(&[(1., 1.), (6., 6.)].map(map), 1.4 * k, ink);
+        }
+    }
 }

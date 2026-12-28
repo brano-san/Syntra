@@ -262,3 +262,81 @@ fn provider_and_host_details_follow_the_ui_language_in_setup_and_settings() {
         draft(&a, id);
     }
 }
+
+#[test]
+fn feedback_06_09_18_32_title_races_delete_target_and_installation_checks() {
+    let mut a = scene(1);
+    let id = a.chats.keys().copied().find(|s| Some(*s) != a.current()).unwrap();
+    let first = titles::local("Работай в отдельном ворктри. Исправь рендеринг").unwrap();
+    let second = titles::local("Работай в отдельном ворктри. Проверь счётчик").unwrap();
+    assert_ne!(first, second);
+    let c = a.chats.get_mut(&id).unwrap();
+    c.meta.titled_by_user = false;
+    c.provisional = true;
+    c.status.connection = Some(ConnectionId(9));
+    a.apply_title(id, ConnectionId(9), "Заголовок");
+    a.show(Panel::Delete(id), Rect::default());
+    assert_eq!(a.popup.as_ref().unwrap().entries[0].name, "Заголовок");
+    a.edit_meta(id, SessionEdit::Title("Вручную".into()));
+    a.apply_title(id, ConnectionId(9), "Поздний ответ");
+    frame(&mut a, 1280.);
+    let pop = a.popup.as_ref().unwrap();
+    assert_eq!(pop.entries[0].name, "Вручную");
+    assert_eq!(pop.entries.last().unwrap().action, Action::Delete(id));
+    a.popup = None;
+    a.take_effects();
+    a.check_install(Target::Local);
+    a.check_install(Target::Local);
+    assert!(a.checking_install(&Target::Local));
+    assert_eq!(a.take_effects().iter().filter(|e| matches!(e, Effect::RefreshSetup { .. })).count(), 1);
+    for provider in ProviderKind::ALL {
+        a.update(Update::Setup { provider, target: Target::Local, login: None, setup: ProviderSetup::Missing { searched: "PATH".into() } });
+    }
+    frame(&mut a, 1280.);
+    assert!(!a.checking_install(&Target::Local));
+    assert!(button(&a, &Action::Open(Panel::Settings)).y < 36.);
+}
+
+#[test]
+fn feedback06_claude_title_is_separate_opt_in_and_only_uses_the_first_safe_prompt() {
+    let mut app = scene(1);
+    let id = app.current().unwrap();
+    app.settings.model_titles = true;
+    let c = app.chats.get_mut(&id).unwrap();
+    c.meta.provider = ProviderKind::Claude;
+    c.meta.titled_by_user = false;
+    c.provisional = true;
+    c.status.turn = None;
+    c.status.connection = Some(ConnectionId(17));
+    c.status.last_outcome = Some(TurnOutcome::Completed);
+    c.status.finished_turns = 1;
+    c.title_excerpt = titles::claude_excerpt("Почини запуск");
+    assert!(!app.request_title(id));
+    app.settings.claude_model_titles = true;
+    assert!(titles::claude_excerpt("token=private").is_none());
+    let c = app.chats.get_mut(&id).unwrap();
+    c.title_excerpt = titles::claude_excerpt("Почини запуск");
+    let status = c.status.clone();
+    c.status.finished_turns = 0;
+    c.hide(&mut app.effects);
+    let update = Update::Session(Batch { session: id, from: c.revision, through: c.revision + 1, changes: Arc::new(vec![Change::Status(Box::new(status))]) });
+    app.update(update);
+    app.drain();
+    assert!(!app.request_title(id));
+    let request = app
+        .take_effects()
+        .into_iter()
+        .find_map(|e| {
+            if let Effect::SideAsk { session, request, prompt, .. } = e {
+                assert_eq!(session, id);
+                assert!(prompt.contains("Почини запуск") && !prompt.contains("foreign"));
+                Some(request)
+            } else {
+                None
+            }
+        })
+        .unwrap();
+    app.edit_meta(id, SessionEdit::Title("Своё имя".into()));
+    assert!(app.title_reply(id, request, "Поздний ответ", true, false));
+    assert_eq!(app.chats[&id].meta.title, "Своё имя");
+}

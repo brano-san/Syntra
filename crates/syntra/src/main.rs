@@ -21,6 +21,7 @@ fn main() -> ExitCode {
     let options = WindowOptions { title: "Syntra".into(), width: 1280.0, height: 800.0, min_width: 640.0, min_height: 480.0, placement: None, visible: true };
     use syntra_gfx::diagnostics::{self, Recorder};
     let recorder = syntra::data_folder().and_then(|p| Recorder::start(p.join("logs")).ok());
+    let startup = diagnostics::span("startup");
     let trace = std::env::var_os("SYNTRA_TRACE").is_some_and(|s| s == "capture");
     if trace {
         diagnostics::command(diagnostics::Command::Start);
@@ -40,6 +41,7 @@ fn main() -> ExitCode {
     #[cfg(windows)]
     syntra::notification_identity();
     let shell = shell.with_notifications().preload();
+    drop(startup);
     #[cfg(windows)]
     let outcome = syntra_windows::run_when_ready(shell, options, Shell::ready_to_show);
     #[cfg(target_os = "linux")]

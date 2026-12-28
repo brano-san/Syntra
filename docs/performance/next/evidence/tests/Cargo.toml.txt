@@ -1,0 +1,20 @@
+[package]
+name = "syntra-audit"
+version = "0.1.0"
+edition = "2021"
+[dependencies]
+syntra-core = {path="../src/crates/syntra-core"}
+syntra-store = {path="../src/crates/syntra-store"}
+syntra-host = {path="../src/crates/syntra-host"}
+syntra-lab = {path="../src/tools/syntra-lab"}
+syntra-gfx = {path="../src/crates/syntra-gfx"}
+rusqlite = {version="0.37", features=["bundled"]}
+serde_json="1.0"
+postcard={default-features=false,version="1.1",features=["use-std"]}
+[profile.dist]
+inherits="release"
+opt-level=3
+panic="abort"
+lto="fat"
+strip=true
+codegen-units=1

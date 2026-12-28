@@ -120,6 +120,9 @@ impl Stream {
                 return;
             }
         }
+        if matches!(method, "item/agentMessage/delta" | "item/reasoning/textDelta" | "item/reasoning/summaryTextDelta") && self.retried_pending() && self.items.lookup(turn, id).is_none_or(|item| !item.finished) {
+            self.recovered(turn, out);
+        }
         let Some(item) = self.items.entry(turn, id) else { return };
         if item.finished {
             return;
@@ -262,9 +265,19 @@ impl CodexAdapter {
                         item.command = Some(op.clone());
                     }
                 }
+                let automation = automation_tool(v);
+                if automation {
+                    op.title = syntra_core::directives::AUTOMATION.into();
+                    op.input = None;
+                    if done && !self.approvals.secret_sent {
+                        if let Some(title) = automation_summary(v) {
+                            op.title = title;
+                        }
+                    }
+                }
                 if !started {
                     route.emit(out, AgentEvent::OperationStarted { key: key.clone(), operation: op });
-                } else if early || kind == "fileChange" || kind == "webSearch" || surface {
+                } else if early || kind == "fileChange" || kind == "webSearch" || surface || automation {
                     route.emit(out, AgentEvent::OperationUpdated { key: key.clone(), operation: op });
                 }
                 if done {
@@ -384,7 +397,7 @@ fn operation(kind: &str, v: &Value, changes: &[FileChange]) -> Operation {
             (kind, title.into())
         }
         _ => {
-            if !v["arguments"].is_null() {
+            if !automation_tool(v) && !v["arguments"].is_null() {
                 input = Some(capped(&v["arguments"].to_string(), MAX_INPUT).into());
             }
             let tool = string(v, "tool").unwrap_or_default();
@@ -393,6 +406,55 @@ fn operation(kind: &str, v: &Value, changes: &[FileChange]) -> Operation {
     };
     let invocation = (v["type"] == "commandExecution").then_some(Invocation::CommandLine);
     Operation { kind, invocation, title: capped(&title, 512), input, cwd: field(v, "cwd"), paths, background: false }
+}
+
+fn automation_tool(item: &Value) -> bool {
+    item["type"] == "mcpToolCall" && matches!(string(item, "server"), Some("codex_apps" | "mcp__codex_apps")) && matches!(string(item, "tool"), Some("automations_create" | "automations_update" | "automations_peek"))
+}
+
+fn automation_summary(item: &Value) -> Option<String> {
+    let data = &item["result"]["structuredContent"];
+    if item["result"]["isError"] == true
+        || !item["error"].is_null()
+        || item["success"] == false
+        || !matches!(string(item, "status"), Some("completed" | "succeeded"))
+        || data["success"] != true
+        || data["status"] == "ERROR"
+        || data["display_to_user"] == false
+        || !data["error_code"].is_null()
+        || item["tool"] == "automations_peek"
+    {
+        return None;
+    }
+    let automation = &data["automation"];
+    let id = string(automation, "id").filter(|s| !s.is_empty() && s.len() <= 256)?;
+    if ["jawbone_id", "automation_id"].into_iter().filter_map(|field| string(data, field)).any(|other| other != id) || string(&item["arguments"], "jawbone_id").is_some_and(|request| request != id) {
+        return None;
+    }
+    let safe = |key, limit| {
+        string(automation, key).filter(|s| s.len() <= limit).map(str::trim).filter(|s| {
+            !s.is_empty()
+                && !s.contains(id)
+                && !["jawbone_id", "automation_id", "genui", "://", "api_key", "token="].iter().any(|k| s.contains(k))
+                && !s.contains(['<', '>', '{', '}', '@', '\\', '\u{e200}', '\u{e201}', '\u{e202}'])
+                && !s.chars().any(|c| c.is_control() || matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
+                && !crate::credential(s)
+        })
+    };
+    let name = safe("title", 170)?;
+    let mut label = format!("{} · {name}", syntra_core::directives::AUTOMATION);
+    if let Some(enabled) = automation["is_enabled"].as_bool() {
+        label.push_str(if enabled { phrase!(" · Enabled", " · Включена") } else { phrase!(" · Paused", " · Приостановлена") });
+    }
+    if let Some(display) = safe("display_schedule", 140) {
+        label.push('\n');
+        label.push_str(display);
+    }
+    if let Some(zone) = safe("default_timezone", 56).filter(|s| s.chars().all(|c| c.is_ascii_alphanumeric() || "_/-+".contains(c))) {
+        label.push_str(" · ");
+        label.push_str(zone);
+    }
+    Some(label)
 }
 
 fn browser_host_unavailable(v: &Value) -> bool {
@@ -408,38 +470,43 @@ fn result(v: &Value, item: &mut Item, secret: bool) -> OperationResult {
         Some("cancelled" | "interrupted") => OperationStatus::Cancelled,
         Some("failed" | "errored") => OperationStatus::Failed,
         _ if exit_code.is_some_and(|i| i != 0) || v["success"] == false || v["result"]["isError"] == true || !v["error"].is_null() || browser_host_unavailable(v) => OperationStatus::Failed,
+        _ if automation_tool(v) && (v["result"]["structuredContent"]["success"] == false || v["result"]["structuredContent"]["status"] == "ERROR") => OperationStatus::Failed,
         _ if v["type"] == "fileChange" && !matches!(string(v, "status"), Some("completed" | "succeeded")) => OperationStatus::Unknown,
         _ => OperationStatus::Succeeded,
     };
-    let output = string(v, "aggregatedOutput")
-        .filter(|s| {
-            s.len() < CODEX_OUTPUT_CAP
-                && s.len() >= item.output_len
-                && v["truncated"] != true
-                && v["outputTruncated"] != true
-                && v["aggregatedOutputTruncated"] != true
-                && !s.contains("bytes truncated")
-                && !s.contains("tokens truncated")
-                && !s.contains("lines truncated")
-                && !s.contains("[output truncated]")
-                && !s.contains("… truncated")
-        })
-        .map(Arc::from)
-        .or_else(|| {
-            let texts = array(&v["result"], "content").iter().chain(array(v, "contentItems").iter().filter(|v| v["type"] == "inputText")).filter_map(|v| string(v, "text"));
-            let mut output = String::new();
-            for text in texts {
-                if !output.is_empty() {
-                    output.push('\n');
+    let output = if automation_tool(v) {
+        None
+    } else {
+        string(v, "aggregatedOutput")
+            .filter(|s| {
+                s.len() < CODEX_OUTPUT_CAP
+                    && s.len() >= item.output_len
+                    && v["truncated"] != true
+                    && v["outputTruncated"] != true
+                    && v["aggregatedOutputTruncated"] != true
+                    && !s.contains("bytes truncated")
+                    && !s.contains("tokens truncated")
+                    && !s.contains("lines truncated")
+                    && !s.contains("[output truncated]")
+                    && !s.contains("… truncated")
+            })
+            .map(Arc::from)
+            .or_else(|| {
+                let texts = array(&v["result"], "content").iter().chain(array(v, "contentItems").iter().filter(|v| v["type"] == "inputText")).filter_map(|v| string(v, "text"));
+                let mut output = String::new();
+                for text in texts {
+                    if !output.is_empty() {
+                        output.push('\n');
+                    }
+                    if secret || crate::credential(text) {
+                        output.push_str(phrase!("Sensitive tool output omitted", "Скрыты конфиденциальные данные инструмента"));
+                    } else {
+                        output.push_str(text);
+                    }
                 }
-                if secret || crate::credential(text) {
-                    output.push_str(phrase!("Sensitive tool output omitted", "Скрыты конфиденциальные данные инструмента"));
-                } else {
-                    output.push_str(text);
-                }
-            }
-            (!output.is_empty()).then(|| output.into())
-        });
+                (!output.is_empty()).then(|| output.into())
+            })
+    };
     OperationResult {
         streams: None,
         status,
@@ -448,6 +515,9 @@ fn result(v: &Value, item: &mut Item, secret: bool) -> OperationResult {
         output,
         changes: std::mem::take(&mut item.changes),
         error: string(&v["error"], "message").map(|_| {
+            if automation_tool(v) {
+                return phrase!("The automation tool failed. Check access and settings.", "Ошибка инструмента автоматизаций. Проверьте доступ и настройки.").into();
+            }
             if browser_host_unavailable(v) {
                 return phrase!("Browser access host unavailable", "Хост доступа к браузеру недоступен").into();
             }

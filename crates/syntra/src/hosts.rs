@@ -2,6 +2,7 @@ use crate::runtime::Cancellation;
 use crate::runtime::ports::{Error, HostCommand, HostEvent, HostPort, Result};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded};
 use syntra_core::ids::{ConnectionId, NativeId};
+use syntra_core::event::ProviderKind;
 use syntra_core::target::Target;
 use syntra_host::client::{HostEvent as Event, HostHandle, Sink};
 use syntra_host::local;
@@ -78,12 +79,12 @@ struct Link {
     handle: Option<HostHandle>,
     home: String,
     requests: Requests,
-    processes: HashMap<ConnectionId, ProcessId>,
+    processes: HashMap<ConnectionId, (ProcessId, ProviderKind)>,
 }
 
 impl Link {
     fn connection(&self, process: ProcessId) -> Option<ConnectionId> {
-        self.processes.iter().find(|(_, known)| **known == process).map(|(connection, _)| *connection)
+        self.processes.iter().find(|(_, known)| known.0 == process).map(|(connection, _)| *connection)
     }
 }
 
@@ -221,7 +222,7 @@ impl Hosts {
         Ok(())
     }
 
-    fn launch(&self, generation: ConnectionId, connection: ConnectionId, plan: LaunchPlan) -> Result<()> {
+    fn launch(&self, generation: ConnectionId, connection: ConnectionId, provider: ProviderKind, plan: LaunchPlan) -> Result<()> {
         let mut links = held(&self.0.links);
         let link = links.get_mut(&generation).ok_or(Error::Closed)?;
         let handle = link.handle.as_ref().ok_or(Error::Closed)?;
@@ -231,13 +232,13 @@ impl Hosts {
         if !handle.send(ToHost::Spawn { process, launch }) {
             return Err(Error::Busy);
         }
-        link.processes.insert(connection, process);
+        link.processes.insert(connection, (process, provider));
         Ok(())
     }
 
     fn with_process<T>(&self, connection: ConnectionId, act: impl FnOnce(&HostHandle, ProcessId) -> T) -> Option<T> {
         let links = held(&self.0.links);
-        links.values().find_map(|link| Some((link.handle.as_ref()?, *link.processes.get(&connection)?))).map(|(handle, process)| act(handle, process))
+        links.values().find_map(|link| Some((link.handle.as_ref()?, link.processes.get(&connection)?.0))).map(|(handle, process)| act(handle, process))
     }
 
     fn files(&self) -> Result<(HostHandle, Requests)> {
@@ -324,7 +325,7 @@ impl HostPort for Hosts {
     fn send(&mut self, command: HostCommand) -> Result<()> {
         match command {
             HostCommand::Connect { target, generation } => self.connect(target, generation),
-            HostCommand::Spawn { generation, connection, launch } => self.launch(generation, connection, launch),
+            HostCommand::Spawn { generation, connection, provider, launch } => self.launch(generation, connection, provider, launch),
             HostCommand::Write { connection, bytes, urgent, tag } => {
                 let tag = Some(wire_tag(tag));
                 self.with_process(connection, |handle, process| handle.write_line(process, bytes, urgent, tag)).filter(|sent| *sent).map(|_| ()).ok_or(Error::Busy)
@@ -384,5 +385,6 @@ impl HostPort for Hosts {
     }
 }
 
+pub(crate) mod monitor;
 #[cfg(test)]
 mod tests;

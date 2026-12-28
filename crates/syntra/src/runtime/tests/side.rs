@@ -167,7 +167,7 @@ fn parent_disconnect_delete_disable_and_timeout_cancel_preflight() {
         match case {
             0 => exit(&mut e, conn),
             1 => e.effect(Effect::DeleteSession { session: A }),
-            2 => e.effect(Effect::SaveSettings(Settings { claude: false, ..e.settings.clone() })),
+            2 => e.effect(Effect::SaveSettings(Box::new(Settings { claude: false, ..e.settings.clone() }))),
             _ => advance(&mut e, 120_001),
         }
         e.expire_sides();
@@ -334,7 +334,7 @@ fn codex_idle_preflight_never_sends_prompt_after_source_or_owner_change() {
             2 => event(&mut e, A, AgentEvent::TurnStarted { turn: "new".into(), origin: TurnOrigin::Unknown }),
             3 => frame(&mut e, conn, json!({"method":"account/updated","params":{"authMode":null}})),
             4 => e.effect(Effect::DeleteSession { session: A }),
-            5 => e.effect(Effect::SaveSettings(Settings { codex: false, ..e.settings.clone() })),
+            5 => e.effect(Effect::SaveSettings(Box::new(Settings { codex: false, ..e.settings.clone() }))),
             _ => exit(&mut e, conn),
         }
         e.expire_sides();
@@ -434,5 +434,31 @@ fn suggestions_yield_to_manual_questions_and_ignore_stale_failed_or_unsafe_answe
             assert!(e.sides.is_empty());
         }
         assert!(!log.ui.lock().unwrap().iter().any(|u| matches!(u, Update::PromptSuggestion { .. } | Update::SideReply { .. })));
+    }
+}
+
+#[test]
+fn feedback25_clear_cancels_an_automatic_sample_but_never_a_user_question() {
+    for auto in [true, false] {
+        let (mut e, log, conn) = codex();
+        let effect = completed_prompt_source(&mut e, conn);
+        if auto {
+            e.effect(effect);
+        } else {
+            ask(&mut e, A, conn, 42, "manual");
+        }
+        assert_eq!(e.sides.len(), 1);
+        e.publish_one(A);
+        let revision = e.sessions[&A].published;
+        e.effect(Effect::ClearSession { session: A, connection: Some(conn), revision });
+        assert_eq!(e.sides.is_empty(), auto);
+        assert_eq!(e.storage.clearing(A), auto);
+        assert!(e.sessions.contains_key(&B));
+        assert_eq!(e.sessions.contains_key(&A), !auto);
+        if !auto {
+            let updates = log.ui.lock().unwrap();
+            assert!(updates.iter().any(|event| matches!(event, Update::ClearResult { session: A, revision: None, released: false })));
+            assert!(updates.iter().any(|event| matches!(event,Update::Failure{session:Some(A),message} if !message.is_empty()&&!message.contains('\u{1e}'))));
+        }
     }
 }

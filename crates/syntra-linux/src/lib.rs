@@ -31,7 +31,6 @@ mod uri;
 mod window;
 
 use syntra_gfx::shell::{Application, FrameInfo, FrameOutcome};
-use syntra_gfx::render::Color;
 use syntra_gfx::text::Gfx;
 pub use text::LinuxText;
 pub use window::run;
@@ -77,11 +76,9 @@ pub struct Rgba {
 }
 
 fn prepare_frame(app: &mut impl Application, gfx: &mut Gfx<LinuxText>, info: FrameInfo) -> FrameOutcome {
-    gfx.begin(Color::default());
-    let outcome = app.frame(gfx, info);
+    let outcome = app.render_frame(gfx, info);
     if gfx.atlas_full() {
-        gfx.begin(Color::default());
-        return app.frame(gfx, info);
+        return app.render_frame(gfx, info);
     }
     outcome
 }

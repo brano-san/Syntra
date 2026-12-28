@@ -1,10 +1,10 @@
 use super::*;
-use super::paint::{center, wrap_line};
+use super::paint::wrap_line;
 
 impl Popup {
     pub(super) fn confirmation(&self) -> bool {
         self.entries.last().is_some_and(|entry| matches!(entry.action, Action::RunCodex(..) | Action::RunSeparateReview(..) | Action::RunRemote(_) | Action::CodexExtra(_, "voice", _)))
-            || matches!(self.kind, Panel::FullDefault | Panel::FullAccess(_) | Panel::Delete(_) | Panel::DeleteProject(_) | Panel::ClaudeSlash(_))
+            || matches!(self.kind, Panel::FullDefault | Panel::FullAccess(_) | Panel::Clear(_) | Panel::Delete(_) | Panel::DeleteProject(_) | Panel::ConfirmedSlash(_))
     }
 }
 
@@ -15,7 +15,9 @@ impl App {
             Panel::Commands(_, suggestions::Listing::Codex(_)) => ui.say("Run Codex command?", "Выполнить команду Codex?"),
             Panel::ClaudeExtra(_, claude_extra::View::ConfirmRemote(_)) => ui.say("Change Remote Control?", "Изменить удалённое управление?"),
             Panel::CodexExtra(_, L::CodexVoice) => ui.say("Start voice dictation?", "Начать диктовку?"),
-            Panel::ClaudeSlash(_) => ui.say("Run Claude command?", "Выполнить команду Claude?"),
+            Panel::ConfirmedSlash(ref review) if review.provider.is_acp() => ui.say("Run agent command?", "Выполнить команду агента?"),
+            Panel::ConfirmedSlash(_) => ui.say("Run Claude command?", "Выполнить команду Claude?"),
+            Panel::Clear(_) => l.t(L::ClearChat),
             Panel::Delete(_) => ui.say("Delete chat", "Удалить чат"),
             Panel::DeleteProject(_) => l.t(L::RemoveProject),
             Panel::FullDefault => ui.say("Full access by default", "Полный доступ по умолчанию"),
@@ -28,7 +30,7 @@ impl App {
         let Some((confirm, rows)) = entries.split_last() else { return };
         let Some((cancel, details)) = rows.split_last() else { return };
         let Some((subject, body)) = details.split_first() else { return };
-        let danger = matches!(pop.kind, Panel::Delete(_) | Panel::DeleteProject(_));
+        let danger = matches!(pop.kind, Panel::Clear(_) | Panel::Delete(_) | Panel::DeleteProject(_));
         let color = if danger { p.red } else { p.amber };
         let w = (464. * k * ui.text_scale.max(1.)).min(self.size.w - 24. * k).max(1.);
         let pad = (20. * k).min(w * 0.08);
@@ -94,29 +96,8 @@ impl App {
         let extra = alternate.map(|item| (Rect::new(left, y + footer - button, width, button), item, color));
         for (area, item, ink) in [(neutral, cancel, p.text), (primary, confirm, color)].into_iter().chain(extra) {
             let selected = pop.entries.get(pop.selected).is_some_and(|chosen| chosen.action == item.action);
-            let hover = ui.hovered(area);
-            let action = item.action != Action::Dismiss;
-            let fill = if action {
-                color.alpha(if hover { 58 } else { 32 })
-            } else if hover {
-                p.pressed
-            } else {
-                p.raised
-            };
-            ui.gfx.dl.round_rect(area, fill, 7. * k);
-            ui.gfx.dl.outline(
-                area,
-                if selected && self.tabbed {
-                    p.focus
-                } else if action {
-                    color.alpha(125)
-                } else {
-                    p.outline
-                },
-                7. * k,
-                k,
-            );
-            center(ui, area, &item.name, Style::Control, ink);
+            let tone = if item.action == Action::Dismiss { paint::ButtonTone::Secondary } else { paint::ButtonTone::Warning(ink) };
+            paint::dialog_button(ui, area, &item.name, tone, selected && self.tabbed);
             if let Some(node) = sf.put(area, item.action.clone(), Role::Button, &item.name) {
                 node.selected = Some(selected);
             }

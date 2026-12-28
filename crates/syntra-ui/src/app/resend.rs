@@ -43,7 +43,7 @@ impl App {
         if !matches!(delivery, Delivery::Rejected | Delivery::Accepted | Delivery::Unconfirmed) || *steering && *delivery == Delivery::Accepted {
             return;
         }
-        if chat.meta.provider == ProviderKind::Claude && claude_slash_name(text).is_some() {
+        if chat.meta.provider != ProviderKind::Codex && claude_slash_name(text.trim_start()).is_some() {
             self.error(if self.lang().0 { "Скопируйте команду в поле ввода и подтвердите запуск." } else { "Copy this command into the composer and confirm it there." });
             return;
         }

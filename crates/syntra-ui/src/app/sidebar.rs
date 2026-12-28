@@ -156,7 +156,7 @@ impl App {
     }
 
     fn available(&self, id: SessionId) -> bool {
-        self.chats.get(&id).is_some_and(|c| c.persisted && !c.meta.archived && self.projects.iter().any(|p| p.id == c.meta.project && !p.archived))
+        self.chats.get(&id).is_some_and(|c| c.persisted && !c.meta.archived && (c.meta.projectless() || self.projects.iter().any(|p| p.id == c.meta.project && !p.archived)))
     }
 
     fn shortcuts(&mut self, section: Section) {
@@ -220,6 +220,9 @@ impl App {
             chats.sort_unstable_by_key(|c| (std::cmp::Reverse(c.meta.created_ms), c.meta.id));
             self.sidebar_rows.extend(chats.into_iter().map(|c| Row::Chat(c.meta.id)))
         }
+        let mut isolated: Vec<_> = grouped.values().flatten().filter(|c| c.meta.projectless() && c.meta.archived == self.archive).collect();
+        isolated.sort_unstable_by_key(|c| (std::cmp::Reverse(c.meta.created_ms), c.meta.id));
+        self.sidebar_rows.extend(isolated.into_iter().map(|c| Row::Chat(c.meta.id)));
         self.shortcuts(Section::Recent);
     }
 

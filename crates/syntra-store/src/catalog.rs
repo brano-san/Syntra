@@ -93,6 +93,17 @@ pub fn create(db: &Connection, m: SessionMeta) -> Result<()> {
             return Err(Error::AlreadyBound);
         }
     }
+    if m.projectless() {
+        let marker = db.query_row("SELECT ordinal FROM projects WHERE id=?", [m.project.0], |r| r.get::<_, i64>(0)).optional()?;
+        match marker {
+            Some(i64::MIN) => {}
+            Some(_) => return Err(Error::AlreadyBound),
+            None => {
+                db.execute("INSERT INTO projects(id,name,collapsed,archived,ordinal) VALUES(?,'',1,1,?)", (m.project.0, i64::MIN))?;
+                workspace(db, m.project, Workspace { id: m.workspace, root: m.root.clone() })?;
+            }
+        }
+    }
     let root = db.query_row("SELECT root FROM workspaces WHERE id=? AND project=? AND project NOT IN removed_projects", (m.workspace.0, m.project.0), |r| r.get::<_, Vec<u8>>(0)).optional()?.ok_or(Error::Missing)?;
     if decode::<TargetPath>(&root)? != m.root {
         return Err(Error::AlreadyBound);
@@ -252,7 +263,7 @@ pub fn load(db: &Connection, id: SessionId) -> Result<StoredSession> {
 }
 pub fn snapshot(db: &Connection) -> Result<Snapshot> {
     let mut out = Snapshot { settings: replaceable(optional(db, "SELECT data FROM settings WHERE id=?", 1)?), quota: replaceable(optional(db, "SELECT data FROM quota_observations WHERE id=?", 1)?), ..Snapshot::default() };
-    let mut stmt = db.prepare("SELECT id,name,collapsed,archived,ordinal,icon_revision,EXISTS(SELECT 1 FROM icons WHERE project=projects.id) FROM projects WHERE id NOT IN removed_projects ORDER BY ordinal,id")?;
+    let mut stmt = db.prepare("SELECT id,name,collapsed,archived,ordinal,icon_revision,EXISTS(SELECT 1 FROM icons WHERE project=projects.id) FROM projects WHERE id NOT IN removed_projects AND ordinal != -9223372036854775808 ORDER BY ordinal,id")?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
         let id = ProjectId(row.get(0)?);

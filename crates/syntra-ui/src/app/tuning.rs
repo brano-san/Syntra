@@ -154,6 +154,9 @@ impl App {
 
     pub(super) fn tuning_back(&mut self) -> bool {
         let Some(Panel::Select(id, Selector::Model)) = self.popup.as_ref().map(|p| &p.kind) else { return false };
+        if self.chats.get(id).is_some_and(|c| self.direct_model(c)) {
+            return false;
+        }
         self.tuning_page(*id, Selector::Effort);
         true
     }
@@ -188,7 +191,9 @@ impl App {
                 let entries = self.entries(pop);
                 let Some(index) = entries.iter().position(|i| i.action == *a) else { return true };
                 self.choose(id, choice.clone());
-                if page == Selector::Model {
+                if page == Selector::Model && self.chats.get(&id).is_some_and(|c| self.direct_model(c)) {
+                    self.popup = None;
+                } else if page == Selector::Model {
                     self.tuning_page(id, Selector::Effort);
                 } else {
                     self.refresh_choices();
@@ -289,6 +294,9 @@ impl App {
         let clear = Rect::new(r.right() - 42. * k, top, 32. * k, 32. * k).snap();
         let row = Rect::new(r.x + 10. * k, r.y + 42. * k, w - 20. * k, 30. * k);
         for (i, (rect, item)) in [(b, fast), (clear, reset), (row, model)].into_iter().enumerate() {
+            if i == 0 && !enabled && c.meta.provider.is_acp() {
+                continue;
+            }
             let hot = item.action != A::Disabled && ui.hovered(rect) && motion.gesture.is_none();
             let hover = motion.buttons[i].follow(ui, f32::from(hot), 100);
             let press = motion.pressed.filter(|(button, _)| *button == i).map_or(0., |(_, t)| (1. - ui.now.saturating_duration_since(t).as_secs_f32() / 0.085).clamp(0., 1.));
@@ -401,6 +409,8 @@ impl App {
             l.t(L::Checking)
         } else if c.meta.settings.awaiting_catalog || !models::catalogue(&self.setup, &c.meta).is_empty() && !c.meta.settings.available(models::catalogue(&self.setup, &c.meta)) {
             l.t(L::ChooseModel)
+        } else if !enabled && c.meta.provider.is_acp() {
+            c.meta.provider.display_name()
         } else if !enabled {
             ui.say("Fast unavailable", "Fast недоступен")
         } else if on {

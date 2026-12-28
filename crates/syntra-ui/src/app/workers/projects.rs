@@ -1,24 +1,33 @@
 use super::*;
 
-const PAGE_SIZE: usize = 48;
+const PAGE_SIZE: usize = 46;
 
 impl App {
     pub(in crate::app) fn all_workers(&self, finished: bool, page: usize) -> Vec<Item> {
         let l = self.lang();
-        let mut owners: Vec<_> = self.chats.values().filter(|c| c.persisted && !c.workers.all().is_empty()).collect();
+        let include = |c: &Chat| !finished && (c.work_activity() != Activity::Quiet || c.notice.mark() == Some(attention::Mark::Finished));
+        let mut owners: Vec<_> = self.chats.values().filter(|c| c.persisted && (include(c) || !c.workers.all().is_empty())).collect();
         let order: HashMap<_, _> = self.projects.iter().map(|p| (p.id, p.order)).collect();
         owners.sort_unstable_by_key(|c| (order.get(&c.meta.project), c.meta.project, c.meta.id));
         let mut counts = [0usize; 2];
         for w in owners.iter().flat_map(|c| c.workers.all()) {
             counts[usize::from(w.status != WorkerStatus::Running)] += 1;
         }
-        let total = counts[usize::from(finished)];
+        let running = owners.iter().filter(|c| c.work_activity() != Activity::Quiet).count();
+        let unread = owners.iter().filter(|c| c.work_activity() == Activity::Quiet && c.notice.mark() == Some(attention::Mark::Finished)).count();
+        let agents = owners.iter().flat_map(|c| c.workers.running(WorkerKind::Agent)).count();
+        let tasks = counts[0].saturating_sub(agents);
+        let total = if finished { counts[1] } else { counts[0] + running + unread };
         let pages = total.div_ceil(PAGE_SIZE).max(1);
         let page = page.min(pages - 1);
         let select = |finished, page| A::Open(Panel::AllWorkers { finished, page });
         let mut rows = vec![];
-        if !self.navigation.working.is_empty() {
-            rows.push(Item::new(if l.0 { "Активные чаты и непрочитанные результаты" } else { "Active chats and unread results" }, A::Open(Panel::Working(0))).value(&self.navigation.working.len().to_string()));
+        if !finished && total > 0 {
+            let summary = if l.0 { format!("Чаты {running} · Непрочитанные {unread} · Агенты {agents} · Задачи {tasks}") } else { format!("Running chats {running} · Unread {unread} · Agents {agents} · Tasks {tasks}") };
+            rows.push(Item::new(summary, A::Disabled));
+            if !self.navigation.working.is_empty() {
+                rows.push(Item::new(if l.0 { "Все чаты раздела «В работе»" } else { "All chats in Working" }, A::Open(Panel::Working(0))).value(&self.navigation.working.len().to_string()));
+            }
         }
         if finished || counts[1] > 0 {
             let label = match (finished, l.0) {
@@ -31,8 +40,8 @@ impl App {
         }
         if total == 0 {
             let empty = match (finished, l.0) {
-                (false, true) => "Нет активных агентов и задач",
-                (false, false) => "No running agents or tasks",
+                (false, true) => "Нет активных чатов, непрочитанных результатов, агентов и задач",
+                (false, false) => "No active chats, unread results, agents or tasks",
                 (true, true) => "Нет завершённых агентов и задач",
                 (true, false) => "No finished agents or tasks",
             };
@@ -44,8 +53,8 @@ impl App {
         }
         let mut project = None;
         let mut owner = None;
-        let entries = owners.iter().flat_map(|&c| c.workers.all().iter().enumerate().filter(move |(_, w)| (w.status != WorkerStatus::Running) == finished).map(move |(i, w)| (c, i, w)));
-        for (c, index, w) in entries.skip(page * PAGE_SIZE).take(PAGE_SIZE) {
+        let entries = owners.iter().flat_map(|&c| include(c).then_some((c, None)).into_iter().chain(c.workers.all().iter().enumerate().filter(move |(_, w)| (w.status != WorkerStatus::Running) == finished).map(move |worker| (c, Some(worker)))));
+        for (c, worker) in entries.skip(page * PAGE_SIZE).take(PAGE_SIZE) {
             let id = c.meta.id;
             if project != Some(c.meta.project) {
                 project = Some(c.meta.project);
@@ -56,8 +65,10 @@ impl App {
                 owner = Some(id);
                 let target = l.target(&c.meta.root.target);
                 let provider = c.meta.provider.label();
-                rows.push(Item::new(c.title(l), A::Working(id)).value(&format!("{provider} · {target}")));
+                let state = if include(c) { format!("{} · ", l.t(c.work_state())) } else { String::new() };
+                rows.push(Item::new(c.title(l), A::Working(id)).value(&format!("{state}{provider} · {target}")));
             }
+            let Some((index, w)) = worker else { continue };
             let kind = match (w.kind, l.0) {
                 (WorkerKind::Agent, true) => "Агент",
                 (WorkerKind::Agent, false) => "Agent",

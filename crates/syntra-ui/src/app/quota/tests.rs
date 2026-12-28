@@ -49,3 +49,91 @@ fn toolbar_tracks_source_locale_and_provider_changes() {
     assert!(app.limits_bar.is_none());
     assert!(Toolbar::new(&app, lang, 2000).help.contains("45%"));
 }
+
+#[test]
+fn feedback31_confirmed_shared_pool_pins_offline_dual_and_account_change() {
+    let mut app = App::new(false);
+    app.settings.claude = false;
+    let lang = Lang(false);
+    let provider = ProviderKind::Codex;
+    let local = QuotaScope { login: None, provider, target: Target::Local };
+    let linux = QuotaScope { login: None, provider, target: Target::wsl("guid", "Ubuntu", "dev") };
+    app.targets = vec![Target::Local, linux.target.clone()];
+    let observation = |user, pct| QuotaObservation {
+        account: verified_scope(user, "org", "plus"),
+        plan: Some("plus".into()),
+        availability: QuotaAvailability::Reported,
+        buckets: [("short", 300, pct), ("week", 10080, 11.)].map(|(id, window, used)| QuotaBucket { id: id.into(), name: None, window_minutes: Some(window), used_percent: Some(used), status: BucketStatus::Normal, resets_at_ms: None }).into(),
+        coverage: QuotaCoverage::Patch,
+        blocked: None,
+    };
+    let mut cache = QuotaCache::default();
+    cache.observe(local.clone(), 1, observation("private-A", 20.));
+    cache.observe(linux.clone(), 2, observation("private-A", 25.));
+    app.replace_quota(cache.clone());
+    let linux_pin = cache.entry(&linux).unwrap().pin().unwrap();
+    assert_eq!(app.usage_groups(provider).len(), 1);
+    assert_eq!(app.bar_scope(provider, Some(&linux_pin)), (local.clone(), true));
+    app.refresh_group(Some(provider));
+    assert_eq!(app.usage_batch.as_ref().unwrap().total, 1);
+    app.toggle_quota_pin(Some(linux_pin));
+    let one = Toolbar::new(&app, lang, 100);
+    assert_eq!(one.groups.len(), 1);
+    assert_eq!(one.groups[0].gauges.len(), 2);
+    assert!(one.help.contains("25%"));
+    assert!(!one.help.contains("private-A"));
+    cache.observe(local.clone(), 3, observation("private-B", 39.));
+    app.replace_quota(cache.clone());
+    assert_eq!(app.usage_groups(provider).len(), 2);
+    app.toggle_quota_pin(cache.entry(&local).unwrap().pin());
+    let dual = Toolbar::new(&app, lang, 100);
+    assert_eq!(dual.groups.len(), 2);
+    assert_ne!(dual.groups[0].alias, dual.groups[1].alias);
+    assert!(dual.groups[0].offline);
+    assert!(matches!(dual.groups[0].gauges[0].reading, Reading::Percent { stale: true, .. }));
+    assert!(!dual.groups[1].offline);
+    let settings = serde_json::to_string(&app.settings).unwrap();
+    assert!(!settings.contains("private-"));
+    app.settings = serde_json::from_str(&settings).unwrap();
+    assert!(dual.current(&app, lang, 100));
+    cache.observe(linux.clone(), 10, observation("private-C", 66.));
+    assert!(!cache.observe(linux, 9, observation("private-A", 84.)));
+    app.replace_quota(cache);
+    assert!(!dual.current(&app, lang, 100));
+    let changed = Toolbar::new(&app, lang, 100);
+    assert!(changed.groups[0].gauges.is_empty());
+    assert!(!changed.help.contains("66%"));
+    assert!(changed.help.contains("39%"));
+    app.toggle_quota_pin(None);
+    assert!(app.settings.quota_pins.is_empty());
+    assert_eq!(Toolbar::new(&app, lang, 100).groups.len(), 1);
+}
+
+#[test]
+fn feedback31_ambiguous_names_do_not_bind_across_targets_or_reuse_pins() {
+    let mut app = App::new(false);
+    let provider = ProviderKind::Codex;
+    let mut cache = QuotaCache::default();
+    for target in [Target::Local, Target::wsl("guid", "Ubuntu", "dev")] {
+        cache.observe(
+            QuotaScope { login: None, provider, target },
+            1,
+            QuotaObservation {
+                account: Some("same@example.test".into()),
+                plan: None,
+                availability: QuotaAvailability::Reported,
+                buckets: vec![QuotaBucket { id: "main".into(), name: None, window_minutes: Some(300), used_percent: Some(33.), status: BucketStatus::Normal, resets_at_ms: None }],
+                coverage: QuotaCoverage::Patch,
+                blocked: None,
+            },
+        );
+    }
+    assert_ne!(cache.entries()[0].pin().unwrap().identity, cache.entries()[1].pin().unwrap().identity);
+    app.replace_quota(cache);
+    assert_eq!(app.usage_groups(provider).len(), 2);
+    app.toggle_quota_pin(app.quota.entries()[0].pin());
+    app.setup.insert((provider, Target::Local, None), ProviderSetup::SignedOut { executable: "codex".into(), command: "login".into() });
+    let signed_out = Toolbar::new(&app, Lang(false), 100);
+    assert!(signed_out.groups[0].gauges.is_empty());
+    assert!(!signed_out.help.contains("example.test"));
+}

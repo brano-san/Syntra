@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use windows::Win32::{
     Foundation::*,
+    Graphics::Gdi::{GetMonitorInfoW, MONITORINFO, MonitorFromPoint, MonitorFromWindow, MONITOR_DEFAULTTONEAREST},
+    UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI},
     System::Com::*,
     UI::{WindowsAndMessaging::*, Shell::*, Input::KeyboardAndMouse::*},
 };
@@ -223,10 +225,54 @@ impl WindowCx for Context<'_> {
         let mut p = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
         // SAFETY: The initialized placement buffer includes the required size.
         unsafe {
-            GetWindowPlacement(self.0.hwnd, &mut p).ok()?;
+            let hwnd = self.0.hwnd;
+            if !IsWindowVisible(hwnd).as_bool() {
+                return None;
+            }
+            GetWindowPlacement(hwnd, &mut p).ok()?;
+            let mut display = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+            if !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut display).as_bool() {
+                return None;
+            }
+            let r = p.rcNormalPosition;
+            let monitor = display.rcMonitor;
+            let work = display.rcWork;
+            let placement = Placement {
+                x: r.left.saturating_add(work.left - monitor.left),
+                y: r.top.saturating_add(work.top - monitor.top),
+                width: r.right.checked_sub(r.left)?.try_into().ok()?,
+                height: r.bottom.checked_sub(r.top)?.try_into().ok()?,
+                maximized: p.showCmd == SW_MAXIMIZE.0 as u32 || p.flags.0 & WPF_RESTORETOMAXIMIZED.0 != 0,
+                monitor: [monitor.left, monitor.top],
+                dpi: GetDpiForWindow(hwnd),
+            };
+            placement.valid().then_some(placement)
         }
-        let r = p.rcNormalPosition;
-        Some(Placement { x: r.left, y: r.top, width: (r.right - r.left) as u32, height: (r.bottom - r.top) as u32, maximized: p.showCmd == SW_MAXIMIZE.0 as u32 || p.flags.0 & WPF_RESTORETOMAXIMIZED.0 != 0 })
+    }
+
+    fn restore_placement(&mut self, placement: Placement) {
+        let hwnd = self.0.hwnd;
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        // SAFETY: The live window belongs to this UI thread, and monitor queries use properly sized stack buffers.
+        unsafe {
+            let point = POINT { x: placement.monitor[0], y: placement.monitor[1] };
+            let monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
+            if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+                return;
+            }
+            let (mut dpi, mut y_dpi) = (GetDpiForWindow(hwnd), 0);
+            let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut y_dpi);
+            let origin = [info.rcMonitor.left, info.rcMonitor.top];
+            let work = info.rcWork;
+            if let Some(p) = placement.fit(origin, [work.left, work.top, work.right, work.bottom], dpi, self.0.minimum) {
+                if SetWindowPos(hwnd, None, p.x, p.y, p.width as i32, p.height as i32, SWP_NOZORDER | SWP_NOACTIVATE).is_ok() {
+                    self.0.start_maximized.set(p.maximized);
+                    if p.maximized && IsWindowVisible(hwnd).as_bool() {
+                        let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+                    }
+                }
+            }
+        }
     }
     fn drag_threshold(&self) -> f32 {
         // SAFETY: Both metric indices are defined by the platform.

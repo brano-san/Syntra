@@ -52,6 +52,10 @@ fn providers_preferences_popover_and_scope_confirmations() {
     s.click(Role::MenuItem, "Preferred provider");
     s.key(Key::Down, Mods::NONE);
     s.key(Key::Enter, Mods::NONE);
+    if s.find(Role::MenuItem, "Codex · Default model").is_none() {
+        let list = s.node(Role::MenuItem, "Preferred provider").bounds;
+        s.wheel(list, -160.);
+    }
     s.click(Role::MenuItem, "Codex · Default model");
     s.click(Role::MenuItem, "Provider default");
     s.click(Role::Tab, "Permissions");

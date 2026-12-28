@@ -3,6 +3,7 @@ use super::*;
 mod queue;
 mod prompt_navigation;
 mod prompt_suggestions;
+mod editor_feedback;
 mod login;
 mod startup;
 mod tab_drafts;
@@ -45,6 +46,7 @@ use syntra_gfx::shell::Placement;
 use std::path::Path;
 #[derive(Default)]
 struct Window {
+    placement: Option<Placement>,
     frames: usize,
     quit: usize,
     captured: bool,
@@ -74,7 +76,7 @@ impl WindowCx for Window {
     fn minimize(&mut self) {}
     fn toggle_maximize(&mut self) {}
     fn placement(&self) -> Option<Placement> {
-        None
+        self.placement
     }
     fn drag_threshold(&self) -> f32 {
         5.
@@ -419,6 +421,10 @@ fn shortcuts() {
     key(&mut a, &mut c, Key::Enter, Mods::NONE);
     assert_eq!(a.take_effects().iter().filter(|e| matches!(e, Effect::Submit(_))).count(), 1);
     a.chats.get_mut(&id).unwrap().current_mut().unwrap().view.reveal(BlockId(0));
+    key(&mut a, &mut c, Key::End, ctrl);
+    assert!(!a.chats[&id].current().unwrap().view.following());
+    a.focus = Region::Document;
+    a.focused = Some(Action::Doc(id));
     key(&mut a, &mut c, Key::End, ctrl);
     assert!(a.chats[&id].current().unwrap().view.following())
 }
@@ -933,12 +939,14 @@ fn quota_groups_shrink_without_losing_provider_or_percentage() {
             assert!(value.contains("Claude") && value.contains("Codex"));
             assert_eq!(value.matches('%').count(), 8);
             let r = n.bounds;
-            assert!(r.x > 102. * scale && r.right() < w - 138. * scale && r.bottom() <= 36. * scale);
+            let navigation = if w < 386. * scale { 38. } else { 102. } * scale;
+            assert!(r.x > navigation && r.right() < button(&a, &Action::Window(HitArea::Minimize)).x && r.bottom() <= 36. * scale);
             let mid = r.y + r.h / 2.;
             assert_eq!(a.hit_area(r.x - scale, mid), HitArea::Caption);
             assert_eq!(a.hit_area(r.x + scale, mid), HitArea::Client);
             assert_eq!(a.hit_area(r.right() - scale, mid), HitArea::Client);
-            assert_eq!(a.hit_area(w - 23. * scale, mid), HitArea::Close);
+            let close = button(&a, &Action::Window(HitArea::Close));
+            assert_eq!(a.hit_area(close.x + 23. * scale, mid), HitArea::Close);
         }
     }
     a.settings.claude = false;

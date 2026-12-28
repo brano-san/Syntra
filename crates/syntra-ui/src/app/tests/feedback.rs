@@ -60,7 +60,7 @@ fn external_files_ignore_side_questions_and_worker_inspectors() {
 }
 
 #[test]
-fn tab_focus_paints_the_hidden_copy_icon_without_moving_the_message() {
+fn feedback19_copy_icon_is_visible_before_tab_focus_without_moving_the_message() {
     let (mut a, _) = conversation(Delivery::Accepted, vec![], false);
     let mut cx = Window::default();
     a.pointer = None;
@@ -77,7 +77,8 @@ fn tab_focus_paints_the_hidden_copy_icon_without_moving_the_message() {
     assert_eq!(a.focus_node, Some(copy.id));
     let after = frame(&mut a, 1280.);
     assert_eq!(control(&a, "Копировать сообщение").bounds, copy.bounds);
-    assert!(ink(&after) > ink(&before));
+    assert!(ink(&before) > 0);
+    assert!(ink(&after) >= ink(&before));
 }
 
 #[test]
@@ -370,4 +371,78 @@ fn unavailable_targets_and_unsettled_prompts_cannot_be_resent() {
     assert_eq!(a.popup.as_ref().unwrap().kind, Panel::Resend(id, BlockId(0), false));
     a.run(Action::Resend(id, BlockId(0), false), Rect::default(), &mut Window::default());
     assert!(matches!(a.take_effects().as_slice(), [Effect::Submit(_)]));
+}
+
+#[test]
+fn feedback25_clear_confirms_in_place_and_never_opens_an_extra_tab() {
+    for success in [false, true] {
+        let (mut app, id) = conversation(Delivery::Accepted, vec![], false);
+        let chat = app.chats.get_mut(&id).unwrap();
+        chat.status = SessionStatus::default();
+        chat.workers = Default::default();
+        chat.meta.external_id = Some("old-remote".into());
+        chat.opened = true;
+        chat.title_request = Some((736, ConnectionId(15)));
+        chat.editor.select_all();
+        chat.editor.insert("/clear", false);
+        chat.editor.draft.attachments.clear();
+        let original = chat.meta.clone();
+        let previous = chat.revision;
+        let active = app.active();
+        let mut cx = Window::default();
+        app.take_effects();
+        assert!(app.dispatch_slash(id, &mut cx));
+        let popup = app.popup.as_ref().unwrap();
+        assert!(matches!(popup.kind,Panel::Clear(s) if s==id));
+        let confirmation = popup.entries.last().unwrap().action.clone();
+        assert!(!app.take_effects().iter().any(|e| matches!(e, Effect::ClearSession { .. })));
+        app.run(confirmation, Rect::default(), &mut cx);
+        let effects = app.take_effects();
+        assert!(effects.iter().any(|e| matches!(e,Effect::SideCancel{session,request:736} if *session==id)));
+        assert!(effects.iter().any(|e| matches!(e,Effect::ClearSession{session,..} if *session==id)));
+        app.update(Update::ClearResult { session: id, revision: success.then_some(previous + 1), released: success });
+        app.drain();
+        assert_eq!(app.active(), active);
+        assert_eq!(app.current(), Some(id));
+        let chat = &app.chats[&id];
+        assert_eq!(chat.meta.root, original.root);
+        assert_eq!(chat.meta.provider, original.provider);
+        assert_eq!(chat.meta.external_id.is_none(), success);
+        assert_eq!(chat.current().unwrap().document.is_empty(), success);
+        assert!(!chat.clearing);
+        assert_eq!(chat.opened, !success);
+        if success {
+            assert!(chat.work_result.is_none() && chat.last_duration.is_none());
+            assert!(!chat.opened);
+        }
+    }
+}
+
+#[test]
+fn feedback07_table_copy_feedback_requires_a_successful_clipboard_write_in_both_views() {
+    let (mut app, id) = conversation(Delivery::Accepted, vec![], false);
+    let literal = "| File  | Result |\r\n|:---|---:|\r\n| a\\|b |  `OK` |";
+    let block = Arc::new(Block { id: BlockId(1), revision: 2, at_ms: 1_709_251_200_000, body: Body::Assistant { key: "reply".into(), text: literal.into(), complete: true, summary: None, duration_ms: None } });
+    app.chats.get_mut(&id).unwrap().current_mut().unwrap().document.apply(syntra_core::transcript::Patch::Put { meta: BlockMeta::of(&block), block });
+    let mut cx = Window::default();
+    app.settings.reduce_motion = true;
+    for expanded in [false, true] {
+        frame(&mut app, 1280.);
+        if expanded {
+            let button = control(&app, "Развернуть таблицу");
+            app.event(Event::A11yInvoke(button.id), &mut cx);
+            frame(&mut app, 1280.);
+        }
+        let copy = app.surface.tree.nodes.iter().rev().find(|n| n.name == "Копировать Markdown" && n.focusable).unwrap().clone();
+        for failed in [false, true] {
+            cx.clipboard_failed = failed;
+            app.event(Event::A11yInvoke(copy.id), &mut cx);
+            assert_eq!(cx.copied, literal);
+            assert_eq!(app.copied.map(|(r, _)| r), (!failed).then_some(copy.bounds));
+            if failed {
+                assert_eq!(app.toast.as_ref().unwrap().0, app.lang().t(L::Clipboard));
+            }
+        }
+        cx.clipboard_failed = false;
+    }
 }

@@ -61,6 +61,7 @@ fn background_priority_focus_and_restart() {
     assert!(!has(&s.tree(), Role::Tab, " · Finished"));
     s.click(Role::TreeItem, "Orchard");
     s.click(Role::Button, "Settings");
+    s.click(Role::Tab, "Notifications");
     let preference = "Highlight the window";
     assert_eq!(s.node(Role::MenuItem, preference).value.as_deref(), Some("On"));
     s.click(Role::MenuItem, preference);
@@ -104,6 +105,7 @@ fn background_priority_focus_and_restart() {
     assert!(has(&s.tree(), Role::Tab, "fail · Ошибка"));
     assert!(!has(&s.tree(), Role::Tab, " · Нужен ответ"));
     s.click(Role::Button, "Настройки");
+    s.click(Role::Tab, "Уведомления");
     assert_eq!(s.node(Role::MenuItem, "Подсвечивать окно").value.as_deref(), Some("Выкл"));
     s.close();
 }

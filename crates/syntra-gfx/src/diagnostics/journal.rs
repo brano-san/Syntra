@@ -1,0 +1,114 @@
+use super::*;
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const LIMIT: u64 = 10_000_000;
+const KEEP: usize = 5;
+
+fn now() -> u128 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis()
+}
+
+pub(super) struct Journal {
+    path: PathBuf,
+    file: File,
+    lease: File,
+    bytes: u64,
+    burst: (Instant, u32),
+}
+
+fn guard(path: &Path) -> io::Result<File> {
+    File::options().create(true).truncate(false).write(true).read(true).open(path)
+}
+
+fn files(folder: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    for f in fs::read_dir(folder)? {
+        let f = f?;
+        if f.file_type()?.is_file()
+            && f.file_name().to_str().is_some_and(|s| s.strip_prefix("syntra-").and_then(|s| s.strip_suffix(".log")).is_some_and(|s| s.len() == 39 && s.split('-').map(str::len).eq([16, 10, 11]) && s.bytes().all(|c| c == b'-' || c.is_ascii_digit())))
+        {
+            files.push(f.path());
+        }
+    }
+    files.sort_unstable();
+    Ok(files)
+}
+
+impl Journal {
+    pub(super) fn open(folder: &Path) -> io::Result<Self> {
+        fs::create_dir_all(folder)?;
+        let lock = guard(&folder.join(".rotation"))?;
+        let start = Instant::now();
+        loop {
+            match lock.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) if start.elapsed() < Duration::from_secs(1) => std::thread::sleep(Duration::from_millis(5)),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let paths = files(folder)?;
+        let mut count = paths.len();
+        for path in paths {
+            if count < KEEP {
+                break;
+            }
+            let key = path.with_extension("lease");
+            let lease = guard(&key)?;
+            if lease.try_lock().is_err() {
+                continue;
+            }
+            fs::remove_file(path)?;
+            count -= 1;
+            drop(lease);
+            let _ = fs::remove_file(key);
+        }
+        if count >= KEEP {
+            return Err(io::Error::from(io::ErrorKind::WouldBlock));
+        }
+        let ts = now();
+        for i in 0..64 {
+            let path = folder.join(format!("syntra-{ts:016}-{:010}-{i:011}.log", std::process::id()));
+            let file = match File::create_new(&path) {
+                Ok(f) => f,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            };
+            let lease = guard(&path.with_extension("lease"))?;
+            lease.try_lock()?;
+            return Ok(Self { path, file, lease, bytes: 0, burst: (Instant::now(), 0) });
+        }
+        Err(io::ErrorKind::AlreadyExists.into())
+    }
+
+    fn append(&mut self, line: &str) -> io::Result<()> {
+        if self.bytes + line.len() as u64 > LIMIT {
+            self.file.flush()?;
+            self.lease.unlock()?;
+            *self = Self::open(self.path.parent().ok_or(io::ErrorKind::NotFound)?)?;
+        }
+        self.file.write_all(line.as_bytes())?;
+        self.bytes += line.len() as u64;
+        Ok(())
+    }
+
+    pub(super) fn event(&mut self, code: &'static str, warning: bool, correlation: u64, elapsed: u64, threshold: u64, size: usize) -> io::Result<()> {
+        if self.burst.0.elapsed() >= Duration::from_secs(1) {
+            self.burst = (Instant::now(), 0);
+        }
+        if self.burst.1 >= 64 && code != "app.shutdown" {
+            return Ok(());
+        }
+        self.burst.1 += 1;
+        let level = if warning { "WARN" } else { "INFO" };
+        let stage = if code.len() <= 64 && code.bytes().all(|b| b.is_ascii_lowercase() || b"._".contains(&b)) { code } else { "redacted" };
+        let group = stage.split(['.', '_']).next().unwrap_or("app");
+        let timestamp = now();
+        let size = size.checked_next_power_of_two().unwrap_or(usize::MAX);
+        self.append(&format!("{timestamp} {level} {group} {stage} id={correlation:016x} elapsed_ms={elapsed} threshold_ms={threshold} units_le={size}\n"))
+    }
+}
+#[cfg(test)]
+mod tests;

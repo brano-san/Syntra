@@ -3,12 +3,8 @@ use crate::ids::{ApprovalId, ConnectionId, NativeId, SessionId};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ProviderKind {
-    Claude,
-    Codex,
-}
+mod agents;
+pub use agents::{AcpAgent, ProviderKind};
 
 impl ProviderKind {
     pub const ALL: [Self; 2] = [Self::Claude, Self::Codex];
@@ -17,6 +13,7 @@ impl ProviderKind {
         match self {
             Self::Claude => "Claude",
             Self::Codex => "Codex",
+            Self::Acp(agent) => agent.label(),
         }
     }
 }
@@ -567,6 +564,7 @@ pub enum Severity {
     Info,
     Warning,
     Error,
+    Recovered,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

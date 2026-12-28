@@ -103,10 +103,10 @@ fn switched_profile_disabled_provider_and_signed_out_never_accept_old_replies() 
     manual(&mut e, &scope, 8);
     let mut settings = e.settings.clone();
     settings.codex = false;
-    e.effect(Effect::SaveSettings(settings.clone()));
+    e.effect(Effect::SaveSettings(Box::new(settings.clone())));
     event(&mut e, A, observation("second", QuotaCoverage::Patch, 1.));
     settings.codex = true;
-    e.effect(Effect::SaveSettings(settings));
+    e.effect(Effect::SaveSettings(Box::new(settings)));
     event(&mut e, A, observation("second", QuotaCoverage::Full { asked_ms }, 99.));
     assert_eq!(e.quota.entry(&scope).unwrap().buckets[0].bucket.used_percent, Some(52.));
     for id in [6, 7, 8] {

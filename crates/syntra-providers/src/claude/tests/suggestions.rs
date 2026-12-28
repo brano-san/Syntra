@@ -70,9 +70,15 @@ fn stale_unknown_interrupted_and_failed_turns_do_not_produce_suggestions() {
         input(&mut a, json!({"type":"system","subtype":"init"}));
         let mut result = result;
         result["type"] = json!("result");
+        let foreign = result["session_id"] == "other";
         input(&mut a, result);
         let late = suggestion(&a, &format!("late-{}", a.turn_count));
         assert!(input(&mut a, late).prompt_suggestion.is_none());
+        if foreign {
+            assert!(a.turn(&Scope::Foreground).is_some());
+            input(&mut a, json!({"type":"result","subtype":"success","terminal_reason":"aborted"}));
+            assert!(a.turn(&Scope::Foreground).is_none());
+        }
     }
     input(&mut a, json!({"type":"result","subtype":"success"}));
     let unknown = suggestion(&a, "unknown");

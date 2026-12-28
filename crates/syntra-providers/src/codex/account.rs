@@ -190,9 +190,8 @@ impl CodexAdapter {
             return;
         }
         observation.plan = observation.plan.or_else(|| self.account.plan.clone());
-        if let Some(id) = observation.account.take() {
-            let verified = self.account.user.as_deref().zip(observation.plan.as_deref()).and_then(|(user, plan)| syntra_core::quota::verified_scope(user, &id, plan));
-            self.account.id = verified.or(Some(id));
+        if observation.updates_owner() {
+            self.account.id = observation.account.take().map(|id| self.account.user.as_deref().zip(observation.plan.as_deref()).and_then(|(user, plan)| syntra_core::quota::verified_scope(user, &id, plan)).unwrap_or(id));
         }
         observation.account = self.account.id.clone();
         self.account.published = true;

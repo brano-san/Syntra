@@ -1,6 +1,37 @@
 use super::*;
 
 pub const LOGIN_LIMIT: usize = 32;
+pub const QUOTA_PIN_LIMIT: usize = 8;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuotaPin {
+    pub scope: QuotaScope,
+    pub identity: u64,
+}
+
+impl QuotaPin {
+    pub fn alias(&self) -> String {
+        format!("#{:04X}", self.identity & 0xffff)
+    }
+}
+
+impl QuotaEntry {
+    pub fn pin(&self) -> Option<QuotaPin> {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        if self.availability == QuotaAvailability::SignedOut || self.scope.provider.is_acp() {
+            return None;
+        }
+        let account = self.account.as_deref().filter(|s| !s.is_empty())?;
+        let mut h = DefaultHasher::new();
+        self.scope.provider.hash(&mut h);
+        account.hash(&mut h);
+        if !account.starts_with("verified:") {
+            self.scope.hash(&mut h);
+            self.account_since_ms.hash(&mut h);
+        }
+        Some(QuotaPin { scope: self.scope.clone(), identity: h.finish() })
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedLogin {
@@ -11,11 +42,14 @@ pub struct SavedLogin {
 
 impl crate::records::Settings {
     pub fn default_login(&self, provider: ProviderKind, target: &Target) -> Option<u64> {
+        if provider.is_acp() {
+            return None;
+        }
         self.logins.iter().find(|p| p.scope.provider == provider && &p.scope.target == target && p.preferred).and_then(|p| p.scope.login)
     }
 
     pub fn accepts_login(&self, scope: &QuotaScope) -> bool {
-        scope.login.is_none() || self.logins.iter().any(|entry| entry.scope == *scope)
+        scope.login.is_none() || !scope.provider.is_acp() && self.logins.iter().any(|entry| entry.scope == *scope)
     }
 }
 
@@ -29,6 +63,7 @@ impl QuotaScope {
     pub fn config_dir(&self) -> Option<String> {
         let id = self.login?;
         let name = match self.provider {
+            ProviderKind::Acp(_) => return None,
             ProviderKind::Codex => "codex",
             ProviderKind::Claude => "claude",
         };
@@ -37,6 +72,7 @@ impl QuotaScope {
 
     pub fn home_var(&self) -> &'static str {
         match self.provider {
+            ProviderKind::Acp(_) => "",
             ProviderKind::Codex => "CODEX_HOME",
             ProviderKind::Claude => "CLAUDE_CONFIG_DIR",
         }
@@ -54,6 +90,7 @@ impl QuotaScope {
 
     fn overrides(&self) -> &'static [&'static str] {
         match self.provider {
+            ProviderKind::Acp(_) => &[],
             ProviderKind::Codex => &["OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN", "CODEX_AUTH_JSON", "OPENAI_BASE_URL", "OPENAI_ORG_ID", "OPENAI_PROJECT_ID", "CODEX_AMAZON_BEDROCK", "CODEX_GCP"],
             ProviderKind::Claude => &[
                 "ANTHROPIC_API_KEY",
@@ -74,6 +111,7 @@ impl QuotaScope {
 
     pub fn sign_in_command(&self, powershell: bool) -> String {
         let login = match self.provider {
+            ProviderKind::Acp(a) => return a.login_command(),
             ProviderKind::Codex => "codex login",
             ProviderKind::Claude => "claude auth login",
         };

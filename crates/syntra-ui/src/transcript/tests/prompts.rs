@@ -30,7 +30,7 @@ fn prompts_fold_only_after_ten_rendered_lines() {
     toggle(&mut t);
     t.frame();
     assert_eq!(t.view.heights.height(0), height);
-    assert_eq!(messages::original(&t.doc, BlockId(0), false), CopyResult::Ready(eleven));
+    assert_eq!(messages::original(&t.doc, BlockId(0), false, false), CopyResult::Ready(eleven));
 }
 
 #[test]
@@ -68,7 +68,7 @@ fn prompts_fold_preview_keeps_attachments_and_exact_copy() {
     assert!(stats.layout_bytes < 4096);
     assert!(t.contains("source.txt"));
     assert!(t.view.interact.hits.iter().any(|h| matches!(&h.action, Action::Link(path, _) if path == "/work/source.txt") && h.rect.h > 0.));
-    assert_eq!(messages::original(&t.doc, BlockId(0), false), CopyResult::Ready(text));
+    assert_eq!(messages::original(&t.doc, BlockId(0), false, false), CopyResult::Ready(text));
     t.view.state.selection = Some((first(BlockId(0)), pos(BlockId(0), Leaf::Text, "Задание".len() as u64)));
     let CopyResult::Pending(id) = t.view.copy(&mut t.doc) else { panic!("expected asynchronous copy") };
     let Some(Effect::CopyRange { request, from, to, russian, root, activity, .. }) = t.view.queued.take() else { panic!("missing copy request") };
@@ -104,7 +104,7 @@ fn prompts_find_hidden_matches_without_expanding_visible_matches() {
     toggle(&mut t);
     t.frame();
     assert!(t.contains("Show more"));
-    assert_eq!(messages::original(&t.doc, id, false), CopyResult::Ready(text));
+    assert_eq!(messages::original(&t.doc, id, false, false), CopyResult::Ready(text));
 }
 
 #[test]

@@ -191,6 +191,14 @@ pub(super) struct Summary {
     services: Vec<(String, u32)>,
 }
 
+pub(super) fn is_automation(op: &Operation) -> bool {
+    op.kind == OperationKind::Tool && op.title.strip_prefix(syntra_core::directives::AUTOMATION).is_some_and(|suffix| suffix.starts_with(" · "))
+}
+
+pub(super) fn is_sleep(op: &Operation) -> bool {
+    op.kind == OperationKind::Tool && op.title == phrase!("Wait", "Пауза")
+}
+
 pub(super) fn waits_for_agents(op: &Operation) -> bool {
     op.kind == OperationKind::TaskControl && matches!(op.title.as_str(), "wait" | "wait_agent" | "waitAgent" | phrase!("waiting for agents", "ожидание агентов"))
 }
@@ -383,6 +391,13 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
         let p = self.ui.palette;
         let gap = self.px(7.);
         let role = TextRole::Control;
+        if is_automation(&record.operation) && record.result.status == OperationStatus::Succeeded && record.output.end() == 0 && record.result.error.is_none() {
+            let text = pick(&record.operation.title, self.ui.russian);
+            let left = self.px(22.);
+            self.item(Rect::new(0., self.y, self.px(16.), self.ui.line_height(role)), Draw::Glyph(Glyph::Context, p.secondary), None);
+            self.text(LayoutText::Plain(&text, 0), role, p.secondary, left, (self.w - left).max(1.), operation(index, OperationField::Title, 0));
+            return;
+        }
         let expand = Expanded::new(block, Some(index));
         let open = self.state.expanded.contains(&expand);
         let amount = self.fraction(expand, open);
@@ -411,7 +426,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
                 self.item(Rect::new(gap, self.y, self.px(12.), area.h), Draw::Disclosure(open, amount, p.secondary), None);
             }
             let mut right = self.w - gap;
-            let duration = self.duration(record);
+            let duration = if is_sleep(&record.operation) && record.result.status == OperationStatus::Succeeded { None } else { self.duration(record) };
             let status = match record.result.status {
                 OperationStatus::Failed if show_failure => Some(self.say("Failed", "Ошибка").to_owned()),
                 OperationStatus::Denied => Some(self.say("Denied", "Отклонено").to_owned()),
@@ -713,6 +728,21 @@ fn browser_label(record: &OperationRecord, ru: bool) -> Option<&'static str> {
 }
 
 pub(super) fn row_title(record: &OperationRecord, root: &str, ru: bool) -> String {
+    if is_sleep(&record.operation) {
+        if record.result.status == OperationStatus::Succeeded {
+            if let Some(ms) = record.result.duration_ms {
+                return format!("{} {}", if ru { "Ожидание заняло" } else { "Wait lasted" }, progress::elapsed(ms, ru));
+            }
+            return if ru { "Ожидание завершено" } else { "Wait finished" }.into();
+        }
+        if matches!(record.result.status, OperationStatus::Cancelled | OperationStatus::Denied) {
+            return if ru { "Ожидание отменено" } else { "Wait cancelled" }.into();
+        }
+        if record.result.status == OperationStatus::Failed {
+            return if ru { "Ожидание прервано" } else { "Wait interrupted" }.into();
+        }
+        return if ru { "Ожидание по таймеру" } else { "Timed wait" }.into();
+    }
     if let Some(label) = browser_label(record, ru) {
         return label.into();
     }

@@ -117,7 +117,7 @@ impl App {
         if self.resets.pending.is_empty() && self.resets.notice.is_none() {
             return;
         }
-        let available = self.popup.is_none() && !self.gallery.visible() && self.toast.is_none() && !self.dot_visible();
+        let available = self.popup.is_none() && !self.gallery.visible() && self.toast.is_none();
         if let Some(delay) = self.poll_resets(ui.now_ms, ui.now, available) {
             ui.wake_in(delay);
         }

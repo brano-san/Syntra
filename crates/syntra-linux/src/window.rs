@@ -26,25 +26,91 @@ use winit::platform::x11::WindowAttributesX11;
 use winit::window::{Window, WindowAttributes, WindowId, ImeEnableRequest, ImeRequest, ImeCapabilities, ImeRequestData, Theme, ResizeDirection};
 
 const APP_ID: &str = "syntra";
+const BLUR_REGION: &std::ffi::CStr = c"_KDE_NET_WM_BLUR_BEHIND_REGION";
 
 library_api!(X11, "libX11.so.6", {
     intern = c"XInternAtom": fn(*mut c_void, *const c_char, c_int) -> c_ulong;
     owner = c"XGetSelectionOwner": fn(*mut c_void, c_ulong) -> c_ulong;
+    root = c"XRootWindow": fn(*mut c_void, c_int) -> c_ulong;
+    properties = c"XListProperties": fn(*mut c_void, c_ulong, *mut c_int) -> *mut c_ulong;
+    free = c"XFree": fn(*mut c_void) -> c_int;
+    change = c"XChangeProperty": fn(*mut c_void, c_ulong, c_ulong, c_ulong, c_int, c_int, *const u8, c_int) -> c_int;
+    delete = c"XDeleteProperty": fn(*mut c_void, c_ulong, c_ulong) -> c_int;
+    flush = c"XFlush": fn(*mut c_void) -> c_int;
     geometry = c"XGetGeometry": fn(*mut c_void, c_ulong, *mut c_ulong, *mut c_int, *mut c_int, *mut c_uint, *mut c_uint, *mut c_uint, *mut c_uint) -> c_int;
 });
 
-fn composited(handle: DisplayHandle<'_>) -> bool {
-    match handle.as_raw() {
-        RawDisplayHandle::Wayland(_) => true,
-        RawDisplayHandle::Xlib(x) => {
-            let (Some(display), Some(api), Ok(name)) = (x.display, X11::load(), CString::new(format!("_NET_WM_CM_S{}", x.screen))) else { return false };
-            // SAFETY: Winit owns the live Xlib connection and the NUL-terminated atom name is valid throughout the calls.
-            unsafe {
-                let selection = (api.intern)(display.as_ptr(), name.as_ptr(), 1);
-                selection != 0 && (api.owner)(display.as_ptr(), selection) != 0
+#[derive(Default, Clone, Copy)]
+struct Effects {
+    alpha: bool,
+    blur: bool,
+}
+
+impl Effects {
+    fn detect(handle: DisplayHandle<'_>) -> Self {
+        let x = match handle.as_raw() {
+            RawDisplayHandle::Wayland(_) => return Self { alpha: true, blur: true },
+            RawDisplayHandle::Xlib(x) => x,
+            _ => return Self::default(),
+        };
+        let (Some(display), Some(api), Ok(name)) = (x.display, X11::load(), CString::new(format!("_NET_WM_CM_S{}", x.screen))) else { return Self::default() };
+        let d = display.as_ptr();
+        // SAFETY: Winit owns the display and screen, XListProperties returns count atoms kept alive until XFree.
+        unsafe {
+            let selection = (api.intern)(d, name.as_ptr(), 1);
+            if selection == 0 || (api.owner)(d, selection) == 0 {
+                return Self::default();
             }
+            let atom = (api.intern)(d, BLUR_REGION.as_ptr(), 1);
+            let mut count = 0;
+            let mut blur = false;
+            if atom != 0 {
+                let props = (api.properties)(d, (api.root)(d, x.screen), &mut count);
+                if !props.is_null() {
+                    blur = count > 0 && std::slice::from_raw_parts(props, count as usize).contains(&atom);
+                    (api.free)(props.cast());
+                }
+            }
+            Self { alpha: true, blur }
         }
-        _ => false,
+    }
+
+    fn allowed(self, high_contrast: bool) -> Self {
+        if high_contrast {
+            Self::default()
+        } else {
+            self
+        }
+    }
+}
+
+fn set_blur(window: &dyn Window, enabled: bool) {
+    let (Ok(display), Ok(handle)) = (window.display_handle(), window.window_handle()) else { return };
+    match (display.as_raw(), handle.as_raw()) {
+        (RawDisplayHandle::Wayland(_), RawWindowHandle::Wayland(_)) => window.set_blur(enabled),
+        (RawDisplayHandle::Xlib(_), RawWindowHandle::Xlib(w)) => set_x11_blur(display, w.window, enabled),
+        _ => {}
+    }
+}
+
+fn set_x11_blur(display: DisplayHandle<'_>, window: c_ulong, enabled: bool) {
+    let RawDisplayHandle::Xlib(x) = display.as_raw() else { return };
+    let (Some(display), Some(api)) = (x.display, X11::load()) else { return };
+    const XA_CARDINAL: c_ulong = 6;
+    const PROP_MODE_REPLACE: c_int = 0;
+    let d = display.as_ptr();
+    // SAFETY: The display borrow covers each call. KWin's whole-window property has zero elements and no data.
+    unsafe {
+        let atom = (api.intern)(d, BLUR_REGION.as_ptr(), 1);
+        if atom == 0 {
+            return;
+        }
+        if enabled {
+            (api.change)(d, window, atom, XA_CARDINAL, 32, PROP_MODE_REPLACE, std::ptr::null(), 0);
+        } else {
+            (api.delete)(d, window, atom);
+        }
+        (api.flush)(d);
     }
 }
 
@@ -85,6 +151,8 @@ struct State {
     renderer: Option<Renderer>,
     alpha: bool,
     transparent: bool,
+    effects: Effects,
+    blurred: bool,
     window: Box<dyn Window>,
     gfx: Gfx<LinuxText>,
     clipboard: Clipboard,
@@ -107,6 +175,7 @@ struct State {
     cursor: CursorIcon,
     edge: Option<ResizeDirection>,
     placement: Placement,
+    minimum: (f32, f32),
     ime: Option<syntra_gfx::render::Rect>,
     recovering: bool,
     appearance: [Option<bool>; 3],
@@ -134,11 +203,13 @@ impl State {
     }
 
     fn new(el: &dyn ActiveEventLoop, opts: &WindowOptions, sender: crossbeam_channel::Sender<Event>) -> Result<Self, LinuxError> {
-        let mut alpha = el.display_handle().is_ok_and(composited);
+        let mut effects = el.display_handle().map(Effects::detect).unwrap_or_default();
+        let mut alpha = effects.alpha;
         let (window, renderer) = match Self::open(el, opts, alpha) {
             Err(error) if alpha => {
                 eprintln!("Syntra: transparent EGL surface unavailable, using opaque presentation: {error}");
                 alpha = false;
+                effects = Effects::default();
                 Self::open(el, opts, false)?
             }
             result => result?,
@@ -152,10 +223,12 @@ impl State {
         gfx.supports_transparency = alpha;
         let focused = window.has_focus();
         let size = window.surface_size();
-        let placement = opts.placement.unwrap_or(Placement { x: 0, y: 0, width: size.width, height: size.height, maximized: false });
+        let placement = opts.placement.unwrap_or(Placement { x: 0, y: 0, width: size.width, height: size.height, maximized: false, monitor: [0; 2], dpi: (window.scale_factor() * 96.).round() as u32 });
         Ok(Self {
             renderer: Some(renderer),
             transparent: alpha,
+            effects,
+            blurred: false,
             alpha,
             window,
             gfx,
@@ -179,6 +252,7 @@ impl State {
             cursor: CursorIcon::Default,
             edge: None,
             placement,
+            minimum: (opts.min_width, opts.min_height),
             ime: None,
             recovering: false,
             appearance: [None; 3],
@@ -197,12 +271,28 @@ impl State {
         }
     }
     fn frame_placement(&mut self) {
+        if self.minimized || !self.visible || self.window.is_minimized() == Some(true) {
+            return;
+        }
+        let display = self.window.current_monitor();
+        let monitor = display.as_ref().and_then(|m| m.position()).map_or([0; 2], |p| [p.x, p.y]);
+        let dpi = (self.window.scale_factor() * 96.).round() as u32;
         self.placement.maximized = self.window.is_maximized();
-        if self.placement.maximized || self.minimized {
+        if self.placement.maximized {
+            if self.placement.monitor != monitor || self.placement.dpi != dpi {
+                let [left, top] = monitor;
+                let size = display.and_then(|m| m.current_video_mode()).map_or_else(|| self.window.surface_size(), |mode| mode.size());
+                let work = [left, top, left.saturating_add_unsigned(size.width), top.saturating_add_unsigned(size.height)];
+                if let Some(new) = self.placement.fit(monitor, work, dpi, self.minimum) {
+                    self.placement = new;
+                }
+            }
             return;
         }
         let size = self.window.surface_size();
         if size.width != 0 && size.height != 0 {
+            self.placement.monitor = monitor;
+            self.placement.dpi = dpi;
             self.placement.width = size.width;
             self.placement.height = size.height;
         }
@@ -297,7 +387,23 @@ impl WindowCx for Cx<'_> {
         w.set_maximized(!w.is_maximized());
     }
     fn placement(&self) -> Option<Placement> {
-        Some(self.state.placement)
+        self.state.placement.valid().then_some(self.state.placement)
+    }
+    fn restore_placement(&mut self, placement: Placement) {
+        let w = &self.state.window;
+        let display = w.available_monitors().find(|m| m.position().is_some_and(|p| [p.x, p.y] == placement.monitor)).or_else(|| w.current_monitor()).or_else(|| w.primary_monitor());
+        let Some(display) = display else { return };
+        let origin = display.position().map_or([0; 2], |p| [p.x, p.y]);
+        let dpi = (display.scale_factor() * 96.).round() as u32;
+        let size = display.current_video_mode().map_or_else(|| w.surface_size(), |mode| mode.size());
+        let work = [origin[0], origin[1], origin[0].saturating_add_unsigned(size.width), origin[1].saturating_add_unsigned(size.height)];
+        let Some(next) = placement.fit(origin, work, dpi, self.state.minimum) else { return };
+        if !self.el.is_wayland() {
+            w.set_outer_position(PhysicalPosition::new(next.x, next.y).into());
+        }
+        let _ = w.request_surface_size(PhysicalSize::new(next.width, next.height).into());
+        w.set_maximized(next.maximized);
+        self.state.placement = next;
     }
     fn drag_threshold(&self) -> f32 {
         4. * self.state.window.scale_factor() as f32
@@ -384,6 +490,10 @@ impl Cx<'_> {
             let hz = w.current_monitor().and_then(|m| m.current_video_mode()).and_then(|v| v.refresh_rate_millihertz()).map_or(0., |r| f64::from(r.get()) / 1000.);
             syntra_gfx::diagnostics::frame(info.scale, hz, "opengl");
         }
+        let effects = state.effects.allowed(state.appearance[1] == Some(true));
+        state.gfx.supports_transparency = effects.alpha;
+        state.gfx.supports_blur = effects.blur;
+        state.gfx.request_blur = false;
         let prep = syntra_gfx::diagnostics::span("prepare");
         let outcome = crate::prepare_frame(app, &mut state.gfx, info);
         drop(prep);
@@ -391,6 +501,11 @@ impl Cx<'_> {
         if transparent != state.transparent {
             w.set_transparent(transparent);
             state.transparent = transparent;
+        }
+        let blur = transparent && effects.blur && state.gfx.request_blur;
+        if blur != state.blurred {
+            set_blur(w, blur);
+            state.blurred = blur;
         }
         let renderer = state.renderer.as_mut().ok_or(LinuxError::DeviceLost)?;
         let result = renderer.draw(&mut state.gfx, size.width, size.height).and_then(|_| {
@@ -513,7 +628,7 @@ impl Cx<'_> {
             }
             WindowEvent::Focused(focus) => {
                 if self.state.alpha {
-                    self.state.gfx.supports_transparency = self.el.display_handle().is_ok_and(composited);
+                    self.state.effects = self.el.display_handle().map(Effects::detect).unwrap_or_default();
                 }
                 self.state.focused = focus;
                 self.state.mods = Mods::NONE;

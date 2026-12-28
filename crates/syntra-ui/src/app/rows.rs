@@ -68,6 +68,7 @@ impl Surface {
                 ui.label(Rect::new(r.x + 26. * k, r.y, r.w - 32. * k, r.h), name, Style::Control, p.secondary);
             }
             Decor::Plain => return false,
+            Decor::Process(resources) => process_usage::row(ui, r, name, *resources, item.value.is_none()),
             Decor::Header(title) | Decor::Usage(_, title) => {
                 let icon = matches!(item.decor, Decor::Usage(..));
                 let width = if icon {
@@ -143,6 +144,22 @@ impl Surface {
                 center(ui, Rect::new(bar_x + bar_w, t.y, used_w, t.h), &value, Style::Caption, p.text);
                 let rw = ui.measure(reset, Style::Caption).min(reset_w);
                 ui.label(Rect::new(t.right() - rw, t.y, rw + 1., t.h), reset, Style::Caption, p.secondary);
+            }
+            Decor::Footnote if matches!(item.action, Action::PinQuota(_)) => {
+                let area = r.inset(10. * k, 0.);
+                let value = item.value.as_deref().unwrap_or_default();
+                let width = (ui.measure(value, Style::Caption) + 8. * k).min(area.w * 0.55);
+                let status = Rect::new(area.x, area.y, area.w - width - 6. * k, area.h);
+                ui.label(status, name, Style::Caption, p.secondary);
+                self.put(status, Action::Disabled, Role::Text, name);
+                r = Rect::new(area.right() - width, area.y, width, area.h);
+                hot(r, ui);
+                center(ui, r, value, Style::Caption, p.blue);
+                if let Some(node) = self.put(r, item.action.clone(), Role::MenuItem, value) {
+                    node.selected = Some(selected);
+                    node.help = Some(item.detail.clone());
+                }
+                return true;
             }
             Decor::Footnote => {
                 ui.label(r.inset(10. * k, 0.), name, Style::Caption, p.secondary);

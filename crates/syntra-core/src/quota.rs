@@ -149,6 +149,12 @@ impl QuotaCache {
     }
 }
 
+impl QuotaObservation {
+    pub fn updates_owner(&self) -> bool {
+        self.account.is_some() || matches!(self.coverage, QuotaCoverage::Full { .. }) && matches!(self.availability, QuotaAvailability::Reported | QuotaAvailability::Unlimited)
+    }
+}
+
 impl QuotaEntry {
     fn empty(scope: QuotaScope) -> Self {
         Self { scope, account: None, plan: None, availability: QuotaAvailability::Reported, blocked: None, buckets: Vec::new(), observed_at_ms: i64::MIN, state_at_ms: i64::MIN, account_since_ms: i64::MIN, full_since_ms: None, blocked_at_ms: None, failed_at_ms: None }
@@ -180,7 +186,7 @@ impl QuotaEntry {
             QuotaCoverage::Patch => at_ms,
         };
         let full = matches!(seen.coverage, QuotaCoverage::Full { .. });
-        let changed = seen.account.is_some() && seen.account != self.account;
+        let changed = seen.updates_owner() && seen.account != self.account;
         let signed_out = seen.availability == QuotaAvailability::SignedOut;
         let current = asked_ms >= self.state_at_ms;
         if self.full_since_ms.is_some_and(|since| asked_ms < since)
@@ -198,7 +204,9 @@ impl QuotaEntry {
             let boundary = (self.state_at_ms != i64::MIN).then_some(asked_ms);
             *self = Self { account_since_ms: asked_ms, full_since_ms: boundary, ..Self::empty(self.scope.clone()) };
         }
-        self.account = seen.account.or(self.account.take());
+        if seen.updates_owner() {
+            self.account = seen.account;
+        }
         if current {
             self.availability = seen.availability.clone();
             self.state_at_ms = asked_ms;

@@ -1,6 +1,34 @@
 use super::*;
 
 #[test]
+fn compact_footer_keeps_access_and_model_in_place_as_tasks_arrive() {
+    for width in [320., 360., 418., 480.] {
+        let mut a = scene(0);
+        let id = a.current().unwrap();
+        a.settings.sidebar_open = false;
+        a.settings.language = Language::Russian;
+        a.chats.get_mut(&id).unwrap().meta.settings.permissions = PermissionMode::Full;
+        let mut expected = None;
+        let mut previous = 0;
+        for count in [0, 2, 39, 101] {
+            for n in previous..count {
+                a.chats.get_mut(&id).unwrap().workers.upsert(worker(&format!("job-{n}"), "worker", WorkerKind::Agent, None));
+            }
+            previous = count;
+            frame(&mut a, width);
+            let slots = [Selector::Permission, Selector::Effort].map(|s| button(&a, &Action::Open(Panel::Select(id, s))));
+            assert_eq!(slots, *expected.get_or_insert(slots), "{width}, {count}");
+            if count > 0 {
+                let area = button(&a, &Action::Open(Panel::Workers(id, None)));
+                let node = a.surface.tree.nodes.iter().find(|n| n.bounds == area && n.role == Role::Button).unwrap();
+                assert!(node.help.as_ref().is_some_and(|s| s.contains(&count.to_string())));
+                assert!(area.right() <= slots[1].x);
+            }
+        }
+    }
+}
+
+#[test]
 fn footer_preserves_groups_and_target_context_across_widths() {
     let mut a = scene(0);
     let id = a.current().unwrap();

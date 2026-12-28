@@ -8,6 +8,7 @@ enum Stage {
     Planning,
     Reasoning,
     Operation(OperationKind),
+    Sleep,
     Agents,
     Permission,
     Question,
@@ -80,7 +81,9 @@ impl SidebarOperation {
             Body::Plan { .. } => Stage::Planning,
             Body::Work(group) => {
                 if let Some(record) = group.operations.iter().rev().find(|op| !op.operation.background && op.result.status == OperationStatus::Running) {
-                    if work::waits_for_agents(&record.operation) {
+                    if work::is_sleep(&record.operation) {
+                        Stage::Sleep
+                    } else if work::waits_for_agents(&record.operation) {
                         Stage::Agents
                     } else {
                         detail = compact_detail(&record.operation, root);
@@ -158,7 +161,7 @@ impl SidebarOperation {
     }
 
     pub(crate) fn waiting(&self) -> bool {
-        self.stage == Stage::Agents
+        matches!(self.stage, Stage::Agents | Stage::Sleep)
     }
 }
 
@@ -184,7 +187,13 @@ impl Stage {
                 Body::Work(group) => {
                     let mut foreground = group.operations.iter().rev().filter(|op| !op.operation.background);
                     if let Some(record) = foreground.clone().find(|op| op.result.status == OperationStatus::Running) {
-                        return if work::waits_for_agents(&record.operation) { Self::Agents } else { Self::Operation(record.operation.kind) };
+                        return if work::is_sleep(&record.operation) {
+                            Self::Sleep
+                        } else if work::waits_for_agents(&record.operation) {
+                            Self::Agents
+                        } else {
+                            Self::Operation(record.operation.kind)
+                        };
                     }
                     if last != Self::Working {
                         continue;
@@ -230,6 +239,7 @@ impl Stage {
             Self::Operation(TaskControl) => ("Managing tasks", "Управляю задачами"),
             Self::Operation(Browser) => ("Using the browser", "Работаю в браузере"),
             Self::Operation(Tool) => ("Using a tool", "Использую инструмент"),
+            Self::Sleep => ("Waiting for timer", "Ожидание по таймеру"),
             Self::Agents => ("Waiting for agents", "Жду агентов"),
             Self::Question => ("Waiting for an answer", "Жду ответа"),
             Self::Permission => ("Waiting for approval", "Жду разрешения"),
@@ -256,7 +266,7 @@ impl Stage {
     }
 
     fn immediate(self) -> bool {
-        matches!(self, Self::Permission | Self::Question | Self::Stopping)
+        matches!(self, Self::Permission | Self::Question | Self::Stopping | Self::Sleep)
     }
 }
 
@@ -317,7 +327,13 @@ impl TranscriptView {
         };
         let column = ui.reading_column(area);
         let height = ui.px(26.).min(area.h);
-        let rect = Rect::new(column.x, area.bottom() - height, column.w, height);
+        let y = area.y + ((self.heights.top(doc.len()) - self.scroll.top) * f64::from(ui.scale)) as f32;
+        if y >= area.bottom() || y + height <= area.y {
+            self.progress = None;
+            return;
+        }
+        let rect = Rect::new(column.x, y, column.w, height);
+        let visible = Rect { h: height.min(area.bottom() - y), ..rect };
         let elapsed_ms = crate::duration::live_ms(ui.now_ms, turn.started_ms);
         let stage = Stage::current(doc, status, turn, ui.now_ms);
         let state = self.progress.get_or_insert_with(|| Progress { turn: turn.id.clone(), start: ui.now, shown: stage, next: None, previous: None });
@@ -335,10 +351,20 @@ impl TranscriptView {
         } else {
             255
         };
-        ui.gfx.dl.circle(dot, state.shown.color(ui.palette).alpha(alpha));
         let color = ui.palette.secondary;
-        let mut x = dot.right() + ui.px(7.);
-        let title = ui.say("Working", "Работаю");
+        let mut x = if state.shown == Stage::Sleep {
+            rect.x + ui.px(36.)
+        } else {
+            ui.gfx.dl.circle(dot, state.shown.color(ui.palette).alpha(alpha));
+            dot.right() + ui.px(7.)
+        };
+        let title = if state.shown == Stage::Sleep {
+            ui.say("Elapsed this turn", "Весь ход")
+        } else if matches!(state.shown, Stage::Agents | Stage::Permission | Stage::Question | Stage::Stopping) {
+            ui.say("Turn", "Ход")
+        } else {
+            ui.say("Working", "Работаю")
+        };
         let mut text = title.to_owned();
         x += ui.label(Rect::new(x, rect.y, rect.right() - x, rect.h), title, TextRole::Control, color);
         if let Some(ms) = elapsed_ms {
@@ -364,13 +390,15 @@ impl TranscriptView {
                 ui.label(room, &line, TextRole::Control, color.alpha((255. * alpha).round() as u8));
             }
         };
-        if let Some((prior, amount)) = previous {
-            paint(prior.label(russian), 1. - amount);
-            paint(description, amount);
-        } else {
-            paint(description, 1.);
+        if state.shown != Stage::Sleep {
+            if let Some((prior, amount)) = previous {
+                paint(prior.label(russian), 1. - amount);
+                paint(description, amount);
+            } else {
+                paint(description, 1.);
+            }
         }
-        ui.gfx.dl.confine(first, rect);
-        self.interact.nodes.push(Node::new(key, None, Role::Status, text, rect));
+        ui.gfx.dl.confine(first, visible);
+        self.interact.nodes.push(Node::new(key, None, Role::Status, text, visible));
     }
 }

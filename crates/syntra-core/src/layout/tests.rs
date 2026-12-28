@@ -1,6 +1,8 @@
 use super::*;
 use std::collections::BTreeSet;
 
+mod pair_drop;
+
 const MIN: MinSize = MinSize { w: 100.0, h: 60.0 };
 
 fn area(w: f32, h: f32) -> Area {
@@ -633,4 +635,34 @@ fn scaled_divider_uses_logical_delta_and_snapped_minimum() {
     assert_eq!(s.panes[0].1.w, 100.5);
     assert_eq!(s.panes[1].1.w, 99.5);
     check_coverage(&s, bounds, 2.0);
+}
+
+#[test]
+fn editor_feedback_reset_accounts_for_spanning_and_nested_panes() {
+    let mut l = row(4);
+    let bounds = area(1206., 802.);
+    l.set_weights(&[], &[0.2, 0.1, 0.5, 0.2]).unwrap();
+    let before = l.focus_history().to_vec();
+    let Node::Split(split) = &mut l.root else { panic!() };
+    let children = split.children.split_off(1);
+    split.children.push(Node::Split(Split { axis: Axis::Horizontal, children, weights: vec![0.3, 0.5, 0.2] }));
+    split.weights = vec![0.5, 0.5];
+    l.equalise_all(bounds, 2.);
+    assert_eq!(widths(&l, bounds), vec![300.; 4]);
+    assert_eq!(before, l.focus_history());
+    let saved = l.clone();
+    l.equalise_all(bounds, 2.);
+    assert_eq!(saved, l);
+
+    let mut l = row(2);
+    let bounds = area(1002., 802.);
+    let sides = l.solve(bounds, MIN, 2.).panes;
+    for (i, (pane, _)) in sides.into_iter().enumerate() {
+        l.split_with_new(pane, Side::Bottom).unwrap();
+        l.set_weights(&[i], &[0.2, 0.8]).unwrap();
+        l.equalise_all(bounds, 2.);
+        let panes = l.solve(bounds, MIN, 2.).panes;
+        assert!(panes.iter().all(|(_, r)| r.w == 500.));
+        assert_eq!(panes.iter().filter(|(_, r)| r.h == 400.).count(), 2 * (i + 1));
+    }
 }

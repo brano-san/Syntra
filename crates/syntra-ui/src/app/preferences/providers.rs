@@ -33,6 +33,9 @@ impl App {
     }
 
     fn settings_models(&self, provider: ProviderKind) -> &[ModelInfo] {
+        if matches!(self.hosts.get(&self.settings_target()), Some(HostStatus::Lost { .. } | HostStatus::Idle | HostStatus::Connecting)) {
+            return &[];
+        }
         match self.setup.get(&(provider, self.settings_target(), None)) {
             Some(ProviderSetup::Ready { models, .. }) => models,
             _ => &[],
@@ -82,7 +85,9 @@ impl App {
                 } else {
                     Value::Model(current.model.map(DefaultModel::Id).unwrap_or(profile.model))
                 };
-                choices.push((if l.0 { "Автоматически" } else { "Provider default" }.into(), Value::Model(DefaultModel::Provider)));
+                if !p.requires_model() {
+                    choices.push((if l.0 { "Автоматически" } else { "Provider default" }.into(), Value::Model(DefaultModel::Provider)));
+                }
                 choices.extend(catalogue.iter().filter(|model| !model.unavailable && !model.id.is_empty() && model.id != "default").map(|model| (models::label(l, model), Value::Model(DefaultModel::Id(model.id.clone())))));
                 selected
             }
@@ -124,17 +129,30 @@ impl App {
             }
             (FieldKind::Preferred, Value::Preferred(provider)) => self.settings.preferred = provider,
             (FieldKind::Model(p), Value::Retry(owner)) if p == owner => {
-                self.effects.push(Effect::RefreshSetup { target: self.settings_target() });
+                if p.is_acp() {
+                    self.check_login(QuotaScope { provider: p, target: self.settings_target(), login: None });
+                } else {
+                    self.effects.push(Effect::RefreshSetup { target: self.settings_target() });
+                }
                 return;
             }
             (FieldKind::Model(p), Value::Model(model)) => {
-                self.settings.provider_defaults.entry(p).or_default().model = model;
+                let mut defaults = self.settings.defaults(p);
+                if p.is_acp() && defaults.model != model {
+                    defaults.effort = None;
+                }
+                defaults.model = model;
+                self.settings.provider_defaults.insert(p, defaults);
                 let catalogue = self.settings_models(p);
                 if !self.settings.for_new_chat(p, catalogue).available(catalogue) {
                     self.settings.provider_defaults.entry(p).or_default().effort = None;
                 }
             }
-            (FieldKind::Effort(p), Value::Effort(effort)) => self.settings.provider_defaults.entry(p).or_default().effort = effort,
+            (FieldKind::Effort(p), Value::Effort(effort)) => {
+                let mut defaults = self.settings.defaults(p);
+                defaults.effort = effort;
+                self.settings.provider_defaults.insert(p, defaults);
+            }
             (FieldKind::Access, Value::Access(DefaultAccess::Full)) if self.settings.default_access != DefaultAccess::Full => return self.show(Panel::FullDefault, Rect::default()),
             (FieldKind::Access, Value::Access(mode)) => self.settings.default_access = mode,
             _ => return,
@@ -147,7 +165,10 @@ impl App {
         self.prune_reminders();
         self.save_settings();
         self.suggestions = None;
-        if self.settings.enabled(provider) {
+        if provider.is_acp() {
+            self.setup.retain(|(p, _, _), _| *p != provider);
+        }
+        if self.settings.enabled(provider) && !provider.is_acp() {
             for target in self.targets.iter().filter(|t| t.is_local() || matches!(self.hosts.get(t), Some(HostStatus::Ready(_)))) {
                 self.effects.push(Effect::RefreshSetup { target: target.clone() });
             }
@@ -160,6 +181,7 @@ impl App {
             for c in self.chats.values_mut().filter(|c| !c.persisted && !self.settings.enabled(c.meta.provider) && c.attaching == 0 && c.editor.draft.text.is_empty() && c.editor.draft.attachments.is_empty()) {
                 let access = fallback.switched_access(c.meta.settings.permissions, c.inherited_access && self.settings.default_access == DefaultAccess::Full);
                 c.meta.provider = fallback;
+                Arc::make_mut(&mut c.meta.history).login = self.settings.default_login(fallback, &c.meta.root.target);
                 c.meta.settings = self.settings.for_project(&c.meta, models::catalogue(&self.setup, &c.meta));
                 c.meta.settings.permissions = access;
                 c.inherited_model = true;
@@ -185,8 +207,11 @@ impl App {
         let mut rows = Vec::new();
         let preferred = self.settings.preferred_provider();
         if let Some(p) = preferred {
-            let hint =
-                if p == self.settings.preferred { say("Used when opening a new chat", "При создании нового чата") } else { say("Used while the preferred provider is disabled", "Пока основной провайдер выключен") };
+            let hint = if p == self.settings.preferred {
+                say("Used when opening a new chat", "При создании нового чата").to_owned()
+            } else {
+                format!("{} · {}", self.settings.preferred.label(), say("disabled, using fallback for new chats", "отключён, используется замена для новых чатов"))
+            };
             rows.push(picker(FieldKind::Preferred, say("Preferred provider", "Основной провайдер"), p.label(), hint));
         } else {
             rows.push(Item::new(l.t(L::EnableProvider), A::Disabled).decor(Decor::Heading));
@@ -200,11 +225,14 @@ impl App {
                 say("Project defaults in the chat model menu override these settings", "В меню модели чата можно задать отдельные настройки проекта"),
             ));
         }
-        for p in ProviderKind::ALL {
+        if self.settings.acp.len() < syntra_core::event::AcpAgent::ALL.len() {
+            rows.push(Item::new(say("Add provider…", "Добавить провайдера…"), A::Open(Panel::ProviderList(None))).help(say("Experimental ACP · CLI settings apply, including API charges", "Экспериментальный ACP · действуют настройки и тарифы CLI")));
+        }
+        for p in self.settings.acp.iter().copied().map(ProviderKind::Acp).chain(ProviderKind::ALL) {
             let on = self.settings.enabled(p);
             let status = if !on {
                 l.t(L::Off).into()
-            } else if matches!(self.setup.get(&(p, target.clone(), None)), Some(ProviderSetup::Ready { .. })) {
+            } else if !matches!(self.hosts.get(&target), Some(HostStatus::Lost { .. } | HostStatus::Idle | HostStatus::Connecting)) && matches!(self.setup.get(&(p, target.clone(), None)), Some(ProviderSetup::Ready { .. })) {
                 l.t(L::Ready).into()
             } else {
                 self.provider_summary(&target, p).0
@@ -216,19 +244,42 @@ impl App {
             if !on {
                 continue;
             }
-            rows.push(self.application_row(p, &target));
+            if let ProviderKind::Acp(agent) = p {
+                let (summary, diag) = self.provider_summary(&target, p);
+                let scope = QuotaScope { provider: p, target: target.clone(), login: None };
+                let action = if matches!(self.setup.get(&(p, target.clone(), None)), Some(ProviderSetup::Checking)) { A::Disabled } else { A::LoginRefresh(scope) };
+                let help = diag.unwrap_or_else(|| say("Checks CLI and models. May create an empty session.", "Проверка CLI и моделей может создать пустую сессию.").into());
+                rows.push(Item::new(format!("{} · {}", l.t(L::Setup), agent.program()), action).value(&summary).help(help));
+                if let Some(ProviderSetup::SignedOut { executable, command }) = self.setup.get(&(p, target.clone(), None)) {
+                    rows.push(self.login_item(&target, p, executable, command));
+                }
+                if self.settings_models(p).is_empty() {
+                    continue;
+                }
+            } else {
+                rows.push(self.application_row(p, &target));
+            }
             let catalogue = self.settings_models(p);
             let current = self.settings.for_new_chat(p, catalogue);
             let (mut model, level) = models::names(l, catalogue, &current);
             if current.model.is_none() {
-                model = if current.awaiting_catalog { p.suggested_model().into() } else { l.t(L::ProviderDefault).into() };
+                model = if p.requires_model() {
+                    l.t(L::ChooseModel).into()
+                } else if current.awaiting_catalog {
+                    p.suggested_model().into()
+                } else {
+                    l.t(L::ProviderDefault).into()
+                };
             }
             let hint = if current.awaiting_catalog { models::catalogue_status(l, catalogue, current.model.as_deref()) } else { "" };
             rows.push(picker(FieldKind::Model(p), format!("{} · {}", p.label(), l.t(L::DefaultModel)), &model, hint));
+            if p.is_acp() && !models::selection(catalogue, current.model.as_deref()).is_some_and(|m| !m.efforts.is_empty()) {
+                continue;
+            }
             let hint = if !current.awaiting_catalog && !current.available(catalogue) { l.t(L::ChooseModel) } else { "" };
             rows.push(picker(FieldKind::Effort(p), format!("{} · {}", p.label(), l.t(L::Effort)), if current.effort.is_some() { &level } else { l.t(L::DefaultEffort) }, hint));
         }
-        if preferred.is_some() {
+        if self.settings.enabled_providers().any(ProviderKind::has_local_history) {
             rows.push(Item::new(say("Import conversations", "Импортировать чаты"), A::OpenImport(None)).value(say("Import", "Импорт")));
         }
         rows.push(Item::new(Page::Hosts.label(l), A::Setting(Setting::Page(Page::Hosts))).help(say("Check installations and manage sign-in for each environment", "Проверить установку и вход отдельно для каждой среды")).value(say("Manage", "Управление")));

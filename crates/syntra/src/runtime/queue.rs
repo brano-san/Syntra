@@ -38,6 +38,10 @@ impl Queue {
     pub fn validating(&self) -> bool {
         matches!(self.gate, Gate::Validating(_))
     }
+    pub(super) fn prevents_clear(&self) -> bool {
+        self.busy() || !self.items.is_empty() || self.hold.is_some()
+    }
+
     fn busy(&self) -> bool {
         self.editing || self.sending.is_some()
     }
@@ -83,7 +87,7 @@ impl Engine {
         self.emit(Update::SubmissionResult { session: id, message, stored });
     }
 
-    pub(super) fn direct_submit(&mut self, mut sub: Submission, claude_slash: Option<ConnectionId>) {
+    pub(super) fn direct_submit(&mut self, mut sub: Submission, confirmed_slash: Option<(ConnectionId, u64)>) {
         let id = sub.session;
         let blocked = match self.sessions.get(&id) {
             None => Some(routing::MISSING_SESSION),
@@ -104,18 +108,18 @@ impl Engine {
             self.failure(Some(id), reason);
             return;
         }
-        if let Some(conn) = claude_slash {
-            if !self.sessions.get(&id).is_some_and(|s| s.connection() == Some(conn) && s.state.status().link == Link::Ready && s.meta.provider == ProviderKind::Claude) {
+        if let Some((conn, revision)) = confirmed_slash {
+            let Some(session) = self.sessions.get(&id).filter(|s| s.connection() == Some(conn) && s.state.status().link == Link::Ready && s.meta.provider != ProviderKind::Codex) else {
                 self.submit_result(id, sub.message, false);
                 self.reject(id, None, RejectReason::StaleConnection);
                 return;
-            }
+            };
             let reason = if sub.steer.is_some() {
-                Some(phrase!("Claude commands cannot be sent as follow-ups to an active turn. Wait for the turn to finish.", "Команду Claude нельзя отправить как уточнение к активному ходу. Дождитесь его завершения."))
+                Some(phrase!("Agent commands cannot be sent as follow-ups to an active turn. Wait for the turn to finish.", "Команду агента нельзя отправить как уточнение к активному ходу. Дождитесь его завершения."))
             } else if !sub.attachments.is_empty() {
-                Some(phrase!("Claude commands do not accept attachments. Remove the files before running the command.", "Команды Claude не принимают вложения. Уберите файлы перед запуском команды."))
-            } else if !syntra_core::command::claude_slash_invocation(&sub.text).is_some_and(|name| self.processes.get(&conn).is_some_and(|p| !p.signed_out && p.adapter.supports_slash(name))) {
-                Some(phrase!("This command is unavailable in the current Claude session. Check sign-in and select a command from the list.", "Команда недоступна в этой сессии Claude. Проверьте вход в аккаунт и выберите команду из списка."))
+                Some(phrase!("Agent commands do not accept attachments. Remove the files before running the command.", "Команды агента не принимают вложения. Уберите файлы перед запуском команды."))
+            } else if !syntra_core::command::confirmed_slash_invocation(session.meta.provider, &sub.text).is_some_and(|name| self.processes.get(&conn).is_some_and(|p| !p.signed_out && p.adapter.slash_revision() == revision && p.adapter.supports_slash(name))) {
+                Some(phrase!("This command is unavailable in the current agent session. Check sign-in and select a command from the list.", "Команда недоступна в этой сессии агента. Проверьте вход в аккаунт и выберите команду из списка."))
             } else {
                 None
             };
@@ -145,10 +149,10 @@ impl Engine {
             return;
         }
         let message = sub.message.clone();
-        if claude_slash.is_some() {
+        if confirmed_slash.is_some() {
             sub.draft_revision = 0;
         }
-        self.submit_kind(sub, claude_slash);
+        self.submit_kind(sub, confirmed_slash);
         if self.sessions.get(&id).is_some_and(|s| s.connection().is_none()) {
             self.submit_result(id, message, false);
         }

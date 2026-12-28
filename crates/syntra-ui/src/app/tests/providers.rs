@@ -455,3 +455,37 @@ fn provider_install_requires_explicit_selection_and_blocks_ordinary_exit() {
     a.event(Event::CloseRequested, &mut cx);
     assert!(a.closing);
 }
+
+#[test]
+fn acp_opt_in_keeps_stored_effort_and_uses_conservative_access() {
+    let mut s: Settings = serde_json::from_str("{}").unwrap();
+    for &agent in syntra_core::event::AcpAgent::ALL {
+        let p = ProviderKind::Acp(agent);
+        assert!(!s.enabled(p));
+        s.toggle_provider(p);
+        let mut defaults = s.defaults(p);
+        assert!(defaults.effort.is_none());
+        defaults.effort = Some("medium".into());
+        s.provider_defaults.insert(p, defaults);
+        s.preferred = p;
+        let restored: Settings = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
+        assert_eq!(restored.preferred_provider(), Some(p));
+        assert!(!restored.quota_providers().any(|q| q == p));
+        assert_eq!(restored.for_new_chat(p, &[]).effort.as_deref(), Some("medium"));
+        assert_eq!(p.switched_access(PermissionMode::Full, true), PermissionMode::Ask);
+    }
+}
+
+#[test]
+fn disabling_acp_releases_pending_check_and_rebinds_blank_chat() {
+    let mut a = scene(0);
+    let p = ProviderKind::Acp(syntra_core::event::AcpAgent::Qwen);
+    a.settings.codex = false;
+    a.settings.claude = false;
+    a.setting(Setting::Provider(p));
+    assert!(a.settings.enabled(p));
+    a.setup.insert((p, Target::Local, None), ProviderSetup::Checking);
+    a.setting(Setting::Provider(p));
+    a.setting(Setting::Provider(p));
+    assert!(!a.setup.contains_key(&(p, Target::Local, None)));
+}

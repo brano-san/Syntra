@@ -5,10 +5,12 @@ use std::collections::VecDeque;
 mod tree;
 mod geometry;
 mod drag;
+mod pair;
 mod persistence;
 
 pub use geometry::{Area, Divider, MinSize, Point, Solved};
 pub use drag::{Drop, Source, Strip, StripGeometry, TabDrag};
+pub use pair::PairTarget;
 pub use persistence::{LayoutState, TabDraft};
 
 #[cfg(test)]

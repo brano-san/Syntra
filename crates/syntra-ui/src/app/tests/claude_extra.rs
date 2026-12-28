@@ -20,7 +20,7 @@ fn invoke(a: &mut App, id: SessionId, command: &str) {
     let mut cx = Window::default();
     assert!(a.dispatch_slash(id, &mut cx));
     assert!(cx.copied.is_empty());
-    assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Agent(_) | Effect::Submit(_) | Effect::ClaudeSlash { .. } | Effect::Enqueue { .. } | Effect::OpenUrl { .. })));
+    assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Agent(_) | Effect::Submit(_) | Effect::ConfirmedSlash { .. } | Effect::Enqueue { .. } | Effect::OpenUrl { .. })));
 }
 
 #[test]
@@ -39,7 +39,7 @@ fn scoped_panels_render_both_languages_without_handoff() {
             let p = a.popup.as_ref().unwrap();
             assert_eq!(p.kind, Panel::ClaudeExtra(id, view));
             assert!(a.chats[&id].editor.draft.text.is_empty());
-            assert!(p.entries.iter().all(|i| !matches!(i.action, Action::CopyCommand(_) | Action::Visit | Action::RunClaude(_))));
+            assert!(p.entries.iter().all(|i| !matches!(i.action, Action::CopyCommand(_) | Action::Visit | Action::RunSlash(_))));
             if matches!(view, View::Sandbox | View::Remote) {
                 assert!(p.entries.iter().any(|i| i.value.as_deref() == Some(a.lang().t(L::On))));
             } else {
@@ -75,7 +75,7 @@ fn published_skill_actions_confirm_the_exact_command_and_alias_once() {
         let (mut a, id) = chat(&["schedule", "ship"]);
         invoke(&mut a, id, command);
         let popup = a.popup.as_ref().unwrap();
-        assert!(matches!(popup.kind, Panel::ClaudeSlash(_)));
+        assert!(matches!(popup.kind, Panel::ConfirmedSlash(_)));
         assert_eq!(popup.entries[popup.selected].action, Action::Dismiss);
         assert!(popup.entries.iter().any(|i| i.name.contains(if command.starts_with("/ship") { "коммит" } else { "облачную задачу" })));
         assert_eq!(a.chats[&id].editor.draft.text, command);
@@ -83,7 +83,7 @@ fn published_skill_actions_confirm_the_exact_command_and_alias_once() {
         a.run(action.clone(), Rect::default(), &mut Window::default());
         a.run(action, Rect::default(), &mut Window::default());
         let effects = a.take_effects();
-        let [Effect::ClaudeSlash { submission, connection }] = effects.as_slice() else { panic!() };
+        let [Effect::ConfirmedSlash { submission, connection, .. }] = effects.as_slice() else { panic!() };
         assert_eq!(submission.text.as_ref(), outgoing);
         assert_eq!(Some(*connection), a.chats[&id].status.connection);
     }
@@ -100,7 +100,7 @@ fn auto_mode_wizard_prepares_a_proposal_without_applying_settings() {
     let proposal = "/auto-mode-setup --wizard posture=personal scope=project depth=here --propose";
     assert_eq!(a.chats[&id].editor.draft.text, proposal);
     invoke(&mut a, id, proposal);
-    assert!(matches!(a.popup.as_ref().unwrap().kind, Panel::ClaudeSlash(_)));
+    assert!(matches!(a.popup.as_ref().unwrap().kind, Panel::ConfirmedSlash(_)));
     invoke(&mut a, id, "/auto-mode-setup --apply-file settings.json");
     assert!(a.popup.is_none());
 }

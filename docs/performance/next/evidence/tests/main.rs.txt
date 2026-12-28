@@ -1,0 +1,352 @@
+use std::{
+    hint::black_box,
+    path::Path,
+    sync::mpsc,
+    time::{Duration, Instant},
+};
+use syntra_core::{
+    document::{Applied, Document},
+    event::{Scope, SessionEvent},
+    ids::{ConnectionId, SessionId},
+    session::{Change, SessionState},
+    transcript::Body,
+};
+use syntra_host::{
+    client,
+    proto::{Reply, Request},
+    HostEvent,
+};
+use syntra_store::{Error, Store};
+fn report(name: &str, v: &mut [u128]) {
+    v.sort();
+    let n = v.len();
+    println!(
+        "{name} n={n} min={} p50={} p95={} max={} ns",
+        v[0],
+        v[(n - 1) / 2],
+        v[(n * 95).div_ceil(100) - 1],
+        v[n - 1]
+    );
+}
+fn run(name: &str, n: usize, mut f: impl FnMut()) {
+    let mut v = vec![];
+    for _ in 0..n {
+        let t = Instant::now();
+        f();
+        v.push(t.elapsed().as_nanos())
+    }
+    report(name, &mut v);
+}
+fn paired(name: &str, n: usize, mut f: impl FnMut(bool)) {
+    let mut v = [vec![], vec![]];
+    for i in 0..n + 1 {
+        for j in 0..2 {
+            let k = (i + j) % 2;
+            let t = Instant::now();
+            f(k == 1);
+            if i > 0 {
+                v[k].push(t.elapsed().as_nanos())
+            }
+        }
+    }
+    for k in 0..2 {
+        report(&format!("{name}.{k}"), &mut v[k]);
+    }
+}
+fn main() {
+    let p = Path::new("seed/syntra.db");
+    if !p.exists() {
+        let t = Instant::now();
+        syntra_lab::seed::Seed {
+            words: 1000000,
+            sessions: 24,
+            large: 4,
+        }
+        .create(Path::new("seed"))
+        .unwrap();
+        println!(
+            "import {:?} db={} writes={:?}",
+            t.elapsed(),
+            p.metadata().unwrap().len(),
+            syntra_store::write_stats()
+        );
+    }
+    let mut opens = vec![];
+    let mut snaps = vec![];
+    let mut closes = vec![];
+    for _ in 0..31 {
+        let t = Instant::now();
+        let db = Store::open(p).unwrap();
+        opens.push(t.elapsed().as_nanos());
+        let t = Instant::now();
+        assert_eq!(db.snapshot().unwrap().wait().unwrap().sessions.len(), 24);
+        snaps.push(t.elapsed().as_nanos());
+        let t = Instant::now();
+        drop(db);
+        closes.push(t.elapsed().as_nanos());
+    }
+    report("open", &mut opens);
+    report("snapshot", &mut snaps);
+    report("close", &mut closes);
+    let db = Store::open(p).unwrap();
+    run("locked", 100, || {
+        assert!(matches!(Store::open(p), Err(Error::Locked)))
+    });
+    let id = SessionId(100);
+    let n = db
+        .index(id, Scope::Foreground)
+        .unwrap()
+        .wait()
+        .unwrap()
+        .metas
+        .len() as u32;
+    println!("blocks={n}");
+    run("index", 101, || {
+        assert_eq!(
+            db.index(id, Scope::Foreground)
+                .unwrap()
+                .wait()
+                .unwrap()
+                .metas
+                .len(),
+            n as usize
+        )
+    });
+    run("page", 101, || {
+        assert_eq!(
+            db.blocks(id, Scope::Foreground, n - 16..n)
+                .unwrap()
+                .wait()
+                .unwrap()
+                .blocks
+                .len(),
+            16
+        )
+    });
+    run("restore4", 101, || {
+        let mut tickets = vec![];
+        for i in 100..104 {
+            tickets.push(db.index(SessionId(i), Scope::Foreground).unwrap())
+        }
+        let mut pages = vec![];
+        for (i, t) in tickets.into_iter().enumerate() {
+            let n = t.wait().unwrap().metas.len() as u32;
+            pages.push(
+                db.blocks(SessionId(100 + i as u64), Scope::Foreground, n - 16..n)
+                    .unwrap(),
+            )
+        }
+        for page in pages {
+            assert_eq!(page.wait().unwrap().blocks.len(), 16)
+        }
+    });
+    run("search", 31, || {
+        black_box(db.search("text", 20).unwrap().wait().unwrap());
+    });
+    let sql = rusqlite::Connection::open_with_flags(p, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .unwrap();
+    sql.execute_batch("PRAGMA cache_size=-4096;PRAGMA mmap_size=0;")
+        .unwrap();
+    println!("SQLite {} counts {:?}",rusqlite::version(),sql.query_row("SELECT (SELECT count(*) FROM blocks),(SELECT count(*) FROM parts),(SELECT count(*) FROM session_images)",[],|r|Ok((r.get::<_,usize>(0)?,r.get::<_,usize>(1)?,r.get::<_,usize>(2)?))).unwrap());
+    let mut q = Vec::new();
+    for index in ["metadata", "sqlite_autoindex_blocks_1"] {
+        let s=format!("SELECT kind,bytes,lines FROM blocks INDEXED BY {index} WHERE session=100 AND stream=x'00' ORDER BY block");
+        println!(
+            "{}",
+            sql.query_row(&format!("EXPLAIN QUERY PLAN {s}"), [], |r| r
+                .get::<_, String>(3))
+                .unwrap()
+        );
+        q.push(sql.prepare(&s).unwrap());
+    }
+    paired("sql", 101, |unique| {
+        let mut rows = q[unique as usize].query([]).unwrap();
+        let mut cnt = 0;
+        while let Some(row) = rows.next().unwrap() {
+            black_box((
+                row.get::<_, i64>(0).unwrap(),
+                row.get::<_, i64>(1).unwrap(),
+                row.get::<_, i64>(2).unwrap(),
+            ));
+            cnt += 1;
+        }
+        assert_eq!(cnt, n);
+    });
+    for s in ["SELECT id,block,revision,at_ms,bytes,pending,body FROM blocks WHERE session=100 AND stream=x'00' AND block>=0 AND block<16 ORDER BY block","SELECT session FROM blocks WHERE pending=1","SELECT rowid FROM history WHERE history MATCH 'text' LIMIT 20"]{
+ println!("{}",sql.query_row(&format!("EXPLAIN QUERY PLAN {s}"),[],|r|r.get::<_,String>(3)).unwrap());}
+    let b = Body::Assistant {
+        key: "m1".into(),
+        text: "слово word ".repeat(128),
+        complete: true,
+        summary: None,
+        duration_ms: None,
+    };
+    println!(
+        "bytes postcard={} json={}",
+        postcard::to_stdvec(&b).unwrap().len(),
+        serde_json::to_vec(&b).unwrap().len()
+    );
+    paired("serde", 51, |json| {
+        for _ in 0..1000 {
+            let a: Body = if json {
+                serde_json::from_slice(&serde_json::to_vec(&b).unwrap()).unwrap()
+            } else {
+                postcard::from_bytes(&postcard::to_stdvec(&b).unwrap()).unwrap()
+            };
+            assert_eq!(a, b)
+        }
+    });
+    git();
+    streams();
+    textures();
+}
+fn git() {
+    let cwd = std::env::current_dir()
+        .unwrap()
+        .join("repo")
+        .into_os_string()
+        .into_string()
+        .unwrap();
+    let (tx, rx) = mpsc::channel();
+    let host = client::spawned(
+        "target/dist/syntra",
+        Box::new(move |e| {
+            let _ = tx.send(e);
+        }),
+    )
+    .unwrap();
+    let recv = || rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(matches!(recv(), HostEvent::Ready(_)));
+    let mut rev = None;
+    let mut poll = |include_untracked, hit: bool| {
+        let request = host.request(Request::GitChanges {
+            paths: vec![(cwd.clone(), rev)],
+            include_untracked,
+        });
+        let HostEvent::Reply { id, result } = recv() else {
+            panic!()
+        };
+        assert_eq!(id, request);
+        match result.unwrap() {
+            Reply::GitChanges {
+                revision,
+                stats: Some(s),
+                ..
+            } => {
+                assert!(!hit);
+                rev = Some(revision);
+                assert_eq!(s.untracked, if include_untracked { 1000 } else { 0 });
+                assert_eq!(s.unstaged, 200);
+                assert!(!s.partial);
+            }
+            Reply::GitIdle if hit => {}
+            _ => panic!(),
+        }
+    };
+    let mut vals = [vec![], vec![], vec![]];
+    for i in 0..32 {
+        for inc in [false, true] {
+            let t = Instant::now();
+            poll(inc, false);
+            if i > 0 {
+                vals[inc as usize].push(t.elapsed().as_nanos())
+            };
+            let t = Instant::now();
+            poll(inc, true);
+            if i > 0 {
+                vals[2].push(t.elapsed().as_nanos())
+            };
+        }
+    }
+    for (n, v) in ["tracked", "untracked", "idle"].iter().zip(vals.iter_mut()) {
+        report(n, v)
+    }
+    assert!(host.shutdown(Duration::from_secs(1)));
+}
+fn streams() {
+    let events: Vec<_> = (0..4)
+        .map(|i| syntra_lab::corpus(6000, syntra_lab::Style::Mixed, 13 + i).collect::<Vec<_>>())
+        .collect();
+    println!(
+        "events={:?}",
+        events.iter().map(|e| e.len()).collect::<Vec<_>>()
+    );
+    paired("fan", 41, |group| {
+        let mut states: Vec<_> = (1..=4)
+            .map(|i| {
+                let mut s = SessionState::new(SessionId(i), Default::default());
+                s.connecting(ConnectionId(i));
+                (s, Document::default())
+            })
+            .collect();
+        let mut pending = Vec::new();
+        for n in 0..events.iter().map(|v| v.len()).max().unwrap() {
+            for (j, (s, d)) in states.iter_mut().enumerate() {
+                let i = (j + 1) as u64;
+                if let Some(e) = events[j].get(n) {
+                    assert!(s.apply(SessionEvent {
+                        session: SessionId(i),
+                        connection: ConnectionId(i),
+                        scope: Scope::Foreground,
+                        at_ms: n as i64,
+                        event: e.clone()
+                    }));
+                    if !group || n % 16 == 15 || n + 1 == events[j].len() {
+                        if let Some(b) = s.take_batch() {
+                            for c in b.changes.iter() {
+                                if let Change::Block { patch, .. } = c {
+                                    assert!(!matches!(d.apply(patch.clone()), Applied::Missing(_)))
+                                }
+                            }
+                            pending.push(b);
+                            if pending.len() >= 32 {
+                                black_box(&pending);
+                                pending.clear();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (s, d) in &states {
+            assert_eq!(s.transcript().len(), d.len());
+            assert!(s.status().turn.is_none());
+        }
+    });
+}
+fn textures() {
+    use syntra_gfx::texture::TexturePool;
+    for count in [96u64, 100] {
+        let mut p = TexturePool::default();
+        let mut misses = 0;
+        let mut evictions = 0;
+        let mut v = vec![];
+        let pixel = vec![22; 1 << 20];
+        for i in 0..250 {
+            let t = Instant::now();
+            p.begin_frame();
+            for k in i * 4..i * 4 + 4 {
+                let id = k % count;
+                if p.touch(id).is_none() {
+                    if i >= 50 {
+                        misses += 1
+                    };
+                    p.insert_preview(id, 512, 512, pixel.clone()).unwrap();
+                    assert!(p.touch(id).is_some());
+                }
+            }
+            p.upload(|_| Ok::<(), ()>(())).unwrap();
+            let e = p.evictions().count();
+            assert!(p.bytes() <= 96 << 20);
+            if i >= 50 {
+                evictions += e;
+                v.push(t.elapsed().as_nanos());
+            }
+        }
+        println!(
+            "count={count} misses={misses} evictions={evictions} bytes={}",
+            p.bytes()
+        );
+        report("texture", &mut v);
+    }
+}

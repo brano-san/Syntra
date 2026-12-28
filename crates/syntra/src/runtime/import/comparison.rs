@@ -13,6 +13,7 @@ pub(crate) struct Check {
     profile: QuotaProfile,
     generation: ConnectionId,
     home: TargetPath,
+    project: Option<TargetPath>,
     provider: ProviderKind,
     history: Arc<SessionHistory>,
 }
@@ -68,7 +69,8 @@ impl Engine {
             }
         }
         let home = TargetPath { target: target.clone(), path: facts.home.as_str().into() };
-        Ok(Box::new(Check { request, session, profile, generation: host.generation, home, provider, history: meta.history.clone() }))
+        let project = (!meta.projectless()).then(|| meta.root.clone());
+        Ok(Box::new(Check { request, session, profile, generation: host.generation, home, project, provider, history: meta.history.clone() }))
     }
 
     pub(crate) fn finish_comparison(&mut self, check: Check, result: ComparisonResult) {
@@ -84,7 +86,7 @@ impl Engine {
 
 impl Check {
     pub(crate) fn compare(&self, port: &dyn WorkPort, cancel: &Cancellation) -> ComparisonResult {
-        let roots = Roots::new(self.home.clone(), self.provider).map_err(read_problem)?;
+        let roots = Roots::new(self.home.clone(), self.provider).map_err(read_problem)?.for_project(self.project.as_ref());
         let source = self.history.source.as_ref().ok_or(Problem::IdentityChanged)?;
         roots.compare(port, cancel, self.session, source, self.history.import_stamp.as_ref())
     }
@@ -128,7 +130,7 @@ fn legacy_messages(port: &dyn WorkPort, cancel: &Cancellation, session: SessionI
 
 impl Roots {
     fn locate(&self, port: &dyn WorkPort, cancel: &Cancellation, source: &HistorySource) -> std::result::Result<String, Problem> {
-        let suffix = format!("{}.jsonl", source.session.as_str());
+        let suffix = self.format.suffix(source.session.as_str());
         let listing = self.scan_matching(port, cancel, Some(&suffix)).map_err(read_problem)?;
         let mut matches = listing.rows.iter().filter(|row| row.source.session == source.session);
         let Some(row) = matches.next() else {
@@ -148,7 +150,7 @@ impl Roots {
             Some(info) => info.relative.clone(),
             None => self.locate(port, cancel, source)?,
         };
-        if !relative.ends_with(&format!("{}.jsonl", source.session.as_str())) || !self.format.discover(&relative, false) {
+        if !relative.ends_with(&self.format.suffix(source.session.as_str())) || !self.format.discover(&relative, false) {
             return Err(Problem::IdentityChanged);
         }
         let (directory, _) = relative.rsplit_once('/').ok_or(Problem::IdentityChanged)?;
@@ -157,7 +159,8 @@ impl Roots {
         if !parser.matches_source(source) {
             return Err(Problem::IdentityChanged);
         }
-        let archive = parser.import().map_err(|e| read_problem(parse_error(e)))?;
+        let mut archive = parser.import().map_err(|e| read_problem(parse_error(e)))?;
+        self.filter_attachments(port, cancel, &mut archive).map_err(read_problem)?;
         let (difference, first) = match stamp {
             None => legacy_messages(port, cancel, session, &archive),
             Some(s) if s.size > stat.size || s.digest != digest || s.records > archive.records.len() => (Difference::Diverged, 0),

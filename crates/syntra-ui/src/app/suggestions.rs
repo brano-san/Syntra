@@ -42,7 +42,9 @@ impl App {
                 let settings = &c.meta.settings;
                 let model = settings.model.as_deref().unwrap_or(c.meta.provider.label());
                 rows.push(Item::new(model, Action::Open(Panel::Select(id, Selector::Effort))).value(settings.effort.as_deref().unwrap_or(l.t(L::Effort))));
-                rows.push(Item::new(l.t(L::Quota), Action::Open(Panel::Quota)));
+                if !c.meta.provider.is_acp() {
+                    rows.push(Item::new(l.t(L::Quota), Action::Open(Panel::Quota)));
+                }
                 rows.push(Item::new(l.t(L::Setup), Action::Open(Panel::Setup(id))));
             }
         } else {
@@ -52,7 +54,7 @@ impl App {
                     continue;
                 }
                 let name = cmd.trigger();
-                let enabled = matches!(cmd, slash::Command::Local(..)) || skill || cmd.name() == "compact" || c.meta.provider == ProviderKind::Claude;
+                let enabled = matches!(cmd, slash::Command::Local(..)) || skill || cmd.name() == "compact" || c.meta.provider != ProviderKind::Codex;
                 let action = if enabled { Action::Prefill(id, name.clone()) } else { Action::Disabled };
                 let detail = if enabled {
                     cmd.detail(l, c.meta.provider)
@@ -132,11 +134,20 @@ impl Suggestions {
 impl App {
     pub(super) fn dispatch_slash(&mut self, id: SessionId, cx: &mut dyn WindowCx) -> bool {
         let Some(chat) = self.chats.get(&id).filter(|c| c.scope == Scope::Foreground) else { return true };
+        let draft = &chat.editor.draft.text;
+        if chat.meta.provider.is_acp() && !draft.starts_with('/') && claude_slash_name(draft.trim_start()).is_some() {
+            self.error(if self.lang().0 {
+                "Уберите пробел перед командой. Для обычного текста добавьте обратную косую черту перед /."
+            } else {
+                "Remove leading whitespace to run a command. For literal text, prefix / with a backslash."
+            });
+            return true;
+        }
         let Some((word, args)) = slash::parse(&chat.editor.draft.text) else { return false };
         if word.starts_with('/') {
             if let Some(c) = self.chats.get_mut(&id) {
                 c.editor.select(1, false);
-                c.editor.complete(0, if c.meta.provider == ProviderKind::Claude { "\\" } else { "" });
+                c.editor.complete(0, if c.meta.provider != ProviderKind::Codex { "\\" } else { "" });
             }
             return false;
         }
@@ -174,7 +185,7 @@ impl App {
             }
         }
         if let Some(slash::Command::Provider(connection, name)) = &command {
-            if name == "compact" && args.trim().is_empty() {
+            if !chat.meta.provider.is_acp() && name == "compact" && args.trim().is_empty() {
                 let connection = *connection;
                 self.route(Effect::Agent(CommandEnvelope { session: id, connection, command: AgentCommand::Compact }));
                 if let Some(c) = self.chats.get_mut(&id) {
@@ -183,8 +194,8 @@ impl App {
                 }
                 return true;
             }
-            if chat.meta.provider == ProviderKind::Claude && name == word && (name != "compact" || !args.trim().is_empty()) {
-                self.confirm_claude_slash(id, *connection, name, cx);
+            if name == word && (chat.meta.provider.is_acp() || chat.meta.provider == ProviderKind::Claude && (name != "compact" || !args.trim().is_empty())) {
+                self.confirm_slash(id, *connection, name, cx);
                 return true;
             }
         }
@@ -332,7 +343,7 @@ impl App {
                             slash::Command::Local(_, L::ExternalCommand, _) => "",
                             slash::Command::Local(name, ..) if chat.meta.provider == ProviderKind::Codex && codex::lookup(name).is_some() => " · Codex",
                             slash::Command::Local(..) => " · Syntra",
-                            slash::Command::Provider(_, name) if name == "compact" =>
+                            slash::Command::Provider(_, name) if !chat.meta.provider.is_acp() && name == "compact" =>
                                 if l.0 {
                                     " · Сжать контекст"
                                 } else {
@@ -349,6 +360,12 @@ impl App {
                                     " · SDK · с подтверждением"
                                 } else {
                                     " · SDK · confirm first"
+                                },
+                            _ if chat.meta.provider.is_acp() =>
+                                if l.0 {
+                                    " · ACP · с подтверждением"
+                                } else {
+                                    " · ACP · confirm first"
                                 },
                             _ if l.0 => " · недоступно",
                             _ => " · unavailable",

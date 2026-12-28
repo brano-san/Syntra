@@ -13,14 +13,14 @@ fn start_claude() -> (Engine, Arc<Log>, ConnectionId) {
 }
 
 fn request(connection: ConnectionId) -> Effect {
-    Effect::ClaudeSlash { connection, submission: Submission { text: "/orchard:check \"x y\"".into(), ..submit(A) } }
+    Effect::ConfirmedSlash { revision: 0, connection, submission: Submission { text: "/orchard:check \"x y\"".into(), ..submit(A) } }
 }
 
 #[test]
 fn slash_requires_current_connection_and_catalog_and_cannot_reconnect_or_queue() {
     let (mut e, log, conn) = start_claude();
     e.effect(request(ConnectionId::fresh()));
-    e.effect(Effect::ClaudeSlash { connection: conn, submission: Submission { text: "/typo".into(), ..submit(A) } });
+    e.effect(Effect::ConfirmedSlash { revision: 0, connection: conn, submission: Submission { text: "/typo".into(), ..submit(A) } });
     assert!(e.sessions[&A].pending.is_none());
     assert!(log.lines().is_empty());
     exit(&mut e, conn);
@@ -72,4 +72,34 @@ fn remote_control_requires_the_same_connection_and_account_at_runtime() {
     let frame: serde_json::Value = serde_json::from_slice(&lines[0].1).unwrap();
     assert_eq!(frame["request"], serde_json::json!({"subtype":"remote_control","enabled":true}));
     assert!(e.sessions[&A].pending.is_none());
+}
+
+#[test]
+fn acp_slash_journal_rechecks_catalog_even_after_reannouncement() {
+    use syntra_core::event::AcpAgent;
+    use syntra_providers::acp::AcpAdapter;
+    let (mut e, log) = engine();
+    let provider = ProviderKind::Acp(AcpAgent::Qwen);
+    e.settings.toggle_provider(provider);
+    let conn = start(&mut e, &log, A, provider);
+    ack(&mut e, log.ticket(|w| matches!(w, Write::BindExternal { session: A, .. })));
+    let mut adapter = AcpAdapter::new(AcpAgent::Qwen, conn, A, e.sessions[&A].spec());
+    let mut output = Outbox::default();
+    adapter.started(0, &mut output);
+    adapter.line(0, br#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{}}}"#, &mut output);
+    adapter.line(0, br#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"thread-1"}}"#, &mut output);
+    let listed = br#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"thread-1","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"review"}]}}}"#;
+    adapter.line(0, listed, &mut output);
+    let revision = adapter.slash_revision();
+    assert!(adapter.supports_slash("review"));
+    e.processes.get_mut(&conn).unwrap().adapter = Box::new(adapter);
+    let request = || Effect::ConfirmedSlash { connection: conn, revision, submission: Submission { text: "/review".into(), ..submit(A) } };
+    e.effect(request());
+    let ticket = log.ticket(|w| matches!(w, Write::Submit { draft_revision: 0, .. }));
+    e.call(conn, |a, out| a.line(1, br#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"thread-1","update":{"sessionUpdate":"available_commands_update","availableCommands":[]}}}"#, out));
+    e.call(conn, |a, out| a.line(2, listed, out));
+    ack(&mut e, ticket);
+    assert_eq!(sent(&e, A), Delivery::Rejected);
+    e.effect(request());
+    assert!(log.lines().is_empty() && e.sessions[&A].pending.is_none());
 }

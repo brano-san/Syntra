@@ -3,13 +3,14 @@ use serde_json::Value;
 use std::collections::HashSet;
 use syntra_core::{
     command::Attachment,
-    event::{ImageSource, Operation, OperationKind, OperationResult, OperationStatus, ProviderKind},
+    event::{AcpAgent, ImageSource, Operation, OperationKind, OperationResult, OperationStatus, ProviderKind},
     history::{Archive, Preview, Record},
     ids::NativeId,
     records::HistorySource,
     target::TargetPath,
 };
 
+mod agents;
 #[cfg(test)]
 mod tests;
 
@@ -28,10 +29,17 @@ pub enum Resume {
 pub enum Format {
     Claude,
     Codex,
+    Qwen,
+    Kimi,
+    Vibe,
 }
 
 pub fn capability(provider: ProviderKind) -> Capability {
     match provider {
+        ProviderKind::Acp(AcpAgent::Qwen) => Capability::Local { format: Format::Qwen, resume: Resume::NewThread },
+        ProviderKind::Acp(AcpAgent::Kimi) => Capability::Local { format: Format::Kimi, resume: Resume::NewThread },
+        ProviderKind::Acp(AcpAgent::Vibe) => Capability::Local { format: Format::Vibe, resume: Resume::NewThread },
+        ProviderKind::Acp(_) => crate::acp::AcpAdapter::history(),
         ProviderKind::Claude => ClaudeAdapter::history(),
         ProviderKind::Codex => CodexAdapter::history(),
     }
@@ -53,6 +61,9 @@ impl Format {
         match self {
             Self::Claude => ("CLAUDE_CONFIG_DIR", ".claude", &["projects"]),
             Self::Codex => ("CODEX_HOME", ".codex", &["sessions", "archived_sessions"]),
+            Self::Qwen => ("QWEN_HOME", ".qwen", &["projects"]),
+            Self::Kimi => ("KIMI_CODE_HOME", ".kimi-code", &["sessions"]),
+            Self::Vibe => ("VIBE_HOME", ".vibe", &["logs/session"]),
         }
     }
 
@@ -71,6 +82,9 @@ impl Format {
         };
         match (self, root) {
             (Self::Claude, Some("projects")) => rest.len() == 1 && file.is_none_or(uuid),
+            (Self::Qwen, Some("projects")) => agents::qwen_path(&rest, file),
+            (Self::Kimi, Some("sessions")) => agents::kimi_path(&rest, file),
+            (Self::Vibe, Some("logs")) => agents::vibe_path(&rest, file),
             (Self::Codex, Some("archived_sessions")) => rest.is_empty() && file.is_some_and(rollout),
             (Self::Codex, Some("sessions")) => rest.len() <= 3 && rest.iter().zip([4, 2, 2]).all(|(p, width)| p.len() == width && p.bytes().all(|n| n.is_ascii_digit())) && file.is_none_or(|name| rest.len() == 3 && rollout(name)),
             _ => false,
@@ -81,6 +95,9 @@ impl Format {
         let provider = match self {
             Self::Claude => ProviderKind::Claude,
             Self::Codex => ProviderKind::Codex,
+            Self::Qwen => ProviderKind::Acp(AcpAgent::Qwen),
+            Self::Kimi => ProviderKind::Acp(AcpAgent::Kimi),
+            Self::Vibe => ProviderKind::Acp(AcpAgent::Vibe),
         };
         Parser {
             format: self,
@@ -92,6 +109,7 @@ impl Format {
             warnings: 0,
             bytes: 0,
             mixed: false,
+            wire: Default::default(),
         }
     }
 
@@ -180,6 +198,7 @@ fn append_refs(attachments: &mut Vec<Attachment>, refs: Vec<Attachment>) -> Resu
 }
 
 pub struct Parser {
+    wire: agents::Wire,
     format: Format,
     preview: Preview,
     records: Vec<(i64, Record)>,
@@ -205,6 +224,9 @@ impl Parser {
             return Ok(());
         };
         let kind = field(&raw, "type").unwrap_or_default();
+        if self.preview.provider.is_acp() {
+            return self.agent_line(kind, &raw);
+        }
         let codex = self.format == Format::Codex;
         let v = if codex { &raw["payload"] } else { &raw };
         if !codex || kind == "session_meta" {
@@ -451,8 +473,11 @@ impl Parser {
 
     fn validate(&mut self) -> Result<(), Issue> {
         let key = self.preview.source.session.as_str();
-        if key.is_empty() || !self.preview.file.path.ends_with(&format!("{key}.jsonl")) {
+        if key.is_empty() || !self.preview.file.path.ends_with(&self.format.suffix(key)) {
             return Err(Issue::Invalid);
+        }
+        if self.preview.provider.is_acp() {
+            self.finish_agent()?;
         }
         if self.pending.take().is_some() {
             self.warnings += 1;

@@ -354,6 +354,7 @@ impl TranscriptView {
     }
 
     pub(crate) fn document_anchor(&mut self, scroll: Scroll) {
+        self.idle = None;
         self.scroll = scroll::Controller::default();
         self.state.scroll = scroll;
         self.state.selection = None;

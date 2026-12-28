@@ -1,5 +1,7 @@
 mod scroll;
 mod writer;
+mod journal;
+static FAILED: AtomicBool = AtomicBool::new(false);
 pub use scroll::Scroll;
 
 use serde::Serialize;
@@ -110,9 +112,9 @@ struct Entry {
     event: Kind,
 }
 
-#[expect(clippy::large_enum_variant, reason = "Inline samples keep the bounded producer path allocation-free")]
 enum Work {
     Entry(Entry),
+    Log(&'static str, u64, u64, u64, usize),
     Control(Command),
     Quit,
 }
@@ -136,9 +138,15 @@ impl Recorder {
     pub fn start(folder: PathBuf) -> std::io::Result<Self> {
         let log = Log { start: Instant::now(), hash: RandomState::new(), writer: OnceLock::new(), folder };
         LOG.set(log).map_err(|_| std::io::ErrorKind::AlreadyExists)?;
+        event("app.start", 0);
         Ok(Self(()))
     }
     pub fn finish(self) {
+        drop(self)
+    }
+}
+impl Drop for Recorder {
+    fn drop(&mut self) {
         if let Some(log) = LOG.get() {
             ACTIVE.store(false, Ordering::Relaxed);
             if let Some(writer) = log.writer.get_or_init(|| None) {
@@ -158,6 +166,9 @@ pub fn dropped() -> u64 {
     DROPPED.load(Ordering::Relaxed)
 }
 pub fn status() -> Status {
+    if FAILED.load(Ordering::Acquire) {
+        return Status::Error;
+    }
     match STATE.load(Ordering::Acquire) {
         1 => Status::Saving,
         2 => Status::Saved,
@@ -207,6 +218,17 @@ pub fn command(cmd: Command) -> bool {
         ACTIVE.store(cmd == Command::Start, Ordering::Relaxed)
     }
     true
+}
+pub fn slow(code: &'static str, id: u64, elapsed: std::time::Duration, threshold: u64, size: usize) {
+    let elapsed = elapsed.as_millis() as u64;
+    if let Some(log) = LOG.get().filter(|_| elapsed >= threshold) {
+        push(log, Work::Log(code, log.hash.hash_one(id), elapsed, threshold, size));
+    }
+}
+pub fn event(code: &'static str, id: u64) {
+    if let Some(log) = LOG.get() {
+        push(log, Work::Log(code, log.hash.hash_one(id), 0, 0, 0));
+    }
 }
 pub fn warn(code: &'static str) {
     if let Some(log) = LOG.get() {
@@ -291,14 +313,26 @@ pub fn scroll(view: u64, session: u64, data: impl FnOnce() -> Scroll) {
     }
 }
 #[must_use]
-pub struct Span(&'static str, Option<Instant>);
+pub struct Span(&'static str, Option<Instant>, usize);
 pub fn span(stage: &'static str) -> Span {
-    Span(stage, active().then(Instant::now))
+    workload(stage, 0)
+}
+pub fn workload(stage: &'static str, size: usize) -> Span {
+    Span(stage, (active() || LOG.get().is_some() && matches!(stage, "prepare" | "gpu_upload" | "storage" | "image_decode" | "history.scan" | "history.load" | "startup" | "provider.probe" | "wsl.connect")).then(Instant::now), size)
 }
 impl Drop for Span {
     fn drop(&mut self) {
         if let Some(start) = self.1 {
-            record(Kind::Span { stage: self.0, elapsed_us: start.elapsed().as_micros() as u64 })
+            let elapsed = start.elapsed();
+            if active() {
+                record(Kind::Span { stage: self.0, elapsed_us: elapsed.as_micros() as u64 });
+            }
+            let threshold = match self.0 {
+                "prepare" | "gpu_upload" => 32,
+                "provider.probe" | "wsl.connect" => 1000,
+                _ => 100,
+            };
+            slow(self.0, 0, elapsed, threshold, self.2);
         }
     }
 }

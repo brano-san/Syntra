@@ -99,7 +99,7 @@ fn linked_files_and_images_use_document_directory_but_keep_the_project_access_bo
     v.link("../code%20example.rs#L27".into(), &mut out);
     assert!(matches!(out.first(), Some(Effect::ResolveLink {target:t,base,link,..}) if *t==target && base=="/project" && link=="/project/docs/design/../code example.rs:27"));
     let image = |name: &str| Effect::DecodeImage { key: 1, target: target.clone(), base: source.path.to_string(), source: ImageSource::Path(name.into()), max_side: 640 };
-    assert!(matches!(v.image(image("../assets/figure%23%201.png")), Effect::DecodeImage{target:t,base,source:ImageSource::Path(path),..} if t==target && base=="/project" && path=="/project/docs/design/../assets/figure# 1.png"));
+    assert!(matches!(v.image(image(&decoded("../assets/figure%23%201.png"))), Effect::DecodeImage{target:t,base,source:ImageSource::Path(path),..} if t==target && base=="/project" && path=="/project/docs/design/../assets/figure# 1.png"));
     assert!(matches!(v.image(image("/outside/secret.png")),Effect::DecodeImage{base,source:ImageSource::Path(path),..} if base=="/project" && path=="/outside/secret.png"));
     assert!(matches!(v.image(image("//example.org/pixel.png")), Effect::DecodeImage { source: ImageSource::Remote(_), .. }));
     let mismatch = Viewer::new(1, source.clone(), None, Some(&path("C:/wrong")));

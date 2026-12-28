@@ -111,7 +111,7 @@ pub trait HostPort: Send {
 
 pub enum HostCommand {
     Connect { target: Target, generation: ConnectionId },
-    Spawn { generation: ConnectionId, connection: ConnectionId, launch: LaunchPlan },
+    Spawn { generation: ConnectionId, connection: ConnectionId, provider: ProviderKind, launch: LaunchPlan },
     Write { connection: ConnectionId, bytes: Vec<u8>, urgent: bool, tag: Option<NativeId> },
     StdoutCredit(bool),
     Kill { connection: ConnectionId, grace: Duration },

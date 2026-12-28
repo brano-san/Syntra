@@ -30,7 +30,7 @@ fn selected_failure_remains_red_until_restarted_and_only_live_workers_count() {
         assert_eq!(c.work_group(), WorkGroup::Failed);
         assert!(c.failure_label(Lang(true)).unwrap().contains("Лимит использования"));
         assert_eq!(c.workers.active().agents, remaining);
-        assert_eq!(a.navigation.working.contains(&id), remaining > 0);
+        assert!(a.navigation.working.contains(&id));
         assert_eq!(a.navigation.counts.values().sum::<usize>(), usize::from(remaining > 0));
         if remaining > 0 {
             children[remaining - 1].status = WorkerStatus::Failed;
@@ -143,11 +143,13 @@ fn panes_reveal_the_request_and_unread_result_without_consuming_a_draft() {
     assert_eq!(a.navigation.working, vec![error, done]);
     key(&mut a, &mut cx, Key::Escape, Mods::NONE);
     frame(&mut a, 1280.);
-    assert_eq!(a.navigation.working, vec![error]);
+    assert_eq!(a.navigation.working, vec![error, done]);
+    assert!(a.chats[&done].notice.mark().is_none());
     key(&mut a, &mut cx, Key::F(8), Mods::NONE);
     frame(&mut a, 1280.);
     assert_eq!(a.current(), Some(error));
-    assert!(a.navigation.working.is_empty());
+    assert!(a.navigation.counts.is_empty());
+    assert_eq!(a.navigation.working, vec![error, done]);
     assert_eq!(a.chats[&draft].editor.draft, original);
 }
 
@@ -175,8 +177,9 @@ fn completed_group_folds_and_the_popup_tracks_the_selected_session_across_change
     key(&mut a, &mut cx, Key::Enter, Mods::NONE);
     frame(&mut a, 1280.);
     assert_eq!(a.current(), Some(done));
-    assert_eq!(a.navigation.working, vec![error]);
-    assert_eq!(a.navigation.work_groups().last().unwrap().0, WorkGroup::Failed);
+    assert_eq!(a.navigation.working, vec![error, done]);
+    assert!(a.chats[&done].notice.mark().is_none());
+    assert_eq!(a.navigation.work_groups().next().unwrap().0, WorkGroup::Failed);
     assert!(a.navigation.counts.is_empty());
     assert_eq!(a.chats[&done].workers.active().tasks, 1);
     assert_eq!(a.chats[&done].work_start(), None);
@@ -184,7 +187,8 @@ fn completed_group_folds_and_the_popup_tracks_the_selected_session_across_change
     task.status = WorkerStatus::Completed;
     update(&mut a, done, vec![Change::Workers(Workers::restore(vec![task]))]);
     frame(&mut a, 1280.);
-    assert_eq!(a.navigation.working, vec![error]);
+    assert_eq!(a.navigation.working, vec![error, done]);
+    assert!(a.chats[&done].notice.mark().is_none());
     assert_eq!(a.chats[&done].notice.mark(), None);
 }
 
@@ -267,7 +271,8 @@ fn work_preferences_and_sidebar_share_checked_value_keyboard_and_dismissal() {
     frame(&mut a, 1280.);
     assert!(a.settings.working_open);
     let menu = a.popup.as_ref().unwrap();
-    assert_eq!(menu.entries.len(), 2);
+    assert_eq!(menu.entries.len(), 3);
+    assert_eq!(menu.entries[2].action, Action::ClearFinished);
     assert_eq!(menu.entries[1].value.as_deref(), Some("6"));
     let origin = button(&a, &settings);
     let submenu = Action::Open(Panel::WorkLimit);

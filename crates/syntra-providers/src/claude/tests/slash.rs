@@ -1,7 +1,7 @@
 use super::*;
 
 fn slash(key: &str, text: &str) -> AgentCommand {
-    AgentCommand::ClaudeSlash { connection: CONNECTION, message: key.into(), text: text.into(), settings: Default::default() }
+    AgentCommand::ConfirmedSlash { connection: CONNECTION, message: key.into(), text: text.into(), settings: Default::default() }
 }
 
 fn catalogue(a: &mut ClaudeAdapter, names: Value) {
@@ -17,7 +17,7 @@ fn slash_is_connection_bound_and_written_once_verbatim() {
         rejected(&cmd(&mut a, slash("deny", text)), RejectReason::Unsupported);
     }
     let mut stale = slash("stale", "/verify");
-    if let AgentCommand::ClaudeSlash { connection, .. } = &mut stale {
+    if let AgentCommand::ConfirmedSlash { connection, .. } = &mut stale {
         *connection = ConnectionId(4);
     }
     rejected(&cmd(&mut a, stale), RejectReason::StaleConnection);
@@ -43,7 +43,7 @@ fn slash_rechecks_after_model_change_and_rejects_normal_prompt_bypass() {
     let mut a = initialized();
     catalogue(&mut a, json!(["verify", "compact"]));
     let mut request = slash("changing", "/verify");
-    if let AgentCommand::ClaudeSlash { settings, .. } = &mut request {
+    if let AgentCommand::ConfirmedSlash { settings, .. } = &mut request {
         settings.model = Some("new".into());
     }
     let pending = cmd(&mut a, request);

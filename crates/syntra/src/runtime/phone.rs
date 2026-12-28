@@ -55,6 +55,7 @@ impl SnapshotData {
             let provider = match session.meta.provider {
                 ProviderKind::Claude => 1,
                 ProviderKind::Codex => 2,
+                ProviderKind::Acp(_) => continue,
             };
             rows.push((kind, std::cmp::Reverse(session.meta.id.0), provider));
             if rows.len() > MAX_CHATS {

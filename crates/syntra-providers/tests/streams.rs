@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used)]
 use syntra_core::command::{AgentCommand, Open, RejectReason, SessionSpec};
-use syntra_core::event::{AgentEvent, ProviderKind, Scope, SessionEvent, TurnOutcome};
+use syntra_core::event::{AgentEvent, Scope, SessionEvent, TurnOutcome};
 use syntra_core::ids::{ConnectionId, SessionId};
 use syntra_core::session::SessionState;
 use syntra_core::target::{Target, TargetPath};
@@ -11,28 +11,35 @@ use serde_json::{Value, json};
 const SESSION: SessionId = SessionId(1);
 const LINK: ConnectionId = ConnectionId(12);
 
+#[derive(Clone, Copy)]
+enum Recording {
+    Claude,
+    Codex,
+}
+
 struct Chat {
+    kind: Recording,
     adapter: Box<dyn Adapter>,
     state: SessionState,
     warnings: usize,
 }
 
 impl Chat {
-    fn new(kind: ProviderKind) -> Self {
+    fn new(kind: Recording) -> Self {
         let spec = SessionSpec { cwd: TargetPath { target: Target::Local, path: "/project".into() }, settings: Default::default(), open: Open::New { wanted: "test".into() } };
         let mut adapter: Box<dyn Adapter> = match kind {
-            ProviderKind::Claude => Box::new(ClaudeAdapter::new(LINK, SESSION, spec.clone())),
-            ProviderKind::Codex => Box::new(CodexAdapter::new(LINK, Target::Local)),
+            Recording::Claude => Box::new(ClaudeAdapter::new(LINK, SESSION, spec.clone())),
+            Recording::Codex => Box::new(CodexAdapter::new(LINK, Target::Local)),
         };
         let mut state = SessionState::new(SESSION, Default::default());
         state.connecting(LINK);
         let mut out = Outbox::default();
         adapter.attach(SESSION, spec, &mut out);
         adapter.started(0, &mut out);
-        let mut chat = Self { adapter, state, warnings: 0 };
+        let mut chat = Self { kind, adapter, state, warnings: 0 };
         match kind {
-            ProviderKind::Claude => chat.line(br#"{"type":"control_response","response":{"request_id":"init","subtype":"success","response":{}}}"#),
-            ProviderKind::Codex => {
+            Recording::Claude => chat.line(br#"{"type":"control_response","response":{"request_id":"init","subtype":"success","response":{}}}"#),
+            Recording::Codex => {
                 chat.line(br#"{"id":1,"result":{}}"#);
                 chat.line(br#"{"id":5,"result":{"thread":{"id":"main"}}}"#);
             }
@@ -61,12 +68,12 @@ impl Chat {
     }
 
     fn complete(&mut self, turn: &str, text: &str) {
-        match self.adapter.provider() {
-            ProviderKind::Claude => {
+        match self.kind {
+            Recording::Claude => {
                 self.feed(json!({"type":"assistant","message":{"id":"m","content":[{"type":"text","text":text}]}}));
                 self.line(br#"{"type":"result","subtype":"success"}"#);
             }
-            ProviderKind::Codex => {
+            Recording::Codex => {
                 self.feed(json!({"method":"item/completed","params":{"threadId":"main","turnId":turn,"item":{"id":"i1","type":"agentMessage","text":text}}}));
                 self.feed(json!({"method":"turn/completed","params":{"threadId":"main","turn":{"id":turn,"status":"completed"}}}));
             }
@@ -78,9 +85,9 @@ impl Chat {
     }
 
     fn begin(&mut self, turn: &str) {
-        match self.adapter.provider() {
-            ProviderKind::Claude => self.line(br#"{"type":"stream_event","api_message_id":"m","event":{"type":"message_start"}}"#),
-            ProviderKind::Codex => self.feed(json!({"method":"turn/started","params":{"threadId":"main","turn":{"id":turn,"status":"inProgress"}}})),
+        match self.kind {
+            Recording::Claude => self.line(br#"{"type":"stream_event","api_message_id":"m","event":{"type":"message_start"}}"#),
+            Recording::Codex => self.feed(json!({"method":"turn/started","params":{"threadId":"main","turn":{"id":turn,"status":"inProgress"}}})),
         }
         assert!(self.state.status().turn.is_some());
         let mut out = Outbox::default();
@@ -90,23 +97,24 @@ impl Chat {
     }
 }
 
-fn recorded(kind: ProviderKind) -> Vec<Vec<u8>> {
+fn recorded(kind: Recording) -> Vec<Vec<u8>> {
     let source = match kind {
-        ProviderKind::Claude => include_str!("../fixtures/claude/run1.jsonl"),
-        ProviderKind::Codex => include_str!("../fixtures/codex/run1.jsonl"),
+        Recording::Claude => include_str!("../fixtures/claude/run1.jsonl"),
+        Recording::Codex => include_str!("../fixtures/codex/run1.jsonl"),
     };
     source
         .lines()
         .filter_map(|line| {
             let mut row: Value = serde_json::from_str(line).unwrap();
             match kind {
-                ProviderKind::Claude if row["m"]["event"]["delta"]["type"] == "text_delta" => {
+                Recording::Claude if row["m"]["event"]["delta"]["type"] == "text_delta" => {
                     let mut m = row["m"].take();
+                    m["session_id"] = "test".into();
                     m["api_message_id"] = "m".into();
                     m["event"]["index"] = 0.into();
                     Some(serde_json::to_vec(&m).unwrap())
                 }
-                ProviderKind::Codex if row["method"] == "item/agentMessage/delta" => Some(line.as_bytes().to_vec()),
+                Recording::Codex if row["method"] == "item/agentMessage/delta" => Some(line.as_bytes().to_vec()),
                 _ => None,
             }
         })
@@ -123,7 +131,7 @@ fn seeded_recorded_delivery_and_recovery() {
         seed ^= seed << 5;
         seed as usize
     };
-    for kind in [ProviderKind::Claude, ProviderKind::Codex] {
+    for kind in [Recording::Claude, Recording::Codex] {
         let lines = recorded(kind);
         assert!(lines.len() > 10);
         for _ in 0..rounds {
@@ -153,7 +161,7 @@ fn seeded_recorded_delivery_and_recovery() {
 
 #[test]
 fn invalid_line_notice_once_then_clean_turn() {
-    for kind in [ProviderKind::Claude, ProviderKind::Codex] {
+    for kind in [Recording::Claude, Recording::Codex] {
         let mut chat = Chat::new(kind);
         let line = &recorded(kind)[0];
         for cut in [1, line.len() / 2, line.len() - 1] {
@@ -180,12 +188,12 @@ fn invalid_line_notice_once_then_clean_turn() {
 
 #[test]
 fn tiny_deltas_and_one_mib_snapshot() {
-    for kind in [ProviderKind::Claude, ProviderKind::Codex] {
+    for kind in [Recording::Claude, Recording::Codex] {
         let mut chat = Chat::new(kind);
         chat.begin("t");
         let delta: &[u8] = match kind {
-            ProviderKind::Claude => br#"{"type":"stream_event","api_message_id":"m","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"x"}}}"#,
-            ProviderKind::Codex => br#"{"method":"item/agentMessage/delta","params":{"threadId":"main","turnId":"t","itemId":"i1","delta":"x"}}"#,
+            Recording::Claude => br#"{"type":"stream_event","api_message_id":"m","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"x"}}}"#,
+            Recording::Codex => br#"{"method":"item/agentMessage/delta","params":{"threadId":"main","turnId":"t","itemId":"i1","delta":"x"}}"#,
         };
         for i in 0..4096 {
             chat.line(delta);
