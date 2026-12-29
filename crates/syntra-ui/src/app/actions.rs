@@ -865,8 +865,9 @@ impl App {
             A::Pin(id, v) => self.edit_meta(id, SessionEdit::Pinned(v)),
             A::ArchiveChat(id, v) => self.edit_meta(id, SessionEdit::Archived(v)),
             A::ClearFinished => {
-                for chat in self.chats.values_mut().filter(|c| c.persisted && c.work_activity() == Activity::Quiet && (c.work_result.is_some() || c.notice.mark().is_some() || c.status.failure.is_some())) {
+                for chat in self.chats.values_mut().filter(|c| c.persisted && c.work_activity() == Activity::Quiet && (c.interrupted || c.work_result.is_some() || c.notice.mark().is_some() || c.status.failure.is_some())) {
                     chat.work_result = Some(syntra_core::records::WorkResult::Dismissed);
+                    chat.interrupted = false;
                     chat.save_view(&mut self.effects);
                 }
                 self.sidebar_dirty = true;

@@ -538,6 +538,7 @@ struct Chat {
     last_duration: Option<u64>,
     limit_phase: Option<LimitPhase>,
     work_result: Option<syntra_core::records::WorkResult>,
+    interrupted: bool,
     turn_git: Option<std::sync::Weak<syntra_core::git::GitStats>>,
     notice: attention::Notice,
     alerts: notifications::Progress,

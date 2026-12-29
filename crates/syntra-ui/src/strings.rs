@@ -313,6 +313,7 @@ NextAttention:"Next chat needing attention","Следующий чат, треб
 WindowAttention:"Highlight the window for chat updates","Подсвечивать окно при событиях в чатах";
 ChatFinished:"Finished","Завершено";
 ChatFailed:"Failed","Ошибка";
+ChatInterrupted:"Stopped when Syntra closed","Остановлено при закрытии Syntra";
 Attention:"Needs a decision","Нужно решение";
 NeedsReply:"Needs an answer","Нужен ответ";
 NeedsPermission:"Needs approval","Нужно разрешение";
