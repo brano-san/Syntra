@@ -254,6 +254,10 @@ impl App {
             } else if matches!(f, Field::Queue(..)) && e.draft.text.len() - e.selection().len() + text.len() > syntra_core::records::MAX_QUEUE_TEXT {
                 self.error(if self.lang().0 { "Максимальный размер сообщения в очереди — 1 МиБ." } else { "A queued message can contain up to 1 MiB of text." });
                 return;
+        let f = match f {
+            Field::Queue(id, generation) if self.chats.get(&id).is_some_and(|c| !c.outbox.active(generation)) => Field::Composer(id),
+            f => f,
+        };
             } else {
                 e.insert(text, typing)
             }

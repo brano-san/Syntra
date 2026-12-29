@@ -320,7 +320,9 @@ impl App {
         q.save_due(session, Instant::now(), true, &mut self.effects);
         let Some(edit) = q.editing.as_mut() else { return };
         edit.saving = true;
-        if self.focused == Some(Action::Field(Field::Queue(session, edit.generation))) {
+        let field = Action::Field(Field::Queue(session, edit.generation));
+        if self.focused.as_ref().is_some_and(|focused| *focused == field || matches!(focused, Action::QueueFinish(id, _) if *id == session)) {
+            self.focus = Region::Composer;
             self.focused = None;
             edit.handed_over = Some(revision);
         }
