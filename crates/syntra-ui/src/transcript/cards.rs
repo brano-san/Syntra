@@ -208,8 +208,12 @@ impl Questions {
 
 fn waiting<'a>(status: &'a SessionStatus, request: &ApprovalRequest, block: BlockId) -> Option<&'a ApprovalRequest> {
     let pending = status.approvals.iter().find(|p| p.block == block && !p.answered && p.request.id == request.id).filter(|_| status.connection == Some(request.id.connection))?;
+    if pending.request == *request {
+        return Some(&pending.request);
+    }
+    let ApprovalSubject::Questions(asked) = &pending.request.subject else { return None };
     let mut shown = request.clone();
-    if let (ApprovalSubject::Questions(shown), ApprovalSubject::Questions(asked)) = (&mut shown.subject, &pending.request.subject) {
+    if let ApprovalSubject::Questions(shown) = &mut shown.subject {
         for (shown, asked) in shown.iter_mut().zip(asked) {
             shown.optional = asked.optional;
         }
