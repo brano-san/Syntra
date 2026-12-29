@@ -80,11 +80,6 @@ impl TexturePool {
         self.trim(0);
     }
 
-    pub fn set_budget(&mut self, budget: usize) {
-        self.budget = budget;
-        self.trim(0);
-    }
-
     pub fn release(&mut self, key: u64) {
         if !self.pinned.contains(&key) {
             self.remove(key);
@@ -199,9 +194,5 @@ impl TexturePool {
         self.evicted.clear();
         self.used = 0;
         &self.missing
-    }
-
-    pub fn take_missing(&mut self) -> Vec<u64> {
-        std::mem::take(&mut self.missing)
     }
 }
