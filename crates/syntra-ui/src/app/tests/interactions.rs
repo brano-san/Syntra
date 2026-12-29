@@ -60,6 +60,43 @@ fn link_at_each_window_corner_flips_and_dismisses_without_navigation() {
 }
 
 #[test]
+fn duplicate_chat_titles_and_projects_are_distinct_in_navigation_and_delete() {
+    let mut a = scene(1);
+    let id = a.current().unwrap();
+    let other = a.chats.values().find(|c| c.meta.title == "История сообщений").unwrap().meta.id;
+    let title = "A long shared title ".repeat(20);
+    let mut meta = a.chats[&id].meta.clone();
+    meta.title.clone_from(&title);
+    a.chats.get_mut(&id).unwrap().meta = meta.clone();
+    meta.id = other;
+    a.chats.get_mut(&other).unwrap().meta = meta;
+    a.sidebar_dirty = true;
+    frame(&mut a, 1280.);
+    for prefix in ["#1 · A long", "#2 · A long"] {
+        assert!(a.surface.tree.nodes.iter().any(|n| n.role == Role::TreeItem && n.name.starts_with(prefix) && n.help.as_deref().is_some_and(|s| s.starts_with(prefix))));
+    }
+    a.show(Panel::Palette, Rect::default());
+    let rows = &a.popup.as_ref().unwrap().entries;
+    let label = |session| rows.iter().find(|i| i.action == Action::Reveal(session, None)).unwrap().name.clone();
+    let names = [label(id), label(other)];
+    assert_ne!(names[0], names[1]);
+    a.chat_placed(syntra_core::records::ChatPlacement { session: other, project: a.chats[&id].meta.project, anchor: Some((id, false)) });
+    a.rebuild_sidebar();
+    for (session, name) in [id, other].into_iter().zip(names) {
+        a.show(Panel::Delete(session), Rect::default());
+        let items = &a.popup.as_ref().unwrap().entries;
+        assert_eq!(items[0].name, name);
+        assert_eq!(items.last().unwrap().action, Action::Delete(session));
+        assert_eq!(a.chats[&session].meta.title, title);
+    }
+    a.projects[1].name = a.projects[0].name.clone();
+    a.chats.get_mut(&other).unwrap().meta.project = a.projects[1].id;
+    a.rebuild_sidebar();
+    assert_eq!(a.navigation_title(&a.chats[&id]), title);
+    assert_ne!(a.working_location(&a.chats[&id]), a.working_location(&a.chats[&other]));
+}
+
+#[test]
 fn context_menu_keeps_its_duplicate_title_target_after_reordering() {
     let mut a = scene(2);
     let mut cx = Window::default();

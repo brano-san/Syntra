@@ -6,6 +6,8 @@ mod draw;
 mod chart;
 mod labels;
 mod tables;
+#[cfg(test)]
+mod tests;
 use labels::*;
 
 #[derive(Clone, Debug, PartialEq, Eq)]

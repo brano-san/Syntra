@@ -183,6 +183,16 @@ fn usage_preferences_restore_interval_after_off_and_restart() {
 }
 
 #[test]
+fn memory_in_gigabytes_uses_the_selected_decimal_separator() {
+    let mut a = scene(1);
+    a.set_process_usage(Some(ProcessUsage { total: Resources { ram_mb: Some(10500), ..Default::default() }, ..Default::default() }));
+    for (language, expected) in [(Language::Russian, "10,5 ГБ"), (Language::English, "10.5 GB")] {
+        a.settings.language = language;
+        assert!(a.process_rows()[1].value.as_ref().unwrap().ends_with(expected));
+    }
+}
+
+#[test]
 fn process_usage_keeps_caption_hits_and_details_at_all_scales() {
     let mut a = scene(3);
     let mut g = Gfx::new(TestText, 1024);

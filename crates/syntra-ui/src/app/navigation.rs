@@ -67,6 +67,7 @@ pub(super) struct Navigation {
     folded: [bool; WorkGroup::ALL.len()],
     pub stats: HashMap<TargetPath, Arc<GitStats>>,
     pub counts: HashMap<ProjectId, usize>,
+    pub title_numbers: HashMap<SessionId, usize>,
     pub waves: HashMap<SessionId, Instant>,
     pub clock: Option<Instant>,
     watched: Vec<TargetPath>,
@@ -438,7 +439,7 @@ impl App {
             for id in ids[std::mem::take(&mut skip)..].iter().take(remaining) {
                 let Some(chat) = self.chats.get(id) else { continue };
                 let detail = self.working_detail(chat, &self.working_location(chat), now);
-                rows.push(Item::new(chat.title(self.lang()), Action::Working(*id)).help(detail));
+                rows.push(Item::new(self.navigation_title(chat), Action::Working(*id)).help(detail));
                 remaining -= 1;
             }
         }
@@ -455,11 +456,23 @@ impl App {
         project.unwrap_or(self.lang().t(L::NoProject))
     }
 
+    pub(super) fn navigation_title<'a>(&self, chat: &'a Chat) -> std::borrow::Cow<'a, str> {
+        let title = chat.title(self.lang());
+        if let Some(number) = self.navigation.title_numbers.get(&chat.meta.id) {
+            format!("#{number} · {title}").into()
+        } else {
+            title
+        }
+    }
+
     pub(super) fn working_location(&self, chat: &Chat) -> String {
-        let name = self.work_project(chat);
+        let project = self.projects.iter().find(|p| p.id == chat.meta.project && !chat.meta.projectless());
+        let name = project.map_or_else(|| self.lang().t(L::NoProject).to_owned(), |p| self.project_label(p));
         let target = self.lang().target(&chat.meta.root.target);
         if name.is_empty() {
             target
+        } else if project.is_some_and(|p| p.name != name && p.workspaces.first().is_some_and(|w| w.root.target == chat.meta.root.target)) {
+            name
         } else {
             format!("{name} · {target}")
         }

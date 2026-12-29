@@ -163,7 +163,7 @@ impl App {
         }
         if self.checking_install(target) {
             rows.push(row(L::Checking, Action::Disabled));
-            rows.push(row(L::Settings, Action::Open(Panel::Settings)));
+            rows.push(row(L::Settings, Action::OpenSettings(preferences::Page::Hosts)));
             return rows;
         }
         let review = self.before_send(chat);
@@ -179,7 +179,7 @@ impl App {
                     }
                     rows.push(row(L::Connect, Action::Diagnose(r.clone(), Step::Connect)));
                 }
-                rows.push(row(L::Settings, Action::Open(Panel::Settings)));
+                rows.push(row(L::Settings, Action::OpenSettings(preferences::Page::Hosts)));
                 return rows;
             }
         }
@@ -216,7 +216,7 @@ impl App {
             _ => rows.push(row(L::Checking, Action::Disabled)),
         }
         rows.push(row(check, review.map_or_else(|| if provider.is_acp() { Action::LoginRefresh(chat.meta.quota_scope()) } else { Action::Check(target.clone()) }, |r| Action::Diagnose(r, Step::Check))));
-        rows.push(row(L::Settings, Action::Open(Panel::Settings)));
+        rows.push(row(L::Settings, Action::OpenSettings(preferences::Page::Hosts)));
         rows
     }
 }

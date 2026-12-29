@@ -9,7 +9,8 @@ impl App {
         self.prepare_composer |= self.active() != old;
         self.past.retain(|t| self.layout.tab(*t).is_ok());
         self.future.retain(|t| self.layout.tab(*t).is_ok());
-        if let Some(t) = old.filter(|t| Some(*t) != self.active() && self.layout.tab(*t).is_ok()) {
+        let active = self.active();
+        if let Some(t) = old.filter(|t| Some(*t) != active && self.layout.tab(*t).is_ok()) {
             if let Some(chat) = self.session(t).and_then(|id| self.chats.get_mut(&id)) {
                 chat.next_child = None;
             }
@@ -18,6 +19,14 @@ impl App {
                 self.past.pop_front();
             }
             self.future.clear()
+        }
+        if let Some(active) = active {
+            while self.past.back() == Some(&active) {
+                self.past.pop_back();
+            }
+            while self.future.last() == Some(&active) {
+                self.future.pop();
+            }
         }
         self.focus = Region::Composer;
         self.focused = None;
@@ -58,7 +67,7 @@ impl App {
         }
         let old = self.active();
         while let Some(t) = if back { self.past.pop_back() } else { self.future.pop() } {
-            if self.layout.activate(t).is_ok() {
+            if Some(t) != old && self.layout.activate(t).is_ok() {
                 if let Some(active) = old {
                     if back {
                         self.future.push(active)
@@ -1022,6 +1031,10 @@ impl App {
                 }
             }
             A::Setting(s) => self.setting(s),
+            A::OpenSettings(page) => {
+                self.show(Panel::Settings, Rect::default());
+                self.category(page);
+            }
             A::ManageProviders => self.manage_providers(),
             A::ConfirmDefaultAccess => {
                 self.settings.default_access = DefaultAccess::Full;

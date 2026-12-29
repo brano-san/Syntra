@@ -3,6 +3,106 @@ use sidebar::Section;
 
 mod pair_drop;
 
+#[test]
+fn first_split_frame_exposes_the_editor_without_hidden_pointer_targets() {
+    for (ch, mods) in [('d', Mods::CTRL), ('\\', Mods::CTRL), ('d', Mods::CTRL_SHIFT), ('\\', Mods::CTRL_SHIFT)] {
+        let mut a = scene(1);
+        a.motion = true;
+        a.settings.reduce_motion = false;
+        let mut cx = Window::default();
+        let mut gfx = Gfx::new(TestText, 1024);
+        let base = info(1440., 900.);
+        a.frame(&mut gfx, base);
+        key(&mut a, &mut cx, Key::Char(ch), mods);
+        let id = a.current().unwrap();
+        let pane = a.layout.focused();
+        let first = a.frame(&mut gfx, FrameInfo { now: base.now + Duration::from_millis(1), ..base });
+        let visible = a.solved.area(pane).unwrap();
+        assert!(visible.w == 0. || visible.h == 0.);
+        assert!(first.ime.is_some());
+        let edit = Action::Field(Field::Composer(id));
+        let node = a.surface.tree.nodes.iter().find(|n| Some(n.id) == a.surface.tree.focus).unwrap();
+        assert_eq!(node.role, Role::Edit);
+        assert!(a.surface.actions.iter().any(|(key, action, _)| *key == node.id && *action == edit));
+        assert!(!a.surface.hits.iter().any(|h| matches!(a.surface.actions[h.action].1, Action::Field(Field::Composer(s)) | Action::Attach(s) if s == id)));
+        let bounds = node.bounds;
+        key(&mut a, &mut cx, Key::Tab, Mods::NONE);
+        let next = a.focused.clone();
+        assert_eq!(next, Some(Action::Attach(id)));
+        a.focus_field(Field::Composer(id));
+        a.frame(&mut gfx, FrameInfo { now: base.now + Duration::from_millis(300), ..base });
+        assert_eq!(button(&a, &edit), bounds);
+        key(&mut a, &mut cx, Key::Tab, Mods::NONE);
+        assert_eq!(a.focused, next);
+    }
+}
+
+#[test]
+fn side_width_rounding_at_fractional_scale_preserves_total_width() {
+    let mut a = scene(1);
+    let id = a.current().unwrap();
+    assert!(a.open_side(id, ""));
+    for (k, width) in [(158. / 120., 1027.), (316. / 120., 2054.), (212. / 96. * 1.2, 2067.)] {
+        for w in [width + 1., width, width - 1.] {
+            a.split_side(id, Rect::new(0., 0., 900. * k, 700. * k), k);
+            let main = a.split_side(id, Rect::new(0., 0., w, 700. * k), k);
+            let side = a.sides[&id].bounds;
+            if w >= 780. * k {
+                assert!((main.w + side.w - w).abs() < 0.001);
+                assert!(side.w >= 360. * k);
+            } else {
+                assert_eq!(main.w, w);
+            }
+        }
+    }
+}
+
+#[test]
+fn closing_a_tab_prunes_the_current_history_entry_in_both_directions() {
+    let mut a = scene(1);
+    let mut cx = Window::default();
+    let first = a.active();
+    key(&mut a, &mut cx, Key::Char('t'), Mods::CTRL);
+    assert_ne!(a.active(), first);
+    key(&mut a, &mut cx, Key::Char('w'), Mods::CTRL);
+    assert_eq!(a.active(), first);
+    assert!(a.past.is_empty());
+    a.run(Action::Back(true), Rect::default(), &mut cx);
+    assert!(a.future.is_empty());
+    key(&mut a, &mut cx, Key::Char('t'), Mods::CTRL);
+    a.run(Action::Back(true), Rect::default(), &mut cx);
+    assert!(!a.future.is_empty());
+    key(&mut a, &mut cx, Key::Char('w'), Mods::CTRL);
+    assert!(a.future.is_empty());
+}
+
+#[test]
+fn divider_drag_recovers_all_columns_after_overshoot_and_cancel() {
+    for index in [2, 3] {
+        let mut a = scene(index);
+        let mut cx = Window::default();
+        frame(&mut a, 1800.);
+        let initial = a.solved.panes.clone();
+        let area = a.solved.dividers[0].area;
+        let (x, y) = (area.x, area.y + 120.);
+        a.event(Event::MouseDown { x, y, button: MouseButton::Left, clicks: 1, mods: Mods::NONE }, &mut cx);
+        for dx in [1200., 0., 500.] {
+            a.event(Event::MouseMove { x: x + dx, y, mods: Mods::NONE }, &mut cx);
+            frame(&mut a, 1800.);
+            assert_eq!(a.solved.panes == initial, dx == 0.);
+        }
+        key(&mut a, &mut cx, Key::Escape, Mods::NONE);
+        frame(&mut a, 1800.);
+        assert_eq!(a.solved.panes, initial);
+        a.event(Event::MouseDown { x, y, button: MouseButton::Left, clicks: 1, mods: Mods::NONE }, &mut cx);
+        a.run(Action::New(a.layout.focused()), Rect::default(), &mut cx);
+        let changed = a.layout.clone();
+        a.event(Event::MouseMove { x: x + 20., y, mods: Mods::NONE }, &mut cx);
+        assert!(a.capture.is_none());
+        assert_eq!(a.layout, changed);
+    }
+}
+
 fn sidebar_press(a: &mut App, cx: &mut Window, origin: Action) -> Point {
     let r = a.surface.hits.iter().find(|h| a.surface.actions[h.action].1 == origin && a.surface.actions[h.action].2 == Region::Sidebar).unwrap().area;
     let at = Point { x: r.x + r.w * 0.5, y: r.y + r.h * 0.5 };

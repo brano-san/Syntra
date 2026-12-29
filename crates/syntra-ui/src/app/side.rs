@@ -113,7 +113,8 @@ impl Thread {
             _ => false,
         };
         self.bounds = if self.right {
-            let width = (self.width * k).clamp(360. * k, r.w - 420. * k);
+            let min = 360. * k;
+            let width = (self.width * k).clamp(min, (r.w - 420. * k).max(min));
             main.w -= width;
             Rect::new(main.right(), r.y, width, r.h)
         } else if self.placement == Placement::Sheet || r.h < 484. * k {
@@ -447,7 +448,7 @@ impl App {
         }
         let source = match &t.source {
             Scope::Foreground => l.t(L::Main),
-            Scope::Worker(w) => c.workers.get(w).map_or(ui.say("Subagent", "Субагент"), |worker| worker.title.as_str()),
+            Scope::Worker(w) => c.workers.get(w).map_or(ui.say("Subagent", "Подагент"), |worker| worker.title.as_str()),
         };
         let codex = t.provider == ProviderKind::Codex;
         let mode = if codex { ui.say("Read only · snapshot", "Чтение · снимок") } else { ui.say("Read only · excerpt", "Чтение · фрагмент") };

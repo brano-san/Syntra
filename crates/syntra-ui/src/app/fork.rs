@@ -198,7 +198,7 @@ impl App {
         } else if connection.is_some() && name != "restart" && !c.status.ready.as_ref().is_some_and(|r| r.capabilities.fork) {
             Some(say("This connection does not support forking. Open a new chat instead.", "Текущее подключение не поддерживает ветки. Откройте новый чат."))
         } else if name == "restart" && c.workers.active() != Default::default() {
-            Some(say("Finish active tasks and subagents before restarting Claude.", "Перед перезапуском Claude завершите активные задачи и работу субагентов."))
+            Some(say("Finish active tasks and subagents before restarting Claude.", "Перед перезапуском Claude завершите активные задачи и работу подагентов."))
         } else {
             None
         };

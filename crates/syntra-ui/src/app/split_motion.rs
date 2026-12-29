@@ -249,6 +249,10 @@ impl SplitMotion {
         true
     }
 
+    pub(super) fn entering(&self, index: usize) -> bool {
+        self.panes[index].start.alpha < 1.
+    }
+
     pub(super) fn pane(&mut self, index: usize) -> (Area, f32) {
         let p = &self.panes[index];
         self.column = self.clock.filter(|_| p.start.area.w != p.end.w).map(|_| p.end.w);
