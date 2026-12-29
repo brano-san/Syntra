@@ -252,3 +252,60 @@ fn timeout_marks_last_measurement_stale_in_the_saved_cache() {
     assert_eq!(entry.reading(&entry.buckets[0], e.ms), syntra_core::quota::Reading::Percent { used: 45., stale: true });
     assert!(log.store.lock().unwrap().iter().any(|(_, write)| matches!(write, Write::Quota(cache) if cache == &e.quota)));
 }
+
+#[test]
+fn a_clock_moved_back_keeps_usage_fresh_without_repeated_checks() {
+    let (mut e, log) = engine();
+    start(&mut e, &log, A, ProviderKind::Codex);
+    let scope = e.sessions[&A].scope();
+    e.window = true;
+    log.hold_refresh.store(true, Ordering::Release);
+    manual(&mut e, &scope, 1);
+    let asked_ms = e.ms;
+    event(&mut e, A, observation("first", QuotaCoverage::Full { asked_ms }, 40.));
+    e.ms -= 3_600_000;
+    let before = log.refresh.load(Ordering::Acquire);
+    advance(&mut e, 16 * 60_000);
+    assert_eq!(log.refresh.load(Ordering::Acquire), before + 1);
+    let asked_ms = e.ms;
+    advance(&mut e, 10);
+    event(&mut e, A, observation("first", QuotaCoverage::Full { asked_ms }, 70.));
+    let entry = e.quota.entry(&scope).unwrap();
+    assert_eq!(entry.buckets[0].bucket.used_percent, Some(70.));
+    assert_eq!(entry.observed_at_ms, e.ms);
+    for _ in 0..59 {
+        advance(&mut e, 1000);
+    }
+    assert_eq!(log.refresh.load(Ordering::Acquire), before + 1);
+}
+
+#[test]
+fn a_reply_refused_after_a_small_clock_step_waits_before_the_next_check() {
+    let (mut e, log) = engine();
+    start(&mut e, &log, A, ProviderKind::Codex);
+    let scope = e.sessions[&A].scope();
+    e.window = true;
+    log.hold_refresh.store(true, Ordering::Release);
+    let at = e.ms + 16 * 60_000;
+    e.quota.observe(
+        scope.clone(),
+        at + 50_000,
+        QuotaObservation {
+            account: Some("first".into()),
+            plan: None,
+            availability: QuotaAvailability::Reported,
+            buckets: vec![QuotaBucket { id: "5h".into(), name: None, window_minutes: Some(300), used_percent: Some(40.), status: BucketStatus::Normal, resets_at_ms: None }],
+            coverage: QuotaCoverage::Full { asked_ms: at + 50_000 },
+            blocked: None,
+        },
+    );
+    let before = log.refresh.load(Ordering::Acquire);
+    advance(&mut e, 16 * 60_000);
+    assert_eq!(log.refresh.load(Ordering::Acquire), before + 1);
+    let asked_ms = e.ms;
+    event(&mut e, A, observation("first", QuotaCoverage::Full { asked_ms }, 70.));
+    for _ in 0..55 {
+        advance(&mut e, 1000);
+    }
+    assert_eq!(log.refresh.load(Ordering::Acquire), before + 1);
+}

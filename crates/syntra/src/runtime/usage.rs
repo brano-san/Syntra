@@ -137,6 +137,12 @@ impl Engine {
         self.read_on(scope, immediate, None);
     }
 
+    fn settle_clock(&mut self) {
+        if self.quota.settle(self.ms) {
+            self.emit(Update::Quota(self.quota.clone()));
+        }
+    }
+
     pub(super) fn read_on(&mut self, scope: QuotaScope, immediate: bool, source: Option<ConnectionId>) {
         if !self.settings.enabled(scope.provider)
             || !self.settings.accepts_login(&scope)
@@ -147,6 +153,7 @@ impl Engine {
             return;
         }
         let Some((&conn, _)) = self.processes.iter().filter(|(id, p)| source.is_none_or(|conn| conn == **id) && p.scope == scope && p.can_refresh()).min_by_key(|(_, p)| p.signed_out) else { return };
+        self.settle_clock();
         let now = self.ms;
         let state = self.refresh.entry(scope).or_insert_with(|| Refresh::new(self.now));
         state.last_read_ms = Some(now);
@@ -241,6 +248,7 @@ impl Engine {
         if !self.settings.enabled(scope.provider) || !self.settings.accepts_login(&scope) {
             return;
         }
+        self.settle_clock();
         let full = matches!(seen.coverage, QuotaCoverage::Full { .. });
         let success = matches!(seen.availability, QuotaAvailability::Reported | QuotaAvailability::Unlimited);
         let signed_out = seen.availability == QuotaAvailability::SignedOut;
@@ -265,6 +273,8 @@ impl Engine {
         let signal = self.quota.continuations.iter().any(|w| w.scope == scope).then(|| seen.clone());
         if !self.quota.observe(scope.clone(), self.ms, seen) {
             if finished {
+                state.last = self.now;
+                state.failures = state.failures.saturating_add(1);
                 self.usage_done(&scope, false);
             }
             return;
