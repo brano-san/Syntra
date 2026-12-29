@@ -88,6 +88,20 @@ struct TableFormat {
     wrap: bool,
 }
 
+fn cell_text(cell: &Part, numeric: bool, wrapped: bool) -> (LayoutText<'_>, f32) {
+    let align = match cell.kind {
+        Kind::Cell { alignment: Alignment::Right, .. } => 1.,
+        Kind::Cell { alignment: Alignment::Center, .. } => 0.5,
+        Kind::Cell { alignment: Alignment::None, .. } if numeric => 1.,
+        _ => 0.,
+    };
+    if wrapped && align != 0. {
+        (LayoutText::AlignedCell { rich: &cell.rich, centered: align == 0.5 }, 0.)
+    } else {
+        (LayoutText::Styled(&cell.rich), align)
+    }
+}
+
 impl TableFormat {
     fn key(&self, ui: &Ui<'_, impl TextBackend>, natural: f32) -> u64 {
         let width = if self.expanded { self.available.min(natural) } else { self.available };
@@ -177,7 +191,7 @@ impl TableFormat {
                     let width = (widths[column] - 2. * pad).max(1.);
                     if intrinsic[index] > width {
                         let format = Format { role, width, color: ui.palette.text, wrap: true };
-                        let layout = cache.layout(ui, LayoutText::Styled(&cells[index].rich), format, None, stats);
+                        let layout = cache.layout(ui, cell_text(&cells[index], numeric[column], true).0, format, None, stats);
                         height = height.max(layout.layout.height() + pad);
                     }
                 }
@@ -236,7 +250,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
             }
             let mut x = left - scroll;
             for cell in &cells[geo.rows[row]..geo.rows[row + 1]] {
-                let Kind::Cell { column, alignment, .. } = cell.kind else { continue };
+                let Kind::Cell { column, .. } = cell.kind else { continue };
                 let w = geo.widths[column];
                 let rect = Rect::new(x, dy, w, h);
                 x += w;
@@ -254,13 +268,8 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
                 let mut cell_rect = rect.inset(pad, pad / 2.);
                 let width = cell_rect.w.min(geo.intrinsic[geo.rows[row] + column]).max(1.);
                 let format = Format { role, width, color: self.ui.palette.text, wrap };
-                let layout = self.cache.layout(self.ui, LayoutText::Styled(&cell.rich), format, None, self.stats);
-                let align = match alignment {
-                    Alignment::Right => 1.,
-                    Alignment::Center => 0.5,
-                    Alignment::None if geo.numeric[column] => 1.,
-                    _ => 0.,
-                };
+                let (source, align) = cell_text(cell, geo.numeric[column], wrap && geo.intrinsic[geo.rows[row] + column] > width);
+                let layout = self.cache.layout(self.ui, source, format, None, self.stats);
                 if align != 0. {
                     let text_width = layout.layout.lines().iter().map(|line| line.width).fold(0., f32::max);
                     let shift = ((cell_rect.w - text_width).max(0.) * align).floor();

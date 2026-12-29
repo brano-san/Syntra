@@ -14,12 +14,16 @@ pub(super) fn original(doc: &Document, id: BlockId, codex: bool, ru: bool) -> Co
     }
 }
 
-pub(super) fn source(doc: &Document, from: TextPosition, to: TextPosition) -> Option<CopyResult> {
+pub(super) fn source(view: &TranscriptView, doc: &Document, from: TextPosition, to: TextPosition) -> Option<CopyResult> {
     if from.block != to.block || from.leaf != Leaf::Text || to.leaf != Leaf::Text {
         return None;
     }
-    let Body::Assistant { text, .. } = &doc.block(from.block)?.body else { return None };
-    Some(CopyResult::Ready(text.get(from.byte as usize..to.byte as usize)?.to_owned()))
+    let block = doc.block(from.block)?;
+    let Body::Assistant { text, .. } = &block.body else { return None };
+    let range = from.byte as usize..to.byte as usize;
+    let raw = text.get(range.clone())?;
+    let mapped = view.mapped_code(block, text, &range);
+    Some(CopyResult::Ready(mapped.as_deref().unwrap_or(raw).to_owned()))
 }
 
 pub(crate) fn stamp(ms: i64, offset: i64, ru: bool) -> (String, String) {

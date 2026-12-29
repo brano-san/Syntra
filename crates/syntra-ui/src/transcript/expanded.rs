@@ -55,24 +55,95 @@ impl Content {
         if self.kind != ContentType::Table {
             return self.source.to_string();
         }
-        let doc = Markdown::parse(&self.source);
-        let mut result = String::new();
-        for part in doc.parts {
-            let Kind::Cell { column, row, .. } = part.kind else { continue };
-            if column != 0 {
-                result.push_str(if as_tsv { "\t" } else { "  |  " });
-            } else if row != 0 {
-                result.push('\n');
-            }
-            if as_tsv && part.rich.text.contains(['\n', '\r', '\t', '"']) {
-                result.push('"');
-                result.push_str(&part.rich.text.replace('"', "\"\""));
-                result.push('"');
-            } else {
-                result.push_str(&part.rich.text);
-            }
+        copy_cells(&Markdown::parse(&self.source).parts, as_tsv)
+    }
+}
+
+fn spreadsheet_formula(value: &str) -> bool {
+    let value = value.trim();
+    if value.starts_with(['=', '@']) {
+        return true;
+    }
+    if !value.starts_with(['+', '-']) {
+        return false;
+    }
+    let number = value.strip_suffix('%').unwrap_or(value);
+    !number.replace(',', ".").parse::<f64>().is_ok_and(f64::is_finite)
+}
+
+fn copy_cells(cells: &[crate::markdown::Part], as_tsv: bool) -> String {
+    let mut result = String::new();
+    for part in cells {
+        let Kind::Cell { column, row, .. } = part.kind else { continue };
+        if column != 0 {
+            result.push_str(if as_tsv { "\t" } else { "  |  " });
+        } else if row != 0 {
+            result.push('\n');
         }
-        result
+        let quote = as_tsv && part.rich.text.contains(['\n', '\r', '\t', '"']);
+        if quote {
+            result.push('"');
+        }
+        if as_tsv && spreadsheet_formula(&part.rich.text) {
+            result.push('\'');
+        }
+        if quote {
+            result.push_str(&part.rich.text.replace('"', "\"\""));
+            result.push('"');
+        } else {
+            result.push_str(&part.rich.text);
+        }
+    }
+    result
+}
+
+impl TranscriptView {
+    fn parsed(&self, block: &Block, text: &str) -> Rc<Markdown> {
+        cache::parsed(self.id, block).unwrap_or_else(|| {
+            if let (true, Body::Assistant { complete, .. }) = (self.interact.codex, &block.body) {
+                return Rc::new(Markdown::codex_localized(text, !complete, self.russian));
+            }
+            Rc::new(Markdown::parse(text))
+        })
+    }
+
+    pub(super) fn mapped_code(&self, block: &Block, text: &str, range: &Range<usize>) -> Option<Arc<str>> {
+        if text.len() > 65536 && matches!(block.body, Body::Assistant { .. }) && cache::parsed(self.id, block).is_none() {
+            return None;
+        }
+        self.parsed(block, text).parts.iter().find_map(|part| (matches!(&part.kind, Kind::Code { content, .. } if content == range) && !part.rich.text.is_empty()).then(|| Arc::from(part.rich.text.as_str())))
+    }
+
+    pub(super) fn table_text(&self, block: &Block, range: Range<usize>, tsv: bool) -> Option<String> {
+        let text = match &block.body {
+            Body::Assistant { text, .. } => text.as_str(),
+            Body::Plan { proposal: Some(text), .. } => text.as_ref(),
+            _ => return None,
+        };
+        let raw = text.get(range.clone())?;
+        let doc = self.parsed(block, text);
+        let belongs = |p: &crate::markdown::Part| matches!(p.kind, Kind::Cell { table, .. } if table == range.start);
+        let start = doc.parts.iter().position(belongs)?;
+        let cells = &doc.parts[start..];
+        if tsv {
+            let n = cells.iter().take_while(|p| belongs(p)).count();
+            return Some(copy_cells(&cells[..n], true));
+        }
+        let first = &cells[0];
+        if first.quote == 0 && first.depth == 0 {
+            return Some(raw.to_owned());
+        }
+        let mut source = String::with_capacity(raw.len());
+        for (i, mut line) in raw.split_inclusive('\n').enumerate() {
+            if i != 0 {
+                for _ in 0..first.quote {
+                    line = line.trim_start_matches([' ', '\t']).strip_prefix('>').unwrap_or(line);
+                }
+                line = line.trim_start_matches([' ', '\t']);
+            }
+            source.push_str(line);
+        }
+        Some(source)
     }
 }
 
@@ -83,23 +154,24 @@ impl Source {
         match &block.body {
             Body::Assistant { .. } | Body::Plan { proposal: Some(_), .. } => {
                 let (kind, range) = match self {
-                    Self::Table(range) => (ContentType::Table, range),
+                    Self::Table(range) => return Some(Content::new(ContentType::Table, view.table_text(block, range, false)?.into())),
                     Self::Formula(range) => (ContentType::Formula, range),
                     Self::Code(range, language) => (ContentType::Code(language), range),
                     _ => return None,
                 };
-                let source = match &block.body {
-                    Body::Assistant { text, .. } => Arc::from(text.get(range)?),
-                    Body::Plan { proposal: Some(text), .. } if range == (0..text.len()) => text.clone(),
-                    Body::Plan { proposal: Some(text), .. } => Arc::from(text.get(range)?),
+                let text = match &block.body {
+                    Body::Assistant { text, .. } => text.as_str(),
+                    Body::Plan { proposal: Some(text), .. } => text.as_ref(),
                     _ => return None,
                 };
+                let mapped = matches!(kind, ContentType::Code(_)).then(|| view.mapped_code(block, text, &range)).flatten();
+                let source = mapped.or_else(|| text.get(range).map(Arc::from))?;
                 Some(Content::new(kind, source))
             }
             Body::Work(group) => {
                 let Self::Field(leaf @ Leaf::Operation { index, field, part }, range) = self else { return None };
                 let record = group.operations.get(index as usize)?;
-                let page = state.pages.get(&(block.id, leaf)).and_then(|&offset| context.page(block.id, leaf, block.revision, offset));
+                let page = state.pages.get(&(block.id, leaf)).and_then(|page| page.resolve(context, block, leaf));
                 let paging = || Paging {
                     session: view.session,
                     stream: view.scope(),
@@ -157,10 +229,16 @@ impl Source {
 pub(super) struct Layout {
     pub kind: ContentType,
     pub wrap: bool,
+    continued: bool,
 }
 
 impl TranscriptView {
+    #[cfg(test)]
     pub(crate) fn expand_content(&mut self, kind: &ContentType, wrap: bool) {
+        self.expand_page(kind, wrap, false);
+    }
+
+    pub(crate) fn expand_page(&mut self, kind: &ContentType, wrap: bool, continued: bool) {
         let region = (BlockId(0), Leaf::Text, 0);
         if matches!(kind, ContentType::Code(_)) {
             self.interact.code_options.insert((region, code::OptionKind::Numbers));
@@ -168,7 +246,7 @@ impl TranscriptView {
         if self.interact.expanded_content.as_ref().is_some_and(|old| old.wrap != wrap) {
             self.interact.pan.clear();
         }
-        self.interact.expanded_content = Some(Layout { kind: kind.clone(), wrap });
+        self.interact.expanded_content = Some(Layout { kind: kind.clone(), wrap, continued });
     }
 }
 
@@ -185,7 +263,7 @@ impl<'d, B: TextBackend> Builder<'_, 'd, '_, B> {
                 return;
             }
             ContentType::Code(lang) if lang.eq_ignore_ascii_case("mermaid") => {
-                self.fence(text, 0, lang, None);
+                self.fence(text, 0, lang, None, None);
                 return;
             }
             ContentType::Diff(file) => ("diff", Some(file.as_str())),
@@ -193,9 +271,9 @@ impl<'d, B: TextBackend> Builder<'_, 'd, '_, B> {
             ContentType::Output => ("", None),
         };
         if layout.wrap {
-            self.wrapped_code(text, 0, language, matches!(layout.kind, ContentType::Code(_)));
+            self.wrapped_code(text, 0, language, matches!(layout.kind, ContentType::Code(_)), None);
         } else {
-            self.listing(code::Listing { text, base: 0, leaf: Leaf::Text, language, file, lines: None, max_height: None, fold: false });
+            self.mapped_listing(code::Listing { text, base: 0, leaf: Leaf::Text, language, file, lines: None, max_height: None, fold: false }, None, layout.continued);
         }
     }
 }

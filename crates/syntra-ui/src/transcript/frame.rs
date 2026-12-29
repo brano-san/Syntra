@@ -188,11 +188,12 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
             }
         };
         let mut scene = self.compose(view, index, guess, anchor.is_none().then_some(screen));
+        let viewport = self.area.h as f64 / scale;
         let local = |scene: &Scene| {
             let height = scene.height as f64 / scale;
             match anchor {
                 None => height - screen,
-                Some(at) => scene.locate(at).map_or(guess, |y| (y + scene.shift) as f64 / scale + offset).clamp(-screen, height),
+                Some(at) => scene.locate(at).map_or(guess, |y| (y + scene.shift) as f64 / scale + offset).clamp(-viewport, height),
             }
         };
         let mut relative = local(&scene);
@@ -241,7 +242,7 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
         list
     }
 
-    fn paint(&mut self, view: &mut TranscriptView, b: Positioned) {
+    fn paint(&mut self, view: &mut TranscriptView, mut b: Positioned) {
         let id = BlockId(b.index as u32);
         if b.scene.expand_prompt {
             view.state.expanded.push(Expanded::new(id, None));
@@ -258,15 +259,22 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
         view.interact.write_node(node);
         if self.doc.block(id).is_none() {
             view.interact.missing.push((bounds, id));
-            if view.requests.len() < 4096 && view.requests.insert(id.0) {
-                let stream = view.scope();
-                match self.out.last_mut() {
-                    Some(Effect::LoadBlocks { session, stream: s, blocks }) if *session == view.session && *s == stream && blocks.end == id.0 => blocks.end += 1,
-                    _ => self.out.push(Effect::LoadBlocks { session: view.session, stream, blocks: id.0..id.0 + 1 }),
+            if view.failed_blocks.contains(&id.0) {
+                let h = self.ui.px(26.).min(bounds.h);
+                let rect = Rect::new(0., (self.area.y - y).clamp(0., bounds.h - h), bounds.w.min(self.ui.px(220.)), h);
+                let label = self.ui.say("Retry loading", "Повторить загрузку");
+                b.scene.items.push(Item { rect, draw: Draw::Button(label.into(), p.text), action: Some(Action::RetryLoad(id)), clip: None });
+            } else {
+                if view.requests.len() < 4096 && view.requests.insert(id.0) {
+                    let stream = view.scope();
+                    match self.out.last_mut() {
+                        Some(Effect::LoadBlocks { session, stream: s, blocks }) if *session == view.session && *s == stream && blocks.end == id.0 => blocks.end += 1,
+                        _ => self.out.push(Effect::LoadBlocks { session: view.session, stream, blocks: id.0..id.0 + 1 }),
+                    }
                 }
+                self.ui.gfx.dl.round_rect(Rect::new(x, y + self.ui.px(6.), bounds.w * 0.46, self.ui.px(7.)), p.border, self.ui.px(3.));
+                return;
             }
-            self.ui.gfx.dl.round_rect(Rect::new(x, y + self.ui.px(6.), bounds.w * 0.46, self.ui.px(7.)), p.border, self.ui.px(3.));
-            return;
         }
         view.requests.remove(&id.0);
         let viewport = self.area.y - y..self.area.bottom() - y;
@@ -607,13 +615,21 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
                 view.interact.hits.push(Hit { rect: visible, action, id: key })
             }
         }
+        for (leaf, position, sy) in b.scene.outputs {
+            view.interact.outputs.insert((id, leaf), position);
+            if let Some(pan) = view.interact.pan.get_mut(&(id, leaf, 0)) {
+                pan.1 = sy;
+            }
+        }
         for bar in b.scene.bars {
             let mut thumb = shift(bar.thumb, x, y);
             if view.interact.expanded_content.is_some() && bar.horizontal && thumb.bottom() > self.area.bottom() {
                 thumb.y = self.area.bottom() - thumb.h;
             }
             self.ui.gfx.dl.round_rect(thumb, p.track, self.ui.px(2.));
-            view.interact.bars.push(Bar { thumb, area: shift(bar.area, x, y), ..bar });
+            let bar = Bar { thumb, area: shift(bar.area, x, y), ..bar };
+            view.refresh_nested_drag(bar);
+            view.interact.bars.push(bar);
         }
     }
 }
@@ -796,6 +812,7 @@ impl TranscriptView {
         }
 
         self.interact.pan.retain(|(b, ..), _| stats.keep.contains(&b.0));
+        self.interact.outputs.retain(|(b, _), _| stats.keep.contains(&b.0));
         self.interact.images.retain(|key| self.interact.hits.iter().any(|h| matches!(&h.action,Action::Picture(pic) if pic.key==*key)));
         self.interact.loading.retain(|(b, l, from, rev)| stats.keep.contains(&b.0) && context.page(*b, *l, *rev, *from).is_none());
         self.interact.pages.retain(|(b, _), _| stats.keep.contains(&b.0));
@@ -803,10 +820,15 @@ impl TranscriptView {
         self.interact.folded_files.retain(|(b, _)| stats.keep.contains(&b.0));
         self.interact.code_options.retain(|((b, ..), _)| stats.keep.contains(&b.0));
         self.interact.more.retain(|(b, _)| stats.keep.contains(&b.0));
-        for (&(block, leaf), &from) in &self.interact.pages {
+        let stream = self.scope();
+        for (&(block, leaf), page) in &mut self.interact.pages {
             if let Some(b) = doc.block(block) {
-                if context.page(block, leaf, b.revision, from).is_none() && self.interact.loading.insert((block, leaf, from, b.revision)) {
-                    out.push(Effect::LoadLeaf { session: self.session, stream: self.scope(), block, leaf, from, limit: 65536 })
+                let from = page.from;
+                if context.page(block, leaf, b.revision, from).is_some() {
+                    page.revision = b.revision;
+                    page.failed = false;
+                } else if !page.failed && self.interact.loading.insert((block, leaf, from, b.revision)) {
+                    out.push(Effect::LoadLeaf { session: self.session, stream: stream.clone(), block, leaf, from, limit: 65536 })
                 }
             }
         }

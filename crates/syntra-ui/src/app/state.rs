@@ -671,6 +671,19 @@ impl App {
                     }
                 }
             }
+            Update::BlocksFailed { session, stream, requested } => {
+                if let Some(s) = self.chats.get_mut(&session).and_then(|c| c.streams.get_mut(&stream)) {
+                    s.view.blocks_failed(requested);
+                }
+            }
+            Update::LeafFailed { session, stream, block, leaf, from } => {
+                if let Some(s) = self.chats.get_mut(&session).and_then(|c| c.streams.get_mut(&stream)) {
+                    s.view.leaf_failed(block, leaf, from);
+                }
+                if let Some(viewer) = self.popup.as_mut().and_then(|p| p.viewer.as_mut()) {
+                    viewer.range_failed(session, &stream, block, leaf, from);
+                }
+            }
             Update::Blocks { session, stream, requested, blocks } => {
                 if let Some(s) = self.chats.get_mut(&session).and_then(|c| c.streams.get_mut(&stream)).filter(|s| !s.loading) {
                     s.view.loaded(requested.clone());

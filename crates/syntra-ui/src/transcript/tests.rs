@@ -6,6 +6,7 @@ mod activity;
 mod reading_drift;
 mod diagram_math;
 mod expanded_content;
+mod transcript_audit;
 mod gestures;
 mod progress;
 mod prompts;
@@ -75,10 +76,13 @@ impl Test {
         Ui { reading_width: 760., activity_detail: self.detail, gfx: &mut self.gfx, palette: DARK, scale: 1., text_scale: 1., now: Instant::now(), now_ms: 0, pointer: None, russian: self.ru, animate: false, next_frame: None }
     }
     fn frame(&mut self) -> FrameStats {
+        self.frame_with_leaves(&[])
+    }
+    fn frame_with_leaves(&mut self, leaves: &[LeafPage]) -> FrameStats {
         let palette = if self.ru { LIGHT } else { DARK };
         self.gfx.begin(palette.background);
         let mut ui = Ui { reading_width: 760., activity_detail: self.detail, gfx: &mut self.gfx, palette, scale: 1., text_scale: 1., now: Instant::now(), now_ms: 0, pointer: None, russian: self.ru, animate: false, next_frame: None };
-        let ctx = DocContext { root: &self.root, status: &self.status, budget: &self.budget, find: &self.find, images: &[], leaves: &[] };
+        let ctx = DocContext { root: &self.root, status: &self.status, budget: &self.budget, find: &self.find, images: &[], leaves };
         self.view.frame(&mut ui, self.area, &mut self.doc, &ctx, &mut self.out)
     }
     fn event(&mut self, event: Event) -> Response {

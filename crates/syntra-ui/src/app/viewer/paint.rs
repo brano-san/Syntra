@@ -253,7 +253,7 @@ impl App {
                     let text_scale = ui.text_scale;
                     if let Some(expanded) = &v.content {
                         ui.text_scale *= expanded.zoom as f32 * 0.01;
-                        rich.view.expand_content(&expanded.block.kind, expanded.wrap);
+                        rich.view.expand_page(&expanded.block.kind, expanded.wrap, expanded.block.pages.as_ref().is_some_and(|p| p.from != 0));
                     }
                     rich.view.column_frame(ui, body, column, &mut rich.doc, &context, &mut effects);
                     ui.text_scale = text_scale;

@@ -77,6 +77,15 @@ pub(super) fn rewrap(id: u64) {
 pub(super) fn table_geometry(id: u64) -> Option<Rc<table::Geometry>> {
     STORE.with_borrow(|store| store.entries.get(&(id, BlockId(0)))?.2.tables.values().next().cloned())
 }
+pub(super) fn parsed(id: u64, block: &Block) -> Option<Rc<Markdown>> {
+    STORE.with_borrow(|store| {
+        let cache = &store.entries.get(&(id, block.id))?.2;
+        if cache.revision != block.revision {
+            return None;
+        }
+        cache.md.clone()
+    })
+}
 pub(super) fn timeline(id: u64, block: BlockId) -> Option<Rc<work::Timeline>> {
     STORE.with_borrow(|store| store.entries.get(&(id, block))?.2.summary.clone())
 }
@@ -137,6 +146,7 @@ pub(super) struct Cache {
     pub lines: HashMap<(Leaf, usize), code::Index>,
     pub tokens: crate::markdown::tokens::Tokens,
     pub pages: super::pages::Pages,
+    pub fences: code::Fences,
     windows: HashMap<usize, (usize, Rc<Rich>)>,
     diagrams: HashMap<usize, (u64, Option<Rc<mermaid::Diagram>>)>,
 }
@@ -153,20 +163,34 @@ pub(super) struct Laid {
 #[derive(Clone, Copy, Hash)]
 pub(super) enum LayoutText<'a> {
     Styled(&'a Rich),
+    AlignedCell { rich: &'a Rich, centered: bool },
     Plain(&'a str, usize),
     Title(&'a str, usize),
     Code { line: &'a str, start: usize, bounds: (usize, usize), tokens: &'a [(u32, u32, crate::markdown::syntax::Tone)], links: bool },
-    Wrapped { text: &'a str, base: usize, language: &'a str },
+    Wrapped { text: &'a str, base: usize, language: &'a str, mapping: Option<&'a Rich> },
 }
 
 impl<'a> LayoutText<'a> {
     fn rich(self, syntax: &mut crate::markdown::tokens::Tokens) -> Cow<'a, Rich> {
         Cow::Owned(match self {
-            Self::Styled(rich) => return Cow::Borrowed(rich),
+            Self::Styled(rich) | Self::AlignedCell { rich, .. } => return Cow::Borrowed(rich),
             Self::Title(text, _) => Rich::plain(text, 0),
             Self::Plain(text, start) => Rich::plain(text, start),
             Self::Code { line, start, tokens, links, .. } => code::styled_line(line, start, tokens, links),
-            Self::Wrapped { text, base, language } => code::styled_listing(text, base, language, syntax),
+            Self::Wrapped { text, base, language, mapping } => {
+                let styled = code::styled_listing(text, base, language, syntax);
+                let Some(map) = mapping else { return Cow::Owned(styled) };
+                let mut rich = Rich::default();
+                for run in styled.runs {
+                    let mut at = run.shown.start;
+                    while at < run.shown.end {
+                        let end = map.runs[map.runs.partition_point(|r| r.shown.end <= at)].shown.end.min(run.shown.end);
+                        rich.push(&text[at..end], map.source(at, false)..map.source(end, true), &run.style);
+                        at = end;
+                    }
+                }
+                rich
+            }
         })
     }
 }
@@ -220,10 +244,21 @@ impl Cache {
     }
 
     pub fn assistant_range(&self, src: &str, range: Range<usize>) -> Markdown {
-        match self.presentation.as_deref() {
-            Some(presentation) => Markdown::with_activities(src, range, presentation),
-            None => Markdown::fragment(&src[range.clone()], range.start),
+        let mut start = range.start;
+        let mut body = None;
+        if let Some(end) = self.fences.continuation(start) {
+            let close = src.get(..end).and_then(|s| s.strip_suffix('\n')).and_then(|s| s.rfind('\n')).map_or(range.end, |i| i + 1);
+            body = Some(start..close.min(range.end));
+            start = end.min(range.end);
         }
+        let mut doc = match self.presentation.as_deref() {
+            Some(presentation) => Markdown::with_activities(src, start..range.end, presentation),
+            None => Markdown::fragment(&src[start..range.end], start),
+        };
+        if let Some(content) = body.filter(|r| !r.is_empty()) {
+            doc.parts.insert(0, crate::markdown::Part { kind: Kind::Code { language: String::new(), content }, ..Default::default() });
+        }
+        doc
     }
 
     pub fn markdown(&mut self, src: &str) -> Rc<Markdown> {
@@ -268,7 +303,7 @@ impl Cache {
         }
         let _span = syntra_gfx::diagnostics::span("markdown.fragment");
         let s = &text[range.clone()];
-        let rich = Rc::new(if s.contains(['$', '*', '_', '[', '`', '~', '<', '&', '\n', ':', '/', '.']) { Markdown::fragment(s, range.start).flatten(text) } else { Rich::plain(s, range.start) });
+        let rich = Rc::new(if self.fences.continuation(range.start).is_some() || s.contains(['$', '*', '_', '[', '`', '~', '<', '&', '\n', ':', '/', '.']) { self.assistant_range(text, range.clone()).flatten(text) } else { Rich::plain(s, range.start) });
         self.windows.insert(range.start, (range.end, rich.clone()));
         rich
     }
@@ -290,6 +325,7 @@ impl Cache {
             + self.tokens.weight()
             + self.lines.capacity() * (size_of::<code::Index>() + 48)
             + self.pages.bytes()
+            + self.fences.bytes()
     }
 
     pub fn layout<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, source: LayoutText<'_>, format: Format, budget: Option<&LayoutBudget>, stats: &mut FrameStats) -> Rc<Laid> {
@@ -300,7 +336,11 @@ impl Cache {
             _ if role == TextRole::Code => selection::Unit::Lines,
             _ => selection::Unit::Block,
         };
-        let format = hash((width.to_bits(), color.0, ui.style(role), ui.line_height(role).to_bits(), ui.palette.dark, ui.russian, wrap, unit));
+        let alignment = match source {
+            LayoutText::AlignedCell { centered, .. } => Some(centered),
+            _ => None,
+        };
+        let format = hash((width.to_bits(), color.0, ui.style(role), ui.line_height(role).to_bits(), ui.palette.dark, ui.russian, wrap, unit, alignment));
         let key = hash((source, format));
         if self.text.contains_key(&key) {
             stats.layout_hits += 1;
@@ -353,6 +393,9 @@ impl Cache {
                     }
                 }
                 stats.layout_bytes += laid.layout.processed_bytes() - before;
+                if let Some(centered) = alignment {
+                    laid.layout.align_wrapped_lines(&laid.rich.text, if centered { 0.5 } else { 1. });
+                }
             }
             if !cached.layout.is_complete() {
                 stats.pending = true

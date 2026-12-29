@@ -122,6 +122,14 @@ impl Viewer {
         }
     }
 
+    pub(in crate::app) fn range_failed(&mut self, session: SessionId, stream: &Scope, block: syntra_core::transcript::BlockId, leaf: crate::model::Leaf, from: u64) {
+        if let Some(page) = self.content.as_mut().and_then(|expanded| expanded.block.pages.as_mut()) {
+            if session == page.session && *stream == page.stream && block == page.block && leaf == page.leaf && page.pending == Some(from) {
+                page.pending = None;
+            }
+        }
+    }
+
     pub(in crate::app) fn receive_range(&mut self, session: SessionId, stream: &Scope, range: &doc::LeafPage) {
         let Some(block) = self.content.as_mut().map(|expanded| &mut expanded.block) else { return };
         let Some(page) = &mut block.pages else { return };
@@ -274,7 +282,9 @@ impl App {
             }
             Command::Wrap if expanded.can_wrap() => expanded.wrap = !expanded.wrap,
             Command::CopySource | Command::CopyPlain | Command::CopyTsv => {
-                let text = if command == Command::CopySource { cx.set_clipboard_text(&expanded.block.source) } else { cx.set_clipboard_text(&expanded.block.copy(command == Command::CopyTsv)) };
+                let result = (command != Command::CopySource).then(|| expanded.block.copy(command == Command::CopyTsv));
+                let value = result.as_deref().unwrap_or(&expanded.block.source);
+                let text = !value.is_empty() && cx.set_clipboard_text(value);
                 let action = Action::Viewer(v.page.key, Step::Content(command));
                 self.copy_source = None;
                 self.copied = self.surface.hits.iter().find(|h| text && self.surface.actions[h.action].1 == action).map(|h| (h.area, Instant::now()));

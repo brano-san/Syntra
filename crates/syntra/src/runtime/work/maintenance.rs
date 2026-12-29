@@ -51,7 +51,7 @@ impl Engine {
                 let Reply::Maintenance(report) = reply else { return Err(Error::InvalidData) };
                 Ok(Output::from(Update::Maintenance { request, result: Ok(report) }))
             });
-            let _ = sender.send(Completed { id, result });
+            let _ = sender.send(Completed { id, result, failed_read: None });
         })?;
         self.pool.maintenance.insert(id, (scope, installing));
         self.pool.pending.insert(id, (Key::Maintenance(request), cancel, 0));

@@ -705,7 +705,11 @@ impl Engine {
     }
 
     fn store_failed(&mut self, id: SessionId, reason: &str) {
+        let failed: Vec<_> = self.storage.reads.iter().filter(|(session, ..)| *session == id).filter_map(|(_, _, effect)| work::read_failure(effect)).collect();
         self.storage.reads.retain(|(session, ..)| *session != id);
+        for update in failed {
+            self.emit(update);
+        }
         self.storage.published.remove(&id);
         if let Some(slot) = self.sessions.get_mut(&id) {
             slot.failed = true;
@@ -715,6 +719,9 @@ impl Engine {
 
     pub(super) fn after_commit(&mut self, id: SessionId, effect: Effect) {
         if self.sessions.get(&id).is_some_and(|s| s.failed) {
+            if let Some(update) = work::read_failure(&effect) {
+                self.emit(update);
+            }
             self.failure(Some(id), phrase!("History requests are paused after a save failure. Copy your draft and reopen the chat.", "После сбоя записи чтение истории приостановлено. Скопируйте черновик и заново откройте чат."));
             return;
         }
@@ -726,6 +733,9 @@ impl Engine {
         }
         if let Some(&through) = self.storage.published.get(&id) {
             if self.storage.reads.len() >= 256 {
+                if let Some(update) = work::read_failure(&effect) {
+                    self.emit(update);
+                }
                 self.failure(Some(id), syntra_store::Error::Busy);
                 return;
             }

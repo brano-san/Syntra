@@ -18,6 +18,8 @@ impl Interactions {
             + self.nodes.capacity() * size_of::<Node>()
             + self.nodes.iter().map(|n| n.name.capacity()).sum::<usize>()
             + self.pan.capacity() * size_of::<(Region, (f32, f32))>()
+            + self.outputs.capacity() * size_of::<((BlockId, Leaf), OutputPosition)>()
+            + self.pages.capacity() * size_of::<((BlockId, Leaf), OpenPage)>()
             + self.code_options.capacity() * size_of::<(Region, code::OptionKind)>()
             + self.folded_files.capacity() * size_of::<(BlockId, Leaf)>()
     }
@@ -111,7 +113,7 @@ impl Interactions {
             Body::Approval { request, .. } => word(&pick(&copy::approval_text(&request.subject), ru), 0),
             Body::Work(group) => {
                 let Leaf::Operation { index, field, part } = hit.leaf else { return None };
-                if let Some(page) = self.pages.get(&(hit.block, hit.leaf)).and_then(|&from| ctx.page(hit.block, hit.leaf, block.revision, from)) {
+                if let Some(page) = self.pages.get(&(hit.block, hit.leaf)).and_then(|page| page.resolve(ctx, block, hit.leaf)) {
                     return word(&page.text, page.from);
                 }
                 let record = group.operations.get(index as usize)?;
@@ -314,8 +316,8 @@ impl TranscriptView {
                 self.pin_header(block);
             }
             Action::CopyTable(block, revision, range, tsv) => {
-                if let Some(content) = doc.block(block).filter(|b| b.revision == revision).and_then(|b| expanded::Source::Table(range).resolve(b, ctx, self)) {
-                    self.complete(CopyResult::Ready(if tsv { content.copy(true) } else { content.source.to_string() }), r, out);
+                if let Some(text) = doc.block(block).filter(|b| b.revision == revision).and_then(|b| self.table_text(b, range, tsv)).filter(|s| !s.is_empty()) {
+                    self.complete(CopyResult::Ready(text), r, out);
                 }
             }
             Action::Enlarge(block, revision, source) => {
@@ -340,15 +342,19 @@ impl TranscriptView {
             Action::More(block, index) => {
                 self.interact.more.insert((block, index));
             }
+            Action::RetryLoad(block) => {
+                self.failed_blocks.remove(&block.0);
+            }
             Action::Page(block, leaf, from) => {
                 cache::discard(self.id, block);
                 self.interact.pan.retain(|(b, l, _), _| (*b, *l) != (block, leaf));
+                self.interact.outputs.remove(&(block, leaf));
                 if from == u64::MAX {
                     self.interact.pages.remove(&(block, leaf));
                     return;
                 }
                 let Some(b) = doc.block(block) else { return };
-                self.interact.pages.insert((block, leaf), from);
+                self.interact.pages.insert((block, leaf), OpenPage { from, revision: b.revision, generation: output_generation(b, leaf), failed: false });
                 if ctx.page(block, leaf, b.revision, from).is_none() && self.interact.loading.insert((block, leaf, from, b.revision)) {
                     out.push(Effect::LoadLeaf { session: self.session, stream: self.scope(), block, leaf, from, limit: 65536 })
                 }
@@ -369,7 +375,7 @@ impl TranscriptView {
             }
             Action::CopyMessage(id) => self.complete(messages::original(doc, id, self.interact.codex, self.russian), r, out),
             Action::Copy(from, to) => {
-                let copy = messages::source(doc, from, to).unwrap_or_else(|| self.copy_range(doc, from, to, None));
+                let copy = messages::source(self, doc, from, to).unwrap_or_else(|| self.copy_range(doc, from, to, None));
                 self.complete(copy, r, out)
             }
             Action::Link(link, cwd) => out.push(Effect::ResolveLink { request: next(), target: ctx.root.target.clone(), base: cwd.unwrap_or_else(|| ctx.root.path.to_string()), link }),
@@ -473,8 +479,10 @@ impl TranscriptView {
                         && if answering {
                             matches!(h.action, Action::Choice(..) | Action::Edit(..) | Action::Reply(..) | Action::DraftReply(..) | Action::ApprovalMode(_))
                         } else {
-                            matches!(h.action, Action::Link(..) | Action::CopyTable(..) | Action::Enlarge(..) | Action::Agent(_) | Action::CopyMessage(_) | Action::Metrics(_) | Action::Copy(..) | Action::Retry(_) | Action::CopyPath(_))
-                                || matches!(h.action, Action::Expand(e) if doc.block(e.block).is_some_and(|b| matches!(b.body, Body::User { .. })))
+                            matches!(
+                                h.action,
+                                Action::Link(..) | Action::CopyTable(..) | Action::Enlarge(..) | Action::Agent(_) | Action::CopyMessage(_) | Action::Metrics(_) | Action::Copy(..) | Action::Retry(_) | Action::RetryLoad(_) | Action::Page(..) | Action::CopyPath(_)
+                            ) || matches!(h.action, Action::Expand(e) if doc.block(e.block).is_some_and(|b| matches!(b.body, Body::User { .. })))
                         }
                 });
                 let count = targets.clone().count();

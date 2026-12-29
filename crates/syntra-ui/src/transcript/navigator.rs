@@ -352,7 +352,7 @@ impl TranscriptView {
         let say = |en, ru| if russian { ru } else { en };
         let loading = say("Loading…", "Загрузка…");
         for block in [Some(id), at].into_iter().flatten() {
-            if doc.block(block).is_none() && self.requests.len() < 4096 && self.requests.insert(block.0) {
+            if doc.block(block).is_none() && !self.failed_blocks.contains(&block.0) && self.requests.len() < 4096 && self.requests.insert(block.0) {
                 out.push(Effect::LoadBlocks { session: self.session, stream: self.scope(), blocks: block.0..block.0 + 1 });
             }
         }
@@ -369,6 +369,7 @@ impl TranscriptView {
                     say("Formatted prompt", "Форматированный запрос").into()
                 }
             }
+            _ if self.failed_blocks.contains(&id.0) => say("Could not load", "Не удалось загрузить").into(),
             _ => loading.into(),
         };
         let answer = match at.map(|a| doc.block(a).map(|b| &b.body)) {
@@ -378,6 +379,7 @@ impl TranscriptView {
             }
             Some(Some(Body::Assistant { text, .. })) => plain(text),
             Some(Some(Body::Notice { severity: Severity::Error, text, .. })) => format!("{} · {}", say("Error", "Ошибка"), plain(text)),
+            Some(None) if at.is_some_and(|id| self.failed_blocks.contains(&id.0)) => say("Could not load", "Не удалось загрузить").into(),
             Some(None) => loading.into(),
             _ if failed => say("Message rejected", "Сообщение отклонено").into(),
             _ if last_failed => say("Reply failed", "Ошибка при получении ответа").into(),
