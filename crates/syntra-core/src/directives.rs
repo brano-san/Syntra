@@ -24,6 +24,14 @@ const MAX_ATTRIBUTES: usize = 32;
 
 pub const AUTOMATION: &str = crate::phrase!("Automation", "Автоматизация");
 
+fn interrupted_reference(ru: bool) -> &'static str {
+    if ru {
+        "Содержимое не получено"
+    } else {
+        "Content not received"
+    }
+}
+
 fn automation_reference(body: &str, ru: bool) -> Option<&'static str> {
     if !body.contains("display_automation") && !body.contains("jawbone_id") && !body.contains("list_automations") {
         return None;
@@ -73,7 +81,14 @@ pub struct Presentation {
     scanned: usize,
     line_start: usize,
     streaming: bool,
+    held: bool,
     literal: Literal,
+}
+
+enum Break {
+    Line,
+    Inside(usize),
+    Held,
 }
 
 #[derive(Default, Debug, Clone)]
@@ -178,6 +193,23 @@ impl Literal {
     }
 }
 
+fn next_reference(line: &str, cursor: &mut usize, context: &mut Literal) -> Option<usize> {
+    loop {
+        let at = *cursor + line[*cursor..].find('\u{e200}')?;
+        let prefix = &line[*cursor..at];
+        if prefix.trim_start().starts_with('>') || prefix.starts_with("    ") || prefix.starts_with('\t') {
+            return None;
+        }
+        if !prefix.is_empty() {
+            context.consume(prefix);
+        }
+        *cursor = at + '\u{e200}'.len_utf8();
+        if !context.active() && !prefix.ends_with('\\') {
+            return Some(at);
+        }
+    }
+}
+
 impl Presentation {
     pub fn has_rows(&self) -> bool {
         !self.activities.is_empty() || !self.literals.is_empty()
@@ -227,7 +259,7 @@ impl Presentation {
             *self = Self::default();
         }
         let added = &text[self.scanned..];
-        if streaming && text.len() - self.line_start > MAX_LINE && !text[self.line_start..].starts_with(':') && !added.contains(['\n', '\u{e200}', '\u{e201}']) {
+        if streaming && !self.held && text.len() - self.line_start > MAX_LINE && !text[self.line_start..].starts_with(':') && !added.contains(['\n', '\u{e200}', '\u{e201}']) {
             if self.visible_end == self.scanned {
                 self.visible_end = text.len();
             }
@@ -242,10 +274,21 @@ impl Presentation {
             self.literals.pop();
         }
         self.visible_end = text.len();
-        for (i, _) in text[self.scanned..].match_indices('\n') {
-            let end = self.scanned + i;
-            self.line(text, &text[self.line_start..end], false, ru);
-            self.line_start = end + 1;
+        let mut from = if std::mem::take(&mut self.held) { self.line_start } else { self.scanned };
+        while let Some(i) = text[from..].find('\n') {
+            let end = from + i;
+            match self.line_break(text, end, streaming) {
+                Break::Line => {
+                    self.line(text, &text[self.line_start..end], false, ru);
+                    self.line_start = end + 1;
+                    from = self.line_start;
+                }
+                Break::Inside(next) => from = next,
+                Break::Held => {
+                    self.held = true;
+                    break;
+                }
+            }
         }
         let tail = &text[self.line_start..];
         if tail.len() <= MAX_LINE || tail.starts_with(':') || tail.contains('\u{e200}') || !streaming {
@@ -263,31 +306,68 @@ impl Presentation {
         }
     }
 
-    fn automation(&mut self, text: &str, line: &str, pending: bool, ru: bool) {
-        let mut cursor = 0;
-        let mut context = self.literal.clone();
-        while let Some(i) = line[cursor..].find('\u{e200}') {
-            let at = cursor + i;
-            let rest = &line[at..];
-            let prefix = &line[cursor..at];
-            if prefix.trim_start().starts_with('>') || prefix.starts_with("    ") || prefix.starts_with('\t') {
-                return;
-            }
-            if !prefix.is_empty() {
-                context.consume(prefix);
-            }
-            cursor = at + '\u{e200}'.len_utf8();
-            if context.active() || prefix.ends_with('\\') {
+    fn line_break(&self, text: &str, end: usize, streaming: bool) -> Break {
+        let line = &text[self.line_start..end];
+        if self.plain_tail.is_some() || self.literal.active() || self.literal.example || !line.contains(GENUI) {
+            return Break::Line;
+        }
+        let (mut cursor, mut context) = (0, self.literal.clone());
+        while let Some(at) = next_reference(line, &mut cursor, &mut context) {
+            let Some(payload) = line[at..].strip_prefix(GENUI) else { continue };
+            if let Some(size) = payload.find(GENUI_END) {
+                cursor = at + GENUI.len() + size + GENUI_END.len_utf8();
                 continue;
             }
+            let start = self.line_start + at + GENUI.len();
+            let limit = text.floor_char_boundary((start + MAX_LINE).min(text.len()));
+            let whole = limit == text.len();
+            let mut values = serde_json::Deserializer::from_str(&text[start..limit]).into_iter::<serde_json::Value>();
+            return match values.next() {
+                Some(Ok(serde_json::Value::Object(_))) => {
+                    let stop = start + values.byte_offset();
+                    let rest = text[stop..limit].trim_start();
+                    if stop <= end {
+                        Break::Line
+                    } else if rest.starts_with(GENUI_END) {
+                        Break::Inside(limit - rest.len() + GENUI_END.len_utf8())
+                    } else if rest.is_empty() && whole && streaming {
+                        Break::Held
+                    } else {
+                        Break::Inside(stop)
+                    }
+                }
+                Some(Err(error)) if !error.is_eof() => Break::Line,
+                Some(Err(_)) | None if whole && streaming => Break::Held,
+                Some(Err(_)) | None if whole => Break::Inside(text.len()),
+                _ => Break::Line,
+            };
+        }
+        Break::Line
+    }
+
+    fn reference(&mut self, text: &str, source: Range<usize>, label: &str) {
+        let same = self.activities.last().is_some_and(|a| a.kind == Kind::Automation && text[a.source.end..source.start].trim().is_empty() && text[a.source.clone()] == text[source.clone()]);
+        let title = if same { "" } else { label };
+        self.activities.push(Activity { kind: Kind::Automation, title_start: source.start, source, title: title.to_owned() });
+    }
+
+    fn automation(&mut self, text: &str, line: &str, pending: bool, ru: bool) {
+        let (mut cursor, mut context) = (0, self.literal.clone());
+        while let Some(at) = next_reference(line, &mut cursor, &mut context) {
+            let rest = &line[at..];
             let start = self.line_start + at;
+            let last = text[self.line_start + line.len()..].trim().is_empty();
             let Some(payload) = rest.strip_prefix(GENUI) else {
-                if pending && GENUI.starts_with(rest) {
+                if GENUI.starts_with(rest) && pending {
                     self.visible_end = start;
                     return;
                 }
+                if GENUI.starts_with(rest) && last && self.activities.len() < MAX_ACTIVITIES {
+                    self.reference(text, start..start + rest.len(), interrupted_reference(ru));
+                }
                 continue;
             };
+            let mut interrupted = false;
             let (body, size) = if let Some((body, _)) = payload.split_once(GENUI_END) {
                 (body, GENUI.len() + body.len() + GENUI_END.len_utf8())
             } else if pending {
@@ -296,19 +376,23 @@ impl Presentation {
             } else {
                 let bounded = &payload[..payload.floor_char_boundary(MAX_LINE.min(payload.len()))];
                 let mut values = serde_json::Deserializer::from_str(bounded).into_iter::<serde_json::Value>();
-                let len = if matches!(values.next(), Some(Ok(serde_json::Value::Object(_)))) { values.byte_offset() } else { payload.len() };
+                let len = match values.next() {
+                    Some(Ok(serde_json::Value::Object(_))) => values.byte_offset(),
+                    value => {
+                        interrupted = last && value.is_none_or(|value| value.is_err_and(|error| error.is_eof()));
+                        payload.len()
+                    }
+                };
                 (&payload[..len], GENUI.len() + len)
             };
-            let Some(label) = automation_reference(body, ru) else {
+            let Some(label) = automation_reference(body, ru).or_else(|| interrupted.then(|| interrupted_reference(ru))) else {
                 continue;
             };
             cursor = at + size;
             if self.activities.len() >= MAX_ACTIVITIES {
                 return;
             }
-            let same = self.activities.last().is_some_and(|a| a.kind == Kind::Automation && text[a.source.end..start].trim().is_empty() && text[a.source.clone()] == rest[..size]);
-            let title = if same { "" } else { label };
-            self.activities.push(Activity { kind: Kind::Automation, source: start..start + size, title_start: start, title: title.to_owned() });
+            self.reference(text, start..start + size, label);
         }
     }
 
