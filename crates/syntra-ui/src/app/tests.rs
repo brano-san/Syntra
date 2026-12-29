@@ -43,6 +43,7 @@ mod providers;
 mod accounts;
 mod desktop;
 mod history;
+mod input_audit;
 use syntra_core::session::{SessionState, Resume};
 use syntra_gfx::testing::TestText;
 use syntra_gfx::shell::Placement;
@@ -59,9 +60,13 @@ struct Window {
     copied: String,
     clipboard_failed: bool,
     announcement: String,
+    compositions_cancelled: usize,
 }
 impl WindowCx for Window {
     fn hide(&mut self) {}
+    fn cancel_composition(&mut self) {
+        self.compositions_cancelled += 1
+    }
     fn request_frame(&mut self) {
         self.frames += 1
     }
