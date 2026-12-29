@@ -779,3 +779,17 @@ fn file_review_requires_a_full_prior_snapshot_and_a_small_patch() {
         assert!(s.agent_edit(LINK, &"test".into(), "f").is_none());
     }
 }
+
+#[test]
+fn a_requested_disconnect_is_not_reported_as_a_lost_connection() {
+    for (reason, expected) in [
+        (DisconnectReason::Requested, ("Interrupted: Syntra closed the connection. Nothing was sent again.", "Прервано: Syntra закрыла подключение. Повторной отправки не было.")),
+        (DisconnectReason::ProcessExited, ("Interrupted: the connection was lost", "Прервано: связь потеряна")),
+    ] {
+        let mut state = state();
+        turn(&mut state, "t1");
+        feed(&mut state, AgentEvent::Disconnected { reason, detail: String::new(), resumable: true });
+        let notes: Vec<_> = state.transcript().live().filter_map(|b| if let Body::Notice { text, .. } = &b.body { Some(text.to_string()) } else { None }).collect();
+        assert_eq!(notes, [format!("\u{1e}{}\u{1f}{}\u{1e}", expected.0, expected.1)]);
+    }
+}

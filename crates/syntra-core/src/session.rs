@@ -837,7 +837,12 @@ impl SessionState {
             stream.transcript.close();
         }
         if self.status.turn.is_some() {
-            self.note(at_ms, phrase!("Interrupted: the connection was lost", "Прервано: связь потеряна"));
+            let text = if reason == DisconnectReason::Requested {
+                phrase!("Interrupted: Syntra closed the connection. Nothing was sent again.", "Прервано: Syntra закрыла подключение. Повторной отправки не было.")
+            } else {
+                phrase!("Interrupted: the connection was lost", "Прервано: связь потеряна")
+            };
+            self.note(at_ms, text);
         }
         if !self.unwritten_replies.is_empty() {
             self.unwritten_replies.clear();

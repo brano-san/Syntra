@@ -14,14 +14,16 @@ fn restart_does_not_repeat_an_interrupted_turn() {
     s.wait_text("streaming");
     let restored = s.tree();
     assert!(!has(&restored, Role::Button, "Stop"));
-    let marked = nodes(&restored, Role::Text).iter().any(|n| n.name.to_lowercase().contains("interrupted"));
+    assert_eq!(count(&restored, Role::Text, "Interrupted: Syntra closed the connection. Nothing was sent again."), 1, "{}", describe(&restored));
     s.shot("interrupted");
+    let mut s = s.restart(true, 1.);
+    s.wait_text("Прервано: Syntra закрыла подключение. Повторной отправки не было.");
+    let mut s = s.restart(false, 1.);
+    s.wait_text("streaming");
     s.say(0, "text fresh");
     s.answer("fresh");
     let tree = s.tree();
     assert_eq!(count(&tree, Role::Text, "slow 20"), 1);
     assert_eq!(count(&tree, Role::Text, "fresh"), 1);
-
-    assert!(marked, "the restored partial answer is not marked interrupted");
     s.close();
 }
