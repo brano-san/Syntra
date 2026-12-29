@@ -429,6 +429,8 @@ pub struct Question {
     pub multiple: bool,
     pub free_text: bool,
     pub secret: bool,
+    #[serde(skip)]
+    pub optional: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

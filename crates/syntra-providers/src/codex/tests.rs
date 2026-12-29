@@ -5,6 +5,7 @@ use syntra_core::transcript::Body;
 use syntra_core::target::TargetPath;
 
 mod questions;
+mod calls;
 mod limits;
 
 const SID: SessionId = SessionId(1);

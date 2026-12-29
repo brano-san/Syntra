@@ -188,7 +188,7 @@ fn async_questions(v: &Value) -> Option<Arc<[Question]>> {
                 choices.push(QuestionChoice { label: field(option)?, description: String::new() });
             }
         }
-        questions.push(Question { id: i.to_string(), header: String::new(), text, choices, multiple: false, free_text: true, secret: false });
+        questions.push(Question { id: i.to_string(), header: String::new(), text, choices, multiple: false, free_text: true, secret: false, optional: false });
     }
     Some(questions.into())
 }

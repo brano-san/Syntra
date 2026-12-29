@@ -160,7 +160,7 @@ fn questions(answered: bool) -> Body {
         .into_iter()
         .map(|(label, description)| QuestionChoice { label: label.into(), description: description.into() })
         .collect();
-    let item = Question { id: "platform".into(), header: "Test matrix".into(), text: "Which environments should we include?".into(), multiple: true, choices, free_text: true, secret: false };
+    let item = Question { id: "platform".into(), header: "Test matrix".into(), text: "Which environments should we include?".into(), multiple: true, choices, free_text: true, secret: false, optional: false };
     approval(ApprovalSubject::Questions(vec![item]), vec![ApprovalChoice::Answer, ApprovalChoice::Deny], answered.then_some(ApprovalResolution::Answered))
 }
 

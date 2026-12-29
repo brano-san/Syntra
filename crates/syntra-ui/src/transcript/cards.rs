@@ -41,6 +41,10 @@ impl Questions {
                 self.clear(id);
             }
         }
+        let gone: Vec<_> = self.sent.iter().filter(|(_, (id, _))| !status.approvals.iter().any(|p| p.request.id == *id)).map(|(block, _)| *block).collect();
+        for block in gone {
+            self.clear(block);
+        }
         self.sent.retain(|_, (id, seen)| {
             let Some(p) = status.approvals.iter().find(|p| p.request.id == *id) else { return false };
             if p.answered {
@@ -71,7 +75,7 @@ impl Questions {
     }
     fn items<'a>(&self, block: &'a Block, status: &'a SessionStatus) -> Option<&'a [Question]> {
         match &block.body {
-            Body::Approval { request, resolution: None, .. } if !self.sent.contains_key(&block.id) && ready(status, request, block.id) => match &request.subject {
+            Body::Approval { request, resolution: None, .. } if !self.sent.contains_key(&block.id) => match &waiting(status, request, block.id)?.subject {
                 ApprovalSubject::Questions(items) => Some(items),
                 _ => None,
             },
@@ -138,11 +142,12 @@ impl Questions {
             if index >= item.choices.len() {
                 return;
             }
+            let selected = chosen.contains(&index);
             if !item.multiple {
                 chosen.clear();
                 self.input.remove(&key);
             }
-            if chosen.contains(&index) {
+            if selected && (item.multiple || item.optional) {
                 chosen.retain(|i| *i != index)
             } else {
                 chosen.push(index)
@@ -166,6 +171,9 @@ impl Questions {
             if let Some(s) = self.input.get(&key).filter(|s| !s.trim().is_empty()) {
                 selected.push(s.clone())
             }
+            if selected.is_empty() && q.optional {
+                continue;
+            }
             if selected.is_empty() {
                 return None;
             }
@@ -176,22 +184,37 @@ impl Questions {
 
     pub fn reply(&mut self, block: &Block, id: ApprovalId, i: usize, status: &SessionStatus, session: SessionId) -> Option<Effect> {
         let Body::Approval { request, resolution: None, .. } = &block.body else { return None };
-        if self.sent.contains_key(&block.id) || id != request.id || !ready(status, request, block.id) {
+        if self.sent.contains_key(&block.id) || id != request.id {
             return None;
         }
+        let request = waiting(status, request, block.id)?;
         let option = request.options.get(i)?;
         let answers = match (&request.subject, &option.kind) {
             (ApprovalSubject::Questions(questions), ApprovalChoice::Answer) => self.answers(block.id, questions)?,
             _ => Answers::default(),
         };
-        self.clear(block.id);
+        if self.focus.is_some_and(|(focused, _)| focused == block.id) {
+            self.focus = None;
+        }
+        if let ApprovalSubject::Questions(questions) = &request.subject {
+            let secret = |(asked, index): &(BlockId, usize)| *asked == block.id && questions.get(*index).is_none_or(|question| question.secret);
+            self.chosen.retain(|key, _| !secret(key));
+            self.input.retain(|key, _| !secret(key));
+        }
         self.sent.insert(block.id, (id, false));
         Some(Effect::Agent(CommandEnvelope { session, connection: id.connection, command: AgentCommand::ResolveApproval { id, option: option.id.clone(), answers, note: None } }))
     }
 }
 
-fn ready(status: &SessionStatus, request: &ApprovalRequest, block: BlockId) -> bool {
-    status.connection == Some(request.id.connection) && status.approvals.iter().any(|p| p.block == block && !p.answered && p.request == *request)
+fn waiting<'a>(status: &'a SessionStatus, request: &ApprovalRequest, block: BlockId) -> Option<&'a ApprovalRequest> {
+    let pending = status.approvals.iter().find(|p| p.block == block && !p.answered && p.request.id == request.id).filter(|_| status.connection == Some(request.id.connection))?;
+    let mut shown = request.clone();
+    if let (ApprovalSubject::Questions(shown), ApprovalSubject::Questions(asked)) = (&mut shown.subject, &pending.request.subject) {
+        for (shown, asked) in shown.iter_mut().zip(asked) {
+            shown.optional = asked.optional;
+        }
+    }
+    (shown == pending.request).then_some(&pending.request)
 }
 
 pub(super) fn restates(proposal: &str, steps: &[PlanStep]) -> bool {
@@ -425,7 +448,9 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
                 }
             }
             Body::Approval { request, worker, resolution } => {
-                let enabled = resolution.is_none() && ready(self.context.status, request, block) && !self.interact.questions.sent.contains_key(&block);
+                let live = waiting(self.context.status, request, block).filter(|_| resolution.is_none() && !self.interact.questions.sent.contains_key(&block));
+                let enabled = live.is_some();
+                let request = live.unwrap_or(request);
                 let title = match resolution {
                     Some(ApprovalResolution::Allowed) => self.say("Allowed on this PC", "Разрешено на ПК"),
                     Some(ApprovalResolution::Denied) if matches!(request.subject, ApprovalSubject::Questions(_)) => self.say("Question skipped", "Вопрос пропущен"),
@@ -502,8 +527,15 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
                 if let ApprovalSubject::Questions(items) = &request.subject {
                     let mut offset = 0;
                     for (q, item) in items.iter().enumerate() {
-                        if !item.header.is_empty() {
-                            self.label(self.rect(22.).inset(gap, 0.), pick(&item.header, self.ui.russian), role, p.secondary);
+                        if !item.header.is_empty() || item.optional {
+                            let header = pick(&item.header, self.ui.russian);
+                            let optional = self.say("optional", "необязательно");
+                            let header = match (item.optional, header.is_empty()) {
+                                (false, _) => header,
+                                (true, true) => optional.into(),
+                                (true, false) => format!("{header} · {optional}").into(),
+                            };
+                            self.label(self.rect(22.).inset(gap, 0.), header, role, p.secondary);
                             self.y += self.px(22.)
                         }
                         let question = pick(&item.text, self.ui.russian);
@@ -714,10 +746,10 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
             .options
             .iter()
             .map(|opt| {
-                let name = if matches!(request.subject, ApprovalSubject::Questions(_)) && opt.kind == ApprovalChoice::Deny { self.say("Skip", "Пропустить").to_owned() } else { Lang(self.ui.russian).option(opt) };
+                let name = if matches!(request.subject, ApprovalSubject::Questions(_)) && opt.kind == ApprovalChoice::Deny && opt.detail.is_none() { self.say("Skip", "Пропустить").to_owned() } else { Lang(self.ui.russian).option(opt) };
                 let hint = match opt.kind {
                     ApprovalChoice::Answer if shortcuts => "   Alt+A",
-                    ApprovalChoice::Deny if shortcuts => "   Alt+D",
+                    ApprovalChoice::Deny if shortcuts && opt.detail.is_none() => "   Alt+D",
                     _ => "",
                 };
                 let display = format!("{name}{hint}");

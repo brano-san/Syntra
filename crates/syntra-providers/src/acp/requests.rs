@@ -141,7 +141,7 @@ fn form(params: &Value) -> Option<ApprovalSubject> {
         }
         let header = identifier(field(property, "title")).unwrap_or(name);
         let text = identifier(field(property, "description")).unwrap_or(message);
-        questions.push(Question { id: name.into(), header: header.into(), text: text.into(), choices, multiple, free_text, secret: false });
+        questions.push(Question { id: name.into(), header: header.into(), text: text.into(), choices, multiple, free_text, secret: false, optional: false });
     }
     Some(ApprovalSubject::Questions(questions))
 }

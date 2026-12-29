@@ -38,7 +38,7 @@ fn questions(input: &Value) -> Vec<Question> {
         .filter_map(|q| {
             let text = q["question"].as_str()?;
             let choices = items(&q["options"]).iter().map(|o| QuestionChoice { label: string(o, "label").into(), description: string(o, "description").into() }).collect();
-            Some(Question { id: text.into(), header: string(q, "header").into(), text: text.into(), choices, multiple: q["multiSelect"] == true, free_text: q["allowFreeText"] != false, secret: q["secret"] == true || q["isSecret"] == true })
+            Some(Question { id: text.into(), header: string(q, "header").into(), text: text.into(), choices, multiple: q["multiSelect"] == true, free_text: q["allowFreeText"] != false, secret: q["secret"] == true || q["isSecret"] == true, optional: false })
         })
         .collect()
 }
