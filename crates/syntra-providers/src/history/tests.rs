@@ -30,7 +30,7 @@ fn codex_import_event_only_and_mirrored_messages() {
 #[test]
 fn codex_import_filters_only_secrets() {
     for prose in ["Change password validation", "<task-list>process</task-list>", "Which strings start with sk-?", "Cookie support", "authorization dialog"] {
-        assert_eq!(visible(prose), prose);
+        assert_eq!(visible(prose, &mut 0), prose);
     }
     for (value, secret) in [
         ("before password=fixture-only after", "fixture-only"),
@@ -43,17 +43,126 @@ fn codex_import_filters_only_secrets() {
         ("before password: |\n  fixture-only\n  second\nafter", "fixture-only"),
         ("before https://user:fixture-only@localhost/x after", "fixture-only"),
         (concat!("before -----BEGIN ", "TEST PRIVATE KEY-----\nfixture-only\n-----END TEST PRIVATE KEY----- after"), "fixture-only"),
+        (concat!("before password=-----BEGIN ", "TEST PRIVATE KEY-----\nfixture-only\n-----END TEST PRIVATE KEY----- after"), "fixture-only"),
+        (concat!("before password=\"-----BEGIN ", "TEST PRIVATE KEY-----\nfixture-only\n-----END TEST PRIVATE KEY-----\nafter"), "fixture-only"),
+        ("before password=\"first\nfixture-only\" after", "fixture-only"),
+        ("before token={\"value\":\n\"fixture-only\"} after", "fixture-only"),
         (r#"before {"client_secret":"fixture only"} after"#, "fixture only"),
         (r#"before {"clientSecret":{"value":"fixture only"}} after"#, "fixture only"),
         ("before Authorization: Bearer fixture-only\nafter", "fixture-only"),
         ("before sk-abcdefghijklmnopqrstuvwxyz0123456789 after", "abcdefghijklmnopqrstuvwxyz"),
         ("before Cookie: user=fixture; other=private\nafter", "private"),
     ] {
-        let masked = visible(value);
+        let mut warnings = 0;
+        let masked = visible(value, &mut warnings);
+        assert_eq!(warnings, 1);
         assert!(!masked.contains(secret));
         assert!(masked.contains("before") && masked.contains("after"));
         assert_eq!(syntra_core::phrase::pick(&masked, false).matches("[Sensitive field omitted]").count(), 1);
     }
+}
+
+#[test]
+fn import_masks_individual_values_and_counts_every_warning() {
+    let mut parser = codex_parser();
+    parser.line(serde_json::json!({"type":"session_meta","payload":{"id":ID}}).to_string().as_bytes()).unwrap();
+    let normal = "Rename the task-list widget. Check disk-usage of the build folder. Add a password field. Explain how a cookie banner works.";
+    let mut lines = vec![normal, "token: { type: String, data: '}' } TAIL", "let token = [first, second]; TAIL", "password={value} TAIL", "password=\"synthetic\nTAIL", "before sk-synthetic-value TAIL", "password: \"synthetic\" TAIL"];
+    for text in &lines {
+        parser.line(serde_json::json!({"type":"event_msg","payload":{"type":"user_message","message":text}}).to_string().as_bytes()).unwrap();
+    }
+    let archive = parser.import().unwrap();
+    assert!(archive.preview.damaged);
+    assert_eq!(archive.warnings as usize, lines.len() - 1);
+    for ((_, record), original) in archive.records.iter().zip(lines.drain(..)) {
+        let Record::User { text, .. } = record else { panic!() };
+        if original == normal {
+            assert_eq!(text.as_ref(), normal);
+        } else {
+            assert!(text.contains("TAIL") && !text.contains("synthetic") && text.contains('\u{1e}'));
+        }
+    }
+}
+
+#[test]
+fn tool_input_is_redacted_before_encoding_and_keeps_paths_and_line_breaks() {
+    use serde_json::json;
+    let input = json!({"content":"const password = \"synthetic\";\n// Authorization: Bearer synthetic\nTAIL","file_path":"src/task-list.rs","fields":[{"client_secret":"synthetic"}],"args":["--password","synthetic","other"]});
+    for format in [Format::Claude, Format::Codex] {
+        let mut parser = if format == Format::Claude {
+            let mut parser = format.preview(TargetPath { target: Target::Local, path: format!("history/{ID}.jsonl").into() }, 1, 0);
+            parser.line(json!({"type":"user","sessionId":ID,"message":{"content":"Write file"}}).to_string().as_bytes()).unwrap();
+            parser
+        } else {
+            let mut parser = codex_parser();
+            parser.line(json!({"type":"session_meta","payload":{"id":ID}}).to_string().as_bytes()).unwrap();
+            parser.line(br#"{"type":"event_msg","payload":{"type":"user_message","message":"Write file"}}"#).unwrap();
+            parser
+        };
+        let row = if format == Format::Claude {
+            json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"write","name":"Write","input":input}]}})
+        } else {
+            json!({"type":"response_item","payload":{"type":"function_call","name":"Write","call_id":"write","arguments":input.to_string()}})
+        };
+        parser.line(row.to_string().as_bytes()).unwrap();
+        let archive = parser.import().unwrap();
+        assert_eq!(archive.warnings, 4);
+        let Record::Tool { operation, .. } = &archive.records[1].1 else { panic!() };
+        let value = syntra_core::phrase::pick(operation.input.as_deref().unwrap(), false);
+        assert!(!value.contains("synthetic"));
+        let parsed: Value = serde_json::from_str(&value).unwrap();
+        assert_eq!(parsed["file_path"], "src/task-list.rs");
+        assert_eq!(parsed["args"][2], "other");
+        assert!(parsed["content"].as_str().unwrap().ends_with("\nTAIL"));
+    }
+}
+
+#[test]
+fn claude_rewind_keeps_only_the_last_main_chain_including_tool_records() {
+    use serde_json::json;
+    let mut parser = Format::Claude.preview(TargetPath { target: Target::Local, path: format!("history/{ID}.jsonl").into() }, 1, 0);
+    for (id, parent, role, content) in [
+        ("a", None, "user", json!("first")),
+        ("b", Some("a"), "assistant", json!("answer")),
+        ("c", Some("b"), "user", json!("ABANDONED")),
+        ("d", Some("c"), "assistant", json!([{"type":"tool_use","id":"gone","name":"Write"}])),
+        ("e", Some("b"), "user", json!("kept prompt")),
+        ("f", Some("e"), "assistant", json!([{"type":"tool_use","id":"kept","name":"Read"},{"type":"text","text":"kept answer"}])),
+        ("g", Some("b"), "user", json!("SUBAGENT PROMPT")),
+        ("h", Some("b"), "user", json!("TEAM MESSAGE")),
+    ] {
+        let row = json!({"type":role,"sessionId":ID,"uuid":id,"parentUuid":parent,"message":{"role":role,"content":content},"isSidechain":id=="g","teamName":(id=="h").then_some("group")});
+        parser.line(row.to_string().as_bytes()).unwrap();
+    }
+    let archive = parser.import().unwrap();
+    assert_eq!(archive.preview.count, Some(4));
+    assert_eq!(archive.records.len(), 5);
+    assert!(matches!(&archive.records[3].1, Record::Tool { operation, .. } if operation.title == "Read"));
+    let messages: Vec<_> = archive
+        .records
+        .iter()
+        .filter_map(|(_, r)| match r {
+            Record::User { text, .. } => Some(text.as_ref()),
+            Record::Assistant { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(messages, ["first", "answer", "kept prompt", "kept answer"]);
+}
+
+#[test]
+fn codex_combined_context_is_not_a_prompt_but_similar_user_text_survives() {
+    let mut parser = codex_parser();
+    let instructions = "# AGENTS.md instructions for /work\n<INSTRUCTIONS>Test</INSTRUCTIONS>";
+    let env = "<environment_context>mock</environment_context>";
+    let context = serde_json::json!({"type":"response_item","payload":{"role":"user","content":[{"type":"input_text","text":instructions},{"type":"input_text","text":env}]}});
+    parser.line(context.to_string().as_bytes()).unwrap();
+    parser.line(br#"{"type":"event_msg","payload":{"type":"user_message","message":"Fix the parser"}}"#).unwrap();
+    let archive = parser.import().unwrap();
+    assert_eq!(archive.preview.title, "Fix the parser");
+    assert_eq!(archive.preview.count, Some(1));
+    assert!(!injected_context(&format!("{instructions} Please explain {env}")));
+    assert!(!injected_context(&format!("{env} explain")));
 }
 
 #[test]

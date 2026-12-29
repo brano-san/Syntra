@@ -29,4 +29,19 @@ fn windows_paths_do_not_fold_linux_profiles() {
     let path = r"C:\Actual\Sessions";
     assert_eq!(path_eq(&Target::Local, path, "c:/actual/sessions"), cfg!(windows));
     assert!(!path_eq(&Target::wsl("other", "Example", "dev"), "/work/Repo", "/work/repo"));
+    let home = TargetPath { target: Target::Local, path: r"C:\Users\Mock".into() };
+    let default = r"C:\Users\Mock/.codex";
+    let configured = r"c:\users\mock\.codex";
+    let canonical = r"C:\Users\Mock\.codex";
+    assert_eq!(profile_id(&home, default) == profile_id(&home, configured), cfg!(windows));
+    assert_ne!(profile_id(&home, default), profile_id(&home, r"C:\Users\Other\.codex"));
+    if cfg!(windows) {
+        let aliases = legacy_profiles(&home, configured, canonical, default);
+        for path in [configured, default, canonical, "C:/Users/Mock/.codex"] {
+            assert!(aliases.contains(&legacy_profile(&home, path)));
+        }
+        assert!(!aliases.contains(&legacy_profile(&home, "C:/Users/Other/.codex")));
+    }
+    let wsl = TargetPath { target: Target::wsl("other", "Example", "dev"), path: "/home/dev".into() };
+    assert_ne!(profile_id(&wsl, "/work/Repo"), profile_id(&wsl, "/work/repo"));
 }

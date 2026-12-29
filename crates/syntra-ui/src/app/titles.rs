@@ -1,45 +1,37 @@
 use super::*;
 
+fn private_location(lower: &str) -> bool {
+    ["https://", "http://", ":\\", "/home/", "/users/", "/mnt/"].iter().any(|k| lower.contains(k))
+}
+
 pub(super) fn private(text: &str) -> bool {
     if text.len() > 1024 || text.contains(char::is_control) {
         return true;
     }
     let lower = text.to_lowercase();
-    [
-        "bearer ",
-        "authorization",
-        "cookie",
-        "sk-",
-        "password",
-        "access_token",
-        "refresh_token",
-        "client_secret",
-        "private key",
-        "api_key",
-        "api-key",
-        "apikey",
-        "token=",
-        "token:",
-        "secret=",
-        "пароль",
-        "ghp_",
-        "github_pat_",
-        "ssh-",
-        "https://",
-        "http://",
-        ":\\",
-        "/home/",
-        "/users/",
-        "/mnt/",
-    ]
-    .iter()
-    .any(|k| lower.contains(k))
+    private_location(&lower)
+        || ["bearer ", "authorization", "cookie", "sk-", "password", "access_token", "refresh_token", "client_secret", "private key", "api_key", "api-key", "apikey", "token=", "token:", "secret=", "пароль", "ghp_", "github_pat_", "ssh-"]
+            .iter()
+            .any(|k| lower.contains(k))
+        || text.split_whitespace().any(|word| word.len() >= 32 && word.is_ascii() && word.bytes().any(|b| b.is_ascii_digit()))
+}
+
+fn private_task(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    let keys = ["authorization", "cookie", "password", "access_token", "refresh_token", "client_secret", "api_key", "api-key", "apikey", "token", "secret", "пароль"];
+    keys.iter().any(|&key| {
+        lower.match_indices(key).any(|(at, k)| {
+            let rest = &lower[at + k.len()..];
+            rest.trim_start_matches(['\\', '"', '\'', ' ', '\t']).starts_with([':', '=', '>']) || lower[..at].ends_with("--") && rest.starts_with(char::is_whitespace) || rest.starts_with(" is ")
+        })
+    }) || lower.match_indices("sk-").any(|(i, _)| (i == 0 || !lower.as_bytes()[i - 1].is_ascii_alphanumeric()) && lower[i + 3..].starts_with(|c: char| c.is_ascii_alphanumeric()))
+        || ["bearer ", "private key", "ghp_", "github_pat_", "ssh-"].iter().any(|k| lower.contains(k))
         || text.split_whitespace().any(|word| word.len() >= 32 && word.is_ascii() && word.bytes().any(|b| b.is_ascii_digit()))
 }
 
 pub(super) fn local(prompt: &str) -> Option<String> {
     let s = &prompt[..prompt.floor_char_boundary(8192.min(prompt.len()))];
-    let mut parts = s.split(['\n', ';', '!', '?']).flat_map(|x| x.split(". ")).map(|p| p.trim().trim_start_matches(['#', '-', '*', ' '])).filter(|x| !x.is_empty());
+    let mut parts = s.split(['\n', ';', '!', '?']).flat_map(|x| x.split(". ")).map(|p| p.trim().trim_start_matches(['#', '*', ' ']).trim_start_matches("- ")).filter(|x| !x.is_empty());
     let first = parts.next()?;
     let task = std::iter::once(first)
         .chain(parts)
@@ -49,8 +41,12 @@ pub(super) fn local(prompt: &str) -> Option<String> {
         })
         .unwrap_or(first);
     let task = ["Задача: ", "Task: ", "Цель: ", "Goal: "].iter().find_map(|p| task.strip_prefix(p)).unwrap_or(task);
-    let title: String = task.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(80).collect();
-    (!title.is_empty() && !private(&title)).then_some(title)
+    let task = task.split_whitespace().filter(|s| !private_location(&s.to_ascii_lowercase())).collect::<Vec<_>>().join(" ");
+    if private_task(&task) || task.contains(char::is_control) {
+        return None;
+    }
+    let title: String = task.chars().take(80).collect();
+    (!title.is_empty()).then_some(title)
 }
 
 fn enabled(settings: &syntra_core::records::Settings, provider: ProviderKind) -> bool {

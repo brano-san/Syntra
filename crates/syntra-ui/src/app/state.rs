@@ -464,6 +464,7 @@ impl App {
                 }
             }
             Update::ImportListing { request, listing } => self.import_listing(request, listing),
+            Update::DiscoveredHistory { request, groups } => self.discovered_history(request, groups),
             Update::Compared { request, result } => self.compared(request, result),
             Update::TurnDetails { request, preview } => self.turn_details(request, preview),
             Update::Statistics { request, report } => self.receive_stats(request, report),
@@ -472,6 +473,7 @@ impl App {
             Update::Imported { request, session, warnings } => {
                 let added = session.as_ref().map(|s| s.meta.id);
                 if let Some(session) = session {
+                    self.discovered.remove(&session.meta);
                     self.chats.insert(session.meta.id, Chat::stored(*session));
                     self.sidebar_dirty = true;
                 }
@@ -706,6 +708,7 @@ impl App {
             Update::ProjectOrderSaved { order, success } => self.projects_saved(order, success),
             Update::ProjectDeleted(project) => {
                 self.projects.retain(|p| p.id != project);
+                self.prune_discovered();
                 let before = self.settings.project_models.len();
                 self.settings.project_models.retain(|rule| rule.project != project);
                 if self.settings.project_models.len() != before {
@@ -721,6 +724,7 @@ impl App {
             Update::Project(project) => {
                 self.projects.retain(|p| p.id != project.id);
                 self.projects.push(project);
+                self.prune_discovered();
                 self.sidebar_dirty = true;
             }
             Update::WorkspaceAdded { project, workspace } => {
@@ -764,9 +768,11 @@ impl App {
                 }
                 self.availability.host_changed(&target, &status, &self.settings.logins);
                 self.hosts.insert(target, status);
+                self.prune_discovered();
             }
             Update::Targets(t) => {
                 self.set_targets(t);
+                self.prune_discovered();
                 self.finish_discovery();
             }
             Update::Setup { provider, .. } if !self.settings.enabled(provider) => {}
@@ -1121,6 +1127,7 @@ fn weight(u: &Update) -> usize {
         Update::TurnDetails { preview: Some(p), .. } => p.context.capacity() + p.label.capacity(),
         Update::SideReply { text, .. } | Update::PromptSuggestion { text, .. } => text.capacity(),
         Update::Compared { result: Ok(report), .. } => report.messages.iter().map(|message| message.text.capacity() + 32).sum(),
+        Update::DiscoveredHistory { groups, .. } if !groups.is_empty() => 8 << 20,
         Update::Git { stats: Some(stats), .. } => stats.files.iter().map(|file| file.path.capacity() + 96).sum::<usize>() + stats.worktree.capacity() + stats.branch.capacity() + 128,
         Update::GitData { data: Ok(data), .. } => data.weight(),
         Update::Fonts { families: paths, .. } | Update::FileSuggestions { paths: Some(paths), .. } => paths.iter().map(|p| p.capacity() + 24).sum(),

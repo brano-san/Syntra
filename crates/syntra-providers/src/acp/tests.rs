@@ -376,6 +376,28 @@ fn repeated_rpc_withdraws_queued_consent_even_after_resolution() {
 }
 
 #[test]
+fn permission_preserves_ordinary_words_and_declines_sensitive_values() {
+    for path in ["src/task-list.rs", "disk-usage", "password-field", "cookie-banner", "authorization-dialog"] {
+        let mut req = permission(json!(1));
+        req["params"]["toolCall"] = json!({"toolCallId":"task-list","title":path,"kind":"read","rawInput":{"path":path}});
+        let out = frame(&mut active(), req);
+        assert!(matches!(&question(&out).subject, ApprovalSubject::Tool { input, .. } if input.contains(path)));
+    }
+    for command in ["password=synthetic-value", "Authorization: Bearer synthetic-value", "sk-synthetic-value", "Cookie: synthetic-value", "--password synthetic-value", "<password>synthetic-value</password>"] {
+        let mut req = permission(json!(1));
+        req["params"]["toolCall"]["rawInput"]["command"] = json!(command);
+        let out = frame(&mut active(), req);
+        assert_eq!(wire(&out)["result"]["outcome"]["outcome"], "cancelled");
+        assert!(!format!("{out:?}").contains("synthetic-value"));
+    }
+    let mut req = permission(json!(1));
+    req["params"]["toolCall"]["rawInput"]["args"] = json!(["--password", "synthetic-value"]);
+    let out = frame(&mut active(), req);
+    assert_eq!(wire(&out)["result"]["outcome"]["outcome"], "cancelled");
+    assert!(!format!("{out:?}").contains("synthetic-value"));
+}
+
+#[test]
 fn permission_diff_requires_complete_changes_and_cannot_hide_a_command() {
     let valid = json!({"type":"diff","path":"file.rs","newText":"new"});
     let invalid = json!({"type":"diff","path":"file.rs"});

@@ -36,7 +36,7 @@ fn items(v: &Value) -> &[Value] {
 }
 
 fn identifier(s: &str) -> Option<&str> {
-    (!s.trim().is_empty() && s.len() <= 512 && !s.contains(char::is_control) && !crate::credential(s) && !tools::credentials(s)).then_some(s)
+    (!s.trim().is_empty() && s.len() <= 512 && !s.contains(char::is_control) && !tools::credentials(s)).then_some(s)
 }
 
 fn tool_id(s: &str) -> Option<&str> {

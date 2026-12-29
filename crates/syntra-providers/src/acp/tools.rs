@@ -23,7 +23,13 @@ pub(super) fn credentials(text: &str) -> bool {
         return true;
     }
     let fields = ["authorization", "cookie", "password", "access_token", "refresh_token", "client_secret", "api_key", "api-key", "apikey"];
-    fields.iter().any(|&field| text.match_indices(field).any(|(at, name)| text[at + name.len()..].trim_start_matches(['"', '\'', ' ', '\t']).starts_with([':', '='])))
+    fields.iter().any(|&field| {
+        text.match_indices(field).any(|(at, name)| {
+            let rest = &text[at + name.len()..];
+            let tail = rest.trim_start_matches(['\\', '"', '\'', ' ', '\t']);
+            tail.starts_with([':', '=', '>']) || text[..at].ends_with("--") && (rest.starts_with(char::is_whitespace) || tail.starts_with(','))
+        })
+    })
 }
 
 fn operation_kind(kind: &str) -> OperationKind {
@@ -57,11 +63,11 @@ fn operation(agent: AcpAgent, v: &Value, cwd: &str, old: Option<&Operation>) -> 
         old.and_then(|op| op.input.clone())
     } else {
         let s = v["rawInput"].to_string();
-        (s.len() <= 64 << 10 && !crate::credential(&s) && !credentials(&s)).then(|| s.into())
+        (s.len() <= 64 << 10 && !credentials(&s)).then(|| s.into())
     };
     let paths = if v["locations"].is_array() { items(&v["locations"]).iter().filter_map(|l| identifier(field(l, "path")).map(str::to_string)).take(32).collect() } else { old.map(|op| op.paths.clone()).unwrap_or_default() };
-    let cwd = v["rawInput"]["cwd"].as_str().filter(|p| p.len() <= 8192 && config::absolute(p) && !crate::credential(p)).or_else(|| old.and_then(|op| op.cwd.as_deref())).unwrap_or(cwd);
-    let title = if crate::credential(title) || credentials(title) { phrase!("Hidden tool input", "Параметры инструмента скрыты") } else { title };
+    let cwd = v["rawInput"]["cwd"].as_str().filter(|p| p.len() <= 8192 && config::absolute(p) && !credentials(p)).or_else(|| old.and_then(|op| op.cwd.as_deref())).unwrap_or(cwd);
+    let title = if credentials(title) { phrase!("Hidden tool input", "Параметры инструмента скрыты") } else { title };
     let title = if agent == AcpAgent::Vibe && named == "skill" {
         identifier(field(meta, "skill_name")).map(|skill| format!("{} · {skill}", phrase!("Skill", "Навык")))
     } else if agent == AcpAgent::Qwen && meta["provenance"] == "mcp" {

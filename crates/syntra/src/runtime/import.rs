@@ -1,6 +1,8 @@
 use super::*;
 use sha2::{Digest, Sha256};
 mod comparison;
+mod discovery;
+pub(super) use discovery::Discovery;
 mod lineage;
 #[cfg(test)]
 mod tests;
@@ -17,6 +19,19 @@ use syntra_ui::effect::StoredSession;
 const MAX_FILES: usize = 8192;
 const PREVIEW_BYTES: usize = 256 << 10;
 const CHUNK: u32 = 256 << 10;
+
+#[derive(Default)]
+struct ScanBudget {
+    total: usize,
+    visited: usize,
+    directories: usize,
+}
+
+impl ScanBudget {
+    fn exhausted(&self) -> bool {
+        self.visited >= MAX_FILES || self.total >= 8 << 20 || self.directories >= MAX_FILES
+    }
+}
 
 pub(super) struct Imported {
     pub request: u64,
@@ -38,6 +53,63 @@ pub(super) struct Roots {
     project: Option<TargetPath>,
     format: Format,
     profile: u64,
+    legacy: Arc<[u64]>,
+}
+
+fn normalized(target: &Target, path: &str) -> String {
+    if cfg!(windows) && target.is_local() {
+        path.replace('\\', "/").to_ascii_lowercase()
+    } else {
+        path.to_owned()
+    }
+}
+
+fn profile_id(home: &TargetPath, base: &str) -> u64 {
+    let mut hash = Sha256::new();
+    hash.update(b"syntra-history-profile-v1\0");
+    if let Target::Wsl(wsl) = &home.target {
+        hash.update(wsl.registration.as_bytes());
+        hash.update([0]);
+        hash.update(wsl.user.as_bytes());
+        hash.update([0]);
+    }
+    hash.update(normalized(&home.target, &home.path));
+    hash.update([0]);
+    hash.update(normalized(&home.target, base));
+    let bytes: [u8; 32] = hash.finalize().into();
+    u64::from_le_bytes(bytes.first_chunk().copied().unwrap_or_default()) >> 1
+}
+
+fn legacy_profile(home: &TargetPath, base: &str) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    home.hash(&mut h);
+    base.hash(&mut h);
+    h.finish() >> 1
+}
+
+fn legacy_profiles(home: &TargetPath, base: &str, canonical: &str, default: &str) -> Arc<[u64]> {
+    let mut legacy = vec![legacy_profile(home, canonical)];
+    for path in [base, default, canonical] {
+        if path_eq(&home.target, path, canonical) {
+            legacy.push(legacy_profile(home, path));
+            if cfg!(windows) && home.target.is_local() {
+                for variant in [path.replace('/', "\\"), path.replace('\\', "/"), normalized(&home.target, path)] {
+                    legacy.push(legacy_profile(home, &variant));
+                }
+            }
+        }
+    }
+    legacy.sort_unstable();
+    legacy.dedup();
+    legacy.into()
+}
+
+fn interrupted(error: &Error) -> bool {
+    matches!(error, Error::Cancelled | Error::Closed | Error::TargetMismatch | Error::Service(_)) || matches!(error, Error::Host(e) if matches!(e.kind, HostErrorKind::Cancelled | HostErrorKind::TargetMismatch))
+}
+
+fn profile_path(target: &Target, path: &str) -> bool {
+    work::valid_path(target, path) && if cfg!(windows) && target.is_local() { std::path::Path::new(path).is_absolute() } else { path.starts_with('/') }
 }
 
 fn path_eq(target: &Target, left: &str, right: &str) -> bool {
@@ -56,20 +128,31 @@ fn parse_error(issue: Issue) -> Error {
 }
 
 impl Roots {
-    pub(super) fn new(home: TargetPath, provider: ProviderKind) -> Result<Self> {
+    pub(super) fn new(home: TargetPath, provider: ProviderKind, port: &dyn WorkPort, cancel: &Cancellation) -> Result<Self> {
         let Capability::Local { format, .. } = capability(provider) else { return Err(Error::Unsupported) };
         let (variable, directory, _) = format.location();
         let configured = |name| std::env::var(name).ok().filter(|s| !s.is_empty());
         let override_dir = home.target.is_local().then(|| (format == Format::Qwen).then(|| configured("QWEN_RUNTIME_DIR")).flatten().or_else(|| configured(variable))).flatten();
-        let base = override_dir.unwrap_or_else(|| format!("{}/{directory}", home.path.trim_end_matches(['/', '\\'])));
-        let base = base.trim_end_matches(['/', '\\']);
-        if base.starts_with("//") || base.starts_with("\\\\") || base.chars().any(char::is_control) || !(base.starts_with('/') || cfg!(windows) && home.target.is_local() && std::path::Path::new(base).is_absolute()) {
+        let default = format!("{}/{directory}", home.path.trim_end_matches(['/', '\\']));
+        let base = override_dir.as_deref().unwrap_or(&default).trim_end_matches(['/', '\\']);
+        if !profile_path(&home.target, base) {
             return Err(Error::InvalidData);
         }
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        home.hash(&mut h);
-        base.hash(&mut h);
-        Ok(Self { root: TargetPath { target: home.target, path: base.into() }, project: None, format, profile: h.finish() >> 1 })
+        let Reply::Stat(stat) = port.request(&home.target, Request::Stat { path: base.into(), base: None }, cancel)? else { return Err(Error::InvalidData) };
+        if !stat.directory || !profile_path(&home.target, &stat.path) {
+            return Err(Error::InvalidData);
+        }
+        let profile = profile_id(&home, &stat.path);
+        let legacy = legacy_profiles(&home, base, &stat.path, &default);
+        Ok(Self { root: TargetPath { target: home.target, path: stat.path.into() }, project: None, format, profile, legacy })
+    }
+
+    pub(super) fn browse(home: TargetPath, provider: ProviderKind, port: &dyn WorkPort, cancel: &Cancellation) -> Result<Listing> {
+        match Self::new(home, provider, port, cancel) {
+            Ok(roots) => roots.scan(port, cancel),
+            Err(Error::Host(e)) if e.kind == HostErrorKind::NotFound => Ok(Listing::default()),
+            Err(error) => Err(error),
+        }
     }
 
     pub(super) fn for_project(mut self, root: Option<&TargetPath>) -> Self {
@@ -139,26 +222,23 @@ impl Roots {
 
     pub(super) fn scan(&self, port: &dyn WorkPort, cancel: &Cancellation) -> Result<Listing> {
         let _span = syntra_gfx::diagnostics::span("history.scan");
-        self.scan_matching(port, cancel, None)
+        self.scan_matching(port, cancel, None, &mut ScanBudget::default())
     }
 
-    fn scan_matching(&self, port: &dyn WorkPort, cancel: &Cancellation, suffix: Option<&str>) -> Result<Listing> {
+    fn scan_matching(&self, port: &dyn WorkPort, cancel: &Cancellation, suffix: Option<&str>, budget: &mut ScanBudget) -> Result<Listing> {
         let mut paths: Vec<String> = self.format.location().2.iter().map(|s| s.to_string()).collect();
         let mut listing = Listing::default();
-        let mut total = 0;
-        let mut visited = 0;
-        let mut directories = 0;
         'scan: while let Some(path) = paths.pop() {
             cancel.check()?;
-            directories += 1;
-            if directories > MAX_FILES {
+            budget.directories += 1;
+            if budget.directories > MAX_FILES {
                 listing.truncated = true;
                 break;
             }
             match self.verify(port, cancel, &path, true) {
                 Ok(_) => {}
                 Err(Error::Host(e)) if e.kind == HostErrorKind::NotFound => continue,
-                Err(Error::Cancelled) => return Err(Error::Cancelled),
+                Err(error) if interrupted(&error) => return Err(error),
                 Err(_) => {
                     listing.unreadable += 1;
                     continue;
@@ -167,7 +247,15 @@ impl Roots {
             let mut after = None;
             loop {
                 let request = Request::List { path: self.file(&path).path.to_string(), after: after.clone(), limit: 256 };
-                let Reply::Entries { entries, truncated } = port.request(&self.root.target, request, cancel)? else { return Err(Error::InvalidData) };
+                let (entries, truncated) = match port.request(&self.root.target, request, cancel) {
+                    Ok(Reply::Entries { entries, truncated }) => (entries, truncated),
+                    Ok(_) => return Err(Error::InvalidData),
+                    Err(error @ Error::Host(_)) if !interrupted(&error) => {
+                        listing.unreadable += 1;
+                        continue 'scan;
+                    }
+                    Err(error) => return Err(error),
+                };
                 if truncated && entries.last().is_none_or(|entry| Some(&entry.name) <= after.as_ref()) {
                     return Err(Error::InvalidData);
                 }
@@ -186,8 +274,8 @@ impl Roots {
                         }
                         continue;
                     }
-                    visited += 1;
-                    if visited > MAX_FILES || total >= 8 << 20 {
+                    budget.visited += 1;
+                    if budget.visited > MAX_FILES || budget.total >= 8 << 20 {
                         listing.truncated = true;
                         break 'scan;
                     }
@@ -195,11 +283,12 @@ impl Roots {
                         continue;
                     }
                     match self.parse(port, cancel, &relative, true, None).and_then(|file| file.parser.finish_preview(file.complete).map_err(parse_error)) {
-                        Ok(row) => {
-                            total += row.title.len() + row.file.path.len() + row.source.directory.len() + 512;
+                        Ok(mut row) => {
+                            row.lineage.legacy_profiles = self.legacy.clone();
+                            budget.total += row.title.len() + row.file.path.len() + row.source.directory.len() + 512;
                             listing.rows.push(Arc::new(row));
                         }
-                        Err(Error::Cancelled) => return Err(Error::Cancelled),
+                        Err(error) if interrupted(&error) => return Err(error),
                         Err(error) if suffix.is_some() => return Err(error),
                         Err(_) => listing.unreadable += 1,
                     }
@@ -280,7 +369,7 @@ impl Engine {
             self.emit(Update::ImportFailed { request, message: Error::TargetMismatch.to_string() });
             return;
         }
-        let same_archive = |meta: &SessionMeta| &meta.root.target == target && meta.provider == provider && meta.history.source.as_ref().is_some_and(|s| s.session == preview.source.session && s.profile == preview.source.profile);
+        let same_archive = |meta: &SessionMeta| &meta.root.target == target && meta.provider == provider && meta.history.source.as_ref().is_some_and(|s| s.session == preview.source.session && preview.profiles().any(|id| id == s.profile));
         let same_source = |meta: &SessionMeta| {
             same_archive(meta) && (!stamp.recovered || meta.history.import_stamp.as_ref().is_some_and(|s| s.recovered))
                 || &meta.root.target == target && meta.provider == provider && (meta.external_id.as_ref() == Some(&preview.source.session) || meta.history.previous.iter().any(|(key, _)| key == &preview.source.session))

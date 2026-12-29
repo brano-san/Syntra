@@ -1078,6 +1078,7 @@ impl App {
             }
             A::CreateBranch(..) | A::Recover(..) | A::Include(..) | A::AddContext(..) | A::Diagnose(..) | A::SelectPrompt(..) | A::RunUtility(_) | A::RunSlash(_) | A::RunRemote(_) | A::Worktree(..) | A::Diff(..) => {}
             A::OpenImport(project) => self.open_import(project),
+            A::OpenDiscovered => self.open_discovered(0),
             A::Import(import::Choice::Add) => {
                 if self.popup.as_ref().is_some_and(|p| p.kind == Panel::Import) && !self.importing.blocks_restart() {
                     if let Some(t) = self.request(Request::Folder(None, None)) {

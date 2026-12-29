@@ -6,6 +6,50 @@ use syntra_core::document::BlockMeta;
 use syntra_core::transcript::Block;
 
 #[test]
+fn focus_discovery_is_opt_in_and_discards_late_results_after_opt_out() {
+    let mut app = scene(1);
+    let mut window = Window::default();
+    let focus = |app: &mut App, window: &mut Window| {
+        app.event(Event::Focus(false), window);
+        app.event(Event::Focus(true), window);
+        app.take_effects().into_iter().find_map(|effect| match effect {
+            Effect::DiscoverHistory { request, workspaces } => Some((request, workspaces)),
+            _ => None,
+        })
+    };
+    assert!(focus(&mut app, &mut window).is_none());
+    app.setting(preferences::Setting::DiscoverHistory);
+    app.projects[1].archived = true;
+    app.hosts.clear();
+    let (request, workspaces) = focus(&mut app, &mut window).unwrap();
+    assert_eq!(workspaces.len(), 2);
+    assert!(workspaces.iter().all(|w| w.root.target.is_local()));
+    app.setting(preferences::Setting::DiscoverHistory);
+    let workspace = workspaces[0].clone();
+    let mut listing = Listing::default();
+    listing.rows.push(Arc::new(Preview {
+        lineage: Default::default(),
+        provider: ProviderKind::Claude,
+        file: TargetPath { target: Target::Local, path: "history.jsonl".into() },
+        source: HistorySource { session: "test".into(), profile: 1, directory: workspace.root.path.to_string(), agent: None },
+        size: 1,
+        title: "Test conversation".into(),
+        model: None,
+        date: None,
+        at_ms: 0,
+        count: Some(1),
+        damaged: false,
+    }));
+    let groups = vec![crate::effect::CliHistory { provider: ProviderKind::Claude, workspace, listing }];
+    app.update(Update::DiscoveredHistory { request, groups });
+    app.drain();
+    assert!(app.discovery_label().is_none());
+    assert!(focus(&mut app, &mut window).is_none());
+    app.setting(preferences::Setting::DiscoverHistory);
+    assert!(app.discovery_label().is_none());
+}
+
+#[test]
 fn import_paging_selected_filter_cancel_and_late_results() {
     let mut a = scene(1);
     a.settings.claude = false;

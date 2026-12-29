@@ -40,6 +40,7 @@ enum Key {
     Copy,
     History,
     Import(u64, ProviderKind),
+    Discover,
     Compare(u64),
     Export(u64),
     InspectTurn(u64),
@@ -76,6 +77,7 @@ impl Key {
             Effect::Statistics { request, .. } => Key::Statistics(*request),
             Effect::SearchHistory { .. } => Key::History,
             Effect::BrowseImport { request, provider, .. } => Key::Import(*request, *provider),
+            Effect::DiscoverHistory { .. } => Key::Discover,
             Effect::CompareHistory { request, .. } => Key::Compare(*request),
             Effect::ExportChat { request, .. } => Key::Export(*request),
             Effect::InspectTurn { request, .. } => Key::InspectTurn(*request),
@@ -112,6 +114,7 @@ impl Key {
 }
 
 enum Check {
+    Discovery(Box<import::Discovery>),
     Icon(icons::Task),
     History(Box<import::Check>),
     Edit(Box<AgentEdit>),
@@ -242,6 +245,11 @@ impl Pool {
                 c.cancel();
             }
         }
+    }
+
+    pub(super) fn cancel_discovery(&mut self) {
+        self.deferred.retain(|(_, e, _)| !matches!(e, Effect::DiscoverHistory { .. }));
+        self.cancel(Key::Discover);
     }
 
     pub fn cancel_all(&self) {
@@ -417,6 +425,7 @@ impl Engine {
             Key::Image(_) => phrase!("Could not load the image.", "Не удалось загрузить изображение."),
             Key::GalleryIndex(_) | Key::GalleryPage(_) => phrase!("Could not load images from this chat.", "Не удалось загрузить изображения чата."),
             Key::History => phrase!("Could not search chat history.", "Не удалось выполнить поиск по истории чатов."),
+            Key::Discover => phrase!("Could not check for new CLI chats.", "Не удалось проверить новые чаты CLI."),
             Key::Find(_) => phrase!("Could not search this chat.", "Не удалось выполнить поиск в чате."),
             Key::InspectTurn(_) => phrase!("Could not load turn details.", "Не удалось загрузить подробности хода."),
             Key::Statistics(_) => phrase!("Cannot load statistics.", "Не удалось загрузить статистику."),
@@ -439,6 +448,23 @@ impl Engine {
     }
     pub(super) fn job(&mut self, effect: Effect) {
         let key = Key::of(&effect);
+        if let Effect::DiscoverHistory { workspaces, .. } = &effect {
+            if self.settings.discover_cli_history && self.closing.is_none() && !workspaces.is_empty() {
+                if workspaces.iter().any(|w| w.root.target.is_local()) && !self.hosts.get(&Target::Local).is_some_and(|host| host.ready) {
+                    self.pool.cancel_discovery();
+                    if self.pool.deferred.len() < 64 {
+                        self.pool.deferred.push_back((Target::Local, effect, 0));
+                        self.connect(Target::Local);
+                    }
+                    return;
+                }
+                let check = self.discovery(workspaces);
+                if let Err(error) = self.pool.queue_with_check(effect, None, &[], Some(Check::Discovery(check))) {
+                    self.work_failed(key, error);
+                }
+            }
+            return;
+        }
         if let Effect::CheckImage { key, file } = &effect {
             if self.closing.is_none()
                 && self.window
@@ -582,6 +608,7 @@ impl Engine {
             return;
         }
         if let Key::Import(_, provider) = key {
+            self.pool.cancel_discovery();
             if !self.settings.enabled(provider) {
                 self.work_failed(key, Error::Unsupported);
                 return;
@@ -1077,17 +1104,22 @@ impl Job {
             effect => effect,
         };
         let update = match effect {
+            Effect::DiscoverHistory { request, workspaces } => {
+                let Some(Check::Discovery(check)) = self.check else { return Err(Error::InvalidData) };
+                let groups = check.scan(port, c, &workspaces)?;
+                Update::DiscoveredHistory { request, groups }
+            }
             Effect::CompareHistory { .. } => {
                 let Some(Check::History(check)) = self.check else { return Err(Error::InvalidData) };
                 let result = check.compare(port, c);
                 return Ok(Output { comparison: Some((check, result)), ..Output::default() });
             }
             Effect::BrowseImport { request, provider, .. } => {
-                let listing = import::Roots::new(self.root.ok_or(Error::InvalidData)?, provider)?.scan(port, c).map_err(import_error)?;
+                let listing = import::Roots::browse(self.root.ok_or(Error::InvalidData)?, provider, port, c).map_err(import_error)?;
                 Update::ImportListing { request, listing }
             }
             Effect::ImportOne { request, entry, project, workspace } => {
-                let (archive, stamp) = import::Roots::new(self.root.ok_or(Error::InvalidData)?, entry.provider)?.for_project(Some(&workspace.root)).load(port, c, &entry).map_err(import_error)?;
+                let (archive, stamp) = import::Roots::new(self.root.ok_or(Error::InvalidData)?, entry.provider, port, c)?.for_project(Some(&workspace.root)).load(port, c, &entry).map_err(import_error)?;
                 return Ok(Output { archive: Some(Box::new(import::Imported { request, project, workspace, archive, stamp })), ..Output::default() });
             }
             Effect::WatchGit { roots, include_untracked } => {

@@ -1,3 +1,5 @@
+use serde_json::Value;
+
 const HIDDEN: &str = syntra_core::phrase!("[Sensitive field omitted]", "[Конфиденциальное поле скрыто]");
 
 fn quoted_end(s: &str, quote: u8) -> usize {
@@ -8,7 +10,61 @@ fn quoted_end(s: &str, quote: u8) -> usize {
         }
         escaped = !escaped && b == b'\\';
     }
-    s.len()
+    line_end(s)
+}
+
+fn line_end(s: &str) -> usize {
+    s.find(['\r', '\n']).unwrap_or(s.len())
+}
+
+fn private_key_end(s: &str) -> Option<usize> {
+    let header = "-----begin";
+    let line = s.strip_prefix(header)?.lines().next()?;
+    let end = line.find(" private key-----")? + " private key-----".len();
+    let tag = format!("-----end{}", &line[..end]);
+    Some(s.find(&tag).map_or(s.len(), |i| i + tag.len()))
+}
+
+fn bracket_end(value: &str) -> usize {
+    let mut field = serde_json::Deserializer::from_str(value).into_iter::<serde::de::IgnoredAny>();
+    if matches!(field.next(), Some(Ok(_))) {
+        return field.byte_offset();
+    }
+    let mut stack = Vec::new();
+    let mut quote = None;
+    let mut escaped = false;
+    for (i, b) in value.bytes().enumerate() {
+        if let Some(q) = quote {
+            if b == q && !escaped {
+                quote = None;
+            }
+            escaped = !escaped && b == b'\\';
+        } else {
+            match b {
+                b'\'' | b'"' | b'\x60' => quote = Some(b),
+                b'{' => stack.push(b'}'),
+                b'[' => stack.push(b']'),
+                b'}' | b']' => {
+                    if stack.pop() != Some(b) {
+                        break;
+                    }
+                    if stack.is_empty() {
+                        return i + 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    line_end(value)
+}
+
+fn sensitive_field(field: &str, original: &str) -> bool {
+    let name = field.trim_start_matches('-');
+    matches!(name, "cookie" | "set-cookie" | "authorization" | "proxy-authorization" | "bearer")
+        || ["password", "passwd", "access_token", "accesstoken", "refresh_token", "refreshtoken", "client_secret", "clientsecret", "api_key", "api-key", "apikey", "id_token", "jwt", "auth_token", "secret_key", "token"]
+            .iter()
+            .any(|key| name == *key || name.strip_suffix(key).is_some_and(|p| p.ends_with(['_', '-']) || original.trim_start_matches('-').as_bytes().get(p.len()).is_some_and(u8::is_ascii_uppercase)))
 }
 
 fn secret(s: &str, original: &str, xml: bool) -> Option<(usize, usize)> {
@@ -19,26 +75,17 @@ fn secret(s: &str, original: &str, xml: bool) -> Option<(usize, usize)> {
         let end = authority.find(|c: char| c.is_whitespace() || "/?#".contains(c)).unwrap_or(authority.len());
         return authority[..end].rfind('@').filter(|i| *i > 0).map(|i| (start, start + i));
     }
-    if field == "-----begin" {
-        let line = s.lines().next()?;
-        if let Some(i) = line.find(" private key-----") {
-            let tag = format!("-----end{}", &line[field.len()..i + " private key-----".len()]);
-            return Some((0, s.find(&tag).map_or(s.len(), |i| i + tag.len())));
-        }
+    if let Some(end) = private_key_end(s) {
+        return Some((0, end));
     }
-    let token = field.starts_with("sk-") && field.len() > 3 || field.starts_with("ghp_") || field.starts_with("github_pat_");
+    let token = field.starts_with("sk-") && field.len() >= 11 || field.starts_with("ghp_") || field.starts_with("github_pat_");
     if token {
         return Some((0, s.find(|c: char| !c.is_ascii_alphanumeric() && !"_-.=".contains(c)).unwrap_or(s.len())));
     }
     let name = field.trim_start_matches('-');
     let header = matches!(name, "cookie" | "set-cookie" | "authorization" | "proxy-authorization");
     let bearer = name == "bearer";
-    if !header
-        && !bearer
-        && !["password", "passwd", "access_token", "accesstoken", "refresh_token", "refreshtoken", "client_secret", "clientsecret", "api_key", "api-key", "apikey", "id_token", "jwt", "auth_token", "secret_key", "token"]
-            .iter()
-            .any(|key| name == *key || name.strip_suffix(key).is_some_and(|p| p.ends_with(['_', '-']) || original.trim_start_matches('-').as_bytes().get(p.len()).is_some_and(u8::is_ascii_uppercase)))
-    {
+    if !sensitive_field(field, original) {
         return None;
     }
     if xml && (rest.starts_with('>') || rest.starts_with(char::is_whitespace)) {
@@ -56,7 +103,9 @@ fn secret(s: &str, original: &str, xml: bool) -> Option<(usize, usize)> {
     };
     let start = s.len() - value.len();
     let first = *value.as_bytes().first()?;
-    let (a, b) = if matches!(first, b'|' | b'>') && value.lines().next()?.trim_end_matches(['-', '+']).len() == 1 {
+    let (a, b) = if let Some(end) = private_key_end(value) {
+        (start, start + end)
+    } else if matches!(first, b'|' | b'>') && value.lines().next()?.trim_end_matches(['-', '+']).len() == 1 {
         let mut end = 0;
         for (i, line) in value.split_inclusive('\n').enumerate() {
             if i > 0 && !line.starts_with(char::is_whitespace) {
@@ -66,20 +115,19 @@ fn secret(s: &str, original: &str, xml: bool) -> Option<(usize, usize)> {
         }
         (start, start + value[..end].trim_end().len())
     } else if matches!(first, b'\'' | b'"' | b'\x60') {
-        (start + 1, start + 1 + quoted_end(&value[1..], first))
+        let content = &value[1..];
+        (start + 1, start + 1 + quoted_end(content, first).max(private_key_end(content).unwrap_or_default()))
     } else if value.starts_with(['[', '{']) {
-        let mut field = serde_json::Deserializer::from_str(value).into_iter::<serde::de::IgnoredAny>();
-        let end = if matches!(field.next(), Some(Ok(_))) { field.byte_offset() } else { value.len() };
-        (start, start + end)
+        (start, start + bracket_end(value))
     } else if header || value.starts_with("\\\"") {
-        (start, start + value.find(['\r', '\n']).unwrap_or(value.len()))
+        (start, start + line_end(value))
     } else {
         (start, start + value.find(|c: char| c.is_whitespace() || "'\"\x60".contains(c)).unwrap_or(value.len()))
     };
     (a < b).then_some((a, b))
 }
 
-pub(super) fn visible(input: &str) -> String {
+pub(super) fn visible(input: &str, warnings: &mut u32) -> String {
     let input = input.replace(['\u{1e}', '\u{1f}'], "");
     let lower = input.to_ascii_lowercase();
     let mut out = String::new();
@@ -111,6 +159,7 @@ pub(super) fn visible(input: &str) -> String {
             secret(&lower[start..], word, start > 0 && lower.as_bytes()[start - 1] == b'<')
         };
         if let Some((a, b)) = span {
+            *warnings = warnings.saturating_add(1);
             out.push_str(&input[copied..start + a]);
             out.push_str(HIDDEN);
             copied = start + b;
@@ -122,6 +171,51 @@ pub(super) fn visible(input: &str) -> String {
     }
     out.push_str(&input[copied..]);
     out
+}
+
+fn redact(value: &mut Value, warnings: &mut u32) {
+    match value {
+        Value::String(s) => *s = visible(s, warnings),
+        Value::Array(values) => {
+            let mut hide_next = false;
+            for v in values {
+                if hide_next {
+                    *v = Value::String(HIDDEN.into());
+                    *warnings = warnings.saturating_add(1);
+                    hide_next = false;
+                } else {
+                    hide_next = v.as_str().is_some_and(|s| s.starts_with("--") && sensitive_field(&s.to_ascii_lowercase(), s));
+                    redact(v, warnings);
+                }
+            }
+        }
+        Value::Object(fields) => {
+            for (key, mut v) in std::mem::take(fields) {
+                let key = visible(&key, warnings);
+                if sensitive_field(&key.to_ascii_lowercase(), &key) {
+                    v = Value::String(HIDDEN.into());
+                    *warnings = warnings.saturating_add(1);
+                } else {
+                    redact(&mut v, warnings);
+                }
+                fields.insert(key, v);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(super) fn input(mut value: Value, warnings: &mut u32) -> String {
+    redact(&mut value, warnings);
+    let escaped = Value::String(HIDDEN.into()).to_string();
+    value.to_string().replace(escaped.trim_matches('"'), HIDDEN)
+}
+
+pub(super) fn arguments(s: &str, warnings: &mut u32) -> String {
+    match serde_json::from_str(s) {
+        Ok(v @ (Value::Object(_) | Value::Array(_))) => input(v, warnings),
+        _ => visible(s, warnings),
+    }
 }
 
 pub(super) fn title(input: &str) -> Option<String> {
