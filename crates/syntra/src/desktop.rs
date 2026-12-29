@@ -24,7 +24,8 @@ use syntra_windows as platform;
 
 const PASTE_FOLDER: &str = ".local/share/syntra/attachments";
 const READ_STEP: u32 = 512 << 10;
-const DOCUMENTS: &[&str] = &["png", "jpg", "jpeg", "webp", "gif", "bmp", "ico", "pdf", "txt", "md", "log", "csv", "json", "toml", "yaml", "yml", "xml", "rs", "c", "cpp", "h", "css"];
+const MEDIA: &[&str] = &["png", "jpg", "jpeg", "webp", "gif", "bmp", "ico", "pdf"];
+const TEXTS: &[&str] = &["txt", "md", "log", "csv", "json", "toml", "yaml", "yml", "xml", "rs", "c", "cpp", "h", "css"];
 
 pub enum SaveSource {
     File(TargetPath),
@@ -61,20 +62,24 @@ fn native_path(source: &TargetPath) -> Result<PathBuf> {
     }
 }
 
+fn listed(path: &Path, extensions: &[&str]) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| extensions.iter().any(|known| known.eq_ignore_ascii_case(e)))
+}
+
+#[cfg(unix)]
+fn executable_text(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    listed(path, TEXTS) && path.symlink_metadata().is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn executable_text(_: &Path) -> bool {
+    false
+}
+
 fn open_document(path: &Path) -> bool {
-    if !path.extension().and_then(|e| e.to_str()).is_some_and(|e| DOCUMENTS.iter().any(|known| known.eq_ignore_ascii_case(e))) {
+    if !(listed(path, MEDIA) || listed(path, TEXTS)) || !path.symlink_metadata().is_ok_and(|meta| meta.is_file()) || executable_text(path) {
         return false;
-    }
-    let Ok(meta) = path.symlink_metadata() else { return false };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if meta.permissions().mode() & 0o111 != 0 {
-            return false;
-        }
     }
     let mut magic = [0u8; 4];
     let Ok(n) = File::open(path).and_then(|mut file| file.read(&mut magic)) else { return false };
@@ -230,6 +235,16 @@ impl WorkPort for Desktop {
         let path = native_path(&source)?;
         match action {
             OpenAction::Open if open_document(&path) || path.is_dir() => opened(platform::open_path(&path), phrase!("Check access and the default application for this file type.", "Проверьте права доступа и приложение по умолчанию для этого типа файлов.")),
+            OpenAction::Open if executable_text(&path) => {
+                platform::reveal_path(&path);
+                Err(Error::Service(
+                    phrase!(
+                        "The file is marked as executable, so Syntra shows it in the file manager instead of opening it. Clear the executable permission to open it here.",
+                        "Файл помечен как исполняемый, поэтому Syntra показывает его в файловом менеджере и не открывает. Чтобы открыть файл отсюда, снимите разрешение на выполнение."
+                    )
+                    .into(),
+                ))
+            }
             OpenAction::Open | OpenAction::Reveal => opened(platform::reveal_path(&path), phrase!("The file manager could not show this item. Check that the folder still exists.", "Файловый менеджер не смог показать объект. Проверьте, существует ли папка.")),
             OpenAction::Preview(_) => Err(Error::Unsupported),
             OpenAction::CopyImage => self.ask(Ask::CopyPng(encode_png(&image.ok_or(Error::InvalidData)?)?)),
@@ -241,7 +256,12 @@ impl WorkPort for Desktop {
     }
 
     fn open_url(&self, url: &str, _cancel: &Cancellation) -> Result<()> {
-        opened(platform::open_url(url), phrase!("The browser did not open. Check your default browser settings.", "Браузер не открылся. Проверьте настройки браузера по умолчанию."))
+        let reason = if cfg!(target_os = "linux") {
+            phrase!("The browser did not open. Check your default browser and install xdg-desktop-portal or xdg-utils.", "Браузер не открылся. Проверьте браузер по умолчанию и установите xdg-desktop-portal или xdg-utils.")
+        } else {
+            phrase!("The browser did not open. Check your default browser settings.", "Браузер не открылся. Проверьте настройки браузера по умолчанию.")
+        };
+        opened(platform::open_url(url), reason)
     }
 }
 
