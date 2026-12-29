@@ -22,6 +22,19 @@ enum Gate {
     Confirming { connection: ConnectionId, message: NativeId, turn: NativeId, completed: bool },
 }
 
+fn after_submission(session: &Session, connection: ConnectionId) -> Option<Gate> {
+    let unsettled = session.pending.as_ref().map(|p| &p.submission).or(session.resuming.as_ref()).map(|sub| &sub.message).or(session.waiting.as_ref());
+    let Some(turn) = &session.state.status().turn else { return unsettled.map(|message| Gate::Starting(connection, message.clone())) };
+    if turn.interrupting {
+        return Some(Gate::Paused(QueuePause::Stop));
+    }
+    match (&turn.origin, unsettled) {
+        (TurnOrigin::User { message }, _) if session.messages.back() == Some(message) => Some(Gate::Turn(connection, turn.id.clone())),
+        (TurnOrigin::Unknown, Some(message)) if session.meta.provider == ProviderKind::Codex && session.waiting.as_ref() == Some(message) => Some(Gate::Confirming { connection, message: message.clone(), turn: turn.id.clone(), completed: false }),
+        _ => None,
+    }
+}
+
 pub(super) struct Queue {
     items: Vec<Arc<QueueItem>>,
     gate: Gate,
@@ -161,7 +174,7 @@ impl Engine {
     pub(super) fn journal_target(&mut self, sub: Submission, conn: ConnectionId) {
         let id = sub.session;
         if self.queues.contains_key(&id) || sub.steer.is_some() {
-            self.submit_result(id, sub.message, false);
+            self.submitted(id, sub.message, false);
             self.failure(Some(id), Error::Busy);
             return;
         }
@@ -205,6 +218,7 @@ impl Engine {
                         Gate::Turn(conn, t)
                     }
                 }
+                None => s.connection().and_then(|conn| after_submission(s, conn)).unwrap_or(Gate::Paused(QueuePause::ChangedTurn)),
                 _ => Gate::Paused(QueuePause::ChangedTurn),
             };
             Queue { gate, ..Queue::restored(Vec::new()) }
@@ -445,6 +459,9 @@ impl Engine {
             }
             self.show_queue(id);
         } else {
+            if !success && self.queues.get(&id).is_some_and(|q| matches!(&q.gate, Gate::Starting(_, message) if *message == key)) {
+                self.pause_queue(id, QueuePause::Rejected);
+            }
             self.submit_result(id, key, success);
         }
     }

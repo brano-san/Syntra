@@ -8,6 +8,7 @@ struct Check {
     turn: Option<NativeId>,
     provider: ProviderKind,
     root: TargetPath,
+    unsent: bool,
 }
 
 fn unavailable(setup: Option<&ProviderSetup>) -> bool {
@@ -47,7 +48,7 @@ impl App {
             self.error(if self.lang().0 { "Скопируйте команду в поле ввода и подтвердите запуск." } else { "Copy this command into the composer and confirm it there." });
             return;
         }
-        let queue = chat.status.turn.is_some() || !chat.outbox.state.items.is_empty();
+        let queue = chat.must_queue();
         if (queue || *delivery == Delivery::Unconfirmed) && confirmed.is_none() {
             self.show(Panel::Resend(id, block, queue), Rect::default());
             return;
@@ -74,6 +75,7 @@ impl App {
             self.show(Panel::Select(id, Selector::Permission), Rect::default());
             return;
         }
+        let unsent = matches!(delivery, Delivery::Rejected | Delivery::Unconfirmed);
         let submission = Submission { session: id, message: native(), draft_revision: 0, text: text.clone(), attachments: attachments.clone(), settings: chat.next_settings(models::catalogue(&self.setup, &chat.meta)), steer: None };
         let connection = chat.status.connection;
         let turn = chat.status.turn.as_ref().map(|t| t.id.clone());
@@ -84,7 +86,7 @@ impl App {
         let request = token();
         let files: Vec<_> = submission.attachments.iter().map(|a| a.source.clone()).collect();
         self.resend.last = Some((id, block, Instant::now()));
-        self.resend.checking = Some(Check { token: request, submission, queue, connection, turn, provider, root });
+        self.resend.checking = Some(Check { token: request, submission, queue, connection, turn, provider, root, unsent });
         if files.is_empty() {
             self.checked_prompt(request, true)
         } else {
@@ -96,7 +98,7 @@ impl App {
         if self.resend.checking.as_ref().is_none_or(|c| c.token != request) {
             return;
         }
-        let Some(Check { submission, queue, connection, turn, provider, root, .. }) = self.resend.checking.take() else { return };
+        let Some(Check { mut submission, queue, connection, turn, provider, root, unsent, .. }) = self.resend.checking.take() else { return };
         if !available {
             self.error(if self.lang().0 {
                 "Вложение недоступно. Запрос не отправлен. Проверьте файл и права на чтение."
@@ -107,7 +109,7 @@ impl App {
         }
         let session = submission.session;
         let Some(c) = self.chats.get_mut(&session) else { return };
-        let busy = c.status.turn.is_some() || !c.outbox.state.items.is_empty();
+        let busy = c.must_queue();
         let models = models::catalogue(&self.setup, &c.meta);
         if self.closing
             || busy != queue
@@ -128,11 +130,15 @@ impl App {
             self.error(self.lang().t(L::ResendChanged));
             return;
         }
+        let draft = &c.editor.draft;
+        if unsent && draft.text == *submission.text && draft.attachments == submission.attachments {
+            submission.draft_revision = draft.revision;
+        }
         if !queue {
             self.route(Effect::Submit(submission));
             return;
         }
-        let item = Arc::new(QueueItem { message: submission.message, draft: Draft { text: submission.text.to_string(), attachments: submission.attachments, ..Default::default() } });
+        let item = Arc::new(QueueItem { message: submission.message, draft: Draft { revision: submission.draft_revision, text: submission.text.to_string(), attachments: submission.attachments, ..Default::default() } });
         c.outbox.adding = Some(item.clone());
         self.effects.push(Effect::Enqueue { session, item, during: c.live() });
     }

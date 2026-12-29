@@ -137,6 +137,10 @@ impl PanelState {
 }
 
 impl Chat {
+    pub(super) fn must_queue(&self) -> bool {
+        self.status.turn.is_some() || self.queued.is_some() || !self.outbox.state.items.is_empty()
+    }
+
     pub(super) fn follow_on_submit(&mut self) {
         if let Some(s) = self.streams.get_mut(&Scope::Foreground) {
             s.view.follow_on_submit();
@@ -186,9 +190,12 @@ impl Chat {
                 return;
             }
             self.outbox.awaiting_slash = false;
-            if let Some(p) = self.pending.take().filter(|p| stored && p.draft_revision != 0) {
-                self.outbox.restore_expanded = self.editor.expanded;
+            if let Some(p) = self.pending.take().filter(|_| stored) {
                 self.queued = Some((message, p.draft_revision));
+                if p.draft_revision == 0 {
+                    return;
+                }
+                self.outbox.restore_expanded = self.editor.expanded;
                 self.editor.recorded(p.draft_revision, &p.text, &p.attachments);
             }
         }

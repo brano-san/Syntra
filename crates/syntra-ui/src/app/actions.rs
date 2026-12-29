@@ -358,7 +358,7 @@ impl App {
             c.opened = true;
         }
         c.follow_on_submit();
-        if steer.is_none() && (c.status.turn.is_some() || !c.outbox.state.items.is_empty()) {
+        if steer.is_none() && c.must_queue() {
             let item = Arc::new(QueueItem { message: NativeId::unique(), draft: c.editor.draft.clone() });
             c.outbox.adding = Some(item.clone());
             self.effects.push(Effect::Enqueue { session: id, item, during: c.live() });
@@ -459,7 +459,9 @@ impl App {
                         self.effects.push(Effect::OpenSession { meta: c.meta.clone(), open });
                         c.opened = true;
                     }
-                    p.draft_revision = 0;
+                    if p.draft_revision != c.editor.draft.revision {
+                        p.draft_revision = 0;
+                    }
                     p.message = native();
                     p.settings = c.next_settings(models::catalogue(&self.setup, &c.meta));
                     p.steer = None;

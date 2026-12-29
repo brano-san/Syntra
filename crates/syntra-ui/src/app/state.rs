@@ -203,7 +203,7 @@ impl Chat {
                                     let d = &mut self.editor.draft;
                                     let setup_failed =
                                         *delivery == Delivery::Unconfirmed && b.changes.iter().any(|change| matches!(change,Change::Status(status) if matches!(status.link,Link::Lost{reason:DisconnectReason::SignedOut | DisconnectReason::ExecutableMissing,..})));
-                                    if (*delivery == Delivery::Rejected || setup_failed) && self.queued.as_ref().is_some_and(|(_, r)| *r == d.revision) && d.text.is_empty() && d.attachments.is_empty() {
+                                    if (*delivery == Delivery::Rejected || setup_failed) && self.queued.as_ref().is_some_and(|(_, r)| *r != 0 && *r == d.revision) && d.text.is_empty() && d.attachments.is_empty() {
                                         d.text.push_str(text);
                                         d.cursor = d.text.len();
                                         d.attachments.clone_from(attachments);

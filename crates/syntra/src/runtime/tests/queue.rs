@@ -858,3 +858,110 @@ fn feedback25_clear_refuses_stale_or_queued_sessions_and_drops_old_remote_bindin
         assert!(log.lines().is_empty());
     }
 }
+
+fn follow_up(e: &mut Engine, log: &Log) {
+    let item = Arc::new(QueueItem { message: "beta".into(), draft: Draft { revision: 6, text: "beta".into(), ..Default::default() } });
+    e.effect(Effect::Enqueue { session: A, item, during: None });
+    ack(e, log.ticket(|w| matches!(w, Write::Save(Effect::EditSession { edit: SessionEdit::Queue(QueueEdit::Add(_)), .. }))));
+}
+
+fn sends(log: &Log) -> Vec<String> {
+    log.commands.lock().unwrap().iter().filter_map(|(_, cmd)| if let AgentCommand::Send { message, .. } = cmd { Some(message.as_str().to_owned()) } else { None }).collect()
+}
+
+#[test]
+fn a_message_added_before_the_first_turn_follows_it_exactly_once() {
+    for kind in [ProviderKind::Claude, ProviderKind::Codex] {
+        let (mut e, log) = engine();
+        open(&mut e, A, kind);
+        e.effect(Effect::Submit(submit(A)));
+        follow_up(&mut e, &log);
+        assert_eq!(view(&log, A).pause, None);
+        assert_eq!(view(&log, A).items.len(), 1);
+        let connection = e.sessions[&A].connection().unwrap();
+        ready(&mut e);
+        if kind == ProviderKind::Claude {
+            ack(&mut e, log.ticket(|w| matches!(w, Write::BindExternal { .. })));
+        }
+        e.host_event(HostEvent::Spawned { connection, executable: "cli".into() });
+        if kind == ProviderKind::Codex {
+            ack(&mut e, log.ticket(|w| matches!(w, Write::BindExternal { .. })));
+        }
+        ack(&mut e, log.ticket(|w| matches!(w, Write::Submit { .. })));
+        assert_eq!(sends(&log), ["msg"]);
+        e.written(connection, Some("msg".into()));
+        begin(&mut e, A, "one", "msg");
+        assert_eq!(sends(&log), ["msg"]);
+        finish(&mut e, A, "one", TurnOutcome::Completed);
+        ack(&mut e, log.ticket(|w| matches!(w, Write::Submit { .. })));
+        e.written(connection, Some("beta".into()));
+        assert_eq!(sends(&log), ["msg", "beta"]);
+        begin(&mut e, A, "two", "beta");
+        finish(&mut e, A, "two", TurnOutcome::Completed);
+        assert_eq!(sends(&log), ["msg", "beta"]);
+        assert!(view(&log, A).items.is_empty());
+    }
+}
+
+#[test]
+fn a_follow_up_pauses_when_the_first_message_fails_before_its_turn() {
+    for lost in [false, true] {
+        let (mut e, log) = engine();
+        let connection = start(&mut e, &log, A, ProviderKind::Codex);
+        e.effect(Effect::Submit(submit(A)));
+        ack(&mut e, log.ticket(|w| matches!(w, Write::Submit { .. })));
+        follow_up(&mut e, &log);
+        if lost {
+            exit(&mut e, connection);
+        } else {
+            event(&mut e, A, AgentEvent::CommandRejected { message: Some("msg".into()), reason: RejectReason::Refused, detail: None });
+        }
+        assert_eq!(view(&log, A).pause, Some(if lost { QueuePause::Connection } else { QueuePause::Rejected }));
+        assert_eq!(view(&log, A).items.len(), 1);
+        assert_eq!(sends(&log), ["msg"]);
+    }
+}
+
+#[test]
+fn a_follow_up_to_a_resuming_chat_waits_for_the_first_message() {
+    for refused in [false, true] {
+        let (mut e, log) = engine();
+        let mut saved = meta(A, ProviderKind::Claude);
+        saved.external_id = Some("thread".into());
+        saved.facts = Some(Arc::new(facts()));
+        e.effect(Effect::OpenSession { meta: saved, open: Open::Resume("thread".into()) });
+        e.effect(Effect::Submit(submit(A)));
+        assert!(e.sessions[&A].resuming.is_some());
+        follow_up(&mut e, &log);
+        assert_eq!(view(&log, A).pause, None);
+        if refused {
+            e.sessions.get_mut(&A).unwrap().meta.settings.fast = true;
+        }
+        let connection = e.sessions[&A].connection().unwrap();
+        ready(&mut e);
+        e.host_event(HostEvent::Spawned { connection, executable: "cli".into() });
+        if refused {
+            assert_eq!(view(&log, A).pause, Some(QueuePause::Rejected));
+            assert!(sends(&log).is_empty());
+        } else {
+            ack(&mut e, log.ticket(|w| matches!(w, Write::Submit { .. })));
+            assert_eq!(sends(&log), ["msg"]);
+            assert_eq!(view(&log, A).items.len(), 1);
+        }
+    }
+}
+
+#[test]
+fn a_late_follow_up_binds_to_the_turn_that_already_started() {
+    let (mut e, log) = engine();
+    let connection = start(&mut e, &log, A, ProviderKind::Codex);
+    e.effect(Effect::Submit(submit(A)));
+    ack(&mut e, log.ticket(|w| matches!(w, Write::Submit { .. })));
+    e.written(connection, Some("msg".into()));
+    begin(&mut e, A, "one", "msg");
+    follow_up(&mut e, &log);
+    assert_eq!(view(&log, A).pause, None);
+    finish(&mut e, A, "one", TurnOutcome::Completed);
+    ack(&mut e, log.ticket(|w| matches!(w, Write::Submit { .. })));
+    assert_eq!(sends(&log), ["msg", "beta"]);
+}

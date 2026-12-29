@@ -49,7 +49,7 @@ fn accepted(a: &mut App, p: Submission) -> Arc<Block> {
     let id = p.session;
     a.update(Update::SubmissionResult { session: id, message: p.message.clone(), stored: true });
     a.drain();
-    append(a, id, Body::User { key: p.message, text: p.text, attachments: p.attachments, delivery: Delivery::Sent, steering: false })
+    append(a, id, Body::User { key: p.message, text: p.text, attachments: p.attachments, delivery: Delivery::Accepted, steering: false })
 }
 
 fn assert_bottom(a: &App, id: SessionId) {
