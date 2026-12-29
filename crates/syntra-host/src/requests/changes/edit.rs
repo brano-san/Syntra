@@ -30,10 +30,7 @@ fn safe_component(name: &str) -> bool {
         && !(stem.len() == 4 && (stem.starts_with("lpt") || stem.starts_with("com")) && stem.ends_with(|c: char| c.is_ascii_digit()))
 }
 
-// Git reports the canonical worktree. Windows can hand us the same directory
-// with different casing or an 8.3 name in TEMP. Resolve only the directory
-// prefix, never the supplied file path or any of its untrusted components.
-fn checkout_prefix<'a>(root: &'a Path, dir: &'a Path) -> Option<&'a Path> {
+fn verified_directory_prefix<'a>(root: &'a Path, dir: &'a Path) -> Option<&'a Path> {
     if dir.starts_with(root) {
         return Some(root);
     }
@@ -98,36 +95,47 @@ fn check_edit(cwd: &str, edit: AgentEdit, action: EditAction, stop: &AtomicBool)
         return None;
     }
     let dir = Path::new(cwd);
-    let prefix = checkout_prefix(&root, dir)?;
+    let prefix = verified_directory_prefix(&root, dir)?;
     let path = relative(prefix, dir, &edit.path)?;
     if edit.dirty.iter().any(|p| p.eq_ignore_ascii_case(&path)) || edit.other_paths.iter().filter_map(|p| relative(prefix, dir, p)).any(|p| p.eq_ignore_ascii_case(&path)) {
         return Some(EditResult::Conflict);
     }
     let git = Git::new(&root, stop).ok()?;
+    if !git.filtered([path.as_bytes()]).ok()?.is_empty() {
+        return None;
+    }
     let Some(id) = blob(&git, &edit.head, &path) else { return Some(EditResult::Conflict) };
-    let bytes = git.complete(&["cat-file", "blob", &id]).ok()?;
-    let Some((after, lines)) = patch::replay(std::str::from_utf8(&bytes).ok()?, &edit) else { return Some(EditResult::Conflict) };
+    let mut before = String::from_utf8(git.complete(&["cat-file", "blob", &id]).ok()?).ok()?;
+    let Some((mut after, lines)) = patch::replay(&before, &edit) else { return Some(EditResult::Conflict) };
     let write = matches!(action, EditAction::Decide(EditDecision::Reject, _));
     let target = root.join(&path);
     let mut snapshot = guard::Guard::acquire(target.clone(), false)?;
-    let Some((identity, modified_ns)) = snapshot.verify(after.as_bytes()) else { return Some(EditResult::Conflict) };
+    let verified = snapshot.verify(after.as_bytes()).or_else(|| {
+        if before.contains('\r') || !after.contains('\n') {
+            return None;
+        }
+        before = before.replace('\n', "\r\n");
+        after = after.replace('\n', "\r\n");
+        if before.len() > MAX_FILE || after.len() > MAX_FILE {
+            return None;
+        }
+        snapshot.verify(after.as_bytes())
+    });
+    let Some((identity, modified_ns)) = verified else { return Some(EditResult::Conflict) };
     drop(snapshot);
     let version = EditVersion { path, head: edit.head, blob: id, identity, modified_ns };
     if blob(&git, &version.head, &version.path).as_ref() != Some(&version.blob) || stop.load(Ordering::Acquire) {
         return Some(EditResult::Conflict);
     }
-    // A background Git scan can break a Linux write lease just by reading.
-    // Finish the Git subprocesses first, then reopen and revalidate under the
-    // exclusive guard immediately before the decision.
-    let mut guard = guard::Guard::acquire(target, write)?;
-    if guard.verify(after.as_bytes()) != Some((identity, modified_ns)) || stop.load(Ordering::Acquire) {
+    let mut decision_guard = guard::Guard::acquire(target, write)?;
+    if decision_guard.verify(after.as_bytes()) != Some((identity, modified_ns)) || stop.load(Ordering::Acquire) {
         return Some(EditResult::Conflict);
     }
     Some(match action {
         EditAction::Preview => EditResult::Preview { version, lines },
         EditAction::Decide(_, expected) if version != *expected => EditResult::Conflict,
         EditAction::Decide(EditDecision::Accept, _) => EditResult::Decided(EditDecision::Accept),
-        EditAction::Decide(EditDecision::Reject, _) => guard.reject(&bytes, after.as_bytes()),
+        EditAction::Decide(EditDecision::Reject, _) => decision_guard.reject(before.as_bytes(), after.as_bytes()),
     })
 }
 

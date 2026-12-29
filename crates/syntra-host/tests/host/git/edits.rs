@@ -59,6 +59,19 @@ fn edit_review_matches_canonical_git_root_to_windows_directory_spelling() {
 }
 
 #[test]
+fn edit_review_restores_crlf_from_lf_blob_and_rejects_mixed_endings() {
+    let f = Fixture::new();
+    git(&f.root, &["config", "core.autocrlf", "true"]);
+    fs::write(&f.file, NEW.replace('\n', "\r\n")).unwrap();
+    let version = f.preview();
+    assert_eq!(f.request(EditAction::Decide(EditDecision::Reject, Box::new(version))), EditResult::Decided(EditDecision::Reject));
+    assert_eq!(fs::read(&f.file).unwrap(), OLD.replace('\n', "\r\n").as_bytes());
+    git(&f.root, &["diff", "--exit-code", "--", "src/sample.txt"]);
+    fs::write(&f.file, "alpha\ngamma\r\n").unwrap();
+    assert_eq!(f.request(EditAction::Preview), EditResult::Conflict);
+}
+
+#[test]
 fn edit_decisions_preserve_the_index_and_every_other_file() {
     let mut f = Fixture::new();
     let index = fs::read(f.root.join(".git/index")).unwrap();

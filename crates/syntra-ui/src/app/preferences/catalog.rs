@@ -224,6 +224,12 @@ impl App {
                     v.git_untracked,
                     Setting::Untracked,
                 ),
+                switch(
+                    say("Changes since a turn (experimental)", "Изменения с начала хода (эксперимент)"),
+                    say("Save the latest HEAD from project changes at turn start. Compare tracked files from a message menu.", "Сохранять последний HEAD из сводки Git в начале хода. Сравнение отслеживаемых файлов доступно в меню сообщения."),
+                    v.git_turns,
+                    Setting::GitTurns,
+                ),
             ],
             Page::Alerts => vec![
                 switch(say("Desktop notifications", "Системные уведомления"), say("Notify about events in live conversations", "Только о новых событиях в чатах"), v.notifications.desktop, Setting::NotifyDesktop),

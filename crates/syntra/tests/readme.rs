@@ -202,7 +202,7 @@ fn render(with_question: bool) {
         let ws = WorkspaceId(id);
         let root = if i == 2 { TargetPath { target: ubuntu.clone(), path: "/work/harbor".into() } } else { TargetPath { target: Target::Local, path: format!("C:/work/{name}").into() } };
         let (additions, deletions, file) = [(28, 9, "src/index.rs"), (5, 1, "src/checkout.ts"), (12, 3, "ci/smoke-linux.sh")][i];
-        let files = vec![GitFile { path: file.into(), status: "M".into(), additions, deletions, binary: false }];
+        let files = vec![GitFile { path: file.into(), status: "M".into(), additions, deletions, kind: Default::default() }];
         let stats = GitStats { additions, deletions, changed: 1, unstaged: 1, worktree: root.path.to_string(), branch: ["perf/index", "fix/submit", "linux"][i].into(), baseline: Some("HEAD".into()), files, ..GitStats::default() };
         updates.push(Update::Git { root: root.clone(), stats: Some(Arc::new(stats)) });
         let mut rgba = Vec::new();

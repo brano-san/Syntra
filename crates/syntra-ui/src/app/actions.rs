@@ -888,7 +888,8 @@ impl App {
                     self.changed_layout(old)
                 }
             }
-            A::InspectChange(root, file) => self.inspect_change(root, file),
+            A::InspectChange(root, file) => self.inspect_change(root, file, false),
+            A::InspectUntracked(root, file) => self.inspect_change(root, file, true),
             A::OpenChangedFile(root, file) => self.open_changed_file(root, file),
             A::Filter(choice) => self.palette_filter(choice),
             A::WorkerControl(_) => {}

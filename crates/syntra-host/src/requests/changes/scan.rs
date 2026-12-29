@@ -1,6 +1,7 @@
 use super::*;
 use std::collections::HashSet;
 use std::path::Component;
+use syntra_core::git::{GitCoverage, GitFileKind};
 
 const MAX_FILES: usize = 128;
 const MAX_NAMES: usize = 64 << 10;
@@ -12,6 +13,7 @@ pub(super) struct Git<'a> {
     launch: Launch,
     stop: &'a AtomicBool,
     deadline: Instant,
+    filters: HashSet<String>,
 }
 
 impl<'a> Git<'a> {
@@ -45,16 +47,15 @@ impl<'a> Git<'a> {
         };
         launch.env.extend([("PATH", path.to_string_lossy().as_ref()), ("GIT_OPTIONAL_LOCKS", "0"), ("GIT_ALLOW_PROTOCOL", ""), ("GIT_NO_LAZY_FETCH", "1"), ("GIT_TERMINAL_PROMPT", "0"), ("LC_ALL", "C")].map(|(key, value)| (key.into(), Some(value.into()))));
         let exe = resolve::prepare(&mut launch)?;
-        let mut git = Self { exe, launch, stop, deadline: Instant::now() + Duration::from_secs(10) };
+        let mut git = Self { exe, launch, stop, deadline: Instant::now() + Duration::from_secs(10), filters: HashSet::new() };
         let (keys, truncated) = git.run(&["config", "--name-only", "--list", "-z"])?;
-        let mut filters = HashSet::new();
         for key in keys.split(|b| *b == 0).filter(|key| key.starts_with(b"filter.")) {
             let key = std::str::from_utf8(key).map_err(|_| HostError::new(HostErrorKind::Unsupported, "invalid Git filter"))?;
             if let Some((filter, "clean" | "process")) = key.rsplit_once('.') {
-                if truncated || filter.len() > 128 || filter.chars().any(|c| c.is_control() || c == '=') || filters.len() > 32 {
+                if truncated || filter.len() > 128 || filter.chars().any(|c| c.is_control() || c == '=') || git.filters.len() > 32 {
                     return Err(HostError::new(HostErrorKind::Unsupported, "invalid Git filters"));
                 }
-                if filters.insert(filter) {
+                if git.filters.insert(filter.strip_prefix("filter.").ok_or_else(invalid)?.to_owned()) {
                     for setting in ["clean=", "process=", "required=false"] {
                         git.launch.args.extend(["-c".into(), format!("{filter}.{setting}")]);
                     }
@@ -80,42 +81,85 @@ impl<'a> Git<'a> {
         }
         Ok(bytes)
     }
+
+    pub(super) fn filtered<'p>(&self, paths: impl IntoIterator<Item = &'p [u8]>) -> Result<HashSet<&'p [u8]>, HostError> {
+        let mut filtered = HashSet::new();
+        if self.filters.is_empty() {
+            return Ok(filtered);
+        }
+        let paths: Vec<_> = paths.into_iter().collect();
+        if paths.is_empty() {
+            return Ok(filtered);
+        }
+        let mut input = Vec::new();
+        for path in &paths {
+            input.extend_from_slice(path);
+            input.push(0);
+        }
+        let mut launch = self.launch.clone();
+        launch.args.extend(["check-attr", "-z", "--stdin", "filter"].map(str::to_owned));
+        let (output, cut) = process::capture_with_input(&self.exe, &launch, MAX_OUTPUT, self.deadline.saturating_duration_since(Instant::now()), self.stop, Some(input))?;
+        if cut {
+            return Err(HostError::new(HostErrorKind::TooLarge, "Git output too large"));
+        }
+        let mut fields = records(&output);
+        for path in paths {
+            if fields.next() != Some(path) || fields.next() != Some(b"filter") {
+                return Err(invalid());
+            }
+            let value = fields.next().ok_or_else(invalid)?;
+            if std::str::from_utf8(value).is_ok_and(|v| self.filters.contains(v)) {
+                filtered.insert(path);
+            }
+        }
+        Ok(filtered)
+    }
 }
 
 #[derive(Default, Clone, Copy)]
 struct Counts {
     added: u64,
     deleted: u64,
-    binary: bool,
+    kind: GitFileKind,
 }
 
 impl Counts {
-    fn apply(self, stats: &mut GitStats, path: &str) {
+    fn apply(self, stats: &mut GitStats, index: Option<usize>) {
         stats.additions += self.added;
         stats.deletions += self.deleted;
-        if let Some(file) = stats.files.iter_mut().find(|file| file.path == path) {
+        if let Some(file) = index.and_then(|i| stats.files.get_mut(i)) {
             file.additions += self.added;
             file.deletions += self.deleted;
-            file.binary |= self.binary;
+            if self.kind != GitFileKind::Text && file.kind != GitFileKind::Unreadable {
+                file.kind = self.kind;
+            }
         }
     }
 }
 
-pub(super) fn open_file(root: &Path, path: &str, limit: u64) -> Option<File> {
+fn file_path(root: &Path, path: &str) -> Option<PathBuf> {
     let mut full = root.to_owned();
-    for part in Path::new(path).components() {
+    let mut parts = Path::new(path).components().peekable();
+    while let Some(part) = parts.next() {
         let Component::Normal(name) = part else { return None };
         if cfg!(windows) && name.to_string_lossy().contains(':') {
             return None;
         }
         full.push(name);
-        let meta = full.symlink_metadata().ok()?;
-        if files::linked(&meta) {
+        if parts.peek().is_some() && files::linked(&full.symlink_metadata().ok()?) {
             return None;
         }
     }
+    Some(full)
+}
+
+pub(super) fn open_file(root: &Path, path: &str, limit: u64) -> Option<File> {
+    open_regular(file_path(root, path)?, limit)
+}
+
+fn open_regular(full: PathBuf, limit: u64) -> Option<File> {
     let meta = full.symlink_metadata().ok()?;
-    if !meta.is_file() || meta.len() > limit {
+    if files::linked(&meta) || !meta.is_file() || meta.len() > limit {
         return None;
     }
     let mut options = OpenOptions::new();
@@ -139,7 +183,11 @@ pub(super) fn open_file(root: &Path, path: &str, limit: u64) -> Option<File> {
 }
 
 fn one_side(root: &Path, path: &str, budget: &mut u64, stop: &AtomicBool) -> Option<Counts> {
-    let mut file = open_file(root, path, *budget)?;
+    let full = file_path(root, path)?;
+    if full.symlink_metadata().ok()?.is_symlink() {
+        return Some(Counts { added: 1, deleted: 0, kind: GitFileKind::Link });
+    }
+    let mut file = open_regular(full, *budget)?;
     let mut buf = [0; 32 << 10];
     let mut lines = 0;
     let mut last = None;
@@ -151,7 +199,7 @@ fn one_side(root: &Path, path: &str, budget: &mut u64, stop: &AtomicBool) -> Opt
         }
         *budget = budget.checked_sub(n as u64)?;
         if memchr::memchr(0, &buf[..n]).is_some() {
-            return Some(Counts { binary: true, ..Counts::default() });
+            return Some(Counts { kind: GitFileKind::Binary, ..Counts::default() });
         }
         lines += memchr::memchr_iter(b'\n', &buf[..n]).count() as u64;
         last = Some(buf[n - 1]);
@@ -162,44 +210,90 @@ pub(super) fn records(data: &[u8]) -> impl Iterator<Item = &[u8]> {
     data.split_inclusive(|b| *b == 0).filter_map(|s| s.strip_suffix(&[0]))
 }
 
-fn numstat(stats: &mut GitStats, data: &[u8]) {
-    let mut fields = records(data);
-    while let Some(record) = fields.next() {
-        let mut parts = record.splitn(3, |b| *b == b'\t');
-        let (Some(a), Some(d), Some(mut path)) = (parts.next(), parts.next(), parts.next()) else {
-            stats.partial = true;
-            continue;
-        };
-        if path.is_empty() {
-            let Some(name) = fields.nth(1) else {
-                stats.partial = true;
-                break;
-            };
-            path = name;
-        }
-        let number = |bytes| std::str::from_utf8(bytes).ok()?.parse::<u64>().ok();
-        let counts = if a == b"-" && d == b"-" {
-            Counts { binary: true, ..Counts::default() }
-        } else if let (Some(added), Some(deleted)) = (number(a), number(d)) {
-            Counts { added, deleted, binary: false }
-        } else {
-            stats.partial = true;
-            continue;
-        };
-        counts.apply(stats, &String::from_utf8_lossy(path));
+fn incomplete_counts(stats: &mut GitStats) {
+    if stats.coverage == GitCoverage::Complete {
+        stats.coverage = GitCoverage::IncompleteCounts;
     }
+}
+
+fn add_file(stats: &mut GitStats, names: &mut usize, path: &[u8], status: String) -> Option<usize> {
+    stats.changed += 1;
+    if stats.files.len() >= MAX_FILES || path.len() > *names {
+        stats.coverage = GitCoverage::IncompleteList;
+        return None;
+    }
+    let kind = if std::str::from_utf8(path).is_ok() { GitFileKind::Text } else { GitFileKind::Unreadable };
+    let path = String::from_utf8_lossy(path).into_owned();
+    *names = names.saturating_sub(path.len());
+    let index = stats.files.len();
+    stats.files.push(GitFile { path, status, kind, ..GitFile::default() });
+    Some(index)
+}
+
+fn numstat(data: &[u8]) -> impl Iterator<Item = Option<(&[u8], Counts)>> {
+    let mut fields = records(data);
+    std::iter::from_fn(move || {
+        let record = fields.next()?;
+        let mut parse = || {
+            let mut parts = record.splitn(3, |b| *b == b'\t');
+            let (a, d, mut path) = (parts.next()?, parts.next()?, parts.next()?);
+            if path.is_empty() {
+                path = fields.nth(1)?;
+            }
+            let number = |bytes| std::str::from_utf8(bytes).ok()?.parse::<u64>().ok();
+            let counts = if a == b"-" && d == b"-" { Counts { kind: GitFileKind::Binary, ..Counts::default() } } else { Counts { added: number(a)?, deleted: number(d)?, ..Counts::default() } };
+            Some((path, counts))
+        };
+        Some(parse())
+    })
+}
+
+fn diff_counts(git: &Git<'_>, oid: &str) -> Result<(Vec<u8>, bool), HostError> {
+    git.run(&["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-relative", "--ignore-submodules=dirty", "--submodule=short", "--numstat", "-z", "--find-renames", "-l200", oid, "--"])
+}
+
+pub(super) fn since(root: &Path, oid: String, stop: &AtomicBool) -> Result<GitStats, HostError> {
+    let git = Git::new(root, stop)?;
+    let (data, cut) = diff_counts(&git, &oid)?;
+    let filtered = git.filtered(numstat(&data).flatten().map(|(path, _)| path).take(MAX_ENTRIES))?;
+    let mut stats = GitStats { worktree: git.launch.cwd.clone(), baseline: Some(oid), ..GitStats::default() };
+    let mut names = MAX_NAMES;
+    for (i, record) in numstat(&data).enumerate() {
+        check(stop)?;
+        let Some((path, counts)) = record else {
+            stats.coverage = GitCoverage::IncompleteList;
+            continue;
+        };
+        let index = add_file(&mut stats, &mut names, path, String::new());
+        if filtered.contains(path) {
+            incomplete_counts(&mut stats);
+            Counts { kind: GitFileKind::Filtered, ..Counts::default() }.apply(&mut stats, index);
+        } else if i < MAX_ENTRIES || git.filters.is_empty() {
+            counts.apply(&mut stats, index);
+        } else {
+            incomplete_counts(&mut stats);
+        }
+    }
+    if cut {
+        stats.coverage = GitCoverage::IncompleteList;
+    }
+    Ok(stats)
 }
 
 pub(super) fn read(root: &Path, include_untracked: bool, stop: &AtomicBool) -> Result<GitStats, HostError> {
     let git = Git::new(root, stop)?;
     let untracked = if include_untracked { "--untracked-files=all" } else { "--untracked-files=no" };
-    let (data, partial) = git.run(&["status", "--porcelain=v2", "-z", "--branch", "--no-ahead-behind", "--find-renames", "--ignore-submodules=all", untracked])?;
-    let mut stats = GitStats { worktree: git.launch.cwd.clone(), partial, ..GitStats::default() };
+    let (data, cut) = git.run(&["status", "--porcelain=v2", "-z", "--branch", "--no-ahead-behind", "--find-renames", "--ignore-submodules=dirty", untracked])?;
+    let mut stats = GitStats { worktree: git.launch.cwd.clone(), ..GitStats::default() };
+    if cut {
+        stats.coverage = GitCoverage::IncompleteList;
+    }
     let mut entries = records(&data);
     let mut baseline = None;
-    let mut budget = UNTRACKED_BYTES;
     let mut names = MAX_NAMES;
-    let mut visited = 0;
+    let mut tracked = HashMap::new();
+    let mut pending = Vec::new();
+    let mut paths = Vec::new();
     while let Some(record) = entries.next() {
         check(stop)?;
         if let Some(oid) = record.strip_prefix(b"# branch.oid ") {
@@ -220,14 +314,17 @@ pub(super) fn read(root: &Path, include_untracked: bool, stop: &AtomicBool) -> R
             Some(b'?') => 2,
             Some(b'1') => 9,
             Some(b'2') => {
-                entries.next();
+                if entries.next().is_none() {
+                    stats.coverage = GitCoverage::IncompleteList;
+                    break;
+                }
                 10
             }
             Some(b'u') => 11,
             _ => continue,
         };
         let Some(path) = record.splitn(parts, |b| *b == b' ').nth(parts - 1) else {
-            stats.partial = true;
+            stats.coverage = GitCoverage::IncompleteList;
             continue;
         };
         if path.ends_with(b"/") {
@@ -241,32 +338,57 @@ pub(super) fn read(root: &Path, include_untracked: bool, stop: &AtomicBool) -> R
             stats.staged += u32::from(!code.starts_with(' '));
             stats.unstaged += u32::from(!code.ends_with(' '));
         }
-        stats.changed += 1;
-        if stats.files.len() < MAX_FILES && path.len() <= names {
-            let name = String::from_utf8_lossy(path).into_owned();
-            names = names.saturating_sub(name.len());
-            stats.files.push(GitFile { path: name, status: code.clone(), ..GitFile::default() });
+        let one_sided = (untracked || baseline.is_none()) && !code.ends_with('D');
+        let index = add_file(&mut stats, &mut names, path, code);
+        if !git.filters.is_empty() && paths.len() < MAX_ENTRIES {
+            paths.push(path);
         }
-        if (untracked || baseline.is_none()) && !code.ends_with('D') {
-            visited += 1;
-            if visited > MAX_ENTRIES || Instant::now() > git.deadline {
-                stats.partial = true;
-                continue;
+        if one_sided {
+            if pending.len() < MAX_ENTRIES {
+                pending.push((path, index));
+            } else {
+                incomplete_counts(&mut stats);
             }
-            let Some(name) = std::str::from_utf8(path).ok() else {
-                stats.partial = true;
-                continue;
-            };
-            match one_side(root, name, &mut budget, stop) {
-                Some(counts) => counts.apply(&mut stats, name),
-                None => stats.partial = true,
-            }
+        } else if let Some(index) = index {
+            tracked.insert(path, index);
         }
     }
+    let filtered = git.filtered(paths.iter().copied())?;
+    let checked = (paths.len() == MAX_ENTRIES).then(|| paths.into_iter().collect::<HashSet<_>>());
+    let unchecked = |path: &[u8]| checked.as_ref().is_some_and(|known| !known.contains(path));
+    for path in &filtered {
+        incomplete_counts(&mut stats);
+        if let Some(&index) = tracked.get(path) {
+            stats.files[index].kind = GitFileKind::Filtered;
+        }
+    }
+    let mut budget = UNTRACKED_BYTES;
+    for (path, index) in pending {
+        check(stop)?;
+        let counts = if filtered.contains(path) {
+            Some(Counts { kind: GitFileKind::Filtered, ..Counts::default() })
+        } else if unchecked(path) || Instant::now() > git.deadline {
+            None
+        } else {
+            std::str::from_utf8(path).ok().and_then(|name| one_side(root, name, &mut budget, stop))
+        };
+        let counts = counts.unwrap_or_else(|| {
+            incomplete_counts(&mut stats);
+            Counts { kind: GitFileKind::Unreadable, ..Counts::default() }
+        });
+        counts.apply(&mut stats, index);
+    }
     if let Some(oid) = baseline.filter(|_| stats.staged > 0 || stats.unstaged > 0) {
-        let (diff, truncated) = git.run(&["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-relative", "--ignore-submodules=all", "--numstat", "-z", "--find-renames", "-l200", oid, "--"])?;
-        stats.partial |= truncated;
-        numstat(&mut stats, &diff);
+        let (diff, truncated) = diff_counts(&git, oid)?;
+        if truncated {
+            incomplete_counts(&mut stats);
+        }
+        for record in numstat(&diff) {
+            match record {
+                Some((path, counts)) if !filtered.contains(path) && !unchecked(path) => counts.apply(&mut stats, tracked.get(path).copied()),
+                _ => incomplete_counts(&mut stats),
+            }
+        }
     }
     Ok(stats)
 }

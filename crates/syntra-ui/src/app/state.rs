@@ -468,6 +468,7 @@ impl App {
             Update::TurnDetails { request, preview } => self.turn_details(request, preview),
             Update::Statistics { request, report } => self.receive_stats(request, report),
             Update::TurnUsage { request, usage } => self.turn_usage(request, usage),
+            Update::TurnGit { request, git } => self.turn_git_result(request, git),
             Update::ImportFailed { request, message } => self.import_failed(request, message),
             Update::Imported { request, session, warnings } => {
                 let added = session.as_ref().map(|s| s.meta.id);
@@ -1119,6 +1120,7 @@ fn weight(u: &Update) -> usize {
     match u {
         Update::Forked { created, prompt, .. } => created.as_ref().map_or(0, |s| s.draft.text.capacity()) + prompt.as_ref().map_or(0, |s| s.text.len()),
         Update::TurnDetails { preview: Some(p), .. } => p.context.capacity() + p.label.capacity(),
+        Update::TurnGit { git: Some(git), .. } => git.worktree.capacity() + git.head.capacity(),
         Update::SideReply { text, .. } | Update::PromptSuggestion { text, .. } => text.capacity(),
         Update::Compared { result: Ok(report), .. } => report.messages.iter().map(|message| message.text.capacity() + 32).sum(),
         Update::Git { stats: Some(stats), .. } => stats.files.iter().map(|file| file.path.capacity() + 96).sum::<usize>() + stats.worktree.capacity() + stats.branch.capacity() + 128,

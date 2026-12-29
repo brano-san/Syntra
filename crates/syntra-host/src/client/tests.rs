@@ -63,6 +63,23 @@ fn frame_limit_includes_the_request_envelope() {
 }
 
 #[test]
+fn git_protocol_eight_keeps_both_boolean_fields_and_rejects_notices() {
+    use syntra_core::git::{DiffNotice, GitCoverage, GitData, GitFile, GitFileKind, GitStats};
+    let file = GitFile { kind: GitFileKind::Filtered, ..Default::default() };
+    let stats = GitStats { files: vec![file], coverage: GitCoverage::IncompleteCounts, ..Default::default() };
+    let reply = |data| FromHost::Reply { id: RequestId(1), result: Ok(Reply::GitData(data)) };
+    let msg = reply(GitData::Files(Box::new(stats)));
+    assert_eq!(msg.clone().for_version(9), msg);
+    let old = msg.for_version(8);
+    let bytes = postcard::to_stdvec(&old).unwrap();
+    assert_eq!(&bytes[bytes.len() - 2..], &[1, 1]);
+    assert_eq!(postcard::from_bytes::<FromHost>(&bytes).unwrap(), old);
+    assert_eq!(postcard::from_bytes::<GitCoverage>(&[0]).unwrap(), GitCoverage::Complete);
+    assert_eq!(postcard::from_bytes::<GitFileKind>(&[0]).unwrap(), GitFileKind::Text);
+    assert!(matches!(reply(GitData::Notice(DiffNotice::Empty)).for_version(8), FromHost::Reply { result: Err(_), .. }));
+}
+
+#[test]
 fn edit_review_is_refused_locally_on_protocol_four_without_breaking_git_inspection() {
     use syntra_core::git::{AgentEdit, EditAction, GitQuery};
     let (tx, commands) = bounded(4);
@@ -88,6 +105,9 @@ fn edit_review_is_refused_locally_on_protocol_four_without_breaking_git_inspecti
     let id = host.request(Request::Maintenance { launch, provider: syntra_core::event::ProviderKind::Codex, install: None });
     assert!(matches!(seen.recv_timeout(wait), Ok(HostEvent::Reply { id: got, result: Err(HostError { kind: HostErrorKind::Unsupported, .. }) }) if got == id));
     let id = host.request(Request::ProcessUsage);
+    assert!(matches!(seen.recv_timeout(wait), Ok(HostEvent::Reply { id: got, result: Err(HostError { kind: HostErrorKind::Unsupported, .. }) }) if got == id));
+    let query = GitQuery::Since { worktree: "/repo".into(), head: "a".repeat(40), path: None };
+    let id = host.request(Request::ReadGit { cwd: "/repo".into(), query });
     assert!(matches!(seen.recv_timeout(wait), Ok(HostEvent::Reply { id: got, result: Err(HostError { kind: HostErrorKind::Unsupported, .. }) }) if got == id));
     let id = host.request(Request::ReadGit { cwd: "/repo".into(), query: GitQuery::Worktrees });
     assert!(matches!(commands.recv_timeout(wait), Ok(ToHost::Request { id: got, request: Request::ReadGit { .. } }) if got == id));

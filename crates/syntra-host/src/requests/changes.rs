@@ -36,13 +36,38 @@ pub(super) struct Cache(Mutex<State>);
 struct State {
     trees: HashMap<PathBuf, Entry>,
     locations: HashMap<String, (Option<PathBuf>, Instant)>,
+    next: usize,
+}
+
+#[derive(Clone, Copy)]
+struct Schedule {
+    debounce: Duration,
+    retry: Duration,
+}
+
+impl Schedule {
+    fn after(cost: Duration, success: bool, fallback: bool, unchanged: Option<Self>) -> Self {
+        let debounce = DEBOUNCE.max(cost.saturating_mul(2));
+        let retry = if !success {
+            Duration::from_secs(30)
+        } else if fallback {
+            unchanged.map_or(FALLBACK, |last| last.retry.saturating_mul(2).min(RESCAN))
+        } else {
+            RESCAN
+        };
+        Self { debounce, retry: retry.max(debounce) }
+    }
+
+    fn due(self, age: Duration, success: bool, dirty: impl FnOnce() -> bool) -> bool {
+        age >= self.retry || success && age >= self.debounce && dirty()
+    }
 }
 
 struct Entry {
     watch: Option<Watch>,
     extra: Option<Watch>,
     checked: Instant,
-    retry: Duration,
+    schedule: Schedule,
     include_untracked: bool,
     revision: u64,
     stats: Option<GitStats>,
@@ -50,13 +75,10 @@ struct Entry {
 
 impl Entry {
     fn stale(&mut self, include_untracked: bool) -> bool {
-        let age = self.checked.elapsed();
-        if self.include_untracked != include_untracked || age >= self.retry {
-            return true;
-        }
-        if age < DEBOUNCE {
-            return false;
-        }
+        self.include_untracked != include_untracked || self.schedule.due(self.checked.elapsed(), self.stats.is_some(), || self.dirty())
+    }
+
+    fn dirty(&mut self) -> bool {
         let mut dirty = false;
         for handle in [&mut self.watch, &mut self.extra] {
             if let Some(watch) = handle {
@@ -108,6 +130,7 @@ fn invalid() -> HostError {
 
 pub(super) fn inspect(cwd: &str, query: GitQuery, stop: &AtomicBool) -> Result<GitData, HostError> {
     let root = worktree(cwd).ok_or_else(|| HostError::new(HostErrorKind::Unsupported, "Git worktree unavailable"))?;
+    let untracked = matches!(query, GitQuery::Untracked { .. });
     match query {
         GitQuery::Worktrees => Ok(GitData::Worktrees(worktrees::list(&scan::Git::new(&root, stop)?)?)),
         GitQuery::VerifyWorktree(tree) => {
@@ -115,11 +138,20 @@ pub(super) fn inspect(cwd: &str, query: GitQuery, stop: &AtomicBool) -> Result<G
             Ok(GitData::Verified(tree))
         }
         GitQuery::Files { include_untracked } => Ok(GitData::Files(Box::new(scan::read(&root, include_untracked, stop)?))),
-        GitQuery::Diff { worktree, path } => {
+        GitQuery::Since { worktree, head, path } => {
+            if root != Path::new(&worktree) || !matches!(head.len(), 40 | 64) || !head.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(invalid());
+            }
+            match path {
+                Some(path) => diff::read(&root, path, Some(head), false, stop),
+                None => Ok(GitData::Files(Box::new(scan::since(&root, head, stop)?))),
+            }
+        }
+        GitQuery::Diff { worktree, path } | GitQuery::Untracked { worktree, path } => {
             if root != Path::new(&worktree) {
                 return Err(invalid());
             }
-            Ok(GitData::Diff(Box::new(diff::read(&root, path, stop)?)))
+            diff::read(&root, path, None, untracked, stop)
         }
     }
 }
@@ -130,7 +162,7 @@ impl Cache {
             return Err(HostError::new(HostErrorKind::TooLarge, "too many workspaces"));
         }
         let mut state = self.0.lock().map_err(|_| HostError::new(HostErrorKind::Io, "Git cache unavailable"))?;
-        let State { trees: entries, locations } = &mut *state;
+        let State { trees: entries, locations, next } = &mut *state;
         locations.retain(|path, _| paths.iter().any(|(other, _)| path == other));
         let mut roots = Vec::with_capacity(paths.len());
         for (path, known) in &paths {
@@ -143,33 +175,37 @@ impl Cache {
             roots.push(location.0.clone());
         }
         entries.retain(|root, _| roots.iter().flatten().any(|other| other == root));
-        for (index, ((_, known), root)) in paths.into_iter().zip(roots).enumerate() {
+        let start = *next;
+        for offset in 0..paths.len() {
+            let index = (start + offset) % paths.len();
+            let known = paths[index].1;
             check(stop)?;
-            let Some(root) = root else {
+            let Some(root) = roots[index].as_ref() else {
                 if known != Some(0) {
+                    *next = index + 1;
                     return Ok(Reply::GitChanges { index: index as u32, revision: 0, stats: None });
                 }
                 continue;
             };
-            if entries.get_mut(&root).is_none_or(|entry| entry.stale(include_untracked)) {
-                let mut old = entries.remove(&root).filter(|entry| entry.checked.elapsed() < RESCAN);
-                let watch = old.as_mut().and_then(|entry| entry.watch.take()).or_else(|| Watch::new(&root));
-                let extra = old.and_then(|entry| entry.extra).or_else(|| linked_git_dir(&root).and_then(|dir| Watch::new(&dir)));
-                let stats = scan::read(&root, include_untracked, stop).ok();
+            if entries.get_mut(root).is_none_or(|entry| entry.stale(include_untracked)) {
+                let started = Instant::now();
+                let mut old = entries.remove(root);
+                let previous = old.as_ref().map(|entry| (entry.revision, entry.schedule));
+                old = old.filter(|entry| entry.checked.elapsed() < RESCAN);
+                let watch = old.as_mut().and_then(|entry| entry.watch.take()).or_else(|| Watch::new(root));
+                let extra = old.and_then(|entry| entry.extra).or_else(|| linked_git_dir(root).and_then(|dir| Watch::new(&dir)));
+                let stats = scan::read(root, include_untracked, stop).ok();
                 check(stop)?;
-                let retry = if stats.is_none() {
-                    Duration::from_secs(30)
-                } else if watch.is_none() || cfg!(unix) && root.starts_with("/mnt") {
-                    FALLBACK
-                } else {
-                    RESCAN
-                };
+                let fallback = watch.is_none() || cfg!(unix) && root.starts_with("/mnt");
                 let mut state = DefaultHasher::new();
                 stats.hash(&mut state);
                 let revision = state.finish().max(1);
-                entries.insert(root.clone(), Entry { watch, extra, checked: Instant::now(), retry, include_untracked, revision, stats });
+                let unchanged = previous.filter(|(id, _)| *id == revision).map(|(_, schedule)| schedule);
+                let schedule = Schedule::after(started.elapsed(), stats.is_some(), fallback, unchanged);
+                entries.insert(root.clone(), Entry { watch, extra, checked: Instant::now(), schedule, include_untracked, revision, stats });
             }
-            if let Some(entry) = entries.get(&root).filter(|entry| Some(entry.revision) != known) {
+            if let Some(entry) = entries.get(root).filter(|entry| Some(entry.revision) != known) {
+                *next = index + 1;
                 return Ok(Reply::GitChanges { index: index as u32, revision: entry.revision, stats: entry.stats.clone() });
             }
         }

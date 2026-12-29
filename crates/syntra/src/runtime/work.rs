@@ -45,6 +45,7 @@ enum Key {
     InspectTurn(u64),
     Statistics(u64),
     TurnUsage(u64),
+    TurnGit(u64),
     Utility(u64),
     Maintenance(u64),
     Fonts(u64),
@@ -80,6 +81,7 @@ impl Key {
             Effect::ExportChat { request, .. } => Key::Export(*request),
             Effect::InspectTurn { request, .. } => Key::InspectTurn(*request),
             Effect::LoadTurnUsage { request, .. } => Key::TurnUsage(*request),
+            Effect::LoadTurnGit { request, .. } => Key::TurnGit(*request),
             Effect::ImportOne { request, entry, .. } => Key::Import(*request, entry.provider),
             Effect::Maintain { request, .. } => Key::Maintenance(*request),
             Effect::Utility { request, .. } => Key::Utility(*request),
@@ -357,6 +359,7 @@ impl Engine {
             Key::InspectTurn(request) => self.emit(Update::TurnDetails { request, preview: None }),
             Key::Statistics(request) => self.emit(Update::Statistics { request, report: None }),
             Key::TurnUsage(request) => self.emit(Update::TurnUsage { request, usage: None }),
+            Key::TurnGit(request) => self.emit(Update::TurnGit { request, git: None }),
             Key::Compare(request) => {
                 use syntra_core::history::ComparisonIssue;
                 let issue = if matches!(error, Error::Closed) { ComparisonIssue::Offline } else { ComparisonIssue::Unreadable };
@@ -418,7 +421,7 @@ impl Engine {
             Key::GalleryIndex(_) | Key::GalleryPage(_) => phrase!("Could not load images from this chat.", "Не удалось загрузить изображения чата."),
             Key::History => phrase!("Could not search chat history.", "Не удалось выполнить поиск по истории чатов."),
             Key::Find(_) => phrase!("Could not search this chat.", "Не удалось выполнить поиск в чате."),
-            Key::InspectTurn(_) => phrase!("Could not load turn details.", "Не удалось загрузить подробности хода."),
+            Key::InspectTurn(_) | Key::TurnGit(_) => phrase!("Could not load turn details.", "Не удалось загрузить подробности хода."),
             Key::Statistics(_) => phrase!("Cannot load statistics.", "Не удалось загрузить статистику."),
             Key::TurnUsage(_) => phrase!("Could not load token usage for this turn.", "Не удалось загрузить расход токенов за этот ход."),
             Key::Transcript(_) => phrase!("Could not load the conversation.", "Не удалось загрузить историю чата."),

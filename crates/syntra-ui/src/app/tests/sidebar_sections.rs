@@ -209,7 +209,7 @@ fn project_with_a_different_composer_opens_a_read_only_patch_and_ignores_outdate
     let other = &a.projects[1];
     let root = other.workspaces[0].root.clone();
     frame(&mut a, 1280.);
-    let file = GitFile { path: "src/lib.rs".into(), status: "MM".into(), additions: 2, deletions: 1, binary: false };
+    let file = GitFile { path: "src/lib.rs".into(), status: "MM".into(), additions: 2, deletions: 1, kind: Default::default() };
     let stats = GitStats { worktree: root.path.to_string(), changed: 1, additions: 2, deletions: 1, staged: 1, unstaged: 1, baseline: Some("a".repeat(40)), files: vec![file.clone()], ..Default::default() };
     a.update(Update::Git { root: root.clone(), stats: Some(Arc::new(stats)) });
     frame(&mut a, 1280.);

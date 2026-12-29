@@ -19,6 +19,7 @@ pub(super) struct Rules {
     rules: Vec<Rule>,
     bytes: usize,
     steps: usize,
+    pub(super) truncated: bool,
 }
 
 impl Rules {
@@ -27,18 +28,31 @@ impl Rules {
         let path = dir.join(".gitignore");
         match fs::symlink_metadata(&path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(start),
-            Err(e) => return Err(e.into()),
+            Err(_) => {
+                self.truncated = true;
+                return Ok(start);
+            }
             Ok(meta) if linked(&meta) || !meta.is_file() => return Ok(start),
             _ => {}
         }
         let limit = (256 << 10) - self.bytes;
-        let mut file = String::new();
-        File::open(path)?.take(limit as u64 + 1).read_to_string(&mut file)?;
+        let mut file = Vec::new();
+        let read = File::open(path).and_then(|f| f.take(limit as u64 + 1).read_to_end(&mut file));
         if file.len() > limit {
             return Err(RulesLimit.into());
         }
         self.bytes += file.len();
-        for line in file.trim_start_matches('\u{feff}').lines() {
+        if read.is_err() {
+            self.truncated = true;
+            return Ok(start);
+        }
+        let file = file.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&file);
+        for bytes in file.split(|b| *b == b'\n') {
+            let Some(line) = std::str::from_utf8(bytes).ok().filter(|s| !s.contains('\0')) else {
+                self.truncated = true;
+                continue;
+            };
+            let line = line.strip_suffix('\r').unwrap_or(line);
             if line.starts_with('#') {
                 continue;
             }

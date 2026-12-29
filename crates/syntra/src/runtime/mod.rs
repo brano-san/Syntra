@@ -635,6 +635,7 @@ impl Engine {
             | Effect::LocateImage { session, .. }
             | Effect::GalleryPage { session, .. }
             | Effect::LoadTurnUsage { session, .. }
+            | Effect::LoadTurnGit { session, .. }
             | Effect::InspectTurn { session, .. }
             | Effect::LoadIndex { session, .. }
             | Effect::LoadBlocks { session, .. }

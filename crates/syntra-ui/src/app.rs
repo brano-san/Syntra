@@ -249,6 +249,7 @@ enum Action {
     InspectWorker(SessionId, WorkerRun),
     OpenBeside(SessionId, Side),
     InspectChange(TargetPath, String),
+    InspectUntracked(TargetPath, String),
     OpenChangedFile(TargetPath, String),
     Worktree(u64, worktrees::Step),
     Diff(u64, diff::Step),

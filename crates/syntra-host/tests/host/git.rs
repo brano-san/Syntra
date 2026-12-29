@@ -1,9 +1,11 @@
 use super::*;
 use std::path::Path;
-use syntra_core::git::GitStats;
+use syntra_core::git::{GitStats, GitFileKind, GitCoverage, DiffNotice};
 use syntra_core::git::{GitData, GitQuery};
 #[path = "git/edits.rs"]
 mod edits;
+#[path = "git/changes.rs"]
+mod changes;
 
 fn git(root: &Path, args: &[&str]) {
     let output = Command::new("git").current_dir(root).args(["-c", "core.hooksPath=/dev/null", "-c", "user.name=Syntra", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false"]).args(args).output().unwrap();
@@ -139,7 +141,9 @@ fn line_review_proves_both_sides_and_invalidates_renames_insertions_and_head_cha
     assert_eq!(untracked.lines[1].after, Some(2));
     fs::write(root.join("binary"), b"a\0b").unwrap();
     fs::write(root.join("control"), "test\u{1e}text").unwrap();
-    for path in ["binary", "control", "../manual", ".git/config", "/outside-fixture", ".", ""] {
+    let query = GitQuery::Diff { worktree: stats.worktree.clone(), path: "control".into() };
+    assert_eq!(reply(&rx, host.request(Request::ReadGit { cwd: cwd.clone(), query })).unwrap(), Reply::GitData(GitData::Notice(DiffNotice::Controls)));
+    for path in ["binary", "../manual", ".git/config", "/outside-fixture", ".", ""] {
         assert!(preview(path).is_none());
     }
     shutdown(&host, &rx);
@@ -165,8 +169,8 @@ fn git_counts_follow_worktree_and_do_not_mutate_index() {
     assert_eq!((stats.additions, stats.deletions, stats.changed, stats.staged, stats.untracked), (9, 0, 6, 4, 2));
     assert_eq!(stats.branch, "main");
     assert_eq!(stats.baseline, None);
-    assert!(!stats.partial);
-    assert!(stats.files.iter().any(|f| f.path == "binary" && f.binary));
+    assert_eq!(stats.coverage, GitCoverage::Complete);
+    assert!(stats.files.iter().any(|f| f.path == "binary" && f.kind == GitFileKind::Binary));
     assert_eq!(probe.poll(root, Some(version), true), Reply::GitIdle);
     git(root, &["commit", "-m", "baseline"]);
     fs::write(root.join("src/файл 1"), "a\nb\nc\nd\ne\n").unwrap();

@@ -71,6 +71,9 @@ impl Engine {
             if capture {
                 slot.edit_preview = None;
                 if let Some(base) = self.pool.git_base(&slot.meta.root) {
+                    if self.settings.git_turns {
+                        slot.state.remember_turn_git(&base);
+                    }
                     slot.state.capture_git(base);
                 }
             }

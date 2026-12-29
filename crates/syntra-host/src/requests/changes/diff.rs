@@ -1,7 +1,7 @@
 use super::*;
 use scan::Git;
 use std::path::Component;
-use syntra_core::git::{DiffLine, DiffSnapshot};
+use syntra_core::git::{DiffLine, DiffNotice, DiffSnapshot};
 
 const MAX_BYTES: usize = 192 << 10;
 const MAX_LINES: usize = 1024;
@@ -25,12 +25,20 @@ enum Change {
     Moved(String),
     Removed,
     New,
+    TypeChanged,
+    Submodule,
 }
 
-fn identify(git: &Git<'_>, base: &str, path: &str) -> Result<Change, HostError> {
-    let output = git.complete(&["diff", "--no-ext-diff", "--no-textconv", "--no-relative", "--ignore-submodules=all", "--name-status", "-z", "--find-renames", "-l200", base, "--"])?;
+fn is_untracked(git: &Git<'_>, path: &str) -> Result<bool, HostError> {
+    let untracked = git.complete(&["ls-files", "-z", "--others", "--exclude-standard", "--", path])?;
+    Ok(scan::records(&untracked).eq([path.as_bytes()]))
+}
+
+fn identify(git: &Git<'_>, base: &str, path: &str, historical: bool) -> Result<Change, HostError> {
+    let output = git.complete(&["diff", "--no-ext-diff", "--no-textconv", "--no-relative", "--ignore-submodules=dirty", "--raw", "-z", "--find-renames", "-l200", base, "--"])?;
     let mut fields = scan::records(&output);
-    while let Some(status) = fields.next() {
+    while let Some(record) = fields.next() {
+        let status = record.rsplit(|b| *b == b' ').next().ok_or_else(invalid)?;
         let first = fields.next().ok_or_else(invalid)?;
         match status.first() {
             Some(b'R' | b'C') => {
@@ -43,12 +51,14 @@ fn identify(git: &Git<'_>, base: &str, path: &str) -> Result<Change, HostError> 
                 }
             }
             Some(b'D') if first == path.as_bytes() => return Ok(Change::Removed),
-            Some(b'M' | b'A') if first == path.as_bytes() => return Ok(Change::Tracked),
+            Some(b'T') if first == path.as_bytes() => return Ok(Change::TypeChanged),
+            Some(b'M' | b'A') if first == path.as_bytes() => {
+                return Ok(if record.split(|b| *b == b' ').nth(1) == Some(b"160000") { Change::Submodule } else { Change::Tracked });
+            }
             _ => {}
         }
     }
-    let untracked = git.complete(&["ls-files", "-z", "--others", "--exclude-standard", "--", path])?;
-    if scan::records(&untracked).eq([path.as_bytes()]) {
+    if !historical && is_untracked(git, path)? {
         return Ok(Change::New);
     }
     Err(invalid())
@@ -90,8 +100,7 @@ fn consume(range: &mut (u32, u32)) -> Result<u32, HostError> {
     Ok(number)
 }
 
-fn parse(snapshot: &mut DiffSnapshot, patch: &[u8]) -> Result<(), HostError> {
-    let text = std::str::from_utf8(patch).map_err(|_| invalid())?;
+fn parse(snapshot: &mut DiffSnapshot, text: &str) -> Result<(), HostError> {
     let (mut old, mut new) = ((0, 0), (0, 0));
     let mut budget = MAX_BYTES;
     let mut active = false;
@@ -131,23 +140,38 @@ fn parse(snapshot: &mut DiffSnapshot, patch: &[u8]) -> Result<(), HostError> {
     Ok(())
 }
 
-pub(super) fn read(root: &Path, path: String, stop: &AtomicBool) -> Result<DiffSnapshot, HostError> {
+pub(super) fn read(root: &Path, path: String, historical: Option<String>, untracked: bool, stop: &AtomicBool) -> Result<GitData, HostError> {
     if !safe_path(&path) {
         return Err(invalid());
     }
     let git = Git::new(root, stop)?;
-    let base = head(&git)?;
-    let change = identify(&git, &base, &path)?;
-    let (stamp, bytes) = if matches!(change, Change::Removed) {
-        if !root.join(&path).symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+    let live = historical.is_none();
+    let base = match historical {
+        Some(oid) => oid,
+        None => head(&git)?,
+    };
+    let change = if untracked {
+        if !is_untracked(&git, &path)? {
             return Err(invalid());
         }
+        Change::New
+    } else {
+        identify(&git, &base, &path, !live)?
+    };
+    if matches!(change, Change::TypeChanged) {
+        return Ok(GitData::Notice(DiffNotice::TypeChanged));
+    }
+    if !git.filtered([path.as_bytes()])?.is_empty() {
+        return Ok(GitData::Notice(DiffNotice::Filtered));
+    }
+    let (stamp, bytes) = if matches!(change, Change::Removed | Change::Submodule) {
         (None, Vec::new())
     } else {
         let (stamp, bytes) = contents(root, &path, stop)?;
         (Some(stamp), bytes)
     };
     let mut snapshot = DiffSnapshot { worktree: root.to_str().ok_or_else(invalid)?.into(), path, previous_path: None, head: base, stamp, lines: vec![], partial: false };
+    let mut empty = DiffNotice::Empty;
     if matches!(change, Change::New) {
         let mut lines = bytes.split_inclusive(|b| *b == b'\n');
         for (i, line) in lines.by_ref().take(MAX_LINES).enumerate() {
@@ -155,26 +179,47 @@ pub(super) fn read(root: &Path, path: String, stop: &AtomicBool) -> Result<DiffS
                 snapshot.partial = true;
                 break;
             }
-            let text = std::str::from_utf8(line).map_err(|_| invalid())?.trim_end_matches(['\r', '\n']).to_owned();
-            snapshot.lines.push(DiffLine { before: None, after: Some(i as u32 + 1), text });
+            let Ok(text) = std::str::from_utf8(line) else { return Ok(GitData::Notice(DiffNotice::Encoding)) };
+            snapshot.lines.push(DiffLine { before: None, after: Some(i as u32 + 1), text: text.trim_end_matches(['\r', '\n']).to_owned() });
         }
         snapshot.partial |= lines.next().is_some() || bytes.len() > MAX_BYTES;
     } else {
-        let mut args = vec!["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-relative", "--ignore-submodules=all", "--find-renames", "-l200", "--unified=3", &snapshot.head, "--", &snapshot.path];
-        if let Change::Moved(old) = change {
-            snapshot.previous_path = Some(old);
+        let mut args = vec!["-c", "diff.suppressBlankEmpty=false", "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-relative", "--ignore-submodules=dirty", "--submodule=short", "--find-renames", "-l200", "--unified=3", &snapshot.head, "--", &snapshot.path];
+        if let Change::Moved(old) = &change {
+            snapshot.previous_path = Some(old.clone());
             args.extend(snapshot.previous_path.as_deref());
         }
         let patch = git.complete(&args)?;
-        parse(&mut snapshot, &patch)?;
+        let Ok(text) = std::str::from_utf8(&patch) else { return Ok(GitData::Notice(DiffNotice::Encoding)) };
+        empty = if snapshot.previous_path.is_some() {
+            DiffNotice::Renamed
+        } else if text.lines().any(|line| line.starts_with("old mode ")) {
+            DiffNotice::Permissions
+        } else if text.lines().any(|line| line.starts_with("new file mode ") || line.starts_with("deleted file mode ")) {
+            DiffNotice::Empty
+        } else {
+            DiffNotice::NoText
+        };
+        parse(&mut snapshot, text)?;
         if let Some(stamp) = snapshot.stamp {
             if contents(root, &snapshot.path, stop)?.0 != stamp {
                 return Err(invalid());
             }
         }
+        if matches!(change, Change::Submodule) {
+            let mut hasher = DefaultHasher::new();
+            patch.hash(&mut hasher);
+            snapshot.stamp = Some(hasher.finish());
+        }
     }
-    if head(&git)? != snapshot.head || snapshot.lines.is_empty() || snapshot.lines.iter().any(|line| line.text.chars().any(|c| c != '\t' && c.is_control())) {
+    if live && head(&git)? != snapshot.head {
         return Err(invalid());
     }
-    Ok(snapshot)
+    if snapshot.lines.is_empty() {
+        return Ok(GitData::Notice(if snapshot.partial { DiffNotice::NoText } else { empty }));
+    }
+    if snapshot.lines.iter().any(|line| line.text.chars().any(|c| c != '\t' && c.is_control())) {
+        return Ok(GitData::Notice(DiffNotice::Controls));
+    }
+    Ok(GitData::Diff(Box::new(snapshot)))
 }

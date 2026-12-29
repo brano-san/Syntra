@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 pub const MAGIC: [u8; 4] = *b"SYNT";
 pub const OLDEST_VERSION: u16 = 1;
-pub const NEWEST_VERSION: u16 = 8;
+pub const NEWEST_VERSION: u16 = 9;
 pub const MAX_FRAME: usize = 1 << 20;
 pub const MAX_CHUNK: usize = 64 << 10;
 pub const STDOUT_WINDOW: u32 = 960 << 10;
@@ -119,6 +119,34 @@ pub enum Reply {
     ImageBytes { bytes: Payload, stamp: ImageStamp },
     Maintenance(Box<syntra_core::maintenance::Report>),
     ProcessUsage(crate::usage::Snapshot),
+}
+
+impl FromHost {
+    pub(crate) fn for_version(mut self, version: u16) -> Self {
+        use syntra_core::git::{GitCoverage, GitData, GitFileKind};
+        if version < 9 {
+            if let Self::Reply { result, .. } = &mut self {
+                let stats = match result {
+                    Ok(Reply::GitChanges { stats: Some(stats), .. }) => stats,
+                    Ok(Reply::GitData(GitData::Files(stats))) => stats.as_mut(),
+                    Ok(Reply::GitData(GitData::Notice(_))) => {
+                        *result = Err(HostError::new(HostErrorKind::Unsupported, "invalid or changed Git selection"));
+                        return self;
+                    }
+                    _ => return self,
+                };
+                if stats.coverage == GitCoverage::IncompleteCounts {
+                    stats.coverage = GitCoverage::IncompleteList;
+                }
+                for file in &mut stats.files {
+                    if file.kind != GitFileKind::Text {
+                        file.kind = GitFileKind::Binary;
+                    }
+                }
+            }
+        }
+        self
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

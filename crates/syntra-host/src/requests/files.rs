@@ -127,6 +127,7 @@ impl Index {
                 index.files.push((path.to_lowercase(), path));
             }
         }
+        index.truncated |= rules.truncated;
         index.files.sort_unstable();
         Ok(index)
     }

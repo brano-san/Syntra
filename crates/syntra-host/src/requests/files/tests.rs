@@ -2,6 +2,40 @@
 use super::*;
 
 #[test]
+fn unreadable_ignore_lines_preserve_other_rules_and_file_suggestions() {
+    let root = std::env::temp_dir().join(format!("syntra-ignore-{}", std::process::id()));
+    let nested = root.join("nested");
+    fs::create_dir_all(&nested).unwrap();
+    fs::write(root.join(".gitignore"), b"# \xff\nhidden\n").unwrap();
+    fs::write(root.join("hidden"), "").unwrap();
+    fs::write(nested.join("visible"), "").unwrap();
+    let cache = Cache::default();
+    let search = || {
+        let reply = cache.search(root.to_str().unwrap().into(), String::new(), true, &AtomicBool::new(false)).unwrap();
+        let Reply::FileSuggestions { paths, truncated: true } = reply else { panic!("{reply:?}") };
+        assert!(paths.iter().any(|p| p == "nested/visible"));
+        assert!(!paths.iter().any(|p| p == "hidden"));
+        paths
+    };
+    search();
+    fs::write(root.join(".gitignore"), "hidden\n").unwrap();
+    let rules = nested.join(".gitignore");
+    fs::write(&rules, b"\xff\xfe*\0.\0x\0\n\0").unwrap();
+    search();
+    fs::write(nested.join("skip"), "").unwrap();
+    fs::write(&rules, b"skip\r\ninvalid-\xfe\n").unwrap();
+    assert!(!search().iter().any(|p| p == "nested/skip"));
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        fs::write(&rules, "skip\n").unwrap();
+        let _lock = OpenOptions::new().read(true).share_mode(0).open(&rules).unwrap();
+        assert!(search().iter().any(|p| p == "nested/skip"));
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn nested_ignore_fuzzy_refresh_and_limits() {
     let dir = std::env::temp_dir().join(format!("syntra-index-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
     fs::create_dir_all(&dir).unwrap();
