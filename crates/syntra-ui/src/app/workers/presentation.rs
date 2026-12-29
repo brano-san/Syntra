@@ -51,8 +51,8 @@ impl Surface {
         if selected || ui.hovered(navigation) {
             ui.gfx.dl.round_rect(navigation.inset(0., k), if ui.hovered(navigation) { p.pressed } else { p.hover }, 6. * k);
         }
-        let color = entry.map_or_else(
-            || match state {
+        let color = entry.map_or(
+            match state {
                 WorkerStatus::Running => p.blue,
                 WorkerStatus::Completed => p.green,
                 WorkerStatus::Failed | WorkerStatus::Lost => p.red,
