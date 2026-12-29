@@ -4,8 +4,8 @@ use super::*;
 fn feedback_10_launches_rotation_concurrent_redaction_and_disk_failure() {
     let dir = std::env::temp_dir().join(format!("syntra-logs-{}-{}", std::process::id(), now()));
     let mut active = Journal::open(&dir).unwrap();
-    active.event("storage.read", true, 1, 345, 100, 11).unwrap();
-    active.event("token=SECRET", true, 2, 0, 0, 0).unwrap();
+    active.event(Line { code: "storage.read", warning: true, id: Some(1), elapsed: 345, threshold: 100, size: 11 }, Instant::now()).unwrap();
+    active.event(Line { code: "token=SECRET", warning: true, id: Some(2), ..Line::default() }, Instant::now()).unwrap();
     let trace = dir.join("trace-123.jsonl");
     fs::write(&trace, "keep").unwrap();
     for _ in 0..6 {
@@ -50,8 +50,89 @@ fn feedback_10_simultaneous_launches_protect_all_five_writers() {
     assert!(!released.exists() || released == next.path);
     for writer in &mut writers {
         writer.append("active\n").unwrap();
-        assert_eq!(fs::read_to_string(&writer.path).unwrap(), "active\n");
+        assert_eq!(fs::read_to_string(&writer.path).unwrap().lines().last(), Some("active"));
     }
     drop((next, writers));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+fn folder(name: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("syntra-{name}-{}-{}", std::process::id(), now()))
+}
+
+#[test]
+fn every_log_starts_with_build_details_and_omits_missing_identifiers() {
+    let dir = folder("logs-header");
+    let mut journal = Journal::open(&dir).unwrap();
+    for line in [Line { code: "provider.spawned", id: Some(7), ..Line::default() }, Line { code: "provider.exited", id: Some(7), ..Line::default() }, Line { code: "offline", warning: true, ..Line::default() }] {
+        assert!(journal.event(line, Instant::now()).unwrap());
+    }
+    let text = fs::read_to_string(&journal.path).unwrap();
+    let lines: Vec<_> = text.lines().collect();
+    for part in ["app.build", concat!("version=", env!("CARGO_PKG_VERSION")), std::env::consts::OS, std::env::consts::ARCH] {
+        assert!(lines[0].contains(part), "{text}");
+    }
+    assert!(lines[1].contains("provider.spawned id=0000000000000007 "));
+    assert!(lines[2].contains("provider.exited id=0000000000000007 "));
+    assert!(lines[3].contains("offline") && !lines[3].contains("id="));
+    drop(journal);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_burst_keeps_warnings_and_accounts_for_every_event() {
+    let dir = folder("logs-burst");
+    let mut journal = Journal::open(&dir).unwrap();
+    let start = Instant::now();
+    let mut written = 0;
+    let lines = std::iter::repeat_n(Line { code: "window.focus", ..Line::default() }, 200).chain([Line { code: "host.lost", warning: true, ..Line::default() }]);
+    for line in lines {
+        written += u64::from(journal.event(line, start).unwrap());
+    }
+    assert_eq!(written + journal.suppressed, 201);
+    assert!(fs::read_to_string(&journal.path).unwrap().contains("WARN host host.lost"));
+    let skipped = journal.suppressed;
+    assert!(journal.event(Line { code: "window.focus", ..Line::default() }, start + Duration::from_secs(1)).unwrap());
+    assert!(fs::read_to_string(&journal.path).unwrap().contains(&format!("journal.suppressed suppressed={skipped}\n")));
+    assert_eq!(journal.suppressed, 0);
+    drop(journal);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_blocked_log_reopens_after_a_pause() {
+    let dir = folder("logs-retry");
+    fs::create_dir_all(&dir).unwrap();
+    let block = guard(&dir.join(".rotation")).unwrap();
+    block.try_lock().unwrap();
+    let mut log = Recovering::open(dir.clone());
+    assert!(log.failed());
+    drop(block);
+    let line = Line { code: "app.start", ..Line::default() };
+    assert!(!log.record(line, Instant::now()));
+    assert!(log.failed() && files(&dir).unwrap().is_empty());
+    assert!(log.record(line, Instant::now() + RETRY));
+    assert!(!log.failed());
+    let path = files(&dir).unwrap().pop().unwrap();
+    assert!(fs::read_to_string(path).unwrap().contains("app.start"));
+    drop(log);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn an_undeletable_old_log_does_not_stop_a_new_one() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = folder("logs-undeletable");
+    for _ in 0..KEEP {
+        drop(Journal::open(&dir).unwrap());
+    }
+    let oldest = files(&dir).unwrap().remove(0);
+    let held = File::options().read(true).share_mode(1).open(&oldest).unwrap();
+    let journal = Journal::open(&dir).unwrap();
+    let paths = files(&dir).unwrap();
+    assert!(paths.contains(&oldest) && paths.contains(&journal.path));
+    assert_eq!(paths.len(), KEEP);
+    drop((held, journal));
     fs::remove_dir_all(dir).unwrap();
 }

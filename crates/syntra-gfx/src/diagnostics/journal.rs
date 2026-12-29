@@ -1,14 +1,27 @@
 use super::*;
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const LIMIT: u64 = 10_000_000;
 const KEEP: usize = 5;
+const BURST: u32 = 64;
+const WARNING_RESERVE: u32 = 64;
+const RETRY: Duration = Duration::from_secs(60);
 
 fn now() -> u128 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis()
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct Line {
+    pub(super) code: &'static str,
+    pub(super) warning: bool,
+    pub(super) id: Option<u64>,
+    pub(super) elapsed: u64,
+    pub(super) threshold: u64,
+    pub(super) size: usize,
 }
 
 pub(super) struct Journal {
@@ -17,6 +30,40 @@ pub(super) struct Journal {
     lease: File,
     bytes: u64,
     burst: (Instant, u32),
+    suppressed: u64,
+}
+
+pub(super) struct Recovering {
+    folder: PathBuf,
+    journal: Option<Journal>,
+    retry: Option<Instant>,
+}
+
+impl Recovering {
+    pub(super) fn open(folder: PathBuf) -> Self {
+        let journal = Journal::open(&folder).ok();
+        let retry = journal.is_none().then(|| Instant::now() + RETRY);
+        Self { folder, journal, retry }
+    }
+
+    pub(super) fn failed(&self) -> bool {
+        self.retry.is_some()
+    }
+
+    pub(super) fn record(&mut self, line: Line, now: Instant) -> bool {
+        if self.retry.is_some_and(|at| now < at) {
+            return false;
+        }
+        if self.journal.is_none() {
+            self.journal = Journal::open(&self.folder).ok();
+        }
+        let result = match &mut self.journal {
+            Some(journal) => journal.event(line, now),
+            None => Err(io::ErrorKind::NotFound.into()),
+        };
+        self.retry = result.is_err().then(|| now + RETRY);
+        result.unwrap_or(false)
+    }
 }
 
 fn guard(path: &Path) -> io::Result<File> {
@@ -56,11 +103,10 @@ impl Journal {
                 break;
             }
             let key = path.with_extension("lease");
-            let lease = guard(&key)?;
-            if lease.try_lock().is_err() {
+            let Ok(lease) = guard(&key) else { continue };
+            if lease.try_lock().is_err() || fs::remove_file(path).is_err() {
                 continue;
             }
-            fs::remove_file(path)?;
             count -= 1;
             drop(lease);
             let _ = fs::remove_file(key);
@@ -76,9 +122,20 @@ impl Journal {
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e),
             };
-            let lease = guard(&path.with_extension("lease"))?;
+            let key = path.with_extension("lease");
+            let lease = guard(&key)?;
             lease.try_lock()?;
-            return Ok(Self { path, file, lease, bytes: 0, burst: (Instant::now(), 0) });
+            let mut journal = Self { path, file, lease, bytes: 0, burst: (Instant::now(), 0), suppressed: 0 };
+            let build = if cfg!(debug_assertions) { "debug" } else { "release" };
+            let header = format!("{ts} INFO app app.build version={} platform={} arch={} build={build}\n", env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH);
+            if let Err(error) = journal.write(&header) {
+                let path = journal.path.clone();
+                drop(journal);
+                let _ = fs::remove_file(path);
+                let _ = fs::remove_file(key);
+                return Err(error);
+            }
+            return Ok(journal);
         }
         Err(io::ErrorKind::AlreadyExists.into())
     }
@@ -86,28 +143,51 @@ impl Journal {
     fn append(&mut self, line: &str) -> io::Result<()> {
         if self.bytes + line.len() as u64 > LIMIT {
             self.file.flush()?;
-            self.lease.unlock()?;
-            *self = Self::open(self.path.parent().ok_or(io::ErrorKind::NotFound)?)?;
+            let folder = self.path.parent().ok_or(io::ErrorKind::NotFound)?;
+            let _ = self.lease.unlock();
+            match Self::open(folder) {
+                Ok(next) => *self = Self { burst: self.burst, suppressed: self.suppressed, ..next },
+                Err(error) => {
+                    let _ = self.lease.try_lock();
+                    return Err(error);
+                }
+            }
         }
-        self.file.write_all(line.as_bytes())?;
+        self.write(line)
+    }
+
+    fn write(&mut self, line: &str) -> io::Result<()> {
+        if let Err(error) = self.file.write_all(line.as_bytes()) {
+            let _ = self.file.set_len(self.bytes);
+            let _ = self.file.seek(SeekFrom::Start(self.bytes));
+            return Err(error);
+        }
         self.bytes += line.len() as u64;
         Ok(())
     }
 
-    pub(super) fn event(&mut self, code: &'static str, warning: bool, correlation: u64, elapsed: u64, threshold: u64, size: usize) -> io::Result<()> {
-        if self.burst.0.elapsed() >= Duration::from_secs(1) {
-            self.burst = (Instant::now(), 0);
+    pub(super) fn event(&mut self, line: Line, at: Instant) -> io::Result<bool> {
+        let Line { code, warning, id, elapsed, threshold, size } = line;
+        if at.saturating_duration_since(self.burst.0) >= Duration::from_secs(1) || code == "app.shutdown" {
+            if self.suppressed > 0 {
+                self.append(&format!("{} WARN journal journal.suppressed suppressed={}\n", now(), self.suppressed))?;
+                self.suppressed = 0;
+            }
+            self.burst = (at, 0);
         }
-        if self.burst.1 >= 64 && code != "app.shutdown" {
-            return Ok(());
+        if self.burst.1 >= if warning { BURST + WARNING_RESERVE } else { BURST } {
+            self.suppressed += 1;
+            return Ok(false);
         }
         self.burst.1 += 1;
         let level = if warning { "WARN" } else { "INFO" };
         let stage = if code.len() <= 64 && code.bytes().all(|b| b.is_ascii_lowercase() || b"._".contains(&b)) { code } else { "redacted" };
         let group = stage.split(['.', '_']).next().unwrap_or("app");
         let timestamp = now();
+        let correlation = id.map(|id| format!(" id={id:016x}")).unwrap_or_default();
         let size = size.checked_next_power_of_two().unwrap_or(usize::MAX);
-        self.append(&format!("{timestamp} {level} {group} {stage} id={correlation:016x} elapsed_ms={elapsed} threshold_ms={threshold} units_le={size}\n"))
+        self.append(&format!("{timestamp} {level} {group} {stage}{correlation} elapsed_ms={elapsed} threshold_ms={threshold} units_le={size}\n"))?;
+        Ok(true)
     }
 }
 #[cfg(test)]
