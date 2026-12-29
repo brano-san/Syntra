@@ -176,7 +176,8 @@ fn times_show_local_day_and_zone_only_for_dated_prompts_and_finished_answers() {
     {
         let (mut a, id) = conversation(Delivery::Accepted, vec![], false);
         a.settings.language = language;
-        a.set_utc_offset(Duration::from_secs(3 * 3600 + 30 * 60), behind);
+        let offset = (3 * 3600 + 30 * 60) * 1000;
+        a.set_zone(crate::zone::Zone::fixed(if behind { -offset } else { offset }));
         let doc = &mut a.chats.get_mut(&id).unwrap().current_mut().unwrap().document;
         for (index, time, complete) in [(2, 0, true), (3, 1_709_251_300_000, false)] {
             let block = Arc::new(Block { id: BlockId(index), revision: 1, at_ms: time, body: Body::Assistant { key: index.to_string().into(), text: "more".into(), complete, summary: None, duration_ms: None } });

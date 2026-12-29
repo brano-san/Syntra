@@ -50,7 +50,7 @@ impl App {
     pub(super) fn reset_time(&self, w: &Interruption, now: i64) -> String {
         let l = self.lang();
         let Some(reset) = w.limit.resets_at_ms else { return if l.0 { "Время сброса неизвестно" } else { "Reset time unknown" }.into() };
-        let time = l.clock(reset.saturating_add(self.utc_offset_ms), now.saturating_add(self.utc_offset_ms));
+        let time = l.clock(self.zone.local(reset), self.zone.local(now));
         if w.phase.scheduled() && reset > now {
             let minutes = (reset.saturating_sub(now).saturating_add(59999) / 60000).min(u32::MAX as i64) as u32;
             let duration = if minutes < 60 { format!("{} {}", minutes, if l.0 { "мин" } else { "min" }) } else { quota::duration(l, minutes) };

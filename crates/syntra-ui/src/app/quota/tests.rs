@@ -42,7 +42,7 @@ fn toolbar_tracks_source_locale_and_provider_changes() {
     app.settings.codex = false;
     assert!(!bar.current(&app, lang, 2000));
     app.settings.codex = true;
-    app.utc_offset_ms = 3600000;
+    app.zone = Zone::fixed(3600000);
     assert!(!bar.current(&app, lang, 2000));
     app.limits_bar = Some(bar);
     app.replace_quota(reading(80_000, 45.));

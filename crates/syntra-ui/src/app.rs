@@ -652,7 +652,7 @@ pub struct App {
     resets: quota::Reminders,
     phone: PhoneStatus,
     exporting: Option<(SessionId, u64, u64)>,
-    utc_offset_ms: i64,
+    zone: crate::zone::Zone,
     icons: HashMap<ProjectId, resources::ProjectIcon>,
     icon_info: HashMap<ProjectId, IconInfo>,
     icon_drop: Option<ProjectId>,
@@ -772,7 +772,7 @@ impl App {
             resets: quota::Reminders::default(),
             phone: PhoneStatus::Off,
             exporting: None,
-            utc_offset_ms: 0,
+            zone: Default::default(),
             icons: HashMap::new(),
             icon_info: HashMap::new(),
             icon_drop: None,
@@ -892,9 +892,8 @@ impl App {
     pub fn has_history(&self, id: SessionId) -> bool {
         self.chats.get(&id).is_some_and(|chat| chat.blocks > 0)
     }
-    pub fn set_utc_offset(&mut self, offset: Duration, behind: bool) {
-        let ms = offset.as_millis() as i64;
-        self.utc_offset_ms = if behind { -ms } else { ms };
+    pub fn set_zone(&mut self, zone: crate::zone::Zone) {
+        self.zone = zone;
     }
     pub fn should_hide(&self) -> bool {
         self.closing

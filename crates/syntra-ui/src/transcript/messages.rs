@@ -128,7 +128,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
 
     fn turn_stats(&mut self, stats: &syntra_core::transcript::TurnSummary, ms: u64) {
         let at = |ms: i64| {
-            let (time, date) = stamp(ms, self.utc_offset_ms, self.ui.russian);
+            let (time, date) = stamp(ms, self.zone.offset(ms), self.ui.russian);
             let (day, zone) = date.split_once(" · ").and_then(|(d, x)| x.split_once(' ').map(|(_, z)| (d, z))).unwrap_or((&date, ""));
             format!("{day} {time}:{:02}.{:03} {zone}", ms.div_euclid(1000).rem_euclid(60), ms.rem_euclid(1000))
         };

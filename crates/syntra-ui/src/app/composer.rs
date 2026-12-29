@@ -61,7 +61,7 @@ impl App {
             let input = Rect::new(x, r.bottom() - toolbar.height(k) - 36. * k, w, 36. * k);
             self.surface.worker_space.insert(id, Rect::new(r.x, r.y, r.w, (input.y - r.y).max(0.)));
             workers::read_history(c, self.settings.enabled(c.meta.provider), &mut self.effects);
-            let start = workers::inspector(ui, &mut self.surface, c, column, input, self.utc_offset_ms);
+            let start = workers::inspector(ui, &mut self.surface, c, column, input, &self.zone);
             toolbar.draw(ui, &mut self.surface, self.popup.as_ref(), input, self.focused.as_ref().filter(|_| self.tabbed));
             let document = Rect::new(r.x, start, r.w, (input.y - start).max(0.));
             self.transcript_area(ui, id, document, input.y);
@@ -453,7 +453,7 @@ impl App {
                 let previous = ui.next_frame.take();
                 let pointer = ui.pointer;
                 ui.pointer = pointer.filter(|&(x, y)| viewport.contains(x, y)).map(|(x, y)| (x - shift, y));
-                s.view.utc_offset_ms = self.utc_offset_ms;
+                s.view.zone.clone_from(&self.zone);
                 let stats = s.view.content_frame(ui, doc, &mut s.document, &context, &mut effects);
                 if self.navigation.hidden {
                     ui.next_frame = None;
