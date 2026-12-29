@@ -103,6 +103,7 @@ SideTooLong:"Shorten the side question to 8 KiB.","Сократите вопро
 SideChanged:"The source or draft changed. Review the question and send again.","Исходный чат или черновик изменился. Проверьте и отправьте вопрос заново.";
 SideLoading:"Wait for chat history to load.","Дождитесь загрузки истории чата.";
 SideSensitive:"Remove possible secrets from the question.","Уберите из вопроса возможные секреты.";
+SideNoContext:"No finished messages to include. Send again to ask without chat context.","Нет завершённых сообщений для контекста. Отправьте ещё раз, чтобы спросить без него.";
 SideConnect:"Connect the source chat first.","Сначала подключите исходный чат.";
 SideNoReply:"No complete reply. Check the source chat and try again.","Нет полного ответа. Проверьте исходный чат и повторите вопрос.";
 SideCodexReply:"No complete text reply. Ask Codex a question that needs no tools.","Нет полного текста ответа. Задайте Codex вопрос без вызова инструментов.";

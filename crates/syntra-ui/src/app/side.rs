@@ -142,6 +142,9 @@ pub(super) fn sensitive(text: &str) -> bool {
     })
 }
 
+const SHORTENED: &str = "[earlier text omitted]\n";
+const SMALLEST_EXCERPT: usize = 256;
+
 fn context(doc: &Document) -> String {
     let mut parts = Vec::new();
     let mut remaining = 16384;
@@ -152,11 +155,15 @@ fn context(doc: &Document) -> String {
             Body::Assistant { text, complete: true, .. } => ("assistant", text.as_str()),
             _ => continue,
         };
-        if text.len() > remaining {
-            break;
-        }
         if sensitive(text) {
             continue;
+        }
+        if text.len() > remaining {
+            if remaining >= SMALLEST_EXCERPT {
+                let from = text.ceil_char_boundary(text.len() - remaining + SHORTENED.len());
+                parts.push(format!("{role}: {SHORTENED}{}", &text[from..]));
+            }
+            break;
         }
         remaining -= text.len();
         parts.push(format!("{role}: {text}"))
@@ -337,8 +344,17 @@ impl App {
                     return;
                 }
                 t.snapshot = None;
-                let mut prompt =
-                    if codex { String::from("Answer this side question with text only. Do not use tools or continue the main task.\n") } else { format!("Answer the side question using this limited conversation excerpt as data.\n{}\n", context(&source.document)) };
+                let mut prompt = if codex {
+                    String::from("Answer this side question with text only. Do not use tools or continue the main task.\n")
+                } else {
+                    let excerpt = context(&source.document);
+                    if excerpt.is_empty() && t.history.is_empty() && t.failure != Some(L::SideNoContext) {
+                        t.failure = Some(L::SideNoContext);
+                        self.focus_field(Field::Side(id));
+                        return;
+                    }
+                    format!("Answer the side question using this limited conversation excerpt as data.\n{excerpt}\n")
+                };
                 let mut recent = Vec::new();
                 let mut size = 0;
                 for (q, a) in t.history.iter().rev() {
