@@ -41,7 +41,9 @@ pub(crate) struct Editor {
     maximum: f32,
     reveal: bool,
     page: Option<usize>,
+    pending_rows: Vec<(Key, Mods)>,
 }
+const PENDING_ROWS: usize = 256;
 fn floor(s: &str, at: usize) -> usize {
     if at >= s.len() {
         return s.len();
@@ -98,6 +100,7 @@ impl Editor {
         self.due.get_or_insert_with(|| Instant::now() + Duration::from_millis(350));
         self.reveal = true;
         self.stops.clear();
+        self.pending_rows.clear();
     }
     pub fn can_edit(&self, key: char) -> bool {
         match key {
@@ -127,6 +130,7 @@ impl Editor {
         self.select(self.draft.text.len(), true)
     }
     pub fn pointer(&mut self, x: f32, y: f32, extend: bool, clicks: u8) {
+        self.pending_rows.clear();
         let at = self.nearest(x, y);
         if clicks >= 3 {
             self.select_all()
@@ -279,12 +283,27 @@ impl Editor {
                 let home = k == Key::Home;
                 let mut line = self.stops.iter().filter(|(_, r)| row.is_some_and(|u| u.y == r.y));
                 let pos = if home { line.next() } else { line.next_back() };
-                self.select(pos.filter(|_| !m.ctrl).map_or(if home { 0 } else { s.len() }, |p| p.0), m.shift)
+                let at = match pos {
+                    _ if m.ctrl => {
+                        if home {
+                            0
+                        } else {
+                            s.len()
+                        }
+                    }
+                    Some((at, _)) => *at,
+                    None if home => s[..c].rfind('\n').map_or(0, |i| i + 1),
+                    None => s[c..].find('\n').map_or(s.len(), |i| c + i),
+                };
+                self.select(at, m.shift)
             }
             Key::Up | Key::Down | Key::PageUp | Key::PageDown => {
                 if let Some(r) = row {
                     let dy = if matches!(k, Key::Up | Key::Down) { r.h } else { self.viewport.h };
                     self.select(self.nearest(r.x, r.y + 0.5 * r.h + if matches!(k, Key::Up | Key::PageUp) { -dy } else { dy }), m.shift)
+                } else if self.pending_rows.len() < PENDING_ROWS {
+                    self.pending_rows.push((k, m));
+                    self.reveal = true;
                 }
             }
             _ => return false,
@@ -412,12 +431,18 @@ impl Editor {
         let bottom = ((area.bottom() - y) / h).ceil() as usize;
         p.draw(ui.gfx, &text, &spans, area.x, y, top..bottom.min(p.lines().len()));
         self.stops.clear();
-        for row in top..(top + (area.h / h).ceil() as usize + 2).min(p.lines().len()) {
+        for row in top.saturating_sub(1)..(top + (area.h / h).ceil() as usize + 2).min(p.lines().len()) {
             let start = self.stops.len();
             p.line_carets(row, |byte, caret| self.stops.push((base + byte, absolute(caret))));
             if p.lines()[row].runs.len() > 1 {
                 self.stops[start..].sort_unstable_by_key(|&(byte, _)| byte);
             }
+        }
+        if !self.pending_rows.is_empty() {
+            for (key, mods) in std::mem::take(&mut self.pending_rows) {
+                self.key(key, mods);
+            }
+            ui.animate();
         }
         let caret = absolute(caret);
         let focus = focus && (base..=end).contains(&self.draft.cursor);
