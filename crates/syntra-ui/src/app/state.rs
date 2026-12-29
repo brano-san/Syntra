@@ -170,6 +170,7 @@ impl Chat {
             return false;
         }
         let mut notify = false;
+        let mut timed = false;
         for change in b.changes.iter() {
             match change {
                 Change::Block { stream, patch } => {
@@ -178,11 +179,13 @@ impl Chat {
                         self.started = true;
                         if let Patch::FinishReply { duration, .. } = patch {
                             self.last_duration = Some(*duration);
+                            timed = true;
                         }
                         if let Patch::Put { block, .. } = patch {
                             self.operation = crate::transcript::SidebarOperation::updated(self.operation.take(), block, &self.meta.root.path);
                             if let Body::Assistant { duration_ms: Some(ms), .. } = block.body {
                                 self.last_duration = Some(ms);
+                                timed = true;
                             }
                             self.meta.active_ms = self.meta.active_ms.max(block.at_ms);
                             if let Body::User { key, delivery, text, attachments, .. } = &block.body {
@@ -250,6 +253,9 @@ impl Chat {
                     if st.turn.is_none() {
                         self.operation = None;
                     } else if self.status.turn.as_ref().map(|t| &t.id) != st.turn.as_ref().map(|t| &t.id) {
+                        self.last_duration = None;
+                    }
+                    if !timed && st.finished_turns > self.status.finished_turns + u32::from(self.status.turn.is_some()) {
                         self.last_duration = None;
                     }
                     notify |= self.notice.session(&self.status, st, &self.workers, prefs);
@@ -890,7 +896,7 @@ impl App {
                         c.hide(&mut self.effects)
                     }
                 }
-                self.error(message)
+                self.session_error(session, message)
             }
             Update::Leaf { session, stream, block, leaf, revision, from, text, total } => {
                 let page = doc::LeafPage { block, leaf, revision, from, text, total };
@@ -964,6 +970,7 @@ impl App {
         for id in completed {
             self.request_title(id);
         }
+        self.waiting_attachments.retain(|(id, _)| self.chats.contains_key(id));
         self.rails.retain(|p, _| self.layout.pane(*p).is_ok())
     }
     pub(super) fn blank(&mut self, tab: TabId, previous: Option<SessionId>) -> SessionId {

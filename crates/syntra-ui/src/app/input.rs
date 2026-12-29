@@ -107,6 +107,49 @@ impl App {
         self.error(if self.lang().0 { "Поддержка этого вложения агентом не подтверждена." } else { "This agent has not confirmed support for this attachment." });
         false
     }
+    pub(super) fn attachment_root(&mut self, id: SessionId) -> bool {
+        if self.chats.get(&id).is_none_or(|c| !c.meta.root.path.is_empty()) {
+            return self.persist(id);
+        }
+        if let Some(status) = self.folder_status(id) {
+            self.error(self.lang().t(status));
+        } else {
+            self.focus_field(Field::Composer(id));
+            self.show(Panel::Select(id, Selector::Project), Rect::default());
+        }
+        false
+    }
+    fn attach_content(&mut self, id: SessionId, effect: Effect) {
+        if !self.can_attach(id, matches!(effect, Effect::StorePastedImage { .. })) {
+            return;
+        }
+        if self.attachment_root(id) {
+            self.attach(id, effect);
+        } else if self.chats.get(&id).is_some_and(|c| c.meta.root.path.is_empty()) {
+            if self.waiting_attachments.len() >= 8 {
+                self.error(self.lang().t(L::TooMany));
+                return;
+            }
+            self.waiting_attachments.push((id, effect));
+            if self.folder_status(id).is_none() {
+                self.error(self.lang().t(L::AttachAfterProject));
+            }
+        }
+    }
+    pub(super) fn attach_waiting(&mut self, id: SessionId) {
+        if self.waiting_attachments.is_empty() || self.chats.get(&id).is_none_or(|c| c.meta.root.path.is_empty()) {
+            return;
+        }
+        let (ready, rest) = std::mem::take(&mut self.waiting_attachments).into_iter().partition(|(session, _)| *session == id);
+        self.waiting_attachments = rest;
+        let ready: Vec<_> = ready;
+        if ready.is_empty() || !self.persist(id) {
+            return;
+        }
+        for (_, effect) in ready {
+            self.attach(id, effect);
+        }
+    }
     fn attach(&mut self, id: SessionId, effect: Effect) {
         if !self.can_attach(id, matches!(effect, Effect::StorePastedImage { .. })) {
             return;
@@ -151,15 +194,11 @@ impl App {
         let Some(Request::Clipboard(f)) = self.requests.remove(&token) else { return };
         if let Field::Composer(id) = f {
             if let Some(png) = c.png {
-                if self.can_attach(id, true) && self.persist(id) {
-                    self.attach(id, Effect::StorePastedImage { session: id, png })
-                }
+                self.attach_content(id, Effect::StorePastedImage { session: id, png });
                 return;
             }
             if !c.files.is_empty() {
-                if self.can_attach(id, false) && self.persist(id) {
-                    self.attach(id, Effect::AttachFiles { session: id, paths: c.files })
-                }
+                self.attach_content(id, Effect::AttachFiles { session: id, paths: c.files });
                 return;
             }
         }
@@ -1636,9 +1675,7 @@ impl App {
                         self.drop = None;
                         self.drop_icon(id, &paths);
                     } else if let Some(id) = self.drop.take() {
-                        if self.persist(id) {
-                            self.attach(id, Effect::AttachFiles { session: id, paths })
-                        }
+                        self.attach_content(id, Effect::AttachFiles { session: id, paths });
                     }
                 }
                 if phase == DropPhase::Leave {
@@ -1748,7 +1785,7 @@ impl App {
                 if settings {
                     self.refresh_choices()
                 }
-                redraw = settings || !self.queue.is_empty() || self.toast.is_some()
+                redraw = settings || !self.queue.is_empty() || self.toast.is_some() || !self.failures.is_empty()
             }
             Event::Resized { .. } | Event::ScaleChanged(_) => {
                 if let Some(Capture::Drag(d)) = &mut self.capture {

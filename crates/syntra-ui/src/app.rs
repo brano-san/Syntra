@@ -716,6 +716,8 @@ pub struct App {
     waiting_folders: Vec<(Option<ProjectId>, Option<SessionId>, String)>,
     folders: VecDeque<PendingFolder>,
     toast: Option<(String, Instant)>,
+    failures: VecDeque<(String, Instant)>,
+    waiting_attachments: Vec<(SessionId, Effect)>,
     held: Option<String>,
     effects: Vec<Effect>,
     queue: VecDeque<Update>,
@@ -836,6 +838,8 @@ impl App {
             waiting_folders: vec![],
             folders: VecDeque::new(),
             toast: None,
+            failures: VecDeque::new(),
+            waiting_attachments: Vec::new(),
             held: None,
             effects: vec![],
             queue: VecDeque::new(),
@@ -867,6 +871,26 @@ impl App {
         };
         let seconds = if message.chars().nth(90).is_some() { 10 } else { 6 };
         self.toast = Some((message, Instant::now() + Duration::from_secs(seconds)))
+    }
+    fn session_error(&mut self, session: Option<SessionId>, message: String) {
+        let l = self.lang();
+        let background = session.filter(|&id| self.current() != Some(id)).and_then(|id| self.chats.get(&id));
+        let message = match background {
+            Some(c) => {
+                let title = l.pick(&c.meta.title);
+                let title = if title.trim().is_empty() { l.t(L::New).to_owned() } else { title.chars().take(60).collect() };
+                format!("{title}: {}", l.pick(&message))
+            }
+            None => message,
+        };
+        self.error(message);
+        if let Some(shown) = self.toast.clone() {
+            self.failures.retain(|(text, _)| *text != shown.0);
+            if self.failures.len() >= 3 {
+                self.failures.pop_front();
+            }
+            self.failures.push_back(shown);
+        }
     }
     pub fn hold(&mut self, message: Option<String>) {
         self.held = message

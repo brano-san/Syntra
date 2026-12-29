@@ -305,6 +305,7 @@ impl App {
                 self.edit_meta(id, SessionEdit::Settings(settings))
             }
         }
+        self.attach_waiting(id);
     }
     fn submit(&mut self, id: SessionId, steer: Option<(ConnectionId, NativeId)>) {
         let Some(c) = self.chats.get(&id).filter(|c| c.scope == Scope::Foreground) else { return };
@@ -1096,7 +1097,7 @@ impl App {
             A::Field(f) => self.focus_field(f),
             A::Edit(f, k) => self.edit_key(f, k, Mods::CTRL, cx),
             A::Attach(id) => {
-                if self.can_attach(id, false) && self.persist(id) {
+                if self.can_attach(id, false) && self.attachment_root(id) {
                     if let Some(t) = self.request(Request::Files(id)) {
                         cx.pick_files(t, l.t(L::Attach), false)
                     }
