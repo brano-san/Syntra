@@ -537,11 +537,13 @@ impl App {
         }
         if let Some(field) = self.popup.as_ref().map(|p| p.field) {
             let first = ui.gfx.dl.instances.len();
-            ui.pointer = self.pointer;
+            ui.pointer = self.pointer.filter(|_| self.edit_menu.is_none());
             self.draw_popup(&mut ui, &mut ime);
             if !self.popup.as_ref().is_some_and(|p| p.confirmation() || matches!(p.kind, Panel::Link(..) | Panel::Workers(..) | Panel::Confirm(..) | Panel::Select(_, Selector::Model | Selector::Effort))) {
                 self.transitions.popup(&mut ui, field, first);
             }
+            ui.pointer = self.pointer;
+            self.draw_edit_menu(&mut ui);
         }
         if self.popup.is_none() {
             self.surface.worker_motion.exit(&mut ui);

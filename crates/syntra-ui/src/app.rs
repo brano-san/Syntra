@@ -66,6 +66,7 @@ mod preferences;
 use preferences::Setting;
 mod menus;
 mod viewer;
+mod edit_menu;
 mod confirmation;
 mod quota;
 mod continuation;
@@ -499,6 +500,11 @@ impl Surface {
         let hit = self.hits.at(x, y)?;
         Some((self.actions.get(hit.action)?.1.clone(), hit.area, hit.cursor))
     }
+    fn beneath_menu(&self, x: f32, y: f32) -> Option<(Action, Rect, CursorIcon)> {
+        let hits = self.hits.iter().filter(|hit| hit.area.contains(x, y));
+        let (hit, action) = hits.filter_map(|hit| self.actions.get(hit.action).filter(|(_, _, region)| *region != Region::Menu).map(|(_, action, _)| (hit, action))).max_by_key(|(hit, _)| hit.layer)?;
+        Some((action.clone(), hit.area, hit.cursor))
+    }
 }
 struct Stream {
     latest: composer::Latest,
@@ -692,6 +698,7 @@ pub struct App {
     suggestions: Option<suggestions::Suggestions>,
     commands_closed: Option<SessionId>,
     composing: Option<Field>,
+    edit_menu: Option<edit_menu::EditMenu>,
     prepare_composer: bool,
     prepared_codex: Option<(Target, Instant)>,
     pointer: Option<(f32, f32)>,
@@ -814,6 +821,7 @@ impl App {
             suggestions: None,
             commands_closed: None,
             composing: None,
+            edit_menu: None,
             prepare_composer: false,
             prepared_codex: None,
             pointer: None,

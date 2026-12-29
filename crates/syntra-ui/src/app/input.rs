@@ -861,6 +861,10 @@ impl App {
         }
     }
     fn context(&mut self, a: &Action, r: Rect) {
+        if let Action::Field(field @ Field::Dialog(_)) = a {
+            self.open_edit_menu(*field, r);
+            return;
+        }
         let p = match a {
             Action::Tab(t) => self.session(*t).filter(|id| self.chats[id].persisted).map(Panel::Chat),
             Action::Reveal(id, _) | Action::Working(id) | Action::Shortcut(_, id) => Some(Panel::Chat(*id)),
@@ -1084,7 +1088,12 @@ impl App {
             self.overlay = false;
             return;
         }
-        let Some((a, r, _)) = self.surface.at(x, y) else {
+        let mut target = self.surface.at(x, y);
+        if button == MouseButton::Right && matches!(target, Some((Action::Dismiss, ..))) && self.popup.as_ref().is_some_and(|p| !p.persistent()) {
+            self.popup = None;
+            target = self.surface.beneath_menu(x, y);
+        }
+        let Some((a, r, _)) = target else {
             self.popup = None;
             return;
         };
@@ -1438,6 +1447,7 @@ impl App {
                 self.navigation.sleep(&mut self.effects);
             }
         }
+        self.settle_composition(cx);
         self.attention.event(&e);
         self.flush_window(cx);
         if self.closing {
@@ -1457,7 +1467,6 @@ impl App {
                 self.menu_space = self.popup.as_ref().is_some_and(|p| !p.editable()) || self.ignore_settings_text();
             }
             Event::Text(text) if self.menu_space && text == " " => return,
-        self.settle_composition(cx);
             Event::Key { key: Key::Space, pressed: true, repeat: true, .. } if self.menu_space => return,
             Event::Key { .. } | Event::MouseDown { .. } | Event::Focus(false) | Event::Text(_) => self.menu_space = false,
             _ => {}
@@ -1466,6 +1475,10 @@ impl App {
             return;
         }
         if self.gallery.visible() && self.gallery_event(&e, cx) {
+            cx.request_frame();
+            return;
+        }
+        if self.edit_menu_event(&e, cx) {
             cx.request_frame();
             return;
         }
@@ -1636,6 +1649,7 @@ impl App {
                 }
             }
             Event::Preedit(p) => {
+                self.composing = self.field().filter(|_| !p.text.is_empty());
                 if let Some(f) = self.field() {
                     if let Field::Composer(id) = f {
                         if let Some(chat) = self.chats.get_mut(&id).filter(|_| !p.text.is_empty()) {
@@ -1659,7 +1673,6 @@ impl App {
                     if let Some(id) = self.icon_drop.take() {
                         self.drop = None;
                         self.drop_icon(id, &paths);
-                self.composing = self.field().filter(|_| !p.text.is_empty());
                     } else if let Some(id) = self.drop.take() {
                         if self.persist(id) {
                             self.attach(id, Effect::AttachFiles { session: id, paths })
@@ -1793,6 +1806,7 @@ impl App {
         if let Some(request) = checking.filter(|request| self.popup.as_ref().is_none_or(|p| p.field != *request)) {
             self.effects.push(Effect::CancelImport { request });
         }
+        self.settle_composition(cx);
         self.validate_suggestions();
         if self.dictation.is_some_and(|(_, id, revision)| self.closing || self.field() != Some(Field::Composer(id)) || self.chats.get(&id).is_none_or(|c| c.editor.draft.revision != revision)) {
             self.cancel_dictation(cx);
@@ -1806,4 +1820,3 @@ impl App {
         }
     }
 }
-        self.settle_composition(cx);

@@ -564,14 +564,7 @@ impl App {
                 }
             }
             Panel::Edit(f) => {
-                for (k, key) in [(L::Undo, 'z'), (L::Redo, 'y'), (L::Cut, 'x'), (L::Copy, 'c'), (L::Paste, 'v'), (L::All, 'a')] {
-                    let enabled = match f {
-                        Field::Composer(id) => self.chats.get(&id).is_some_and(|c| c.editor.can_edit(key)),
-                        Field::Queue(id, generation) => self.chats.get(&id).is_some_and(|c| c.outbox.can_edit(generation, key)),
-                        _ => false,
-                    };
-                    rows.push(row(k, if enabled { A::Edit(f, Key::Char(key)) } else { A::Disabled }))
-                }
+                rows.extend(self.edit_items(f));
                 if let Field::Composer(id) = f {
                     rows.push(Item::new(if l.0 { "Параметры чата" } else { "Chat settings" }, A::Open(Panel::Select(id, Selector::Composer))));
                 }
@@ -597,7 +590,6 @@ impl App {
             Panel::SharedFolder(review) => return self.shared_folder_items(review),
             Panel::Settings => return self.settings_entries(p),
             Panel::Phone => return self.phone_items(),
-                    rows.push(row(L::Cancel, A::Dismiss));
             Panel::Accounts(id) => return self.account_rows(id),
             Panel::Login(scope) => return self.login_rows(&scope),
             Panel::Quota => return std::iter::once(self.usage_header()).chain(self.quotas()).collect(),
@@ -605,6 +597,7 @@ impl App {
             Panel::Workers(id, _) => return p.worker_list.rows(id, l),
             Panel::Confirm(id, conn, kind, runs) => {
                 if let Some(c) = self.chats.get(&id) {
+                    rows.push(row(L::Cancel, A::Dismiss));
                     rows.push(Item::new(format!("{} · {}", t(L::ConfirmStop), l.count(kind, runs.len())), A::StopGroup(id, conn, kind, runs.clone())));
                     for run in runs {
                         if let Some(w) = c.workers.get(&run.id).filter(|w| w.run == run.run) {
@@ -722,6 +715,12 @@ impl App {
                     }
                 }
             }
+        }
+        if rows.is_empty() {
+            rows.push(row(L::Empty, A::Disabled))
+        }
+        rows
+    }
     fn approval_summary(&self, request: &ApprovalRequest) -> String {
         match &request.subject {
             ApprovalSubject::Command { command, cwd, extra, .. } => format!("{} · {command} {}", cwd.as_deref().unwrap_or_default(), extra.join(" ")),
@@ -737,12 +736,6 @@ impl App {
         let width = (480. * ui.scale).min((self.size.w - 16. * ui.scale).max(1.)) - 32. * ui.scale;
         let texts = std::iter::once(self.approval_summary(request)).chain(request.reason.clone()).chain(request.options.iter().map(|option| l.option(option)));
         texts.into_iter().all(|text| !text.contains(char::is_control) && ui.measure(&text, Style::Control) <= width)
-    }
-        }
-        if rows.is_empty() {
-            rows.push(row(L::Empty, A::Disabled))
-        }
-        rows
     }
     pub(super) fn draw_popup<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, ime: &mut Option<Rect>) {
         let Some(mut pop) = self.popup.take() else { return };
@@ -805,14 +798,14 @@ impl App {
             pop.reveal |= pop.entries.get(pop.selected).is_none_or(|i| Some(&i.action) != previous);
             pop.entries = next;
             pop.workers_changed = false;
-            if let Panel::Approval(id, approval) = pop.kind {
-                pop.readable = self.approval_readable(ui, id, approval);
-            }
         } else if !refreshing && !matches!(pop.kind, Panel::Workers(..) | Panel::AllWorkers { .. }) && !matches!(&pop.kind, Panel::Diff(view) if view.valid(self)) {
             if let Panel::Working(page) = &mut pop.kind {
                 if let Some(A::Working(id)) = pop.entries.get(pop.selected).map(|item| &item.action) {
                     *page = self.working_page(*id, *page);
                 }
+            }
+            if let Panel::Approval(id, approval) = pop.kind {
+                pop.readable = self.approval_readable(ui, id, approval);
             }
             let next = self.entries(&pop);
             pop.retain_confirmation(&next);

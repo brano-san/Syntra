@@ -729,6 +729,7 @@ impl App {
                 | A::RefreshGroup(_)
                 | A::QuotaReminder(..)
                 | A::Field(_)
+                | A::Edit(Field::Dialog(_), _)
                 | A::Save
                 | A::Disabled
         ) {
