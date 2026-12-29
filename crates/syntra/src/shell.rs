@@ -36,6 +36,7 @@ pub struct Shell {
     app: App,
     desktop: Option<Desktop>,
     updater: Option<crate::update::Port>,
+    update_failure: Failure,
     runtime: Option<Runtime>,
     hosts: Option<Hosts>,
     monitor: Option<Monitor>,
@@ -71,6 +72,7 @@ impl Shell {
             app: App::new(russian_system),
             desktop: None,
             updater: None,
+            update_failure: Failure::Io,
             runtime: None,
             hosts: None,
             monitor: None,
@@ -119,6 +121,7 @@ impl Shell {
     }
 
     pub fn without_updates(mut self, error: Failure) -> Self {
+        self.update_failure = error;
         self.app.update_status(Status { phase: Phase::Failed(error), ..Status::default() });
         self
     }
@@ -297,7 +300,7 @@ impl Shell {
         for effect in effects {
             if let Effect::Update(request) = effect {
                 let Some(port) = &mut self.updater else {
-                    self.app.update_status(Status { phase: Phase::Failed(Failure::Io), ..Status::default() });
+                    self.app.update_status(Status { phase: Phase::Failed(self.update_failure), ..Status::default() });
                     continue;
                 };
                 if request != Request::Restart {

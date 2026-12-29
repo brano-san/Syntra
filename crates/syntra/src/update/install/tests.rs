@@ -69,20 +69,20 @@ impl Drop for Fixture {
     }
 }
 
-fn probe(path: &Path, token: Option<u128>) -> Result<Child, Failure> {
+fn probe(path: &Path, token: Result<u128, Failure>) -> Result<Child, Failure> {
     let mut command = Command::new(std::env::current_exe().unwrap());
     command.args(["--exact", "no_test_here", "--quiet"]);
-    if token.is_none() {
+    if let Err(reason) = token {
         let seat = lock_file(&path.parent().unwrap().join(USERS)).unwrap();
         seat.try_lock_shared().unwrap();
         assert_eq!(fs::read(path).unwrap(), OLD);
-        fs::write(path.with_extension("relaunched"), []).unwrap();
+        fs::write(path.with_extension("relaunched"), format!("{reason:?}")).unwrap();
     }
     command.spawn().map_err(io)
 }
 
-fn refuse_new(path: &Path, token: Option<u128>) -> Result<Child, Failure> {
-    if token.is_some() {
+fn refuse_new(path: &Path, token: Result<u128, Failure>) -> Result<Child, Failure> {
+    if token.is_ok() {
         Err(Failure::Restart)
     } else {
         probe(path, token)
@@ -119,7 +119,7 @@ fn detects_managed_and_competing_instances() {
         assert!(!files::unmanaged(&f.dir.join(key).join("syntra.exe")));
     }
     #[cfg(unix)]
-    assert!(!files::unmanaged(Path::new("/usr/bin/syntra")));
+    assert_eq!(files::updatable(Path::new("/usr/bin/syntra"), None), Err(None));
 }
 
 #[test]
@@ -200,6 +200,153 @@ fn corrupt_record_or_replaced_backup_never_overwrites_current_exe() {
 }
 
 #[test]
+fn a_build_placed_by_hand_over_an_unfinished_update_is_kept_and_can_be_settled() {
+    for confirmed in [false, true] {
+        let f = Fixture::new();
+        let ticket = f.interrupt();
+        if confirmed {
+            fs::rename(f.root().join(PENDING), f.root().join(CONFIRMED)).unwrap();
+        }
+        fs::write(&f.exe, b"placed by hand").unwrap();
+        let leftover = f.open().0.unwrap().staged(ticket.id);
+        fs::write(&leftover, NEW).unwrap();
+        private(&leftover);
+        let mut install = f.open();
+        let second = f.open();
+        assert_eq!(install.obstacle(), Some(Obstacle::Replaced(f.exe.to_string_lossy().into_owned())));
+        assert!(!install.managed());
+        assert!(install.candidate().is_err());
+        install.sweep();
+        assert!(ticket.backup(f.root()).exists());
+        assert_eq!(install.settle(), Ok(()));
+        assert_eq!(install.obstacle(), None);
+        assert_eq!(fs::read(&f.exe).unwrap(), b"placed by hand");
+        for path in [ticket.backup(f.root()), leftover, f.root().join(PENDING), f.root().join(CONFIRMED)] {
+            assert!(!path.exists(), "{path:?}");
+        }
+        assert!(!f.exe.with_extension("relaunched").exists());
+        drop(second);
+        staged(&install);
+        drop(install);
+        assert_eq!(f.open().obstacle(), None);
+    }
+}
+
+#[test]
+fn settling_keeps_a_backup_that_does_not_match_the_journal() {
+    let f = Fixture::new();
+    let ticket = f.interrupt();
+    fs::write(&f.exe, b"placed by hand").unwrap();
+    fs::write(ticket.backup(f.root()), b"unexpected").unwrap();
+    let mut install = f.open();
+    assert_eq!(install.settle(), Ok(()));
+    assert_eq!(fs::read(ticket.backup(f.root())).unwrap(), b"unexpected");
+    assert!(!f.root().join(PENDING).exists());
+}
+
+#[test]
+fn abandoned_downloads_are_removed_only_without_other_instances() {
+    let f = Fixture::new();
+    let abandoned = f.open().0.unwrap().staged(7);
+    let other = f.root().join(format!(".syntra-{:032x}.previous", 7));
+    let foreign = [format!(".syntra-7{CANDIDATE}"), format!(".syntra-{}{CANDIDATE}", "G".repeat(32)), format!("syntra-{:032x}{CANDIDATE}", 7)].map(|name| f.root().join(name));
+    for path in foreign.iter().chain([&abandoned, &other]) {
+        fs::write(path, NEW).unwrap();
+    }
+    let folder = f.root().join(format!(".syntra-{:032x}{CANDIDATE}", 8));
+    fs::create_dir(&folder).unwrap();
+    let install = f.open();
+    let second = f.open();
+    install.sweep();
+    assert!(abandoned.exists());
+    drop(second);
+    install.sweep();
+    assert!(!abandoned.exists());
+    assert!(foreign.iter().chain([&other, &folder]).all(|path| path.exists()));
+    let second = f.open();
+    assert_eq!(install.candidate(), Err(Failure::Busy));
+    drop(second);
+    let path = staged(&install);
+    drop(install);
+    assert!(path.exists());
+    f.open().sweep();
+    assert!(!path.exists());
+}
+
+#[test]
+fn an_unclean_shutdown_reopens_the_current_version_with_the_reason() {
+    use crate::update::{hand_over, Candidate};
+    for reason in [Failure::Save, Failure::Processes] {
+        let f = Fixture::new();
+        let install = f.open();
+        let path = staged(&install);
+        assert_eq!(hand_over(&install, Candidate(path.clone()), Err(reason)), Err(reason));
+        assert_eq!(fs::read(&f.exe).unwrap(), OLD);
+        assert_eq!(fs::read_to_string(f.exe.with_extension("relaunched")).unwrap(), format!("{reason:?}"));
+        assert!(!path.exists());
+        assert!(!f.root().join(PENDING).exists());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn unsafe_permissions_are_reported_separately_from_packages() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    let mode = |path: &Path, mode| fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    let shown = |path: &Path| Some(Obstacle::Permissions(path.to_string_lossy().into_owned()));
+    for (bits, safe) in [(0o755, true), (0o775, false), (0o2755, false), (0o757, false)] {
+        mode(f.root(), bits);
+        assert_eq!(files::updatable(&f.exe, None), if safe { Ok(()) } else { Err(shown(f.root())) });
+        assert_eq!(f.open().obstacle(), if safe { None } else { shown(f.root()) });
+        assert_eq!(f.open().managed(), !safe);
+    }
+    let marker = f.root().join(".syntra-managed");
+    fs::write(&marker, []).unwrap();
+    assert!(f.open().managed() && f.open().obstacle().is_none());
+    fs::remove_file(marker).unwrap();
+    mode(f.root(), 0o755);
+    mode(&f.exe, 0o775);
+    assert_eq!(files::updatable(&f.exe, None), Err(shown(&f.exe)));
+    mode(&f.exe, 0o755);
+    fs::remove_dir_all(f.dir.join("scripts")).unwrap();
+    assert_eq!(files::updatable(&f.exe, None), Err(None));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_linked_home_under_var_is_a_personal_installation() {
+    let f = Fixture::new();
+    let name = f.dir.file_name().unwrap();
+    let real = Path::new("/var/tmp").canonicalize().unwrap().join(name);
+    fs::create_dir(&real).unwrap();
+    let home = f.dir.join("home");
+    std::os::unix::fs::symlink(&real, &home).unwrap();
+    let install = |root: &str| {
+        let bin = real.join(root).join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        private(&bin);
+        let exe = bin.join("syntra");
+        fs::write(&exe, OLD).unwrap();
+        private(&exe);
+        exe
+    };
+    let local = install(".local");
+    let portable = install("portable");
+    for name in ["assets/syntra.desktop", "scripts/install-linux.sh"] {
+        let path = real.join("portable").join(name);
+        fs::create_dir(path.parent().unwrap()).unwrap();
+        fs::write(path, []).unwrap();
+    }
+    let results = [&local, &portable].map(|exe| [Some(home.clone()), Some(real.clone()), None, Some(f.dir.clone())].map(|home| files::updatable(exe, home)));
+    fs::remove_dir_all(&real).unwrap();
+    for result in results {
+        assert_eq!(result, [Ok(()), Ok(()), Err(None), Err(None)]);
+    }
+    assert_eq!(files::updatable(Path::new("/var/lib/syntra/bin/syntra"), Some(home)), Err(None));
+}
+
+#[test]
 fn failed_launch_and_exit_before_first_frame_roll_back() {
     for launch in [refuse_new, probe] {
         let f = Fixture::new();
@@ -226,11 +373,11 @@ fn locked_destination_keeps_the_working_executable() {
     assert!(!f.root().join(PENDING).exists());
 }
 
-fn run_fixture(exe: &Path, id: Option<u128>) -> Result<Child, Failure> {
+fn run_fixture(exe: &Path, id: Result<u128, Failure>) -> Result<Child, Failure> {
     let mut command = Command::new(exe);
     let bin = exe.parent().unwrap();
     command.current_dir(bin).env("PATH", bin).env_remove("GH_TOKEN").env_remove("GITHUB_TOKEN").args(["--exact", PROBE, "--nocapture"]).env("SYNTRA_TEST_REPLACEMENT_CHILD", "1");
-    if let Some(id) = id {
+    if let Ok(id) = id {
         command.env(TOKEN, format!("{id:032x}"));
     } else {
         command.env_remove(TOKEN);
@@ -247,7 +394,7 @@ fn replacement_process() {
         fs::copy(&exe, &f.exe).unwrap();
         private(&f.exe);
         let before = fs::metadata(&f.exe).unwrap().len();
-        let mut child = run_fixture(&f.exe, None).unwrap();
+        let mut child = run_fixture(&f.exe, Err(Failure::Restart)).unwrap();
         assert!(child.wait().unwrap().success());
         assert_eq!(fs::metadata(&f.exe).unwrap().len(), before + 3);
         let deadline = Instant::now() + Duration::from_secs(10);

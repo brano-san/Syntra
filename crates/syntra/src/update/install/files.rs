@@ -49,27 +49,53 @@ pub(super) fn nonce() -> Result<u128, Failure> {
 }
 
 #[cfg(unix)]
-fn user_owned(meta: &fs::Metadata) -> bool {
+fn owned(meta: &fs::Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
     // SAFETY: geteuid reads process metadata and takes no pointers.
     let uid = unsafe { libc::geteuid() };
-    meta.uid() == uid && meta.mode() & 0o6022 == 0
+    meta.uid() == uid
 }
 
 #[cfg(unix)]
-pub(super) fn unmanaged(exe: &Path) -> bool {
-    let Some(bin) = exe.parent() else {
-        return false;
-    };
-    let Some(root) = bin.parent() else {
-        return false;
-    };
-    if !exe.ends_with("bin/syntra") || ["/bin", "/usr", "/lib", "/sbin", "/opt", "/snap", "/nix", "/var", "/app", "/run", "/etc"].iter().any(|prefix| exe.starts_with(prefix)) {
-        return false;
+fn private(meta: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    meta.mode() & 0o6022 == 0
+}
+
+#[cfg(unix)]
+pub(super) fn updatable(exe: &Path, home: Option<PathBuf>) -> Result<(), Option<Obstacle>> {
+    let bin = exe.parent().ok_or(None)?;
+    let root = bin.parent().ok_or(None)?;
+    if !exe.ends_with("bin/syntra") {
+        return Err(None);
     }
-    let local = std::env::var_os("HOME").map(PathBuf::from).is_some_and(|home| home.join(".local") == root);
+    let home = home.filter(|dir| dir.is_absolute()).and_then(|dir| dir.canonicalize().ok()).filter(|dir| dir.parent().is_some());
+    let local = home.as_ref().and_then(|dir| dir.join(".local").canonicalize().ok()).is_some_and(|dir| dir == root);
+    let personal = local || home.is_some_and(|dir| exe.starts_with(dir));
+    if !personal && ["/bin", "/usr", "/lib", "/sbin", "/opt", "/snap", "/nix", "/var", "/app", "/run", "/etc"].iter().any(|prefix| exe.starts_with(prefix)) {
+        return Err(None);
+    }
     let portable = root.join("scripts/install-linux.sh").is_file() && root.join("assets/syntra.desktop").is_file();
-    (local || portable) && bin.symlink_metadata().is_ok_and(|m| m.is_dir() && user_owned(&m)) && exe.symlink_metadata().is_ok_and(|m| m.is_file() && user_owned(&m))
+    if !local && !portable {
+        return Err(None);
+    }
+    let folder = bin.symlink_metadata().ok().filter(|m| m.is_dir()).ok_or(None)?;
+    let program = exe.symlink_metadata().ok().filter(|m| m.is_file()).ok_or(None)?;
+    for (path, meta) in [(bin, folder), (exe, program)] {
+        let shown = || path.to_string_lossy().into_owned();
+        if !owned(&meta) {
+            return Err(Some(Obstacle::Owner(shown())));
+        }
+        if !private(&meta) {
+            return Err(Some(Obstacle::Permissions(shown())));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub(super) fn updatable(exe: &Path, _home: Option<PathBuf>) -> Result<(), Option<Obstacle>> {
+    unmanaged(exe).then_some(()).ok_or(None)
 }
 
 #[cfg(windows)]
@@ -120,7 +146,7 @@ fn verify(file: &File, single: bool) -> Result<(), Failure> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if !user_owned(&meta) || single && meta.nlink() != 1 {
+        if !owned(&meta) || !private(&meta) || single && meta.nlink() != 1 {
             return Err(Failure::Invalid);
         }
     }
@@ -195,6 +221,15 @@ pub(super) fn sync_dir(_root: &Path) -> Result<(), Failure> {
     #[cfg(unix)]
     File::open(_root).and_then(|dir| dir.sync_all()).map_err(io)?;
     Ok(())
+}
+
+pub(super) fn candidates(root: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(root) else { return Vec::new() };
+    let candidate = |name: &str| {
+        let id = name.strip_prefix(".syntra-").and_then(|name| name.strip_suffix(CANDIDATE));
+        id.is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+    };
+    entries.flatten().filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()) && entry.file_name().to_str().is_some_and(candidate)).map(|entry| entry.path()).collect()
 }
 
 pub(super) fn record(path: &Path) -> Result<Option<Record>, Failure> {

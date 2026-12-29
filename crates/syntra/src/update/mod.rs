@@ -1,7 +1,7 @@
 mod install;
 mod source;
 
-use crate::runtime::Runtime;
+use crate::runtime::{Runtime, ShutdownReport};
 use crossbeam_channel::{bounded, Receiver, RecvTimeoutError, Sender};
 use install::Installation;
 use serde::{Deserialize, Serialize};
@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use syntra_core::update::{Failure, Phase, Request, Status};
+use syntra_core::update::{Failure, Obstacle, Phase, Request, Status};
 use syntra_gfx::shell::Waker;
 
 const STARTUP_DELAY: Duration = Duration::from_secs(30);
@@ -232,13 +232,27 @@ impl Updater {
         self.control.cancel(false);
         let staged = self.worker.join().map_err(|_| Failure::Io)?;
         let Ok(runtime) = self.exit.try_recv() else { return Ok(()) };
-        let report = runtime.join().map_err(|_| Failure::Save)?;
-        if !window_ok || !report.workspace_saved || !report.store_flushed || report.truncated || report.left_running != Some(0) {
-            return Err(Failure::Save);
-        }
+        let closed = runtime.join().map_err(|_| Failure::Save).and_then(|report| closed_cleanly(window_ok, &report));
         let (installation, file) = staged.ok_or(Failure::Invalid)?;
-        installation.restart(&file.0)
+        hand_over(&installation, file, closed)
     }
+}
+
+fn closed_cleanly(window_ok: bool, report: &ShutdownReport) -> Result<(), Failure> {
+    if !window_ok || !report.workspace_saved || !report.store_flushed || report.truncated {
+        Err(Failure::Save)
+    } else if report.left_running != Some(0) {
+        Err(Failure::Processes)
+    } else {
+        Ok(())
+    }
+}
+
+fn hand_over(installation: &Installation, file: Candidate, closed: Result<(), Failure>) -> Result<(), Failure> {
+    let Err(reason) = closed else { return installation.restart(&file.0) };
+    drop(file);
+    installation.reopen(reason)?;
+    Err(reason)
 }
 
 struct Worker {
@@ -256,23 +270,25 @@ impl Worker {
         }
     }
 
-    fn run(self, install: Installation) -> Option<(Installation, Candidate)> {
+    fn run(self, mut install: Installation) -> Option<(Installation, Candidate)> {
         let Ok(Task::Connect(waker)) = self.rx.recv() else { return None };
         let mut status = Status::default();
         install.confirm();
         status.managed = install.managed();
+        status.obstacle = install.obstacle();
+        install.sweep();
         let path = crate::data_folder().map(|dir| dir.join("update-check.json"));
         let mut schedule = path.as_deref().map(Schedule::read).unwrap_or_default();
         status.checked = schedule.checked;
-        if std::env::var_os("SYNTRA_UPDATE_FAILED").is_some() {
-            status.phase = Phase::Failed(Failure::Restart);
+        if let Some(reason) = install::failed() {
+            status.phase = Phase::Failed(reason);
         }
         let mut next = Instant::now() + schedule.delay(now()).max(STARTUP_DELAY);
         let mut offer = None;
         let mut staged = None;
         self.notify(&status, waker.as_ref());
         while !self.control.stopped.load(SeqCst) {
-            let auto = self.control.automatic.load(SeqCst) && !status.managed && staged.is_none();
+            let auto = self.control.automatic.load(SeqCst) && !status.managed && status.obstacle.is_none() && staged.is_none();
             let task = if auto { self.rx.recv_timeout(next.saturating_duration_since(Instant::now())) } else { self.rx.recv().map_err(|_| RecvTimeoutError::Disconnected) };
             let (request, cancel) = match task {
                 Ok(Task::Run(request, cancel)) => (request, cancel),
@@ -283,7 +299,17 @@ impl Worker {
                     (Request::Check, cancel)
                 }
             };
-            if request == Request::Check && staged.is_none() {
+            if matches!(status.obstacle, Some(Obstacle::Replaced(_))) {
+                if request == Request::Settle {
+                    status.phase = match install.settle() {
+                        Ok(()) => {
+                            status.obstacle = None;
+                            Phase::Idle
+                        }
+                        Err(error) => Phase::Failed(error),
+                    };
+                }
+            } else if request == Request::Check && staged.is_none() {
                 let previous = status.phase;
                 status.phase = Phase::Checking;
                 self.notify(&status, waker.as_ref());
