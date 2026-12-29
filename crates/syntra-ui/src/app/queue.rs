@@ -27,6 +27,7 @@ struct Editing {
     generation: u64,
     editor: Editor,
     saving: bool,
+    handed_over: Option<u64>,
 }
 
 impl PanelState {
@@ -42,14 +43,14 @@ impl PanelState {
     }
 
     pub(super) fn restored(draft: Option<QueueDraft>) -> Self {
-        let editing = draft.map(|d| Editing { message: d.message, generation: token(), saving: false, editor: Editor::from_draft(Draft { text: d.text.to_string(), cursor: d.cursor, ..Default::default() }) });
+        let editing = draft.map(|d| Editing { message: d.message, generation: token(), saving: false, handed_over: None, editor: Editor::from_draft(Draft { text: d.text.to_string(), cursor: d.cursor, ..Default::default() }) });
         Self { editing, ..Default::default() }
     }
 
     pub(super) fn start(&mut self, item: &QueueItem) -> u64 {
         let generation = token();
         let draft = Draft { text: item.draft.text.clone(), cursor: item.draft.cursor, ..Default::default() };
-        self.editing = Some(Editing { message: item.message.clone(), generation, saving: false, editor: Editor::from_draft(draft) });
+        self.editing = Some(Editing { message: item.message.clone(), generation, saving: false, handed_over: None, editor: Editor::from_draft(draft) });
         self.collapsed = false;
         generation
     }
@@ -137,6 +138,12 @@ impl PanelState {
 }
 
 impl Chat {
+    pub(super) fn edit_to_resume(&mut self, message: &NativeId) -> Option<u64> {
+        let edit = self.outbox.editing.as_mut().filter(|e| e.message == *message)?;
+        let revision = edit.handed_over.take()?;
+        (revision == self.editor.draft.revision && self.editor.preedit.text.is_empty()).then_some(edit.generation)
+    }
+
     pub(super) fn follow_on_submit(&mut self) {
         if let Some(s) = self.streams.get_mut(&Scope::Foreground) {
             s.view.follow_on_submit();
@@ -304,7 +311,7 @@ impl App {
     }
 
     pub(super) fn finish_queue_edit(&mut self, session: SessionId, save: bool) {
-        let Some(q) = self.chats.get_mut(&session).map(|c| &mut c.outbox).filter(|q| !q.state.busy) else { return };
+        let Some((q, revision)) = self.chats.get_mut(&session).map(|c| (&mut c.outbox, c.editor.draft.revision)).filter(|(q, _)| !q.state.busy) else { return };
         let Some(edit) = q.editing.as_ref().filter(|e| !e.saving && e.editor.preedit.text.is_empty()) else { return };
         if save && edit.editor.draft.text.trim().is_empty() && !q.state.items.iter().any(|i| i.message == edit.message && !i.draft.attachments.is_empty()) {
             self.error(if self.lang().0 { "Введите сообщение или удалите его из очереди." } else { "Enter a message or remove it from the queue." });
@@ -313,6 +320,10 @@ impl App {
         q.save_due(session, Instant::now(), true, &mut self.effects);
         let Some(edit) = q.editing.as_mut() else { return };
         edit.saving = true;
+        if self.focused == Some(Action::Field(Field::Queue(session, edit.generation))) {
+            self.focused = None;
+            edit.handed_over = Some(revision);
+        }
         let draft = &edit.editor.draft;
         let action = QueueAction::Finish(save.then(|| (draft.text.as_str().into(), draft.cursor)));
         self.effects.push(Effect::Queue { session, message: edit.message.clone(), action });
