@@ -35,7 +35,7 @@ fn settings_and_effort_across_scales() {
         s.key(Key::Escape, Mods::NONE);
         s.ctrl('t');
         s.resize(720, 640, 1.5);
-        let reason = say("Recommended model not listed", "Рекомендуемой модели нет в списке");
+        let reason = say("Model not verified", "Модель не проверена");
         s.wait("model status", |t| has(t, Role::Button, reason));
         s.shot(&format!("v5-{lang}-model-status-narrow"));
         s.resize(1280, 800, 1.);
