@@ -22,6 +22,24 @@ fn write(a: &mut App, cx: &mut Window, text: &str) {
         a.event(Event::Text(c.to_string()), cx);
     }
 }
+fn settle(a: &mut App, cx: &mut Window) {
+    for _ in 0..16 {
+        frame(a, 1280.);
+        if a.stalled.is_empty() {
+            return;
+        }
+        a.event(Event::Timer, cx);
+    }
+    panic!("events stay stalled");
+}
+fn compose(a: &mut App, cx: &mut Window, text: &str) {
+    a.event(Event::CompositionStart, cx);
+    a.event(Event::Preedit(Preedit { text: text.into(), cursor: None }), cx);
+}
+fn commit(a: &mut App, cx: &mut Window, text: &str) {
+    a.event(Event::Preedit(Preedit::default()), cx);
+    a.event(Event::Commit(text.into()), cx);
+}
 fn text(a: &App, id: SessionId) -> &str {
     &a.chats[&id].editor.draft.text
 }
@@ -412,32 +430,128 @@ fn line_keys_find_a_caret_scrolled_out_of_view() {
         frame(&mut a, 1280.);
         (a, cx, id)
     };
+    let caret = |a: &mut App, cx: &mut Window, id, k, m| {
+        key(a, cx, k, m);
+        settle(a, cx);
+        a.chats[&id].editor.draft.cursor
+    };
     let (mut a, mut cx, id) = fresh();
-    key(&mut a, &mut cx, Key::Home, Mods::SHIFT);
+    caret(&mut a, &mut cx, id, Key::Home, Mods::SHIFT);
     assert_eq!(a.chats[&id].editor.selection(), last..body.len());
     let (mut a, mut cx, id) = fresh();
     key(&mut a, &mut cx, Key::Up, Mods::NONE);
-    key(&mut a, &mut cx, Key::Up, Mods::NONE);
-    frame(&mut a, 1280.);
-    assert_eq!(a.chats[&id].editor.draft.cursor, body.len() - 18);
-    key(&mut a, &mut cx, Key::Home, Mods::NONE);
-    assert_eq!(a.chats[&id].editor.draft.cursor, last - 18);
+    assert_eq!(caret(&mut a, &mut cx, id, Key::Up, Mods::NONE), body.len() - 18);
+    assert_eq!(caret(&mut a, &mut cx, id, Key::Home, Mods::NONE), last - 18);
     let (mut a, mut cx, id) = fresh();
     write(&mut a, &mut cx, "x");
-    key(&mut a, &mut cx, Key::Home, Mods::NONE);
-    assert_eq!(a.chats[&id].editor.draft.cursor, last);
-    key(&mut a, &mut cx, Key::End, Mods::NONE);
-    assert_eq!(a.chats[&id].editor.draft.cursor, body.len() + 1);
-    key(&mut a, &mut cx, Key::Home, Mods::CTRL);
-    assert_eq!(a.chats[&id].editor.draft.cursor, 0);
-    frame(&mut a, 1280.);
+    assert_eq!(caret(&mut a, &mut cx, id, Key::Home, Mods::NONE), last);
+    assert_eq!(caret(&mut a, &mut cx, id, Key::End, Mods::NONE), body.len() + 1);
+    assert_eq!(caret(&mut a, &mut cx, id, Key::Home, Mods::CTRL), 0);
     a.chats.get_mut(&id).unwrap().editor.scroll(100000.);
     frame(&mut a, 1280.);
-    key(&mut a, &mut cx, Key::Down, Mods::NONE);
-    frame(&mut a, 1280.);
-    assert_eq!(a.chats[&id].editor.draft.cursor, 9);
-    key(&mut a, &mut cx, Key::End, Mods::NONE);
-    assert_eq!(a.chats[&id].editor.draft.cursor, 17);
+    assert_eq!(caret(&mut a, &mut cx, id, Key::Down, Mods::NONE), 9);
+    assert_eq!(caret(&mut a, &mut cx, id, Key::End, Mods::NONE), 17);
+}
+
+#[test]
+fn arrows_and_text_between_frames_keep_their_order() {
+    let mut a = scene(0);
+    let mut cx = Window::default();
+    let id = a.current().unwrap();
+    a.event(Event::Text("abc\ndef".into()), &mut cx);
+    key(&mut a, &mut cx, Key::Up, Mods::SHIFT);
+    write(&mut a, &mut cx, "x");
+    settle(&mut a, &mut cx);
+    assert_eq!(text(&a, id), "abcx");
+    a.event(Event::Text("\ny".into()), &mut cx);
+    key(&mut a, &mut cx, Key::Up, Mods::NONE);
+    key(&mut a, &mut cx, Key::Char('a'), Mods::CTRL);
+    settle(&mut a, &mut cx);
+    assert_eq!(a.chats[&id].editor.selection(), 0..6);
+    let wrapped = "word ".repeat(200);
+    write(&mut a, &mut cx, &wrapped);
+    settle(&mut a, &mut cx);
+    let (mut b, mut other) = (scene(0), Window::default());
+    let peer = b.current().unwrap();
+    write(&mut b, &mut other, &wrapped);
+    settle(&mut b, &mut other);
+    for (k, typed) in [(Key::Up, "1"), (Key::Up, "2"), (Key::Home, "3"), (Key::Down, "4"), (Key::PageUp, "5"), (Key::End, "6"), (Key::PageDown, "7")] {
+        key(&mut a, &mut cx, k, Mods::NONE);
+        write(&mut a, &mut cx, typed);
+        key(&mut b, &mut other, k, Mods::NONE);
+        settle(&mut b, &mut other);
+        write(&mut b, &mut other, typed);
+        settle(&mut b, &mut other);
+    }
+    assert!(!a.stalled.is_empty());
+    settle(&mut a, &mut cx);
+    assert_eq!(text(&a, id), text(&b, peer));
+}
+
+#[test]
+fn enter_after_a_pending_arrow_sends_the_edited_text() {
+    let mut a = scene(0);
+    let mut cx = Window::default();
+    a.event(Event::Text("abc\ndef".into()), &mut cx);
+    key(&mut a, &mut cx, Key::Up, Mods::NONE);
+    write(&mut a, &mut cx, "x");
+    key(&mut a, &mut cx, Key::Enter, Mods::NONE);
+    settle(&mut a, &mut cx);
+    let sent: Vec<_> = a.take_effects().into_iter().filter_map(|e| if let Effect::Submit(s) = e { Some(s.text.to_string()) } else { None }).collect();
+    assert_eq!(sent, ["abcx\ndef"]);
+}
+
+#[test]
+fn pending_input_is_applied_before_the_window_loses_focus() {
+    for last in [Event::Focus(false), Event::Visible(false), Event::CloseRequested] {
+        let mut a = scene(0);
+        let mut cx = Window::default();
+        let id = a.current().unwrap();
+        a.event(Event::Text("abc\ndef".into()), &mut cx);
+        key(&mut a, &mut cx, Key::Up, Mods::NONE);
+        write(&mut a, &mut cx, "x");
+        a.event(last, &mut cx);
+        assert_eq!(text(&a, id), "abcx\ndef");
+        assert!(a.stalled.is_empty());
+    }
+}
+
+#[test]
+fn vim_motions_and_text_between_frames_keep_their_order() {
+    let mut a = scene(1);
+    let mut cx = Window::default();
+    let id = a.current().unwrap();
+    a.settings.codex_ui.vim = true;
+    let chat = a.chats.get_mut(&id).unwrap();
+    chat.meta.provider = ProviderKind::Codex;
+    chat.vim_normal = false;
+    a.event(Event::Text("abc\ndef".into()), &mut cx);
+    a.chats.get_mut(&id).unwrap().vim_normal = true;
+    write(&mut a, &mut cx, "kix");
+    settle(&mut a, &mut cx);
+    assert_eq!(text(&a, id), "abcx\ndef");
+}
+
+#[test]
+fn arrow_up_works_at_every_scroll_position() {
+    let lines: Vec<_> = (0..61).map(|_| "line").collect();
+    let body = lines.join("\n");
+    for offset in (0..1400).step_by(10) {
+        for (k, expected) in [(Key::Up, 70), (Key::Down, 80)] {
+            let mut a = scene(0);
+            let mut cx = Window::default();
+            let id = a.current().unwrap();
+            a.event(Event::Text(body.clone()), &mut cx);
+            a.chats.get_mut(&id).unwrap().editor.select(75, false);
+            settle(&mut a, &mut cx);
+            a.chats.get_mut(&id).unwrap().editor.scroll(-100000.);
+            a.chats.get_mut(&id).unwrap().editor.scroll(offset as f32);
+            frame(&mut a, 1280.);
+            key(&mut a, &mut cx, k, Mods::NONE);
+            settle(&mut a, &mut cx);
+            assert_eq!(a.chats[&id].editor.draft.cursor, expected, "{offset}");
+        }
+    }
 }
 
 #[test]
@@ -487,6 +601,218 @@ fn opening_a_dialog_cancels_an_unfinished_composition() {
     assert_eq!(a.popup.as_ref().unwrap().kind, Panel::Palette);
     assert_eq!(cx.compositions_cancelled, 1);
     assert!(a.chats[&id].editor.preedit.text.is_empty());
+}
+
+#[test]
+fn late_composition_text_returns_to_its_own_chat() {
+    let mut a = scene(0);
+    let mut cx = Window::default();
+    let id = a.current().unwrap();
+    write(&mut a, &mut cx, "hello ");
+    compose(&mut a, &mut cx, "ni");
+    key(&mut a, &mut cx, Key::Char('t'), Mods::CTRL);
+    let other = a.current().unwrap();
+    assert_ne!(other, id);
+    a.event(Event::Preedit(Preedit { text: "nih".into(), cursor: None }), &mut cx);
+    assert!(a.chats[&other].editor.preedit.text.is_empty());
+    commit(&mut a, &mut cx, "你");
+    a.event(Event::Preedit(Preedit::default()), &mut cx);
+    assert_eq!((text(&a, id), text(&a, other)), ("hello 你", ""));
+    write(&mut a, &mut cx, "typed ");
+    compose(&mut a, &mut cx, "hao");
+    assert_eq!(a.chats[&other].editor.preedit.text, "hao");
+    commit(&mut a, &mut cx, "好");
+    assert_eq!((text(&a, id), text(&a, other)), ("hello 你", "typed 好"));
+    assert_eq!(cx.compositions_cancelled, 1);
+}
+
+#[test]
+fn composition_text_that_arrives_after_its_end_returns_to_its_own_chat() {
+    let mut a = scene(0);
+    let mut cx = Window::default();
+    let id = a.current().unwrap();
+    compose(&mut a, &mut cx, "ni");
+    a.event(Event::Preedit(Preedit::default()), &mut cx);
+    key(&mut a, &mut cx, Key::Char('t'), Mods::CTRL);
+    let other = a.current().unwrap();
+    commit(&mut a, &mut cx, "你");
+    assert_eq!((text(&a, id), text(&a, other)), ("你", ""));
+}
+
+#[test]
+fn late_composition_text_from_a_closed_dialog_is_dropped() {
+    let mut a = scene(0);
+    let mut cx = Window::default();
+    let id = a.current().unwrap();
+    a.show(Panel::Rename(id), Rect::default());
+    compose(&mut a, &mut cx, "ni");
+    key(&mut a, &mut cx, Key::Escape, Mods::NONE);
+    a.popup = None;
+    commit(&mut a, &mut cx, "你");
+    assert_eq!(text(&a, id), "");
+}
+
+#[test]
+fn bulk_stop_confirmation_clears_the_composition_in_worker_search() {
+    let mut a = scene(1);
+    let mut cx = Window::default();
+    let id = a.current().unwrap();
+    frame(&mut a, 1280.);
+    a.show(Panel::Workers(id, None), Rect::default());
+    frame(&mut a, 1280.);
+    let field = Field::Dialog(a.popup.as_ref().unwrap().field);
+    a.focus_field(field);
+    assert_eq!(a.field(), Some(field));
+    let open = a.popup.as_ref().unwrap().entries.iter().find(|r| matches!(r.action, Action::Open(Panel::Confirm(..)))).unwrap().action.clone();
+    compose(&mut a, &mut cx, "ni");
+    assert_eq!(a.popup.as_ref().unwrap().editor.preedit.text, "ni");
+    a.run(open, Rect::default(), &mut cx);
+    a.event(Event::Timer, &mut cx);
+    assert!(matches!(a.popup.as_ref().unwrap().kind, Panel::Confirm(..)));
+    key(&mut a, &mut cx, Key::Escape, Mods::NONE);
+    let popup = a.popup.as_ref().unwrap();
+    assert!(matches!(popup.kind, Panel::Workers(..)));
+    assert!(popup.editor.preedit.text.is_empty());
+}
+
+#[test]
+fn approval_menu_hides_answers_when_its_rows_do_not_fit() {
+    for (h, visible) in [(720., true), (480., false), (300., false)] {
+        let mut a = scene(3);
+        let id = *a.chats.iter().find(|(_, c)| !c.status.approvals.is_empty()).unwrap().0;
+        let request = &mut a.chats.get_mut(&id).unwrap().status.approvals[0].request;
+        let approval = request.id;
+        request.subject = ApprovalSubject::Command { command: "cargo test".into(), cwd: None, kind: CommandRequest::Run, extra: vec![] };
+        request.reason = Some("why".into());
+        request.options = (0..6).map(|i| ApprovalOption { id: format!("rule-{i}").into(), kind: ApprovalChoice::AllowRule { rule: format!("rule {i}") }, detail: None }).collect();
+        sized(&mut a, 1280., h);
+        a.show(Panel::Approval(id, approval), Rect::new(300., h * 0.55, 100., 28.));
+        sized(&mut a, 1280., h);
+        let popup = a.popup.as_ref().unwrap();
+        assert_eq!(popup.entries.iter().any(|r| matches!(r.action, Action::Answer(..))), visible, "{h}");
+        assert!(popup.entries.iter().any(|r| matches!(r.action, Action::Reveal(..))));
+        if visible {
+            a.popup.as_mut().unwrap().scroll = 1000.;
+            sized(&mut a, 1280., h);
+            assert_eq!(a.popup.as_ref().unwrap().scroll, 0.);
+            assert!(a.surface.tree.nodes.iter().any(|n| n.name.contains("cargo test") && n.role == Role::MenuItem));
+        }
+    }
+}
+
+#[test]
+fn approval_menu_answers_a_request_with_translated_details() {
+    let mut a = scene(3);
+    let id = *a.chats.iter().find(|(_, c)| !c.status.approvals.is_empty()).unwrap().0;
+    let request = &mut a.chats.get_mut(&id).unwrap().status.approvals[0].request;
+    let approval = request.id;
+    let shell = format!("{} bash", syntra_core::phrase!("Shell:", "Оболочка:"));
+    request.subject = ApprovalSubject::Command { command: "ls".into(), cwd: None, kind: CommandRequest::Run, extra: vec![shell] };
+    a.show(Panel::Approval(id, approval), Rect::default());
+    frame(&mut a, 1280.);
+    assert!(a.popup.as_ref().unwrap().entries.iter().any(|r| matches!(r.action, Action::Answer(..))));
+}
+
+#[test]
+fn typing_after_saving_a_queue_edit_with_its_button_reaches_the_composer() {
+    for again in [false, true] {
+        let mut a = scene(1);
+        let mut cx = Window::default();
+        let id = a.current().unwrap();
+        let item = queued(&mut a, id);
+        frame(&mut a, 1280.);
+        let field = a.focused.clone().unwrap();
+        let at = middle(button(&a, &field));
+        if again {
+            key(&mut a, &mut cx, Key::Enter, Mods::NONE);
+            for _ in 0..2 {
+                press(&mut a, &mut cx, at, MouseButton::Left, 1);
+                release(&mut a, &mut cx, at, MouseButton::Left);
+                write(&mut a, &mut cx, "n");
+                frame(&mut a, 1280.);
+            }
+        } else {
+            let save = Action::QueueFinish(id, true);
+            for _ in 0..200 {
+                if a.focused.as_ref() == Some(&save) {
+                    break;
+                }
+                key(&mut a, &mut cx, Key::Tab, Mods::NONE);
+            }
+            assert_eq!(a.focused, Some(save));
+            key(&mut a, &mut cx, Key::Enter, Mods::NONE);
+            write(&mut a, &mut cx, "nn");
+        }
+        assert_eq!(text(&a, id), "nn");
+        a.update(Update::QueueEditFinished { session: id, message: item.message.clone(), success: true });
+        a.drain();
+        write(&mut a, &mut cx, "!");
+        assert_eq!(text(&a, id), "nn!");
+    }
+}
+
+#[test]
+fn only_the_left_button_runs_edit_menu_commands() {
+    let mut a = scene(1);
+    let mut cx = Window::default();
+    let id = a.current().unwrap();
+    a.show(Panel::Rename(id), Rect::default());
+    a.popup.as_mut().unwrap().editor.select_all();
+    write(&mut a, &mut cx, "name");
+    a.popup.as_mut().unwrap().editor.select_all();
+    frame(&mut a, 1280.);
+    let field = Field::Dialog(a.popup.as_ref().unwrap().field);
+    let at = middle(button(&a, &Action::Field(field)));
+    press(&mut a, &mut cx, at, MouseButton::Right, 1);
+    frame(&mut a, 1280.);
+    let cut = middle(button(&a, &Action::Edit(field, Key::Char('x'))));
+    for other in [MouseButton::Back, MouseButton::Forward, MouseButton::Middle, MouseButton::Right] {
+        press(&mut a, &mut cx, cut, other, 1);
+        release(&mut a, &mut cx, cut, other);
+        assert_eq!(a.popup.as_ref().unwrap().editor.draft.text, "name");
+        assert!(a.edit_menu.is_some());
+    }
+    press(&mut a, &mut cx, cut, MouseButton::Left, 1);
+    assert_eq!(a.popup.as_ref().unwrap().editor.draft.text, "");
+}
+
+#[test]
+fn edit_menu_moves_focus_to_its_field() {
+    let mut a = scene(1);
+    let mut cx = Window::default();
+    let id = a.current().unwrap();
+    assert!(a.open_side(id, ""));
+    write(&mut a, &mut cx, "вопрос");
+    a.focus_field(Field::Composer(id));
+    frame(&mut a, 1280.);
+    let field = Field::Side(id);
+    let at = middle(button(&a, &Action::Field(field)));
+    press(&mut a, &mut cx, at, MouseButton::Right, 1);
+    frame(&mut a, 1280.);
+    let all = middle(button(&a, &Action::Edit(field, Key::Char('a'))));
+    press(&mut a, &mut cx, all, MouseButton::Left, 1);
+    release(&mut a, &mut cx, all, MouseButton::Left);
+    assert_eq!(a.field(), Some(field));
+    key(&mut a, &mut cx, Key::Char('c'), Mods::CTRL);
+    assert_eq!(cx.copied, "вопрос");
+}
+
+#[test]
+fn escape_closes_the_slash_menu_separately_in_each_chat() {
+    let mut a = scene(0);
+    let mut cx = Window::default();
+    let first = a.current().unwrap();
+    write(&mut a, &mut cx, "/mod");
+    key(&mut a, &mut cx, Key::Escape, Mods::NONE);
+    key(&mut a, &mut cx, Key::Char('t'), Mods::CTRL);
+    assert_ne!(a.current(), Some(first));
+    write(&mut a, &mut cx, "/mod");
+    assert!(a.suggestions.is_some());
+    key(&mut a, &mut cx, Key::Escape, Mods::NONE);
+    key(&mut a, &mut cx, Key::Tab, Mods::CTRL_SHIFT);
+    assert_eq!(a.current(), Some(first));
+    key(&mut a, &mut cx, Key::Backspace, Mods::NONE);
+    assert!(a.suggestions.is_none());
 }
 
 #[test]
