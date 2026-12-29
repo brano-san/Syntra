@@ -41,7 +41,25 @@ pub(super) fn png(bytes: &[u8], side: u32) -> Result<DecodedImage> {
     finish(rgba, size, size, side)
 }
 
+fn gif_end(bytes: &[u8]) -> Option<usize> {
+    let table = |flags: u8| if flags & 0x80 == 0 { 0 } else { 6usize << (flags & 7) };
+    let mut at = 13 + table(*bytes.get(10)?);
+    loop {
+        at += match bytes.get(at)? {
+            b';' => return Some(at + 1),
+            b'!' => 2,
+            b',' => 11 + table(*bytes.get(at + 9)?),
+            _ => return None,
+        };
+        while let size @ 1.. = *bytes.get(at)? {
+            at += usize::from(size) + 1;
+        }
+        at += 1;
+    }
+}
+
 pub(super) fn gif(bytes: &[u8], side: u32) -> Result<DecodedImage> {
+    let bytes = gif_end(bytes).and_then(|end| bytes.get(..end)).unwrap_or(bytes);
     if !bytes.ends_with(b"\0;") {
         return Err(Error::InvalidData);
     }
