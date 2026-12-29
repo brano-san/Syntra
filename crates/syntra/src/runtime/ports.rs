@@ -16,7 +16,7 @@ pub enum Error {
     InvalidData,
     Unsupported,
     TargetMismatch,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     Activated,
     Host(HostError),
     Service(String),
@@ -33,7 +33,7 @@ impl std::fmt::Display for Error {
             Self::TooLarge => f.write_str(phrase!("Syntra cannot process this much data at once. Select a smaller item or split the request.", "Объём данных превышает лимит Syntra. Выберите меньший файл или разделите запрос на части.")),
             Self::InvalidData => f.write_str(phrase!("Syntra could not validate the data. Reopen the item to load the latest version.", "Не удалось проверить данные. Откройте элемент заново, чтобы загрузить актуальную версию.")),
             Self::Unsupported => f.write_str(phrase!("This action is unavailable in the selected environment. Check the environment and provider version.", "Это действие недоступно в выбранной среде. Проверьте среду и версию провайдера.")),
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             Self::Activated => f.write_str(syntra_core::phrase!("Switched to Syntra", "Открыто окно Syntra")),
             Self::TargetMismatch => f.write_str(phrase!("The environment, account or home folder no longer matches. Reconnect using the original profile.", "Изменилась среда, учётная запись или домашняя папка. Подключитесь с исходным профилем.")),
         }

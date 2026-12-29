@@ -55,6 +55,8 @@ pub struct Shell {
     asks: Option<Receiver<Ask>>,
     loader: Option<std::io::Result<Sender<Outlets>>>,
     boot: Option<Receiver<Boot>>,
+    #[cfg(target_os = "linux")]
+    activations: Option<crate::boot::instance::Inbox>,
     waiting: VecDeque<Effect>,
     saving: Option<crate::desktop::SaveSource>,
     copying: Option<thread::JoinHandle<()>>,
@@ -90,6 +92,8 @@ impl Shell {
             asks: None,
             loader: None,
             boot: None,
+            #[cfg(target_os = "linux")]
+            activations: None,
             waiting: VecDeque::new(),
             saving: None,
             copying: None,
@@ -193,7 +197,21 @@ impl Shell {
         self.app.set_utc_offset(Duration::from_secs(seconds.unsigned_abs()), seconds < 0);
     }
 
+    #[cfg(target_os = "linux")]
+    fn receive_activation(&mut self, cx: &mut dyn WindowCx) {
+        while let Some(activation) = self.activations.as_ref().and_then(|inbox| inbox.requests.try_recv().ok()) {
+            match &activation.token {
+                Some(token) => cx.activate_with(token),
+                None => cx.activate(),
+            }
+            activation.accept();
+            cx.request_frame();
+        }
+    }
+
     fn receive(&mut self, cx: &mut dyn WindowCx) {
+        #[cfg(target_os = "linux")]
+        self.receive_activation(cx);
         if let Some(reading) = self.monitor.as_ref().and_then(Monitor::receive) {
             self.app.set_process_usage(Some(reading));
             cx.request_frame();
@@ -205,7 +223,7 @@ impl Shell {
                 self.hosts = Some(hosts);
                 self.boot = None;
             }
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             Some(Boot::Activated) => {
                 self.boot = None;
                 cx.quit();
@@ -383,6 +401,10 @@ impl Shell {
             self.waiting.push_back(effect);
         }
         if closing {
+            #[cfg(target_os = "linux")]
+            {
+                self.activations = None;
+            }
             self.asks = None;
             self.boot = None;
             let result = self.runtime.as_ref().map(|runtime| runtime.finish(std::mem::take(&mut self.waiting)));
@@ -488,7 +510,22 @@ impl Application for Shell {
         self.follow_clock();
         self.began = Instant::now();
         self.app.hold(Some(String::new()));
-        let outlets = Outlets { updates, finished, asks, boot, waker, russian_system: self.russian_system };
+        #[cfg(target_os = "linux")]
+        let (activations, inbox) = crate::boot::instance::channel();
+        #[cfg(target_os = "linux")]
+        {
+            self.activations = Some(inbox);
+        }
+        let outlets = Outlets {
+            updates,
+            finished,
+            asks,
+            boot,
+            #[cfg(target_os = "linux")]
+            activations,
+            waker,
+            russian_system: self.russian_system,
+        };
         let loader = self.loader.take().unwrap_or_else(prepare);
         match loader.and_then(|sender| sender.try_send(outlets).map_err(|_| std::io::Error::from(std::io::ErrorKind::BrokenPipe))) {
             Ok(()) => self.boot = Some(boot_rx),
@@ -512,6 +549,11 @@ impl Application for Shell {
                 Some(path) => self.save(path),
                 None => self.saving = None,
             },
+            Event::PickFailed { token: SAVE_TOKEN } => {
+                self.saving = None;
+                self.app.dialog_unavailable();
+                cx.request_frame();
+            }
             Event::Wake => self.receive(cx),
             _ if !self.initialized && !self.startup_event(&event) => {}
             other => {
@@ -586,6 +628,10 @@ impl Application for Shell {
     }
 
     fn stop(&mut self) {
+        #[cfg(target_os = "linux")]
+        {
+            self.activations = None;
+        }
         self.monitor = None;
         if let Some(port) = self.updater.take() {
             if port.restarting && self.app.shutdown_complete() {

@@ -1,6 +1,6 @@
 mod boot;
 pub use boot::data_folder;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub use boot::activate_running;
 mod desktop;
 mod notifications;

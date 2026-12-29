@@ -1,25 +1,37 @@
 use super::*;
 use dbus::arg::{PropMap, Variant};
 use dbus::blocking::Connection;
+use dbus::channel::{BusType, Channel};
 use dbus::{Message, MessageType};
+use std::io::{PipeReader, Read, Write};
+use std::os::fd::{AsRawFd, RawFd};
 use std::time::Duration;
 
 const SERVICE: &str = "org.freedesktop.Notifications";
 const PATH: &str = "/org/freedesktop/Notifications";
 const TIMEOUT: Duration = Duration::from_secs(2);
 
+struct Shown {
+    owner: String,
+    id: u32,
+    destination: Option<Destination>,
+    token: Option<String>,
+}
+
 struct Session {
     bus: Connection,
-    live: VecDeque<(String, u32, Option<Destination>)>,
+    live: VecDeque<Shown>,
 }
 
 impl Session {
     fn new() -> Result<Self, dbus::Error> {
-        Self::listen(Connection::new_session()?)
+        Self::listen(Channel::get_private(BusType::Session)?)
     }
 
-    fn listen(bus: Connection) -> Result<Self, dbus::Error> {
-        for member in ["ActionInvoked", "NotificationClosed"] {
+    fn listen(mut channel: Channel) -> Result<Self, dbus::Error> {
+        channel.set_watch_enabled(true);
+        let bus = Connection::from(channel);
+        for member in ["ActivationToken", "ActionInvoked", "NotificationClosed"] {
             bus.add_match_no_cb(&format!("type='signal',sender='{SERVICE}',interface='{SERVICE}',path='{PATH}',member='{member}'"))?;
         }
         Ok(Self { bus, live: VecDeque::new() })
@@ -44,11 +56,11 @@ impl Session {
         let response = self.bus.channel().send_with_reply_and_block(message, TIMEOUT)?;
         let owner = response.sender().ok_or_else(|| dbus::Error::new_failed("Unknown notification owner"))?.to_string();
         let id = response.read1::<u32>()?;
-        self.live.retain(|(old, n, _)| old != &owner || id != *n);
+        self.live.retain(|shown| shown.owner != owner || shown.id != id);
         if self.live.len() >= 64 {
             self.live.pop_front();
         }
-        self.live.push_back((owner, id, alert.destination));
+        self.live.push_back(Shown { owner, id, destination: alert.destination, token: None });
         Ok(())
     }
 
@@ -57,19 +69,19 @@ impl Session {
         if !channel.is_connected() || channel.read_write(Some(Duration::ZERO)).is_err() {
             return false;
         }
-        for _ in 0..64 {
-            let Some(msg) = channel.pop_message() else { break };
+        while let Some(msg) = channel.pop_message() {
             if msg.msg_type() != MessageType::Signal || !msg.interface().is_some_and(|s| &*s == SERVICE) || !msg.path().is_some_and(|s| &*s == PATH) {
                 continue;
             }
             let (Some(owner), Some(member), Ok(id)) = (msg.sender(), msg.member(), msg.read1::<u32>()) else { continue };
-            let Some(index) = self.live.iter().position(|(old, n, _)| old == &*owner && id == *n) else { continue };
+            let Some(index) = self.live.iter().position(|shown| shown.owner == *owner && shown.id == id) else { continue };
             match &*member {
-                "ActionInvoked" if matches!(msg.read2::<u32, &str>(), Ok((_, "default"))) => {
-                    if let Some((_, _, dest)) = self.live.remove(index) {
-                        sink.activate(dest);
-                    }
-                }
+                "ActivationToken" => self.live[index].token = msg.read2::<u32, String>().ok().map(|(_, token)| token).filter(|token| !token.is_empty()),
+                "ActionInvoked" if matches!(msg.read2::<u32, &str>(), Ok((_, "default"))) => match self.live.remove(index) {
+                    Some(Shown { destination, token: Some(token), .. }) => sink.send(Response::ActivateWith(destination, token)),
+                    Some(Shown { destination, .. }) => sink.activate(destination),
+                    None => {}
+                },
                 "NotificationClosed" => {
                     self.live.remove(index);
                 }
@@ -93,25 +105,67 @@ fn settings() -> bool {
         .is_ok()
 }
 
+struct Inbox {
+    requests: Receiver<Request>,
+    ready: PipeReader,
+}
+
+impl Inbox {
+    fn new(source: Receiver<Request>) -> std::io::Result<Self> {
+        let (ready, mut signal) = std::io::pipe()?;
+        let (tx, requests) = bounded(64);
+        std::thread::Builder::new().name("syntra-notification-queue".into()).spawn(move || {
+            for request in source {
+                if tx.send(request).is_err() || signal.write_all(&[1]).is_err() {
+                    return;
+                }
+            }
+        })?;
+        Ok(Self { requests, ready })
+    }
+
+    fn wait(&mut self, bus: Option<RawFd>) -> Wait {
+        let watched = |fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        let mut fds = [watched(self.ready.as_raw_fd()), watched(bus.unwrap_or(-1))];
+        // SAFETY: The array outlives the call and poll skips negative descriptors.
+        if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) } <= 0 || fds[0].revents == 0 {
+            return Wait::Bus;
+        }
+        match self.ready.read(&mut [0]) {
+            Ok(1) => self.requests.recv().map_or(Wait::Closed, Wait::Request),
+            _ => Wait::Closed,
+        }
+    }
+}
+
+enum Wait {
+    Request(Request),
+    Bus,
+    Closed,
+}
+
 pub(super) fn run(rx: Receiver<Request>, sink: Sink) {
+    serve(rx, &sink, Session::new);
+}
+
+fn serve(rx: Receiver<Request>, sink: &Sink, connect: impl Fn() -> Result<Session, dbus::Error>) {
+    let Ok(mut inbox) = Inbox::new(rx) else {
+        sink.access(Access::Unavailable);
+        return;
+    };
     let mut session: Option<Session> = None;
     loop {
         if let Some(s) = &mut session {
-            if !s.receive(&sink) {
+            if !s.receive(sink) {
                 session = None;
                 sink.access(Access::Unavailable);
             }
         }
-        let request = if session.as_ref().is_some_and(|s| !s.live.is_empty()) {
-            match rx.recv_timeout(Duration::from_millis(120)) {
-                Ok(request) => request,
-                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return,
-                Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
-            }
-        } else if let Ok(request) = rx.recv() {
-            request
-        } else {
-            return;
+        let bus = session.as_ref().filter(|s| !s.live.is_empty()).map(|s| s.bus.channel().watch().fd);
+        let request = match inbox.wait(bus) {
+            Wait::Request(request) => request,
+            Wait::Bus => continue,
+            Wait::Closed => return,
         };
         if matches!(request, Request::Settings) {
             if !settings() {
@@ -120,7 +174,7 @@ pub(super) fn run(rx: Receiver<Request>, sink: Sink) {
             continue;
         }
         if session.is_none() {
-            session = Session::new().ok();
+            session = connect().ok();
         }
         let Some(s) = &mut session else {
             sink.access(Access::Unavailable);

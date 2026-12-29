@@ -18,6 +18,7 @@ pub use platform::identity;
 pub enum Response {
     Access(Access),
     Activate(Option<Destination>),
+    ActivateWith(Option<Destination>, String),
 }
 
 #[derive(Clone)]
@@ -83,6 +84,12 @@ impl Desktop {
                 Response::Access(access) => app.notification_access(access),
                 Response::Activate(dest) => {
                     cx.activate();
+                    if let Some(dest) = dest {
+                        app.activate_notification(dest, cx);
+                    }
+                }
+                Response::ActivateWith(dest, token) => {
+                    cx.activate_with(&token);
                     if let Some(dest) = dest {
                         app.activate_notification(dest, cx);
                     }

@@ -26,11 +26,12 @@ const DATA_VARIABLE: &str = "SYNTRA_DATA";
 const HANDOVER: Duration = Duration::from_secs(12);
 const HANDOVER_STEP: Duration = Duration::from_millis(25);
 
-#[cfg(windows)]
-mod instance;
+#[cfg(any(windows, target_os = "linux"))]
+#[cfg_attr(target_os = "linux", path = "boot/instance/linux.rs")]
+pub(crate) mod instance;
 
 pub enum Boot {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     Activated,
     Running(Runtime, Hosts),
     Failed(String),
@@ -42,6 +43,8 @@ pub struct Outlets {
     pub finished: Sender<Option<u32>>,
     pub asks: Sender<Ask>,
     pub boot: Sender<Boot>,
+    #[cfg(target_os = "linux")]
+    pub activations: instance::Outbox,
     pub waker: Arc<dyn Waker>,
 }
 
@@ -103,7 +106,7 @@ fn open_store(path: &Path) -> Result<(Store, Option<String>)> {
     loop {
         match Store::open(path) {
             Err(error @ syntra_store::Error::Damaged(_)) => return Ok((Store::open(path)?, Some(error.to_string()))),
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             Err(syntra_store::Error::Locked) if instance::activate(path) || path.canonicalize().is_ok_and(|resolved| instance::activate(&resolved)) => return Err(Error::Activated),
             Err(syntra_store::Error::Locked) if Instant::now() < deadline => thread::sleep(HANDOVER_STEP),
             other => return Ok((other?, None)),
@@ -196,7 +199,7 @@ fn assemble(catalog: Catalog, outlets: &Outlets) -> Result<(Runtime, Hosts, impl
     Ok((runtime, hosts.ok_or(Error::Closed)?, discover))
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub fn activate_running() -> bool {
     data_folder().is_some_and(|folder| instance::activate(&folder.join("syntra.db")))
 }
@@ -212,6 +215,8 @@ pub fn prepare() -> std::io::Result<Sender<Outlets>> {
             Ok((runtime, hosts, discover)) => {
                 #[cfg(windows)]
                 let _ = instance::register(thread);
+                #[cfg(target_os = "linux")]
+                instance::listen(&outlets.activations, outlets.waker.clone());
                 if outlets.boot.send(Boot::Running(runtime, hosts)).is_ok() {
                     outlets.waker.wake();
                     drop(outlets);
@@ -219,7 +224,7 @@ pub fn prepare() -> std::io::Result<Sender<Outlets>> {
                 }
                 return;
             }
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             Err(Error::Activated) => Boot::Activated,
             Err(error) => Boot::Failed(error.to_string()),
         };
