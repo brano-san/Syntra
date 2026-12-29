@@ -411,6 +411,9 @@ impl WindowCx for Cx<'_> {
     fn request_clipboard(&mut self, token: u64) {
         self.state.requests.request(token, self.el, &self.state.clipboard);
     }
+    fn cancel_composition(&mut self) {
+        self.state.update_ime(None);
+    }
     fn paste_primary(&mut self, token: u64) -> bool {
         self.state.clipboard.primary(self.el, token)
     }

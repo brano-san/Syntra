@@ -96,6 +96,7 @@ pub trait WindowCx {
         false
     }
     fn stop_dictation(&mut self) {}
+    fn cancel_composition(&mut self) {}
     fn request_clipboard(&mut self, token: u64);
     fn paste_primary(&mut self, _token: u64) -> bool {
         false

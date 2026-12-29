@@ -195,6 +195,19 @@ impl App {
             Field::Dialog(id) => self.popup.as_mut().filter(|p| p.field == id).map(|p| &mut p.editor),
         }
     }
+    fn settle_composition(&mut self, cx: &mut dyn WindowCx) {
+        let Some(field) = self.composing.filter(|f| self.field() != Some(*f)) else { return };
+        self.composing = None;
+        let editor = match field {
+            Field::Composer(id) => self.chats.get_mut(&id).map(|c| &mut c.editor),
+            Field::Side(id) => self.sides.get_mut(&id).map(|s| &mut s.editor),
+            Field::Queue(..) | Field::Dialog(_) => self.editor(field),
+        };
+        if let Some(editor) = editor {
+            editor.preedit = Preedit::default();
+        }
+        cx.cancel_composition();
+    }
     pub(super) fn focus_field(&mut self, f: Field) {
         if let Field::Dialog(field) = f {
             if let Some(p) = self.popup.as_mut().filter(|p| p.field == field && matches!(p.kind, Panel::Workers(..))) {
@@ -1434,6 +1447,7 @@ impl App {
                 self.menu_space = self.popup.as_ref().is_some_and(|p| !p.editable()) || self.ignore_settings_text();
             }
             Event::Text(text) if self.menu_space && text == " " => return,
+        self.settle_composition(cx);
             Event::Key { key: Key::Space, pressed: true, repeat: true, .. } if self.menu_space => return,
             Event::Key { .. } | Event::MouseDown { .. } | Event::Focus(false) | Event::Text(_) => self.menu_space = false,
             _ => {}
@@ -1635,6 +1649,7 @@ impl App {
                     if let Some(id) = self.icon_drop.take() {
                         self.drop = None;
                         self.drop_icon(id, &paths);
+                self.composing = self.field().filter(|_| !p.text.is_empty());
                     } else if let Some(id) = self.drop.take() {
                         if self.persist(id) {
                             self.attach(id, Effect::AttachFiles { session: id, paths })
@@ -1781,3 +1796,4 @@ impl App {
         }
     }
 }
+        self.settle_composition(cx);

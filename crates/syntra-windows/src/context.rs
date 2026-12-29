@@ -14,6 +14,7 @@ use windows::Win32::{
 };
 use windows::core::{w, PCWSTR, Result};
 use windows::Win32::UI::Accessibility::*;
+use windows::Win32::UI::Input::Ime::{ImmGetContext, ImmNotifyIME, ImmReleaseContext, CPS_CANCEL, NI_COMPOSITIONSTR};
 
 pub struct Context<'a>(pub &'a Shared);
 
@@ -284,6 +285,16 @@ impl WindowCx for Context<'_> {
     }
     fn stop_dictation(&mut self) {
         self.0.stop_dictation()
+    }
+    fn cancel_composition(&mut self) {
+        // SAFETY: The window thread releases the input context it obtained for its own live window.
+        unsafe {
+            let himc = ImmGetContext(self.0.hwnd);
+            if !himc.is_invalid() {
+                let _ = ImmNotifyIME(himc, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+                let _ = ImmReleaseContext(self.0.hwnd, himc);
+            }
+        }
     }
     fn request_clipboard(&mut self, token: u64) {
         self.0.clipboard(token);
