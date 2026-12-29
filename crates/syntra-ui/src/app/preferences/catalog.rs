@@ -248,14 +248,18 @@ impl App {
                 use syntra_gfx::diagnostics::{self, Command, Status};
                 let active = diagnostics::active();
                 let action = |cmd| A::Setting(Setting::Diagnostics(cmd));
-                let state = match diagnostics::status() {
-                    Status::Idle => say("Local only", "Только здесь"),
-                    Status::Saving => say("Saving…", "Запись…"),
-                    Status::Saved => say("Saved", "Сохранено"),
-                    Status::Error => say("Check log folder", "Проверьте папку журналов"),
+                let check_folder = say("Check log folder", "Проверьте папку журналов");
+                let journal = if diagnostics::journal_failed() { check_folder } else { say("Local only", "Только здесь") };
+                let mut export = Item::new(say("Export recent trace", "Экспортировать трассировку"), action(Command::Export))
+                    .help(say("Export the latest capture, even after stopping. Keeps five reports.", "Последнюю запись можно сохранить и после остановки. Хранятся пять отчётов."));
+                export.value = match diagnostics::status() {
+                    Status::Idle => None,
+                    Status::Saving => Some(say("Saving…", "Запись…").into()),
+                    Status::Saved => Some(say("Saved", "Сохранено").into()),
+                    Status::Error => Some(check_folder.into()),
                 };
                 vec![
-                    Item::new(say("Application log", "Журнал приложения"), A::Disabled).help(say("Up to five 10 MB files. No messages, paths or account data.", "До пяти файлов по 10 МБ. Без сообщений, путей и данных учётных записей.")).value(state),
+                    Item::new(say("Application log", "Журнал приложения"), A::Disabled).help(say("Up to five 10 MB files. No messages, paths or account data.", "До пяти файлов по 10 МБ. Без сообщений, путей и данных учётных записей.")).value(journal),
                     switch(
                         say("Performance trace", "Трассировка производительности"),
                         if active { say("Stop capture", "Остановить запись") } else { say("Start capture · keep up to 15 seconds in memory", "Начать запись · до 15 секунд в памяти") },
@@ -263,8 +267,7 @@ impl App {
                         Setting::Diagnostics(if active { Command::Stop } else { Command::Start }),
                     ),
                     Item::new(say("Mark incident", "Отметить сбой"), action(Command::Incident)).help(say("Save recent events and the next 3 seconds.", "Сохранить предыдущие события и следующие 3 секунды.")),
-                    Item::new(say("Export recent trace", "Экспортировать трассировку"), action(Command::Export))
-                        .help(say("Export the latest capture, even after stopping. Keeps five reports.", "Последнюю запись можно сохранить и после остановки. Хранятся пять отчётов.")),
+                    export,
                     Item::new(say("Open log folder", "Открыть папку журналов"), action(Command::Folder)).help(format!("{} {}", say("Dropped events", "Пропущено событий"), diagnostics::dropped())).value(l.t(L::Open)),
                 ]
             }
