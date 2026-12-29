@@ -725,6 +725,29 @@ fn shutdown_collects_survivors() {
 }
 
 #[test]
+fn an_earlier_disconnect_does_not_block_a_clean_restart() {
+    let (mut e, log) = engine();
+    let conn = start(&mut e, &log, A, ProviderKind::Claude);
+    e.host_event(HostEvent::Exited { connection: conn, code: Some(1), signal: None, stderr_tail: String::new(), truncated: true, cleanup: Cleanup::Left(2) });
+    let lost = e.hosts[&Target::Local].generation;
+    e.host_event(HostEvent::Lost { generation: lost, reason: "lost".into() });
+    assert_eq!(e.report.left_running, None);
+    e.effect(Effect::ConnectTarget { target: Target::Local });
+    ready(&mut e);
+    e.effect(Effect::Update(syntra_core::update::Request::Restart));
+    ack(&mut e, log.ticket(|w| matches!(w, Write::Checkpoint)));
+    assert!(log.ui.lock().unwrap().iter().any(|u| matches!(u, Update::RestartChecked(Ok(())))));
+    let generation = e.hosts[&Target::Local].generation;
+    assert_ne!(generation, lost);
+    e.shutdown();
+    e.host_event(HostEvent::Drained { generation, cleanup: Cleanup::Complete });
+    e.tick();
+    ack(&mut e, log.ticket(|w| matches!(w, Write::Flush)));
+    assert_eq!(e.report.left_running, Some(0));
+    assert!(!e.report.truncated && e.report.store_flushed && e.report.workspace_saved);
+}
+
+#[test]
 fn copy_pages_only_latest_result_published() {
     let (mut e, log) = engine();
     let pos = |n| TextPosition { block: syntra_core::transcript::BlockId(n), leaf: Default::default(), byte: 0, after: false };
