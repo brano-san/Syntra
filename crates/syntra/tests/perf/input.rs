@@ -72,7 +72,7 @@ impl Application for Resize<'_> {
 fn positions(s: &mut Stage) -> Vec<String> {
     let tree = s.tree();
     let list = tree.nodes.iter().find(|n| n.role == Role::List && n.name == "Chat 000").unwrap();
-    tree.nodes.iter().filter(|n| n.parent == Some(list.id) && n.role == Role::ListItem).map(|n| n.name.clone()).collect()
+    tree.nodes.iter().filter(|n| n.parent == Some(list.id) && n.role == Role::ListItem).map(super::place).collect()
 }
 
 pub fn interact(s: &mut Stage, report: &mut Report, first: &str, last: &str) {

@@ -649,8 +649,18 @@ impl TranscriptView {
                 if matches!(event, Event::A11yFocus(_)) {
                     self.interact.keyboard = self.interact.hits.iter().find(|h| h.id == id).map(|h| h.action.clone());
                 }
-                let delta = (node.bounds.y - area.y) as f64 / self.metrics[1] as f64;
-                self.seek(self.scroll.top + delta, false, Input::new("accessibility", "reveal", delta));
+                let (above, below) = (node.bounds.y - area.y, node.bounds.bottom() - area.bottom());
+                let shift = if above < 0. && below > 0. {
+                    0.
+                } else if above < 0. {
+                    above
+                } else {
+                    below.clamp(0., above)
+                };
+                if shift != 0. {
+                    let delta = shift as f64 / self.metrics[1] as f64;
+                    self.seek(self.scroll.top + delta, false, Input::new("accessibility", "reveal", delta));
+                }
             }
             _ => return r,
         }

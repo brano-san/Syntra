@@ -241,6 +241,21 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
         list
     }
 
+    fn author(&self, provider: Option<ProviderKind>, id: BlockId) -> &'static str {
+        let ui = &self.ui;
+        match self.doc.metas().get(id.0 as usize).map(|meta| meta.kind) {
+            Some(BlockKind::User) => ui.say("You", "Вы"),
+            Some(BlockKind::Assistant) => provider.map_or(ui.say("Agent", "Агент"), ProviderKind::label),
+            Some(BlockKind::Work) => ui.say("Agent actions", "Действия агента"),
+            Some(BlockKind::Plan) => ui.say("Plan", "План"),
+            Some(BlockKind::Approval) => ui.say("Permission request", "Запрос разрешения"),
+            Some(BlockKind::Image) => ui.say("Image", "Изображение"),
+            Some(BlockKind::Notice) => ui.say("Notice", "Уведомление"),
+            Some(BlockKind::Boundary) => ui.say("History boundary", "Граница истории"),
+            None => ui.say("Loading", "Загрузка"),
+        }
+    }
+
     fn paint(&mut self, view: &mut TranscriptView, b: Positioned) {
         let id = BlockId(b.index as u32);
         if b.scene.expand_prompt {
@@ -252,9 +267,10 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
         let parent = cache::hash((view.id, id));
         let p = self.ui.palette;
         let mut label = view.interact.node_name(parent);
-        let _ = write!(label, "{} / {}", id.0 + 1, self.doc.len());
+        label.push_str(self.author(view.provider, id));
         let mut node = Node::new(parent, None, Role::ListItem, label, bounds);
         node.focusable = true;
+        node.position = Some(SetPosition { index: id.0, size: self.doc.len() as u32 });
         view.interact.write_node(node);
         if self.doc.block(id).is_none() {
             view.interact.missing.push((bounds, id));

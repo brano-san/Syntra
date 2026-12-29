@@ -40,8 +40,8 @@ use syntra_core::ids::{ApprovalId, SessionId};
 use syntra_core::phrase::pick;
 use syntra_core::session::SessionStatus;
 use syntra_core::target::TargetPath;
-use syntra_core::transcript::{Block, BlockId, Body};
-use syntra_gfx::a11y::{Node, Role};
+use syntra_core::transcript::{Block, BlockId, BlockKind, Body};
+use syntra_gfx::a11y::{Node, Role, SetPosition};
 use syntra_gfx::input::{CursorIcon, Event};
 use syntra_gfx::render::{Color, Rect};
 use syntra_gfx::text::TextBackend;
@@ -243,6 +243,7 @@ struct Interactions {
 pub struct TranscriptView {
     session: SessionId,
     id: u64,
+    provider: Option<ProviderKind>,
     state: ViewState,
     heights: heights::Heights,
     metrics: [f32; 7],
@@ -265,6 +266,9 @@ pub struct TranscriptView {
 
 impl TranscriptView {
     pub fn set_provider(&mut self, provider: ProviderKind) -> bool {
+        if self.provider.replace(provider) != Some(provider) {
+            self.idle = None;
+        }
         let codex = provider == ProviderKind::Codex;
         if self.interact.codex == codex {
             return false;
@@ -293,6 +297,7 @@ impl TranscriptView {
         Self {
             session,
             id: next(),
+            provider: None,
             state: view,
             heights: heights::Heights::default(),
             metrics: [0.; 7],
@@ -386,7 +391,7 @@ impl TranscriptView {
         let start = self.state.read_until.map_or(0, |b| b.0 as usize + 1).min(doc.len());
         let next = start..doc.len();
         let (old, n) = &mut self.unread;
-        let replies = |range: Range<usize>| doc.metas()[range].iter().filter(|m| m.kind == syntra_core::transcript::BlockKind::Assistant && m.bytes > 0).count();
+        let replies = |range: Range<usize>| doc.metas()[range].iter().filter(|m| m.kind == BlockKind::Assistant && m.bytes > 0).count();
         if start < old.start || start >= old.end || old.end > next.end || start - old.start > next.len() {
             *n = replies(next.clone());
         } else {

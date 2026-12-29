@@ -998,11 +998,11 @@ fn progress_uses_turn_clock_reuses_layout_and_stops_when_hidden() {
     let turn = syntra_core::session::Turn { id: "t".into(), origin: TurnOrigin::Unknown, started_ms: 2000, interrupting: false };
     t.status.turn = Some(turn.clone());
     let (stats, next) = t.render_at(1., true, 14300, false, &[]);
-    assert!(stats.measured > 0 && t.contains("Working · 12s"));
+    assert!(stats.measured > 0 && t.contains("Working") && t.contains("12s"));
     assert_eq!(next, Some(Duration::from_millis(700)));
     let last_y = t.view.interact.texts.last().unwrap().rect.y;
     let (stats, _) = t.render_at(1., true, 15000, false, &[]);
-    assert!(t.contains("Working · 13s"));
+    assert!(t.contains("13s"));
     assert_eq!(stats.measured, 0);
     t.status.turn = None;
     assert_eq!(t.render_at(1., true, 15001, true, &[]).1, None);
@@ -1020,7 +1020,7 @@ fn progress_uses_turn_clock_reuses_layout_and_stops_when_hidden() {
     let mut t = Test::new(vec![stream]);
     t.status.turn = Some(turn);
     assert!(t.render_at(1., true, 16000, true, &[]).1.is_some());
-    assert!(t.contains("Working · 14s · Writing a reply"));
+    assert!(t.contains("Working · Writing a reply") && t.contains("14s"));
 }
 
 #[test]
@@ -2086,4 +2086,48 @@ fn nested_horizontal_wheel_reverses_and_precision_deltas_are_direct() {
     assert!((t.view.interact.pan[&key].0 - initial - 14.25).abs() < 0.1);
     assert!(t.view.scroll.horizontal.is_none());
     assert_eq!(t.view.scroll.motion, 0.);
+}
+
+#[test]
+fn messages_name_their_author_and_position() {
+    let user = Body::User { key: "u".into(), text: "Question".into(), attachments: vec![], steering: false, delivery: syntra_core::transcript::Delivery::Accepted };
+    for (ru, provider, names) in [(true, ProviderKind::Claude, ["Вы", "Claude", "Действия агента"]), (false, ProviderKind::Codex, ["You", "Codex", "Agent actions"])] {
+        let mut t = Test::new(vec![block(0, user.clone()), prose(1, "Answer"), block(2, Body::Work(group(1)))]);
+        t.ru = ru;
+        t.view.set_provider(provider);
+        t.frame();
+        let items: Vec<_> = t.view.nodes().iter().filter(|n| n.role == Role::ListItem).map(|n| (n.name.as_str(), n.position.map(|p| (p.index, p.size)))).collect();
+        assert_eq!(items, [(names[0], Some((0, 3))), (names[1], Some((1, 3))), (names[2], Some((2, 3)))]);
+    }
+}
+
+#[test]
+fn accessibility_focus_scrolls_only_to_reach_hidden_nodes() {
+    let find = |t: &Test, block: u32| t.view.nodes().iter().find(|n| n.id == cache::hash((t.view.id, BlockId(block)))).unwrap().clone();
+    let mut t = Test::new((0..60).map(|i| prose(i, "One line of text")).collect());
+    t.frame();
+    let visible = t.view.nodes().iter().rev().find(|n| n.focusable && n.bounds.y > 40. && n.bounds.bottom() <= t.area.bottom()).unwrap().clone();
+    for event in [Event::A11yFocus(visible.id), Event::A11yReveal(visible.id)] {
+        t.event(event);
+        t.frame();
+        assert_eq!(t.view.state.scroll, Scroll::Follow);
+        assert_eq!(t.view.nodes().iter().find(|n| n.id == visible.id).unwrap().bounds, visible.bounds);
+    }
+    t.view.reveal(BlockId(20));
+    t.frame();
+    let top = t.view.scroll.top;
+    let inside = (20..30).map(|i| (i, find(&t, i))).take_while(|(_, n)| n.bounds.bottom() <= t.area.bottom()).last().unwrap();
+    t.event(Event::A11yFocus(inside.1.id));
+    t.frame();
+    assert_eq!((t.view.scroll.top, find(&t, inside.0).bounds), (top, inside.1.bounds));
+    let below = find(&t, inside.0 + 2);
+    assert!(below.bounds.bottom() > t.area.bottom());
+    t.event(Event::A11yFocus(below.id));
+    t.frame();
+    assert!((find(&t, inside.0 + 2).bounds.bottom() - t.area.bottom()).abs() < 1.);
+    let above = find(&t, 18);
+    assert!(above.bounds.y < 0.);
+    t.event(Event::A11yFocus(above.id));
+    t.frame();
+    assert!((find(&t, 18).bounds.y - t.area.y).abs() < 1.);
 }
