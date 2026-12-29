@@ -38,11 +38,13 @@ impl Monitor {
     }
 }
 
+type Owner = (ProviderKind, ConnectionId);
+
 struct Source {
     generation: ConnectionId,
     handle: HostHandle,
     requests: Requests,
-    providers: HashMap<ProcessId, ProviderKind>,
+    owners: HashMap<ProcessId, Owner>,
 }
 
 fn sources(hosts: &Hosts) -> Vec<Source> {
@@ -50,13 +52,13 @@ fn sources(hosts: &Hosts) -> Vec<Source> {
     for (&generation, link) in held(&hosts.0.links).iter() {
         if link.active && (cfg!(unix) || !link.target.is_local() || !link.processes.is_empty()) {
             if let Some(handle) = &link.handle {
-                sources.push(Source { generation, handle: handle.clone(), requests: link.requests.clone(), providers: link.processes.values().copied().collect() });
+                sources.push(Source { generation, handle: handle.clone(), requests: link.requests.clone(), owners: link.processes.iter().map(|(&connection, &(process, provider))| (process, (provider, connection))).collect() });
             }
         }
     }
     #[cfg(unix)]
     if let Some(files) = held(&hosts.0.files).as_ref().filter(|f| f.handle.generation() != 0) {
-        sources.push(Source { generation: ConnectionId(0), handle: files.handle.clone(), requests: files.requests.clone(), providers: HashMap::new() });
+        sources.push(Source { generation: ConnectionId(0), handle: files.handle.clone(), requests: files.requests.clone(), owners: HashMap::new() });
     }
     sources
 }
@@ -100,17 +102,24 @@ struct Reading {
     total: Sum,
     syntra: Sum,
     agents: BTreeMap<ProviderKind, Sum>,
+    processes: BTreeMap<Owner, Sum>,
     partial: bool,
 }
 
 impl Reading {
     fn finish(self) -> ProcessUsage {
-        ProcessUsage { total: self.total.resources(), syntra: self.syntra.resources(), agents: self.agents.into_iter().map(|(provider, sum)| (provider, sum.resources())).collect(), partial: self.partial }
+        ProcessUsage {
+            total: self.total.resources(),
+            syntra: self.syntra.resources(),
+            agents: self.agents.into_iter().map(|(provider, sum)| (provider, sum.resources())).collect(),
+            processes: self.processes.into_iter().map(|((provider, connection), sum)| (provider, connection, sum.resources())).collect(),
+            partial: self.partial,
+        }
     }
 }
 
 impl Deltas {
-    fn record(&mut self, reading: &mut Reading, now: Instant, capacity: Option<u32>, host: Option<ConnectionId>, owner: Option<ProviderKind>, counters: Counters) {
+    fn record(&mut self, reading: &mut Reading, now: Instant, capacity: Option<u32>, host: Option<ConnectionId>, owner: Option<Owner>, counters: Counters) {
         let id = Identity { host, pid: counters.pid, started: counters.started };
         if !reading.seen.insert(id) {
             return;
@@ -124,7 +133,10 @@ impl Deltas {
         });
         reading.partial |= cpu.is_none() || counters.resident.is_none();
         let sum = match owner {
-            Some(agent) => reading.agents.entry(agent).or_default(),
+            Some(owner) => {
+                reading.processes.entry(owner).or_default().add(cpu, counters.resident);
+                reading.agents.entry(owner.0).or_default()
+            }
             None => &mut reading.syntra,
         };
         sum.add(cpu, counters.resident);
@@ -150,8 +162,9 @@ impl Deltas {
             })
             .collect();
         for (source, id, answer) in pending {
-            for owner in source.providers.values() {
-                reading.agents.entry(*owner).or_default();
+            for &owner in source.owners.values() {
+                reading.agents.entry(owner.0).or_default();
+                reading.processes.entry(owner).or_default();
             }
             let response = answer.recv_deadline(deadline);
             if response.is_err() {
@@ -168,12 +181,12 @@ impl Deltas {
             }
             let mut measured = HashSet::new();
             for (process, counters) in snapshot.members {
-                if let Some(&agent) = source.providers.get(&process) {
-                    self.record(&mut reading, now, capacity, generation, Some(agent), counters);
+                if let Some(&owner) = source.owners.get(&process) {
+                    self.record(&mut reading, now, capacity, generation, Some(owner), counters);
                     measured.insert(process);
                 }
             }
-            reading.partial |= measured.len() != source.providers.len();
+            reading.partial |= measured.len() != source.owners.len();
         }
         self.previous.retain(|id, _| reading.seen.contains(id));
         reading.finish()

@@ -27,7 +27,10 @@ fn process_usage_four_panes_background_task_visibility_and_preferences() {
     }
     assert_eq!(nodes(&s.tree(), Role::TabList).len(), 4);
     s.click(Role::Button, "Process usage");
-    s.wait("one process row per provider, with warm deltas", |tree| ["Total", "Syntra", "Claude Code", "Codex"].iter().all(|label| nodes(tree, Role::Text).iter().filter(|n| n.name == *label && shows(n, "MB") && shows(n, "%")).count() == 1));
+    s.wait("one process row per provider, with warm deltas", |tree| ["Total", "Syntra", "Claude Code", "Codex · 2 chats"].iter().all(|label| nodes(tree, Role::Text).iter().filter(|n| n.name == *label && shows(n, "MB") && shows(n, "%")).count() == 1));
+    let measured = nodes(&s.tree(), Role::Text).into_iter().filter(|n| shows(n, "RAM")).map(|n| (n.name.clone(), n.value.clone())).collect::<Vec<_>>();
+    println!("process rows: {measured:?}");
+    assert_eq!(measured.len(), 6);
     let menu = s.node(Role::Menu, "Process usage").bounds;
     assert!(menu.y >= s.node(Role::Button, "Process usage").bounds.bottom());
     s.shot("process-usage-four");

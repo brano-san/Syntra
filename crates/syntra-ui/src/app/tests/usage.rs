@@ -194,7 +194,7 @@ fn process_usage_keeps_caption_hits_and_details_at_all_scales() {
             a.set_process_usage(None);
             a.frame(&mut g, frame);
             let initial = button(&a, &action);
-            a.set_process_usage(Some(ProcessUsage { total: row, syntra: row, agents: vec![(ProviderKind::Claude, row), (ProviderKind::Codex, row)], partial: false }));
+            a.set_process_usage(Some(ProcessUsage { total: row, syntra: row, agents: vec![(ProviderKind::Claude, row), (ProviderKind::Codex, row)], processes: vec![], partial: false }));
             a.frame(&mut g, frame);
             let usage = button(&a, &action);
             let close = button(&a, &Action::Window(HitArea::Close));
@@ -237,6 +237,39 @@ fn process_usage_keeps_caption_hits_and_details_at_all_scales() {
     a.event(Event::MouseDown { x: 100., y: 460., button: MouseButton::Left, clicks: 1, mods: Mods::NONE }, &mut cx);
     a.event(Event::MouseUp { x: 100., y: 460., button: MouseButton::Left, mods: Mods::NONE }, &mut cx);
     assert!(a.popup.is_none());
+}
+
+#[test]
+fn process_usage_names_claude_chats_and_counts_chats_of_shared_codex() {
+    let mut a = scene(4);
+    let ids: Vec<_> = a.chats.keys().copied().take(5).collect();
+    let wsl = Target::wsl("guid", "Ubuntu", "dev");
+    for (&id, (provider, title, connection)) in ids.iter().zip([(ProviderKind::Claude, "Build", 21), (ProviderKind::Claude, "Review", 22), (ProviderKind::Codex, "One", 23), (ProviderKind::Codex, "Two", 23)]) {
+        let c = a.chats.get_mut(&id).unwrap();
+        c.meta.provider = provider;
+        c.meta.title = title.into();
+        c.status.connection = Some(ConnectionId(connection));
+        if title == "Review" {
+            c.meta.root.target = wsl.clone();
+        }
+    }
+    let row = |ram| Resources { cpu_percent: Some(4), ram_mb: Some(ram) };
+    let claude = |connection, ram| (ProviderKind::Claude, ConnectionId(connection), row(ram));
+    a.set_process_usage(Some(ProcessUsage {
+        total: row(700),
+        syntra: row(100),
+        agents: vec![(ProviderKind::Claude, row(400)), (ProviderKind::Codex, row(200))],
+        processes: vec![claude(21, 150), claude(22, 200), claude(24, 50), (ProviderKind::Codex, ConnectionId(23), row(200))],
+        partial: false,
+    }));
+    for (russian, names) in [(false, ["Total", "Syntra", "Claude Code", "Build", "Review · WSL · dev@Ubuntu", "No chat", "Codex · 2 chats"]), (true, ["Всего", "Syntra", "Claude Code", "Build", "Review · WSL · dev@Ubuntu", "Без чата", "Codex · 2 чата"])]
+    {
+        a.settings.language = if russian { Language::Russian } else { Language::English };
+        let rows = a.process_rows();
+        assert_eq!(rows[1..8].iter().map(|item| item.name.as_str()).collect::<Vec<_>>(), names);
+        assert!(rows[4].value.as_deref().unwrap().contains("150") && rows[5].value.as_deref().unwrap().contains("200"));
+        assert!(rows[4].detail.ends_with(a.lang().target(&Target::Local).as_str()));
+    }
 }
 
 #[test]
