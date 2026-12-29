@@ -91,6 +91,8 @@ impl App {
                             Some(_) if !settings.awaiting_catalog => L::ModelUnavailable,
                             _ => L::UnverifiedModel,
                         }
+                    } else if c.inherited_model && self.settings.project_model(&c.meta).is_none() && self.settings.suggestion_missing(provider, models) {
+                        L::ModelSubstituted
                     } else {
                         return None;
                     }
@@ -205,7 +207,7 @@ impl App {
             Some(ProviderSetup::Ready { .. }) => {
                 if let Some(r) = &review {
                     rows.push(row(r.reason, Action::Disabled).value(&self.model_names(chat).0));
-                    if matches!(r.reason, L::UnavailableModel | L::UnverifiedModel | L::ModelUnavailable) {
+                    if matches!(r.reason, L::UnavailableModel | L::UnverifiedModel | L::ModelUnavailable | L::ModelSubstituted) {
                         rows.push(row(L::ChooseModel, Action::Diagnose(r.clone(), Step::Model)));
                     }
                 } else {

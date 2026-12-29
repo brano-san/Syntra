@@ -77,9 +77,10 @@ impl App {
                 let catalogue = self.settings_models(p);
                 let profile = self.settings.defaults(p);
                 let current = self.settings.for_new_chat(p, catalogue);
-                let selected = if current.awaiting_catalog {
-                    let name = current.model.as_deref().map_or_else(|| p.suggested_model().into(), |id| models::names(l, catalogue, &ProviderSettings { model: Some(id.to_owned()), ..Default::default() }).0);
-                    let status = models::catalogue_status(l, catalogue, current.model.as_deref());
+                let missing = self.settings.suggestion_missing(p, catalogue);
+                let selected = if current.awaiting_catalog || missing {
+                    let name = current.model.as_deref().filter(|_| !missing).map_or_else(|| p.suggested_model().into(), |id| models::names(l, catalogue, &ProviderSettings { model: Some(id.to_owned()), ..Default::default() }).0);
+                    let status = models::catalogue_status(l, catalogue, current.model.as_deref().filter(|_| !missing));
                     choices.push((format!("{name} · {status}"), Value::Retry(p)));
                     Value::Retry(p)
                 } else {
@@ -297,7 +298,13 @@ impl App {
                     l.t(L::ProviderDefault).into()
                 };
             }
-            let hint = if current.awaiting_catalog { models::catalogue_status(l, catalogue, current.model.as_deref()) } else { "" };
+            let hint = if current.awaiting_catalog {
+                models::catalogue_status(l, catalogue, current.model.as_deref())
+            } else if self.settings.suggestion_missing(p, catalogue) {
+                l.t(L::ModelSubstituted)
+            } else {
+                ""
+            };
             rows.push(picker(FieldKind::Model(p), format!("{} · {}", p.label(), l.t(L::DefaultModel)), &model, hint));
             if p.is_acp() && !models::selection(catalogue, current.model.as_deref()).is_some_and(|m| !m.efforts.is_empty()) {
                 continue;
