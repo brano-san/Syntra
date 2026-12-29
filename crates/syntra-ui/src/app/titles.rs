@@ -37,6 +37,17 @@ pub(super) fn private(text: &str) -> bool {
         || text.split_whitespace().any(|word| word.len() >= 32 && word.is_ascii() && word.bytes().any(|b| b.is_ascii_digit()))
 }
 
+pub(super) fn initial(chat: &mut Chat, text: &str, claude_model_titles: bool) -> Option<String> {
+    if chat.started || chat.meta.titled_by_user || !chat.meta.title.trim().is_empty() {
+        return None;
+    }
+    chat.provisional = true;
+    if chat.meta.provider == ProviderKind::Claude && claude_model_titles {
+        chat.title_excerpt = claude_excerpt(text);
+    }
+    local(text)
+}
+
 pub(super) fn local(prompt: &str) -> Option<String> {
     let s = &prompt[..prompt.floor_char_boundary(8192.min(prompt.len()))];
     let mut parts = s.split(['\n', ';', '!', '?']).flat_map(|x| x.split(". ")).map(|p| p.trim().trim_start_matches(['#', '-', '*', ' '])).filter(|x| !x.is_empty());

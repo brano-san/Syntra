@@ -72,7 +72,8 @@ pub fn migrate_isolated(db: &Connection) -> Result<()> {
     let mut query = db.prepare("SELECT s.meta FROM sessions s JOIN projects p ON p.id=s.project WHERE p.ordinal=? AND p.name='' AND p.archived AND s.project=s.workspace")?;
     let mut rows = query.query([i64::MIN])?;
     while let Some(row) = rows.next()? {
-        let mut m: SessionMeta = from_record(row.get_ref(0)?.as_blob().map_err(|_| Error::InvalidData)?)?;
+        let Ok(bytes) = row.get_ref(0)?.as_blob() else { continue };
+        let Ok(mut m) = from_record::<SessionMeta>(bytes) else { continue };
         if m.projectless() {
             m.project = ProjectId(0);
             db.execute("UPDATE sessions SET project=NULL,meta=? WHERE id=?", (to_record(&m)?, m.id.0))?;
@@ -133,7 +134,7 @@ fn create_bound(db: &Connection, m: SessionMeta, inherited: bool) -> Result<()> 
     }
     if let Some(source) = &m.history.source {
         let duplicate = db
-            .prepare_cached("SELECT 1 FROM sessions WHERE deleted_ms IS NULL AND target=? AND provider=? AND json_extract(CAST(meta AS TEXT),'$.history.source.session')=? AND json_extract(CAST(meta AS TEXT),'$.history.source.profile')=? AND (?=0 OR json_extract(CAST(meta AS TEXT),'$.history.import_stamp.recovered')=1)")?
+            .prepare_cached("SELECT 1 FROM sessions WHERE deleted_ms IS NULL AND target=? AND provider=? AND json_valid(CAST(meta AS TEXT)) AND json_extract(CAST(meta AS TEXT),'$.history.source.session')=? AND json_extract(CAST(meta AS TEXT),'$.history.source.profile')=? AND (?=0 OR json_extract(CAST(meta AS TEXT),'$.history.import_stamp.recovered')=1)")?
             .exists(params![identity(&m.root.target)?, m.provider.label(), source.session.as_str(), source.profile, m.history.import_stamp.as_ref().is_some_and(|s| s.recovered)])?;
         if duplicate {
             return Err(Error::AlreadyBound);
@@ -161,7 +162,7 @@ fn create_bound(db: &Connection, m: SessionMeta, inherited: bool) -> Result<()> 
     high(db, m.id.0)
 }
 
-fn title(db: &Connection, m: &SessionMeta) -> Result<()> {
+pub fn title(db: &Connection, m: &SessionMeta) -> Result<()> {
     db.execute("DELETE FROM history WHERE rowid=-?", [m.id.0])?;
     db.execute("INSERT INTO history(rowid,text) VALUES(-?,?)", (m.id.0, &m.title))?;
     Ok(())
@@ -281,6 +282,35 @@ fn replaceable<T: DeserializeOwned + Default>(data: Option<Vec<u8>>) -> T {
     data.and_then(|bytes| from_record(&bytes).ok()).unwrap_or_default()
 }
 
+fn settings_bytes(db: &Connection) -> Result<Option<Vec<u8>>> {
+    optional(db, "SELECT CAST(data AS BLOB) FROM settings WHERE id=?", 1)
+}
+
+pub fn preserve_settings(db: &Connection) -> Result<()> {
+    if let Some(data) = settings_bytes(db)? {
+        if from_record::<Settings>(&data).is_err() {
+            schema::preserve_settings(db, &data)?;
+        }
+    }
+    Ok(())
+}
+
+fn settings(db: &Connection) -> Result<(Settings, bool)> {
+    let Some(data) = settings_bytes(db)? else { return Ok((Settings::default(), false)) };
+    if let Ok(settings) = from_record(&data) {
+        return Ok((settings, false));
+    }
+    let Ok(mut fields) = from_record::<serde_json::Map<String, serde_json::Value>>(&data) else { return Ok((Settings::default(), true)) };
+    fields.retain(|name, value| serde_json::from_value::<Settings>(serde_json::json!({(name): value})).is_ok());
+    Ok((serde_json::from_value(serde_json::Value::Object(fields))?, true))
+}
+
+pub fn load_draft(db: &Connection, id: SessionId) -> Result<Draft> {
+    let StoredDraft { mut draft, requires_fresh_context }: StoredDraft<Draft> = optional(db, "SELECT data FROM drafts WHERE session=?", id.0)?.as_deref().map(from_record).transpose()?.unwrap_or_default();
+    draft.requires_fresh_context = requires_fresh_context;
+    Ok(draft)
+}
+
 pub fn load(db: &Connection, id: SessionId) -> Result<StoredSession> {
     let revision = revision(db, id)?;
     let mut meta = metadata(db, id)?;
@@ -296,8 +326,7 @@ pub fn load(db: &Connection, id: SessionId) -> Result<StoredSession> {
             Scope::Worker(w) => streams.push((w, row.get(1)?)),
         }
     }
-    let StoredDraft { mut draft, requires_fresh_context }: StoredDraft<Draft> = optional(db, "SELECT data FROM drafts WHERE session=?", id.0)?.as_deref().map(from_record).transpose()?.unwrap_or_default();
-    draft.requires_fresh_context = requires_fresh_context;
+    let mut draft = load_draft(db, id)?;
     draft.queued = queue::load(db, id)?;
     draft.queued_edit = queue::load_edit(db, id)?;
     let mut workers: syntra_core::workers::Workers = optional(db, "SELECT data FROM workers WHERE session=?", id.0)?.as_deref().map(decode).transpose()?.unwrap_or_default();
@@ -317,24 +346,33 @@ pub fn load(db: &Connection, id: SessionId) -> Result<StoredSession> {
     })
 }
 pub fn snapshot(db: &Connection) -> Result<Snapshot> {
-    let mut out = Snapshot { settings: replaceable(optional(db, "SELECT data FROM settings WHERE id=?", 1)?), quota: replaceable(optional(db, "SELECT data FROM quota_observations WHERE id=?", 1)?), ..Snapshot::default() };
+    let (settings, recovered_settings) = settings(db)?;
+    let mut out = Snapshot { settings, recovered_settings, quota: replaceable(optional(db, "SELECT data FROM quota_observations WHERE id=?", 1)?), ..Snapshot::default() };
+    let mut workspaces = std::collections::HashMap::<ProjectId, Vec<Workspace>>::new();
+    let mut roots = db.prepare("SELECT w.project,w.id,w.root FROM workspaces w JOIN projects p ON p.id=w.project WHERE p.id NOT IN removed_projects AND p.ordinal != -9223372036854775808 ORDER BY w.id")?;
+    let mut ws = roots.query([])?;
+    while let Some(w) = ws.next()? {
+        workspaces.entry(ProjectId(w.get(0)?)).or_default().push(Workspace { id: syntra_core::ids::WorkspaceId(w.get(1)?), root: decode(&w.get::<_, Vec<u8>>(2)?)? });
+    }
     let mut stmt = db.prepare("SELECT id,name,collapsed,archived,ordinal,icon_revision,EXISTS(SELECT 1 FROM icons WHERE project=projects.id) FROM projects WHERE id NOT IN removed_projects AND ordinal != -9223372036854775808 ORDER BY ordinal,id")?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
         let id = ProjectId(row.get(0)?);
-        let mut workspaces = Vec::new();
-        let mut roots = db.prepare_cached("SELECT id,root FROM workspaces WHERE project=? ORDER BY id")?;
-        let mut ws = roots.query([id.0])?;
-        while let Some(w) = ws.next()? {
-            workspaces.push(Workspace { id: syntra_core::ids::WorkspaceId(w.get(0)?), root: decode(&w.get::<_, Vec<u8>>(1)?)? });
-        }
+        let workspaces = workspaces.remove(&id).unwrap_or_default();
         out.projects.push(Project { id, name: row.get(1)?, collapsed: row.get(2)?, archived: row.get(3)?, order: row.get(4)?, icon_revision: row.get(5)?, has_icon: row.get(6)?, workspaces });
     }
     let mut live = std::collections::HashSet::new();
     for row in db.prepare("SELECT id FROM sessions WHERE deleted_ms IS NULL ORDER BY position,id")?.query_map([], |r| r.get(0))? {
         let id = SessionId(row?);
-        live.insert(id);
-        out.sessions.push(load(db, id)?);
+        match load(db, id) {
+            Ok(session) if session.meta.id == id => {
+                live.insert(id);
+                out.sessions.push(session);
+            }
+            Ok(_) | Err(Error::Record(_) | Error::Codec(_) | Error::InvalidData | Error::TooLarge) => out.unreadable_sessions.push(id),
+            Err(Error::Database(e)) if matches!(&*e, rusqlite::Error::InvalidColumnType(..) | rusqlite::Error::IntegralValueOutOfRange(..) | rusqlite::Error::FromSqlConversionFailure(..)) => out.unreadable_sessions.push(id),
+            Err(error) => return Err(error),
+        }
     }
     for row in db.prepare("SELECT window,data FROM layouts")?.query_map([], |r| Ok((WindowId(r.get(0)?), r.get::<_, Vec<u8>>(1)?)))? {
         let (w, data) = row?;

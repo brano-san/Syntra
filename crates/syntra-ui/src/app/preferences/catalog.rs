@@ -254,7 +254,7 @@ impl App {
                     Status::Saved => say("Saved", "Сохранено"),
                     Status::Error => say("Check log folder", "Проверьте папку журналов"),
                 };
-                vec![
+                let mut rows = vec![
                     Item::new(say("Application log", "Журнал приложения"), A::Disabled).help(say("Up to five 10 MB files. No messages, paths or account data.", "До пяти файлов по 10 МБ. Без сообщений, путей и данных учётных записей.")).value(state),
                     switch(
                         say("Performance trace", "Трассировка производительности"),
@@ -266,7 +266,21 @@ impl App {
                     Item::new(say("Export recent trace", "Экспортировать трассировку"), action(Command::Export))
                         .help(say("Export the latest capture, even after stopping. Keeps five reports.", "Последнюю запись можно сохранить и после остановки. Хранятся пять отчётов.")),
                     Item::new(say("Open log folder", "Открыть папку журналов"), action(Command::Folder)).help(format!("{} {}", say("Dropped events", "Пропущено событий"), diagnostics::dropped())).value(l.t(L::Open)),
-                ]
+                ];
+                if !self.history_backups.is_empty() {
+                    rows.push(Item::new(say("History backups at startup", "Резервные копии истории при запуске"), A::Disabled).decor(Decor::Heading));
+                    rows.push(
+                        Item::new(say("Backups are kept until you delete them", "Копии хранятся до удаления вручную"), A::Disabled)
+                            .help(say("Keep a copy for rollback. Remove older copies in the file manager.", "Оставьте копию для отката. Старые можно удалить в папке.")),
+                    );
+                    for copy in &self.history_backups {
+                        let mut date = String::new();
+                        l.date(copy.modified_ms.saturating_add(self.utc_offset_ms), true, &mut date);
+                        let size = if copy.size < 1 << 20 { format!("{} {}", copy.size.div_ceil(1024), say("KiB", "КиБ")) } else { format!("{} {}", l.decimal(copy.size as f64 / 1048576.), say("MiB", "МиБ")) };
+                        rows.push(Item::new(format!("syntra.db.backup.{}", copy.number), A::Setting(Setting::RevealBackup(copy.number))).help(format!("{date} · {size}")).value(l.t(L::Reveal)));
+                    }
+                }
+                rows
             }
             Page::About => {
                 let mut rows = vec![Item::new("Syntra", A::Disabled).value(env!("CARGO_PKG_VERSION")).help(say("A native workspace for coding agents", "Нативное рабочее пространство для ИИ-агентов"))];

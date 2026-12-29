@@ -332,14 +332,16 @@ impl App {
                     self.settings_search();
                     return;
                 }
+                if matches!(p.kind, Panel::Find(_)) {
+                    p.editor.due = (!p.editor.draft.text.is_empty()).then(|| Instant::now() + Duration::from_millis(120));
+                    return;
+                }
                 let query = p.editor.draft.text.clone();
                 if query.is_empty() {
                     return;
                 }
-                match p.kind {
-                    Panel::Palette => self.effects.push(Effect::SearchHistory { query }),
-                    Panel::Find(session) => self.effects.push(Effect::FindInSession { session, query }),
-                    _ => {}
+                if p.kind == Panel::Palette {
+                    self.effects.push(Effect::SearchHistory { query });
                 }
             }
         }

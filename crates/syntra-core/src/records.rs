@@ -45,8 +45,19 @@ pub struct SessionMeta {
     pub active_ms: i64,
 }
 
+#[derive(Clone, Debug)]
+pub struct HistoryBackup {
+    pub path: String,
+    pub number: u16,
+    pub size: u64,
+    pub modified_ms: i64,
+}
+
 impl SessionMeta {
     pub fn clear_context(&mut self) {
+        if !self.titled_by_user {
+            self.title.clear();
+        }
         self.external_id = None;
         self.history = Arc::new(SessionHistory { login: self.history.login, account: self.history.account, ..Default::default() });
     }

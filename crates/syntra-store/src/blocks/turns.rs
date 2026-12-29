@@ -14,21 +14,29 @@ pub(crate) fn restore_failures(db: &Connection) -> Result<()> {
     let mut save = db.prepare("INSERT OR IGNORE INTO session_failures VALUES(?,?)")?;
     while let Some(row) = rows.next()? {
         let session = row.get::<_, u64>(0)?;
-        let turn: TurnRecord = from_record(&row.get::<_, Vec<u8>>(1)?)?;
-        if !turn.failed {
+        let data = row.get::<_, Vec<u8>>(1)?;
+        let turn: TurnRecord = from_record(&data)?;
+        let legacy = !turn.failed && !turn.completed && !turn.interrupted && from_record::<serde_json::Value>(&data)?.get("failed").is_none();
+        if !turn.failed && !legacy {
             continue;
         }
-        let mut failure = FailureKind::Other;
+        let mut failure = turn.failed.then_some(FailureKind::Other);
         let mut blocks = notices.query((session, &stream, turn.first, turn.end))?;
         while let Some(block) = blocks.next()? {
             if let Body::Notice { severity: Severity::Error, text, .. } = body(&block.get::<_, Vec<u8>>(0)?)? {
-                failure = FailureKind::classify(&text);
-                if !matches!(failure, FailureKind::Other | FailureKind::Provider) {
+                let kind = FailureKind::classify(&text);
+                failure = Some(kind);
+                if !matches!(kind, FailureKind::Other | FailureKind::Provider) {
                     break;
                 }
             }
+            if legacy {
+                break;
+            }
         }
-        save.execute((session, encode(&failure)?))?;
+        if let Some(failure) = failure {
+            save.execute((session, encode(&failure)?))?;
+        }
     }
     Ok(())
 }

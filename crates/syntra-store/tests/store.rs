@@ -45,6 +45,166 @@ impl Drop for Temp {
 fn run<T>(ticket: Result<Ticket<T>>) -> T {
     ticket.unwrap().wait().unwrap()
 }
+
+#[test]
+fn clean_close_checkpoints_wal_and_a_backup_can_replace_the_main_file() {
+    let temp = Temp::new();
+    fs::write(temp.path(), include_bytes!("fixtures/v0.1.3.sqlite3")).unwrap();
+    let db = temp.open();
+    run(db.save_draft(S, Draft { revision: 50, text: "later".into(), ..Default::default() }));
+    run(db.snapshot());
+    drop(db);
+    let wal = temp.0.join("db-wal");
+    assert!(!wal.exists() || wal.metadata().unwrap().len() == 0);
+    fs::copy(temp.0.join("db.backup.0"), temp.path()).unwrap();
+    let sql = rusqlite::Connection::open(temp.path()).unwrap();
+    assert_eq!(sql.query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0)).unwrap(), "ok");
+    assert_eq!(sql.query_row("SELECT version FROM schema_version", [], |row| row.get::<_, u32>(0)).unwrap(), 7);
+    drop(sql);
+    let (db, snapshot) = Store::open_catalog(&temp.path()).unwrap();
+    assert_eq!(snapshot.sessions[0].draft.text, "unsent");
+    drop(db);
+    assert!(!temp.0.join("db.damaged.0").exists());
+}
+
+#[test]
+fn malformed_session_records_do_not_replace_or_hide_healthy_chats() {
+    let temp = Temp::new();
+    let db = temp.setup();
+    for id in 4..43 {
+        run(db.create_session(SessionMeta { id: SessionId(id), ..meta() }));
+    }
+    drop(db);
+    let sql = rusqlite::Connection::open(temp.path()).unwrap();
+    sql.execute("INSERT INTO workers VALUES(3,1,x'FF')", []).unwrap();
+    drop(sql);
+    for _ in 0..2 {
+        let (db, snapshot) = Store::open_catalog(&temp.path()).unwrap();
+        assert_eq!(snapshot.sessions.len(), 39);
+        assert_eq!(snapshot.unreadable_sessions, [S]);
+        assert!(db.load(S).unwrap().wait().is_err());
+    }
+    let sql = rusqlite::Connection::open(temp.path()).unwrap();
+    assert_eq!(sql.query_row("SELECT data FROM workers WHERE session=3", [], |r| r.get::<_, Vec<u8>>(0)).unwrap(), [255]);
+    sql.execute_batch("INSERT INTO drafts VALUES(4,1,x'FF'); INSERT INTO message_queue VALUES(5,'broken',1,1,x'FF'); UPDATE sessions SET meta=x'FF' WHERE id=6").unwrap();
+    drop(sql);
+    let (_, mut snapshot) = Store::open_catalog(&temp.path()).unwrap();
+    assert_eq!(snapshot.sessions.len(), 36);
+    snapshot.unreadable_sessions.sort();
+    assert_eq!(snapshot.unreadable_sessions, [S, SessionId(4), SessionId(5), SessionId(6)]);
+}
+
+#[test]
+fn damaged_drafts_page_is_set_aside_before_reopening() {
+    use std::io::{Seek, SeekFrom, Write};
+    let temp = Temp::new();
+    let db = temp.setup();
+    run(db.save_draft(S, Draft { revision: 1, text: "draft".into(), ..Default::default() }));
+    drop(db);
+    let sql = rusqlite::Connection::open(temp.path()).unwrap();
+    let page: u64 = sql.query_row("SELECT rootpage FROM sqlite_schema WHERE name='drafts'", [], |row| row.get(0)).unwrap();
+    let size: u64 = sql.query_row("PRAGMA page_size", [], |row| row.get(0)).unwrap();
+    drop(sql);
+    let mut file = fs::OpenOptions::new().write(true).open(temp.path()).unwrap();
+    file.seek(SeekFrom::Start((page - 1) * size)).unwrap();
+    file.write_all(&[0; 32]).unwrap();
+    drop(file);
+    assert!(matches!(Store::open_catalog(&temp.path()), Err(Error::Damaged(path)) if path.exists()));
+    assert!(Store::open_catalog(&temp.path()).unwrap().1.sessions.is_empty());
+}
+
+#[test]
+fn invalid_setting_preserves_valid_fields_and_original_before_overwrite() {
+    let temp = Temp::new();
+    drop(temp.setup());
+    let sql = rusqlite::Connection::open(temp.path()).unwrap();
+    let original = br#"{"preferred":"future_agent","codex":false,"auto_updates":false,"refresh_minutes":1000,"shortcuts":{"find":"Ctrl+H"}}"#;
+    sql.execute("INSERT INTO settings VALUES(1,?)", [original.as_slice()]).unwrap();
+    drop(sql);
+    let (db, snapshot) = Store::open_catalog(&temp.path()).unwrap();
+    assert!(snapshot.recovered_settings);
+    let mut settings = snapshot.settings;
+    assert!(!settings.codex && !settings.auto_updates);
+    assert_eq!(settings.shortcuts["find"], "Ctrl+H");
+    assert_eq!(settings.preferred, Settings::default().preferred);
+    assert_eq!(settings.refresh_minutes, Settings::default().refresh_minutes);
+    settings.sidebar_open = false;
+    run(db.save_settings(settings.clone()));
+    run(db.save_settings(settings.clone()));
+    drop(db);
+    assert_eq!(fs::read(temp.0.join("db.settings.0")).unwrap(), original);
+    assert!(!temp.0.join("db.settings.1").exists());
+    let restored = run(temp.open().snapshot());
+    assert_eq!(restored.settings, settings);
+    assert!(!restored.recovered_settings);
+}
+
+#[test]
+fn databases_from_released_stores_keep_binary_records_and_last_failure() {
+    for (version, fixture) in [(5, include_bytes!("fixtures/v0.1.0.sqlite3").as_slice()), (7, include_bytes!("fixtures/v0.1.3.sqlite3").as_slice()), (12, include_bytes!("fixtures/v0.2.0.sqlite3").as_slice())] {
+        let temp = Temp::new();
+        fs::write(temp.path(), fixture).unwrap();
+        let (db, snapshot) = Store::open_catalog(&temp.path()).unwrap();
+        assert!(snapshot.unreadable_sessions.is_empty());
+        assert_eq!(snapshot.projects[0].workspaces[0].root, root());
+        let (target, facts) = &snapshot.targets[0];
+        assert_eq!(*target, Target::wsl("guid", "Example", "dev"));
+        assert_eq!(facts.uid, Some(1000));
+        assert_eq!(facts.home, "/home/dev");
+        let chat = run(db.load(S));
+        assert_eq!(chat.workers.all()[0].title, "Build");
+        assert_eq!(chat.workers.all()[0].status, WorkerStatus::Completed);
+        assert_eq!(chat.draft.text, "unsent");
+        assert_eq!(chat.draft.queued.len(), 2);
+        assert_eq!(chat.draft.queued[0].draft.text, "second");
+        assert_eq!(chat.draft.queued[1].message.as_str(), "first");
+        let file = &chat.draft.queued[0].draft.attachments[0];
+        assert_eq!(file, &chat.draft.attachments[0]);
+        assert_eq!(&*file.source.path, "dir/example.png");
+        assert!(file.image);
+        assert_eq!(file.media_type, "image/png");
+        assert_eq!(chat.failure, (version >= 7).then_some(syntra_core::failure::FailureKind::Quota));
+        let blocks = run(db.blocks(S, MAIN, 0..chat.blocks));
+        assert!(blocks.blocks.iter().any(|b| matches!(&b.body, Body::Notice { text, .. } if text == "Usage limit reached")));
+        let backup = rusqlite::Connection::open(temp.0.join("db.backup.0")).unwrap();
+        assert_eq!(backup.query_row("SELECT version FROM schema_version", [], |row| row.get::<_, u32>(0)).unwrap(), version);
+    }
+}
+
+#[test]
+fn backups_are_numbered_and_listed_only_after_successful_migrations() {
+    let temp = Temp::new();
+    for fixture in [include_bytes!("fixtures/v0.1.0.sqlite3").as_slice(), include_bytes!("fixtures/v0.1.3.sqlite3").as_slice(), include_bytes!("fixtures/v0.2.0.sqlite3").as_slice()] {
+        fs::write(temp.path(), fixture).unwrap();
+        drop(temp.open());
+    }
+    fs::write(temp.0.join("db.pending.example"), "partial").unwrap();
+    fs::write(temp.0.join("db.backup.01"), "other").unwrap();
+    drop(temp.open());
+    let copies = backups(&temp.path()).unwrap();
+    assert_eq!(copies.len(), 3);
+    for copy in copies {
+        assert!(copy.modified_ms > 0 && copy.size > 0);
+        let path = temp.0.join(format!("db.backup.{}", copy.number));
+        assert_eq!(copy.size, path.metadata().unwrap().len());
+        assert_eq!(PathBuf::from(copy.path), path);
+    }
+}
+
+#[test]
+fn legacy_stopped_turn_does_not_inherit_an_earlier_error() {
+    let temp = Temp::new();
+    let db = temp.setup();
+    let mut state = state();
+    event(&mut state, MAIN, AgentEvent::TurnStarted { turn: "old".into(), origin: TurnOrigin::Unknown });
+    event(&mut state, MAIN, AgentEvent::TurnEnded { turn: "old".into(), outcome: TurnOutcome::Interrupted });
+    commit(&db, &mut state);
+    drop(db);
+    let sql = rusqlite::Connection::open(temp.path()).unwrap();
+    sql.execute_batch("UPDATE finished_turns SET data=CAST(json_remove(CAST(data AS TEXT),'$.failed','$.interrupted') AS BLOB); DROP TABLE session_failures; UPDATE schema_version SET version=11;").unwrap();
+    drop(sql);
+    assert_eq!(run(temp.open().load(S)).failure, None);
+}
 #[test]
 fn old_settings_keep_preferences_and_new_controls_survive_reopening() {
     let tmp = Temp::new();
@@ -524,6 +684,66 @@ fn batch(start: u32, count: u32, value: &str) -> Batch {
         .collect();
     Batch { session: S, from: start as u64, through: (start + count) as u64, changes: Arc::new(changes) }
 }
+#[test]
+#[ignore]
+fn find_prefix_cost_by_catalog_size() {
+    let tmp = Temp::new();
+    let db = tmp.setup();
+    for n in 1..=24 {
+        let session = if n == 1 { S } else { SessionId(10 + n) };
+        if n != 1 {
+            run(db.create_session(SessionMeta { id: session, ..meta() }));
+        }
+        run(db.commit_buffered(vec![Batch { session, ..batch(0, 2000, "alpha two three four five six seven eight nine ten") }]));
+        if n == 1 || n == 24 {
+            let mut timings = Vec::new();
+            for _ in 0..20 {
+                let start = Instant::now();
+                let hits = run(db.find(S, MAIN, "a"));
+                timings.push(start.elapsed());
+                assert_eq!(hits, (0..2000).map(BlockId).collect::<Vec<_>>());
+            }
+            timings.sort();
+            println!("{n} chats, 2000 hits, p50 {:?}, p95 {:?}", timings[9], timings[18]);
+        }
+    }
+}
+
+#[test]
+#[ignore]
+fn large_clear_and_neighbouring_drafts() {
+    let tmp = Temp::new();
+    let db = tmp.setup();
+    let other = SessionId(4);
+    run(db.create_session(SessionMeta { id: other, ..meta() }));
+    for i in 0..100 {
+        run(db.commit_buffered(vec![batch(i * 1000, 1000, "oldmarker two three four five six seven eight nine ten")]));
+    }
+    let start = Instant::now();
+    let clear = db.clear_session(S, 100_000).unwrap();
+    let mut timings = Vec::new();
+    let save = |db: &Store, revision| {
+        let start = Instant::now();
+        run(db.save_draft(other, Draft { revision, text: format!("draft {revision}"), ..Draft::default() }));
+        start.elapsed()
+    };
+    timings.push(save(&db, 1));
+    clear.wait().unwrap();
+    println!("clear and first draft {:?}", start.elapsed());
+    assert!(run(db.search("oldmarker", 1)).is_empty());
+    drop(db);
+    let db = tmp.open();
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    for revision in 2..=200 {
+        timings.push(save(&db, revision));
+        std::thread::sleep(std::time::Duration::from_millis(27));
+    }
+    timings.sort();
+    println!("draft saves {}, p50 {:?}, p99 {:?}, max {:?}", timings.len(), timings[99], timings[197], timings[199]);
+    assert_eq!(run(db.load(other)).draft.text, "draft 200");
+    assert!(run(db.search("oldmarker", 1)).is_empty());
+}
+
 #[test]
 #[ignore]
 fn million_words() {
@@ -1431,6 +1651,126 @@ fn editor_feedback_projectless_session_restores_without_registering_a_visible_fo
     assert_eq!(snapshot.projects, vec![project()]);
     assert_eq!(snapshot.sessions.iter().filter(|s| s.meta.projectless()).count(), 2);
     assert!(snapshot.sessions.iter().any(|s| s.meta == m));
+}
+
+#[test]
+fn clear_releases_only_pastes_unused_by_drafts_and_other_chats() {
+    let temp = Temp::new();
+    let folder = temp.0.join("attachments");
+    fs::create_dir(&folder).unwrap();
+    let db = temp.setup();
+    let paste = || {
+        let path = folder.join(format!("{}-paste.png", NativeId::unique().as_str()));
+        fs::write(&path, "image").unwrap();
+        run(db.register_local_paste(path.clone()));
+        let file = syntra_core::command::Attachment { source: TargetPath { target: Target::Local, path: path.to_str().unwrap().into() }, media_type: "image/png".into(), image: true };
+        (path, file)
+    };
+    let (sent, sent_file) = paste();
+    let (draft, draft_file) = paste();
+    let (shared, shared_file) = paste();
+    let mut state = state();
+    state.queue_message(1, "message".into(), "history".into(), vec![sent_file, shared_file.clone()], false);
+    commit(&db, &mut state);
+    let other = SessionId(5);
+    run(db.create_session(SessionMeta { id: other, ..meta() }));
+    run(db.save_draft(other, Draft { revision: 1, attachments: vec![shared_file], ..Default::default() }));
+    run(db.save_draft(S, Draft { revision: 2, attachments: vec![draft_file.clone()], ..Default::default() }));
+    run(db.clear_session(S, state.revision()));
+    drop(db);
+    let db = temp.open();
+    let deadline = Instant::now() + std::time::Duration::from_secs(20);
+    while sent.exists() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert!(draft.exists() && shared.exists());
+    assert_eq!(run(db.load(S)).draft.attachments, [draft_file]);
+}
+
+#[cfg(unix)]
+#[test]
+fn profile_symlink_allows_only_regular_pastes_in_attachments() {
+    use std::os::unix::fs::symlink;
+    let temp = Temp::new();
+    let actual = temp.0.join("actual");
+    let link = temp.0.join("profile");
+    fs::create_dir_all(actual.join("attachments")).unwrap();
+    symlink(&actual, &link).unwrap();
+    let db = Store::open(link.join("db")).unwrap();
+    let name = || format!("{}-paste.png", NativeId::unique().as_str());
+    let valid = link.join("attachments").join(name());
+    fs::write(&valid, "image").unwrap();
+    run(db.register_local_paste(valid));
+    let outside = temp.0.join(name());
+    fs::write(&outside, "other").unwrap();
+    let indirect = link.join("attachments").join(name());
+    symlink(&outside, &indirect).unwrap();
+    for file in [outside, indirect] {
+        assert!(matches!(db.register_local_paste(file).unwrap().wait(), Err(Error::InvalidData)));
+    }
+}
+
+#[test]
+fn deferred_clear_is_atomic_and_cleanup_cannot_touch_the_new_history() {
+    let temp = Temp::new();
+    let db = temp.setup();
+    run(db.commit_buffered(vec![batch(0, 600, "clearedterm")]));
+    let sql = rusqlite::Connection::open(temp.path()).unwrap();
+    sql.execute_batch("CREATE TRIGGER reject_clear BEFORE DELETE ON streams BEGIN SELECT RAISE(ABORT,'rollback'); END").unwrap();
+    assert!(db.clear_session(S, 600).unwrap().wait().is_err());
+    assert_eq!(run(db.find(S, MAIN, "clearedterm")).len(), 600);
+    assert_eq!(run(db.load(S)).revision, 600);
+    sql.execute_batch("DROP TRIGGER reject_clear").unwrap();
+    run(db.clear_session(S, 600));
+    assert_eq!(sql.query_row("SELECT count(*) FROM blocks b JOIN sessions s ON s.id=b.session WHERE s.deleted_ms IS NOT NULL", [], |row| row.get::<_, u32>(0)).unwrap(), 600);
+    assert!(run(db.find(S, MAIN, "clearedterm")).is_empty());
+    assert!(run(db.search("clearedterm", 1)).is_empty());
+    run(db.commit_buffered(vec![Batch { from: 601, through: 602, ..batch(0, 1, "freshterm") }]));
+    drop(sql);
+    drop(db);
+    let db = temp.open();
+    let sql = rusqlite::Connection::open(temp.path()).unwrap();
+    let deadline = Instant::now() + std::time::Duration::from_secs(20);
+    while sql.prepare("SELECT 1 FROM sessions WHERE deleted_ms IS NOT NULL").unwrap().exists([]).unwrap() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert_eq!(run(db.find(S, MAIN, "freshterm")), [BlockId(0)]);
+    assert!(!sql.prepare("PRAGMA foreign_key_check").unwrap().exists([]).unwrap());
+}
+
+#[test]
+fn clear_forgets_automatic_titles_and_preserves_manual_titles_in_search() {
+    let temp = Temp::new();
+    let db = temp.setup();
+    run(db.edit_session(S, SessionEdit::SuggestedTitle("firsttopic".into())));
+    assert_eq!(run(db.search("firsttopic", 10)).len(), 1);
+    run(db.clear_session(S, 0));
+    assert_eq!(run(db.load(S)).meta.title, "");
+    assert!(run(db.search("firsttopic", 10)).is_empty());
+    run(db.edit_session(S, SessionEdit::Title("manualtopic".into())));
+    run(db.clear_session(S, 1));
+    drop(db);
+    let db = temp.open();
+    assert_eq!(run(db.load(S)).meta.title, "manualtopic");
+    assert_eq!(run(db.search("manualtopic", 10))[0].session, S);
+}
+
+#[test]
+fn snapshot_groups_interleaved_workspaces_in_project_and_workspace_order() {
+    let temp = Temp::new();
+    let db = temp.setup();
+    for id in (4..40).rev() {
+        let workspace = |n| Workspace { id: WorkspaceId(n), root: TargetPath { target: Target::Local, path: format!("dir-{n}").into() } };
+        run(db.create_project(Project { id: ProjectId(id), order: id as i64, workspaces: vec![workspace(100 + id), workspace(50 + id)], ..project() }));
+    }
+    let snapshot = run(db.snapshot());
+    assert_eq!(snapshot.projects.len(), 37);
+    for (id, project) in (4..40).zip(snapshot.projects.iter().skip(1)) {
+        assert_eq!(project.id, ProjectId(id));
+        assert_eq!(project.workspaces.iter().map(|w| w.id.0).collect::<Vec<_>>(), [50 + id, 100 + id]);
+    }
 }
 
 #[test]

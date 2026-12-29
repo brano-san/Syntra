@@ -97,7 +97,8 @@ pub struct Store {
     bytes: Arc<AtomicUsize>,
     reader: Reads,
     stop: Sender<()>,
-    threads: Vec<JoinHandle<()>>,
+    read_thread: Option<JoinHandle<()>>,
+    write_thread: Option<JoinHandle<()>>,
 }
 impl Deref for Store {
     type Target = Reads;
@@ -107,20 +108,41 @@ impl Deref for Store {
 }
 impl Drop for Store {
     fn drop(&mut self) {
-        self.writer.take();
         let _ = self.stop.try_send(());
-        for t in self.threads.drain(..) {
+        let join = |t: JoinHandle<()>| {
             if t.thread().id() != thread::current().id() {
                 let _ = t.join();
             }
+        };
+        if let Some(read) = self.read_thread.take() {
+            join(read);
+        }
+        self.writer.take();
+        if let Some(write) = self.write_thread.take() {
+            join(write);
         }
     }
 }
 
 impl Store {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let path = path.as_ref().to_owned();
-        let lock = Arc::new(schema::lock(&path)?);
+        let path = path.as_ref();
+        Self::open_locked(path.to_owned(), Arc::new(schema::lock(path)?))
+    }
+
+    pub fn open_catalog(path: &Path) -> Result<(Self, Snapshot)> {
+        let lock = Arc::new(schema::lock(path)?);
+        let store = Self::open_locked(path.to_owned(), lock.clone())?;
+        match store.snapshot().and_then(Ticket::wait) {
+            Ok(snapshot) => Ok((store, snapshot)),
+            Err(error) => {
+                drop(store);
+                Err(schema::recover(path, error))
+            }
+        }
+    }
+
+    fn open_locked(path: PathBuf, lock: Arc<std::fs::File>) -> Result<Self> {
         let (writer, input) = bounded(CAPACITY);
         let bytes = Arc::<AtomicUsize>::default();
         let pending = bytes.clone();
@@ -129,13 +151,21 @@ impl Store {
         let held = lock.clone();
         let write = thread::Builder::new().name("store".into()).spawn(move || {
             let _guard = held;
-            match schema::writer(&file).and_then(|(db, highest)| {
-                let trash = trash::Trash::found(&db)?;
-                Ok((db, highest, trash))
-            }) {
+            match schema::writer(&file)
+                .and_then(|(db, highest)| {
+                    let trash = trash::Trash::found(&db)?;
+                    Ok((db, highest, trash))
+                })
+                .map_err(|error| schema::recover(&file, error))
+            {
                 Ok((mut db, highest, trash)) => {
                     if ready.send(Ok(highest)).is_ok() {
-                        write_loop(&mut db, input, pending, trash)
+                        write_loop(&mut db, input, pending, trash);
+                        match db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get::<_, bool>(0)) {
+                            Ok(false) => {}
+                            Ok(true) => eprintln!("Syntra: history checkpoint busy"),
+                            Err(error) => eprintln!("Syntra: history checkpoint failed: {error}"),
+                        }
                     }
                 }
                 Err(e) => {
@@ -185,7 +215,7 @@ impl Store {
         }
         let writer = Arc::new(writer);
         let reader = Reads { stats_path, actions: Arc::downgrade(&writer), screen, background, view: None, active: Arc::default() };
-        Ok(Self { highest_id, writer: Some(writer), reader, stop, bytes, threads: vec![write, read] })
+        Ok(Self { highest_id, writer: Some(writer), reader, stop, bytes, read_thread: Some(read), write_thread: Some(write) })
     }
     fn send(&self, c: Command) -> Result<()> {
         enqueue(self.writer.as_ref().ok_or(Error::Closed)?, c)
@@ -419,6 +449,7 @@ impl Store {
     }
     pub fn save_settings(&self, v: Settings) -> Result<Ticket<()>> {
         self.action(move |db| {
+            catalog::preserve_settings(db)?;
             db.execute("INSERT INTO settings VALUES(1,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data", [to_record(&v)?])?;
             Ok(())
         })
@@ -436,18 +467,12 @@ impl Store {
             }
             let mut meta = catalog::metadata(db, s)?;
             meta.clear_context();
-            if db.execute("UPDATE sessions SET external_id=NULL,meta=?,revision=revision+1,interrupted=0 WHERE id=? AND turn_open=0", (to_record(&meta)?, s.0))? != 1 {
+            if db.execute("UPDATE sessions SET external_id=NULL,title=?,meta=?,revision=revision+1,interrupted=0 WHERE id=? AND turn_open=0", (&meta.title, to_record(&meta)?, s.0))? != 1 {
                 return Err(Error::InvalidPatch);
             }
-            for sql in [
-                "DELETE FROM blocks WHERE session=?",
-                "DELETE FROM streams WHERE session=?",
-                "DELETE FROM workers WHERE session=?",
-                "DELETE FROM session_failures WHERE session=?",
-                "DELETE FROM finished_turns WHERE session=?",
-                "DELETE FROM statistics WHERE session=?",
-                "DELETE FROM session_images WHERE session=?",
-            ] {
+            catalog::title(db, &meta)?;
+            trash::clear(db, s)?;
+            for sql in ["DELETE FROM streams WHERE session=?", "DELETE FROM workers WHERE session=?", "DELETE FROM session_failures WHERE session=?", "DELETE FROM finished_turns WHERE session=?", "DELETE FROM statistics WHERE session=?"] {
                 db.execute(sql, [s.0])?;
             }
             catalog::view(db, s, expected + 1, ViewState::default())

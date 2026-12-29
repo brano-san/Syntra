@@ -91,6 +91,56 @@ fn output_mirrors_keep_the_same_bounded_tail() {
 }
 
 #[test]
+fn output_while_loading_or_after_shed_requires_every_operation_to_catch_up() {
+    for shed in [false, true] {
+        let id = BlockId(0);
+        let mut transcript = Transcript::default();
+        for name in ["a", "b"] {
+            transcript.operation_started(1, &key(name), command());
+            transcript.operation_output(&key(name), "line 1\n");
+        }
+        transcript.take_patches();
+        let stale = transcript.block(id).unwrap().clone();
+        let mut document = Document::new(vec![BlockMeta::of(&stale)]);
+        if shed {
+            assert!(document.supply([stale.clone()]));
+            document.shed(0, 0..0);
+        }
+        transcript.operation_output(&key("a"), "ERROR 2\n");
+        let partial = transcript.block(id).unwrap().clone();
+        transcript.operation_output(&key("b"), "other\n");
+        for patch in transcript.take_patches() {
+            assert_eq!(document.apply(patch), Applied::Missing(id));
+        }
+        assert!(!document.supply([stale]));
+        assert!(!document.supply([partial]));
+        assert_eq!(document.missing(0..1), Some(0..1));
+        assert!(document.supply([transcript.block(id).unwrap().clone()]));
+        transcript.operation_output(&key("a"), "line 3\n");
+        apply_all(&mut transcript, &mut document);
+        assert_mirrors(&transcript, &document);
+    }
+}
+
+#[test]
+fn output_gap_reloads_instead_of_truncating_the_tail() {
+    let mut transcript = Transcript::default();
+    let mut document = Document::default();
+    transcript.operation_started(1, &key("a"), command());
+    transcript.operation_output(&key("a"), "one");
+    apply_all(&mut transcript, &mut document);
+    transcript.operation_output(&key("a"), "two");
+    transcript.take_patches();
+    let stale = transcript.block(BlockId(0)).unwrap().clone();
+    transcript.operation_output(&key("a"), "three");
+    assert_eq!(document.apply(transcript.take_patches().pop().unwrap()), Applied::Missing(BlockId(0)));
+    assert!(!document.supply([stale]));
+    transcript.operation_finished(2, &key("a"), OperationResult { output: Some("new".into()), status: OperationStatus::Succeeded, ..OperationResult::running() });
+    assert!(document.supply([transcript.block(BlockId(0)).unwrap().clone()]));
+    assert_mirrors(&transcript, &document);
+}
+
+#[test]
 fn a_body_older_than_a_dropped_change_is_refused() {
     let mut transcript = Transcript::default();
     let mut document = Document::default();

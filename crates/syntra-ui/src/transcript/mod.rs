@@ -333,7 +333,9 @@ impl TranscriptView {
                 if (id.0 as usize) < self.heights.len() {
                     self.scroll.invalidate(id);
                 }
-                self.requests.remove(&id.0);
+                if !matches!(applied, Applied::Missing(_)) {
+                    self.requests.remove(&id.0);
+                }
                 cache::discard(self.id, id);
                 self.interact.loading.retain(|(b, ..)| *b != id);
                 self.interact.pages.retain(|(b, _), _| *b != id);

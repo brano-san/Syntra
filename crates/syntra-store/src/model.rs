@@ -12,6 +12,8 @@ use std::sync::Arc;
 
 #[derive(Debug, Default)]
 pub struct Snapshot {
+    pub unreadable_sessions: Vec<SessionId>,
+    pub recovered_settings: bool,
     pub projects: Vec<Project>,
     pub sessions: Vec<StoredSession>,
     pub targets: Vec<(Target, TargetFacts)>,

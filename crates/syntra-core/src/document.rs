@@ -1,4 +1,5 @@
 use crate::transcript::{Block, BlockId, BlockKind, Body, Patch};
+use crate::ids::NativeId;
 use hashbrown::HashMap;
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
@@ -53,8 +54,16 @@ pub struct Document {
     prompts: Vec<BlockId>,
     loaded: HashMap<u32, Loaded>,
     required: HashMap<u32, u32>,
+    output: HashMap<u32, HashMap<u32, RequiredOutput>>,
     bytes: usize,
     clock: u64,
+}
+
+#[derive(Debug)]
+struct RequiredOutput {
+    operation: NativeId,
+    generation: u32,
+    end: u64,
 }
 
 #[derive(Debug)]
@@ -140,7 +149,7 @@ impl Document {
         for block in blocks {
             let id = block.id.0;
             let required = self.required.get(&id).copied().unwrap_or(0);
-            if block.revision < required {
+            if block.revision < required || !self.includes_output(&block) {
                 current = false;
                 continue;
             }
@@ -153,11 +162,30 @@ impl Document {
         current
     }
 
+    fn includes_output(&self, block: &Block) -> bool {
+        let Some(required) = self.output.get(&block.id.0) else { return true };
+        let Body::Work(group) = &block.body else { return false };
+        required.iter().all(|(&index, need)| group.operations.get(index as usize).is_some_and(|record| record.key == need.operation && (record.output.generation, record.output.end()) >= (need.generation, need.end)))
+    }
+
+    fn missing_output(&mut self, block: BlockId, index: u32, operation: NativeId, generation: u32, end: u64) -> Applied {
+        if let Some(known) = self.block(block) {
+            self.required.insert(block.0, known.revision);
+            self.forget(block);
+        }
+        let outputs = self.output.entry(block.0).or_default();
+        if outputs.get(&index).is_none_or(|old| (old.generation, old.end) < (generation, end)) {
+            outputs.insert(index, RequiredOutput { operation, generation, end });
+        }
+        Applied::Missing(block)
+    }
+
     fn insert(&mut self, block: Arc<Block>) {
         let weight = block.weight();
         self.clock += 1;
         let id = block.id.0;
         self.required.remove(&id);
+        self.output.remove(&id);
         if let Some(before) = self.loaded.insert(id, Loaded { block, weight, used: self.clock }) {
             self.bytes -= before.weight;
         }
@@ -173,7 +201,7 @@ impl Document {
             Patch::Put { block, meta } => {
                 let id = block.id;
                 let at = id.0 as usize;
-                if self.known_revision(id).is_some_and(|known| known > block.revision) {
+                if self.known_revision(id).is_some_and(|known| known > block.revision) || !self.includes_output(&block) {
                     return Applied::Nothing;
                 }
                 let grown = at >= self.metas.len();
@@ -208,17 +236,24 @@ impl Document {
                 Applied::Changed(id)
             }
             Patch::AppendText { block, revision, at, text, lines } => self.append_text(block, revision, at, &text, lines),
-            Patch::Output { block, index, generation, at, text, .. } => {
-                let Some(loaded) = self.loaded.get_mut(&block.0) else { return Applied::Nothing };
+            Patch::Output { block, index, operation, generation, at, text } => {
+                let end = at + text.len() as u64;
+                let Some(loaded) = self.loaded.get_mut(&block.0) else {
+                    return self.missing_output(block, index, operation, generation, end);
+                };
                 let Body::Work(group) = &mut Arc::make_mut(&mut loaded.block).body else { return Applied::Nothing };
-                let Some(record) = group.operations.get_mut(index as usize) else { return Applied::Nothing };
+                let Some(record) = group.operations.get_mut(index as usize) else {
+                    return self.missing_output(block, index, operation, generation, end);
+                };
                 let output = &record.output;
-                if generation < output.generation || (generation == output.generation && at + text.len() as u64 <= output.end()) {
+                if record.key != operation || (generation, end) <= (output.generation, output.end()) {
                     return Applied::Nothing;
                 }
                 let output = &mut Arc::make_mut(record).output;
                 let before = output.text.capacity();
-                output.receive(generation, at, &text);
+                if !output.receive(generation, at, &text) {
+                    return self.missing_output(block, index, operation, generation, end);
+                }
                 let after = output.text.capacity();
                 loaded.weight = loaded.weight + after - before;
                 self.bytes = self.bytes + after - before;

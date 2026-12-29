@@ -148,13 +148,25 @@ pub fn find(db: &Connection, s: SessionId, scope: &Scope, query: &str) -> Result
     if terms.is_empty() {
         return Ok(Vec::new());
     }
-    let sql = matches(&terms) + "SELECT b.block FROM matched m CROSS JOIN blocks b ON b.id=m.owner WHERE b.session=? AND b.stream=? ORDER BY b.block";
+    let narrow = terms.iter().any(|term| term.trim_matches(['"', '*']).chars().count() <= 2);
+    let bounds = if narrow { "limits AS (SELECT min(p.id) lo,max(p.id) hi FROM blocks b CROSS JOIN parts p ON p.owner=b.id WHERE b.session=?1 AND b.stream=?2)," } else { "" };
+    let range = if narrow { "AND h.rowid BETWEEN (SELECT lo FROM limits) AND (SELECT hi FROM limits)" } else { "" };
+    let parts = (3..terms.len() + 3)
+        .map(|param| {
+            format!(
+                "SELECT b.block,{param} FROM history h CROSS JOIN parts p ON p.id=h.rowid CROSS JOIN blocks b ON b.id=p.owner
+         WHERE history MATCH ?{param} {range} AND b.session=?1 AND b.stream=?2"
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" UNION ALL ");
+    let sql = format!("WITH {bounds} hits(block,term) AS ({parts}) SELECT block FROM hits GROUP BY block HAVING count(DISTINCT term)={} ORDER BY block", terms.len());
     let mut stmt = db.prepare(&sql)?;
+    stmt.raw_bind_parameter(1, s.0)?;
+    stmt.raw_bind_parameter(2, encode(scope)?)?;
     for (i, t) in terms.iter().enumerate() {
-        stmt.raw_bind_parameter(i + 1, t)?
+        stmt.raw_bind_parameter(i + 3, t)?
     }
-    stmt.raw_bind_parameter(terms.len() + 1, s.0)?;
-    stmt.raw_bind_parameter(terms.len() + 2, encode(scope)?)?;
     let mut rows = stmt.raw_query();
     let mut ids = Vec::new();
     while let Some(r) = rows.next()? {

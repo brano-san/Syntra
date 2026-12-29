@@ -466,6 +466,7 @@ impl Engine {
                         Update::SessionMeta(_) => continue,
                         Update::Targets(targets) => self.targets.clone_from(targets),
                         Update::Project(project) => self.icons.track(project, self.now),
+                        Update::IconSaved { project, has_icon, .. } => self.icons.saved_icon(*project, *has_icon),
                         Update::ProjectDeleted(project) => self.forget_icon(*project),
                         _ => {}
                     }

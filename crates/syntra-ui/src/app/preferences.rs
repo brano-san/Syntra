@@ -199,6 +199,7 @@ pub(super) enum Setting {
     Close,
     Slider(RangeKind),
     Diagnostics(syntra_gfx::diagnostics::Command),
+    RevealBackup(u16),
     Step(RangeKind, i8),
     NotifyReplies,
     NotifyErrors,
@@ -388,6 +389,12 @@ impl App {
         }
         match s {
             Close => return,
+            RevealBackup(number) => {
+                if let Some(copy) = self.history_backups.iter().find(|copy| copy.number == number) {
+                    self.effects.push(Effect::OpenResource { target: Target::Local, path: copy.path.clone(), line: None, action: OpenAction::Reveal });
+                }
+                return;
+            }
             Diagnostics(command) => {
                 if !syntra_gfx::diagnostics::command(command) {
                     if command == syntra_gfx::diagnostics::Command::Incident && !syntra_gfx::diagnostics::active() {

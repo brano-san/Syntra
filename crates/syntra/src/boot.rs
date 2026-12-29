@@ -98,17 +98,58 @@ pub fn data_folder() -> Option<PathBuf> {
     return std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).filter(|folder| folder.is_absolute()).or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".local/share"))).map(|folder| folder.join("syntra"));
 }
 
-fn open_store(path: &Path) -> Result<(Store, Option<String>)> {
+pub fn prepare_data_folder(folder: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.recursive(true).create(folder)?;
+    #[cfg(unix)]
+    if std::env::var_os(DATA_VARIABLE).is_none_or(|value| value.is_empty()) && data_folder().as_deref() == Some(folder) && folder.symlink_metadata()?.is_dir() {
+        use std::os::unix::fs::PermissionsExt;
+        let permissions = folder.metadata()?.permissions();
+        if permissions.mode() & 0o077 != 0 {
+            std::fs::set_permissions(folder, std::fs::Permissions::from_mode(permissions.mode() & 0o700))?;
+        }
+    }
+    Ok(())
+}
+
+fn open_store(path: &Path) -> Result<(Store, syntra_store::Snapshot, Option<String>)> {
     let deadline = Instant::now() + HANDOVER;
     loop {
-        match Store::open(path) {
-            Err(error @ syntra_store::Error::Damaged(_)) => return Ok((Store::open(path)?, Some(error.to_string()))),
+        match Store::open_catalog(path) {
+            Err(error @ syntra_store::Error::Damaged(_)) => {
+                let (store, snapshot) = Store::open_catalog(path)?;
+                return Ok((store, snapshot, Some(error.to_string())));
+            }
             #[cfg(windows)]
             Err(syntra_store::Error::Locked) if instance::activate(path) || path.canonicalize().is_ok_and(|resolved| instance::activate(&resolved)) => return Err(Error::Activated),
             Err(syntra_store::Error::Locked) if Instant::now() < deadline => thread::sleep(HANDOVER_STEP),
-            other => return Ok((other?, None)),
+            other => {
+                let (store, snapshot) = other?;
+                return Ok((store, snapshot, None));
+            }
         }
     }
+}
+
+fn catalog_notice(stored: &syntra_store::Snapshot) -> Option<String> {
+    let mut notices = Vec::new();
+    if !stored.unreadable_sessions.is_empty() {
+        notices.push(format!(
+            "{} {}. {}",
+            phrase!("Some chats could not be opened. Skipped", "Часть чатов не удалось открыть. Пропущено"),
+            stored.unreadable_sessions.len(),
+            phrase!("The original records are still in the database. Check your backup.", "Исходные записи остались в базе. Проверьте резервную копию.")
+        ));
+    }
+    if stored.recovered_settings {
+        notices.push(phrase!("Some settings could not be read. Syntra will save the original data in syntra.db.settings.N before replacing it.", "Часть настроек не удалось прочитать. Перед заменой Syntra сохранит исходные данные в файле syntra.db.settings.N.").into());
+    }
+    (!notices.is_empty()).then(|| notices.join(" "))
 }
 
 fn mark_interrupted(store: &Store, stored: &mut syntra_store::Snapshot) -> Result<()> {
@@ -155,11 +196,11 @@ struct Catalog {
 
 fn load_catalog() -> Result<Catalog> {
     let folder = data_folder().ok_or_else(|| Error::Service(phrase!("Syntra could not locate its data folder. Set SYNTRA_DATA to a writable folder.", "Syntra не нашла папку данных. Укажите доступную для записи папку в SYNTRA_DATA.").into()))?;
-    std::fs::create_dir_all(&folder).map_err(|e| Error::from(e).context(phrase!("Could not create the Syntra data folder.", "Не удалось создать папку данных Syntra.")))?;
+    prepare_data_folder(&folder).map_err(|e| Error::from(e).context(phrase!("Could not create the Syntra data folder.", "Не удалось создать папку данных Syntra.")))?;
     let database = folder.join("syntra.db");
-    let (store, notice) = open_store(&database)?;
+    let (store, mut stored, notice) = open_store(&database)?;
+    let notice = notice.or_else(|| catalog_notice(&stored));
     let store = Arc::new(store);
-    let mut stored = store.snapshot()?.wait()?;
     mark_interrupted(&store, &mut stored)?;
     let mut startup = local_snapshot(stored);
     startup.highest_id = store.highest_id;
@@ -186,6 +227,10 @@ fn assemble(catalog: Catalog, outlets: &Outlets) -> Result<(Runtime, Hosts, impl
     }
     let publish = runtime.publisher();
     let discover = move || {
+        match syntra_store::backups(&folder.join("syntra.db")) {
+            Ok(copies) => publish(Update::HistoryBackups(copies)),
+            Err(error) => publish(Update::Failure { session: None, message: format!("{} {error}", phrase!("Could not list history backups.", "Не удалось получить список резервных копий истории.")) }),
+        }
         for project in projects.iter().filter(|project| project.has_icon) {
             let icon = shelf.icon(project.id);
             publish(Update::ProjectIcon { project: project.id, icon });
@@ -228,3 +273,6 @@ pub fn prepare() -> std::io::Result<Sender<Outlets>> {
     })?;
     Ok(sender)
 }
+
+#[cfg(test)]
+mod tests;
