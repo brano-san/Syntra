@@ -748,6 +748,22 @@ fn an_earlier_disconnect_does_not_block_a_clean_restart() {
 }
 
 #[test]
+fn a_process_left_earlier_on_the_same_host_does_not_block_a_clean_restart() {
+    for cleanup in [Cleanup::Left(2), Cleanup::Unknown] {
+        let (mut e, log) = engine();
+        let connection = start(&mut e, &log, A, ProviderKind::Claude);
+        e.host_event(HostEvent::Exited { connection, code: Some(1), signal: None, stderr_tail: String::new(), truncated: true, cleanup });
+        let generation = e.hosts[&Target::Local].generation;
+        e.shutdown();
+        e.host_event(HostEvent::Drained { generation, cleanup: Cleanup::Complete });
+        e.tick();
+        ack(&mut e, log.ticket(|w| matches!(w, Write::Flush)));
+        assert_eq!(e.report.left_running, Some(0));
+        assert!(!e.report.truncated);
+    }
+}
+
+#[test]
 fn copy_pages_only_latest_result_published() {
     let (mut e, log) = engine();
     let pos = |n| TextPosition { block: syntra_core::transcript::BlockId(n), leaf: Default::default(), byte: 0, after: false };

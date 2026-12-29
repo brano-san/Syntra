@@ -144,7 +144,9 @@ fn dispatch(input: Receiver<ToHost>, mut send: impl FnMut(FromHost, &Receiver<()
                 recv(completed) -> result => {
                     if let Ok((id, state)) = result {
                         running.remove(&id);
-                        cleanup = combine(cleanup, state);
+                        if shutdown.is_some() {
+                            cleanup = combine(cleanup, state);
+                        }
                     }
                     None
                 },

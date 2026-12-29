@@ -763,3 +763,17 @@ fn qwen_npm_uses_node_and_never_executes_the_command_script() {
     assert!(matches!(next(&rx), HostEvent::Exited { code: Some(0), .. }));
     shutdown(&host, &rx);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_earlier_unconfirmed_exit_is_not_repeated_when_the_host_closes() {
+    let (host, rx) = start(true);
+    let id = host.spawn(launch(&["echo"]));
+    let HostEvent::Spawned { process, os_pid, .. } = next(&rx) else { panic!("not spawned") };
+    assert_eq!(process, id);
+    let stat = fs::read_to_string(format!("/proc/{os_pid}/stat")).unwrap();
+    let owner = stat.rsplit_once(')').unwrap().1.split_whitespace().nth(1).unwrap();
+    assert!(Command::new("kill").args(["-KILL", owner]).status().unwrap().success());
+    assert!(matches!(next(&rx), HostEvent::Exited { process, cleanup: Cleanup::Unknown, .. } if process == id));
+    shutdown(&host, &rx);
+}
