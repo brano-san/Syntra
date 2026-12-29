@@ -12,7 +12,7 @@ use syntra_core::{
 };
 use syntra_gfx::shell::Waker;
 use syntra_store::Store;
-use syntra_host::proto::{FromHost, RequestId, ToHost};
+use syntra_host::proto::{FromHost, HostError, RequestId, ToHost};
 use syntra_core::transcript::Block;
 use std::ops::Range;
 
@@ -134,7 +134,7 @@ fn captured_images_survive_file_changes_deletion_restart_and_save_the_exact_orig
     session(&store, root.clone(), SESSION, vec![reference(key.clone()), absent, ImageSource::Path("image.png".into()), reference(retry.clone())]);
     let (desk, _) = desktop(&store);
     let c = Cancellation::default();
-    let job = Capture { id: 1, session: SESSION, key: key.clone(), root, provider: ProviderKind::Codex, external: None, at_ms: unix_ms(), source: ImageSource::Path("image.png".into()), cancel: c.clone() };
+    let job = Capture { id: 1, session: SESSION, key: key.clone(), root, provider: ProviderKind::Codex, login: None, external: None, at_ms: unix_ms(), source: ImageSource::Path("image.png".into()), cancel: c.clone() };
     let result = job.execute(&desk);
     let Some(Update::ImageStored { error, .. }) = result.result.unwrap().update else { unreachable!() };
     assert_eq!(error, None);
@@ -180,7 +180,7 @@ fn captured_images_are_read_offline_for_wsl_and_cannot_be_restored_from_another_
     session(&store, root.clone(), SESSION, vec![reference(key.clone()), reference(missing.clone())]);
     let (desk, _) = desktop(&store);
     let c = Cancellation::default();
-    let job = Capture { id: 1, session: SESSION, key: key.clone(), root, provider: ProviderKind::Claude, external: None, at_ms: unix_ms(), source: ImageSource::Encoded { media_type: "image/png".into(), bytes: original().into() }, cancel: c.clone() };
+    let job = Capture { id: 1, session: SESSION, key: key.clone(), root, provider: ProviderKind::Claude, login: None, external: None, at_ms: unix_ms(), source: ImageSource::Encoded { media_type: "image/png".into(), bytes: original().into() }, cancel: c.clone() };
     job.save(&desk).unwrap();
     assert_eq!(decode(&desk, SESSION, &key, 32, &c).unwrap().width, 32);
     assert!(matches!(locate(&desk, SESSION, &missing, &[], &tmp.join("local.png"), &c), Err(Error::TargetMismatch)));
@@ -214,4 +214,29 @@ fn feedback08_local_file_url_decodes_existing_screenshot_only_when_present() {
     drop(desk);
     drop(store);
     fs::remove_dir_all(tmp).unwrap();
+}
+
+#[test]
+fn captures_from_a_separate_profile_name_that_profile() {
+    let tmp = std::env::temp_dir().join(NativeId::unique().as_str());
+    fs::create_dir(&tmp).unwrap();
+    let store = Arc::new(Store::open(tmp.join("history.sqlite")).unwrap());
+    let (desk, _) = desktop(&store);
+    let (host, requests) = bounded(1);
+    let (outgoing, replies) = bounded(1);
+    let port = TestPort { host, replies, ..desk };
+    let root = TargetPath { target: Target::Local, path: tmp.to_str().unwrap().into() };
+    for login in [Some(42), None] {
+        outgoing.send(FromHost::Reply { id: RequestId(1), result: Err(HostError { kind: HostErrorKind::PermissionDenied, message: "no".into() }) }).unwrap();
+        let live = Live { provider: ProviderKind::Codex, session: Some("chat".into()), login };
+        assert!(read_source(&port, &root, "image.png", Some(live), 7, &Cancellation::default()).is_err());
+        let Ok(ToHost::Request { request, .. }) = requests.try_recv() else { unreachable!() };
+        match login {
+            Some(id) => assert!(matches!(request, Request::ReadProfileImage { login, live: (ProviderKind::Codex, Some(chat)), .. } if login == id && chat == "chat")),
+            None => assert!(matches!(request, Request::ReadImage { live: Some((ProviderKind::Codex, Some(_))), .. })),
+        }
+    }
+    drop(port);
+    drop(store);
+    fs::remove_dir_all(&tmp).unwrap();
 }

@@ -1,6 +1,8 @@
 use super::*;
 use std::path::Component;
 use syntra_core::event::ProviderKind;
+use syntra_core::quota::QuotaScope;
+use syntra_core::target::Target;
 
 #[cfg(test)]
 mod tests;
@@ -27,7 +29,7 @@ fn safe(path: &Path) -> bool {
     })
 }
 
-fn managed(path: &Path, provider: ProviderKind, session: &str) -> bool {
+fn managed(path: &Path, provider: ProviderKind, session: &str, login: Option<u64>) -> bool {
     if session.is_empty() || !session.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) {
         return false;
     }
@@ -36,11 +38,18 @@ fn managed(path: &Path, provider: ProviderKind, session: &str) -> bool {
         ProviderKind::Codex => ("CODEX_HOME", ".codex", "generated_images"),
         ProviderKind::Claude => ("CLAUDE_CONFIG_DIR", ".claude", "image-cache"),
     };
-    let base = std::env::var_os(var).map(PathBuf::from).unwrap_or_else(|| PathBuf::from(resolve::facts().home).join(folder));
+    let home = || PathBuf::from(resolve::facts().home);
+    let base = match login {
+        Some(_) => match (QuotaScope { login, provider, target: Target::Local }).config_dir() {
+            Some(dir) => home().join(dir),
+            None => return false,
+        },
+        None => std::env::var_os(var).map(PathBuf::from).unwrap_or_else(|| home().join(folder)),
+    };
     base.is_absolute() && path.strip_prefix(base.join(images).join(session)).is_ok_and(safe)
 }
 
-fn authorized(root: &str, path: &str, live: Option<(ProviderKind, Option<String>)>) -> Result<PathBuf, HostError> {
+fn authorized(root: &str, path: &str, live: Option<(ProviderKind, Option<String>)>, login: Option<u64>) -> Result<PathBuf, HostError> {
     let invalid = |s: &str| s.is_empty() || s.len() > 32768 || s.chars().any(char::is_control) || s.replace('\\', "/").starts_with("//");
     let base = Path::new(root);
     let name = Path::new(path);
@@ -54,7 +63,7 @@ fn authorized(root: &str, path: &str, live: Option<(ProviderKind, Option<String>
         return Err(denied());
     }
     let allowed = safe(&full) && (full.starts_with(base) || live.is_some() && full.starts_with(std::env::temp_dir()));
-    let artifact = matches!(live, Some((provider, Some(ref session))) if managed(&full, provider, session));
+    let artifact = matches!(live, Some((provider, Some(ref session))) if managed(&full, provider, session, login));
     if !allowed && !artifact {
         return Err(denied());
     }
@@ -73,8 +82,8 @@ fn stamp(file: &File) -> Result<ImageStamp, HostError> {
     Ok(ImageStamp { id: regular::identity(file).map_err(|_| denied())?, size: meta.len(), modified_ns })
 }
 
-pub(super) fn read(root: &str, path: &str, live: Option<(ProviderKind, Option<String>)>, at_ms: i64, offset: u64, expected: Option<ImageStamp>) -> Result<Reply, HostError> {
-    let path = authorized(root, path, live)?;
+pub(super) fn read(root: &str, path: &str, live: Option<(ProviderKind, Option<String>)>, login: Option<u64>, at_ms: i64, offset: u64, expected: Option<ImageStamp>) -> Result<Reply, HostError> {
+    let path = authorized(root, path, live, login)?;
     let (_parents, mut file) = regular::open(&path, false)?;
     let before = stamp(&file)?;
     if path.extension().is_some_and(|s| s.eq_ignore_ascii_case("xml") || s.eq_ignore_ascii_case("svg")) && before.size > 512 << 10 {

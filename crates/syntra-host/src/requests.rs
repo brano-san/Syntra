@@ -126,7 +126,8 @@ fn run(request: Request, stop: &AtomicBool, chunks: Receiver<(u64, Payload)>, fi
         Request::ProcessUsage => Reply::ProcessUsage(usage.snapshot(stop)),
         Request::Resolve { mut launch } => Reply::Resolved { executable: resolve::prepare(&mut launch)?, version: None },
         Request::Maintenance { launch, provider, install } => Reply::Maintenance(Box::new(maintenance::run(launch, provider, install.as_deref(), stop)?)),
-        Request::ReadImage { root, path, live, at_ms, offset, expected } => image::read(&root, &path, live, at_ms, offset, expected)?,
+        Request::ReadImage { root, path, live, at_ms, offset, expected } => image::read(&root, &path, live, None, at_ms, offset, expected)?,
+        Request::ReadProfileImage { root, path, live, login, at_ms, offset, expected } => image::read(&root, &path, Some(live), Some(login), at_ms, offset, expected)?,
         Request::Stat { path, base } => {
             let path = PathBuf::from(base.unwrap_or_default()).join(path).canonicalize()?;
             let meta = path.metadata()?;

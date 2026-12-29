@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 pub const MAGIC: [u8; 4] = *b"SYNT";
 pub const OLDEST_VERSION: u16 = 1;
-pub const NEWEST_VERSION: u16 = 8;
+pub const NEWEST_VERSION: u16 = 9;
 pub const MAX_FRAME: usize = 1 << 20;
 pub const MAX_CHUNK: usize = 64 << 10;
 pub const STDOUT_WINDOW: u32 = 960 << 10;
@@ -101,6 +101,7 @@ pub enum Request {
     ReadImage { root: String, path: String, live: Option<(syntra_core::event::ProviderKind, Option<String>)>, at_ms: i64, offset: u64, expected: Option<ImageStamp> },
     Maintenance { launch: Launch, provider: syntra_core::event::ProviderKind, install: Option<Box<syntra_core::maintenance::Ticket>> },
     ProcessUsage,
+    ReadProfileImage { root: String, path: String, live: (syntra_core::event::ProviderKind, Option<String>), login: u64, at_ms: i64, offset: u64, expected: Option<ImageStamp> },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

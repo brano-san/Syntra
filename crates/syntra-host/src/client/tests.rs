@@ -89,6 +89,12 @@ fn edit_review_is_refused_locally_on_protocol_four_without_breaking_git_inspecti
     assert!(matches!(seen.recv_timeout(wait), Ok(HostEvent::Reply { id: got, result: Err(HostError { kind: HostErrorKind::Unsupported, .. }) }) if got == id));
     let id = host.request(Request::ProcessUsage);
     assert!(matches!(seen.recv_timeout(wait), Ok(HostEvent::Reply { id: got, result: Err(HostError { kind: HostErrorKind::Unsupported, .. }) }) if got == id));
+    let profile = Request::ReadProfileImage { root: "/repo".into(), path: "a.png".into(), live: (syntra_core::event::ProviderKind::Codex, None), login: 1, at_ms: 1, offset: 0, expected: None };
+    let targets = [GitQuery::ReviewTargets, GitQuery::ReviewBase].map(|query| Request::ReadGit { cwd: "/repo".into(), query });
+    for request in targets.into_iter().chain([profile]) {
+        let id = host.request(request);
+        assert!(matches!(seen.recv_timeout(wait), Ok(HostEvent::Reply { id: got, result: Err(HostError { kind: HostErrorKind::Unsupported, .. }) }) if got == id));
+    }
     let id = host.request(Request::ReadGit { cwd: "/repo".into(), query: GitQuery::Worktrees });
     assert!(matches!(commands.recv_timeout(wait), Ok(ToHost::Request { id: got, request: Request::ReadGit { .. } }) if got == id));
 }

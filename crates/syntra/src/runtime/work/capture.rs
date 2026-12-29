@@ -13,10 +13,18 @@ pub(super) struct Capture {
     key: NativeId,
     root: TargetPath,
     provider: ProviderKind,
+    login: Option<u64>,
     external: Option<NativeId>,
     at_ms: i64,
     source: ImageSource,
     cancel: Cancellation,
+}
+
+#[derive(Clone)]
+pub(in crate::runtime) struct Live {
+    provider: ProviderKind,
+    session: Option<String>,
+    login: Option<u64>,
 }
 
 impl Pool {
@@ -77,7 +85,8 @@ impl Engine {
         self.pool.next += 1;
         let key = NativeId::unique();
         let source = image.clone();
-        let job = Capture { id: self.pool.next, session, key: key.clone(), root, provider: slot.meta.provider, external: slot.meta.external_id.clone().or_else(|| slot.binding.clone()), at_ms: self.ms, source, cancel: Cancellation::default() };
+        let job =
+            Capture { id: self.pool.next, session, key: key.clone(), root, provider: slot.meta.provider, login: slot.meta.history.login, external: slot.meta.external_id.clone().or_else(|| slot.binding.clone()), at_ms: self.ms, source, cancel: Cancellation::default() };
         match self.pool.capture(job) {
             Ok(()) => *image = ImageSource::Stored { session, key, path },
             Err(_) if path.is_none() => {}
@@ -105,12 +114,12 @@ fn file_error(error: Error) -> Error {
     Error::Service(message.into())
 }
 
-pub(in crate::runtime) fn read_source(port: &dyn WorkPort, root: &TargetPath, path: &str, live: Option<(ProviderKind, Option<String>)>, at_ms: i64, cancel: &Cancellation) -> Result<Vec<u8>> {
+pub(in crate::runtime) fn read_source(port: &dyn WorkPort, root: &TargetPath, path: &str, live: Option<Live>, at_ms: i64, cancel: &Cancellation) -> Result<Vec<u8>> {
     let path = super::image_path(&root.target, path)?;
     read_stamped(port, root, &path, live, at_ms, LIMIT, cancel).map(|(bytes, _)| bytes).map_err(file_error)
 }
 
-pub(super) fn read_stamped(port: &dyn WorkPort, root: &TargetPath, path: &str, live: Option<(ProviderKind, Option<String>)>, at_ms: i64, limit: usize, cancel: &Cancellation) -> Result<(Vec<u8>, syntra_host::proto::ImageStamp)> {
+pub(super) fn read_stamped(port: &dyn WorkPort, root: &TargetPath, path: &str, live: Option<Live>, at_ms: i64, limit: usize, cancel: &Cancellation) -> Result<(Vec<u8>, syntra_host::proto::ImageStamp)> {
     if !valid_path(&root.target, &root.path) || !valid_path(&root.target, path) || path.split(['/', '\\']).any(|s| s == "..") || path.len() > 32768 || at_ms <= 0 {
         return Err(Error::InvalidData);
     }
@@ -118,7 +127,11 @@ pub(super) fn read_stamped(port: &dyn WorkPort, root: &TargetPath, path: &str, l
     let mut expected = None;
     loop {
         cancel.check()?;
-        let req = Request::ReadImage { root: root.path.to_string(), path: path.into(), live: live.clone(), at_ms, offset: result.len() as u64, expected };
+        let (root_path, path, offset) = (root.path.to_string(), path.into(), result.len() as u64);
+        let req = match live.clone() {
+            Some(Live { provider, session, login: Some(login) }) => Request::ReadProfileImage { root: root_path, path, live: (provider, session), login, at_ms, offset, expected },
+            live => Request::ReadImage { root: root_path, path, live: live.map(|live| (live.provider, live.session)), at_ms, offset, expected },
+        };
         let Reply::ImageBytes { bytes, stamp } = port.request(&root.target, req, cancel)? else { return Err(Error::InvalidData) };
         if stamp.size > limit.min(LIMIT) as u64 {
             return Err(Error::TooLarge);
@@ -149,7 +162,7 @@ impl Capture {
         let data = match &self.source {
             ImageSource::Encoded { bytes, .. } => prepare(bytes.clone()),
             ImageSource::Path(path) => {
-                let live = Some((self.provider, self.external.as_ref().map(|id| id.as_str().to_owned())));
+                let live = Some(Live { provider: self.provider, session: self.external.as_ref().map(|id| id.as_str().to_owned()), login: self.login });
                 read_source(port, &self.root, path, live, self.at_ms, &self.cancel).and_then(|bytes| prepare(bytes.into()))
             }
             _ => return Err(Error::Unsupported),
