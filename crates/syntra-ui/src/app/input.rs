@@ -481,7 +481,8 @@ impl App {
                 || m.shift && k == Insert);
         if editor_key && self.capture.is_none() {
             if let Some(field) = self.field().filter(|f| !matches!(f, Field::Side(_))) {
-                let workspace_move = m == Mods::CTRL_SHIFT && matches!(k, Up | Down | Left | Right | PageUp | PageDown) && matches!(field, Field::Composer(id) if self.chats[&id].editor.draft.text.is_empty() && self.chats[&id].editor.preedit.text.is_empty());
+                let navigation = m == Mods::CTRL_SHIFT && matches!(k, Up | Down | Left | Right | PageUp | PageDown) || m == Mods::CTRL && k == End;
+                let workspace_move = navigation && matches!(field, Field::Composer(id) if self.chats[&id].editor.draft.text.is_empty() && self.chats[&id].editor.preedit.text.is_empty());
                 if !workspace_move {
                     self.edit_key(field, k, m, cx);
                     return;
@@ -627,8 +628,15 @@ impl App {
             }
             if let Panel::Select(id, Selector::Model) = p.kind {
                 if matches!(k, Left | Right) {
-                    let choice = if k == Left { self.settings.enabled_providers().next() } else { self.settings.enabled_providers().last() };
-                    if let Some(provider) = choice {
+                    let providers = self.settings.enabled_providers().collect::<Vec<_>>();
+                    let current = self.chats.get(&id).and_then(|c| providers.iter().position(|p| *p == c.meta.provider));
+                    let next = match current {
+                        Some(i) if k == Left => i.checked_sub(1),
+                        Some(i) => Some(i + 1),
+                        None if k == Left => Some(0),
+                        None => providers.len().checked_sub(1),
+                    };
+                    if let Some(provider) = next.and_then(|i| providers.get(i).copied()) {
                         self.switch_provider(id, provider);
                     }
                     return;
