@@ -888,7 +888,13 @@ fn image_file(port: &dyn WorkPort, target: &Target, base: &str, path: &str, limi
     if info.size > limit as u64 {
         return Err(Error::TooLarge);
     }
-    let relative = Path::new(path).strip_prefix(base).ok().and_then(Path::to_str).filter(|s| !s.is_empty()).unwrap_or(path);
+    let relative = if path == base {
+        root.as_str()
+    } else {
+        let absolute = path.starts_with('/') || Path::new(path).is_absolute();
+        let textual = [base, root.as_str()].into_iter().find_map(|root| below(target, root, path));
+        textual.or_else(|| if absolute { below(target, &root, &info.path) } else { None }).unwrap_or(path)
+    };
     let name = if relative.split(['/', '\\']).any(|s| s == "..") {
         let mut parts = Vec::new();
         for part in relative.split(['/', '\\']) {
@@ -949,6 +955,23 @@ pub(crate) fn valid_path(target: &Target, path: &str) -> bool {
         let bytes = path.as_bytes();
         let drive = bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && matches!(bytes[2], b'/' | b'\\');
         let tail = if drive { &path[3..] } else { path };
+fn below<'a>(target: &Target, root: &str, path: &'a str) -> Option<&'a str> {
+    let windows = cfg!(windows) && target.is_local();
+    let slash = |c: char| c == '/' || windows && c == '\\';
+    if path.starts_with('/') != root.starts_with('/') {
+        return None;
+    }
+    let mut rest = path;
+    for part in root.split(slash).filter(|part| !part.is_empty()) {
+        let (name, tail) = rest.trim_start_matches(slash).split_once(slash)?;
+        if name != part && !(windows && name.to_lowercase() == part.to_lowercase()) {
+            return None;
+        }
+        rest = tail;
+    }
+    Some(rest.trim_start_matches(slash)).filter(|rest| !rest.is_empty())
+}
+
         !tail.contains([':', '"', '*', '?', '<', '>', '|']) && tail.split(['\\', '/']).all(|part| matches!(part, "." | "..") || !device(part) && !part.ends_with(['.', ' ']))
     } else {
         !path.contains([':', '\\'])

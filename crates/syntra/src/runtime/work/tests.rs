@@ -56,6 +56,67 @@ fn windows_device_components_are_not_documents() {
     }
 }
 
+struct Disk;
+impl WorkPort for Disk {
+    fn request(&self, _: &Target, request: Request, _: &Cancellation) -> Result<Reply> {
+        let Request::Stat { path, base } = request else { return Err(Error::Unsupported) };
+        let path = std::path::PathBuf::from(base.unwrap_or_default()).join(path).canonicalize()?;
+        let meta = path.metadata()?;
+        let path = path.to_str().unwrap();
+        Ok(Reply::Stat(syntra_host::proto::FileStat { path: path.strip_prefix(r"\\?\").unwrap_or(path).into(), directory: meta.is_dir(), size: meta.len(), modified_ms: 0 }))
+    }
+    fn upload(&self, _: &TargetPath, _: &str, _: Vec<u8>, _: &Cancellation) -> Result<TargetPath> {
+        Err(Error::Unsupported)
+    }
+    fn read(&self, _: Effect, _: &Cancellation) -> Result<Update> {
+        Err(Error::Unsupported)
+    }
+    fn page(&self, _: SessionId, _: &Scope, _: std::ops::Range<u32>, _: &Cancellation) -> Result<Vec<Arc<syntra_core::transcript::Block>>> {
+        Err(Error::Unsupported)
+    }
+    fn copy_text(&self) -> CopyText {
+        |_, _, _, _, _, _, _| {}
+    }
+    fn resource(&self, _: TargetPath, _: OpenAction, _: Option<u32>, _: Option<syntra_ui::effect::DecodedImage>, _: &Cancellation) -> Result<()> {
+        Err(Error::Unsupported)
+    }
+    fn open_url(&self, _: &str, _: &Cancellation) -> Result<()> {
+        Err(Error::Unsupported)
+    }
+}
+
+#[test]
+fn confirmed_project_images_keep_their_path_below_the_real_root() {
+    let dir = std::env::temp_dir().join(NativeId::unique().as_str());
+    let real = dir.join("Work");
+    let link = dir.join("Linked");
+    std::fs::create_dir_all(real.join("Art")).unwrap();
+    std::fs::write(real.join("Art/one.png"), b"one").unwrap();
+    #[cfg(windows)]
+    assert!(std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).args([&link, &real]).output().unwrap().status.success());
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let resolved = stat(&Disk, &Target::Local, real.to_str().unwrap().into(), None, &Cancellation::default()).unwrap().path;
+    let file = |base: &Path, path: &Path| image_file(&Disk, &Target::Local, base.to_str().unwrap(), path.to_str().unwrap(), 64, &Cancellation::default()).map(|(root, name, _)| (root.path.to_string(), name.replace('\\', "/")));
+    for (base, path) in [(&link, link.join("Art/one.png")), (&link, real.join("Art/one.png")), (&real, link.join("Art/one.png")), (&link, "Art/one.png".into())] {
+        let (root, name) = file(base, &path).unwrap();
+        assert!(root == resolved || root == real.to_str().unwrap(), "{root}");
+        assert_eq!(name, "Art/one.png");
+    }
+    let attached = link.join("Art/one.png");
+    let (root, name) = file(&attached, &attached).unwrap();
+    assert_eq!(root.replace('\\', "/"), name);
+    assert_eq!(Path::new(&root), Path::new(&resolved).join("Art/one.png"));
+    #[cfg(windows)]
+    {
+        let upper = real.to_str().unwrap().to_uppercase().replace('\\', "/");
+        assert_eq!(file(&real, Path::new(&format!("{upper}/Art/one.png"))).unwrap().1, "Art/one.png");
+        assert_eq!(file(Path::new(&upper), &real.join("Art/one.png")).unwrap().1, "Art/one.png");
+        std::fs::remove_dir(&link).unwrap();
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn feedback08_image_paths_follow_origin_and_reject_cross_environment_lookups() {
     let target = Target::wsl("guid", "Ubuntu", "user");

@@ -40,6 +40,58 @@ fn image_authority_is_limited_to_the_exact_project_file_or_live_temporary_file()
 }
 
 #[test]
+fn protected_names_are_checked_only_after_the_selected_project_root() {
+    let dir = directory();
+    for root in [".claude/worktrees/feature", "credential-helper"] {
+        let root = dir.join(root);
+        for folder in [".ssh", ".claude"] {
+            fs::create_dir_all(root.join(folder)).unwrap();
+            fs::write(root.join(folder).join("key.png"), b"key").unwrap();
+        }
+        fs::write(root.join("credential.png"), b"secret").unwrap();
+        fs::write(root.join("pic.png"), b"picture").unwrap();
+        let root_text = root.to_str().unwrap();
+        for live in [None, Some((ProviderKind::Claude, None))] {
+            for name in ["pic.png".into(), root.join("pic.png").to_str().unwrap().to_owned()] {
+                assert!(matches!(read(root_text, &name, live.clone(), i64::MAX, 0, None), Ok(Reply::ImageBytes { bytes, .. }) if bytes.0 == b"picture"), "{name}");
+            }
+            for name in [".ssh/key.png", ".claude/key.png", "credential.png", "../pic.png"] {
+                assert!(read(root_text, name, live.clone(), i64::MAX, 0, None).is_err(), "{name}");
+            }
+        }
+        let attached = root.join("credential.png");
+        let attached = attached.to_str().unwrap();
+        assert!(read(attached, attached, None, i64::MAX, 0, None).is_err());
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_provider_profile_is_never_a_project_root() {
+    let home = PathBuf::from(resolve::facts().home);
+    for folder in [".claude", ".codex"] {
+        for root in [home.join(folder), home.join(folder).join("projects/syntra-test")] {
+            assert!(authorized(root.to_str().unwrap(), "picture.png", None).is_err(), "{root:?}");
+        }
+    }
+    assert!(authorized(home.join("syntra-test/.claude/worktrees/x").to_str().unwrap(), "picture.png", None).is_ok());
+}
+
+#[cfg(windows)]
+#[test]
+fn folder_case_does_not_hide_a_project_image_on_windows() {
+    let dir = directory();
+    let project = dir.join("Work");
+    fs::create_dir(&project).unwrap();
+    fs::write(project.join("one.png"), b"one").unwrap();
+    let root = project.to_str().unwrap();
+    let path = root.to_uppercase().replace('\\', "/") + "/one.png";
+    assert!(matches!(read(root, &path, None, i64::MAX, 0, None), Ok(Reply::ImageBytes { bytes, .. }) if bytes.0 == b"one"));
+    assert!(read(root, &(root.to_uppercase() + "2\\one.png"), None, i64::MAX, 0, None).is_err());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn image_reads_never_mix_two_versions_or_follow_replaced_files() {
     let dir = directory();
     let path = dir.join("versions.png");
