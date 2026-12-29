@@ -10,7 +10,7 @@ use syntra_core::target::{Target, TargetPath};
 use syntra_core::transcript::Block;
 use syntra_gfx::shell::Waker;
 use syntra_host::proto::{Reply, Request};
-use syntra_ui::effect::{DecodedImage, Effect, OpenAction, Update};
+use syntra_ui::effect::{DecodedImage, Effect, OpenAction, Update, opens_directly};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::ops::Range;
@@ -24,7 +24,6 @@ use syntra_windows as platform;
 
 const PASTE_FOLDER: &str = ".local/share/syntra/attachments";
 const READ_STEP: u32 = 512 << 10;
-const DOCUMENTS: &[&str] = &["png", "jpg", "jpeg", "webp", "gif", "bmp", "ico", "pdf", "txt", "md", "log", "csv", "json", "toml", "yaml", "yml", "xml", "rs", "c", "cpp", "h", "css"];
 
 pub enum SaveSource {
     File(TargetPath),
@@ -62,7 +61,7 @@ fn native_path(source: &TargetPath) -> Result<PathBuf> {
 }
 
 fn open_document(path: &Path) -> bool {
-    if !path.extension().and_then(|e| e.to_str()).is_some_and(|e| DOCUMENTS.iter().any(|known| known.eq_ignore_ascii_case(e))) {
+    if !path.to_str().is_some_and(opens_directly) {
         return false;
     }
     let Ok(meta) = path.symlink_metadata() else { return false };

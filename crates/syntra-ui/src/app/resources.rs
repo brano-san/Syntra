@@ -223,7 +223,9 @@ impl App {
                     };
                     rows.push(Item::new(label, Action::Resource(OpenAction::Preview(0))))
                 }
-                rows.push(row(L::Open, Action::Resource(OpenAction::Open)));
+                if *directory || crate::effect::opens_directly(path) {
+                    rows.push(row(L::Open, Action::Resource(OpenAction::Open)));
+                }
                 rows.push(row(L::Reveal, Action::Resource(OpenAction::Reveal)));
                 if !directory {
                     rows.push(row(L::SaveAs, Action::Resource(OpenAction::Save)));
