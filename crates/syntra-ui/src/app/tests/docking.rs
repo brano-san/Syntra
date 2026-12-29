@@ -144,6 +144,23 @@ fn sidebar_chat_docks_on_every_edge_and_exactly_between_panes() {
 }
 
 #[test]
+fn four_columns_keep_the_docked_sidebar_until_a_pane_would_be_narrower_than_the_minimum() {
+    let mut a = scene(3);
+    a.settings.sidebar_open = true;
+    a.settings.reduce_motion = true;
+    assert_eq!(a.settings.sidebar_width, 276.);
+    for (width, docked) in [(1280., true), (1179., true), (1178., false)] {
+        frame(&mut a, width);
+        assert_eq!(!a.crowded, docked, "{width}");
+        assert_eq!(a.solved.panes.len(), 4);
+        assert!(a.solved.panes.iter().all(|(_, pane)| pane.w >= MIN.w));
+        assert_eq!(a.space.x, if docked { 276. } else { 0. });
+    }
+    let guide = include_str!("../../../../../docs/architecture/ui.md");
+    assert!(guide.contains(&format!("| Минимум панели | {}×{} |", MIN.w, MIN.h)));
+}
+
+#[test]
 fn a_fifth_column_uses_the_same_sidebar_drawer_fallback_as_resizing() {
     let mut a = scene(3);
     a.settings.sidebar_open = true;

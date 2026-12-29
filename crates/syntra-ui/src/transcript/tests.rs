@@ -10,6 +10,7 @@ mod gestures;
 mod progress;
 mod prompts;
 mod image_stability;
+mod workload;
 use syntra_core::document::BlockMeta;
 use syntra_core::ids::{NativeId, ConnectionId};
 use syntra_core::target::Target;

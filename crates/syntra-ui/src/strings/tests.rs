@@ -63,9 +63,43 @@ fn calendar_plural_and_decimal_follow_the_chosen_language() {
 }
 
 #[test]
-fn direct_menu_label_alert_and_accessibility_literals_require_translation() {
-    let mut folders = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
-    let mut violations = Vec::new();
+fn durations_and_amounts_follow_the_chosen_language() {
+    use crate::{duration::elapsed, transcript::metrics::compact};
+    for (value, en, ru) in [(0., "0", "0"), (0.05, "0.1", "0,1"), (12.5, "12.5", "12,5"), (99.96, "100", "100"), (1234.5, "1234.5", "1234,5")] {
+        assert_eq!([Lang(false).decimal(value), Lang(true).decimal(value)], [en, ru]);
+    }
+    for (value, en, ru) in [(9_999, "9999", "9999"), (12_500, "12.5K", "12,5 тыс."), (3_400_000, "3.4M", "3,4 млн")] {
+        assert_eq!([compact(value, false), compact(value, true)], [en, ru]);
+    }
+    for ms in [1_000, 61_000, 3_661_000, 90_061_000] {
+        let [en, ru] = [elapsed(ms, false), elapsed(ms, true)];
+        assert!(!cyrillic(&en) && cyrillic(&ru), "{en} / {ru}");
+        let digits = |text: &str| text.chars().filter(char::is_ascii_digit).collect::<String>();
+        assert_eq!(digits(&en), digits(&ru));
+    }
+}
+
+fn cyrillic(text: &str) -> bool {
+    text.chars().any(|c| ('\u{400}'..='\u{4ff}').contains(&c))
+}
+
+#[test]
+fn repeated_catalogue_labels_share_one_translation() {
+    let separate = [Label::ShortAsk, Label::ExtraHighShort, Label::ChatFinished, Label::SignedOut];
+    let mut seen = std::collections::HashMap::new();
+    for &key in ALL.iter().filter(|key| !separate.contains(key)) {
+        let (en, ru) = (Lang(false).t(key), Lang(true).t(key));
+        assert!(key == Label::English || cyrillic(ru), "{key:?} has no Russian text: {ru}");
+        assert!(key == Label::Russian || !cyrillic(en), "{key:?} has Russian text in English: {en}");
+        let (first, translation) = *seen.entry(en).or_insert((key, ru));
+        assert_eq!(translation, ru, "{first:?} and {key:?} translate {en:?} differently");
+    }
+}
+
+fn sources() -> Vec<(String, String)> {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut folders = vec![root.clone()];
+    let mut files = Vec::new();
     while let Some(folder) = folders.pop() {
         for entry in std::fs::read_dir(folder).unwrap() {
             let path = entry.unwrap().path();
@@ -73,21 +107,43 @@ fn direct_menu_label_alert_and_accessibility_literals_require_translation() {
                 if path.file_name().unwrap() != "tests" {
                     folders.push(path);
                 }
-                continue;
+            } else if path.extension().is_some_and(|ext| ext == "rs") && path.file_name().unwrap() != "tests.rs" {
+                files.push((path.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/"), std::fs::read_to_string(&path).unwrap()));
             }
-            if path.extension().is_none_or(|ext| ext != "rs") || path.file_name().unwrap() == "tests.rs" {
-                continue;
+        }
+    }
+    files
+}
+
+#[test]
+fn fractions_shown_to_the_user_use_the_language_separator() {
+    const PENDING: [&str; 3] = ["app/composer/attachments.rs", "app/process_usage.rs", "app/suggestions/native.rs"];
+    let mut violations = Vec::new();
+    for (file, source) in sources() {
+        let lines: Vec<_> = source.lines().collect();
+        for (index, line) in lines.iter().enumerate() {
+            let fraction = line.contains("format!(") && (1..=3).any(|digits| line.contains(&format!(":.{digits}}}")));
+            let localized = lines[index..].iter().take_while(|line| **line != "}").take(28).any(|line| line.contains(".replace('.', \",\")"));
+            if fraction && !localized && file != "strings.rs" && !PENDING.contains(&file.as_str()) {
+                violations.push(format!("{file}:{} {}", index + 1, line.trim()));
             }
-            let source = std::fs::read_to_string(&path).unwrap();
-            for (index, line) in source.lines().enumerate() {
-                let direct = ["Item::new(", ".error(", ".announce("].into_iter().find_map(|prefix| line.split_once(prefix).map(|(_, rest)| rest));
-                let label = line.split_once(".label(").and_then(|(_, rest)| rest.split_once(", Style::")).and_then(|(args, _)| args.rsplit_once(", ")).map(|(_, label)| label).filter(|text| text.ends_with('"'));
-                let accessible = line.split_once(".put(").and_then(|(_, rest)| rest.split_once("Role::")).and_then(|(_, rest)| rest.split_once(", ")).map(|(_, label)| label);
-                for arg in [direct, label, accessible].into_iter().flatten() {
-                    let Some((literal, _)) = arg.trim_start().strip_prefix('"').and_then(|s| s.split_once('"')) else { continue };
-                    if literal.chars().any(char::is_alphabetic) && !matches!(literal, "Syntra" | "Fast" | "Remote Control") {
-                        violations.push(format!("{}:{} {literal}", path.display(), index + 1));
-                    }
+        }
+    }
+    assert!(violations.is_empty(), "use Lang::decimal:\n{}", violations.join("\n"));
+}
+
+#[test]
+fn direct_menu_label_alert_and_accessibility_literals_require_translation() {
+    let mut violations = Vec::new();
+    for (file, source) in sources() {
+        for (index, line) in source.lines().enumerate() {
+            let direct = ["Item::new(", ".error(", ".announce("].into_iter().find_map(|prefix| line.split_once(prefix).map(|(_, rest)| rest));
+            let label = line.split_once(".label(").and_then(|(_, rest)| rest.split_once(", Style::")).and_then(|(args, _)| args.rsplit_once(", ")).map(|(_, label)| label).filter(|text| text.ends_with('"'));
+            let accessible = line.split_once(".put(").and_then(|(_, rest)| rest.split_once("Role::")).and_then(|(_, rest)| rest.split_once(", ")).map(|(_, label)| label);
+            for arg in [direct, label, accessible].into_iter().flatten() {
+                let Some((literal, _)) = arg.trim_start().strip_prefix('"').and_then(|s| s.split_once('"')) else { continue };
+                if literal.chars().any(char::is_alphabetic) && !matches!(literal, "Syntra" | "Fast" | "Remote Control") {
+                    violations.push(format!("{}:{} {literal}", file, index + 1));
                 }
             }
         }
