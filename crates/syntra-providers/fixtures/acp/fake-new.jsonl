@@ -1,0 +1,6 @@
+{"id":1,"jsonrpc":"2.0","result":{"agentCapabilities":{"sessionCapabilities":{"resume":{}}},"agentInfo":{"name":"Fixture","version":"1.0.0"},"protocolVersion":1}}
+{"id":2,"jsonrpc":"2.0","result":{"configOptions":[{"category":"model","currentValue":"ollama/test","id":"model","options":[{"name":"Test","value":"ollama/test"},{"name":"Test","value":"lmstudio/test"}],"type":"select"}],"sessionId":"chat"}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"chat","update":{"availableCommands":[{"description":"Review a change","name":"review"},{"description":"Log in","name":"login"}],"sessionUpdate":"available_commands_update"}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"chat","update":{"content":{"text":"Verified ","type":"text"},"sessionUpdate":"agent_message_chunk"}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"chat","update":{"content":{"text":"turn 1","type":"text"},"sessionUpdate":"agent_message_chunk"}}}
+{"id":3,"jsonrpc":"2.0","result":{"stopReason":"end_turn"}}

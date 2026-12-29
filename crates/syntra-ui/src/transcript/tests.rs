@@ -482,6 +482,36 @@ fn long_code_line() {
 }
 
 #[test]
+fn acp_approval_exposes_direction_controls_and_copies_original_command() {
+    let command = "echo \u{202e}olleh\u{202c} world \u{2066}a\u{2069}";
+    for (width, ru) in [(320, true), (620, false)] {
+        let mut req = pending();
+        req.subject = ApprovalSubject::Command { command: command.into(), cwd: Some("/srv/other".into()), kind: CommandRequest::Run, extra: vec!["is_background: true".into()] };
+        req.options[1] = ApprovalOption { id: "never".into(), kind: ApprovalChoice::DenyAlways, detail: Some("Block this".into()) };
+        let mut t = Test::new(vec![block(0, Body::Approval { request: req.clone(), worker: None, resolution: None })]);
+        t.view.set_provider(ProviderKind::Acp(AcpAgent::Qwen));
+        t.area = Rect::new(0., 0., width as f32, 460.);
+        t.ru = ru;
+        t.status.connection = Some(req.id.connection);
+        t.status.approvals.push(syntra_core::session::PendingApproval { request: req.clone(), worker: None, block: BlockId(0), answered: false });
+        t.frame();
+        let shown = &t.view.interact.texts.iter().find(|t| t.laid.rich.text.starts_with("echo ")).unwrap().laid.rich;
+        assert_eq!(shown.text, "echo ⟨U+202E⟩olleh⟨U+202C⟩ world ⟨U+2066⟩a⟨U+2069⟩");
+        let after = shown.source(shown.text.len(), true);
+        assert_eq!(after, command.len());
+        assert_eq!(shown.source(shown.text.find("world").unwrap(), false), command.find("world").unwrap());
+        let mut copied = String::new();
+        copy::copy_text(std::slice::from_ref(t.doc.block(BlockId(0)).unwrap()), first(BlockId(0)), pos(BlockId(0), Leaf::Text, after as u64), &mut copied, ru, "", None);
+        assert_eq!(copied, command);
+        let label = if ru { "Всегда отклонять · Block this" } else { "Always deny · Block this" };
+        assert!(t.view.interact.nodes.iter().any(|n| n.name == label));
+        let id = t.action(|a| matches!(a, Action::Reply(_, _, 1)));
+        t.event(Event::A11yInvoke(id));
+        assert!(matches!(&t.out[0],Effect::Agent(cmd) if matches!(&cmd.command,syntra_core::command::AgentCommand::ResolveApproval {option,..} if option=="never")));
+    }
+}
+
+#[test]
 fn approval_once_and_stale() {
     let req = pending();
     let mut t = Test::new(vec![block(0, Body::Approval { request: req.clone(), worker: None, resolution: None })]);

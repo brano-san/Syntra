@@ -1,6 +1,6 @@
 use crate::{Adapter, LaunchPlan, Outbox, ReplyKey, Sharing};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use syntra_core::command::*;
@@ -53,6 +53,47 @@ fn valid_rpc(id: &Value) -> bool {
     id.is_i64() || id.is_u64() || id.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 512 && !s.contains(char::is_control))
 }
 
+fn clean_text(value: &mut Value) {
+    let clean = |s: &str| s.replace('\u{1e}', "␞").replace('\u{1f}', "␟");
+    match value {
+        Value::String(s) if s.contains(['\u{1e}', '\u{1f}']) => *s = clean(s),
+        Value::Array(values) => values.iter_mut().for_each(clean_text),
+        Value::Object(fields) => {
+            if fields.keys().any(|key| key.contains(['\u{1e}', '\u{1f}'])) {
+                *fields = std::mem::take(fields).into_iter().map(|(key, value)| (clean(&key), value)).collect();
+            }
+            for (key, value) in fields {
+                if value.is_string() && matches!(key.as_str(), "id" | "requestId" | "sessionId" | "toolCallId" | "parentToolCallId" | "modelId" | "currentModelId" | "value" | "currentValue") {
+                    continue;
+                }
+                clean_text(value);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[derive(Default)]
+struct Recent<T> {
+    keys: HashSet<T>,
+    order: VecDeque<T>,
+}
+
+impl<T: Eq + std::hash::Hash + Clone> Recent<T> {
+    fn insert(&mut self, id: T) -> Option<T> {
+        if !self.keys.insert(id.clone()) {
+            return None;
+        }
+        self.order.push_back(id);
+        if self.order.len() <= 4096 {
+            return None;
+        }
+        let oldest = self.order.pop_front()?;
+        self.keys.remove(&oldest);
+        Some(oldest)
+    }
+}
+
 enum Request {
     Initialize,
     Open,
@@ -81,7 +122,7 @@ pub struct AcpAdapter {
     opening_context: Option<(NativeId, ContextUsage)>,
     turn: Option<stream::Turn>,
     approvals: requests::Approvals,
-    completed_tools: HashSet<String>,
+    completed_tools: Recent<String>,
 }
 
 impl AcpAdapter {
@@ -106,7 +147,7 @@ impl AcpAdapter {
             opening_context: None,
             turn: None,
             approvals: requests::Approvals::default(),
-            completed_tools: HashSet::new(),
+            completed_tools: Recent::default(),
         }
     }
 
@@ -262,10 +303,17 @@ impl AcpAdapter {
         }
     }
 
-    fn receive(&mut self, v: Value, out: &mut Outbox) {
-        if v["jsonrpc"] != "2.0" || crate::hidden_text(&v) {
+    fn receive(&mut self, mut v: Value, out: &mut Outbox) {
+        if v["jsonrpc"] != "2.0" {
             self.disconnect(DisconnectReason::ProtocolError, PROTOCOL, out);
             return;
+        }
+        let request = v.get("id").is_some() && v["method"].is_string();
+        let mut changed_input = false;
+        if !request && crate::hidden_text(&v) {
+            let update = &v["params"]["update"];
+            changed_input = crate::hidden_text(&update["rawInput"]) || crate::hidden_text(&update["locations"]);
+            clean_text(&mut v);
         }
         if let Some(method) = v["method"].as_str() {
             let params = &v["params"];
@@ -276,7 +324,7 @@ impl AcpAdapter {
                     self.disconnect(DisconnectReason::ProtocolError, PROTOCOL, out)
                 }
             } else if method == "session/update" && !self.probe && self.same_session(params) {
-                self.update(&params["update"], out);
+                self.update(&params["update"], changed_input, out);
             } else if method == "session/update" && !self.probe && matches!(self.request, Some(Request::Open)) {
                 self.opening_update(params);
             } else if method == "$/cancel_request" {
@@ -289,6 +337,9 @@ impl AcpAdapter {
         }
         let Some(request) = self.request.take() else { return };
         self.deadline = None;
+        if matches!(request, Request::Open) && !self.probe && matches!(self.spec.open, Open::Resume(_)) && v.get("result") == Some(&Value::Null) {
+            v["result"] = json!({});
+        }
         let result = &v["result"];
         if v["error"].is_object() && v.get("result").is_none() {
             self.failure(request, &v["error"], out);

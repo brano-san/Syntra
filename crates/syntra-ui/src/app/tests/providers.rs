@@ -479,6 +479,38 @@ fn acp_opt_in_keeps_stored_effort_and_uses_conservative_access() {
 }
 
 #[test]
+fn acp_permissions_explain_cli_policy_before_and_during_turns() {
+    let agent = syntra_core::event::AcpAgent::Qwen;
+    for (language, label, warning) in [(Language::Russian, "По правилам CLI", "CLI может действовать без запроса"), (Language::English, "CLI policy", "The CLI may act without asking")] {
+        for provider in [ProviderKind::Claude, ProviderKind::Codex, ProviderKind::Acp(agent)] {
+            for (scene_id, width) in [(0, 360.), (1, 960.)] {
+                let mut a = scene(scene_id);
+                a.settings.language = language;
+                a.settings.sidebar_open = false;
+                a.settings.acp.insert(agent);
+                let id = a.current().unwrap();
+                let chat = a.chats.get_mut(&id).unwrap();
+                chat.meta.provider = provider;
+                chat.status.acp_mode = provider.is_acp().then(|| "build".to_owned());
+                frame(&mut a, width);
+                let panel = Panel::Select(id, Selector::Permission);
+                let anchor = button(&a, &Action::Open(panel.clone()));
+                a.show(panel, anchor);
+                frame(&mut a, width);
+                let entries = &a.popup.as_ref().unwrap().entries;
+                let expected = if provider.is_acp() { label } else { a.lang().permission(PermissionMode::Ask) };
+                assert!(entries.iter().any(|e| e.name == expected && e.checked == Some(true)));
+                assert_eq!(entries.iter().any(|e| e.name == warning), provider.is_acp());
+                assert_eq!(entries.iter().any(|e| e.name.contains("build")), provider.is_acp());
+                if provider.is_acp() {
+                    assert!(a.surface.tree.nodes.iter().any(|n| n.name.contains(warning)));
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn disabling_acp_releases_pending_check_and_rebinds_blank_chat() {
     let mut a = scene(0);
     let p = ProviderKind::Acp(syntra_core::event::AcpAgent::Qwen);

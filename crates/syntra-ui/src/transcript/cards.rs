@@ -7,6 +7,32 @@ use unicode_segmentation::UnicodeSegmentation;
 
 const MEASURED_MESSAGE: usize = 1024;
 
+pub(super) fn direction_control(c: char) -> bool {
+    matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+pub(super) fn review_text(text: &str, base: usize) -> Rich {
+    let mut rich = Rich::default();
+    let mut start = 0;
+    for (at, control) in text.match_indices(direction_control) {
+        rich.push(&text[start..at], base + start..base + at, &Default::default());
+        start = at + control.len();
+        if let Some(c) = control.chars().next() {
+            rich.push(&format!("⟨U+{:04X}⟩", c as u32), base + at..base + start, &Default::default());
+        }
+    }
+    rich.push(&text[start..], base + start..base + text.len(), &Default::default());
+    rich
+}
+
+pub(crate) fn visible_controls(text: String) -> String {
+    if text.contains(direction_control) {
+        review_text(&text, 0).text
+    } else {
+        text
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Questions {
     chosen: HashMap<(BlockId, usize), Vec<usize>>,
@@ -453,7 +479,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
                         ApprovalSubject::Edit { changes } => changes.first().map(|c| work::relative(&c.path, &self.context.root.path)),
                         ApprovalSubject::Tool { name, .. } => Some(name.as_str()),
                     };
-                    let label = subject.map_or_else(|| title.to_owned(), |s| format!("{title} · {}", pick(s.lines().next().unwrap_or_default(), self.ui.russian)));
+                    let label = subject.map_or_else(|| title.to_owned(), |s| visible_controls(format!("{title} · {}", pick(s.lines().next().unwrap_or_default(), self.ui.russian))));
                     let row = self.rect(26.);
                     let w = (self.ui.measure(&label, role) + self.px(6.)).min(self.w - self.px(14.));
                     self.label(Rect::new(0., row.y, w, row.h), &label, role, p.secondary);
@@ -484,7 +510,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
                         let l = Lang(self.ui.russian);
                         let status = self.context.status;
                         let mode = status.applied.as_ref().or_else(|| status.ready.as_ref().map(|ready| &ready.settings)).map(|settings| settings.permissions).unwrap_or_default();
-                        let label = format!("{} · {} ⌄", l.t(Label::Permissions), l.permission(mode));
+                        let label = format!("{} · {} ⌄", l.t(Label::Permissions), l.provider_permission(self.interact.acp, mode));
                         let button = (self.ui.measure(&label, TextRole::Caption) + self.px(18.)).min(width);
                         let stacked = self.ui.measure(&title, TextRole::Strong) + inset + button + gap > width;
                         let top = self.y;
@@ -763,7 +789,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
                 height = height.max(layout.layout.height() + pad);
                 let bg = if important {
                     p.accent
-                } else if matches!(opt.kind, ApprovalChoice::Deny | ApprovalChoice::DenyAndStop) {
+                } else if matches!(opt.kind, ApprovalChoice::Deny | ApprovalChoice::DenyAlways | ApprovalChoice::DenyAndStop) {
                     p.code
                 } else {
                     p.input

@@ -7,6 +7,121 @@ use syntra_core::transcript::Body;
 const SID: SessionId = SessionId(1);
 const LINK: ConnectionId = ConnectionId(42);
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Scenario {
+    Turn,
+    Interrupt,
+    Approval,
+    Crash,
+    SilentStart,
+    Resume,
+}
+
+fn replay(agent: AcpAgent, scenario: Scenario, method: &str, expected: Value) {
+    let resume = scenario == Scenario::Resume;
+    let open = if resume { Open::Resume("chat".into()) } else { spec().open };
+    let mut a = AcpAdapter::new(agent, LINK, SID, SessionSpec { open, ..spec() });
+    let recording = if resume { include_str!("../../fixtures/acp/fake-resume.jsonl") } else { include_str!("../../fixtures/acp/fake-new.jsonl") };
+    let mut lines = recording.lines();
+    let mut next = |a: &mut AcpAdapter| {
+        let mut out = Outbox::default();
+        a.line(0, lines.next().unwrap().as_bytes(), &mut out);
+        out
+    };
+    let mut start = Outbox::default();
+    a.started(0, &mut start);
+    assert_eq!(wire(&start)["method"], "initialize");
+    if scenario == Scenario::SilentStart {
+        assert_eq!(wire(&start)["method"], expected);
+        let mut timeout = Outbox::default();
+        a.expire_response(a.response_deadline().unwrap(), &mut timeout);
+        assert!(timeout.lines.is_empty() && matches!(timeout.events[0].event, AgentEvent::Disconnected { reason: DisconnectReason::ProtocolError, .. }));
+        return;
+    }
+    let request = wire(&next(&mut a));
+    assert_eq!(request["method"], method);
+    if resume {
+        assert_eq!(request["params"]["sessionId"], "chat");
+    }
+    let opened = next(&mut a);
+    assert!(matches!(&opened.events[0].event, AgentEvent::Ready(r) if r.external_id.as_str() == "chat"));
+    let sent = command(&mut a, send(Some("ollama/test")));
+    let prompt = wire(&sent);
+    assert_eq!(prompt["method"], "session/prompt");
+    assert_eq!(prompt["params"], json!({"sessionId":"chat","prompt":[{"type":"text","text":"message"}]}));
+    let mut written = Outbox::default();
+    a.written(sent.lines[0].message.as_ref().unwrap(), &mut written);
+    let turn = written
+        .events
+        .iter()
+        .find_map(|r| match &r.event {
+            AgentEvent::TurnStarted { turn, .. } => Some(turn),
+            _ => None,
+        })
+        .unwrap();
+    next(&mut a);
+    assert!(a.supports_slash("review"));
+    let chunk = next(&mut a);
+    assert!(matches!(&chunk.events[0].event, AgentEvent::TextDelta { text, .. } if &**text == "Verified "));
+    match scenario {
+        Scenario::Interrupt => {
+            let cancel = command(&mut a, AgentCommand::Interrupt { turn: turn.clone() });
+            assert_eq!(wire(&cancel), expected);
+            assert_eq!(cancel.lines[0].only_during.as_ref(), Some(turn));
+            let end = result(&mut a, json!({"stopReason":"cancelled"}));
+            assert!(matches!(end.events.last().unwrap().event, AgentEvent::TurnEnded { outcome: TurnOutcome::Interrupted, .. }));
+            return;
+        }
+        Scenario::Crash => {
+            let mut out = Outbox::default();
+            a.exited(Some(1), "", &mut out);
+            assert!(out.lines.is_empty() && expected.is_null());
+            assert!(out.events.iter().any(|r| matches!(r.event, AgentEvent::TurnEnded { outcome: TurnOutcome::Unknown, .. })));
+            assert!(matches!(out.events.last().unwrap().event, AgentEvent::Disconnected { reason: DisconnectReason::ProcessExited, resumable: true, .. }));
+            return;
+        }
+        Scenario::Approval => {
+            let out = frame(&mut a, permission(json!(7)));
+            assert!(out.lines.is_empty());
+            assert_eq!(wire(&command(&mut a, answer(question(&out).id, "ok"))), expected);
+        }
+        Scenario::Turn | Scenario::Resume => assert_eq!(prompt["method"], expected),
+        Scenario::SilentStart => unreachable!(),
+    }
+    let tail = next(&mut a);
+    let expected = if resume { "turn 3" } else { "turn 1" };
+    assert!(matches!(&tail.events[0].event, AgentEvent::TextDelta { text, .. } if &**text == expected));
+    let end = next(&mut a);
+    assert!(matches!(end.events.last().unwrap().event, AgentEvent::TurnEnded { outcome: TurnOutcome::Completed, .. }));
+    assert!(a.is_idle() && !a.closed);
+}
+
+macro_rules! profiles {
+    ($($test:ident => $agent:ident),+) => {
+        #[test]
+        fn all_registered_profiles_have_scenarios() {
+            assert_eq!(AcpAgent::ALL, &[$(AcpAgent::$agent),+]);
+        }
+        $(
+            #[test]
+            fn $test() {
+                for (method, action, expected) in [
+                    ("session/new", Scenario::Turn, json!("session/prompt")),
+                    ("session/new", Scenario::Interrupt, json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"chat"}})),
+                    ("session/new", Scenario::Approval, json!({"jsonrpc":"2.0","id":7,"result":{"outcome":{"outcome":"selected","optionId":"ok"}}})),
+                    ("session/new", Scenario::Crash, Value::Null),
+                    ("initialize", Scenario::SilentStart, json!("initialize")),
+                    ("session/resume", Scenario::Resume, json!("session/prompt")),
+                ] {
+                    replay(AcpAgent::$agent, action, method, expected);
+                }
+            }
+        )+
+    };
+}
+
+profiles!(profile_opencode => OpenCode, profile_qwen => Qwen, profile_kimi => Kimi, profile_vibe => Vibe, profile_antigravity => Antigravity, profile_devin => Devin, profile_grok => Grok, profile_mimo => Mimo, profile_minimax => MiniMax, profile_deepseek => DeepSeek, profile_muse => Muse);
+
 fn spec() -> SessionSpec {
     SessionSpec { cwd: TargetPath { target: Target::Local, path: "C:/work tree".into() }, settings: ProviderSettings::default(), open: Open::New { wanted: "local".into() } }
 }
@@ -286,10 +401,10 @@ fn deepseek_permission_by_id_only_requires_active_input_and_explicit_consent() {
             }
             req
         };
-        assert_eq!(wire(&frame(&mut a, request(1)))["result"]["outcome"]["outcome"], "cancelled");
+        assert_eq!(wire(&frame(&mut a, request(1)))["result"]["outcome"]["optionId"], "no");
         assert!(a.turn.as_ref().unwrap().tools.is_empty());
         update(&mut a, json!({"sessionUpdate":"tool_call","kind":"execute","title":"Run tests","toolCallId":"exec"}));
-        assert_eq!(wire(&frame(&mut a, request(2)))["result"]["outcome"]["outcome"], "cancelled");
+        assert_eq!(wire(&frame(&mut a, request(2)))["result"]["outcome"]["optionId"], "no");
         update(&mut a, json!({"sessionUpdate":"tool_call_update","toolCallId":"exec","rawInput":{"command":"cargo test"}}));
         let out = frame(&mut a, request(3));
         assert!(out.lines.is_empty());
@@ -300,7 +415,7 @@ fn deepseek_permission_by_id_only_requires_active_input_and_explicit_consent() {
         assert_eq!(wire(&reply)["result"]["outcome"]["optionId"], "ok");
         let close = update(&mut a, json!({"sessionUpdate":"tool_call_update","toolCallId":"exec","status":"completed"}));
         assert!(close.withdrawn.contains(&ReplyKey::Acp(json!(3))));
-        assert_eq!(wire(&frame(&mut a, request(4)))["result"]["outcome"]["outcome"], "cancelled");
+        assert_eq!(wire(&frame(&mut a, request(4)))["result"]["outcome"]["optionId"], "no");
     }
 }
 
@@ -387,7 +502,7 @@ fn permission_diff_requires_complete_changes_and_cannot_hide_a_command() {
         req["params"]["toolCall"] = tool;
         req["params"]["toolCall"]["content"] = content;
         let out = frame(&mut active(), req);
-        assert_eq!(wire(&out)["result"]["outcome"]["outcome"], "cancelled");
+        assert_eq!(wire(&out)["result"]["outcome"]["optionId"], "no");
         assert!(!out.events.iter().any(|event| matches!(&event.event, AgentEvent::ApprovalRequested(_))));
     }
     let mut req = permission(json!(2));
@@ -465,7 +580,7 @@ fn hidden_diff_never_becomes_an_approval_or_a_saved_patch() {
         let mut req = permission(json!(1));
         req["params"]["toolCall"] = json!({"toolCallId":"edit","kind":"edit","title":"Update","rawInput":{"path":"file.rs"},"content":[diff]});
         let denied = frame(&mut a, req);
-        assert_eq!(wire(&denied)["result"]["outcome"]["outcome"], "cancelled");
+        assert_eq!(wire(&denied)["result"]["outcome"]["optionId"], "no");
         assert!(!format!("{denied:?}").contains("synthetic-value"));
         let out = update(&mut a, json!({"sessionUpdate":"tool_call_update","toolCallId":"edit","status":"completed","content":[diff]}));
         assert!(out.events.iter().any(|e| matches!(&e.event, AgentEvent::OperationFinished { result,.. } if result.changes.is_empty())));
@@ -503,6 +618,212 @@ fn command_progress_snapshot_diff_and_usage_keep_native_semantics() {
 
 fn result_frame(a: &mut AcpAdapter) -> Outbox {
     result(a, json!({"stopReason":"end_turn","usage":{"totalTokens":25}}))
+}
+
+#[test]
+fn large_snapshots_keep_a_bounded_prefix_and_finish_the_turn() {
+    let mut a = active();
+    let text = "abc".to_string() + &"я".repeat(257 << 9);
+    let chunk = |out: Outbox| {
+        out.events.into_iter().find_map(|r| match r.event {
+            AgentEvent::OperationOutput { chunk, .. } => Some(chunk),
+            _ => None,
+        })
+    };
+    update(&mut a, json!({"sessionUpdate":"tool_call","toolCallId":"log","rawOutput":"abc"}));
+    let progress = json!({"sessionUpdate":"tool_call_update","toolCallId":"log","status":"in_progress","rawOutput":text});
+    let tail = chunk(update(&mut a, progress.clone())).unwrap();
+    assert!(tail.starts_with('я') && tail.contains("truncated") && tail.len() + 3 <= 256 << 10);
+    assert!(chunk(update(&mut a, progress)).is_none());
+    let done = update(&mut a, json!({"sessionUpdate":"tool_call_update","toolCallId":"log","status":"completed"}));
+    assert!(matches!(&done.events[0].event, AgentEvent::OperationFinished { result, .. } if result.output.as_deref().unwrap() == format!("abc{tail}")));
+    let diff = json!({"type":"diff","path":"new.txt","newText":text});
+    let large = update(&mut a, json!({"sessionUpdate":"tool_call","toolCallId":"edit","kind":"edit","content":[diff],"status":"pending"}));
+    assert!(large.events.iter().any(|r| matches!(r.event, AgentEvent::Notice { .. })));
+    let done = update(&mut a, json!({"sessionUpdate":"tool_call_update","toolCallId":"edit","status":"completed"}));
+    assert!(matches!(&done.events[0].event, AgentEvent::OperationFinished { result, .. } if result.changes[0].path == "new.txt" && result.changes[0].diff.is_none()));
+    assert!(matches!(result_frame(&mut a).events.last().unwrap().event, AgentEvent::TurnEnded { outcome: TurnOutcome::Completed, .. }));
+    assert!(!a.closed);
+}
+
+#[test]
+fn separators_are_visible_in_output_and_refused_in_requests() {
+    let mut a = active();
+    let text = "log\u{1e}a\u{1f}b";
+    let out = update(&mut a, json!({"sessionUpdate":"tool_call","toolCallId":"log","title":text,"rawOutput":text,"rawInput":{(text):text}}));
+    assert!(out.events.iter().any(|r| matches!(&r.event, AgentEvent::OperationOutput { chunk,.. } if &**chunk == "log␞a␟b")));
+    assert!(out.events.iter().any(|r| matches!(&r.event, AgentEvent::OperationStarted { operation,.. } if operation.title == "log␞a␟b" && operation.input.as_deref().unwrap().contains("log␞a␟b"))));
+    let message = update(&mut a, json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}}));
+    assert!(matches!(&message.events[0].event, AgentEvent::TextDelta { text,.. } if &**text == "log␞a␟b"));
+    let mut req = permission(json!(21));
+    req["params"]["toolCall"]["rawInput"]["command"] = json!(text);
+    for request in [req, json!({"method":"elicitation/create","id":22,"params":{"mode":"form","sessionId":"chat","message":text}})] {
+        let out = frame(&mut a, request);
+        assert!(out.events.is_empty());
+        assert_eq!(wire(&out)["error"]["code"], -32602);
+    }
+    let mut indirect = permission(json!(23));
+    indirect["params"]["toolCall"] = json!({"toolCallId":"log"});
+    assert_eq!(wire(&frame(&mut a, indirect))["result"]["outcome"]["optionId"], "no");
+    let output = update(&mut a, json!({"sessionUpdate":"tool_call","toolCallId":"log\u{1f}","title":"Not a valid ID"}));
+    assert!(!output.events.iter().any(|r| matches!(r.event, AgentEvent::OperationStarted { .. })));
+    assert!(!a.closed);
+}
+
+#[test]
+fn only_resume_and_load_accept_explicit_null() {
+    for caps in [json!({"loadSession":true}), json!({"sessionCapabilities":{"resume":{}}})] {
+        for (frame_value, success) in [(json!({"id":2,"result":null}), true), (json!({"id":2,"result":{}}), true), (json!({"id":2}), false), (json!({"id":2,"result":false}), false), (json!({"id":2,"result":{"sessionId":"different"}}), false)] {
+            let mut a = AcpAdapter::new(AcpAgent::Kimi, LINK, SID, SessionSpec { open: Open::Resume("chat".into()), ..spec() });
+            initialize(&mut a, caps.clone());
+            let out = frame(&mut a, frame_value);
+            assert_eq!(matches!(&out.events[0].event, AgentEvent::Ready(r) if r.external_id.as_str()=="chat"), success);
+            assert_eq!(a.closed, !success);
+        }
+    }
+    let mut a = AcpAdapter::new(AcpAgent::Qwen, LINK, SID, spec());
+    initialize(&mut a, json!({}));
+    assert!(matches!(result(&mut a, Value::Null).events[0].event, AgentEvent::Disconnected { reason: DisconnectReason::ProtocolError, .. }));
+}
+
+#[test]
+fn acp_mode_is_display_only_and_clears_on_disconnect() {
+    let (mut a, opening) = ready(AcpAgent::Qwen, json!({"modes":{"currentModeId":"plan"}}));
+    let mut state = SessionState::new(SID, Default::default());
+    state.connecting(LINK);
+    for (out, expected) in [
+        (opening, Some("plan")),
+        (update(&mut a, json!({"sessionUpdate":"current_mode_update","currentModeId":"build"})), Some("build")),
+        (update(&mut a, json!({"sessionUpdate":"config_option_update","configOptions":[{"category":"mode","currentValue":"review"}]})), Some("review")),
+        (update(&mut a, json!({"sessionUpdate":"current_mode_update","currentModeId":"yolo"})), None),
+    ] {
+        for r in out.events {
+            assert!(state.apply(SessionEvent { session: r.session, scope: r.scope, event: r.event, connection: LINK, at_ms: 1 }));
+        }
+        assert_eq!(state.status().acp_mode.as_deref(), expected);
+        assert_eq!(state.status().applied.as_ref().unwrap().permissions, PermissionMode::Ask);
+    }
+    assert!(a.closed);
+}
+
+#[test]
+fn command_approval_shows_directory_and_all_extra_arguments() {
+    for (key, path, expected) in [("cwd", "/srv/other", "/srv/other"), ("directory", "/srv/other", "/srv/other"), ("workdir", "build", "C:/work tree/build")] {
+        let mut req = permission(json!(1));
+        req["params"]["toolCall"]["rawInput"] = json!({"command":"make",(key):path,"args":["clean"],"is_background":true,"timeout":42});
+        let out = frame(&mut active(), req);
+        let ApprovalSubject::Command { command, cwd, extra, .. } = &question(&out).subject else { panic!() };
+        assert_eq!(command, "make");
+        assert_eq!(cwd.as_deref(), Some(expected));
+        assert!(extra.contains(&"args: [\"clean\"]".into()) && extra.contains(&"is_background: true".into()) && extra.contains(&"timeout: 42".into()));
+    }
+    for bad in [json!({"directory":false}), json!({"cwd":"a","workdir":"b"}), json!({"directory":"bad\npath"}), json!({"args":["x".repeat(65536)]})] {
+        let mut req = permission(json!(1));
+        req["params"]["toolCall"]["rawInput"] = bad;
+        req["params"]["toolCall"]["rawInput"]["command"] = json!("make");
+        assert_eq!(wire(&frame(&mut active(), req))["result"]["outcome"]["optionId"], "no");
+    }
+    let mut a = active();
+    update(&mut a, json!({"sessionUpdate":"tool_call","toolCallId":"exec","kind":"execute","rawInput":{"workdir":"subdir","command":"cargo test"}}));
+    let out = frame(&mut a, permission(json!(2)));
+    assert!(matches!(&question(&out).subject, ApprovalSubject::Command {cwd,..} if cwd.as_deref()==Some("C:/work tree/subdir")));
+}
+
+#[test]
+fn incomplete_locations_decline_and_revoke_earlier_consent() {
+    let mut paths: Vec<_> = (0..32).map(|i| json!({"path":format!("f{i}")})).collect();
+    let mut a = active();
+    let mut req = permission(json!(1));
+    req["params"]["toolCall"] = json!({"kind":"delete","toolCallId":"delete","title":"Remove","locations":paths});
+    let out = frame(&mut a, req.clone());
+    let request = question(&out);
+    assert!(matches!(&request.subject, ApprovalSubject::Tool { input,.. } if input.lines().count()==32));
+    command(&mut a, answer(request.id, "ok"));
+    paths.push(json!({"path":"f32"}));
+    let revoke = update(&mut a, json!({"sessionUpdate":"tool_call_update","toolCallId":"delete","locations":paths}));
+    assert!(revoke.withdrawn.contains(&ReplyKey::Acp(json!(1))));
+    for locations in [json!(paths), json!([{"path":"short"},{"path":"x".repeat(513)}]), json!([{"path":"short"},{"path":"password=synthetic"}])] {
+        req["params"]["toolCall"]["locations"] = locations;
+        let out = frame(&mut active(), req.clone());
+        assert_eq!(wire(&out)["result"]["outcome"]["optionId"], "no");
+        assert!(!out.events.iter().any(|r| matches!(r.event, AgentEvent::ApprovalRequested(_))));
+    }
+}
+#[test]
+fn persistent_denial_requires_an_explicit_choice() {
+    for once in [false, true] {
+        let mut a = active();
+        let mut req = permission(json!(1));
+        let options = req["params"]["options"].as_array_mut().unwrap();
+        if !once {
+            options.pop();
+        }
+        options.push(json!({"optionId":"never","kind":"reject_always","name":"Block this action"}));
+        let out = frame(&mut a, req.clone());
+        let approval = question(&out);
+        assert!(approval.options.iter().any(|o| o.kind == ApprovalChoice::DenyAlways && o.detail.as_deref() == Some("Block this action")));
+        assert!(!approval.options.iter().any(|o| o.id == "forever"));
+        let reply = command(&mut a, answer(approval.id, "never"));
+        assert_eq!(wire(&reply)["result"]["outcome"]["optionId"], "never");
+        assert!(matches!(reply.events[0].event, AgentEvent::ApprovalResolved { resolution: ApprovalResolution::Denied, .. }));
+        req["params"]["toolCall"] = json!({"toolCallId":"unknown"});
+        let decline = wire(&frame(&mut active(), req));
+        assert_eq!(decline["result"]["outcome"], if once { json!({"outcome":"selected","optionId":"no"}) } else { json!({"outcome":"cancelled"}) });
+    }
+}
+
+#[test]
+fn optional_fields_are_disclosed_and_booleans_round_trip() {
+    for required in [true, false] {
+        let mut a = active();
+        let mut schema = json!({"type":"object","properties":{"confirm":{"type":"boolean","default":true},"notes":{"type":"string","default":"sample"}}});
+        if required {
+            schema["required"] = json!(["confirm"]);
+        }
+        let out = frame(&mut a, json!({"method":"elicitation/create","id":9,"params":{"sessionId":"chat","mode":"form","message":"Proceed?","requestedSchema":schema}}));
+        let request = question(&out);
+        let ApprovalSubject::Questions(items) = &request.subject else { panic!() };
+        assert!(items[0].text.contains("notes") && items[0].text.contains("sample"));
+        assert_eq!(items[0].choices.len(), if required { 2 } else { 1 });
+        let submit = |s: &str| AgentCommand::ResolveApproval { id: request.id, option: "accept".into(), answers: Answers([(items[0].id.clone(), vec![s.into()])].into()), note: None };
+        assert!(command(&mut a, submit("unlisted")).lines.is_empty());
+        let choice = if required { "false" } else { &items[0].choices[0].label };
+        let response = wire(&command(&mut a, submit(choice)));
+        assert_eq!(response["result"]["content"], if required { json!({"confirm":false}) } else { json!({}) });
+    }
+    let mut a = active();
+    let out =
+        frame(&mut a, json!({"method":"elicitation/create","id":10,"params":{"sessionId":"chat","mode":"form","message":"Proceed?","requestedSchema":{"type":"object","required":["x"],"properties":{"x":{"type":"string","enum":["yes","no"]},"y":{"type":"string"}}}}}));
+    assert!(matches!(&question(&out).subject, ApprovalSubject::Questions(q) if phrase::pick(&q[0].text,false).contains("Optional fields not shown: y")));
+}
+
+#[test]
+fn long_sessions_evict_old_ids_without_reusing_approval_serials() {
+    let mut a = active();
+    for i in 1..=5000 {
+        if i > 1 && i % 100 == 1 {
+            result_frame(&mut a);
+            assert_eq!(wire(&command(&mut a, send(None)))["method"], "session/prompt");
+        }
+        let tool = format!("t{i}");
+        let mut req = permission(json!(i));
+        req["params"]["toolCall"]["toolCallId"] = json!(tool);
+        let request = frame(&mut a, req.clone());
+        let id = question(&request).id;
+        assert_eq!(id, ApprovalId { connection: LINK, serial: i });
+        assert_eq!(wire(&command(&mut a, answer(id, "ok")))["result"]["outcome"]["optionId"], "ok");
+        let done = json!({"sessionUpdate":"tool_call","title":"Done","toolCallId":tool,"status":"completed"});
+        let out = update(&mut a, done.clone());
+        assert!(out.events.iter().any(|r| matches!(r.event, AgentEvent::OperationFinished { .. })));
+        if i == 5000 {
+            assert!(update(&mut a, done).events.is_empty());
+            assert!(frame(&mut a, req).events.is_empty());
+        }
+    }
+    assert_eq!(a.completed_tools.keys.len(), 4096);
+    assert!(!a.completed_tools.keys.contains("t1"));
+    assert!(matches!(result_frame(&mut a).events.last().unwrap().event, AgentEvent::TurnEnded { outcome: TurnOutcome::Completed, .. }));
+    assert!(!a.closed);
 }
 
 #[test]

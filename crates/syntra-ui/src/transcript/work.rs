@@ -286,7 +286,7 @@ fn parts(g: &WorkGroup, summary: &Summary, ru: bool, root: &str) -> Vec<String> 
         } else if op.kind == OperationKind::Command {
             let cmd = input(op, "", ru);
             let name = if cmd.is_empty() { pick(&op.title, ru) } else { cmd };
-            format!("{} {}", if ru { "выполняет" } else { "running" }, short(&describe(&name).command, 128)).trim_end().to_string()
+            visible_controls(format!("{} {}", if ru { "выполняет" } else { "running" }, short(&describe(&name).command, 128)).trim_end().to_string())
         } else if op.kind == OperationKind::Tool {
             service(&op.title).map_or_else(|| if ru { "использует инструмент" } else { "using a tool" }.to_owned(), |name| if ru { format!("использует {name}") } else { format!("using {name}") })
         } else if !op.title.is_empty() {

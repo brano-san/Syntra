@@ -235,7 +235,10 @@ impl App {
             ));
         }
         if !catalog && selected.is_none() && self.settings.acp.len() < AcpAgent::ALL.len() {
-            rows.push(Item::new(say("Add provider…", "Добавить провайдера…"), A::Setting(Setting::Catalog)).help(say("Experimental ACP · CLI settings apply, including API charges", "Экспериментальный ACP · действуют настройки и тарифы CLI")));
+            rows.push(
+                Item::new(say("Add provider…", "Добавить провайдера…"), A::Setting(Setting::Catalog))
+                    .help(say("Experimental ACP · CLI settings and charges apply. The CLI may act without asking.", "Экспериментальный ACP · действуют настройки и тарифы CLI. CLI может действовать без запроса.")),
+            );
         }
         for p in ProviderKind::ALL.into_iter().chain(AcpAgent::ALL.iter().copied().map(ProviderKind::Acp)) {
             if selected.is_some_and(|provider| p != provider) || catalog && self.settings.enabled(p) {

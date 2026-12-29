@@ -11,7 +11,8 @@ struct Pending {
 
 #[derive(Default)]
 pub(super) struct Approvals {
-    seen: HashSet<Value>,
+    seen: Recent<Value>,
+    serial: u32,
     active: HashMap<ApprovalId, Pending>,
     queued: HashMap<Value, Option<NativeId>>,
 }
@@ -41,12 +42,22 @@ fn options(params: &Value) -> Option<Vec<ApprovalOption>> {
         let kind = match field(option, "kind") {
             "allow_once" => ApprovalChoice::AllowOnce,
             "reject_once" => ApprovalChoice::Deny,
+            "reject_always" => ApprovalChoice::DenyAlways,
             _ => continue,
         };
         let name = identifier(field(option, "name"))?;
         choices.push(ApprovalOption { id: id.into(), kind, detail: Some(name.into()) });
     }
-    (choices.len() <= 8 && choices.iter().any(|o| o.kind == ApprovalChoice::Deny)).then_some(choices)
+    (choices.len() <= 8 && choices.iter().any(|o| matches!(o.kind, ApprovalChoice::Deny | ApprovalChoice::DenyAlways))).then_some(choices)
+}
+
+fn declined(rpc: &Value, params: &Value, form: bool) -> Vec<u8> {
+    if !form {
+        if let Some(deny) = options(params).and_then(|choices| choices.into_iter().find(|o| o.kind == ApprovalChoice::Deny)) {
+            return encode(json!({"jsonrpc":"2.0","id":rpc,"result":{"outcome":{"outcome":"selected","optionId":deny.id}}}));
+        }
+    }
+    cancelled(rpc, form)
 }
 
 fn subject(tool: &Value, op: &Operation) -> Option<ApprovalSubject> {
@@ -68,7 +79,15 @@ fn subject(tool: &Value, op: &Operation) -> Option<ApprovalSubject> {
         let raw: Value = serde_json::from_str(input).unwrap_or_default();
         let command = raw["command"].as_str().or_else(|| raw.as_str()).unwrap_or(input);
         if !command.trim().is_empty() {
-            return Some(ApprovalSubject::Command { command: command.into(), cwd: op.cwd.clone(), kind: CommandRequest::Run, extra: op.paths.clone() });
+            let mut extra = op.paths.clone();
+            if raw["command"].is_string() {
+                for (key, value) in raw.as_object()? {
+                    if key != "command" && !tools::DIRECTORIES.contains(&key.as_str()) && !value.is_null() {
+                        extra.push(format!("{}: {value}", identifier(key)?));
+                    }
+                }
+            }
+            return Some(ApprovalSubject::Command { command: command.into(), cwd: Some(op.cwd.clone()?), kind: CommandRequest::Run, extra });
         }
     }
     let input = if !input.is_empty() {
@@ -110,6 +129,8 @@ fn choices(schema: &Value) -> Option<Vec<(String, String)>> {
     (choices.len() <= 32).then_some(choices)
 }
 
+const OMIT_OPTIONAL: &str = phrase!("Continue without optional fields", "Продолжить без необязательных полей");
+
 fn form(params: &Value) -> Option<ApprovalSubject> {
     let message = params["message"].as_str()?;
     let schema = &params["requestedSchema"];
@@ -117,8 +138,8 @@ fn form(params: &Value) -> Option<ApprovalSubject> {
         return None;
     }
     let properties = schema["properties"].as_object()?;
-    let required = schema["required"].as_array()?;
-    if required.is_empty() || required.len() > 12 {
+    let required = items(&schema["required"]);
+    if schema.get("required").is_some_and(|v| !v.is_array()) || required.len() > 12 || properties.is_empty() {
         return None;
     }
     let mut fields = HashSet::new();
@@ -131,10 +152,18 @@ fn form(params: &Value) -> Option<ApprovalSubject> {
         let property = properties.get(name)?;
         let multiple = property["type"] == "array";
         let value = if multiple { &property["items"] } else { property };
-        if value["type"] != "string" || ["format", "pattern", "const", "minLength", "maxLength"].iter().any(|k| value.get(k).is_some()) || property.get("maxItems").is_some() || property.get("minItems").is_some() {
+        let boolean = !multiple && value["type"] == "boolean";
+        if !boolean && value["type"] != "string" || ["format", "pattern", "const", "minLength", "maxLength"].iter().any(|k| value.get(k).is_some()) || property.get("maxItems").is_some() || property.get("minItems").is_some() {
             return None;
         }
-        let choices = choices(value)?.into_iter().map(|(label, id)| QuestionChoice { description: if id == label { String::new() } else { id }, label }).collect::<Vec<_>>();
+        let choices = if boolean {
+            if ["enum", "oneOf", "anyOf"].iter().any(|k| value.get(k).is_some()) {
+                return None;
+            }
+            ["true", "false"].map(|label| QuestionChoice { label: label.into(), description: String::new() }).to_vec()
+        } else {
+            choices(value)?.into_iter().map(|(label, id)| QuestionChoice { description: if id == label { String::new() } else { id }, label }).collect::<Vec<_>>()
+        };
         let free_text = choices.is_empty();
         if free_text && (multiple || ["enum", "oneOf", "anyOf"].iter().any(|k| value.get(k).is_some())) {
             return None;
@@ -143,11 +172,35 @@ fn form(params: &Value) -> Option<ApprovalSubject> {
         let text = identifier(field(property, "description")).unwrap_or(message);
         questions.push(Question { id: name.into(), header: header.into(), text: text.into(), choices, multiple, free_text, secret: false });
     }
+    let mut optional = vec![];
+    for (name, property) in properties.iter().filter(|(name, _)| !fields.contains(name.as_str())) {
+        let name = identifier(name)?;
+        let label = match property.get("default") {
+            Some(value) => format!("{name} = {value}"),
+            None => name.to_owned(),
+        };
+        if optional.len() >= 32 || label.len() > 1024 || tools::credentials(&label) {
+            return None;
+        }
+        optional.push(label);
+    }
+    if !optional.is_empty() {
+        let note = format!("{} {}", phrase!("Optional fields not shown:", "Не показаны необязательные поля:"), optional.join(", "));
+        if let Some(first) = questions.first_mut() {
+            first.text.push('\n');
+            first.text.push_str(&note);
+        } else {
+            questions.push(Question { id: "confirm".into(), header: String::new(), text: format!("{message}\n{note}"), choices: vec![QuestionChoice { label: OMIT_OPTIONAL.into(), description: String::new() }], multiple: false, free_text: false, secret: false });
+        }
+    }
     Some(ApprovalSubject::Questions(questions))
 }
 
 fn form_result(params: &Value, answers: Answers) -> Option<Value> {
     let schema = &params["requestedSchema"];
+    if items(&schema["required"]).is_empty() {
+        return (answers.0.len() == 1 && answers.0.get("confirm")?.as_slice() == [OMIT_OPTIONAL]).then(|| json!({"action":"accept","content":{}}));
+    }
     if answers.0.len() != items(&schema["required"]).len() {
         return None;
     }
@@ -160,6 +213,10 @@ fn form_result(params: &Value, answers: Answers) -> Option<Value> {
         let selected = answers.0.get(id)?;
         if selected.is_empty() || !multiple && selected.len() != 1 {
             return None;
+        }
+        if property["type"] == "boolean" {
+            values[id] = json!(selected.first()?.parse::<bool>().ok()?);
+            continue;
         }
         let mut seen = HashSet::new();
         let mut result = vec![];
@@ -179,11 +236,20 @@ fn form_result(params: &Value, answers: Answers) -> Option<Value> {
 }
 
 impl AcpAdapter {
+    fn remember_rpc(&mut self, rpc: &Value, out: &mut Outbox) {
+        if let Some(oldest) = self.approvals.seen.insert(rpc.clone()) {
+            if self.approvals.queued.remove(&oldest).is_some() {
+                out.withdrawn.push(ReplyKey::Acp(oldest));
+            }
+        }
+    }
+
     pub(super) fn incoming(&mut self, method: &str, rpc: &Value, params: &Value, out: &mut Outbox) {
         let is_form = method == "elicitation/create";
         let supported = is_form || method == "session/request_permission";
-        if self.approvals.seen.contains(rpc) {
-            if self.approvals.queued.contains_key(rpc) || self.approvals.active.values().any(|p| p.rpc == *rpc && (!supported || p.params != *params || p.form != is_form)) {
+        let pending = self.approvals.active.values().find(|p| p.rpc == *rpc);
+        if self.approvals.seen.keys.contains(rpc) || pending.is_some() {
+            if self.approvals.queued.contains_key(rpc) || pending.is_some_and(|p| !supported || p.params != *params || p.form != is_form) {
                 self.withdraw(rpc, out);
             }
             return;
@@ -192,31 +258,36 @@ impl AcpAdapter {
             out.write_urgent(self.session, None, invalid(rpc, -32601));
             return;
         }
-        if self.approvals.seen.len() >= 4096 || self.approvals.active.len() >= 16 {
+        if self.approvals.active.len() >= 16 {
             self.disconnect(DisconnectReason::ProtocolError, LIMIT, out);
             return;
         }
-        self.approvals.seen.insert(rpc.clone());
+        self.remember_rpc(rpc, out);
         if self.probe || !self.same_session(params) || self.turn.as_ref().is_none_or(|t| t.cancelling) {
             out.write_urgent(self.session, None, cancelled(rpc, is_form));
             return;
         }
-        if params.to_string().len() > 256 << 10 || is_form && params["mode"] != "form" {
+        if crate::hidden_text(params) || params.to_string().len() > 256 << 10 || is_form && params["mode"] != "form" {
             out.write_urgent(self.session, None, invalid(rpc, -32602));
             return;
         }
         self.begin(out);
         let tool = &params["toolCall"];
         let Some(scope) = self.scope(if is_form { params } else { tool }, out) else {
-            out.write_urgent(self.session, None, cancelled(rpc, is_form));
+            out.write_urgent(self.session, None, declined(rpc, params, is_form));
             return;
         };
         let Some((subject, options, operation)) = self.request_fields(params, &scope, is_form, out) else {
-            out.write_urgent(self.session, None, cancelled(rpc, is_form));
+            out.write_urgent(self.session, None, declined(rpc, params, is_form));
             self.emit(out, AgentEvent::Notice { severity: Severity::Warning, text: phrase!("Unsupported ACP request declined.", "Неподдерживаемый запрос ACP отклонён.").into(), detail: None });
             return;
         };
-        let id = ApprovalId { connection: self.connection, serial: self.approvals.seen.len() as u32 };
+        let Some(serial) = self.approvals.serial.checked_add(1) else {
+            self.disconnect(DisconnectReason::ProtocolError, LIMIT, out);
+            return;
+        };
+        self.approvals.serial = serial;
+        let id = ApprovalId { connection: self.connection, serial };
         let reason = if is_form { params["message"].as_str().map(str::to_owned) } else { identifier(field(tool, "title")).map(str::to_owned) };
         let request = ApprovalRequest { id, subject, operation: operation.clone(), blocking: true, options: options.clone(), reason };
         self.approvals.active.insert(id, Pending { rpc: rpc.clone(), scope: scope.clone(), params: params.clone(), operation, form: is_form, options });
@@ -238,12 +309,12 @@ impl AcpAdapter {
         if bare || tool.as_object().is_some_and(|obj| obj.len() == 1 && obj.contains_key("toolCallId")) {
             let id = tool_id(field(if bare { params } else { tool }, "toolCallId"))?;
             let previous = self.turn.as_ref()?.tools.get(id)?;
-            if &previous.scope != scope || previous.operation.input.is_none() || previous.denied || previous.invalid_diff {
+            if &previous.scope != scope || previous.operation.input.is_none() || previous.denied || previous.invalid_diff || previous.incomplete_input {
                 return None;
             }
             return Some((subject(tool, &previous.operation)?, options, Some(previous.key.clone())));
         }
-        let key = self.tool(scope.clone(), tool, true, out)?;
+        let key = self.tool(scope.clone(), tool, tools::Source::Permission, out)?;
         let op = &self.turn.as_ref()?.tools.get(field(tool, "toolCallId"))?.operation;
         Some((subject(tool, op)?, options, Some(key)))
     }
@@ -279,6 +350,7 @@ impl AcpAdapter {
             }
         }
         let bytes = encode(json!({"jsonrpc":"2.0","id":p.rpc,"result":result}));
+        self.remember_rpc(&p.rpc, out);
         self.approvals.queued.insert(p.rpc.clone(), p.operation);
         out.emit(self.session, p.scope.clone(), AgentEvent::ApprovalResolved { id, resolution });
         out.write_scoped(self.session, p.scope, self.turn.as_ref().map(|t| t.id.clone()), Some((id, ReplyKey::Acp(p.rpc))), bytes)

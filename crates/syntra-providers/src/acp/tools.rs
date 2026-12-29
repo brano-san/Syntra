@@ -1,11 +1,22 @@
 use super::*;
 
+const SNAPSHOT_LIMIT: usize = 256 << 10;
+const TRUNCATED: &str = phrase!("Tool output truncated.", "Вывод инструмента сокращён.");
+
+#[derive(PartialEq)]
+pub(super) enum Source {
+    Update,
+    Redacted,
+    Permission,
+}
+
 pub(super) struct Tool {
     pub key: NativeId,
     pub scope: Scope,
     pub operation: Operation,
     pub denied: bool,
     pub invalid_diff: bool,
+    pub incomplete_input: bool,
     requested_diff: Vec<Value>,
     snapshot: Option<Arc<str>>,
     output_reset: bool,
@@ -38,6 +49,35 @@ fn operation_kind(kind: &str) -> OperationKind {
     }
 }
 
+pub(super) const DIRECTORIES: [&str; 3] = ["cwd", "directory", "workdir"];
+
+fn directory(raw: &Value, root: &str, old: Option<&Operation>) -> Option<String> {
+    let mut paths = DIRECTORIES.iter().filter_map(|&key| raw.get(key)).filter(|v| !v.is_null());
+    let Some(value) = paths.next() else {
+        return old.map_or_else(|| Some(root.into()), |op| op.cwd.clone());
+    };
+    let path = value.as_str()?;
+    if paths.any(|other| other != value) || path.trim().is_empty() || path.contains(char::is_control) || crate::credential(path) || credentials(path) {
+        return None;
+    }
+    let path = if config::absolute(path) {
+        path.to_owned()
+    } else {
+        if path.starts_with('\\') || path.as_bytes().get(1) == Some(&b':') {
+            return None;
+        }
+        let separator = if root.ends_with(['/', '\\']) {
+            ""
+        } else if root.contains('\\') {
+            "\\"
+        } else {
+            "/"
+        };
+        format!("{root}{separator}{path}")
+    };
+    (path.len() <= 8192).then_some(path)
+}
+
 fn operation(agent: AcpAgent, v: &Value, cwd: &str, old: Option<&Operation>) -> Operation {
     let meta = &v["_meta"];
     let named = match agent {
@@ -60,7 +100,7 @@ fn operation(agent: AcpAgent, v: &Value, cwd: &str, old: Option<&Operation>) -> 
         (s.len() <= 64 << 10 && !crate::credential(&s) && !credentials(&s)).then(|| s.into())
     };
     let paths = if v["locations"].is_array() { items(&v["locations"]).iter().filter_map(|l| identifier(field(l, "path")).map(str::to_string)).take(32).collect() } else { old.map(|op| op.paths.clone()).unwrap_or_default() };
-    let cwd = v["rawInput"]["cwd"].as_str().filter(|p| p.len() <= 8192 && config::absolute(p) && !crate::credential(p)).or_else(|| old.and_then(|op| op.cwd.as_deref())).unwrap_or(cwd);
+    let cwd = directory(&v["rawInput"], cwd, old);
     let title = if crate::credential(title) || credentials(title) { phrase!("Hidden tool input", "Параметры инструмента скрыты") } else { title };
     let title = if agent == AcpAgent::Vibe && named == "skill" {
         identifier(field(meta, "skill_name")).map(|skill| format!("{} · {skill}", phrase!("Skill", "Навык")))
@@ -70,7 +110,7 @@ fn operation(agent: AcpAgent, v: &Value, cwd: &str, old: Option<&Operation>) -> 
         None
     }
     .unwrap_or_else(|| title[..title.floor_char_boundary(2048)].into());
-    Operation { kind, invocation: (kind == OperationKind::Command).then_some(Invocation::CommandLine), title, input, cwd: Some(cwd.into()), paths, background: false }
+    Operation { kind, invocation: (kind == OperationKind::Command).then_some(Invocation::CommandLine), title, input, cwd, paths, background: false }
 }
 
 fn change(diff: &Value, deleted: bool) -> Option<FileChange> {
@@ -141,6 +181,42 @@ fn output(v: &Value) -> Option<Arc<str>> {
 }
 
 impl Tool {
+    fn output_budget(&self) -> usize {
+        let paths = self.changes.iter().map(|change| change.path.len()).sum::<usize>();
+        SNAPSHOT_LIMIT.saturating_sub(paths).max(TRUNCATED.len() + 1)
+    }
+
+    fn limit_changes(&mut self, out: &mut Outbox, session: SessionId) {
+        let mut available = SNAPSHOT_LIMIT - self.snapshot.as_ref().map_or(0, |s| s.len());
+        let mut omitted = false;
+        self.changes.retain(|change| {
+            if change.path.len() > available {
+                omitted = true;
+                return false;
+            }
+            available -= change.path.len();
+            true
+        });
+        for change in &mut self.changes {
+            let size = change.diff.as_ref().map_or(0, |s| s.len());
+            if size > available {
+                change.diff = None;
+                omitted = true;
+            } else {
+                available -= size;
+            }
+        }
+        if omitted {
+            out.emit(
+                session,
+                self.scope.clone(),
+                AgentEvent::Notice {
+                    severity: Severity::Warning, text: phrase!("Some file changes are too large to display in full.", "Некоторые изменения файлов слишком велики для полного показа.").into(), detail: None
+                },
+            );
+        }
+    }
+
     pub fn finish(self, status: OperationStatus) -> AgentEvent {
         let status = if self.denied && status != OperationStatus::Succeeded { OperationStatus::Denied } else { status };
         let changes = if status == OperationStatus::Succeeded { self.changes } else { vec![] };
@@ -149,9 +225,10 @@ impl Tool {
 }
 
 impl AcpAdapter {
-    pub(super) fn tool(&mut self, scope: Scope, v: &Value, permission: bool, out: &mut Outbox) -> Option<NativeId> {
+    pub(super) fn tool(&mut self, scope: Scope, v: &Value, source: Source, out: &mut Outbox) -> Option<NativeId> {
+        let permission = source == Source::Permission;
         let raw = tool_id(field(v, "toolCallId"))?;
-        if self.completed_tools.contains(raw) {
+        if self.completed_tools.keys.contains(raw) {
             return None;
         }
         let turn = self.turn.as_mut()?;
@@ -161,14 +238,17 @@ impl AcpAdapter {
             if v["sessionUpdate"] == "tool_call_update" && !v["title"].is_string() {
                 return None;
             }
-            if turn.tools.len() >= 32 || self.completed_tools.len() >= 4096 {
+            if turn.tools.len() >= 32 {
                 self.disconnect(DisconnectReason::ProtocolError, LIMIT, out);
                 return None;
             }
             let key = NativeId::unique();
             let operation = operation(self.agent, v, &self.spec.cwd.path, None);
             emit(out, AgentEvent::OperationStarted { key: key.clone(), operation: operation.clone() });
-            turn.tools.insert(raw.into(), Tool { key, operation, scope: scope.clone(), snapshot: None, output_reset: false, changes: vec![], denied: false, invalid_diff: false, requested_diff: vec![], exit_code: None, duration_ms: None, streams: None, hidden: false });
+            turn.tools.insert(
+                raw.into(),
+                Tool { key, operation, scope: scope.clone(), snapshot: None, output_reset: false, changes: vec![], denied: false, invalid_diff: false, incomplete_input: false, requested_diff: vec![], exit_code: None, duration_ms: None, streams: None, hidden: false },
+            );
         }
         let tool = turn.tools.get_mut(raw)?;
         if tool.scope != scope {
@@ -176,6 +256,7 @@ impl AcpAdapter {
         }
         let key = tool.key.clone();
         let op = operation(self.agent, v, &self.spec.cwd.path, Some(&tool.operation));
+        tool.incomplete_input |= source == Source::Redacted || !v["locations"].is_null() && v["locations"].as_array().is_none_or(|locations| locations.len() != op.paths.len()) || !v["rawInput"].is_null() && op.input.is_none();
         let mut changed = op.input != tool.operation.input || op.cwd != tool.operation.cwd || op.kind != tool.operation.kind || op.paths != tool.operation.paths;
         if op != tool.operation {
             tool.operation = op.clone();
@@ -197,9 +278,9 @@ impl AcpAdapter {
                 tool.changes = parsed;
             }
         }
-        let revoke = changed || tool.invalid_diff;
+        let revoke = changed || tool.invalid_diff || tool.incomplete_input;
         if permission {
-            let valid = !tool.invalid_diff;
+            let valid = !tool.invalid_diff && !tool.incomplete_input;
             if revoke {
                 self.tool_closed(&key, out);
             }
@@ -230,6 +311,9 @@ impl AcpAdapter {
             tool.streams = None;
             if tool.hidden {
                 snapshot = phrase!("Tool output hidden because it may contain credentials.", "Вывод инструмента скрыт, так как может содержать данные входа.").into();
+            } else if snapshot.len() > tool.output_budget() {
+                let end = snapshot.floor_char_boundary(tool.output_budget() - TRUNCATED.len() - 1);
+                snapshot = format!("{}\n{TRUNCATED}", &snapshot[..end]).into();
             } else if let (Some(stdout), Some(_)) = (raw_output["stdout"].as_str(), raw_output["stderr"].as_str()) {
                 tool.streams = Some(CommandStreams { stdout_end: stdout.len() as u64, stderr_start: stdout.len() as u64 });
             }
@@ -244,9 +328,9 @@ impl AcpAdapter {
             }
             tool.snapshot = Some(snapshot);
         }
+        tool.limit_changes(out, session);
         self.delegated_tool(v, out);
         let turn = self.turn.as_mut()?;
-        let tool = turn.tools.get(raw)?;
         if let Some(status) = status {
             let tool = turn.tools.remove(raw)?;
             self.completed_tools.insert(raw.into());
@@ -258,9 +342,6 @@ impl AcpAdapter {
                     emit(out, AgentEvent::ImageViewed { key: NativeId::unique(), operation: Some(key.clone()), image, alt: String::new() });
                 }
             }
-        } else if tool.snapshot.as_ref().map_or(0, |s| s.len()) + tool.changes.iter().map(|c| c.path.len() + c.diff.as_ref().map_or(0, |s| s.len())).sum::<usize>() > 256 << 10 {
-            self.disconnect(DisconnectReason::ProtocolError, LIMIT, out);
-            return None;
         } else if revoke {
             self.tool_closed(&key, out)
         }
