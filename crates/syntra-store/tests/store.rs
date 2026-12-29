@@ -829,6 +829,20 @@ fn the_latest_readable_backup_restores_a_profile_upgraded_by_a_newer_version() {
     assert!(matches!(Store::open(tmp.path()), Err(Error::NewerSchema(_))));
     let backup = compatible_backup(&tmp.path()).unwrap();
     assert_eq!(backup, tmp.0.join("db.backup.0"));
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    let broken = tmp.0.join("db.backup.5");
+    fs::copy(&backup, &broken).unwrap();
+    let sql = rusqlite::Connection::open(&broken).unwrap();
+    let page: usize = sql.query_row("SELECT page_size FROM pragma_page_size", [], |r| r.get(0)).unwrap();
+    let root: usize = sql.query_row("SELECT rootpage FROM sqlite_schema WHERE name='sessions'", [], |r| r.get(0)).unwrap();
+    drop(sql);
+    let mut damaged = fs::read(&broken).unwrap();
+    damaged[(root - 1) * page..][..64].fill(0xA5);
+    fs::write(&broken, damaged).unwrap();
+    let sql = rusqlite::Connection::open(&broken).unwrap();
+    assert_eq!(sql.query_row("SELECT version FROM schema_version", [], |r| r.get::<_, i64>(0)).unwrap(), SCHEMA_VERSION);
+    drop(sql);
+    assert_eq!(compatible_backup(&tmp.path()), Some(backup.clone()));
     let names = || {
         let mut names: Vec<_> = fs::read_dir(&tmp.0).unwrap().map(|entry| entry.unwrap().file_name()).collect();
         names.sort();
