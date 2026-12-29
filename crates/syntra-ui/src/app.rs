@@ -160,7 +160,7 @@ enum Panel {
     Setup(SessionId),
     Recover(SessionId),
     Context(SessionId),
-    Transfer(SessionId),
+    Transfer(SessionId, QuotaScope),
     Export(SessionId),
     Turn(Arc<fork::Review>),
     TurnUsage(SessionId, BlockId, turn_usage::Report),
@@ -424,7 +424,7 @@ impl Popup {
             || self.viewer.as_ref().is_some_and(|v| v.find)
             || matches!(&self.kind,Panel::Turn(r) if r.editable())
             || matches!(&self.kind,Panel::Utility(d) if d.input)
-            || matches!(self.kind, Panel::Import | Panel::Context(_) | Panel::Transfer(_) | Panel::Settings | Panel::Palette | Panel::ProviderList(_) | Panel::Find(_) | Panel::Rename(_) | Panel::RenameProject(_) | Panel::RenameLogin(_))
+            || matches!(self.kind, Panel::Import | Panel::Context(_) | Panel::Transfer(..) | Panel::Settings | Panel::Palette | Panel::ProviderList(_) | Panel::Find(_) | Panel::Rename(_) | Panel::RenameProject(_) | Panel::RenameLogin(_))
     }
 }
 enum PrimaryTarget {

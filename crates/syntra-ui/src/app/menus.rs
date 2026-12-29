@@ -96,7 +96,7 @@ impl App {
         };
         let anchor = if anchor == Rect::default() { self.surface.hits.iter().find(|h| matches!(&self.surface.actions[h.action].1, A::Open(panel) if *panel == origin)).map_or(anchor, |h| h.area) } else { anchor };
         let text = match kind {
-            Panel::Transfer(id) => self.selected_transfer(id),
+            Panel::Transfer(id, ref scope) => self.selected_transfer(id, scope),
             Panel::Rename(s) => self.chats.get(&s).map(|c| self.lang().pick(&c.meta.title).into_owned()),
             Panel::RenameLogin(ref scope) => Some(self.login_name(scope)),
             Panel::RenameProject(id) => self.projects.iter().find(|p| p.id == id).map(|p| p.name.clone()),
@@ -104,7 +104,7 @@ impl App {
         }
         .unwrap_or_default();
         let mut editor = Editor::from_draft(Draft { text, ..Draft::default() });
-        if matches!(kind, Panel::Transfer(_)) {
+        if matches!(kind, Panel::Transfer(..)) {
             editor.select(editor.draft.text.len(), false);
         } else {
             editor.select_all();
@@ -258,7 +258,7 @@ impl App {
                 rows.push(row(L::Cancel, A::Dismiss));
                 rows.push(Item::new(label, A::Resend(id, block, queue)));
             }
-            Panel::Recover(id) | Panel::Context(id) | Panel::Transfer(id) => return self.recovery_entries(id, p),
+            Panel::Recover(id) | Panel::Context(id) | Panel::Transfer(id, _) => return self.recovery_entries(id, p),
             Panel::Export(id) => return self.export_choices(id),
             Panel::Compare(..) => return vec![row(L::Close, A::Dismiss)],
             Panel::Shortcuts => {
@@ -469,7 +469,7 @@ impl App {
                     } else if c.persisted && c.blocks > 0 {
                         rows.push(row(L::SaveChat, A::Open(Panel::Export(id))));
                     }
-                    rows.extend(self.transfer_item(id));
+                    rows.extend(self.transfer_items(id));
                     if let Some(point) = c.meta.history.branch.as_ref() {
                         if let Some(parent) = self.chats.get(&point.parent).filter(|p| p.meta.root == c.meta.root && p.meta.provider == c.meta.provider && p.blocks >= point.through) {
                             rows.push(Item::new(if l.0 { "К месту ветвления" } else { "Show fork point" }, A::Reveal(point.parent, point.through.checked_sub(1).map(BlockId))).value(&parent.title(l)));
@@ -556,7 +556,7 @@ impl App {
                         if let Some(review) = block.and_then(|b| self.review_turn(id, b)) {
                             rows.push(row(L::ForkAt, A::Open(Panel::Turn(Arc::new(review)))));
                         }
-                        rows.extend(self.transfer_item(id));
+                        rows.extend(self.transfer_items(id));
                         rows.extend(self.comparison_item(id));
                     }
                     rows.push(row(L::All, command(TextCommand::SelectAll)).value("Ctrl+A"));
@@ -857,7 +857,8 @@ impl App {
             Panel::Context(_) if pop.context.as_ref().is_some_and(recovery::Review::imported) => (L::ImportContext, 620., true),
             Panel::MoveChat(_) => (L::MoveChat, 520., true),
             Panel::Context(_) => (L::RecoverySummary, 620., true),
-            Panel::Transfer(_) => (L::TransferContext, 620., true),
+            Panel::Transfer(id, ref scope) if self.chats.get(&id).is_some_and(|c| c.meta.provider == scope.provider) => (L::TransferAccount, 620., true),
+            Panel::Transfer(..) => (L::TransferContext, 620., true),
             Panel::Turn(_) => (L::ForkAt, 620., true),
             Panel::TurnUsage(_, _, turn_usage::Report::Detailed(..)) => (L::TurnMetrics, 428., false),
             Panel::TurnUsage(..) => (L::TurnUsage, 470., true),
@@ -911,7 +912,7 @@ impl App {
             Panel::Select(id, Selector::Model | Selector::Effort) => self.chats.get(&id),
             _ => None,
         };
-        let history_field = editable && matches!(pop.kind, Panel::Import | Panel::Context(_) | Panel::Transfer(_) | Panel::Turn(_));
+        let history_field = editable && matches!(pop.kind, Panel::Import | Panel::Context(_) | Panel::Transfer(..) | Panel::Turn(_));
         let filter_height = if pop.kind == Panel::Palette { 32. * k } else { 0. };
         let qr_size = if pop.kind == Panel::Phone && matches!(self.phone, PhoneStatus::Pairing { .. }) { (self.size.h - 178. * k).clamp(0., 320. * k).min((width - 28. * k).max(0.)) } else { 0. };
         let header = if history_field {

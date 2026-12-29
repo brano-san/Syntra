@@ -225,7 +225,7 @@ impl App {
         }
     }
     pub(super) fn insert(&mut self, f: Field, text: &str, typing: bool) {
-        let summary = matches!(f,Field::Dialog(token) if self.popup.as_ref().is_some_and(|p| matches!(p.kind,Panel::Context(_) | Panel::Transfer(_) | Panel::Turn(_)) && p.field==token));
+        let summary = matches!(f,Field::Dialog(token) if self.popup.as_ref().is_some_and(|p| matches!(p.kind,Panel::Context(_) | Panel::Transfer(..) | Panel::Turn(_)) && p.field==token));
         if let Some(e) = self.editor(f) {
             if summary {
                 let limit = recovery::CONTEXT_LIMIT.saturating_sub(e.draft.text.len() - e.selection().len());
@@ -463,7 +463,7 @@ impl App {
         }
         let editor_key = !m.alt
             && (matches!(k, Home | End | Left | Right | Backspace | Delete)
-                || matches!(k, Up | Down | PageUp | PageDown) && (self.popup.is_none() || m.shift || m.ctrl || self.popup.as_ref().is_some_and(|p| matches!(p.kind, Panel::Context(_) | Panel::Transfer(_) | Panel::Turn(_))))
+                || matches!(k, Up | Down | PageUp | PageDown) && (self.popup.is_none() || m.shift || m.ctrl || self.popup.as_ref().is_some_and(|p| matches!(p.kind, Panel::Context(_) | Panel::Transfer(..) | Panel::Turn(_))))
                 || m.ctrl && matches!(k, Char('a' | 'c' | 'x' | 'v' | 'y' | 'z') | Insert)
                 || m.shift && k == Insert);
         if editor_key && self.capture.is_none() {
@@ -652,7 +652,7 @@ impl App {
                 p.reveal = true;
                 return;
             }
-            if k == Enter && matches!(p.kind, Panel::Context(_) | Panel::Transfer(_) | Panel::Turn(_)) {
+            if k == Enter && matches!(p.kind, Panel::Context(_) | Panel::Transfer(..) | Panel::Turn(_)) {
                 if !p.editor.preedit.text.is_empty() {
                     return;
                 }
@@ -1535,7 +1535,7 @@ impl App {
                         p.follow_check = false;
                         p.reveal = false;
                     }
-                    if matches!(p.kind, Panel::Compare(..)) || matches!(p.kind, Panel::Context(_) | Panel::Transfer(_) | Panel::Turn(_)) && matches!(self.surface.at(x, y), Some((Action::Field(Field::Dialog(token)), ..)) if token == p.field) {
+                    if matches!(p.kind, Panel::Compare(..)) || matches!(p.kind, Panel::Context(_) | Panel::Transfer(..) | Panel::Turn(_)) && matches!(self.surface.at(x, y), Some((Action::Field(Field::Dialog(token)), ..)) if token == p.field) {
                         p.editor.scroll(by)
                     } else {
                         p.scroll = (p.scroll + by).max(0.)
