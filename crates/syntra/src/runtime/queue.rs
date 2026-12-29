@@ -466,7 +466,7 @@ impl Engine {
         let reason = match event {
             AgentEvent::TurnStarted { turn, origin } if !s.during(turn) => {
                 if let (Gate::Starting(c, key), TurnOrigin::Unknown) = (&q.gate, origin) {
-                    if *c == conn && s.meta.provider == ProviderKind::Codex && q.sending.is_none() {
+                    if *c == conn && matches!(s.meta.provider, ProviderKind::Codex | ProviderKind::Claude) && q.sending.is_none() {
                         q.gate = Gate::Confirming { connection: conn, message: key.clone(), turn: turn.clone(), completed: false };
                         return;
                     }
@@ -476,6 +476,12 @@ impl Engine {
                     return;
                 }
                 QueuePause::ChangedTurn
+            }
+            AgentEvent::UserTurnConfirmed { turn, message } if s.meta.provider == ProviderKind::Claude && s.during(turn) => {
+                if matches!(&q.gate, Gate::Confirming { connection, message: key, turn: current, .. } if *connection == conn && key == message && current == turn) {
+                    q.gate = Gate::Turn(conn, turn.clone());
+                }
+                return;
             }
             AgentEvent::TurnEnded { turn, outcome } if s.during(turn) => {
                 if !matches!(&q.gate, Gate::Turn(c,t) | Gate::Confirming { connection: c, turn: t, .. } if *c==conn && t==turn) {
@@ -488,8 +494,12 @@ impl Engine {
                     QueuePause::Settings
                 } else if status.approvals.iter().any(|a| !a.answered || a.worker.is_some()) {
                     QueuePause::Approval
-                } else if let Gate::Confirming { completed, .. } = &mut q.gate {
-                    *completed = true;
+                } else if let Gate::Confirming { completed, message, .. } = &mut q.gate {
+                    if s.meta.provider == ProviderKind::Claude && s.waiting.as_ref() == Some(message) {
+                        q.gate = Gate::Starting(conn, message.clone());
+                    } else {
+                        *completed = true;
+                    }
                     return;
                 } else {
                     q.gate = Gate::Ready(conn);
@@ -510,6 +520,9 @@ impl Engine {
     }
 
     pub(super) fn confirm_turn(&mut self, id: SessionId, conn: ConnectionId, message: &NativeId, bytes: &[u8]) {
+        if self.sessions.get(&id).is_some_and(|s| s.meta.provider == ProviderKind::Claude) {
+            return;
+        }
         let Some(q) = self.queues.get_mut(&id) else { return };
         let Gate::Confirming { connection: expected, message: key, turn, completed } = &q.gate else { return };
         if *expected != conn || key != message {

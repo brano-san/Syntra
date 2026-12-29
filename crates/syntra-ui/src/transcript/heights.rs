@@ -54,6 +54,7 @@ impl Heights {
 
     fn estimate(&self, meta: BlockMeta) -> f32 {
         match meta.kind {
+            BlockKind::Assistant if meta.bytes == 0 => 0.,
             BlockKind::Work => 36.,
             BlockKind::Approval => 128.,
             BlockKind::Image => 180.,

@@ -589,12 +589,12 @@ impl Chat {
         Some((self.status.connection?, self.status.turn.as_ref()?.id.clone()))
     }
     fn can_steer(&self) -> bool {
-        self.meta.provider == ProviderKind::Codex
-            && self.status.link == Link::Ready
-            && self.status.ready.as_ref().is_some_and(|r| r.capabilities.steer)
-            && self.status.approvals.is_empty()
-            && self.interrupt.is_none()
-            && self.status.turn.as_ref().is_some_and(|t| !t.interrupting)
+        let supported = match self.meta.provider {
+            ProviderKind::Codex => true,
+            ProviderKind::Claude => self.queued.is_none() && self.editor.draft.attachments.is_empty() && claude_slash_name(&self.editor.draft.text).is_none() && self.status.turn.as_ref().is_some_and(|t| matches!(t.origin, TurnOrigin::User { .. })),
+            ProviderKind::Acp(_) => false,
+        };
+        supported && self.status.link == Link::Ready && self.status.ready.as_ref().is_some_and(|r| r.capabilities.steer) && self.status.approvals.is_empty() && self.interrupt.is_none() && self.status.turn.as_ref().is_some_and(|t| !t.interrupting)
     }
 }
 struct PendingFolder {

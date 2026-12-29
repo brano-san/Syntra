@@ -53,6 +53,32 @@ pub(super) fn committed(e: &mut Engine, log: &Log, id: SessionId, name: &str) {
 }
 
 #[test]
+fn claude_background_result_cannot_release_the_next_queued_message() {
+    let (mut e, log) = engine();
+    let conn = start(&mut e, &log, A, ProviderKind::Claude);
+    begin(&mut e, A, "first", "initial");
+    committed(&mut e, &log, A, "question");
+    committed(&mut e, &log, A, "next");
+    finish(&mut e, A, "first", TurnOutcome::Completed);
+    ack(&mut e, log.ticket(|w| matches!(w, Write::Submit { .. })));
+    e.written(conn, Some("question".into()));
+    event(&mut e, A, AgentEvent::TurnStarted { turn: "auto".into(), origin: TurnOrigin::Unknown });
+    event(&mut e, A, AgentEvent::BackgroundTurn { turn: "auto".into(), id: Some("worker".into()), pending: "question".into() });
+    finish(&mut e, A, "auto", TurnOutcome::Completed);
+    e.drive_queue(A);
+    assert_eq!(sent(&e, A), Delivery::Sent);
+    assert_eq!(log.lines().len(), 1);
+    assert!(!view(&log, A).busy);
+    event(&mut e, A, AgentEvent::TurnStarted { turn: "user".into(), origin: TurnOrigin::Unknown });
+    event(&mut e, A, AgentEvent::MessageAccepted { key: "question".into() });
+    event(&mut e, A, AgentEvent::UserTurnConfirmed { turn: "user".into(), message: "question".into() });
+    finish(&mut e, A, "user", TurnOutcome::Completed);
+    assert_eq!(sent(&e, A), Delivery::Accepted);
+    ack(&mut e, log.ticket(|w| matches!(w, Write::Submit { .. })));
+    assert_eq!(log.lines().len(), 2);
+}
+
+#[test]
 fn steer_from_queue_is_targeted_and_committed_before_dispatch() {
     for kind in [ProviderKind::Codex, ProviderKind::Claude] {
         let (mut e, log) = engine();
@@ -795,6 +821,25 @@ fn earlier_settings_failure_cannot_undo_newer_saved_effort() {
     e.ack(Ack { ticket: failed, result: Err(Error::Busy) });
     assert_eq!(e.sessions[&A].meta.settings.effort.as_deref(), Some("high"));
     assert!(log.ui.lock().unwrap().iter().any(|u| matches!(u,Update::SettingsSaved{session:A,settled:Some(s),success:false} if s.effort.as_deref()==Some("high"))));
+}
+
+#[test]
+fn active_clear_waits_for_claude_write_but_does_not_require_a_result_uuid() {
+    let (mut e, log) = engine();
+    let conn = start(&mut e, &log, A, ProviderKind::Claude);
+    e.effect(Effect::Submit(submit(A)));
+    ack(&mut e, log.ticket(|w| matches!(w, Write::Submit { .. })));
+    event(&mut e, A, AgentEvent::TurnStarted { turn: "live".into(), origin: TurnOrigin::Unknown });
+    e.publish(true);
+    let revision = e.sessions[&A].published;
+    let clear = || Effect::ClearSession { session: A, connection: Some(conn), turn: Some("live".into()), revision };
+    e.effect(clear());
+    assert!(e.sessions.contains_key(&A));
+    e.written(conn, Some("msg".into()));
+    assert_eq!(sent(&e, A), Delivery::Sent);
+    e.effect(clear());
+    assert!(!e.sessions.contains_key(&A));
+    assert!(e.storage.clearing(A));
 }
 
 #[test]

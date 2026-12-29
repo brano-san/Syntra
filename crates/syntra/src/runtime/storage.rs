@@ -149,7 +149,7 @@ impl Engine {
         }
         let eligible = if let Some(s) = self.sessions.get(&id) {
             let matching = match turn.as_ref() {
-                Some(t) => connection.is_some() && s.during(t) && s.published >= revision && super::fork::settled(s),
+                Some(t) => connection.is_some() && s.during(t) && s.published >= revision && super::fork::can_clear_active(s),
                 None => super::fork::idle(s) && s.published == revision && !s.state.has_changes(),
             };
             matching && s.connection() == connection && !matches!(s.state.status().link, Link::Connecting) && s.state.workers().active() == Default::default()

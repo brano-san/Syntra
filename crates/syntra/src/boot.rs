@@ -77,7 +77,13 @@ impl AdapterFactory for Adapters {
             }),
             ProviderKind::Codex => Box::new(CodexAdapter::new(connection, scope.target.clone())),
             ProviderKind::Claude => Box::new(match session {
-                Some((session, spec)) => ClaudeAdapter::new(connection, session, spec),
+                Some((session, spec)) => {
+                    let mut adapter = ClaudeAdapter::new(connection, session, spec);
+                    if cfg!(feature = "experimental-claude-steer") {
+                        adapter.enable_steering_probe();
+                    }
+                    adapter
+                }
                 None => ClaudeAdapter::account_only(connection, SessionId::fresh(), probe(&scope.target)),
             }),
         })

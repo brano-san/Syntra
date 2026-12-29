@@ -10,6 +10,12 @@
 
 Действующие интеграции остаются отдельными. [Codex app-server](https://developers.openai.com/codex/app-server) сохраняет собственные идентификаторы потоков, ходов, запросов и лимитов. [Claude Code](https://code.claude.com/docs/en/cli-reference) использует двусторонний поток сообщений и управляющие запросы. Прошлые проверки с Codex 0.177.4 и Claude Code 2.1.347 описаны в [статусе проекта](../STATUS.md). Возможности [профилей](accounts.md), [моделей](model-catalog.md) и [обслуживания CLI](../architecture/provider-maintenance.md) нельзя автоматически переносить на ACP.
 
+Syntra requires Claude Code 2.1.211 or later for [`--forward-subagent-text`](https://code.claude.com/docs/en/cli-reference). If startup reports an unknown option, update Claude Code in the selected environment and reconnect.
+
+The `experimental-claude-steer` feature of the `syntra` crate is off by default. The probe targets the lab's reported version 2.1.347. It sends a text-only clarification with a fresh UUID and `priority=next` and waits for a matching `isReplay` frame in the same session. A stop before confirmation leaves delivery uncertain. Review the conversation before resending. The queue stays separate.
+
+Before enabling this in normal builds, verify with an isolated real CLI that the replay marks consumption at a tool boundary, preserves the UUID, never interrupts the original turn and also arrives if the clarification reaches the next turn. Check interruption before replay for late delivery. Drop the prototype if the UUID is missing or steering interrupts the turn.
+
 ## Как читать результаты
 
 | Код | Значение |

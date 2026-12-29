@@ -42,17 +42,18 @@ impl ClaudeAdapter {
         } else if self.mode_unconfirmed || desired.permissions != self.applied.permissions {
             self.control(out, Control::Mode(desired.permissions), json!({"subtype":"set_permission_mode","mode":mode(desired.permissions)}));
         } else {
+            let uuid = NativeId::unique();
+            let line = user_line(&pending.text, &uuid, false);
             if let Some(name) = slash {
                 if self.slash_messages.len() >= 256 {
                     self.slash_messages.pop_front();
                 }
                 self.slash_messages.push_back(pending.key.clone());
-                self.slash_result = true;
-                out.write_slash(self.session, Some(pending.key.clone()), name, user_line(&pending.text));
+                out.write_slash(self.session, Some(pending.key.clone()), name, line);
             } else {
-                out.write_message(self.session, pending.key.clone(), None, user_line(&pending.text));
+                out.write_message(self.session, pending.key.clone(), None, line);
             }
-            self.sent = Some(pending.key);
+            self.sent = Some(Sent { key: pending.key, uuid });
             return;
         }
         self.pending = Some(pending);
@@ -60,6 +61,7 @@ impl ClaudeAdapter {
 
     fn initialize(&mut self, data: &Value, out: &mut Outbox) {
         self.initialized = true;
+        self.can_steer = self.steering_probe && data["claude_code_version"] == "2.1.347";
         self.remote_available = data["remote_control_available"] == true;
         self.account_tag = init_account_tag(data);
         let account = &data["account"];
@@ -137,6 +139,7 @@ impl ClaudeAdapter {
                 executable: None,
                 provider_version: data["claude_code_version"].as_str().map(str::to_owned),
                 capabilities: Capabilities {
+                    steer: self.can_steer,
                     interrupt: true,
                     resume: true,
                     fork: true,

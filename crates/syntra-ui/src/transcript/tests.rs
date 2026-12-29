@@ -115,6 +115,22 @@ fn assert_same_layout(test: &Test, text: &str) {
 }
 
 #[test]
+fn superseded_assistant_snapshot_disappears_without_a_gap() {
+    let mut test = Test::new(vec![prose(0, ""), prose(1, "Original")]);
+    test.frame();
+    let original_height = test.view.heights.measured_height();
+    for mut block in [prose(1, ""), prose(2, "Replacement")] {
+        Arc::make_mut(&mut block).revision = 2;
+        let applied = test.doc.apply(syntra_core::transcript::Patch::Put { meta: BlockMeta::of(&block), block });
+        test.view.sync(applied, &test.doc);
+    }
+    test.frame();
+    assert_same_layout(&test, "Replacement");
+    assert_eq!(test.view.heights.height(1), 0.);
+    assert_eq!(test.view.heights.measured_height(), original_height);
+}
+
+#[test]
 fn a_growing_paragraph_keeps_its_finished_lines() {
     let sentence = "Слово, word (and more): **bold text**, `code`, then a [link](https://example.com/path) — конец. ";
     let mut text = sentence.repeat(60);

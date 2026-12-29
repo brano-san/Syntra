@@ -82,6 +82,11 @@ struct Pending {
     slash: bool,
 }
 
+struct Sent {
+    key: NativeId,
+    uuid: NativeId,
+}
+
 enum Control {
     Init,
     Model(Option<String>),
@@ -106,6 +111,8 @@ struct Stream {
     compacted: bool,
     messages: HashMap<NativeId, wire::Message>,
     snapshots: VecDeque<NativeId>,
+    assistant_blocks: HashMap<NativeId, Vec<NativeId>>,
+    tracked_blocks: usize,
     current: Option<NativeId>,
     tasks: Vec<(String, PlanStep)>,
 }
@@ -139,9 +146,11 @@ pub struct ClaudeAdapter {
     requests: HashMap<String, Control>,
     serial: u64,
     pending: Option<Pending>,
-    sent: Option<NativeId>,
+    sent: Option<Sent>,
+    steering_probe: bool,
+    can_steer: bool,
+    steering: Option<Sent>,
     commands: Vec<String>,
-    slash_result: bool,
     slash_messages: VecDeque<NativeId>,
     compacting: bool,
     interrupt: Option<NativeId>,
@@ -209,8 +218,10 @@ impl ClaudeAdapter {
             serial: 0,
             pending: None,
             sent: None,
+            steering_probe: false,
+            can_steer: false,
+            steering: None,
             commands: Vec::new(),
-            slash_result: false,
             slash_messages: VecDeque::new(),
             compacting: false,
             interrupt: None,
@@ -233,6 +244,12 @@ impl ClaudeAdapter {
         self.unknown
     }
 
+    pub fn enable_steering_probe(&mut self) {
+        if !self.started && !self.asks_only {
+            self.steering_probe = true;
+        }
+    }
+
     fn emit(&self, out: &mut Outbox, event: AgentEvent) {
         out.emit(self.session, Scope::Foreground, event)
     }
@@ -251,7 +268,12 @@ impl ClaudeAdapter {
     }
 
     fn busy(&self) -> bool {
-        self.turn(&Scope::Foreground).is_some() || self.pending.is_some() || self.sent.is_some() || self.compacting || self.requests.values().any(|r| matches!(r, Control::Model(_) | Control::Effort(_) | Control::Mode(_) | Control::LiveMode(..)))
+        self.turn(&Scope::Foreground).is_some()
+            || self.pending.is_some()
+            || self.sent.is_some()
+            || self.steering.is_some()
+            || self.compacting
+            || self.requests.values().any(|r| matches!(r, Control::Model(_) | Control::Effort(_) | Control::Mode(_) | Control::LiveMode(..)))
     }
 
     fn prepare(&mut self, pending: Pending, out: &mut Outbox) {
@@ -303,7 +325,8 @@ impl ClaudeAdapter {
             return;
         }
         self.closed = true;
-        if signed_out(error) || self.signed_out {
+        let auth = if reason == DisconnectReason::ProcessExited { crate::diagnostic::last_error(error) } else { error };
+        if signed_out(auth) || self.signed_out {
             reason = DisconnectReason::SignedOut;
             self.sign_out(out)
         }
@@ -332,8 +355,12 @@ fn operation_key(connection: ConnectionId, id: &str) -> NativeId {
     format!("c{}/op/{id}", connection.0).into()
 }
 
-fn user_line(text: &str) -> Vec<u8> {
-    encode(json!({"type":"user","message":{"role":"user","content":text},"session_id":"","parent_tool_use_id":null}))
+fn user_line(text: &str, uuid: &NativeId, steer: bool) -> Vec<u8> {
+    let mut message = json!({"type":"user","uuid":uuid,"message":{"role":"user","content":text},"session_id":"","parent_tool_use_id":null});
+    if steer {
+        message["priority"] = json!("next");
+    }
+    encode(message)
 }
 
 fn signed_out(error: &str) -> bool {
@@ -401,6 +428,9 @@ impl Adapter for ClaudeAdapter {
         if let Some(effort) = &self.spec.settings.effort {
             args.extend(["--effort", effort]);
         }
+        if self.steering_probe {
+            args.push("--replay-user-messages");
+        }
         if !self.asks_only && self.spec.settings.permissions != PermissionMode::Full {
             args.push("--allow-dangerously-skip-permissions");
         }
@@ -460,9 +490,10 @@ impl Adapter for ClaudeAdapter {
     }
 
     fn discard(&mut self, line: &crate::Line) {
-        if line.message.is_some() && self.sent == line.message {
+        if line.message.is_some() && self.sent.as_ref().map(|sent| &sent.key) == line.message.as_ref() {
             self.sent = None;
-            self.slash_result = false;
+        } else if line.message.is_some() && self.steering.as_ref().map(|sent| &sent.key) == line.message.as_ref() {
+            self.steering = None;
         } else if line.slash.is_some() {
             self.compacting = false;
         }
@@ -530,7 +561,19 @@ impl Adapter for ClaudeAdapter {
                     self.prepare(Pending { key: message, text, settings, slash: false }, out)
                 }
             }
-            AgentCommand::Steer { turn, message, .. } => self.reject(out, Some(message), if active == Some(&turn) { RejectReason::Unsupported } else { RejectReason::StaleTurn }, None),
+            AgentCommand::Steer { turn, message, text, attachments } => {
+                if active != Some(&turn) || self.interrupt.is_some() {
+                    self.reject(out, Some(message), RejectReason::StaleTurn, None)
+                } else if !self.can_steer || !attachments.is_empty() || claude_slash_name(&text).is_some() || text.trim().is_empty() {
+                    self.reject(out, Some(message), RejectReason::Unsupported, None)
+                } else if self.sent.is_some() || self.steering.is_some() || !self.approvals.is_empty() || self.signed_out || !self.parent.user || self.parent.slash {
+                    self.reject(out, Some(message), RejectReason::Busy, None)
+                } else {
+                    let uuid = NativeId::unique();
+                    out.write_message(session, message.clone(), Some(turn), user_line(&text, &uuid, true));
+                    self.steering = Some(Sent { key: message, uuid });
+                }
+            }
             AgentCommand::ChangePermission { turn, mode: target, request } => {
                 if active != Some(&turn) || self.interrupt.is_some() || !self.initialized || self.signed_out || self.asks_only || !self.provider().supports_permission(target) || self.requests.values().any(|r| matches!(r, Control::Mode(_) | Control::LiveMode(..))) {
                     self.emit(out, AgentEvent::CommandResult { request, rows: None });
@@ -564,7 +607,7 @@ impl Adapter for ClaudeAdapter {
                 } else {
                     self.suggestion_turn = None;
                     self.compacting = true;
-                    out.write_slash(session, None, "compact", user_line("/compact"))
+                    out.write_slash(session, None, "compact", user_line("/compact", &NativeId::unique(), false))
                 }
             }
             AgentCommand::ReadWorker { .. } | AgentCommand::MessageWorker { .. } => self.reject(out, None, RejectReason::Unsupported, None),
@@ -604,7 +647,18 @@ impl Adapter for ClaudeAdapter {
     }
 
     fn exited(&mut self, code: Option<i32>, stderr_tail: &str, out: &mut Outbox) {
-        let detail = crate::diagnostic::exit("Claude Code", code, failure(stderr_tail, self.secret_sent));
+        let last = crate::diagnostic::last_error(stderr_tail);
+        let lower = last.to_ascii_lowercase();
+        let cause = if self.secret_sent {
+            None
+        } else if lower.strip_prefix("error: ").unwrap_or(&lower).starts_with("unknown option ") {
+            Some(phrase!("Update Claude Code to version 2.1.211 or later and reconnect.", "Обновите Claude Code до версии 2.1.211 или новее и подключитесь заново."))
+        } else if signed_out(last) {
+            failure(last, false)
+        } else {
+            crate::diagnostic::stderr_cause(last)
+        };
+        let detail = crate::diagnostic::exit("Claude Code", code, cause);
         self.disconnect(out, stderr_tail, DisconnectReason::ProcessExited, detail)
     }
 

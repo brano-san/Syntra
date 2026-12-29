@@ -221,6 +221,7 @@ impl Claude {
         result["permission_denials"] = std::mem::take(&mut self.denials).into();
         let mut stats = self.templates["stats"].clone();
         stats["canonicalModel"] = json!(self.model);
+        stats["inputTokens"] = json!(2);
         stats["outputTokens"] = json!(1);
         result["model_usage_since_last_result"] = json!({(&self.model):stats});
         self.index += 1;
@@ -533,6 +534,9 @@ impl Claude {
     }
     fn prompt(&mut self, v: &Value) -> io::Result<()> {
         let input = &v["message"]["content"];
+        if self.replay && v["priority"] == "next" && self.slow.is_some() && input == "hold until stop" {
+            return Ok(());
+        }
         if self.replay || self.slow.is_some() || self.ask.is_some() || self.burst.len() != 0 {
             let mut echo = self.user(input.clone());
             echo["isReplay"] = json!(true);

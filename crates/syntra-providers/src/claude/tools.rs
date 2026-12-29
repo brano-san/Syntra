@@ -145,6 +145,7 @@ impl ClaudeAdapter {
         if !is_plan(name) {
             let op = operation(name, input, path);
             if op.kind == OperationKind::SpawnAgent {
+                self.parent.had_agents |= *scope == Scope::Foreground;
                 call.assignment = input["prompt"].as_str().filter(|s| !s.trim().is_empty() && !crate::credential(s)).map(|s| capped(s, 8192).into());
                 if !op.background {
                     self.foreground_agent(now, scope, raw.into(), op.title.clone(), input["subagent_type"].as_str().map(str::to_owned), out);

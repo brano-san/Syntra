@@ -170,6 +170,18 @@ pub enum AgentEvent {
         message: NativeId,
     },
     UsageLimit(UsageLimit),
+    BackgroundTurn {
+        turn: NativeId,
+        id: Option<NativeId>,
+        pending: NativeId,
+    },
+    AssistantSuperseded {
+        turn: NativeId,
+        key: NativeId,
+    },
+    SteerUnconfirmed {
+        key: NativeId,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -197,6 +209,18 @@ pub struct TurnUsage {
     pub reasoning: Option<u64>,
     #[serde(default)]
     pub total: Option<u64>,
+    #[serde(default)]
+    pub main_agent_tokens: Option<u64>,
+    #[serde(default)]
+    pub usage_source: Option<UsageSource>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageSource {
+    ModelTotals,
+    MainAgent,
+    Mixed,
 }
 
 impl TurnUsage {

@@ -11,11 +11,15 @@ pub(super) fn opening(meta: &SessionMeta, source: NativeId) -> Open {
 }
 
 pub(super) fn idle(s: &Session) -> bool {
-    settled(s) && s.state.status().turn.is_none()
+    settled(s) && s.waiting.is_none() && s.state.status().turn.is_none()
 }
 
-pub(super) fn settled(s: &Session) -> bool {
-    !s.failed && !s.replacing && s.pending.is_none() && s.waiting.is_none() && s.binding.is_none() && s.resuming.is_none() && s.state.status().approvals.is_empty()
+pub(super) fn can_clear_active(s: &Session) -> bool {
+    settled(s) && s.waiting.as_ref().is_none_or(|key| s.meta.provider == ProviderKind::Claude && s.state.transcript().is_sent_prompt(key))
+}
+
+fn settled(s: &Session) -> bool {
+    !s.failed && !s.replacing && s.pending.is_none() && s.binding.is_none() && s.resuming.is_none() && s.state.status().approvals.is_empty()
 }
 
 impl Engine {

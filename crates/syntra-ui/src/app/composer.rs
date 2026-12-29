@@ -207,7 +207,12 @@ impl App {
                 ui.gfx.dl.polyline(&[(11., 9.), (21., 9.), (21., 19.)].map(pt), 1.7 * k, p.text);
                 if let Some(node) = self.surface.put(b, Action::Submit(id, Some((conn, turn.clone()))), Role::Button, l.t(L::Steer)) {
                     node.show_help = true;
-                    node.help = Some(ui.say("Steer the active turn without stopping it", "Уточнить текущий ход без остановки").into());
+                    let help = if c.meta.provider == ProviderKind::Claude {
+                        ui.say("Claude may read this after a tool call or in the next turn", "Claude может прочитать уточнение после вызова инструмента или в следующем ходе")
+                    } else {
+                        ui.say("Steer the active turn without stopping it", "Уточнить текущий ход без остановки")
+                    };
+                    node.help = Some(help.into());
                 }
             }
             if interrupting {

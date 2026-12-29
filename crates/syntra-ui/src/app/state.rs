@@ -185,7 +185,7 @@ impl Chat {
                                 self.last_duration = Some(ms);
                             }
                             self.meta.active_ms = self.meta.active_ms.max(block.at_ms);
-                            if let Body::User { key, delivery, text, attachments, .. } = &block.body {
+                            if let Body::User { key, delivery, text, attachments, steering } = &block.body {
                                 if self.outbox.awaiting_slash && *delivery != Delivery::Queued && self.pending.as_ref().is_some_and(|p| p.message == *key) {
                                     self.outbox.awaiting_slash = false;
                                     let sent = matches!(delivery, Delivery::Sent | Delivery::Accepted);
@@ -203,7 +203,8 @@ impl Chat {
                                     let d = &mut self.editor.draft;
                                     let setup_failed =
                                         *delivery == Delivery::Unconfirmed && b.changes.iter().any(|change| matches!(change,Change::Status(status) if matches!(status.link,Link::Lost{reason:DisconnectReason::SignedOut | DisconnectReason::ExecutableMissing,..})));
-                                    if (*delivery == Delivery::Rejected || setup_failed) && self.queued.as_ref().is_some_and(|(_, r)| *r == d.revision) && d.text.is_empty() && d.attachments.is_empty() {
+                                    let unread = *steering && self.meta.provider == ProviderKind::Claude && *delivery == Delivery::Unconfirmed;
+                                    if (*delivery == Delivery::Rejected || setup_failed || unread) && self.queued.as_ref().is_some_and(|(_, r)| *r == d.revision) && d.text.is_empty() && d.attachments.is_empty() {
                                         d.text.push_str(text);
                                         d.cursor = d.text.len();
                                         d.attachments.clone_from(attachments);

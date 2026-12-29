@@ -248,6 +248,7 @@ pub struct SessionState {
     status: SessionStatus,
     first_turn_block: usize,
     turn_start: u32,
+    deferred_prompt: Option<NativeId>,
     recorded_end: u32,
     finished: Vec<TurnRecord>,
     usage: Option<TurnUsage>,
@@ -282,6 +283,7 @@ impl SessionState {
             status: SessionStatus { failure: resume.failure, ..SessionStatus::default() },
             first_turn_block: 0,
             turn_start: 0,
+            deferred_prompt: None,
             recorded_end: resume.next_block,
             finished: vec![],
             usage: None,
@@ -536,7 +538,23 @@ impl SessionState {
                     self.status_dirty = true;
                 }
             }
+            AgentEvent::BackgroundTurn { turn, id, pending } => {
+                if let Some(active) = self.status.turn.as_mut().filter(|a| foreground && a.id == turn && matches!(a.origin, TurnOrigin::Unknown)) {
+                    if let Some(id) = id {
+                        active.origin = TurnOrigin::Worker { id };
+                    }
+                    self.deferred_prompt = Some(pending);
+                    self.status_dirty = true;
+                }
+            }
+            AgentEvent::AssistantSuperseded { turn, key } => {
+                let stream = self.stream_mut(scope);
+                if stream.turn.as_ref() == Some(&turn) {
+                    stream.transcript.supersede(&key);
+                }
+            }
             AgentEvent::MessageSent { key } => self.main.transcript.delivered(&key, Delivery::Sent),
+            AgentEvent::SteerUnconfirmed { key } if foreground => self.main.transcript.delivered(&key, Delivery::Unconfirmed),
             AgentEvent::MessageAccepted { key } => self.main.transcript.delivered(&key, Delivery::Accepted),
             AgentEvent::CommandRejected { message, detail, reason } => {
                 let failed = foreground && message.is_some() && detail.is_some() && self.main.turn.is_none() && reason == crate::command::RejectReason::Refused;
@@ -623,6 +641,7 @@ impl SessionState {
                 self.main.transcript.delivered(message, Delivery::Accepted);
             }
             self.usage = None;
+            self.deferred_prompt = None;
             self.status.async_questions = None;
             self.turn_settings = self.status.applied.clone();
             self.reported_model = None;
@@ -701,6 +720,11 @@ impl SessionState {
                 Some(summary)
             });
             let end = self.main.transcript.len() as u32;
+            if let Some(key) = self.deferred_prompt.take() {
+                if let Some(id) = self.main.transcript.defer_prompt(&key, self.recorded_end) {
+                    self.turn_start = id.0;
+                }
+            }
             if end > self.turn_start {
                 self.recorded_end = end;
                 let user_prompt = self.status.turn.as_ref().and_then(|current| match current.origin {

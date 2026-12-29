@@ -4,6 +4,20 @@ fn key(name: &str) -> NativeId {
     name.into()
 }
 
+#[test]
+fn superseding_evicted_content_emits_a_new_empty_snapshot_for_the_current_turn_only() {
+    let mut transcript = Transcript::default();
+    transcript.text_finished(1, &key("old"), "earlier");
+    transcript.begin_turn();
+    transcript.text_finished(2, &key("stale"), "superseded");
+    transcript.take_patches();
+    transcript.evict(0, 0);
+    transcript.supersede(&key("old"));
+    transcript.supersede(&key("stale"));
+    let patches = transcript.take_patches();
+    assert!(matches!(&patches[..], [Patch::Put { block, meta }] if block.id == BlockId(1) && block.revision == 1 && meta.bytes == 0));
+}
+
 fn operation(kind: OperationKind, title: &str) -> Operation {
     Operation { invocation: None, kind, title: title.into(), input: None, cwd: None, paths: Vec::new(), background: false }
 }

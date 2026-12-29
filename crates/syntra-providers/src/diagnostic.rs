@@ -57,6 +57,79 @@ pub(crate) fn cause(text: &str) -> Option<&'static str> {
     })
 }
 
+pub(crate) fn last_error(stderr: &str) -> &str {
+    stderr.lines().rev().map(str::trim).find(|line| !line.is_empty() && !line.starts_with("(Did you mean ")).unwrap_or_default()
+}
+
+pub(crate) fn stderr_cause(stderr: &str) -> Option<&'static str> {
+    let line = last_error(stderr).to_ascii_lowercase();
+    if ["warn", "[warn", "info", "debug"].iter().any(|prefix| line.starts_with(prefix)) {
+        return None;
+    }
+    let boundary = |c: char| c.is_whitespace() || ":,;!()[]{}'\"".contains(c);
+    let signals = [
+        "invalid api key",
+        "unauthorized",
+        "authentication_error",
+        "not signed in",
+        "authentication required",
+        "invalid_api_key",
+        "http 401",
+        "status 401",
+        "permission denied",
+        "access is denied",
+        "eacces",
+        "operation not permitted",
+        "forbidden",
+        "http 403",
+        "status 403",
+        "rate limit exceeded",
+        "too many requests",
+        "http 429",
+        "status 429",
+        "service unavailable",
+        "bad gateway",
+        "internal server error",
+        "connection timed out",
+        "request timed out",
+        "deadline exceeded",
+        "connection refused",
+        "connection reset",
+        "network error",
+        "network is unreachable",
+        "stream disconnected",
+        "dns error",
+        "failed to connect",
+        "model not found",
+        "model not available",
+        "model unavailable",
+        "model does not exist",
+        "unsupported model",
+        "prompt is too long",
+        "context_length_exceeded",
+        "no space left",
+        "disk full",
+        "enospc",
+        "sandbox failed",
+        "billing_error",
+        "insufficient_quota",
+        "credit balance is too low",
+        "usage limit reached",
+        "quota exceeded",
+        "unsupported_country_region_territory",
+        "not available in your region",
+    ];
+    signals
+        .into_iter()
+        .find(|signal| {
+            line.match_indices(signal).any(|(i, m)| {
+                let rest = &line[i + m.len()..];
+                line[..i].chars().next_back().is_none_or(boundary) && (rest.chars().next().is_none_or(boundary) || rest.strip_prefix('.').is_some_and(|s| s.chars().next().is_none_or(char::is_whitespace)))
+            })
+        })
+        .and_then(cause)
+}
+
 pub(crate) fn exit(name: &str, code: Option<i32>, cause: Option<&str>) -> String {
     let exited = phrase!("exited", "завершил работу");
     let reason = cause.unwrap_or(phrase!("Check the CLI installation and reconnect.", "Проверьте установку CLI и подключитесь заново."));
