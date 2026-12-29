@@ -128,6 +128,7 @@ impl App {
             field: token(),
             context,
             icon_choices: None,
+            readable: false,
             filters: Default::default(),
             editor,
             entries: vec![],
@@ -699,13 +700,7 @@ impl App {
             }
             Panel::Approval(id, approval) => {
                 if let Some(a) = self.chats.get(&id).and_then(|c| c.status.approvals.iter().find(|a| a.request.id == approval && !a.answered && !c.answered.contains(&approval))) {
-                    let desc = match &a.request.subject {
-                        ApprovalSubject::Command { command, cwd, extra, .. } => format!("{} · {command} {}", cwd.as_deref().unwrap_or_default(), extra.join(" ")),
-                        ApprovalSubject::Edit { changes } => changes.iter().map(|v| v.path.as_str()).collect::<Vec<_>>().join(", "),
-                        ApprovalSubject::Tool { name, input } => format!("{name} · {input}"),
-                        ApprovalSubject::Questions(_) => t(L::Review).into(),
-                    };
-                    rows.push(Item::new(desc, A::Reveal(id, Some(a.block))));
+                    rows.push(Item::new(self.approval_summary(&a.request), A::Reveal(id, Some(a.block))));
                     if !matches!(a.request.subject, ApprovalSubject::Questions(_)) {
                         if let Some(chat) = self.chats.get(&id) {
                             rows.push(Item::new(t(L::Permissions), A::ApprovalMode(id)).value(l.permission(chat.applied().permissions)));
@@ -714,7 +709,10 @@ impl App {
                     if let Some(reason) = &a.request.reason {
                         rows.push(Item::new(reason, A::Disabled))
                     }
-                    if !matches!(a.request.subject, ApprovalSubject::Questions(_) | ApprovalSubject::Edit { .. }) {
+                    let decidable = !matches!(a.request.subject, ApprovalSubject::Questions(_) | ApprovalSubject::Edit { .. });
+                    if decidable && !p.readable {
+                        rows.push(Item::new(if l.0 { "Открыть запрос полностью" } else { "Open the full request" }, A::Reveal(id, Some(a.block))));
+                    } else if decidable {
                         for option in &a.request.options {
                             if option.kind != ApprovalChoice::Answer {
                                 rows.push(Item::new(l.option(option), A::Answer(id, approval, option.id.clone())))
@@ -723,6 +721,22 @@ impl App {
                     }
                 }
             }
+    fn approval_summary(&self, request: &ApprovalRequest) -> String {
+        match &request.subject {
+            ApprovalSubject::Command { command, cwd, extra, .. } => format!("{} · {command} {}", cwd.as_deref().unwrap_or_default(), extra.join(" ")),
+            ApprovalSubject::Edit { changes } => changes.iter().map(|v| v.path.as_str()).collect::<Vec<_>>().join(", "),
+            ApprovalSubject::Tool { name, input } => format!("{name} · {input}"),
+            ApprovalSubject::Questions(_) => self.lang().t(L::Review).into(),
+        }
+    }
+    fn approval_readable<B: TextBackend>(&self, ui: &mut Ui<'_, B>, id: SessionId, approval: ApprovalId) -> bool {
+        let Some(pending) = self.chats.get(&id).and_then(|c| c.status.approvals.iter().find(|a| a.request.id == approval)) else { return false };
+        let request = &pending.request;
+        let l = self.lang();
+        let width = (480. * ui.scale).min((self.size.w - 16. * ui.scale).max(1.)) - 32. * ui.scale;
+        let texts = std::iter::once(self.approval_summary(request)).chain(request.reason.clone()).chain(request.options.iter().map(|option| l.option(option)));
+        texts.into_iter().all(|text| !text.contains(char::is_control) && ui.measure(&text, Style::Control) <= width)
+    }
         }
         if rows.is_empty() {
             rows.push(row(L::Empty, A::Disabled))
@@ -790,6 +804,9 @@ impl App {
             pop.reveal |= pop.entries.get(pop.selected).is_none_or(|i| Some(&i.action) != previous);
             pop.entries = next;
             pop.workers_changed = false;
+            if let Panel::Approval(id, approval) = pop.kind {
+                pop.readable = self.approval_readable(ui, id, approval);
+            }
         } else if !refreshing && !matches!(pop.kind, Panel::Workers(..) | Panel::AllWorkers { .. }) && !matches!(&pop.kind, Panel::Diff(view) if view.valid(self)) {
             if let Panel::Working(page) = &mut pop.kind {
                 if let Some(A::Working(id)) = pop.entries.get(pop.selected).map(|item| &item.action) {

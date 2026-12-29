@@ -403,6 +403,7 @@ struct Popup {
     link_text: Option<String>,
     viewer: Option<Box<viewer::Viewer>>,
     icon_choices: Option<Vec<(IconInfo, resources::ProjectIcon)>>,
+    readable: bool,
     kind: Panel,
     anchor: Rect,
     field: u64,
