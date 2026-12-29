@@ -127,5 +127,5 @@ fn read_token(stream: &UnixStream) -> Option<Option<String>> {
     let mut line = String::new();
     BufReader::new(stream.take(TOKEN_LIMIT)).read_line(&mut line).ok()?;
     let token = line.strip_suffix('\n')?;
-    Some((!token.is_empty()).then(|| token.to_owned()))
+    Some((!token.is_empty() && !token.contains('\0')).then(|| token.to_owned()))
 }

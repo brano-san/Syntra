@@ -148,6 +148,21 @@ impl Desktop {
     }
 }
 
+fn executable(shown: bool) -> Error {
+    let reason = if shown {
+        phrase!(
+            "The file is marked as executable, so Syntra shows it in the file manager instead of opening it. Clear the executable permission to open it here.",
+            "Файл помечен как исполняемый, поэтому Syntra показывает его в файловом менеджере и не открывает. Чтобы открыть файл отсюда, снимите разрешение на выполнение."
+        )
+    } else {
+        phrase!(
+            "The file is marked as executable, so Syntra does not open it, and the file manager could not show it. Clear the executable permission to open it here.",
+            "Файл помечен как исполняемый, поэтому Syntra его не открывает, а файловый менеджер не смог его показать. Чтобы открыть файл отсюда, снимите разрешение на выполнение."
+        )
+    };
+    Error::Service(reason.into())
+}
+
 fn opened(success: bool, message: &'static str) -> Result<()> {
     if success {
         Ok(())
@@ -235,16 +250,7 @@ impl WorkPort for Desktop {
         let path = native_path(&source)?;
         match action {
             OpenAction::Open if open_document(&path) || path.is_dir() => opened(platform::open_path(&path), phrase!("Check access and the default application for this file type.", "Проверьте права доступа и приложение по умолчанию для этого типа файлов.")),
-            OpenAction::Open if executable_text(&path) => {
-                platform::reveal_path(&path);
-                Err(Error::Service(
-                    phrase!(
-                        "The file is marked as executable, so Syntra shows it in the file manager instead of opening it. Clear the executable permission to open it here.",
-                        "Файл помечен как исполняемый, поэтому Syntra показывает его в файловом менеджере и не открывает. Чтобы открыть файл отсюда, снимите разрешение на выполнение."
-                    )
-                    .into(),
-                ))
-            }
+            OpenAction::Open if executable_text(&path) => Err(executable(platform::reveal_path(&path))),
             OpenAction::Open | OpenAction::Reveal => opened(platform::reveal_path(&path), phrase!("The file manager could not show this item. Check that the folder still exists.", "Файловый менеджер не смог показать объект. Проверьте, существует ли папка.")),
             OpenAction::Preview(_) => Err(Error::Unsupported),
             OpenAction::CopyImage => self.ask(Ask::CopyPng(encode_png(&image.ok_or(Error::InvalidData)?)?)),

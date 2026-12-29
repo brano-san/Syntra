@@ -64,6 +64,23 @@ fn a_silent_window_refuses_and_a_closed_one_leaves_no_socket() {
 }
 
 #[test]
+fn a_malformed_token_is_dropped() {
+    let folder = Folder::new();
+    let path = address(&folder.0, &folder.0.join("syntra.db")).unwrap();
+    let (outbox, inbox) = channel();
+    listen_at(&outbox, path.clone(), Arc::new(Wake)).unwrap();
+    let requests = inbox.requests.clone();
+    let window = std::thread::spawn(move || {
+        let activation = requests.recv_timeout(Duration::from_secs(5)).unwrap();
+        let token = activation.token.clone();
+        activation.accept();
+        token
+    });
+    assert!(ask(&path, "token\0"));
+    assert_eq!(window.join().unwrap(), None);
+}
+
+#[test]
 fn each_data_folder_has_its_own_address() {
     let (one, two) = (Folder::new(), Folder::new());
     let runtime = Path::new("/run/user/1000");

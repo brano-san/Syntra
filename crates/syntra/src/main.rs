@@ -10,8 +10,8 @@ fn report(error: &syntra_linux::LinuxError) {
     use std::io::IsTerminal;
     syntra_gfx::diagnostics::warn(error.code());
     if !std::io::stderr().is_terminal() {
-        let title = syntra_core::phrase!("Syntra could not open its window", "Не удалось открыть окно Syntra");
-        syntra_linux::notify(&syntra_core::phrase::pick(title, locale::russian_system()), &error.to_string());
+        let [title, body] = syntra::startup::failure(error, locale::russian_system());
+        syntra_linux::notify(&title, &body);
     }
 }
 

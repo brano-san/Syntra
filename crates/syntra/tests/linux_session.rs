@@ -16,6 +16,13 @@ impl Drop for Process {
 }
 
 struct Folder(PathBuf);
+impl Folder {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!("ls-{}", &syntra_core::ids::NativeId::unique().as_str()[..8]));
+        std::fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
 impl Drop for Folder {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
@@ -43,9 +50,9 @@ fn a_second_start_shows_the_open_window_and_sigterm_closes_it() {
     let mut server = Process(server);
     let mut number = String::new();
     BufReader::new(server.0.stdout.take().unwrap()).read_line(&mut number).unwrap();
-    let folder = Folder(std::env::temp_dir().join(format!("ls-{}", std::process::id())));
+    let folder = Folder::new();
     let runtime = folder.0.join("run");
-    std::fs::create_dir_all(&runtime).unwrap();
+    std::fs::create_dir(&runtime).unwrap();
     std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
     let start = || {
         let mut command = Command::new(env!("CARGO_BIN_EXE_syntra"));

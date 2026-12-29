@@ -49,3 +49,11 @@ fn the_executable_bit_blocks_only_texts_that_can_be_scripts() {
     assert!(!open_document(&text) && executable_text(&text));
     std::fs::remove_file(text).unwrap();
 }
+
+#[test]
+fn a_file_manager_failure_is_not_reported_as_shown() {
+    let shown = syntra_core::phrase::pick(&executable(true).to_string(), false).into_owned();
+    let failed = syntra_core::phrase::pick(&executable(false).to_string(), false).into_owned();
+    assert!(shown.contains("shows it in the file manager"));
+    assert!(!failed.contains("shows it") && failed.contains("could not show it"));
+}
