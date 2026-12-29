@@ -72,7 +72,7 @@ impl Engine {
     pub(super) fn pause_queue(&mut self, id: SessionId, why: QueuePause) {
         self.abort_resume(id);
         if matches!(why, QueuePause::Settings | QueuePause::Archive | QueuePause::Stop) {
-            self.cancel_unwritten(id);
+            self.cancel_unwritten_for(id, why == QueuePause::Settings);
         }
         if let Some(q) = self.queues.get_mut(&id) {
             if matches!(q.gate, Gate::Paused(QueuePause::Storage)) && why == QueuePause::Connection {
@@ -136,6 +136,9 @@ impl Engine {
         if resume {
             let Some(s) = self.sessions.get_mut(&id) else { return };
             s.resuming = Some(sub);
+            if s.restarting.is_some() {
+                return;
+            }
             if s.connection().is_none() {
                 self.reconnect(id);
             }

@@ -170,6 +170,13 @@ pub enum AgentEvent {
         message: NativeId,
     },
     UsageLimit(UsageLimit),
+    InterruptRejected {
+        turn: NativeId,
+        detail: String,
+    },
+    WakeupScheduled {
+        at_ms: i64,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -265,6 +272,8 @@ pub struct Capabilities {
     pub remote_control_available: Option<bool>,
     #[serde(default)]
     pub remote_control_auto_enable: Option<bool>,
+    #[serde(default)]
+    pub api_key_billing: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

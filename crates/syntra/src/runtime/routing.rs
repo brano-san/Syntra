@@ -42,12 +42,22 @@ impl Engine {
                 Some(text) => localize(text),
                 None => *detail = Some(self.local(rejection(*reason))),
             },
+            AgentEvent::InterruptRejected { detail, .. } => localize(detail),
             AgentEvent::TurnEnded { outcome: TurnOutcome::Failed { message }, .. } => localize(message),
             _ => {}
         }
         if scope == Scope::Foreground {
             if let AgentEvent::CommandRejected { message: Some(key), .. } = &event {
                 self.continuation_rejected(id, key);
+            }
+        }
+        if scope == Scope::Foreground && matches!(&event, AgentEvent::MessageSent { .. } | AgentEvent::MessageAccepted { .. } | AgentEvent::TurnStarted { .. }) {
+            if let Some(slot) = self.sessions.get_mut(&id).filter(|s| s.connection().is_some() && s.meta.history.claude_unwritten) {
+                Arc::make_mut(&mut slot.meta.history).claude_unwritten = false;
+                if let Some(external) = &slot.meta.external_id {
+                    slot.open = Open::Resume(external.clone());
+                    self.save_history(id);
+                }
             }
         }
         self.queue_event(id, &scope, &event);
@@ -68,6 +78,9 @@ impl Engine {
             let capture = scope == Scope::Foreground && matches!(&event, AgentEvent::TurnStarted { turn, .. } if !slot.state.during(&scope, turn));
             metrics::event(&event);
             slot.state.apply(SessionEvent { connection, session: id, scope, event, at_ms: self.ms });
+            if !slot.state.status().turn.as_ref().is_some_and(|t| t.interrupting) {
+                slot.interrupt_deadline = None;
+            }
             if capture {
                 slot.edit_preview = None;
                 if let Some(base) = self.pool.git_base(&slot.meta.root) {
@@ -176,13 +189,23 @@ impl Engine {
     }
 
     pub(super) fn cancel_unwritten(&mut self, id: SessionId) {
+        self.cancel_unwritten_for(id, false);
+    }
+
+    pub(super) fn cancel_unwritten_for(&mut self, id: SessionId, settings: bool) {
+        let detail = if settings {
+            phrase!("Message not sent because chat settings changed. Review the settings before resending.", "Сообщение не отправлено из-за изменения настроек чата. Проверьте настройки перед повторной отправкой.")
+        } else {
+            rejection(RejectReason::Busy)
+        };
         let Some(s) = self.sessions.get_mut(&id) else { return };
         let Some(conn) = s.connection() else { return };
         if let Some(pending) = s.pending.take() {
+            s.state.billing_confirmation(None);
             if let Some(p) = self.processes.get_mut(&conn) {
                 p.deferred.retain(|session| *session != id);
             }
-            self.reject(id, Some(pending.submission.message), RejectReason::Busy);
+            self.reject_with(id, Some(pending.submission.message), RejectReason::Busy, detail);
             return;
         }
         let Some(key) = s.waiting.as_ref() else { return };
@@ -190,8 +213,20 @@ impl Engine {
         if s.permitted.is_some() || buffered {
             let key = s.waiting.take();
             s.permitted = None;
-            self.reject(id, key, RejectReason::Busy);
+            self.reject_with(id, key, RejectReason::Busy, detail);
             self.disconnect(id, DisconnectReason::Requested, String::new());
+        }
+    }
+
+    pub(super) fn api_billing(&mut self, id: SessionId, conn: ConnectionId, key: NativeId, allow: bool) {
+        let Some(s) = self.sessions.get_mut(&id).filter(|s| s.connection() == Some(conn) && s.state.status().billing_confirmation.as_ref() == Some(&key) && s.pending.as_ref().is_some_and(|p| p.submission.message == key)) else { return };
+        s.state.billing_confirmation(None);
+        if allow {
+            s.billing_confirmed = true;
+            self.dispatch(id);
+        } else {
+            s.pending = None;
+            self.reject_with(id, Some(key), RejectReason::Busy, phrase!("API billing declined. Message not sent.", "Оплата по API отклонена. Сообщение не отправлено."));
         }
     }
 
@@ -206,6 +241,10 @@ impl Engine {
         }
         if let Some(reason) = self.processes.get(&conn).and_then(|p| p.account_error(s.meta.history.account)) {
             self.disconnect(id, reason, String::new());
+            return;
+        }
+        if !s.billing_confirmed && s.meta.provider == ProviderKind::Claude && s.state.status().ready.as_ref().is_some_and(|r| r.capabilities.api_key_billing) {
+            s.state.billing_confirmation(s.pending.as_ref().map(|p| p.submission.message.clone()));
             return;
         }
         if let Some(p) = self.processes.get_mut(&conn).filter(|p| p.writing.is_some()) {
@@ -251,6 +290,23 @@ impl Engine {
         s.waiting = Some(message);
         let now = self.ms;
         self.call(conn, |a, out| a.command(now, id, command, out));
+    }
+
+    pub(super) fn force_stop(&mut self, id: SessionId, connection: ConnectionId, turn: NativeId, members: Vec<SessionId>) {
+        let Some(s) = self.sessions.get(&id).filter(|s| s.connection() == Some(connection)) else {
+            self.reject(id, None, RejectReason::StaleConnection);
+            return;
+        };
+        if !s.during(&turn) || !s.state.status().force_stop_available {
+            self.reject(id, None, RejectReason::StaleTurn);
+            return;
+        }
+        if !self.processes.get(&connection).is_some_and(|p| p.members.len() == members.len() && p.members.iter().all(|member| members.contains(member))) {
+            self.reject_with(id, None, RejectReason::Busy, phrase!("The chats sharing this process changed. Review the list again.", "Список чатов этого процесса изменился. Проверьте его ещё раз."));
+            return;
+        }
+        let detail = self.local(phrase!("Process stopped by request. The result is unknown. Check the chat before resending.", "Процесс остановлен по запросу. Результат неизвестен. Проверьте чат перед повторной отправкой."));
+        self.stop(connection, DisconnectReason::ProcessExited, detail);
     }
 
     pub(super) fn command(&mut self, envelope: CommandEnvelope) {
@@ -326,6 +382,9 @@ impl Engine {
             }
             if let Some(turn) = interrupt {
                 s.state.interrupting(&turn);
+                if !s.meta.provider.is_acp() {
+                    s.interrupt_deadline = Some((turn, self.now + Duration::from_secs(15)));
+                }
                 self.pause_queue(id, QueuePause::Stop);
             }
         }
@@ -387,6 +446,15 @@ impl Engine {
             }
             if routed.scope == Scope::Foreground {
                 match routed.event {
+                    AgentEvent::WakeupScheduled { at_ms } => {
+                        if self.wakeups && at_ms > self.ms && at_ms <= self.ms.saturating_add(86_400_000) {
+                            if let Some(s) = self.sessions.get_mut(&id).filter(|s| s.meta.provider == ProviderKind::Claude) {
+                                s.wakeup_due = Some(self.now + Duration::from_millis((at_ms - self.ms) as u64));
+                                s.state.wakeup(Some(at_ms));
+                            }
+                        }
+                        continue;
+                    }
                     AgentEvent::Ready(ready) => {
                         self.attached(conn, id, ready);
                         attached.push(id);

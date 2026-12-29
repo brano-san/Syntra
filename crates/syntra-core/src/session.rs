@@ -19,6 +19,10 @@ pub struct SessionStatus {
     pub applied: Option<ProviderSettings>,
     pub effective_model: Option<String>,
     pub turn: Option<Turn>,
+    pub force_stop_available: bool,
+    pub interrupt_rejections: u64,
+    pub wakeup_ms: Option<i64>,
+    pub billing_confirmation: Option<NativeId>,
     pub last_outcome: Option<TurnOutcome>,
     pub failure: Option<FailureKind>,
     pub last_finished_turn: Option<NativeId>,
@@ -399,6 +403,27 @@ impl SessionState {
         true
     }
 
+    pub fn wakeup(&mut self, at_ms: Option<i64>) {
+        if self.status.wakeup_ms != at_ms {
+            self.status.wakeup_ms = at_ms;
+            self.changed_status();
+        }
+    }
+
+    pub fn offer_force_stop(&mut self, turn: &NativeId) {
+        if self.status.turn.as_ref().is_some_and(|t| t.id == *turn && t.interrupting) && !self.status.force_stop_available {
+            self.status.force_stop_available = true;
+            self.changed_status();
+        }
+    }
+
+    pub fn billing_confirmation(&mut self, message: Option<NativeId>) {
+        if self.status.billing_confirmation != message {
+            self.status.billing_confirmation = message;
+            self.changed_status();
+        }
+    }
+
     pub fn answered(&mut self, id: ApprovalId) -> bool {
         self.mark_answered(id, true)
     }
@@ -538,6 +563,15 @@ impl SessionState {
             }
             AgentEvent::MessageSent { key } => self.main.transcript.delivered(&key, Delivery::Sent),
             AgentEvent::MessageAccepted { key } => self.main.transcript.delivered(&key, Delivery::Accepted),
+            AgentEvent::InterruptRejected { turn, detail } => {
+                if let Some(active) = self.status.turn.as_mut().filter(|t| foreground && t.id == turn && t.interrupting) {
+                    active.interrupting = false;
+                    self.status.interrupt_rejections = self.status.interrupt_rejections.wrapping_add(1);
+                    self.status.force_stop_available = false;
+                    self.status_dirty = true;
+                    self.main.transcript.notice(at_ms, Severity::Warning, detail, None);
+                }
+            }
             AgentEvent::CommandRejected { message, detail, reason } => {
                 let failed = foreground && message.is_some() && detail.is_some() && self.main.turn.is_none() && reason == crate::command::RejectReason::Refused;
                 if let Some(message) = message {
@@ -722,6 +756,7 @@ impl SessionState {
                 });
             }
             self.status.turn = None;
+            self.status.force_stop_available = false;
             self.status_dirty = true;
             if after_failure || outcome != TurnOutcome::Completed {
                 self.status.async_questions = None;
@@ -854,6 +889,9 @@ impl SessionState {
         }
         self.status.link = if quiet { Link::Idle } else { Link::Lost { reason, detail, resumable } };
         self.status.connection = None;
+        self.status.wakeup_ms = None;
+        self.status.force_stop_available = false;
+        self.status.billing_confirmation = None;
         self.status.last_finished_turn = None;
         self.status.turn_files = None;
         self.edits = Edits::default();

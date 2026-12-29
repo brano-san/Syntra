@@ -203,7 +203,7 @@ pub fn bind(db: &Connection, id: SessionId, external: NativeId, facts: Option<Ta
         contact(db, &m.root.target, &facts)?;
         m.facts.get_or_insert_with(|| Arc::new(facts));
     }
-    m.external_id = Some(external.clone());
+    m.bind_external(external.clone());
     db.execute("UPDATE sessions SET external_id=?,meta=? WHERE id=?", (external.as_str(), to_record(&m)?, id.0))?;
     Ok(())
 }

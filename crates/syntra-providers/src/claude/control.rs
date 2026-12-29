@@ -60,6 +60,7 @@ impl ClaudeAdapter {
 
     fn initialize(&mut self, data: &Value, out: &mut Outbox) {
         self.initialized = true;
+        self.remote_enabled = data["remote_control_auto_enable"] == true;
         self.remote_available = data["remote_control_available"] == true;
         self.account_tag = init_account_tag(data);
         let account = &data["account"];
@@ -146,6 +147,7 @@ impl ClaudeAdapter {
                     images: true,
                     sandbox_enabled: data["sandbox_enabled"].as_bool(),
                     remote_control_available: data["remote_control_available"].as_bool(),
+                    api_key_billing: account["apiKeySource"] == "ANTHROPIC_API_KEY",
                     remote_control_auto_enable: data["remote_control_auto_enable"].as_bool(),
                     ..Capabilities::default()
                 },
@@ -204,7 +206,12 @@ impl ClaudeAdapter {
                 self.disconnect(out, error, DisconnectReason::ProtocolError, detail.into());
             }
             Control::Usage(asked) => self.usage(asked, success, data, error, out),
-            Control::Remote(request) => self.emit(out, AgentEvent::CommandResult { request, rows: success.then(Vec::new) }),
+            Control::Remote(request, enabled) => {
+                if success {
+                    self.remote_enabled = enabled;
+                }
+                self.emit(out, AgentEvent::CommandResult { request, rows: success.then(Vec::new) })
+            }
             Control::LiveMode(mode, request) => {
                 self.mode_unconfirmed = !success;
                 if success {
@@ -256,7 +263,8 @@ impl ClaudeAdapter {
             Control::Interrupt(turn) => {
                 if !success && self.interrupt.as_ref() == Some(&turn) {
                     self.interrupt = None;
-                    self.reject(out, None, RejectReason::Refused, reason.or(Some(phrase!("Claude Code did not confirm the stop request. Check whether the turn is still running.", "Claude Code не подтвердил остановку. Проверьте, продолжается ли ход."))))
+                    let detail = reason.unwrap_or(phrase!("Claude Code did not confirm the stop request. Check whether the turn is still running.", "Claude Code не подтвердил остановку. Проверьте, продолжается ли ход."));
+                    self.emit(out, AgentEvent::InterruptRejected { turn, detail: detail.into() })
                 }
             }
             Control::Stop(_) if !success => self.reject(out, None, RejectReason::Refused, reason.or(Some(phrase!("Claude Code could not stop the agent. Check whether it is still running.", "Claude Code не смог остановить агента. Проверьте, продолжает ли он работу.")))),

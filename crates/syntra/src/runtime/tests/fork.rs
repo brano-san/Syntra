@@ -109,6 +109,10 @@ fn sandbox_restart_only_changes_the_observed_process() {
     let (mut e, log) = engine();
     let conn = start(&mut e, &log, A, ProviderKind::Claude);
     e.effect(Effect::SandboxClaude { session: A, connection: conn, enforce: true });
+    assert_eq!(e.sessions[&A].connection(), None);
+    advance(&mut e, 1200);
+    assert_eq!(e.sessions[&A].connection(), None);
+    exit(&mut e, conn);
     let next = e.sessions[&A].connection().unwrap();
     assert_ne!(conn, next);
     assert!(log.host.lock().unwrap().iter().any(|cmd| matches!(cmd,HostCommand::Spawn{connection,launch,..} if *connection==next && launch.args.iter().any(|s|s.contains("allowUnsandboxedCommands")))));
@@ -122,12 +126,21 @@ fn restart_claude_replaces_only_the_observed_idle_process() {
     e.effect(Effect::RestartClaude { session: A, connection: sibling });
     assert_eq!(e.sessions[&A].connection(), Some(conn));
     e.effect(Effect::RestartClaude { session: A, connection: conn });
+    e.effect(Effect::Submit(submit(A)));
+    assert!(e.sessions[&A].resuming.is_some());
+    assert_eq!(e.sessions[&A].connection(), None);
+    advance(&mut e, 1200);
+    assert_eq!(e.sessions[&A].connection(), None);
+    exit(&mut e, conn);
     let next = e.sessions[&A].connection().unwrap();
     assert_ne!(next, conn);
-    assert_eq!(e.sessions[&A].open, Open::Resume("wanted-1".into()));
+    assert_eq!(e.sessions[&A].open, Open::New { wanted: "wanted-1".into() });
     assert_eq!(e.sessions[&B].connection(), Some(sibling));
     assert!(log.host.lock().unwrap().iter().any(|cmd| matches!(cmd, HostCommand::Kill { connection, .. } if *connection == conn)));
     e.effect(Effect::RestartClaude { session: A, connection: conn });
     assert_eq!(e.sessions[&A].connection(), Some(next));
     assert!(log.commands.lock().unwrap().is_empty());
+    e.host_event(HostEvent::Spawned { connection: next, executable: "cli".into() });
+    ack(&mut e, log.ticket(|w| matches!(w, Write::Submit { .. })));
+    assert_eq!(log.commands.lock().unwrap().len(), 1);
 }

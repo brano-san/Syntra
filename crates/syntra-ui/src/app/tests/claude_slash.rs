@@ -113,3 +113,20 @@ fn acp_slash_with_leading_whitespace_never_reaches_submission() {
     assert_eq!(app.chats[&id].editor.draft.text, "  /review");
     assert!(app.toast.is_some() && app.chats[&id].pending.is_none());
 }
+
+#[test]
+fn loop_review_warns_about_the_idle_timeout() {
+    for russian in [true, false] {
+        let mut a = scene(1);
+        a.settings.language = if russian { Language::Russian } else { Language::English };
+        let id = a.current().unwrap();
+        let c = a.chats.get_mut(&id).unwrap();
+        c.meta.provider = ProviderKind::Claude;
+        c.status.turn = None;
+        let conn = c.status.connection.unwrap();
+        c.commands = Some((conn, vec!["loop".into()]));
+        c.editor.insert("/loop 30m check", false);
+        a.confirm_slash(id, conn, "loop", &mut Window::default());
+        assert!(a.popup.as_ref().unwrap().entries.iter().any(|item| item.name.contains(if russian { "10 минут" } else { "10 idle minutes" })));
+    }
+}

@@ -39,10 +39,20 @@ impl App {
         let project = if c.meta.projectless() { l.t(L::Projectless) } else { self.projects.iter().find(|p| p.id == c.meta.project).map_or(l.t(L::Project), |p| &p.name) };
         let toolbar = footer::Footer::new(ui, self, c, project, column);
         let clearing = c.clearing.is_some();
+        let wakeup = c.status.connection.zip(c.status.wakeup_ms);
+        let billing = c.status.connection.zip(c.status.billing_confirmation.clone());
+        let api = c.status.link == Link::Ready && c.status.ready.as_ref().is_some_and(|r| r.capabilities.api_key_billing);
         let status = if clearing {
             l.t(if c.pending.is_some() { L::ClearQueued } else { L::ClearWaiting }).to_owned()
         } else if c.clear_failed {
             l.t(L::ClearRetry).to_owned()
+        } else if billing.is_some() {
+            ui.say("API key · Confirm usage charges to send", "API-ключ · Подтвердите оплату для отправки").to_owned()
+        } else if let Some((_, at)) = wakeup {
+            let clock = l.clock(at.saturating_add(self.utc_offset_ms), now_ms().saturating_add(self.utc_offset_ms));
+            format!("{} {clock} · {}", ui.say("Wake at", "Пробуждение в"), ui.say("Stop waiting", "Отменить ожидание"))
+        } else if api {
+            ui.say("API key · Usage billing", "API-ключ · Оплата по расходу").to_owned()
         } else {
             self.codex_status(c, l)
         };
@@ -210,7 +220,9 @@ impl App {
                     node.help = Some(ui.say("Steer the active turn without stopping it", "Уточнить текущий ход без остановки").into());
                 }
             }
-            if interrupting {
+            if c.status.force_stop_available {
+                (Action::Open(Panel::ForceStop(id, conn, turn)), L::Stop)
+            } else if interrupting {
                 (Action::Disabled, L::Stop)
             } else if c.status.ready.as_ref().is_some_and(|r| r.capabilities.interrupt) {
                 (Action::Stop(id, conn, turn), L::Stop)
@@ -236,7 +248,7 @@ impl App {
             (if folder.is_none() && filled && self.settings.enabled(c.meta.provider) { Action::Submit(id, None) } else { Action::Disabled }, hint)
         };
         let enabled = a != Action::Disabled;
-        let busy = if generating { interrupting } else { sending || c.attaching > 0 };
+        let busy = if generating { interrupting && !enabled } else { sending || c.attaching > 0 };
         let failed = matches!(c.status.link, Link::Lost { .. }) && !generating;
         let (fill, ink) = if !enabled {
             (p.track, p.secondary)
@@ -262,7 +274,11 @@ impl App {
             ui.gfx.dl.polyline(&[(8.5, 15.), (15., 8.5), (21.5, 15.)].map(|(x, y)| (send.x + x * k, send.y + y * k)), 2. * k, ink)
         }
         if let Some(node) = self.surface.put(send, a, Role::Button, l.t(hint)) {
-            if interrupting {
+            if c.status.force_stop_available {
+                node.show_help = true;
+                node.name = ui.say("Stop chat process", "Остановить процесс чата").into();
+                node.help = Some(node.name.clone());
+            } else if interrupting {
                 node.help = Some(ui.say("Stopping…", "Остановка…").into());
             } else if generating && enabled {
                 node.show_help = true;
@@ -292,10 +308,30 @@ impl App {
                 ui.label(keep_area, keep, Style::Caption, p.blue);
                 self.surface.put(keep_area, Action::KeepContext(id), Role::Button, keep);
             } else {
-                ui.label(row, &status, Style::Caption, if clearing { p.blue } else { p.secondary });
+                ui.label(
+                    row,
+                    &status,
+                    Style::Caption,
+                    if api {
+                        p.amber
+                    } else if clearing {
+                        p.blue
+                    } else {
+                        p.secondary
+                    },
+                );
             }
             if clearing {
                 self.surface.put(row, Action::Disabled, Role::Status, &status);
+            } else if let Some((conn, key)) = billing {
+                self.surface.put(row, Action::Open(Panel::ApiBilling(id, conn, key)), Role::Button, &status);
+            } else if let Some((conn, at)) = wakeup {
+                if let Some(node) = self.surface.put(row, Action::CancelWakeupWait(id, conn, at), Role::Button, &status) {
+                    node.help = Some(ui.say("Resume the idle timeout. Claude may still wake up.", "Вернуть таймер простоя. Claude всё ещё может проснуться.").into());
+                    node.show_help = true;
+                }
+            } else if api {
+                self.surface.put(row, Action::Open(Panel::Accounts(Some(id))), Role::Status, &status);
             } else if !c.clear_failed && !status.is_empty() {
                 self.surface.put(row, Action::Open(Panel::CodexExtra(id, L::CodexStatusline)), Role::Status, &status);
             }

@@ -573,6 +573,24 @@ fn million_words() {
 }
 
 #[test]
+fn claude_reservation_survives_reopen_until_delivery() {
+    let tmp = Temp::new();
+    let db = tmp.setup();
+    let external = NativeId::from("reserved");
+    run(db.bind_external(S, external.clone(), None));
+    drop(db);
+    let db = tmp.open();
+    let mut saved = run(db.load(S)).meta;
+    assert!(saved.history.claude_unwritten);
+    Arc::make_mut(&mut saved.history).claude_unwritten = false;
+    run(db.set_history(saved, Some(external.clone()), None));
+    run(db.bind_external(S, external, None));
+    drop(db);
+    let db = tmp.open();
+    assert!(!run(db.load(S)).meta.history.claude_unwritten);
+}
+
+#[test]
 fn catalog_roundtrip_and_first_contact() {
     let tmp = Temp::new();
     let db = tmp.setup();

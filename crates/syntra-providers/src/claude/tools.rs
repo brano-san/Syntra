@@ -9,6 +9,7 @@ pub(super) struct Call {
     pub denied: bool,
     pub ended: bool,
     task: Option<PlanStep>,
+    wake_seconds: Option<i64>,
     path: Option<String>,
     pub assignment: Option<Arc<str>>,
 }
@@ -96,7 +97,7 @@ impl ClaudeAdapter {
             if self.calls.len() >= 2 * LIMIT {
                 return None;
             }
-            let call = Call { raw: raw.into(), scope: scope.clone(), name: name.into(), started: false, denied: false, ended: false, task: None, path: None, assignment: None };
+            let call = Call { raw: raw.into(), scope: scope.clone(), name: name.into(), started: false, denied: false, ended: false, task: None, wake_seconds: None, path: None, assignment: None };
             self.workers.bind(call.raw.clone(), key.clone());
             self.calls.insert(key.clone(), call);
         }
@@ -140,7 +141,8 @@ impl ClaudeAdapter {
         let input = &b["input"];
         let name = string(b, "name");
         let path = ["file_path", "notebook_path", "path"].into_iter().find_map(|k| input[k].as_str().map(str::to_owned));
-        let mut call = Call { raw: raw.into(), scope: scope.clone(), name: name.into(), started: true, denied, ended: false, task: None, path: path.clone(), assignment: None };
+        let wake_seconds = (name == "ScheduleWakeup" && *scope == Scope::Foreground).then(|| input["seconds"].as_i64().or_else(|| input["delay_seconds"].as_i64())).flatten().filter(|seconds| (1..=86400).contains(seconds));
+        let mut call = Call { raw: raw.into(), scope: scope.clone(), name: name.into(), started: true, denied, ended: false, task: None, wake_seconds, path: path.clone(), assignment: None };
         self.workers.bind(call.raw.clone(), key.clone());
         if !is_plan(name) {
             let op = operation(name, input, path);
@@ -258,6 +260,11 @@ impl ClaudeAdapter {
         } else {
             OperationStatus::Succeeded
         };
+        if status == OperationStatus::Succeeded && data["success"] != false && data["error"].is_null() {
+            if let Some(seconds) = call.as_ref().filter(|c| !c.ended).and_then(|c| c.wake_seconds) {
+                self.emit(out, AgentEvent::WakeupScheduled { at_ms: now.saturating_add(seconds * 1000) });
+            }
+        }
         let mut text = std::borrow::Cow::Borrowed("");
         let content = &b["content"];
         for (i, part) in items(content).iter().enumerate() {

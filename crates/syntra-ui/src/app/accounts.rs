@@ -67,6 +67,9 @@ impl App {
                 rows.push(Item::new(format!("{} · {}", provider.label(), l.target(target)), Action::Disabled).decor(Decor::Heading));
                 for scope in scopes {
                     let mut name = self.login_name(&scope);
+                    if matches!(self.setup.get(&(provider, target.clone(), scope.login)), Some(ProviderSetup::Ready { capabilities, .. }) if capabilities.api_key_billing) {
+                        name.push_str(say(" · API key · Usage billing", " · API-ключ · Оплата по расходу"));
+                    }
                     if preferred == scope.login {
                         name.push_str(say(" · Default", " · По умолчанию"))
                     }

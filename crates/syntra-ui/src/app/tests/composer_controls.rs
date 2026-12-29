@@ -190,6 +190,8 @@ fn stop_is_busy_until_confirmation_and_cannot_be_submitted_twice() {
     let id = a.current().unwrap();
     let c = a.chats.get_mut(&id).unwrap();
     c.interrupt = c.live();
+    let update = Batch { session: id, from: c.revision, through: c.revision + 1, changes: Arc::new(vec![Change::Status(Box::new(c.status.clone()))]) };
+    a.update(Update::Session(update));
     frame(&mut a, 1100.);
     let stop = a.surface.tree.nodes.iter().find(|n| n.role == Role::Button && n.name == a.lang().t(L::Stop)).unwrap();
     assert!(!stop.enabled);
@@ -614,4 +616,76 @@ fn expansion_is_continuous_across_reversals_resize_and_split_with_no_footer() {
         assert_eq!(a.current(), Some(id));
         assert_eq!(a.focus, Region::Composer);
     }
+}
+
+#[test]
+fn lifecycle_buttons_follow_connection_turn_and_billing_state() {
+    for width in [360., 1100.] {
+        let mut a = scene(1);
+        let id = a.current().unwrap();
+        let (conn, turn) = a.chats[&id].live().unwrap();
+        let chat = a.chats.get_mut(&id).unwrap();
+        chat.interrupt = chat.live();
+        chat.status.turn.as_mut().unwrap().interrupting = true;
+        chat.status.force_stop_available = true;
+        frame(&mut a, width);
+        let panel = Panel::ForceStop(id, conn, turn.clone());
+        button(&a, &Action::Open(panel.clone()));
+        a.show(panel, Rect::default());
+        frame(&mut a, width);
+        let popup = a.popup.take().unwrap();
+        assert!(popup.confirmation());
+        assert_eq!(popup.entries.last().unwrap().action, Action::ForceStop(id, conn, turn.clone(), vec![id]));
+        let chat = &a.chats[&id];
+        let mut status = chat.status.clone();
+        status.force_stop_available = false;
+        status.interrupt_rejections += 1;
+        status.turn.as_mut().unwrap().interrupting = false;
+        a.update(Update::Session(Batch { session: id, from: chat.revision, through: chat.revision + 1, changes: Arc::new(vec![Change::Status(Box::new(status))]) }));
+        frame(&mut a, width);
+        button(&a, &Action::Stop(id, conn, turn));
+        let chat = a.chats.get_mut(&id).unwrap();
+        chat.status.turn = None;
+        chat.meta.provider = ProviderKind::Claude;
+        chat.status.ready.as_mut().unwrap().capabilities.api_key_billing = true;
+        chat.status.billing_confirmation = Some("msg".into());
+        frame(&mut a, width);
+        let panel = Panel::ApiBilling(id, conn, "msg".into());
+        button(&a, &Action::Open(panel.clone()));
+        a.show(panel, Rect::default());
+        frame(&mut a, width);
+        let popup = a.popup.take().unwrap();
+        assert!(popup.confirmation());
+        assert_eq!(popup.entries.last().unwrap().action, Action::ApiBilling(id, conn, "msg".into(), true));
+        let chat = a.chats.get_mut(&id).unwrap();
+        chat.status.billing_confirmation = None;
+        chat.status.wakeup_ms = Some(900000);
+        frame(&mut a, width);
+        button(&a, &Action::CancelWakeupWait(id, conn, 900000));
+    }
+}
+
+#[test]
+fn reopening_failed_chat_refreshes_history_and_preserves_draft() {
+    let mut a = scene(1);
+    frame(&mut a, 960.);
+    let id = a.current().unwrap();
+    a.update(Update::HistoryFailed(id));
+    a.drain();
+    let chat = a.chats.get_mut(&id).unwrap();
+    chat.editor.draft.text = "unsent draft".into();
+    chat.hide(&mut a.effects);
+    a.effects.clear();
+    chat.show(&mut a.effects);
+    assert!(matches!(a.effects.as_slice(), [Effect::OpenSession { meta, .. }] if meta.id == id));
+    let stored = StoredSession { meta: chat.meta.clone(), revision: 3, blocks: 1, workers: Workers::default(), draft: Draft::default(), view: ViewState::default() };
+    a.effects.clear();
+    a.update(Update::HistoryReloaded { stored: Box::new(stored), streams: Vec::new(), failure: None });
+    a.drain();
+    let chat = &a.chats[&id];
+    assert!(chat.opened && !chat.history_failed);
+    assert_eq!(chat.revision, 3);
+    assert_eq!(chat.editor.draft.text.as_str(), "unsent draft");
+    assert!(a.effects.iter().any(|e| matches!(e, Effect::LoadIndex { session, stream: Scope::Foreground } if *session == id)));
+    assert!(!a.effects.iter().any(|e| matches!(e, Effect::Submit(_))));
 }

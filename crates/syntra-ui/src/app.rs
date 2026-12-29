@@ -184,6 +184,8 @@ enum Panel {
     Accounts(Option<SessionId>),
     Login(QuotaScope),
     RenameLogin(QuotaScope),
+    ForceStop(SessionId, ConnectionId, NativeId),
+    ApiBilling(SessionId, ConnectionId, NativeId),
     Clear(SessionId),
     Delete(SessionId),
     DeleteProject(ProjectId),
@@ -213,6 +215,9 @@ enum Action {
     PickExport(SessionId),
     CancelExport(u64),
     ProjectModel(SessionId, Arc<ProjectModel>, bool),
+    CancelWakeupWait(SessionId, ConnectionId, i64),
+    ForceStop(SessionId, ConnectionId, NativeId, Vec<SessionId>),
+    ApiBilling(SessionId, ConnectionId, NativeId, bool),
     ApplySandbox(SessionId, ConnectionId, bool),
     CreateBranch(u64, u64),
     RunUtility(u64),
@@ -528,6 +533,7 @@ struct Chat {
     save_failed: bool,
     started: bool,
     opened: bool,
+    history_failed: bool,
     revision: u64,
     blocks: u32,
     status: SessionStatus,
@@ -883,6 +889,13 @@ impl App {
     pub fn accessibility_if_changed(&self, previous: &Tree) -> Option<Tree> {
         (&self.surface.tree != previous).then(|| self.surface.tree.clone())
     }
+    pub fn draft_session_ids(&self) -> impl Iterator<Item = SessionId> + '_ {
+        self.chats.iter().filter_map(|(&id, chat)| {
+            let draft = &chat.editor.draft;
+            (!draft.text.is_empty() || !draft.attachments.is_empty() || chat.pending.is_some() || chat.attaching > 0).then_some(id)
+        })
+    }
+
     pub fn visible_session_ids(&self) -> impl Iterator<Item = SessionId> + '_ {
         self.solved.panes.iter().filter_map(|&(pane, _)| self.session(self.layout.pane(pane).ok()?.active?))
     }

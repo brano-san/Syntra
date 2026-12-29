@@ -99,12 +99,13 @@ pub struct Input {
 
 enum Action {
     Effect(Box<Effect>),
-    Visible(bool, HashSet<SessionId>),
+    Visible(bool, HashSet<SessionId>, HashSet<SessionId>),
     CancelImage(u64),
     Publish(Box<Update>),
 }
 
 pub struct Runtime {
+    track_drafts: bool,
     actions: Sender<Action>,
     finish: Sender<(Instant, VecDeque<Effect>)>,
     wake: Arc<AtomicBool>,
@@ -135,8 +136,15 @@ impl Runtime {
         let wake = Arc::new(AtomicBool::new(false));
         let pool = work::Pool::new(ports.work.clone())?;
         let pending = wake.clone();
-        let worker = thread::Builder::new().name("runtime".into()).spawn(move || Engine::new(startup, ports, pool, pending).run(ui, events, acks, closing))?;
-        Ok(Self { actions, finish, wake, worker, stopping: AtomicBool::new(false) })
+        let wakeups = std::env::var("SYNTRA_EXPERIMENTAL_CLAUDE_WAKEUPS").as_deref() == Ok("1");
+        let claude_idle_limit = std::env::var("SYNTRA_EXPERIMENTAL_CLAUDE_IDLE_LIMIT").ok().and_then(|n| n.parse().ok()).filter(|n| wakeups && (1..=64).contains(n));
+        let worker = thread::Builder::new().name("runtime".into()).spawn(move || {
+            let mut engine = Engine::new(startup, ports, pool, pending);
+            engine.wakeups = wakeups;
+            engine.claude_idle_limit = claude_idle_limit;
+            engine.run(ui, events, acks, closing)
+        })?;
+        Ok(Self { actions, finish, wake, worker, stopping: AtomicBool::new(false), track_drafts: claude_idle_limit.is_some() })
     }
 
     fn send(&self, action: Action) -> Result<()> {
@@ -182,7 +190,12 @@ impl Runtime {
     }
 
     pub fn visible(&self, window: bool, sessions: HashSet<SessionId>) -> Result<()> {
-        self.send(Action::Visible(window, sessions))
+        self.visible_with_drafts(window, sessions, std::iter::empty())
+    }
+
+    pub(crate) fn visible_with_drafts(&self, window: bool, sessions: HashSet<SessionId>, drafts: impl Iterator<Item = SessionId>) -> Result<()> {
+        let drafts = if self.track_drafts { drafts.collect() } else { HashSet::new() };
+        self.send(Action::Visible(window, sessions, drafts))
     }
 
     pub fn cancel_image(&self, key: u64) -> Result<()> {
@@ -217,6 +230,10 @@ struct Pending {
 }
 
 struct Session {
+    wakeup_due: Option<Instant>,
+    interrupt_deadline: Option<(NativeId, Instant)>,
+    restarting: Option<(ConnectionId, Instant)>,
+    billing_confirmed: bool,
     last_review: u64,
     edit_preview: Option<(ConnectionId, NativeId, String, syntra_core::git::EditVersion)>,
     suggested_turn: Option<(ConnectionId, u32)>,
@@ -245,6 +262,10 @@ impl Session {
         let through = resume.through;
         let bound = meta.external_id.is_some() && meta.facts.is_some();
         Self {
+            wakeup_due: None,
+            interrupt_deadline: None,
+            restarting: None,
+            billing_confirmed: false,
             last_review: 0,
             edit_preview: None,
             suggested_turn: None,
@@ -288,6 +309,10 @@ struct Engine {
     now: Instant,
     ms: i64,
     visible: HashSet<SessionId>,
+    parked: HashSet<SessionId>,
+    wakeups: bool,
+    claude_idle_limit: Option<usize>,
+    drafts: HashSet<SessionId>,
     window: bool,
     queues: HashMap<SessionId, queue::Queue>,
     sessions: HashMap<SessionId, Session>,
@@ -344,6 +369,10 @@ impl Engine {
             now: Instant::now(),
             ms: unix_ms(),
             visible: HashSet::new(),
+            parked: HashSet::new(),
+            wakeups: false,
+            claude_idle_limit: None,
+            drafts: HashSet::new(),
             window: false,
             queues,
             sessions: HashMap::new(),
@@ -440,7 +469,7 @@ impl Engine {
                 recv(ui)->msg=>{
                     self.clock();
                     match msg{
-                        Ok(Action::Visible(window,sessions))=>{self.window=window;self.visible=sessions;}
+                        Ok(Action::Visible(window,sessions,drafts))=>{self.window=window;self.visible=sessions;self.drafts=drafts;}
                         Ok(Action::CancelImage(key))=>self.pool.cancel_image(key),
                         Ok(Action::Effect(effect))=>self.effect(*effect),
                         Ok(Action::Publish(update))=>{
@@ -528,6 +557,7 @@ impl Engine {
             self.commit();
         }
         self.idle();
+        self.park_hidden();
         self.quotas();
         self.resume_due();
         self.poll_git();
@@ -571,6 +601,10 @@ impl Engine {
         if self.closing.is_some() {
             return;
         }
+        match &effect {
+            Effect::Submit(Submission { session, .. }) | Effect::Reconnect { session } | Effect::Recover { session, .. } | Effect::Enqueue { session, .. } | Effect::Queue { session, .. } => self.unpark(*session),
+            _ => {}
+        }
         self.limit_effect(&effect);
         match effect {
             Effect::LimitChoice { session, generation, choice } => self.choose_limit(session, generation, choice),
@@ -600,6 +634,14 @@ impl Engine {
             Effect::ForkSession(request) => self.fork_session(*request),
             Effect::ReviewSession { parent, connection, request, source, profile } => self.separate_review(parent, connection, request, source, profile),
             Effect::SandboxClaude { session, connection, enforce } => self.restart_claude(session, connection, Some(enforce)),
+            Effect::CancelWakeupWait { session, connection, at_ms } => {
+                if let Some(s) = self.sessions.get_mut(&session).filter(|s| s.connection() == Some(connection) && s.state.status().wakeup_ms == Some(at_ms)) {
+                    s.wakeup_due = None;
+                    s.state.wakeup(None);
+                }
+            }
+            Effect::ForceStop { session, connection, turn, members } => self.force_stop(session, connection, turn, members),
+            Effect::ApiBilling { session, connection, message, allow } => self.api_billing(session, connection, message, allow),
             Effect::RestartClaude { session, connection } => self.restart_claude(session, connection, None),
             Effect::Reconnect { session } => self.reconnect(session),
             Effect::Recover { session, restart } => self.recover(session, restart),

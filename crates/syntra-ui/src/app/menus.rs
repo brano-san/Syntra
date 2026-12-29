@@ -162,7 +162,7 @@ impl App {
             popup.selected = popup.entries.iter().position(|i| matches!(i.action, A::Open(Panel::Select(_, Selector::Model)))).unwrap_or_default();
         }
         if popup.confirmation() || matches!(popup.kind, Panel::SharedFolder(_)) {
-            popup.selected = popup.entries.iter().position(|i| i.action == A::Dismiss).unwrap_or_default();
+            popup.selected = popup.entries.iter().position(|i| i.action.cancels_confirmation()).unwrap_or_default();
         }
         if popup.kind == Panel::Shortcuts {
             popup.selected = 0;
@@ -379,6 +379,30 @@ impl App {
                     let live = chat.live().filter(|_| chat.meta.provider == ProviderKind::Claude);
                     rows.push(row(L::EnableFull, live.map_or(A::Pick(id, Choice::Permission(PermissionMode::Full)), |(conn, turn)| A::LiveMode(id, conn, turn, PermissionMode::Full))));
                 }
+            }
+            Panel::ForceStop(id, connection, turn) => {
+                let mut members = self.chats.iter().filter_map(|(&s, c)| (c.status.connection == Some(connection)).then_some(s)).collect::<Vec<_>>();
+                members.sort_unstable_by_key(|s| s.0);
+                rows.push(Item::new(if l.0 { "Результат активных ходов останется неизвестным. История сохранится." } else { "Active turn results will be unknown. Chat history will be kept." }, A::Disabled));
+                rows.push(Item::new(if l.0 { "Отключатся следующие чаты" } else { "These chats will disconnect" }, A::Disabled));
+                for s in &members {
+                    rows.push(Item::new(format!("{} · #{}", self.chats[s].title(l), s.0), A::Disabled));
+                }
+                rows.push(row(L::Cancel, A::Dismiss));
+                rows.push(Item::new(if l.0 { "Остановить процесс" } else { "Stop process" }, A::ForceStop(id, connection, turn, members)));
+            }
+            Panel::ApiBilling(id, connection, message) => {
+                rows.push(Item::new(if l.0 { "Claude Code использует API-ключ из окружения." } else { "Claude Code is using an API key from the environment." }, A::Disabled));
+                rows.push(Item::new(
+                    if l.0 {
+                        "За это сообщение и последующие ходы до отключения может взиматься плата по расходу."
+                    } else {
+                        "This message and later turns on this connection may incur usage charges."
+                    },
+                    A::Disabled,
+                ));
+                rows.push(Item::new(if l.0 { "Не отправлять" } else { "Do not send" }, A::ApiBilling(id, connection, message.clone(), false)));
+                rows.push(row(L::Send, A::ApiBilling(id, connection, message, true)));
             }
             Panel::Clear(id) => {
                 if let Some(c) = self.chats.get(&id) {

@@ -2122,3 +2122,13 @@ fn feedback02_only_matching_structured_automation_results_expose_safe_fields() {
         assert_eq!(result.status == OperationStatus::Failed, matches!(case, 1 | 6));
     }
 }
+
+#[test]
+fn interrupt_error_identifies_the_turn() {
+    let (mut a, mut out) = ready();
+    feed(&mut a, &mut out, turn("main", "active", "inProgress"));
+    a.command(90, SID, AgentCommand::Interrupt { turn: "active".into() }, &mut out);
+    let id = parse(out.lines.last().unwrap())["id"].clone();
+    feed(&mut a, &mut out, json!({"id":id,"error":{"code":-32000,"message":"failed"}}));
+    assert!(out.events.iter().any(|r| matches!(&r.event,AgentEvent::InterruptRejected {turn,..} if turn.as_str()=="active")));
+}

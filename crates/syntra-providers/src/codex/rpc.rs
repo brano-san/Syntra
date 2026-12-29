@@ -523,7 +523,13 @@ impl CodexAdapter {
                 out.emit(s, Scope::Foreground, notice(Severity::Warning, detail(phrase!("Codex could not confirm the terminal state. Refresh the list of running terminals.", "Codex не подтвердил состояние терминалов. Обновите список запущенных терминалов."))));
             }
             Pending::Latest(s, _) => reject(out, s, None, RejectReason::Refused, Some(detail(phrase!("Codex could not find the active turn. Reconnect to refresh the chat.", "Codex не нашёл активный ход. Подключитесь заново, чтобы обновить чат.")))),
-            Pending::Interrupt(s, _) => reject(out, s, None, RejectReason::Refused, Some(detail(phrase!("Codex did not confirm the stop request. Check whether the turn is still running.", "Codex не подтвердил остановку. Проверьте, продолжается ли ход.")))),
+            Pending::Interrupt(s, turn) => out.emit(
+                s,
+                Scope::Foreground,
+                AgentEvent::InterruptRejected {
+                    turn, detail: detail(phrase!("Codex did not confirm the stop request. Check whether the turn is still running.", "Codex не подтвердил остановку. Проверьте, продолжается ли ход."))
+                },
+            ),
             Pending::Detached(_) | Pending::Unsubscribe(_) => {}
         }
     }

@@ -151,6 +151,7 @@ impl From<Update> for Output {
 pub(super) struct Pool {
     git: git::Monitor,
     jobs: Sender<Job>,
+    utility_jobs: Sender<Job>,
     captures: Sender<capture::Capture>,
     capture_keys: HashMap<u64, (SessionId, NativeId)>,
     image_requests: VecDeque<(u64, Effect)>,
@@ -170,15 +171,15 @@ impl Pool {
     }
 
     pub(super) fn depths(&self) -> [usize; 4] {
-        [self.jobs.len(), self.deferred.len(), self.pending.values().map(|(_, _, b)| b).sum(), self.deferred.iter().map(|(_, _, b)| b).sum()]
+        [self.jobs.len() + self.utility_jobs.len(), self.deferred.len(), self.pending.values().map(|(_, _, b)| b).sum(), self.deferred.iter().map(|(_, _, b)| b).sum()]
     }
     pub fn new(port: Arc<dyn WorkPort>) -> std::io::Result<Self> {
         let (jobs, rx) = bounded::<Job>(64);
+        let (utility_jobs, utilities_rx) = bounded::<Job>(8);
         let (captures, images) = bounded::<capture::Capture>(32);
         let (tx, results) = bounded(8);
-        for i in 0..2 {
-            let rx = rx.clone();
-            let images = images.clone();
+        for (i, rx) in [rx.clone(), rx, utilities_rx.clone(), utilities_rx].into_iter().enumerate() {
+            let images = if i < 2 { images.clone() } else { crossbeam_channel::never() };
             let tx = tx.clone();
             let port = port.clone();
             thread::Builder::new().name(format!("work-{i}")).spawn(move || loop {
@@ -199,7 +200,21 @@ impl Pool {
                 }
             })?;
         }
-        Ok(Self { sender: tx, maintenance: HashMap::new(), utilities: HashMap::new(), git: git::Monitor::default(), jobs, captures, capture_keys: HashMap::new(), image_requests: VecDeque::new(), results, deferred: VecDeque::new(), pending: HashMap::new(), next: 0 })
+        Ok(Self {
+            sender: tx,
+            maintenance: HashMap::new(),
+            utilities: HashMap::new(),
+            git: git::Monitor::default(),
+            jobs,
+            utility_jobs,
+            captures,
+            capture_keys: HashMap::new(),
+            image_requests: VecDeque::new(),
+            results,
+            deferred: VecDeque::new(),
+            pending: HashMap::new(),
+            next: 0,
+        })
     }
 
     fn cancel(&self, key: Key) {
@@ -287,7 +302,8 @@ impl Pool {
             _ => None,
         };
         let job = Job { id, effect, root, targets: targets.into(), cancel: cancel.clone(), revisions, check };
-        self.jobs.try_send(job).map_err(|_| Error::Busy)?;
+        let jobs = if utility.is_some() { &self.utility_jobs } else { &self.jobs };
+        jobs.try_send(job).map_err(|_| Error::Busy)?;
         if let Some(scope) = utility {
             self.utilities.insert(id, scope);
         }

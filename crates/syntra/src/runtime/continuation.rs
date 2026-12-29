@@ -365,6 +365,7 @@ impl Engine {
         let Some(ready) = status.ready.as_ref() else { return false };
         self.closing.is_none()
             && w.matches(&s.meta)
+            && (!ready.capabilities.api_key_billing || s.billing_confirmed)
             && w.limit.resumable
             && safe(s)
             && !self.reviews.contains_key(&w.session)
