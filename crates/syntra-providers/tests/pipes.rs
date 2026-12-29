@@ -22,9 +22,9 @@ impl Drop for Process {
 
 fn lab() -> PathBuf {
     std::env::var_os("SYNTRA_LAB").map(PathBuf::from).unwrap_or_else(|| {
-        let built = std::env::current_exe().unwrap().parent().unwrap().parent().unwrap().join(format!("syntra-lab{}", std::env::consts::EXE_SUFFIX));
-        assert!(built.is_file(), "build syntra-lab first: cargo build -p syntra-lab --bins");
-        built
+        let name = format!("syntra-lab{}", std::env::consts::EXE_SUFFIX);
+        let built = std::env::current_exe().unwrap().ancestors().skip(1).map(|folder| folder.join(&name)).find(|path| path.is_file());
+        built.unwrap_or_else(|| panic!("build syntra-lab first: cargo build -p syntra-lab --bins"))
     })
 }
 
