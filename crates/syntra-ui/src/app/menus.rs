@@ -735,7 +735,10 @@ impl App {
         let l = self.lang();
         let width = (480. * ui.scale).min((self.size.w - 16. * ui.scale).max(1.)) - 32. * ui.scale;
         let texts = std::iter::once(self.approval_summary(request)).chain(request.reason.clone()).chain(request.options.iter().map(|option| l.option(option)));
-        texts.into_iter().all(|text| !text.contains(char::is_control) && ui.measure(&text, Style::Control) <= width)
+        texts.into_iter().all(|text| {
+            let text = l.pick(&text);
+            !text.contains(char::is_control) && ui.measure(&text, Style::Control) <= width
+        })
     }
     pub(super) fn draw_popup<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, ime: &mut Option<Rect>) {
         let Some(mut pop) = self.popup.take() else { return };
@@ -955,7 +958,7 @@ impl App {
             30. * k
         };
         let pinned = if metrics { pop.entries.iter().take_while(|item| matches!(item.action, A::CopyCommand(_))).count() } else { usize::from(pop.kind == Panel::Quota) };
-        let rows_h = pop.entries.iter().skip(pinned).filter(|i| !matches!(i.decor, Decor::Stop)).count() as f32 * line;
+        let mut rows_h = pop.entries.iter().skip(pinned).filter(|i| !matches!(i.decor, Decor::Stop)).count() as f32 * line;
         if let Panel::Select(session, Selector::Model) = pop.kind {
             self.follow_tuning_anchor(&mut pop, session);
         }
@@ -985,6 +988,12 @@ impl App {
             above.max(below)
         };
         let available = ((max - header - 6. * k) / line).floor().max(1.) * line;
+        if pop.readable && rows_h > available.min(360. * k) {
+            pop.readable = false;
+            pop.entries = self.entries(&pop);
+            pop.selected = pop.selected.min(pop.entries.len().saturating_sub(1));
+            rows_h = pop.entries.len() as f32 * line;
+        }
         let body = if providers.is_some() { 360. * k } else { rows_h };
         let h = body.min(available).min(if center || metrics || pop.kind == Panel::Quota { rows_h } else { 360. * k }) + header + 6. * k;
         let (x, y) = if matches!(pop.kind, Panel::Link(..)) && (anchor != Rect::default() || pop.link_text.is_some()) {
