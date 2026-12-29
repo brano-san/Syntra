@@ -35,7 +35,7 @@ pub(super) fn full(path: &str, base: &str) -> String {
     format!("{}{sep}{path}", base.trim_end_matches(['/', '\\']))
 }
 
-pub(super) fn input<'a>(op: &'a Operation, root: &str, ru: bool) -> std::borrow::Cow<'a, str> {
+pub(crate) fn input<'a>(op: &'a Operation, root: &str, ru: bool) -> std::borrow::Cow<'a, str> {
     let raw = op.input.as_deref().unwrap_or_default();
     if op.invocation == Some(Invocation::CommandLine) {
         return raw.into();
@@ -116,12 +116,7 @@ pub(super) fn title(op: &Operation, root: &str, ru: bool) -> String {
 }
 
 pub(super) fn plural(n: u32) -> usize {
-    match (n % 100, n % 10) {
-        (11..=14, _) => 2,
-        (_, 1) => 0,
-        (_, 2..=4) => 1,
-        _ => 2,
-    }
+    crate::strings::Lang(true).plural(n as usize)
 }
 
 fn part(kind: OperationKind, n: u32, ru: bool) -> String {
@@ -233,6 +228,7 @@ impl Summary {
                 Succeeded => return true,
                 Denied => summary.denied += 1,
                 Cancelled => summary.cancelled += 1,
+                Unknown if r.key.as_str().starts_with("archive/tool/") => return true,
                 Unknown => summary.unknown += 1,
                 Running => summary.running += 1,
                 Failed => return r.operation.kind == OperationKind::Command && !r.operation.background,

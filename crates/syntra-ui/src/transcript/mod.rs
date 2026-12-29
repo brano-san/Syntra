@@ -25,7 +25,7 @@ mod prompts;
 mod messages;
 pub(crate) mod metrics;
 pub(crate) use messages::stamp;
-pub(crate) use work::relative;
+pub(crate) use work::{relative, input as operation_input};
 pub(crate) mod icons;
 
 use crate::effect::{Effect, GalleryImage, ImageLocation};
@@ -149,6 +149,8 @@ pub struct Response {
     pub(crate) quote: Option<Result<String, Label>>,
     pub pending: Option<u64>,
     pub retry: Option<BlockId>,
+    pub(crate) draft_reply: Option<String>,
+    pub(crate) approval_mode: bool,
     pub(crate) metrics: Option<(BlockId, Arc<syntra_core::transcript::TurnSummary>)>,
     pub(crate) content: Option<Content>,
     pub gallery: Option<GalleryImage>,
@@ -243,7 +245,7 @@ pub struct TranscriptView {
     id: u64,
     state: ViewState,
     heights: heights::Heights,
-    metrics: [f32; 6],
+    metrics: [f32; 7],
     detail: syntra_core::records::ActivityDetail,
     count: usize,
     unread: (Range<usize>, usize),
@@ -293,7 +295,7 @@ impl TranscriptView {
             id: next(),
             state: view,
             heights: heights::Heights::default(),
-            metrics: [0.; 6],
+            metrics: [0.; 7],
             detail: Default::default(),
             count: 0,
             unread: (0..0, 0),
@@ -317,6 +319,9 @@ impl TranscriptView {
     }
 
     pub fn sync(&mut self, applied: Applied, document: &Document) {
+        if self.scroll.returned_to_end && self.scroll.motion >= 0. && !matches!(applied, Applied::Nothing | Applied::Missing(_)) {
+            self.jump_to_latest();
+        }
         self.idle = None;
         self.count = document.len();
         match applied {
@@ -396,7 +401,7 @@ impl TranscriptView {
         self.idle = None;
         cache::release(self.id);
         self.heights = heights::Heights::default();
-        self.metrics = [0.; 6];
+        self.metrics = [0.; 7];
         self.requests = HashSet::new();
         self.scroll.clear_layout();
         self.navigator = navigator::Navigator::default();

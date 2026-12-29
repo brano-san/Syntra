@@ -46,7 +46,7 @@ fn model_details_selection_and_draft_return_together() {
     s.shot("view-before");
     let mut labels = selectors(&mut s);
     let context = labels.iter().position(|label| label.starts_with("Context tokens · ")).unwrap();
-    labels.remove(context);
+    labels[context] = "Context tokens · No data yet".into();
     assert!(labels.iter().any(|l| l.contains("Low")), "{labels:?}");
     s.shot("view-before");
     let mut s = s.restart(false, 1.);

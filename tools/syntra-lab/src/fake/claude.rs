@@ -35,6 +35,7 @@ pub struct Claude {
     origin: Option<Value>,
     slow: Option<Slow>,
     ask: Option<Ask>,
+    check_next_tool: bool,
     late: Option<String>,
     limits: [u32; 2],
     resets: [u64; 2],
@@ -86,6 +87,7 @@ impl Claude {
             origin: None,
             slow: None,
             ask: None,
+            check_next_tool: false,
             late: None,
             limits: [11, 21],
             resets: [sec + 18000, sec + 604800],
@@ -199,6 +201,9 @@ impl Claude {
     fn finish(&mut self, text: &str, error: Option<&str>) -> io::Result<()> {
         let mut result = self.templates[if error.is_some() { "error" } else { "result" }].clone();
         if let Some(reason) = error {
+            if text == "Usage limit reached" {
+                result["api_error_status"] = json!(429);
+            }
             result["terminal_reason"] = json!(reason);
             result["errors"] = json!([text]);
         } else {
@@ -355,6 +360,13 @@ impl Claude {
         if ask.name == "Edit" {
             let input = answer.get("updatedInput").filter(|v| v.get("file_path").is_some()).unwrap_or(&ask.input);
             self.edited(&ask.tool, input)?;
+            if std::mem::take(&mut self.check_next_tool) {
+                if self.mode == "bypassPermissions" {
+                    self.bash(false, None)?;
+                    return self.answer("second tool in bypassPermissions");
+                }
+                return self.ask(false);
+            }
             self.answer("approved")
         } else {
             let answers = &answer["updatedInput"]["answers"];
@@ -487,13 +499,20 @@ impl Claude {
                 self.prompt_suggestions = p["promptSuggestions"] == true;
                 return self.initialize(request);
             }
-            "get_usage" => self.usage(),
+            "get_usage" => {
+                if let Some((usage, resets)) = test_limit("claude", None)? {
+                    self.limits = usage;
+                    self.resets = resets;
+                }
+                self.usage()
+            }
             "remote_control" if p["enabled"].is_boolean() => json!({}),
             "set_model" => {
                 self.model = p["model"].as_str().unwrap_or("default").into();
                 json!({"model":self.model})
             }
             "set_permission_mode" if p["mode"] == "bypassPermissions" && !self.allow_full => return control_error(request, "full access unavailable"),
+            "set_permission_mode" if std::env::current_exe()?.with_file_name(".syntra-lab-deny-mode").is_file() => return control_error(request, "restricted mode"),
             "set_permission_mode" => {
                 self.mode = p["mode"].as_str().unwrap_or("default").into();
                 json!({"mode":self.mode})
@@ -568,8 +587,13 @@ impl Claude {
                 }
             }
             "approve" | "question" => self.ask(op == "question"),
+            "approve-live" => {
+                self.check_next_tool = true;
+                self.ask(false)
+            }
             "agents" | "tasks" | "nested" => {
-                let requested = if op == "nested" { 2 } else { count(arg) };
+                let (primary, tasks) = arg.split_once(" tasks ").filter(|_| op == "agents").map_or((arg, 0), |(n, tasks)| (n, count(tasks)));
+                let requested = if op == "nested" { 2 } else { count(primary) + tasks };
                 if requested > 256usize.saturating_sub(self.workers.len()) {
                     return self.finish("Lab supports 256 concurrent workers", Some("error"));
                 }
@@ -577,8 +601,8 @@ impl Claude {
                     let parent = self.spawn(true, None)?;
                     self.spawn(true, Some(parent))?;
                 } else {
-                    for _ in 0..requested {
-                        self.spawn(op == "agents", None)?;
+                    for index in 0..requested {
+                        self.spawn(op == "agents" && index < requested - tasks, None)?;
                     }
                 }
                 self.answer("started")
@@ -609,6 +633,15 @@ impl Claude {
                 }
                 self.answer(if op == "plan" { PLAN } else { "done" })
             }
+            "limit" => {
+                if let Some((usage, resets)) = test_limit("claude", Some(arg))? {
+                    self.limits = usage;
+                    self.resets = resets;
+                }
+                self.text("partial before limit")?;
+                self.limits()?;
+                self.finish("Usage limit reached", Some("error"))
+            }
             "quota" => {
                 self.limits = quota(arg);
                 self.limits()?;
@@ -635,6 +668,7 @@ impl Claude {
                 self.system(json!({"subtype":"commands_changed","commands":[{"name":"compact"},{"name":"orchard:updated"}]}))?;
                 self.answer("Catalog updated")
             }
+            _ if content(input).starts_with("Continue the interrupted task from the last confirmed step") => self.answer(super::resumed("claude")?),
             _ => self.answer(content(input)),
         }
     }

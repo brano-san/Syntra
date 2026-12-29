@@ -76,7 +76,7 @@ impl App {
                 (WorkerKind::Task, false) => "Task",
             };
             let title = l.pick(if w.title.is_empty() { w.role.as_deref().unwrap_or(w.id.as_str()) } else { &w.title });
-            let mut name = format!("{kind} · {title}");
+            let mut name = format!("{kind} · {}", list::single_line(&title));
             if c.workers.all().iter().any(|other| other.kind == w.kind && other.id != w.id && other.title == w.title) {
                 name.push_str(&format!("  #{}", index + 1));
             }

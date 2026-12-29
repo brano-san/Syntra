@@ -55,6 +55,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("statistics/schema.sql"),
     "CREATE TABLE IF NOT EXISTS session_failures(session INTEGER PRIMARY KEY REFERENCES sessions ON DELETE CASCADE, data BLOB NOT NULL);
      UPDATE schema_version SET version=12;",
+    include_str!("membership.sql"),
 ];
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 
@@ -135,8 +136,17 @@ fn open(path: &Path) -> Result<(Connection, u64)> {
     }
     db.execute_batch("PRAGMA synchronous=NORMAL;")?;
     for (i, migration) in MIGRATIONS.iter().enumerate().skip(version as usize) {
+        if i == 12 {
+            db.pragma_update(None, "foreign_keys", false)?;
+        }
         let tx = db.transaction()?;
         tx.execute_batch(migration)?;
+        if i == 12 {
+            catalog::migrate_isolated(&tx)?;
+            if tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
+                return Err(Error::InvalidSchema);
+            }
+        }
         if i == 11 {
             blocks::turns::restore_failures(&tx)?;
         }
@@ -151,6 +161,9 @@ fn open(path: &Path) -> Result<(Connection, u64)> {
             }
         }
         tx.commit()?;
+        if i == 12 {
+            db.pragma_update(None, "foreign_keys", true)?;
+        }
     }
     let tx = db.transaction()?;
     let highest = tx.query_row("SELECT highest FROM schema_version", [], |r| r.get(0))?;

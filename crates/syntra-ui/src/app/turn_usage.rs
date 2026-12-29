@@ -126,7 +126,7 @@ impl Details {
             for (name, value) in counts {
                 if let Some(n) = value {
                     let label = format!("{name} · {}", formatted(n));
-                    rows.push(metric(name, compact(n, ru)).help(label));
+                    rows.push(metric(name, compact(n, ru)).tip(label));
                     exact.push((name, n));
                     copy_tokens.push(format!("{name}\t{n}"));
                 }
@@ -141,21 +141,21 @@ impl Details {
         if s.started_ms > 0 && s.ended_ms >= s.started_ms {
             let ms = s.ended_ms.abs_diff(s.started_ms);
             rows.push(heading(say("Time", "Время")));
-            rows.push(metric(say("Duration", "Длительность"), duration(ms)).help(millis(ms)));
+            rows.push(metric(say("Duration", "Длительность"), duration(ms)).tip(millis(ms)));
             if let Some(t) = s.first_text_ms {
-                rows.push(metric(say("Time to first text", "До первого текста"), duration(t)).help(millis(t)));
+                rows.push(metric(say("Time to first text", "До первого текста"), duration(t)).tip(millis(t)));
             }
             if let Some(t) = s.tool_ms {
-                rows.push(metric(say("Tools active", "Работа инструментов"), duration(t)).help(millis(t)));
+                rows.push(metric(say("Tools active", "Работа инструментов"), duration(t)).tip(millis(t)));
             }
             if let Some(t) = s.wait_ms {
-                rows.push(metric(say("Awaiting decisions", "Ожидание решений"), duration(t)).help(millis(t)));
+                rows.push(metric(say("Awaiting decisions", "Ожидание решений"), duration(t)).tip(millis(t)));
             }
-            rows.push(metric(say("Started", "Начало"), stamp(s.started_ms)).help(crate::transcript::stamp(s.started_ms, offset, ru).1));
-            rows.push(metric(say("Finished", "Окончание"), stamp(s.ended_ms)).help(crate::transcript::stamp(s.ended_ms, offset, ru).1));
+            rows.push(metric(say("Started", "Начало"), stamp(s.started_ms)).tip(crate::transcript::stamp(s.started_ms, offset, ru).1));
+            rows.push(metric(say("Finished", "Окончание"), stamp(s.ended_ms)).tip(crate::transcript::stamp(s.ended_ms, offset, ru).1));
             if let Some(n) = s.usage.filter(|u| !u.partial && ms > 0).and_then(|u| u.output) {
                 let speed = decimal(n as f64 * 1000. / ms as f64, ru);
-                rows.push(metric(say("Output over entire turn", "Выход за весь ход"), format!("{speed} {}", say("tok/s", "ток/с"))).help(say("Includes tools and waiting time", "С учётом инструментов и ожидания")));
+                rows.push(metric(say("Output over entire turn", "Выход за весь ход"), format!("{speed} {}", say("tok/s", "ток/с"))).tip(say("Includes tools and waiting time", "С учётом инструментов и ожидания")));
             }
         }
         let activity = [

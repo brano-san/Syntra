@@ -51,6 +51,11 @@ pub enum AgentEvent {
         key: NativeId,
         text: Arc<str>,
     },
+    AsyncQuestions {
+        key: NativeId,
+        turn: NativeId,
+        questions: Arc<[Question]>,
+    },
     TextClosed {
         key: NativeId,
     },
@@ -164,6 +169,20 @@ pub enum AgentEvent {
         turn: NativeId,
         message: NativeId,
     },
+    UsageLimit(UsageLimit),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageLimit {
+    pub turn: NativeId,
+    pub account: Option<String>,
+    pub limit_id: String,
+    pub resets_at_ms: Option<i64>,
+    pub resumable: bool,
+    #[serde(default)]
+    pub windows: Vec<u32>,
+    #[serde(default)]
+    pub blocking_ids: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

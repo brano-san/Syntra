@@ -151,6 +151,7 @@ fn refreshing_a_reordered_catalogue_keeps_the_highlight_on_the_same_model() {
     a.update(Update::Setup { login: None, provider, target: Target::Local, setup: setup.clone() });
     a.show(Panel::Settings, Rect::default());
     a.category(Page::Providers);
+    a.setting(Setting::Inspect(provider));
     frame(&mut a, 1280.);
     let item = a.popup.as_ref().unwrap().entries.iter().find(|i| i.name == "Codex · Default model").unwrap();
     let Action::Setting(Setting::Menu(field)) = item.action else { panic!() };
@@ -237,6 +238,7 @@ fn unavailable_suggested_model_remains_in_the_settings_menu() {
     a.update(Update::Setup { login: None, provider: ProviderKind::Claude, target: Target::Local, setup });
     a.show(Panel::Settings, Rect::default());
     a.category(Page::Providers);
+    a.setting(Setting::Inspect(ProviderKind::Claude));
     frame(&mut a, 1280.);
     let item = a.popup.as_ref().unwrap().entries.iter().find(|i| i.value.as_deref() == Some("Opus 5.6")).unwrap().clone();
     let Action::Setting(Setting::Menu(field)) = item.action else { panic!() };

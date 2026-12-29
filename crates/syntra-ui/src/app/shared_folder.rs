@@ -89,29 +89,33 @@ pub(super) fn draw<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Surface, re
     let warning = review.warning(l);
     let location = review.location(l);
     let label = format!("{warning} · {location}");
-    let (show, choose) = actions(l);
+    let (show, _) = actions(l);
     let review = Arc::new(review);
     let list = Action::Open(Panel::SharedFolder(review.clone()));
     let owners = match review.owners.as_slice() {
         [owner] => (show, Action::Reveal(*owner, None)),
         _ => (ui.say("Show chats", "Показать чаты"), list.clone()),
     };
-    let choose = (choose, Action::Open(Panel::Select(review.session, Selector::Project)));
     let send = if review.filled { Action::SendShared(review) } else { Action::Disabled };
-    let controls = [owners, choose, (l.t(L::QueueContinue), send)];
+    let controls = [owners, (l.t(L::QueueContinue), send)];
     let widths = controls.each_ref().map(|(name, _)| ui.measure(name, Style::Control).ceil() + 16. * k);
     let row = ui.line_height(Style::Control).max(22. * k) + 6. * k;
     let full = widths.iter().sum::<f32>().max(320. * k) <= area.w && area.h >= row + 24. * k;
     let head = Rect::new(area.x, area.y, area.w, if full { area.h - row - 6. * k } else { area.h.min(34. * k) });
-    let text = if !full || ui.measure(&warning, Style::Caption) + 60. * k > head.w { ui.say("Shared folder", "Общая папка") } else { &warning };
+    let text = if !full || ui.measure(&warning, Style::Caption) + 150. * k > head.w { ui.say("Shared folder", "Общая папка") } else { &warning };
     let width = ui.label(head, text, Style::Caption, p.amber) + 10. * k;
+    let mut truncated = true;
     if width + 20. * k < head.w {
-        let path = Rect::new(head.x + width, head.y, head.w - width - 18. * k, head.h);
+        let path = Rect::new(head.x + width, head.y, head.w - width - if full { 0. } else { 18. * k }, head.h);
         let compact = rows::middle(ui, &location, path.w, Style::Caption);
+        truncated = compact != location || text != warning;
         ui.label(path, &compact, Style::Caption, p.secondary);
     }
     if full {
-        surface.put(head, Action::Disabled, Role::Alert, &label);
+        if let Some(node) = surface.put(head, Action::Disabled, Role::Alert, &label).filter(|_| truncated) {
+            node.show_help = true;
+            node.help = Some(label);
+        }
         let mut x = area.x - 8. * k;
         for ((name, action), width) in controls.into_iter().zip(widths) {
             let button = Rect::new(x, head.bottom(), width, row);
@@ -121,6 +125,7 @@ pub(super) fn draw<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Surface, re
     } else {
         ui.gfx.dl.chevron((head.right() - 8. * k, head.y + head.h * 0.5), 7. * k, 90., 1.3 * k, p.secondary);
         if let Some(node) = surface.put(head, list, Role::Button, &label) {
+            node.show_help = true;
             node.help = Some(label);
         }
     }

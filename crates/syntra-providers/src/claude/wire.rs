@@ -54,9 +54,59 @@ pub(super) struct Frame<'a> {
     errors: Value,
     result: Option<String>,
     result_index: Option<u64>,
+    origin: Value,
     api_error_status: Option<u16>,
     attempt: Option<u64>,
     error: Value,
+}
+
+#[derive(Default)]
+pub(super) struct Parent {
+    user: bool,
+    slash: bool,
+    paused: bool,
+    resumed: bool,
+    pending: VecDeque<Option<String>>,
+    usage: Option<TurnUsage>,
+    missing_usage: bool,
+}
+
+impl Parent {
+    pub fn notify(&mut self, run: Option<&str>) {
+        if self.pending.len() == LIMIT {
+            self.pending.pop_front();
+        }
+        self.pending.push_back(run.map(str::to_owned));
+    }
+
+    fn account(&mut self, next: Option<TurnUsage>) -> Option<TurnUsage> {
+        self.missing_usage |= next.is_none();
+        if let Some(next) = next {
+            self.usage = Some(if let Some(prev) = self.usage {
+                let add = |a: Option<u64>, b: Option<u64>| a?.checked_add(b?);
+                let input = add(prev.input, next.input);
+                let output = add(prev.output, next.output);
+                TurnUsage {
+                    input,
+                    output,
+                    cached_input: add(prev.cached_input, next.cached_input),
+                    cache_write: add(prev.cache_write, next.cache_write),
+                    api_list_usd_micros: add(prev.api_list_usd_micros, next.api_list_usd_micros),
+                    partial: prev.partial || next.partial || input.is_none() || output.is_none(),
+                    ..Default::default()
+                }
+            } else {
+                next
+            });
+        }
+        if let Some(usage) = &mut self.usage {
+            if self.missing_usage {
+                usage.partial = true;
+                usage.api_list_usd_micros = None;
+            }
+        }
+        self.usage
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -216,7 +266,19 @@ impl ClaudeAdapter {
             "control_cancel_request" => self.cancel(f.request_id, out),
             "rate_limit_event" => {
                 if !self.signed_out {
-                    self.rate(&f.rate_limit_info, out)
+                    let eligible = scope == Scope::Foreground && f.session_id.is_none_or(|id| id == self.external.as_str()) && self.interrupt.is_none();
+                    if eligible {
+                        if self.turn(&scope).is_none() && self.sent.is_some() && f.rate_limit_info["status"] == "rejected" {
+                            self.begin(&scope, out);
+                        }
+                        if let Some(stream) = self.streams.get_mut(&scope).filter(|s| s.turn.is_some()) {
+                            let data = &f.rate_limit_info;
+                            if let Some(status) = data["status"].as_str() {
+                                stream.exhausted = matches!(status, "rejected" | "blocked") && data["rateLimitType"].as_str().is_some_and(|s| !s.is_empty());
+                            }
+                        }
+                    }
+                    self.rate(&f.rate_limit_info, now, eligible, out)
                 }
             }
             "system" => match f.subtype {
@@ -236,7 +298,7 @@ impl ClaudeAdapter {
                         let reported = permission(mode);
                         self.mode_unconfirmed = reported.is_none();
                         if let Some(p) = reported.filter(|p| *p != self.applied.permissions) {
-                            if p == PermissionMode::Full && !self.requests.values().any(|r| matches!(r, Control::Mode(PermissionMode::Full))) {
+                            if p == PermissionMode::Full && !self.requests.values().any(|r| matches!(r, Control::Mode(PermissionMode::Full) | Control::LiveMode(PermissionMode::Full, _))) {
                                 self.disconnect(out, "", DisconnectReason::ProtocolError, UNEXPECTED_FULL.into());
                                 return;
                             }
@@ -244,7 +306,7 @@ impl ClaudeAdapter {
                             self.emit(out, AgentEvent::SettingsApplied(self.applied.clone()));
                         }
                     }
-                    if f.subtype == "init" || f.status == "requesting" {
+                    if (f.subtype == "init" || f.status == "requesting") && (scope != Scope::Foreground || !self.awaiting_input()) {
                         self.begin(&scope, out);
                     }
                     if scope == Scope::Foreground && !f.slash_commands.is_null() {
@@ -271,11 +333,16 @@ impl ClaudeAdapter {
             "assistant" => {
                 self.begin(&scope, out);
                 if f.is_error || f.error.is_object() || f.error.as_str().is_some_and(|error| !error.is_empty()) {
-                    let error = f.error.as_str().or_else(|| f.error["message"].as_str()).unwrap_or_default();
-                    if f.error.is_string() {
+                    let error = f.error.as_str().or_else(|| f.error["code"].as_str()).or_else(|| f.error["type"].as_str()).or_else(|| f.error["message"].as_str()).unwrap_or_default();
+                    if scope == Scope::Foreground {
                         self.provider_error(error, out);
                     }
-                    let text = failure(error, self.secret_sent).unwrap_or(phrase!("Claude Code returned an error instead of a reply. Check the latest turn before retrying.", "Claude Code вернул ошибку вместо ответа. Проверьте последний ход перед повторной попыткой."));
+                    let text = self
+                        .request_failure(&scope, error, f.api_error_status)
+                        .unwrap_or(phrase!("Claude Code returned an error instead of a reply. Check the latest turn before retrying.", "Claude Code вернул ошибку вместо ответа. Проверьте последний ход перед повторной попыткой."));
+                    if let Some(stream) = self.streams.get_mut(&scope) {
+                        stream.assistant_error = Some(text);
+                    }
                     out.emit(self.session, scope, AgentEvent::Notice { severity: Severity::Error, text: text.into(), detail: None });
                     return;
                 }
@@ -306,12 +373,20 @@ impl ClaudeAdapter {
 
     fn recovered(&mut self, scope: &Scope, session: Option<&str>, out: &mut Outbox) {
         if *scope == Scope::Foreground && session == Some(self.external.as_str()) && self.interrupt.is_none() && self.streams.get_mut(scope).is_some_and(|s| s.turn.is_some() && std::mem::take(&mut s.retrying)) {
+            if let Some(stream) = self.streams.get_mut(scope) {
+                stream.assistant_error = None;
+                stream.exhausted = false;
+                stream.blocked_window = None;
+            }
             self.emit(out, crate::diagnostic::recovered());
         }
     }
 
     pub(super) fn begin(&mut self, scope: &Scope, out: &mut Outbox) {
         if self.turn(scope).is_some() {
+            if *scope == Scope::Foreground && std::mem::take(&mut self.parent.paused) {
+                self.parent.resumed = true;
+            }
             return;
         }
         self.turn_count += 1;
@@ -335,6 +410,8 @@ impl ClaudeAdapter {
             }
         };
         if *scope == Scope::Foreground {
+            self.parent.user = matches!(origin, TurnOrigin::User { .. });
+            self.parent.slash = matches!(&origin, TurnOrigin::User { message } if self.slash_messages.contains(message));
             self.suggestion_turn = (self.prompt_suggestions && !self.slash_result && matches!(origin, TurnOrigin::User { .. })).then(|| turn.clone());
         }
         self.streams.entry(scope.clone()).or_default().turn = Some(turn.clone());
@@ -344,27 +421,45 @@ impl ClaudeAdapter {
     pub(super) fn end(&mut self, scope: &Scope, outcome: TurnOutcome, out: &mut Outbox) {
         let Some(stream) = self.streams.get_mut(scope) else { return };
         let Some(turn) = stream.turn.take() else { return };
-        for msg in stream.messages.values() {
-            for block in msg.open.values().filter(|b| b.kind == "text" && !b.stopped) {
-                out.emit(self.session, scope.clone(), AgentEvent::TextClosed { key: block.key.clone() })
-            }
+        if *scope == Scope::Foreground {
+            self.user_turn_ended |= self.parent.user;
+            self.parent = Parent::default();
         }
-        stream.retrying = false;
-        stream.messages.clear();
-        stream.snapshots.clear();
-        stream.current = None;
-        stream.model = None;
-        stream.assistant_tokens = None;
-        stream.compacted = false;
+        self.close_segment(scope, out);
         if scope == &Scope::Foreground {
             self.interrupt = None;
             self.requests.retain(|_, r| !matches!(r, Control::Interrupt(_)));
         } else {
             self.streams.remove(scope);
         }
-        self.settle_calls(scope);
         self.approvals.finish(scope);
         out.emit(self.session, scope.clone(), AgentEvent::TurnEnded { turn, outcome });
+    }
+
+    fn close_segment(&mut self, scope: &Scope, out: &mut Outbox) {
+        let Some(stream) = self.streams.get_mut(scope) else { return };
+        for msg in stream.messages.values() {
+            for block in msg.open.values().filter(|b| b.kind == "text" && !b.stopped) {
+                out.emit(self.session, scope.clone(), AgentEvent::TextClosed { key: block.key.clone() })
+            }
+        }
+        stream.retrying = false;
+        stream.assistant_error = None;
+        stream.exhausted = false;
+        stream.blocked_window = None;
+        stream.messages.clear();
+        stream.snapshots.clear();
+        stream.current = None;
+        stream.model = None;
+        stream.assistant_tokens = None;
+        stream.compacted = false;
+        self.settle_calls(scope);
+    }
+
+    pub(super) fn finish_wait(&mut self, out: &mut Outbox) {
+        if self.parent.paused && self.parent.pending.is_empty() && !self.workers.running_agents() {
+            self.end(&Scope::Foreground, if self.interrupt.is_some() { TurnOutcome::Interrupted } else { TurnOutcome::Completed }, out);
+        }
     }
 
     fn stream(&mut self, scope: Scope, api: Option<&str>, e: Event<'_>, out: &mut Outbox) {
@@ -502,8 +597,23 @@ impl ClaudeAdapter {
         }
     }
 
+    fn request_failure(&self, scope: &Scope, error: &str, status: Option<u16>) -> Option<&'static str> {
+        use syntra_core::failure::FailureKind;
+        if self.streams.get(scope).is_some_and(|s| s.exhausted) && (status == Some(429) || FailureKind::classify(error) == FailureKind::RateLimit) {
+            return Some(FailureKind::Quota.label());
+        }
+        failure(error, self.secret_sent).or_else(|| status.and_then(|code| crate::diagnostic::http(code.into())))
+    }
+
+    fn awaiting_input(&self) -> bool {
+        self.user_turn_ended && self.turn(&Scope::Foreground).is_none() && self.sent.is_none() && self.notification.is_none() && !self.slash_result && !self.compacting
+    }
+
     fn result(&mut self, now: i64, scope: Scope, f: &Frame<'_>, out: &mut Outbox) {
         if scope == Scope::Foreground {
+            if self.awaiting_input() {
+                return;
+            }
             if let Some(index) = f.result_index {
                 if self.result_index.is_some_and(|last| last >= index) {
                     return;
@@ -514,7 +624,8 @@ impl ClaudeAdapter {
         self.begin(&scope, out);
         if let Some(stream) = self.streams.get(&scope) {
             if scope == Scope::Foreground && f.session_id.is_none_or(|id| id == self.external.as_str()) {
-                if let (Some(turn), Some(usage)) = (stream.turn.as_ref(), result_usage(f, self.metered_api && self.plan.is_none() && !self.signed_out)) {
+                let usage = self.parent.account(result_usage(f, self.metered_api && self.plan.is_none() && !self.signed_out));
+                if let (Some(turn), Some(usage)) = (stream.turn.as_ref(), usage) {
                     self.emit(out, AgentEvent::TurnUsage { turn: turn.clone(), usage });
                 }
             }
@@ -527,6 +638,11 @@ impl ClaudeAdapter {
                 self.emit(out, AgentEvent::ContextUnavailable);
             }
         }
+        let snapshot = self.streams.get(&scope).and_then(|stream| {
+            use syntra_core::failure::FailureKind;
+            let error = stream.assistant_error?;
+            Some(if stream.exhausted && FailureKind::classify(error) == FailureKind::RateLimit { FailureKind::Quota.label() } else { error })
+        });
         let outcome = if matches!(f.terminal_reason, Some("aborted_streaming" | "interrupted" | "aborted")) || (scope == Scope::Foreground && self.interrupt.is_some() && f.is_error) {
             TurnOutcome::Interrupted
         } else if f.is_error || f.subtype.starts_with("error") {
@@ -535,14 +651,17 @@ impl ClaudeAdapter {
                 Some(404) => "model",
                 _ => items(&f.errors).first().and_then(Value::as_str).or(f.error.as_str()).or(f.result.as_deref()).unwrap_or(f.subtype),
             };
-            self.provider_error(error, out);
+            if scope == Scope::Foreground {
+                self.provider_error(error, out);
+            }
             let reason = match f.subtype {
                 "error_max_turns" => phrase!("Claude Code reached the turn limit. Review the progress and send a follow-up to continue.", "Claude Code достиг лимита ходов. Проверьте результат и отправьте новое сообщение для продолжения."),
                 "error_max_budget_usd" => phrase!("Claude Code reached the spending limit for this request. Check the configured budget.", "Claude Code достиг лимита расходов на запрос. Проверьте установленный бюджет."),
                 "error_max_structured_output_retries" => phrase!("Claude Code could not produce the requested format. Simplify the output requirements.", "Claude Code не смог подготовить ответ в заданном формате. Упростите требования к ответу."),
                 _ if f.api_error_status == Some(404) => crate::diagnostic::MODEL,
-                _ => failure(error, self.secret_sent)
-                    .or_else(|| f.api_error_status.and_then(|code| crate::diagnostic::http(code.into())))
+                _ => self
+                    .request_failure(&scope, error, f.api_error_status)
+                    .or(snapshot)
                     .unwrap_or(phrase!("Claude Code request failed. Check the last action before retrying.", "Запрос к Claude Code завершился ошибкой. Проверьте последнее действие перед повторной попыткой.")),
             };
             let message = match f.api_error_status {
@@ -550,6 +669,8 @@ impl ClaudeAdapter {
                 _ => reason.into(),
             };
             TurnOutcome::Failed { message }
+        } else if let Some(message) = snapshot {
+            TurnOutcome::Failed { message: message.into() }
         } else if f.subtype == "success" || f.terminal_reason == Some("completed") {
             TurnOutcome::Completed
         } else {
@@ -566,7 +687,37 @@ impl ClaudeAdapter {
         if outcome == TurnOutcome::Completed {
             self.recovered(&scope, f.session_id, out);
         }
+        let unfinished_agents = self.workers.running_agents() || !self.parent.pending.is_empty();
         self.settle_agents(now, &scope, outcome == TurnOutcome::Interrupted, out);
+        if scope == Scope::Foreground && outcome == TurnOutcome::Completed && self.interrupt.is_none() && self.parent.user {
+            if f.origin["kind"] == "task-notification" && f.origin["runId"].is_string() {
+                let run_id = f.origin["runId"].as_str();
+                let pending = &mut self.parent.pending;
+                if let Some(position) = pending.iter().position(|id| id.as_deref() == run_id).or_else(|| pending.iter().position(Option::is_none)) {
+                    pending.remove(position);
+                }
+            } else if self.parent.resumed {
+                self.parent.pending.pop_front();
+            }
+            if !self.parent.pending.is_empty() || self.workers.running_agents() {
+                self.close_segment(&scope, out);
+                self.parent.paused = true;
+                self.parent.resumed = false;
+                return;
+            }
+        }
+        if scope == Scope::Foreground && self.parent.user && !self.parent.slash && !self.signed_out && self.interrupt.is_none() && f.session_id == Some(self.external.as_str()) {
+            if let TurnOutcome::Failed { message } = &outcome {
+                if let Some(mut limit) = self.streams.get_mut(&scope).and_then(|stream| stream.blocked_window.take()) {
+                    let reason = items(&f.errors).first().and_then(Value::as_str).or(f.error.as_str()).or(f.result.as_deref()).unwrap_or_default().to_ascii_lowercase();
+                    let disallowed = ["credits_required", "overloaded", "authentication", "insufficient_quota", "spend limit", "credit balance"].iter().any(|label| reason.contains(label));
+                    if !disallowed && matches!(f.api_error_status, None | Some(429)) && syntra_core::failure::FailureKind::classify(message) == syntra_core::failure::FailureKind::Quota {
+                        limit.resumable &= self.approvals.is_empty() && !unfinished_agents;
+                        self.emit(out, AgentEvent::UsageLimit(limit));
+                    }
+                }
+            }
+        }
         self.end(&scope, outcome, out);
     }
 }

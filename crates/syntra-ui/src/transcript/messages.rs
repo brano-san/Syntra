@@ -1,6 +1,11 @@
 use super::*;
 use syntra_core::transcript::Delivery;
 
+fn claude_segment(key: &str) -> bool {
+    let Some((connection, rest)) = key.split_once("/t") else { return false };
+    connection.strip_prefix('c').is_some_and(|id| id.parse::<u64>().is_ok()) && rest.split_once('/').is_some_and(|(turn, _)| turn.parse::<u64>().is_ok())
+}
+
 pub(super) fn original(doc: &Document, id: BlockId, codex: bool, ru: bool) -> CopyResult {
     match doc.block(id).map(|b| &b.body) {
         Some(Body::User { text, .. }) if !text.is_empty() => CopyResult::Ready(text.to_string()),
@@ -29,16 +34,7 @@ pub(super) fn write_stamp(ms: i64, offset: i64, ru: bool, time: &mut String, ful
     let local = ms.saturating_add(offset);
     let minutes = local.div_euclid(60_000).rem_euclid(1440);
     let _ = write!(time, "{:02}:{:02}", minutes / 60, minutes % 60);
-    let day = local.div_euclid(86_400_000) + 719468;
-    let era = day.div_euclid(146097);
-    let days = day.rem_euclid(146097);
-    let y = (days - days / 1460 + days / 36524 - days / 146096) / 365;
-    let doy = days - (365 * y + y / 4 - y / 100);
-    let m = (5 * doy + 2) / 153;
-    let d = doy - (153 * m + 2) / 5 + 1;
-    let month = if m < 10 { m + 3 } else { m - 9 };
-    let year = y + era * 400 + i64::from(month < 3);
-    let _ = if ru { write!(full, "{d:02}.{month:02}.{year}") } else { write!(full, "{year}-{month:02}-{d:02}") };
+    crate::strings::Lang(ru).date(local, true, full);
     let sign = if offset < 0 { '-' } else { '+' };
     let delta = offset.unsigned_abs() / 60000;
     let _ = write!(full, " · {time} UTC{sign}{:02}:{:02}", delta / 60, delta % 60);
@@ -65,6 +61,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
     pub(super) fn message_actions(&mut self) {
         let (user, resend, copy) = match &self.block.body {
             Body::User { delivery, text, steering, .. } => (true, !steering && *delivery == Delivery::Accepted && self.state.stream.is_none(), !text.is_empty()),
+            Body::Assistant { key, duration_ms: None, summary: None, .. } if claude_segment(key.as_str()) => return,
             Body::Assistant { complete: true, text, .. } => (false, false, !text.is_empty()),
             _ => return,
         };
@@ -86,12 +83,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
             if let Some(stats) = summary {
                 if let Some(n) = stats.files {
                     let unit = if self.ui.russian {
-                        match (n % 100, n % 10) {
-                            (11..=14, _) => "файлов",
-                            (_, 1) => "файл",
-                            (_, 2..=4) => "файла",
-                            _ => "файлов",
-                        }
+                        ["файл", "файла", "файлов"][crate::strings::Lang(true).plural(n as usize)]
                     } else if n == 1 {
                         "file"
                     } else {

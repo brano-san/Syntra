@@ -31,6 +31,7 @@ impl Viewer {
             }
             glyph.draw(ui, rect, p.secondary, true);
             if let Some(node) = sf.put(rect, control(step), Role::Button, label) {
+                node.show_help = true;
                 node.help = Some(label.to_owned());
             }
         }
@@ -185,7 +186,11 @@ impl App {
         let p = ui.palette;
         let l = self.lang();
         let inset = if self.size.w < 640. * k { 8. * k } else { (self.size.w * 0.08).max((self.size.w - 1000. * k) * 0.5) };
-        let r = if v.content.is_some() {
+        let panel = v.table_panel(ui, self.size);
+        let r = if let Some(panel) = &panel {
+            ui.gfx.dl.rect(self.size, gallery::BACKDROP);
+            panel.bounds
+        } else if v.content.is_some() {
             ui.gfx.dl.rect(self.size, Color::rgba(0x07090c96));
             let pad = (self.size.w * 0.023).min(44. * k);
             self.size.inset(pad, (self.size.h * 0.048).min(46. * k))
@@ -202,7 +207,7 @@ impl App {
         ui.gfx.dl.shadow(r, p.shadow, 12. * k, 16. * k);
         ui.gfx.dl.round_rect(r, p.input, 12. * k);
         ui.gfx.dl.outline(r, p.border, 12. * k, k);
-        let mut top = if v.content.is_some() { v.content_header(ui, sf, r) } else { v.header(ui, sf, r) };
+        let mut top = if v.content.is_some() { v.content_header(ui, sf, r, panel.as_ref()) } else { v.header(ui, sf, r) };
         let query = if v.find { pop.editor.draft.text.trim() } else { "" };
         v.search(query);
         if v.find {
@@ -223,7 +228,9 @@ impl App {
             }
             top += 42. * k;
         }
-        let body = Rect::new(r.x + 16. * k, top, (r.w - 32. * k).max(1.), (r.bottom() - top - 16. * k).max(1.));
+        let bottom = if panel.is_some() { 6. } else { 16. };
+        let inset = panel.as_ref().map_or(16. * k, |panel| panel.inset);
+        let body = Rect::new(r.x + inset, top, (r.w - 2. * inset).max(1.), (r.bottom() - top - bottom * k).max(1.));
         v.body = body;
         let step = ui.line_height(Style::Code).max(1.);
         if v.step != step {

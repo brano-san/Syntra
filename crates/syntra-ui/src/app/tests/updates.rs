@@ -50,6 +50,7 @@ fn managed_checks_show_release_notes_and_forbid_replacement() {
 fn progress_and_dates_render_in_both_languages_and_at_multiple_scales() {
     for (ru, k, w) in [(true, 1., 1200.), (false, 1.25, 1200.), (true, 1.5, 500.), (false, 2., 480.)] {
         let mut a = App::new(ru);
+        a.settings.language = Language::System;
         about(&mut a, Phase::Downloading { received: 3_000_000, total: 8_000_000 });
         a.set_utc_offset(Duration::from_secs(3 * 60 * 60), false);
         let mut gfx = Gfx::new(TestText, 1024);

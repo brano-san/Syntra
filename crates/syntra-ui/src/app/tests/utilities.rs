@@ -131,3 +131,17 @@ fn invalid_prompts_distinguish_syntax_missing_arguments_and_size_without_inserti
         assert!(a.take_effects().is_empty());
     }
 }
+
+#[test]
+fn moving_chat_does_not_authorize_worktree_in_another_project() {
+    for project in [ProjectId(0), ProjectId(2)] {
+        let mut a = scene(1);
+        let id = a.current().unwrap();
+        a.chat_placed(syntra_core::records::ChatPlacement { session: id, project, anchor: None });
+        a.take_effects();
+        invoke(&mut a, "/worktree test");
+        assert!(a.popup.is_none());
+        assert!(a.toast.is_some());
+        assert!(a.take_effects().is_empty());
+    }
+}

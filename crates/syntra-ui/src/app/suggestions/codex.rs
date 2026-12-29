@@ -234,7 +234,7 @@ impl App {
             parent.meta.provider == ProviderKind::Codex
                 && child.meta.provider == ProviderKind::Codex
                 && parent.meta.root == child.meta.root
-                && parent.meta.project == child.meta.project
+                && parent.meta.workspace == child.meta.workspace
                 && (parent.meta.external_id.as_ref() == Some(&link.thread) || parent.meta.history.previous.iter().any(|(key, _)| key == &link.thread))
         })
     }
@@ -251,8 +251,8 @@ impl App {
         let mut children: Vec<_> = self.chats.values().filter(|c| self.review_parent(c).is_some_and(|p| p.meta.id == chat.meta.id)).collect();
         children.sort_unstable_by_key(|c| std::cmp::Reverse((c.meta.created_ms, c.meta.id)));
         for child in children.into_iter().take(12) {
-            let when = quota::clock(child.meta.created_ms.saturating_add(self.utc_offset_ms), now_ms().saturating_add(self.utc_offset_ms));
-            rows.push(Item::new(if l.0 { "Открыть проверку" } else { "Open code review" }, Action::Reveal(child.meta.id, None)).value(&when).help(child.title(l)));
+            let when = l.clock(child.meta.created_ms.saturating_add(self.utc_offset_ms), now_ms().saturating_add(self.utc_offset_ms));
+            rows.push(Item::new(if l.0 { "Открыть проверку" } else { "Open code review" }, Action::Reveal(child.meta.id, None)).value(&when).tip(child.title(l)));
         }
         rows
     }

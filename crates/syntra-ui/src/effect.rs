@@ -67,6 +67,15 @@ pub enum ExportResult {
     Failed,
 }
 
+#[derive(Clone, Debug)]
+pub struct DetachedHistory(pub(crate) Arc<syntra_core::document::Document>);
+
+impl PartialEq for DetachedHistory {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
     PrepareChat { session: SessionId, workspace: WorkspaceId },
@@ -108,19 +117,23 @@ pub enum Effect {
     CheckProfile(syntra_core::quota::QuotaScope),
     Maintain { request: u64, target: Target, provider: ProviderKind, install: Option<Box<syntra_core::maintenance::Ticket>> },
     RefreshSetup { target: Target },
+    LimitChoice { session: SessionId, generation: NativeId, choice: syntra_core::quota::LimitChoice },
     RefreshQuota { login: Option<u64>, provider: ProviderKind, target: Target, profile: syntra_core::quota::QuotaProfile, request: u64 },
     LoadIndex { session: SessionId, stream: Scope },
     LoadBlocks { session: SessionId, stream: Scope, blocks: Range<u32> },
     LoadLeaf { session: SessionId, stream: Scope, block: BlockId, leaf: Leaf, from: u64, limit: u32 },
     CopyRange { request: u64, session: SessionId, stream: Scope, from: TextPosition, to: TextPosition, russian: bool, root: Arc<str>, activity: Option<Arc<crate::transcript::copy::ActivityView>> },
     SearchHistory { query: String },
+    ListFonts(u64),
     FileSuggestions { request: u64, root: TargetPath, query: String, refresh: bool },
     FindInSession { session: SessionId, query: String },
     EditSession { session: SessionId, edit: SessionEdit },
-    ClearSession { session: SessionId, connection: Option<ConnectionId>, revision: u64 },
+    ClearSession { session: SessionId, connection: Option<ConnectionId>, turn: Option<NativeId>, revision: u64 },
+    ReleaseHistory(DetachedHistory),
     DeleteSession { session: SessionId },
     SaveProject(Project),
     OrderProjects(Vec<ProjectId>),
+    PlaceChat(syntra_core::records::ChatPlacement),
     DeleteProject { project: ProjectId },
     AddWorkspace { project: Option<ProjectId>, target: Target, path: String },
     RestoreIcons(Vec<(ProjectId, u64)>),
@@ -244,10 +257,14 @@ pub enum Update {
     Leaf { session: SessionId, stream: Scope, block: BlockId, leaf: Leaf, revision: u32, from: u64, text: Arc<str>, total: u64 },
     Copied { request: u64, text: Arc<str> },
     HistoryHits { query: String, hits: Vec<HistoryHit>, complete: bool },
+    Fonts { request: u64, families: Vec<String> },
     FileSuggestions { request: u64, paths: Option<Vec<String>>, truncated: bool },
     SessionHits { session: SessionId, query: String, blocks: Vec<BlockId>, complete: bool },
     Project(Project),
     ProjectDeleted(ProjectId),
+    PlacementFailed(ProjectId),
+    ChatPlaced(syntra_core::records::ChatPlacement),
+    ProjectOrderSaved { order: Vec<ProjectId>, success: bool },
     WorkspaceAdded { project: ProjectId, workspace: WorkspaceId },
     RestoredIcons(Vec<(ProjectId, u64, IconState)>),
     ProjectIcon { project: ProjectId, icon: IconState },
@@ -357,8 +374,14 @@ pub enum IconState {
     Corrupt(String),
 }
 
+pub fn web_link(link: &str) -> bool {
+    let Some((scheme, rest)) = link.split_once("://") else { return false };
+    (scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http")) && !rest.is_empty() && !rest.starts_with(['/', '?', '#']) && !link.contains(['\\', '"']) && !link.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ResolvedLink {
+    Pending { request: u64 },
     Url(String),
     File { path: String, line: Option<u32>, column: Option<u32>, directory: bool, outside: bool },
     Missing { path: String },

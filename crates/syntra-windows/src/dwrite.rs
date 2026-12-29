@@ -121,6 +121,7 @@ pub struct DWriteText {
     collection: IDWriteFontCollection,
     default_ui: PCWSTR,
     ui_family: Vec<u16>,
+    reading_family: Vec<u16>,
     icon_family: PCWSTR,
     serif: PCWSTR,
     default_mono: PCWSTR,
@@ -171,6 +172,7 @@ impl DWriteText {
                 factory,
                 collection,
                 default_ui,
+                reading_family: default_ui.as_wide().iter().copied().chain([0]).collect(),
                 ui_family: default_ui.as_wide().iter().copied().chain([0]).collect(),
                 icon_family,
                 serif,
@@ -187,6 +189,7 @@ impl DWriteText {
 
     fn family(&self, f: FontFamily) -> PCWSTR {
         match f {
+            FontFamily::Reading => PCWSTR(self.reading_family.as_ptr()),
             FontFamily::Ui => PCWSTR(self.ui_family.as_ptr()),
             FontFamily::Serif => self.serif,
             FontFamily::Icons => self.icon_family,
@@ -268,6 +271,16 @@ impl TextBackend for DWriteText {
         self.ui_family = if found { wide } else { unsafe { self.default_ui.as_wide() }.iter().copied().chain([0]).collect() };
         self.formats.retain(|style, _| style.family != FontFamily::Ui);
         self.primary.retain(|(family, _), _| *family != FontFamily::Ui);
+        found || name.is_empty()
+    }
+
+    fn set_reading_family(&mut self, name: &str) -> bool {
+        let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        let found = !name.is_empty() && !name.contains('\0') && self.has_family(PCWSTR(wide.as_ptr()));
+        // SAFETY: The default UI font points to a static wide string.
+        self.reading_family = if found { wide } else { unsafe { self.default_ui.as_wide() }.iter().copied().chain([0]).collect() };
+        self.formats.retain(|style, _| style.family != FontFamily::Reading);
+        self.primary.retain(|(family, _), _| *family != FontFamily::Reading);
         found || name.is_empty()
     }
 

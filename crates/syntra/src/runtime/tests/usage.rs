@@ -42,6 +42,24 @@ fn one_row_calls_exactly_one_adapter_on_the_requested_target() {
 }
 
 #[test]
+fn removing_a_list_entry_stops_polling_without_detaching_the_chat() {
+    let (mut e, log) = engine();
+    start(&mut e, &log, A, ProviderKind::Codex);
+    let scope = e.sessions[&A].scope();
+    e.window = true;
+    assert!(e.quota_deadline().is_some());
+    let calls = log.refresh.load(Ordering::Acquire);
+    e.settings.hidden_logins.push(scope.clone());
+    e.disable_usage();
+    assert!(e.quota_deadline().is_none());
+    e.read_usage(scope.clone(), true);
+    assert_eq!(log.refresh.load(Ordering::Acquire), calls);
+    assert_eq!(e.sessions[&A].scope(), scope);
+    e.settings.hidden_logins.clear();
+    assert!(e.quota_deadline().is_some());
+}
+
+#[test]
 fn timer_prefers_push_and_merges_manual_refresh_on_resume() {
     let (mut e, log) = engine();
     let conn = start(&mut e, &log, A, ProviderKind::Codex);

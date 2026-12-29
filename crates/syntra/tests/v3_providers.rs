@@ -52,10 +52,7 @@ fn providers_preferences_popover_and_scope_confirmations() {
     s.click(Role::MenuItem, "Preferred provider");
     s.key(Key::Down, Mods::NONE);
     s.key(Key::Enter, Mods::NONE);
-    if s.find(Role::MenuItem, "Codex · Default model").is_none() {
-        let list = s.node(Role::MenuItem, "Preferred provider").bounds;
-        s.wheel(list, -160.);
-    }
+    s.click(Role::MenuItem, "Codex");
     s.click(Role::MenuItem, "Codex · Default model");
     s.click(Role::MenuItem, "Provider default");
     s.click(Role::Tab, "Permissions");
@@ -65,6 +62,8 @@ fn providers_preferences_popover_and_scope_confirmations() {
     s.key(Key::Enter, Mods::NONE);
     s.node(Role::Dialog, "Full access by default");
     s.shot("v3-access-global-confirm");
+    s.key(Key::Escape, Mods::NONE);
+    s.node(Role::Dialog, "Settings");
     s.key(Key::Escape, Mods::NONE);
     s.ctrl('t');
     s.node(Role::Button, "Model · Codex");
@@ -99,12 +98,16 @@ fn providers_preferences_popover_and_scope_confirmations() {
     s.click(Role::Button, "Settings");
     s.click(Role::Tab, "Providers");
     s.click(Role::MenuItem, "Codex");
+    s.click(Role::MenuItem, "Codex");
+    s.key(Key::Escape, Mods::NONE);
     s.key(Key::Escape, Mods::NONE);
     s.ctrl('t');
     s.node(Role::Button, "Model · Claude");
     s.click(Role::Button, "Settings");
     s.click(Role::Tab, "Providers");
     s.click(Role::MenuItem, "Claude Code");
+    s.click(Role::MenuItem, "Claude Code");
+    s.key(Key::Escape, Mods::NONE);
     s.shot("v3-providers-disabled");
     assert!(!has(&s.tree(), Role::MenuItem, "Import conversations"));
     let mut s = s.restart(false, 1.);
@@ -112,6 +115,8 @@ fn providers_preferences_popover_and_scope_confirmations() {
     s.event(Event::ReducedMotion(true));
     s.click(Role::Button, "Enable a provider");
     s.click(Role::MenuItem, "Codex");
+    s.click(Role::MenuItem, "Codex");
+    s.key(Key::Escape, Mods::NONE);
     s.key(Key::Escape, Mods::NONE);
     s.ctrl('t');
     s.node(Role::Button, "Model · Codex");

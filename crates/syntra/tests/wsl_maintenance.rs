@@ -26,6 +26,7 @@ fn checks_a_selected_wsl_installation_without_polluting_the_local_version() {
     s.click(Role::Tab, "Providers");
     s.click(Role::MenuItem, "Check availability in");
     s.click(Role::MenuItem, &remote.distro);
+    s.click(Role::MenuItem, "Codex");
     let name = "Codex · CLI version";
     s.click(Role::MenuItem, name);
     s.wait("version in the selected environment", |t| t.nodes.iter().any(|n| n.name == name && n.help.as_ref().is_some_and(|h| h.contains(&remote.distro) && h.contains("0.177.4"))));

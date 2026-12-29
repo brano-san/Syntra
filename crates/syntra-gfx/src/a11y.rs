@@ -47,6 +47,7 @@ pub struct Node {
     pub value: Option<String>,
     pub text_selection: Option<TextSelection>,
     pub help: Option<String>,
+    pub show_help: bool,
     pub bounds: Rect,
     pub focusable: bool,
     pub enabled: bool,
@@ -56,8 +57,12 @@ pub struct Node {
 }
 
 impl Node {
+    pub fn tooltip(&self) -> Option<&str> {
+        self.help.as_deref().filter(|s| self.show_help && !s.trim().is_empty())
+    }
+
     pub fn new(id: u64, parent: Option<u64>, role: Role, name: impl Into<String>, bounds: Rect) -> Self {
-        Self { id, parent, role, name: name.into(), value: None, text_selection: None, help: None, bounds, focusable: false, enabled: true, selected: None, expanded: None, position: None }
+        Self { id, parent, role, name: name.into(), value: None, text_selection: None, help: None, show_help: false, bounds, focusable: false, enabled: true, selected: None, expanded: None, position: None }
     }
 }
 

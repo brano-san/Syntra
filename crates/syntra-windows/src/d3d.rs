@@ -335,6 +335,7 @@ impl D3dRenderer {
             self.dev.ctx.OMSetRenderTargets(None, None);
             self.rtv = None;
             present.chain = None;
+            syntra_gfx::diagnostics::event("surface.idle_release", 0);
             self.dev.ctx.Flush();
             if let Ok(device) = self.dev.device.cast::<IDXGIDevice3>() {
                 device.Trim();
@@ -401,6 +402,7 @@ impl D3dRenderer {
             if self.rtv.is_none() {
                 let present = com_output(self.present.as_mut())?;
                 if present.chain.is_none() {
+                    diagnostics::event("surface.recreate", 0);
                     present.chain = Some(SwapChain::new(&self.dev.device, self.size, &present.target)?);
                     present.shown = false;
                 }
@@ -457,6 +459,7 @@ impl D3dRenderer {
                 if !present.shown {
                     if let WindowTarget::Composite(composition) = &present.target {
                         composition.show(&chain.swap)?;
+                        diagnostics::event("surface.committed", 0);
                     }
                     present.shown = true;
                 }

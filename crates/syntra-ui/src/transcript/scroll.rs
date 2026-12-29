@@ -12,6 +12,8 @@ pub(super) struct Controller {
     pub(super) horizontal: Option<(Bar, f64, Option<Instant>)>,
     pub last_tick: Option<Instant>,
     pub pinned: bool,
+    pub end_visible_from: f64,
+    pub returned_to_end: bool,
     pub end_visible: bool,
     dirty: HashSet<u32>,
     painted_top: f64,
@@ -48,7 +50,9 @@ impl Controller {
         self.horizontal = None;
         self.direction = 0.;
         self.last_tick = None;
+        self.end_visible_from = self.max;
         self.end_visible = false;
+        self.returned_to_end = false;
         self.dirty = HashSet::new();
         self.settling = None;
         self.scale = 0.;
@@ -210,6 +214,7 @@ impl TranscriptView {
         if input.source != "layout" {
             self.scroll.direction = requested - old;
             self.scroll.end_visible = false;
+            self.scroll.returned_to_end = false;
             self.scroll.settling = None;
             self.scroll.local = match anchor {
                 Scroll::Reading { at, .. } if (at.block.0 as usize) < self.heights.len() => Some((at.block, applied - self.heights.top(at.block.0 as usize))),
@@ -322,6 +327,13 @@ impl TranscriptView {
             self.reading(requested.clamp(0., self.scroll.max))
         };
         self.commit(anchor, requested, input);
+        self.scroll.returned_to_end = follow && requested >= self.scroll.end_visible_from && requested < self.scroll.max;
+    }
+
+    pub(crate) fn follow_on_submit(&mut self) {
+        if (self.following() || self.scroll.returned_to_end) && self.scroll.motion >= 0. && !matches!(self.state.scroll, Scroll::Follow) {
+            self.jump_to_latest();
+        }
     }
 
     pub fn jump_to_latest(&mut self) {

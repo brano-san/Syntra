@@ -61,6 +61,14 @@ pub(super) fn third_press(previous: (u32, f32, f32), current: (u32, f32, f32), i
     current.0.wrapping_sub(previous.0) <= interval && (current.1 - previous.1).abs() * 2. <= bounds.0 as f32 && (current.2 - previous.2).abs() * 2. <= bounds.1 as f32
 }
 
+fn navigation_press(previous: &Cell<Option<(MouseButton, bool, u32)>>, button: MouseButton, command: bool, time: u32) -> bool {
+    if previous.take().is_some_and(|(key, source, stamp)| key == button && source != command && time.wrapping_sub(stamp) <= 64) {
+        return false;
+    }
+    previous.set(Some((button, command, time)));
+    true
+}
+
 fn mouse_button(msg: u32, wp: WPARAM) -> Option<MouseButton> {
     match msg {
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_LBUTTONUP => Some(MouseButton::Left),
@@ -119,6 +127,23 @@ pub(super) unsafe fn handle(s: &Shared, hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
     };
 
     match msg {
+        WM_APPCOMMAND => {
+            let code = (lp.0 >> 16) as u32 & 0xFFFF;
+            let button = match code & 0xFFF {
+                1 => MouseButton::Back,
+                2 => MouseButton::Forward,
+                _ => return None,
+            };
+            if navigation_press(&s.navigation, button, true, GetMessageTime() as u32) {
+                let mut pt = POINT::default();
+                let _ = GetCursorPos(&mut pt);
+                let _ = ScreenToClient(hwnd, &mut pt);
+                let (x, y) = (pt.x as f32, pt.y as f32);
+                s.send(Event::MouseDown { x, y, button, clicks: 1, mods: mods() });
+                s.send(Event::MouseUp { x, y, button, mods: mods() });
+            }
+            return Some(LRESULT(1));
+        }
         WM_MOUSEMOVE | WM_NCMOUSEMOVE => {
             let nc = msg == WM_NCMOUSEMOVE;
             let mut t = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: if nc { TME_LEAVE | TME_NONCLIENT } else { TME_LEAVE }, hwndTrack: hwnd, dwHoverTime: 0 };
@@ -138,7 +163,7 @@ pub(super) unsafe fn handle(s: &Shared, hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
         }
         WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP => {
             let vk = wp.0 as u16;
-            if matches!(msg, WM_SYSKEYDOWN | WM_SYSKEYUP) && matches!(VIRTUAL_KEY(vk), VK_F4 | VK_SPACE) {
+            if matches!(VIRTUAL_KEY(vk), VK_BROWSER_BACK | VK_BROWSER_FORWARD) || matches!(msg, WM_SYSKEYDOWN | WM_SYSKEYUP) && matches!(VIRTUAL_KEY(vk), VK_F4 | VK_SPACE) {
                 return None;
             }
             let pressed = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
@@ -173,6 +198,9 @@ pub(super) unsafe fn handle(s: &Shared, hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
         _ => {
             let button = mouse_button(msg, wp)?;
             let (x, y) = client_xy();
+            if matches!(msg, WM_XBUTTONDOWN | WM_XBUTTONDBLCLK) && !navigation_press(&s.navigation, button, false, GetMessageTime() as u32) {
+                return Some(LRESULT(1));
+            }
             if matches!(msg, WM_LBUTTONUP | WM_MBUTTONUP | WM_RBUTTONUP | WM_XBUTTONUP) {
                 s.send(Event::MouseUp { x, y, button, mods: mods() });
                 if wp.0 & 0x73 == 0 && GetCapture() == hwnd {

@@ -4,6 +4,96 @@ use syntra_core::target::Target;
 
 const ID: &str = "12345678-1000-4000-8000-000000000001";
 
+fn codex_parser() -> Parser {
+    let path = format!("sessions/2026/01/01/rollout-2026-01-01T10-00-00-{ID}.jsonl");
+    Format::Codex.preview(TargetPath { target: Target::Local, path: path.into() }, 1, 0)
+}
+
+#[test]
+fn codex_import_event_only_and_mirrored_messages() {
+    let mut parser = codex_parser();
+    for line in [
+        r#"{"type":"session_meta","payload":{"id":"12345678-1000-4000-8000-000000000001","thread_name":"none"}}"#,
+        r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>mock</environment_context>"}]}}"#,
+        r#"{"type":"event_msg","timestamp":"2026-01-01T10:00:00.123Z","payload":{"type":"user_message","message":"Explain password validation for <task-list> or sk-"}}"#,
+        r#"{"type":"event_msg","payload":{"type":"agent_message","message":"Answer"}}"#,
+        r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Answer"}]}}"#,
+    ] {
+        parser.line(line.as_bytes()).unwrap();
+    }
+    let archive = parser.import().unwrap();
+    assert_eq!(archive.preview.title, "Explain password validation for <task-list> or sk-");
+    assert_eq!(archive.preview.count, Some(2));
+    assert!(matches!(archive.records.as_slice(), [(1767261600123, Record::User{text:prompt,..}),(_,Record::Assistant{text,..})] if prompt.as_ref()==archive.preview.title && text=="Answer"));
+}
+
+#[test]
+fn codex_import_filters_only_secrets() {
+    for prose in ["Change password validation", "<task-list>process</task-list>", "Which strings start with sk-?", "Cookie support", "authorization dialog"] {
+        assert_eq!(visible(prose), prose);
+    }
+    for (value, secret) in [
+        ("before password=fixture-only after", "fixture-only"),
+        ("before JWT=fixture-only after", "fixture-only"),
+        ("before mysql -P3306 -pfixture-only after", "fixture-only"),
+        ("before mysqldump -p'fixture only' after", "fixture only"),
+        ("before <password>fixture-only</password> after", "fixture-only"),
+        ("before <access_token type='x'>fixture-only</access_token> after", "fixture-only"),
+        ("before connectionPassword=fixture-only after", "fixture-only"),
+        ("before password: |\n  fixture-only\n  second\nafter", "fixture-only"),
+        ("before https://user:fixture-only@localhost/x after", "fixture-only"),
+        (concat!("before -----BEGIN ", "TEST PRIVATE KEY-----\nfixture-only\n-----END TEST PRIVATE KEY----- after"), "fixture-only"),
+        (r#"before {"client_secret":"fixture only"} after"#, "fixture only"),
+        (r#"before {"clientSecret":{"value":"fixture only"}} after"#, "fixture only"),
+        ("before Authorization: Bearer fixture-only\nafter", "fixture-only"),
+        ("before sk-abcdefghijklmnopqrstuvwxyz0123456789 after", "abcdefghijklmnopqrstuvwxyz"),
+        ("before Cookie: user=fixture; other=private\nafter", "private"),
+    ] {
+        let masked = visible(value);
+        assert!(!masked.contains(secret));
+        assert!(masked.contains("before") && masked.contains("after"));
+        assert_eq!(syntra_core::phrase::pick(&masked, false).matches("[Sensitive field omitted]").count(), 1);
+    }
+}
+
+#[test]
+fn codex_import_reads_exit_codes() {
+    let mut parser = codex_parser();
+    for line in include_str!("../../fixtures/codex/history.jsonl").lines() {
+        parser.line(line.replace("Done", "Process exited with code 7\\nOutput:").as_bytes()).unwrap();
+    }
+    let archive = parser.import().unwrap();
+    assert!(archive.records.iter().any(|(_, r)| matches!(r, Record::Result{result,..} if result.status == OperationStatus::Failed && result.exit_code == Some(7))));
+}
+
+#[test]
+fn codex_import_recovers_missing_metadata_but_rejects_mismatches() {
+    let mut parser = codex_parser();
+    parser.line(br#"{"type":"event_msg","payload":{"type":"user_message","message":"Surviving prompt"}}"#).unwrap();
+    let archive = parser.import().unwrap();
+    assert_eq!(archive.preview.source.session.as_str(), ID);
+    assert_eq!(archive.warnings, 1);
+    let mut parser = codex_parser();
+    parser.line(br#"{"type":"session_meta","payload":{"id":"12345678-1000-4000-8000-000000000003"}}"#).unwrap();
+    assert!(matches!(parser.finish_preview(true), Err(Issue::Invalid)));
+}
+
+#[test]
+fn codex_import_redacts_split_text_and_preserves_distinct_repeated_prompts() {
+    let mut parser = codex_parser();
+    for _ in 0..2 {
+        parser.line(br#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Check pass"},{"type":"input_text","text":"word=synthetic-value now"}]}}"#).unwrap();
+    }
+    let archive = parser.import().unwrap();
+    assert_eq!(archive.preview.count, Some(2));
+    assert!(!archive.preview.title.contains("synthetic-value"));
+    for (_, record) in archive.records {
+        let Record::User { text, .. } = record else { panic!() };
+        assert_eq!(syntra_core::phrase::pick(&text, false), "Check password=[Sensitive field omitted] now");
+        assert_eq!(syntra_core::phrase::pick(&text, true), "Check password=[Конфиденциальное поле скрыто] now");
+    }
+}
+
 #[test]
 fn agent_discovery_excludes_other_logs_profiles_and_nested_agents() {
     for (f, file) in [

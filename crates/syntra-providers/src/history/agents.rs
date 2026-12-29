@@ -119,7 +119,7 @@ impl Parser {
         }
         let text = clean(text);
         if self.preview.title.is_empty() && user {
-            self.preview.title = short(text.trim().lines().next().unwrap_or_default(), 100);
+            self.preview.title = super::redaction::title(&text).unwrap_or_default();
         }
         self.bytes += text.len();
         *self.preview.count.get_or_insert(0) += 1;
@@ -148,7 +148,7 @@ impl Parser {
         }
         if kind == "system" && v["subtype"] == "custom_title" {
             if let Some(title) = field(&v["systemPayload"], "customTitle") {
-                self.preview.title = short(&clean(title), 100);
+                self.preview.title = super::redaction::title(&clean(title)).unwrap_or_default();
             }
         }
         let user = kind == "user";

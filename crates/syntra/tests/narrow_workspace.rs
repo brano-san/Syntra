@@ -46,10 +46,10 @@ impl Application for Scene {
 }
 
 fn fixture(sidebar_open: bool, theme: ThemeChoice, text_scale: f32, extra: bool, restored: Option<Layout>) -> Scene {
-    history_fixture(sidebar_open, theme, text_scale, extra, restored, false)
+    history_fixture(sidebar_open, theme, text_scale, extra, restored, false, 0)
 }
 
-fn history_fixture(sidebar_open: bool, theme: ThemeChoice, text_scale: f32, extra: bool, restored: Option<Layout>, progress: bool) -> Scene {
+fn history_fixture(sidebar_open: bool, theme: ThemeChoice, text_scale: f32, extra: bool, restored: Option<Layout>, progress: bool, history: usize) -> Scene {
     let children = (1..=4)
         .map(|id| {
             let tab = Tab { id: TabId(id), session: Some(SessionId(id)), pinned: false };
@@ -132,6 +132,11 @@ fn history_fixture(sidebar_open: bool, theme: ThemeChoice, text_scale: f32, extr
             let key: NativeId = format!("run-{j}").into();
             emit(AgentEvent::OperationStarted { key: key.clone(), operation: Operation { invocation: None, kind: OperationKind::Command, title: "Проверка проекта".into(), input: Some("cargo test".into()), cwd: None, paths: vec![], background: false } });
             emit(AgentEvent::OperationFinished { key, result: OperationResult { status: OperationStatus::Succeeded, duration_ms: Some(3750), ..OperationResult::running() } });
+        }
+        if i == 1 {
+            for j in 0..history {
+                emit(AgentEvent::TextFinished { key: format!("msg-{j}").into(), text: format!("Prior message {j}").into() });
+            }
         }
         let heading = ["Проверки", "Результаты проверок", "Итоговые замеры", "Запуск приложения", "Сводка проверки"][i];
         let text = format!("## {heading}\n\nПроверил изменения в `main` и сравнил результаты с предыдущей сборкой.\n\n- Собрал приложение в режиме выпуска.\n- Повторил замеры на том же наборе файлов.\n\n| Проверка | Результат |\n|:---|---:|\n| Сборка и публикация | Успешно |\n| Windows CI | 1 383 теста пройдено |\n| Перенос между дисками | ✅ Пройдено |\n| 10 000 изменений | 43,29 → 24,66 мс |\n\nСм. [отчёт о проверке](docs/STATUS.md) и подробные результаты в журнале.\n\n{}", if i==3 { "При повторном запуске приложение сохранило расположение вкладок и позицию чтения.\n\n".repeat(12) } else { String::new() });
@@ -309,6 +314,7 @@ fn feedback31_35() {
     let mut listing = Listing::default();
     for (i, title) in ["Проверить сборку для Linux", "Разобрать журнал ошибок"].into_iter().enumerate() {
         listing.rows.push(Arc::new(Preview {
+            lineage: Default::default(),
             provider,
             file: TargetPath { target: linux.clone(), path: format!("/home/dev/.codex/sessions/{i}.jsonl").into() },
             source: HistorySource { session: format!("{i}").into(), profile: 0, directory: "/home/dev/Сборка Linux".into(), agent: None },
@@ -513,6 +519,7 @@ fn feedback25_clear_confirmation() {
     let mut scene = fixture(false, ThemeChoice::Light, 1., false, None);
     let mut desk = stage::Desk::default();
     let tree = pair_shot(&mut screen, &mut scene, "feedback25-start");
+    assert!(stage::has(&tree, Role::Text, "Проверил изменения"));
     let (x, y) = stage::center(stage::nodes(&tree, Role::Edit)[1].bounds);
     scene.event(Event::MouseDown { x, y, button: MouseButton::Left, clicks: 1, mods: Mods::NONE }, &mut desk);
     scene.event(Event::MouseUp { x, y, button: MouseButton::Left, mods: Mods::NONE }, &mut desk);
@@ -525,6 +532,18 @@ fn feedback25_clear_confirmation() {
     let tree = pair_shot(&mut screen, &mut scene, "feedback25-cancel");
     assert_eq!(stage::nodes(&tree, Role::TabList).len(), 4);
     assert!(!scene.0.take_effects().iter().any(|e| matches!(e, Effect::ClearSession { .. })));
+    scene.event(Event::Text("/clear".to_owned()), &mut desk);
+    screen.prepare(&mut scene);
+    scene.event(Event::Key { key: syntra_gfx::input::Key::Enter, pressed: true, mods: Mods::NONE, repeat: false }, &mut desk);
+    screen.prepare(&mut scene);
+    let confirm = scene.accessibility().unwrap().nodes.into_iter().find(|n| n.name == "Очистить чат" && n.role == Role::Button).unwrap();
+    scene.event(Event::A11yInvoke(confirm.id), &mut desk);
+    screen.prepare(&mut scene);
+    scene.event(Event::Text("Новый вопрос".into()), &mut desk);
+    scene.0.update(Update::ClearResult { session: SessionId(2), revision: None, released: true });
+    let failed = pair_shot(&mut screen, &mut scene, "clear-failed");
+    assert!(stage::has(&failed, Role::Button, "Повторить") && stage::has(&failed, Role::Button, "Оставить историю"));
+    assert_eq!(stage::nodes(&failed, Role::Edit)[1].value.as_deref(), Some("Новый вопрос"));
 }
 
 #[test]
@@ -534,7 +553,7 @@ fn feedback01_02_34_progress() {
     let mut screen = Offscreen::new(1920, 1032, 1., false).unwrap();
     #[cfg(target_os = "linux")]
     let mut screen = Offscreen::new(1920, 1032, 1.).unwrap();
-    let mut scene = history_fixture(false, ThemeChoice::Dark, 1., false, None, true);
+    let mut scene = history_fixture(false, ThemeChoice::Dark, 1., false, None, true, 0);
     let mut desk = stage::Desk::default();
     let tree = pair_shot(&mut screen, &mut scene, "feedback01-live");
     assert!(!tree.nodes.iter().any(|n| n.name.contains("jawbone_id")));
@@ -550,4 +569,62 @@ fn feedback01_02_34_progress() {
     press(&mut scene, &mut desk, syntra_gfx::input::Key::End);
     let latest = pair_shot(&mut screen, &mut scene, "feedback34-latest");
     assert_eq!(statuses(&latest), statuses(&tree));
+}
+
+#[test]
+#[ignore = "offscreen frame timing with four seconds of injected reset latency"]
+fn clear_latency() {
+    for count in [0, 10000] {
+        #[cfg(windows)]
+        let mut screen = Offscreen::new(1920, 1032, 1., false).unwrap();
+        #[cfg(target_os = "linux")]
+        let mut screen = Offscreen::new(1920, 1032, 1.).unwrap();
+        let mut scene = history_fixture(false, ThemeChoice::Light, 1., false, None, false, count);
+        let mut desk = stage::Desk::default();
+        let tree = pair_shot(&mut screen, &mut scene, "feedback25-start");
+        assert!(stage::has(&tree, Role::Text, "Проверил изменения"));
+        let (x, y) = stage::center(stage::nodes(&tree, Role::Edit)[1].bounds);
+        scene.event(Event::MouseDown { x, y, button: MouseButton::Left, clicks: 1, mods: Mods::NONE }, &mut desk);
+        scene.event(Event::MouseUp { x, y, button: MouseButton::Left, mods: Mods::NONE }, &mut desk);
+        scene.event(Event::Text("/clear".to_owned()), &mut desk);
+        screen.prepare(&mut scene);
+        scene.event(Event::Key { key: syntra_gfx::input::Key::Enter, pressed: true, mods: Mods::NONE, repeat: false }, &mut desk);
+        let tree = pair_shot(&mut screen, &mut scene, "feedback25-confirm");
+        assert!(tree.nodes.iter().any(|n| n.name == "Очистить чат"));
+
+        let clear = tree.nodes.iter().find(|n| n.name == "Очистить чат" && n.role == Role::Button).unwrap();
+        screen.shot(&mut scene).unwrap();
+        let render = |screen: &mut Offscreen, scene: &mut Scene| {
+            screen.prepare(scene);
+            #[cfg(windows)]
+            screen.draw_and_wait().unwrap();
+            #[cfg(target_os = "linux")]
+            screen.draw().unwrap();
+        };
+        let start = Instant::now();
+        scene.event(Event::A11yInvoke(clear.id), &mut desk);
+        let revision = scene.0.take_effects().into_iter().find_map(|e| if let Effect::ClearSession { session: SessionId(2), revision, .. } = e { Some(revision + 1) } else { None }).unwrap();
+        render(&mut screen, &mut scene);
+        let visible = start.elapsed();
+        let first = scene.accessibility().unwrap();
+        let cleared = |t: &Tree| !t.nodes.iter().any(|n| n.role == Role::Text && n.bounds.x > 460. && n.bounds.x < 910. && n.name.contains("Проверил изменения"));
+        assert!(cleared(&first));
+        assert!(visible < std::time::Duration::from_millis(100));
+        assert_eq!(stage::nodes(&first, Role::TabList).len(), 4);
+        scene.event(Event::Text("Новый вопрос".into()), &mut desk);
+        scene.event(Event::Key { key: syntra_gfx::input::Key::Enter, pressed: true, mods: Mods::NONE, repeat: false }, &mut desk);
+        let waiting = pair_shot(&mut screen, &mut scene, "clear-queued");
+        assert!(stage::has(&waiting, Role::Status, "В очереди для нового диалога"));
+        assert!(!scene.0.take_effects().iter().any(|e| matches!(e, Effect::Submit(_) | Effect::OpenSession { .. })));
+        std::thread::sleep(std::time::Duration::from_secs(4).saturating_sub(start.elapsed()));
+        scene.0.update(Update::ClearResult { session: SessionId(2), revision: Some(revision), released: true });
+        let ack = start.elapsed();
+        render(&mut screen, &mut scene);
+        eprintln!("additional={count} visible={visible:?} ack={ack:?}");
+        let after = scene.accessibility().unwrap();
+        assert!(cleared(&after));
+        let effects = scene.0.take_effects();
+        assert_eq!(effects.iter().filter(|e| matches!(e,Effect::Submit(p) if p.text.as_ref()=="Новый вопрос")).count(), 1);
+        assert!(effects.iter().any(|e| matches!(e,Effect::OpenSession{meta,open:syntra_core::command::Open::New{..}} if meta.external_id.is_none())));
+    }
 }

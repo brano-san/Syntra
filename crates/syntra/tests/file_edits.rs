@@ -37,7 +37,7 @@ fn verify_cancel_reject_and_accept_edits_across_both_providers() {
     s.pair();
     for (index, answer) in [(0, "done"), (1, "edited")] {
         s.say(index, "/diff");
-        s.wait("initial Git snapshot", |tree| has(tree, Role::Heading, "Folder · 0 files"));
+        s.wait("initial Git snapshot", |tree| has(tree, Role::Text, "0 files    +0  −0"));
         s.key(Key::Escape, Mods::NONE);
         s.say(index, "edit");
         s.answer(answer);

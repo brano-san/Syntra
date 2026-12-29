@@ -162,6 +162,63 @@ fn commit(db: &Store, s: &mut SessionState) {
 }
 
 #[test]
+fn parent_progress_and_fifty_child_streams_reopen_with_one_final_summary() {
+    let tmp = Temp::new();
+    let db = tmp.setup();
+    let mut s = state();
+    let turn = NativeId::from("review");
+    event(&mut s, MAIN, AgentEvent::TurnStarted { turn: turn.clone(), origin: TurnOrigin::User { message: "prompt".into() } });
+    for i in 0..50 {
+        let w = Worker {
+            id: format!("agent{i}").into(),
+            run: 1,
+            kind: WorkerKind::Agent,
+            parent: None,
+            operation: None,
+            title: format!("Worker {i}"),
+            role: None,
+            status: WorkerStatus::Running,
+            started_ms: Some(20),
+            ended_ms: None,
+            summary: None,
+            output_path: None,
+            can_stop: true,
+            can_message: false,
+        };
+        event(&mut s, MAIN, AgentEvent::WorkerUpserted(w));
+    }
+    let workers = s.workers().all().to_vec();
+    for (i, w) in workers.into_iter().enumerate() {
+        event(&mut s, Scope::Worker(w.id.clone()), AgentEvent::TextFinished { key: "reply".into(), text: format!("Child result {i}").into() });
+        event(&mut s, MAIN, AgentEvent::WorkerUpserted(Worker { status: WorkerStatus::Completed, ended_ms: Some(20), can_stop: false, ..w }));
+        event(&mut s, MAIN, AgentEvent::TextFinished { key: format!("progress{i}").into(), text: format!("Progress {i}").into() });
+        if i % 5 == 4 {
+            commit(&db, &mut s);
+        }
+    }
+    let usage = TurnUsage { input: Some(1234), output: Some(567), ..Default::default() };
+    event(&mut s, MAIN, AgentEvent::TurnUsage { turn: turn.clone(), usage });
+    event(&mut s, MAIN, AgentEvent::TextFinished { key: "final".into(), text: "Done".into() });
+    assert!(s.apply(SessionEvent { session: S, connection: C, at_ms: 5000, scope: MAIN, event: AgentEvent::TurnEnded { turn, outcome: TurnOutcome::Completed } }));
+    commit(&db, &mut s);
+    let before = run(db.blocks(S, MAIN, 0..52)).blocks;
+    assert_eq!(before.len(), 52);
+    assert!(matches!(&before[0].body,Body::Work(group) if group.agents.len()==100));
+    assert!(before[1..51].iter().all(|b| matches!(b.body, Body::Assistant { duration_ms: None, summary: None, .. })));
+    assert!(matches!(&before[51].body, Body::Assistant {duration_ms:Some(4980),summary:Some(stats),..} if stats.usage==Some(usage) && stats.completed_agents==Some(50)));
+    drop(db);
+    let db = tmp.open();
+    assert_eq!(before, run(db.blocks(S, MAIN, 0..52)).blocks);
+    let saved = run(db.load(S));
+    assert!(!saved.interrupted);
+    assert_eq!(saved.workers.all().len(), 50);
+    for i in 0..50 {
+        let child = run(db.blocks(S, Scope::Worker(format!("agent{i}").into()), 0..1));
+        assert!(matches!(&child.blocks[0].body,Body::Assistant {text,..} if text==&format!("Child result {i}")));
+    }
+}
+
+#[test]
 fn terminal_failure_persists_without_replaying_work_and_clears_on_new_turn() {
     let tmp = Temp::new();
     let db = tmp.setup();
@@ -1405,4 +1462,126 @@ fn feedback25_clear_is_atomic_preserves_other_chats_and_advances_epoch_after_res
     run(db.bind_external(S, "new-thread".into(), None));
     run(db.commit(vec![Batch { from: cleared.revision, through: cleared.revision + 1, ..batch(0, 1, "newcontext") }], |_, _| {}));
     assert_eq!(run(db.search("newcontext", 10)).len(), 1);
+}
+
+#[test]
+fn placements_commit_together_preserve_identity_and_rollback_on_write_error() {
+    use syntra_core::records::ChatPlacement;
+    let temp = Temp::new();
+    let db = temp.setup();
+    let second = Project { id: ProjectId(8), name: "Next".into(), workspaces: vec![Workspace { id: WorkspaceId(9), root: TargetPath { target: Target::Local, path: "other".into() } }], order: 2, ..project() };
+    run(db.create_project(second.clone()));
+    let ids = [S, SessionId(4), SessionId(5), SessionId(6)];
+    for id in &ids[1..] {
+        run(db.create_session(SessionMeta { id: *id, ..meta() }));
+    }
+    run(db.bind_external(S, "original".into(), None));
+    run(db.save_draft(S, Draft { revision: 1, text: "unsent".into(), ..Default::default() }));
+    let before = run(db.load(S));
+    let place = |session, project, anchor| ChatPlacement { session, project, anchor };
+    run(db.place_chat(place(ids[3], ProjectId(1), Some((S, false)))));
+    run(db.place_chat(place(ids[2], second.id, None)));
+    run(db.place_chat(place(S, second.id, Some((ids[2], false)))));
+    run(db.place_chat(place(ids[1], ProjectId(0), None)));
+    run(db.place_chat(place(ids[3], ProjectId(0), Some((ids[1], true)))));
+    run(db.order_projects(vec![second.id, ProjectId(1)]));
+    run(db.edit_session(S, SessionEdit::Title("renamed".into())));
+    let sql = rusqlite::Connection::open(temp.path()).unwrap();
+    sql.execute_batch("CREATE TRIGGER reject_move BEFORE UPDATE OF meta ON sessions BEGIN SELECT RAISE(ABORT,'test failure'); END").unwrap();
+    let positions = || sql.prepare("SELECT id,project,position FROM sessions ORDER BY id").unwrap().query_map([], |r| Ok((r.get::<_, u64>(0)?, r.get::<_, Option<u64>>(1)?, r.get::<_, u64>(2)?))).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+    let saved = positions();
+    assert!(db.place_chat(place(S, ProjectId(0), Some((ids[1], false)))).unwrap().wait().is_err());
+    assert_eq!(positions(), saved);
+    sql.execute_batch("DROP TRIGGER reject_move").unwrap();
+    assert!(db.place_chat(place(S, ProjectId(0), Some((ids[2], false)))).unwrap().wait().is_err());
+    assert_eq!(sql.query_row("SELECT count(*) FROM sessions WHERE project IS NULL", [], |r| r.get::<_, u64>(0)).unwrap(), 2);
+    drop(sql);
+    drop(db);
+    let db = temp.open();
+    let after = run(db.load(S));
+    assert_eq!(after.draft, before.draft);
+    assert_eq!(after.meta, SessionMeta { project: second.id, title: "renamed".into(), titled_by_user: true, ..before.meta });
+    let snapshot = run(db.snapshot());
+    assert_eq!(snapshot.projects[0].id, second.id);
+    let group = |id| snapshot.sessions.iter().filter(|s| s.meta.project == id).map(|s| s.meta.id).collect::<Vec<_>>();
+    assert_eq!(group(second.id), [S, ids[2]]);
+    assert_eq!(group(ProjectId(0)), [ids[1], ids[3]]);
+    assert_eq!(snapshot.sessions.len(), 4);
+}
+
+#[test]
+fn legacy_isolated_rows_migrate_without_changing_user_projects_or_creation_order() {
+    let tmp = Temp::new();
+    let db = rusqlite::Connection::open(tmp.path()).unwrap();
+    db.execute_batch(include_str!("../src/schema.sql")).unwrap();
+    db.execute_batch("INSERT INTO projects VALUES(1,'zapret-hub',0,0,1,0),(41,'',1,1,-9223372036854775808,0)").unwrap();
+    let isolated = TargetPath { target: Target::Local, path: "/data/chats/41".into() };
+    for (id, p, path) in [(2, 1, root()), (41, 41, isolated.clone())] {
+        db.execute("INSERT INTO workspaces VALUES(?,?,?)", (id, p, postcard::to_stdvec(&path).unwrap())).unwrap();
+    }
+    for (id, created) in [(3, 100), (4, 400), (5, 300), (6, 400)] {
+        let mut m = SessionMeta { id: SessionId(id), created_ms: created, ..meta() };
+        if id == 5 {
+            m.project = ProjectId(41);
+            m.workspace = WorkspaceId(41);
+            m.root = isolated.clone();
+        }
+        db.execute("INSERT INTO sessions(id,project,workspace,target,provider,title,meta,active_ms) VALUES(?,?,?,x'','Claude','title',?,?)", (id, m.project.0, m.workspace.0, serde_json::to_vec(&m).unwrap(), 1000 - created)).unwrap();
+    }
+    drop(db);
+    let db = tmp.open();
+    run(db.create_session(SessionMeta { id: SessionId(7), created_ms: 999, ..meta() }));
+    let snapshot = run(db.snapshot());
+    assert_eq!(snapshot.projects.len(), 1);
+    assert_eq!(snapshot.projects[0].name, "zapret-hub");
+    assert_eq!(snapshot.sessions.iter().filter(|s| !s.meta.projectless()).map(|s| s.meta.id.0).collect::<Vec<_>>(), [4, 6, 3, 7]);
+    let isolated_chat = run(db.load(SessionId(5)));
+    assert_eq!(isolated_chat.meta.project, ProjectId(0));
+    assert_eq!(isolated_chat.meta.root, isolated);
+    assert!(db.delete_project(ProjectId(1)).unwrap().wait().is_err());
+    let sql = rusqlite::Connection::open(tmp.path()).unwrap();
+    assert_eq!(sql.query_row("SELECT count(*) FROM projects", [], |r| r.get::<_, usize>(0)).unwrap(), 1);
+    assert!(!sql.prepare("PRAGMA foreign_key_check").unwrap().exists([]).unwrap());
+}
+
+#[test]
+fn fresh_context_guard_survives_restart_without_changing_the_existing_binary_queue_format() {
+    let tmp = Temp::new();
+    let db = tmp.setup();
+    let draft = Draft { revision: 42, requires_fresh_context: true, text: "followup".into(), ..Default::default() };
+    run(db.save_draft(S, draft.clone()));
+    drop(db);
+    let sql = rusqlite::Connection::open(tmp.path()).unwrap();
+    let serialized = postcard::to_stdvec(&("test", 5u64, "previous", Vec::<u8>::new(), 8usize)).unwrap();
+    sql.execute("INSERT INTO message_queue VALUES(3,'test',1,8,?)", [serialized]).unwrap();
+    drop(sql);
+    let mut loaded = run(tmp.open().load(S)).draft;
+    let queue = std::mem::take(&mut loaded.queued);
+    assert_eq!(loaded, draft);
+    assert_eq!(queue.len(), 1);
+    assert_eq!(queue[0].draft.revision, 5);
+    assert_eq!(queue[0].draft.text, "previous");
+    assert!(!queue[0].draft.requires_fresh_context);
+}
+
+#[test]
+fn membership_migration_preserves_related_records_and_search_index() {
+    let temp = Temp::new();
+    let db = temp.setup();
+    run(db.bind_external(S, "original".into(), None));
+    run(db.commit(vec![batch(0, 3, "migratedhistory")], |_, _| {}));
+    let item = QueueItem { message: "pending".into(), draft: Draft { revision: 5, text: "in queue".into(), ..Default::default() } };
+    run(db.edit_session(S, SessionEdit::Queue(QueueEdit::Add(Arc::new(item)))));
+    run(db.save_draft(S, Draft { revision: 6, text: "draft".into(), ..Default::default() }));
+    let before = run(db.load(S));
+    drop(db);
+    let sql = rusqlite::Connection::open(temp.path()).unwrap();
+    sql.execute_batch("DROP INDEX chat_position;ALTER TABLE sessions DROP COLUMN position; UPDATE schema_version SET version=12").unwrap();
+    drop(sql);
+    let db = temp.open();
+    let after = run(db.load(S));
+    assert_eq!(after.meta, before.meta);
+    assert_eq!(after.blocks, 3);
+    assert_eq!(after.draft, before.draft);
+    assert!(!run(db.search("migratedhistory", 10)).is_empty());
 }

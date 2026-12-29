@@ -9,18 +9,21 @@ pub(super) use indicators::{Badge, Card};
 pub(super) enum WorkGroup {
     Permission,
     Answer,
+    Limit,
     Failed,
     Running,
     Finished,
 }
 
 impl WorkGroup {
-    const ALL: [Self; 5] = [Self::Permission, Self::Answer, Self::Failed, Self::Running, Self::Finished];
+    const ALL: [Self; 6] = [Self::Permission, Self::Answer, Self::Limit, Self::Failed, Self::Running, Self::Finished];
 
     pub(super) fn label(self, lang: Lang, count: usize) -> String {
         let title = match (self, lang.0) {
             (Self::Permission, _) => lang.t(L::NeedsPermission),
             (Self::Answer, _) => lang.t(L::NeedsReply),
+            (Self::Limit, true) => "Лимиты",
+            (Self::Limit, false) => "Usage limits",
             (Self::Failed, true) => "Ошибки",
             (Self::Failed, false) => "Errors",
             (Self::Finished, true) => "Готово",
@@ -43,11 +46,7 @@ pub(super) fn more_chats(lang: Lang, n: usize) -> String {
     if !lang.0 {
         return format!("{n} more {}", if n == 1 { "chat" } else { "chats" });
     }
-    let noun = match (n % 10, n % 100) {
-        (1, r) if r != 11 => "чат",
-        (2..=4, r) if !(12..=14).contains(&r) => "чата",
-        _ => "чатов",
-    };
+    let noun = ["чат", "чата", "чатов"][lang.plural(n)];
     format!("Ещё {n} {noun}")
 }
 
@@ -87,6 +86,7 @@ impl Chat {
         match self.mark() {
             Some(attention::Mark::Answer) if self.work_request().is_some_and(|(l, _)| l == L::NeedsPermission) => WorkGroup::Permission,
             Some(attention::Mark::Answer) => WorkGroup::Answer,
+            _ if self.limit_phase.is_some() => WorkGroup::Limit,
             Some(attention::Mark::Failed) => WorkGroup::Failed,
             _ if self.work_activity() == Activity::Running => WorkGroup::Running,
             _ if self.work_result == Some(syntra_core::records::WorkResult::Failed) => WorkGroup::Failed,
@@ -95,6 +95,9 @@ impl Chat {
     }
 
     pub(super) fn work_start(&self) -> Option<i64> {
+        if matches!(self.work_group(), WorkGroup::Failed | WorkGroup::Limit) {
+            return None;
+        }
         self.status.turn.as_ref().map(|turn| turn.started_ms).or_else(|| self.workers.running(WorkerKind::Agent).filter_map(|w| w.started_ms).min())
     }
 
@@ -109,6 +112,7 @@ impl Chat {
         match self.work_group() {
             WorkGroup::Permission => L::NeedsPermission,
             WorkGroup::Answer => L::NeedsReply,
+            WorkGroup::Limit => L::UsageStopped,
             WorkGroup::Failed => L::ChatFailed,
             WorkGroup::Running => L::Running,
             WorkGroup::Finished => L::ChatFinished,
@@ -116,7 +120,7 @@ impl Chat {
     }
 
     pub(super) fn work_duration(&self, now: i64) -> Option<u64> {
-        if self.work_activity() == Activity::Quiet {
+        if self.work_activity() == Activity::Quiet || self.work_group() == WorkGroup::Failed {
             self.last_duration
         } else {
             self.work_start().map(|start| now.saturating_sub(start).max(0) as u64)
@@ -158,25 +162,26 @@ impl Navigation {
 
     pub fn refresh(&mut self, chats: &HashMap<SessionId, Chat>) {
         let previous = self.working.len();
+        let groups = self.work_counts;
         self.working.clear();
         self.counts.clear();
         self.work_counts.fill(0);
         self.retained = false;
         for c in chats.values().filter(|c| c.persisted) {
-            if c.work_activity() != Activity::Quiet {
+            if c.work_activity() != Activity::Quiet || c.limit_phase.is_some() && !c.meta.archived {
                 *self.counts.entry(c.meta.project).or_default() += 1;
             } else if let Some(result) = c.work_result {
                 if result == syntra_core::records::WorkResult::Dismissed {
                     continue;
                 }
                 self.retained = true;
-            } else if c.notice.mark().is_none() || c.status.failure.is_some() {
+            } else if c.notice.mark().is_none() && c.status.failure.is_none() {
                 continue;
             }
             self.working.push(c.meta.id);
             self.work_counts[c.work_group() as usize] += 1;
         }
-        if previous != self.working.len() || !self.work_lines.iter().all(|id| self.working.contains(id)) {
+        if groups != self.work_counts && self.work_rows.iter().any(|r| matches!(r, WorkRow::Heading(..))) || previous != self.working.len() || !self.work_lines.iter().all(|id| self.working.contains(id)) {
             self.work_rows.clear();
         }
         self.working.sort_unstable_by_key(|s| (chats[s].work_group(), *s));
@@ -328,7 +333,7 @@ impl App {
         for (name, (path, block)) in entries {
             let action = Action::Reveal(chat.meta.id, Some(block));
             let label = if l.0 { "К операции" } else { "Go to edit" };
-            rows.push(Item::new(name, action).value(label).help(format!("{} · {path}", chat.title(l))));
+            rows.push(Item::new(name, action).value(label).tip(format!("{} · {path}", chat.title(l))));
         }
         rows
     }
@@ -341,12 +346,21 @@ impl App {
             rows.push(Item::new(lang.t(L::NoData), Action::Disabled));
             return rows;
         };
-        for (i, line) in stats_detail(stats, lang.0).lines().enumerate() {
-            let style = if i == 0 { Decor::Heading } else { Decor::Footnote };
-            rows.push(Item::new(line, Action::Disabled).help(line).decor(style));
-        }
-        rows.push(Item::new(if lang.0 { "Открыть папку" } else { "Open folder" }, Action::ProjectFolder(root.clone())).value(&lang.target(&root.target)).help(root.path.as_ref()));
-        for file in &stats.files {
+        let (counts, range, status) = git_summary(stats, lang.0);
+        let root_name = stats.worktree.rsplit(['/', '\\']).find(|s| !s.is_empty()).unwrap_or(&stats.worktree);
+        rows.insert(0, Item::new(format!("{root_name} · {range}"), Action::Disabled).decor(Decor::Heading).help(&stats.worktree));
+        rows.insert(1, Item::new(counts, Action::Disabled).decor(Decor::Metric).value(&status));
+        rows.push(Item::new(if lang.0 { "Открыть папку" } else { "Open folder" }, Action::ProjectFolder(root.clone())).value(&lang.target(&root.target)).tip(root.path.as_ref()));
+        let mut files: Vec<_> = stats.files.iter().collect();
+        let group = |file: &syntra_core::git::GitFile| match file.status.as_bytes() {
+            b"??" => 3,
+            [b' ', _] => 2,
+            [_, b' '] => 1,
+            _ => 0,
+        };
+        files.sort_by_key(|file| group(file));
+        let mut previous = None;
+        for file in files {
             let path = std::path::Path::new(&file.path);
             let safe = path.components().all(|c| matches!(c, std::path::Component::Normal(_))) && !file.path.contains(['\n', '\r', '\0']) && !file.path.is_empty();
             let patch = !file.binary && stats.baseline.is_some();
@@ -372,7 +386,11 @@ impl App {
                 format!("+{}   −{}", file.additions, file.deletions)
             };
             let count = if scope.is_empty() { count } else { format!("{scope} · {count}") };
-            rows.push(Item::new(&file.path, action).help(format!("{}  {}\n{count}", file.status, file.path)).value(&count));
+            if previous != Some(group(file)) {
+                previous = Some(group(file));
+                rows.push(Item::new(scope, Action::Disabled).decor(Decor::Heading));
+            }
+            rows.push(Item::new(&file.path, action).help(format!("{}  {}\n{count}", file.status, file.path)).value(&count).decor(Decor::Change { additions: file.additions, deletions: file.deletions, binary: file.binary, status: file.status.clone() }));
         }
         if stats.files.len() < stats.changed as usize {
             rows.push(Item::new(if lang.0 { "Показана часть файлов" } else { "File list truncated" }, Action::Disabled));
@@ -430,9 +448,11 @@ impl App {
         rows
     }
     pub(super) fn work_project<'a>(&'a self, chat: &'a Chat) -> &'a str {
+        if chat.meta.projectless() {
+            return self.lang().t(L::NoProject);
+        }
         let project = self.projects.iter().find(|p| p.id == chat.meta.project).map(|p| p.name.as_str());
-        let root = &chat.meta.root;
-        project.unwrap_or_else(|| root.path.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or_default())
+        project.unwrap_or(self.lang().t(L::NoProject))
     }
 
     pub(super) fn working_location(&self, chat: &Chat) -> String {
@@ -450,7 +470,7 @@ impl App {
         let (model, effort) = models::names(l, models::catalogue(&self.setup, &c.meta), c.applied());
         let model = c.status.effective_model.as_deref().filter(|s| !s.is_empty()).unwrap_or(&model);
         let provider = c.meta.provider.label();
-        let state = c.failure_label(l).filter(|_| c.work_state() == L::ChatFailed).unwrap_or_else(|| l.t(c.work_state()).to_owned());
+        let state = self.limit_for(c.meta.id).map(|w| format!("{} · {}", continuation::stage(w.phase, l), self.reset_time(w, now))).unwrap_or_else(|| c.failure_label(l).filter(|_| c.work_state() == L::ChatFailed).unwrap_or_else(|| l.t(c.work_state()).to_owned()));
         let active = c.workers.active();
         let mut approvals = 0;
         let mut questions = 0;
@@ -480,6 +500,12 @@ impl App {
 }
 
 pub(super) fn stats_detail(stats: &GitStats, ru: bool) -> String {
+    let (counts, range, status) = git_summary(stats, ru);
+    let label = if ru { "Папка" } else { "Folder" };
+    format!("{label} · {counts}\n{range}\n{status}\n{}", stats.worktree)
+}
+
+fn git_summary(stats: &GitStats, ru: bool) -> (String, String, String) {
     let base = stats.baseline.as_deref().map_or_else(|| if ru { "без коммитов".into() } else { "no commits".into() }, |base| format!("HEAD {}", base.get(..10).unwrap_or(base)));
     let branch = if stats.branch.is_empty() { "HEAD" } else { &stats.branch };
     let (a, d, f, s, u, n) = (stats.additions, stats.deletions, stats.changed, stats.staged, stats.unstaged, stats.untracked);
@@ -491,10 +517,10 @@ pub(super) fn stats_detail(stats: &GitStats, ru: bool) -> String {
         " · partial"
     };
     if ru {
-        format!("Папка · Изменено файлов — {f}    +{a}  −{d}{partial}\n{branch} · {base} → рабочая папка\nВ индексе {s} · вне индекса {u} · новые {n}\n{}", stats.worktree)
+        (format!("Изменено файлов — {f}    +{a}  −{d}{partial}"), format!("{branch} · {base} → рабочая папка"), format!("В индексе {s} · вне индекса {u} · новые {n}"))
     } else {
         let files = if f == 1 { "file" } else { "files" };
-        format!("Folder · {f} {files}    +{a}  −{d}{partial}\n{branch} · {base} → working tree\nStaged {s} · unstaged {u} · untracked {n}\n{}", stats.worktree)
+        (format!("{f} {files}    +{a}  −{d}{partial}"), format!("{branch} · {base} → working tree"), format!("Staged {s} · unstaged {u} · untracked {n}"))
     }
 }
 

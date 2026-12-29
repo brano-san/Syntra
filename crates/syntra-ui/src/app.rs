@@ -39,6 +39,7 @@ mod fork;
 mod turn_usage;
 mod import;
 mod state;
+mod clear;
 mod attention;
 pub mod notifications;
 mod actions;
@@ -67,6 +68,7 @@ mod menus;
 mod viewer;
 mod confirmation;
 mod quota;
+mod continuation;
 mod process_usage;
 mod accounts;
 mod models;
@@ -143,6 +145,7 @@ enum Choice {
 }
 #[derive(Clone, Debug, PartialEq)]
 enum Panel {
+    MoveChat(SessionId),
     Mute(notifications::ScopeId),
     PaneTools(PaneId),
     Phone,
@@ -202,6 +205,8 @@ enum Panel {
 }
 #[derive(Clone, Debug, PartialEq)]
 enum Action {
+    MoveChat(SessionId, ProjectId),
+    Unassigned,
     Stats(statistics::Op),
     Mute(notifications::ScopeId, notifications::Period),
     Phone(PhoneRequest),
@@ -252,6 +257,7 @@ enum Action {
     FoldWorkGroup(navigation::WorkGroup),
     SendShared(Arc<shared_folder::Review>),
     Filter(palette::Choice),
+    WorkerControl(workers::Op),
     ProjectFolder(TargetPath),
     Add(Option<ProjectId>),
     Icon(ProjectId, bool),
@@ -261,10 +267,13 @@ enum Action {
     ArchiveChat(SessionId, bool),
     ArchiveProject(ProjectId, bool),
     DeleteProject(ProjectId),
-    Clear(SessionId, u64, Option<ConnectionId>),
+    Clear(SessionId, u64, Option<ConnectionId>, Option<NativeId>),
+    KeepContext(SessionId),
     Delete(SessionId),
     Save,
     Pick(SessionId, Choice),
+    ApprovalMode(SessionId),
+    LiveMode(SessionId, ConnectionId, NativeId, PermissionMode),
     Provider(SessionId, ProviderKind),
     Setting(Setting),
     ManageProviders,
@@ -283,6 +292,7 @@ enum Action {
     Refresh(ProviderKind, Target),
     RefreshGroup(Option<ProviderKind>),
     QuotaReminder(Arc<quota::Reset>, bool),
+    LimitChoice(SessionId, NativeId, LimitChoice),
     CheckReset(Arc<quota::Reset>),
     Reconnect(SessionId),
     OpenImport(Option<ProjectId>),
@@ -321,6 +331,7 @@ enum Action {
     Resource(OpenAction),
     Visit,
     CopyLocation,
+    CopyLink,
     Inspect(SessionId, usize, u64),
 }
 #[derive(Clone, Default)]
@@ -328,6 +339,7 @@ enum Decor {
     #[default]
     Plain,
     Header(String),
+    Fold(WorkerKind, bool),
     Usage(ProviderKind, String),
     Meter {
         window: String,
@@ -347,12 +359,19 @@ enum Decor {
     Process(Resources),
     Command,
     DiffLine,
+    Change {
+        additions: u64,
+        deletions: u64,
+        binary: bool,
+        status: String,
+    },
 }
 #[derive(Clone)]
 struct Item {
     name: String,
     action: Action,
     detail: String,
+    tip: bool,
     value: Option<String>,
     indent: usize,
     checked: Option<bool>,
@@ -360,7 +379,7 @@ struct Item {
 }
 impl Item {
     fn new(name: impl Into<String>, action: Action) -> Self {
-        Self { name: name.into(), action, detail: String::new(), value: None, indent: 0, checked: None, decor: Decor::Plain }
+        Self { name: name.into(), action, detail: String::new(), tip: false, value: None, indent: 0, checked: None, decor: Decor::Plain }
     }
     fn decor(mut self, decor: Decor) -> Self {
         self.decor = decor;
@@ -370,12 +389,18 @@ impl Item {
         self.value = Some(value.into());
         self
     }
+    fn tip(mut self, help: impl Into<String>) -> Self {
+        self.tip = true;
+        self.help(help)
+    }
     fn help(mut self, help: impl Into<String>) -> Self {
         self.detail = help.into();
         self
     }
 }
 struct Popup {
+    link_parent: Option<Box<Popup>>,
+    link_text: Option<String>,
     viewer: Option<Box<viewer::Viewer>>,
     icon_choices: Option<Vec<(IconInfo, resources::ProjectIcon)>>,
     kind: Panel,
@@ -390,11 +415,13 @@ struct Popup {
     reveal: bool,
     follow_check: bool,
     workers_changed: bool,
+    worker_list: workers::List,
     provider_scroll: HashMap<ProviderKind, f32>,
 }
 impl Popup {
     fn editable(&self) -> bool {
-        self.viewer.as_ref().is_some_and(|v| v.find)
+        self.worker_list.editing()
+            || self.viewer.as_ref().is_some_and(|v| v.find)
             || matches!(&self.kind,Panel::Turn(r) if r.editable())
             || matches!(&self.kind,Panel::Utility(d) if d.input)
             || matches!(self.kind, Panel::Import | Panel::Context(_) | Panel::Transfer(_) | Panel::Settings | Panel::Palette | Panel::ProviderList(_) | Panel::Find(_) | Panel::Rename(_) | Panel::RenameProject(_) | Panel::RenameLogin(_))
@@ -427,6 +454,8 @@ struct Drag {
     last_frame: Option<Instant>,
 }
 enum Capture {
+    Confirm(u64, Box<Action>),
+    WorkerStop(u64, Box<Action>),
     Queue(SessionId, NativeId),
     Scroll { owner: Option<u64>, start: f32, offset: f32, ratio: f32 },
     SideResize(SessionId),
@@ -452,12 +481,12 @@ struct Rail {
 #[derive(Default)]
 struct Surface {
     worker_space: HashMap<SessionId, Rect>,
+    worker_motion: workers::Motion,
     feedback: motion::Feedback,
     hits: HitMap<usize>,
     actions: Vec<(u64, Action, Region)>,
     tree: Tree,
     node_names: Vec<String>,
-    visible_hint: Option<u64>,
     composer_layout: Option<syntra_gfx::paragraph::TextLayout>,
     parent: u64,
     region: Option<Region>,
@@ -489,7 +518,8 @@ impl Stream {
     }
 }
 struct Chat {
-    clearing: bool,
+    clearing: Option<Box<Chat>>,
+    clear_failed: bool,
     meta: SessionMeta,
     persisted: bool,
     inherited_access: bool,
@@ -506,6 +536,7 @@ struct Chat {
     title_excerpt: Option<String>,
     title_request: Option<(u64, ConnectionId)>,
     last_duration: Option<u64>,
+    limit_phase: Option<LimitPhase>,
     work_result: Option<syntra_core::records::WorkResult>,
     turn_git: Option<std::sync::Weak<syntra_core::git::GitStats>>,
     notice: attention::Notice,
@@ -519,10 +550,12 @@ struct Chat {
     workers: Workers,
     editor: Editor,
     footer_mode: composer::FooterMode,
+    composer_expansion: motion::Tween,
     pending_workspace: Option<WorkspaceId>,
     prompt_suggestion: Option<composer::PromptSuggestion>,
     held_prompt: Option<(u64, ConnectionId, NativeId, String)>,
     scope: Scope,
+    next_child: Option<NativeId>,
     streams: HashMap<Scope, Stream>,
     saved: ViewState,
     parent_view: Option<ViewState>,
@@ -530,6 +563,7 @@ struct Chat {
     weight: usize,
     answered: HashSet<ApprovalId>,
     interrupt: Option<(ConnectionId, NativeId)>,
+    changing_mode: Option<(ConnectionId, u64, PermissionMode)>,
     fork_revision: Option<u64>,
     pending: Option<Submission>,
     outbox: queue::PanelState,
@@ -596,6 +630,7 @@ pub struct App {
     previous: Option<(SessionId, u64, Document)>,
     fresh: HashMap<TabId, SessionId>,
     sidebar_rows: Vec<sidebar::Row>,
+    placement: sidebar::Placement,
     sidebar_dirty: bool,
     navigation: navigation::Navigation,
     diff_quotes: VecDeque<diff::Anchor>,
@@ -630,7 +665,6 @@ pub struct App {
     image_info: Vec<doc::ImageInfo>,
     image_files: resources::ImageFiles,
     images: Vec<(u64, DecodedImage)>,
-    links: HashMap<u64, (Target, Rect)>,
     pending_link: Option<(Instant, input::PendingLink)>,
     link_source: Option<(SessionId, Scope, u64)>,
     link_heading: Option<String>,
@@ -715,6 +749,7 @@ impl App {
             previous: None,
             fresh: HashMap::new(),
             sidebar_rows: vec![],
+            placement: Default::default(),
             sidebar_dirty: true,
             navigation: navigation::Navigation::default(),
             diff_quotes: VecDeque::new(),
@@ -750,7 +785,6 @@ impl App {
             image_info: vec![],
             image_files: Default::default(),
             images: vec![],
-            links: HashMap::new(),
             pending_link: None,
             link_source: None,
             link_heading: None,
@@ -814,11 +848,7 @@ impl App {
         app
     }
     fn lang(&self) -> Lang {
-        Lang(match self.settings.language {
-            Language::System => self.russian_system,
-            Language::Russian => true,
-            Language::English => false,
-        })
+        Lang(self.settings.language.russian(self.russian_system))
     }
     fn active(&self) -> Option<TabId> {
         self.layout.pane(self.layout.focused()).ok()?.active

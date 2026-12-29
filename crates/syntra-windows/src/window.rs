@@ -1,4 +1,5 @@
 mod messages;
+mod blur;
 mod jobs;
 pub(crate) use jobs::Pick;
 use std::rc::Rc;
@@ -58,6 +59,7 @@ pub struct Shared {
     surrogate: Cell<Option<u16>>,
     caption_press: Cell<Option<HitArea>>,
     double_press: Cell<Option<(u32, f32, f32)>>,
+    navigation: Cell<Option<(MouseButton, bool, u32)>>,
     releasing_middle: Cell<bool>,
     pub access: RefCell<Option<Rc<crate::uia::Access>>>,
     ime: Cell<Option<syntra_gfx::render::Rect>>,
@@ -67,7 +69,7 @@ struct Preferences {
     dark: bool,
     contrast: bool,
     reduced_motion: bool,
-    allow_transparency: bool,
+    system_effects: bool,
 }
 impl Preferences {
     fn read() -> Self {
@@ -85,13 +87,22 @@ impl Preferences {
             let contrast = SystemParametersInfoW(SPI_GETHIGHCONTRAST, contrast.cbSize, Some((&mut contrast as *mut HIGHCONTRASTW).cast()), Default::default()).is_ok() && contrast.dwFlags.0 & HCF_HIGHCONTRASTON.0 != 0;
             let mut transparency = 1u32;
             let _ = RegGetValueW(HKEY_CURRENT_USER, w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"), w!("EnableTransparency"), RRF_RT_REG_DWORD, None, Some((&mut transparency as *mut u32).cast()), Some(&mut bytes));
-            Self { dark, contrast, reduced_motion, allow_transparency: !contrast && transparency != 0 }
+            Self { dark, contrast, reduced_motion, system_effects: transparency != 0 }
         }
     }
 
     fn events(self) -> [Event; 3] {
         [Event::ThemeChanged { dark: self.dark }, Event::Contrast(self.contrast), Event::ReducedMotion(self.reduced_motion)]
     }
+}
+
+fn composition(gfx: &mut Gfx<DWriteText>, prefs: Option<Preferences>, alpha: bool, blur: bool, regional: bool) {
+    gfx.contrast_mode = prefs.is_some_and(|p| p.contrast);
+    gfx.system_effects_disabled = prefs.is_some_and(|p| !p.system_effects);
+    gfx.supports_transparency = alpha && !gfx.contrast_mode;
+    let effects = gfx.supports_transparency && !gfx.system_effects_disabled;
+    gfx.supports_blur = effects && blur;
+    gfx.supports_regional_blur = effects && regional;
 }
 
 impl Shared {
@@ -106,7 +117,7 @@ impl Shared {
             }
         }
         if let Some(old) = old {
-            if old.allow_transparency != p.allow_transparency {
+            if old.system_effects != p.system_effects {
                 self.dirty.set(true);
             }
             for (event, prev) in p.events().into_iter().zip(old.events()) {
@@ -149,6 +160,13 @@ unsafe extern "system" fn procedure<A: Application>(hwnd: HWND, msg: u32, wp: WP
     let Some(host) = ptr.as_ref() else { return DefWindowProcW(hwnd, msg, wp, lp) };
     let s = &host.state;
     match msg {
+        WM_SHOWWINDOW => syntra_gfx::diagnostics::event(if wp.0 == 0 { "window.hide" } else { "window.show" }, hwnd.0 as u64),
+        WM_WINDOWPOSCHANGED if lp.0 != 0 => {
+            let change = &*(lp.0 as *const WINDOWPOS);
+            if !change.flags.contains(SWP_NOZORDER) {
+                syntra_gfx::diagnostics::event(if GetWindow(hwnd, GW_HWNDPREV).is_ok() { "window.z_changed" } else { "window.z_top" }, hwnd.0 as u64);
+            }
+        }
         WM_NCCALCSIZE if wp.0 != 0 => {
             let p = lp.0 as *mut NCCALCSIZE_PARAMS;
             let top = (*p).rgrc[0].top;
@@ -245,6 +263,7 @@ unsafe extern "system" fn procedure<A: Application>(hwnd: HWND, msg: u32, wp: WP
             return LRESULT(1);
         }
         WM_SETFOCUS | WM_KILLFOCUS => {
+            syntra_gfx::diagnostics::event(if msg == WM_SETFOCUS { "window.focus" } else { "window.blur_focus" }, hwnd.0 as u64);
             s.surrogate.set(None);
             if msg == WM_KILLFOCUS {
                 s.double_press.set(None);
@@ -280,7 +299,10 @@ unsafe extern "system" fn procedure<A: Application>(hwnd: HWND, msg: u32, wp: WP
             }
             return LRESULT(0);
         }
-        WM_DESTROY => s.quit.set(true),
+        WM_DESTROY => {
+            syntra_gfx::diagnostics::event("window.destroy", hwnd.0 as u64);
+            s.quit.set(true);
+        }
         _ => {
             if let Some(r) = messages::handle(s, hwnd, msg, wp, lp) {
                 return r;
@@ -310,7 +332,9 @@ impl Drop for Window {
         // SAFETY: The window is destroyed before its borrowed Host and class name leave scope.
         unsafe {
             SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
-            let _ = DestroyWindow(self.hwnd);
+            if DestroyWindow(self.hwnd).is_ok() {
+                syntra_gfx::diagnostics::event("window.destroy", self.hwnd.0 as u64);
+            }
             let _ = UnregisterClassW(PCWSTR(self.class.as_ptr()), Some(self.instance));
         }
     }
@@ -422,6 +446,7 @@ pub fn run_when_ready<A: Application>(app: A, options: WindowOptions, ready_to_s
                 surrogate: Cell::default(),
                 caption_press: Cell::default(),
                 double_press: Cell::default(),
+                navigation: Cell::default(),
                 releasing_middle: Cell::default(),
                 access: RefCell::default(),
                 ime: Cell::default(),
@@ -435,6 +460,7 @@ pub fn run_when_ready<A: Application>(app: A, options: WindowOptions, ready_to_s
                 start_maximized: Cell::new(p.is_some_and(|p| p.maximized)),
             }),
         };
+        syntra_gfx::diagnostics::event("window.created", hwnd.0 as u64);
         let _window = Window { hwnd, instance, class };
         let _drop = crate::dragdrop::Registration::new(&host.state)?;
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&host as *const Host<A>) as isize);
@@ -476,6 +502,8 @@ unsafe fn message_loop<A: Application>(host: &Host<A>, gfx: &mut Gfx<DWriteText>
     let mut shown = false;
     let mut blurred = false;
     let mut native_blur = DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &DWMSBT_NONE as *const _ as _, size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32).is_ok();
+    let mut regional_blur = blur::supported(hwnd);
+    let mut backdrop = None;
     let mut gpu: Option<D3dRenderer> = None;
     let mut acceleration = Acceleration::Idle;
     let mut interacted = false;
@@ -531,12 +559,16 @@ unsafe fn message_loop<A: Application>(host: &Host<A>, gfx: &mut Gfx<DWriteText>
         if active && shown && !retry_atlas && prepared.is_none() {
             if matches!(acceleration, Acceleration::Idle) && (interacted || host.app.borrow().prefers_hardware()) {
                 release_at = None;
+                syntra_gfx::diagnostics::event("window.accelerating", hwnd.0 as u64);
                 acceleration.start(waker.clone());
             }
             if let Some(result) = acceleration.take_device() {
                 let renderer = gpu.as_mut().ok_or(E_POINTER)?;
                 match result.and_then(|device| renderer.accelerate(device, gfx)) {
-                    Ok(()) => ready = false,
+                    Ok(()) => {
+                        syntra_gfx::diagnostics::event("window.accelerated", hwnd.0 as u64);
+                        ready = false;
+                    }
                     Err(error) => {
                         state.dirty.set(true);
                         eprintln!("Syntra: hardware rendering unavailable: {error}");
@@ -560,9 +592,8 @@ unsafe fn message_loop<A: Application>(host: &Host<A>, gfx: &mut Gfx<DWriteText>
                 }
                 syntra_gfx::diagnostics::frame(info.scale, display.map_or(0., |(_, _, hz)| hz), gpu.as_ref().map_or("d3d11", D3dRenderer::renderer_name));
             }
-            let allow_alpha = state.preferences.get().is_none_or(|prefs| prefs.allow_transparency);
-            gfx.supports_transparency = allow_alpha && gpu.as_ref().is_none_or(D3dRenderer::supports_transparency);
-            gfx.supports_blur = gfx.supports_transparency && native_blur;
+            gfx.renderer = gpu.as_ref().map_or("Direct3D 11", D3dRenderer::renderer_name);
+            composition(gfx, state.preferences.get(), gpu.as_ref().is_none_or(D3dRenderer::supports_transparency), native_blur, regional_blur);
             gfx.request_blur = false;
             let prep = syntra_gfx::diagnostics::span("prepare");
             let outcome = host.app.borrow_mut().render_frame(gfx, info);
@@ -591,23 +622,37 @@ unsafe fn message_loop<A: Application>(host: &Host<A>, gfx: &mut Gfx<DWriteText>
                     acceleration = Acceleration::Done;
                     D3dDevice::new(false).and_then(create)
                 })?;
-                gfx.supports_transparency = initial.supports_transparency();
+                let composite = initial.supports_transparency();
+                syntra_gfx::diagnostics::event(if composite { "window.composite" } else { "window.opaque" }, hwnd.0 as u64);
                 gpu = Some(initial);
-                if !gfx.supports_transparency {
+                if !composite {
                     acceleration = Acceleration::Done;
                     state.dirty.set(true);
                     continue;
                 }
             }
-            let blur = gfx.supports_blur && gfx.request_blur;
+            let blur = gfx.supports_blur && gfx.request_blur && gfx.blur_regions.is_empty();
             if blurred != blur {
                 let mode = if blur { DWMSBT_TRANSIENTWINDOW } else { DWMSBT_NONE };
                 if DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &mode as *const _ as _, size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32).is_ok() {
                     blurred = blur;
+                    syntra_gfx::diagnostics::event(if blur { "window.blur_on" } else { "window.blur_off" }, hwnd.0 as u64);
                 } else {
                     native_blur = false;
                     blurred = false;
                     state.dirty.set(true);
+                }
+            }
+            if regional_blur {
+                let active = backdrop.is_some();
+                if let Err(error) = blur::BackgroundBlur::update(&mut backdrop, hwnd, &gfx.blur_regions) {
+                    backdrop = None;
+                    regional_blur = false;
+                    state.dirty.set(true);
+                    syntra_gfx::diagnostics::warn("regional_blur_unavailable");
+                    eprintln!("Syntra: regional blur unavailable: {error}");
+                } else if active != backdrop.is_some() {
+                    syntra_gfx::diagnostics::event(if active { "window.regions_off" } else { "window.regions_on" }, hwnd.0 as u64);
                 }
             }
             let access = state.access.borrow().clone();
@@ -636,7 +681,6 @@ unsafe fn message_loop<A: Application>(host: &Host<A>, gfx: &mut Gfx<DWriteText>
                     acceleration = Acceleration::Done;
                     gpu.detach();
                     *gpu = renderer(hwnd, (width, height), D3dDevice::new(false), gfx.atlas_size())?;
-                    gfx.supports_transparency = gpu.supports_transparency();
                     gfx.device_lost();
                     state.send(Event::DeviceLost);
                     continue;
@@ -645,8 +689,10 @@ unsafe fn message_loop<A: Application>(host: &Host<A>, gfx: &mut Gfx<DWriteText>
             }
             release_at = (matches!(acceleration, Acceleration::Idle) && !interacted).then(|| Instant::now() + IDLE_BUFFER_DELAY);
             if !shown && options.visible {
+                syntra_gfx::diagnostics::event("window.presented", hwnd.0 as u64);
                 shown = true;
                 let _ = ShowWindow(hwnd, if state.start_maximized.get() { SW_MAXIMIZE } else { SW_SHOW });
+                syntra_gfx::diagnostics::event(if IsWindowVisible(hwnd).as_bool() { "window.visible" } else { "window.hidden" }, hwnd.0 as u64);
             }
             continue;
         }

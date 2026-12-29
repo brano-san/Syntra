@@ -229,3 +229,178 @@ fn project_with_a_different_composer_opens_a_read_only_patch_and_ignores_outdate
     assert_eq!(a.current(), Some(active));
     assert_eq!(a.chats[&active].editor.draft.text, "draft");
 }
+
+#[test]
+fn confirmation_survives_deactivation_with_cancel_selected_and_stale_press_cancelled() {
+    let mut a = scene(1);
+    let mut cx = Window::default();
+    let id = a.current().unwrap();
+    let chat = a.chats.get_mut(&id).unwrap();
+    chat.meta.title = "Проанализируй что занимает память на диске C ".repeat(5);
+    chat.meta.project = ProjectId(0);
+    chat.editor.insert("draft", false);
+    for kind in [Panel::Delete(id), Panel::FullAccess(id), Panel::DeleteProject(ProjectId(2)), Panel::Rename(id)] {
+        a.show(kind.clone(), Rect::default());
+        frame(&mut a, 1100.);
+        let pop = a.popup.as_ref().unwrap();
+        let before = (pop.field, pop.selected, pop.editor.draft.text.clone());
+        if kind == Panel::Delete(id) {
+            assert!(pop.entries[1].name.contains("Без проекта"));
+            assert_eq!(pop.entries[pop.selected].action, Action::Dismiss);
+            let area = button(&a, &Action::Delete(id));
+            a.event(Event::MouseDown { x: area.x + 4., y: area.y + 4., button: MouseButton::Left, clicks: 1, mods: Mods::NONE }, &mut cx);
+        }
+        for event in [Event::Focus(false), Event::Visible(false), Event::Resized { width: 0, height: 0 }, Event::Visible(true), Event::Focus(true)] {
+            a.event(event, &mut cx);
+        }
+        frame(&mut a, 1100.);
+        let pop = a.popup.as_ref().unwrap();
+        assert_eq!(pop.kind, kind);
+        assert_eq!((pop.field, pop.selected, pop.editor.draft.text.clone()), before);
+        if kind == Panel::Delete(id) {
+            let area = button(&a, &Action::Delete(id));
+            a.event(Event::MouseUp { x: area.x + 4., y: area.y + 4., button: MouseButton::Left, mods: Mods::NONE }, &mut cx);
+            a.event(Event::MouseDown { x: area.x + 4., y: area.y + 4., button: MouseButton::Left, clicks: 2, mods: Mods::NONE }, &mut cx);
+            key(&mut a, &mut cx, Key::Enter, Mods::NONE);
+        } else {
+            key(&mut a, &mut cx, Key::Escape, Mods::NONE);
+        }
+        assert!(a.popup.is_none());
+        assert_eq!(a.chats[&id].editor.draft.text, "draft");
+    }
+    a.show(Panel::Chat(id), Rect::default());
+    a.event(Event::Focus(false), &mut cx);
+    assert!(a.popup.is_none());
+    a.show(Panel::Settings, Rect::default());
+    a.show(Panel::FullDefault, Rect::default());
+    a.event(Event::Focus(false), &mut cx);
+    a.event(Event::Focus(true), &mut cx);
+    key(&mut a, &mut cx, Key::Escape, Mods::NONE);
+    assert_eq!(a.popup.as_ref().unwrap().kind, Panel::Settings);
+    assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::DeleteSession { .. })));
+}
+
+#[test]
+fn chat_move_waits_for_commit_keeps_live_context_and_scrolling_and_rolls_back_project_failure() {
+    let mut a = scene(1);
+    let mut cx = Window::default();
+    let id = a.current().unwrap();
+    let old = a.chats[&id].meta.clone();
+    let active = a.active();
+    let connection = a.chats[&id].status.connection;
+    let history = a.settings.sidebar.history.clone();
+    a.chats.get_mut(&id).unwrap().editor.insert("draft", false);
+    a.projects[1].collapsed = true;
+    a.settings.working = false;
+    a.settings.reduce_motion = true;
+    frame(&mut a, 1400.);
+    a.take_effects();
+    let dest = button(&a, &Action::Expand(ProjectId(2)));
+    let drag_to = |a: &mut App, cx: &mut Window| drag(a, cx, Action::Reveal(id, None), dest.x + 60., dest.y + 5., None);
+    drag_to(&mut a, &mut cx);
+    let moves = a.take_effects();
+    assert!(matches!(moves.as_slice(),[Effect::PlaceChat(m)] if m.session==id && m.project==ProjectId(2) && m.anchor.is_none()));
+    a.update(Update::Failure { session: None, message: "save failed".into() });
+    a.drain();
+    assert_eq!(a.chats[&id].meta, old);
+    frame(&mut a, 1400.);
+    drag_to(&mut a, &mut cx);
+    let Effect::PlaceChat(m) = a.take_effects()[0] else { unreachable!() };
+    a.update(Update::ChatPlaced(m));
+    a.drain();
+    frame(&mut a, 1400.);
+    assert_eq!(a.active(), active);
+    assert_eq!(a.chats[&id].meta, SessionMeta { project: ProjectId(2), ..old });
+    assert_eq!(a.chats[&id].status.connection, connection);
+    assert_eq!(a.chats[&id].editor.draft.text, "draft");
+    assert_eq!(a.settings.sidebar.history, history);
+    assert!(!a.sidebar_rows.contains(&Row::Chat(id)));
+    assert!(a.projects[1].collapsed);
+    a.shift_entry(Entry::Project(ProjectId(1)), false);
+    let failed = a.projects.iter().map(|p| p.id).collect();
+    a.update(Update::ProjectOrderSaved { order: failed, success: false });
+    a.drain();
+    frame(&mut a, 1400.);
+    assert_eq!(a.projects[0].id, ProjectId(1));
+    a.projects[1].collapsed = false;
+    a.sidebar_dirty = true;
+    let mut g = Gfx::new(TestText, 1024);
+    a.frame(&mut g, info(1200., 420.));
+    let (view, _) = a.navigation.sidebar_view;
+    let from = button(&a, &Action::Expand(ProjectId(1)));
+    a.event(Event::MouseDown { x: from.x + 60., y: from.y + 5., button: MouseButton::Left, clicks: 1, mods: Mods::NONE }, &mut cx);
+    a.event(Event::MouseMove { x: view.x + 100., y: view.bottom() - 1., mods: Mods::NONE }, &mut cx);
+    a.frame(&mut g, info(1200., 420.));
+    assert!(a.side_scroll > 0.);
+    key(&mut a, &mut cx, Key::Escape, Mods::NONE);
+    assert!(a.capture.is_none());
+}
+
+#[test]
+fn moving_codex_review_keeps_the_source_link_but_never_retargets_to_another_workspace() {
+    let mut a = scene(0);
+    let mut ids = a.chats.values().filter(|chat| chat.meta.external_id.is_some()).map(|chat| chat.meta.id);
+    let parent = ids.next().unwrap();
+    let child = ids.next().unwrap();
+    let p = &mut a.chats.get_mut(&parent).unwrap().meta;
+    p.provider = ProviderKind::Codex;
+    let base = p.clone();
+    let c = &mut a.chats.get_mut(&child).unwrap().meta;
+    c.provider = ProviderKind::Codex;
+    c.workspace = base.workspace;
+    c.root = base.root.clone();
+    c.project = base.project;
+    Arc::make_mut(&mut c.history).review = Some(syntra_core::records::ReviewOrigin { parent, thread: base.external_id.unwrap() });
+    a.chat_placed(syntra_core::records::ChatPlacement { session: child, project: ProjectId(0), anchor: None });
+    assert_eq!(a.review_parent(&a.chats[&child]).unwrap().meta.id, parent);
+    assert!(a.review_links(&a.chats[&parent]).iter().any(|row| row.action == Action::Reveal(child, None)));
+    a.chats.get_mut(&child).unwrap().meta.workspace = WorkspaceId(1000);
+    assert!(a.review_parent(&a.chats[&child]).is_none());
+}
+
+#[test]
+fn finishing_turn_during_deactivation_cannot_change_cancel_to_clear() {
+    let mut app = scene(1);
+    let mut cx = Window::default();
+    let id = app.current().unwrap();
+    let chat = app.chats.get_mut(&id).unwrap();
+    chat.workers = Default::default();
+    assert!(chat.live().is_some());
+    app.show(Panel::Clear(id), Rect::default());
+    frame(&mut app, 1100.);
+    let popup = app.popup.as_ref().unwrap();
+    assert_eq!(popup.entries[popup.selected].action, Action::Dismiss);
+    key(&mut app, &mut cx, Key::Tab, Mods { alt: true, ..Mods::NONE });
+    assert_eq!(app.popup.as_ref().unwrap().entries[app.popup.as_ref().unwrap().selected].action, Action::Dismiss);
+    app.event(Event::Focus(false), &mut cx);
+    app.chats.get_mut(&id).unwrap().status.turn = None;
+    app.event(Event::Focus(true), &mut cx);
+    frame(&mut app, 1100.);
+    let popup = app.popup.as_ref().unwrap();
+    assert_eq!(popup.entries[popup.selected].action, Action::Dismiss);
+    key(&mut app, &mut cx, Key::Enter, Mods::NONE);
+    assert!(app.popup.is_none());
+    assert!(!app.take_effects().iter().any(|e| matches!(e, Effect::ClearSession { .. })));
+}
+
+#[test]
+fn long_delete_scrolls_with_keyboard_and_disappearing_target_cannot_receive_input() {
+    let mut a = scene(1);
+    let mut cx = Window::default();
+    let id = a.current().unwrap();
+    a.chats.get_mut(&id).unwrap().meta.title = "Очень длинное название для проверки прокрутки ".repeat(9);
+    a.show(Panel::Delete(id), Rect::default());
+    let mut gfx = Gfx::new(TestText, 1024);
+    for (k, scrolled) in [(Key::PageDown, true), (Key::End, true), (Key::Home, false)] {
+        a.frame(&mut gfx, info(1100., 320.));
+        key(&mut a, &mut cx, k, Mods::NONE);
+        a.frame(&mut gfx, info(1100., 320.));
+        let p = a.popup.as_ref().unwrap();
+        assert_eq!(p.scroll > 0., scrolled);
+        assert_eq!(p.entries[p.selected].action, Action::Dismiss);
+    }
+    a.chats.remove(&id);
+    frame(&mut a, 1100.);
+    assert!(a.popup.is_none());
+    assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::DeleteSession { .. })));
+}

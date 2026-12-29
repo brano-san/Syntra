@@ -85,7 +85,38 @@ impl Workers {
         depth
     }
 
-    pub fn upsert(&mut self, worker: Worker) -> bool {
+    fn placeholder(w: &Worker) -> bool {
+        w.status == WorkerStatus::Lost
+            && w.kind == WorkerKind::Agent
+            && w.operation.as_ref().and_then(|op| op.as_str().rsplit_once("/op/")).is_some_and(|(scope, raw)| raw == w.id.as_str() && scope.strip_prefix('c').and_then(|s| s.split('/').next()).is_some_and(|c| c.parse::<u64>().is_ok()))
+    }
+
+    fn supersedes_placeholder(worker: &Worker, old: &Worker) -> bool {
+        old.status == WorkerStatus::Lost && worker.kind == WorkerKind::Agent && old.id != worker.id && old.run == worker.run && old.parent == worker.parent && old.operation == worker.operation && Self::placeholder(old)
+    }
+
+    pub fn reconcile_placeholders(&mut self) {
+        if !self.entries.iter().any(Self::placeholder) {
+            return;
+        }
+        let actual: std::collections::HashSet<_> = self.entries.iter().filter(|w| w.kind == WorkerKind::Agent && w.operation.is_some() && !Self::placeholder(w)).map(|w| (w.operation.clone(), w.parent.clone(), w.run)).collect();
+        self.entries.retain(|w| !Self::placeholder(w) || !actual.contains(&(w.operation.clone(), w.parent.clone(), w.run)));
+    }
+
+    pub fn upsert(&mut self, mut worker: Worker) -> bool {
+        if worker.kind == WorkerKind::Agent && worker.operation.is_some() {
+            if worker.status == WorkerStatus::Lost && self.entries.iter().any(|known| Self::supersedes_placeholder(known, &worker)) {
+                return false;
+            }
+            if let Some(i) = self.entries.iter().position(|old| Self::supersedes_placeholder(&worker, old)) {
+                let old = self.entries.remove(i);
+                if worker.title.is_empty() {
+                    worker.title = old.title;
+                }
+                worker.role = worker.role.or(old.role);
+                worker.started_ms = old.started_ms.or(worker.started_ms);
+            }
+        }
         let same_work = |known: &Worker| known.id == worker.id || (known.operation.is_some() && known.operation == worker.operation && known.kind != worker.kind);
         let Some(at) = self.entries.iter().position(same_work) else {
             self.entries.push(worker);
@@ -113,7 +144,13 @@ impl Workers {
         let running = status == WorkerStatus::Running;
         *known = Worker {
             status,
-            ended_ms: if running { None } else { known.ended_ms.or(worker.ended_ms) },
+            ended_ms: if running {
+                None
+            } else if !ended && known.status != status {
+                worker.ended_ms
+            } else {
+                known.ended_ms.or(worker.ended_ms)
+            },
             parent: worker.parent.or_else(|| before.parent.clone()),
             operation: worker.operation.or_else(|| before.operation.clone()),
             title: if worker.title.is_empty() { before.title.clone() } else { worker.title },

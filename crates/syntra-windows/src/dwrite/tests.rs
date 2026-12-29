@@ -97,3 +97,30 @@ fn startup() {
 fn startup_probe_every_glyph() {
     first_label(true);
 }
+
+#[test]
+fn installed_families_are_separate_from_symbols_and_survive_missing_fonts() {
+    let mut backend = DWriteText::new().unwrap();
+    let names = backend.families();
+    eprintln!("{} installed font families", names.len());
+    assert!(names.len() > 3);
+    let alternative = names.iter().find(|f| f.as_str() == "Arial").unwrap_or(&names[1]);
+    let mut shape = ShapedText::default();
+    let icons = FontStyle::new(FontFamily::Icons, 16., false);
+    backend.shape("\u{e710}", icons, &mut shape);
+    let symbol = (shape.glyphs[0].font, shape.glyphs[0].id);
+    assert!(backend.set_reading_family(alternative));
+    assert!(backend.set_ui_family(alternative));
+    assert!(backend.set_mono_family(alternative));
+    for family in [FontFamily::Reading, FontFamily::Ui, FontFamily::Mono] {
+        backend.shape("Аа 0O 1Il 🙂", FontStyle::new(family, 16., false), &mut shape);
+        assert!(shape.glyphs.len() >= 10 && shape.width > 0.);
+    }
+    backend.shape("\u{e710}", icons, &mut shape);
+    assert_eq!(symbol, (shape.glyphs[0].font, shape.glyphs[0].id));
+    assert!(!backend.set_reading_family("Missing Syntra font 🚫"));
+    assert!(!backend.set_ui_family("Missing Syntra font 🚫"));
+    assert!(!backend.set_mono_family("Missing Syntra font 🚫"));
+    backend.shape(LABEL, FontStyle::new(FontFamily::Reading, 16., false), &mut shape);
+    assert!(shape.width > 0.);
+}

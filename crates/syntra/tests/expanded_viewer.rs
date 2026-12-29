@@ -16,6 +16,8 @@ const TABLE: &str = r#"| Приоритет | Задача | Почему | Ка
 
 #[test]
 fn expanded_viewer_interactions_in_isolated_workspaces() {
+    table_viewer_fits_content_and_scales_in_split();
+    oversized_table_scrolls_inside_the_modal();
     expand_table_and_restore_document_without_losing_draft();
     nested_table_returns_to_open_file_and_preserves_links();
     expanded_command_and_file_changes_in_split();
@@ -47,6 +49,12 @@ fn expand_table_and_restore_document_without_losing_draft() {
     s.key(Key::Tab, Mods::NONE);
     let focus = s.tree().focus;
     assert!(focus.is_some());
+    s.event(Event::Focus(false));
+    s.event(Event::Visible(false));
+    s.event(Event::Visible(true));
+    s.event(Event::Focus(true));
+    s.settle();
+    assert_eq!(s.tree().focus, focus);
     s.key(Key::Enter, Mods::NONE);
     s.ctrl('0');
     s.click(Role::Button, "Переносить длинные строки");
@@ -159,5 +167,91 @@ fn code_formula_diagram_and_patch_use_the_shared_viewer() {
         assert!(s.desk.clipboard.as_deref().is_some_and(|text| text.contains(needle)), "{name}: {:?}", s.desk.clipboard);
         s.key(Key::Escape, Mods::NONE);
     }
+    s.close();
+}
+
+fn table_viewer_fits_content_and_scales_in_split() {
+    let shop = Workshop::new();
+    let mut s = shop.start(false, 1920, 1040, 1.);
+    s.event(Event::ReducedMotion(true));
+    s.pair();
+    let text = "| Review area | Result |\n| --- | --- |\n| Synchronization after reconnect | Checked in both views |\n| Project settings | Ready |\n| Drafts | Retained |\n| Working sessions | Verified |\n| CPU usage | Measured |\n| Desktop notifications | Available |";
+    s.say(0, &format!("text {text}"));
+    s.wait("short table", |t| has(t, Role::Button, "Expand table") && !has(t, Role::Button, "Stop"));
+    s.click(Role::Button, "Expand table");
+    for scale in [1., 1.25, 1.5, 1.75, 2.] {
+        s.resize(1920, 1040, scale);
+        let bounds = s.node(Role::Dialog, "Table").bounds;
+        assert!((bounds.x * 2. + bounds.w - 1920.).abs() <= 1.);
+        assert!((bounds.y * 2. + bounds.h - 1040.).abs() <= 1.);
+        assert!((335.0..620.0).contains(&(bounds.w / scale)), "{bounds:?}");
+        assert!((244.0..365.0).contains(&(bounds.h / scale)), "{bounds:?}");
+        if scale == 1. || scale == 2. {
+            s.shot(&format!("table-compact-{}", (scale * 100.) as usize));
+        }
+        s.ctrl('+');
+        let zoomed = s.node(Role::Dialog, "Table").bounds;
+        assert!(zoomed.w >= bounds.w && zoomed.h >= bounds.h);
+        s.ctrl('0');
+        assert_eq!(bounds, s.node(Role::Dialog, "Table").bounds);
+    }
+    s.resize(590, 790, 2.);
+    s.click(Role::Button, "Copy options");
+    let bounds = s.node(Role::Dialog, "Table").bounds;
+    for name in ["Zoom out", "Zoom in", "Find in table", "Copy options", "Copy as plain text", "Copy for spreadsheets"] {
+        let control = s.node(Role::Button, name).bounds;
+        assert!(control.x >= bounds.x && control.right() <= bounds.right() && control.bottom() <= bounds.bottom(), "{name} {control:?} {bounds:?}");
+    }
+    s.shot("table-narrow-actions");
+    s.resize(450, 840, 2.);
+    let zoom = s.node(Role::Button, "Zoom in").bounds;
+    let copy = s.node(Role::Button, "Copy options").bounds;
+    assert!(zoom.y > copy.y && zoom.x > 0. && copy.right() < 450.);
+    s.click(Role::Button, "Copy as plain text");
+    assert!(s.desk.clipboard.as_deref().is_some_and(|s| s.contains("Drafts  |  Retained")));
+    s.click_at(3., 80.);
+    assert!(s.find(Role::Dialog, "Table").is_none());
+    s.resize(1920, 1040, 1.);
+    s.say(1, "text | A |\n|---|");
+    s.wait("one cell", |t| count(t, Role::Button, "Expand table") == 2 && !has(t, Role::Button, "Stop"));
+    let expand = s.in_pane(1, Role::Button, "Expand table").bounds;
+    s.hit(expand);
+    let bounds = s.node(Role::Dialog, "Table").bounds;
+    assert!(bounds.w < 420. && bounds.h < 175., "{bounds:?}");
+    s.shot("table-single");
+    s.key(Key::Escape, Mods::NONE);
+    s.close();
+}
+
+fn oversized_table_scrolls_inside_the_modal() {
+    use std::fmt::Write as _;
+    let shop = Workshop::new();
+    let mut report = String::from("| Release | Build | Date | Channel | Repository | Test | Owner | Status | Notes |\n|---|---|---|---|---|---|---|---|---|\n");
+    for i in 0..1100 {
+        writeln!(report, "| v{i} | {i} | Jan | A | main | Sync | Team | Ready | {} |", if i == 1 { "project/docs/engineering/developers/testing/fixtures/platforms/windows/desktop/exports/target/cache/report.md" } else { "" }).unwrap();
+    }
+    let mut s = shop.start(false, 1280, 840, 1.5);
+    std::fs::write(shop.0.join("Orchard/report.md"), report).unwrap();
+    s.event(Event::ReducedMotion(true));
+    s.say(0, "text See [report](report.md)");
+    s.wait("report", |tree| has(tree, Role::Link, "report"));
+    s.click(Role::Link, "report");
+    s.wait("preview", |tree| has(tree, Role::MenuItem, "Preview"));
+    s.click(Role::MenuItem, "Preview");
+    s.wait("large table", |tree| has(tree, Role::Button, "Expand table"));
+    s.click(Role::Button, "Expand table");
+    let panel = s.node(Role::Dialog, "Table").bounds;
+    assert!(panel.w < 1280. && panel.h < 840. && panel.h >= 700. && panel.w > 1100., "{panel:?}");
+    s.shot("table-oversized");
+    s.ctrl('f');
+    s.text("v1095");
+    s.wait_text("v1095");
+    s.shot("table-oversized-find");
+    s.key(Key::Escape, Mods::NONE);
+    s.wheel(panel, 240.);
+    assert_eq!(panel, s.node(Role::Dialog, "Table").bounds);
+    s.key(Key::Escape, Mods::NONE);
+    s.node(Role::Button, "Expand table");
+    s.key(Key::Escape, Mods::NONE);
     s.close();
 }

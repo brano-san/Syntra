@@ -22,6 +22,7 @@ impl App {
             && c.status.link == Link::Ready
             && c.status.activity() == Activity::Quiet
             && c.status.failure.is_none()
+            && c.status.async_questions.is_none()
             && c.status.last_outcome == Some(TurnOutcome::Completed)
             && c.pending.is_none()
             && c.queued.is_none()

@@ -79,6 +79,10 @@ impl ClaudeAdapter {
         self.metered_api = account["apiProvider"] == "firstParty" && account["subscriptionType"].is_null() && account["tokenSource"] == "none" && account["apiKeySource"] == "ANTHROPIC_API_KEY";
         self.no_login_source = account["apiProvider"] == "firstParty" && account["tokenSource"] == "none" && account["apiKeySource"].is_null() && account["email"].is_null() && self.account.is_none() && self.plan.is_none();
         self.quota_read = items(&data["capabilities"]).iter().any(|v| v == "get_usage_detached_v1" || v == "get_usage");
+        self.renewable = self.quota_read && self.plan.is_some() && self.account_tag.is_some() && account["apiProvider"] == "firstParty" && account["apiKeySource"].is_null() && account["tokenSource"] != "none";
+        if self.renewable && self.account.is_none() {
+            self.account = self.account_tag.map(|tag| format!("principal:{tag}"));
+        }
         if self.applied.permissions == PermissionMode::Full && data["current_permission_mode"] != "bypassPermissions" {
             self.applied.permissions = PermissionMode::Ask;
             self.mode_unconfirmed = true;
@@ -182,7 +186,7 @@ impl ClaudeAdapter {
         let Some(control) = self.requests.remove(string(r, "request_id")) else { return };
         let data = &r["response"];
         let consistent = match &control {
-            Control::Mode(mode) => ["mode", "current_permission_mode", "permissionMode"].iter().filter_map(|name| data.get(name)).all(|v| v.as_str().and_then(permission) == Some(*mode)),
+            Control::Mode(mode) | Control::LiveMode(mode, _) => ["mode", "current_permission_mode", "permissionMode"].iter().filter_map(|name| data.get(name)).all(|v| v.as_str().and_then(permission) == Some(*mode)),
             Control::Effort(effort) => data.get("effort").or_else(|| data.get("effortLevel")).is_none_or(|v| v == &json!(effort)),
             Control::Model(Some(model)) => data.get("model").is_none_or(|v| v == model),
             _ => true,
@@ -201,6 +205,14 @@ impl ClaudeAdapter {
             }
             Control::Usage(asked) => self.usage(asked, success, data, error, out),
             Control::Remote(request) => self.emit(out, AgentEvent::CommandResult { request, rows: success.then(Vec::new) }),
+            Control::LiveMode(mode, request) => {
+                self.mode_unconfirmed = !success;
+                if success {
+                    self.applied.permissions = mode;
+                    self.emit(out, AgentEvent::SettingsApplied(self.applied.clone()));
+                }
+                self.emit(out, AgentEvent::CommandResult { request, rows: success.then(Vec::new) });
+            }
             Control::Model(_) | Control::Effort(_) | Control::Mode(_) if !success => {
                 let accepted = self.applied.clone();
                 if !consistent {

@@ -50,7 +50,54 @@ impl Expanded {
     }
 }
 
+pub(super) struct TablePanel {
+    pub bounds: Rect,
+    pub inset: f32,
+    stacked: bool,
+    split_tools: bool,
+    copies: Option<[(Command, &'static str, Rect); 2]>,
+}
+
 impl Viewer {
+    pub(super) fn table_panel(&self, ui: &mut Ui<'_, impl TextBackend>, window: Rect) -> Option<TablePanel> {
+        let expanded = self.content.as_ref().filter(|e| e.block.kind == ContentType::Table)?;
+        let rich = self.rich.as_ref()?;
+        let k = ui.scale;
+        let margin = (24. * k).min(window.w.min(window.h) * 0.04);
+        let limit = window.inset(margin, margin);
+        let inset = (limit.w * 0.1 - 20. * k).clamp(8. * k, 16. * k);
+        let padding = 2. * (inset + 10. * k);
+        let text_scale = ui.text_scale;
+        ui.text_scale *= expanded.zoom as f32 * 0.01;
+        let measured = rich.view.table_size(ui, &rich.doc, (limit.w - padding).max(1.), expanded.wrap);
+        ui.text_scale = text_scale;
+        let (width, height) = measured?;
+        let toolbar = ui.measure(&expanded.title(ui.russian), Style::Strong).ceil() + 302. * k;
+        let w = (width + padding).max(toolbar).min(limit.w);
+        let stacked = w < toolbar;
+        let split_tools = w < 248. * k;
+        let mut header = (54. + 34. * (f32::from(stacked) + f32::from(split_tools))) * k;
+        let copies = self.more.then(|| {
+            let mut x = 12. * k;
+            let mut y = header - 10. * k;
+            let controls = [(Command::CopyPlain, ui.say("Copy as plain text", "Копировать как текст")), (Command::CopyTsv, ui.say("Copy for spreadsheets", "Копировать для таблиц"))].map(|(command, label)| {
+                let width = (ui.measure(label, Style::Control).ceil() + 18. * k).min((w - 20. * k).max(1.));
+                if x + width > w - 8. * k && x > 12. * k {
+                    y += 30. * k;
+                    x = 12. * k;
+                }
+                let rect = Rect::new(x, y, width, 30. * k);
+                x += width;
+                (command, label, rect)
+            });
+            header = y + 44. * k;
+            controls
+        });
+        let h = (height + header + if self.find { 48. * k } else { 6. * k }).min(limit.h);
+        let bounds = limit.inset((limit.w - w) * 0.5, (limit.h - h) * 0.5);
+        Some(TablePanel { bounds, inset, stacked, split_tools, copies })
+    }
+
     fn set_content(&mut self, content: Expanded) {
         let text = content.block.source.clone();
         self.matches = Matches::default();
@@ -98,7 +145,7 @@ impl Viewer {
         }
     }
 
-    pub(super) fn content_header<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, sf: &mut Surface, r: Rect) -> f32 {
+    pub(super) fn content_header<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, sf: &mut Surface, r: Rect, panel: Option<&TablePanel>) -> f32 {
         let Some(expanded) = &self.content else { return r.y };
         let key = self.page.key;
         let action = |command| Action::Viewer(key, Step::Content(command));
@@ -112,7 +159,7 @@ impl Viewer {
         let wrap = expanded.can_wrap();
         let tools = (5. + f32::from(table) + f32::from(wrap)) * size + 22. * k;
         let mut right = r.right() - size - 8. * k;
-        let stacked = right - x < tools + 180. * k;
+        let stacked = panel.map_or(right - x < tools + 180. * k, |panel| panel.stacked);
         sf.button(ui, Rect::new(right, y, size, size), action(Command::Close), Lang(ui.russian).t(L::Close), "×");
         if let Some(page) = &expanded.block.pages {
             let end = page.from.saturating_add(expanded.block.source.len() as u64);
@@ -135,9 +182,9 @@ impl Viewer {
             y += size + 4. * k;
             right = r.right() - 8. * k;
         }
-        let mut button = |ui: &mut Ui<'_, B>, step, icon: Glyph, name: &str, active, width: f32| {
-            right -= width;
-            let rect = Rect::new(right, y, width, size);
+        let mut button = |ui: &mut Ui<'_, B>, y: f32, right: &mut f32, step, icon: Glyph, name: &str, active, width: f32| {
+            *right -= width;
+            let rect = Rect::new(*right, y, width, size);
             if active {
                 ui.gfx.dl.round_rect(rect.inset(k, k), p.selected, 5. * k);
             }
@@ -150,6 +197,7 @@ impl Viewer {
                 icon.draw(ui, rect, if active { p.accent } else { p.secondary }, true);
             }
             if let Some(node) = sf.put(rect, Action::Viewer(key, step), Role::Button, name) {
+                node.show_help = true;
                 node.help = Some(name.into());
                 if matches!(step, Step::Content(Command::Wrap) | Step::Find | Step::More) {
                     node.selected = Some(active);
@@ -157,29 +205,27 @@ impl Viewer {
             }
         };
         if table {
-            button(ui, Step::More, Glyph::Menu, ui.say("Copy options", "Варианты копирования"), self.more, size);
+            button(ui, y, &mut right, Step::More, Glyph::Menu, ui.say("Copy options", "Варианты копирования"), self.more, size);
         }
-        button(ui, Step::Content(Command::CopySource), Glyph::Copy, if table { ui.say("Copy Markdown", "Копировать Markdown") } else { Glyph::Copy.label(ui.russian) }, false, size);
-        button(ui, Step::Find, Glyph::Search, if table { ui.say("Find in table", "Найти в таблице") } else { ui.say("Find", "Найти") }, self.find, size);
+        button(ui, y, &mut right, Step::Content(Command::CopySource), Glyph::Copy, if table { ui.say("Copy Markdown", "Копировать Markdown") } else { Glyph::Copy.label(ui.russian) }, false, size);
+        button(ui, y, &mut right, Step::Find, Glyph::Search, if table { ui.say("Find in table", "Найти в таблице") } else { ui.say("Find", "Найти") }, self.find, size);
         if wrap {
-            button(ui, Step::Content(Command::Wrap), Glyph::Wrap, Glyph::Wrap.label(ui.russian), expanded.wrap, size);
+            button(ui, y, &mut right, Step::Content(Command::Wrap), Glyph::Wrap, Glyph::Wrap.label(ui.russian), expanded.wrap, size);
         }
-        button(ui, Step::Content(Command::Zoom(1)), Glyph::ZoomIn, Glyph::ZoomIn.label(ui.russian), false, size);
-        button(ui, Step::Content(Command::Zoom(0)), Glyph::ZoomIn, ui.say("Reset zoom", "Сбросить масштаб"), false, 52. * k);
-        button(ui, Step::Content(Command::Zoom(-1)), Glyph::ZoomOut, Glyph::ZoomOut.label(ui.russian), false, size);
-        y += size + 6. * k;
-        if self.more && table {
-            let mut x = r.x + 12. * k;
-            for (command, label) in [(Command::CopyPlain, ui.say("Copy as plain text", "Копировать как текст")), (Command::CopyTsv, ui.say("Copy for spreadsheets", "Копировать для таблиц"))] {
-                let w = ui.measure(label, Style::Control).ceil() + 18. * k;
-                if x + w > r.right() - 8. * k {
-                    y += size;
-                    x = r.x + 12. * k;
-                }
-                sf.button(ui, Rect::new(x, y, w, size), action(command), label, label);
-                x += w;
-            }
+        if panel.is_some_and(|panel| panel.split_tools) {
+            right = r.right() - 8. * k;
             y += size + 4. * k;
+        }
+        button(ui, y, &mut right, Step::Content(Command::Zoom(1)), Glyph::ZoomIn, Glyph::ZoomIn.label(ui.russian), false, size);
+        button(ui, y, &mut right, Step::Content(Command::Zoom(0)), Glyph::ZoomIn, ui.say("Reset zoom", "Сбросить масштаб"), false, 52. * k);
+        button(ui, y, &mut right, Step::Content(Command::Zoom(-1)), Glyph::ZoomOut, Glyph::ZoomOut.label(ui.russian), false, size);
+        y += size + 6. * k;
+        if let Some(copies) = panel.and_then(|panel| panel.copies) {
+            for (command, label, offset) in copies {
+                let rect = Rect::new(r.x + offset.x, r.y + offset.y, offset.w, offset.h);
+                sf.button(ui, rect, action(command), label, label);
+                y = rect.bottom() + 4. * k;
+            }
         }
         if let Some(step) = expanded.focused {
             if let Some((id, _, _)) = sf.actions.iter().rev().find(|(_, action, _)| *action == Action::Viewer(key, step)) {
@@ -197,7 +243,7 @@ impl Viewer {
 impl App {
     pub(in crate::app) fn open_content(&mut self, block: Content, source: TargetPath) {
         let key = token();
-        let parent = self.popup.take().filter(|p| p.viewer.as_ref().is_some_and(|v| v.content.is_none())).map(Box::new);
+        let parent = self.popup.take().filter(|p| matches!(p.kind, Panel::Workers(..)) || p.viewer.as_ref().is_some_and(|v| v.content.is_none())).map(Box::new);
         let root = parent.as_ref().map_or(Some(&source), |p| p.viewer.as_ref().and_then(|v| v.root.as_ref()));
         let mut viewer = Viewer::new(key, source.clone(), None, root);
         let wrap = block.kind == ContentType::Table && block.source.len() <= 65536;

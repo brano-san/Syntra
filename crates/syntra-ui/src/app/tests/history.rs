@@ -22,6 +22,7 @@ fn import_paging_selected_filter_cancel_and_late_results() {
     let mut listing = Listing::default();
     for i in 0..10 {
         listing.rows.push(Arc::new(Preview {
+            lineage: Default::default(),
             provider: ProviderKind::Codex,
             file: TargetPath { target: Target::Local, path: format!("file{i}").into() },
             source: HistorySource { session: format!("{i}").into(), profile: 0, directory: "work".into(), agent: None },
@@ -303,7 +304,15 @@ fn comparison_rejects_late_reports_and_hides_text_when_the_account_changes() {
     let original = a.chats[&id].editor.draft.clone();
     let preview = |request| Update::Compared {
         request,
-        result: Ok(Comparison { difference: Difference::Appended, size: 125, modified_ms: now_ms(), account_verified: true, messages: vec![ComparedMessage { user: false, text: "Отдельный результат".into() }], truncated: false, warnings: 0 }),
+        result: Ok(Comparison {
+            difference: Difference::Appended,
+            size: 125,
+            modified_ms: now_ms(),
+            account_verified: true,
+            messages: vec![ComparedMessage { user: false, text: syntra_core::phrase!("Separate result", "Отдельный результат").into() }],
+            truncated: false,
+            warnings: 0,
+        }),
     };
     let open = |app: &mut App, cx: &mut Window| {
         let action = app.comparison_item(id).unwrap().action;
@@ -324,6 +333,9 @@ fn comparison_rejects_late_reports_and_hides_text_when_the_account_changes() {
     a.update(preview(second));
     frame(&mut a, 1280.);
     assert!(a.surface.tree.nodes.iter().any(|n| n.role == Role::Text && n.name.contains("Отдельный результат")));
+    let body = &a.popup.as_ref().unwrap().editor.draft.text;
+    assert!(!body.contains("Separate result"));
+    assert!(!body.contains(['\u{1e}', '\u{1f}']));
     a.event(Event::Text("Не в черновик".into()), &mut cx);
     let account = (a.chats[&id].meta.provider, a.chats[&id].meta.root.target.clone(), None);
     let setup = a.setup.insert(account.clone(), ProviderSetup::SignedOut { executable: "mock".into(), command: "login".into() });
@@ -391,6 +403,7 @@ fn feedback35_source_scoped_listing_mapping_and_projectless_retry() {
         let mut listing = Listing::default();
         for target in [linux.clone(), Target::Local] {
             listing.rows.push(Arc::new(Preview {
+                lineage: Default::default(),
                 provider,
                 file: TargetPath { target, path: "folder/история чатов.jsonl".into() },
                 source: HistorySource { session: "same".into(), profile: 0, directory: "/home/dev/Проект с пробелами".into(), agent: None },

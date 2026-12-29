@@ -18,6 +18,10 @@ impl RichFile {
 }
 
 impl Viewer {
+    pub(in crate::app) fn can_follow(&self, request: u64, link: &ResolvedLink) -> bool {
+        self.resolving == Some(request) && self.root.is_some() && matches!(link, ResolvedLink::File { outside: false, directory: false, .. })
+    }
+
     pub(super) fn link(&mut self, link: String, effects: &mut Vec<Effect>) {
         let target = self.page.source.target.clone();
         let base = self.root.as_ref().map_or_else(|| self.page.source.path.to_string(), |p| p.path.to_string());
@@ -58,15 +62,17 @@ impl Viewer {
 }
 
 impl App {
-    pub(in crate::app) fn follow_viewer_link(&mut self, key: u64, link: String) {
+    pub(in crate::app) fn follow_viewer_link(&mut self, key: u64, link: String, after: Option<Instant>) {
         let Some(v) = self.popup.as_mut().and_then(|p| p.viewer.as_mut()).filter(|v| v.page.key == key && v.page.rendered) else { return };
-        if let Some(mut parent) = v.parent.take() {
-            if let Some(original) = &mut parent.viewer {
-                original.link(link, &mut self.effects);
-            }
+        if let Some(parent) = v.parent.take() {
             self.popup = Some(*parent);
-        } else {
-            v.link(link, &mut self.effects);
+        }
+        let Some(v) = self.popup.as_mut().and_then(|p| p.viewer.as_mut()) else { return };
+        let mut effects = vec![];
+        v.link(link.clone(), &mut effects);
+        v.navigate_after = after;
+        if let Some(Effect::ResolveLink { request, target, base, link: destination }) = effects.pop() {
+            self.begin_link(request, target, base, destination, Some(link));
         }
     }
 
@@ -179,7 +185,7 @@ impl App {
                         return true;
                     }
                 }
-                Event::MouseDown { .. } | Event::Focus(false) | Event::Key { key: Key::Left | Key::Right | Key::Up | Key::Down | Key::Escape, pressed: true, .. } => expanded.focused = None,
+                Event::MouseDown { .. } | Event::Key { key: Key::Left | Key::Right | Key::Up | Key::Down | Key::Escape, pressed: true, .. } => expanded.focused = None,
                 _ => {}
             }
         }
@@ -280,9 +286,14 @@ impl App {
             }
             if let Effect::ResolveLink { link, .. } = effect {
                 if matches!(e, Event::MouseUp { button: MouseButton::Left, .. }) {
-                    self.pending_link = Some((Instant::now() + cx.double_click_time(), crate::app::input::PendingLink::Viewer(key, link)));
+                    let after = Instant::now() + cx.double_click_time();
+                    if link.starts_with('#') {
+                        self.pending_link = Some((after, crate::app::input::PendingLink::Fragment(key, link)));
+                    } else {
+                        self.follow_viewer_link(key, link, Some(after));
+                    }
                 } else {
-                    self.follow_viewer_link(key, link);
+                    self.follow_viewer_link(key, link, None);
                 }
                 return true;
             }

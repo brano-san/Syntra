@@ -272,6 +272,24 @@ fn stored_gallery_keeps_order_and_geometry_with_two_failures_and_one_valid_image
 }
 
 #[test]
+fn large_agent_group_counts_latest_runs_and_expands_into_individual_links() {
+    let mut group = group(0);
+    for status in [WorkerStatus::Running, WorkerStatus::Completed] {
+        for i in 0..50 {
+            group.agents.push(AgentActivity { id: format!("agent-{i}").into(), run: 1, operation: None, at_ms: 42, name: format!("Worker {i}"), status });
+        }
+    }
+    let mut test = Test::new(vec![block(0, Body::Work(group))]);
+    test.frame();
+    assert!(test.contains("Agents · 50/50 done"));
+    let id = test.action(|a| matches!(a, Action::Expand(_)));
+    test.event(Event::A11yInvoke(id));
+    test.frame();
+    let id = test.action(|a| matches!(a, Action::Agent(_)));
+    assert!(test.event(Event::A11yInvoke(id)).worker.is_some());
+}
+
+#[test]
 fn click_names_in_mixed_status_activity_by_id() {
     let mut g = group(0);
     for (name, status) in [("Children4", WorkerStatus::Running), ("Quota4", WorkerStatus::Running), ("Composer4", WorkerStatus::Completed)] {

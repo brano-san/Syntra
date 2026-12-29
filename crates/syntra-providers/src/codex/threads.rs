@@ -24,12 +24,12 @@ pub(super) struct Deferred {
 
 pub(super) struct Starting {
     pub message: NativeId,
-    pub completions: HashMap<Arc<str>, TurnOutcome>,
+    pub completions: HashMap<Arc<str>, (TurnOutcome, Option<UsageLimit>)>,
 }
 
 impl Starting {
     fn enrich(&mut self, id: &str, outcome: &TurnOutcome) -> bool {
-        let Some(previous) = self.completions.get_mut(id) else { return false };
+        let Some((previous, _)) = self.completions.get_mut(id) else { return false };
         if let (TurnOutcome::Failed { message: old }, TurnOutcome::Failed { message }) = (previous, outcome) {
             use syntra_core::failure::FailureKind;
             let category = FailureKind::classify(message);
@@ -181,9 +181,12 @@ impl CodexAdapter {
         let spec = &state.spec;
         let (policy, sandbox) = policies(spec.settings.permissions);
         let mut params = json!({"cwd":spec.cwd.path,"model":spec.settings.model,"approvalPolicy":policy,"approvalsReviewer":"user","sandbox":sandbox,"serviceTier":service_tier(spec.settings.fast)});
+        if self.supports_177 {
+            params["config"]["features.default_mode_request_user_input"] = true.into();
+        }
         if self.supports_177 && !matches!(spec.open, Open::Fork { .. }) {
             if let Some(effort) = spec.settings.effort.as_deref().filter(|s| !s.is_empty() && *s != "default") {
-                params["config"] = json!({"model_reasoning_effort":effort});
+                params["config"]["model_reasoning_effort"] = effort.into();
             }
         }
         let method = match &spec.open {
@@ -371,7 +374,7 @@ impl CodexAdapter {
             AgentCommand::ResolveApproval { id, option, answers, .. } => self.approvals.answer(session, id, &option, answers, out),
             AgentCommand::StopWorkers { kind, confirmed } => self.stop_workers(session, kind, confirmed, out),
             AgentCommand::ReadWorker { worker } => self.read_worker(session, worker, out),
-            AgentCommand::MessageWorker { .. } | AgentCommand::ClaudeRemote { .. } => reject(out, session, None, RejectReason::Unsupported, None),
+            AgentCommand::ChangePermission { .. } | AgentCommand::MessageWorker { .. } | AgentCommand::ClaudeRemote { .. } => reject(out, session, None, RejectReason::Unsupported, None),
             AgentCommand::Codex { request, op, args } => self.slash(session, thread, (request, op, args), busy, out),
             AgentCommand::Compact if busy => reject(out, session, None, RejectReason::Busy, None),
             AgentCommand::Compact => {
@@ -467,6 +470,14 @@ impl CodexAdapter {
             }
             _ => TurnOutcome::Unknown,
         };
+        let limit = if matches!(outcome, TurnOutcome::Failed { .. }) && stream.child_owner == self.owner_epoch && stream.route.scope == Scope::Foreground {
+            self.account.interruption(id, stream.settings.model.as_deref(), &value["error"], now).map(|mut limit| {
+                limit.resumable &= !self.approvals.pending_for(thread);
+                limit
+            })
+        } else {
+            None
+        };
         if stream.active.as_ref().map(NativeId::as_str) != Some(id) {
             if stream.active.is_none() && stream.starting.as_mut().is_some_and(|start| start.enrich(id, &outcome)) {
                 return;
@@ -491,7 +502,7 @@ impl CodexAdapter {
                         TurnOutcome::Failed { message } => TurnOutcome::Failed { message: items::capped(&message, 4096) },
                         other => other,
                     };
-                    start.completions.insert(turn.0.clone(), outcome);
+                    start.completions.insert(turn.0.clone(), (outcome, limit));
                 }
                 stream.remember_end(turn);
             }
@@ -517,6 +528,9 @@ impl CodexAdapter {
             if let Some(usage) = stream.usage.result() {
                 stream.route.emit(out, AgentEvent::TurnUsage { turn: turn.clone(), usage });
             }
+        }
+        if let Some(limit) = limit {
+            stream.route.emit(out, AgentEvent::UsageLimit(limit));
         }
         stream.route.emit(out, AgentEvent::TurnEnded { turn, outcome });
         if quota {

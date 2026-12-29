@@ -68,7 +68,53 @@ pub fn set_icon(db: &Connection, p: ProjectId, revision: u32, bytes: Option<Vec<
     }
     Ok(())
 }
+pub fn migrate_isolated(db: &Connection) -> Result<()> {
+    let mut query = db.prepare("SELECT s.meta FROM sessions s JOIN projects p ON p.id=s.project WHERE p.ordinal=? AND p.name='' AND p.archived AND s.project=s.workspace")?;
+    let mut rows = query.query([i64::MIN])?;
+    while let Some(row) = rows.next()? {
+        let mut m: SessionMeta = from_record(row.get_ref(0)?.as_blob().map_err(|_| Error::InvalidData)?)?;
+        if m.projectless() {
+            m.project = ProjectId(0);
+            db.execute("UPDATE sessions SET project=NULL,meta=? WHERE id=?", (to_record(&m)?, m.id.0))?;
+        }
+    }
+    db.execute("DELETE FROM workspaces WHERE project=id AND project IN (SELECT id FROM projects WHERE ordinal=? AND name='' AND archived) AND NOT EXISTS(SELECT 1 FROM sessions WHERE project=workspaces.project)", [i64::MIN])?;
+    db.execute("DELETE FROM projects WHERE ordinal=? AND name='' AND archived AND NOT EXISTS(SELECT 1 FROM workspaces WHERE project=projects.id) AND NOT EXISTS(SELECT 1 FROM sessions WHERE project=projects.id)", [i64::MIN])?;
+    Ok(())
+}
+
+pub fn place_chat(db: &Connection, placement: syntra_core::records::ChatPlacement) -> Result<()> {
+    let mut m = metadata(db, placement.session)?;
+    if m.archived {
+        return Err(Error::InvalidPatch);
+    }
+    let project = (placement.project.0 != 0).then_some(placement.project.0);
+    if let Some(id) = project {
+        if !db.prepare_cached("SELECT 1 FROM projects WHERE id=? AND NOT archived AND id NOT IN removed_projects")?.exists([id])? {
+            return Err(Error::Missing);
+        }
+    }
+    let position = if let Some((anchor, after)) = placement.anchor {
+        if anchor == m.id || metadata(db, anchor)?.archived {
+            return Err(Error::InvalidPatch);
+        }
+        let pos: i64 = db.query_row("SELECT position FROM sessions WHERE id=? AND project IS ? AND deleted_ms IS NULL", (anchor.0, project), |r| r.get(0)).optional()?.ok_or(Error::Missing)?;
+        let at = pos + i64::from(after);
+        db.execute("UPDATE sessions SET position=position+1 WHERE project IS ? AND deleted_ms IS NULL AND position>=?", (project, at))?;
+        at
+    } else {
+        db.query_row("SELECT coalesce(max(position),0)+1 FROM sessions WHERE project IS ? AND deleted_ms IS NULL", [project], |r| r.get(0))?
+    };
+    m.project = placement.project;
+    db.execute("UPDATE sessions SET project=?,position=?,meta=? WHERE id=?", (project, position, to_record(&m)?, m.id.0))?;
+    Ok(())
+}
+
 pub fn create(db: &Connection, m: SessionMeta) -> Result<()> {
+    create_bound(db, m, false)
+}
+
+fn create_bound(db: &Connection, m: SessionMeta, inherited: bool) -> Result<()> {
     if let Some(review) = &m.history.review {
         let parent = metadata(db, review.parent)?;
         if m.provider != syntra_core::event::ProviderKind::Codex
@@ -87,33 +133,29 @@ pub fn create(db: &Connection, m: SessionMeta) -> Result<()> {
     }
     if let Some(source) = &m.history.source {
         let duplicate = db
-            .prepare_cached("SELECT 1 FROM sessions WHERE deleted_ms IS NULL AND target=? AND provider=? AND json_extract(CAST(meta AS TEXT),'$.history.source.session')=? AND json_extract(CAST(meta AS TEXT),'$.history.source.profile')=?")?
-            .exists(params![identity(&m.root.target)?, m.provider.label(), source.session.as_str(), source.profile])?;
+            .prepare_cached("SELECT 1 FROM sessions WHERE deleted_ms IS NULL AND target=? AND provider=? AND json_extract(CAST(meta AS TEXT),'$.history.source.session')=? AND json_extract(CAST(meta AS TEXT),'$.history.source.profile')=? AND (?=0 OR json_extract(CAST(meta AS TEXT),'$.history.import_stamp.recovered')=1)")?
+            .exists(params![identity(&m.root.target)?, m.provider.label(), source.session.as_str(), source.profile, m.history.import_stamp.as_ref().is_some_and(|s| s.recovered)])?;
         if duplicate {
             return Err(Error::AlreadyBound);
         }
     }
-    if m.projectless() {
-        let marker = db.query_row("SELECT ordinal FROM projects WHERE id=?", [m.project.0], |r| r.get::<_, i64>(0)).optional()?;
-        match marker {
-            Some(i64::MIN) => {}
-            Some(_) => return Err(Error::AlreadyBound),
-            None => {
-                db.execute("INSERT INTO projects(id,name,collapsed,archived,ordinal) VALUES(?,'',1,1,?)", (m.project.0, i64::MIN))?;
-                workspace(db, m.project, Workspace { id: m.workspace, root: m.root.clone() })?;
+    let project = (!m.projectless()).then_some(m.project.0);
+    if !inherited && m.history.review.is_none() {
+        if let Some(id) = project {
+            let root = db.query_row("SELECT root FROM workspaces WHERE id=? AND project=? AND project NOT IN removed_projects", (m.workspace.0, id), |r| r.get::<_, Vec<u8>>(0)).optional()?.ok_or(Error::Missing)?;
+            if decode::<TargetPath>(&root)? != m.root {
+                return Err(Error::AlreadyBound);
             }
+        } else if !m.isolated_root() || db.prepare_cached("SELECT 1 FROM workspaces WHERE id=?")?.exists([m.workspace.0])? {
+            return Err(Error::AlreadyBound);
         }
-    }
-    let root = db.query_row("SELECT root FROM workspaces WHERE id=? AND project=? AND project NOT IN removed_projects", (m.workspace.0, m.project.0), |r| r.get::<_, Vec<u8>>(0)).optional()?.ok_or(Error::Missing)?;
-    if decode::<TargetPath>(&root)? != m.root {
-        return Err(Error::AlreadyBound);
     }
     if let Some(facts) = m.facts.as_ref() {
         contact(db, &m.root.target, facts)?
     }
     db.execute(
-        "INSERT INTO sessions(id,project,workspace,target,provider,external_id,title,meta,active_ms) VALUES(?,?,?,?,?,?,?,?,?)",
-        params![m.id.0, m.project.0, m.workspace.0, identity(&m.root.target)?, m.provider.label(), m.external_id.as_ref().map(NativeId::as_str), m.title, to_record(&m)?, m.active_ms],
+        "INSERT INTO sessions(id,project,workspace,target,provider,external_id,title,meta,active_ms,position) VALUES(?,?,?,?,?,?,?,?,?,(SELECT coalesce(max(position),0)+1 FROM sessions WHERE project IS ?2 AND deleted_ms IS NULL))",
+        params![m.id.0, project, m.workspace.0, identity(&m.root.target)?, m.provider.label(), m.external_id.as_ref().map(NativeId::as_str), m.title, to_record(&m)?, m.active_ms],
     )?;
     title(db, &m)?;
     high(db, m.id.0)
@@ -150,7 +192,7 @@ pub fn fork(db: &Connection, parent: SessionId, child: SessionMeta) -> Result<()
     {
         return Err(Error::InvalidPatch);
     }
-    create(db, child)
+    create_bound(db, child, true)
 }
 pub fn bind(db: &Connection, id: SessionId, external: NativeId, facts: Option<TargetFacts>) -> Result<()> {
     let mut m = metadata(db, id)?;
@@ -187,6 +229,14 @@ pub fn edit(db: &Connection, id: SessionId, edit: SessionEdit) -> Result<()> {
     Ok(())
 }
 
+#[derive(Serialize, serde::Deserialize, Default)]
+struct StoredDraft<T> {
+    #[serde(flatten)]
+    draft: T,
+    #[serde(default)]
+    requires_fresh_context: bool,
+}
+
 pub fn draft(db: &Connection, id: SessionId, d: Draft, clear: bool) -> Result<()> {
     revision(db, id)?;
     let sql = if clear {
@@ -194,7 +244,7 @@ pub fn draft(db: &Connection, id: SessionId, d: Draft, clear: bool) -> Result<()
     } else {
         "INSERT INTO drafts VALUES(?,?,?) ON CONFLICT(session) DO UPDATE SET revision=excluded.revision,data=excluded.data WHERE drafts.revision<excluded.revision"
     };
-    if db.execute(sql, (id.0, d.revision, to_record(&d)?))? != 0 {
+    if db.execute(sql, (id.0, d.revision, to_record(&StoredDraft { draft: &d, requires_fresh_context: d.requires_fresh_context })?))? != 0 {
         trash::remember(db, id, &d.attachments)?;
     }
     Ok(())
@@ -246,16 +296,21 @@ pub fn load(db: &Connection, id: SessionId) -> Result<StoredSession> {
             Scope::Worker(w) => streams.push((w, row.get(1)?)),
         }
     }
-    let mut draft: Draft = optional(db, "SELECT data FROM drafts WHERE session=?", id.0)?.as_deref().map(from_record).transpose()?.unwrap_or_default();
+    let StoredDraft { mut draft, requires_fresh_context }: StoredDraft<Draft> = optional(db, "SELECT data FROM drafts WHERE session=?", id.0)?.as_deref().map(from_record).transpose()?.unwrap_or_default();
+    draft.requires_fresh_context = requires_fresh_context;
     draft.queued = queue::load(db, id)?;
     draft.queued_edit = queue::load_edit(db, id)?;
+    let mut workers: syntra_core::workers::Workers = optional(db, "SELECT data FROM workers WHERE session=?", id.0)?.as_deref().map(decode).transpose()?.unwrap_or_default();
+    if meta.provider == syntra_core::event::ProviderKind::Claude {
+        workers.reconcile_placeholders();
+    }
     Ok(StoredSession {
         failure: optional(db, "SELECT data FROM session_failures WHERE session=?", id.0)?.as_deref().map(decode).transpose()?,
         meta,
         revision,
         blocks,
         streams,
-        workers: optional(db, "SELECT data FROM workers WHERE session=?", id.0)?.as_deref().map(decode).transpose()?.unwrap_or_default(),
+        workers,
         draft,
         view: replaceable(optional(db, "SELECT data FROM views WHERE session=?", id.0)?),
         interrupted,
@@ -276,7 +331,7 @@ pub fn snapshot(db: &Connection) -> Result<Snapshot> {
         out.projects.push(Project { id, name: row.get(1)?, collapsed: row.get(2)?, archived: row.get(3)?, order: row.get(4)?, icon_revision: row.get(5)?, has_icon: row.get(6)?, workspaces });
     }
     let mut live = std::collections::HashSet::new();
-    for row in db.prepare("SELECT id FROM sessions WHERE deleted_ms IS NULL ORDER BY active_ms DESC,id")?.query_map([], |r| r.get(0))? {
+    for row in db.prepare("SELECT id FROM sessions WHERE deleted_ms IS NULL ORDER BY position,id")?.query_map([], |r| r.get(0))? {
         let id = SessionId(row?);
         live.insert(id);
         out.sessions.push(load(db, id)?);

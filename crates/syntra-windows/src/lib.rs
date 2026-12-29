@@ -3,6 +3,11 @@ mod d3d;
 mod dwrite;
 mod threading;
 pub use dwrite::DWriteText;
+
+pub fn installed_families() -> Result<Vec<String>, WindowsError> {
+    use syntra_gfx::text::TextBackend;
+    Ok(DWriteText::new()?.families())
+}
 pub use windows_core::Error as WindowsError;
 use syntra_gfx::{
     shell::{Application, FrameInfo, FrameOutcome},

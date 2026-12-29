@@ -1,4 +1,5 @@
 use super::*;
+use navigation::WorkRow;
 use syntra_core::layout::Pane;
 
 const SIDEBAR: u64 = 185;
@@ -24,7 +25,7 @@ pub(crate) struct Tween {
     start: Option<(Instant, f32)>,
 }
 impl Tween {
-    fn at(value: f32) -> Self {
+    pub(super) fn at(value: f32) -> Self {
         Self { shown: value, target: value, start: None }
     }
 
@@ -65,6 +66,7 @@ pub(super) struct Transitions {
     fade: Tween,
     inset: Tween,
     working: Option<Tween>,
+    pub(super) work_rows: WorkingRows,
     projects: HashMap<ProjectId, Tween>,
     popup: Option<(u64, Instant)>,
     toast: Option<(Instant, Instant)>,
@@ -143,6 +145,7 @@ impl Transitions {
         self.side.step(ui, width, SIDEBAR, same && !resizing && animate);
         if self.side.shown <= 0. {
             self.working = None;
+            self.work_rows = WorkingRows::default();
             self.projects.clear();
         }
         self.side_width()
@@ -305,6 +308,95 @@ impl Feedback {
         *seen = true;
         let alpha = tween.follow(ui, f32::from(hot), HOVER);
         (alpha > 0.).then(|| color.alpha((alpha * 255.).round() as u8))
+    }
+}
+
+#[derive(Default)]
+pub(super) struct WorkingRows {
+    header: Option<Tween>,
+    slots: Vec<WorkSlot>,
+}
+
+struct WorkSlot {
+    row: WorkRow,
+    turn: Option<(Option<ConnectionId>, NativeId)>,
+    height: Tween,
+    leaving: bool,
+}
+
+impl WorkSlot {
+    fn matches(&self, row: WorkRow) -> bool {
+        match (self.row, row) {
+            (WorkRow::Heading(a, _), WorkRow::Heading(b, _)) => a == b,
+            (WorkRow::More(_), WorkRow::More(_)) => true,
+            _ => self.row == row,
+        }
+    }
+
+    fn turn(row: WorkRow, chats: &HashMap<SessionId, Chat>) -> Option<(Option<ConnectionId>, NativeId)> {
+        let WorkRow::Chat(id) = row else { return None };
+        let status = &chats.get(&id)?.status;
+        Some((status.connection, status.turn_id()?.clone()))
+    }
+}
+
+pub(super) struct WorkLine {
+    pub row: WorkRow,
+    pub opacity: f32,
+    pub leaving: bool,
+}
+
+impl WorkingRows {
+    pub(super) fn advance<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, visible: bool, rows: &[WorkRow], chats: &HashMap<SessionId, Chat>, cards: &mut HashMap<SessionId, navigation::Card>) -> (f32, smallvec::SmallVec<[WorkLine; 8]>) {
+        let animate = self.header.is_some() && ui.animate;
+        let header = self.header.get_or_insert_with(Tween::default).step(ui, f32::from(visible), TABS, animate);
+        for slot in &mut self.slots {
+            slot.leaving = true;
+        }
+        for &row in rows {
+            let turn = WorkSlot::turn(row, chats);
+            if let Some(slot) = self.slots.iter_mut().find(|s| s.matches(row)) {
+                if turn != slot.turn {
+                    if let WorkRow::Chat(id) = row {
+                        cards.remove(&id);
+                    }
+                    slot.turn = turn;
+                }
+                slot.leaving = false;
+                slot.row = row;
+            }
+        }
+        let mut index = 0;
+        for &row in rows {
+            while self.slots.get(index).is_some_and(|s| s.leaving) {
+                index += 1;
+            }
+            if !self.slots.get(index).is_some_and(|s| s.matches(row)) {
+                if let Some(old) = self.slots.iter().position(|s| s.matches(row)) {
+                    self.slots.swap(index, old);
+                } else {
+                    self.slots.insert(index, WorkSlot { row, turn: WorkSlot::turn(row, chats), height: Tween::default(), leaving: false });
+                }
+            }
+            index += 1;
+        }
+        let mut leaving = 0;
+        let mut lines = smallvec::SmallVec::new();
+        self.slots.retain_mut(|slot| {
+            if slot.leaving {
+                leaving += 1;
+                if !animate || leaving > 32 || slot.turn != WorkSlot::turn(slot.row, chats) {
+                    return false;
+                }
+            }
+            let opacity = if animate { slot.height.follow(ui, f32::from(!slot.leaving), TABS) } else { slot.height.step(ui, 1., TABS, false) };
+            if slot.leaving && opacity == 0. {
+                return false;
+            }
+            lines.push(WorkLine { row: slot.row, opacity, leaving: slot.leaving });
+            true
+        });
+        (header, lines)
     }
 }
 

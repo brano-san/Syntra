@@ -40,7 +40,7 @@ fn describe(l: Lang, chat: &Chat, result: ComparisonResult, offset: i64) -> Stri
         Difference::Unverified => say("Older import without a file fingerprint. Showing the CLI version separately.", "У старой копии нет исходной контрольной суммы. Версия CLI показана отдельно."),
     };
     let now = now_ms().saturating_add(offset);
-    let stamp = |size, modified: i64| format!("{size} {} · {}", say("B", "Б"), quota::clock(modified.saturating_add(offset), now));
+    let stamp = |size, modified: i64| format!("{size} {} · {}", say("B", "Б"), l.clock(modified.saturating_add(offset), now));
     let mut text = format!("{summary}\n{unchanged}\n");
     if let Some(original) = &chat.meta.history.import_stamp {
         text.push_str(&format!("\n{} · {}", say("At import", "При импорте"), stamp(original.size, original.modified_ms)));
@@ -60,7 +60,7 @@ fn describe(l: Lang, chat: &Chat, result: ComparisonResult, offset: i64) -> Stri
     }
     for message in report.messages {
         let role = if message.user { say("You", "Вы") } else { chat.meta.provider.label() };
-        text.push_str(&format!("\n\n{role}\n{}", message.text));
+        text.push_str(&format!("\n\n{role}\n{}", l.pick(&message.text)));
     }
     text
 }

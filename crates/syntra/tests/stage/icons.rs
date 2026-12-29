@@ -17,7 +17,7 @@ pub fn icons(s: &mut Stage, project: &str, tab: &str, color: [u8; 4]) -> bool {
     let side = s.node(Role::TreeItem, project).bounds;
     let tab = s.node(Role::Tab, tab).bounds;
     let frame = s.pixels();
-    s.sample(&frame, 40., side.y + 14.) == color && s.sample(&frame, tab.x + 18., tab.y + 17.) == color
+    s.sample(&frame, 54., side.y + 14.) == color && s.sample(&frame, tab.x + 18., tab.y + 17.) == color
 }
 
 pub fn wait_icon(s: &mut Stage, project: &str, tab: &str, color: [u8; 4]) {

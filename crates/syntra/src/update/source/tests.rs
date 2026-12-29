@@ -38,6 +38,15 @@ fn only_a_newer_stable_release_is_offered() {
 }
 
 #[test]
+fn repository_case_can_change_but_release_paths_are_exact() {
+    let data = response().to_string().replace(REPO, "brano-san/Syntra");
+    assert!(select("0.9.9", data.as_bytes()).unwrap().is_some());
+    for (from, to) in [("brano-san/", "other/"), ("tag/v", "tag/V"), ("download/v", "download/V"), ("/syntra-0.", "/Syntra-0.")] {
+        assert!(select("0.9.9", data.replace(from, to).as_bytes()).is_err());
+    }
+}
+
+#[test]
 fn wrong_architecture_ambiguous_or_untrusted_packages_are_not_offered() {
     for (field, value) in [
         ("name", json!("syntra-0.10.0-aarch64-windows.zip")),

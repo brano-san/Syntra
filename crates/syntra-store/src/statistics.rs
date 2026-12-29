@@ -104,7 +104,7 @@ pub(crate) fn query(db: &Connection, q: &Query, task: &Task, cancelled: impl Fn(
     let mut agg = aggregate::Rollup::default();
     let mut out = export::Output::open(task, q, &r, &window)?;
     let mut stmt =
-        db.prepare("SELECT a.data,s.title,p.name FROM statistics a INDEXED BY statistics_date JOIN sessions s ON s.id=a.session JOIN projects p ON p.id=s.project WHERE a.stamp>=? AND a.stamp<? AND s.deleted_ms IS NULL ORDER BY a.stamp DESC,a.session,a.block")?;
+        db.prepare("SELECT a.data,s.title,coalesce(p.name,''),coalesce(s.project,0) FROM statistics a INDEXED BY statistics_date JOIN sessions s ON s.id=a.session LEFT JOIN projects p ON p.id=s.project WHERE a.stamp>=? AND a.stamp<? AND s.deleted_ms IS NULL ORDER BY a.stamp DESC,a.session,a.block")?;
     let mut rows = stmt.query((window.prior, window.end))?;
     let search = q.search.trim().to_lowercase();
     let mut n = 0usize;
@@ -122,6 +122,7 @@ pub(crate) fn query(db: &Connection, q: &Query, task: &Task, cancelled: impl Fn(
         }
         n += 1;
         let mut e: Entry = decode(row.get_ref(0)?.as_blob().map_err(|_| Error::InvalidData)?)?;
+        e.project = row.get(3)?;
         let current = e.at >= window.start;
         if !current && e.at >= window.prior_end {
             continue;

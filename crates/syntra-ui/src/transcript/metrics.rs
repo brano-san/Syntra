@@ -9,13 +9,7 @@ pub(super) struct Preview {
 }
 
 pub(crate) fn decimal(value: f64, ru: bool) -> String {
-    let n = format!("{value:.1}");
-    let n = n.strip_suffix(".0").unwrap_or(&n);
-    if ru {
-        n.replace('.', ",")
-    } else {
-        n.to_owned()
-    }
+    crate::strings::Lang(ru).decimal(value)
 }
 
 pub(crate) fn compact(n: u64, ru: bool) -> String {

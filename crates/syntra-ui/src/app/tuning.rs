@@ -332,6 +332,7 @@ impl App {
                 n.value.clone_from(&item.value);
                 if i == 0 {
                     n.selected = Some(on);
+                    n.show_help = true;
                     n.help = Some(
                         if enabled {
                             ui.say("Fast mode · Faster generation with higher usage", "Fast · Ускоренная генерация с повышенным расходом лимитов")
@@ -386,6 +387,7 @@ impl App {
                 if let Some(node) = sf.put(hit, item.action.clone(), Role::ToggleButton, &name) {
                     node.selected = Some(selected == Some(i));
                     if !item.detail.is_empty() {
+                        node.show_help = true;
                         node.help = Some(item.detail.clone());
                     }
                 }

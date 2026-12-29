@@ -12,6 +12,8 @@ pub(super) struct State {
     provider: Option<ProviderKind>,
     listing: Listing,
     selected: HashSet<usize>,
+    recovery: HashSet<usize>,
+    existing: HashMap<usize, bool>,
     matches: Vec<usize>,
     remaining: VecDeque<usize>,
     current: Option<usize>,
@@ -34,6 +36,7 @@ pub(super) enum Choice {
     Destination(ProjectId, WorkspaceId),
     Provider(ProviderKind),
     Select(usize),
+    Recover(usize),
     SelectAll,
     Clear,
     Page(usize),
@@ -60,7 +63,21 @@ impl State {
     pub(super) fn filter(&mut self, popup: &Popup) {
         self.page = 0;
         let q = popup.editor.draft.text.trim().to_lowercase();
-        self.matches = self.listing.rows.iter().enumerate().filter_map(|(i, e)| (q.is_empty() || e.title.to_lowercase().contains(&q) || e.source.directory.to_lowercase().contains(&q) || e.date.as_ref().is_some_and(|s| s.contains(&q))).then_some(i)).collect();
+        self.matches = self
+            .listing
+            .rows
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| {
+                (q.is_empty()
+                    || e.title.to_lowercase().contains(&q)
+                    || e.source.directory.to_lowercase().contains(&q)
+                    || e.date.as_ref().is_some_and(|s| s.contains(&q))
+                    || e.source.session.as_str().contains(&q)
+                    || e.lineage.agents.iter().any(|a| a.source.agent.as_ref().is_some_and(|s| s.to_lowercase().contains(&q))))
+                .then_some(i)
+            })
+            .collect();
     }
 }
 
@@ -136,12 +153,23 @@ impl App {
             Choice::Select(i) => {
                 if !self.importing.selected.remove(&i) {
                     self.importing.selected.insert(i);
+                } else {
+                    self.importing.recovery.remove(&i);
+                }
+            }
+            Choice::Recover(i) => {
+                if !self.importing.recovery.remove(&i) {
+                    self.importing.recovery.insert(i);
+                    self.importing.selected.insert(i);
                 }
             }
             Choice::SelectAll => {
                 self.importing.selected.extend(&self.importing.matches);
             }
-            Choice::Clear => self.importing.selected.clear(),
+            Choice::Clear => {
+                self.importing.selected.clear();
+                self.importing.recovery.clear();
+            }
             Choice::Page(n) => self.importing.page = n,
             Choice::Import => {
                 if !self.importing.projectless && self.import_destination().is_none() {
@@ -188,10 +216,13 @@ impl App {
         let s = &mut self.importing;
         if let Some(index) = s.remaining.pop_front() {
             s.current = Some(index);
-            let Some(entry) = s.listing.rows.get(index).filter(|e| self.settings.enabled(e.provider) && Some(e.provider) == s.provider && &e.file.target == s.target()).cloned() else {
+            let Some(mut entry) = s.listing.rows.get(index).filter(|e| self.settings.enabled(e.provider) && Some(e.provider) == s.provider && &e.file.target == s.target()).cloned() else {
                 s.cancel_batch();
                 return;
             };
+            if s.recovery.contains(&index) {
+                Arc::make_mut(&mut entry).lineage.recovered = true;
+            }
             let request = token();
             s.request = Some(request);
             self.effects.push(Effect::ImportOne { request, entry, project, workspace });
@@ -199,9 +230,30 @@ impl App {
     }
 
     pub(super) fn import_listing(&mut self, request: u64, mut listing: Listing) {
+        let l = self.lang();
         let s = &mut self.importing;
         if s.request == Some(request) {
             listing.rows.retain(|row| Some(row.provider) == s.provider && &row.file.target == s.target());
+            let mut known = HashMap::new();
+            for meta in self.chats.values().map(|c| &c.meta).filter(|m| Some(m.provider) == s.provider && &m.root.target == s.target()) {
+                if let Some(source) = &meta.history.source {
+                    let recovered = meta.history.import_stamp.as_ref().is_some_and(|stamp| stamp.recovered);
+                    *known.entry((source.profile, &source.session)).or_insert(false) |= recovered;
+                }
+            }
+            for (index, row) in listing.rows.iter_mut().enumerate() {
+                if let Some(&recovered) = known.get(&(row.source.profile, &row.source.session)) {
+                    s.existing.insert(index, recovered);
+                }
+                if row.at_ms != 0 {
+                    let local = row.at_ms.saturating_add(self.utc_offset_ms);
+                    let mut date = String::new();
+                    l.date(local, true, &mut date);
+                    date.push(' ');
+                    date.push_str(&l.clock(local, local));
+                    Arc::make_mut(row).date = Some(date);
+                }
+            }
             s.listing = listing;
             if let Some(popup) = &self.popup {
                 s.filter(popup);
@@ -215,6 +267,7 @@ impl App {
         if let Some((_, index)) = s.cancelled_item.filter(|(cancelled, _)| *cancelled == request && id.is_some()) {
             s.cancelled_item = None;
             s.results.insert(index, (id, warnings));
+            s.recovery.remove(&index);
             if s.cancelled {
                 s.selected.remove(&index);
                 s.added += 1;
@@ -226,6 +279,9 @@ impl App {
             s.added += usize::from(id.is_some());
             s.skipped += usize::from(id.is_none());
             if let Some(i) = s.current {
+                if s.recovery.remove(&i) && id.is_some() {
+                    s.existing.insert(i, true);
+                }
                 if id.is_some() || !s.results.contains_key(&i) {
                     s.results.insert(i, (id, warnings));
                 }
@@ -253,7 +309,7 @@ impl App {
         let say = |en, ru| if l.0 { ru } else { en };
         let row = |name, choice| Item::new(name, Action::Import(choice));
         let target = s.target();
-        let mut rows = vec![Item::new(say("Source · CLI files in the selected environment", "Источник · Файлы CLI в выбранной среде"), Action::Disabled).decor(Decor::Heading)];
+        let mut rows = vec![Item::new(say("1   Source · Environment and CLI history", "1   Источник · Среда и история CLI"), Action::Disabled).decor(Decor::Heading)];
         if s.request.is_some() {
             rows.push(Item::new(l.target(target), Action::Disabled).value(s.provider.map_or("", |p| p.label())));
             let label = if let Some(i) = s.current {
@@ -319,19 +375,97 @@ impl App {
             );
         }
         for (title, error) in s.errors.iter().take(32) {
-            rows.push(Item::new(error, Action::Disabled).value(title));
+            rows.push(Item::new(l.pick(error).as_ref(), Action::Disabled).value(title));
         }
         let destination = self.import_destination();
         let standalone = s.projectless && target.is_local();
+        if s.provider.is_some_and(|p| self.settings.enabled(p)) && (!s.cancelled || !s.listing.rows.is_empty()) {
+            if s.listing.unreadable > 0 || s.listing.truncated {
+                rows.push(Item::new(format!("{} {} · {}", say("Unreadable", "Не прочитано"), s.listing.unreadable, if s.listing.truncated { say("Listing limit reached", "Достигнут лимит списка") } else { "" }), Action::Disabled));
+            }
+            let filtered = &s.matches;
+            let page = s.page.min(filtered.len().saturating_sub(1) / PAGE);
+            rows.push(Item::new(format!("2   {} · {} / {}   ·   {} {}", say("Conversations", "Чаты"), filtered.len(), s.listing.rows.len(), say("Selected", "Выбрано"), s.selected.len()), Action::Disabled).decor(Decor::Heading));
+            if filtered.is_empty() {
+                if s.errors.is_empty() {
+                    rows.push(Item::new(if s.listing.rows.is_empty() { say("No local CLI history in this environment", "В этой среде нет локальной истории CLI") } else { say("No matching conversations", "Подходящих чатов нет") }, Action::Disabled));
+                }
+            } else {
+                rows.push(row(say("Select filtered", "Выбрать найденные"), Choice::SelectAll).value(&format!("{} · {}", say("All pages", "Все страницы"), filtered.len())));
+                for &i in filtered.iter().skip(page * PAGE).take(PAGE) {
+                    let e = &s.listing.rows[i];
+                    let count = if !e.lineage.segments.is_empty() {
+                        format!("{} {}", e.lineage.segments.len() + 1, say("files", "файл."))
+                    } else if let Some(n) = e.count {
+                        format!("{n} {}", if n == 1 { say("message", "сообщ.") } else { say("messages", "сообщ.") })
+                    } else {
+                        format!("{} {}", e.size.div_ceil(1024), say("KiB", "КиБ"))
+                    };
+                    let mut label = format!("{}  ·  {count}{}", e.date.as_deref().unwrap_or("—"), if e.damaged { "  ⚠" } else { "" });
+                    if let Some((id, warnings)) = s.results.get(&i) {
+                        label.push_str(if id.is_some() { say(" · Imported", " · Добавлено") } else { say(" · Duplicate", " · Дубль") });
+                        if *warnings > 0 {
+                            label.push_str(&format!(" ⚠ {warnings}"));
+                        }
+                    } else if s.existing.contains_key(&i) {
+                        label.push_str(say(" · Imported", " · Добавлено"));
+                    }
+                    let mut item = Item::new(l.pick(&e.title).as_ref(), Action::Import(Choice::Select(i))).value(&label).tip(e.file.path.as_ref());
+                    item.checked = Some(s.selected.contains(&i));
+                    rows.push(item);
+                    let key = e.source.session.as_str();
+                    let id = &key[key.ceil_char_boundary(key.len().saturating_sub(8))..];
+                    let mut source = format!("#{id}");
+                    if let Some(parent) = &e.lineage.forked_from {
+                        let parent = parent.as_str();
+                        source.push_str(&format!("  ·  {} #{}", say("Fork of", "Ветка от"), &parent[parent.ceil_char_boundary(parent.len().saturating_sub(8))..]));
+                    }
+                    if !e.lineage.agents.is_empty() {
+                        source.push_str(&format!("  ·  {} {}", say("Agents", "Агенты"), e.lineage.agents.len()));
+                    } else if let Some(parent) = &e.lineage.parent {
+                        source.push_str(&format!("  ·  {} {}", say("Agent of", "Агент чата"), parent.as_str()));
+                    }
+                    if !e.source.directory.is_empty() {
+                        source.push_str(&format!("  ·  {}", e.source.directory));
+                    }
+                    if let Some((Some(id), _)) = s.results.get(&i).filter(|(id, _)| id.is_some_and(|id| self.chats.contains_key(&id))) {
+                        rows.push(Item::new(say("Open imported chat", "Открыть импортированный чат"), Action::Reveal(*id, None)).value(&source));
+                    } else {
+                        rows.push(Item::new(source, Action::Disabled).decor(Decor::Footnote));
+                    }
+                    if s.existing.get(&i) == Some(&false) && (s.selected.contains(&i) || s.results.get(&i).is_some_and(|(id, _)| id.is_none())) {
+                        let mut recover = row(say("Recover a separate copy", "Восстановить отдельную копию"), Choice::Recover(i));
+                        recover.checked = Some(s.recovery.contains(&i));
+                        rows.push(recover);
+                        rows.push(Item::new(say("Keeps local edits. Only content still in the CLI files can be recovered.", "Правки сохранятся. Восстановить можно только то, что осталось в файлах CLI."), Action::Disabled).decor(Decor::Footnote));
+                    }
+                }
+                if page > 0 {
+                    rows.push(row(say("Previous page", "Предыдущая страница"), Choice::Page(page - 1)).value(&format!("{} / {}", page + 1, filtered.len().div_ceil(PAGE))));
+                }
+                if filtered.len() > (page + 1) * PAGE {
+                    rows.push(row(say("Next page", "Следующая страница"), Choice::Page(page + 1)).value(&format!("{} / {}", page + 1, filtered.len().div_ceil(PAGE))));
+                }
+            }
+            if !s.selected.is_empty() {
+                rows.push(row(say("Clear selection", "Снять выделение"), Choice::Clear).value(&format!("{} · {}", say("All pages", "Все страницы"), s.selected.len())));
+            }
+        }
         let name = if standalone {
             l.t(L::Projectless).to_string()
-        } else if let Some((id, w)) = &destination {
-            let label = self.projects.iter().find(|p| p.id == *id).map_or_else(String::new, |p| self.project_label(p));
-            format!("{label} · {}", w.root.path)
+        } else if let Some((id, _)) = &destination {
+            self.projects.iter().find(|p| p.id == *id).map_or_else(String::new, |p| self.project_label(p))
         } else {
             say("Choose a folder in this environment", "Выберите папку в этой среде").into()
         };
-        rows.push(row(say("Destination", "Куда импортировать"), Choice::Destinations).value(&name));
+        if s.provider.is_some() {
+            rows.push(Item::new(say("3   Save local copies", "3   Сохранить локальные копии"), Action::Disabled).decor(Decor::Heading));
+        }
+        let mut dest = row(say("Destination", "Куда импортировать"), Choice::Destinations).value(&name);
+        if let Some((_, w)) = &destination {
+            dest = dest.help(w.root.path.as_ref());
+        }
+        rows.push(dest);
         if s.destinations || (!standalone && destination.is_none()) || self.projects.is_empty() {
             if target.is_local() {
                 let mut item = row(l.t(L::Projectless), Choice::Projectless);
@@ -349,47 +483,10 @@ impl App {
                 }
             }
         }
-        if s.provider.is_some_and(|p| self.settings.enabled(p)) && (!s.cancelled || !s.listing.rows.is_empty()) {
-            if s.listing.unreadable > 0 || s.listing.truncated {
-                rows.push(Item::new(format!("{} {} · {}", say("Unreadable", "Не прочитано"), s.listing.unreadable, if s.listing.truncated { say("Listing limit reached", "Достигнут лимит списка") } else { "" }), Action::Disabled));
-            }
-            let filtered = &s.matches;
-            let page = s.page.min(filtered.len().saturating_sub(1) / PAGE);
-            if filtered.is_empty() {
-                rows.push(Item::new(say("No matching conversations", "Подходящих чатов нет"), Action::Disabled));
-            } else {
-                rows.push(row(say("Select filtered", "Выбрать найденные"), Choice::SelectAll).value(&filtered.len().to_string()));
-                rows.push(row(say("Clear selection", "Снять выделение"), Choice::Clear));
-                let blocked = s.selected.is_empty() || (!standalone && destination.is_none()) || !self.targets.contains(target);
-                rows.push(Item::new(say("Import selected", "Импортировать выбранные"), if blocked { Action::Disabled } else { Action::Import(Choice::Import) }).value(&s.selected.len().to_string()));
-                rows.push(Item::new(say("Read-only copies. Sending starts a new conversation.", "Копии для чтения. Отправка начнёт новую беседу."), Action::Disabled).decor(Decor::Footnote));
-                for &i in filtered.iter().skip(page * PAGE).take(PAGE) {
-                    let e = &s.listing.rows[i];
-                    let count = e.count.map_or_else(|| "…".into(), |n| n.to_string());
-                    let mut label = format!("{}  ·  {count} {}{}", e.date.as_deref().unwrap_or("—"), say("messages", "сообщ."), if e.damaged { "  ⚠" } else { "" });
-                    if let Some((id, warnings)) = s.results.get(&i) {
-                        label.push_str(if id.is_some() { say(" · Imported", " · Добавлено") } else { say(" · Duplicate", " · Дубль") });
-                        if *warnings > 0 {
-                            label.push_str(&format!(" ⚠ {warnings}"));
-                        }
-                    }
-                    let mut item = Item::new(&e.title, Action::Import(Choice::Select(i))).value(&label).help(&e.source.directory);
-                    item.checked = Some(s.selected.contains(&i));
-                    rows.push(item);
-                    let source = format!("№{}  ·  {}  ·  {}  ·  {}", i + 1, e.provider.label(), l.target(&e.file.target), e.source.directory);
-                    if let Some((Some(id), _)) = s.results.get(&i).filter(|(id, _)| id.is_some_and(|id| self.chats.contains_key(&id))) {
-                        rows.push(Item::new(say("Open imported chat", "Открыть импортированный чат"), Action::Reveal(*id, None)).value(&source));
-                    } else {
-                        rows.push(Item::new(source, Action::Disabled).decor(Decor::Footnote));
-                    }
-                }
-                if page > 0 {
-                    rows.push(row(say("Previous page", "Предыдущая страница"), Choice::Page(page - 1)));
-                }
-                if filtered.len() > (page + 1) * PAGE {
-                    rows.push(row(say("Next page", "Следующая страница"), Choice::Page(page + 1)));
-                }
-            }
+        if s.provider.is_some_and(|p| self.settings.enabled(p)) && !s.listing.rows.is_empty() {
+            let blocked = s.selected.is_empty() || (!standalone && destination.is_none()) || !self.targets.contains(target);
+            rows.push(Item::new(say("Read-only copies. Use Local copy to add context before starting a new thread.", "Копии для чтения. В «Локальной копии» можно выбрать контекст для новой беседы."), Action::Disabled).decor(Decor::Footnote));
+            rows.push(Item::new(say("Import selected", "Импортировать выбранные"), if blocked { Action::Disabled } else { Action::Import(Choice::Import) }).value(&s.selected.len().to_string()));
         }
         rows.push(Item::new(l.t(L::Close), Action::Dismiss));
         rows

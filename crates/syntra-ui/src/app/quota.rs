@@ -104,22 +104,6 @@ fn reason(l: Lang, q: Option<&QuotaEntry>) -> &str {
         _ => l.t(L::NoData),
     }
 }
-pub(super) fn clock(at_ms: i64, now_ms: i64) -> String {
-    const DAY_MS: i64 = 86_400_000;
-    let time = format!("{:02}:{:02}", at_ms.div_euclid(3_600_000).rem_euclid(24), at_ms.div_euclid(60_000).rem_euclid(60));
-    let day = at_ms.div_euclid(DAY_MS);
-    if day == now_ms.div_euclid(DAY_MS) {
-        return time;
-    }
-    let shifted = day + 719_468;
-    let of_era = shifted.rem_euclid(146_097);
-    let year = (of_era - of_era / 1460 + of_era / 36_524 - of_era / 146_096) / 365;
-    let of_year = of_era - (365 * year + year / 4 - year / 100);
-    let shifted_month = (5 * of_year + 2) / 153;
-    let date = of_year - (153 * shifted_month + 2) / 5 + 1;
-    let month = if shifted_month < 10 { shifted_month + 3 } else { shifted_month - 9 };
-    format!("{date:02}.{month:02} {time}")
-}
 fn details(l: Lang, q: &QuotaEntry, m: &Measured, now: i64, offset: i64) -> String {
     let value = match q.reading(m, now) {
         Reading::Percent { used, .. } => format!("{} {used:.0}%, {} {:.0}%", l.t(L::Used), l.t(L::Left), 100. - used),
@@ -130,7 +114,7 @@ fn details(l: Lang, q: &QuotaEntry, m: &Measured, now: i64, offset: i64) -> Stri
         .bucket
         .resets_at_ms
         .map(|t| {
-            let exact = clock(t.saturating_add(offset), now.saturating_add(offset));
+            let exact = l.clock(t.saturating_add(offset), now.saturating_add(offset));
             if t > now {
                 format!(" · {} {} · {exact}", l.t(L::ResetsIn), countdown(l, t, now))
             } else {
@@ -156,19 +140,33 @@ fn updated(l: Lang, at: i64, now: i64) -> String {
     format!("{} {ago}", l.t(L::Updated))
 }
 
+fn effective_reading(reading: Reading, unavailable: bool) -> Reading {
+    match reading {
+        Reading::Percent { used, .. } if unavailable => Reading::Percent { used, stale: true },
+        r => r,
+    }
+}
+
+pub(super) fn meter_color(p: crate::theme::Palette, used: f32, stale: bool) -> Color {
+    let color = if used >= 90. {
+        p.red
+    } else if used >= 70. {
+        p.amber
+    } else {
+        p.green
+    };
+    if stale {
+        navigation::mix(color, p.track, 0.35)
+    } else {
+        color
+    }
+}
+
 pub(super) fn bar<B: TextBackend>(ui: &mut Ui<'_, B>, r: Rect, reading: Reading) {
     let p = ui.palette;
     ui.gfx.dl.round_rect(r, p.track, r.h / 2.);
     if let Reading::Percent { used, stale } = reading {
-        let color = if stale {
-            p.secondary
-        } else if used >= 90. {
-            p.red
-        } else if used >= 70. {
-            p.amber
-        } else {
-            p.green
-        };
+        let color = meter_color(p, used, stale);
         if used > 0. {
             ui.gfx.dl.round_rect(Rect::new(r.x, r.y, r.w * used / 100., r.h), color, r.h / 2.)
         }
@@ -214,7 +212,7 @@ impl Toolbar {
         }
         self.groups.iter().all(|g| {
             let (scope, available) = app.bar_scope(g.provider, g.pin.as_ref());
-            if g.scope != scope || g.available != available || g.setup != Self::setup(app, &scope) || g.offline != app.quota_offline(&scope) {
+            if g.scope != scope || g.available != available || g.setup != Self::setup(app, &scope) || g.offline != app.quota_offline(&scope) || g.failed != app.quota_failed(&scope) {
                 return false;
             }
             let Some(q) = app.quota.entry(&g.scope) else { return true };
@@ -242,6 +240,7 @@ impl Toolbar {
             let target = &scope.target;
             let setup = Self::setup(app, &scope);
             let offline = app.quota_offline(&scope);
+            let failed = app.quota_failed(&scope);
             let q = app.quota.entry(&scope).filter(|_| available && setup != Some(L::SignedOut));
             let alias = pin.map(QuotaPin::alias);
             if let Some(alias) = &alias {
@@ -252,6 +251,9 @@ impl Toolbar {
             if offline && q.is_some() {
                 help.push_str(if l.0 { "Нет подключения\n" } else { "Not connected\n" });
             }
+            if failed && q.is_some() {
+                help.push_str(if l.0 { "Проверка не удалась · данные устарели\n" } else { "Check failed · stale data\n" });
+            }
             let mut gauges = vec![];
             if !available {
                 help.push_str(if l.0 { "Аккаунт недоступен" } else { "Account unavailable" });
@@ -260,10 +262,7 @@ impl Toolbar {
                 gauges.push(Gauge { window: String::new(), reading: Reading::Threshold(BucketStatus::Exhausted), value: "!".into(), reset: String::new() });
             } else if let Some(q) = q.filter(|q| !q.buckets.is_empty()) {
                 for m in q.ordered().into_iter().take(2) {
-                    let reading = match q.reading(m, now) {
-                        Reading::Percent { used, .. } if offline => Reading::Percent { used, stale: true },
-                        r => r,
-                    };
+                    let reading = effective_reading(q.reading(m, now), offline || failed);
                     let reset = m.bucket.resets_at_ms.filter(|t| *t > now).map(|t| countdown(l, t, now)).unwrap_or_default();
                     if !reset.is_empty() || matches!(reading, Reading::Percent { stale: false, .. }) {
                         ticking = true;
@@ -284,7 +283,7 @@ impl Toolbar {
                 let state = setup.filter(|s| *s != L::Checking || q.is_none()).map_or_else(|| reason(l, q), |s| l.t(s));
                 help.push_str(&format!("{} · {} · {}", provider.label(), l.target(target), l.pick(state)));
             }
-            groups.push(Group { scope, provider, gauges, setup, pin: pin.cloned(), available, offline, alias })
+            groups.push(Group { scope, provider, gauges, setup, pin: pin.cloned(), available, offline, failed, alias })
         }
         Self { pins: pins.clone(), at: now, offset: app.utc_offset_ms, russian: l.0, groups, help, ticking }
     }
@@ -301,6 +300,7 @@ struct Group {
     pin: Option<QuotaPin>,
     available: bool,
     offline: bool,
+    failed: bool,
     alias: Option<String>,
     scope: QuotaScope,
     provider: ProviderKind,
@@ -340,7 +340,7 @@ impl Group {
             if layout.windows {
                 w += ui.measure(&g.window, Style::Caption) + 4. * k;
             }
-            w += layout.bar + 4. * k + ui.measure(&g.value, Style::Caption);
+            w += layout.bar + 4. * k + ui.measure(&g.value, Style::Caption).max(ui.measure("100%", Style::Caption));
             if layout.reset && !g.reset.is_empty() {
                 w += if layout.clock { 20. } else { 6. } * k + ui.measure(&g.reset, Style::Caption)
             }
@@ -375,7 +375,7 @@ impl Group {
             }
             bar(ui, Rect::new(x, mid - 2. * k, layout.bar, 4. * k), g.reading);
             x += layout.bar + 4. * k;
-            x += label(ui, x, &g.value, Style::Caption, p.text);
+            x += label(ui, x, &g.value, Style::Caption, p.text).max(ui.measure("100%", Style::Caption));
             if layout.reset && !g.reset.is_empty() {
                 x += 6. * k;
                 if layout.clock {
@@ -390,6 +390,10 @@ impl Group {
 }
 
 impl App {
+    fn quota_failed(&self, scope: &QuotaScope) -> bool {
+        matches!(self.checks.get(scope), Some(Check::Failed | Check::Cooldown(_))) || matches!(self.quota.entry(scope).map(|e| &e.availability), Some(QuotaAvailability::Failed { .. }))
+    }
+
     fn quota_offline(&self, scope: &QuotaScope) -> bool {
         match self.hosts.get(&scope.target) {
             Some(HostStatus::Ready(_)) => false,
@@ -400,6 +404,9 @@ impl App {
 
     fn bar_scope(&self, provider: ProviderKind, pin: Option<&QuotaPin>) -> (QuotaScope, bool) {
         let scope = pin.map_or_else(|| self.selected_scope(provider, self.quota_target()), |p| p.scope.clone());
+        if self.settings.hidden_logins.contains(&scope) {
+            return (scope, false);
+        }
         let Some(entry) = self.quota.entry(&scope) else { return (scope, pin.is_none()) };
         if pin.is_some() && (entry.pin().as_ref() != pin || !self.settings.accepts_login(&scope)) {
             return (scope, false);
@@ -407,7 +414,12 @@ impl App {
         if Toolbar::setup(self, &scope) == Some(L::SignedOut) {
             return (scope, true);
         }
-        let peer = self.quota.entries().iter().filter(|q| self.settings.accepts_login(&q.scope) && entry.equivalent(q) && Toolbar::setup(self, &q.scope) != Some(L::SignedOut)).min_by_key(|q| (self.quota_offline(&q.scope), !q.scope.target.is_local(), q.scope.login));
+        let peer = self
+            .quota
+            .entries()
+            .iter()
+            .filter(|q| self.settings.accepts_login(&q.scope) && !self.settings.hidden_logins.contains(&q.scope) && entry.equivalent(q) && Toolbar::setup(self, &q.scope) != Some(L::SignedOut))
+            .min_by_key(|q| (self.quota_offline(&q.scope), !q.scope.target.is_local(), q.scope.login));
         (peer.map_or(scope, |q| q.scope.clone()), true)
     }
 
@@ -435,6 +447,7 @@ impl App {
 
     pub(super) fn can_check_usage(&self, scope: &QuotaScope) -> bool {
         !scope.provider.is_acp()
+            && !self.settings.hidden_logins.contains(scope)
             && self.settings.enabled(scope.provider)
             && !matches!(self.checks.get(scope), Some(Check::Cooldown(_)))
             && (scope.target.is_local() || matches!(self.hosts.get(&scope.target), Some(HostStatus::Ready(_))))
@@ -582,7 +595,7 @@ impl App {
             return area.x;
         }
         let centered = 2. * area.right() - self.size.w;
-        let available = if centered >= 112. * k { centered.min(area.w) } else { area.w };
+        let available = if centered >= 48. * k { centered.min(area.w) } else { area.w };
         let drag = (available - 48. * k).clamp(0., 64. * k);
         let r = Rect::new(area.right() - available, area.y, available, area.h).inset(drag * 0.5, 4. * k);
         let l = Lang(ui.russian);
@@ -668,6 +681,7 @@ impl App {
         }
         if let Some(n) = self.surface.put(strip, Action::Open(Panel::Quota), Role::Button, l.t(L::Quota)) {
             n.value = Some(toolbar.help.clone());
+            n.show_help = true;
             n.help = Some(toolbar.help.clone());
             n.expanded = Some(open);
         }
@@ -728,6 +742,9 @@ impl App {
                 if active {
                     title.push_str(if l.0 { " · Выбран" } else { " · Selected" })
                 }
+                if self.pinned_group(&group).is_some() {
+                    title.push_str(if l.0 { " · Закреплён" } else { " · Pinned" });
+                }
                 let mut environments = Vec::new();
                 for s in &group {
                     let label = l.target(&s.target);
@@ -743,7 +760,7 @@ impl App {
                     }
                 }
                 let check = self.checks.get(&scope).copied();
-                let failed = matches!(check, Some(Check::Failed | Check::Cooldown(_))) || matches!(q.map(|e| &e.availability), Some(QuotaAvailability::Failed { .. }));
+                let failed = self.quota_failed(&scope);
                 let status = usage_status(self, &scope, q, l);
                 let label = match check {
                     Some(Check::Pending(..)) => l.t(L::Checking),
@@ -777,23 +794,23 @@ impl App {
                 } else {
                     Action::Refresh(provider, target.clone())
                 };
-                rows.push(Item::new(l.t(L::Refresh), action.clone()).help(format!("{label} · {title}")).decor(Decor::Usage(provider, title)));
+                rows.push(Item::new(l.t(L::Refresh), action.clone()).tip(format!("{label} · {title}")).decor(Decor::Usage(provider, title)));
                 if q.is_some_and(|e| e.blocked == Some(true)) {
                     rows.push(Item::new(l.t(L::Blocked), Action::Disabled));
                 }
                 if let Some(e) = q.filter(|q| !q.buckets.is_empty()) {
                     for m in e.ordered() {
-                        let read = match e.reading(m, now) {
-                            Reading::Percent { used, .. } if failed => Reading::Percent { used, stale: true },
-                            read => read,
-                        };
-                        let reset = m.bucket.resets_at_ms.map(|t| format!("{} {}", l.t(L::Resets), clock(t.saturating_add(self.utc_offset_ms), now.saturating_add(self.utc_offset_ms)))).unwrap_or_else(|| "—".into());
+                        let read = effective_reading(e.reading(m, now), failed || self.quota_offline(&scope));
+                        let reset = m.bucket.resets_at_ms.map(|t| format!("{} {}", l.t(L::Resets), l.clock(t.saturating_add(self.utc_offset_ms), now.saturating_add(self.utc_offset_ms)))).unwrap_or_else(|| "—".into());
                         let detail = details(l, e, m, now, self.utc_offset_ms);
-                        let item = self.reminder_row(e, m, detail, now, failed);
+                        let mut item = self.reminder_row(e, m, detail, now, failed);
+                        if only.is_some() {
+                            item.detail = item.detail.lines().last().unwrap_or_default().into();
+                        }
                         rows.push(item.decor(Decor::Meter { window: window(l, m), reading: read, reset }));
                     }
                     let mut foot = updated(l, e.observed_at_ms, now);
-                    let stale = failed || e.buckets.iter().any(|m| matches!(e.reading(m, now), Reading::Percent { stale: true, .. }));
+                    let stale = failed || self.quota_offline(&scope) || e.buckets.iter().any(|m| matches!(e.reading(m, now), Reading::Percent { stale: true, .. }));
                     let prefix = if matches!(check, Some(Check::Cooldown(_))) {
                         if l.0 {
                             "Данные устарели. Повторите позже"

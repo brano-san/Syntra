@@ -511,6 +511,7 @@ impl Engine {
     }
 
     fn mark_lost(&mut self, id: SessionId, conn: ConnectionId, reason: DisconnectReason, detail: String, resumable: bool, unwritten: &HashSet<(SessionId, NativeId)>) {
+        self.continuation_lost(id, conn);
         self.abort_review(id);
         let reason = if self.closing.is_some() && reason == DisconnectReason::ProcessExited { DisconnectReason::Requested } else { self.history_lost(id, conn, reason) };
         let detail = self.local(&detail);

@@ -27,9 +27,33 @@ pub(super) struct AgentLine {
 }
 
 impl AgentLine {
+    fn summary(agents: &[AgentActivity], ru: bool) -> Option<Self> {
+        let mut seen = HashSet::new();
+        let mut completed = 0;
+        let mut failed = 0;
+        for event in agents.iter().rev() {
+            if seen.insert((&event.id, event.run)) {
+                completed += usize::from(event.status == WorkerStatus::Completed);
+                failed += usize::from(matches!(event.status, WorkerStatus::Failed | WorkerStatus::Lost));
+            }
+        }
+        let count = seen.len();
+        if count < 2 || count == agents.len() && count <= 4 {
+            return None;
+        }
+        let mut text = if ru { format!("Агенты · завершено {completed}/{count}") } else { format!("Agents · {completed}/{count} done") };
+        if failed > 0 {
+            text.push_str(&if ru { format!(" · ошибок {failed}") } else { format!(" · {failed} failed") });
+        }
+        Some(Self { text, names: Vec::new() })
+    }
+
     pub fn new<B: TextBackend>(ui: &mut Ui<'_, B>, agents: &[AgentActivity], width: f32) -> Self {
         if agents.is_empty() {
             return Self::default();
+        }
+        if let Some(summary) = Self::summary(agents, ui.russian) {
+            return summary;
         }
         let line = Self::compose(agents, ui.russian);
         if ui.measure(&line.text, TextRole::Control) <= width {

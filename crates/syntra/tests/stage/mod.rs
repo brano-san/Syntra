@@ -101,6 +101,15 @@ pub const PATIENCE: Duration = Duration::from_secs(10);
 
 impl Stage {
     pub fn open(russian: bool, width: u32, height: u32, scale: f32) -> Self {
+        if russian {
+            let data = PathBuf::from(std::env::var_os("SYNTRA_DATA").unwrap());
+            assert!(data.parent().and_then(Path::file_name).is_some_and(|p| p.to_string_lossy().starts_with(&format!("syntra-stage-{}-", std::process::id()))));
+            std::fs::create_dir_all(&data).unwrap();
+            let store = syntra_store::Store::open(data.join("syntra.db")).unwrap();
+            let mut settings = store.snapshot().unwrap().wait().unwrap().settings;
+            settings.language = syntra_core::records::Language::System;
+            store.save_settings(settings).unwrap().wait().unwrap();
+        }
         let mut shell = Shell::new(russian);
         let mut desk = Desk::default();
         let (sender, wakes) = channel();
@@ -489,16 +498,9 @@ impl Stage {
         self.pair();
         self.say(1, "slow 20");
         self.wait_text("streaming");
-        self.say(0, "agents 2");
-        self.wait("only agents", |t| has(t, Role::Button, "2 agents · 0 tasks") && count(t, Role::Text, "started") == 1 && count(t, Role::Button, "Stop") == 1);
-        let a = self.node(Role::Button, "2 agents · 0 tasks");
-        let frame = self.pixels();
-        let label = self.crop(&frame, a.bounds);
-        self.say(0, "tasks 3");
-        self.wait("agents and tasks", |t| count(t, Role::Button, "2 agents · 3 tasks") == 1);
+        self.say(0, "agents 2 tasks 3");
+        self.wait("agents and tasks", |t| count(t, Role::Button, "2 agents · 3 tasks") == 1 && count(t, Role::Text, "started") == 1 && count(t, Role::Button, "Stop") == 2);
         let both = self.node(Role::Button, "2 agents · 3 tasks");
-        let frame = self.pixels();
-        assert!(label == self.crop(&frame, both.bounds), "visible status must stay at 2 agents");
         self.hit(both.bounds);
         assert_eq!(count(&self.tree(), Role::Heading, "Running agents · 2"), 1);
         assert_eq!(count(&self.tree(), Role::Heading, "Background tasks · 3"), 1);

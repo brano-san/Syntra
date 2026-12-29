@@ -39,10 +39,13 @@ fn selected_failure_remains_red_until_restarted_and_only_live_workers_count() {
     }
     assert!(a.chats[&id].work_start().is_none());
     assert_eq!(a.chats[&id].work_activity(), Activity::Quiet);
+    let r = a.navigation.work_area;
+    a.event(Event::MouseMove { x: r.x + 8., y: r.y + 8., mods: Mods::NONE }, &mut Window::default());
     let turn = syntra_core::session::Turn { id: "next".into(), origin: TurnOrigin::Unknown, started_ms: 10, interrupting: false };
     update(&mut a, id, vec![Change::Status(Box::new(SessionStatus { turn: Some(turn), failure: None, ..status }))]);
     frame(&mut a, 1280.);
     assert_eq!(a.chats[&id].work_group(), WorkGroup::Running);
+    assert!(!a.navigation.work_rows.iter().any(|r| matches!(r, navigation::WorkRow::Heading(WorkGroup::Failed, _))));
     assert_eq!(a.navigation.working, vec![id]);
 }
 
@@ -133,23 +136,23 @@ fn panes_reveal_the_request_and_unread_result_without_consuming_a_draft() {
     assert_eq!(a.layout.focus_history().len(), 2);
     assert!(a.chats[&done].current().unwrap().view.following());
     frame(&mut a, 1280.);
-    assert!(a.navigation.working.contains(&done));
+    assert_eq!(a.navigation.working, vec![error]);
     a.update(Update::Index { session: done, stream: Scope::Foreground, through: a.chats[&done].revision, metas: vec![meta] });
     frame(&mut a, 1280.);
-    assert!(a.navigation.working.contains(&done));
+    assert_eq!(a.navigation.working, vec![error]);
     a.show(Panel::Working(0), Rect::default());
     a.update(Update::Blocks { session: done, stream: Scope::Foreground, requested: 0..1, blocks: vec![reply] });
     frame(&mut a, 1280.);
-    assert_eq!(a.navigation.working, vec![error, done]);
+    assert_eq!(a.navigation.working, vec![error]);
     key(&mut a, &mut cx, Key::Escape, Mods::NONE);
     frame(&mut a, 1280.);
-    assert_eq!(a.navigation.working, vec![error, done]);
+    assert_eq!(a.navigation.working, vec![error]);
     assert!(a.chats[&done].notice.mark().is_none());
     key(&mut a, &mut cx, Key::F(8), Mods::NONE);
     frame(&mut a, 1280.);
     assert_eq!(a.current(), Some(error));
     assert!(a.navigation.counts.is_empty());
-    assert_eq!(a.navigation.working, vec![error, done]);
+    assert_eq!(a.navigation.working, vec![error]);
     assert_eq!(a.chats[&draft].editor.draft, original);
 }
 
@@ -177,7 +180,7 @@ fn completed_group_folds_and_the_popup_tracks_the_selected_session_across_change
     key(&mut a, &mut cx, Key::Enter, Mods::NONE);
     frame(&mut a, 1280.);
     assert_eq!(a.current(), Some(done));
-    assert_eq!(a.navigation.working, vec![error, done]);
+    assert_eq!(a.navigation.working, vec![error]);
     assert!(a.chats[&done].notice.mark().is_none());
     assert_eq!(a.navigation.work_groups().next().unwrap().0, WorkGroup::Failed);
     assert!(a.navigation.counts.is_empty());
@@ -187,7 +190,7 @@ fn completed_group_folds_and_the_popup_tracks_the_selected_session_across_change
     task.status = WorkerStatus::Completed;
     update(&mut a, done, vec![Change::Workers(Workers::restore(vec![task]))]);
     frame(&mut a, 1280.);
-    assert_eq!(a.navigation.working, vec![error, done]);
+    assert_eq!(a.navigation.working, vec![error]);
     assert!(a.chats[&done].notice.mark().is_none());
     assert_eq!(a.chats[&done].notice.mark(), None);
 }
@@ -321,4 +324,234 @@ fn work_preferences_and_sidebar_share_checked_value_keyboard_and_dismissal() {
     let effects = a.take_effects();
     assert!(effects.iter().any(|e| matches!(e, Effect::SaveSettings(s) if s.working_limit.maximum() == Some(1))));
     assert!(effects.iter().all(|e| !matches!(e, Effect::Agent(_) | Effect::Submit(_))));
+}
+
+#[test]
+fn foreground_completion_and_inactive_split_have_independent_acknowledgement() {
+    let (mut a, [active, inactive, ..]) = panes();
+    frame(&mut a, 1280.);
+    for id in [active, inactive] {
+        update(&mut a, id, vec![result(TurnOutcome::Completed)]);
+    }
+    frame(&mut a, 1280.);
+    assert_eq!(a.navigation.working, vec![inactive]);
+    assert!(a.chats[&active].notice.mark().is_none());
+    assert_eq!(a.chats[&inactive].notice.mark(), Some(attention::Mark::Finished));
+    let mut cx = Window::default();
+    let bounds = button(&a, &Action::Working(inactive));
+    a.event(Event::MouseMove { x: bounds.x + 10., y: bounds.y + 10., mods: Mods::NONE }, &mut cx);
+    frame(&mut a, 1280.);
+    assert_eq!(a.navigation.working, vec![inactive]);
+    click(&mut a, &mut cx, Action::Working(inactive));
+    frame(&mut a, 1280.);
+    assert!(a.navigation.working.is_empty());
+    assert_eq!(a.current(), Some(inactive));
+    assert!(a.chats.contains_key(&active) && a.chats.contains_key(&inactive));
+}
+
+#[test]
+fn failure_without_terminal_result_is_visible_until_dismissed() {
+    let (mut a, [active, ..]) = panes();
+    let status = SessionStatus { failure: Some(syntra_core::failure::FailureKind::Quota), ..Default::default() };
+    update(&mut a, active, vec![Change::Status(Box::new(status))]);
+    frame(&mut a, 1280.);
+    assert_eq!(a.navigation.working, vec![active]);
+    a.run(Action::ClearFinished, Rect::default(), &mut Window::default());
+    frame(&mut a, 1280.);
+    assert!(a.navigation.working.is_empty());
+    assert!(a.chats[&active].status.failure.is_some());
+}
+
+#[test]
+fn working_first_last_transition_and_retry_do_not_leave_a_clickable_ghost() {
+    let (mut a, [_, inactive, ..]) = panes();
+    let mut gfx = Gfx::new(TestText, 65536);
+    let mut cx = Window::default();
+    a.motion = true;
+    a.settings.reduce_motion = false;
+    let start = Instant::now();
+    let mut draw = |app: &mut App, ms| {
+        app.frame(&mut gfx, FrameInfo { now: start + Duration::from_millis(ms), ..info(1280., 800.) });
+        app.navigation.sidebar_view.0.h
+    };
+    let empty = draw(&mut a, 0);
+    update(&mut a, inactive, vec![result(TurnOutcome::Completed)]);
+    assert_eq!(draw(&mut a, 5), empty);
+    let partial = draw(&mut a, 45);
+    let filled = draw(&mut a, 200);
+    assert!(empty > partial && partial > filled);
+    let old = button(&a, &Action::Working(inactive));
+    click(&mut a, &mut cx, Action::Working(inactive));
+    assert_eq!(draw(&mut a, 210), filled);
+    assert!(a.navigation.working.is_empty());
+    assert!(!a.surface.actions.iter().any(|(_, action, _)| *action == Action::Working(inactive)));
+    assert!(!matches!(a.surface.at(old.x + 8., old.y + 8.), Some((Action::Working(_), ..))));
+    let exiting = draw(&mut a, 245);
+    assert!(exiting > filled && exiting < empty);
+    let turn = syntra_core::session::Turn { id: "retry".into(), origin: TurnOrigin::Unknown, started_ms: 10, interrupting: false };
+    let retry = SessionStatus { turn: Some(turn), finished_turns: 1, ..Default::default() };
+    update(&mut a, inactive, vec![Change::Status(Box::new(retry))]);
+    draw(&mut a, 246);
+    draw(&mut a, 450);
+    assert_eq!(a.navigation.working, vec![inactive]);
+    assert_eq!(a.navigation.counts.values().sum::<usize>(), 1);
+    assert_eq!(a.surface.actions.iter().filter(|(_, action, _)| *action == Action::Working(inactive)).count(), 1);
+    let done = SessionStatus { last_finished_turn: Some("retry".into()), last_outcome: Some(TurnOutcome::Completed), finished_turns: 2, ..Default::default() };
+    update(&mut a, inactive, vec![Change::Status(Box::new(done))]);
+    draw(&mut a, 451);
+    assert_eq!(draw(&mut a, 670), empty);
+    assert!(a.navigation.cards.is_empty());
+    assert!(a.navigation.working.is_empty());
+    let saved = a.chats[&inactive].saved.clone();
+    assert_eq!(saved.work_result, Some(syntra_core::records::WorkResult::Dismissed));
+    let chat = Chat::stored(StoredSession { meta: a.chats[&inactive].meta.clone(), revision: 3, blocks: 0, workers: Default::default(), draft: Default::default(), view: saved });
+    a.chats.insert(inactive, chat);
+    a.rebuild_sidebar();
+    assert!(a.navigation.working.is_empty());
+}
+
+#[test]
+fn background_completion_survives_visibility_and_foreground_popup() {
+    let (mut a, [active, ..]) = panes();
+    let mut cx = Window::default();
+    a.event(Event::Focus(false), &mut cx);
+    a.event(Event::Visible(false), &mut cx);
+    update(&mut a, active, vec![result(TurnOutcome::Completed)]);
+    a.event(Event::Visible(true), &mut cx);
+    frame(&mut a, 1280.);
+    assert_eq!(a.navigation.working, vec![active]);
+    a.show(Panel::WorkOptions, Rect::default());
+    a.event(Event::Focus(true), &mut cx);
+    frame(&mut a, 1280.);
+    assert_eq!(a.navigation.working, vec![active]);
+    key(&mut a, &mut cx, Key::Escape, Mods::NONE);
+    frame(&mut a, 1280.);
+    assert!(a.navigation.working.is_empty());
+}
+
+#[test]
+fn completed_pills_in_split_have_no_idle_tint_and_independent_hover() {
+    let (mut a, [left, right, ..]) = panes();
+    let mut cx = Window::default();
+    let mut gfx = Gfx::new(TestText, 65536);
+    a.settings.theme = ThemeChoice::Dark;
+    for (id, count) in [(left, 48), (right, 52)] {
+        let agents = (0..count).map(|i| Worker { status: WorkerStatus::Completed, ..worker(&i.to_string(), "Fixture", WorkerKind::Agent, None) });
+        update(&mut a, id, vec![Change::Workers(Workers::restore(agents.collect()))]);
+    }
+    let f = info(2200., 830.);
+    a.frame(&mut gfx, f);
+    let [one, two] = [left, right].map(|id| button(&a, &Action::Open(Panel::Workers(id, None))));
+    let fills = |g: &Gfx<TestText>, r: Rect| {
+        let area = r.inset(0., 2.).snap();
+        g.dl.instances.iter().find(|i| i.rect == [area.x, area.y, area.w, area.h]).map(|i| i.color)
+    };
+    assert_eq!((fills(&gfx, one), fills(&gfx, two)), (None, None));
+    let (x, y) = (one.x + 8., one.y + 8.);
+    a.event(Event::MouseMove { x, y, mods: Mods::NONE }, &mut cx);
+    a.frame(&mut gfx, f);
+    assert_eq!((fills(&gfx, one), fills(&gfx, two)), (Some(DARK.hover.0), None));
+    a.event(Event::MouseDown { x, y, button: MouseButton::Left, clicks: 1, mods: Mods::NONE }, &mut cx);
+    a.frame(&mut gfx, f);
+    assert_eq!(fills(&gfx, one), Some(DARK.pressed.0));
+    a.event(Event::MouseUp { x, y, button: MouseButton::Left, mods: Mods::NONE }, &mut cx);
+    a.frame(&mut gfx, f);
+    assert_eq!(fills(&gfx, one), Some(DARK.selected.0));
+    assert_eq!(fills(&gfx, two), None);
+    key(&mut a, &mut cx, Key::Escape, Mods::NONE);
+    a.frame(&mut gfx, f);
+    assert_eq!(fills(&gfx, one), Some(DARK.hover.0));
+    a.event(Event::MouseLeave, &mut cx);
+    for _ in 0..3 {
+        a.frame(&mut gfx, f);
+        assert_eq!((fills(&gfx, one), fills(&gfx, two)), (None, None));
+    }
+    a.event(Event::MouseMove { x: two.x + 6., y: two.y + 9., mods: Mods::NONE }, &mut cx);
+    update(&mut a, left, vec![Change::Workers(Workers::restore(vec![worker("new", "New", WorkerKind::Agent, None)]))]);
+    a.frame(&mut gfx, f);
+    assert_eq!(fills(&gfx, two), Some(DARK.hover.0));
+    a.event(Event::Focus(false), &mut cx);
+    a.frame(&mut gfx, f);
+    assert_eq!(fills(&gfx, two), None);
+}
+
+#[test]
+fn child_header_reserves_space_and_return_keeps_parent_position() {
+    let mut a = scene(1);
+    a.settings.sidebar_open = false;
+    a.settings.language = Language::English;
+    a.settings.reduce_motion = true;
+    let id = a.current().unwrap();
+    let mut cx = Window::default();
+    let mut gfx = Gfx::new(TestText, 65536);
+    let c = a.chats.get_mut(&id).unwrap();
+    c.meta.settings.permissions = PermissionMode::Full;
+    c.current_mut().unwrap().view.reveal(BlockId(0));
+    let saved = c.current().unwrap().view.state().scroll;
+    for state in [WorkerStatus::Running, WorkerStatus::Completed, WorkerStatus::Failed] {
+        let agent = Worker { status: state, ..worker("worker", &"Long agent title ".repeat(24), WorkerKind::Agent, None) };
+        a.chats.get_mut(&id).unwrap().workers = Workers::restore(vec![agent]);
+        a.run(Action::Stream(id, Some("worker".into())), Rect::default(), &mut cx);
+        for scale in [1., 1.25, 1.5, 2.] {
+            for width in [340., 1350.] {
+                a.frame(&mut gfx, FrameInfo { scale, ..info(width * scale, 580. * scale) });
+                let back = button(&a, &Action::Stream(id, None));
+                let doc = button(&a, &Action::Doc(id));
+                let nodes = &a.surface.tree.nodes;
+                let title = nodes.iter().find(|n| n.role == Role::Heading && n.name.contains("Long agent")).unwrap();
+                let status = nodes.iter().find(|n| n.role == Role::Status && n.bounds.y >= title.bounds.bottom() && n.bounds.bottom() < doc.y).unwrap();
+                let readonly = nodes.iter().find(|n| n.role == Role::Text && n.name.starts_with("Read only")).unwrap();
+                assert!(title.bounds.x > back.right());
+                assert!(status.bounds.bottom() < doc.y && doc.h > 0. && doc.bottom() < readonly.bounds.y);
+                assert!(!nodes.iter().any(|n| n.role == Role::Button && n.name.contains("Full access")));
+            }
+        }
+        click(&mut a, &mut cx, Action::Stream(id, None));
+        assert_eq!(a.chats[&id].current().unwrap().view.state().scroll, saved);
+    }
+}
+
+#[test]
+fn restored_projectless_chat_has_the_same_bubble_in_tabs_recent_and_working() {
+    let (mut a, [project, projectless, ..]) = panes();
+    let mut gfx = Gfx::new(TestText, 65536);
+    let mut meta = a.chats[&projectless].meta.clone();
+    meta.project = ProjectId(502);
+    meta.workspace = WorkspaceId(502);
+    meta.root = TargetPath { target: Target::Local, path: "C:/Fixture/chats/502".into() };
+    let restored = Chat::stored(StoredSession { meta, revision: 1, blocks: 0, workers: Default::default(), draft: Default::default(), view: Default::default() });
+    a.chats.insert(projectless, restored);
+    a.ensure_tabs();
+    a.settings.sidebar.recent = true;
+    a.settings.sidebar.history = vec![projectless];
+    a.settings.sidebar.recent_open = true;
+    let start = syntra_core::session::Turn { id: "run".into(), origin: TurnOrigin::Unknown, started_ms: 10, interrupting: false };
+    for id in [projectless, project] {
+        update(&mut a, id, vec![Change::Status(Box::new(SessionStatus { turn: Some(start.clone()), ..Default::default() }))]);
+    }
+    for done in [false, true] {
+        if done {
+            update(&mut a, projectless, vec![result(TurnOutcome::Completed)]);
+        }
+        for k in [1., 1.25, 1.5, 2.] {
+            a.frame(&mut gfx, FrameInfo { scale: k, ..info(1800. * k, 1200. * k) });
+            let has_stroke = |x: f32, y: f32| {
+                gfx.dl.instances.iter().any(|i| {
+                    let [left, top, width, height] = i.rect;
+                    (width - 1.2 * k).abs() < 0.01 && (height - width).abs() < 0.01 && (left + width / 2. - x).abs() < 0.01 && (top + height / 2. - y).abs() < 0.01
+                })
+            };
+            for id in [projectless, project] {
+                let tab = button(&a, &Action::Tab(a.layout.session_tab(id).unwrap()));
+                let card = button(&a, &Action::Working(id));
+                for (x, y) in [(tab.x + 10. * k, tab.y + 9. * k), (card.x + 9. * k, card.y + (20. * k).round() / 2. - 4. * k)] {
+                    assert_eq!(has_stroke(x + 4. * k, y + 14. * k), id == projectless);
+                    assert_eq!(has_stroke(x + 8. * k, y + 4.5 * k), id == project);
+                }
+            }
+            let recent = button(&a, &Action::Shortcut(sidebar::Section::Recent, projectless));
+            assert!(has_stroke(recent.x + 13. * k, recent.y + recent.h * 0.5 + 6. * k));
+            assert_eq!(a.work_project(&a.chats[&projectless]), a.lang().t(L::NoProject));
+        }
+    }
 }

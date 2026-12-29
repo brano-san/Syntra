@@ -9,11 +9,20 @@ pub(super) struct Registry {
     recent: VecDeque<(Arc<str>, NativeId)>,
     current: HashMap<NativeId, String>,
     previous: VecDeque<(NativeId, String)>,
+    notified: HashMap<NativeId, u32>,
     foreground: HashSet<NativeId>,
     inline: HashSet<NativeId>,
 }
 
 impl Registry {
+    pub fn running_agents(&self) -> bool {
+        self.rows.running(WorkerKind::Agent).any(|w| w.parent.is_none())
+    }
+
+    pub fn run_id(&self, id: &NativeId) -> Option<&str> {
+        self.current.get(id).map(String::as_str)
+    }
+
     pub fn bound(&self, id: &str) -> Option<&NativeId> {
         self.operations.get(id)
     }
@@ -93,6 +102,9 @@ impl Registry {
     }
 
     fn trim(&mut self) {
+        if self.notified.len() > 1024 {
+            self.notified.retain(|id, _| self.rows.get(id).is_some());
+        }
         if self.current.len() > 1024 {
             self.current.retain(|id, _| self.rows.get(id).is_some());
         }
@@ -284,16 +296,25 @@ impl ClaudeAdapter {
                 w.status = next;
             }
         }
+        let foreground = self.workers.foreground.contains(&id);
         if terminal(w.status) {
             self.requests.retain(|_, r| !matches!(r,Control::Stop(target) if target.id==id && target.run==w.run));
             w.ended_ms = f.patch["end_time"].as_i64().or(w.ended_ms).or(Some(now));
             self.workers.foreground.remove(&id);
             w.can_stop = false;
         }
-        if subtype == "task_notification" && w.status != WorkerStatus::Stopped {
-            self.notification = Some(id)
+        if subtype == "task_notification" && w.status != WorkerStatus::Stopped && w.parent.is_none() && self.workers.notified.insert(id.clone(), w.run) != Some(w.run) && !foreground {
+            if w.kind == WorkerKind::Agent && self.turn(&Scope::Foreground).is_some() {
+                self.parent.notify(self.workers.run_id(&id));
+            } else {
+                self.notification = Some(id)
+            }
         }
-        self.upsert(w, out)
+        let stopped = w.status == WorkerStatus::Stopped;
+        self.upsert(w, out);
+        if stopped {
+            self.finish_wait(out);
+        }
     }
 
     fn snapshot(&mut self, now: i64, tasks: &Value, out: &mut Outbox) {
@@ -353,6 +374,7 @@ impl ClaudeAdapter {
         for id in gone {
             self.end(&Scope::Worker(id), TurnOutcome::Unknown, out)
         }
+        self.finish_wait(out);
     }
 
     pub(super) fn stop(&mut self, kind: WorkerKind, confirmed: Vec<WorkerRun>, out: &mut Outbox) {

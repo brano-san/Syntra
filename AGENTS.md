@@ -1,34 +1,36 @@
-# Syntra — правила для разработчиков и агентов
+# Syntra contributor guide
 
-Syntra — нативное настольное приложение на Rust для нескольких живых чатов Claude Code и Codex в одном окне. Начните с [docs/PROJECT.md](docs/PROJECT.md), затем [docs/architecture/architecture.md](docs/architecture/architecture.md) и [docs/STATUS.md](docs/STATUS.md).
+Syntra is a native Rust desktop application for multiple live Claude Code, Codex and experimental ACP chats in one window. Start with the [project overview](docs/PROJECT.md), then read the [architecture](docs/architecture/architecture.md) and [verification status](docs/STATUS.md).
 
-Перед выпуском откройте [руководство по выпуску](docs/RELEASE.md). В нём приведены шаблон заметок и проверка пакетов.
+Before publishing a release, read the [release guide](docs/RELEASE.md) for the notes template and package checks.
 
-## Проверка изменений
+## Verification
 
 ```powershell
+$env:CARGO_BUILD_JOBS = "8"
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
+cargo build --locked -p syntra-lab --bins
 cargo test --workspace
 ```
 
-Не больше восьми параллельных задач сборки. Для быстрых итераций — `cargo test -p <крейт>`. Код под Linux проверяется в WSL, у него свой `CARGO_TARGET_DIR`.
+Limit builds to eight parallel jobs. For fast iterations use `cargo test -p <crate>`. Verify Linux code in WSL with its own `CARGO_TARGET_DIR`.
 
-## Код
+## Code
 
-- Комментариев нет. Исключение — одна строка `// SAFETY:` прямо над `unsafe`. Смысл выражают имена и структура.
-- Вне тестов запрещены `unwrap`, `expect`, `panic`, `todo`. Ошибки типизированы.
-- Тесты лежат в `crates/<крейт>/tests` или в `src/<модуль>/tests.rs`.
-- Идентификаторы и строки протоколов — на английском, документация для владельца — на русском. Видимые пользователю строки есть на двух языках.
-- Новая зависимость нуждается в причине и совместимой лицензии, запись — в [docs/DECISIONS.md](docs/DECISIONS.md).
+- Keep code free of comments except for a single `// SAFETY:` line directly above unsafe operations. Use descriptive names and structure.
+- Outside tests, avoid `unwrap`, `expect`, `panic` and `todo`. Use typed errors.
+- Put tests in `crates/<crate>/tests` or `src/<module>/tests.rs`.
+- Use English for identifiers, protocol strings and primary contributor documentation. Use Russian for owner reports. Supply all supported translations for user-visible strings.
+- Justify any new dependency, check license compatibility and record the decision in [docs/DECISIONS.md](docs/DECISIONS.md).
 
-## Границы, которые нельзя нарушать
+## Invariants
 
-- Состояние сессии меняет только `syntra_core::session::SessionState` в потоке runtime. UI и хранилище применяют `Change`.
-- UI-поток не читает файлы, не ждёт процессы и не обращается к SQLite.
-- Команда живому провайдеру всегда несёт `ConnectionId`, а прерывание — ещё и ход. Устаревшее отклоняется, не подменяется.
-- Ни одна команда и ни одно сообщение не повторяются автоматически.
-- Цель сессии (Local или конкретный WSL) не меняется после первого сообщения. Подмены WSL-программы программой Windows нет.
-- Невыбранные панели и вкладки не затемняются.
-- Учётные данные не читаются, не копируются между системами и не попадают в журналы, базу, снимки и образцы.
-- Размер очередей, кэшей и истории в памяти ограничен бюджетами из архитектуры.
+- Only `syntra_core::session::SessionState` on the runtime thread changes session state. The UI and storage apply `Change` records.
+- The UI thread never reads files, waits for processes or accesses SQLite.
+- Every command sent to a live provider carries a `ConnectionId`. Interrupts also identify the turn. Reject stale commands without retargeting them.
+- Never repeat a command or message automatically.
+- The target (Local or a specific WSL environment) stays fixed after the first message. Never substitute a Windows binary for a WSL executable.
+- Keep unselected panes and tabs at full brightness.
+- Never read credentials, copy them between systems or include them in logs, databases, snapshots or fixtures.
+- Bound queues, caches and in-memory history according to the architecture budgets.

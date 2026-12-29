@@ -237,3 +237,43 @@ fn compact_warning_stays_above_the_composer_and_opens_the_same_choices() {
         no_send(&mut a);
     }
 }
+
+#[test]
+fn conflict_has_one_picker_and_the_chat_menu_works_when_it_is_hidden() {
+    let (mut a, mut cx, id, owner) = pair(ProviderKind::Claude);
+    let picker = Action::Open(Panel::Select(id, Selector::Project));
+    let input = Action::Field(Field::Composer(id));
+    a.settings.reduce_motion = true;
+    for session in [id, owner] {
+        a.chats.get_mut(&session).unwrap().meta.root.path = format!("C:/projects/{}/Orchard", "very-long-name/".repeat(26)).into();
+    }
+    for width in [1280., 450.] {
+        frame(&mut a, width);
+        assert_eq!(a.surface.hits.iter().filter(|h| a.surface.actions[h.action].1 == picker).count(), 1);
+        let hit = button(&a, &picker);
+        assert_eq!(hit.x, button(&a, &input).x);
+        assert!(hit.y > button(&a, &input).bottom());
+        let (x, y) = (hit.x + hit.w * 0.5, hit.y + hit.h * 0.5);
+        a.event(Event::MouseDown { x, y, button: MouseButton::Left, clicks: 1, mods: Mods::NONE }, &mut cx);
+        a.event(Event::MouseUp { x, y, button: MouseButton::Left, mods: Mods::NONE }, &mut cx);
+        frame(&mut a, width);
+        assert_eq!(a.popup.as_ref().unwrap().anchor, hit);
+        key(&mut a, &mut cx, Key::Escape, Mods::NONE);
+    }
+    a.setting(Setting::FooterProject);
+    frame(&mut a, 1280.);
+    assert!(!a.surface.actions.iter().any(|(_, action, _)| *action == picker));
+    let r = button(&a, &input);
+    a.show(Panel::Edit(Field::Composer(id)), r);
+    let settings = Action::Open(Panel::Select(id, Selector::Composer));
+    assert!(a.popup.as_ref().unwrap().entries.iter().any(|item| item.action == settings));
+    a.run(settings, Rect::default(), &mut cx);
+    let selected = a.popup.as_ref().unwrap().entries.iter().position(|row| row.action == picker).unwrap();
+    a.popup.as_mut().unwrap().selected = selected;
+    key(&mut a, &mut cx, Key::Enter, Mods::NONE);
+    frame(&mut a, 1280.);
+    assert_eq!(a.popup.as_ref().unwrap().kind, Panel::Select(id, Selector::Project));
+    assert_eq!(a.popup.as_ref().unwrap().anchor, r);
+    key(&mut a, &mut cx, Key::Escape, Mods::NONE);
+    no_send(&mut a);
+}

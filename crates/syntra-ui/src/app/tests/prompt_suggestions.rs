@@ -60,7 +60,8 @@ fn latest_button_has_clearance_for_suggestions_and_multiline_drafts_in_short_pan
         let jump = a.surface.hits.iter().find(|h| a.surface.actions[h.action].1 == Action::Latest(id));
         if height > 300. {
             let area = jump.unwrap().area;
-            assert!(doc.bottom() <= area.y && area.bottom() < input.y);
+            assert!(doc.bottom() > area.y && area.bottom() < input.y);
+            assert_eq!(a.surface.at(doc.x + doc.w * 0.4, area.y + area.h * 0.5).unwrap().0, Action::Doc(id));
             assert_eq!(a.surface.at(area.x + area.w / 2., area.y + area.h / 2.).unwrap().0, Action::Latest(id));
             a.run(Action::Latest(id), area, &mut cx);
             for _ in 0..3 {
@@ -69,7 +70,7 @@ fn latest_button_has_clearance_for_suggestions_and_multiline_drafts_in_short_pan
             assert!(a.chats[&id].current().unwrap().view.following());
             assert!(!a.surface.actions.iter().any(|(_, act, _)| *act == Action::Latest(id)));
         } else if let Some(hit) = jump {
-            assert!(doc.bottom() <= hit.area.y && hit.area.bottom() < input.y);
+            assert!(doc.bottom() > hit.area.y && hit.area.bottom() < input.y);
         }
     }
 }

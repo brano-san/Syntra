@@ -136,6 +136,41 @@ fn quota(arg: &str) -> [u32; 2] {
     std::array::from_fn(|_| parts.next().and_then(|v| v.trim_end_matches('%').parse::<u32>().ok()).unwrap_or_default().min(100))
 }
 
+fn resumed(provider: &str) -> io::Result<&'static str> {
+    use std::io::Write;
+    let path = std::env::current_exe()?.with_file_name(format!(".syntra-lab-{provider}-resumed"));
+    writeln!(std::fs::OpenOptions::new().create(true).append(true).open(path)?, "{}", millis())?;
+    Ok("task resumed")
+}
+
+fn test_limit(provider: &str, change: Option<&str>) -> io::Result<Option<([u32; 2], [u64; 2])>> {
+    let path = std::env::current_exe()?.with_file_name(format!(".syntra-lab-{provider}-limit"));
+    let data = if let Some(value) = change {
+        if value.len() > 64 || !value.bytes().all(|c| c.is_ascii_digit() || c == b' ') {
+            return Err(io::Error::other("invalid test limit"));
+        }
+        std::fs::write(path, value)?;
+        value.to_owned()
+    } else {
+        match std::fs::read_to_string(path) {
+            Ok(data) => data,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        }
+    };
+    let mut parts = data.split_whitespace();
+    let now = millis() / 1000;
+    let mut usage = [11, 21];
+    let mut resets = [now + 18000, now + 604800];
+    for i in 0..2 {
+        if let Some(at) = parts.next().and_then(|s| s.parse::<u64>().ok()).filter(|at| *at == 0 || *at > now && *at <= 253402300799) {
+            usage[i] = 100;
+            resets[i] = at;
+        }
+    }
+    Ok(Some((usage, resets)))
+}
+
 fn chunks(text: &str) -> impl Iterator<Item = &str> {
     let mut rest = text;
     std::iter::from_fn(move || {

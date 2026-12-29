@@ -1,4 +1,5 @@
 use super::*;
+use syntra_core::failure::FailureKind;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Destination {
@@ -64,6 +65,7 @@ impl Period {
 
 #[derive(PartialEq, Eq)]
 enum Key {
+    Limit(NativeId, LimitPhase),
     Turn(Option<ConnectionId>, NativeId),
     Request(ApprovalId),
     Delivery(NativeId),
@@ -72,10 +74,12 @@ enum Key {
 }
 
 enum Kind {
+    Limit(String),
     Reply(u64),
     Question,
     Permission,
     Failure,
+    Quota,
     Lost,
     Task,
     Agent,
@@ -110,14 +114,30 @@ fn final_reply(before: &SessionStatus, after: &SessionStatus, batch: &Batch) -> 
     })
 }
 
+fn label(name: &str, id: u64) -> Option<String> {
+    use unicode_segmentation::UnicodeSegmentation;
+    let name = name.trim();
+    if name.is_empty() || name.parse::<u64>() == Ok(id) || titles::private(name) {
+        return None;
+    }
+    let mut parts = name.graphemes(true);
+    let mut result: String = parts.by_ref().take(80).collect();
+    if parts.next().is_some() {
+        result.push('…');
+    }
+    Some(result)
+}
+
 impl Kind {
     fn text(&self, ru: bool, preview: bool) -> String {
         let say = |en, ru_text| if ru { ru_text } else { en };
         let (heading, detail) = match self {
+            Kind::Limit(text) => return text.clone(),
             Kind::Reply(_) => (say("Work completed", "Работа завершена"), ""),
             Kind::Question => (say("Answer required", "Требуется ответ"), say("The agent is waiting for your answer.", "Агент ожидает вашего ответа.")),
             Kind::Permission => (say("Permission required", "Требуется разрешение"), say("An operation needs approval.", "Агент запрашивает разрешение на операцию.")),
             Kind::Failure => (say("Work stopped", "Работа остановлена"), say("Open the conversation for error details.", "Подробности ошибки доступны в чате.")),
+            Kind::Quota => return syntra_core::phrase::pick(FailureKind::Quota.label(), ru).into_owned(),
             Kind::Lost => (say("Work stopped", "Работа остановлена"), say("The provider connection was lost.", "Потеряно соединение с провайдером.")),
             Kind::Task => (say("Background task completed", "Фоновая задача завершена"), say("Results are available in the conversation.", "Результаты доступны в чате.")),
             Kind::Agent => (say("Subagents finished", "Подагенты завершили работу"), say("Results are available in the conversation.", "Результаты доступны в чате.")),
@@ -170,7 +190,7 @@ impl App {
         if self.gallery.visible() {
             self.close_gallery(cx);
         }
-        if self.popup.as_ref().is_some_and(|p| p.kind == Panel::Import || p.editable() && !p.editor.draft.text.is_empty()) {
+        if self.popup.as_ref().is_some_and(|p| p.confirmation() || matches!(p.kind, Panel::Import | Panel::Confirm(..)) || p.editable() && !p.editor.draft.text.is_empty()) {
             self.desktop.deferred = Some(dest);
             self.error(if self.lang().0 { "Переход к чату после закрытия диалога." } else { "The chat will open when this dialog closes." });
             return;
@@ -188,7 +208,7 @@ impl App {
 
     fn open_notification(&mut self, dest: Destination) {
         self.desktop.deferred = None;
-        if !self.chats.get(&dest.session).is_some_and(|c| c.meta.project == dest.project) {
+        if !self.chats.contains_key(&dest.session) {
             self.error(if self.lang().0 { "Чат удалён или больше недоступен." } else { "The conversation was deleted or is no longer available." });
             return;
         }
@@ -268,6 +288,23 @@ impl App {
         rows
     }
 
+    pub(super) fn limit_alert(&mut self, w: &Interruption) {
+        let prefs = self.settings.notifications;
+        if !(if w.phase == LimitPhase::Running { prefs.replies } else { prefs.errors }) {
+            return;
+        }
+        let l = self.lang();
+        let text = match w.phase {
+            LimitPhase::Running => if l.0 { "Работа возобновлена" } else { "Work resumed" }.into(),
+            LimitPhase::Review => if l.0 { "Работа приостановлена · Проверьте чат" } else { "Work paused · Review required" }.into(),
+            phase if phase.scheduled() && w.limit.resets_at_ms.is_none() => if l.0 { "Лимит исчерпан · Ждём подтверждения доступности" } else { "Limit reached · Waiting for confirmed availability" }.into(),
+            phase if phase.scheduled() => format!("{} · {}", l.t(L::UsageStopped), self.reset_time(w, now_ms())),
+            LimitPhase::Question => if l.0 { "Лимит исчерпан · Выберите, продолжать ли работу" } else { "Limit reached · Choose whether to continue" }.into(),
+            _ => if l.0 { "Лимит исчерпан · Работа приостановлена" } else { "Limit reached · Work paused" }.into(),
+        };
+        self.announce_event(w.session, None, Key::Limit(w.generation.clone(), w.phase), Kind::Limit(text));
+    }
+
     fn announce_event(&mut self, session: SessionId, block: Option<BlockId>, key: Key, kind: Kind) {
         let Some(c) = self.chats.get(&session) else { return };
         let entry = (session, key);
@@ -293,15 +330,27 @@ impl App {
                 return;
             }
         }
-        let name: String = self.projects.iter().find(|p| p.id == project).map_or("", |p| &p.name).chars().filter(|ch| !ch.is_control()).take(64).collect();
-        let title = if name.is_empty() { "Syntra".into() } else { format!("Syntra · {name}") };
-        let title = if prefs.previews && !c.meta.title.trim().is_empty() && !titles::private(&c.meta.title) {
-            let subtitle: String = c.title(self.lang()).chars().filter(|ch| !ch.is_control()).take(72).collect();
-            format!("{subtitle} · {title}")
-        } else {
-            title
-        };
-        self.desktop.push(Request::Show(Alert { destination: Some(Destination { session, project, block }), title, body: kind.text(self.lang().0, prefs.previews), sound: prefs.sounds, quiet: prefs.quiet }));
+        let l = self.lang();
+        let hidden = if l.0 { "Чат" } else { "Chat" };
+        let title = if prefs.show_titles() { label(&c.title(l), session.0).unwrap_or_else(|| hidden.into()) } else { hidden.into() };
+        let mut body = kind.text(l.0, prefs.previews);
+        if matches!(kind, Kind::Quota) {
+            body = format!("{} · {body}", c.meta.provider.label());
+            let scope = QuotaScope { provider: c.meta.provider, target: c.meta.root.target.clone(), login: c.meta.history.login };
+            if let Some(q) = self.quota.entry(&scope).filter(|q| q.availability == QuotaAvailability::Reported && q.blocked == Some(true)) {
+                let mut resets = q.buckets.iter().filter(|m| m.bucket.status == BucketStatus::Exhausted && now.saturating_sub(m.at_ms) < STALE_AFTER_MS);
+                if let Some(reset) = resets.next().and_then(|m| m.bucket.resets_at_ms).filter(|&t| t > now && resets.next().is_none()) {
+                    let at = l.clock(reset.saturating_add(self.utc_offset_ms), now.saturating_add(self.utc_offset_ms));
+                    body.push_str(&format!(" · {} {at}", l.t(L::Resets)));
+                }
+            }
+        }
+        if project.0 != 0 && !c.meta.projectless() {
+            if let Some(name) = self.projects.iter().find(|p| p.id == project).and_then(|p| label(&p.name, project.0)) {
+                body = format!("{name} · {body}");
+            }
+        }
+        self.desktop.push(Request::Show(Alert { destination: Some(Destination { session, project, block }), title, body, sound: prefs.sounds, quiet: prefs.quiet }));
     }
 
     pub(super) fn delivery_failure(&mut self, id: SessionId, message: NativeId) {
@@ -376,7 +425,8 @@ impl App {
                         Change::Turn(t) if &t.turn == id => Some(t),
                         _ => None,
                     });
-                    failure = Some((turn.and_then(|t| t.end.checked_sub(1)).map(BlockId), key, Kind::Failure));
+                    let kind = if s.failure == Some(FailureKind::Quota) { Kind::Quota } else { Kind::Failure };
+                    failure = Some((turn.and_then(|t| t.end.checked_sub(1)).map(BlockId), key, kind));
                 }
             }
             if ignored || (s.finished_turns > before.finished_turns && s.last_outcome == Some(TurnOutcome::Interrupted)) {
@@ -388,6 +438,9 @@ impl App {
             }
         }
         let current = status.unwrap_or(before);
+        if c.meta.provider == ProviderKind::Claude && (current.turn.is_some() || current.finished_turns > before.finished_turns) {
+            events.retain(|(_, _, kind)| !matches!(kind, Kind::Agent));
+        }
         if failure.is_some() || current.failure.is_some() {
             c.alerts.deferred = None;
             events.retain(|(_, _, kind)| !matches!(kind, Kind::Agent | Kind::Task));
@@ -403,7 +456,7 @@ impl App {
                 events.push((Some(block), Key::Turn(current.connection, id.clone()), Kind::Reply(ms)));
             }
         }
-        if prefs.errors {
+        if prefs.errors && c.limit_phase.is_none() {
             events.extend(failure);
         }
         for (block, key, kind) in events {

@@ -384,7 +384,7 @@ impl CodexAdapter {
                 let Some(stream) = self.streams.get_mut(&thread.0) else { return };
                 let completed = stream.starting.take().filter(|s| s.message == message && stream.active.is_none()).and_then(|mut s| s.completions.remove(turn));
                 out.emit(session, Scope::Foreground, AgentEvent::SettingsApplied(stream.settings.clone()));
-                if let Some(outcome) = completed {
+                if let Some((outcome, limit)) = completed {
                     let turn = NativeId::from(turn);
                     stream.failed = matches!(outcome, TurnOutcome::Failed { .. }).then(|| turn.clone());
                     stream.reported = match &outcome {
@@ -393,6 +393,9 @@ impl CodexAdapter {
                     };
                     let quota = stream.child_owner == self.owner_epoch && matches!(&outcome, TurnOutcome::Failed { message } if super::account::exhausted(message));
                     stream.route.emit(out, AgentEvent::TurnStarted { turn: turn.clone(), origin: TurnOrigin::User { message } });
+                    if let Some(limit) = limit {
+                        stream.route.emit(out, AgentEvent::UsageLimit(limit));
+                    }
                     stream.route.emit(out, AgentEvent::TurnEnded { turn, outcome });
                     if quota {
                         self.quota_exhausted(out);

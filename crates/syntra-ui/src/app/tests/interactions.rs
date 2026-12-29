@@ -17,7 +17,11 @@ fn refresh_is_scoped_and_expires_without_accepting_late_replies() {
         HostStatus::Ready(syntra_core::target::TargetFacts { os: "linux".into(), registration: Some("guid".into()), distro: Some("Test".into()), user: "fixture".into(), uid: Some(1000), home: "/home/fixture".into(), helper_version: "1".into() }),
     );
     a.request_usage(codex, remote.clone());
+    a.quota = quotas();
+    frame(&mut a, 1600.);
     a.usage_tick(start + Duration::from_secs(17));
+    frame(&mut a, 1600.);
+    assert!(a.surface.tree.nodes.iter().any(|n| n.value.as_deref().is_some_and(|s| s.contains("данные устарели"))));
     assert_eq!(a.checks[&scope], Check::Failed);
     a.request_usage(codex, Target::Local);
     let Check::Pending(second, _) = a.checks[&scope] else { panic!() };
@@ -41,8 +45,7 @@ fn link_at_each_window_corner_flips_and_dismisses_without_navigation() {
         for y in [9., 711.] {
             frame(&mut a, 1280.);
             let url = "https://example.invalid/docs".to_owned();
-            a.links.insert(71, (Target::Local, Rect::new(x, y, 0., 0.)));
-            a.update(Update::Link { request: 71, link: ResolvedLink::Url(url.clone()) });
+            a.show(Panel::Link(Target::Local, ResolvedLink::Url(url.clone())), Rect::new(x, y, 0., 0.));
             frame(&mut a, 1280.);
             let r = a.surface.tree.nodes.iter().find(|n| n.role == Role::Menu).unwrap().bounds;
             assert_eq!(r.w, 296.);

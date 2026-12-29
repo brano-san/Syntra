@@ -33,6 +33,10 @@ mod window;
 use syntra_gfx::shell::{Application, FrameInfo, FrameOutcome};
 use syntra_gfx::text::Gfx;
 pub use text::LinuxText;
+
+pub fn installed_families() -> Vec<String> {
+    fonts::Fontconfig::load().map_or_else(Vec::new, |fc| fc.families())
+}
 pub use window::run;
 
 pub fn open_path(path: &std::path::Path) -> bool {

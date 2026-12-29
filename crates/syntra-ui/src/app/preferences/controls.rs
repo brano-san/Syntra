@@ -33,17 +33,19 @@ fn geometry<'a, B: TextBackend>(ui: &mut Ui<'_, B>, item: &'a Item, width: f32, 
     }
     let control = if item.checked.is_some() {
         60.
+    } else if matches!(item.action, A::Setting(Setting::Menu(Select::LimitPolicy))) {
+        Select::LimitPolicy.options(Lang(ui.russian)).iter().map(|name| (ui.measure(name, Style::Control) + 46. * k) / (k * large)).fold(220., f32::max)
     } else if item.value.is_some() {
         220.
     } else {
         0.
     };
-    let stack = width < 420. * k * large && control > 90.;
+    let stack = (width < 420. * k * large || matches!(item.action, A::Setting(Setting::Menu(Select::LimitPolicy))) && control * k * large > width * 0.45) && control > 90.;
     let control = (control * k * large).min(width * if stack { 0.94 } else { 0.45 }).round();
     let w = (width - 32. * k - item.indent as f32 * 14. * k - if !stack && control > 0. { control + 18. * k } else { 0. }).max(40. * k);
     let name = wrap(ui, if matches!(item.action, A::Connect(_) | A::Check(_)) { item.value.as_deref().unwrap_or_default() } else { &item.name }, w, Style::Control, 4);
-    let hint = wrap(ui, &item.detail, w, Style::Caption, if matches!(item.decor, Decor::Footnote) { 640 } else { 4 });
-    let content = ui.line_height(Style::Control) * name.len() as f32 + ui.line_height(Style::Caption) * hint.len() as f32;
+    let hint = wrap(ui, &item.detail, w, fonts::preview_style(item), if matches!(item.decor, Decor::Footnote) { 640 } else { 4 });
+    let content = ui.line_height(Style::Control) * name.len() as f32 + ui.line_height(fonts::preview_style(item)) * hint.len() as f32;
     let height = if matches!(item.decor, Decor::Heading) {
         34. * k * large
     } else if hint.is_empty() {
@@ -57,8 +59,8 @@ fn geometry<'a, B: TextBackend>(ui: &mut Ui<'_, B>, item: &'a Item, width: f32, 
 impl App {
     pub(in crate::app) fn draw_settings<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, pop: &mut Popup, ime: &mut Option<Rect>) {
         let (k, p, l) = (ui.scale, ui.palette, self.lang());
-        let w = (952. * k).min(self.size.w - 24. * k).max(1.);
-        let h = (728. * k).min(self.size.h - 32. * k).max(1.);
+        let w = (1160. * k).min(self.size.w - 24. * k).max(1.);
+        let h = (864. * k).min(self.size.h - 32. * k).max(1.);
         let r = Rect::new(((self.size.w - w) * 0.5).round(), ((self.size.h - h) * 0.5).round(), w, h);
         let large = ui.text_scale.max(1.);
         let narrow = w < 705. * k * large || h < (110. + 35. * Page::ALL.len() as f32 * large) * k;
@@ -84,7 +86,8 @@ impl App {
         let title = if narrow { x } else { r.x + 22. * k };
         ui.label(Rect::new(title, r.y + 8. * k, w - 66. * k, 42. * k), l.t(L::Settings), Style::Heading(1), p.text);
         sf.button(ui, Rect::new(r.right() - 45. * k, r.y + 10. * k, 32. * k, 32. * k), A::Dismiss, l.t(L::Close), "×");
-        let search = ui.say("Search settings", "Найти настройку");
+        let fonts = matches!(self.preferences.route, Route::Fonts(_));
+        let search = if fonts { ui.say("Search installed fonts", "Найти установленный шрифт") } else { ui.say("Search settings", "Найти настройку") };
         let field = if narrow { Rect::new(x, r.y + 52. * k, width, 36. * k * large) } else { Rect::new(r.x + 14. * k, r.y + 56. * k, nav - 28. * k, 36. * k * large) };
         ui.gfx.dl.round_rect(field, p.input, 7. * k);
         ui.gfx.dl.outline(field, if self.preferences.query { p.focus } else { p.outline }, 7. * k, k);
@@ -93,7 +96,17 @@ impl App {
             pop.editor.describe(node, usize::MAX);
         }
         let filter = !pop.editor.draft.text.trim().is_empty();
-        let screen = if filter { ui.say("Search results", "Результаты поиска") } else { page.label(l) };
+        let screen = if let Route::Fonts(role) = self.preferences.route {
+            role.font_title(l)
+        } else if filter {
+            ui.say("Search results", "Результаты поиска")
+        } else {
+            match self.preferences.route {
+                Route::Catalog => ui.say("Add provider", "Добавить провайдера"),
+                Route::Provider(provider) => provider.display_name(),
+                _ => page.label(l),
+            }
+        };
         let mut menu_anchor = None;
         let y = if narrow {
             let sel = Rect::new(x, field.bottom() + 8. * k, width, 34. * k * large);
@@ -122,6 +135,7 @@ impl App {
                 }
                 if let Some(n) = sf.put(row, A::Setting(Setting::Page(category)), Role::Tab, label) {
                     if available {
+                        n.show_help = true;
                         n.help = Some(ui.say("Update available", "Доступно обновление").into());
                     }
                     n.selected = Some(current);
@@ -210,7 +224,14 @@ impl App {
         let start = selected.saturating_sub(count / 2).min(options.len().saturating_sub(count));
         let h = step * count as f32 + 8. * k + head;
         let y = if a.bottom() + h + 8. * k <= self.size.h { a.bottom() + 4. * k } else { (a.y - h - 4. * k).max(4. * k) };
-        let w = if model { a.w.max(308. * k).min((self.size.w - 8. * k).max(k)) } else { a.w };
+        let desired = if model {
+            308. * k
+        } else if kind == Select::LimitPolicy {
+            options.iter().map(|option| ui.measure(option, Style::Control) + 46. * k).fold(0., f32::max)
+        } else {
+            0.
+        };
+        let w = a.w.max(desired).min((self.size.w - 8. * k).max(k));
         let b = Rect::new((a.right() - w).max(4. * k), y, w, h);
         ui.gfx.dl.shadow(b, p.shadow, 8. * k, 10. * k);
         ui.gfx.dl.round_rect(b, p.raised, 8. * k);
@@ -256,7 +277,12 @@ impl App {
             }
             if let Some(n) = sf.put(row, A::Setting(Setting::Pick(kind, i)), Role::MenuItem, value) {
                 n.selected = Some(i == index);
+                if ui.hovered(row) && ui.measure(value, Style::Control) > label.w {
+                    n.show_help = true;
+                    n.help = Some((*value).to_owned());
+                }
                 if model && self.preferences.choices.get(i).is_some_and(|(_, v)| matches!(v, Value::Retry(_))) {
+                    n.show_help = true;
                     n.help = Some(ui.say("Check again", "Проверить ещё раз").into());
                 }
             }
@@ -311,7 +337,6 @@ fn draw_card<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface, row: Rect, ca
         }
         if let Some(node) = sf.put(row, A::Disabled, Role::Text, &item.name) {
             node.value.clone_from(&item.value);
-            node.help = Some(item.detail.clone());
         }
         return row;
     }
@@ -323,7 +348,7 @@ fn draw_card<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface, row: Rect, ca
     let width = if card.stack || card.control == 0. { at.w } else { button.x - at.x - 18. * k };
     let text_h = if card.stack { button.y - row.y - 5. * k } else { row.h };
     let heading = ui.line_height(Style::Control);
-    let sub = ui.line_height(Style::Caption);
+    let sub = ui.line_height(fonts::preview_style(item));
     let mut y = row.y + (text_h - heading * card.name.len() as f32 - sub * card.hint.len() as f32) * 0.5;
     ui.gfx.dl.round_rect(row, if p.dark { p.sidebar } else { p.input }, 7. * k);
     if let Some(color) = sf.feedback.hover(ui, row, hovered) {
@@ -337,7 +362,7 @@ fn draw_card<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface, row: Rect, ca
         y += heading;
     }
     for hint in &card.hint {
-        ui.label(Rect::new(at.x, y, width, sub), hint, Style::Caption, p.secondary);
+        ui.label(Rect::new(at.x, y, width, sub), hint, fonts::preview_style(item), p.secondary);
         y += sub;
     }
     let value = if matches!(item.action, A::Connect(_) | A::Check(_)) { &item.name } else { item.value.as_deref().unwrap_or_default() };
@@ -349,8 +374,9 @@ fn draw_card<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface, row: Rect, ca
             if !item.detail.is_empty() {
                 n.help = Some(item.detail.clone());
             }
-            if hovered && n.bounds == row && card.name.as_slice() == [item.name.as_str()] && (item.detail.is_empty() || card.hint.as_slice() == [item.detail.as_str()]) {
-                sf.visible_hint = Some(n.id);
+            if hovered && item.checked.is_none() && !value.is_empty() && ui.measure(value, Style::Control) > button.w - if matches!(item.action, A::Setting(Setting::Menu(_))) { 37. } else { 12. } * k {
+                n.help = Some(value.to_owned());
+                n.show_help = true;
             }
         }
     }
@@ -370,7 +396,8 @@ fn draw_card<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface, row: Rect, ca
         center(ui, Rect::new(button.right() - val, button.y, val, height), value, Style::Control, p.text);
         if let Some(n) = sf.put(hit, item.action.clone(), Role::MenuItem, &item.name) {
             n.value.clone_from(&item.value);
-            n.help = Some(format!("{} · ← {} · → {}", item.detail, ui.say("decrease", "меньше"), ui.say("increase", "больше")));
+            n.help = Some(format!("← {} · → {}", ui.say("decrease", "меньше"), ui.say("increase", "больше")));
+            n.show_help = true;
         }
     } else if matches!(item.action, A::Setting(Setting::Menu(_))) {
         draw_combo(ui, button, value);

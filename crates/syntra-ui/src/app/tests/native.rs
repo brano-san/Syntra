@@ -331,7 +331,9 @@ fn context_handles_unknown_zero_overflow_pending_and_reported_models() {
         c.status.effective_model = Some("different".to_owned());
         assert!(c.context_usage(&[]).is_none());
         frame(&mut a, 1150.);
-        assert!(!a.surface.actions.iter().any(|(_, act, _)| act == &action));
+        let meter = button(&a, &action);
+        let name = &a.surface.tree.nodes.iter().find(|n| n.bounds == meter && n.role == Role::Button).unwrap().name;
+        assert!(name.contains(a.lang().t(L::NoData)) && !name.contains('%'));
         let rows = a.command_entries(id, Listing::Native(suggestions::Report::Context));
         assert_eq!(rows[0].value.as_deref(), Some(a.lang().t(L::NoData)));
         assert_eq!(rows.len(), 2);

@@ -1,7 +1,7 @@
 use super::*;
 use syntra_core::phrase;
 use syntra_host::proto::{Request, Reply, HostErrorKind};
-use syntra_ui::effect::{FilePreview, OpenAction, ResolvedLink};
+use syntra_ui::effect::{FilePreview, OpenAction, ResolvedLink, web_link as url};
 use syntra_core::command::Attachment;
 use syntra_core::git::{AgentEdit, EditAction, EditResult, GitData};
 use std::path::Path;
@@ -47,6 +47,7 @@ enum Key {
     TurnUsage(u64),
     Utility(u64),
     Maintenance(u64),
+    Fonts(u64),
     FileSuggestions(u64),
     Find(SessionId),
     Icon(ProjectId),
@@ -61,6 +62,7 @@ enum Key {
     Attach(SessionId),
     CheckAttachments(u64),
     Preview(u64),
+    Link(u64),
     Other(&'static str),
 }
 impl Key {
@@ -81,6 +83,7 @@ impl Key {
             Effect::ImportOne { request, entry, .. } => Key::Import(*request, entry.provider),
             Effect::Maintain { request, .. } => Key::Maintenance(*request),
             Effect::Utility { request, .. } => Key::Utility(*request),
+            Effect::ListFonts(request) => Key::Fonts(*request),
             Effect::FileSuggestions { request, .. } => Key::FileSuggestions(*request),
             Effect::FindInSession { session, .. } => Key::Find(*session),
             Effect::GalleryIndex { request, .. } => Key::GalleryIndex(*request),
@@ -100,7 +103,7 @@ impl Key {
                 OpenAction::CopyImage => phrase!("Could not copy the image.", "Не удалось скопировать изображение."),
                 OpenAction::Preview(_) => phrase!("Preview unavailable.", "Предпросмотр недоступен."),
             }),
-            Effect::ResolveLink { .. } => Self::Other(phrase!("Could not resolve the link.", "Не удалось определить, куда ведёт ссылка.")),
+            Effect::ResolveLink { request, .. } => Self::Link(*request),
             Effect::OpenUrl { .. } => Self::Other(phrase!("Could not open the link.", "Не удалось открыть ссылку.")),
             Effect::LoadIndex { session, .. } | Effect::LoadLeaf { session, .. } | Effect::LoadBlocks { session, .. } => Self::Transcript(*session),
             _ => Self::Other(phrase!("Could not load the requested data.", "Не удалось загрузить запрошенные данные.")),
@@ -380,6 +383,10 @@ impl Engine {
                 self.emit(Update::Utility { request, result: Err(error.to_string()), logout: None });
                 return;
             }
+            Key::Fonts(request) => {
+                self.emit(Update::Fonts { request, families: Vec::new() });
+                return;
+            }
             Key::FileSuggestions(request) => {
                 self.emit(Update::FileSuggestions { request, paths: None, truncated: false });
                 return;
@@ -387,6 +394,11 @@ impl Engine {
             Key::Attach(session) => self.emit(Update::Attached { session, attachments: Vec::new() }),
             Key::CheckAttachments(request) => {
                 self.emit(Update::AttachmentsChecked { request, available: false });
+                return;
+            }
+            Key::Link(request) => {
+                let reason = error.context(phrase!("Could not resolve the link.", "Не удалось определить, куда ведёт ссылка.")).to_string();
+                self.emit(Update::Link { request, link: ResolvedLink::Blocked { reason } });
                 return;
             }
             Key::Preview(key) => {
@@ -621,11 +633,16 @@ impl Engine {
         }
     }
 
-    pub(super) fn forget_jobs(&mut self, session: SessionId) {
+    pub(super) fn forget_history(&mut self, session: SessionId) {
         self.pool.cancel(Key::Transcript(session));
         self.pool.cancel(Key::Find(session));
         self.pool.cancel(Key::Capture(session));
-        self.pool.deferred.retain(|(_, effect, _)| !matches!(effect,Effect::LocateImage{session:id,..}|Effect::AttachFiles{session:id,..}|Effect::StorePastedImage{session:id,..} if session==*id));
+        self.pool.deferred.retain(|(_, effect, _)| !matches!(effect,Effect::LocateImage{session:id,..} if session==*id));
+    }
+
+    pub(super) fn forget_jobs(&mut self, session: SessionId) {
+        self.forget_history(session);
+        self.pool.deferred.retain(|(_, effect, _)| !matches!(effect,Effect::AttachFiles{session:id,..}|Effect::StorePastedImage{session:id,..} if session==*id));
     }
 
     pub(super) fn resume_work(&mut self, target: &Target, ready: bool) {
@@ -807,11 +824,6 @@ fn read(port: &dyn WorkPort, source: &TargetPath, limit: usize, cancel: &Cancell
             return Ok(data);
         }
     }
-}
-
-fn url(link: &str) -> bool {
-    let Some((scheme, rest)) = link.split_once("://") else { return false };
-    (scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http")) && !rest.is_empty() && !rest.starts_with(['/', '?', '#']) && !link.contains(['\\', '"']) && !link.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
 fn device(part: &str) -> bool {
@@ -1141,6 +1153,17 @@ impl Job {
                     return Err(Error::Service(phrase!("The command output is incomplete or exceeds the 64 KiB limit.", "Результат команды получен не полностью или превышает лимит в 64 КиБ.").into()));
                 }
                 Update::Utility { request, result: Ok(text), logout }
+            }
+            Effect::ListFonts(request) => {
+                #[cfg(windows)]
+                let mut families = syntra_windows::installed_families().map_err(|_| Error::Unsupported)?;
+                #[cfg(target_os = "linux")]
+                let mut families = syntra_linux::installed_families();
+                families.retain(|name| !name.is_empty() && name.len() <= 512 && !name.chars().any(char::is_control));
+                families.sort_by_cached_key(|name| name.to_lowercase());
+                families.dedup_by(|a, b| a.to_lowercase() == b.to_lowercase());
+                families.truncate(16_384);
+                Update::Fonts { request, families }
             }
             Effect::FileSuggestions { request, root, query, refresh } => files::suggest(request, root, query, refresh, |target, search| port.request(target, search, c))?,
             Effect::OpenUrl { url: link } => {

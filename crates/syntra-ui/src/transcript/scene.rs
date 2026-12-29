@@ -20,6 +20,8 @@ pub(super) enum Action {
     ImageDetails((BlockId, usize)),
     LocateImage(syntra_core::ids::NativeId),
     Reply(BlockId, ApprovalId, usize),
+    DraftReply(BlockId),
+    ApprovalMode(ApprovalId),
     Choice(BlockId, usize, usize),
     Edit(BlockId, usize),
     CopyPath(String),
@@ -211,6 +213,9 @@ impl<'d, B: TextBackend> Builder<'_, 'd, '_, B> {
             }
             Body::Work(group) => self.work(group),
             body => self.card(body),
+        }
+        if matches!(self.block.body, Body::Assistant { complete: true, .. }) && self.state.stream.is_none() && self.interact.expanded_content.is_none() {
+            self.async_questions();
         }
         self.message_actions();
         self.scene.height = self.y + self.px(gap(&self.block.body, self.before_work));

@@ -41,7 +41,7 @@ impl App {
         }
         let (k, p, ru) = (ui.scale, ui.palette, ui.russian);
         let full = ui.measure("CPU 100%   RAM 9999 MB", Style::Code).ceil() + 22. * k;
-        let compact = width - full < 790. * k || ui.line_height(Style::Code) > bar - 4. * k;
+        let compact = width - full < 530. * k || ui.line_height(Style::Code) > bar - 4. * k;
         let slot = if compact { 36. * k } else { full };
         let r = Rect::new(width - slot + 2. * k, 3. * k, slot - 6. * k, bar - 6. * k);
         let open = self.popup.as_ref().is_some_and(|p| p.kind == Panel::ProcessUsage);
@@ -72,6 +72,7 @@ impl App {
         }
         if let Some(node) = self.surface.put(r, Action::Open(Panel::ProcessUsage), Role::Button, title) {
             node.value = Some(label);
+            node.show_help = true;
             node.help = Some(help);
             node.expanded = Some(open);
         }

@@ -181,7 +181,7 @@ impl App {
                 for (posture, title) in [("personal", say("Personal", "Личный проект")), ("open-source", say("Open source", "Открытый код")), ("enterprise", say("Enterprise", "Корпоративный проект")), ("mixed", say("Mixed", "Смешанный проект"))]
                 {
                     let draft = format!("/auto-mode-setup --wizard posture={posture} scope=project depth=here --propose");
-                    rows.push(Item::new(title, Action::Prefill(id, draft.clone())).help(draft));
+                    rows.push(Item::new(title, Action::Prefill(id, draft.clone())).tip(draft));
                 }
                 return rows;
             }
@@ -217,7 +217,7 @@ impl App {
                     (say("Billing settings", "Настройки подписки"), "https://claude.ai/settings/billing")
                 };
                 rows.push(note(say("Check which account is signed in to your browser.", "Проверьте, какой аккаунт открыт в браузере.")));
-                rows.push(Item::new(title, Action::Open(Panel::Link(target.clone(), ResolvedLink::Url(url.into())))).value("claude.ai ↗").help(url));
+                rows.push(Item::new(title, Action::Open(Panel::Link(target.clone(), ResolvedLink::Url(url.into())))).value("claude.ai ↗").tip(url));
             }
         }
         rows.push(Item::new(l.t(L::Setup), Action::Open(Panel::Setup(id))));

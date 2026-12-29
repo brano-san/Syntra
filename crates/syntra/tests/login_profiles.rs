@@ -27,6 +27,7 @@ fn isolated_login_is_selected_for_new_chats_and_survives_restart() {
     s.shot("account-saved");
     assert!(has(&s.tree(), Role::MenuItem, "Studio · Default"));
     s.key(Key::Escape, Mods::NONE);
+    s.key(Key::Escape, Mods::NONE);
     s.select(0, "Claude");
     s.click(Role::Button, "Model ·");
     s.click(Role::Button, "Choose model");

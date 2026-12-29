@@ -12,7 +12,7 @@ fn completed_chats_can_send_again_while_two_background_tasks_keep_running() {
         s.select(0, provider);
         s.say(0, "tasks 2");
         s.answer("started");
-        let idle = |t: &syntra_gfx::a11y::Tree| has(t, Role::Button, "0 agents · 2 tasks") && has(t, Role::Button, "Working  0") && !has(t, Role::Status, "Working") && !has(t, Role::Tab, "Running");
+        let idle = |t: &syntra_gfx::a11y::Tree| has(t, Role::Button, "0 agents · 2 tasks") && !has(t, Role::Button, "Working section options") && !has(t, Role::Status, "Working") && !has(t, Role::Tab, "Running");
         s.wait("only the background tasks remain", idle);
         s.shot(&format!("tasks-only-{provider}"));
         s.say(0, "text next-reply");

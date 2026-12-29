@@ -187,6 +187,9 @@ impl Adapter for CodexAdapter {
     fn account_tag(&self) -> Option<u64> {
         self.account.tag
     }
+    fn continuation_account(&self) -> Option<u64> {
+        self.account.tag.filter(|_| self.account.verified && self.account.chatgpt && !self.account.stale && !self.account.signed_out)
+    }
     fn legacy_account_tag(&self) -> Option<u64> {
         self.account.legacy_tag
     }

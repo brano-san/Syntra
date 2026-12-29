@@ -33,8 +33,11 @@ impl Chat {
     pub(super) fn stored(mut s: StoredSession) -> Self {
         let scope = s.view.stream.clone().map_or(Scope::Foreground, Scope::Worker);
         let outbox = queue::PanelState::restored(s.draft.queued_edit.take());
+        let clear_failed = s.draft.requires_fresh_context && (s.blocks != 0 || s.meta.external_id.is_some() || s.meta.history.forked_from.is_some());
+        s.draft.requires_fresh_context = clear_failed;
         Self {
-            clearing: false,
+            clearing: None,
+            clear_failed,
             persisted: true,
             inherited_access: false,
             inherited_model: false,
@@ -51,6 +54,7 @@ impl Chat {
             title_excerpt: None,
             title_request: None,
             last_duration: s.view.work_duration,
+            limit_phase: None,
             work_result: s.view.work_result,
             turn_git: None,
             notice: attention::Notice::restore(s.view.unread_result),
@@ -64,10 +68,12 @@ impl Chat {
             workers: s.workers,
             editor: Editor::from_draft(s.draft),
             footer_mode: Default::default(),
+            composer_expansion: Default::default(),
             pending_workspace: None,
             prompt_suggestion: None,
             held_prompt: None,
             scope,
+            next_child: None,
             streams: HashMap::new(),
             parent_view: s.view.parent.take().map(|view| *view).filter(|view| view.stream.is_none() && view.parent.is_none()),
             saved: s.view,
@@ -75,6 +81,7 @@ impl Chat {
             weight: 0,
             answered: HashSet::new(),
             interrupt: None,
+            changing_mode: None,
             fork_revision: None,
             pending: None,
             outbox,
@@ -126,7 +133,7 @@ impl Chat {
         self.saved.work_result != self.work_result || self.saved.work_duration != self.last_duration || self.saved.unread_result != self.notice.unread()
     }
     pub(super) fn save_view(&mut self, out: &mut Vec<Effect>) {
-        if self.clearing {
+        if self.clearing.is_some() {
             return;
         }
         let unread = self.notice.unread();
@@ -224,8 +231,15 @@ impl Chat {
                 }
                 Change::Status(st) => {
                     use syntra_core::records::WorkResult;
+                    if st.async_questions != self.status.async_questions || st.approvals != self.status.approvals {
+                        if let Some(stream) = self.streams.get_mut(&Scope::Foreground) {
+                            stream.draw.clear();
+                        }
+                    }
                     if st.turn.is_some() {
                         self.work_result = None;
+                    } else if st.failure.is_some() && self.status.failure != st.failure {
+                        self.work_result = Some(WorkResult::Failed);
                     } else if st.finished_turns > self.status.finished_turns || self.status.turn.is_some() {
                         self.work_result = Some(match st.last_outcome {
                             Some(TurnOutcome::Completed) if st.failure.is_none() => WorkResult::Done,
@@ -248,6 +262,9 @@ impl Chat {
                         self.turn_git = git.map(Arc::downgrade);
                     }
                     self.status.clone_from(st);
+                    if self.changing_mode.is_some_and(|(connection, _, _)| Some(connection) != st.connection || st.link != Link::Ready) {
+                        self.changing_mode = None;
+                    }
                     self.opened |= self.status.connection.is_some();
                     self.answered.clear();
                     if self.interrupt != self.live() {
@@ -351,6 +368,7 @@ impl App {
                 }
             }
             Update::Utility { request, result, .. } => self.utility_result(request, result),
+            Update::Fonts { request, families } => self.receive_fonts(request, families),
             Update::FileSuggestions { request, paths, truncated } => self.file_results(request, paths, truncated),
             Update::ChatRoot { session, workspace, root } => {
                 if let Some(chat) = self.chats.get_mut(&session).filter(|c| c.pending_workspace == Some(workspace)) {
@@ -382,12 +400,14 @@ impl App {
                 }
                 self.fresh.clear();
                 self.deleting.clear();
+                self.placement = sidebar::Placement::loaded(&s.sessions);
                 self.chats = s.sessions.into_iter().map(|s| (s.meta.id, Chat::stored(s))).collect();
                 for (id, failure) in s.failures {
                     if let Some(chat) = self.chats.get_mut(&id) {
                         chat.status.failure = Some(failure);
                     }
                 }
+                self.sync_limits(&s.quota, false);
                 self.quota = s.quota;
                 self.limits_bar = None;
                 self.projects = s.projects;
@@ -412,29 +432,7 @@ impl App {
                 self.sidebar_dirty = true;
             }
             Update::Forked { parent, revision, created, background, prompt } => self.forked(parent, revision, created, background, prompt),
-            Update::ClearResult { session, revision, released } => {
-                let Some(chat) = self.chats.get_mut(&session).filter(|c| c.clearing) else { return };
-                chat.clearing = false;
-                if released {
-                    chat.opened = false;
-                }
-                if let Some(revision) = revision {
-                    let visible = chat.current().is_some();
-                    chat.meta.clear_context();
-                    let mut reset = Chat::stored(StoredSession { meta: chat.meta.clone(), revision, blocks: 0, workers: Default::default(), draft: Default::default(), view: Default::default() });
-                    std::mem::swap(&mut reset.editor, &mut chat.editor);
-                    *chat = reset;
-                    self.sides.remove(&session);
-                    if visible {
-                        chat.show(&mut self.effects);
-                    }
-                    self.sidebar_dirty = true;
-                    self.refresh_docs = true;
-                    if self.stats.open {
-                        self.stats_request(syntra_core::statistics::Task::Load);
-                    }
-                }
-            }
+            Update::ClearResult { session, revision, released } => self.finish_clear(session, revision, released),
             Update::DeleteResult { session, deleted } => self.deletion_result(session, deleted),
             Update::QueueEditStarted { session, item } => {
                 if let Some(c) = self.chat_for_update(session) {
@@ -503,6 +501,10 @@ impl App {
                     self.stats.refresh = Some(Instant::now() + Duration::from_secs(1));
                 }
                 let id = b.session;
+                if let Some(previous) = self.chats.get_mut(&id).and_then(|c| c.clearing.as_mut()) {
+                    previous.publish(b, Notifications::default(), None);
+                    return;
+                }
                 if let Some(pending) = self.deleting.get_mut(&id) {
                     pending.chat.publish(b, self.settings.notifications, self.navigation.stats.get(&pending.chat.meta.root));
                     return;
@@ -512,7 +514,20 @@ impl App {
                 }
                 self.desktop_events(&b);
                 if let Some(p) = self.popup.as_mut().filter(|p| matches!(p.kind,Panel::Workers(s,_) if id==s) || matches!(p.kind, Panel::AllWorkers { .. })) {
-                    p.workers_changed |= b.changes.iter().any(|change| matches!(change, Change::Workers(_) | Change::Status(_)));
+                    for change in b.changes.iter() {
+                        p.workers_changed |= match change {
+                            Change::Workers(_) => true,
+                            Change::Status(next) => {
+                                matches!(p.kind, Panel::AllWorkers { .. })
+                                    || self.chats.get(&id).is_some_and(|c| {
+                                        let old = &c.status;
+                                        old.connection != next.connection || old.approvals != next.approvals || old.ready.as_ref().map(|r| r.capabilities.stop_worker) != next.ready.as_ref().map(|r| r.capabilities.stop_worker)
+                                    })
+                            }
+                            Change::Block { stream, patch: Patch::Put { block, .. } } => p.worker_list.invalidate(stream, block),
+                            _ => false,
+                        };
+                    }
                 }
                 if let Some(c) = self.chats.get_mut(&id) {
                     let before = c.notice;
@@ -547,6 +562,23 @@ impl App {
             }
             Update::ReviewCreated { parent, connection, request, meta } => self.review_created(parent, connection, request, *meta),
             Update::CommandResult { session, connection, request, rows } => {
+                if let Some(chat) = self.chats.get_mut(&session).filter(|c| c.changing_mode.is_some_and(|(conn, token, _)| conn == connection && token == request)) {
+                    if let Some((_, _, mode)) = chat.changing_mode.take() {
+                        if chat.status.connection != Some(connection) || rows.is_none() {
+                            self.error(if self.lang().0 {
+                                "Claude Code не подтвердил смену режима. Проверьте ограничения и текущий режим."
+                            } else {
+                                "Claude Code did not confirm the permission change. Check restrictions and the current mode."
+                            });
+                        } else {
+                            chat.inherited_access = false;
+                            let mut settings = chat.meta.settings.clone();
+                            settings.permissions = mode;
+                            self.edit_meta(session, SessionEdit::Settings(settings));
+                        }
+                    }
+                    return;
+                }
                 if self.chats.get(&session).is_some_and(|c| c.meta.provider == ProviderKind::Claude) {
                     self.remote_result(session, connection, request, rows.is_some());
                 } else {
@@ -562,6 +594,13 @@ impl App {
             Update::TuningRejected { session, connection, requested, accepted } => {
                 let Some(chat) = self.chats.get(&session).filter(|c| c.status.connection == Some(connection)) else { return };
                 let current = chat.next_settings(models::catalogue(&self.setup, &chat.meta));
+                if current.permissions == requested.permissions && requested.permissions != accepted.permissions {
+                    let mut restore = chat.meta.settings.clone();
+                    restore.permissions = accepted.permissions;
+                    self.edit_meta(session, SessionEdit::Settings(restore));
+                    self.error(if self.lang().0 { "Провайдер отклонил разрешения. Восстановлен предыдущий режим." } else { "The provider rejected the permission change. The previous mode was restored." });
+                    return;
+                }
                 if current.model == requested.model && current.effort == requested.effort && current.fast == requested.fast && accepted.model == requested.model {
                     let mut restore = chat.meta.settings.clone();
                     restore.effort = accepted.effort;
@@ -585,6 +624,10 @@ impl App {
             }
             Update::SessionMeta(meta) => {
                 if let Some(c) = self.chat_for_update(meta.id) {
+                    let c = match c.clearing {
+                        Some(ref mut old) => old.as_mut(),
+                        None => c,
+                    };
                     if c.started && (c.meta.root != meta.root || c.meta.provider != meta.provider || c.meta.workspace != meta.workspace || c.meta.project != meta.project) {
                         self.error(self.lang().t(L::Locked));
                         return;
@@ -632,6 +675,11 @@ impl App {
                 if let Some(s) = self.chats.get_mut(&session).and_then(|c| c.streams.get_mut(&stream)).filter(|s| !s.loading) {
                     s.view.loaded(requested.clone());
                     let ids: Vec<_> = blocks.iter().map(|b| b.id).collect();
+                    if let Some(p) = self.popup.as_mut().filter(|p| matches!(p.kind, Panel::Workers(owner,_) if owner==session)) {
+                        for block in blocks.iter() {
+                            p.workers_changed |= p.worker_list.invalidate(&stream, block);
+                        }
+                    }
                     let current = s.document.supply(blocks);
                     for id in ids {
                         s.view.sync(Applied::Changed(id), &s.document)
@@ -653,6 +701,9 @@ impl App {
                     self.history.extend(hits.into_iter().take(200usize.saturating_sub(self.history.len())))
                 }
             }
+            Update::PlacementFailed(project) => self.end_placement(project),
+            Update::ChatPlaced(placement) => self.chat_placed(placement),
+            Update::ProjectOrderSaved { order, success } => self.projects_saved(order, success),
             Update::ProjectDeleted(project) => {
                 self.projects.retain(|p| p.id != project);
                 let before = self.settings.project_models.len();
@@ -758,6 +809,7 @@ impl App {
             }
             Update::Quota(q) => {
                 self.availability.accounts_changed(&self.quota, &q);
+                self.sync_limits(&q, true);
                 self.replace_quota(q);
             }
             Update::QuotaCooldown { scope, until } => {
@@ -803,17 +855,7 @@ impl App {
                 self.apply_image(key, image);
             }
             Update::Image { key, image } => self.apply_image(key, image),
-            Update::Link { request, link } => {
-                if self.viewer_link(request, &link) {
-                    return;
-                }
-                if let Some((target, anchor)) = self.links.remove(&request) {
-                    match link {
-                        ResolvedLink::Url(_) | ResolvedLink::File { .. } | ResolvedLink::Missing { .. } => self.show(Panel::Link(target, link), anchor),
-                        ResolvedLink::Blocked { reason } => self.error(reason),
-                    }
-                }
-            }
+            Update::Link { request, link } => self.resolved_link(request, link),
             Update::Preview { key, preview } => {
                 if let Some(viewer) = self.popup.as_mut().and_then(|p| p.viewer.as_mut()) {
                     viewer.loaded(key, preview);
@@ -905,7 +947,7 @@ impl App {
             if visible.contains(id) {
                 c.show(&mut self.effects)
             } else if !c.streams.is_empty() {
-                if previous == Some(*id) && c.scope == Scope::Foreground && c.waiting.is_empty() && c.persisted {
+                if previous == Some(*id) && c.clearing.is_none() && c.scope == Scope::Foreground && c.waiting.is_empty() && c.persisted {
                     if let Some(s) = c.streams.get_mut(&Scope::Foreground).filter(|s| !s.loading && s.document.len() <= 32768 && s.document.loaded_bytes() <= 2 << 20) {
                         self.previous = Some((*id, c.revision, std::mem::take(&mut s.document)));
                     }
@@ -933,7 +975,12 @@ impl App {
                 let w = p.workspaces.iter().find(|w| w.id == chat.meta.workspace)?;
                 Some((p, w))
             })
-            .or_else(|| self.projects.iter().filter(|p| !p.archived).find_map(|p| p.workspaces.first().map(|w| (p, w))));
+            .or_else(|| {
+                if previous.and_then(|id| self.chats.get(&id)).is_some_and(|c| c.meta.projectless() || c.persisted) {
+                    return None;
+                }
+                self.projects.iter().filter(|p| !p.archived).find_map(|p| p.workspaces.first().map(|w| (p, w)))
+            });
         let provider = self.settings.preferred_provider().unwrap_or(self.settings.preferred);
         let mut meta = SessionMeta {
             history: Default::default(),
@@ -1054,11 +1101,11 @@ impl App {
         next
     }
     pub(super) fn budget(&mut self) {
-        let mut total = self.chats.values().flat_map(|c| c.streams.values()).map(|s| s.document.loaded_bytes()).sum::<usize>();
+        let mut total = self.chats.values().flat_map(|c| c.clearing.iter().flat_map(|old| old.streams.values()).chain(c.streams.values())).map(|s| s.document.loaded_bytes()).sum::<usize>();
         if self.previous.as_ref().is_some_and(|(_, _, doc)| total + doc.loaded_bytes() > BODY_LIMIT) {
             self.previous = None;
         }
-        for s in self.chats.values_mut().flat_map(|c| c.streams.values_mut()) {
+        for s in self.chats.values_mut().flat_map(|c| c.clearing.iter_mut().flat_map(|old| old.streams.values_mut()).chain(c.streams.values_mut())) {
             if total <= BODY_LIMIT {
                 break;
             }
@@ -1076,7 +1123,7 @@ fn weight(u: &Update) -> usize {
         Update::Compared { result: Ok(report), .. } => report.messages.iter().map(|message| message.text.capacity() + 32).sum(),
         Update::Git { stats: Some(stats), .. } => stats.files.iter().map(|file| file.path.capacity() + 96).sum::<usize>() + stats.worktree.capacity() + stats.branch.capacity() + 128,
         Update::GitData { data: Ok(data), .. } => data.weight(),
-        Update::FileSuggestions { paths: Some(paths), .. } => paths.iter().map(|p| p.capacity() + 24).sum(),
+        Update::Fonts { families: paths, .. } | Update::FileSuggestions { paths: Some(paths), .. } => paths.iter().map(|p| p.capacity() + 24).sum(),
         Update::Queue { state, .. } => state.items.iter().map(|i| i.draft.text.len()).sum(),
         Update::QueueRemoved { item, .. } | Update::QueueEditStarted { item, .. } => item.draft.text.len(),
         Update::Taken { draft, .. } => draft.text.len(),

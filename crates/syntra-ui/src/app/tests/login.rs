@@ -70,7 +70,7 @@ fn settings_follow_the_active_wsl_check_until_the_user_scrolls() {
     let mut cx = Window::default();
     let mut gfx = Gfx::new(TestText, 1024);
     let draw = |app: &mut App, gfx: &mut Gfx<TestText>| {
-        app.frame(gfx, info(1366., 768.));
+        app.frame(gfx, info(1050., 700.));
     };
     a.show(Panel::Settings, Rect::default());
     a.setting(Setting::Page(preferences::Page::Hosts));

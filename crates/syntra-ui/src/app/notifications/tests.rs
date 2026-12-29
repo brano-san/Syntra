@@ -4,6 +4,7 @@ use syntra_core::session::{Resume, SessionState};
 
 fn live() -> (App, SessionId, SessionState) {
     let mut app = App::new(true);
+    app.settings.language = Language::Russian;
     app.attention.event(&Event::Visible(false));
     let id = app.current().unwrap();
     let mut state = SessionState::new(id, Resume::default());
@@ -225,6 +226,65 @@ fn live_final_reply_has_duration_and_routes_once_without_copying_message_text() 
 }
 
 #[test]
+fn claude_quota_alert_is_scoped_once_and_does_not_repeat_after_child_updates_or_replay() {
+    let (mut app, id, mut state) = live();
+    app.settings.notifications.previews = true;
+    app.settings.notifications.agents = true;
+    let c = app.chats.get_mut(&id).unwrap();
+    c.meta.provider = ProviderKind::Claude;
+    c.meta.title = "Review".into();
+    let project = c.meta.project;
+    let scope = QuotaScope { provider: ProviderKind::Claude, target: c.meta.root.target.clone(), login: c.meta.history.login };
+    let now = now_ms();
+    app.quota.observe(
+        scope,
+        now,
+        QuotaObservation {
+            account: None,
+            plan: None,
+            coverage: QuotaCoverage::Patch,
+            availability: QuotaAvailability::Reported,
+            blocked: Some(true),
+            buckets: vec![QuotaBucket { id: "five_hour".into(), name: None, window_minutes: Some(300), used_percent: Some(100.), status: BucketStatus::Exhausted, resets_at_ms: Some(now + 3_600_000) }],
+        },
+    );
+    start(&mut state, id);
+    worker_event(&mut state, id, "one", WorkerKind::Agent, WorkerStatus::Running);
+    publish(&mut app, &mut state);
+    worker_event(&mut state, id, "one", WorkerKind::Agent, WorkerStatus::Completed);
+    publish(&mut app, &mut state);
+    assert!(app.next_notification().is_none());
+    worker_event(&mut state, id, "two", WorkerKind::Agent, WorkerStatus::Running);
+    let failed = finish(&mut state, id, TurnOutcome::Failed { message: "Usage limit reached".into() });
+    app.update(Update::Session(failed.clone()));
+    app.drain_background();
+    let alert = take(&mut app);
+    assert!(alert.title.contains("Review"));
+    assert!(alert.body.contains("Claude") && alert.body.contains("Лимит использования") && alert.body.contains(app.lang().t(L::Resets)));
+    let dest = alert.destination.unwrap();
+    assert_eq!((dest.project, dest.session), (project, id));
+    app.desktop.seen.clear();
+    app.desktop_events(&failed);
+    worker_event(&mut state, id, "two", WorkerKind::Agent, WorkerStatus::Completed);
+    publish(&mut app, &mut state);
+    assert!(app.next_notification().is_none());
+    assert_eq!(app.chats[&id].status.failure, Some(FailureKind::Quota));
+    for (turn, outcome) in [("late", TurnOutcome::Completed), ("late2", TurnOutcome::Failed { message: "Usage limit reached".into() })] {
+        feed(&mut state, id, AgentEvent::TurnStarted { turn: turn.into(), origin: TurnOrigin::Worker { id: "two".into() } });
+        feed(&mut state, id, AgentEvent::TextFinished { key: turn.into(), text: "late child report".into() });
+        feed(&mut state, id, AgentEvent::TurnEnded { turn: turn.into(), outcome });
+        publish(&mut app, &mut state);
+        assert!(app.next_notification().is_none());
+        assert_eq!(app.chats[&id].status.failure, Some(FailureKind::Quota));
+        assert_eq!(app.chats[&id].status.finished_turns, 1);
+    }
+    feed(&mut state, id, AgentEvent::TurnStarted { turn: "retry".into(), origin: TurnOrigin::Unknown });
+    feed(&mut state, id, AgentEvent::TurnEnded { turn: "retry".into(), outcome: TurnOutcome::Completed });
+    publish(&mut app, &mut state);
+    assert_eq!(app.chats[&id].status.failure, None);
+}
+
+#[test]
 fn interruptions_are_silent_and_failures_are_generic() {
     let (mut app, id, mut state) = live();
     start(&mut state, id);
@@ -289,7 +349,7 @@ fn stale_activation_preserves_draft_and_never_issues_a_provider_command() {
 fn feedback_29_notification_title_is_scoped_and_respects_privacy() {
     for (previews, title, allowed) in [(false, "Обновление драйвера", false), (true, "Обновление драйвера", true), (true, "Доступ token=UNITTEST", false)] {
         let (mut app, id, mut state) = live();
-        app.settings.notifications.previews = previews;
+        app.settings = serde_json::from_value(serde_json::json!({"language": "russian", "notifications": {"previews": previews}})).unwrap();
         app.chats.get_mut(&id).unwrap().meta.title = title.into();
         start(&mut state, id);
         publish(&mut app, &mut state);
@@ -315,7 +375,30 @@ fn feedback29_long_and_unnamed_chat_notifications_keep_their_destinations() {
         let notice = take(&mut app);
         let destination = notice.destination.unwrap();
         assert_eq!((destination.session, destination.project), (id, project));
-        assert_eq!(notice.title.starts_with("Syntra"), name.is_empty());
-        assert!(notice.title.chars().count() <= 154);
+        assert_eq!(notice.title == "Новый чат", name.is_empty());
+        assert!(notice.title.chars().count() <= 81);
     }
+}
+
+#[test]
+fn old_profiles_keep_their_choice_and_title_and_detail_toggles_are_independent() {
+    let (mut app, _, _) = live();
+    assert!(app.settings.notifications.show_titles());
+    assert!(!app.settings.notifications.previews);
+    for legacy in [serde_json::json!({}), serde_json::json!({"notifications": {}}), serde_json::json!({"notifications": {"previews": false}})] {
+        app.settings = serde_json::from_value(legacy).unwrap();
+        assert!(!app.settings.notifications.show_titles());
+        app.setting(Setting::NotifyPreviews);
+        assert!(app.settings.notifications.previews);
+        assert!(!app.settings.notifications.show_titles());
+        app.setting(Setting::NotifyTitles);
+        app.setting(Setting::NotifyPreviews);
+        let restored: Settings = serde_json::from_slice(&serde_json::to_vec(&app.settings).unwrap()).unwrap();
+        assert!(restored.notifications.show_titles());
+        assert!(!restored.notifications.previews);
+    }
+    app.settings = serde_json::from_value(serde_json::json!({"notifications":{"previews":true}})).unwrap();
+    app.setting(Setting::NotifyTitles);
+    assert!(!app.settings.notifications.show_titles());
+    assert!(app.settings.notifications.previews);
 }

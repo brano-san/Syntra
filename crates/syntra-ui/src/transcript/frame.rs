@@ -160,7 +160,7 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
 
     fn arrange(&mut self, view: &mut TranscriptView) -> Vec<Positioned> {
         let scale = self.ui.scale as f64;
-        let gap = self.ui.px(26.);
+        let gap = if view.interact.expanded_content.as_ref().is_some_and(|layout| layout.kind == ContentType::Table) { 0. } else { self.ui.px(26.) };
         let screen = (self.area.h - gap).max(1.) as f64 / scale;
         let (index, anchor, offset) = match view.state.scroll {
             Scroll::Reading { at, offset } => (at.block.0 as usize, Some(at), offset),
@@ -228,9 +228,10 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
         let wanted = view.heights.top(index) + relative;
         view.layout_position(self.area, screen, BlockId(index as u32), relative);
         let last_gap = self.doc.block(BlockId((self.doc.len() - 1) as u32)).map_or(0., |b| scene::gap(&b.body, false));
-        let tail = -self.ui.px(last_gap);
-        let end = (view.heights.top(self.doc.len()) - view.scroll.top) * scale + tail as f64;
-        view.scroll.end_visible = next == self.doc.len() && end <= self.area.h as f64 + 0.5;
+        let visible_height = (self.area.h as f64 + self.ui.px(last_gap) as f64 + 0.5) / scale;
+        view.scroll.end_visible_from = view.heights.top(self.doc.len()) - visible_height;
+        view.scroll.end_visible = next == self.doc.len() && view.scroll.top >= view.scroll.end_visible_from;
+        view.scroll.returned_to_end &= view.scroll.end_visible;
         for b in &mut list {
             b.offset += wanted - view.scroll.top
         }
@@ -693,7 +694,7 @@ impl TranscriptView {
         }
         let column = Rect { h: area.h, ..column };
         let w = column.w;
-        let metrics = [w, ui.scale, ui.text_scale, ui.palette.reading_font as f32, ui.palette.line_height as f32, f32::from(ui.palette.collapse_prompts)];
+        let metrics = [w, ui.scale, ui.text_scale, ui.palette.reading_font as f32, ui.palette.line_height as f32, f32::from(ui.palette.collapse_prompts), ui.gfx.font_revision() as f32];
         if doc.is_empty() || area.h <= 0. {
             self.release_layout();
             return FrameStats::default();
@@ -709,6 +710,7 @@ impl TranscriptView {
                 && !ui.gfx.atlas_reset
                 && context.find.is_empty()
                 && context.status.approvals.is_empty()
+                && context.status.async_questions.is_none()
             {
                 ui.gfx.dl.instances.extend_from_slice(&saved.instances);
                 let stats = FrameStats { visible: saved.visible.clone(), keep: saved.keep.clone(), cursor: ui.pointer.map_or(CursorIcon::Default, |(x, y)| self.interact.cursor(x, y)), ..FrameStats::default() };
@@ -829,9 +831,7 @@ impl TranscriptView {
                 let tip = hovered.and_then(|h| match &h.action {
                     Action::Timestamp(_) | Action::CopyMessage(_) | Action::Retry(_) | Action::Agent(_) => self.interact.nodes.iter().find(|n| n.id == h.id)?.help.as_deref(),
                     Action::Link(path, _) => Some(self.interact.nodes.iter().find(|n| n.id == h.id).and_then(|n| n.help.as_deref()).unwrap_or(path.as_str())),
-                    Action::Expand(Expanded { operation: Some(_), .. }) | Action::FoldFile(..) | Action::CopyTable(..) | Action::Enlarge(..) | Action::CodeOption(..) | Action::Copy(..) | Action::CopyPath(_) | Action::RawInput(..) => {
-                        self.interact.nodes.iter().find(|n| n.id == h.id)?.help.as_deref()
-                    }
+                    Action::FoldFile(..) | Action::CopyTable(..) | Action::Enlarge(..) | Action::CodeOption(..) | Action::Copy(..) | Action::CopyPath(_) | Action::RawInput(..) => self.interact.nodes.iter().find(|n| n.id == h.id)?.help.as_deref(),
                     _ => None,
                 });
                 if let (Some(hit), Some(_)) = (hovered, tip) {
@@ -881,6 +881,7 @@ impl TranscriptView {
                 && self.interact.loading.is_empty()
                 && self.interact.images.is_empty()
                 && context.status.approvals.is_empty()
+                && context.status.async_questions.is_none()
                 && context.find.is_empty()
                 && instances.len() <= 8192
                 && !instances.iter().any(|i| i.texture_id().is_some())

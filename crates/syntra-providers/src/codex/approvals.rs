@@ -169,11 +169,19 @@ impl Options {
             "item/tool/requestUserInput" => {
                 let mut questions = Vec::new();
                 for q in array(v, "questions") {
-                    let choices = array(q, "options").iter().filter_map(|o| Some(QuestionChoice { label: field(o, "label")?, description: field(o, "description").unwrap_or_default() })).collect::<Vec<_>>();
-                    if questions.iter().any(|prev: &Question| prev.id == q["id"]) {
+                    let id = field(q, "id").filter(|id| !id.trim().is_empty())?;
+                    if questions.iter().any(|prev: &Question| prev.id == id) {
                         return None;
                     }
-                    questions.push(Question { id: field(q, "id")?, header: field(q, "header").unwrap_or_default(), text: field(q, "question")?, free_text: choices.is_empty() || q["isOther"] == true, choices, multiple: false, secret: q["isSecret"] == true });
+                    let mut choices = Vec::new();
+                    if !q["options"].is_null() {
+                        for option in q["options"].as_array()? {
+                            let label = field(option, "label").filter(|label| !label.trim().is_empty())?;
+                            choices.push(QuestionChoice { label, description: field(option, "description").unwrap_or_default() });
+                        }
+                    }
+                    let text = field(q, "question").filter(|text| !text.trim().is_empty())?;
+                    questions.push(Question { id, header: field(q, "header").unwrap_or_default(), text, free_text: choices.is_empty() || q["isOther"] == true, choices, multiple: false, secret: q["isSecret"] == true });
                 }
                 if questions.is_empty() {
                     return None;
@@ -324,7 +332,7 @@ impl Reply {
                 let mut result = json!({"answers":{}});
                 for q in questions {
                     let values = answers.0.get(&q.id)?;
-                    if values.len() != 1 || (!q.free_text && !q.choices.iter().any(|choice| choice.label == values[0])) {
+                    if values.len() != 1 || values[0].trim().is_empty() || (!q.free_text && !q.choices.iter().any(|choice| choice.label == values[0])) {
                         return None;
                     }
                     result["answers"][&q.id] = json!({"answers":values});
@@ -461,6 +469,10 @@ impl Approvals {
                 self.closed.insert(rpc);
             }
         }
+    }
+
+    pub(super) fn pending_for(&self, thread: &str) -> bool {
+        self.open.values().any(|request| request.identity.thread == thread)
     }
 
     pub(super) fn end(&mut self, thread: &str, turn: &NativeId, out: &mut Outbox) {

@@ -154,6 +154,7 @@ impl Filters {
             if let Some(node) = sf.put(r, Action::Filter(Choice::Open(Some(filter))), Role::Button, title) {
                 node.expanded = Some(selected);
                 node.value = value.map(str::to_owned);
+                node.show_help = true;
                 node.help = Some(format!("{name} · Alt+{}", index + 1));
             }
         }

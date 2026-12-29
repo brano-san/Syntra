@@ -41,6 +41,7 @@ pub enum AgentCommand {
     ConfirmedSlash { connection: ConnectionId, message: NativeId, text: Arc<str>, settings: ProviderSettings },
     Steer { turn: NativeId, message: NativeId, text: Arc<str>, attachments: Vec<Attachment> },
     Interrupt { turn: NativeId },
+    ChangePermission { turn: NativeId, mode: PermissionMode, request: u64 },
     ResolveApproval { id: ApprovalId, option: String, answers: Answers, note: Option<String> },
     StopWorkers { kind: WorkerKind, confirmed: Vec<WorkerRun> },
     MessageWorker { worker: WorkerRun, text: String },

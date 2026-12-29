@@ -4,6 +4,9 @@ use syntra_core::session::{Resume, SessionState};
 use syntra_core::transcript::Body;
 use syntra_core::target::TargetPath;
 
+mod questions;
+mod limits;
+
 const SID: SessionId = SessionId(1);
 const CONN: ConnectionId = ConnectionId(7);
 const RUN: &[u8] = include_bytes!("../../fixtures/codex/run1.jsonl");
@@ -1226,7 +1229,7 @@ fn opening_requests_explicit_effort_and_uses_only_the_confirmed_value() {
             a.started(10, &mut o);
             feed(&mut a, &mut o, json!({"id":1,"result":{"userAgent":"syntra/0.177.4"}}));
             let open = parse(o.lines.last().unwrap());
-            assert_eq!(open["params"]["config"], json!({"model_reasoning_effort":"xhigh"}));
+            assert_eq!(open["params"]["config"], json!({"model_reasoning_effort":"xhigh","features.default_mode_request_user_input":true}));
             assert_eq!(open["params"]["approvalsReviewer"], "user");
             assert!(open["params"].get("input").is_none());
             feed(&mut a, &mut o, json!({"id":open["id"],"result":{"thread":{"id":"main"},"reasoningEffort":reply}}));

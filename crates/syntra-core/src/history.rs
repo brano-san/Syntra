@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Preview {
+    pub lineage: Lineage,
     pub provider: ProviderKind,
     pub file: TargetPath,
     pub source: HistorySource,
@@ -17,6 +18,16 @@ pub struct Preview {
     pub count: Option<u32>,
     pub size: u64,
     pub damaged: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Lineage {
+    pub parent: Option<NativeId>,
+    pub forked_from: Option<NativeId>,
+    pub segments: Vec<(TargetPath, u64)>,
+    pub agents: Vec<Preview>,
+    pub recovered: bool,
+    pub outcome: Option<crate::event::WorkerStatus>,
 }
 
 pub const PAGE: usize = 8;
@@ -86,4 +97,5 @@ pub struct Archive {
     pub preview: Preview,
     pub records: Vec<(i64, Record)>,
     pub warnings: u32,
+    pub agents: Vec<Archive>,
 }

@@ -144,6 +144,7 @@ impl Renderer<'_> {
             if let Some(i) = tile.index.filter(|_| height >= h || !ui.animate) {
                 let zone = if tile.image { r } else { Rect { w: (r.w - remove.w).max(1.), ..r } };
                 if let Some(node) = self.surface.put(zone, Action::Inspect(id, i, draft.revision), Role::Button, &format!("{} · {name}", l.t(L::Preview))) {
+                    node.show_help = true;
                     node.help = Some(help.unwrap_or_else(|| tile.source.path.to_string()));
                 }
                 self.surface.put(remove, Action::Remove(id, i, draft.revision), Role::Button, &format!("{} · {name}", l.t(L::Remove)));

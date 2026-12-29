@@ -205,18 +205,27 @@ impl App {
         let say = |en: &'static str, ru: &'static str| if l.0 { ru } else { en };
         let target = self.settings_target();
         let mut rows = Vec::new();
-        let preferred = self.settings.preferred_provider();
-        if let Some(p) = preferred {
-            let hint = if p == self.settings.preferred {
-                say("Used when opening a new chat", "При создании нового чата").to_owned()
-            } else {
-                format!("{} · {}", self.settings.preferred.label(), say("disabled, using fallback for new chats", "отключён, используется замена для новых чатов"))
-            };
-            rows.push(picker(FieldKind::Preferred, say("Preferred provider", "Основной провайдер"), p.label(), hint));
+        let selected = match self.preferences.route {
+            Route::Provider(p) => Some(p),
+            _ => None,
+        };
+        let catalog = matches!(self.preferences.route, Route::Catalog);
+        if selected.is_some() || catalog {
+            rows.push(Item::new(l.t(L::Back), A::Setting(Setting::Return)).value(l.t(L::Providers)));
         } else {
-            rows.push(Item::new(l.t(L::EnableProvider), A::Disabled).decor(Decor::Heading));
+            let preferred = self.settings.preferred_provider();
+            if let Some(p) = preferred {
+                let hint = if p == self.settings.preferred {
+                    say("Used when opening a new chat", "При создании нового чата").to_owned()
+                } else {
+                    format!("{} · {}", self.settings.preferred.label(), say("disabled, using fallback for new chats", "отключён, используется замена для новых чатов"))
+                };
+                rows.push(picker(FieldKind::Preferred, say("Preferred provider", "Основной провайдер"), p.label(), hint));
+            } else {
+                rows.push(Item::new(l.t(L::EnableProvider), A::Disabled).decor(Decor::Heading));
+            }
+            rows.push(Item::new(l.t(L::Accounts), Action::Open(Panel::Accounts(None))).help(say("CLI profiles, sign-in and defaults", "Профили CLI, вход и выбор по умолчанию")));
         }
-        rows.push(Item::new(l.t(L::Accounts), Action::Open(Panel::Accounts(None))).help(say("CLI profiles, sign-in and defaults", "Профили CLI, вход и выбор по умолчанию")));
         if self.targets.len() > 1 {
             rows.push(picker(
                 FieldKind::Environment,
@@ -225,10 +234,13 @@ impl App {
                 say("Project defaults in the chat model menu override these settings", "В меню модели чата можно задать отдельные настройки проекта"),
             ));
         }
-        if self.settings.acp.len() < syntra_core::event::AcpAgent::ALL.len() {
-            rows.push(Item::new(say("Add provider…", "Добавить провайдера…"), A::Open(Panel::ProviderList(None))).help(say("Experimental ACP · CLI settings apply, including API charges", "Экспериментальный ACP · действуют настройки и тарифы CLI")));
+        if !catalog && selected.is_none() && self.settings.acp.len() < AcpAgent::ALL.len() {
+            rows.push(Item::new(say("Add provider…", "Добавить провайдера…"), A::Setting(Setting::Catalog)).help(say("Experimental ACP · CLI settings apply, including API charges", "Экспериментальный ACP · действуют настройки и тарифы CLI")));
         }
-        for p in self.settings.acp.iter().copied().map(ProviderKind::Acp).chain(ProviderKind::ALL) {
+        for p in ProviderKind::ALL.into_iter().chain(AcpAgent::ALL.iter().copied().map(ProviderKind::Acp)) {
+            if selected.is_some_and(|provider| p != provider) || catalog && self.settings.enabled(p) {
+                continue;
+            }
             let on = self.settings.enabled(p);
             let status = if !on {
                 l.t(L::Off).into()
@@ -238,6 +250,20 @@ impl App {
                 self.provider_summary(&target, p).0
             };
             let name = p.display_name();
+            let integration = match p {
+                ProviderKind::Acp(a) => format!("ACP · {} · {}", say("Preview", "Пробная версия"), a.program()),
+                _ => say("Native CLI", "Встроенная поддержка CLI").to_string(),
+            };
+            if selected.is_none() {
+                let state = if on { l.t(L::On) } else { l.t(L::Off) };
+                let detail = format!("{} · {integration} · {state}", l.target(&target));
+                rows.push(Item::new(name, A::Setting(Setting::Inspect(p))).help(detail).value(if on { &status } else { say("Set up", "Настроить") }));
+                continue;
+            }
+            if let ProviderKind::Acp(a) = p {
+                let text = say("Install and sign in to this CLI in the selected environment. CLI charges may apply.", "Установите CLI и войдите в выбранной среде. Возможны расходы по тарифу CLI.");
+                rows.push(Item::new(integration, A::Disabled).help(format!("{text} {} {}", a.program(), a.args().join(" "))));
+            }
             let mut item = Item::new(name, A::Setting(Setting::Provider(p))).help(format!("{} · {status}", l.target(&target))).value(l.t(if on { L::On } else { L::Off }));
             item.checked = Some(on);
             rows.push(item);
@@ -278,6 +304,9 @@ impl App {
             }
             let hint = if !current.awaiting_catalog && !current.available(catalogue) { l.t(L::ChooseModel) } else { "" };
             rows.push(picker(FieldKind::Effort(p), format!("{} · {}", p.label(), l.t(L::Effort)), if current.effort.is_some() { &level } else { l.t(L::DefaultEffort) }, hint));
+        }
+        if catalog || selected.is_some() {
+            return rows;
         }
         if self.settings.enabled_providers().any(ProviderKind::has_local_history) {
             rows.push(Item::new(say("Import conversations", "Импортировать чаты"), A::OpenImport(None)).value(say("Import", "Импорт")));

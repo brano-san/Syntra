@@ -450,7 +450,7 @@ fn feedback25_clear_cancels_an_automatic_sample_but_never_a_user_question() {
         assert_eq!(e.sides.len(), 1);
         e.publish_one(A);
         let revision = e.sessions[&A].published;
-        e.effect(Effect::ClearSession { session: A, connection: Some(conn), revision });
+        e.effect(Effect::ClearSession { session: A, turn: None, connection: Some(conn), revision });
         assert_eq!(e.sides.is_empty(), auto);
         assert_eq!(e.storage.clearing(A), auto);
         assert!(e.sessions.contains_key(&B));

@@ -613,6 +613,50 @@ fn giant_middle_and_home() {
 }
 
 #[test]
+fn keyboard_questions_require_explicit_submission_and_reject_stale_actions() {
+    let press = |key| Event::Key { key, mods: Mods::NONE, pressed: true, repeat: false };
+    let mut request = pending();
+    let choices = ["Yes", "No"].map(|label| QuestionChoice { label: label.to_owned(), description: String::new() }).to_vec();
+    request.subject = ApprovalSubject::Questions(vec![Question { id: "pick".into(), header: String::new(), text: "Continue?".into(), choices, multiple: false, free_text: false, secret: false }]);
+    request.options = vec![ApprovalOption { id: "submit".into(), kind: ApprovalChoice::Answer, detail: None }];
+    for reconnect in [false, true] {
+        let mut t = Test::new(vec![block(0, Body::Approval { request: request.clone(), worker: None, resolution: None })]);
+        t.frame();
+        assert!(!t.view.interact.hits.iter().any(|h| matches!(h.action, Action::Choice(..) | Action::Reply(..))));
+        t.status.connection = Some(request.id.connection);
+        t.status.approvals.push(syntra_core::session::PendingApproval { request: request.clone(), worker: None, block: BlockId(0), answered: false });
+        t.frame();
+        for key in [Key::Tab, Key::Down, Key::Space] {
+            t.event(press(key));
+            t.frame();
+        }
+        let mut nodes = Vec::new();
+        t.view.accessibility(33, &mut nodes);
+        assert!(nodes.iter().any(|node| node.name.contains("No") && node.selected == Some(true)));
+        assert!(t.out.is_empty());
+        t.event(press(Key::Tab));
+        t.frame();
+        let reply = t.action(|a| matches!(a, Action::Reply(..)));
+        if reconnect {
+            t.status.connection = Some(ConnectionId(34));
+        }
+        t.event(press(Key::Enter));
+        t.event(Event::A11yInvoke(reply));
+        if reconnect {
+            assert!(t.out.is_empty());
+        } else {
+            assert_eq!(t.out.len(), 1);
+            let Effect::Agent(cmd) = &t.out[0] else { panic!() };
+            let syntra_core::command::AgentCommand::ResolveApproval { id, answers, .. } = &cmd.command else { panic!() };
+            assert_eq!(id, &request.id);
+            assert_eq!(answers.0["pick"], ["No"]);
+        }
+        t.frame();
+        assert!(!t.view.interact.hits.iter().any(|h| matches!(h.action, Action::Choice(..) | Action::Reply(..))));
+    }
+}
+
+#[test]
 fn questions_mask_secret_and_use_only_offered_option() {
     let mut req = pending();
     let question = Question { id: "a".into(), header: "Pick".into(), text: "Select one".into(), choices: vec![QuestionChoice { label: "First".into(), description: String::new() }], multiple: true, free_text: true, secret: true };

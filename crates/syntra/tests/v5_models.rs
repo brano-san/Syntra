@@ -21,6 +21,7 @@ fn settings_and_effort_across_scales() {
         s.event(Event::ReducedMotion(true));
         s.click(Role::Button, say("Settings", "Настройки"));
         s.click(Role::Tab, say("Providers", "Провайдеры"));
+        s.click(Role::MenuItem, "Claude Code");
         s.click(Role::MenuItem, say("Claude · Default model", "Claude · Модель по умолчанию"));
         s.wait("catalogue", |t| has(t, Role::MenuItem, "Haiku"));
         s.node(Role::Heading, say("Model selection", "Выбор модели"));
@@ -29,6 +30,7 @@ fn settings_and_effort_across_scales() {
             s.resize(12 * pct, 8 * pct, pct as f32 / 100.);
             s.shot(&format!("v5-{lang}-model-{pct}"));
         }
+        s.key(Key::Escape, Mods::NONE);
         s.key(Key::Escape, Mods::NONE);
         s.key(Key::Escape, Mods::NONE);
         s.ctrl('t');

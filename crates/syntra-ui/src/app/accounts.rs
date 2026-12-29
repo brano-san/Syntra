@@ -4,7 +4,9 @@ use super::*;
 pub(super) enum Edit {
     Add(QuotaScope),
     Prefer(QuotaScope),
+    Confirm(QuotaScope),
     Remove(QuotaScope),
+    Restore(QuotaScope),
 }
 
 impl App {
@@ -45,6 +47,7 @@ impl App {
     pub(super) fn login_scopes(&self, provider: ProviderKind, target: &Target) -> Vec<QuotaScope> {
         let mut scopes = vec![QuotaScope { login: None, provider, target: target.clone() }];
         scopes.extend(self.settings.logins.iter().filter(|p| p.scope.provider == provider && p.scope.target == *target && p.scope.login.is_some()).map(|p| p.scope.clone()));
+        scopes.retain(|scope| !self.settings.hidden_logins.contains(scope));
         scopes
     }
 
@@ -71,6 +74,9 @@ impl App {
                     if active > 0 {
                         name.push_str(&format!(" · {} {active}", say("Running", "В работе")))
                     }
+                    if self.current().and_then(|id| self.chats.get(&id)).is_some_and(|c| c.meta.quota_scope() == scope) {
+                        name.push_str(say(" · Selected", " · Выбран"));
+                    }
                     let e = self.quota.entry(&scope);
                     let status = quota::usage_status(self, &scope, e, l);
                     let mut detail = Vec::new();
@@ -89,7 +95,7 @@ impl App {
                     if !status.is_empty() {
                         detail.push(status.to_string());
                     }
-                    let mut row = Item::new(name, Action::Open(Panel::Login(scope.clone()))).value(&detail.join(" · "));
+                    let mut row = Item::new(name, Action::Open(Panel::Login(scope.clone()))).help(detail.join(" · "));
                     if let Some(c) = chat {
                         row.checked = Some(c.meta.history.login == scope.login);
                         if !c.started {
@@ -97,6 +103,12 @@ impl App {
                         }
                     }
                     rows.push(row);
+                }
+                if chat.is_none() {
+                    for scope in self.settings.hidden_logins.iter().filter(|s| s.provider == provider && s.target == *target) {
+                        let label = say("Restore profile", "Вернуть профиль");
+                        rows.push(Item::new(format!("{label} · {}", self.login_name(scope)), Action::Account(Edit::Restore(scope.clone()))));
+                    }
                 }
                 if chat.is_none() && self.settings.logins.len() < LOGIN_LIMIT && self.targets.contains(target) {
                     rows.push(Item::new(say("Add account", "Добавить аккаунт"), Action::Account(Edit::Add(QuotaScope { provider, target: target.clone(), login: None }))));
@@ -120,7 +132,9 @@ impl App {
         let say = |en, ru| if l.0 { ru } else { en };
         let row = |key, action| Item::new(l.t(key), action);
         let mut rows = vec![Item::new(format!("{} · {} · {}", scope.provider.label(), self.login_name(scope), l.target(&scope.target)), Action::Disabled).decor(Decor::Heading)];
-        if self.settings.accepts_login(scope) {
+        if self.settings.hidden_logins.contains(scope) {
+            rows.push(Item::new(say("Restore profile", "Вернуть профиль"), Action::Account(Edit::Restore(scope.clone()))));
+        } else if self.settings.accepts_login(scope) {
             let busy = self.chats.values().any(|c| c.meta.quota_scope() == *scope && c.using_resources());
             let ps = cfg!(windows) && scope.target.is_local();
             let command = scope.sign_in_command(ps);
@@ -146,20 +160,14 @@ impl App {
             rows.push(row(L::Rename, Action::Open(Panel::RenameLogin(scope.clone()))));
             rows.push(row(L::CheckLogin, Action::LoginRefresh(scope.clone())));
             rows.extend(self.quota_rows(Some(scope)));
-            if scope.login.is_some() {
-                let used = self.chats.values().any(|c| c.meta.quota_scope() == *scope);
-                rows.push(Item::new(
-                    if used { say("Profile linked to a chat", "Профиль привязан к чату") } else { say("Remove from Syntra, keep CLI login", "Убрать из Syntra, сохранить вход CLI") },
-                    if used { Action::Disabled } else { Action::Account(Edit::Remove(scope.clone())) },
-                ));
-            }
+            rows.insert(1, Item::new(say("Remove from Syntra…", "Убрать из Syntra…"), Action::Account(Edit::Confirm(scope.clone()))));
         }
-        rows.push(self.account_link());
+        rows.insert(0, self.account_link());
         rows
     }
 
     pub(super) fn edit_account(&mut self, change: Edit) {
-        let page = match change {
+        let scope = match change {
             Edit::Add(mut scope) => {
                 if self.settings.logins.len() >= LOGIN_LIMIT || !self.settings.enabled(scope.provider) || !self.targets.contains(&scope.target) {
                     return;
@@ -172,10 +180,10 @@ impl App {
                 scope.login = Some(id);
                 let name = format!("{} · {:06x}", scope.provider.label(), id & 0xffffff);
                 self.settings.logins.push(SavedLogin { scope: scope.clone(), name, preferred: false });
-                Panel::Login(scope)
+                scope
             }
             Edit::Prefer(scope) => {
-                if !self.settings.accepts_login(&scope) {
+                if !self.settings.accepts_login(&scope) || self.settings.hidden_logins.contains(&scope) {
                     return;
                 }
                 for p in &mut self.settings.logins {
@@ -183,21 +191,36 @@ impl App {
                         p.preferred = p.scope == scope;
                     }
                 }
-                Panel::Login(scope)
+                scope
+            }
+            Edit::Confirm(scope) => {
+                if self.settings.accepts_login(&scope) && !self.settings.hidden_logins.contains(&scope) {
+                    self.confirm_remove(scope);
+                }
+                return;
             }
             Edit::Remove(scope) => {
-                if scope.login.is_none() || self.chats.values().any(|c| c.meta.quota_scope() == scope) {
+                if !self.removal_allowed(&scope) || !self.settings.accepts_login(&scope) || self.settings.hidden_logins.contains(&scope) {
                     return;
                 }
-                self.settings.logins.retain(|p| p.scope != scope);
-                self.setup.remove(&(scope.provider, scope.target.clone(), scope.login));
-                self.checks.remove(&scope);
-                Panel::Accounts(None)
+                self.settings.quota_pins.retain(|p| p.scope != scope);
+                for login in self.settings.logins.iter_mut().filter(|p| p.scope == scope) {
+                    login.preferred = false;
+                }
+                self.settings.hidden_logins.push(scope);
+                self.limits_bar = None;
+                self.save_settings();
+                self.return_to_accounts();
+                return;
+            }
+            Edit::Restore(scope) => {
+                self.settings.hidden_logins.retain(|s| s != &scope);
+                scope
             }
         };
         self.limits_bar = None;
         self.save_settings();
-        self.show(page, Rect::default());
+        self.account_detail(scope);
     }
 
     pub(super) fn rename_login(&mut self, scope: QuotaScope, name: &str) {
@@ -212,6 +235,6 @@ impl App {
         }
         self.limits_bar = None;
         self.save_settings();
-        self.show(Panel::Login(scope), Rect::default());
+        self.account_detail(scope);
     }
 }

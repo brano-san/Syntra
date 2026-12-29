@@ -132,6 +132,7 @@ impl App {
             return if ru { "Нет данных" } else { "Unknown" }.into();
         }
         match d {
+            Dim::Project if key == "0" => self.lang().t(L::NoProject).to_owned(),
             Dim::Project => key.parse::<u64>().ok().and_then(|id| self.projects.iter().find(|p| p.id.0 == id)).map(|p| p.name.to_string()).unwrap_or_else(|| key.to_string()),
             Dim::Conversation => key.parse().ok().and_then(|n| self.chats.get(&SessionId(n))).map(|c| c.title(self.lang()).to_string()).unwrap_or_else(|| key.to_owned()),
             Dim::Provider if ProviderKind::ALL.iter().any(|p| p.label() == key && !self.settings.enabled(*p)) => format!("{key} · {}", if ru { "отключён" } else { "disabled" }),

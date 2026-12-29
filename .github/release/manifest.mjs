@@ -3,7 +3,7 @@ import { readFileSync, writeFileSync } from "node:fs"
 import { strict as assert } from "node:assert"
 
 const version = process.env.GITHUB_REF_NAME?.slice(1)
-const repository = process.env.GITHUB_REPOSITORY
+const repository = process.env.GITHUB_REPOSITORY?.toLowerCase()
 const commit = process.env.GITHUB_SHA
 assert.equal(repository, "brano-san/syntra")
 assert.match(process.env.GITHUB_REF_NAME, /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/)

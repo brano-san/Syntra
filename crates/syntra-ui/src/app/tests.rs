@@ -2,6 +2,7 @@
 use super::*;
 mod queue;
 mod prompt_navigation;
+mod submit_scroll;
 mod prompt_suggestions;
 mod editor_feedback;
 mod login;
@@ -20,6 +21,7 @@ mod palette_filters;
 mod motion;
 mod autoscroll;
 mod interactions;
+mod links;
 mod usage;
 mod updates;
 mod composer_controls;
@@ -39,6 +41,7 @@ mod notification_routes;
 mod icons;
 mod providers;
 mod accounts;
+mod desktop;
 mod history;
 use syntra_core::session::{SessionState, Resume};
 use syntra_gfx::testing::TestText;
@@ -278,6 +281,7 @@ fn scene(index: usize) -> App {
         quota: quotas(),
         settings: Settings {
             provider_defaults: ProviderKind::ALL.map(|p| (p, ProviderDefaults { model: DefaultModel::Provider, effort: None })).into(),
+            language: Language::System,
             sidebar_open: index != 3,
             theme: if index == 4 { ThemeChoice::Light } else { ThemeChoice::Dark },
             ..Settings::default()

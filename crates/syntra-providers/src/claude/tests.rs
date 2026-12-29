@@ -2,6 +2,8 @@
 use super::*;
 mod slash;
 mod suggestions;
+mod lifecycle;
+mod limits;
 use syntra_core::session::SessionState;
 use syntra_core::target::{Target, TargetPath};
 use syntra_core::transcript::{Body, Delivery, Transcript};
@@ -240,8 +242,18 @@ fn run1_transcript_worker_history_and_quota() {
     assert_eq!(rows(child), ["user", "text"]);
     assert!(matches!(&child.live().next().unwrap().body,Body::User{text,..} if text.as_ref()=="Reply with only the word: pong"));
     assert!(matches!(&child.live().nth(1).unwrap().body,Body::Assistant{text,..} if text=="pong"));
-    assert_eq!(state.status().finished_turns, 4);
-    assert_eq!(r.origins, [TurnOrigin::User { message: "m1".into() }, TurnOrigin::User { message: "m2".into() }, TurnOrigin::Worker { id: agent.id.clone() }, TurnOrigin::Worker { id: workers[1].id.clone() }]);
+    assert_eq!(state.status().finished_turns, 3);
+    assert_eq!(r.origins, [TurnOrigin::User { message: "m1".into() }, TurnOrigin::User { message: "m2".into() }, TurnOrigin::Worker { id: workers[1].id.clone() }]);
+    let comments = state
+        .transcript()
+        .live()
+        .skip(8)
+        .map(|block| match &block.body {
+            Body::Assistant { summary, .. } => summary.as_ref().and_then(|s| s.usage).and_then(|u| u.output),
+            _ => panic!(),
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(comments, [None, Some(342 + 95), Some(48)]);
     assert_eq!(r.active.iter().map(|a| (a.agents, a.tasks)).collect::<Vec<_>>(), [(0, 0), (1, 0), (1, 1), (0, 1), (0, 0)]);
     assert_eq!(r.active.iter().map(|a| a.indicator()).collect::<Vec<_>>(), [None, Some(Indicator::Agents(1)), Some(Indicator::Agents(1)), Some(Indicator::Tasks(1)), None]);
     assert_eq!(state.status().context.unwrap().window_tokens, Some(1000000));
@@ -1424,4 +1436,22 @@ fn feedback22_retry_notices_require_the_same_live_session_and_confirmed_reply() 
     a.interrupt = a.turn(&Scope::Foreground).cloned();
     assert_eq!(recovered(input(&mut a, success)), 0);
     assert!(input(&mut a, retry).events.is_empty());
+}
+
+#[test]
+fn foreground_agent_and_named_task_represent_one_execution() {
+    let mut a = initialized();
+    let mut state = SessionState::new(SESSION, Default::default());
+    state.connecting(CONNECTION);
+    for line in [
+        assistant("m", json!([tool("parent", "Agent", json!({"description":"W50 independent validation"}))])),
+        json!({"type":"system","subtype":"task_started","task_id":"real-task","task_type":"local_agent","tool_use_id":"parent","description":"W50 independent validation"}),
+        json!({"type":"system","subtype":"task_notification","task_id":"real-task","status":"completed","summary":"ok"}),
+    ] {
+        for routed in input(&mut a, line).events {
+            state.apply(SessionEvent { session: SESSION, connection: CONNECTION, at_ms: 2, scope: routed.scope, event: routed.event });
+        }
+    }
+    assert_eq!(state.workers().all().len(), 1, "{:?}", state.workers());
+    assert_eq!(state.workers().get(&"real-task".into()).unwrap().status, WorkerStatus::Completed);
 }

@@ -57,9 +57,20 @@ fn profile(app: &App, c: &Chat) -> QuotaProfile {
     app.quota.profile(&QuotaScope { login: c.meta.history.login, provider: c.meta.provider, target: c.meta.root.target.clone() })
 }
 
+fn registered_workspace(app: &App, c: &Chat) -> bool {
+    app.projects.iter().any(|p| !p.archived && p.id == c.meta.project && p.workspaces.iter().any(|w| w.id == c.meta.workspace && w.root == c.meta.root))
+}
+
 impl Dialog {
     fn same_source(&self, app: &App) -> bool {
-        app.chats.get(&self.id).is_some_and(|c| c.meta.project == self.project && c.meta.provider == self.provider && self.root == c.meta.root && (!self.operation.account_bound() || self.profile == profile(app, c)) && app.settings.enabled(self.provider))
+        app.chats.get(&self.id).is_some_and(|c| {
+            (!matches!(self.operation, Utility::Worktree(_)) || registered_workspace(app, c))
+                && c.meta.project == self.project
+                && c.meta.provider == self.provider
+                && self.root == c.meta.root
+                && (!self.operation.account_bound() || self.profile == profile(app, c))
+                && app.settings.enabled(self.provider)
+        })
     }
     fn unchanged(&self, app: &App) -> bool {
         self.same_source(app) && app.chats.get(&self.id).is_some_and(|c| c.scope == Scope::Foreground && c.editor.draft.revision == self.revision && c.attaching == 0 && c.editor.draft.attachments.is_empty() && c.editor.preedit.text.is_empty())
@@ -86,7 +97,7 @@ fn lines(rows: &mut Vec<Item>, text: &str) {
         while !tail.is_empty() && rows.len() < 160 {
             let end = tail.char_indices().nth(52).map_or(tail.len(), |(i, _)| i);
             let stop = if end < tail.len() { tail[..end].rfind(' ').filter(|i| *i > end / 2).unwrap_or(end) } else { end };
-            rows.push(Item::new(&tail[..stop], Action::Disabled).help(part.chars().take(400).collect::<String>()));
+            rows.push(Item::new(&tail[..stop], Action::Disabled).tip(part.chars().take(400).collect::<String>()));
             tail = tail[stop..].trim_start();
         }
         if rows.len() >= 160 {
@@ -149,7 +160,7 @@ impl App {
             _ => {}
         }
         if c.meta.history.login.is_some() {
-            self.show(Panel::Login(c.meta.quota_scope()), Rect::default());
+            self.account_detail(c.meta.quota_scope());
             return;
         }
         let profile = profile(self, c);
@@ -166,6 +177,14 @@ impl App {
             "logout" if args.is_empty() => Utility::Logout(provider),
             "logout" => {
                 self.error(l.t(L::SlashNoArgs));
+                return;
+            }
+            "worktree" if !registered_workspace(self, c) => {
+                self.error(if l.0 {
+                    "Рабочая папка чата не входит в этот проект. Откройте рабочие копии Git в меню исходного проекта."
+                } else {
+                    "This working folder does not belong to the selected project. Open Git worktrees from the original project menu."
+                });
                 return;
             }
             "worktree" => Utility::Worktree(if args.is_empty() { format!("syntra-{}", SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis()) } else { args.to_owned() }),
@@ -258,7 +277,7 @@ impl App {
         };
         lines(&mut rows, detail);
         if !d.input && !d.args.is_empty() {
-            rows.push(Item::new(d.args.chars().take(200).collect::<String>(), Action::Disabled).help(d.args.chars().take(1024).collect::<String>()));
+            rows.push(Item::new(d.args.chars().take(200).collect::<String>(), Action::Disabled).tip(d.args.chars().take(1024).collect::<String>()));
         }
         rows.push(Item::new(l.t(L::Cancel), Action::Dismiss));
         rows.push(Item::new(action, Action::RunUtility(p.field)));

@@ -283,6 +283,9 @@ impl Store {
     pub fn edit_project(&self, p: Project) -> Result<Ticket<()>> {
         self.action(move |db| catalog::project(db, p, false))
     }
+    pub fn place_chat(&self, placement: syntra_core::records::ChatPlacement) -> Result<Ticket<()>> {
+        self.transaction(true, move |db| catalog::place_chat(db, placement))
+    }
     pub fn order_projects(&self, ids: Vec<ProjectId>) -> Result<Ticket<()>> {
         self.transaction(true, move |db| {
             let mut statement = db.prepare_cached("UPDATE projects SET ordinal=? WHERE id=?")?;
@@ -360,11 +363,15 @@ impl Store {
     pub fn import_session(&self, meta: SessionMeta, batches: Vec<Batch>) -> Result<Ticket<()>> {
         self.transaction(true, move |db| {
             let mut through = 0;
+            let workers = batches.iter().rev().flat_map(|b| b.changes.iter().rev()).find_map(|change| match change {
+                syntra_core::session::Change::Workers(w) if meta.history.import_stamp.as_ref().is_some_and(|s| s.grouped) => Some(w),
+                _ => None,
+            });
             for batch in &batches {
                 if batch.session != meta.id || batch.from != through || batch.through <= through {
                     return Err(Error::InvalidPatch);
                 }
-                if !batch.changes.iter().all(imported_change) {
+                if !batch.changes.iter().all(|change| imported_change(change, workers)) {
                     return Err(Error::InvalidPatch);
                 }
                 through = batch.through;
@@ -457,16 +464,22 @@ impl Store {
     }
 }
 
-fn imported_change(change: &syntra_core::session::Change) -> bool {
+fn imported_change(change: &syntra_core::session::Change, workers: Option<&syntra_core::workers::Workers>) -> bool {
     use syntra_core::{
         session::Change,
         transcript::{Body, Delivery, Patch},
     };
     match change {
-        Change::Block { stream: Scope::Foreground, patch: Patch::Put { block, .. } } => {
+        Change::Workers(registry) => {
+            workers.is_some()
+                && registry.all().len() <= 500
+                && registry.all().iter().all(|w| w.kind == syntra_core::event::WorkerKind::Agent && w.status != syntra_core::event::WorkerStatus::Running && !w.can_stop && !w.can_message && w.output_path.is_none() && w.id.as_str().starts_with("archive/agent/"))
+        }
+        Change::Block { stream: Scope::Worker(id), .. } if workers.and_then(|w| w.get(id)).is_none() => false,
+        Change::Block { patch: Patch::Put { block, .. }, .. } => {
             matches!(&block.body, Body::User { delivery: Delivery::Accepted, steering: false, .. } | Body::Assistant { complete: true, .. } | Body::Work(_) | Body::Image { image: syntra_core::event::ImageSource::Encoded { .. }, .. } | Body::Notice { .. })
         }
-        Change::Block { stream: Scope::Foreground, patch: Patch::Output { .. } } => true,
+        Change::Block { patch: Patch::Output { .. }, .. } => true,
         _ => false,
     }
 }

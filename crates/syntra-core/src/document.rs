@@ -127,6 +127,10 @@ impl Document {
         self.bytes
     }
 
+    pub fn loaded_blocks(&self) -> impl Iterator<Item = &Block> {
+        self.loaded.values().map(|loaded| loaded.block.as_ref())
+    }
+
     pub fn block(&self, id: BlockId) -> Option<&Arc<Block>> {
         self.loaded.get(&id.0).map(|loaded| &loaded.block)
     }

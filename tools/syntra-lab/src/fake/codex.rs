@@ -16,6 +16,17 @@ fn limits(pct: [u32; 2]) -> Value {
     let window = |i: usize, mins: u64| json!({"usedPercent":pct[i],"windowDurationMins":mins,"resetsAt":millis()/1000+mins*60});
     json!({"limitId":"codex","limitName":null,"normalModelSlug":null,"primary":window(0,300),"secondary":window(1,10080),"credits":{"hasCredits":false,"unlimited":false,"balance":"0"},"individualLimit":null,"spendControlReached":null,"planType":"prolite","rateLimitReachedType":null})
 }
+fn interrupted_limit(change: Option<&str>) -> io::Result<Option<Value>> {
+    Ok(test_limit("codex", change)?.map(|(usage, resets)| {
+        let mut v = limits(usage);
+        v["primary"]["resetsAt"] = json!(resets[0]);
+        v["secondary"]["resetsAt"] = json!(resets[1]);
+        if usage.contains(&100) {
+            v["rateLimitReachedType"] = json!("rate_limit_reached");
+        }
+        v
+    }))
+}
 fn model() -> Value {
     json!({"id":MODEL,"model":MODEL,"upgrade":null,"upgradeInfo":null,"availabilityNux":null,"displayName":MODEL,"description":"Lab","modelSpecialty":null,"hidden":false,
     "supportedReasoningEfforts":[{"reasoningEffort":"low","description":"Quick"},{"reasoningEffort":"high","description":"Detailed"}],"defaultReasoningEffort":"high","inputModalities":["text","image"],"supportsPersonality":false,"multiAgentVersion":null,
@@ -120,6 +131,9 @@ impl Driver for Codex {
                 return reply(rpc, result);
             }
             "account/rateLimits/read" => {
+                if let Some(quota) = interrupted_limit(None)? {
+                    self.quota = quota;
+                }
                 if let Some(dir) = std::env::current_exe()?.parent() {
                     if dir.join(".syntra-lab-delay-usage").is_file() {
                         std::thread::sleep(std::time::Duration::from_millis(850));
@@ -238,13 +252,25 @@ impl Driver for Codex {
                     return chat.answer(&reply);
                 }
                 let (op, arg) = script(&p["input"]);
+                if op == "limit" {
+                    if let Some(quota) = interrupted_limit(Some(arg))? {
+                        self.quota = quota;
+                    }
+                    chat.text("partial before limit", "commentary")?;
+                    chat.usage(&self.quota)?;
+                    chat.active = false;
+                    let mut turn = chat.turn_info("failed");
+                    turn["error"] = json!({"message":"Usage limit reached","codexErrorInfo":"usageLimitExceeded","additionalDetails":null});
+                    notify("turn/completed", json!({"threadId":chat.key,"turn":turn}))?;
+                    return chat.status_changed(&[]);
+                }
                 if op == "quota" {
                     self.quota = limits(quota(arg));
                 }
                 if matches!(op, "approve" | "question") {
                     let serial = self.serial;
                     self.serial += 1;
-                    return chat.ask(serial, op == "question");
+                    return chat.ask(serial, op == "question", arg);
                 }
                 chat.prompt(op, arg, content(&p["input"]), &self.quota)
             }
@@ -546,14 +572,18 @@ impl Chat {
         }
         send(self.completed(turn, item))
     }
-    fn ask(&mut self, serial: u64, question: bool) -> io::Result<()> {
+    fn ask(&mut self, serial: u64, question: bool, example: &str) -> io::Result<()> {
         let item = if question { json!({"id":id()}) } else { self.command(COMMAND)? };
         self.status_changed(&[if question { "waitingOnUserInput" } else { "waitingOnApproval" }])?;
         let (method, params) = if question {
-            (
-                "item/tool/requestUserInput",
-                json!({"threadId":self.key,"turnId":self.turn,"itemId":item["id"],"questions":[{"id":"language","header":"Language","question":QUESTION,"isOther":true,"isSecret":false,"options":options()}],"isBlocking":true,"autoResolutionMs":null}),
-            )
+            let fields = match example {
+                "uac" => {
+                    json!({"id":"access","header":"Windows","question":"Windows отказала в доступе к 96 файлам (149 МиБ). Запросить повышение прав?","isOther":true,"isSecret":false,"options":[{"label":"Да, готов подтвердить UAC","description":"Дождаться запроса Windows."},{"label":"Нет, оставь защищённые файлы","description":"Пропустить недоступные файлы."}]})
+                }
+                "free" => json!({"id":"comment","header":"Notes","question":"Any additional details?","isOther":false,"isSecret":false,"options":null}),
+                _ => json!({"id":"language","header":"Language","question":QUESTION,"isOther":true,"isSecret":false,"options":options()}),
+            };
+            ("item/tool/requestUserInput", json!({"threadId":self.key,"turnId":self.turn,"itemId":item["id"],"questions":[fields],"isBlocking":true,"autoResolutionMs":null}))
         } else {
             (
                 "item/commandExecution/requestApproval",
@@ -616,6 +646,14 @@ impl Chat {
         match op {
             "report-settings" => self.answer(&format!("effort {} tier {}", self.settings["effort"].as_str().unwrap_or("unset"), self.settings["serviceTier"].as_str().unwrap_or("unset"))),
             "text" => self.answer(arg),
+            "async-question" => {
+                let mut item = self.message("final_answer")?;
+                item["delivery"] = json!("async");
+                item["text"] = json!("Choose a language for the report.");
+                item["questions"] = json!([{"title":"Which language?", "options":["English","Italian"]}]);
+                send(self.completed(&self.turn, item))?;
+                self.end("completed")
+            }
             "mixed" => {
                 self.text("Checking the project.", "commentary")?;
                 self.output(&self.turn, self.command(COMMAND)?, true)?;
@@ -735,6 +773,7 @@ impl Chat {
                 self.text(r#"::browser-complete{title="Checked the local form"}"#, "commentary")?;
                 self.answer("The form returned **Received Syntra**.")
             }
+            _ if input.starts_with("Continue the interrupted task from the last confirmed step") => self.answer(super::resumed("codex")?),
             _ => self.answer(input),
         }
     }

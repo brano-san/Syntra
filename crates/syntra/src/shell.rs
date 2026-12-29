@@ -86,7 +86,7 @@ impl Shell {
             local_due: None,
             initialized: false,
             russian_system,
-            russian: russian_system,
+            russian: false,
             asks: None,
             loader: None,
             boot: None,
@@ -141,6 +141,7 @@ impl Shell {
             let Ok(update) = updates.try_recv() else { break };
             if let Update::Loaded(snapshot) = &update {
                 if !self.loaded {
+                    syntra_gfx::diagnostics::event("startup.settings", 0);
                     self.pending_window = snapshot.settings.window.map(|w| syntra_gfx::shell::Placement { x: w.x, y: w.y, width: w.width, height: w.height, maximized: w.maximized, monitor: w.monitor, dpi: w.dpi }).filter(|w| w.valid());
                     if self.pending_window.is_some() {
                         if let Some(waker) = &self.waker {
@@ -151,7 +152,7 @@ impl Shell {
                 self.loaded = true;
                 self.app.hold(None);
                 self.local_due = Some(Instant::now() + ASK_PROVIDERS_AFTER);
-                self.russian = language(snapshot.settings.language, self.russian_system);
+                self.russian = snapshot.settings.language.russian(self.russian_system);
             }
             if matches!(update, Update::Index { .. } | Update::Blocks { .. } | Update::Failure { .. }) {
                 self.initial_reads = self.initial_reads.saturating_sub(1);
@@ -199,6 +200,7 @@ impl Shell {
         }
         match self.boot.as_ref().and_then(|boot| boot.try_recv().ok()) {
             Some(Boot::Running(runtime, hosts)) => {
+                syntra_gfx::diagnostics::event("startup.runtime", 0);
                 self.runtime = Some(runtime);
                 self.hosts = Some(hosts);
                 self.boot = None;
@@ -309,7 +311,7 @@ impl Shell {
                 }
             }
             if let Effect::SaveSettings(settings) = &effect {
-                self.russian = language(settings.language, self.russian_system);
+                self.russian = settings.language.russian(self.russian_system);
             }
             if matches!(effect, Effect::Shutdown) || (!self.initialized && matches!(effect, Effect::SaveLayout(_))) {
                 continue;
@@ -596,15 +598,6 @@ impl Application for Shell {
             let _ = runtime.finish(std::mem::take(&mut self.waiting));
             self.updates = None;
         }
-    }
-}
-
-fn language(value: syntra_ui::model::Language, system: bool) -> bool {
-    use syntra_ui::model::Language;
-    match value {
-        Language::System => system,
-        Language::Russian => true,
-        Language::English => false,
     }
 }
 

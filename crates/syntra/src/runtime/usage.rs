@@ -51,6 +51,7 @@ impl Engine {
             && self.settings.enabled(scope.provider)
             && !self.updating(scope.provider, &scope.target)
             && self.settings.accepts_login(scope)
+            && !self.settings.hidden_logins.contains(scope)
             && self.closing.is_none()
             && (scope.target.is_local() || self.hosts.get(&scope.target).is_some_and(|host| host.ready))
             && !self.quota.entry(scope).is_some_and(|q| matches!(q.availability, QuotaAvailability::SignedOut | QuotaAvailability::Unsupported))
@@ -112,12 +113,12 @@ impl Engine {
 
     pub(super) fn disable_usage(&mut self) {
         for (scope, state) in &mut self.refresh {
-            if !self.settings.enabled(scope.provider) || !self.settings.accepts_login(scope) {
+            if !self.settings.enabled(scope.provider) || !self.settings.accepts_login(scope) || self.settings.hidden_logins.contains(scope) {
                 state.cancel(self.now);
                 state.failures = 0;
             }
         }
-        let disabled: HashSet<_> = self.checks.keys().chain(self.refresh.keys()).filter(|s| !self.settings.enabled(s.provider) || !self.settings.accepts_login(s)).cloned().collect();
+        let disabled: HashSet<_> = self.checks.keys().chain(self.refresh.keys()).filter(|s| !self.settings.enabled(s.provider) || !self.settings.accepts_login(s) || self.settings.hidden_logins.contains(s)).cloned().collect();
         for scope in disabled {
             self.usage_done(&scope, false);
         }
@@ -129,15 +130,23 @@ impl Engine {
         self.read_usage(scope, immediate);
     }
 
+    pub(super) fn refresh_free(&self, scope: &QuotaScope) -> bool {
+        self.refresh.get(scope).is_none_or(|r| r.flight.is_none() && r.shared_with.is_none())
+    }
     pub(super) fn read_usage(&mut self, scope: QuotaScope, immediate: bool) {
+        self.read_on(scope, immediate, None);
+    }
+
+    pub(super) fn read_on(&mut self, scope: QuotaScope, immediate: bool, source: Option<ConnectionId>) {
         if !self.settings.enabled(scope.provider)
             || !self.settings.accepts_login(&scope)
+            || self.settings.hidden_logins.contains(&scope)
             || self.closing.is_some()
             || self.refresh.get(&scope).is_some_and(|r| r.flight.is_some() || r.shared_with.is_some() || (!immediate && self.now < r.last + FLOOR.max(r.retry_after())))
         {
             return;
         }
-        let Some((&conn, _)) = self.processes.iter().filter(|(_, p)| p.scope == scope && p.can_refresh()).min_by_key(|(_, p)| p.signed_out) else { return };
+        let Some((&conn, _)) = self.processes.iter().filter(|(id, p)| source.is_none_or(|conn| conn == **id) && p.scope == scope && p.can_refresh()).min_by_key(|(_, p)| p.signed_out) else { return };
         let now = self.ms;
         let state = self.refresh.entry(scope).or_insert_with(|| Refresh::new(self.now));
         state.last_read_ms = Some(now);
@@ -253,6 +262,7 @@ impl Engine {
         }
         let complete_read = full || !seen.buckets.is_empty() && previous.is_none_or(|q| q.buckets.iter().all(|m| seen.buckets.iter().any(|b| b.id == m.bucket.id && b.window_minutes == m.bucket.window_minutes && b.used_percent.is_some())));
         let coverage = seen.coverage;
+        let signal = self.quota.continuations.iter().any(|w| w.scope == scope).then(|| seen.clone());
         if !self.quota.observe(scope.clone(), self.ms, seen) {
             if finished {
                 self.usage_done(&scope, false);
@@ -299,6 +309,9 @@ impl Engine {
         if p.catalog_owner && publish_setup {
             let setup = if complete && !signed_out { p.setup.clone() } else { p.setup_status() };
             self.emit(Update::Setup { login: scope.login, provider: scope.provider, target: scope.target.clone(), setup });
+        }
+        if let Some(snapshot) = signal {
+            self.limit_observation(conn, &scope, snapshot);
         }
         self.write(Write::Quota(self.quota.clone()));
         self.emit(Update::Quota(self.quota.clone()));

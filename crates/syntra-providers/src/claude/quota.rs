@@ -136,7 +136,7 @@ impl ClaudeAdapter {
         self.observe(out, coverage, availability, buckets, available.then(|| data["blocked"].as_bool()).flatten())
     }
 
-    pub(super) fn rate(&self, data: &Value, out: &mut Outbox) {
+    pub(super) fn rate(&mut self, data: &Value, now: i64, eligible: bool, out: &mut Outbox) {
         let mut buckets = Vec::new();
         if let Some(entries) = data["unifiedWindows"].as_object() {
             for (id, v) in entries.iter().filter(|(_, v)| v.is_object()) {
@@ -144,7 +144,12 @@ impl ClaudeAdapter {
             }
         }
         if let Some(id) = data["rateLimitType"].as_str() {
-            if !buckets.iter().any(|b| b.id == id) {
+            if let Some(window) = buckets.iter_mut().find(|b| b.id == id) {
+                if matches!(data["status"].as_str(), Some("rejected" | "blocked")) {
+                    window.status = BucketStatus::Exhausted;
+                    window.resets_at_ms = bucket(id, None, data, true).resets_at_ms.or(window.resets_at_ms);
+                }
+            } else {
                 buckets.push(bucket(id, None, data, true))
             }
         }
@@ -153,6 +158,25 @@ impl ClaudeAdapter {
             "rejected" | "blocked" => Some(true),
             _ => None,
         };
+        if eligible {
+            if let Some(stream) = self.streams.get_mut(&Scope::Foreground) {
+                stream.blocked_window = None;
+                let id = string(data, "rateLimitType");
+                let renewable = matches!(id, "five_hour" | "seven_day") || id.starts_with("seven_day_") && id.len() <= 96 && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_');
+                if blocked == Some(true) && renewable && data["isUsingOverage"] != true && data["overageStatus"] != "allowed" {
+                    if let Some(turn) = stream.turn.clone() {
+                        let mut limit = UsageLimit { turn, account: self.account.clone(), limit_id: id.into(), resets_at_ms: None, resumable: self.renewable, windows: Vec::new(), blocking_ids: vec![] };
+                        let seen = QuotaObservation { account: self.account.clone(), plan: self.plan.clone(), availability: QuotaAvailability::Reported, buckets: buckets.clone(), coverage: QuotaCoverage::Patch, blocked };
+                        let model = stream.model.as_deref().or(self.applied.model.as_deref());
+                        limit.remember_windows(ProviderKind::Claude, model, &seen);
+                        if let syntra_core::quota::LimitState::Waiting(at) = limit.assess(ProviderKind::Claude, model, &seen, now) {
+                            limit.resets_at_ms = Some(at);
+                        }
+                        stream.blocked_window = Some(limit);
+                    }
+                }
+            }
+        }
         self.observe(out, QuotaCoverage::Patch, QuotaAvailability::Reported, buckets, blocked)
     }
 

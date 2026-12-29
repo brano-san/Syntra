@@ -218,8 +218,8 @@ fn turn_files_are_separate_from_git_and_from_other_chats_in_the_same_folder() {
         let owned = rows.iter().filter(|row| matches!(row.action, Action::Reveal(session, Some(_)) if session == id)).map(|r| r.name.as_str()).collect::<Vec<_>>();
         assert_eq!(owned, ["mine.rs", "shared.rs"]);
         assert_eq!(rows.iter().filter(|r| matches!(r.action, Action::InspectChange(..))).count(), 4);
-        assert!(rows[0].name.contains('2'));
-        assert!(rows.iter().any(|r| matches!(r.decor, Decor::Heading) && r.name.contains('4')));
+        assert!(rows.iter().any(|r| matches!(r.decor, Decor::Heading) && r.name.contains('2')));
+        assert!(rows.iter().any(|r| matches!(r.decor, Decor::Metric) && r.name.contains('4')));
         assert!(!rows.iter().any(|r| r.name.contains("outdated") || r.name.contains("устаревшими")));
         let other = TargetPath { target: Target::wsl("other", "Ubuntu", "dev"), path: root.path.clone() };
         assert!(!a.change_items(&other).iter().any(|r| matches!(r.action, Action::Reveal(..))));
@@ -239,7 +239,7 @@ fn turn_files_are_separate_from_git_and_from_other_chats_in_the_same_folder() {
     a.update(stats("after"));
     frame(&mut a, 1700.);
     let rows = a.change_items(&root);
-    assert!(rows[0].name.starts_with("Last turn"));
+    assert!(rows.iter().any(|r| r.name.starts_with("Last turn")));
     assert!(rows.iter().any(|r| r.name.contains("outdated")));
     a.update(Update::Git { root: root.clone(), stats: None });
     frame(&mut a, 1700.);

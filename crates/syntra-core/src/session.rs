@@ -23,6 +23,7 @@ pub struct SessionStatus {
     pub failure: Option<FailureKind>,
     pub last_finished_turn: Option<NativeId>,
     pub approvals: Vec<PendingApproval>,
+    pub async_questions: Option<(BlockId, Arc<[Question]>)>,
     pub context: Option<ContextUsage>,
     pub turn_files: Option<Arc<TurnFiles>>,
     pub finished_turns: u32,
@@ -369,6 +370,7 @@ impl SessionState {
             stream.closed.clear();
             stream.errors.clear();
         }
+        self.status.async_questions = None;
         self.status.link = Link::Connecting;
         self.status.worker_history.clear();
         self.status.connection = Some(connection);
@@ -385,6 +387,7 @@ impl SessionState {
 
     pub fn queue_message(&mut self, at_ms: i64, key: NativeId, text: Arc<str>, attachments: Vec<Attachment>, steering: bool) -> u64 {
         self.revision += 1;
+        self.status_dirty |= self.status.async_questions.take().is_some();
         self.main.transcript.user_message(at_ms, key, text, attachments, steering, Delivery::Queued);
         self.revision
     }
@@ -414,7 +417,18 @@ impl SessionState {
         self.revision += 1;
         let SessionEvent { at_ms, scope, event, .. } = envelope;
         let foreground = scope == Scope::Foreground;
+        if foreground && matches!(event, AgentEvent::TextDelta { .. } | AgentEvent::TextFinished { .. } | AgentEvent::UserMessage { .. } | AgentEvent::Disconnected { .. }) {
+            self.status_dirty |= self.status.async_questions.take().is_some();
+        }
         match event {
+            AgentEvent::AsyncQuestions { key, turn, questions } => {
+                if foreground && self.main.turn.as_ref() == Some(&turn) && !questions.is_empty() {
+                    if let Some(id) = self.main.transcript.message_id(&key) {
+                        self.status.async_questions = Some((id, questions));
+                        self.status_dirty = true;
+                    }
+                }
+            }
             AgentEvent::Ready(ready) if foreground => {
                 self.status.effective_model = None;
                 self.status.context = None;
@@ -452,7 +466,15 @@ impl SessionState {
                 self.status.context = Some(context);
             }
             AgentEvent::Disconnected { reason, detail, resumable } if foreground => self.disconnected(at_ms, reason, detail, resumable),
-            AgentEvent::Ready(_) | AgentEvent::SettingsApplied(_) | AgentEvent::Context(_) | AgentEvent::Disconnected { .. } | AgentEvent::ModelsListed { .. } | AgentEvent::CommandResult { .. } | AgentEvent::CommandsListed { .. } | AgentEvent::Quota(_) => {}
+            AgentEvent::Ready(_)
+            | AgentEvent::SettingsApplied(_)
+            | AgentEvent::Context(_)
+            | AgentEvent::Disconnected { .. }
+            | AgentEvent::ModelsListed { .. }
+            | AgentEvent::CommandResult { .. }
+            | AgentEvent::CommandsListed { .. }
+            | AgentEvent::Quota(_)
+            | AgentEvent::UsageLimit(_) => {}
             AgentEvent::OperationFinished { key, result } if foreground && self.main.turn.is_some() && result.status == OperationStatus::Succeeded && !key.as_str().is_empty() => {
                 if let Some((block, cwd)) = self.main.transcript.active_edit(&key).filter(|(id, _)| id.0 as usize >= self.first_turn_block) {
                     let files = self.status.turn_files.get_or_insert_with(Arc::default);
@@ -601,6 +623,7 @@ impl SessionState {
                 self.main.transcript.delivered(message, Delivery::Accepted);
             }
             self.usage = None;
+            self.status.async_questions = None;
             self.turn_settings = self.status.applied.clone();
             self.reported_model = None;
             self.multiple_models = false;
@@ -614,9 +637,11 @@ impl SessionState {
             .max(self.recorded_end);
             self.status.turn_files = None;
             self.edits = Edits::default();
+            if self.status.failure.is_none() || !matches!(origin, TurnOrigin::Worker { .. }) {
+                self.status.failure = None;
+                self.status.last_finished_turn = None;
+            }
             self.status.turn = Some(Turn { id, origin, started_ms: at_ms, interrupting: false });
-            self.status.failure = None;
-            self.status.last_finished_turn = None;
             self.status_dirty = true;
         }
     }
@@ -661,6 +686,7 @@ impl SessionState {
             self.close_approval(at_ms, id, ApprovalResolution::Withdrawn);
         }
         if owner.is_none() {
+            let after_failure = self.status.failure.is_some() && self.status.turn.as_ref().is_some_and(|t| matches!(t.origin, TurnOrigin::Worker { .. }));
             let summary = self.status.turn.as_ref().and_then(|current| {
                 let duration = u64::try_from(at_ms.checked_sub(current.started_ms)?).ok()?;
                 let settings = self.turn_settings.as_ref();
@@ -669,7 +695,7 @@ impl SessionState {
                     .main
                     .transcript
                     .turn_summary(duration, crate::transcript::TurnSummary { started_ms: current.started_ms, ended_ms: at_ms, model, effort: settings.and_then(|s| s.effort.clone()), fast: settings.map(|s| s.fast), usage: self.usage, ..Default::default() });
-                if outcome == TurnOutcome::Completed {
+                if outcome == TurnOutcome::Completed && !after_failure {
                     self.main.transcript.finish_reply(self.first_turn_block as u32, duration, summary.clone());
                 }
                 Some(summary)
@@ -696,6 +722,13 @@ impl SessionState {
                 });
             }
             self.status.turn = None;
+            self.status_dirty = true;
+            if after_failure || outcome != TurnOutcome::Completed {
+                self.status.async_questions = None;
+            }
+            if after_failure {
+                return;
+            }
             self.status.failure = match &outcome {
                 TurnOutcome::Failed { message } => Some(FailureKind::classify(message)),
                 TurnOutcome::Unknown => Some(FailureKind::Session),
@@ -704,7 +737,6 @@ impl SessionState {
             self.status.last_finished_turn = Some(turn.clone());
             self.status.last_outcome = Some(outcome);
             self.status.finished_turns += 1;
-            self.status_dirty = true;
         }
     }
 
@@ -757,9 +789,22 @@ impl SessionState {
     }
 
     pub fn import_record(&mut self, at_ms: i64, record: crate::history::Record) {
+        self.import_record_in(Scope::Foreground, at_ms, record);
+    }
+
+    pub fn import_agent(&mut self, worker: Worker) {
+        if worker.kind != WorkerKind::Agent || worker.status == WorkerStatus::Running || worker.can_stop || worker.can_message || worker.output_path.is_some() {
+            return;
+        }
+        self.revision += 1;
+        self.workers_dirty |= self.workers.upsert(worker.clone());
+        self.record_agent(worker.started_ms.unwrap_or_default(), worker);
+    }
+
+    pub fn import_record_in(&mut self, scope: Scope, at_ms: i64, record: crate::history::Record) {
         use crate::history::Record;
         self.revision += 1;
-        let t = &mut self.main.transcript;
+        let t = &mut self.stream_mut(scope).transcript;
         match record {
             Record::User { key, text, attachments } => t.user_message(at_ms, key, text, attachments, false, Delivery::Accepted),
             Record::Assistant { key, text } => t.text_finished(at_ms, &key, &text),
@@ -772,8 +817,11 @@ impl SessionState {
     }
 
     pub fn finish_import(&mut self) {
-        self.main.transcript.settle(OperationStatus::Unknown, Some(OperationStatus::Unknown));
-        self.main.transcript.close();
+        self.revision += 1;
+        for stream in self.streams.values_mut().chain([&mut self.main]) {
+            stream.transcript.settle(OperationStatus::Unknown, Some(OperationStatus::Unknown));
+            stream.transcript.close();
+        }
     }
 
     pub fn note(&mut self, at_ms: i64, text: &str) {

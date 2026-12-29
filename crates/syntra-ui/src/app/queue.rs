@@ -137,11 +137,17 @@ impl PanelState {
 }
 
 impl Chat {
+    pub(super) fn follow_on_submit(&mut self) {
+        if let Some(s) = self.streams.get_mut(&Scope::Foreground) {
+            s.view.follow_on_submit();
+        }
+    }
+
     pub(super) fn save_draft(&self) -> Effect {
         let session = self.meta.id;
         let current = &self.editor.draft;
         let save = || Effect::SaveDraft { session, draft: current.clone() };
-        if self.outbox.awaiting_slash {
+        if self.clearing.is_some() || self.outbox.awaiting_slash {
             return save();
         }
         let (operation, stored) = if let Some((item, revision)) = &self.outbox.taking {
@@ -251,6 +257,9 @@ impl App {
             let open = c.meta.external_id.clone().map_or_else(|| Open::New { wanted: NativeId::unique() }, Open::Resume);
             self.effects.push(Effect::OpenSession { meta: c.meta.clone(), open });
             c.opened = true;
+        }
+        if matches!(action, QueueAction::Continue | QueueAction::Steer(..)) {
+            c.follow_on_submit();
         }
         if matches!(action, QueueAction::Take(_)) {
             self.focus_field(Field::Composer(id));

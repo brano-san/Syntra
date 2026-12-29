@@ -43,18 +43,20 @@ fn actions_and_images_survive_restart_and_agent_links_open_the_child() {
     s.wait("image viewer", |tree| has(tree, Role::Dialog, "Image viewer") && has(tree, Role::Image, "after.png"));
     s.key(Key::Escape, Mods::NONE);
     s.say(0, "agents 2");
-    s.wait_text("started work");
-    s.wait_text("finished work");
+    s.wait_text("2 agents · 0 tasks");
+    s.wait_text("Agents · 2/2 done");
+    s.click(Role::ToggleButton, "Agents · 2/2 done");
+    s.wait("expanded worker links", |t| nodes(t, Role::Button).iter().any(|n| n.name == "Review changes" && n.bounds.h >= 24.));
     s.click(Role::Button, "Review changes");
     s.wait_text("Checks passed");
     s.click(Role::Button, "Main conversation");
-    s.wait_text("finished work");
+    s.wait_text("Agents · 2/2 done");
     s.resize(2000, 1200, 1.25);
     s.shot("agents-125");
     let mut s = s.restart(true, 1.25);
     s.wait_text("Просмотрел 2 изображения");
     s.wait_text("Просмотрел 1 изображение");
-    s.wait_text("завершил");
+    s.wait_text("Агенты · завершено 2/2");
     assert!(s.node(Role::ToggleButton, "Изменил файл").bounds.y < s.node(Role::ToggleButton, "Выполнил 3 команды").bounds.y);
     s.wait("restored images", |tree| has(tree, Role::Image, "after.png"));
     s.resize(2100, 1350, 1.5);
@@ -62,6 +64,10 @@ fn actions_and_images_survive_restart_and_agent_links_open_the_child() {
     s.resize(1900, 1640, 2.);
     s.shot("narrow-200");
     s.resize(1600, 960, 1.);
+    if !has(&s.tree(), Role::Button, "Review changes") {
+        s.click(Role::ToggleButton, "Агенты · завершено 2/2");
+    }
+    s.wait("expanded worker links", |t| nodes(t, Role::Button).iter().any(|n| n.name == "Review changes" && n.bounds.h >= 24.));
     s.click(Role::Button, "Review changes");
     s.wait_text("Checks passed");
     s.close();

@@ -48,6 +48,9 @@ pub(super) struct Thread {
     revision: u32,
 }
 impl Thread {
+    pub(super) fn link_at(&self, x: f32, y: f32) -> bool {
+        self.visible && self.stream.bounds.contains(x, y) && self.stream.view.link_at(x, y)
+    }
     pub(super) fn blocks_restart(&self) -> bool {
         self.pending.is_some() || !self.editor.preedit.text.is_empty() || !self.editor.draft.text.is_empty() || !self.editor.draft.attachments.is_empty()
     }
@@ -392,7 +395,8 @@ impl App {
         let s = &mut t.stream;
         let context = doc::DocContext { root: &t.root, status: &c.status, find: "", budget: &self.layout_budget, leaves: &[], images: &self.image_info };
         let hit = s.view.invocation(e);
-        let response = s.view.event(e, s.bounds, &mut s.document, &context, &mut vec![]);
+        let mut effects = vec![];
+        let response = s.view.event(e, s.bounds, &mut s.document, &context, &mut effects);
         if response.capture {
             self.capture = Some(Capture::SideDoc(id));
         }
@@ -405,6 +409,11 @@ impl App {
             self.copy_anchor = hit.map(|(_, r)| r);
             self.clipboard = Some(text.into());
             self.copy = None;
+        }
+        for effect in effects {
+            if matches!(effect, Effect::ResolveLink { .. }) {
+                self.route(effect);
+            }
         }
         cx.set_cursor(response.cursor);
     }

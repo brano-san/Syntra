@@ -14,107 +14,80 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="MIT license"></a>
 </p>
 
+[Русская версия](README.ru.md)
+
 ## A native workspace for Claude Code and Codex
 
-**[Syntra](https://github.com/brano-san/syntra) собирает чаты Claude Code и Codex в одном окне на Windows и Linux.** Разместите рядом несколько проектов, разделите окно на панели и перетаскивайте вкладки между ними. Пока один агент запускает тесты, в соседней панели можно читать ответ другого и проверять изменения в файлах.
+Open several agent conversations in one window on Windows or Linux. Split the workspace, drag tabs between panes and review one agent’s changes while another runs tests. Each chat shows its model and execution environment. Press `F8` to jump to a question or approval request.
 
-Через **Настройки → Провайдеры → Добавить провайдера** можно подключить экспериментальные агенты ACP. Понадобится установленная программа с настроенным входом. [Проверенные возможности и ограничения](docs/providers/agent-matrix.md) различаются по агентам. [Руководство по рабочему пространству](docs/design/next.md) описывает выбор модели, работу с панелями и монитор процессов.
+Syntra stores chat history, drafts and window layout locally in SQLite. Sign in through each provider’s CLI. The selected CLI handles messages and attachments according to its provider’s policies. A WSL distribution needs its own installation and sign-in.
 
-В каждом чате видно, где работает агент и какую модель он использует. Общая кнопка в заголовке показывает лимиты Claude и Codex для среды выбранного чата. Нажмите на неё, чтобы увидеть расход и время сброса для каждой среды. Когда агент задаёт вопрос, на вкладке, рядом с чатом и в разделе «В работе» появляется **«Нужен ответ»**. Для запуска команды или правки файла, требующей подтверждения, показано **«Нужно разрешение»**. Нажмите `F8`, чтобы перейти к следующему такому чату.
+![Three conversations with a SQL review, file edits and an approval request in Ubuntu](assets/screenshots/syntra_main.png)
 
-## Free, open source and private
+## Getting started
 
-Syntra хранит историю, черновики и раскладку локально в SQLite. Вход выполняется в самом Claude Code или Codex. Сообщения и вложения обрабатывает выбранная программа по правилам её провайдера. Для WSL нужен отдельный вход внутри дистрибутива.
+1. [Download Syntra](https://github.com/brano-san/syntra/releases/latest) and unpack the x86-64 archive. Run `syntra.exe` on Windows or `bin/syntra` on Linux. Debian and Ubuntu users can also install the amd64 `.deb` and update it through their package manager.
+2. Install Claude Code or Codex and sign in. Make sure `claude` or `codex` runs in the environment you want to use.
+3. Choose **Add project** and select a folder, or start a chat without a project. Pick the provider, model and permissions. The first message binds the chat to its environment.
+4. To work in WSL, open **Settings → Execution environments**. Select the distribution and user and choose **Check installation**. If prompted, copy the sign-in command to PowerShell. It runs the Linux CLI in that distribution. Check sign-in and send your message manually.
 
-![Три чата Syntra с разбором SQL-запроса, изменениями в коде и запросом на запуск команды в Ubuntu](assets/screenshots/syntra_main.png)
+Open **Settings → Providers** to review availability and defaults. **Add provider** lists experimental ACP integrations. Select a provider, review the CLI requirements, enable it and check installation. These integrations use the CLI’s settings and billing. See the [provider matrix](docs/providers/agent-matrix.md) for limitations.
 
-## Native performance on Windows & Linux
+## Working with agents
 
-* **Нативный интерфейс.** Syntra написан на Rust и использует графический движок [Flit](https://github.com/brano-san/Flit). На Windows окно рисуется через Direct3D 11 и DirectWrite, на Linux через OpenGL ES под Wayland и X11. Доступны светлая и тёмная темы, русский и английский языки.
-* **Windows и WSL рядом.** Для каждого чата можно выбрать локальную папку или папку в конкретном дистрибутиве WSL 2. Поиск через `@`, ссылки на файлы и команды работают в среде этого чата. После первого сообщения она закрепляется.
-* **Модель и доступ.** По умолчанию Syntra использует усилие, которое провайдер рекомендует для выбранной модели. В меню совместимых моделей Codex можно включить Fast с повышенным расходом лимита. Режим «Полный доступ» требует подтверждения и разрешает агенту выполнять команды и менять файлы без дополнительных запросов.
-* **Копирование.** Выделите текст мышью и нажмите `Ctrl+C`. Через контекстное меню можно скопировать и всё сообщение.
-* **История длинных чатов.** Syntra загружает текст по мере чтения. В [замерах на Windows](docs/PERFORMANCE.md) первый экран проиндексированной истории на миллион слов открывался за 16 мс по медиане и 28 мс по p95 в уже запущенном приложении.
-* **Изменения проекта.** Нажмите на `+` и `−` у названия проекта, чтобы увидеть ветку и изменённые файлы. Счётчики относятся ко всей рабочей папке, включая изменения за пределами Syntra.
-* **Код и действия агента.** Между ответами видна краткая сводка. Раскройте её, чтобы посмотреть изменения по строкам, вывод команд и прочитанные файлы. Отдельную фоновую задачу можно остановить, пока остальные продолжают работу.
-* **Настройки.** Через поиск можно найти сочетания клавиш, размер текста, подсветку работающих чатов, уведомления и прозрачность фона. [Примеры интерфейса и замеры](docs/design/review.md).
-* **Команды в чате.** Введите `/` для поиска. Создайте ветку через `/fork`, запустите фоновую ветку Claude через `/bg` или отдельную облачную задачу Codex через `/cloud`. В Codex команда `/prompts:` показывает ваши шаблоны, а `/worktree` создаёт отдельную папку для работы с Git.
-* **Подсказки следующего сообщения** включены по умолчанию. После ответа Claude или Codex может предложить продолжение в пустой строке ввода. `Tab` вставляет текст в черновик, `Esc` скрывает его. Фоновые запросы могут расходовать лимиты. Отключить подсказки можно в «Настройки → Чат».
-* **Вопрос по чату.** Нажмите `Ctrl+Shift+B` или введите `/btw вопрос`. В Codex также работает `/side`. Можно уточнить ответ, остановить запрос или вставить ответ в основной черновик. Codex использует контекст текущего чата, Claude получает фрагмент переписки в отдельном процессе. Вопросы расходуют лимит. [Команды и ограничения](docs/providers/slash-commands.md).
-* **Очередь сообщений.** Пишите следующее сообщение, пока агент отвечает. После остановки, сбоя или перезапуска очередь ждёт вашего решения. В Codex можно уточнить текущую задачу через `Ctrl+Enter`.
+* Use **Settings → Accounts** to manage profiles by provider and environment. Removing a profile from the list keeps its CLI sign-in and existing chat bindings. Use **Restore profile** to list it again.
+* Click the usage strip to inspect quota windows, resets and data freshness. Pin an account or follow the active chat. The CPU and RAM display opens the process breakdown.
+* Click the project's added and deleted line counts to see Git changes across the working tree. These include edits made outside Syntra. Expand an activity summary to inspect individual commands, files and results.
+* Select a child agent to read its conversation. Return with **Main conversation**. Press `F8` to cycle through pending requests.
+* Enter `@` to find project files or `/` to search [chat commands](docs/providers/slash-commands.md). Use `/fork` to branch a chat, `/bg` for a Claude background branch or `/cloud` for a separate Codex task. Codex also supports `/prompts:` and `/worktree`.
+* Queue a message while the agent works. After a stop, failure or restart, queued work waits for your decision. In Codex, `Ctrl+Enter` sends a clarification during a turn.
+* Use `/btw` to ask a side question. Codex uses the current context. Claude receives an excerpt in a separate process. Side questions, prompt suggestions and Fast mode can consume additional quota. Disable suggestions under **Settings → Chat**. Press `Tab` to accept a suggestion or `Esc` to dismiss it.
+* Full access allows commands and file edits without further prompts. Enabling it requires confirmation.
 
-## Getting Syntra
+## Keyboard shortcuts
 
-[Скачать Syntra для Windows и Linux](https://github.com/brano-san/syntra/releases/latest) · [Что нового в 0.3.0](docs/releases/0.3.0.md) · [Как обновиться с 0.1.0](docs/architecture/updates.md) · [Установка и пакеты](docs/architecture/installers.md)
+| Action | Keys |
+| --- | --- |
+| All shortcuts | `F1` |
+| New, close, reopen chat | `Ctrl+T`, `Ctrl+W`, `Ctrl+Shift+T` |
+| Search chats and commands, find in chat | `Ctrl+K`, `Ctrl+F` |
+| Split right or down | `Ctrl+D`, `Ctrl+Shift+D` |
+| Maximize or restore pane | `Ctrl+Shift+M` |
+| Focus pane, move tab to pane | `Ctrl+Alt+Arrow`, `Ctrl+Shift+Arrow` |
+| Next tab, numbered tab, reorder | `Ctrl+Tab`, `Ctrl+1…9`, `Ctrl+Shift+PgUp/PgDn` |
+| Previous or next prompt | `Alt+↑`, `Alt+↓` |
+| Jump to prompt, toggle bookmark, exit preview | `Enter`, `Space`, `Esc` |
+| Back or forward | `Alt+←`, `Alt+→` or mouse side buttons |
+| Toggle sidebar, focus input, jump to latest | `Ctrl+B`, `Ctrl+L`, `Ctrl+End` |
+| Attach files, copy selection | `Ctrl+O`, `Ctrl+C` |
+| Chat actions, project actions | `Ctrl+Shift+K`, `Ctrl+Shift+P` |
+| Cycle window regions, ask a side question | `F6`, `Ctrl+Shift+B` |
 
-Распакуйте архив для x86-64. На Windows запустите `syntra.exe`, на Linux — `bin/syntra`. Для установки в домашнюю папку Linux выполните из распакованного каталога `sh scripts/install-linux.sh ./bin/syntra`. Для Debian и Ubuntu доступен пакет `.deb` для amd64. Обновляйте его через пакетный менеджер.
+## Build from source
 
-[Состояние функций и проверок](docs/STATUS.md) приведено отдельно для Windows, WSL и Linux. Для работы установите Claude Code или Codex, выполните вход и убедитесь, что команда `claude` или `codex` доступна в нужной системе.
+Install [Rust](https://rustup.rs/) 1.98 or later. Syntra uses the [Flit](https://github.com/brano-san/Flit) renderer with Direct3D 11 and DirectWrite on Windows, and OpenGL ES on Wayland or X11.
 
-Для WSL откройте **Настройки → Среды выполнения**, найдите нужного пользователя и дистрибутив и нажмите **Проверить установку**. Если Syntra просит войти, нажмите **Как войти**, скопируйте команду для PowerShell, выполните её и нажмите **Проверить вход**. Команда запускает Linux-версию CLI в выбранном дистрибутиве. Учётные данные остаются у провайдера. После входа отправьте сообщение сами.
-
-### Compiling from source
-
-Для сборки из корня репозитория понадобится [Rust](https://rustup.rs/) 1.98 или новее.
-
-#### Windows (MSVC)
-
-На Windows 10 и 11 x64 установите средства сборки Visual Studio для C++ и Windows SDK. Первая команда добавляет цель для сборки помощника WSL, который встраивается в `syntra.exe`.
+On Windows 10 or 11 x64, install Visual Studio C++ Build Tools and the Windows SDK. The first command installs the build target for the embedded WSL helper.
 
 ```powershell
 rustup target add x86_64-unknown-linux-musl
-cargo build --release --locked -p syntra
+cargo build --release --locked -p syntra -j 8
 .\target\release\syntra.exe
 ```
 
-#### Linux (Wayland / X11)
+On Linux, build and run the binary or install it under `~/.local/bin` with the desktop entry and icon.
 
 ```sh
-cargo build --release --locked -p syntra
+cargo build --release --locked -p syntra -j 8
 sh scripts/install-linux.sh
 ```
 
-[Скрипт установки](scripts/install-linux.sh) помещает программу в `~/.local/bin`, добавляет значок и пункт Syntra в меню приложений. Для запуска без установки выполните `./target/release/syntra`.
+The database lives at `%LOCALAPPDATA%\Syntra\syntra.db` on Windows or `~/.local/share/syntra/syntra.db` on Linux. Set `SYNTRA_DATA` to use another directory.
 
-### Первый запуск
+## Contributing
 
-Нажмите «Добавить проект», выберите папку и откройте «Новый чат». Выберите провайдера и режим разрешений. Чтобы начать второй чат рядом, перетащите «Новый чат» к краю панели.
-
-База данных находится в `%LOCALAPPDATA%\Syntra\syntra.db` на Windows и в `~/.local/share/syntra/syntra.db` на Linux. Другую папку можно указать в `SYNTRA_DATA`.
-
-<details>
-<summary>Клавиши и команды</summary>
-
-| Действие | Клавиши |
-| --- | --- |
-| Все клавиши | `F1` |
-| Новый чат, закрыть, вернуть закрытый | `Ctrl+T`, `Ctrl+W`, `Ctrl+Shift+T` |
-| Поиск чатов и команд, поиск в чате | `Ctrl+K`, `Ctrl+F` |
-| Разделить вправо, вниз | `Ctrl+D`, `Ctrl+Shift+D` (или с `\`) |
-| Перейти в соседнюю панель | `Ctrl+Alt+стрелка` |
-| Перенести вкладку в соседнюю панель | `Ctrl+Shift+стрелка` |
-| Следующая вкладка, вкладка по номеру, переставить | `Ctrl+Tab`, `Ctrl+1` … `Ctrl+9`, `Ctrl+Shift+PgUp` / `PgDn` |
-| Предыдущий или следующий запрос | `Alt+↑` / `Alt+↓`, затем стрелки, `Home`, `End`, `PgUp` / `PgDn` |
-| Перейти к запросу, переключить закладку, закрыть просмотр | `Enter`, `Пробел`, `Esc` |
-| Назад и вперёд по запросам и чатам | `Alt+←`, `Alt+→` |
-| Боковая панель, поле ввода, конец ленты | `Ctrl+B`, `Ctrl+L`, `Ctrl+End` |
-| Приложить файлы | `Ctrl+O` |
-| Действия чата, проекта | `Ctrl+Shift+K`, `Ctrl+Shift+P` |
-| Следующий чат, требующий внимания | `F8` |
-| Обход областей окна | `F6` |
-| Отправить, во время ответа — поставить в очередь | `Enter` |
-| Уточнение в идущий ход (Codex) | `Ctrl+Enter` |
-| Вопрос по чату | `Ctrl+Shift+B` |
-| Файл проекта, команда чата | `@`, `/` в поле ввода |
-
-</details>
-
-## Community and contributing
-
-* Сообщайте о проблемах в [GitHub Issues](https://github.com/brano-san/syntra/issues). Укажите ОС, версию провайдера и шаги для воспроизведения. Перед отправкой удалите личные данные из примеров.
-* Перед изменениями прочитайте [описание проекта](docs/PROJECT.md), [архитектуру](docs/architecture/architecture.md) и [решения по реализации](docs/DECISIONS.md).
-* В [плане](docs/ROADMAP.md) собраны ближайшие задачи, в [списке ограничений](docs/KNOWN_ISSUES.md) отмечены известные проблемы.
+Report bugs in [GitHub Issues](https://github.com/brano-san/syntra/issues) with reproduction steps, OS and provider versions. Remove private data first. Read the [project guide](docs/PROJECT.md) and [contributor instructions](AGENTS.md). See the [status](docs/STATUS.md), [known issues](docs/KNOWN_ISSUES.md), [benchmarks](docs/PERFORMANCE.md), [release notes](docs/releases/0.4.0.md), [updates](docs/architecture/updates.md) and [installation guide](docs/architecture/installers.md).
 
 ## License
 
-Код Syntra распространяется по лицензии [MIT](LICENSE). Источники стороннего кода приведены в [THIRD-PARTY.md](THIRD-PARTY.md).
+Syntra is available under the [MIT license](LICENSE). See [third-party notices](THIRD-PARTY.md).

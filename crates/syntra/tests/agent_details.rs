@@ -8,6 +8,7 @@ use syntra_gfx::a11y::Role;
 fn agent_details() {
     let shop = Workshop::new();
     let mut s = shop.start(false, 1600, 900, 1.);
+    s.event(syntra_gfx::input::Event::ReducedMotion(true));
     s.open_workers();
     let settled = std::time::Instant::now();
     s.wait("workers menu", |_| settled.elapsed() >= std::time::Duration::from_millis(180));

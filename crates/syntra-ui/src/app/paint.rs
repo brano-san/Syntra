@@ -82,6 +82,7 @@ impl Surface {
         self.parent.hash(&mut hasher);
         std::mem::discriminant(&a).hash(&mut hasher);
         match &a {
+            Action::WorkerControl(op) => op.hash(&mut hasher),
             Action::Stream(id, child) => (id, child).hash(&mut hasher),
             Action::InspectWorker(id, run) => (id, run).hash(&mut hasher),
             Action::StopGroup(id, conn, kind, runs) => (id, conn, kind, runs).hash(&mut hasher),
@@ -148,7 +149,12 @@ impl Surface {
         }
         let color = if a == Action::Disabled { p.secondary } else { p.text };
         center(ui, r, text, Style::Control, color);
-        self.put(r, a, Role::Button, name);
+        if let Some(n) = self.put(r, a, Role::Button, name) {
+            if !name.is_empty() && (text.is_empty() || text.chars().all(|c| !c.is_alphanumeric()) || ui.hovered(r) && ui.measure(text, Style::Control) > r.w) {
+                n.show_help = true;
+                n.help = Some(name.into());
+            }
+        }
     }
 }
 impl App {
@@ -169,7 +175,8 @@ impl App {
         };
         let mut p = if dark { DARK } else { LIGHT };
         let look = &self.settings.appearance;
-        p.reading_font = look.reading_font;
+        self.preferences.missing_fonts = [!gfx.set_ui_family(&look.ui_family), !gfx.set_reading_family(&look.reading_family), !gfx.set_mono_family(&look.code_family)];
+        p.reading_font = if look.reading_family.is_empty() { look.reading_font.min(2) } else { 3 };
         p.line_height = look.line_height;
         p.collapse_prompts = look.collapse_prompts;
         p.accent = match look.accent {
@@ -197,7 +204,11 @@ impl App {
             _ => p.accent,
         };
         let alpha = look.transparent && gfx.supports_transparency;
-        gfx.request_blur = alpha && look.blur && gfx.supports_blur;
+        gfx.request_blur = alpha && look.blur && gfx.supports_blur && look.blur_strengths.is_none();
+        let [window_blur, sidebar_blur, chat_blur] = if alpha && gfx.supports_regional_blur && look.blur_strengths.is_some() { look.blur_levels() } else { [0; 3] };
+        let window_blur = if look.background < 100 { window_blur } else { 0 };
+        let sidebar_blur = if look.sidebar < 100 { sidebar_blur } else { 0 };
+        let chat_blur = if look.conversation < 100 { chat_blur } else { 0 };
         let opacity = |percent: u8| if alpha { ((percent.clamp(65, 100) as u16 * 255 + 50) / 100) as u8 } else { 255 };
         let window = p.window.alpha(opacity(look.background));
         let chat = p.background.alpha(opacity(look.conversation));
@@ -209,6 +220,7 @@ impl App {
         } else {
             self.splits = Default::default();
         }
+        self.surface.worker_motion.capture(gfx, self.popup.is_none() && show_panes && !self.gallery.visible());
         gfx.begin(if alpha { Color::rgba(0) } else { p.background });
         self.refresh_docs |= gfx.atlas_reset;
         self.sync_sides();
@@ -298,50 +310,79 @@ impl App {
         if show_panes && self.splits.advance(&mut self.solved, self.space, ui.now, ui.animate && !resizing) {
             ui.animate();
         }
-        let navigation = self.current().and_then(|id| self.chats.get(&id)).and_then(Chat::current).map(|s| s.view.history_available()).unwrap_or_default();
+        let navigation = self
+            .current()
+            .and_then(|id| self.chats.get(&id))
+            .map(|chat| {
+                let (back, forward) = chat.current().map(|s| s.view.history_available()).unwrap_or_default();
+                (back || matches!(chat.scope, Scope::Worker(_)), forward || chat.next_child.as_ref().is_some_and(|w| chat.workers.get(w).is_some()))
+            })
+            .unwrap_or_default();
         let surface = &mut self.surface;
+        surface.worker_motion.advance(
+            &mut ui,
+            self.popup.as_ref().and_then(|pop| match pop.kind {
+                Panel::Workers(id, _) | Panel::Confirm(id, ..) => Some(id),
+                _ => None,
+            }),
+        );
         surface.feedback.begin();
         surface.hits.clear();
         surface.worker_space.clear();
         surface.clip = None;
         surface.actions.clear();
-        surface.visible_hint = None;
         surface.begin_tree();
         surface.node(1, None, Role::Window, "Syntra", self.size);
         surface.parent = 1;
         surface.region = Some(Region::Title);
         ui.gfx.dl.rect(Rect::new(0., 0., w, bar), window);
-        let controls_right = self.process_toolbar(&mut ui, w, bar);
+        if window_blur > 0 {
+            ui.gfx.blur_regions.push((Rect::new(0., 0., w, bar).snap(), window_blur));
+        }
+        let controls_right = w;
         let available = self.update_available();
         let surface = &mut self.surface;
-        for (i, (hint, label, a)) in [(L::Sidebar, "◫", Action::Sidebar), (L::Settings, "", Action::Open(Panel::Settings)), (L::Back, "←", Action::Back(true)), (L::Forward, "→", Action::Back(false))].into_iter().enumerate() {
-            if i > 1 && controls_right < 350. * k {
+        for (i, (hint, a)) in [(L::Sidebar, Action::Sidebar), (L::Settings, Action::Open(Panel::Settings)), (L::Back, Action::Back(true)), (L::Forward, Action::Back(false))].into_iter().enumerate() {
+            if i > 1 && controls_right < 395. * k {
                 break;
             }
             let r = Rect::new((6. + i as f32 * 32.) * k, 2. * k, 32. * k, 32. * k);
             let unavailable = matches!(a,Action::Back(true) if self.past.is_empty() && !navigation.0) || matches!(a,Action::Back(false) if self.future.is_empty() && !navigation.1);
-            if hint == L::Settings {
+            if matches!(hint, L::Settings | L::Sidebar) {
                 let pointer_over = ui.hovered(r);
                 if let Some(color) = surface.feedback.hover(&mut ui, r, pointer_over) {
                     ui.gfx.dl.round_rect(r.inset(1., 2.), color, 5. * k)
                 }
                 sidebar_icon(&mut ui, hint, r.x + 16. * k, r.y + 16. * k);
-                if available {
+                if available && hint == L::Settings {
                     ui.gfx.dl.circle(Rect::new(r.right() - 8. * k, r.y + 3. * k, 6. * k, 6. * k), p.accent);
                 }
                 if let Some(n) = surface.put(r, a, Role::Button, l.t(hint)) {
-                    if available {
+                    n.show_help = true;
+                    n.help = Some(l.t(hint).into());
+                    if available && hint == L::Settings {
                         n.help = Some(ui.say("Update available in About Syntra", "Доступно обновление в разделе «О Syntra»").into());
                     }
                 }
             } else {
-                surface.button(&mut ui, r, if unavailable { Action::Disabled } else { a }, l.t(hint), label)
+                surface.button(&mut ui, r, if unavailable { Action::Disabled } else { a }, l.t(hint), "");
+                let ink = if unavailable {
+                    p.decoration
+                } else if ui.hovered(r) {
+                    p.text
+                } else {
+                    p.secondary
+                };
+                let direction = if hint == L::Back { -1. } else { 1. };
+                let point = |(x, y): (f32, f32)| (r.x + (16. + x * direction) * k, r.y + (16. + y) * k);
+                ui.gfx.dl.polyline(&[(-6., 0.), (6., 0.)].map(point), 1.5 * k, ink);
+                ui.gfx.dl.polyline(&[(1., -5.), (6., 0.), (1., 5.)].map(point), 1.5 * k, ink);
             }
         }
-        let left = if controls_right < 350. * k { 74. } else { 138. } * k;
+        let left = if controls_right < 395. * k { 74. } else { 138. } * k;
         let mut right = controls_right - 146. * k;
         let reserve = if self.settings.show_limits && self.settings.quota_providers().next().is_some() { 24. * k } else { 0. };
-        if self.held.is_none() && right - left >= 68. * k + reserve {
+        if self.held.is_none() && right - left >= 126. * k + reserve {
             right -= 30. * k;
             let area = Rect::new(right, 3. * k, 30. * k, 30. * k);
             let active = self.layout.focus_history().len() > 1 && !self.stats.open;
@@ -363,11 +404,19 @@ impl App {
                 }
             }
         }
-        let tools = if self.layout.focus_history().len() > 1 && w >= 1000. * k && right - w * 0.5 >= 154. * k { 98. } else { 38. };
-        let quota_end = right - tools * k;
-        let edge = self.quota_toolbar(&mut ui, Rect::new(left, 0., (quota_end - left).max(0.), bar));
+        let metrics = if self.show_process_usage() { 36. * k } else { 0. };
+        let slots = if right - left >= 60. * k + reserve + metrics && self.current().is_some() {
+            2.
+        } else if right - left >= 30. * k + reserve {
+            1.
+        } else {
+            0.
+        };
+        let tools_left = right - slots * 30. * k;
+        let quota_end = if tools_left - left >= 36. * k + reserve { self.process_toolbar(&mut ui, tools_left, bar) } else { tools_left };
+        self.quota_toolbar(&mut ui, Rect::new(left, 0., (quota_end - left).max(0.), bar));
         if self.held.is_none() {
-            self.pane_toolbar(&mut ui, edge + 8. * k, right);
+            self.pane_toolbar(&mut ui, tools_left, right);
         }
         let surface = &mut self.surface;
         surface.hits.set_layer(5);
@@ -388,6 +437,9 @@ impl App {
             return FrameOutcome { next: ui.next_frame, ime: None };
         }
         let pointer = ui.pointer;
+        if sidebar_blur > 0 && inset > 0. {
+            ui.gfx.blur_regions.push((Rect::new(0., bar, inset, h - bar).snap(), sidebar_blur));
+        }
         ui.pointer = pointer.filter(|&(x, y)| x >= side || y < bar);
         if self.stats.open {
             self.draw_stats(&mut ui, Rect::new(inset, bar, w - inset, h - bar));
@@ -412,7 +464,15 @@ impl App {
                     self.acknowledge(s);
                 }
                 if alpha {
-                    ui.gfx.dl.rect(Rect::new(visible.x, visible.y + 34. * k, visible.w, (visible.h - 34. * k).max(0.)), chat);
+                    let tabs = Rect::new(visible.x, visible.y, visible.w, visible.h.min(34. * k));
+                    let conversation = Rect::new(visible.x, tabs.bottom(), visible.w, (visible.h - tabs.h).max(0.));
+                    ui.gfx.dl.rect(conversation, chat);
+                    if window_blur > 0 {
+                        ui.gfx.blur_regions.push((tabs.snap(), window_blur));
+                    }
+                    if chat_blur > 0 && conversation.h >= 1. {
+                        ui.gfx.blur_regions.push((conversation.snap(), chat_blur));
+                    }
                 }
                 let first = ui.gfx.dl.instances.len();
                 self.tabs(&mut ui, id, r);
@@ -479,9 +539,12 @@ impl App {
             let first = ui.gfx.dl.instances.len();
             ui.pointer = self.pointer;
             self.draw_popup(&mut ui, &mut ime);
-            if !self.popup.as_ref().is_some_and(|p| p.confirmation() || matches!(p.kind, Panel::Select(_, Selector::Model | Selector::Effort))) {
+            if !self.popup.as_ref().is_some_and(|p| p.confirmation() || matches!(p.kind, Panel::Link(..) | Panel::Workers(..) | Panel::Confirm(..) | Panel::Select(_, Selector::Model | Selector::Effort))) {
                 self.transitions.popup(&mut ui, field, first);
             }
+        }
+        if self.popup.is_none() {
+            self.surface.worker_motion.exit(&mut ui);
         }
         if self.gallery.visible() {
             ime = None;
@@ -610,7 +673,11 @@ impl App {
         let k = ui.scale;
         let p = ui.palette;
         let desired = if let Some(pop) = &self.popup {
-            if pop.editable() && (pop.kind != Panel::Settings || self.preferences.query) {
+            if let Some(op) = pop.worker_list.control(pop.field) {
+                Some(op)
+            } else if pop.kind == Panel::Settings && self.settings_focus().is_some() {
+                self.settings_focus()
+            } else if pop.editable() && (pop.kind != Panel::Settings || self.preferences.query) {
                 Some(Action::Field(Field::Dialog(pop.field)))
             } else {
                 pop.entries.get(pop.selected).map(|i| i.action.clone())
@@ -631,13 +698,9 @@ impl App {
                 self.surface.tree.focus = Some(node);
             }
         }
-        if self.tabbed && self.popup.as_ref().is_some_and(|pop| matches!(pop.kind, Panel::Workers(..))) {
-            if let Some(node) = self.surface.tree.nodes.iter().find(|n| Some(n.id) == self.surface.tree.focus && n.role == Role::MenuItem) {
-                if ui.measure(&node.name, Style::Control) > node.bounds.w - 210. * k && matches!(desired, Some(Action::Stream(_, Some(_)))) {
-                    self.draw_tip(ui, &node.name, node.bounds.x, node.bounds.y);
-                    return;
-                }
-            }
+        if self.popup.as_ref().is_some_and(|pop| matches!(pop.kind, Panel::Workers(..) | Panel::Confirm(..))) {
+            self.worker_tip(ui);
+            return;
         }
         if self.draw_attachment_preview(ui) {
             return;
@@ -652,34 +715,28 @@ impl App {
             return;
         };
         let (id, a, _) = &self.surface.actions[hit.action];
-        if self.surface.visible_hint == Some(*id) {
-            return;
-        }
         if self.hover_id != Some(*id) || self.hover.as_ref() != Some(a) {
             self.hover = None;
             self.hover_id = None;
             return;
         }
-        if matches!(a, Action::Dismiss | Action::FoldWorking | Action::Doc(_) | Action::Focus(_) | Action::Field(_) | Action::Divider(..) | Action::Resize) {
+        if matches!(a, Action::FoldWorking | Action::Doc(_) | Action::Focus(_) | Action::Field(_) | Action::Divider(..) | Action::Resize) {
             return;
         }
         if self.copied.is_some_and(|(anchor, _)| anchor.contains(x, y)) {
             return;
         }
         let Some(n) = self.surface.tree.nodes.iter().find(|n| n.id == *id) else { return };
-        if matches!(n.role, Role::Window | Role::Pane | Role::Tree | Role::Menu | Role::Dialog | Role::TabList | Role::List | Role::Heading) || n.help.is_none() && (!n.enabled || matches!(n.role, Role::Text | Role::Status | Role::Alert | Role::ProgressBar)) {
+        if matches!(n.role, Role::Window | Role::Pane | Role::Tree | Role::Menu | Role::Dialog | Role::TabList | Role::List | Role::Heading) {
             return;
         }
-        if (n.role == Role::MenuItem || (n.role == Role::Tab && matches!(a, Action::Setting(_)))) && n.help.as_deref().is_none_or(|s| s == n.name) && n.value.is_none() && ui.measure(&n.name, Style::Control) <= n.bounds.w - 44. * ui.scale {
-            return;
-        }
+        let Some(msg) = n.tooltip() else { return };
         let delay = Duration::from_millis(550);
         let elapsed = ui.now.saturating_duration_since(self.hover_since);
         if elapsed < delay {
             ui.wake_in(delay - elapsed);
             return;
         }
-        let msg = n.help.as_deref().unwrap_or(&n.name);
         if self.popup.as_ref().is_some_and(|p| matches!(p.kind, Panel::Select(_, Selector::Effort))) {
             self.anchored_tip(ui, msg, x, n.bounds.y, n.bounds.bottom());
         } else {
@@ -803,9 +860,14 @@ impl App {
             let chat = self.session(t.id).and_then(|id| self.chats.get(&id));
             let title = chat.map_or(l.t(L::New).into(), |c| self.codex_tab_title(c, l));
             let mut x = tab.x + 10. * k;
-            if let Some(c) = chat.filter(|c| c.meta.project.0 != 0) {
+            if let Some(c) = chat.filter(|c| c.meta.project.0 != 0 || c.meta.projectless()) {
                 if self.settings.project_icons && tab.w >= 80. * k {
-                    self.icon(ui, c.meta.project, Rect::new(x, r.y + 9. * k, 16. * k, 16. * k));
+                    let art = Rect::new(x, r.y + 9. * k, 16. * k, 16. * k);
+                    if c.meta.projectless() {
+                        sidebar::chat_icon(ui, art);
+                    } else {
+                        self.icon(ui, c.meta.project, art);
+                    }
                     x += 22. * k
                 }
             }
@@ -848,6 +910,10 @@ impl App {
                         }
                     }
                     n.help = Some(help);
+                    n.show_help = true;
+                } else if ui.hovered(label) && ui.measure(&title, Style::Control) > label.w {
+                    n.help = Some(title.to_string());
+                    n.show_help = true;
                 }
             }
             if close && tab.w >= 28. * k {
@@ -885,6 +951,7 @@ impl App {
         ui.gfx.dl.rect(Rect::new(r.x, r.y + h - k, r.w, k), p.border)
     }
     fn preview<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>) {
+        self.sidebar_preview(ui);
         let Some((x, y)) = self.pointer.filter(|&(x, y)| matches!(&self.capture, Some(Capture::Drag(d)) if d.moving && !matches!(d.origin, Action::Expand(_)) && (d.entry().is_none() || !self.on_side(x, y)))) else {
             self.transitions.preview(ui, None);
             return;
@@ -1028,6 +1095,10 @@ fn sidebar_icon<B: TextBackend>(ui: &mut Ui<'_, B>, icon: L, x: f32, y: f32) {
     let rect = |dx: f32, dy: f32, w: f32, h: f32| Rect::new(x + dx * k, y + dy * k, w * k, h * k);
     let dl = &mut ui.gfx.dl;
     match icon {
+        L::Sidebar => {
+            dl.outline(rect(-8., -7., 16., 14.), color, 2.5 * k, stroke);
+            dl.polyline(&[(x - 2.5 * k, y - 6.5 * k), (x - 2.5 * k, y + 6.5 * k)], stroke, color);
+        }
         L::New | L::EnableProvider => {
             dl.round_rect(rect(-6., -0.7, 12., 1.4), color, k);
             dl.round_rect(rect(-0.7, -6., 1.4, 12.), color, k)
@@ -1070,7 +1141,6 @@ fn describe_mark(node: &mut Node, l: Lang, state: Option<L>) {
         node.name.push_str(" · ");
         node.name.push_str(l.t(label));
     }
-    node.help = Some(node.name.clone());
 }
 
 fn chat_label(c: &Chat) -> Option<L> {

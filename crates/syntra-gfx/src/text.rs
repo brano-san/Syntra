@@ -14,6 +14,7 @@ pub enum FontFamily {
     Icons,
     Mono,
     Serif,
+    Reading,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -102,6 +103,9 @@ pub trait TextBackend {
     fn families(&mut self) -> Vec<String> {
         Vec::new()
     }
+    fn set_reading_family(&mut self, name: &str) -> bool {
+        name.is_empty()
+    }
     fn set_mono_family(&mut self, name: &str) -> bool {
         name.is_empty()
     }
@@ -175,7 +179,12 @@ const ELLIPSIS: &str = "…";
 pub struct Gfx<B: TextBackend> {
     pub text: B,
     pub supports_transparency: bool,
+    pub contrast_mode: bool,
+    pub system_effects_disabled: bool,
+    pub renderer: &'static str,
     pub supports_blur: bool,
+    pub supports_regional_blur: bool,
+    pub blur_regions: Vec<(Rect, u8)>,
     pub request_blur: bool,
     pub dl: DrawList,
     pub uploads: Uploads,
@@ -190,6 +199,10 @@ pub struct Gfx<B: TextBackend> {
     ui_family: String,
     ui_found: bool,
     mono_family: String,
+    mono_found: bool,
+    reading_family: String,
+    reading_found: bool,
+    font_revision: u32,
     mode: GlyphMode,
 }
 
@@ -204,7 +217,12 @@ impl<B: TextBackend> Gfx<B> {
         Self {
             text,
             supports_transparency: true,
+            contrast_mode: false,
+            system_effects_disabled: false,
+            renderer: if cfg!(windows) { "Direct3D 11" } else { "OpenGL" },
             supports_blur: false,
+            supports_regional_blur: false,
+            blur_regions: Vec::new(),
             request_blur: false,
             dl: DrawList::default(),
             uploads: Uploads::default(),
@@ -219,6 +237,10 @@ impl<B: TextBackend> Gfx<B> {
             ui_family: String::new(),
             ui_found: true,
             mono_family: String::new(),
+            mono_found: true,
+            reading_family: String::new(),
+            reading_found: true,
+            font_revision: 0,
             mode: GlyphMode::default(),
         }
     }
@@ -231,26 +253,45 @@ impl<B: TextBackend> Gfx<B> {
         self.mode
     }
 
-    pub fn set_mono_family(&mut self, name: &str) {
+    pub fn font_revision(&self) -> u32 {
+        self.font_revision
+    }
+
+    fn fonts_changed(&mut self) {
+        self.shapes.clear();
+        self.metrics.clear();
+        self.font_revision = self.font_revision.wrapping_add(1);
+    }
+
+    pub fn set_mono_family(&mut self, name: &str) -> bool {
         if self.mono_family != name {
-            self.text.set_mono_family(name);
+            self.mono_found = self.text.set_mono_family(name);
             self.mono_family = name.to_owned();
-            self.shapes.clear();
-            self.metrics.clear();
+            self.fonts_changed();
         }
+        self.mono_found
+    }
+
+    pub fn set_reading_family(&mut self, name: &str) -> bool {
+        if self.reading_family != name {
+            self.reading_found = self.text.set_reading_family(name);
+            self.reading_family = name.to_owned();
+            self.fonts_changed();
+        }
+        self.reading_found
     }
 
     pub fn set_ui_family(&mut self, name: &str) -> bool {
         if self.ui_family != name {
             self.ui_found = self.text.set_ui_family(name);
             self.ui_family = name.to_owned();
-            self.shapes.clear();
-            self.metrics.clear();
+            self.fonts_changed();
         }
         self.ui_found
     }
 
     pub fn begin(&mut self, clear: Color) {
+        self.blur_regions.clear();
         self.dl.reset(clear);
         self.shapes.oversized = ShapedText::default();
         self.atlas_reset = false;

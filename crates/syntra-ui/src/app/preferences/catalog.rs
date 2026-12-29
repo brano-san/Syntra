@@ -3,6 +3,19 @@ use super::*;
 impl App {
     pub(in crate::app) fn settings_entries(&self, p: &Popup) -> Vec<Item> {
         let query = p.editor.draft.text.trim().to_lowercase();
+        if let Route::Fonts(role) = self.preferences.route {
+            return self.font_rows(role, &query);
+        }
+        if !matches!(self.preferences.route, Route::Root) || self.preferences.page == Page::Accounts {
+            let mut rows = self.options(self.preferences.page);
+            if !query.is_empty() && !matches!(self.preferences.route, Route::Confirm(_)) {
+                rows.retain(|i| matches!(i.action, A::Setting(Setting::Return)) || format!("{} {} {}", i.name, i.detail, i.value.as_deref().unwrap_or_default()).to_lowercase().contains(&query));
+                if rows.iter().all(|i| matches!(i.action, A::Setting(Setting::Return))) {
+                    rows.push(Item::new(self.lang().t(L::Empty), A::Disabled));
+                }
+            }
+            return rows;
+        }
         if query.is_empty() {
             return self.options(self.preferences.page);
         }
@@ -91,26 +104,62 @@ impl App {
                 if self.preferences.transparent {
                     rows.push(switch(say("Transparent backgrounds", "Прозрачный фон"), say("Keep controls, images and text opaque", "Текст, изображения и элементы управления останутся непрозрачными"), look.transparent, Setting::Transparent));
                     if look.transparent {
-                        rows.extend([
-                            range(say("Window opacity", "Непрозрачность окна"), say("Title bar and tab strip", "Заголовок и полоса вкладок"), RangeKind::Window),
-                            range(say("Sidebar opacity", "Непрозрачность панели"), say("Projects and chat list", "Список проектов и чатов"), RangeKind::Sidebar),
-                            range(say("Chat opacity", "Непрозрачность чата"), say("Conversation background", "Фон переписки"), RangeKind::Chat),
-                        ]);
+                        for (label, hint, kind, blur_label, surface) in [
+                            (say("Window opacity", "Непрозрачность окна"), say("Title bar and tab strip", "Заголовок и полоса вкладок"), RangeKind::Window, say("Window blur", "Размытие окна"), BlurSurface::Window),
+                            (say("Sidebar opacity", "Непрозрачность панели"), say("Projects and chat list", "Список проектов и чатов"), RangeKind::Sidebar, say("Sidebar blur", "Размытие панели"), BlurSurface::Sidebar),
+                            (say("Chat opacity", "Непрозрачность чата"), say("Conversation background", "Фон переписки"), RangeKind::Chat, say("Chat blur", "Размытие чата"), BlurSurface::Chat),
+                        ] {
+                            rows.push(range(label, hint, kind));
+                            if self.preferences.regional_blur {
+                                rows.push(range(blur_label, say("0% turns off blur for this area", "0% отключает размытие в этой области"), RangeKind::Blur(surface)));
+                            }
+                        }
                         let blur = say("Backdrop blur", "Размытие фона");
-                        if self.preferences.blur {
+                        if self.preferences.regional_blur {
+                            rows.push(Item::new(say("Reset blur", "Сбросить размытие"), A::Setting(Setting::ResetBlur)).help(say("Turn off blur in all three areas", "Отключить размытие во всех трёх областях")));
+                        } else if self.preferences.blur {
                             let hint = if cfg!(target_os = "linux") {
                                 say("Request blur behind transparent areas. The effect depends on your compositor", "Запрашивает размытие за прозрачными областями окна. Эффект зависит от поддержки в оконной системе")
                             } else {
-                                say("Soften the desktop behind transparent areas", "Размывает рабочий стол за прозрачными областями окна")
+                                say("Only whole-window blur is available on this system", "Система поддерживает только общее размытие окна")
                             };
                             rows.push(switch(blur, hint, look.blur, Setting::Blur));
                         } else {
-                            rows.push(Item::new(blur, A::Disabled).help(say("Native blur is unavailable with this compositor or system appearance", "Система или текущие параметры оформления не поддерживают размытие")));
+                            let hint = if self.preferences.system_effects_disabled {
+                                say("For blur, turn on Transparency effects in Windows Settings → Personalization → Colors", "Для размытия включите «Эффекты прозрачности» в параметрах Windows → Персонализация → Цвета")
+                            } else {
+                                say("The compositor does not support blur. Background opacity is still adjustable.", "Композитор не поддерживает размытие. Непрозрачность фона можно настраивать.")
+                            };
+                            rows.push(Item::new(blur, A::Disabled).help(hint));
                         }
                     }
                 } else {
-                    rows.push(Item::new(say("Transparent backgrounds", "Прозрачный фон"), A::Disabled).help(say("Unavailable with the current window compositor", "Текущий оконный композитор не поддерживает прозрачность")))
+                    let hint = if self.preferences.contrast_mode {
+                        say(
+                            "A Windows contrast theme is active. Switch to a standard theme under Accessibility → Contrast themes to use transparency.",
+                            "Включена контрастная тема Windows. Чтобы использовать прозрачность, выберите обычную тему в разделе «Специальные возможности» → «Контрастные темы».",
+                        )
+                    } else if cfg!(windows) {
+                        say("DirectComposition is unavailable. Check your display driver and restart Syntra in a local desktop session.", "DirectComposition недоступен. Проверьте драйвер видеокарты и перезапустите Syntra в локальном сеансе Windows.")
+                    } else {
+                        say("Enable compositing and an alpha-capable display visual, then restart Syntra.", "Включите композитный менеджер и поддержку альфа-канала, затем перезапустите Syntra.")
+                    };
+                    rows.push(Item::new(say("Transparent backgrounds", "Прозрачный фон"), A::Disabled).help(hint))
                 }
+                rows.push(self.font_button(Select::InterfaceFont));
+                let footer = v.footer;
+                rows.extend([
+                    Item::new(say("Below the composer", "Под полем ввода"), A::Disabled).decor(Decor::Heading),
+                    switch(t(L::Project), say("Choose a project here or through Chat actions → Chat settings", "Выбор проекта здесь или через Действия с чатом → Параметры чата"), footer.project, Setting::FooterProject),
+                    switch(say("Execution environment", "Среда выполнения"), say("Local or a specific WSL distribution", "Локально или конкретный дистрибутив WSL"), footer.target, Setting::FooterTarget),
+                    switch(say("Agents and tasks", "Агенты и задачи"), say("Show the count when this chat has workers", "Счётчик задач и агентов текущего чата"), footer.workers, Setting::FooterWorkers),
+                    switch(t(L::Model), say("Provider and model name", "Провайдер и название модели"), footer.model, Setting::FooterModel),
+                    switch(t(L::Effort), say("Reasoning level for the next turn", "Уровень рассуждения для следующего хода"), footer.effort, Setting::FooterEffort),
+                    switch(say("Remaining context", "Свободный контекст"), say("Ring and percentage. A dash means no estimate is available", "Кольцо и процент. Прочерк означает, что нет данных"), footer.context, Setting::FooterContext),
+                    switch(t(L::Permissions), say("Permission mode for this chat", "Режим разрешений текущего чата"), footer.permissions, Setting::FooterPermissions),
+                    switch(say("Codex status line", "Строка состояния Codex"), say("Extra details selected with /statusline", "Дополнительные сведения, выбранные через /statusline"), footer.status, Setting::FooterStatus),
+                    switch(say("Codex pet", "Питомец Codex"), say("Show the pet selected with /pet", "Показывать питомца, выбранного через /pet"), footer.pet, Setting::FooterPet),
+                ]);
                 rows
             }
             Page::Chat => vec![
@@ -133,7 +182,8 @@ impl App {
                     v.prompt_suggestions,
                     Setting::PromptSuggestions,
                 ),
-                menu(say("Reading font", "Шрифт сообщений"), say("Text in the conversation", "Основной текст переписки"), Select::Font),
+                self.font_button(Select::Font),
+                self.font_button(Select::CodeFont),
                 menu(say("Line height", "Высота строки"), say("At 100% text size", "При размере текста 100%"), Select::Line),
                 menu(say("Activity detail", "Детализация активности"), say("Group commands, files and images in the conversation", "Группировка команд, файлов и изображений в переписке"), Select::Activity),
                 switch(say("Collapse long user messages", "Сворачивать длинные сообщения"), say("Show the beginning of prompts longer than 10 lines", "Показывать начало ваших сообщений длиннее 10 строк"), v.appearance.collapse_prompts, Setting::CollapsePrompts),
@@ -147,9 +197,15 @@ impl App {
                 switch(say("Recent chats", "Недавние чаты"), say("Show recently opened conversations in the sidebar", "Показать недавно открытые чаты в боковой панели"), v.sidebar.recent, Setting::Recent),
             ],
             Page::Providers => self.provider_rows(),
+            Page::Accounts => self.account_settings(),
             Page::Permissions => vec![self.access_item()],
             Page::Hosts => self.environments(),
             Page::Usage => vec![
+                menu(
+                    say("When a usage limit is reached", "При достижении лимита"),
+                    say("Automatic mode continues interrupted chats, including background chats, once after a verified reset. You can cancel in the chat.", "После проверки сброса автоматический режим один раз продолжит даже фоновые чаты. Отменить можно в чате."),
+                    Select::LimitPolicy,
+                ),
                 switch(say("Usage limits", "Лимиты провайдеров"), say("Show available limits for the current environment", "Показывать доступные лимиты текущей среды"), v.show_limits, Setting::Limits),
                 switch(say("Show reset time", "Показывать время сброса"), say("Show when the allowance resets", "Показывать, когда обновится лимит"), v.reset_times, Setting::Countdown),
                 switch(
@@ -177,6 +233,7 @@ impl App {
                 switch(say("Only in the background", "Только в фоновом режиме"), say("When the window is minimized or out of focus", "Когда окно свёрнуто или не в фокусе"), v.notifications.background_only, Setting::NotifyBackground),
                 switch(say("Other chats", "Другие чаты"), say("When Syntra is focused and the chat is hidden, unless background only", "Если Syntra в фокусе и чат скрыт, кроме режима «Только в фоне»"), v.notifications.other_chats, Setting::NotifyOthers),
                 switch(say("Sounds", "Звуки"), say("Use the system notification sound", "Системный звук уведомления"), v.notifications.sounds, Setting::NotifySounds),
+                switch(say("Chat titles", "Названия чатов"), say("Show the chat title in desktop notifications", "Показывать название чата в системных уведомлениях"), v.notifications.show_titles(), Setting::NotifyTitles),
                 switch(say("Message previews", "Предпросмотр сообщений"), say("Show status and duration, never message or command text", "Статус и время работы без текста сообщений и команд"), v.notifications.previews, Setting::NotifyPreviews),
                 switch(say("Respect Do Not Disturb", "Учитывать режим «Не беспокоить»"), say("Skip delivery if detectable. System restrictions always apply.", "Пропускать при обнаружении. Ограничения ОС действуют всегда."), v.notifications.quiet, Setting::NotifyQuiet),
                 switch(say("Reply finished", "Ответ готов"), say("The main conversation has finished a turn", "Завершён ход в основном чате"), v.notifications.replies, Setting::NotifyReplies),
@@ -216,7 +273,7 @@ impl App {
                 rows.extend(self.update_rows());
                 rows.extend([
                     Item::new(say("Application details", "Сведения о приложении"), A::Disabled).decor(Decor::Heading),
-                    Item::new(say("Graphics", "Графика"), A::Disabled).value(if cfg!(windows) { "Direct3D 11" } else { "OpenGL" }).help(if self.preferences.transparent {
+                    Item::new(say("Graphics", "Графика"), A::Disabled).value(self.preferences.renderer).help(if self.preferences.transparent {
                         say("Native background composition available", "Доступен прозрачный фон")
                     } else {
                         say("Opaque window", "Непрозрачное окно")

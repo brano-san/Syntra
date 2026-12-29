@@ -53,7 +53,8 @@ fn files_target_only_the_hovered_pane_and_zoom_preserves_both_editors() {
     s.shot("drop-attached");
     let first = s.in_pane(0, Role::Edit, "Write").bounds;
     s.hit(first);
-    let button = nodes(&s.tree(), Role::Button).into_iter().find(|n| n.name == "Maximize active pane" && n.bounds.y < 36.).unwrap().bounds;
+    assert!(!has(&s.tree(), Role::Button, "Maximize active pane"));
+    let button = s.in_pane(0, Role::Button, "Maximize pane").bounds;
     s.hit(button);
     s.wait("one pane", |t| nodes(t, Role::TabList).len() == 1);
     s.in_pane(0, Role::Image, "chart.png");

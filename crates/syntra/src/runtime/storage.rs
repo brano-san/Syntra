@@ -101,6 +101,9 @@ enum Receipt {
     Flush,
     Icon { project: ProjectId, removing: bool },
     Archive(ProjectId, bool),
+    Place(syntra_core::records::ChatPlacement),
+    Order(Vec<ProjectId>),
+    Reserve(SessionId, NativeId),
     Other(&'static str),
 }
 
@@ -125,6 +128,9 @@ impl Receipt {
             Self::Preferences => phrase!("Cannot save Syntra settings.", "Не удалось сохранить настройки Syntra."),
             Self::Layout => phrase!("Cannot save the pane layout.", "Не удалось сохранить расположение панелей."),
             Self::Archive(..) => phrase!("Cannot save the project.", "Не удалось сохранить проект."),
+            Self::Place(_) => phrase!("Cannot move the chat. Check that the destination still exists and try again.", "Не удалось переместить чат. Проверьте, что группа назначения ещё существует, и повторите попытку."),
+            Self::Order(_) => phrase!("Cannot save the project order.", "Не удалось сохранить порядок проектов."),
+            Self::Reserve(..) => phrase!("Cannot save the continuation. Review the chat before continuing.", "Не удалось сохранить продолжение. Проверьте чат перед отправкой."),
             Self::Other(action) => action,
         };
         match (self, error) {
@@ -137,14 +143,18 @@ impl Receipt {
 }
 
 impl Engine {
-    pub(super) fn clear_session(&mut self, id: SessionId, connection: Option<ConnectionId>, revision: u64) {
+    pub(super) fn clear_session(&mut self, id: SessionId, connection: Option<ConnectionId>, turn: Option<NativeId>, revision: u64) {
         if self.storage.clearing(id) {
             return;
         }
         let eligible = if let Some(s) = self.sessions.get(&id) {
-            super::fork::idle(s) && s.published == revision && !s.state.has_changes() && s.connection() == connection && !matches!(s.state.status().link, Link::Connecting) && s.state.workers().active() == Default::default()
+            let matching = match turn.as_ref() {
+                Some(t) => connection.is_some() && s.during(t) && s.published >= revision && super::fork::settled(s),
+                None => super::fork::idle(s) && s.published == revision && !s.state.has_changes(),
+            };
+            matching && s.connection() == connection && !matches!(s.state.status().link, Link::Connecting) && s.state.workers().active() == Default::default()
         } else {
-            connection.is_none() && self.saved.get(&id).is_some_and(|(_, resume)| resume.through == revision && resume.workers.active() == Default::default())
+            turn.is_none() && connection.is_none() && self.saved.get(&id).is_some_and(|(_, resume)| resume.through == revision && resume.workers.active() == Default::default())
         };
         if !eligible
             || self.storage.deleting(id)
@@ -160,9 +170,14 @@ impl Engine {
             self.failure(Some(id), self.local(phrase!("The chat changed or still has pending work. Finish it and try again.", "Чат изменился или в нём осталась работа. Завершите её и повторите попытку.")));
             return;
         }
+        if let (Some(connection), Some(turn)) = (connection, turn.as_ref()) {
+            if self.sessions.get(&id).and_then(|s| s.state.status().turn.as_ref()).is_some_and(|t| !t.interrupting) {
+                self.command(CommandEnvelope { session: id, connection, command: AgentCommand::Interrupt { turn: turn.clone() } });
+            }
+        }
         self.release(id);
         if let Some((_, resume)) = self.saved.get(&id) {
-            self.write(Write::Save(Effect::ClearSession { session: id, connection, revision: resume.through }));
+            self.write(Write::Save(Effect::ClearSession { session: id, connection, turn, revision: resume.through }));
         }
     }
 
@@ -343,9 +358,11 @@ impl Engine {
             Write::Icon { project, original, .. } => Receipt::Icon { project: *project, removing: original.is_none() },
             Write::Save(Effect::AddWorkspace { .. }) => Receipt::Other(phrase!("Cannot save the project folder.", "Не удалось сохранить папку проекта.")),
             Write::Save(Effect::SaveProject(p)) => Receipt::Archive(p.id, p.archived),
-            Write::Save(Effect::OrderProjects(_)) => Receipt::Other(phrase!("Cannot save the project order.", "Не удалось сохранить порядок проектов.")),
+            Write::Save(Effect::OrderProjects(ids)) => Receipt::Order(ids.clone()),
+            Write::Save(Effect::PlaceChat(placement)) => Receipt::Place(*placement),
             Write::Save(Effect::DeleteProject { .. }) => Receipt::Other(phrase!("Cannot remove the project.", "Не удалось удалить проект.")),
             Write::Save(Effect::SaveView { .. }) => Receipt::Other(phrase!("Cannot save the reading position.", "Не удалось сохранить позицию чтения.")),
+            Write::Reserve(id, key, _) => Receipt::Reserve(*id, key.clone()),
             Write::Quota(_) => Receipt::Other(phrase!("Cannot save the provider limits.", "Не удалось сохранить лимиты провайдера.")),
             Write::Facts { .. } => Receipt::Other(phrase!("Cannot save the environment details.", "Не удалось сохранить сведения о среде.")),
             _ => Receipt::Other(phrase!("Cannot save changes to history.", "Не удалось сохранить изменения в истории.")),
@@ -470,6 +487,16 @@ impl Engine {
             }
         }
         match receipt {
+            Receipt::Reserve(id, key) => self.reserved(id, key, success),
+            Receipt::Order(order) => self.emit(Update::ProjectOrderSaved { order, success }),
+            Receipt::Place(placement) if !success => self.emit(Update::PlacementFailed(placement.project)),
+            Receipt::Place(placement) => {
+                let id = placement.session;
+                if let Some(meta) = self.sessions.get_mut(&id).map(|s| &mut s.meta).or_else(|| self.saved.get_mut(&id).map(|(m, _)| m)) {
+                    meta.project = placement.project;
+                }
+                self.emit(Update::ChatPlaced(placement));
+            }
             Receipt::Decision(id, approval) => {
                 self.storage.awaiting_decisions.remove(&(id, approval));
                 if !success && self.sessions.get(&id).and_then(Session::connection) == Some(approval.connection) {
@@ -599,7 +626,7 @@ impl Engine {
                 self.storage.clearing.remove(&session);
                 let revision = success.then(|| previous.saturating_add(1));
                 if let Some(through) = revision {
-                    self.forget_jobs(session);
+                    self.forget_history(session);
                     self.queues.remove(&session);
                     self.storage.reads.retain(|(id, _, _)| *id != session);
                     self.storage.views.remove(&session);

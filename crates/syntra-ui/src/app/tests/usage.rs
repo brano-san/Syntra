@@ -204,15 +204,17 @@ fn process_usage_keeps_caption_hits_and_details_at_all_scales() {
             let tools = button(&a, &Action::Open(Panel::PaneTools(a.layout.focused())));
             assert!(tools.right() < minimize.x && tools.x > quota.right());
             assert_eq!(initial, usage);
-            assert!(usage.x >= close.right() && close.x >= maximize.right() && maximize.x >= minimize.right() && quota.right() < minimize.x);
+            assert!(usage.right() <= tools.x && usage.x >= quota.right() && close.right() == frame.width && close.x >= maximize.right() && maximize.x >= minimize.right() && quota.right() < minimize.x);
             assert_eq!(a.hit_area(usage.x + 2. * scale, usage.y + 8. * scale), HitArea::Client);
             assert_eq!(a.hit_area(maximize.x + 10. * scale, maximize.y + 8. * scale), HitArea::Maximize);
             assert_eq!(a.hit_area(quota.x - scale, 18. * scale), HitArea::Caption);
             assert_eq!(usage.w <= 36. * scale, width <= 640.);
             if width >= 1366. {
                 assert!((quota.x * 2. + quota.w - frame.width).abs() <= 1.);
-                let zoom = button(&a, &Action::ZoomPane(a.layout.focused()));
-                assert!(zoom.x >= quota.right() && zoom.right() <= tools.x);
+                let search = button(&a, &Action::Open(Panel::Find(a.current().unwrap())));
+                assert!(usage.right() <= search.x && search.right() <= tools.x);
+                assert!(!a.surface.actions.iter().any(|(_, action, region)| *region == Region::Title && matches!(action, Action::ZoomPane(_) | Action::Split(_) | Action::Open(Panel::Changes(_)))));
+                assert!(button(&a, &Action::ZoomPane(a.layout.focused())).y >= 36. * scale);
             }
         }
     }

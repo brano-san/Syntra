@@ -168,6 +168,31 @@ impl Stream {
     }
 }
 
+fn async_questions(v: &Value) -> Option<Arc<[Question]>> {
+    let list = v["questions"].as_array().filter(|list| (1..=8).contains(&list.len()))?;
+    let mut budget = 16_384usize;
+    let mut field = |v: &Value| {
+        let s = v.as_str().filter(|s| !s.trim().is_empty() && !s.contains(char::is_control) && !crate::credential(s))?;
+        budget = budget.checked_sub(s.len())?;
+        Some(s.to_owned())
+    };
+    let mut questions = Vec::with_capacity(list.len());
+    for (i, q) in list.iter().enumerate() {
+        if q["isSecret"] == true {
+            return None;
+        }
+        let text = field(&q["title"])?;
+        let mut choices = Vec::new();
+        if !q["options"].is_null() {
+            for option in q["options"].as_array().filter(|list| list.len() <= 16)? {
+                choices.push(QuestionChoice { label: field(option)?, description: String::new() });
+            }
+        }
+        questions.push(Question { id: i.to_string(), header: String::new(), text, choices, multiple: false, free_text: true, secret: false });
+    }
+    Some(questions.into())
+}
+
 impl CodexAdapter {
     pub(super) fn item(&mut self, now: i64, thread: &str, turn: &str, v: &Value, done: bool, out: &mut Outbox) {
         let Some(stream) = self.streams.get_mut(thread) else { return };
@@ -219,13 +244,23 @@ impl CodexAdapter {
                 if stream.active.as_ref().map(NativeId::as_str) == Some(turn) {
                     stream.review_answer = string(v, "text").map(answer_hash);
                 }
+                let questions = (stream.active.as_ref().map(NativeId::as_str) == Some(turn) && route.scope == Scope::Foreground && !self.approvals.secret_sent).then(|| async_questions(v)).flatten();
+                let mut text = string(v, "text").map(Arc::from);
+                if let Some(items) = &questions {
+                    if text.as_deref().is_none_or(|s: &str| s.trim().is_empty()) {
+                        text = Some(items.iter().map(|q| q.text.as_str()).collect::<Vec<_>>().join("\n\n").into());
+                    }
+                }
                 route.emit(
                     out,
-                    match string(v, "text") {
-                        Some(text) => AgentEvent::TextFinished { key, text: text.into() },
-                        None => AgentEvent::TextClosed { key },
+                    match text {
+                        Some(text) => AgentEvent::TextFinished { key: key.clone(), text },
+                        None => AgentEvent::TextClosed { key: key.clone() },
                     },
                 );
+                if let Some(questions) = questions {
+                    route.emit(out, AgentEvent::AsyncQuestions { key, turn: turn.into(), questions });
+                }
             }
             "reasoning" if done => {
                 let summary = array(v, "summary").iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n");

@@ -1,6 +1,12 @@
 use super::*;
 use Action as A;
 mod overlay;
+pub(super) mod list;
+mod controls;
+mod presentation;
+mod toolbar;
+pub(super) use list::{List, Op};
+pub(super) use overlay::Motion;
 mod projects;
 
 pub(super) fn trace(c: &Chat, stage: &'static str, scope: &Scope, revision: u64) {
@@ -80,27 +86,31 @@ pub(super) fn inspector<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Surfac
     let w = c.workers.get(worker);
     let title = w.map(|w| l.pick(&w.title)).filter(|s| !s.trim().is_empty()).unwrap_or_else(|| l.t(L::Workers).into());
     let back = l.t(L::Main);
-    let label = if r.w < 360. * k { ui.say("Back", "Назад") } else { back };
-    let width = (ui.measure(label, Style::Control) + 32. * k).min(r.w * 0.48);
-    let b = Rect::new(r.x, r.y + 4. * k, width, 30. * k);
-    ui.gfx.dl.chevron((b.x + 8. * k, b.y + b.h / 2.), 7. * k, 180., 1.4 * k, p.secondary);
-    surface.button(ui, b, A::Stream(id, None), back, label);
-    let heading = Rect::new(b.right() + 6. * k, b.y, (r.w - b.w - 6. * k).max(0.), b.h);
+    let label = if ui.measure(back, Style::Control) + 28. * k > r.w * 0.48 { ui.say("Back", "Назад") } else { back };
+    let width = (ui.measure(label, Style::Control).ceil() + 24. * k).min(r.w * 0.48);
+    let b = Rect::new(r.x, r.y + 6. * k, width, (30. * k).max(ui.line_height(Style::Control) + 6. * k));
+    paint::dialog_button(ui, b, label, paint::ButtonTone::Secondary, false);
+    if let Some(node) = surface.put(b, A::Stream(id, None), Role::Button, back) {
+        node.help = (back != label).then(|| back.to_owned());
+    }
+    let heading = Rect::new(b.right() + 12. * k, b.y, (r.w - b.w - 12. * k).max(0.), b.h);
     ui.label(heading, &title, Style::Control, p.text);
     surface.put(heading, A::Disabled, Role::Heading, &title);
-    let mut y = b.bottom() + 4. * k;
+    let mut y = b.bottom() + 6. * k;
     let status = w.map(|w| details(ui, c, w, offset)).unwrap_or_else(|| ui.say("History unavailable", "История недоступна").to_owned());
-    let line = ui.line_height(Style::Control);
-    let (first, rest) = paint::wrap_line(ui, &status, r.w, Style::Control);
-    let two = !rest.is_empty() && input.y - y > 110. * k;
-    let rect = Rect::new(r.x, y, r.w, line);
-    ui.label(rect, first, Style::Control, p.secondary);
+    let caption = ui.line_height(Style::Caption);
+    let (first, rest) = paint::wrap_line(ui, &status, r.w, Style::Caption);
+    let two = !rest.is_empty() && input.y - y > 2. * caption + 84. * k;
+    let rect = Rect::new(r.x, y, r.w, caption);
+    let ink = if w.is_some_and(|w| w.status == WorkerStatus::Failed) { p.red } else { p.secondary };
+    ui.label(rect, first, Style::Caption, ink);
     if two {
-        y += line;
-        ui.label(Rect::new(r.x, y, r.w, line), rest, Style::Control, p.secondary);
+        y += caption;
+        ui.label(Rect::new(r.x, y, r.w, caption), rest, Style::Caption, ink);
     }
-    surface.put(Rect::new(r.x, rect.y, r.w, y + line - rect.y), A::Disabled, Role::Status, &status);
-    y += line + 8. * k;
+    surface.put(Rect::new(r.x, rect.y, r.w, y + caption - rect.y), A::Disabled, Role::Status, &status);
+    y += caption + 6. * k;
+    let line = ui.line_height(Style::Control);
     let mut right = input.right();
     if let Some(w) = w {
         let current = WorkerRun { id: w.id.clone(), run: w.run };
@@ -135,12 +145,13 @@ pub(super) fn inspector<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Surfac
         }
         let last = c.current().and_then(|s| s.document.block(BlockId(s.document.len().checked_sub(1)? as u32)));
         let duplicate = |summary: &str| last.is_some_and(|b| matches!(&b.body, Body::Assistant { text, .. } if text.trim() == summary.trim()));
-        if let Some(text) = summary.filter(|s| !duplicate(s) && input.y - y > line * 2.) {
+        let reserve = if empty { 0. } else { ui.line_height(Style::Prose) * 2. + 24. * k };
+        if let Some(text) = summary.filter(|s| !duplicate(s) && input.y - y > reserve + line * 2.) {
             let text = l.pick(text);
             let start = y;
             let mut rest = text.as_ref();
             for _ in 0..3 {
-                if rest.is_empty() || input.y - y < line * 2. {
+                if rest.is_empty() || input.y - y < reserve + line * 2. {
                     break;
                 }
                 let (line_text, remaining) = paint::wrap_line(ui, rest, r.w, Style::Control);
@@ -153,11 +164,14 @@ pub(super) fn inspector<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Surfac
             }
         }
     }
-    let readonly = ui.say("Read only", "Только чтение");
+    ui.gfx.dl.rect(Rect::new(r.x, y, r.w, k), p.border);
+    let readonly = l.t(L::AgentHistory);
     let area = Rect::new(input.x, input.y, (right - input.x).max(0.), input.h);
     ui.gfx.dl.round_rect(Rect::new(input.x, input.y, input.w, k), p.track, 0.);
     ui.label(area, readonly, Style::Control, p.secondary);
-    surface.put(area, A::Disabled, Role::Text, readonly);
+    if let Some(node) = surface.put(area, A::Disabled, Role::Text, readonly) {
+        node.help = Some(l.t(L::AgentPermissions).into());
+    }
     y
 }
 
@@ -180,88 +194,4 @@ fn command<'a>(c: &'a Chat, w: &Worker) -> Option<&'a str> {
         let Body::Work(group) = &doc.block(BlockId(index as u32))?.body else { return None };
         group.operations.iter().find(|op| &op.key == key && op.operation.kind == OperationKind::Command).map(|op| op.operation.title.as_str())
     })
-}
-
-impl App {
-    pub(super) fn workers(&self, id: SessionId, expanded: Option<WorkerKind>) -> Vec<Item> {
-        let mut rows = vec![];
-        let Some(c) = self.chats.get(&id) else { return rows };
-        let l = self.lang();
-        for kind in [WorkerKind::Agent, WorkerKind::Task] {
-            let agents = kind == WorkerKind::Agent;
-            let mut active: Vec<_> = c.workers.running(kind).collect();
-            let finished = c.workers.finished(kind).count();
-            if active.is_empty() && finished == 0 {
-                continue;
-            }
-            let header = format!("{} · {}", l.t(if agents { L::Agents } else { L::Background }), active.len());
-            let can_stop = c.status.connection.filter(|_| c.status.ready.as_ref().is_some_and(|r| r.capabilities.stop_worker));
-            let stop = can_stop.filter(|_| active.iter().all(|w| w.can_stop));
-            if !active.is_empty() {
-                let action = stop.map_or(A::Disabled, |conn| {
-                    let runs = active.iter().map(|w| WorkerRun { id: w.id.clone(), run: w.run }).collect();
-                    A::Open(Panel::Confirm(id, conn, kind, runs))
-                });
-                let stop_label = if stop.is_some() { l.t(if agents { L::StopAgents } else { L::StopTasks }) } else { "" };
-                rows.push(Item::new(stop_label, action).decor(Decor::Header(header)));
-            }
-            active.sort_by_cached_key(|w| {
-                let mut path = vec![w.id.clone()];
-                let mut node = *w;
-                while let Some(parent) = node.parent.as_ref().and_then(|id| c.workers.get(id)) {
-                    if path.len() >= 16 {
-                        break;
-                    }
-                    path.push(parent.id.clone());
-                    node = parent
-                }
-                path.reverse();
-                path
-            });
-            let worker = |rows: &mut Vec<Item>, w: &Worker| {
-                let mut title = l.pick(if w.title.is_empty() { w.role.as_deref().unwrap_or(w.id.as_str()) } else { &w.title }).into_owned();
-                if let Some(cmd) = command(c, w).filter(|cmd| !cmd.is_empty() && *cmd != title) {
-                    title.push_str(" · ");
-                    title.push_str(&l.pick(cmd))
-                }
-                let running = w.status == WorkerStatus::Running;
-                let stop = can_stop.filter(|_| running && w.can_stop);
-                let status = status(l, w.status);
-                let mut help = format!("{title} · {status}");
-                for detail in [&w.role, &w.summary, &w.output_path].into_iter().flatten().filter(|s| !s.is_empty()) {
-                    help.push('\n');
-                    help.push_str(&l.pick(detail))
-                }
-                if running && stop.is_none() {
-                    help.push('\n');
-                    help.push_str(l.t(L::Unsupported))
-                }
-                let mut item = Item::new(&title, A::Stream(id, Some(w.id.clone()))).help(help).value(status).decor(Decor::Worker { state: w.status, started: w.started_ms, ended: w.ended_ms });
-                item.indent = c.workers.depth(&w.id).min(8);
-                rows.push(item);
-                if let Some(conn) = stop {
-                    rows.push(Item::new(format!("{} · {title}", l.t(L::Stop)), A::StopGroup(id, conn, kind, vec![WorkerRun { id: w.id.clone(), run: w.run }])).decor(Decor::Stop))
-                }
-            };
-            for w in active {
-                worker(&mut rows, w)
-            }
-            if finished > 0 {
-                let open = expanded == Some(kind);
-                let label = match (agents, l.0) {
-                    (true, true) => "Завершённые агенты",
-                    (false, true) => "Завершённые задачи",
-                    (true, false) => "Finished agents",
-                    (false, false) => "Finished tasks",
-                };
-                rows.push(Item::new(format!("{label} · {finished}"), A::Open(Panel::Workers(id, (!open).then_some(kind)))));
-                if open {
-                    for w in c.workers.finished(kind) {
-                        worker(&mut rows, w)
-                    }
-                }
-            }
-        }
-        rows
-    }
 }

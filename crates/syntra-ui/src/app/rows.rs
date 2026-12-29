@@ -61,6 +61,7 @@ impl Surface {
         let name = item.name.as_str();
         let mut role = if enabled { Role::MenuItem } else { Role::Text };
         match &item.decor {
+            Decor::Fold(_, _) => return false,
             Decor::Plain if matches!(item.action, Action::Open(Panel::Workers(..))) => {
                 hot(r, ui);
                 let open = matches!(item.action, Action::Open(Panel::Workers(_, None)));
@@ -80,13 +81,13 @@ impl Surface {
                 };
                 let mut title_rect = Rect::new(r.x + 10. * k, r.y, r.w - width - 14. * k, r.h);
                 if let Decor::Usage(provider, _) = &item.decor {
-                    ui.gfx.dl.rect(Rect::new(title_rect.x, r.y, r.w - 20. * k, k), p.border);
+                    ui.gfx.dl.round_rect(r.inset(3. * k, 2. * k), p.sidebar, 6. * k);
                     composer::provider(ui, *provider, title_rect.x + 7. * k, r.y + r.h / 2.);
                     title_rect.x += 22. * k;
                     title_rect.w -= 22. * k;
                 }
                 let destructive = matches!(item.action, Action::Open(Panel::Confirm(..)));
-                let style = if destructive { Style::Strong } else { Style::Control };
+                let style = if destructive || icon { Style::Strong } else { Style::Control };
                 let compact = middle(ui, title, title_rect.w, style);
                 ui.label(title_rect, &compact, style, p.text);
                 self.put(title_rect, Action::Disabled, Role::Heading, title);
@@ -158,11 +159,33 @@ impl Surface {
                 if let Some(node) = self.put(r, item.action.clone(), Role::MenuItem, value) {
                     node.selected = Some(selected);
                     node.help = Some(item.detail.clone());
+                    node.show_help = item.tip;
                 }
                 return true;
             }
             Decor::Footnote => {
                 ui.label(r.inset(10. * k, 0.), name, Style::Caption, p.secondary);
+            }
+            Decor::Change { additions, deletions, binary, status } => {
+                hot(r, ui);
+                let area = r.inset(10. * k, 0.);
+                let cell = (78. * k * ui.text_scale).min(area.w * 0.21);
+                let gutter = (30. * k).min(area.w * 0.1);
+                let text = Rect::new(area.x + gutter, area.y, (area.w - 2. * cell - 2. * gutter).max(0.), area.h);
+                let path = middle(ui, name, text.w, Style::Control);
+                ui.label(text, &path, Style::Control, if enabled { p.text } else { p.secondary });
+                ui.label(Rect::new(area.x, area.y, gutter, area.h), status, Style::Code, p.secondary);
+                if *binary {
+                    center(ui, Rect::new(text.right(), r.y, 2. * cell, r.h), ui.say("Binary", "Двоичный"), Style::Caption, p.secondary);
+                } else {
+                    for (i, value, color) in [(0., format!("+{additions}"), p.green), (1., format!("−{deletions}"), p.red)] {
+                        let width = (ui.measure(&value, Style::Code) + k).min(cell);
+                        ui.label(Rect::new(text.right() + (i + 1.) * cell - width, r.y, width, r.h), &value, Style::Code, color);
+                    }
+                }
+                if enabled {
+                    ui.gfx.dl.chevron((area.right() - 7. * k, area.y + area.h / 2.), 7. * k, 0., 1.3 * k, p.secondary);
+                }
             }
             Decor::DiffLine => {
                 let color = match name.as_bytes().first() {
@@ -178,57 +201,9 @@ impl Surface {
                 let label = middle(ui, name, area.w, Style::Code);
                 ui.label(area, &label, Style::Code, if enabled || item.detail.is_empty() { color } else { p.decoration });
             }
-            Decor::Worker { state, started, ended } => {
-                let running = *state == WorkerStatus::Running;
-                let elapsed = started
-                    .zip(ended.or_else(|| running.then_some(ui.now_ms)))
-                    .filter(|(start, end)| *start > 0 && start <= end)
-                    .map(|(start, end)| {
-                        let seconds = (end - start) / 1000;
-                        if running {
-                            ui.wake_in(Duration::from_secs(if seconds >= 3600 { 60 } else { 1 }))
-                        }
-                        crate::duration::elapsed((end - start) as u64, ui.russian)
-                    })
-                    .unwrap_or_default();
-                r.w = (r.w - 30. * k).max(0.);
-                hot(r, ui);
-                let x = r.x + 13. * k;
-                let y = r.y + r.h / 2.;
-                let color = match state {
-                    WorkerStatus::Running => crate::duration::working(ui),
-                    WorkerStatus::Completed => p.green,
-                    WorkerStatus::Failed | WorkerStatus::Lost => p.red,
-                    _ => p.secondary,
-                };
-                ui.gfx.dl.circle(Rect::new(x - 3.5 * k, y - 3.5 * k, 7. * k, 7. * k), color);
-                let status = item.value.as_deref().unwrap_or_default();
-                let unit = ui.measure("0", Style::Caption).max(6. * k);
-                let time_w = if r.w > 148. * k { (unit * 8.).max(ui.measure(&elapsed, Style::Caption).ceil()) + 6. * k } else { 0. };
-                let time_x = r.right() - time_w - 23. * k;
-                let min_space = if running && matches!(item.action, Action::InspectWorker(..)) { 300. } else { 196. };
-                let status_w = if time_x - x > min_space * k * ui.text_scale { 104. * k * ui.text_scale } else { 0. };
-                let available = (time_x - status_w - x - 18. * k).max(0.);
-                let indent = (item.indent as f32 * 12. * k).min((available - 72. * k).max(0.));
-                let label_w = available - indent;
-                let short = middle(ui, name, label_w, Style::Control);
-                ui.label(Rect::new(x + 12. * k + indent, r.y, label_w, r.h), &short, Style::Control, p.text);
-                if status_w > 0. {
-                    ui.label(Rect::new(time_x - status_w, r.y, status_w - 4. * k, r.h), status, Style::Caption, p.secondary);
-                }
-                if time_w > 0. {
-                    let mut right = time_x + time_w;
-                    for ch in elapsed.chars().rev() {
-                        let glyph = ch.to_string();
-                        let w = if ch.is_ascii_digit() { unit } else { ui.measure(&glyph, Style::Caption) };
-                        right -= w;
-                        if right < time_x {
-                            break;
-                        }
-                        center(ui, Rect::new(right, r.y, w + 1., r.h), &glyph, Style::Caption, p.secondary);
-                    }
-                }
-                ui.gfx.dl.chevron((r.right() - 11. * k, y), 7. * k, 0., 1.3 * k, p.secondary);
+            Decor::Worker { .. } => {
+                self.worker_row(ui, r, item, selected, None);
+                return true;
             }
             Decor::Stop => {
                 r = Rect::new(r.right() - 30. * k, r.y, 30. * k, r.h);
@@ -274,8 +249,13 @@ impl Surface {
                 n.selected = Some(selected)
             }
             n.value.clone_from(&item.value);
-            if !item.detail.is_empty() {
-                n.help = Some(item.detail.clone())
+            if !item.detail.is_empty() && item.detail != item.name {
+                n.help = Some(item.detail.clone());
+                n.show_help = item.tip;
+            }
+            if !n.show_help && ui.hovered(r) && ui.measure(name, Style::Control) > r.w - 20. * k {
+                n.show_help = true;
+                n.help = Some(name.to_string());
             }
         }
         true

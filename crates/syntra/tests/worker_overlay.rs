@@ -7,7 +7,7 @@ use syntra_gfx::input::{Key, Mods};
 #[test]
 fn workers_completed_and_running_in_the_same_pane() {
     let matrix = std::env::var_os("SYNTRA_SHOTS").is_some();
-    for (russian, scale, split) in [(false, 1., true), (true, 1.25, false), (false, 1.5, false), (true, 2., true)] {
+    for (russian, scale, split) in [(false, 1., true), (true, 1.25, false), (false, 1.5, false), (true, 1.75, true), (true, 2., true)] {
         let shop = Workshop::new();
         let width = if split { 1920. } else { 1100. };
         let mut s = shop.start(russian, (width * scale) as u32, (720. * scale) as u32, scale);
@@ -22,6 +22,10 @@ fn workers_completed_and_running_in_the_same_pane() {
         s.click(Role::Button, active);
         let menu = s.node(Role::Menu, "").bounds;
         assert!(menu.bottom() <= input.y - 8. * scale);
+        if matrix {
+            let since = std::time::Instant::now();
+            s.wait("open animation", |_| since.elapsed() >= std::time::Duration::from_millis(210));
+        }
         s.shot(&format!("running-{scale}"));
         s.wait("finished", |t| has(t, Role::MenuItem, summary));
         s.key(Key::Escape, Mods::NONE);

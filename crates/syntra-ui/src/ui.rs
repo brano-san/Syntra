@@ -72,6 +72,7 @@ impl<B: TextBackend> Ui<'_, B> {
         let family = match role {
             TextRole::Prose | TextRole::Strong if self.palette.reading_font == 1 => FontFamily::Serif,
             TextRole::Prose | TextRole::Strong if self.palette.reading_font == 2 => FontFamily::Mono,
+            TextRole::Prose | TextRole::Strong if self.palette.reading_font == 3 => FontFamily::Reading,
             TextRole::Code => FontFamily::Mono,
             TextRole::Greeting => FontFamily::Serif,
             _ => FontFamily::Ui,

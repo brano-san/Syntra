@@ -129,11 +129,69 @@ impl App {
         self.effects.push(Effect::OpenResource { target: source.target.clone(), path: source.path.to_string(), line: None, action: OpenAction::Preview(key) });
         self.show(Panel::Preview(key, source, line), Rect::default());
     }
-    pub(super) fn resource_entries(&self, target: &Target, link: &ResolvedLink) -> Vec<Item> {
+    pub(super) fn begin_link(&mut self, request: u64, target: Target, base: String, mut link: String, viewer_href: Option<String>) {
+        let anchor = self.pointer.map(|(x, y)| Rect::new(x, y, 1., 1.)).unwrap_or_default();
+        let parent = viewer_href.as_ref().and_then(|_| self.popup.take()).map(Box::new);
+        let (menu, raw, heading) = if web_link(&link) {
+            (ResolvedLink::Url(link), None, None)
+        } else {
+            let raw = viewer_href.unwrap_or_else(|| link.clone());
+            let heading = if parent.is_some() { None } else { viewer::document_link(&mut link) };
+            self.effects.push(Effect::ResolveLink { request, target: target.clone(), base, link });
+            (ResolvedLink::Pending { request }, Some(raw), heading)
+        };
+        self.show(Panel::Link(target, menu), anchor);
+        self.link_heading = heading;
+        if let Some(p) = self.popup.as_mut() {
+            p.link_parent = parent;
+            p.link_text = raw;
+            self.refresh_choices();
+        }
+    }
+
+    pub(super) fn close_link(&mut self) -> bool {
+        if !self.popup.as_ref().is_some_and(|p| matches!(p.kind, Panel::Link(..))) {
+            return false;
+        }
+        self.popup = self.popup.take().and_then(|p| p.link_parent).map(|p| *p);
+        if let Some(v) = self.popup.as_mut().and_then(|p| p.viewer.as_mut()) {
+            v.resolving = None;
+        }
+        self.link_source = None;
+        self.link_heading = None;
+        true
+    }
+
+    pub(super) fn resolved_link(&mut self, request: u64, link: ResolvedLink) {
+        let Some(p) = self.popup.as_mut().filter(|p| matches!(&p.kind,Panel::Link(_,ResolvedLink::Pending{request:key,..}) if *key==request)) else {
+            self.viewer_link(request, &link);
+            return;
+        };
+        if p.link_parent.as_ref().and_then(|p| p.viewer.as_ref()).is_some_and(|v| v.can_follow(request, &link)) {
+            self.popup = p.link_parent.take().map(|p| *p);
+            if let Some(after) = self.popup.as_mut().and_then(|p| p.viewer.as_mut()).and_then(|v| v.navigate_after.take()).filter(|after| *after > Instant::now()) {
+                self.pending_link = Some((after, input::PendingLink::Preview(request, link)));
+            } else {
+                self.viewer_link(request, &link);
+            }
+            return;
+        }
+        if let Panel::Link(_, current) = &mut p.kind {
+            *current = link;
+        }
+        self.refresh_choices();
+    }
+
+    pub(super) fn resource_entries(&self, target: &Target, link: &ResolvedLink, raw: Option<&str>) -> Vec<Item> {
         let l = self.lang();
         let row = |k, a| Item::new(l.t(k), a);
         let mut rows = vec![];
         match link {
+            ResolvedLink::Pending { .. } => {
+                let path = raw.unwrap_or_default();
+                let checking = if l.0 { "Проверка пути…" } else { "Checking path…" };
+                rows.push(Item::new(format!("{checking} · {path}"), Action::Disabled).help(path));
+            }
             ResolvedLink::Url(url) => {
                 rows.push(Item::new(url, Action::Disabled).help(url));
                 rows.push(row(L::CopyUrl, Action::CopyLocation));
@@ -144,15 +202,15 @@ impl App {
                 rows.push(row(L::CopyPath, Action::CopyLocation));
             }
             ResolvedLink::File { path, line, column, directory, outside } => {
-                if *outside {
-                    rows.push(row(L::Outside, Action::Disabled))
-                }
                 let mut name = format!("{} · {}", l.target(target), filename(path));
                 for number in [line, column].into_iter().flatten() {
                     name.push_str(&format!(":{number}"))
                 }
                 rows.push(Item::new(&name, Action::Disabled).help(path));
                 rows.push(row(L::CopyPath, Action::CopyLocation));
+                if *outside {
+                    rows.push(row(L::Outside, Action::Disabled))
+                }
                 if !directory {
                     let label = if let Some(line) = line.filter(|_| !image_path(path)) {
                         if l.0 {
@@ -174,26 +232,36 @@ impl App {
                     }
                 }
             }
-            ResolvedLink::Blocked { .. } => {}
+            ResolvedLink::Blocked { reason } => rows.push(Item::new(reason, Action::Disabled).help(reason)),
         }
         rows
     }
+    fn copy_location(&mut self, text: &str, anchor: Option<Rect>, cx: &mut dyn WindowCx) {
+        self.copy = None;
+        self.clipboard = None;
+        if cx.set_clipboard_text(text) {
+            self.copy_source = self.link_source.clone();
+            self.copied = anchor.map(|rect| (rect, Instant::now()));
+            cx.announce(self.lang().t(L::Copied), false)
+        } else {
+            self.copied = None;
+            self.error(self.lang().t(L::Clipboard))
+        }
+    }
     pub(super) fn resource_action(&mut self, a: Action, cx: &mut dyn WindowCx) {
         let anchor = self.surface.hits.iter().find(|h| self.surface.actions[h.action].1 == a).map(|h| h.area);
-        let Some(Panel::Link(target, link)) = self.popup.take().map(|p| p.kind) else { return };
+        let Some(Popup { kind: Panel::Link(target, link), link_parent, link_text, .. }) = self.popup.take() else { return };
+        self.popup = link_parent.map(|p| *p);
+        if let Some(v) = self.popup.as_mut().and_then(|p| p.viewer.as_mut()) {
+            v.resolving = None;
+        }
         match (a, link) {
-            (Action::CopyLocation, ResolvedLink::Url(path) | ResolvedLink::File { path, .. } | ResolvedLink::Missing { path }) => {
-                self.copy = None;
-                self.clipboard = None;
-                if cx.set_clipboard_text(&path) {
-                    self.copy_source = self.link_source.clone();
-                    self.copied = anchor.map(|rect| (rect, Instant::now()));
-                    cx.announce(self.lang().t(L::Copied), false)
-                } else {
-                    self.copied = None;
-                    self.error(self.lang().t(L::Clipboard))
+            (Action::CopyLink, _) => {
+                if let Some(text) = link_text {
+                    self.copy_location(&text, anchor, cx);
                 }
             }
+            (Action::CopyLocation, ResolvedLink::Url(path) | ResolvedLink::File { path, .. } | ResolvedLink::Missing { path }) => self.copy_location(&path, anchor, cx),
             (Action::Visit, ResolvedLink::Url(url)) => self.effects.push(Effect::OpenUrl { url }),
             (Action::Resource(OpenAction::Preview(_)), ResolvedLink::File { path, line, .. }) => {
                 let anchor = self.link_heading.take();

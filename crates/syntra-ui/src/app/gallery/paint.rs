@@ -166,7 +166,7 @@ impl App {
         let tree = &mut self.surface.tree;
         let windows = self.surface.actions.iter().filter_map(|(id, action, _)| matches!(action, Action::Window(_)).then_some(*id)).collect::<Vec<_>>();
         tree.nodes.retain(|n| n.id == 1 || windows.contains(&n.id));
-        ui.gfx.dl.rect(self.size, Color::rgba(0x06080ceb));
+        ui.gfx.dl.rect(self.size, BACKDROP);
         for (i, label) in ["×", if maximized { "❐" } else { "□" }, "−"].into_iter().enumerate() {
             let r = Rect::new(self.size.w - 46. * (i as f32 + 1.) * ui.scale, 0., 46. * ui.scale, 36. * ui.scale);
             if ui.hovered(r) {

@@ -1,4 +1,8 @@
 mod accounts;
+mod continuation;
+pub use continuation::*;
+mod limits;
+pub use limits::LimitState;
 pub use accounts::*;
 use crate::event::{BucketStatus, ProviderKind, QuotaAvailability, QuotaBucket, QuotaCoverage, QuotaObservation};
 use crate::target::Target;
@@ -42,17 +46,22 @@ pub struct Measured {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(from = "StoredQuota")]
 pub struct QuotaCache {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub continuations: Vec<Interruption>,
     entries: Vec<QuotaEntry>,
 }
 
 #[derive(Deserialize)]
 struct StoredQuota {
+    #[serde(default)]
+    continuations: Vec<Interruption>,
     entries: Vec<QuotaEntry>,
 }
 
 impl From<StoredQuota> for QuotaCache {
     fn from(stored: StoredQuota) -> Self {
-        let mut cache = Self { entries: stored.entries };
+        let mut cache = Self { entries: stored.entries, continuations: stored.continuations };
+        cache.continuations.truncate(MAX_INTERRUPTED);
         for entry in &mut cache.entries {
             if entry.availability == QuotaAvailability::SignedOut {
                 entry.buckets.clear();

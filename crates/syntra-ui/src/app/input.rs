@@ -1,8 +1,8 @@
 use super::*;
 
 pub(super) enum PendingLink {
-    Chat { effect: Box<Effect>, source: (SessionId, Scope, u64), anchor: Rect },
-    Viewer(u64, String),
+    Fragment(u64, String),
+    Preview(u64, ResolvedLink),
 }
 
 impl App {
@@ -14,17 +14,9 @@ impl App {
         }
         let Some((_, link)) = self.pending_link.take() else { return };
         match link {
-            PendingLink::Viewer(key, link) => self.follow_viewer_link(key, link),
-            PendingLink::Chat { effect, source: (id, scope, key), anchor } => {
-                if self.popup.is_some() || !self.visible_session_ids().any(|session| session == id) || !self.chats.get(&id).filter(|c| c.scope == scope).and_then(Chat::current).is_some_and(|s| s.view.still_visible(key)) {
-                    return;
-                }
-                let Effect::ResolveLink { request, .. } = *effect else { return };
-                self.route(*effect);
-                if let Some((_, r)) = self.links.get_mut(&request) {
-                    *r = anchor;
-                    self.link_source = Some((id, scope, key));
-                }
+            PendingLink::Fragment(key, link) => self.follow_viewer_link(key, link, None),
+            PendingLink::Preview(request, link) => {
+                self.viewer_link(request, &link);
             }
         }
     }
@@ -204,6 +196,11 @@ impl App {
         }
     }
     pub(super) fn focus_field(&mut self, f: Field) {
+        if let Field::Dialog(field) = f {
+            if let Some(p) = self.popup.as_mut().filter(|p| p.field == field && matches!(p.kind, Panel::Workers(..))) {
+                p.worker_list.focus_search();
+            }
+        }
         if let Field::Side(id) | Field::Queue(id, _) = f {
             self.focus_session(id);
             self.focus = Region::Composer;
@@ -313,6 +310,10 @@ impl App {
         if let Field::Dialog(id) = f {
             if let Some(p) = self.popup.as_mut().filter(|p| p.field == id) {
                 if p.viewer.is_some() {
+                    return;
+                }
+                if matches!(p.kind, Panel::Workers(..)) {
+                    self.refresh_worker_search();
                     return;
                 }
                 self.found.clear();
@@ -430,6 +431,9 @@ impl App {
             Char(c) => Char(c.to_ascii_lowercase()),
             _ => k,
         };
+        if self.worker_key(k, m, repeat, cx) {
+            return;
+        }
         if self.popup.is_none() && self.queue_key(k, m, repeat, cx) {
             return;
         }
@@ -525,7 +529,9 @@ impl App {
             return;
         }
         if k == Escape {
-            self.links.clear();
+            if self.close_link() {
+                return;
+            }
             if self.capture.is_some() {
                 self.cancel(cx);
                 return;
@@ -533,7 +539,7 @@ impl App {
             if self.popup.as_ref().is_some_and(|p| p.kind == Panel::Import) {
                 self.close_import();
             }
-            if self.tuning_back() {
+            if self.resume_settings() || self.tuning_back() {
                 return;
             }
             if self.popup.take().is_some() {
@@ -612,6 +618,20 @@ impl App {
                     if let Some(provider) = choice {
                         self.switch_provider(id, provider);
                     }
+                    return;
+                }
+            }
+            if p.confirmation() {
+                let step = (self.size.h * 0.25).min(76. * self.scale);
+                match k {
+                    Tab if m.alt || m.ctrl => return,
+                    Home => p.scroll = 0.,
+                    End => p.scroll = f32::MAX,
+                    PageUp => p.scroll = (p.scroll - step).max(0.),
+                    PageDown => p.scroll += step,
+                    _ => {}
+                }
+                if matches!(k, Home | End | PageUp | PageDown) {
                     return;
                 }
             }
@@ -853,6 +873,7 @@ impl App {
     fn cancel(&mut self, cx: &mut dyn WindowCx) {
         if matches!(self.capture, Some(Capture::Drag(_))) {
             self.transitions.clear_preview();
+            self.settle_sidebar();
         }
         if matches!(self.capture, Some(Capture::Effort(_))) {
             self.effort_motion.cancel();
@@ -881,22 +902,16 @@ impl App {
         });
         let mut response = s.view.event(local.as_ref().unwrap_or(e), s.bounds, &mut s.document, &context, &mut effects);
         let link = effects.iter().find_map(|effect| {
-            if let Effect::ResolveLink { request, .. } = effect {
+            if let Effect::ResolveLink { .. } = effect {
                 let anchor = match *e {
                     Event::MouseDown { x, y, .. } | Event::MouseUp { x, y, .. } => Rect::new(x, y, 1., 1.),
                     _ => hit.map_or(Rect::default(), |(_, rect)| rect),
                 };
-                Some((*request, anchor, c.scope.clone()))
+                Some((anchor, c.scope.clone()))
             } else {
                 None
             }
         });
-        if let (Some((request, anchor, scope)), Some((key, _)), Event::MouseUp { button: MouseButton::Left, .. }) = (&link, hit, e) {
-            if let Some(index) = effects.iter().position(|effect| matches!(effect, Effect::ResolveLink { request: r, .. } if r == request)) {
-                let action = PendingLink::Chat { effect: Box::new(effects.remove(index)), source: (id, scope.clone(), key), anchor: *anchor };
-                self.pending_link = Some((Instant::now() + cx.double_click_time(), action));
-            }
-        }
         if response.clipboard.is_some() || response.pending.is_some() {
             self.copy_source = hit.map(|(key, _)| (id, c.scope.clone(), key));
             self.copy_anchor = hit.map(|(_, rect)| rect);
@@ -926,6 +941,23 @@ impl App {
         if let Some(worker) = response.worker.take() {
             self.run(Action::Stream(id, Some(worker)), Rect::default(), cx);
         }
+        if response.approval_mode {
+            self.run(Action::ApprovalMode(id), hit.map_or(Rect::default(), |(_, rect)| rect), cx);
+        }
+        if let Some(mut text) = response.draft_reply.take() {
+            if let Some(chat) = self.chats.get_mut(&id).filter(|chat| chat.scope == Scope::Foreground) {
+                let end = chat.editor.draft.text.len();
+                if end > 0 && !chat.editor.draft.text.ends_with('\n') {
+                    text.insert(0, '\n');
+                }
+                chat.editor.select(end, false);
+                chat.prompt_suggestion = None;
+                chat.vim_normal = false;
+                let field = Field::Composer(id);
+                self.focus_field(field);
+                self.insert(field, &text, false);
+            }
+        }
         if response.quota {
             self.run(Action::Open(Panel::Quota), Rect::default(), cx);
         }
@@ -938,10 +970,10 @@ impl App {
         if let Some(block) = retry {
             self.repeat_prompt(id, block, None)
         }
-        if let Some((request, anchor, scope)) = link {
-            if let Some((_, r)) = self.links.get_mut(&request) {
-                *r = anchor;
-                self.link_source = hit.map(|(key, _)| (id, scope, key))
+        if let Some((anchor, scope)) = link {
+            if let Some(popup) = self.popup.as_mut().filter(|p| matches!(p.kind, Panel::Link(..))) {
+                popup.anchor = anchor;
+                self.link_source = hit.map(|(key, _)| (id, scope, key));
             }
         }
         redraw
@@ -1009,7 +1041,6 @@ impl App {
                 stream.view.dismiss_navigation();
             }
         }
-        self.links.clear();
         self.copied = None;
         let owner = self.popup.as_ref().map(|p| p.field);
         if let Some(ratio) = self.surface.feedback.grab(x, y, owner).filter(|_| button == MouseButton::Left) {
@@ -1019,7 +1050,9 @@ impl App {
             return;
         }
         if matches!(button, MouseButton::Back | MouseButton::Forward) {
-            self.run(Action::Back(button == MouseButton::Back), Rect::default(), cx);
+            if self.popup.is_none() {
+                self.run(Action::Back(button == MouseButton::Back), Rect::default(), cx);
+            }
             return;
         }
         if !matches!(self.surface.at(x, y), Some((Action::Complete(..), ..))) {
@@ -1118,7 +1151,7 @@ impl App {
             }
         }
         match a {
-            Action::Expand(_) if self.popup.is_none() && !self.archive => self.begin_drag(a, x, y),
+            Action::Expand(_) if self.popup.is_none() && !self.archive && x >= r.x + 38. * self.scale => self.begin_drag(a, x, y),
             Action::Tab(_) | Action::New(_) | Action::NewIn(..) if self.popup.is_none() => self.begin_drag(a, x, y),
             _ if self.popup.is_none() && self.on_side(x, y) && a.drag_session().is_some() => self.begin_drag(a, x, y),
             Action::Pick(id, Choice::Effort(_)) => {
@@ -1170,6 +1203,16 @@ impl App {
                 self.focused = Some(Action::Doc(id));
                 self.doc_event(id, e, cx);
             }
+            Action::Delete(_) | Action::DeleteProject(_) | Action::Clear(..) if self.popup.as_ref().is_some_and(Popup::confirmation) => {
+                if let Some(field) = owner.filter(|_| clicks == 1) {
+                    self.capture = Some(Capture::Confirm(field, Box::new(a)));
+                }
+            }
+            Action::StopGroup(..) if self.popup.as_ref().is_some_and(|p| matches!(p.kind, Panel::Workers(..) | Panel::Confirm(..))) => {
+                if let Some(field) = owner {
+                    self.capture = Some(Capture::WorkerStop(field, Box::new(a)));
+                }
+            }
             _ => self.run(a, r, cx),
         }
         if self.capture.is_some() {
@@ -1187,6 +1230,7 @@ impl App {
         let (ox, oy) = self.pointer.replace((x, y)).unwrap_or((x, y));
         let p = Point { x, y };
         match &mut self.capture {
+            Some(Capture::WorkerStop(..) | Capture::Confirm(..)) => {}
             Some(Capture::Queue(id, _)) => {
                 let over = self.chats.get(id).is_some_and(|c| c.outbox.drop_index(x, y).is_some());
                 cx.set_cursor(if over { CursorIcon::Grabbing } else { CursorIcon::NotAllowed });
@@ -1217,9 +1261,14 @@ impl App {
                 self.side_event(id, e, cx);
             }
             Some(Capture::Drag(d)) => {
+                let started = !d.moving && d.origin.drag_session().is_some();
                 d.moving = d.tab.moved(p, cx.drag_threshold().clamp(4. * self.scale, 6. * self.scale));
                 if !d.moving {
                     return false;
+                }
+                if started {
+                    self.start_sidebar();
+                    self.sidebar_dirty = true;
                 }
                 self.drag_target(p);
                 let accepted = matches!(&self.capture, Some(Capture::Drag(d)) if !d.unavailable && (d.pair.is_some() || d.dest.is_some() || d.entry().and_then(|entry| self.sidebar_target(entry, x, y)).is_some()));
@@ -1258,7 +1307,7 @@ impl App {
                 let a = hit.map(|h| h.0);
                 let mut focus_changed = false;
                 if let Some(p) = self.popup.as_mut().filter(|p| !p.confirmation()) {
-                    if matches!(p.kind, Panel::Select(_, Selector::Effort)) && (x, y) != (ox, oy) {
+                    if matches!(p.kind, Panel::Select(_, Selector::Effort) | Panel::Workers(..)) && (x, y) != (ox, oy) {
                         focus_changed = std::mem::take(&mut self.tabbed);
                     }
                     if let Some(index) = p.entries.iter().position(|item| item.action != Action::Disabled && Some(&item.action) == a.as_ref()) {
@@ -1295,6 +1344,18 @@ impl App {
         }
         self.pointer = self.size.contains(x, y).then_some((x, y));
         match self.capture.take() {
+            Some(Capture::Confirm(field, action)) => {
+                if let Some((hit, rect, _)) = self.surface.at(x, y).filter(|(hit, _, _)| hit.same_confirmation(&action) && self.popup.as_ref().is_some_and(|p| p.field == field && p.confirmation())) {
+                    self.run(hit, rect, cx);
+                }
+            }
+            Some(Capture::WorkerStop(field, action)) => {
+                if self.popup.as_ref().is_some_and(|p| p.field == field && !p.workers_changed && p.worker_list.menu.is_none()) {
+                    if let Some((hit, rect, _)) = self.surface.at(x, y).filter(|(hit, _, _)| hit == action.as_ref()) {
+                        self.run(hit, rect, cx);
+                    }
+                }
+            }
             Some(Capture::Queue(id, message)) => {
                 if let Some(target) = self.chats.get(&id).and_then(|c| c.outbox.drop_index(x, y).and_then(|i| c.outbox.state.items.get(i))) {
                     if message != target.message {
@@ -1305,6 +1366,9 @@ impl App {
             Some(Capture::SideDoc(id)) => self.side_event(id, e, cx),
             Some(Capture::Drag(d)) => {
                 self.transitions.clear_preview();
+                if d.moving && d.entry().is_some() {
+                    self.settle_sidebar();
+                }
                 self.finish_drag(d, x, y, cx);
             }
             Some(Capture::Resize { width, open }) => {
@@ -1334,7 +1398,11 @@ impl App {
             self.image_files.invalidate();
         }
         if matches!(e, Event::MouseDown { .. } | Event::Wheel { .. } | Event::Key { pressed: true, .. } | Event::Focus(false) | Event::Visible(false) | Event::A11yInvoke(_)) {
-            self.pending_link = None;
+            if let Some((_, PendingLink::Preview(request, _))) = self.pending_link.take() {
+                if let Some(v) = self.popup.as_mut().and_then(|p| p.viewer.as_mut()).filter(|v| v.resolving == Some(request)) {
+                    v.resolving = None;
+                }
+            }
         }
         if let Event::Visible(visible) = &e {
             self.navigation.hidden = !visible;
@@ -1344,7 +1412,6 @@ impl App {
                 self.hover = None;
                 self.hover_id = None;
                 self.effort_motion = Default::default();
-                self.cancel(cx);
                 self.navigation.sleep(&mut self.effects);
             }
         }
@@ -1378,6 +1445,43 @@ impl App {
             cx.request_frame();
             return;
         }
+        if let Event::MouseDown { x, y, .. } | Event::Wheel { x, y, .. } = e {
+            if self.popup.as_ref().is_some_and(|p| matches!(p.kind, Panel::Link(..)) && !self.surface.tree.nodes.iter().any(|n| n.id == p.field && n.bounds.contains(x, y))) {
+                let from_viewer = self.popup.as_ref().is_some_and(|p| p.link_parent.is_some());
+                self.close_link();
+                if from_viewer {
+                    self.viewer_event(&e, cx);
+                    cx.request_frame();
+                    return;
+                }
+                if matches!(e, Event::MouseDown { .. }) {
+                    self.pointer = Some((x, y));
+                    let session = self.visible_session_ids().find_map(|id| {
+                        if self.sides.get(&id).is_some_and(|s| s.link_at(x, y)) {
+                            Some((id, true))
+                        } else {
+                            self.chats.get(&id).and_then(Chat::current).filter(|s| s.bounds.contains(x - s.shift, y) && s.view.link_at(x - s.shift, y)).map(|_| (id, false))
+                        }
+                    });
+                    if let Some((id, side)) = session {
+                        self.focus_session(id);
+                        if side {
+                            self.focus_field(Field::Side(id));
+                            self.side_event(id, &e, cx);
+                        } else {
+                            self.focus = Region::Document;
+                            self.focused = Some(Action::Doc(id));
+                            self.doc_event(id, &e, cx);
+                        }
+                        if self.capture.is_some() {
+                            cx.capture_pointer(true);
+                        }
+                    }
+                    cx.request_frame();
+                    return;
+                }
+            }
+        }
         if self.popup.as_ref().is_some_and(|p| p.viewer.is_some()) && self.viewer_event(&e, cx) {
             cx.request_frame();
             return;
@@ -1402,11 +1506,8 @@ impl App {
                 self.hover = None;
             }
             Event::Wheel { x, y, dx, dy, precise, .. } => {
+                self.hover_since = Instant::now();
                 self.copied = None;
-                self.links.clear();
-                if self.popup.as_ref().is_some_and(|p| matches!(p.kind, Panel::Link(..)) && !self.surface.tree.nodes.iter().any(|n| n.id == p.field && n.bounds.contains(x, y))) {
-                    self.popup = None;
-                }
                 if matches!(self.capture, Some(Capture::Doc(_))) {
                     return;
                 }
@@ -1416,6 +1517,20 @@ impl App {
                 } else if self.settings_wheel(by) || self.suggestion_wheel(x, y, by) {
                     cx.request_frame();
                 } else if let Some(p) = &mut self.popup {
+                    if p.worker_list.menu.is_some() {
+                        p.worker_list.menu_scroll = (p.worker_list.menu_scroll + by).max(0.);
+                        p.worker_list.menu_reveal = false;
+                        cx.request_frame();
+                        return;
+                    }
+                    if matches!(p.kind, Panel::Workers(..)) {
+                        self.hover = None;
+                        self.hover_id = None;
+                        self.tabbed = false;
+                        p.worker_wheel(by, !precise && self.motion && !self.settings.reduce_motion);
+                        cx.request_frame();
+                        return;
+                    }
                     if p.follow_check {
                         p.follow_check = false;
                         p.reveal = false;
@@ -1457,16 +1572,16 @@ impl App {
                 }
             }
             Event::Focus(true) => self.prepare_composer |= matches!(self.field(), Some(Field::Composer(_))),
-            Event::CaptureLost | Event::Focus(false) => {
+            Event::CaptureLost | Event::Focus(false) | Event::Visible(false) => {
                 self.pointer = None;
                 self.hover = None;
                 self.hover_id = None;
                 self.cancel(cx);
-                if matches!(e, Event::Focus(false)) {
+                if matches!(e, Event::Focus(false) | Event::Visible(false)) {
                     self.cancel_dictation(cx);
-                    self.links.clear();
                     self.suggestions = None;
-                    if !self.popup.as_ref().is_some_and(|p| p.viewer.is_some()) {
+                    self.close_link();
+                    if !self.popup.as_ref().is_some_and(|p| self.preferences.suspended.is_some() || p.persistent()) {
                         self.popup = None;
                     }
                     self.save_due(Instant::now(), true);
@@ -1639,11 +1754,7 @@ impl App {
                 if let Some(Capture::Drag(d)) = &mut self.capture {
                     d.needs_frame = true;
                 }
-                if let Some(p) = self.popup.as_mut().filter(|p| {
-                    p.kind == Panel::Settings
-                        || p.confirmation()
-                        || matches!(p.kind, Panel::Preview(..) | Panel::Expanded(_) | Panel::Compare(..) | Panel::Workers(..) | Panel::AllWorkers { .. } | Panel::Diff(_) | Panel::Worktrees(_) | Panel::Select(_, Selector::Model | Selector::Effort))
-                }) {
+                if let Some(p) = self.popup.as_mut().filter(|p| p.persistent() || matches!(p.kind, Panel::Select(_, Selector::Model | Selector::Effort))) {
                     p.reveal = true;
                     if matches!(p.kind, Panel::Select(..)) {
                         p.anchor = Rect::default();

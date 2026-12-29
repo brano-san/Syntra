@@ -34,7 +34,7 @@ fn enqueue(e: &mut Engine, log: &Log, id: SessionId, name: &str) -> u64 {
     log.ticket(|w| matches!(w,Write::Save(Effect::EditSession{session,edit:SessionEdit::Queue(QueueEdit::Add(_))}) if *session==id))
 }
 
-fn view(log: &Log, id: SessionId) -> QueueView {
+pub(super) fn view(log: &Log, id: SessionId) -> QueueView {
     log.ui
         .lock()
         .unwrap()
@@ -47,7 +47,7 @@ fn view(log: &Log, id: SessionId) -> QueueView {
         .unwrap()
 }
 
-fn committed(e: &mut Engine, log: &Log, id: SessionId, name: &str) {
+pub(super) fn committed(e: &mut Engine, log: &Log, id: SessionId, name: &str) {
     let ticket = enqueue(e, log, id, name);
     ack(e, ticket);
 }
@@ -798,18 +798,48 @@ fn earlier_settings_failure_cannot_undo_newer_saved_effort() {
 }
 
 #[test]
-fn feedback25_clear_refuses_running_or_queued_sessions_and_drops_old_remote_binding_only_on_success() {
+fn clear_stops_only_the_confirmed_turn_and_rejects_late_events() {
+    let (mut e, log) = engine();
+    let conn = start(&mut e, &log, A, ProviderKind::Codex);
+    let sibling = start(&mut e, &log, B, ProviderKind::Codex);
+    begin(&mut e, A, "live", "first");
+    begin(&mut e, B, "other", "second");
+    e.publish(true);
+    let revision = e.sessions[&A].published;
+    let clear = |turn: &str| Effect::ClearSession { session: A, connection: Some(conn), turn: Some(turn.into()), revision };
+    e.effect(clear("stale"));
+    assert!(e.sessions[&A].during(&"live".into()));
+    assert!(log.lines().is_empty());
+    event(&mut e, A, AgentEvent::TextFinished { key: "delta".into(), text: "still streaming".into() });
+    e.effect(clear("live"));
+    e.effect(clear("live"));
+    assert_eq!(log.lines(), [(conn, b"stop".to_vec())]);
+    assert!(e.sessions[&B].during(&"other".into()));
+    assert_eq!(e.sessions[&B].connection(), Some(sibling));
+    assert!(!e.sessions.contains_key(&A));
+    let ticket = log.ticket(|w| matches!(w, Write::Save(Effect::ClearSession { session: A, .. })));
+    ack(&mut e, ticket);
+    let mut stale = Outbox::default();
+    stale.emit(A, Scope::Foreground, AgentEvent::TextFinished { key: "late".into(), text: "ignore".into() });
+    e.route(conn, stale);
+    assert!(e.saved[&A].0.external_id.is_none());
+    assert_eq!(e.saved[&A].1.next_block, 0);
+    assert_eq!(log.ui.lock().unwrap().iter().filter(|u| matches!(u, Update::ClearResult { session: A, revision: Some(_), .. })).count(), 1);
+}
+
+#[test]
+fn feedback25_clear_refuses_stale_or_queued_sessions_and_drops_old_remote_binding_only_on_success() {
     for success in [false, true] {
         let (mut e, log) = engine();
         let mut old = meta(A, ProviderKind::Codex);
         old.external_id = Some("old-session".into());
         e.saved.insert(A, (old.clone(), Resume { through: 9, next_block: 4, ..Default::default() }));
-        let clear = || Effect::ClearSession { session: A, connection: None, revision: 9 };
+        let clear = || Effect::ClearSession { session: A, turn: None, connection: None, revision: 9 };
         e.queues.insert(A, super::super::queue::Queue::restored(vec![Arc::new(QueueItem { message: "queued".into(), draft: Default::default() })]));
         e.effect(clear());
         assert!(!e.storage.clearing(A));
         e.queues.remove(&A);
-        e.effect(Effect::ClearSession { session: A, connection: Some(ConnectionId(55)), revision: 9 });
+        e.effect(Effect::ClearSession { session: A, turn: None, connection: Some(ConnectionId(55)), revision: 9 });
         assert!(!e.storage.clearing(A));
         e.effect(clear());
         assert!(e.storage.clearing(A));

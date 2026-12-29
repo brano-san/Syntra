@@ -5,6 +5,7 @@ use pulldown_cmark::Alignment;
 
 pub(super) struct Geometry {
     key: u64,
+    natural: f32,
     starts: Vec<usize>,
     widths: Vec<f32>,
     intrinsic: Vec<f32>,
@@ -24,6 +25,31 @@ impl Geometry {
 }
 
 impl TranscriptView {
+    pub(crate) fn table_size(&self, ui: &mut Ui<'_, impl TextBackend>, doc: &Document, available: f32, wrap: bool) -> Option<(f32, f32)> {
+        let block = doc.block(BlockId(0))?;
+        let Body::Plan { proposal: Some(source), .. } = &block.body else { return None };
+        let format = TableFormat { available, pad: ui.px(11.), expanded: true, wrap };
+        let geo = match cache::table_geometry(self.id).filter(|g| g.key == format.key(ui, g.natural)) {
+            Some(geo) => geo,
+            None => {
+                let mut cache = cache::take(self.id, block);
+                let md = cache.markdown(source);
+                let measured = match md.parts.first()?.kind {
+                    Kind::Cell { table, .. } => {
+                        let count = md.parts.iter().take_while(|part| matches!(part.kind, Kind::Cell { table: t, .. } if t == table)).count();
+                        format.measure(ui, &mut cache, &mut FrameStats::default(), &md.parts[..count], table)
+                    }
+                    _ => return None,
+                };
+                cache::put(self.id, block.id, cache);
+                measured
+            }
+        };
+        let bar = if geo.widths.iter().sum::<f32>() > available + 0.5 { ui.px(6.) } else { 0. };
+        let height = geo.tops.last()? + bar + ui.px(12.) + ui.px(scene::gap(&block.body, false));
+        Some((geo.natural.min(available), height))
+    }
+
     pub(crate) fn table_anchor(&mut self, byte: usize, viewport: Rect) -> Option<Scroll> {
         let geometry = cache::table_geometry(self.id)?;
         let index = geometry.starts.partition_point(|&start| start <= byte).saturating_sub(1);
@@ -54,11 +80,24 @@ impl cache::Cache {
     }
 }
 
-impl<B: TextBackend> Builder<'_, '_, '_, B> {
-    fn table_geometry(&mut self, cells: &[Part], table: usize, available: f32, wrap: bool, pad: f32, expanded: bool) -> Rc<Geometry> {
+#[derive(Clone, Copy)]
+struct TableFormat {
+    available: f32,
+    pad: f32,
+    expanded: bool,
+    wrap: bool,
+}
+
+impl TableFormat {
+    fn key(&self, ui: &Ui<'_, impl TextBackend>, natural: f32) -> u64 {
+        let width = if self.expanded { self.available.min(natural) } else { self.available };
+        cache::hash((width.to_bits(), ui.style(TextRole::Control), ui.style(TextRole::Code), self.wrap, self.pad.to_bits(), self.expanded))
+    }
+
+    fn measure(&self, ui: &mut Ui<'_, impl TextBackend>, cache: &mut cache::Cache, stats: &mut FrameStats, cells: &[Part], table: usize) -> Rc<Geometry> {
         let role = TextRole::Control;
-        let key = cache::hash((available.to_bits(), self.ui.style(role), self.ui.style(TextRole::Code), wrap, pad.to_bits(), expanded, cells.len()));
-        if let Some(geometry) = self.cache.tables.get(&table).filter(|g| g.key == key) {
+        let Self { available, pad, expanded, wrap } = *self;
+        if let Some(geometry) = cache.tables.get(&table).filter(|g| g.cells() == cells.len() && g.key == self.key(ui, g.natural)) {
             return geometry.clone();
         }
         let _span = syntra_gfx::diagnostics::span("table.measure");
@@ -75,7 +114,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
                     rows.push(i);
                 }
                 if widths.len() <= column {
-                    widths.resize(column + 1, self.px(60.));
+                    widths.resize(column + 1, ui.px(60.));
                     numeric.resize(column + 1, true);
                 }
                 let text = cell.rich.text.trim();
@@ -85,9 +124,9 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
                 }
                 let mut width = 0.;
                 for run in &cell.rich.runs {
-                    let font = cache::run_font(self.ui, role, &run.style);
+                    let font = cache::run_font(ui, role, &run.style);
                     let text = &cell.rich.text[run.shown.clone()];
-                    width += *seen.entry((text, font)).or_insert_with(|| self.ui.gfx.measure(text, font));
+                    width += *seen.entry((text, font)).or_insert_with(|| ui.gfx.measure(text, font));
                 }
                 let inner = width.ceil() + 2.;
                 let outer = inner + 2. * pad;
@@ -97,18 +136,19 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
         }
         rows.push(cells.len());
         if expanded && wrap {
-            let cap = self.px(448. * self.ui.text_scale);
+            let cap = ui.px(448. * ui.text_scale);
             for width in &mut widths {
                 *width = width.min(cap);
             }
         }
         let total: f32 = widths.iter().sum();
+        let key = self.key(ui, total);
         if wrap && !expanded && widths.len() == 2 && total > available {
             let value = widths[1].min((available * 0.58).max(available - widths[0])).ceil();
             widths[0] = available - value;
             widths[1] = value;
         } else if wrap && total > available {
-            let mut min = self.px(124. * self.ui.text_scale);
+            let mut min = ui.px(if expanded { 98. } else { 124. } * ui.text_scale);
             let mut max = total;
             for _ in 0..18 {
                 let cap = (min + max) * 0.5;
@@ -127,7 +167,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
                 *w += extra;
             }
         }
-        let h = self.ui.line_height(role) + pad;
+        let h = ui.line_height(role) + pad;
         let mut tops = vec![0.];
         let mut top = 0.;
         for pair in rows.windows(2) {
@@ -136,8 +176,8 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
                 for (column, index) in (pair[0]..pair[1]).enumerate() {
                     let width = (widths[column] - 2. * pad).max(1.);
                     if intrinsic[index] > width {
-                        let format = Format { role, width, color: self.ui.palette.text, wrap: true };
-                        let layout = self.cache.layout(self.ui, LayoutText::Styled(&cells[index].rich), format, None, self.stats);
+                        let format = Format { role, width, color: ui.palette.text, wrap: true };
+                        let layout = cache.layout(ui, LayoutText::Styled(&cells[index].rich), format, None, stats);
                         height = height.max(layout.layout.height() + pad);
                     }
                 }
@@ -145,11 +185,13 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
             top += height;
             tops.push(top);
         }
-        let geometry = Rc::new(Geometry { key, starts, widths, intrinsic, numeric, rows, tops });
-        self.cache.tables.insert(table, geometry.clone());
+        let geometry = Rc::new(Geometry { key, natural: total, starts, widths, intrinsic, numeric, rows, tops });
+        cache.tables.insert(table, geometry.clone());
         geometry
     }
+}
 
+impl<B: TextBackend> Builder<'_, '_, '_, B> {
     pub(super) fn table(&mut self, cells: &[Part], table: usize) {
         let Some(Kind::Cell { end, .. }) = cells.first().map(|cell| &cell.kind) else { return };
         let expanded = self.interact.expanded_content.as_ref();
@@ -158,7 +200,7 @@ impl<B: TextBackend> Builder<'_, '_, '_, B> {
         let role = TextRole::Control;
         let pad = if expanded.is_some() { self.px(11.) } else { (self.w * 0.022).clamp(self.px(8.), self.px(11.)) };
         let expanded = expanded.is_some();
-        let geo = self.table_geometry(cells, table, self.w, wrap, pad, expanded);
+        let geo = TableFormat { available: self.w, wrap, pad, expanded }.measure(self.ui, self.cache, self.stats, cells, table);
         let area = self.w.min(geo.widths.iter().sum::<f32>());
         let left = ((self.w - area) * 0.5).floor();
         let n = geo.rows.len().saturating_sub(1);

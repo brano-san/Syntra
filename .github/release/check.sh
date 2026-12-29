@@ -1,7 +1,7 @@
 set -euo pipefail
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-[[ $GITHUB_REF_NAME == "v$version" && $GITHUB_REPOSITORY == brano-san/syntra ]]
+[[ $GITHUB_REF_NAME == "v$version" && ${GITHUB_REPOSITORY,,} == brano-san/syntra ]]
 test -s "docs/releases/$version.md"
 [[ $(git rev-parse HEAD) == "$GITHUB_SHA" ]]
 [[ $(gh api "repos/$GITHUB_REPOSITORY/commits/master" --jq .sha) == "$GITHUB_SHA" ]]

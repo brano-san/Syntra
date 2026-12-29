@@ -10,8 +10,18 @@ license.workspace = true
 syntra-gfx.workspace = true
 png.workspace = true
 windows-core.workspace = true
+windows-collections = "0.101"
+windows-future = "0.101"
+windows-numerics = "0.101"
 unicode-bidi.workspace = true
 windows = { workspace = true, features = [
+    "Graphics_Effects",
+    "System",
+    "UI_Composition_Core",
+    "UI_Composition_Desktop",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_System_WinRT_Composition",
+    "Win32_System_WinRT_Graphics_Direct2D",
     "Media_SpeechRecognition",
     "Win32_Foundation",
     "Win32_Globalization",

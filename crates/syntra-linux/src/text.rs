@@ -142,6 +142,7 @@ pub struct LinuxText {
 
     fc: fonts::Fontconfig,
     ui: [u16; 4],
+    reading: [u16; 4],
     mono: [u16; 4],
     serif: [u16; 4],
     default_ui: [u16; 4],
@@ -168,6 +169,7 @@ impl LinuxText {
             loaded: HashMap::default(),
 
             ui: [0; 4],
+            reading: [0; 4],
             mono: [0; 4],
             serif: [0; 4],
             default_ui: [0; 4],
@@ -192,6 +194,7 @@ impl LinuxText {
         t.mono = t.resolve("monospace", false).unwrap_or(t.ui);
         t.serif = t.resolve("serif", false).unwrap_or(t.ui);
         t.default_ui = t.ui;
+        t.reading = t.ui;
         t.default_mono = t.mono;
         t.fallback = t.fc.fallback();
         Ok(t)
@@ -234,6 +237,7 @@ impl LinuxText {
         let b = style.bold as usize + 2 * style.italic as usize;
         match style.family {
             FontFamily::Ui => self.ui[b],
+            FontFamily::Reading => self.reading[b],
             FontFamily::Serif => self.serif[b],
             FontFamily::Mono => self.mono[b],
             FontFamily::Icons => self.icons,
@@ -510,6 +514,11 @@ impl TextBackend for LinuxText {
         };
         self.ui = p;
         true
+    }
+    fn set_reading_family(&mut self, name: &str) -> bool {
+        let chosen = (!name.is_empty()).then(|| self.resolve(name, true)).flatten();
+        self.reading = chosen.unwrap_or(self.default_ui);
+        name.is_empty() || chosen.is_some()
     }
     fn set_mono_family(&mut self, name: &str) -> bool {
         if name.is_empty() {

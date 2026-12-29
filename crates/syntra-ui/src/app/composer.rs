@@ -9,12 +9,17 @@ pub(super) use prompt::PromptSuggestion;
 impl App {
     pub(super) fn body<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, id: SessionId, r: Rect, focused: bool, ime: &mut Option<Rect>) {
         let folder = self.folder_status(id);
-        let Some(c) = self.chats.get(&id) else { return };
+        let Some(chat) = self.chats.get_mut(&id) else { return };
+        let expanded = chat.editor.expanded && chat.scope == Scope::Foreground;
+        let expansion = chat.composer_expansion.follow(ui, f32::from(expanded), 195);
+        let blend = |from: f32, to: f32| from + (to - from) * expansion;
+        let c = &self.chats[&id];
         let p = ui.palette;
         let k = ui.scale;
         let l = Lang(ui.russian);
-        let expanded = c.editor.expanded && c.scope == Scope::Foreground;
-        let column = if expanded { r.inset((14. * k).min(r.w / 6.), 0.) } else { ui.reading_column(r) };
+        let reading = ui.reading_column(r);
+        let wide = r.inset((14. * k).min(r.w / 6.), 0.);
+        let column = Rect { x: blend(reading.x, wide.x), w: blend(reading.w, wide.w), ..r };
         let (x, w) = (column.x, column.w);
 
         self.surface.region = Some(Region::Composer);
@@ -33,8 +38,15 @@ impl App {
         let new = !c.started;
         let project = if c.meta.projectless() { l.t(L::Projectless) } else { self.projects.iter().find(|p| p.id == c.meta.project).map_or(l.t(L::Project), |p| &p.name) };
         let toolbar = footer::Footer::new(ui, self, c, project, column);
-        let status = self.codex_status(c, l);
-        let pet = c.meta.provider == ProviderKind::Codex && c.scope == Scope::Foreground && matches!(self.settings.codex_ui.pet.as_str(), "cat" | "dog" | "owl");
+        let clearing = c.clearing.is_some();
+        let status = if clearing {
+            l.t(if c.pending.is_some() { L::ClearQueued } else { L::ClearWaiting }).to_owned()
+        } else if c.clear_failed {
+            l.t(L::ClearRetry).to_owned()
+        } else {
+            self.codex_status(c, l)
+        };
+        let pet = self.settings.footer.pet && !clearing && !c.clear_failed && c.meta.provider == ProviderKind::Codex && c.scope == Scope::Foreground && matches!(self.settings.codex_ui.pet.as_str(), "cat" | "dog" | "owl");
         let status_height = if status.is_empty() && !pet { 0. } else { ui.line_height(Style::Caption).max(24. * k) };
         let startup = self.before_send(c);
         let startup_height = if startup.is_some() { (ui.line_height(Style::Caption) + 4. * k).max(22. * k) } else { 0. };
@@ -46,11 +58,11 @@ impl App {
         let chip = c.strip.height(ui, &c.editor.draft.attachments);
         let footer = toolbar.height(k) + status_height + startup_height;
         if c.scope != Scope::Foreground {
-            let input = Rect::new(x, r.bottom() - footer - 36. * k, w, 36. * k);
+            let input = Rect::new(x, r.bottom() - toolbar.height(k) - 36. * k, w, 36. * k);
             self.surface.worker_space.insert(id, Rect::new(r.x, r.y, r.w, (input.y - r.y).max(0.)));
             workers::read_history(c, self.settings.enabled(c.meta.provider), &mut self.effects);
             let start = workers::inspector(ui, &mut self.surface, c, column, input, self.utc_offset_ms);
-            toolbar.draw(ui, &mut self.surface, self.popup.as_ref(), input, self.focused.as_ref());
+            toolbar.draw(ui, &mut self.surface, self.popup.as_ref(), input, self.focused.as_ref().filter(|_| self.tabbed));
             let document = Rect::new(r.x, start, r.w, (input.y - start).max(0.));
             self.transcript_area(ui, id, document, input.y);
             return;
@@ -58,46 +70,53 @@ impl App {
         let suggesting = self.suggestions.as_ref().is_some_and(|s| s.session == id);
         let compact = r.h < 240. * k || self.settings.appearance.compact;
         let line = ui.line_height(Style::Prose);
-        let spacious = expanded || new && r.h >= footer + chip + (if suggesting { 186. } else { 124. }) * k;
+        let spacious = new && r.h >= footer + chip + (if suggesting { 186. } else { 124. }) * k;
         let live = c.live();
         let sending = c.pending.is_some() || c.outbox.adding.is_some() || c.outbox.taking.is_some();
         let filled = !sending && c.attaching == 0 && (!c.editor.draft.text.trim().is_empty() || !c.editor.draft.attachments.is_empty());
         let steer = live.is_some() && c.can_steer() && filled;
         let padding = if spacious { 60. } else { 22. } * k;
         let attachments = c.meta.provider.supports_file_references();
-        let mut edit_width = (w - if spacious {
-            28.
-        } else if !attachments {
-            58.
-        } else if steer {
-            126.
-        } else {
-            86.
-        } * k)
+        let mut edit_width = (reading.w
+            - if spacious {
+                28.
+            } else if !attachments {
+                58.
+            } else if steer {
+                126.
+            } else {
+                86.
+            } * k)
             .max(1.);
         let minimum = if spacious { 80. * k } else { (line + padding).max(46. * k) };
         let max_height = (r.h * 0.40).min(248. * k).min(r.h - footer - chip - 68. * k).max(minimum);
         let limit = max_height - padding;
-        let (content, mut measured) = if expanded { (line, None) } else { c.editor.measure(ui, edit_width, limit, &mut self.surface.composer_layout) };
-        let toggle = expanded || (content >= limit && (!c.editor.draft.text.is_empty() || !c.editor.preedit.text.is_empty()) && measured.as_ref().is_none_or(|layout| layout.height() > limit));
-        let height = if expanded { (r.h - footer - 14. * k - c.outbox.composer_clearance(k)).max(minimum + chip) } else { (content + padding).max(minimum) + chip };
+        let (content, mut measured) = if expansion >= 1. { (line, None) } else { c.editor.measure(ui, edit_width, limit, &mut self.surface.composer_layout) };
+        let toggle = expanded || expansion > 0. || (content >= limit && (!c.editor.draft.text.is_empty() || !c.editor.preedit.text.is_empty()) && measured.as_ref().is_none_or(|layout| layout.height() > limit));
+        let collapsed = (content + padding).max(minimum) + chip;
+        let full = (r.h - footer - 14. * k - c.outbox.composer_clearance(k)).max(80. * k + chip);
+        let height = blend(collapsed, full);
         let mut left = if spacious || !attachments { 14. } else { 42. } * k;
-        if toggle && (spacious || !attachments || height - chip < 72. * k) {
+        if toggle && (spacious || !attachments || collapsed - chip < 72. * k) {
             left += 28. * k;
             edit_width = (edit_width - 28. * k).max(1.);
             measured = None;
         }
-        let greeting = if expanded {
-            0.
-        } else if shared.is_some() && !suggesting {
-            (r.h - height - footer).clamp(0., 66. * k)
-        } else if spacious && r.h - height - footer > 68. * k {
+        if expansion > 0. {
+            left = blend(left, 42. * k);
+            edit_width = blend(edit_width, (wide.w - 56. * k).max(1.));
+            measured = None;
+        }
+        let greeting = if shared.is_some() && !suggesting {
+            (r.h - collapsed - footer).clamp(0., 66. * k)
+        } else if spacious && r.h - collapsed - footer > 68. * k {
             66. * k
         } else {
             0.
         };
-        let available = (r.h - height - footer).max(0.);
-        let top = if new && !expanded { r.y + ((available + greeting) * 0.5).max(if suggesting { 70. * k } else { 0. }).min(available) } else { r.bottom() - height - footer };
+        let available = (r.h - collapsed - footer).max(0.);
+        let top = if new { blend(r.y + ((available + greeting) * 0.5).max(if suggesting { 70. * k } else { 0. }).min(available), r.bottom() - full - footer) } else { r.bottom() - height - footer };
+        let greeting = greeting.min((top - r.y).max(0.));
         let input = Rect::new(x, top, w, height);
         self.surface.worker_space.insert(id, Rect::new(r.x, r.y, r.w, (top - r.y).max(0.)));
         if let Some(review) = shared.filter(|_| !suggesting && greeting >= 22. * k) {
@@ -154,7 +173,8 @@ impl App {
             let b = Rect::new(x + if left > 42. * k { 40. } else { 8. } * k, top + chip + 7. * k, 26. * k, 26. * k);
             expansion_button(ui, &mut self.surface, id, b, expanded);
         }
-        let edit = Rect::new(x + left, top + if spacious { 12. * k } else { (height - chip - content) * 0.5 } + chip, edit_width, height - padding - chip);
+        let inset = if spacious { 12. * k } else { (collapsed - chip - content) * 0.5 };
+        let edit = Rect::new(x + left, top + blend(inset, 12. * k) + chip, edit_width, height - blend(padding, 60. * k) - chip);
         let hint = if let Some(text) = suggestion {
             prompt::draw(ui, edit, text);
             ""
@@ -186,6 +206,7 @@ impl App {
                 ui.gfx.dl.polyline(&[(9., 21.), (21., 9.)].map(pt), 1.7 * k, p.text);
                 ui.gfx.dl.polyline(&[(11., 9.), (21., 9.), (21., 19.)].map(pt), 1.7 * k, p.text);
                 if let Some(node) = self.surface.put(b, Action::Submit(id, Some((conn, turn.clone()))), Role::Button, l.t(L::Steer)) {
+                    node.show_help = true;
                     node.help = Some(ui.say("Steer the active turn without stopping it", "Уточнить текущий ход без остановки").into());
                 }
             }
@@ -244,10 +265,11 @@ impl App {
             if interrupting {
                 node.help = Some(ui.say("Stopping…", "Остановка…").into());
             } else if generating && enabled {
+                node.show_help = true;
                 node.help = Some(ui.say("Stop the current conversation turn · Esc in the composer", "Остановить текущий ход чата · Esc в поле ввода").into());
             }
         }
-        toolbar.draw(ui, &mut self.surface, self.popup.as_ref(), input, self.focused.as_ref());
+        toolbar.draw(ui, &mut self.surface, self.popup.as_ref(), input, self.focused.as_ref().filter(|_| self.tabbed));
         if let Some(startup) = startup {
             availability::draw(ui, &mut self.surface, startup, Rect::new(x, input.bottom() + footer - status_height - startup_height, w, startup_height));
         }
@@ -260,15 +282,28 @@ impl App {
                 row.x += icon.w;
                 row.w -= icon.w;
             }
-            ui.label(row, &status, Style::Caption, p.secondary);
-            if !status.is_empty() {
+            if c.clear_failed {
+                let keep = l.t(L::KeepContext);
+                let width = (ui.measure(keep, Style::Caption) + 8. * k).min(row.w * 0.49);
+                let keep_area = Rect::new(row.right() - width, row.y, width, row.h);
+                row.w = (row.w - width - 6. * k).max(0.);
+                ui.label(row, &status, Style::Caption, p.red);
+                self.surface.put(row, Action::Open(Panel::Clear(id)), Role::Button, &status);
+                ui.label(keep_area, keep, Style::Caption, p.blue);
+                self.surface.put(keep_area, Action::KeepContext(id), Role::Button, keep);
+            } else {
+                ui.label(row, &status, Style::Caption, if clearing { p.blue } else { p.secondary });
+            }
+            if clearing {
+                self.surface.put(row, Action::Disabled, Role::Status, &status);
+            } else if !c.clear_failed && !status.is_empty() {
                 self.surface.put(row, Action::Open(Panel::CodexExtra(id, L::CodexStatusline)), Role::Status, &status);
             }
         }
         let queue = queue::Context { enabled: self.settings.enabled(c.meta.provider), steer: queue_steer, focus: self.focused.as_ref().filter(|_| focused && self.popup.is_none()), capture: self.capture.as_ref(), ime };
         let mut y = queue::draw(ui, &mut self.surface, c, queue, Rect::new(x, r.y, w, top - r.y));
-        if new || expanded {
-            if expanded {
+        if new || expansion >= 1. || y - r.y < 18. * k {
+            if !new {
                 if let Some(stream) = c.current_mut() {
                     stream.bounds = Rect::default();
                 }
@@ -359,6 +394,7 @@ impl App {
             ui.gfx.dl.outline(button, p.track, 6. * k, k);
             self.surface.button(ui, button, Action::Open(Panel::Context(id)), label, text);
         }
+        let y = self.limit_card(ui, id, Rect::new(x, r.y, w, (y - r.y).max(0.)));
         self.transcript_area(ui, id, r, y)
     }
 
@@ -367,8 +403,7 @@ impl App {
         let p = ui.palette;
         let k = ui.scale;
         let l = Lang(ui.russian);
-        let expanded = c.editor.expanded && c.scope == Scope::Foreground;
-        let column = if expanded { r.inset((14. * k).min(r.w / 6.), 0.) } else { ui.reading_column(r) };
+        let column = ui.reading_column(r);
         let (x, w) = (column.x, column.w);
         self.surface.region = Some(Region::Document);
         let Some(s) = c.streams.get_mut(&c.scope) else {
@@ -378,9 +413,8 @@ impl App {
         let approval = c.status.approvals.iter().any(|a| !a.answered && !c.answered.contains(&a.request.id));
         let threshold = if s.latest.shown { 12. } else { 42. };
         let can_jump = y - r.y >= if approval { 118. } else { 88. } * k;
-        let jump_space = if can_jump && !s.view.following() && s.view.remaining() > threshold { 42. * k } else { 0. };
-        let approval_space = if approval && (c.scope != Scope::Foreground || jump_space > 0.) { 30. * k } else { 0. };
-        let viewport = Rect::new(r.x, r.y + 8. * k, r.w, (y - r.y - 18. * k - approval_space - jump_space).max(0.));
+        let approval_space = if approval && (c.scope != Scope::Foreground || !s.view.following()) { 30. * k } else { 0. };
+        let viewport = Rect::new(r.x, r.y + 8. * k, r.w, (y - r.y - 18. * k - approval_space).max(0.));
         let (doc, shift) = if let Some(width) = self.splits.column {
             let current = ui.reading_column(viewport);
             let target = ui.reading_column(Rect { w: width, ..viewport });
@@ -514,11 +548,8 @@ impl App {
             y -= 30. * k;
         }
         s.latest.shown = can_jump && !s.view.following() && s.view.remaining() > threshold;
-        if s.latest.shown != (jump_space > 0.) {
-            ui.animate();
-        }
         let opacity = s.latest.opacity.follow(ui, f32::from(s.latest.shown), 155);
-        if opacity > 0. && jump_space > 0. {
+        if opacity > 0. && can_jump {
             let first = ui.gfx.dl.instances.len();
             let jump = Rect::new(x + w - 44. * k, y - 42. * k, 32. * k, 32. * k);
             let pressed = s.latest.pressed.is_some_and(|at| ui.now.saturating_duration_since(at) < Duration::from_millis(100));
@@ -543,12 +574,7 @@ impl App {
                 ui.gfx.dl.round_rect(badge, p.blue, 8.5 * k);
                 center(ui, badge, &text, Style::Caption, p.background.alpha(255));
                 let noun = if ui.russian {
-                    match (n % 100, n % 10) {
-                        (11..=14, _) => "новых сообщений",
-                        (_, 1) => "новое сообщение",
-                        (_, 2..=4) => "новых сообщения",
-                        _ => "новых сообщений",
-                    }
+                    ["новое сообщение", "новых сообщения", "новых сообщений"][l.plural(n)]
                 } else if n == 1 {
                     "new message"
                 } else {

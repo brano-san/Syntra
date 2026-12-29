@@ -65,7 +65,14 @@ impl OperationLine {
                 let op = chat.operation.as_ref().filter(|_| chat.status.turn.is_some() && !stopping);
                 active = !stopping && !op.is_some_and(|o| o.waiting());
                 icon = op.and_then(|o| o.icon());
-                chat.work_operation(l).unwrap_or_else(|| if l.0 { "Работает" } else { "Working" }.into())
+                chat.work_operation(l).unwrap_or_else(|| {
+                    let agents = chat.workers.active().agents;
+                    if agents > 0 {
+                        l.count(WorkerKind::Agent, agents)
+                    } else {
+                        format!("{} · {}", chat.meta.provider.label(), l.target(&chat.meta.root.target))
+                    }
+                })
             }
             L::NeedsPermission => {
                 icon = Some(Glyph::Shield);

@@ -21,7 +21,7 @@ fn color_xml(c: [u8; 4]) -> String {
 
 fn sidebar(s: &mut Stage, project: &str, scale: f32) -> Rect {
     let side = s.node(Role::TreeItem, project).bounds;
-    Rect::new((32. * scale).round(), (center(side).1 - 8. * scale).round(), 16. * scale, 16. * scale)
+    Rect::new((46. * scale).round(), (center(side).1 - 8. * scale).round(), 16. * scale, 16. * scale)
 }
 
 fn measured(s: &Stage, pixels: &[u8], r: Rect, target: [u8; 4]) -> usize {

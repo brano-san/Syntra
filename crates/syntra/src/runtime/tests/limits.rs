@@ -1,0 +1,358 @@
+use super::*;
+use syntra_core::quota::{LimitChoice as Choice, LimitPhase as Phase, LimitPolicy as Policy};
+
+fn interrupt(e: &mut Engine, id: SessionId, turn: &str, delay: i64) {
+    event(e, id, AgentEvent::TurnStarted { turn: turn.into(), origin: TurnOrigin::Unknown });
+    let reset = e.ms + delay;
+    let signal = AgentEvent::UsageLimit(UsageLimit { turn: turn.into(), account: Some("fixture".into()), limit_id: "five_hour".into(), resets_at_ms: (delay > 0).then_some(reset), resumable: true, windows: vec![300], blocking_ids: vec![] });
+    let end = AgentEvent::TurnEnded { turn: turn.into(), outcome: TurnOutcome::Failed { message: "Usage limit reached".into() } };
+    for _ in 0..2 {
+        event(e, id, signal.clone());
+        event(e, id, end.clone());
+    }
+}
+
+fn choose(e: &mut Engine, id: SessionId, choice: Choice) {
+    let generation = e.quota.continuations.iter().find(|w| w.session == id).unwrap().generation.clone();
+    e.effect(Effect::LimitChoice { session: id, generation, choice });
+}
+
+fn setup(provider: ProviderKind, policy: Policy) -> (Engine, Arc<Log>) {
+    let (mut e, log) = engine();
+    log.limit_account.store(123, Ordering::Release);
+    start(&mut e, &log, A, provider);
+    e.settings.limit_policy = policy;
+    log.hold_refresh.store(true, Ordering::Release);
+    (e, log)
+}
+
+fn observation(e: &mut Engine, id: SessionId, reset: Option<i64>) {
+    let bucket = QuotaBucket { id: "five_hour".into(), window_minutes: Some(300), name: None, status: if reset.is_some() { BucketStatus::Exhausted } else { BucketStatus::Normal }, resets_at_ms: reset, used_percent: Some(if reset.is_some() { 100. } else { 11. }) };
+    event(e, id, AgentEvent::Quota(QuotaObservation { account: Some("fixture".into()), buckets: vec![bucket], availability: QuotaAvailability::Reported, plan: None, coverage: QuotaCoverage::Full { asked_ms: e.ms }, blocked: Some(reset.is_some()) }));
+}
+
+#[test]
+fn ask_on_upgrade_and_each_interruption_without_retroactive_consent() {
+    assert_eq!(Settings::default().limit_policy, Policy::Ask);
+    assert_eq!(serde_json::from_str::<Settings>("{}").unwrap().limit_policy, Policy::Ask);
+    for provider in ProviderKind::ALL {
+        for policy in [Policy::Nothing, Policy::Ask, Policy::Automatic] {
+            let (mut e, log) = setup(provider, policy);
+            let before = log.refresh.load(Ordering::Acquire);
+            interrupt(&mut e, A, "one", 4000);
+            let expected = match policy {
+                Policy::Ask => Phase::Question,
+                Policy::Automatic => Phase::Automatic,
+                Policy::Nothing => Phase::Paused,
+            };
+            assert_eq!(e.quota.continuations[0].phase, expected);
+            if policy == Policy::Ask {
+                choose(&mut e, A, Choice::Cancel);
+            }
+            if policy == Policy::Automatic {
+                e.settings.limit_policy = Policy::Ask;
+                e.reconcile_limits();
+            }
+            e.settings.limit_policy = Policy::Automatic;
+            e.reconcile_limits();
+            advance(&mut e, 5000);
+            assert_eq!(log.refresh.load(Ordering::Acquire), before);
+            assert!(log.commands.lock().unwrap().is_empty());
+            assert_eq!(e.quota.continuations[0].phase, Phase::Paused);
+            let persisted = serde_json::to_string(&e.quota).unwrap();
+            assert_eq!(serde_json::from_str::<QuotaCache>(&persisted).unwrap(), e.quota);
+        }
+    }
+}
+
+#[test]
+fn a_new_reset_moves_the_deadline_and_duplicate_acknowledgements_are_safe() {
+    for provider in ProviderKind::ALL {
+        let (mut e, log) = setup(provider, Policy::Ask);
+        let before = log.refresh.load(Ordering::Acquire);
+        interrupt(&mut e, A, "one", 4000);
+        advance(&mut e, 1000);
+        choose(&mut e, A, Choice::Schedule);
+        let at = e.ms + 6000;
+        observation(&mut e, A, Some(at));
+        advance(&mut e, 5999);
+        assert_eq!(log.refresh.load(Ordering::Acquire), before);
+        advance(&mut e, 1);
+        assert_eq!(log.refresh.load(Ordering::Acquire), before + 1);
+        observation(&mut e, A, None);
+        assert_eq!(e.quota.continuations[0].phase, Phase::Dispatching);
+        let ticket = log.ticket(|w| matches!(w, Write::Reserve(..)));
+        assert!(log.commands.lock().unwrap().is_empty());
+        ack(&mut e, ticket);
+        ack(&mut e, ticket);
+        advance(&mut e, 5000);
+        observation(&mut e, A, None);
+        let key = match log.commands.lock().unwrap().as_slice() {
+            [(A, AgentCommand::Send { message, text, .. })] if text.starts_with("Continue the interrupted task") => message.clone(),
+            other => panic!("{other:?}"),
+        };
+        event(&mut e, A, AgentEvent::TurnStarted { turn: "retry".into(), origin: TurnOrigin::User { message: key } });
+        interrupt(&mut e, A, "retry", 2000);
+        advance(&mut e, 120000);
+        assert_eq!(e.quota.continuations[0].phase, Phase::Review);
+        assert_eq!(log.commands.lock().unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn storage_race_never_authorizes_a_changed_chat_or_lost_consent() {
+    for case in 0..8 {
+        let (mut e, log) = setup(ProviderKind::Codex, Policy::Automatic);
+        interrupt(&mut e, A, "one", 4000);
+        advance(&mut e, 78000);
+        observation(&mut e, A, None);
+        let ticket = log.ticket(|w| matches!(w, Write::Reserve(..)));
+        match case {
+            0 => e.effect(Effect::DeleteSession { session: A }),
+            1 => e.effect(Effect::EditSession { session: A, edit: SessionEdit::Archived(true) }),
+            2 => {
+                e.settings.limit_policy = Policy::Nothing;
+                e.reconcile_limits();
+            }
+            3 => {
+                log.limit_account.store(456, Ordering::Release);
+            }
+            4 => e.sessions.get_mut(&A).unwrap().meta.settings.model = Some("other".into()),
+            5 => e.effect(Effect::Submit(submit(A))),
+            6 => {
+                let conn = e.sessions[&A].connection().unwrap();
+                event(&mut e, A, AgentEvent::ApprovalRequested(question(conn)));
+            }
+            _ => e.effect(Effect::ClearSession { session: A, connection: e.sessions[&A].connection(), turn: None, revision: e.sessions[&A].published }),
+        }
+        ack(&mut e, ticket);
+        assert!(log.commands.lock().unwrap().is_empty(), "{case}");
+        if case == 6 {
+            assert_eq!(e.sessions[&A].state.status().approvals.len(), 1);
+        }
+    }
+}
+
+#[test]
+fn inconclusive_quota_and_dropped_reservation_never_emit_a_send() {
+    for case in 0..4 {
+        let (mut e, log) = setup(ProviderKind::Claude, Policy::Automatic);
+        interrupt(&mut e, A, "one", if case == 0 { 0 } else { 1000 });
+        advance(&mut e, 1500);
+        let asked_ms = e.ms;
+        match case {
+            0 => assert_eq!(e.quota.continuations[0].phase, Phase::Automatic),
+            1 => event(&mut e, A, AgentEvent::Quota(QuotaObservation { account: Some("fixture".into()), buckets: vec![], availability: QuotaAvailability::Reported, plan: None, coverage: QuotaCoverage::Full { asked_ms }, blocked: None })),
+            2 => {
+                observation(&mut e, A, None);
+                e.ack(Ack { ticket: log.ticket(|w| matches!(w, Write::Reserve(..))), result: Err(Error::Closed) });
+            }
+            _ => advance(&mut e, 32000),
+        }
+        assert!(log.commands.lock().unwrap().is_empty());
+        if case != 0 {
+            assert_eq!(e.quota.continuations[0].phase, Phase::Review);
+        }
+    }
+}
+
+#[test]
+fn an_approval_while_the_pipe_is_busy_rejects_the_unsent_continuation() {
+    let (mut e, log) = setup(ProviderKind::Codex, Policy::Automatic);
+    interrupt(&mut e, A, "one", 1000);
+    advance(&mut e, 1000);
+    observation(&mut e, A, None);
+    let conn = e.sessions[&A].connection().unwrap();
+    e.processes.get_mut(&conn).unwrap().writing = Some((None, None, None));
+    ack(&mut e, log.ticket(|w| matches!(w, Write::Reserve(..))));
+    assert!(e.sessions[&A].continuation_key.is_some());
+    event(&mut e, A, AgentEvent::ApprovalRequested(question(conn)));
+    e.written(conn, None);
+    advance(&mut e, 60000);
+    assert_eq!(e.quota.continuations[0].phase, Phase::Review);
+    assert!(e.sessions[&A].continuation_key.is_none());
+    assert!(e.sessions[&A].waiting.is_none());
+    assert_eq!(e.sessions[&A].state.status().approvals.len(), 1);
+    assert!(!log.host.lock().unwrap().iter().any(|c| matches!(c, HostCommand::Write {bytes,..} if bytes.as_slice() == b"send")));
+}
+
+#[test]
+fn an_unfinished_or_unconfirmed_edit_requires_review() {
+    for unknown in [false, true] {
+        let (mut e, log) = setup(ProviderKind::Claude, Policy::Automatic);
+        event(&mut e, A, AgentEvent::TurnStarted { turn: "one".into(), origin: TurnOrigin::Unknown });
+        event(&mut e, A, AgentEvent::OperationStarted { key: "edit".into(), operation: Operation { kind: OperationKind::Edit, invocation: None, title: "Edit".into(), input: None, cwd: None, paths: vec![], background: false } });
+        if unknown {
+            event(&mut e, A, AgentEvent::OperationFinished { key: "edit".into(), result: OperationResult { status: OperationStatus::Unknown, ..OperationResult::running() } });
+        }
+        interrupt(&mut e, A, "one", 1000);
+        advance(&mut e, 5000);
+        assert_eq!(e.quota.continuations[0].phase, Phase::Review);
+        assert!(log.commands.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn a_shared_account_staggers_two_chats_and_only_the_due_chat_can_send() {
+    let (mut e, log) = setup(ProviderKind::Claude, Policy::Automatic);
+    start(&mut e, &log, B, ProviderKind::Claude);
+    interrupt(&mut e, A, "first", 1000);
+    interrupt(&mut e, B, "second", 1000);
+    let before = log.refresh.load(Ordering::Acquire);
+    advance(&mut e, 1000);
+    observation(&mut e, A, None);
+    ack(&mut e, log.ticket(|w| matches!(w, Write::Reserve(A, ..))));
+    advance(&mut e, 1999);
+    assert_eq!(log.refresh.load(Ordering::Acquire), before + 1);
+    assert_eq!(log.commands.lock().unwrap().len(), 1);
+    advance(&mut e, 1);
+    assert_eq!(log.refresh.load(Ordering::Acquire), before + 2);
+    observation(&mut e, B, None);
+    ack(&mut e, log.ticket(|w| matches!(w, Write::Reserve(B, ..))));
+    assert!(matches!(log.commands.lock().unwrap().as_slice(), [(A, AgentCommand::Send { .. }), (B, AgentCommand::Send { .. })]));
+}
+
+#[test]
+fn unknown_reset_needs_a_full_observation_and_a_second_check_in_the_original_chat() {
+    for consent in [false, true] {
+        let (mut e, log) = setup(ProviderKind::Claude, Policy::Ask);
+        interrupt(&mut e, A, "one", 0);
+        if consent {
+            choose(&mut e, A, Choice::Schedule);
+        }
+        let before = log.refresh.load(Ordering::Acquire);
+        advance(&mut e, 5000);
+        assert_eq!(log.refresh.load(Ordering::Acquire), before);
+        let asked_ms = e.ms;
+        let bucket = QuotaBucket { id: "five_hour".into(), name: None, window_minutes: Some(300), status: BucketStatus::Exhausted, used_percent: Some(100.), resets_at_ms: None };
+        event(&mut e, A, AgentEvent::Quota(QuotaObservation { account: Some("fixture".into()), plan: None, availability: QuotaAvailability::Reported, buckets: vec![bucket], blocked: Some(true), coverage: QuotaCoverage::Full { asked_ms } }));
+        advance(&mut e, 1000);
+        assert_eq!(e.quota.continuations[0].phase, if consent { Phase::Consented } else { Phase::Question });
+        observation(&mut e, A, None);
+        advance(&mut e, 5);
+        assert_eq!(log.refresh.load(Ordering::Acquire), before + usize::from(consent));
+        assert!(log.lines().is_empty());
+        observation(&mut e, A, None);
+        if consent {
+            ack(&mut e, log.ticket(|w| matches!(w, Write::Reserve(..))));
+        }
+        assert_eq!(log.lines().len(), usize::from(consent));
+    }
+}
+
+#[test]
+fn a_running_agent_prevents_automatic_dispatch_and_the_queue_is_preserved_in_both_paths() {
+    for running in [false, true] {
+        let (mut e, log) = setup(ProviderKind::Codex, Policy::Automatic);
+        event(&mut e, A, AgentEvent::TurnStarted { turn: "one".into(), origin: TurnOrigin::Unknown });
+        super::queue::committed(&mut e, &log, A, "later");
+        if running {
+            event(
+                &mut e,
+                A,
+                AgentEvent::WorkerUpserted(Worker {
+                    id: "worker".into(),
+                    run: 1,
+                    kind: WorkerKind::Agent,
+                    parent: None,
+                    operation: None,
+                    title: "working".into(),
+                    role: None,
+                    status: WorkerStatus::Running,
+                    started_ms: None,
+                    ended_ms: None,
+                    summary: None,
+                    output_path: None,
+                    can_stop: true,
+                    can_message: false,
+                }),
+            );
+        }
+        interrupt(&mut e, A, "one", 1000);
+        advance(&mut e, 2000);
+        observation(&mut e, A, None);
+        if running {
+            assert_eq!(e.quota.continuations[0].phase, Phase::Review);
+            assert!(log.lines().is_empty());
+        } else {
+            ack(&mut e, log.ticket(|w| matches!(w, Write::Reserve(..))));
+            event(&mut e, A, AgentEvent::TurnStarted { turn: "next".into(), origin: TurnOrigin::Unknown });
+            event(&mut e, A, AgentEvent::TurnEnded { turn: "next".into(), outcome: TurnOutcome::Completed });
+            advance(&mut e, 5000);
+            assert_eq!(log.lines().len(), 1);
+        }
+        let view = super::queue::view(&log, A);
+        assert_eq!(view.items[0].draft.text, "later");
+        assert_eq!(view.pause, Some(QueuePause::Error));
+    }
+}
+
+#[test]
+fn crash_at_either_side_of_dispatch_never_replays_a_reserved_attempt() {
+    for sent in [false, true] {
+        let (mut e, log) = setup(ProviderKind::Codex, Policy::Automatic);
+        interrupt(&mut e, A, "one", 1000);
+        advance(&mut e, 2000);
+        observation(&mut e, A, None);
+        if sent {
+            ack(&mut e, log.ticket(|w| matches!(w, Write::Reserve(..))));
+            event(&mut e, A, AgentEvent::TurnStarted { turn: "continued".into(), origin: TurnOrigin::Unknown });
+        }
+        let (mut restored, other) = engine();
+        restored.settings.limit_policy = Policy::Automatic;
+        restored.quota = serde_json::from_slice(&serde_json::to_vec(&e.quota).unwrap()).unwrap();
+        let next_block = restored.quota.continuations[0].blocks;
+        restored.saved.insert(A, (e.sessions[&A].meta.clone(), Resume { next_block, ..Default::default() }));
+        restored.restore_limits();
+        advance(&mut restored, 90000);
+        assert_eq!(restored.quota.continuations[0].phase, Phase::Review);
+        assert!(other.commands.lock().unwrap().is_empty());
+        assert_eq!(log.lines().len(), usize::from(sent));
+    }
+}
+
+#[test]
+fn separate_logins_on_one_provider_check_only_their_own_deadlines() {
+    let (mut e, log) = setup(ProviderKind::Codex, Policy::Automatic);
+    let scope = QuotaScope { provider: ProviderKind::Codex, target: Target::Local, login: Some(73) };
+    e.settings.logins.push(syntra_core::quota::SavedLogin { scope: scope.clone(), preferred: false, name: "other".into() });
+    let mut profile = meta(B, ProviderKind::Codex);
+    Arc::make_mut(&mut profile.history).login = scope.login;
+    e.effect(Effect::OpenSession { meta: profile, open: Open::New { wanted: "other".into() } });
+    e.reconnect(B);
+    let conn = e.sessions[&B].connection().unwrap();
+    e.host_event(HostEvent::Spawned { connection: conn, executable: "cli".into() });
+    ack(&mut e, log.ticket(|w| matches!(w, Write::BindExternal { session: B, .. })));
+    observation(&mut e, B, None);
+    interrupt(&mut e, A, "one", 1000);
+    interrupt(&mut e, B, "two", 2000);
+    assert_ne!(e.quota.continuations[0].account, e.quota.continuations[1].account);
+    advance(&mut e, 1000);
+    observation(&mut e, A, None);
+    ack(&mut e, log.ticket(|w| matches!(w, Write::Reserve(A, ..))));
+    assert_eq!(log.lines().len(), 1);
+    advance(&mut e, 1000);
+    observation(&mut e, B, None);
+    ack(&mut e, log.ticket(|w| matches!(w, Write::Reserve(B, ..))));
+    assert_eq!(log.lines().len(), 2);
+    assert_eq!(log.lines()[1].0, conn);
+}
+
+#[test]
+fn reconnect_after_sleep_requires_fresh_availability_on_the_new_connection() {
+    let (mut e, log) = setup(ProviderKind::Claude, Policy::Automatic);
+    interrupt(&mut e, A, "one", 2000);
+    let old = e.sessions[&A].connection().unwrap();
+    exit(&mut e, old);
+    advance(&mut e, 120000);
+    let conn = e.sessions[&A].connection().unwrap();
+    assert_ne!(old, conn);
+    e.host_event(HostEvent::Spawned { connection: conn, executable: "cli".into() });
+    observation(&mut e, A, None);
+    advance(&mut e, 100);
+    assert!(log.lines().is_empty());
+    observation(&mut e, A, None);
+    ack(&mut e, log.ticket(|w| matches!(w, Write::Reserve(A, ..))));
+    assert_eq!(log.lines().len(), 1);
+    assert_eq!(log.lines()[0].0, conn);
+}

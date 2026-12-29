@@ -6,6 +6,7 @@ mod login;
 mod owner;
 mod profiles;
 mod usage;
+mod limits;
 mod preparation;
 mod side;
 mod providers;
@@ -20,7 +21,7 @@ use syntra_core::command::{Answers, ProviderSettings};
 use syntra_providers::{LaunchPlan, Sharing};
 use syntra_host::proto::{Cleanup, Reply, Request};
 use syntra_ui::effect::{DecodedImage, OpenAction};
-use syntra_ui::model::TextPosition;
+use syntra_ui::model::{Language, TextPosition};
 use std::ops::Range;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicUsize;
@@ -35,6 +36,7 @@ struct Log {
     refresh: AtomicUsize,
     refresh_connections: Mutex<Vec<ConnectionId>>,
     hold_refresh: AtomicBool,
+    limit_account: AtomicUsize,
     pages: AtomicUsize,
     reads: AtomicUsize,
     git: AtomicUsize,
@@ -131,6 +133,7 @@ impl WorkPort for Log {
 
 struct Fake {
     log: Arc<Log>,
+    login: Option<u64>,
     id: ConnectionId,
     provider: ProviderKind,
     prompt_suggestions: bool,
@@ -138,7 +141,7 @@ struct Fake {
 
 impl AdapterFactory for Arc<Log> {
     fn create(&self, id: ConnectionId, scope: &QuotaScope, _: Option<(SessionId, SessionSpec)>) -> Result<Box<dyn Adapter>> {
-        Ok(Box::new(Fake { log: self.clone(), id, provider: scope.provider, prompt_suggestions: false }))
+        Ok(Box::new(Fake { log: self.clone(), login: scope.login, id, provider: scope.provider, prompt_suggestions: false }))
     }
 }
 
@@ -168,6 +171,13 @@ impl Adapter for Fake {
     fn launch(&self) -> LaunchPlan {
         LaunchPlan { program: "fake".into(), args: vec![], env: vec![], cwd: "/".into() }
     }
+    fn continuation_account(&self) -> Option<u64> {
+        self.account_tag().map(|tag| self.login.unwrap_or(tag))
+    }
+    fn account_tag(&self) -> Option<u64> {
+        let n = self.log.limit_account.load(Ordering::Acquire);
+        (n > 0).then_some(n as u64)
+    }
     fn started(&mut self, _: i64, _: &mut Outbox) {}
     fn attach(&mut self, id: SessionId, spec: SessionSpec, out: &mut Outbox) {
         let external_id = match spec.open {
@@ -175,7 +185,18 @@ impl Adapter for Fake {
             Open::New { wanted } if self.provider == ProviderKind::Claude => wanted,
             _ => format!("thread-{}", id.0).into(),
         };
-        out.emit(id, Scope::Foreground, AgentEvent::Ready(SessionReady { external_id, settings: spec.settings, cwd: "/".into(), executable: None, provider_version: None, capabilities: Capabilities { steer: true, interrupt: true, fork: true, ..Default::default() } }));
+        out.emit(
+            id,
+            Scope::Foreground,
+            AgentEvent::Ready(SessionReady {
+                external_id,
+                settings: spec.settings,
+                cwd: "/".into(),
+                executable: None,
+                provider_version: None,
+                capabilities: Capabilities { steer: true, interrupt: true, fork: true, resume: self.account_tag().is_some(), ..Default::default() },
+            }),
+        );
     }
     fn detach(&mut self, _: SessionId, _: &mut Outbox) {}
     fn command(&mut self, _: i64, id: SessionId, cmd: AgentCommand, out: &mut Outbox) {
@@ -1223,6 +1244,7 @@ fn real_probes_only_initialize_without_opening_a_chat() {
 fn system_language_applies_to_provider_errors() {
     let (mut e, log) = engine();
     start(&mut e, &log, A, ProviderKind::Claude);
+    e.settings.language = Language::System;
     e.russian_system = true;
     event(&mut e, A, AgentEvent::Notice { severity: Severity::Error, text: syntra_core::phrase!("Failure", "Ошибка").into(), detail: None });
     assert!(e.sessions[&A].state.transcript().live().any(|b| matches!(&b.body,Body::Notice{text,..} if text=="Ошибка")));

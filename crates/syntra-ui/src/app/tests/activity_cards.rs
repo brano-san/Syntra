@@ -32,7 +32,7 @@ fn results_survive_saving_a_hidden_chat_and_only_the_viewed_result_is_cleared() 
     a.event(Event::Focus(true), &mut Window::default());
     frame(&mut a, 1280.);
     assert_eq!(a.chats[&id].notice.mark(), Some(attention::Mark::Finished));
-    a.chats.get_mut(&id).unwrap().show(&mut a.effects);
+    a.run(Action::Working(id), Rect::default(), &mut Window::default());
     a.acknowledge(id);
     assert_eq!(a.chats[&id].notice.mark(), None);
     a.rebuild_sidebar();
@@ -333,7 +333,7 @@ fn all_work_pages_keep_every_session_reachable() {
 }
 
 #[test]
-fn feedback_20_21_main_chats_retained_after_reading_and_explicitly_cleared() {
+fn background_cards_keep_order_until_explicitly_cleared() {
     let mut a = scene(2);
     let ids: Vec<_> = a.chats.values().filter(|c| c.status.turn.is_some()).map(|c| c.meta.id).collect();
     assert_eq!(ids.len(), 2);

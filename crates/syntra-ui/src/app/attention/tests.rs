@@ -182,7 +182,7 @@ fn closed_background_chat_is_reachable_without_flashing_the_focused_window() {
     assert_eq!(app.chats[&id].notice.mark(), Some(Mark::Finished));
     app.frame(&mut gfx, info);
     assert!(app.next_attention().is_none());
-    assert_eq!(app.navigation.working, vec![id]);
+    assert!(app.navigation.working.is_empty());
     assert!(app.navigation.counts.is_empty());
     assert!(app.chats[&id].notice.mark().is_none());
 }

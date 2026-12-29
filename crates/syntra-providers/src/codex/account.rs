@@ -7,6 +7,7 @@ pub(super) struct Account {
     id: Option<String>,
     user: Option<String>,
     checked: bool,
+    pub(super) verified: bool,
     pub(super) tag: Option<u64>,
     pub(super) legacy_tag: Option<u64>,
     plan: Option<String>,
@@ -16,6 +17,75 @@ pub(super) struct Account {
     refresh_pending: bool,
     deferred: Option<QuotaObservation>,
     patches: VecDeque<QuotaObservation>,
+    pub(super) chatgpt: bool,
+    windows: BTreeMap<String, Meter>,
+}
+
+struct Meter {
+    model: Option<String>,
+    restricted: bool,
+    buckets: Vec<QuotaBucket>,
+}
+
+fn restricted(snapshot: &Value) -> bool {
+    snapshot["spendControlReached"] == true || snapshot["rateLimitReachedType"].as_str().is_some_and(|kind| kind != "rate_limit_reached")
+}
+
+impl Account {
+    fn track(&mut self, data: &Value, full: bool) {
+        if full {
+            self.windows.clear();
+        }
+        let all = data["rateLimitsByLimitId"].as_object();
+        let single = &data["rateLimits"];
+        let id = string(single, "limitId").unwrap_or("codex");
+        let single = (single.is_object() && !all.is_some_and(|map| map.contains_key(id))).then_some((id, single));
+        for (key, snapshot) in single.into_iter().chain(all.into_iter().flat_map(|map| map.iter().map(|(key, value)| (key.as_str(), value)))) {
+            let id = string(snapshot, "limitId").unwrap_or(key);
+            if id.is_empty() || id.len() > 128 || !id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.' | b':')) || self.windows.len() >= 64 && !self.windows.contains_key(id) {
+                continue;
+            }
+            let mut buckets = quota(&json!({"rateLimits":snapshot}), QuotaCoverage::Patch).buckets;
+            for bucket in &mut buckets {
+                bucket.id = id.to_owned();
+                bucket.name = None;
+            }
+            self.windows.insert(id.to_owned(), Meter { model: field(snapshot, "normalModelSlug").filter(|s| s.len() <= 256), restricted: restricted(snapshot), buckets });
+        }
+    }
+
+    pub(super) fn interruption(&self, turn: &str, model: Option<&str>, error: &Value, now: i64) -> Option<UsageLimit> {
+        if !self.chatgpt || self.stale || self.signed_out || !self.checked || error["codexErrorInfo"] != "usageLimitExceeded" || restricted(error) {
+            return None;
+        }
+        let message = string(error, "message").unwrap_or_default().to_ascii_lowercase();
+        if ["credits_required", "credits depleted", "spend limit", "out of credits", "billing_error"].iter().any(|label| message.contains(label)) {
+            return None;
+        }
+        let mut aliases = self.windows.iter().filter(|(id, meter)| model.is_some_and(|model| model == *id || meter.model.as_deref() == Some(model)));
+        let id = match string(error, "limitId").or_else(|| string(&error["data"], "limitId")) {
+            Some(id) if self.windows.contains_key(id) => id,
+            Some(_) => return None,
+            None => match aliases.next() {
+                Some((id, _)) if aliases.next().is_none() => id.as_str(),
+                Some(_) => return None,
+                None => "codex",
+            },
+        };
+        let meter = self.windows.get(id);
+        if meter.is_some_and(|m| m.restricted) {
+            return None;
+        }
+        let mut limit = UsageLimit { turn: turn.into(), account: self.id.clone(), limit_id: id.into(), resets_at_ms: None, resumable: self.tag.is_some() && self.id.is_some(), windows: Vec::new(), blocking_ids: vec![] };
+        if let Some(meter) = meter {
+            let seen = QuotaObservation { account: self.id.clone(), plan: self.plan.clone(), availability: QuotaAvailability::Reported, buckets: meter.buckets.clone(), coverage: QuotaCoverage::Patch, blocked: Some(true) };
+            limit.remember_windows(ProviderKind::Codex, model, &seen);
+            if let syntra_core::quota::LimitState::Waiting(at) = limit.assess(ProviderKind::Codex, model, &seen, now) {
+                limit.resets_at_ms = Some(at);
+            }
+        }
+        Some(limit)
+    }
 }
 
 fn quota(value: &Value, coverage: QuotaCoverage) -> QuotaObservation {
@@ -36,7 +106,9 @@ fn quota(value: &Value, coverage: QuotaCoverage) -> QuotaObservation {
     for (id, snapshot) in snapshots {
         plan = plan.or_else(|| field(snapshot, "planType"));
         unlimited |= snapshot["credits"]["unlimited"] == true;
-        if let Some(reached) = snapshot["spendControlReached"].as_bool() {
+        if restricted(snapshot) {
+            blocked = Some(true);
+        } else if let Some(reached) = snapshot["spendControlReached"].as_bool() {
             blocked = Some(reached || blocked == Some(true));
         }
         for window in [&snapshot["primary"], &snapshot["secondary"]].into_iter().filter(|v| v.is_object()) {
@@ -108,6 +180,7 @@ impl CodexAdapter {
             return;
         }
         self.account.stale = false;
+        self.account.verified = false;
         self.call(Pending::Account, "account/read", json!({"refreshToken":false}), out);
         self.call(Pending::Limits(now), "account/rateLimits/read", json!({}), out);
     }
@@ -154,6 +227,11 @@ impl CodexAdapter {
         let changed = self.account.checked && (owner != self.account.tag || self.account.user.is_some() && self.account.user != user);
         out.account_check = Some(if changed { AccountCheck::Invalidated(if self.account.tag.is_some() { DisconnectReason::AccountMismatch } else { DisconnectReason::HistoryUnverified }) } else { AccountCheck::Verified });
         self.account.checked = true;
+        self.account.verified = true;
+        self.account.chatgpt = value["account"]["type"] == "chatgpt";
+        if changed {
+            self.account.windows.clear();
+        }
         if switched || changed {
             self.invalidate_models();
             self.call(Pending::Models(Vec::new(), 0), "model/list", json!({}), out);
@@ -169,6 +247,9 @@ impl CodexAdapter {
     }
 
     pub(super) fn limits(&mut self, asked_ms: i64, value: &Value, out: &mut Outbox) {
+        if !self.account.stale && !self.account.signed_out {
+            self.account.track(value, true);
+        }
         self.publish(quota(value, QuotaCoverage::Full { asked_ms }), out);
     }
 
@@ -228,6 +309,7 @@ impl CodexAdapter {
                 }
             }
         } else if !self.account.signed_out && !self.account.stale {
+            self.account.track(&value, false);
             self.patch_quota(quota(&value, QuotaCoverage::Patch), out);
         }
     }
@@ -262,6 +344,7 @@ impl CodexAdapter {
     }
 
     fn account_unavailable(&mut self, cause: Option<String>, out: &mut Outbox) {
+        self.account.verified = false;
         if self.account.stale {
             return;
         }

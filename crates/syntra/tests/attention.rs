@@ -81,12 +81,14 @@ fn background_priority_focus_and_restart() {
     marked(&mut s, "text Tests passed", "Finished");
     marked(&mut s, "fail", "Failed");
     marked(&mut s, "question", "Needs an answer");
-    s.node(Role::Button, "question · Needs an answer");
+    s.wait("question enters Working", |t| has(t, Role::Button, "question · Needs an answer"));
     themes(&mut s, "four-panes");
     s.resize(1280, 720, 1.);
     themes(&mut s, "four-panes-1280x720");
+    let other = s.in_pane(0, Role::Edit, "");
+    s.hit(other.bounds);
     s.event(Event::Focus(true));
-    s.wait("visible result read, failure unresolved", |t| !has(t, Role::Tab, " · Finished") && has(t, Role::Tab, "fail · Failed") && has(t, Role::Tab, "question · Needs an answer"));
+    s.wait("inactive pane retains completion, failure unresolved", |t| has(t, Role::Tab, "text Tests passed · Finished") && has(t, Role::Tab, "fail · Failed") && has(t, Role::Tab, "question · Needs an answer"));
     s.key(Key::F(8), Mods::NONE);
     s.settle();
     s.text("typed next to the question");

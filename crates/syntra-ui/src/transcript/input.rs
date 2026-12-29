@@ -151,6 +151,10 @@ impl TranscriptView {
         true
     }
 
+    pub(crate) fn link_at(&self, x: f32, y: f32) -> bool {
+        self.interact.hit(x, y).is_some_and(|h| matches!(h.action, Action::Link(..)))
+    }
+
     pub(crate) fn viewer_at(&self, x: f32, y: f32) -> bool {
         self.interact.hit(x, y).is_some_and(|h| matches!(h.action, Action::Picture(_) | Action::Enlarge(..)))
     }
@@ -390,12 +394,20 @@ impl TranscriptView {
             Action::Retry(id) => r.retry = Some(id),
             Action::Choice(id, q, i) => {
                 if let Some(block) = doc.block(id) {
-                    self.interact.questions.choose(block, q, Some(i))
+                    self.interact.questions.choose(block, q, Some(i), ctx.status)
                 }
             }
             Action::Edit(id, q) => {
                 if let Some(block) = doc.block(id) {
-                    self.interact.questions.choose(block, q, None)
+                    self.interact.questions.choose(block, q, None, ctx.status)
+                }
+            }
+            Action::ApprovalMode(id) => {
+                r.approval_mode = ctx.status.connection == Some(id.connection) && ctx.status.approvals.iter().any(|a| a.request.id == id && !a.answered && !matches!(a.request.subject, ApprovalSubject::Questions(_)));
+            }
+            Action::DraftReply(id) => {
+                if self.state.stream.is_none() {
+                    r.draft_reply = doc.block(id).and_then(|b| self.interact.questions.draft(b, ctx.status));
                 }
             }
             Action::Reply(id, approval, i) => {
@@ -455,11 +467,11 @@ impl TranscriptView {
             }
             let navigation = matches!(key, Key::Up | Key::Down | Key::Tab | Key::Left | Key::Right);
             if navigation && !mods.ctrl && !mods.alt {
-                let answering = self.interact.hits.iter().any(|h| matches!(h.action, Action::Choice(..) | Action::Edit(..) | Action::Reply(..)) && h.rect.h > 0.);
+                let answering = self.interact.hits.iter().any(|h| matches!(h.action, Action::Choice(..) | Action::Edit(..) | Action::Reply(..) | Action::DraftReply(..)) && h.rect.h > 0.);
                 let targets = self.interact.hits.iter().filter(|h| {
                     h.rect.h > 0.
                         && if answering {
-                            matches!(h.action, Action::Choice(..) | Action::Edit(..) | Action::Reply(..))
+                            matches!(h.action, Action::Choice(..) | Action::Edit(..) | Action::Reply(..) | Action::DraftReply(..) | Action::ApprovalMode(_))
                         } else {
                             matches!(h.action, Action::Link(..) | Action::CopyTable(..) | Action::Enlarge(..) | Action::Agent(_) | Action::CopyMessage(_) | Action::Metrics(_) | Action::Copy(..) | Action::Retry(_) | Action::CopyPath(_))
                                 || matches!(h.action, Action::Expand(e) if doc.block(e.block).is_some_and(|b| matches!(b.body, Body::User { .. })))
@@ -481,6 +493,7 @@ impl TranscriptView {
             if matches!(key, Key::Enter | Key::Space) && !repeat && !mods.ctrl {
                 let action = match self.interact.questions.editing() {
                     Some(block) if key == Key::Enter => self.interact.hits.iter().find_map(|h| match h.action {
+                        Action::DraftReply(id) if id == block => Some(h.action.clone()),
                         Action::Reply(id, _, i) if id == block && doc.block(id).is_some_and(|b| matches!(&b.body,Body::Approval{request,..} if request.options.get(i).is_some_and(|o|o.kind==ApprovalChoice::Answer))) => Some(h.action.clone()),
                         _ => None,
                     }),
@@ -496,7 +509,7 @@ impl TranscriptView {
                 self.interact.keyboard = None
             }
         }
-        if self.interact.questions.handle(event, doc) {
+        if self.interact.questions.handle(event, doc, ctx.status) {
             r.redraw = true;
             r.handled = true;
             return r;
@@ -623,7 +636,7 @@ impl TranscriptView {
             Event::A11ySetValue { id, ref value } => {
                 let Some(Action::Edit(block, q)) = self.interact.hits.iter().find(|h| h.id == id).map(|h| h.action.clone()) else { return r };
                 if let Some(b) = doc.block(block) {
-                    self.interact.questions.choose(b, q, None);
+                    self.interact.questions.choose(b, q, None, ctx.status);
                     self.interact.questions.replace(block, q, value);
                 }
             }

@@ -61,6 +61,7 @@ fn missing_from_the_running_list_means_lost() {
     assert_eq!(workers.active(), Active { agents: 0, tasks: 2 });
     workers.upsert(Worker { ended_ms: Some(8), ..worker("a0", WorkerKind::Agent, WorkerStatus::Completed) });
     assert_eq!(workers.get(&"a0".into()).unwrap().status, WorkerStatus::Completed);
+    assert_eq!(workers.get(&"a0".into()).unwrap().ended_ms, Some(8));
 }
 
 #[test]
@@ -70,4 +71,22 @@ fn parent_cycles_terminate() {
     workers.upsert(Worker { parent: Some("a".into()), ..worker("b", WorkerKind::Agent, WorkerStatus::Running) });
     assert!(workers.depth(&"a".into()) <= 2);
     assert_eq!(workers.children(&"a".into()).count(), 1);
+}
+
+#[test]
+fn only_same_operation_and_generation_replace_a_lost_placeholder() {
+    let old = Worker { operation: Some("c2/t/op/tmp".into()), ..worker("tmp", WorkerKind::Agent, WorkerStatus::Lost) };
+    let actual = Worker { id: "agent".into(), status: WorkerStatus::Completed, ..old.clone() };
+    let retry = Worker { run: 2, id: "retry".into(), ..actual.clone() };
+    let other = Worker { id: "another".into(), operation: Some("c2/t/op/other".into()), ..actual.clone() };
+    let mut list = Workers::restore(vec![old.clone(), retry, other]);
+    list.reconcile_placeholders();
+    assert_eq!(list.all().len(), 3);
+    let mut restored = list.clone();
+    restored.entries.push(actual.clone());
+    restored.reconcile_placeholders();
+    assert!(list.upsert(actual));
+    assert!(!list.upsert(old));
+    assert_eq!(list, restored);
+    assert_eq!(list.all().len(), 3);
 }

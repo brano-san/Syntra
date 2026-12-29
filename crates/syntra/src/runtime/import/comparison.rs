@@ -155,16 +155,30 @@ impl Roots {
         }
         let (directory, _) = relative.rsplit_once('/').ok_or(Problem::IdentityChanged)?;
         self.verify(port, cancel, directory, true).map_err(read_problem)?;
-        let Parsed { parser, stat, digest, .. } = self.parse(port, cancel, &relative, false, stamp.map(|s| s.size)).map_err(read_problem)?;
-        if !parser.matches_source(source) {
-            return Err(Problem::IdentityChanged);
-        }
-        let mut archive = parser.import().map_err(|e| read_problem(parse_error(e)))?;
-        self.filter_attachments(port, cancel, &mut archive).map_err(read_problem)?;
+        let (archive, size, modified_ms, digest) = if stamp.is_some_and(|s| s.grouped) {
+            let listing = self.scan(port, cancel).map_err(read_problem)?;
+            if listing.truncated {
+                return Err(Problem::Incomplete);
+            }
+            let row = listing.rows.iter().find(|r| r.source.session == source.session).ok_or(Problem::Missing)?;
+            let (archive, current) = self.load(port, cancel, row).map_err(read_problem)?;
+            if archive.preview.source.directory != source.directory {
+                return Err(Problem::IdentityChanged);
+            }
+            (archive, current.size, current.modified_ms, current.digest)
+        } else {
+            let Parsed { parser, stat, digest, .. } = self.parse(port, cancel, &relative, false, stamp.map(|s| s.size)).map_err(read_problem)?;
+            if !parser.matches_source(source) {
+                return Err(Problem::IdentityChanged);
+            }
+            let mut archive = parser.import().map_err(|e| read_problem(parse_error(e)))?;
+            self.filter_attachments(port, cancel, &mut archive, &mut 0).map_err(read_problem)?;
+            (archive, stat.size, stat.modified_ms, digest)
+        };
         let (difference, first) = match stamp {
             None => legacy_messages(port, cancel, session, &archive),
-            Some(s) if s.size > stat.size || s.digest != digest || s.records > archive.records.len() => (Difference::Diverged, 0),
-            Some(s) if s.size == stat.size => (Difference::Identical, archive.records.len()),
+            Some(s) if s.size > size || s.digest != digest || s.records > archive.records.len() => (Difference::Diverged, 0),
+            Some(s) if s.size == size => (Difference::Identical, archive.records.len()),
             Some(s) => (Difference::Appended, s.records),
         };
         let mut messages = Vec::new();
@@ -183,7 +197,7 @@ impl Roots {
                 truncated = true;
                 break;
             }
-            let take = text.floor_char_boundary(left.min(text.len()));
+            let take = syntra_core::phrase::prefix(text, left).len();
             truncated |= take != text.len();
             if take > 0 {
                 messages.push(ComparedMessage { user, text: text[..take].to_owned() });
@@ -194,6 +208,6 @@ impl Roots {
             }
         }
         messages.reverse();
-        Ok(Comparison { difference, size: stat.size, modified_ms: stat.modified_ms, account_verified: stamp.is_some_and(|s| s.account.is_some()), messages, warnings: archive.warnings, truncated })
+        Ok(Comparison { difference, size, modified_ms, account_verified: stamp.is_some_and(|s| s.account.is_some()), messages, warnings: archive.warnings, truncated })
     }
 }

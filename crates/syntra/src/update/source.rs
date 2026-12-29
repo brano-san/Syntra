@@ -86,11 +86,15 @@ fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, Failure> {
     serde_json::from_slice(bytes).map_err(|_| Failure::Invalid)
 }
 
+fn release_url(url: &str, path: &str) -> bool {
+    url.strip_prefix("https://github.com/").and_then(|s| s.split_once("/releases/")).is_some_and(|(repo, tail)| repo.eq_ignore_ascii_case(REPO) && tail == path)
+}
+
 fn select(current: &str, data: &[u8]) -> Result<Option<Offer>, Failure> {
     let latest: Latest = decode(data)?;
     let tag = latest.tag_name;
     let next = tag.strip_prefix('v').ok_or(Failure::Invalid)?;
-    if latest.draft || latest.prerelease || latest.html_url != format!("https://github.com/{REPO}/releases/tag/{tag}") {
+    if latest.draft || latest.prerelease || !release_url(&latest.html_url, &format!("tag/{tag}")) {
         return Err(Failure::Invalid);
     }
     if version(next)? <= version(current)? {
@@ -99,7 +103,7 @@ fn select(current: &str, data: &[u8]) -> Result<Option<Offer>, Failure> {
     let archive = format!("syntra-{next}-x86_64-{PLATFORM}");
     let mut matches = latest.assets.into_iter().filter(|asset| asset.name == archive);
     let asset = matches.next().ok_or(Failure::Unsupported)?;
-    if matches.next().is_some() || asset.state != "uploaded" || !(1..=MAX_ARCHIVE).contains(&asset.size) || asset.browser_download_url != format!("https://github.com/{REPO}/releases/download/{tag}/{archive}") {
+    if matches.next().is_some() || asset.state != "uploaded" || !(1..=MAX_ARCHIVE).contains(&asset.size) || !release_url(&asset.browser_download_url, &format!("download/{tag}/{archive}")) {
         return Err(Failure::Invalid);
     }
     let digest = asset.digest.as_deref().and_then(|v| v.strip_prefix("sha256:")).filter(|v| valid_digest(v)).ok_or(Failure::Invalid)?;

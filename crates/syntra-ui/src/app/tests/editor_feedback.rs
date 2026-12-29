@@ -3,6 +3,7 @@ use super::*;
 #[test]
 fn expand_escape_and_editor_shortcuts_do_not_touch_another_pane_or_transcript() {
     let mut a = scene(2);
+    a.settings.reduce_motion = true;
     let id = a.current().unwrap();
     let mut cx = Window::default();
     let text = "первое второе третье\n".repeat(90);
@@ -125,6 +126,44 @@ fn normal_bounds_survive_maximize_tray_shutdown_dpi_and_display_removal() {
     assert_eq!(restored.x, 224);
     assert!(restored.y >= 32 && restored.y + restored.height as i32 <= 740);
     assert!(Placement { width: 0, ..bounds }.fit([0, 0], [0, 32, 1024, 740], 96, (640., 480.)).is_none());
+}
+
+#[test]
+fn regional_blur_previews_three_surfaces_and_preserves_legacy_settings() {
+    use preferences::{RangeKind, BlurSurface, Setting};
+    let mut a = scene(0);
+    let mut gfx = Gfx::new(TestText, 1024);
+    gfx.supports_blur = true;
+    gfx.supports_regional_blur = true;
+    a.settings.appearance = serde_json::from_str(r#"{"transparent":true,"blur":true}"#).unwrap();
+    a.settings.sidebar_open = true;
+    a.show(Panel::Settings, Rect::default());
+    a.category(preferences::Page::Appearance);
+    let info = info(1450., 960.);
+    a.frame(&mut gfx, info);
+    assert!(gfx.request_blur && gfx.blur_regions.is_empty());
+    for (surface, level) in [(BlurSurface::Window, 20.), (BlurSurface::Sidebar, 60.), (BlurSurface::Chat, 80.)] {
+        let k = RangeKind::Blur(surface);
+        assert!(a.popup.as_ref().unwrap().entries.iter().any(|e| e.action == Action::Setting(Setting::Slider(k))));
+        a.adjust_slider(k, Rect::new(0., 0., 100., 32.), level);
+        a.frame(&mut gfx, info);
+        assert!(!gfx.request_blur && gfx.blur_regions.iter().any(|(_, v)| f32::from(*v) == level));
+    }
+    let saved: Settings = serde_json::from_slice(&serde_json::to_vec(&a.settings).unwrap()).unwrap();
+    assert_eq!(saved.appearance.blur_strengths, Some([20, 60, 80]));
+    a.setting(Setting::Step(RangeKind::Blur(BlurSurface::Sidebar), -60));
+    a.frame(&mut gfx, info);
+    assert_eq!(a.settings.appearance.blur_strengths, Some([20, 0, 80]));
+    assert!(gfx.blur_regions.iter().all(|(_, v)| *v == 20 || *v == 80));
+    gfx.supports_transparency = false;
+    a.frame(&mut gfx, info);
+    assert!(gfx.blur_regions.is_empty());
+    gfx.supports_transparency = true;
+    a.frame(&mut gfx, info);
+    assert!(!gfx.blur_regions.is_empty());
+    a.setting(Setting::ResetBlur);
+    a.frame(&mut gfx, info);
+    assert!(gfx.blur_regions.is_empty() && !gfx.request_blur);
 }
 
 #[test]

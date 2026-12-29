@@ -1,5 +1,5 @@
 use super::*;
-use syntra_core::records::UnreadResult;
+use syntra_core::records::{UnreadResult, WorkResult};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub(super) enum Mark {
@@ -123,6 +123,7 @@ pub(super) fn worker_completed(before: &Workers, after: &Workers, prefs: Notific
 #[derive(Default)]
 pub(super) struct Window {
     pub(super) projects: HashMap<ProjectId, Mark>,
+    pub(super) pressed: Option<(f32, f32)>,
     lost_focus: bool,
     frame_unfocused: bool,
     hidden: bool,
@@ -132,6 +133,11 @@ pub(super) struct Window {
 
 impl Window {
     pub(super) fn event(&mut self, event: &Event) {
+        match *event {
+            Event::MouseDown { button: MouseButton::Left, x, y, .. } => self.pressed = Some((x, y)),
+            Event::MouseUp { button: MouseButton::Left, .. } | Event::CaptureLost | Event::Focus(false) | Event::Visible(false) | Event::MouseLeave => self.pressed = None,
+            _ => {}
+        }
         match event {
             Event::Focus(focus) => {
                 self.lost_focus = !focus;
@@ -238,11 +244,11 @@ impl App {
     }
 
     pub(super) fn acknowledge(&mut self, id: SessionId) {
-        if self.attention.background() || self.popup.is_some() || self.gallery.visible() {
+        if self.attention.background() || self.popup.is_some() || self.gallery.visible() || self.current() != Some(id) {
             return;
         }
-        if let Some(c) = self.chats.get_mut(&id) {
-            if let Some(s) = c.current().filter(|s| c.scope == Scope::Foreground && c.notice.mark().is_some() && !s.loading) {
+        if let Some(c) = self.chats.get_mut(&id).filter(|c| c.scope == Scope::Foreground) {
+            if let Some(s) = c.current().filter(|s| c.notice.mark().is_some() && !s.loading) {
                 let before = c.notice;
                 let mut next = before;
                 if s.view.following() && (s.document.is_empty() || c.blocks.checked_sub(1).is_some_and(|i| s.document.block(BlockId(i)).is_some())) {
@@ -253,6 +259,11 @@ impl App {
                 }
                 c.notice = next;
                 self.sidebar_dirty |= before != next;
+            }
+            if c.work_result == Some(WorkResult::Done) && c.work_activity() == Activity::Quiet && c.status.failure.is_none() {
+                c.work_result = Some(WorkResult::Dismissed);
+                c.save_view(&mut self.effects);
+                self.sidebar_dirty = true;
             }
         }
     }

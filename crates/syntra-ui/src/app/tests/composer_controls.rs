@@ -499,3 +499,119 @@ fn workers_pill_below_input_follows_its_anchor_and_exposes_active_counts() {
         assert!(menu.bounds.x >= 12. * scale && menu.bounds.right() <= (width - 12.) * scale + 0.1);
     }
 }
+
+fn toggle_footer(a: &mut App) {
+    for s in [Setting::FooterProject, Setting::FooterTarget, Setting::FooterWorkers, Setting::FooterModel, Setting::FooterEffort, Setting::FooterContext, Setting::FooterPermissions, Setting::FooterStatus, Setting::FooterPet] {
+        a.setting(s);
+    }
+}
+
+#[test]
+fn footer_single_items_persist_and_switch_live_without_empty_space() {
+    let mut a = scene(2);
+    a.settings.language = Language::English;
+    a.settings.reduce_motion = true;
+    let id = a.current().unwrap();
+    let field = Action::Field(Field::Composer(id));
+    let c = a.chats.get_mut(&id).unwrap();
+    c.meta.provider = ProviderKind::Codex;
+    c.status.context = Some(ContextUsage { used_tokens: 757, window_tokens: Some(1000) });
+    a.settings.codex_ui.pet = "owl".into();
+    a.settings.codex_ui.statusline = "all".into();
+    let default = a.settings.footer;
+    assert_eq!(serde_json::from_str::<Settings>("{}").unwrap().footer, default);
+    frame(&mut a, 1660.);
+    let before = button(&a, &field);
+    let doc = a.chats[&id].current().unwrap().bounds;
+    toggle_footer(&mut a);
+    frame(&mut a, 1660.);
+    let empty = button(&a, &field);
+    let space = empty.y - before.y;
+    assert!(space >= 60.);
+    assert_eq!(a.chats[&id].current().unwrap().bounds.h, doc.h + space);
+    let restored: Settings = serde_json::from_slice(&serde_json::to_vec(&a.settings).unwrap()).unwrap();
+    assert_eq!(restored.footer, a.settings.footer);
+    let footer_nodes = |a: &App| {
+        let r = button(a, &field);
+        a.surface.tree.nodes.iter().filter(|n| n.bounds.y >= r.bottom() && n.bounds.x >= r.x && n.bounds.right() <= r.right() && matches!(n.role, Role::Button | Role::Status)).map(|n| n.name.clone()).collect::<Vec<_>>()
+    };
+    assert!(footer_nodes(&a).is_empty());
+    for (s, name) in [
+        (Setting::FooterProject, "Project"),
+        (Setting::FooterTarget, "Target"),
+        (Setting::FooterWorkers, "agents"),
+        (Setting::FooterModel, "Model"),
+        (Setting::FooterEffort, "Effort"),
+        (Setting::FooterContext, "24.3%"),
+        (Setting::FooterPermissions, "Permissions"),
+        (Setting::FooterPet, "companion"),
+    ] {
+        a.setting(s);
+        frame(&mut a, 1660.);
+        let nodes = footer_nodes(&a);
+        assert!(nodes.len() == 1 && nodes[0].contains(name), "{s:?} {nodes:?}");
+        if matches!(s, Setting::FooterModel | Setting::FooterEffort) {
+            assert_ne!(nodes[0].contains("Model"), nodes[0].contains("Effort"));
+        }
+        a.setting(s);
+    }
+    a.setting(Setting::FooterEffort);
+    a.setting(Setting::FooterStatus);
+    frame(&mut a, 1660.);
+    assert_eq!(footer_nodes(&a).len(), 2);
+    a.setting(Setting::FooterEffort);
+    a.setting(Setting::FooterStatus);
+    toggle_footer(&mut a);
+    frame(&mut a, 1660.);
+    assert_eq!(button(&a, &field), before);
+}
+
+#[test]
+fn expansion_is_continuous_across_reversals_resize_and_split_with_no_footer() {
+    for follow in [true, false] {
+        let mut a = scene(2);
+        let id = a.current().unwrap();
+        let mut cx = Window::default();
+        toggle_footer(&mut a);
+        let c = a.chats.get_mut(&id).unwrap();
+        c.editor.insert(&"Long draft · test\n".repeat(75), false);
+        c.editor.draft.attachments.push(Attachment { source: c.meta.root.clone(), image: false, media_type: "text/plain".into() });
+        c.editor.select(66, true);
+        let draft = c.editor.draft.clone();
+        let selected = c.editor.selection();
+        if !follow {
+            c.current_mut().unwrap().view.reveal(BlockId(0));
+        }
+        let mut gfx = Gfx::new(TestText, 1024);
+        let now = Instant::now();
+        let mut draw = |app: &mut App, elapsed, width| {
+            app.frame(&mut gfx, FrameInfo { now: now + Duration::from_millis(elapsed), ..info(width, 820.) });
+            button(app, &Action::Field(Field::Composer(id)))
+        };
+        let normal = draw(&mut a, 0, 1640.);
+        let toggle = Action::ExpandComposer(id);
+        a.run(toggle.clone(), Rect::default(), &mut cx);
+        assert_eq!(draw(&mut a, 5, 1640.), normal);
+        let middle = draw(&mut a, 68, 1640.);
+        assert!(middle.h > normal.h && middle.h < 760.);
+        a.run(toggle.clone(), Rect::default(), &mut cx);
+        assert_eq!(draw(&mut a, 68, 1640.), middle);
+        let back = draw(&mut a, 110, 1640.);
+        assert!(back.h > normal.h && back.h < middle.h);
+        a.run(toggle, Rect::default(), &mut cx);
+        assert_eq!(draw(&mut a, 110, 1640.), back);
+        let resized = draw(&mut a, 142, 1280.);
+        assert!(resized.h > back.h && resized.w < middle.w);
+        let full = draw(&mut a, 330, 1280.);
+        assert!(full.h > resized.h);
+        key(&mut a, &mut cx, Key::Escape, Mods::NONE);
+        assert_eq!(draw(&mut a, 350, 1280.), full);
+        assert!(draw(&mut a, 425, 1280.).h < full.h);
+        assert_eq!(draw(&mut a, 550, 1640.), normal);
+        assert_eq!(a.chats[&id].editor.draft, draft);
+        assert_eq!(a.chats[&id].editor.selection(), selected);
+        assert_eq!(a.chats[&id].current().unwrap().view.following(), follow);
+        assert_eq!(a.current(), Some(id));
+        assert_eq!(a.focus, Region::Composer);
+    }
+}

@@ -19,10 +19,15 @@ fn configured_acp_runs_in_the_chosen_workspace_and_preserves_settings() {
     s.text("openc");
     assert!(s.find(Role::MenuItem, "Kimi").is_none());
     s.click(Role::MenuItem, "OpenCode");
+    s.node(Role::Dialog, "Settings");
+    s.click(Role::MenuItem, "OpenCode");
     s.shot("agents-check");
     s.click(Role::MenuItem, "Check installation · opencode");
     s.wait("ACP handshake", |tree| has(tree, Role::MenuItem, "OpenCode · Default model"));
     s.shot("agents-checked");
+    s.key(Key::Escape, Mods::NONE);
+    assert_eq!(s.node(Role::Edit, "Search settings").value.as_deref(), Some("openc"));
+    s.key(Key::Escape, Mods::NONE);
     s.key(Key::Escape, Mods::NONE);
     s.click(Role::Button, "Model ·");
     s.click(Role::Button, "Choose model");

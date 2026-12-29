@@ -81,8 +81,8 @@ impl App {
         let recipient = review.recipient.as_ref();
         let provider = recipient.map_or(chat.meta.provider, |r| r.provider).label();
         let model = recipient.map_or_else(|| self.model_names(chat).0, |r| r.name.clone());
-        let project = self.projects.iter().find(|p| p.id == chat.meta.project).map_or(l.t(L::Project), |p| &p.name);
-        let mut rows = vec![Item::new(format!("{provider} · {model}"), Action::Disabled).value(&format!("{} · {project}", l.target(&chat.meta.root.target))).help(chat.meta.root.path.as_ref())];
+        let project = self.work_project(chat);
+        let mut rows = vec![Item::new(format!("{provider} · {model}"), Action::Disabled).value(&format!("{} · {project}", l.target(&chat.meta.root.target))).help(if chat.meta.isolated_root() { l.t(L::Projectless) } else { chat.meta.root.path.as_ref() })];
         let (label, action) = if recipient.is_some() {
             rows.push(Item::new(say("Check for secrets. Only this text goes into the new draft.", "Проверьте текст на секреты. В новый черновик попадёт только этот текст."), Action::Disabled).decor(Decor::Footnote));
             (say("Create draft · Ask for approval", "Создать черновик · Запрашивать разрешения"), Action::AddContext(popup.field, popup.editor.draft.revision))
@@ -136,8 +136,8 @@ impl App {
         let Some(issue) = chat.meta.history.issue else { return vec![] };
         let mut rows = vec![Item::new(explanation(l, issue), Action::Disabled).decor(Decor::Heading)];
         let provider = chat.meta.provider.label();
-        let project = self.projects.iter().find(|p| p.id == chat.meta.project).map_or(l.t(L::Project), |p| &p.name);
-        rows.push(Item::new(format!("{provider} · {}", l.target(&chat.meta.root.target)), Action::Disabled).value(project).help(chat.meta.root.path.as_ref()));
+        let project = self.work_project(chat);
+        rows.push(Item::new(format!("{provider} · {}", l.target(&chat.meta.root.target)), Action::Disabled).value(project).help(if chat.meta.isolated_root() { l.t(L::Projectless) } else { chat.meta.root.path.as_ref() }));
         let enabled = self.settings.enabled(chat.meta.provider) && chat.status.connection.is_none();
         rows.push(Item::new(say("A new thread cannot see the previous context or tool state.", "Новой ветке недоступны история и состояние инструментов."), Action::Disabled));
         if enabled {

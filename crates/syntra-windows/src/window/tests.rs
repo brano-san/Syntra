@@ -3,6 +3,36 @@ use super::*;
 use syntra_gfx::a11y::Tree;
 
 #[test]
+fn regional_blur_reuses_composition_under_the_render_surface() {
+    use syntra_gfx::render::Rect;
+    with_hidden_window(|hwnd| {
+        if !blur::supported(hwnd) {
+            return Ok(());
+        }
+        let mut gfx = Gfx::with_mask_atlas(DWriteText::new()?, INITIAL_ATLAS);
+        let mut gpu = D3dRenderer::new(&D3dDevice::new(true)?, hwnd, (320, 200), INITIAL_ATLAS)?;
+        gfx.begin(Color::rgba(0x10203080));
+        gpu.draw(&mut gfx)?;
+        let mut layer = None;
+        let mut regions = [(Rect::new(0., 0., 320., 36.), 25), (Rect::new(0., 36., 100., 164.), 50), (Rect::new(100., 36., 220., 164.), 100)];
+        blur::BackgroundBlur::update(&mut layer, hwnd, &regions)?;
+        assert!(layer.is_some());
+        let start = Instant::now();
+        for value in 1..=100 {
+            regions[1].1 = value;
+            blur::BackgroundBlur::update(&mut layer, hwnd, &regions)?;
+        }
+        eprintln!("100 composition blur changes: {:?}", start.elapsed());
+        blur::BackgroundBlur::update(&mut layer, hwnd, &regions[..1])?;
+        gpu.draw(&mut gfx)?;
+        blur::BackgroundBlur::update(&mut layer, hwnd, &[])?;
+        assert!(layer.is_none());
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
 fn third_press_uses_native_message_time_and_double_click_rectangle() {
     let press = |at, x, y| messages::third_press((u32::MAX - 20, 15., 40.), (at, x, y), 220, (6, 4));
     assert!(press(199, 18., 38.));
@@ -298,6 +328,7 @@ fn shell_file_drop_reports_all_phases() -> Result<()> {
             surrogate: Cell::default(),
             caption_press: Cell::default(),
             double_press: Cell::default(),
+            navigation: Cell::default(),
             releasing_middle: Cell::default(),
             access: RefCell::default(),
             ime: Cell::default(),
@@ -672,4 +703,96 @@ impl Application for RestoreScene {
 fn editor_feedback_native_maximized_first_show_preserves_normal_bounds() {
     let options = WindowOptions { title: "Restore test".into(), width: 780., height: 520., min_width: 100., min_height: 100., placement: None, visible: true };
     run(RestoreScene::default(), options).unwrap();
+}
+
+#[test]
+fn explicit_alpha_survives_disabled_system_effects_and_honors_contrast() {
+    with_hidden_window(|hwnd| {
+        let mut gfx = Gfx::with_mask_atlas(DWriteText::new()?, INITIAL_ATLAS);
+        let prefs = Preferences::read();
+        for warp in [true, false] {
+            let device = match D3dDevice::new(warp) {
+                Ok(device) => device,
+                Err(_) if !warp => continue,
+                Err(error) => return Err(error),
+            };
+            let mut gpu = D3dRenderer::new(&device, hwnd, (320, 200), INITIAL_ATLAS)?;
+            eprintln!("{} · composition={} · system_effects={} · contrast={}", gpu.renderer_name(), gpu.supports_transparency(), prefs.system_effects, prefs.contrast);
+            let custom = Preferences { contrast: false, system_effects: false, ..prefs };
+            composition(&mut gfx, Some(custom), gpu.supports_transparency(), true, true);
+            assert!(gfx.supports_transparency && !gfx.supports_blur && !gfx.supports_regional_blur);
+            for alpha in [255, 173, 255] {
+                gfx.begin(Color::rgba(0));
+                gfx.dl.rect(syntra_gfx::render::Rect::new(0., 0., 320., 200.), Color::rgb(0x282828).alpha(alpha));
+                gfx.dl.rect(syntra_gfx::render::Rect::new(0., 0., 40., 40.), Color::rgb(0xffffff));
+                gpu.draw(&mut gfx)?;
+                let frame = gpu.replay_presented_frame(&mut gfx)?;
+                assert_eq!(frame.rgba[3], 255);
+                assert_eq!(frame.rgba[4 * 100 + 3], alpha);
+            }
+            composition(&mut gfx, Some(Preferences { contrast: true, system_effects: true, ..prefs }), true, true, true);
+            assert!(!gfx.supports_transparency && !gfx.supports_blur && !gfx.supports_regional_blur);
+            composition(&mut gfx, Some(custom), false, true, true);
+            assert!(!gfx.supports_transparency);
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+#[ignore = "samples two test-owned windows on an interactive desktop"]
+fn verify_live_composition_over_known_background() -> Result<()> {
+    use syntra_gfx::render::Rect;
+    // SAFETY: Both windows and the STA are owned by this test thread. Pixel reads are restricted to its own client area.
+    unsafe {
+        OleInitialize(None)?;
+        let _apartment = Apartment;
+        let style = WS_EX_NOREDIRECTIONBITMAP | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
+        let open = |owner| CreateWindowExW(style, windows::core::w!("BUTTON"), None, WS_POPUP, 40, 40, 128, 64, owner, None, None, None);
+        let back = open(None)?;
+        let front = open(Some(back))?;
+        let device = D3dDevice::new(true)?;
+        let mut gfx = Gfx::with_mask_atlas(DWriteText::new()?, INITIAL_ATLAS);
+        let mut base = D3dRenderer::new(&device, back, (128, 64), INITIAL_ATLAS)?;
+        let mut layer = D3dRenderer::new(&device, front, (128, 64), INITIAL_ATLAS)?;
+        assert!(layer.supports_transparency());
+        composition(&mut gfx, Some(Preferences::read()), layer.supports_transparency(), true, true);
+        assert!(gfx.supports_transparency);
+        gfx.begin(Color::rgb(0xFFFFFF));
+        base.draw(&mut gfx)?;
+        let mut samples = Vec::new();
+        for opacity in [255, 170, 255] {
+            gfx.begin(Color::rgba(0));
+            gfx.dl.rect(Rect::new(0., 0., 128., 64.), Color::rgb(0x000000).alpha(opacity));
+            gfx.dl.rect(Rect::new(0., 0., 64., 64.), Color::rgb(0xdddddd));
+            layer.draw(&mut gfx)?;
+            if samples.is_empty() {
+                let _ = ShowWindow(back, SW_SHOWNOACTIVATE);
+                let _ = ShowWindow(front, SW_SHOWNOACTIVATE);
+            }
+            DwmFlush()?;
+            DwmFlush()?;
+            let mut read = |x| {
+                let mut point = POINT { x, y: 32 };
+                assert!(ClientToScreen(front, &mut point).as_bool());
+                assert_eq!(WindowFromPoint(point), front);
+                let dc = GetDC(None);
+                let value = GetPixel(dc, point.x, point.y).0;
+                ReleaseDC(None, dc);
+                assert_ne!(value, u32::MAX);
+                samples.push(value as u8);
+            };
+            read(32);
+            read(96);
+        }
+        drop(layer);
+        drop(base);
+        DestroyWindow(front)?;
+        DestroyWindow(back)?;
+        eprintln!("foreground and backdrop samples {samples:?}");
+        assert!(samples[0].abs_diff(samples[2]) < 4 && samples[0].abs_diff(samples[4]) < 4);
+        assert!(samples[3] > samples[1] + 35 && samples[3] > samples[5] + 35);
+        Ok(())
+    }
 }

@@ -23,7 +23,8 @@ fn live_notifications_route_to_each_chat_without_sending_or_changing_another_dra
         s.event(Event::Visible(false));
         s.wait("background event", |t| has(t, Role::TreeItem, &format!("{prompt} · {label}")));
         let Request::Show(alert) = alerts.try_recv().unwrap() else { panic!("missing alert") };
-        assert_eq!(alert.body, title);
+        assert_eq!(alert.title, prompt);
+        assert_eq!(alert.body, format!("Orchard · {title}"));
         assert!(alerts.is_empty());
         routes.push(alert.destination.unwrap());
         s.event(Event::Visible(true));

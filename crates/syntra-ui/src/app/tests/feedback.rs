@@ -409,11 +409,77 @@ fn feedback25_clear_confirms_in_place_and_never_opens_an_extra_tab() {
         assert_eq!(chat.meta.provider, original.provider);
         assert_eq!(chat.meta.external_id.is_none(), success);
         assert_eq!(chat.current().unwrap().document.is_empty(), success);
-        assert!(!chat.clearing);
+        assert!(chat.clearing.is_none());
         assert_eq!(chat.opened, !success);
         if success {
             assert!(chat.work_result.is_none() && chat.last_duration.is_none());
             assert!(!chat.opened);
+        }
+    }
+}
+
+#[test]
+fn clear_rollback_keeps_followup_unsubmitted_until_a_new_context_or_explicit_choice() {
+    for retry in [false, true] {
+        let (mut app, id) = conversation(Delivery::Accepted, vec![], true);
+        let mut cx = Window::default();
+        let c = app.chats.get_mut(&id).unwrap();
+        c.workers = Default::default();
+        c.editor.select_all();
+        c.editor.insert("/clear", false);
+        c.editor.draft.attachments.clear();
+        let revision = c.revision;
+        let old = c.meta.external_id.clone();
+        assert!(app.dispatch_slash(id, &mut cx));
+        let confirm = app.popup.as_ref().unwrap().entries.last().unwrap().action.clone();
+        app.take_effects();
+        app.run(confirm.clone(), Rect::default(), &mut cx);
+        app.run(confirm, Rect::default(), &mut cx);
+        assert!(app.chats[&id].current().unwrap().document.is_empty());
+        assert_eq!(app.take_effects().iter().filter(|e| matches!(e, Effect::ClearSession { turn: Some(_), .. })).count(), 1);
+        assert_eq!(app.field(), Some(Field::Composer(id)));
+        app.event(Event::Text("next".into()), &mut cx);
+        app.run(Action::Submit(id, None), Rect::default(), &mut cx);
+        assert!(app.chats[&id].pending.is_some());
+        app.event(Event::Text(" draft".into()), &mut cx);
+        assert!(matches!(app.chats[&id].save_draft(),Effect::SaveDraft{draft,..} if draft.text=="next draft"));
+        let block = Arc::new(Block { id: BlockId(2), revision: 1, at_ms: 42, body: Body::Assistant { key: "late".into(), text: "late".into(), complete: true, summary: None, duration_ms: None } });
+        let late = Batch { session: id, from: revision, through: revision + 1, changes: Arc::new(vec![Change::Block { stream: Scope::Foreground, patch: Patch::Put { meta: BlockMeta::of(&block), block } }, Change::Status(Box::default())]) };
+        app.update(Update::Session(late.clone()));
+        app.drain();
+        assert!(app.chats[&id].current().unwrap().document.is_empty());
+        app.update(Update::ClearResult { session: id, revision: None, released: true });
+        app.drain();
+        let c = &app.chats[&id];
+        assert_eq!(c.meta.external_id, old);
+        assert!(c.pending.is_none() && c.clear_failed && !c.opened);
+        let restored = Chat::stored(StoredSession { meta: c.meta.clone(), draft: c.editor.draft.clone(), revision, blocks: c.blocks, workers: Default::default(), view: Default::default() });
+        assert!(restored.clear_failed);
+        assert!(restored.editor.draft.requires_fresh_context);
+        assert_eq!(c.editor.draft.text, "next draft");
+        assert_eq!(c.current().unwrap().document.len(), 3);
+        frame(&mut app, 1280.);
+        app.run(Action::Submit(id, None), Rect::default(), &mut cx);
+        assert!(app.take_effects().iter().all(|e| !matches!(e, Effect::OpenSession { .. } | Effect::Submit(_))));
+        if retry {
+            let confirm = app.popup.as_ref().unwrap().entries.last().unwrap().action.clone();
+            app.run(confirm, Rect::default(), &mut cx);
+            app.run(Action::Submit(id, None), Rect::default(), &mut cx);
+            for _ in 0..2 {
+                app.update(Update::ClearResult { session: id, revision: Some(revision + 2), released: true });
+            }
+            app.update(Update::Session(late));
+            app.drain();
+            assert!(app.chats[&id].current().unwrap().document.is_empty());
+            let effects = app.take_effects();
+            assert_eq!(effects.iter().filter(|e| matches!(e,Effect::Submit(p) if p.text.as_ref()=="next draft")).count(), 1);
+            assert!(effects.iter().any(|e| matches!(e,Effect::OpenSession{meta,open:Open::New{..}} if meta.external_id.is_none())));
+        } else {
+            app.run(Action::Dismiss, Rect::default(), &mut cx);
+            app.run(Action::KeepContext(id), Rect::default(), &mut cx);
+            assert!(!app.chats[&id].editor.draft.requires_fresh_context);
+            app.run(Action::Submit(id, None), Rect::default(), &mut cx);
+            assert!(app.take_effects().iter().any(|e| matches!(e,Effect::OpenSession{open:Open::Resume(key),..} if Some(key)==old.as_ref())));
         }
     }
 }

@@ -1,6 +1,9 @@
 use super::*;
 use sha2::{Digest, Sha256};
 mod comparison;
+mod lineage;
+#[cfg(test)]
+mod tests;
 pub(super) use comparison::Check;
 use std::hash::{Hash, Hasher};
 use syntra_core::{
@@ -97,15 +100,14 @@ impl Roots {
         }
     }
 
-    fn filter_attachments(&self, port: &dyn WorkPort, cancel: &Cancellation, archive: &mut Archive) -> Result<()> {
-        let mut references = 0;
+    fn filter_attachments(&self, port: &dyn WorkPort, cancel: &Cancellation, archive: &mut Archive, references: &mut usize) -> Result<()> {
         for (_, record) in &mut archive.records {
             let Record::User { attachments, text, .. } = record else { continue };
             let count = attachments.len();
             for mut a in std::mem::take(attachments) {
                 cancel.check()?;
-                references += 1;
-                if references > 128 {
+                *references += 1;
+                if *references > 128 {
                     continue;
                 }
                 if let Some(path) = self.attachment(port, cancel, &archive.preview.source.directory, &a.source)? {
@@ -207,6 +209,9 @@ impl Roots {
                 }
             }
         }
+        if self.format == Format::Codex {
+            lineage::group(&mut listing);
+        }
         listing.rows.sort_by_key(|row| std::cmp::Reverse(row.at_ms));
         Ok(listing)
     }
@@ -247,7 +252,7 @@ impl Roots {
                     line.clear();
                 }
             }
-            if preview && offset >= PREVIEW_BYTES as u64 && offset < size {
+            if preview && offset >= PREVIEW_BYTES as u64 && offset < size && (self.format != Format::Codex || parser.has_title() || offset >= 2 << 20) {
                 return Ok(Parsed { parser, complete: false, stat, digest: [0; 32] });
             }
         }
@@ -262,48 +267,37 @@ impl Roots {
 
     pub(super) fn load(&self, port: &dyn WorkPort, cancel: &Cancellation, row: &Preview) -> Result<(Archive, ImportStamp)> {
         let _span = syntra_gfx::diagnostics::span("history.load");
-        let relative = row.file.path.strip_prefix(self.root.path.as_ref()).and_then(|s| s.strip_prefix('/')).ok_or(Error::InvalidData)?;
-        if row.source.profile != self.profile || self.root.target != row.file.target {
-            return Err(Error::TargetMismatch);
-        }
-        let Parsed { parser, stat, digest, .. } = self.parse(port, cancel, relative, false, None)?;
-        let mut archive = parser.import().map_err(parse_error)?;
-        if archive.preview.provider != row.provider || archive.preview.source.session != row.source.session || archive.preview.size != row.size {
-            return Err(Error::InvalidData);
-        }
-        self.filter_attachments(port, cancel, &mut archive)?;
-        let stamp = ImportStamp { relative: relative.into(), size: stat.size, modified_ms: stat.modified_ms, digest, records: archive.records.len(), account: None };
-        Ok((archive, stamp))
+        self.load_group(port, cancel, row)
     }
 }
 
 impl Engine {
     pub(super) fn import_archive(&mut self, imported: Imported) {
-        let Imported { request, project, mut workspace, mut stamp, archive: Archive { preview, records, warnings } } = imported;
+        let Imported { request, project, mut workspace, mut stamp, archive: Archive { preview, records, warnings, agents } } = imported;
         let target = &preview.file.target;
         let provider = preview.provider;
         if !self.settings.enabled(provider) || &workspace.root.target != target || !self.hosts.get(target).is_some_and(|h| h.ready) {
             self.emit(Update::ImportFailed { request, message: Error::TargetMismatch.to_string() });
             return;
         }
+        let same_archive = |meta: &SessionMeta| &meta.root.target == target && meta.provider == provider && meta.history.source.as_ref().is_some_and(|s| s.session == preview.source.session && s.profile == preview.source.profile);
         let same_source = |meta: &SessionMeta| {
-            &meta.root.target == target
-                && meta.provider == provider
-                && (meta.history.source.as_ref().is_some_and(|s| s.session == preview.source.session && s.profile == preview.source.profile)
-                    || meta.external_id.as_ref() == Some(&preview.source.session)
-                    || meta.history.previous.iter().any(|(key, _)| key == &preview.source.session))
+            same_archive(meta) && (!stamp.recovered || meta.history.import_stamp.as_ref().is_some_and(|s| s.recovered))
+                || &meta.root.target == target && meta.provider == provider && (meta.external_id.as_ref() == Some(&preview.source.session) || meta.history.previous.iter().any(|(key, _)| key == &preview.source.session))
         };
-        if self.saved.values().map(|(m, _)| m).chain(self.sessions.values().map(|s| &s.meta)).any(same_source) {
+        let mut known = self.saved.values().map(|(m, _)| m).chain(self.sessions.values().map(|s| &s.meta));
+        if stamp.recovered && !known.clone().any(same_archive) || known.any(same_source) {
             self.emit(Update::Imported { request, session: None, warnings: 0 });
             return;
         }
-        if self.storage.pending_imports().any(same_source) {
+        if self.storage.pending_imports().any(same_archive) {
             self.emit(Update::ImportFailed {
                 request, message: syntra_core::phrase!("This conversation is still being saved. Wait for it to finish before retrying.", "Этот чат ещё сохраняется. Дождитесь окончания записи и повторите попытку.").into()
             });
             return;
         }
-        if workspace.root.path.is_empty() {
+        let isolated = workspace.root.path.is_empty();
+        if isolated {
             if !target.is_local() || workspace.id.0 == 0 || project.0 != workspace.id.0 {
                 self.emit(Update::ImportFailed { request, message: Error::TargetMismatch.to_string() });
                 return;
@@ -316,16 +310,18 @@ impl Engine {
         }
         stamp.account = self.history_account(&QuotaScope { login: None, provider, target: target.clone() });
         let id = SessionId::fresh();
+        let title = if stamp.recovered { format!("{} · {}", self.local(syntra_core::phrase!("Recovered copy", "Восстановленная копия")), preview.title) } else { preview.title };
+        let root_id = preview.source.session.clone();
         let mut meta = SessionMeta {
             id,
-            project,
+            project: if isolated { ProjectId(0) } else { project },
             workspace: workspace.id,
             root: workspace.root,
             facts: self.facts.get(target).cloned().map(Arc::new),
             history: Arc::new(SessionHistory { source: Some(preview.source), import_stamp: Some(stamp), ..Default::default() }),
             provider,
             external_id: None,
-            title: preview.title,
+            title,
             titled_by_user: true,
             settings: syntra_core::command::ProviderSettings { model: preview.model, permissions: syntra_core::command::PermissionMode::Ask, ..Default::default() },
             pinned: false,
@@ -335,17 +331,67 @@ impl Engine {
         };
         let mut state = SessionState::new(id, Resume::default());
         let mut batches = vec![];
-        for (index, (at, record)) in records.into_iter().enumerate() {
-            meta.active_ms = meta.active_ms.max(at);
-            state.import_record(at, record);
-            if index % 256 == 255 {
-                batches.extend(state.take_batch());
+        let agent_id = |id: &NativeId| NativeId::from(format!("archive/agent/{}", id.as_str()));
+        let mut children = HashMap::<Option<NativeId>, Vec<Worker>>::new();
+        for agent in &agents {
+            let p = &agent.preview;
+            let worker = Worker {
+                id: agent_id(&p.source.session),
+                run: 1,
+                kind: WorkerKind::Agent,
+                status: p.lineage.outcome.unwrap_or(WorkerStatus::Idle),
+                parent: p.lineage.parent.as_ref().filter(|id| **id != root_id).map(agent_id),
+                title: p.source.agent.clone().unwrap_or_else(|| p.title.clone()),
+                role: None,
+                started_ms: (p.at_ms > 0).then_some(p.at_ms),
+                ended_ms: agent.records.iter().map(|(at, _)| *at).filter(|at| *at > 0).max(),
+                summary: None,
+                operation: None,
+                output_path: None,
+                can_stop: false,
+                can_message: false,
+            };
+            children.entry(worker.parent.clone()).or_default().push(worker);
+        }
+        let streams = std::iter::once((Scope::Foreground, records)).chain(agents.into_iter().map(|a| (Scope::Worker(agent_id(&a.preview.source.session)), a.records)));
+        let mut count = 0usize;
+        for (scope, records) in streams {
+            let owner = match &scope {
+                Scope::Foreground => None,
+                Scope::Worker(id) => Some(id.clone()),
+            };
+            let mut workers = children.remove(&owner).unwrap_or_default();
+            workers.sort_by_key(|w| std::cmp::Reverse(w.started_ms.unwrap_or(i64::MAX)));
+            for (at, mut record) in records {
+                if !matches!(record, Record::User { .. }) {
+                    while workers.last().and_then(|w| w.started_ms).is_some_and(|start| start <= at) {
+                        if let Some(worker) = workers.pop() {
+                            state.import_agent(worker);
+                        }
+                    }
+                }
+                meta.active_ms = meta.active_ms.max(at);
+                match &mut record {
+                    Record::User { text, .. } if text.contains('\u{1e}') => *text = self.local(text).into(),
+                    Record::Assistant { text, .. } if text.contains('\u{1e}') => *text = self.local(text),
+                    Record::Tool { operation, .. } if operation.input.as_ref().is_some_and(|s| s.contains('\u{1e}')) => operation.input = operation.input.take().map(|s| self.local(&s).into()),
+                    Record::Result { result, .. } if result.output.as_ref().is_some_and(|s| s.contains('\u{1e}')) => result.output = result.output.take().map(|s| self.local(&s).into()),
+                    _ => {}
+                }
+                state.import_record_in(scope.clone(), at, record);
+                count += 1;
+                if count.is_multiple_of(256) {
+                    batches.extend(state.take_batch());
+                }
+            }
+            for worker in workers.into_iter().rev() {
+                state.import_agent(worker);
             }
         }
         state.finish_import();
         state.note(meta.active_ms, syntra_core::phrase!("Local copy · New messages start a clean thread. Earlier messages are not shared.", "Локальная копия · Новая ветка начнётся без предыдущих сообщений."));
         batches.extend(state.take_batch());
-        let session = Box::new(StoredSession { meta, revision: state.revision(), blocks: state.transcript().len() as u32, workers: Default::default(), draft: Default::default(), view: Default::default() });
+        let session = Box::new(StoredSession { meta, revision: state.revision(), blocks: state.transcript().len() as u32, workers: state.workers().clone(), draft: Default::default(), view: Default::default() });
         self.write(Write::Import { request, session, batches, warnings });
     }
 }

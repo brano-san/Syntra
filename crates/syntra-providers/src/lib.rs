@@ -152,6 +152,9 @@ pub trait Adapter: Send {
     fn account_tag(&self) -> Option<u64> {
         None
     }
+    fn continuation_account(&self) -> Option<u64> {
+        None
+    }
     fn legacy_account_tag(&self) -> Option<u64> {
         None
     }

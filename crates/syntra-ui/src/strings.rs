@@ -2,6 +2,10 @@ use syntra_core::event::{ApprovalChoice, ApprovalOption, WorkerKind};
 use syntra_core::phrase;
 use syntra_core::command::PermissionMode;
 use syntra_core::target::Target;
+use syntra_core::records::Language;
+use std::fmt::Write as _;
+#[cfg(test)]
+mod tests;
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Lang(pub bool);
 macro_rules! catalogue {
@@ -18,6 +22,14 @@ macro_rules! catalogue {
     }
 }
 catalogue! {
+CompletedCount:"Completed · {count}","Завершено · {count}";
+HistoryCount:"History · {count}","История · {count}";
+AgentHistory:"Read only · Agent history","Только чтение · История агента";
+AgentPermissions:"Run permissions do not grant editing access to agent history.","Разрешения запуска не позволяют редактировать историю агента.";
+ViewCommand:"View command","Просмотреть команду";
+ViewTaskText:"View task text","Просмотреть текст задачи";
+CopyCommand:"Copy command","Копировать команду";
+CopyTaskText:"Copy task text","Копировать текст задачи";
 Phone:"Phone summary","Сводка на телефоне";
 TurnUsage:"Token usage for this turn","Расход за ход";
 TurnMetrics:"Turn metrics","Статистика хода";
@@ -171,7 +183,10 @@ New:"New chat","Новый чат";
 Search:"Search chats and commands","Поиск чатов и команд";
 Find:"Find in chat","Найти в чате";
 Add:"Add project","Добавить проект";
+NoProject:"No project","Без проекта";
 Projectless:"Chat without a project","Чат без проекта";
+MoveChat:"Move to project…","Переместить в проект…";
+KeepDirectory:"The working folder, environment and permissions stay the same.","Рабочая папка, среда и права останутся прежними.";
 ChatFolderFailed:"Could not create an isolated local chat folder. Check access to Syntra’s data directory.","Не удалось создать отдельную локальную папку чата. Проверьте доступ к каталогу данных Syntra.";
 EqualiseAll:"Equalize panes","Выровнять панели";
 AddFolder:"Add folder","Добавить папку";
@@ -218,12 +233,18 @@ Rename:"Rename","Переименовать";
 Delete:"Delete","Удалить";
 Cancel:"Cancel","Отмена";
 ClearChat:"Clear chat","Очистить чат";
+ClearRunning:"Syntra will stop the current turn before clearing the conversation.","Перед очисткой Syntra остановит текущий ход.";
+ClearWaiting:"Clearing conversation…","Очищаем чат…";
+ClearQueued:"Queued for the new conversation…","В очереди для нового диалога…";
+KeepContext:"Keep history","Оставить историю";
+ClearRetry:"Could not clear · Retry","Чат не очищен · Повторить";
 ClearWarning:"Delete local messages, attachments in history and turn statistics? This cannot be undone.","Удалить локальную переписку, сохранённые в ней вложения и статистику ходов? Отменить это действие нельзя.";
 ClearExplanation:"Your next message starts a new provider session in this tab. Project files and provider history will remain.","Следующее сообщение начнёт новую сессию провайдера в этой вкладке. Файлы проекта и история у провайдера останутся.";
 ClearEmpty:"The chat is already empty.","Чат уже пуст.";
-ClearBusy:"Finish active work, resolve requests and empty the queue before clearing.","Завершите работу, ответьте на запросы и освободите очередь перед очисткой.";
-DeleteChatWarning:"Syntra will stop this chat and delete its local history, draft and queued messages.","Syntra остановит чат и удалит локальную историю, черновик и очередь сообщений.";
-DeleteChatCleanup:"Provider history and project files will remain. Local cleanup starts on the next launch.","История у провайдера и файлы проекта останутся. Очистка начнётся при следующем запуске.";
+UsageStopped:"Limit reached","Лимит исчерпан";
+ClearBusy:"Finish background work, resolve requests and empty the queue before clearing.","Завершите фоновые задачи, ответьте на запросы и освободите очередь перед очисткой.";
+DeleteChatWarning:"Syntra will disconnect this chat and remove its local history, draft and queued messages. Work already started outside Syntra may continue.","Syntra отключит чат и удалит его локальную историю, черновик и очередь сообщений. Уже запущенные внешние задачи могут продолжить работу.";
+DeleteChatCleanup:"Provider history and project files stay intact. Syntra starts clearing local records and unused pasted images on the next launch.","История у провайдера и файлы проекта сохранятся. При следующем запуске Syntra начнёт очищать локальные записи и неиспользуемые вставленные изображения.";
 KeepFiles:"Your project files will stay in place.","Файлы проекта останутся на месте.";
 RemoveProject:"Remove project","Убрать проект";
 RemoveWarning:"This removes the project from Syntra.","Проект исчезнет из Syntra.";
@@ -424,6 +445,68 @@ UnsupportedStop:"This provider cannot interrupt the current turn","Провай�
 }
 use Label::*;
 impl Lang {
+    pub fn language_name(self, language: Language) -> &'static str {
+        self.t(match language {
+            Language::System => System,
+            Language::English => English,
+            Language::Russian => Russian,
+        })
+    }
+
+    pub fn with_count(self, key: Label, count: usize) -> String {
+        self.t(key).replace("{count}", &count.to_string())
+    }
+
+    pub fn plural(self, n: usize) -> usize {
+        if !self.0 {
+            return usize::from(n != 1);
+        }
+        match (n % 10, n % 100) {
+            (1, r) if r != 11 => 0,
+            (2..=4, r) if !(12..=14).contains(&r) => 1,
+            _ => 2,
+        }
+    }
+
+    pub fn decimal(self, value: f64) -> String {
+        let number = format!("{value:.1}");
+        let digits = number.strip_suffix(".0").unwrap_or(&number);
+        if self.0 {
+            digits.replace('.', ",")
+        } else {
+            digits.to_owned()
+        }
+    }
+
+    pub fn date(self, local: i64, year: bool, out: &mut String) {
+        let day = local.div_euclid(86_400_000) + 719468;
+        let era = day.div_euclid(146097);
+        let days = day.rem_euclid(146097);
+        let y = (days - days / 1460 + days / 36524 - days / 146096) / 365;
+        let doy = days - (365 * y + y / 4 - y / 100);
+        let m = (5 * doy + 2) / 153;
+        let d = doy - (153 * m + 2) / 5 + 1;
+        let month = if m < 10 { m + 3 } else { m - 9 };
+        let y = y + era * 400 + i64::from(month < 3);
+        let _ = match (self.0, year) {
+            (true, true) => write!(out, "{d:02}.{month:02}.{y}"),
+            (false, true) => write!(out, "{y}-{month:02}-{d:02}"),
+            (true, false) => write!(out, "{d:02}.{month:02}"),
+            (false, false) => write!(out, "{month:02}-{d:02}"),
+        };
+    }
+
+    pub fn clock(self, local: i64, now: i64) -> String {
+        let mut out = String::new();
+        if local.div_euclid(86_400_000) != now.div_euclid(86_400_000) {
+            self.date(local, false, &mut out);
+            out.push(' ');
+        }
+        let minutes = local.div_euclid(60_000).rem_euclid(1440);
+        let _ = write!(out, "{:02}:{:02}", minutes / 60, minutes % 60);
+        out
+    }
+
     pub fn pick(self, text: &str) -> std::borrow::Cow<'_, str> {
         syntra_core::phrase::pick(text, self.0)
     }
@@ -445,15 +528,7 @@ impl Lang {
             (true, WorkerKind::Agent) => ["агент", "агента", "агентов"],
             (true, WorkerKind::Task) => ["задача", "задачи", "задач"],
         };
-        let i = if self.0 {
-            match (n % 10, n % 100) {
-                (1, r) if r != 11 => 0,
-                (2..=4, r) if !(12..=14).contains(&r) => 1,
-                _ => 2,
-            }
-        } else {
-            usize::from(n != 1)
-        };
+        let i = self.plural(n);
         format!("{n} {}", forms[i])
     }
     pub fn target(self, target: &Target) -> String {

@@ -3,6 +3,8 @@ use super::*;
 mod input;
 mod paint;
 
+pub(super) const BACKDROP: Color = Color::rgba(0x06080ceb);
+
 pub(super) struct Conversation {
     pub session: SessionId,
     pub stream: Scope,
@@ -271,7 +273,6 @@ impl App {
         }
         self.popup = None;
         self.suggestions = None;
-        self.links.clear();
         let id = token();
         if let Some(c) = &from {
             self.effects.push(Effect::GalleryIndex { session: c.session, stream: c.stream.clone(), codex: c.codex, request: id, blocks: c.blocks });

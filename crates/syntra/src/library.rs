@@ -140,6 +140,7 @@ impl Writer {
             Effect::EditSession { session, edit } => return Ok((Some(self.store.edit_session(session, edit)?), After::Meta(session))),
             Effect::ClearSession { session, revision, .. } => self.store.clear_session(session, revision)?,
             Effect::DeleteSession { session } => self.store.delete_session(session, now_ms())?,
+            Effect::PlaceChat(placement) => self.store.place_chat(placement)?,
             Effect::OrderProjects(ids) => {
                 self.store.order_projects(ids.clone())?.wait()?;
                 for (index, id) in ids.iter().enumerate() {
@@ -151,6 +152,7 @@ impl Writer {
             }
             Effect::SaveProject(mut project) => {
                 if let Some(known) = self.projects.get(&project.id) {
+                    project.order = known.order;
                     project.icon_revision = known.icon_revision;
                     project.has_icon = known.has_icon;
                 }
@@ -203,7 +205,7 @@ impl Writer {
             Write::Save(effect) => self.save(effect)?,
             Write::Icon { project, original, source, icon, info } => self.icon(project, original, source, icon, info)?,
             Write::Decision(decision) => (Some(self.store.decision(decision)?), After::Nothing),
-            Write::Quota(quota) => (Some(self.store.save_quota(quota)?), After::Nothing),
+            Write::Quota(quota) | Write::Reserve(_, _, quota) => (Some(self.store.save_quota(quota)?), After::Nothing),
             Write::Checkpoint | Write::Flush => (Some(self.store.request_flush()?), After::Nothing),
         };
         if let Some(ticket) = written {

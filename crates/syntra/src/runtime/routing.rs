@@ -25,7 +25,7 @@ fn rejection(reason: RejectReason) -> &'static str {
 }
 
 impl Engine {
-    fn apply(&mut self, id: SessionId, scope: Scope, mut event: AgentEvent) {
+    pub(super) fn apply(&mut self, id: SessionId, scope: Scope, mut event: AgentEvent) {
         let localize = |text: &mut String| {
             if text.contains('\u{1e}') {
                 *text = self.local(text);
@@ -44,6 +44,11 @@ impl Engine {
             },
             AgentEvent::TurnEnded { outcome: TurnOutcome::Failed { message }, .. } => localize(message),
             _ => {}
+        }
+        if scope == Scope::Foreground {
+            if let AgentEvent::CommandRejected { message: Some(key), .. } = &event {
+                self.continuation_rejected(id, key);
+            }
         }
         self.queue_event(id, &scope, &event);
         self.capture_image(id, &mut event);
@@ -250,6 +255,21 @@ impl Engine {
 
     pub(super) fn command(&mut self, envelope: CommandEnvelope) {
         let CommandEnvelope { session: id, connection, command } = envelope;
+        if let AgentCommand::ChangePermission { turn, mode, request } = &command {
+            if !self.sessions.get(&id).is_some_and(|s| {
+                s.meta.provider == ProviderKind::Claude
+                    && !s.meta.archived
+                    && s.meta.provider.supports_permission(*mode)
+                    && self.settings.enabled(s.meta.provider)
+                    && s.connection() == Some(connection)
+                    && s.state.status().link == Link::Ready
+                    && s.during(turn)
+                    && s.state.status().turn.as_ref().is_some_and(|t| !t.interrupting)
+            }) {
+                self.emit(Update::CommandResult { session: id, connection, request: *request, rows: None });
+                return;
+            }
+        }
         let Some(s) = self.sessions.get_mut(&id).filter(|s| s.connection() == Some(connection) && s.state.status().link == Link::Ready) else {
             self.reject(id, None, RejectReason::StaleConnection);
             return;
@@ -402,7 +422,22 @@ impl Engine {
             if matches!(routed.event, AgentEvent::TurnEnded { .. } | AgentEvent::MessageAccepted { .. }) {
                 attached.push(id);
             }
+            let interrupted = if routed.scope == Scope::Foreground {
+                if let AgentEvent::UsageLimit(limit) = routed.event {
+                    self.limit_signal(id, conn, limit);
+                    continue;
+                }
+                if self.internal_echo(id, &routed.event) {
+                    continue;
+                }
+                self.limit_event(id, conn, &routed.event)
+            } else {
+                None
+            };
             self.apply(id, routed.scope, routed.event);
+            if let Some(wait) = interrupted {
+                self.interrupted(wait);
+            }
         }
         if let Some((session, title)) = out.title {
             if self.sessions.get(&session).is_some_and(|s| s.connection() == Some(conn) && !s.meta.titled_by_user) {
@@ -639,6 +674,16 @@ impl Engine {
                     continue;
                 }
             }
+            if let (Some(id), Some(key)) = (line.session, line.message.as_ref()) {
+                if !self.allow_continuation_line(id, conn, key) {
+                    if let Some(p) = self.processes.get_mut(&conn) {
+                        p.adapter.discard(&line);
+                    }
+                    self.reject(id, line.message, RejectReason::Refused);
+                    continue;
+                }
+            }
+            let Some(p) = self.processes.get_mut(&conn) else { return };
             let approval = line.approval.map(|(id, _)| id);
             let tag = line.message.or_else(|| approval.map(|_| NativeId::unique()));
             p.writing = Some((line.session, tag.clone(), approval));

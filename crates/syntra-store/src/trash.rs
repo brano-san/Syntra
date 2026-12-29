@@ -140,7 +140,7 @@ fn erase_history(db: &Connection, session: u64) -> Result<()> {
     }
     let keys = db.prepare_cached("DELETE FROM submissions WHERE session=?1 AND message IN (SELECT message FROM submissions WHERE session=?1 LIMIT ?2)")?.execute((session, BLOCKS))?;
     if keys < BLOCKS {
-        let project = db.query_row("DELETE FROM sessions WHERE id=? AND deleted_ms IS NOT NULL RETURNING project", [session], |row| row.get::<_, u64>(0))?;
+        let project = db.query_row("DELETE FROM sessions WHERE id=? AND deleted_ms IS NOT NULL RETURNING project", [session], |row| row.get::<_, Option<u64>>(0))?;
         db.execute("DELETE FROM projects WHERE id=?1 AND id IN removed_projects AND NOT EXISTS(SELECT 1 FROM sessions WHERE project=?1)", [project])?;
         db.execute("DELETE FROM trash WHERE id=?", [session])?;
     }

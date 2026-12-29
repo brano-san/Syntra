@@ -2,12 +2,17 @@ use super::*;
 impl App {
     pub(super) fn changed_layout(&mut self, old: Option<TabId>) {
         self.suggestions = None;
-        self.links.clear();
+        if self.popup.as_ref().is_some_and(|p| matches!(p.kind, Panel::Link(..))) {
+            self.popup = None;
+        }
         self.switch_tabs(old.and_then(|tab| self.session(tab)));
         self.prepare_composer |= self.active() != old;
         self.past.retain(|t| self.layout.tab(*t).is_ok());
         self.future.retain(|t| self.layout.tab(*t).is_ok());
         if let Some(t) = old.filter(|t| Some(*t) != self.active() && self.layout.tab(*t).is_ok()) {
+            if let Some(chat) = self.session(t).and_then(|id| self.chats.get_mut(&id)) {
+                chat.next_child = None;
+            }
             self.past.push_back(t);
             if self.past.len() > 64 {
                 self.past.pop_front();
@@ -38,6 +43,19 @@ impl App {
                 return;
             }
         }
+        if let Some(id) = self.current() {
+            if let Some(chat) = self.chats.get(&id) {
+                match &chat.scope {
+                    Scope::Worker(_) if back => return self.stream(id, None),
+                    Scope::Foreground if !back => {
+                        if let Some(child) = chat.next_child.as_ref().filter(|w| chat.workers.get(w).is_some()) {
+                            return self.stream(id, Some(child.clone()));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
         let old = self.active();
         while let Some(t) = if back { self.past.pop_back() } else { self.future.pop() } {
             if self.layout.activate(t).is_ok() {
@@ -55,6 +73,10 @@ impl App {
     }
     pub(super) fn edit_meta(&mut self, id: SessionId, edit: SessionEdit) {
         let Some(c) = self.chats.get_mut(&id) else { return };
+        if c.clearing.is_some() {
+            self.error(self.lang().t(L::ClearWaiting));
+            return;
+        }
         match &edit {
             SessionEdit::Queue(_) => return,
             SessionEdit::Title(s) => {
@@ -94,6 +116,10 @@ impl App {
     pub(super) fn choose(&mut self, id: SessionId, choice: Choice) {
         let selected = self.current() == Some(id);
         let Some(c) = self.chats.get_mut(&id) else { return };
+        if c.clearing.is_some() {
+            self.error(self.lang().t(L::ClearWaiting));
+            return;
+        }
         let mut settings = c.meta.settings.clone();
         let mut binding = c.meta.clone();
         let models = models::catalogue(&self.setup, &binding);
@@ -109,10 +135,10 @@ impl App {
                 return;
             }
             Choice::Isolated(workspace, root) => {
-                binding.project = ProjectId(workspace.0);
+                binding.project = ProjectId(0);
                 binding.workspace = workspace;
                 binding.root = root;
-                if !binding.projectless() {
+                if !binding.isolated_root() {
                     return;
                 }
                 if binding.root.target != c.meta.root.target {
@@ -236,6 +262,15 @@ impl App {
             binding.settings = settings;
             binding.facts = None;
             if c.persisted {
+                let bound = binding.isolated_root() && binding.projectless() || self.projects.iter().any(|p| p.id == binding.project && p.workspaces.iter().any(|w| w.id == binding.workspace && w.root == binding.root));
+                if !bound {
+                    self.error(if self.lang().0 {
+                        "Рабочая папка осталась в исходной группе. Чтобы сменить провайдера или аккаунт, верните чат в неё или выберите рабочую папку."
+                    } else {
+                        "The working folder still belongs to the original group. Move the chat back or choose a working folder before changing provider or account."
+                    });
+                    return;
+                }
                 let Some(tab) = self.layout.session_tab(id) else { return };
                 let new = SessionId::fresh();
                 binding.id = new;
@@ -273,10 +308,6 @@ impl App {
     }
     fn submit(&mut self, id: SessionId, steer: Option<(ConnectionId, NativeId)>) {
         let Some(c) = self.chats.get(&id).filter(|c| c.scope == Scope::Foreground) else { return };
-        if c.clearing {
-            self.error(self.lang().t(L::ClearBusy));
-            return;
-        }
         if !self.settings.enabled(c.meta.provider) {
             self.manage_providers();
             return;
@@ -321,11 +352,12 @@ impl App {
             return;
         }
         let Some(c) = self.chats.get_mut(&id) else { return };
-        if !c.opened {
+        if !c.opened && c.clearing.is_none() {
             let open = c.meta.external_id.clone().map_or_else(|| Open::New { wanted: native() }, Open::Resume);
             self.effects.push(Effect::OpenSession { meta: c.meta.clone(), open });
             c.opened = true;
         }
+        c.follow_on_submit();
         if steer.is_none() && (c.status.turn.is_some() || !c.outbox.state.items.is_empty()) {
             let item = Arc::new(QueueItem { message: NativeId::unique(), draft: c.editor.draft.clone() });
             c.outbox.adding = Some(item.clone());
@@ -337,6 +369,10 @@ impl App {
         }
         let d = &c.editor.draft;
         let p = Submission { session: id, message: NativeId::unique(), draft_revision: d.revision, text: d.text.as_str().into(), attachments: d.attachments.clone(), settings: c.next_settings(models::catalogue(&self.setup, &c.meta)), steer };
+        if c.clearing.is_some() {
+            c.pending = Some(p);
+            return;
+        }
         let title = if !c.started && !c.meta.titled_by_user && c.meta.title.trim().is_empty() {
             c.provisional = true;
             if c.meta.provider == ProviderKind::Claude && self.settings.claude_model_titles {
@@ -347,6 +383,7 @@ impl App {
             None
         };
         c.started = true;
+        c.clear_failed = false;
         c.pending = Some(p.clone());
         self.effects.push(Effect::Submit(p));
         if let Some(title) = title {
@@ -409,19 +446,14 @@ impl App {
                 self.clipboard = None;
                 self.effects.push(effect)
             }
-            Effect::ResolveLink { request, target, base, mut link } => {
-                self.links.clear();
-                self.link_source = None;
-                self.link_heading = viewer::document_link(&mut link);
-                let anchor = self.pointer.map(|(x, y)| Rect::new(x, y, 1., 1.)).unwrap_or_default();
-                self.links.insert(request, (target.clone(), anchor));
-                self.effects.push(Effect::ResolveLink { request, target, base, link })
+            Effect::ResolveLink { request, target, base, link } => {
+                self.begin_link(request, target, base, link, None);
             }
             Effect::Submit(mut p) => {
                 if !self.chats.get(&p.session).is_some_and(|c| c.scope == Scope::Foreground) || !self.model_available(p.session) {
                     return;
                 }
-                if let Some(c) = self.chats.get_mut(&p.session).filter(|c| c.pending.is_none() && c.status.turn.is_none() && self.settings.enabled(c.meta.provider)) {
+                if let Some(c) = self.chats.get_mut(&p.session).filter(|c| c.clearing.is_none() && !c.clear_failed && c.pending.is_none() && c.status.turn.is_none() && self.settings.enabled(c.meta.provider)) {
                     if !c.opened {
                         let open = c.meta.external_id.clone().map_or_else(|| Open::New { wanted: native() }, Open::Resume);
                         self.effects.push(Effect::OpenSession { meta: c.meta.clone(), open });
@@ -431,6 +463,7 @@ impl App {
                     p.message = native();
                     p.settings = c.next_settings(models::catalogue(&self.setup, &c.meta));
                     p.steer = None;
+                    c.follow_on_submit();
                     c.pending = Some(p.clone());
                     self.effects.push(Effect::Submit(p))
                 }
@@ -453,6 +486,10 @@ impl App {
                 if !c.streams.values().any(|s| s.loading) {
                     c.flush_held();
                 }
+                c.next_child = match &c.scope {
+                    Scope::Worker(child) if scope == Scope::Foreground => Some(child.clone()),
+                    _ => None,
+                };
                 c.scope = scope;
                 c.show(&mut self.effects);
                 if let (Some(bookmarks), Some(stream)) = (bookmarks, c.current_mut()) {
@@ -560,6 +597,9 @@ impl App {
         if self.stats.open && matches!(a, A::New(_) | A::NewIn(..) | A::Reveal(..) | A::Shortcut(..) | A::Archive | A::NextAttention | A::Back(_) | A::Reopen | A::Split(_) | A::Tab(_) | A::Working(_) | A::InspectWorker(..) | A::OpenBeside(..) | A::Close(_)) {
             self.close_stats();
         }
+        if self.worker_action(&a, r, cx) {
+            return;
+        }
         if let A::Viewer(key, step) = a {
             self.viewer_step(key, step, cx);
             return;
@@ -618,10 +658,16 @@ impl App {
                 return;
             }
         }
-        if matches!(a, A::StopGroup(..) | A::Clear(..) | A::Delete(_) | A::DeleteProject(_) | A::Resource(..) | A::CopyLocation | A::Visit) && !self.popup.as_ref().is_some_and(|p| p.entries.iter().any(|i| i.action == a)) {
+        if let A::LiveMode(session, _, _, mode) = &a {
+            let panel = if *mode == PermissionMode::Full { Panel::FullAccess(*session) } else { Panel::Select(*session, Selector::Permission) };
+            if !self.popup.as_ref().is_some_and(|p| p.kind == panel && p.entries.iter().any(|i| i.action == a)) {
+                return;
+            }
+        }
+        if matches!(a, A::StopGroup(..) | A::Clear(..) | A::Delete(_) | A::DeleteProject(_) | A::Resource(..) | A::CopyLocation | A::CopyLink | A::Visit) && !self.popup.as_ref().is_some_and(|p| p.entries.iter().any(|i| i.action == a)) {
             return;
         }
-        if matches!(a, A::Resource(..) | A::Visit | A::CopyLocation) {
+        if matches!(a, A::Resource(..) | A::Visit | A::CopyLocation | A::CopyLink) {
             self.resource_action(a, cx);
             return;
         }
@@ -644,20 +690,8 @@ impl App {
             self.add_context(field, revision);
             return;
         }
-        if self.work_options_action(&a) || self.tuning_action(&a) {
+        if self.settings_action(&a) || self.work_options_action(&a) || self.tuning_action(&a) {
             return;
-        }
-        if let (A::Open(Panel::Workers(session, expanded)), Some(Panel::Workers(id, previous))) = (&a, self.popup.as_ref().map(|p| &p.kind)) {
-            if id == session {
-                let kind = expanded.or(*previous);
-                let Some(mut pop) = self.popup.take() else { return };
-                pop.kind = Panel::Workers(*session, *expanded);
-                pop.entries = self.entries(&pop);
-                pop.selected = pop.entries.iter().position(|row| matches!(row.action,A::Open(Panel::Workers(_,target)) if target == if expanded.is_some() {None} else {kind})).unwrap_or_default();
-                pop.reveal = true;
-                self.popup = Some(pop);
-                return;
-            }
         }
         let query = match (&a, self.popup.as_ref()) {
             (A::Reveal(id, Some(_)), Some(p)) if p.kind == Panel::Find(*id) || p.kind == Panel::Palette => Some(p.editor.draft.text.clone()),
@@ -799,10 +833,26 @@ impl App {
                 }
             }
             A::Open(p) => self.show(p, anchor),
+            A::ApprovalMode(id) => self.show(Panel::Select(id, Selector::Permission), anchor),
+            A::LiveMode(session, connection, turn, mode) => {
+                let Some(chat) = self.chats.get_mut(&session) else { return };
+                if chat.meta.provider != ProviderKind::Claude || !self.settings.enabled(chat.meta.provider) || !chat.meta.provider.supports_permission(mode) || chat.live() != Some((connection, turn.clone())) || chat.changing_mode.is_some() || chat.interrupt.is_some() {
+                    return;
+                }
+                let request = token();
+                chat.changing_mode = Some((connection, request, mode));
+                self.route(Effect::Agent(CommandEnvelope { session, connection, command: AgentCommand::ChangePermission { turn, mode, request } }));
+            }
             A::Archive => {
                 self.archive = !self.archive;
                 self.side_scroll = 0.;
                 self.sidebar_dirty = true
+            }
+            A::MoveChat(session, project) => self.place_chat(session, project, None),
+            A::Unassigned => {
+                self.settings.sidebar.unassigned_open ^= true;
+                self.sidebar_dirty = true;
+                self.save_settings();
             }
             A::Expand(p) => self.project_edit(p, |p| p.collapsed = !p.collapsed),
             A::FoldSection(section) => self.fold_section(section),
@@ -815,7 +865,7 @@ impl App {
             A::Pin(id, v) => self.edit_meta(id, SessionEdit::Pinned(v)),
             A::ArchiveChat(id, v) => self.edit_meta(id, SessionEdit::Archived(v)),
             A::ClearFinished => {
-                for chat in self.chats.values_mut().filter(|c| c.persisted && c.work_activity() == Activity::Quiet && (c.work_result.is_some() || c.notice.mark().is_some())) {
+                for chat in self.chats.values_mut().filter(|c| c.persisted && c.work_activity() == Activity::Quiet && (c.work_result.is_some() || c.notice.mark().is_some() || c.status.failure.is_some())) {
                     chat.work_result = Some(syntra_core::records::WorkResult::Dismissed);
                     chat.save_view(&mut self.effects);
                 }
@@ -841,6 +891,7 @@ impl App {
             A::InspectChange(root, file) => self.inspect_change(root, file),
             A::OpenChangedFile(root, file) => self.open_changed_file(root, file),
             A::Filter(choice) => self.palette_filter(choice),
+            A::WorkerControl(_) => {}
             A::FoldWorkGroup(group) => self.navigation.toggle_group(group),
             A::InspectWorker(id, run) => {
                 if self.chats.get(&id).and_then(|chat| chat.workers.get(&run.id)).is_some_and(|worker| worker.run == run.run) {
@@ -888,23 +939,18 @@ impl App {
             A::Icon(project, true) => self.effects.push(Effect::SetProjectIcon { project, source: None }),
             A::RefreshIcon(project) => self.effects.push(Effect::RefreshIcon(project)),
             A::ChooseIcon(project, path) => self.effects.push(Effect::ChooseIcon { project, path }),
-            A::Clear(session, revision, connection) => {
-                if !self.can_clear(session) || self.chats.get(&session).is_none_or(|c| c.status.connection != connection || c.revision != revision) {
-                    self.error(self.lang().t(L::ClearBusy));
-                    return;
-                }
-                let Some(c) = self.chats.get_mut(&session) else { return };
-                c.clearing = true;
-                if let Some((request, _)) = c.title_request.take() {
-                    self.effects.push(Effect::SideCancel { session, request });
-                }
-                if c.editor.due.is_some() {
+            A::KeepContext(session) => {
+                if let Some(c) = self.chats.get_mut(&session).filter(|c| c.clear_failed) {
+                    c.clear_failed = false;
+                    c.editor.draft.requires_fresh_context = false;
+                    c.editor.changed();
                     self.effects.push(c.save_draft());
+                    self.focus_field(Field::Composer(session));
                 }
-                self.effects.push(Effect::ClearSession { session, connection, revision });
             }
+            A::Clear(session, revision, connection, turn) => self.begin_clear(session, revision, connection, turn),
             A::Delete(session) => {
-                if self.chats.get(&session).is_some_and(|c| c.clearing) {
+                if self.chats.get(&session).is_some_and(|c| c.clearing.is_some()) {
                     return;
                 }
                 let active = self.current() == Some(session);
@@ -980,8 +1026,10 @@ impl App {
             A::ConfirmDefaultAccess => {
                 self.settings.default_access = DefaultAccess::Full;
                 self.save_settings();
-                self.show(Panel::Settings, Rect::default());
-                self.category(preferences::Page::Permissions);
+                if !self.resume_settings() {
+                    self.show(Panel::Settings, Rect::default());
+                    self.category(preferences::Page::Permissions);
+                }
             }
             A::Connect(target) => self.effects.push(Effect::ConnectTarget { target }),
             A::CopyCommand(command) => {
@@ -999,6 +1047,7 @@ impl App {
             A::Refresh(provider, target) => self.request_usage(provider, target),
             A::RefreshGroup(provider) => self.refresh_group(provider),
             A::QuotaReminder(reset, enable) => self.set_reminder(reset, enable, now_ms()),
+            A::LimitChoice(session, generation, choice) => self.effects.push(Effect::LimitChoice { session, generation, choice }),
             A::CheckReset(reset) => self.check_reset(reset),
             A::Reload(id) => {
                 if let Some(c) = self.chats.get_mut(&id) {
@@ -1060,7 +1109,9 @@ impl App {
             }
             A::Side(id, op) => self.side_action(id, op),
             A::Submit(id, steer) => {
-                if !self.dispatch_slash(id, cx) {
+                if self.chats.get(&id).is_some_and(|c| c.clear_failed) {
+                    self.show(Panel::Clear(id), Rect::default());
+                } else if !self.dispatch_slash(id, cx) {
                     self.submit(id, steer)
                 }
             }
@@ -1085,7 +1136,7 @@ impl App {
                     s.view.jump_to_latest()
                 }
             }
-            A::Viewer(..) | A::Resource(_) | A::Visit | A::CopyLocation => {}
+            A::Viewer(..) | A::Resource(_) | A::Visit | A::CopyLocation | A::CopyLink => {}
             A::Inspect(id, index, revision) => {
                 if self.chats.get(&id).is_some_and(|c| c.editor.draft.revision == revision) {
                     self.inspect_attachment(id, index)

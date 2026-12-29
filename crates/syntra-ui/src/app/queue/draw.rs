@@ -89,6 +89,7 @@ fn editor<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Surface, c: &mut Cha
     let field_rect = Rect::new(r.x + 9. * k, bounds.y + 31. * k, r.w - 18. * k, (bounds.h - 35. * k).max(1.));
     if let Some(node) = surface.put(field_rect, Action::Field(field), Role::Edit, l.t(L::QueueEdit)) {
         edit.editor.describe(node, 4096);
+        node.show_help = true;
         node.help = Some(ui.say("Enter to save · Esc to cancel · Shift+Enter for a new line", "Enter — сохранить · Esc — отменить · Shift+Enter — новая строка").into());
     }
     if let Some(caret) = edit.editor.draw(ui, field_rect, focus, l.t(L::QueueEdit)) {
@@ -139,6 +140,7 @@ fn heading_row<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Surface, c: &Ch
     let detail = if q.collapsed { ui.say("Expand queue", "Развернуть очередь") } else { ui.say("Collapse queue", "Свернуть очередь") };
     let help = if q.state.pause.is_some() { label.clone() } else { ui.say("Sent in order on subsequent turns", "Сообщения уйдут по порядку в следующих ходах").to_owned() };
     if let Some(node) = surface.put(title, Action::QueueFold(id), Role::Button, detail) {
+        node.show_help = true;
         node.help = Some(help);
         node.expanded = Some(!q.collapsed);
     }
@@ -204,6 +206,7 @@ fn row<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Surface, r: Rect, data:
     if !busy {
         let drag = ui.say("Drag to reorder · Alt+↑/↓", "Перетащите для перемещения · Alt+↑/↓");
         if let Some(n) = surface.put(grip, Action::QueueHandle(id, key.clone()), Role::Button, &format!("{drag} · {name}")) {
+            n.show_help = true;
             n.help = Some(drag.into());
         }
     }
@@ -229,6 +232,7 @@ fn row<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Surface, r: Rect, data:
     if !busy {
         let area = Rect::new(grip.right(), r.y, (edit.right() - grip.right()).max(0.), r.h);
         if let Some(node) = surface.put(area, Action::Queue(id, key.clone(), QueueAction::Edit), Role::Button, &format!("{} · {name}", l.t(L::QueueEdit))) {
+            node.show_help = true;
             node.help = Some(ui.say("Edit · Alt+↑/↓ to move · Delete to remove", "Изменить · Alt+↑/↓ — переместить · Delete — удалить").into());
         }
         if let Some(files) = files {

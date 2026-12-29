@@ -208,7 +208,7 @@ impl App {
         let mut rows = vec![];
         let default = |name: String| if name.is_empty() { l.t(L::ProviderDefault).into() } else { format!("{} · {name}", l.t(L::ProviderDefault)) };
         let mut add = |name: String, choice, checked, help: &str| {
-            let mut item = Item::new(name, Action::Pick(m.id, choice)).help(l.pick(help));
+            let mut item = Item::new(name, Action::Pick(m.id, choice)).tip(l.pick(help));
             item.checked = Some(checked);
             rows.push(item)
         };

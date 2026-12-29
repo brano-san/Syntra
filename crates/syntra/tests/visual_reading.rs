@@ -267,7 +267,7 @@ fn render(stage: &mut Stage, pages: Vec<Page>, ru: bool, dark: bool, name: &str,
     let mut reading = Reading(App::new(ru));
     let root = TargetPath { target: Target::Local, path: "/work/orchard".into() };
     let project = Project { id: ProjectId(1), name: "Orchard".into(), workspaces: vec![Workspace { id: WorkspaceId(1), root: root.clone() }], icon_revision: 0, has_icon: false, collapsed: false, archived: false, order: 0 };
-    let mut snap = Snapshot { projects: vec![project], settings: Settings { sidebar_open: false, reduce_motion: true, theme: if dark { ThemeChoice::Dark } else { ThemeChoice::Light }, ..Settings::default() }, ..Snapshot::default() };
+    let mut snap = Snapshot { projects: vec![project], settings: Settings { language: Language::System, sidebar_open: false, reduce_motion: true, theme: if dark { ThemeChoice::Dark } else { ThemeChoice::Light }, ..Settings::default() }, ..Snapshot::default() };
     snap.settings.activity_detail = pages[0].detail;
     snap.settings.sidebar_open = name.starts_with("quota-error");
     let mut children = vec![];

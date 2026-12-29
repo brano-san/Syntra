@@ -28,17 +28,20 @@ impl App {
         if slots == 0 {
             return;
         }
-        let mut actions = self.pane_commands();
-        let count = actions.iter().take_while(|(l, _)| *l != L::SplitDown).count().min(slots - 1);
-        actions.truncate(count);
+        let mut actions = Vec::with_capacity(2);
+        if slots >= 2 {
+            if let Some(id) = self.current() {
+                actions.push((L::Find, Action::Open(Panel::Find(id))));
+            }
+        }
         actions.push((L::ChatActions, Action::Open(Panel::PaneTools(self.layout.focused()))));
         let target = self.current().and_then(|id| self.chats.get(&id)).map(|chat| self.codex_tab_title(chat, self.lang()));
         for (index, (label, action)) in actions.into_iter().rev().enumerate() {
             let r = Rect::new(right - (index + 1) as f32 * size, 3. * k, size, size);
-            let name = if label == L::ZoomPane { ui.say("Maximize active pane", "Развернуть активную панель") } else { self.lang().t(label) };
+            let name = self.lang().t(label);
             let mut help = name.to_owned();
             if label != L::ChatActions {
-                if let Some(hint) = self.pane_hint(if label == L::RestorePanes { L::ZoomPane } else { label }) {
+                if let Some(hint) = self.pane_hint(label) {
                     help.push_str(" · ");
                     help.push_str(&hint);
                 }
@@ -51,6 +54,7 @@ impl App {
             }
             self.surface.button(ui, r, action, name, "");
             if let Some(n) = self.surface.tree.nodes.last_mut() {
+                n.show_help = true;
                 n.help = Some(help);
             }
             let c = if ui.hovered(r) { ui.palette.text } else { ui.palette.secondary };
@@ -63,23 +67,6 @@ impl App {
                 L::Find => {
                     dl.ring(Rect::new(x - 6. * k, y - 6. * k, 10. * k, 10. * k), c, stroke);
                     dl.polyline(&[(2.5, 2.5), (6.5, 6.5)].map(pt), stroke, c)
-                }
-                L::SplitRight => {
-                    dl.outline(r.inset(8. * k, 9. * k), c, 2. * k, stroke);
-                    dl.polyline(&[(0., -5.), (0., 5.)].map(pt), stroke, c)
-                }
-                L::GitChanges => {
-                    dl.polyline(&[(-6., -3.), (0., -3.), (-3., -3.), (-3., -6.), (-3., 0.)].map(pt), stroke, c);
-                    dl.polyline(&[(0., 4.), (6., 4.)].map(pt), stroke, c);
-                    dl.polyline(&[(-5., 6.), (6., -5.)].map(pt), stroke, c)
-                }
-                L::ZoomPane | L::RestorePanes => {
-                    let (a, b) = if label == L::ZoomPane { (6., 2.) } else { (2., 6.) };
-                    for u in [-1., 1.] {
-                        for v in [-1., 1.] {
-                            dl.polyline(&[(u * b, v * a), (u * a, v * a), (u * a, v * b)].map(pt), stroke, c);
-                        }
-                    }
                 }
                 _ => {
                     for dx in [-5., 0., 5.] {

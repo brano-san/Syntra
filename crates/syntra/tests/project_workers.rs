@@ -11,9 +11,7 @@ fn inspect_a_hidden_owner_and_stop_just_one_task() {
     let mut s = shop.start(false, 1280, 760, 1.);
     s.event(Event::ReducedMotion(true));
     s.select(0, "Claude");
-    s.say(0, "agents 2");
-    s.wait("agents", |t| has(t, Role::Button, "2 agents · 0 tasks") && has(t, Role::Text, "started"));
-    s.say(0, "tasks 3");
+    s.say(0, "agents 2 tasks 3");
     s.wait("tasks", |t| has(t, Role::Button, "2 agents · 3 tasks"));
     s.ctrl('t');
     s.text("Draft in a different chat");

@@ -2,6 +2,9 @@ use super::*;
 use super::paint::center;
 use Action as A;
 mod catalog;
+mod fonts;
+mod routes;
+use routes::Route;
 mod controls;
 mod providers;
 mod applications;
@@ -19,6 +22,7 @@ pub(super) enum Page {
     Chat,
     Workspace,
     Providers,
+    Accounts,
     Permissions,
     Hosts,
     Usage,
@@ -29,7 +33,7 @@ pub(super) enum Page {
     About,
 }
 impl Page {
-    const ALL: &'static [Self] = &[Self::General, Self::Appearance, Self::Chat, Self::Workspace, Self::Providers, Self::Permissions, Self::Hosts, Self::Usage, Self::Git, Self::Alerts, Self::Shortcuts, Self::Diagnostics, Self::About];
+    const ALL: &'static [Self] = &[Self::General, Self::Appearance, Self::Chat, Self::Workspace, Self::Providers, Self::Accounts, Self::Permissions, Self::Hosts, Self::Usage, Self::Git, Self::Alerts, Self::Shortcuts, Self::Diagnostics, Self::About];
     fn label(self, l: Lang) -> &'static str {
         let (en, ru) = match self {
             Self::General => ("General", "Общие"),
@@ -37,6 +41,7 @@ impl Page {
             Self::Chat => ("Chat", "Чат"),
             Self::Workspace => ("Tabs and workspace", "Вкладки и панели"),
             Self::Providers => ("Providers", "Провайдеры"),
+            Self::Accounts => ("Accounts", "Аккаунты"),
             Self::Permissions => ("Permissions", "Разрешения"),
             Self::Hosts => ("Execution environments", "Среды выполнения"),
             Self::Usage => ("Usage and limits", "Лимиты"),
@@ -58,10 +63,13 @@ pub(super) enum Select {
     WorkLimit,
     Activity,
     RefreshInterval,
+    LimitPolicy,
     Send,
     Theme,
     Language,
     Font,
+    InterfaceFont,
+    CodeFont,
     Line,
     Accent,
     Category,
@@ -82,18 +90,14 @@ impl Select {
             Self::WorkLimit => WorkingLimit::OPTIONS.into_iter().map(|limit| work_label(limit, l)).collect(),
             Self::Activity if l.0 => vec!["Компактная", "Стандартная", "Подробная"],
             Self::Activity => vec!["Compact", "Standard", "Detailed"],
+            Self::LimitPolicy if l.0 => vec!["Всегда спрашивать", "Автоматически продолжать после сброса", "Ничего не делать"],
+            Self::LimitPolicy => vec!["Always ask", "Automatically continue after reset", "Do nothing"],
             Self::RefreshInterval if l.0 => vec![t(L::Off), "5 мин", "15 мин", "30 мин", "60 мин"],
             Self::RefreshInterval => vec![t(L::Off), "5 min", "15 min", "30 min", "60 min"],
             Self::Send => vec!["Enter", "Shift + Enter"],
             Self::Theme => vec![t(L::System), t(L::Dark), t(L::Light)],
-            Self::Language => vec![t(L::System), t(L::English), t(L::Russian)],
-            Self::Font => {
-                if l.0 {
-                    vec!["Интерфейс", "С засечками", "Моноширинный"]
-                } else {
-                    vec!["Interface", "Serif", "Monospace"]
-                }
-            }
+            Self::Language => Language::OPTIONS.into_iter().map(|locale| l.language_name(locale)).collect(),
+            Self::Font | Self::InterfaceFont | Self::CodeFont => Vec::new(),
             Self::Line => vec!["23", "24", "25", "26"],
             Self::Accent => {
                 if l.0 {
@@ -111,11 +115,12 @@ impl Select {
             Self::WorkLimit => WorkingLimit::OPTIONS.iter().position(|v| *v == s.working_limit).unwrap_or_default(),
             Self::Activity => s.activity_detail as usize,
 
+            Self::LimitPolicy => s.limit_policy as usize,
             Self::RefreshInterval => Settings::REFRESH_INTERVALS.iter().position(|&n| n == s.refresh_interval()).unwrap_or(1) + 1,
             Self::Send => usize::from(!s.enter_sends),
             Self::Theme => s.theme as usize,
-            Self::Language => s.language as usize,
-            Self::Font => s.appearance.reading_font.min(2) as usize,
+            Self::Language => Language::OPTIONS.iter().position(|v| *v == s.language).unwrap_or_default(),
+            Self::Font | Self::InterfaceFont | Self::CodeFont => 0,
             Self::Line => s.appearance.line_height.min(3) as usize,
             Self::Accent => s.appearance.accent.min(3) as usize,
             Self::Category => page as usize,
@@ -130,6 +135,14 @@ pub(super) enum RangeKind {
     Window,
     Sidebar,
     Chat,
+    Blur(BlurSurface),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum BlurSurface {
+    Window,
+    Sidebar,
+    Chat,
 }
 impl RangeKind {
     fn limits(self) -> (u8, u8, u8) {
@@ -137,6 +150,8 @@ impl RangeKind {
             (68, 110, 1)
         } else if self == Self::Text {
             (80, 150, 5)
+        } else if matches!(self, Self::Blur(_)) {
+            (0, 100, 1)
         } else {
             (65, 100, 1)
         }
@@ -149,6 +164,7 @@ impl RangeKind {
             Self::Window => v.appearance.background,
             Self::Sidebar => v.appearance.sidebar,
             Self::Chat => v.appearance.conversation,
+            Self::Blur(surface) => v.appearance.blur_levels()[surface as usize],
         }
         .clamp(min, max)
     }
@@ -166,6 +182,12 @@ impl RangeKind {
             Self::Window => v.appearance.background = value,
             Self::Sidebar => v.appearance.sidebar = value,
             Self::Chat => v.appearance.conversation = value,
+            Self::Blur(surface) => {
+                let mut levels = v.appearance.blur_levels();
+                levels[surface as usize] = value;
+                v.appearance.blur_strengths = Some(levels);
+                v.appearance.blur = false;
+            }
         }
     }
 }
@@ -184,6 +206,7 @@ pub(super) enum Setting {
     NotifyDesktop,
     NotifyQuestions,
     NotifySounds,
+    NotifyTitles,
     NotifyPreviews,
     NotifyBackground,
     NotifyOthers,
@@ -198,11 +221,23 @@ pub(super) enum Setting {
     Motion,
     WindowAttention,
     Provider(ProviderKind),
-    AddAgent(ProviderKind),
+    Catalog,
+    Inspect(ProviderKind),
+    Return,
     CheckVersion(ProviderKind),
     Transparent,
     Blur,
+    ResetBlur,
     Compact,
+    FooterProject,
+    FooterTarget,
+    FooterWorkers,
+    FooterModel,
+    FooterEffort,
+    FooterContext,
+    FooterPermissions,
+    FooterStatus,
+    FooterPet,
     ProcessUsage,
     Shimmer,
     CollapsePrompts,
@@ -226,6 +261,9 @@ pub(super) enum Setting {
 #[derive(Default)]
 pub(super) struct State {
     page: Page,
+    route: Route,
+    parents: Vec<routes::Parent>,
+    pub(super) suspended: Option<Box<Popup>>,
     menu: Option<(Select, usize)>,
     detail: Option<usize>,
     notes: usize,
@@ -233,8 +271,15 @@ pub(super) struct State {
     choices: Vec<(String, Value)>,
     selected: Option<usize>,
     keys: shortcuts::Capture,
+    font_names: Vec<String>,
+    font_request: Option<u64>,
+    pub(super) missing_fonts: [bool; 3],
     pub(super) transparent: bool,
+    pub(super) contrast_mode: bool,
+    pub(super) system_effects_disabled: bool,
+    pub(super) renderer: &'static str,
     pub(super) blur: bool,
+    pub(super) regional_blur: bool,
     pub(super) query: bool,
 }
 impl App {
@@ -245,7 +290,20 @@ impl App {
         if page == Page::Alerts {
             self.desktop.push(notifications::Request::Probe);
         }
-        self.preferences = State { page, transparent: self.preferences.transparent, blur: self.preferences.blur, environment: self.preferences.environment.take(), ..State::default() };
+        self.preferences = State {
+            page,
+            missing_fonts: self.preferences.missing_fonts,
+            font_names: std::mem::take(&mut self.preferences.font_names),
+            font_request: self.preferences.font_request,
+            transparent: self.preferences.transparent,
+            contrast_mode: self.preferences.contrast_mode,
+            system_effects_disabled: self.preferences.system_effects_disabled,
+            renderer: self.preferences.renderer,
+            blur: self.preferences.blur,
+            regional_blur: self.preferences.regional_blur,
+            environment: self.preferences.environment.take(),
+            ..State::default()
+        };
         if let Some(p) = self.popup.as_mut() {
             p.editor = Editor::from_draft(Draft::default());
             p.selected = 0;
@@ -285,11 +343,14 @@ impl App {
             Shimmer if v.reduce_motion || !self.motion => ("Unavailable while motion is reduced in the app or system", "Недоступно при уменьшении движения в приложении или системе"),
             Blur if !self.preferences.blur => ("Requires a compatible compositor with system transparency enabled", "Нужна поддержка размытия в системе и включённая прозрачность"),
             Blur if !v.appearance.transparent => ("Turn on transparent backgrounds", "Включите прозрачный фон"),
+            Slider(RangeKind::Blur(_)) | Step(RangeKind::Blur(_), _) if !self.preferences.regional_blur || !v.appearance.transparent => {
+                ("Per-area blur requires system transparency and a compatible compositor", "Для раздельного размытия нужны системная прозрачность и совместимый композитор")
+            }
             Transparent if !self.preferences.transparent => ("Requires a compatible compositor", "Нужна поддержка прозрачности окна"),
             Slider(RangeKind::Window | RangeKind::Sidebar | RangeKind::Chat) | Step(RangeKind::Window | RangeKind::Sidebar | RangeKind::Chat, _) if !self.preferences.transparent || !v.appearance.transparent => {
                 ("Turn on transparent backgrounds", "Включите прозрачный фон")
             }
-            NotifyBackground | NotifyOthers | NotifySounds | NotifyPreviews | NotifyQuiet if !prefs.desktop => ("Turn on desktop notifications", "Включите системные уведомления"),
+            NotifyBackground | NotifyOthers | NotifySounds | NotifyTitles | NotifyPreviews | NotifyQuiet if !prefs.desktop => ("Turn on desktop notifications", "Включите системные уведомления"),
             NotifyOthers if prefs.background_only => ("Turn off Only in the background", "Отключите режим «Только в фоновом режиме»"),
             NotifyApprovals | NotifyReplies | NotifyErrors | NotifyQuestions | NotifyWorker(_) if !prefs.desktop && !v.window_attention => ("Turn on desktop notifications or window highlighting", "Включите системные уведомления или подсветку окна"),
             Diagnostics(syntra_gfx::diagnostics::Command::Incident) if !syntra_gfx::diagnostics::active() => ("Start a performance trace first", "Сначала включите трассировку производительности"),
@@ -301,6 +362,11 @@ impl App {
         if self.inactive_reason(s).is_some() {
             self.preferences.menu = None;
             return;
+        }
+        if let Some(pop) = self.popup.as_mut() {
+            if let Some(i) = pop.entries.iter().position(|row| row.action == A::Setting(s)) {
+                pop.selected = i;
+            }
         }
         if let Setting::Menu(Select::Provider(field)) = s {
             self.open_provider_choices(field, None);
@@ -316,8 +382,10 @@ impl App {
         let v = &mut self.settings;
         state.keys = shortcuts::Capture::default();
         state.menu = None;
-        state.query = false;
         use Setting::*;
+        if !matches!(s, Catalog | Inspect(_)) {
+            state.query = false;
+        }
         match s {
             Close => return,
             Diagnostics(command) => {
@@ -332,6 +400,7 @@ impl App {
                 return;
             }
             Page(p) => return self.category(p),
+            Menu(kind @ (Select::Font | Select::InterfaceFont | Select::CodeFont)) => return self.open_fonts(kind),
             Menu(kind) => {
                 state.menu = Some((kind, kind.index(v, state.page)));
                 return;
@@ -351,13 +420,10 @@ impl App {
                 }
             }
             Pick(Select::Language, n) => {
-                v.language = match n {
-                    1 => Language::English,
-                    2 => Language::Russian,
-                    _ => Language::System,
-                }
+                let Some(&language) = Language::OPTIONS.get(n) else { return };
+                v.language = language;
             }
-            Pick(Select::Font, n) => v.appearance.reading_font = n.min(2) as u8,
+            Pick(kind @ (Select::Font | Select::InterfaceFont | Select::CodeFont), n) => return self.pick_font(kind, n),
             Pick(Select::Line, n) => v.appearance.line_height = n.min(3) as u8,
             Pick(Select::WorkLimit, n) => {
                 if let Some(&limit) = WorkingLimit::OPTIONS.get(n) {
@@ -396,7 +462,11 @@ impl App {
             NotifyDesktop => v.notifications.desktop = !v.notifications.desktop,
             NotifyQuestions => v.notifications.questions = !v.notifications.questions,
             NotifySounds => v.notifications.sounds = !v.notifications.sounds,
-            NotifyPreviews => v.notifications.previews = !v.notifications.previews,
+            NotifyTitles => v.notifications.titles = Some(!v.notifications.show_titles()),
+            NotifyPreviews => {
+                v.notifications.titles = Some(v.notifications.show_titles());
+                v.notifications.previews = !v.notifications.previews;
+            }
             NotifyBackground => v.notifications.background_only = !v.notifications.background_only,
             NotifyOthers => v.notifications.other_chats = !v.notifications.other_chats,
             NotifyQuiet => v.notifications.quiet = !v.notifications.quiet,
@@ -409,26 +479,33 @@ impl App {
             Motion => v.reduce_motion = !v.reduce_motion,
             WindowAttention => v.window_attention = !v.window_attention,
             CheckVersion(provider) => return self.maintain_provider(provider, None),
-            AddAgent(provider) => {
-                if self.popup.as_ref().is_some_and(|p| p.kind == Panel::ProviderList(None)) && provider.is_acp() && !self.settings.enabled(provider) {
-                    let environment = self.preferences.environment.clone();
-                    self.toggle_provider(provider);
-                    self.show(Panel::Settings, Rect::default());
-                    self.category(self::Page::Providers);
-                    self.preferences.environment = environment;
-                    self.refresh_choices();
-                    if let Some(popup) = self.popup.as_mut() {
-                        popup.selected = popup.entries.iter().position(|i| i.action == A::Setting(Provider(provider))).unwrap_or_default();
-                        popup.reveal = true;
-                    }
-                }
+            Catalog => return self.settings_route(self::Page::Providers, Route::Catalog),
+            Inspect(provider) => return self.settings_route(self::Page::Providers, Route::Provider(provider)),
+            Return => {
+                self.settings_back();
                 return;
             }
             Provider(provider) => return self.toggle_provider(provider),
             Transparent if !state.transparent => return,
             Transparent => v.appearance.transparent = !v.appearance.transparent,
-            Blur => v.appearance.blur = !v.appearance.blur,
+            Blur => {
+                v.appearance.blur = !v.appearance.blur;
+                v.appearance.blur_strengths = None;
+            }
+            ResetBlur => {
+                v.appearance.blur = false;
+                v.appearance.blur_strengths = None;
+            }
             Compact => v.appearance.compact = !v.appearance.compact,
+            FooterProject => v.footer.project = !v.footer.project,
+            FooterTarget => v.footer.target = !v.footer.target,
+            FooterWorkers => v.footer.workers = !v.footer.workers,
+            FooterModel => v.footer.model = !v.footer.model,
+            FooterEffort => v.footer.effort = !v.footer.effort,
+            FooterContext => v.footer.context = !v.footer.context,
+            FooterPermissions => v.footer.permissions = !v.footer.permissions,
+            FooterStatus => v.footer.status = !v.footer.status,
+            FooterPet => v.footer.pet = !v.footer.pet,
             Shimmer => v.appearance.shimmer = !v.appearance.shimmer,
             CollapsePrompts => v.appearance.collapse_prompts = !v.appearance.collapse_prompts,
             Recent => {
@@ -450,6 +527,13 @@ impl App {
             AutoUpdates if self.updates.managed => return,
             AutoUpdates => v.auto_updates = !v.auto_updates,
             Update(request) => return self.request_update(request),
+            Pick(Select::LimitPolicy, n) => {
+                v.limit_policy = match n {
+                    1 => LimitPolicy::Automatic,
+                    2 => LimitPolicy::Nothing,
+                    _ => LimitPolicy::Ask,
+                }
+            }
             Pick(Select::RefreshInterval, n) => {
                 v.auto_refresh = n != 0;
                 if let Some(minutes) = n.checked_sub(1).and_then(|i| Settings::REFRESH_INTERVALS.get(i)) {
@@ -499,6 +583,38 @@ impl App {
                 Key::Enter | Key::Space if !repeat => self.setting(Setting::Pick(kind, selected)),
                 _ => {}
             }
+            return true;
+        }
+        if k == Key::Enter && self.preferences.query && matches!(self.preferences.route, Route::Fonts(_)) {
+            if !repeat {
+                self.refresh_choices();
+                let first = self.popup.as_ref().and_then(|p| {
+                    p.entries.iter().find_map(|i| match i.action {
+                        A::Setting(s @ Setting::Pick(_, _)) => Some(s),
+                        _ => None,
+                    })
+                });
+                if let Some(first) = first {
+                    self.setting(first);
+                }
+            }
+            return true;
+        }
+        if k == Key::Enter && self.preferences.query && matches!(self.preferences.route, Route::Catalog) {
+            self.refresh_choices();
+            if !repeat {
+                if let Some(provider) = self.popup.as_ref().and_then(|p| {
+                    p.entries.iter().find_map(|i| match i.action {
+                        A::Setting(Setting::Inspect(provider)) => Some(provider),
+                        _ => None,
+                    })
+                }) {
+                    self.setting(Setting::Inspect(provider));
+                }
+            }
+            return true;
+        }
+        if k == Key::Escape && self.settings_back() {
             return true;
         }
         if m.ctrl && matches!(k, Key::PageUp | Key::PageDown) {

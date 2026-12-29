@@ -65,11 +65,17 @@ impl App {
         if ui.vim {
             parts.push(if c.vim_normal { "Vim NORMAL · i" } else { "Vim INSERT · Esc" }.into());
         }
-        if matches!(ui.statusline.as_str(), "model" | "all") {
+        let footer = self.settings.footer;
+        if footer.status && matches!(ui.statusline.as_str(), "model" | "all") {
             let (model, effort) = models::names(l, models::catalogue(&self.setup, &c.meta), c.applied());
-            parts.push(format!("{model} · {effort}"));
+            if footer.model {
+                parts.push(model);
+            }
+            if footer.effort {
+                parts.push(effort);
+            }
         }
-        if ui.statusline == "all" {
+        if footer.status && footer.permissions && ui.statusline == "all" {
             parts.push(l.permission(c.applied().permissions).to_owned());
         }
         parts.join(" · ")

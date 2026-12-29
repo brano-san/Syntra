@@ -87,6 +87,7 @@ enum Control {
     Model(Option<String>),
     Effort(Option<String>),
     Mode(PermissionMode),
+    LiveMode(PermissionMode, u64),
     Usage(i64),
     Remote(u64),
     Interrupt(NativeId),
@@ -96,6 +97,9 @@ enum Control {
 #[derive(Default)]
 struct Stream {
     retrying: bool,
+    assistant_error: Option<&'static str>,
+    exhausted: bool,
+    blocked_window: Option<UsageLimit>,
     turn: Option<NativeId>,
     model: Option<String>,
     assistant_tokens: Option<u64>,
@@ -123,8 +127,10 @@ pub struct ClaudeAdapter {
     signed_out: bool,
     no_login_source: bool,
     metered_api: bool,
+    renewable: bool,
     secret_sent: bool,
     result_index: Option<u64>,
+    user_turn_ended: bool,
     account: Option<String>,
     account_tag: Option<u64>,
     plan: Option<String>,
@@ -141,6 +147,7 @@ pub struct ClaudeAdapter {
     interrupt: Option<NativeId>,
     turn_count: u64,
     notification: Option<NativeId>,
+    parent: wire::Parent,
     streams: HashMap<Scope, Stream>,
     approvals: approval::Approvals,
     workers: workers::Registry,
@@ -189,8 +196,10 @@ impl ClaudeAdapter {
             signed_out: false,
             no_login_source: false,
             metered_api: false,
+            renewable: false,
             secret_sent: false,
             result_index: None,
+            user_turn_ended: false,
             account: None,
             account_tag: None,
             plan: None,
@@ -207,6 +216,7 @@ impl ClaudeAdapter {
             interrupt: None,
             turn_count: 0,
             notification: None,
+            parent: Default::default(),
             streams: HashMap::new(),
             approvals: Default::default(),
             workers: Default::default(),
@@ -241,7 +251,7 @@ impl ClaudeAdapter {
     }
 
     fn busy(&self) -> bool {
-        self.turn(&Scope::Foreground).is_some() || self.pending.is_some() || self.sent.is_some() || self.compacting || self.requests.values().any(|r| matches!(r, Control::Model(_) | Control::Effort(_) | Control::Mode(_)))
+        self.turn(&Scope::Foreground).is_some() || self.pending.is_some() || self.sent.is_some() || self.compacting || self.requests.values().any(|r| matches!(r, Control::Model(_) | Control::Effort(_) | Control::Mode(_) | Control::LiveMode(..)))
     }
 
     fn prepare(&mut self, pending: Pending, out: &mut Outbox) {
@@ -355,6 +365,10 @@ fn failure(error: &str, redacted: bool) -> Option<&'static str> {
 const ACCOUNT_ONLY: [&str; 4] = ["--no-session-persistence", "--strict-mcp-config", "--settings", r#"{"disableAllHooks":true}"#];
 
 impl Adapter for ClaudeAdapter {
+    fn continuation_account(&self) -> Option<u64> {
+        self.account_tag().filter(|_| self.renewable)
+    }
+
     fn account_tag(&self) -> Option<u64> {
         self.account_tag.filter(|_| !self.signed_out)
     }
@@ -517,6 +531,13 @@ impl Adapter for ClaudeAdapter {
                 }
             }
             AgentCommand::Steer { turn, message, .. } => self.reject(out, Some(message), if active == Some(&turn) { RejectReason::Unsupported } else { RejectReason::StaleTurn }, None),
+            AgentCommand::ChangePermission { turn, mode: target, request } => {
+                if active != Some(&turn) || self.interrupt.is_some() || !self.initialized || self.signed_out || self.asks_only || !self.provider().supports_permission(target) || self.requests.values().any(|r| matches!(r, Control::Mode(_) | Control::LiveMode(..))) {
+                    self.emit(out, AgentEvent::CommandResult { request, rows: None });
+                } else {
+                    self.control(out, Control::LiveMode(target, request), json!({"subtype":"set_permission_mode","mode":mode(target)}));
+                }
+            }
             AgentCommand::Interrupt { turn } => {
                 if active != Some(&turn) {
                     self.reject(out, None, RejectReason::StaleTurn, None)

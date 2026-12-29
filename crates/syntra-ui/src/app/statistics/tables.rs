@@ -224,7 +224,12 @@ impl App {
                 self.stats.tooltip = Some(format!("{name}\n{} {}  ·  {} {}\n{}", ui.say("Chats", "Чаты"), g.conversations, metric(Metric::Commands, ru), display(Metric::Commands, g.totals.value(Metric::Commands), ru, true), g.dominant));
             }
             let pid = ProjectId(key.parse().unwrap_or_default());
-            self.icon(ui, pid, Rect::new(x + 4. * k, row.y + 8. * k, 16. * k, 16. * k));
+            let art = Rect::new(x + 4. * k, row.y + 8. * k, 16. * k, 16. * k);
+            if pid.0 == 0 {
+                sidebar::chat_icon(ui, art);
+            } else {
+                self.icon(ui, pid, art);
+            }
             ui.label(Rect::new(x + 28. * k, row.y, w * 0.25, 32. * k), &name, Style::Control, p.text);
             let mut left = x + w * 0.29 + 12. * k;
             for m in [Metric::Completed, Metric::Tokens, Metric::Time, Metric::Commands, Metric::Files, Metric::Added, Metric::Removed] {
@@ -257,8 +262,8 @@ impl App {
                 left += width;
             }
             self.surface.put(row, Action::Stats(Op::Filter(Dim::Project, (*key).clone())), Role::Button, &name);
-            if let Some(c) = self.chats.values().filter(|c| c.meta.project == pid).max_by_key(|c| c.meta.active_ms) {
-                self.surface.button(ui, Rect::new(area.right() - 30. * k, row.y, 28. * k, row.h), Action::Reveal(c.meta.id, None), ui.say("Open project", "Открыть проект"), "↗");
+            if let Some(c) = self.chats.values().filter(|c| c.persisted && c.meta.project == pid).max_by_key(|c| c.meta.active_ms) {
+                self.surface.button(ui, Rect::new(area.right() - 30. * k, row.y, 28. * k, row.h), Action::Reveal(c.meta.id, None), if pid.0 == 0 { ui.say("Open chat", "Открыть чат") } else { ui.say("Open project", "Открыть проект") }, "↗");
             }
         }
         if projects.len() > 8 {

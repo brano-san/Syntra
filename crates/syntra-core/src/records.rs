@@ -52,8 +52,19 @@ impl SessionMeta {
     }
 
     pub fn projectless(&self) -> bool {
-        self.workspace.0 != 0 && self.project.0 == self.workspace.0 && self.root.target.is_local() && std::path::Path::new(self.root.path.as_ref()).ends_with(std::path::Path::new("chats").join(self.workspace.0.to_string()))
+        self.project.0 == 0 && self.workspace.0 != 0 || self.isolated_root() && self.project.0 == self.workspace.0
     }
+
+    pub fn isolated_root(&self) -> bool {
+        self.workspace.0 != 0 && self.root.target.is_local() && std::path::Path::new(self.root.path.as_ref()).ends_with(std::path::Path::new("chats").join(self.workspace.0.to_string()))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChatPlacement {
+    pub session: SessionId,
+    pub project: ProjectId,
+    pub anchor: Option<(SessionId, bool)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -97,6 +108,8 @@ pub struct QueueDraft {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Draft {
+    #[serde(skip)]
+    pub requires_fresh_context: bool,
     #[serde(skip)]
     pub queued: Vec<Arc<QueueItem>>,
     #[serde(skip)]
@@ -226,6 +239,7 @@ pub enum ActivityDetail {
 pub struct SidebarPreferences {
     pub pinned_open: bool,
     pub projects_open: bool,
+    pub unassigned_open: bool,
     pub recent_open: bool,
     pub recent: bool,
     pub pins: Vec<SessionId>,
@@ -234,7 +248,7 @@ pub struct SidebarPreferences {
 
 impl Default for SidebarPreferences {
     fn default() -> Self {
-        Self { pinned_open: true, projects_open: true, recent_open: true, recent: true, pins: Vec::new(), history: Vec::new() }
+        Self { pinned_open: true, projects_open: true, unassigned_open: true, recent_open: true, recent: true, pins: Vec::new(), history: Vec::new() }
     }
 }
 
@@ -301,12 +315,16 @@ pub struct Settings {
     pub window: Option<WindowState>,
     pub logins: Vec<crate::quota::SavedLogin>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hidden_logins: Vec<crate::quota::QuotaScope>,
+    pub limit_policy: crate::quota::LimitPolicy,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub quota_pins: Vec<crate::quota::QuotaPin>,
     pub statistics_range: crate::statistics::Range,
     pub sidebar: SidebarPreferences,
     pub activity_detail: ActivityDetail,
     pub reading_width: u16,
     pub theme: ThemeChoice,
+    #[serde(deserialize_with = "Language::read_setting")]
     pub language: Language,
     pub enter_sends: bool,
     #[serde(default)]
@@ -327,10 +345,12 @@ pub struct Settings {
     pub default_access: DefaultAccess,
     pub reduce_motion: bool,
     pub window_attention: bool,
+    #[serde(default = "Notifications::legacy")]
     pub notifications: Notifications,
     pub muted_projects: std::collections::BTreeMap<ProjectId, i64>,
     pub muted_chats: std::collections::BTreeMap<SessionId, i64>,
     pub appearance: Appearance,
+    pub footer: ComposerFooter,
     pub git_stats: bool,
     pub git_untracked: bool,
     pub working: bool,
@@ -346,6 +366,26 @@ pub struct Settings {
     pub always_close: bool,
     pub restore_workspace: bool,
     pub shortcuts: std::collections::BTreeMap<String, String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ComposerFooter {
+    pub project: bool,
+    pub target: bool,
+    pub workers: bool,
+    pub model: bool,
+    pub effort: bool,
+    pub context: bool,
+    pub permissions: bool,
+    pub status: bool,
+    pub pet: bool,
+}
+
+impl Default for ComposerFooter {
+    fn default() -> Self {
+        Self { project: true, target: true, workers: true, model: true, effort: true, context: true, permissions: true, status: true, pet: true }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -369,13 +409,15 @@ impl Default for Settings {
         Self {
             window: None,
             logins: Vec::new(),
+            hidden_logins: Vec::new(),
+            limit_policy: Default::default(),
             quota_pins: Vec::new(),
             statistics_range: Default::default(),
             sidebar: SidebarPreferences::default(),
             activity_detail: ActivityDetail::Standard,
             reading_width: 760,
             theme: ThemeChoice::System,
-            language: Language::System,
+            language: Language::English,
             enter_sends: true,
             model_titles: false,
             claude_model_titles: false,
@@ -397,6 +439,7 @@ impl Default for Settings {
             muted_projects: Default::default(),
             muted_chats: Default::default(),
             appearance: Appearance::default(),
+            footer: ComposerFooter::default(),
             git_stats: true,
             git_untracked: true,
             working: true,
@@ -422,6 +465,8 @@ pub struct Notifications {
     pub desktop: bool,
     pub questions: bool,
     pub sounds: bool,
+    #[serde(default)]
+    pub titles: Option<bool>,
     pub previews: bool,
     pub background_only: bool,
     pub other_chats: bool,
@@ -433,9 +478,19 @@ pub struct Notifications {
     pub tasks: bool,
 }
 
+impl Notifications {
+    fn legacy() -> Self {
+        Self { titles: None, ..Self::default() }
+    }
+
+    pub fn show_titles(self) -> bool {
+        self.titles.unwrap_or(self.previews)
+    }
+}
+
 impl Default for Notifications {
     fn default() -> Self {
-        Self { desktop: true, questions: true, sounds: true, previews: false, background_only: false, other_chats: true, quiet: true, replies: true, errors: true, approvals: true, agents: false, tasks: false }
+        Self { desktop: true, questions: true, sounds: true, titles: Some(true), previews: false, background_only: false, other_chats: true, quiet: true, replies: true, errors: true, approvals: true, agents: false, tasks: false }
     }
 }
 
@@ -444,6 +499,7 @@ impl Default for Notifications {
 pub struct Appearance {
     pub transparent: bool,
     pub blur: bool,
+    pub blur_strengths: Option<[u8; 3]>,
     pub background: u8,
     pub sidebar: u8,
     pub conversation: u8,
@@ -451,12 +507,37 @@ pub struct Appearance {
     pub shimmer: bool,
     pub compact: bool,
     pub reading_font: u8,
+    pub ui_family: String,
+    pub reading_family: String,
+    pub code_family: String,
     pub line_height: u8,
     pub collapse_prompts: bool,
 }
 impl Default for Appearance {
     fn default() -> Self {
-        Self { transparent: false, blur: false, background: 90, sidebar: 88, conversation: 92, accent: 0, shimmer: true, compact: false, reading_font: 0, line_height: 0, collapse_prompts: true }
+        Self {
+            transparent: false,
+            blur: false,
+            blur_strengths: None,
+            background: 90,
+            sidebar: 88,
+            conversation: 92,
+            accent: 0,
+            shimmer: true,
+            compact: false,
+            reading_font: 0,
+            ui_family: String::new(),
+            reading_family: String::new(),
+            code_family: String::new(),
+            line_height: 0,
+            collapse_prompts: true,
+        }
+    }
+}
+
+impl Appearance {
+    pub fn blur_levels(&self) -> [u8; 3] {
+        self.blur_strengths.unwrap_or([if self.blur { 50 } else { 0 }; 3]).map(|level| level.min(100))
     }
 }
 
@@ -494,6 +575,27 @@ pub enum Language {
     System,
     English,
     Russian,
+}
+
+impl Language {
+    pub const OPTIONS: [Self; 3] = [Self::System, Self::English, Self::Russian];
+
+    pub fn russian(self, system: bool) -> bool {
+        match self {
+            Self::System => system,
+            Self::English => false,
+            Self::Russian => true,
+        }
+    }
+
+    fn read_setting<'de, D: serde::Deserializer<'de>>(source: D) -> Result<Self, D::Error> {
+        if !source.is_human_readable() {
+            return Self::deserialize(source);
+        }
+        let value = std::borrow::Cow::<'de, str>::deserialize(source)?;
+        let text = serde::de::value::StrDeserializer::<serde::de::value::Error>::new(&value);
+        Ok(Self::deserialize(text).unwrap_or(Self::English))
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -534,6 +636,10 @@ pub struct TurnPreview {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ImportStamp {
+    #[serde(default)]
+    pub recovered: bool,
+    #[serde(default)]
+    pub grouped: bool,
     pub relative: String,
     pub size: u64,
     pub modified_ms: i64,

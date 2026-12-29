@@ -67,7 +67,7 @@ impl Browser {
                     let info = reference(tree);
                     let known = linked(tree);
                     if !known && self.destination(app, tree).is_none() {
-                        rows.push(Item::new(tree.path.as_str(), Action::Disabled).value(say("Unsupported path", "Неверный путь")).help(l.t(L::TreePath)));
+                        rows.push(Item::new(tree.path.as_str(), Action::Disabled).value(say("Unsupported path", "Неверный путь")).tip(l.t(L::TreePath)));
                         continue;
                     }
                     let choose = if known { Action::Disabled } else { action(Step::Pick(i)) };

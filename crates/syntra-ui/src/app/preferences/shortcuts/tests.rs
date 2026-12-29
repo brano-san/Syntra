@@ -7,6 +7,7 @@ fn index(id: &str) -> usize {
 
 fn open(ru: bool) -> App {
     let mut app = App::new(ru);
+    app.settings.language = Language::System;
     app.show(Panel::Settings, Rect::default());
     app.setting(Setting::Page(Page::Shortcuts));
     app

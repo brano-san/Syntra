@@ -11,6 +11,8 @@ use syntra_core::{
 };
 
 mod agents;
+mod redaction;
+use redaction::visible;
 #[cfg(test)]
 mod tests;
 
@@ -101,11 +103,11 @@ impl Format {
         };
         Parser {
             format: self,
-            preview: Preview { provider, file, title: String::new(), date: None, at_ms: 0, count: Some(0), model: None, size, damaged: false, source: HistorySource { session: "".into(), directory: String::new(), profile, agent: None } },
+            preview: Preview { lineage: Default::default(), provider, file, title: String::new(), date: None, at_ms: 0, count: Some(0), model: None, size, damaged: false, source: HistorySource { session: "".into(), directory: String::new(), profile, agent: None } },
             records: Vec::new(),
             seen: HashSet::new(),
             lines: 0,
-            pending: None,
+            mirror: None,
             warnings: 0,
             bytes: 0,
             mixed: false,
@@ -120,6 +122,11 @@ impl Format {
 
 fn rollout(s: &str) -> bool {
     s.starts_with("rollout-") && s.get(s.len().saturating_sub(36)..).is_some_and(uuid)
+}
+
+fn rollout_session(path: &str) -> Option<&str> {
+    let name = path.strip_suffix(".jsonl")?.rsplit(['/', '\\']).next().filter(|s| rollout(s))?;
+    Some(&name[name.len() - 36..])
 }
 
 fn uuid(s: &str) -> bool {
@@ -172,12 +179,23 @@ fn short(s: &str, n: usize) -> String {
     s.chars().filter(|c| !c.is_control()).take(n).collect()
 }
 
-fn visible(s: &str) -> String {
-    if crate::credential(s) {
-        syntra_core::phrase!("[Sensitive field omitted]", "[Конфиденциальное поле скрыто]").into()
-    } else {
-        s.replace(['\u{1e}', '\u{1f}'], "")
+fn injected_context(text: &str) -> bool {
+    text.starts_with("# AGENTS.md instructions for ") && text.contains("<INSTRUCTIONS>") && text.ends_with("</INSTRUCTIONS>")
+        || ["environment_context", "permissions instructions", "skills_instructions", "turn_aborted", "collaboration_mode", "subagent_notification"].iter().any(|tag| text.starts_with(&format!("<{tag}>")) && text.ends_with(&format!("</{tag}>")))
+}
+
+fn exit_code(v: &Value) -> Option<i32> {
+    let number = |x: &Value| i32::try_from(x.as_i64()?).ok();
+    if let Some(code) = number(&v["exit_code"]).or_else(|| number(&v["output"]["metadata"]["exit_code"])) {
+        return Some(code);
     }
+    let output = field(v, "output")?;
+    if output.starts_with('{') {
+        if let Ok(data) = serde_json::from_str::<Value>(output) {
+            return number(&data["metadata"]["exit_code"]).or_else(|| number(&data["exit_code"]));
+        }
+    }
+    output.lines().take(6).take_while(|line| !line.starts_with("Output:")).find_map(|line| line.strip_prefix("Process exited with code ").or_else(|| line.strip_prefix("Exit code: "))?.trim().parse().ok())
 }
 
 fn same_prompt(text: &str, expected: &str) -> bool {
@@ -204,7 +222,7 @@ pub struct Parser {
     records: Vec<(i64, Record)>,
     seen: HashSet<String>,
     lines: u64,
-    pending: Option<(String, Vec<Attachment>)>,
+    mirror: Option<(usize, bool)>,
     warnings: u32,
     bytes: usize,
     mixed: bool,
@@ -231,7 +249,25 @@ impl Parser {
         let v = if codex { &raw["payload"] } else { &raw };
         if !codex || kind == "session_meta" {
             let source = &mut self.preview.source;
-            if let Some(id) = field(v, if codex { "id" } else { "sessionId" }).filter(|s| uuid(s)) {
+            if codex {
+                let spawn = &v["source"]["subagent"]["thread_spawn"];
+                let lineage = &mut self.preview.lineage;
+                let parent = field(spawn, "parent_thread_id").or_else(|| field(&v["source"]["subagent"], "parent_thread_id")).filter(|id| uuid(id));
+                if let Some(id) = parent {
+                    if lineage.parent.as_ref().is_some_and(|prev| prev.as_str() != id) {
+                        self.mixed = true;
+                    }
+                    lineage.parent = Some(id.into());
+                }
+                if let Some(id) = field(v, "forked_from_id").or_else(|| field(v, "forked_from")).filter(|id| uuid(id)) {
+                    lineage.forked_from = Some(id.into());
+                }
+            }
+            let id = field(v, if codex { "id" } else { "sessionId" });
+            if codex && id.is_some_and(|id| !uuid(id)) {
+                self.mixed = true;
+            }
+            if let Some(id) = id.filter(|s| uuid(s)) {
                 if source.session.as_str().is_empty() {
                     source.session = id.into();
                 } else if source.session.as_str() != id {
@@ -239,12 +275,13 @@ impl Parser {
                 }
             }
             if source.directory.is_empty() {
-                if let Some(path) = field(v, "cwd") {
+                if let Some(path) = field(v, "cwd").filter(|p| visible(p) == *p) {
                     source.directory = short(path, 1024);
                 }
             }
             if source.agent.is_none() {
-                source.agent = field(v, "agent_name").or_else(|| field(v, "agentName")).or_else(|| field(v, "agent_role")).or_else(|| field(v, "agentId")).or_else(|| field(&v["source"]["subagent"]["thread_spawn"], "agent_nickname")).map(|s| short(s, 128));
+                source.agent =
+                    field(v, "agent_name").or_else(|| field(v, "agentName")).or_else(|| field(&v["source"]["subagent"]["thread_spawn"], "agent_nickname")).or_else(|| field(v, "agent_role")).or_else(|| field(v, "agentId")).and_then(|s| redaction::title(&visible(s)));
             }
         }
         if let Some(date) = field(&raw, "timestamp").or_else(|| field(v, "timestamp")) {
@@ -255,18 +292,35 @@ impl Parser {
                 }
             }
         }
-        let at = field(&raw, "timestamp").and_then(timestamp).unwrap_or_default();
-        if let Some(title) = field(v, "customTitle").or_else(|| field(v, "thread_name")).or_else(|| field(v, "summary")) {
-            self.preview.title = short(&visible(title), 100);
+        let at = field(&raw, "timestamp").or_else(|| field(v, "timestamp")).and_then(timestamp).unwrap_or_default();
+        if let Some(title) = field(v, "customTitle").or_else(|| field(v, "thread_name")).or_else(|| (!codex).then(|| field(v, "summary")).flatten()).and_then(|s| redaction::title(&visible(s))) {
+            self.preview.title = title;
         }
         let msg = if codex { v } else { &v["message"] };
         if let Some(model) = field(msg, "model").filter(|s| !s.starts_with('<') && s.len() < 128 && !crate::credential(s)) {
             self.preview.model = Some(short(model, 128));
         }
-        if codex && kind == "event_msg" && field(v, "type") == Some("user_message") {
-            return self.references(v);
-        }
-        if codex && kind != "response_item" || !codex && !matches!(kind, "user" | "assistant") {
+        let event = codex && kind == "event_msg";
+        let event_role = if event {
+            use syntra_core::event::WorkerStatus;
+            match field(v, "type") {
+                Some("user_message") => Some("user"),
+                Some("agent_message") => Some("assistant"),
+                other => {
+                    match other {
+                        Some("task_complete" | "turn_complete") => self.preview.lineage.outcome = Some(WorkerStatus::Completed),
+                        Some("turn_aborted") => self.preview.lineage.outcome = Some(WorkerStatus::Stopped),
+                        Some("task_started" | "turn_started") => self.preview.lineage.outcome = None,
+                        Some("error") => self.preview.lineage.outcome = Some(WorkerStatus::Failed),
+                        _ => {}
+                    }
+                    return Ok(());
+                }
+            }
+        } else {
+            None
+        };
+        if codex && kind != "response_item" && !event || !codex && !matches!(kind, "user" | "assistant") {
             return Ok(());
         }
         let item = field(msg, "type").unwrap_or_default();
@@ -279,7 +333,7 @@ impl Parser {
             }
             return Ok(());
         }
-        let role = field(msg, "role").unwrap_or(kind);
+        let role = event_role.or_else(|| field(msg, "role")).unwrap_or(kind);
         if !matches!(role, "user" | "assistant") || v["isMeta"] == true {
             return Ok(());
         }
@@ -289,15 +343,16 @@ impl Parser {
         if !self.seen.insert(key.clone()) {
             return Ok(());
         }
-        let mut text = msg["content"].as_str().map(visible).unwrap_or_default();
+        let mut text = if event { field(msg, "message") } else { msg["content"].as_str() }.unwrap_or_default().to_owned();
         let mut has_image = false;
-        let mut attachments = Vec::new();
+        let mut attachments = if event && role == "user" { self.references(v)? } else { Vec::new() };
+        let mut missing = false;
         if let Some(parts) = msg["content"].as_array() {
             for (index, part) in parts.iter().enumerate() {
                 match field(part, "type").unwrap_or_default() {
                     "text" | "input_text" | "output_text" => {
                         if let Some(s) = field(part, "text") {
-                            text.push_str(&visible(s));
+                            text.push_str(s);
                         }
                     }
                     "tool_use" => self.tool(at, part, false, &Value::Null)?,
@@ -319,19 +374,39 @@ impl Parser {
                             attachments.push(Attachment { source: TargetPath { target: self.preview.file.target.clone(), path: path.into() }, media_type: short(media_type, 128), image: media_type.starts_with("image/") });
                         } else {
                             self.warnings += 1;
-                            text.push_str(syntra_core::phrase!("[Attachment unavailable]", "[Вложение недоступно]"));
+                            missing = true;
                         }
                     }
                     _ => {}
                 }
             }
         }
-        if codex && role == "user" {
-            if let Some((expected, refs)) = self.pending.take() {
-                if same_prompt(&text, &expected) {
-                    append_refs(&mut attachments, refs)?;
-                } else {
-                    self.warnings += 1;
+        if codex && !event && role == "user" && injected_context(text.trim()) && !has_image && attachments.is_empty() {
+            return Ok(());
+        }
+        let mut text = visible(&text);
+        if missing {
+            text.push_str(syntra_core::phrase!("[Attachment unavailable]", "[Вложение недоступно]"));
+        }
+        if codex {
+            if let Some((index, _)) = self.mirror.take().filter(|(_, prior)| *prior != event) {
+                if let Some((when, record)) = self.records.get_mut(index) {
+                    match record {
+                        Record::User { text: prior, attachments: files, .. } if role == "user" && (same_prompt(&text, prior) || same_prompt(prior, &text)) => {
+                            append_refs(files, attachments)?;
+                            if *when == 0 {
+                                *when = at;
+                            }
+                            return Ok(());
+                        }
+                        Record::Assistant { text: prior, .. } if role == "assistant" && *prior == text => {
+                            if *when == 0 {
+                                *when = at;
+                            }
+                            return Ok(());
+                        }
+                        _ => {}
+                    }
                 }
             }
         }
@@ -342,18 +417,18 @@ impl Parser {
             return Ok(());
         }
         if self.preview.title.is_empty() && role == "user" {
-            self.preview.title = short(text.trim().lines().next().unwrap_or_default(), 100);
+            self.preview.title = redaction::title(&text).unwrap_or_default();
         }
         self.bytes += text.len() + attachments.len() * 128;
         *self.preview.count.get_or_insert(0) += 1;
         let record = if role == "user" { Record::User { key: key.into(), text: text.into(), attachments } } else { Record::Assistant { key: key.into(), text } };
+        if codex {
+            self.mirror = Some((self.records.len(), event));
+        }
         self.push(at, record)
     }
 
-    fn references(&mut self, event: &Value) -> Result<(), Issue> {
-        if self.pending.take().is_some() {
-            self.warnings += 1;
-        }
+    fn references(&mut self, event: &Value) -> Result<Vec<Attachment>, Issue> {
         let mut refs = vec![];
         for (field, image) in [("local_images", true), ("local_audio", false)] {
             for path in event[field].as_array().into_iter().flatten().filter_map(Value::as_str) {
@@ -371,17 +446,7 @@ impl Parser {
                 refs.push(Attachment { source: TargetPath { target: self.preview.file.target.clone(), path: path.into() }, media_type: if image { "image/*" } else { "audio/*" }.into(), image });
             }
         }
-        if refs.is_empty() {
-            return Ok(());
-        }
-        let expected = visible(field(event, "message").unwrap_or_default());
-        if let Some((_, Record::User { text, attachments, .. })) = self.records.last_mut() {
-            if same_prompt(text, &expected) {
-                return append_refs(attachments, refs);
-            }
-        }
-        self.pending = Some((expected, refs));
-        Ok(())
+        Ok(refs)
     }
 
     fn picture(&mut self, at: i64, key: String, image: ImageSource, operation: Option<NativeId>) -> Result<(), Issue> {
@@ -407,7 +472,8 @@ impl Parser {
         let record = if result {
             let output = field(v, "output").or_else(|| field(v, "content")).map(visible);
             self.bytes += output.as_ref().map_or(0, String::len);
-            let failed = v["is_error"] == true || v["success"] == false || !v["error"].is_null() || data["interrupted"] == true;
+            let exit_code = exit_code(v);
+            let failed = exit_code.is_some_and(|code| code != 0) || v["is_error"] == true || v["success"] == false || !v["error"].is_null() || data["interrupted"] == true;
             let mut images = 0;
             if !failed {
                 let parts = v["content"].as_array().or_else(|| v["output"].as_array());
@@ -424,12 +490,12 @@ impl Parser {
             }
             let status = if failed {
                 OperationStatus::Failed
-            } else if self.format == Format::Claude || images != 0 {
+            } else if self.format == Format::Claude || images != 0 || exit_code == Some(0) || v["success"] == true || v["status"] == "completed" {
                 OperationStatus::Succeeded
             } else {
                 OperationStatus::Unknown
             };
-            Record::Result { key, result: OperationResult { streams: None, output: output.map(Into::into), status, exit_code: None, duration_ms: None, changes: vec![], error: None } }
+            Record::Result { key, result: OperationResult { streams: None, output: output.map(Into::into), status, exit_code, duration_ms: None, changes: vec![], error: None } }
         } else {
             let mut title = short(field(v, "name").unwrap_or("Tool"), 128);
             if self.format == Format::Codex {
@@ -438,8 +504,12 @@ impl Parser {
                 }
             }
             let kind = match title.as_str() {
-                "Bash" | "exec_command" | "shell" => OperationKind::Command,
-                "Read" => OperationKind::Read,
+                "Bash" | "exec_command" | "shell" | "shell_command" | "write_stdin" => OperationKind::Command,
+                "Read" | "read_file" | "view_image" => OperationKind::Read,
+                "list_dir" => OperationKind::List,
+                "grep_files" => OperationKind::Search,
+                "send_input" | "send_message" => OperationKind::AgentMessage,
+                "wait" | "wait_agent" | "close_agent" => OperationKind::TaskControl,
                 "Edit" | "apply_patch" => OperationKind::Edit,
                 "Agent" | "Task" | "spawn_agent" => OperationKind::SpawnAgent,
                 _ => OperationKind::Tool,
@@ -460,7 +530,22 @@ impl Parser {
     }
 
     pub fn matches_source(&self, source: &HistorySource) -> bool {
-        !self.mixed && self.preview.source.session == source.session && self.preview.source.directory == source.directory && self.preview.source.profile == source.profile
+        let session = self.preview.source.session.as_str();
+        let matching = session == source.session.as_str() || session.is_empty() && self.format == Format::Codex && rollout_session(&self.preview.file.path) == Some(source.session.as_str());
+        !self.mixed && matching && self.preview.source.directory == source.directory && self.preview.source.profile == source.profile
+    }
+
+    pub fn has_title(&self) -> bool {
+        !self.preview.title.is_empty()
+    }
+
+    pub fn content_bytes(&self) -> usize {
+        self.bytes
+    }
+
+    pub fn segment(mut self) -> Result<Archive, Issue> {
+        self.validate()?;
+        Ok(Archive { preview: self.preview, records: self.records, warnings: self.warnings, agents: Vec::new() })
     }
 
     pub fn finish_preview(mut self, complete: bool) -> Result<Preview, Issue> {
@@ -472,28 +557,36 @@ impl Parser {
     }
 
     fn validate(&mut self) -> Result<(), Issue> {
+        if self.format == Format::Codex && self.preview.source.session.as_str().is_empty() {
+            self.preview.source.session = rollout_session(&self.preview.file.path).ok_or(Issue::Invalid)?.into();
+            self.warnings += 1;
+        }
         let key = self.preview.source.session.as_str();
-        if key.is_empty() || !self.preview.file.path.ends_with(&self.format.suffix(key)) {
+        if self.mixed || key.is_empty() || !self.preview.file.path.ends_with(&self.format.suffix(key)) {
             return Err(Issue::Invalid);
         }
         if self.preview.provider.is_acp() {
             self.finish_agent()?;
         }
-        if self.pending.take().is_some() {
-            self.warnings += 1;
-        }
         self.preview.damaged = self.warnings > 0;
         if self.preview.title.is_empty() {
-            self.preview.title = syntra_core::phrase!("Untitled conversation", "Чат без названия").into();
+            self.preview.title = self
+                .records
+                .iter()
+                .find_map(|(_, r)| match r {
+                    Record::Assistant { text, .. } => redaction::title(text),
+                    _ => None,
+                })
+                .unwrap_or_else(|| format!("{} · {}", self.preview.provider.label(), self.preview.source.session.as_str().chars().rev().take(12).collect::<Vec<_>>().into_iter().rev().collect::<String>()));
         }
         Ok(())
     }
 
-    pub fn import(mut self) -> Result<Archive, Issue> {
-        self.validate()?;
-        if self.preview.count == Some(0) {
+    pub fn import(self) -> Result<Archive, Issue> {
+        let archive = self.segment()?;
+        if archive.preview.count == Some(0) {
             return Err(Issue::Invalid);
         }
-        Ok(Archive { preview: self.preview, records: self.records, warnings: self.warnings })
+        Ok(archive)
     }
 }

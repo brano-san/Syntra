@@ -184,7 +184,10 @@ impl App {
             }
         }
         if chat.meta.history.login.is_some() {
-            return self.login_rows(&chat.meta.quota_scope());
+            let scope = chat.meta.quota_scope();
+            rows.push(Item::new(self.login_name(&scope), Action::Open(Panel::Login(scope.clone()))));
+            rows.extend(self.login_rows(&scope).into_iter().filter(|row| matches!(row.action, Action::LoginRefresh(_) | Action::CopyCommand(_))));
+            return rows;
         }
         match self.setup.get(&(provider, target.clone(), None)) {
             Some(ProviderSetup::SignedOut { executable, command }) => {
@@ -236,6 +239,7 @@ pub(super) fn draw<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Surface, re
     ui.label(text, label, Style::Caption, ui.palette.amber);
     ui.gfx.dl.chevron((r.right() - 9. * k, r.y + r.h * 0.5), 7. * k, 0., 1.3 * k, ui.palette.amber);
     if let Some(node) = surface.put(r, Action::Diagnose(review, Step::Inspect), Role::Button, &full) {
+        node.show_help = label != full || ui.measure(label, Style::Caption) > text.w;
         node.help = Some(full);
     }
 }

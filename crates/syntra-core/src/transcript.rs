@@ -466,6 +466,7 @@ impl Dirty {
 #[derive(Debug, Default)]
 struct TurnActivity {
     cwd: String,
+    agent_group: Option<BlockId>,
     evicted_reply: Option<(BlockId, u32)>,
     start: u32,
     totals: TurnSummary,
@@ -677,10 +678,11 @@ impl Transcript {
     }
 
     pub fn evict(&mut self, keep: usize, keep_bytes: usize) {
-        let (mut blocks, mut bytes, mut gone) = (0, 0, Vec::new());
+        let retained = self.activity.agent_group.and_then(|id| self.block(id)).filter(|b| keep > 1 && b.weight() <= keep_bytes / 2);
+        let (mut blocks, mut bytes, mut gone) = (usize::from(retained.is_some()), retained.map_or(0, |b| b.weight()), Vec::new());
         for (id, block) in self.live.iter().rev() {
             let correctable = *id >= self.closed_through && block.is_correctable();
-            if !block.is_settled() || correctable || self.turn_plan == Some(block.id) || self.dirty.contains_key(id) {
+            if !block.is_settled() || correctable || self.turn_plan == Some(block.id) || retained.is_some_and(|b| b.id == block.id) || self.dirty.contains_key(id) {
                 continue;
             }
             blocks += 1;
@@ -776,6 +778,7 @@ impl Transcript {
     }
 
     pub(crate) fn close_turn(&mut self) {
+        self.activity.agent_group = None;
         self.turn_plan = None;
         self.open_work = None;
     }
@@ -931,7 +934,11 @@ impl Transcript {
     }
 
     pub fn agent_activity(&mut self, at_ms: i64, worker: &Worker) {
-        let id = self.open_group(at_ms);
+        let routine = matches!(worker.status, WorkerStatus::Running | WorkerStatus::Completed);
+        let id = self.activity.agent_group.filter(|&id| routine && self.block(id).is_some_and(|b| matches!(&b.body, Body::Work(group) if group.order.len() < 4096) && b.weight() < 4 << 20)).unwrap_or_else(|| self.open_group(at_ms));
+        if routine {
+            self.activity.agent_group = Some(id);
+        }
         self.activity.totals.agents = distinct_count(&mut self.activity.workers, &worker.id);
         if worker.status == WorkerStatus::Completed {
             self.activity.totals.completed_agents = distinct_count(&mut self.activity.done, &worker.id);
@@ -1133,7 +1140,7 @@ impl Transcript {
             let Some(Body::Notice { text: old, detail: previous, .. }) = self.block(id).map(|b| &b.body) else { continue };
             let old_kind = FailureKind::classify(old);
             let explains = |cause, fallback, message: &str| match (cause, fallback) {
-                (FailureKind::Quota, FailureKind::RateLimit) => message.contains("HTTP 429"),
+                (FailureKind::Quota, FailureKind::RateLimit) => true,
                 (FailureKind::Region, _) => message.contains("HTTP 403"),
                 _ => false,
             };

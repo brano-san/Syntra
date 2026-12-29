@@ -266,6 +266,7 @@ impl WindowCx for Context<'_> {
             let work = info.rcWork;
             if let Some(p) = placement.fit(origin, [work.left, work.top, work.right, work.bottom], dpi, self.0.minimum) {
                 if SetWindowPos(hwnd, None, p.x, p.y, p.width as i32, p.height as i32, SWP_NOZORDER | SWP_NOACTIVATE).is_ok() {
+                    syntra_gfx::diagnostics::event("window.placement", hwnd.0 as u64);
                     self.0.start_maximized.set(p.maximized);
                     if p.maximized && IsWindowVisible(hwnd).as_bool() {
                         let _ = ShowWindow(hwnd, SW_MAXIMIZE);

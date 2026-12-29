@@ -12,6 +12,7 @@ mod connections;
 mod files;
 mod routing;
 mod usage;
+mod continuation;
 mod work;
 mod image;
 mod icons;
@@ -27,7 +28,7 @@ use syntra_core::session::{SessionState, Batch, Resume, Link};
 use syntra_core::target::{Target, TargetFacts, TargetPath};
 use syntra_providers::{Adapter, Outbox, Line};
 use syntra_ui::effect::{QueueAction, QueuePause, QueueView, Effect, Update, Snapshot, Submission};
-use syntra_ui::model::{SessionEdit, SessionMeta, Settings, Language, HostStatus, ProviderSetup};
+use syntra_ui::model::{SessionEdit, SessionMeta, Settings, HostStatus, ProviderSetup};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{
     Arc,
@@ -228,6 +229,7 @@ struct Session {
     replacing: bool,
     waiting: Option<NativeId>,
     permitted: Option<NativeId>,
+    continuation_key: Option<NativeId>,
     next_frame: Instant,
     text_only: bool,
     streams: HashMap<NativeId, u32>,
@@ -257,6 +259,7 @@ impl Session {
             replacing: false,
             waiting: None,
             permitted: None,
+            continuation_key: None,
             next_frame: now,
             text_only: false,
             published: through,
@@ -296,6 +299,7 @@ struct Engine {
     reviews: HashMap<SessionId, review::Review>,
     phone: Option<phone::Panel>,
     processes: HashMap<ConnectionId, Process>,
+    continuation: continuation::Scheduler,
     quota: QuotaCache,
     refresh: HashMap<QuotaScope, usage::Refresh>,
     checks: HashMap<QuotaScope, (u64, Instant)>,
@@ -351,6 +355,7 @@ impl Engine {
             reviews: HashMap::new(),
             phone: None,
             processes: HashMap::new(),
+            continuation: Default::default(),
             quota: snapshot.quota.clone(),
             refresh: HashMap::new(),
             checks: HashMap::new(),
@@ -364,6 +369,8 @@ impl Engine {
             capture_until: None,
             report: ShutdownReport { left_running: Some(0), ..Default::default() },
         };
+        engine.restore_limits();
+        snapshot.quota = engine.quota.clone();
         engine.emit(Update::Loaded(Box::new(snapshot)));
         for id in engine.queues.keys().copied().collect::<Vec<_>>() {
             engine.show_queue(id);
@@ -379,11 +386,7 @@ impl Engine {
     }
 
     fn local(&self, text: &str) -> String {
-        let russian = match self.settings.language {
-            Language::System => self.russian_system,
-            Language::Russian => true,
-            Language::English => false,
-        };
+        let russian = self.settings.language.russian(self.russian_system);
         syntra_core::phrase::pick(text, russian).into_owned()
     }
 
@@ -494,6 +497,7 @@ impl Engine {
             .chain(self.storage.due)
             .chain(self.idle_deadline())
             .chain(self.quota_deadline())
+            .chain(self.continuation_deadline())
             .chain(self.git_deadline())
             .chain(self.icon_deadline())
             .min()
@@ -525,6 +529,7 @@ impl Engine {
         }
         self.idle();
         self.quotas();
+        self.resume_due();
         self.poll_git();
         self.poll_icons();
     }
@@ -566,7 +571,9 @@ impl Engine {
         if self.closing.is_some() {
             return;
         }
+        self.limit_effect(&effect);
         match effect {
+            Effect::LimitChoice { session, generation, choice } => self.choose_limit(session, generation, choice),
             Effect::Phone(request) => self.phone(request),
             Effect::ExportChat { .. } => self.job(effect),
             Effect::CancelExport(request) => self.pool.cancel_export(request),
@@ -584,7 +591,8 @@ impl Engine {
             Effect::CancelImport { request } => self.pool.cancel_import(Some(request)),
             Effect::WatchGit { roots, include_untracked } => self.watch_git(roots, include_untracked),
             Effect::ReadGit { .. } | Effect::ReviewEdit { .. } => self.job(effect),
-            Effect::ClearSession { session, connection, revision } => self.clear_session(session, connection, revision),
+            Effect::ClearSession { session, connection, turn, revision } => self.clear_session(session, connection, turn, revision),
+            Effect::ReleaseHistory(history) => drop(history),
             Effect::OpenSession { ref meta, .. } if self.storage.deleting(meta.id) => {}
             Effect::SaveDraft { session, .. } if self.storage.clearing(session) => self.write(Write::Save(effect)),
             Effect::DeleteSession { session } | Effect::Queue { session, .. } | Effect::EditSession { session, .. } | Effect::SaveDraft { session, .. } | Effect::SavePendingDraft { session, .. } if self.storage.deleting(session) => {}
@@ -617,7 +625,7 @@ impl Engine {
                 self.failure(Some(session), syntra_core::phrase!("The message queue cannot be changed here. Open the chat and use its queue controls.", "Очередь сообщений нельзя изменить здесь. Откройте очередь в самом чате."))
             }
             Effect::Agent(cmd) => self.command(cmd),
-            Effect::Maintain { .. } | Effect::Utility { .. } | Effect::CheckAttachments { .. } | Effect::FileSuggestions { .. } => self.job(effect),
+            Effect::Maintain { .. } | Effect::Utility { .. } | Effect::CheckAttachments { .. } | Effect::FileSuggestions { .. } | Effect::ListFonts(_) => self.job(effect),
             Effect::CancelGallery { key, close } => {
                 self.pool.cancel_gallery(key, close);
                 self.storage.cancel_gallery(close);
@@ -654,6 +662,7 @@ impl Engine {
             Effect::SaveSettings(ref settings) => {
                 let disabled = self.settings.enabled_providers().any(|p| !settings.enabled(p));
                 self.settings = settings.as_ref().clone();
+                self.reconcile_limits();
                 if disabled {
                     self.disable_usage();
                     self.pool.cancel_import(None);
