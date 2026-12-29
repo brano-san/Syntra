@@ -597,6 +597,7 @@ impl App {
             Panel::SharedFolder(review) => return self.shared_folder_items(review),
             Panel::Settings => return self.settings_entries(p),
             Panel::Phone => return self.phone_items(),
+                    rows.push(row(L::Cancel, A::Dismiss));
             Panel::Accounts(id) => return self.account_rows(id),
             Panel::Login(scope) => return self.login_rows(&scope),
             Panel::Quota => return std::iter::once(self.usage_header()).chain(self.quotas()).collect(),

@@ -184,7 +184,8 @@ fn stop_and_clean_only_confirm_current_codex_terminals() {
         let runs = vec![WorkerRun { id: "test".into(), run: 1 }];
         let popup = a.popup.as_ref().unwrap();
         assert_eq!(popup.kind, Panel::Confirm(id, connection, WorkerKind::Task, runs.clone()));
-        let action = popup.entries[0].action.clone();
+        assert_eq!(popup.entries[popup.selected].action, Action::Dismiss);
+        let action = popup.entries[1].action.clone();
         assert_eq!(action, Action::StopGroup(id, connection, WorkerKind::Task, runs.clone()));
         a.run(action, Rect::default(), &mut Window::default());
         let effects = a.take_effects();

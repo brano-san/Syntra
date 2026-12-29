@@ -653,7 +653,7 @@ fn approval_once_and_worker_snapshot() {
     a.show(Panel::Workers(main, None), Rect::default());
     let action = a.popup.as_ref().unwrap().entries.iter().find(|i| matches!(i.action, Action::Open(Panel::Confirm(_, _, WorkerKind::Agent, _)))).unwrap().action.clone();
     a.run(action, Rect::default(), &mut cx);
-    let confirm = a.popup.as_ref().unwrap().entries[0].action.clone();
+    let confirm = a.popup.as_ref().unwrap().entries[1].action.clone();
     assert!(a.effects.is_empty());
     a.chats.get_mut(&main).unwrap().workers.upsert(worker("late", "Late", WorkerKind::Agent, None));
     a.run(confirm.clone(), Rect::default(), &mut cx);

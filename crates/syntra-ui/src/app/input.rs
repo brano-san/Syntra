@@ -1224,13 +1224,15 @@ impl App {
                 self.focused = Some(Action::Doc(id));
                 self.doc_event(id, e, cx);
             }
-            Action::Delete(_) | Action::DeleteProject(_) | Action::Clear(..) if self.popup.as_ref().is_some_and(Popup::confirmation) => {
+            Action::Window(_) | Action::Dismiss | Action::Disabled => self.run(a, r, cx),
+            _ if self.popup.as_ref().is_some_and(Popup::confirmation) => {
                 if let Some(field) = owner.filter(|_| clicks == 1) {
                     self.capture = Some(Capture::Confirm(field, Box::new(a)));
                 }
             }
             Action::StopGroup(..) if self.popup.as_ref().is_some_and(|p| matches!(p.kind, Panel::Workers(..) | Panel::Confirm(..))) => {
-                if let Some(field) = owner {
+                let confirming = self.popup.as_ref().is_some_and(|p| matches!(p.kind, Panel::Confirm(..)));
+                if let Some(field) = owner.filter(|_| clicks == 1 || !confirming) {
                     self.capture = Some(Capture::WorkerStop(field, Box::new(a)));
                 }
             }
