@@ -242,13 +242,14 @@ impl App {
                         info.height = 0;
                         info.error = Some(
                             match error {
-                                syntra_gfx::texture::TextureError::Budget => syntra_core::phrase!("Insufficient image memory. Open a lower-resolution copy.", "Недостаточно памяти для изображения. Откройте копию с меньшим разрешением."),
+                                syntra_gfx::texture::TextureError::Budget => gallery::IMAGE_MEMORY,
                                 _ => syntra_core::phrase!("Could not prepare the image for display. Reopen the viewer.", "Не удалось подготовить изображение к показу. Откройте просмотр заново."),
                             }
                             .into(),
                         );
                     }
                 } else {
+                    self.icon_requests.insert(key);
                     self.error(self.lang().t(L::IconError))
                 }
             }
@@ -608,6 +609,7 @@ impl App {
             ui.wake_in(next)
         }
         self.budget();
+        self.restore_missing_icons(&ui.gfx.textures.take_missing());
         if !self.navigation.hidden && !self.image_info.is_empty() {
             self.image_files.check(&mut ui, &mut self.effects);
         }

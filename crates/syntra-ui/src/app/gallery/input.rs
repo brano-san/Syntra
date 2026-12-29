@@ -23,7 +23,22 @@ impl App {
                 cx.capture_pointer(false);
             }
             self.gallery.release(viewer.key, true, &mut self.effects);
+            self.retry_unfitted_images();
             self.refresh_docs = true;
+        }
+    }
+
+    fn retry_unfitted_images(&mut self) {
+        let unfitted = self.image_info.iter().filter(|info| info.error.as_deref() == Some(IMAGE_MEMORY)).map(|info| info.key).collect::<Vec<_>>();
+        if unfitted.is_empty() {
+            return;
+        }
+        self.image_info.retain(|info| !unfitted.contains(&info.key));
+        self.thumbnails.retain(|_, key| !unfitted.contains(key));
+        for stream in self.chats.values_mut().flat_map(|chat| chat.streams.values_mut()) {
+            for &key in &unfitted {
+                stream.view.image_changed(key);
+            }
         }
     }
 

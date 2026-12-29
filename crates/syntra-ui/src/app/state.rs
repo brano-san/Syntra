@@ -4,7 +4,7 @@ impl App {
         self.image_files.forget(key);
         self.images.retain(|(pending, _)| *pending != key);
         for id in self.visible_session_ids().collect::<Vec<_>>() {
-            if let Some(stream) = self.chats.get_mut(&id).and_then(Chat::current_mut) {
+            for stream in self.chats.get_mut(&id).into_iter().flat_map(|chat| chat.streams.values_mut()) {
                 stream.view.image_changed(key);
             }
         }

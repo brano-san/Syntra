@@ -45,6 +45,10 @@ impl ProjectIcon {
     fn new(image: &DecodedImage) -> Self {
         Self { key: token(), width: image.width, height: image.height, variants: [0; SIDES.len()], contrast_on_dark: contrast(image) }
     }
+    #[cfg(test)]
+    pub(in crate::app) fn uses(&self, key: u64) -> bool {
+        self.variants.contains(&key)
+    }
     fn release(&self, queue: &mut Vec<u64>) {
         queue.push(self.key);
         queue.extend(self.variants.iter().copied().filter(|key| *key != 0));
@@ -53,7 +57,10 @@ impl ProjectIcon {
         let side = r.w.min(r.h).round();
         let wanted = SIDES.partition_point(|v| (*v as f32) < side);
         let keys = self.variants[wanted..].iter().copied().chain([self.key]).chain(self.variants[..wanted].iter().rev().copied());
-        let Some(key) = keys.into_iter().find(|&key| key != 0 && ui.gfx.textures.get(key).is_some()) else { return false };
+        let Some(key) = keys.into_iter().find(|&key| key != 0 && ui.gfx.textures.get(key).is_some()) else {
+            ui.gfx.textures.miss(self.key);
+            return false;
+        };
         let r = Rect::new((r.x + (r.w - side) * 0.5).round(), (r.y + (r.h - side) * 0.5).round(), side, side);
         if self.contrast_on_dark == Some(ui.palette.dark) {
             ui.gfx.dl.round_rect(r, ui.palette.text.alpha(162), side * 0.24);
@@ -74,8 +81,14 @@ fn description(info: &IconInfo) -> String {
 impl App {
     pub(in crate::app) fn clear_icon(&mut self, project: ProjectId) {
         if let Some(icon) = self.icons.remove(&project) {
+            self.icon_requests.remove(&icon.key);
             icon.release(&mut self.released_textures);
         }
+    }
+
+    pub(in crate::app) fn restore_missing_icons(&mut self, missing: &[u64]) {
+        let icons = self.icons.iter().map(|(&id, icon)| (id, icon.key)).filter(|(_, key)| missing.contains(key) && self.icon_requests.insert(*key)).collect::<Vec<_>>();
+        self.effects.extend(icons.chunks(8).map(|batch| Effect::RestoreIcons(batch.to_vec())));
     }
 
     pub(in crate::app) fn install_icon(&mut self, project: ProjectId, state: IconState) {

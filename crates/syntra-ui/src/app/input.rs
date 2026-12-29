@@ -1727,8 +1727,8 @@ impl App {
                     *icon_choices = None;
                     self.effects.push(Effect::DiscoverIcons { project: *project });
                 }
-                let icons = self.icons.iter().map(|(&id, icon)| (id, icon.key)).collect::<Vec<_>>();
-                self.effects.extend(icons.chunks(8).map(|batch| Effect::RestoreIcons(batch.to_vec())));
+                self.icon_requests.clear();
+                self.restore_missing_icons(&self.icons.values().map(|icon| icon.key).collect::<Vec<_>>());
                 if let Some(Panel::Preview(key, source, _)) = self.popup.as_ref().map(|p| &p.kind) {
                     if self.image_info.iter().any(|i| i.key == *key && i.width > 0) {
                         self.effects.push(resources::decode(*key, source, 2048));
@@ -1737,10 +1737,8 @@ impl App {
                 self.image_info.clear();
                 self.image_files = Default::default();
                 self.thumbnails.clear();
-                for c in self.chats.values_mut() {
-                    if let Some(s) = c.current_mut() {
-                        s.view.release_layout()
-                    }
+                for s in self.chats.values_mut().flat_map(|c| c.streams.values_mut()) {
+                    s.view.release_layout()
                 }
             }
             Event::Wake => {
