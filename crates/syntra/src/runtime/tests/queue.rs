@@ -965,3 +965,66 @@ fn a_late_follow_up_binds_to_the_turn_that_already_started() {
     ack(&mut e, log.ticket(|w| matches!(w, Write::Submit { .. })));
     assert_eq!(sends(&log), ["msg", "beta"]);
 }
+
+#[test]
+fn a_direct_message_joins_a_queued_message_that_has_not_started_its_turn() {
+    for kind in [ProviderKind::Claude, ProviderKind::Codex] {
+        let (mut e, log) = engine();
+        let connection = start(&mut e, &log, A, kind);
+        begin(&mut e, A, "one", "request");
+        committed(&mut e, &log, A, "head");
+        finish(&mut e, A, "one", TurnOutcome::Completed);
+        ack(&mut e, log.ticket(|w| matches!(w, Write::Submit { .. })));
+        e.written(connection, Some("head".into()));
+        assert!(view(&log, A).items.is_empty());
+        e.effect(Effect::Submit(submit(A)));
+        ack(&mut e, log.ticket(|w| matches!(w, Write::Save(Effect::EditSession { edit: SessionEdit::Queue(QueueEdit::Add(item)), .. }) if item.message.as_str() == "msg" && item.draft.revision == 5)));
+        assert!(log.ui.lock().unwrap().iter().any(|u| matches!(u, Update::SubmissionResult { message, stored: true, .. } if message.as_str() == "msg")));
+        assert_eq!(view(&log, A).pause, None);
+        assert_eq!(sends(&log), ["head"]);
+        begin(&mut e, A, "two", "head");
+        finish(&mut e, A, "two", TurnOutcome::Completed);
+        ack(&mut e, log.ticket(|w| matches!(w, Write::Submit { .. })));
+        assert_eq!(sends(&log), ["head", "msg"]);
+    }
+}
+
+#[test]
+fn a_codex_message_accepted_before_its_turn_keeps_the_follow_up_waiting() {
+    for direct in [false, true] {
+        for accepted in ["next", "other"] {
+            for started in [false, true] {
+                let (mut e, log, connection) = shared_codex();
+                e.effect(Effect::Submit(Submission { message: "head".into(), ..submit(A) }));
+                let first = log.ticket(|w| matches!(w, Write::Submit { .. }));
+                ack(&mut e, first);
+                let rpc: serde_json::Value = serde_json::from_slice(&log.lines()[0].1).unwrap();
+                assert_eq!(rpc["method"], "turn/start");
+                e.written(connection, Some("head".into()));
+                let feed = |e: &mut Engine, value: serde_json::Value| e.host_event(HostEvent::Line { connection, bytes: serde_json::to_vec(&value).unwrap() });
+                let turn = |status: &str| serde_json::json!({"method":if status == "completed" { "turn/completed" } else { "turn/started" },"params":{"threadId":"thread-1","turn":{"id":"next","status":status}}});
+                feed(&mut e, serde_json::json!({"method":"item/started","params":{"threadId":"thread-1","turnId":"next","item":{"type":"userMessage","id":"u","clientId":"head"}}}));
+                assert_eq!(e.sessions[&A].waiting, None);
+                if started {
+                    feed(&mut e, turn("inProgress"));
+                }
+                if direct {
+                    e.effect(Effect::Submit(Submission { message: "beta".into(), ..submit(A) }));
+                    ack(&mut e, log.ticket(|w| matches!(w, Write::Save(Effect::EditSession { edit: SessionEdit::Queue(QueueEdit::Add(_)), .. }))));
+                } else {
+                    follow_up(&mut e, &log);
+                }
+                assert_eq!(view(&log, A).pause, None);
+                if !started {
+                    feed(&mut e, turn("inProgress"));
+                }
+                feed(&mut e, serde_json::json!({"id":rpc["id"],"result":{"turn":{"id":accepted}}}));
+                assert_eq!(view(&log, A).pause, (accepted == "other").then_some(QueuePause::ChangedTurn));
+                feed(&mut e, turn("completed"));
+                let last = log.ticket(|w| matches!(w, Write::Submit { .. }));
+                assert_eq!(last != first, accepted == "next");
+                assert_eq!(view(&log, A).items.len(), 1);
+            }
+        }
+    }
+}

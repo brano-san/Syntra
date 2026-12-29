@@ -23,14 +23,14 @@ enum Gate {
 }
 
 fn after_submission(session: &Session, connection: ConnectionId) -> Option<Gate> {
-    let unsettled = session.pending.as_ref().map(|p| &p.submission).or(session.resuming.as_ref()).map(|sub| &sub.message).or(session.waiting.as_ref());
+    let unsettled = session.pending.as_ref().map(|p| &p.submission).or(session.resuming.as_ref()).map(|sub| &sub.message).or(session.unconfirmed.as_ref());
     let Some(turn) = &session.state.status().turn else { return unsettled.map(|message| Gate::Starting(connection, message.clone())) };
     if turn.interrupting {
         return Some(Gate::Paused(QueuePause::Stop));
     }
     match (&turn.origin, unsettled) {
         (TurnOrigin::User { message }, _) if session.messages.back() == Some(message) => Some(Gate::Turn(connection, turn.id.clone())),
-        (TurnOrigin::Unknown, Some(message)) if session.meta.provider == ProviderKind::Codex && session.waiting.as_ref() == Some(message) => Some(Gate::Confirming { connection, message: message.clone(), turn: turn.id.clone(), completed: false }),
+        (TurnOrigin::Unknown, Some(message)) if session.meta.provider == ProviderKind::Codex && session.unconfirmed.as_ref() == Some(message) => Some(Gate::Confirming { connection, message: message.clone(), turn: turn.id.clone(), completed: false }),
         _ => None,
     }
 }
@@ -159,6 +159,12 @@ impl Engine {
                 self.publish_one(id);
                 self.commit_session(id);
             }
+            return;
+        }
+        let follows = sub.steer.is_none() && confirmed_slash.is_none() && self.sessions.get(&id).and_then(|s| after_submission(s, s.connection()?)).is_some_and(|gate| !matches!(gate, Gate::Paused(_)));
+        if follows {
+            let draft = Draft { revision: sub.draft_revision, text: sub.text.to_string(), cursor: sub.text.len(), attachments: sub.attachments, ..Default::default() };
+            self.enqueue(id, Arc::new(QueueItem { message: sub.message, draft }), None);
             return;
         }
         let message = sub.message.clone();
@@ -527,11 +533,6 @@ impl Engine {
     }
 
     pub(super) fn confirm_turn(&mut self, id: SessionId, conn: ConnectionId, message: &NativeId, bytes: &[u8]) {
-        let Some(q) = self.queues.get_mut(&id) else { return };
-        let Gate::Confirming { connection: expected, message: key, turn, completed } = &q.gate else { return };
-        if *expected != conn || key != message {
-            return;
-        }
         #[derive(serde::Deserialize)]
         struct Reply {
             result: Started,
@@ -544,12 +545,21 @@ impl Engine {
         struct StartedTurn {
             id: String,
         }
-        if let Ok(reply) = serde_json::from_slice::<Reply>(bytes) {
-            if reply.result.turn.id == turn.as_str() {
-                q.gate = if *completed { Gate::Ready(conn) } else { Gate::Turn(conn, turn.clone()) };
-            } else {
-                self.pause_queue(id, QueuePause::ChangedTurn);
+        let Ok(reply) = serde_json::from_slice::<Reply>(bytes) else { return };
+        if let Some(s) = self.sessions.get_mut(&id).filter(|s| s.connection() == Some(conn) && s.unconfirmed.as_ref() == Some(message)) {
+            s.unconfirmed = None;
+        }
+        let Some(q) = self.queues.get_mut(&id) else { return };
+        match &q.gate {
+            Gate::Confirming { connection, message: key, turn, completed } if *connection == conn && key == message => {
+                if reply.result.turn.id == turn.as_str() {
+                    q.gate = if *completed { Gate::Ready(conn) } else { Gate::Turn(conn, turn.clone()) };
+                } else {
+                    self.pause_queue(id, QueuePause::ChangedTurn);
+                }
             }
+            Gate::Starting(connection, key) if *connection == conn && key == message => self.pause_queue(id, QueuePause::ChangedTurn),
+            _ => {}
         }
     }
 

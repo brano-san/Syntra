@@ -63,6 +63,15 @@ impl Engine {
                     slot.waiting = None;
                     slot.permitted = None;
                 }
+                let settled = match &event {
+                    AgentEvent::MessageAccepted { .. } if slot.meta.provider == ProviderKind::Codex => false,
+                    AgentEvent::UserTurnConfirmed { message, .. } => slot.unconfirmed.as_ref() == Some(message),
+                    AgentEvent::TurnEnded { turn, .. } => slot.state.status().turn.as_ref().is_some_and(|t| t.id == *turn && t.origin == TurnOrigin::Unknown),
+                    _ => key.is_some() && key == slot.unconfirmed.as_ref(),
+                };
+                if settled {
+                    slot.unconfirmed = None;
+                }
             }
             slot.text_only = matches!(event, AgentEvent::TextDelta { .. }) && (slot.text_only || !slot.state.has_changes());
             let capture = scope == Scope::Foreground && matches!(&event, AgentEvent::TurnStarted { turn, .. } if !slot.state.during(&scope, turn));
@@ -219,6 +228,7 @@ impl Engine {
             return;
         }
         let Some(Pending { submission: Submission { steer, text, attachments, message, mut settings, .. }, confirmed_slash, .. }) = s.pending.take() else { return };
+        let steering = steer.is_some();
         let command = if let Some((expected, turn)) = steer {
             if expected != conn || !s.during(&turn) || s.state.status().turn.as_ref().is_some_and(|t| t.interrupting) {
                 self.reject(id, Some(message), RejectReason::StaleTurn);
@@ -248,6 +258,9 @@ impl Engine {
             }
         };
         s.permitted = Some(message.clone());
+        if !steering {
+            s.unconfirmed = Some(message.clone());
+        }
         s.waiting = Some(message);
         let now = self.ms;
         self.call(conn, |a, out| a.command(now, id, command, out));
