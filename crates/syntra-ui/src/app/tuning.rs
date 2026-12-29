@@ -152,6 +152,15 @@ impl App {
         self.surface.hits.iter().find(|h| self.surface.actions[h.action].1 == A::Open(Panel::Select(id, Selector::Effort))).map_or(Rect::default(), |h| h.area)
     }
 
+    pub(super) fn follow_tuning_anchor(&self, pop: &mut Popup, id: SessionId) {
+        if pop.anchor == Rect::default() || self.splits.moved {
+            let anchor = self.tuning_anchor(id);
+            if anchor != Rect::default() {
+                pop.anchor = anchor;
+            }
+        }
+    }
+
     pub(super) fn tuning_back(&mut self) -> bool {
         let Some(Panel::Select(id, Selector::Model)) = self.popup.as_ref().map(|p| &p.kind) else { return false };
         if self.chats.get(id).is_some_and(|c| self.direct_model(c)) {
@@ -262,9 +271,7 @@ impl App {
         let (p, k) = (ui.palette, ui.scale);
         let w = (292. * k).min((self.size.w - 12. * k).max(k));
         let h = 138. * k;
-        if pop.anchor == Rect::default() {
-            pop.anchor = self.tuning_anchor(id);
-        }
+        self.follow_tuning_anchor(pop, id);
         let a = pop.anchor;
         let (x, y) = if a == Rect::default() { ((self.size.w - w) * 0.5, (self.size.h - h) * 0.5) } else { (a.x, if a.y >= self.size.h - a.bottom() { a.y - h - 4. * k } else { a.bottom() + 3. * k }) };
         let r = Rect::new(x.clamp(6. * k, (self.size.w - w - 6. * k).max(6. * k)), y.clamp(6. * k, (self.size.h - h - 6. * k).max(6. * k)), w, h);
