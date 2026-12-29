@@ -101,3 +101,31 @@ fn settings_recognize_portal_variants() {
     assert_eq!(event(APPEARANCE, "reduced-motion", 1), Some(Event::ReducedMotion(true)));
     assert_eq!(event("other", "color-scheme", 2), None);
 }
+
+#[test]
+fn marked_menu_items_report_checked_state_and_value_with_help() {
+    let mut hub = Hub { windows: Vec::new(), events: Vec::new() };
+    let frame = |on, value: &str| {
+        let mut switch = node(2, Some(1), Role::MenuItem);
+        switch.mark = Some(Mark::Toggle(on));
+        switch.value = Some(value.into());
+        switch.help = Some("Reduces spacing".into());
+        let mut choice = node(3, Some(1), Role::MenuItem);
+        choice.mark = Some(Mark::Choice(on));
+        Win::build(Tree { nodes: vec![node(1, None, Role::Window), switch, choice], focus: None }, (0, 0), true)
+    };
+    update(&mut hub, frame(false, "Off"));
+    hub.events.clear();
+    update(&mut hub, frame(true, "On"));
+    let info = |id| node_info(locate(&hub, &Ref::Node(1, id)).unwrap());
+    assert_eq!(info(2).description, "On · Reduces spacing");
+    assert_eq!((info(2).role.0, info(3).role.0), (8, 45));
+    for id in [2, 3] {
+        let states = info(id).states;
+        assert_ne!(states[0] & (1 << 4), 0);
+        assert_ne!(states[1] & (1 << (41 - 32)), 0);
+        assert_eq!(states[0] & (1 << 22 | 1 << 23), 0);
+        assert!(hub.events.contains(&state_event(Ref::Node(1, id), "checked", true)));
+    }
+    assert!(hub.events.contains(&Ev::object(Ref::Node(1, 2), "PropertyChange", "accessible-description", 0, V::S("On · Reduces spacing".into()))));
+}

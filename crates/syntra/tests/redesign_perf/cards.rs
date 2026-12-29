@@ -269,7 +269,7 @@ fn active_menu() {
         invoke(&mut scene, &mut desk, Role::MenuItem, if ru { "Показывать чатов" } else { "Visible chats" });
         frame(&mut scene, &mut screen);
         let tree = scene.accessibility().unwrap();
-        assert!(tree.nodes.iter().any(|n| n.role == Role::MenuItem && n.name == "6" && n.selected == Some(true)));
+        assert!(tree.nodes.iter().any(|n| n.role == Role::MenuItem && n.name == "6" && n.mark == Some(syntra_gfx::a11y::Mark::Choice(true))));
         shot(&mut screen, &format!("count-{dpi}"), w, h);
         invoke(&mut scene, &mut desk, Role::MenuItem, "2");
         frame(&mut scene, &mut screen);

@@ -1,6 +1,6 @@
 use syntra_gfx::input::Event;
 
-use syntra_gfx::a11y::{Node, Role, Tree};
+use syntra_gfx::a11y::{Mark, Node, Role, Tree};
 use std::collections::{VecDeque, HashMap};
 use std::sync::{Arc, Mutex};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM, LRESULT, E_FAIL, E_POINTER, E_OUTOFMEMORY};
@@ -44,6 +44,23 @@ impl View {
 
 fn selectable(role: Role) -> bool {
     matches!(role, Role::Tab | Role::TreeItem | Role::ListItem)
+}
+fn toggled(n: &Node) -> Option<bool> {
+    match (n.role, n.mark) {
+        (Role::ToggleButton, _) => Some(n.selected.unwrap_or(false)),
+        (Role::MenuItem, Some(Mark::Toggle(on))) => Some(on),
+        _ => None,
+    }
+}
+fn chosen(n: &Node) -> Option<bool> {
+    match (n.role, n.mark) {
+        (Role::MenuItem, Some(Mark::Choice(on))) => Some(on),
+        (role, _) if selectable(role) => Some(n.selected.unwrap_or(false)),
+        _ => None,
+    }
+}
+fn valued(n: &Node) -> bool {
+    n.role == Role::Edit || n.role == Role::MenuItem && n.value.is_some() && toggled(n).is_none()
 }
 fn container(role: Role) -> bool {
     matches!(role, Role::TabList | Role::Tree | Role::List)
@@ -137,8 +154,7 @@ fn changes(old: &View, new: &View, mut notify: impl FnMut(u64, Change)) {
         if focused && !was_focused {
             notify(n.id, Change::Event(UIA_AutomationFocusChangedEventId));
         }
-        let selected = n.selected.unwrap_or(false);
-        if selectable(n.role) && selected && !prev.is_some_and(|p| p.selected == Some(true)) {
+        if chosen(n) == Some(true) && prev.and_then(chosen) != Some(true) {
             notify(n.id, Change::Event(UIA_SelectionItem_ElementSelectedEventId));
         }
         if matches!(n.role, Role::Status | Role::Alert) && prev.is_none_or(|o| o.name != n.name || o.value != n.value) {
@@ -173,12 +189,16 @@ fn changes(old: &View, new: &View, mut notify: impl FnMut(u64, Change)) {
         if o.expanded != n.expanded {
             property(UIA_ExpandCollapseExpandCollapseStatePropertyId, int(expansion_state(o.expanded).0), int(expansion_state(n.expanded).0));
         }
-        let was_selected = o.selected.unwrap_or(false);
-        if was_selected != selected {
-            if n.role == Role::ToggleButton {
-                property(UIA_ToggleToggleStatePropertyId, int(toggle_state(was_selected).0), int(toggle_state(selected).0));
-            } else if selectable(n.role) {
-                property(UIA_SelectionItemIsSelectedPropertyId, flag(was_selected), flag(selected));
+        if let Some(on) = toggled(n) {
+            let before = toggled(o).unwrap_or(false);
+            if before != on {
+                property(UIA_ToggleToggleStatePropertyId, int(toggle_state(before).0), int(toggle_state(on).0));
+            }
+        }
+        if let Some(on) = chosen(n) {
+            let before = chosen(o).unwrap_or(false);
+            if before != on {
+                property(UIA_SelectionItemIsSelectedPropertyId, flag(before), flag(on));
             }
         }
     }
@@ -286,15 +306,18 @@ impl IRawElementProviderSimple_Impl for Element_Impl {
     }
 
     fn GetPatternProvider(&self, pattern: UIA_PATTERN_ID) -> Result<IUnknown> {
-        let (role, level) = self.with(|t, k| (t.nodes[k].role, t.nodes[k].expanded))?;
+        let (role, level, value, choice, toggle) = self.with(|t, k| {
+            let n = &t.nodes[k];
+            (n.role, n.expanded, valued(n), chosen(n).is_some(), toggled(n).is_some())
+        })?;
         let me = self.to_object();
         match pattern {
             id if id == UIA_ScrollItemPatternId && matches!(role, Role::ListItem | Role::TreeItem) => me.to_interface::<IScrollItemProvider>().cast(),
             id if id == UIA_InvokePatternId && Element::invokable(role) => me.to_interface::<IInvokeProvider>().cast(),
             id if id == UIA_SelectionPatternId && container(role) => me.to_interface::<ISelectionProvider>().cast(),
-            id if id == UIA_ValuePatternId && role == Role::Edit => me.to_interface::<IValueProvider>().cast(),
-            id if id == UIA_SelectionItemPatternId && selectable(role) => me.to_interface::<ISelectionItemProvider>().cast(),
-            id if id == UIA_TogglePatternId && role == Role::ToggleButton => me.to_interface::<IToggleProvider>().cast(),
+            id if id == UIA_ValuePatternId && value => me.to_interface::<IValueProvider>().cast(),
+            id if id == UIA_SelectionItemPatternId && choice => me.to_interface::<ISelectionItemProvider>().cast(),
+            id if id == UIA_TogglePatternId && toggle => me.to_interface::<IToggleProvider>().cast(),
             id if id == UIA_ExpandCollapsePatternId && level.is_some() => me.to_interface::<IExpandCollapseProvider>().cast(),
             _ => Err(Error::empty()),
         }
@@ -313,9 +336,9 @@ impl IRawElementProviderSimple_Impl for Element_Impl {
                 id if id == UIA_IsKeyboardFocusablePropertyId => flag(n.focusable),
                 id if id == UIA_LiveSettingPropertyId && n.role == Role::Status => int(Polite.0),
                 id if id == UIA_LiveSettingPropertyId && n.role == Role::Alert => int(Assertive.0),
-                id if id == UIA_SelectionItemIsSelectedPropertyId => flag(n.selected.unwrap_or(false)),
+                id if id == UIA_SelectionItemIsSelectedPropertyId => flag(chosen(n).unwrap_or(false)),
                 id if id == UIA_ExpandCollapseExpandCollapseStatePropertyId && n.expanded.is_some() => int(expansion_state(n.expanded).0),
-                id if id == UIA_ToggleToggleStatePropertyId => int(toggle_state(n.selected.unwrap_or(false)).0),
+                id if id == UIA_ToggleToggleStatePropertyId => int(toggle_state(toggled(n).unwrap_or(false)).0),
                 id if id == UIA_PositionInSetPropertyId && n.position.is_some() => int(n.position.map_or(0, |p| p.index as i32 + 1)),
                 id if id == UIA_SizeOfSetPropertyId && n.position.is_some() => int(n.position.map_or(0, |p| p.size as i32)),
                 id if id == UIA_AutomationIdPropertyId && n.id != self.hub.root => text(&format!("{:x}", n.id)),
@@ -486,6 +509,9 @@ impl IValueProvider_Impl for Element_Impl {
         if value.is_null() {
             return Err(E_POINTER.into());
         }
+        if self.with(|t, k| t.nodes[k].role != Role::Edit)? {
+            return Err(Error::from_hresult(HRESULT(UIA_E_INVALIDOPERATION as i32)));
+        }
         // SAFETY: UIA supplies a NUL terminated UTF-16 value during this call.
         let value = unsafe { value.to_string() }.map_err(|_| Error::from_hresult(E_FAIL))?;
         self.post(Event::A11ySetValue { id: self.id, value })
@@ -496,7 +522,7 @@ impl IValueProvider_Impl for Element_Impl {
     }
 
     fn IsReadOnly(&self) -> Result<BOOL> {
-        Ok(self.with(|t, k| !t.nodes[k].enabled)?.into())
+        Ok(self.with(|t, k| t.nodes[k].role != Role::Edit || !t.nodes[k].enabled)?.into())
     }
 }
 
@@ -514,11 +540,15 @@ impl ISelectionItemProvider_Impl for Element_Impl {
     }
 
     fn IsSelected(&self) -> Result<BOOL> {
-        Ok(self.with(|t, k| t.nodes[k].selected.unwrap_or(false))?.into())
+        Ok(self.with(|t, k| chosen(&t.nodes[k]).unwrap_or(false))?.into())
     }
 
     fn SelectionContainer(&self) -> Result<IRawElementProviderSimple> {
-        let parent = self.with(|t, k| t.nodes[k].parent)?.ok_or_else(gone)?;
+        let (role, parent) = self.with(|t, k| (t.nodes[k].role, t.nodes[k].parent))?;
+        if role == Role::MenuItem {
+            return Err(Error::empty());
+        }
+        let parent = parent.ok_or_else(gone)?;
         Ok(Element { hub: self.hub.clone(), id: parent }.into())
     }
 }
@@ -537,7 +567,7 @@ impl IToggleProvider_Impl for Element_Impl {
     }
 
     fn ToggleState(&self) -> Result<ToggleState> {
-        Ok(toggle_state(self.with(|t, k| t.nodes[k].selected.unwrap_or(false))?))
+        Ok(toggle_state(self.with(|t, k| toggled(&t.nodes[k]).unwrap_or(false))?))
     }
 }
 #[cfg(test)]

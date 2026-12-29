@@ -1058,7 +1058,7 @@ impl App {
                     super::paint::center(ui, b, provider.label(), Style::Control, if current { p.text } else { p.secondary });
                     let action = if c.started || current { A::Disabled } else { A::Provider(c.meta.id, provider) };
                     if let Some(n) = sf.put(b, action, Role::MenuItem, provider.label()) {
-                        n.selected = Some(current);
+                        n.mark = Some(Mark::Choice(current));
                         if c.started {
                             n.show_help = true;
                             n.help = Some(l.t(L::Locked).into())
@@ -1266,7 +1266,8 @@ impl App {
                 ui.label(text, &item.name, Style::Control, color);
             }
             if let Some(n) = sf.put(rr, item.action.clone(), if enabled { Role::MenuItem } else { Role::Text }, &item.name) {
-                n.selected = item.checked.or(Some(i == pop.selected));
+                n.selected = Some(i == pop.selected);
+                n.mark = item.checked.map(if matches!(item.action, A::Import(import::Choice::Select(_) | import::Choice::Recover(_))) { Mark::Toggle } else { Mark::Choice });
                 n.value.clone_from(&item.value);
                 if !item.detail.is_empty() && item.detail != item.name && !matches!(item.action, A::Import(import::Choice::Destinations)) {
                     n.help = Some(item.detail.clone());

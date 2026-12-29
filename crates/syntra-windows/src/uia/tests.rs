@@ -96,3 +96,69 @@ fn diff_notifies_only_affected_parents_and_all_changed_properties() {
         assert!(properties.contains(&(3, key)));
     }
 }
+
+#[test]
+fn marked_menu_items_expose_toggle_selection_and_value_patterns() -> Result<()> {
+    let r = Rect::new(1., 2., 120., 20.);
+    let mut switch = Node::new(2, Some(1), Role::MenuItem, "Compact sidebar", r);
+    switch.selected = Some(true);
+    switch.mark = Some(Mark::Toggle(false));
+    switch.value = Some("Off".into());
+    let mut choice = Node::new(3, Some(1), Role::MenuItem, "Dark", r);
+    choice.mark = Some(Mark::Choice(true));
+    let mut list = Node::new(4, Some(1), Role::MenuItem, "Theme", r);
+    list.value = Some("Dark".into());
+    let mut tree = Tree { nodes: vec![Node::new(1, None, Role::Window, "Window", r), switch, choice, list], focus: None };
+    let old = View::new(tree.clone());
+    tree.nodes[1].mark = Some(Mark::Toggle(true));
+    tree.nodes[2].mark = Some(Mark::Choice(false));
+    let mut events = Vec::new();
+    changes(&old, &View::new(tree.clone()), |id, change| {
+        if let Change::Property(key, before, after) = change {
+            events.push((id, key, before, after));
+        }
+    });
+    assert!(events == [(2, UIA_ToggleToggleStatePropertyId, int(0), int(1)), (3, UIA_SelectionItemIsSelectedPropertyId, flag(true), flag(false))]);
+    // SAFETY: The STA owns the message-only window and all providers are released before teardown.
+    unsafe {
+        OleInitialize(None)?;
+        let hwnd = CreateWindowExW(Default::default(), w!("STATIC"), None, WS_CHILD, 0, 0, 20, 20, Some(HWND_MESSAGE), None, None, None)?;
+        let a = Access::new(hwnd, old.tree).unwrap();
+        let element = |id| -> IRawElementProviderSimple { Element { hub: a.hub.clone(), id }.into() };
+        let toggle: IToggleProvider = element(2).GetPatternProvider(UIA_TogglePatternId)?.cast()?;
+        assert_eq!(toggle.ToggleState()?, ToggleState_Off);
+        assert!(element(2).GetPatternProvider(UIA_SelectionItemPatternId).is_err());
+        assert!(element(2).GetPatternProvider(UIA_ValuePatternId).is_err());
+        let item: ISelectionItemProvider = element(3).GetPatternProvider(UIA_SelectionItemPatternId)?.cast()?;
+        assert!(item.IsSelected()?.as_bool());
+        assert!(item.SelectionContainer().is_err());
+        assert!(element(3).GetPatternProvider(UIA_TogglePatternId).is_err());
+        let value: IValueProvider = element(4).GetPatternProvider(UIA_ValuePatternId)?.cast()?;
+        assert_eq!(String::from_utf16_lossy(&value.Value()?), "Dark");
+        assert!(value.IsReadOnly()?.as_bool());
+        assert!(value.SetValue(w!("Light")).is_err());
+        a.update(|_| Some(tree));
+        assert_eq!(toggle.ToggleState()?, ToggleState_On);
+        toggle.Toggle()?;
+        assert_eq!(a.next_event(), Some(Event::A11yInvoke(2)));
+        drop((toggle, item, value, a));
+        DestroyWindow(hwnd)?;
+        OleUninitialize();
+    }
+    Ok(())
+}
+
+#[test]
+fn a_ticking_clock_next_to_the_status_is_not_a_live_region_change() {
+    let r = Rect::default();
+    let frame = |stage: &str, time: &str| View::new(Tree { nodes: vec![Node::new(1, None, Role::Window, "Window", r), Node::new(2, Some(1), Role::Status, stage, r), Node::new(3, Some(1), Role::Text, time, r)], focus: None });
+    let live = |old: &View, new: &View| {
+        let mut count = 0;
+        changes(old, new, |_, change| count += usize::from(matches!(change, Change::Event(id) if id == UIA_LiveRegionChangedEventId)));
+        count
+    };
+    let start = frame("Working", "1s");
+    let next = frame("Working", "2s");
+    assert_eq!(live(&start, &next), 0);
+    assert_eq!(live(&next, &frame("Stopping", "3s")), 1);
+}

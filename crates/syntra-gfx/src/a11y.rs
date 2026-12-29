@@ -27,6 +27,12 @@ pub enum Role {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mark {
+    Toggle(bool),
+    Choice(bool),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SetPosition {
     pub index: u32,
     pub size: u32,
@@ -52,6 +58,7 @@ pub struct Node {
     pub focusable: bool,
     pub enabled: bool,
     pub selected: Option<bool>,
+    pub mark: Option<Mark>,
     pub expanded: Option<bool>,
     pub position: Option<SetPosition>,
 }
@@ -62,7 +69,7 @@ impl Node {
     }
 
     pub fn new(id: u64, parent: Option<u64>, role: Role, name: impl Into<String>, bounds: Rect) -> Self {
-        Self { id, parent, role, name: name.into(), value: None, text_selection: None, help: None, show_help: false, bounds, focusable: false, enabled: true, selected: None, expanded: None, position: None }
+        Self { id, parent, role, name: name.into(), value: None, text_selection: None, help: None, show_help: false, bounds, focusable: false, enabled: true, selected: None, mark: None, expanded: None, position: None }
     }
 }
 

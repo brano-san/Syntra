@@ -635,7 +635,7 @@ impl App {
                     return;
                 }
             }
-            if (p.confirmation() || matches!(p.kind, Panel::Workers(..) | Panel::Select(_, Selector::Effort))) && matches!(k, Left | Right | Tab | Up | Down | PageUp | PageDown) {
+            if (p.confirmation() || matches!(p.kind, Panel::Settings | Panel::Workers(..) | Panel::Select(_, Selector::Effort))) && matches!(k, Left | Right | Tab | Up | Down | PageUp | PageDown) {
                 self.tabbed = true;
             }
             if (matches!(k, Up | Down | Tab | PageDown | PageUp) || p.confirmation() && matches!(k, Left | Right)) && !p.entries.is_empty() {
@@ -1311,6 +1311,9 @@ impl App {
                         focus_changed = std::mem::take(&mut self.tabbed);
                     }
                     if let Some(index) = p.entries.iter().position(|item| item.action != Action::Disabled && Some(&item.action) == a.as_ref()) {
+                        if p.kind == Panel::Settings && p.selected != index {
+                            focus_changed = std::mem::take(&mut self.tabbed);
+                        }
                         p.selected = index
                     }
                 }

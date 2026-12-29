@@ -17,7 +17,7 @@ use syntra_core::session::{Activity, Batch, Change, Link, SessionStatus};
 use syntra_core::target::{Target, TargetPath};
 use syntra_core::transcript::{BlockId, Body, Delivery, Patch};
 use syntra_core::workers::{Workers, Indicator};
-use syntra_gfx::a11y::{Node, Role, Tree};
+use syntra_gfx::a11y::{Mark, Node, Role, Tree};
 use syntra_gfx::input::*;
 use syntra_gfx::render::{Color, Rect};
 use syntra_gfx::shell::{WindowCx, FrameInfo, FrameOutcome};

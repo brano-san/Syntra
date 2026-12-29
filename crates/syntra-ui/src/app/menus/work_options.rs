@@ -164,7 +164,8 @@ impl App {
                 ui.gfx.dl.check(Rect::new(row.right() - 23. * k, row.y + item_h * 0.5 - 7. * k, 14. * k, 14. * k), p.accent);
             }
             if let Some(node) = sf.put(row, item.action.clone(), Role::MenuItem, &item.name) {
-                node.selected = item.checked;
+                node.selected = Some(pop.selected == i);
+                node.mark = item.checked.map(Mark::Choice);
             }
         }
         ui.gfx.dl.confine(first, view);
