@@ -122,22 +122,26 @@ impl Journal {
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e),
             };
-            let key = path.with_extension("lease");
-            let lease = guard(&key)?;
+            return Self::begin(path, file, ts);
+        }
+        Err(io::ErrorKind::AlreadyExists.into())
+    }
+
+    fn begin(path: PathBuf, file: File, ts: u128) -> io::Result<Self> {
+        let log = path.clone();
+        let key = path.with_extension("lease");
+        let opened = guard(&key).and_then(move |lease| {
             lease.try_lock()?;
             let mut journal = Self { path, file, lease, bytes: 0, burst: (Instant::now(), 0), suppressed: 0 };
             let build = if cfg!(debug_assertions) { "debug" } else { "release" };
-            let header = format!("{ts} INFO app app.build version={} platform={} arch={} build={build}\n", env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH);
-            if let Err(error) = journal.write(&header) {
-                let path = journal.path.clone();
-                drop(journal);
-                let _ = fs::remove_file(path);
-                let _ = fs::remove_file(key);
-                return Err(error);
-            }
-            return Ok(journal);
+            journal.write(&format!("{ts} INFO app app.build version={} platform={} arch={} build={build}\n", env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH))?;
+            Ok(journal)
+        });
+        if opened.is_err() {
+            let _ = fs::remove_file(log);
+            let _ = fs::remove_file(key);
         }
-        Err(io::ErrorKind::AlreadyExists.into())
+        opened
     }
 
     fn append(&mut self, line: &str) -> io::Result<()> {

@@ -119,6 +119,18 @@ fn a_blocked_log_reopens_after_a_pause() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+#[test]
+fn a_log_that_cannot_be_locked_is_not_left_behind() {
+    let dir = folder("logs-lease");
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("syntra-0000000000000001-0000000001-00000000000.log");
+    fs::create_dir(path.with_extension("lease")).unwrap();
+    let file = File::create_new(&path).unwrap();
+    assert!(Journal::begin(path.clone(), file, 1).is_err() && !path.exists());
+    drop(Journal::open(&dir).unwrap());
+    fs::remove_dir_all(dir).unwrap();
+}
+
 #[cfg(windows)]
 #[test]
 fn an_undeletable_old_log_does_not_stop_a_new_one() {
