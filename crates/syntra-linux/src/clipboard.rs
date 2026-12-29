@@ -1,10 +1,13 @@
 use crate::uri;
 use syntra_gfx::input::{ClipboardContent, Event, DropPhase};
+mod handoff;
 mod requests;
+pub(crate) use handoff::Handoff;
 pub use requests::Requests;
 use std::sync::{Arc, Weak};
 use winit::data_transfer::{DataTransferId, DataTransferSendBuilder, TypeHint, TypedData};
 use winit::event_loop::{ActiveEventLoop, AsyncRequestSerial, DndAction};
+use winit::platform::wayland::ActiveEventLoopExtWayland;
 
 const PNG: TypeHint = TypeHint::Image { extension_hint: Some("png") };
 mod png;
@@ -32,6 +35,10 @@ impl Clipboard {
         }
         self.owned = Arc::downgrade(&data);
         true
+    }
+    pub fn hand_over(&self, el: &dyn ActiveEventLoop) -> Option<Handoff> {
+        let data = self.owned.upgrade().filter(|_| !el.is_wayland())?;
+        Handoff::start(el.create_proxy(), if data.kind == PNG { &[c"image/png"] } else { &[c"UTF8_STRING", c"text/plain;charset=utf-8", c"text/plain"] })
     }
     pub fn cancel(&mut self) {
         self.primary = None;

@@ -20,12 +20,14 @@ macro_rules! library_api {
     };
 }
 
+mod activation;
 mod atspi;
 mod clipboard;
 mod dbus;
 mod fonts;
 mod gl;
 mod input;
+mod signals;
 mod text;
 mod uri;
 mod window;
