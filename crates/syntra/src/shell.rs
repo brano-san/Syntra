@@ -7,7 +7,7 @@ use crate::notifications::Desktop;
 use syntra_ui::app::notifications::Request as NotificationRequest;
 use crate::locale;
 use crate::runtime::Runtime;
-use crossbeam_channel::{Receiver, Sender, bounded};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded};
 use crate::runtime::ports::Error;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use syntra_core::ids::SessionId;
@@ -33,9 +33,32 @@ const RETRY: Duration = Duration::from_millis(4);
 const SHOW_WITHIN: Duration = Duration::from_millis(500);
 const ASK_PROVIDERS_AFTER: Duration = Duration::from_millis(1200);
 const ZONE_LIFETIME_MS: u64 = 86_400_000;
+const ALARM_STEP_MS: i64 = 60_000;
 
 fn wall_clock() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_millis() as i64)
+}
+
+struct Alarm {
+    deadline: i64,
+    _cancel: Sender<()>,
+}
+
+impl Alarm {
+    fn set(deadline: i64, waker: Arc<dyn Waker>) -> std::io::Result<Self> {
+        let (cancel, cancelled) = bounded(0);
+        thread::Builder::new().name("reset-reminder".into()).spawn(move || loop {
+            let left = deadline.saturating_sub(wall_clock());
+            if left <= 0 {
+                waker.wake();
+                return;
+            }
+            if cancelled.recv_timeout(Duration::from_millis(left.min(ALARM_STEP_MS) as u64)) != Err(RecvTimeoutError::Timeout) {
+                return;
+            }
+        })?;
+        Ok(Self { deadline, _cancel: cancel })
+    }
 }
 
 pub struct Shell {
@@ -56,6 +79,7 @@ pub struct Shell {
     asked: HashSet<Target>,
     local_due: Option<Instant>,
     zone: Option<(i64, Zone)>,
+    alarm: Option<Alarm>,
     initialized: bool,
     russian_system: bool,
     russian: bool,
@@ -92,6 +116,7 @@ impl Shell {
             asked: HashSet::new(),
             local_due: None,
             zone: None,
+            alarm: None,
             initialized: false,
             russian_system,
             russian: false,
@@ -203,6 +228,13 @@ impl Shell {
             let zone = Zone::around(now, locale::utc_offset_ms);
             self.app.set_zone(zone.clone());
             self.zone = Some((now, zone));
+        }
+    }
+
+    fn follow_reminders(&mut self) {
+        let deadline = self.app.remind_resets(wall_clock());
+        if self.alarm.as_ref().map(|alarm| alarm.deadline) != deadline {
+            self.alarm = deadline.zip(self.waker.clone()).and_then(|(deadline, waker)| Alarm::set(deadline, waker).ok());
         }
     }
 
@@ -473,6 +505,7 @@ impl Shell {
             cx.hide();
         }
         self.sync_monitor();
+        self.follow_reminders();
         if let Some(desktop) = &mut self.desktop {
             desktop.post(&mut self.app, self.waker.as_ref());
             desktop.receive(&mut self.app, cx);

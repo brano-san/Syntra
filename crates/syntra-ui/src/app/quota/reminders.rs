@@ -23,6 +23,7 @@ impl Reset {
 pub(in crate::app) struct Reminders {
     pending: Vec<Arc<Reset>>,
     shown: Vec<Arc<Reset>>,
+    alerted: Vec<Arc<Reset>>,
     notice: Option<(Arc<Reset>, Instant)>,
 }
 
@@ -82,7 +83,32 @@ impl App {
         if r.notice.as_ref().is_some_and(|(key, _)| !self.valid_reset(key)) {
             r.notice = None;
         }
+        r.alerted.retain(|k| r.pending.contains(k));
         self.resets = r;
+    }
+
+    pub fn remind_resets(&mut self, now: i64) -> Option<i64> {
+        if self.closing || self.resets.pending.is_empty() {
+            return None;
+        }
+        if self.attention.background() {
+            let due: Vec<_> = self.resets.pending.iter().filter(|key| key.deadline <= now && !self.resets.alerted.contains(key) && self.valid_reset(key)).cloned().collect();
+            for key in due {
+                self.attention.notify();
+                self.alert_reset(&key);
+                self.resets.alerted.push(key);
+            }
+        }
+        self.resets.pending.iter().map(|key| key.deadline).filter(|deadline| *deadline > now).min()
+    }
+
+    fn alert_reset(&mut self, key: &Reset) {
+        let prefs = self.settings.notifications;
+        let Some((_, m)) = key.current(&self.quota).filter(|_| prefs.desktop) else { return };
+        let l = self.lang();
+        let title = format!("{} · {} · {}", key.scope.provider.label(), l.target(&key.scope.target), window(l, m));
+        let body = if l.0 { "Расчётное время сброса лимита наступило. Доступность не проверялась." } else { "The estimated limit reset time has passed. Availability has not been checked." };
+        self.desktop.push(notifications::Request::Show(notifications::Alert { destination: None, title, body: body.into(), sound: prefs.sounds, quiet: prefs.quiet }));
     }
 
     fn poll_resets(&mut self, ms: i64, now: Instant, available: bool) -> Option<Duration> {
@@ -98,7 +124,7 @@ impl App {
                 Some(Duration::from_millis(next.deadline.saturating_sub(ms).min(60_000) as u64))
             } else if self.attention.background() {
                 self.attention.notify();
-                None
+                self.remind_resets(ms).map(|deadline| Duration::from_millis(deadline.saturating_sub(ms).min(60_000) as u64))
             } else if available {
                 let key = r.pending.remove(index);
                 r.shown.push(key.clone());
