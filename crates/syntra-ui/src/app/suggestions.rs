@@ -325,7 +325,13 @@ impl App {
         }
         let prefix = &draft.text[..end];
         let skill = prefix.starts_with('$') && chat.meta.provider == ProviderKind::Codex;
-        if end == draft.text.len() && end <= 97 && (skill || prefix.starts_with('/')) && !prefix.contains(char::is_whitespace) && (inserted >= end || previous.as_ref().is_some_and(|p| !p.commands.is_empty())) {
+        if self.commands_closed == Some(session) && (inserted >= end || !prefix.starts_with(['/', '$'])) {
+            self.commands_closed = None;
+        }
+        if end == draft.text.len() && end <= 97 && (skill || prefix.starts_with('/')) && !prefix.contains(char::is_whitespace) {
+            if self.commands_closed == Some(session) {
+                return;
+            }
             let mut menu = Suggestions::new(session, chat, 0);
             menu.query = prefix[usize::from(!skill)..].to_lowercase();
             let l = self.lang();
@@ -434,7 +440,12 @@ impl App {
             return false;
         }
         match key {
-            Key::Escape => self.suggestions = None,
+            Key::Escape => {
+                if !p.commands.is_empty() {
+                    self.commands_closed = Some(p.session);
+                }
+                self.suggestions = None;
+            }
             Key::Down | Key::Up => {
                 p.step(if key == Key::Down { 1 } else { -1 });
                 if let Some(text) = p.rows.get(p.selected) {
@@ -455,6 +466,10 @@ impl App {
                     }
                     self.suggestions = None;
                     return true;
+                }
+                if key == Key::Enter && !p.pending && p.rows.is_empty() {
+                    self.suggestions = None;
+                    return false;
                 }
                 if key == Key::Enter && !p.navigated && p.commands.get(p.selected).is_some_and(|c| !c.name().eq_ignore_ascii_case(&p.query)) {
                     self.suggestions = None;
