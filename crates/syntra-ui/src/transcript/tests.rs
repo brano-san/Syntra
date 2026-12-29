@@ -923,8 +923,16 @@ fn options_wrap_preserve_order_and_decisions_reopen() {
 #[test]
 fn keyboard_focus_only_and_question_choice_includes_description() {
     let mut req = pending();
-    req.subject =
-        ApprovalSubject::Questions(vec![Question { id: "choice".into(), header: "Language".into(), text: "Choose".into(), multiple: false, free_text: true, secret: false, optional: false, choices: vec![QuestionChoice { label: "English".into(), description: "Use English".into() }] }]);
+    req.subject = ApprovalSubject::Questions(vec![Question {
+        id: "choice".into(),
+        header: "Language".into(),
+        text: "Choose".into(),
+        multiple: false,
+        free_text: true,
+        secret: false,
+        optional: false,
+        choices: vec![QuestionChoice { label: "English".into(), description: "Use English".into() }],
+    }]);
     req.options[0].kind = ApprovalChoice::Answer;
     let mut t = interactive(req);
     t.frame();
