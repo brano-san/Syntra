@@ -30,3 +30,4 @@ PREFIX=/usr/local DESTDIR="$temp/install" sh scripts/install-linux.sh ./bin/synt
 [[ $("$temp/install/usr/local/bin/syntra" --version) == "Syntra $version" ]]
 test -e "$temp/install/usr/local/share/applications/syntra.desktop"
 test -e "$temp/install/usr/local/share/icons/hicolor/512x512/apps/syntra.png"
+test ! -e "$temp/install/usr/local/share/icons/hicolor/1024x1024"

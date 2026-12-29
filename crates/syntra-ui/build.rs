@@ -6,7 +6,7 @@ use std::{
 };
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    const SOURCE: &str = "../../assets/icon/hicolor/1024x1024/apps/syntra.png";
+    const SOURCE: &str = "../../assets/icon/syntra-1024.png";
     const SIDE: usize = 320;
     println!("cargo:rerun-if-changed={SOURCE}");
     let mut image = png::Decoder::new(BufReader::new(File::open(SOURCE)?)).read_info()?;
