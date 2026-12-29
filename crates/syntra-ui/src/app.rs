@@ -524,6 +524,7 @@ impl Stream {
         Self { latest: Default::default(), draw: Vec::new(), leaves: vec![], view: TranscriptView::new(id, state), document: Document::default(), through: 0, history_request: None, visible: 0..0, bounds: Rect::default(), shift: 0., loading }
     }
 }
+type Origin = (Option<Field>, Option<SessionId>);
 struct Chat {
     clearing: Option<Box<Chat>>,
     clear_failed: bool,
@@ -551,6 +552,7 @@ struct Chat {
     command_result: Option<suggestions::CodexResult>,
     remote_command: Option<claude_extra::RemoteResult>,
     vim_normal: bool,
+    commands_closed: bool,
     effort_before_persistent: Option<(String, String)>,
     commands: Option<(ConnectionId, Vec<String>)>,
     command_revision: u64,
@@ -696,8 +698,11 @@ pub struct App {
     utilities: utility::State,
     sides: HashMap<SessionId, side::Thread>,
     suggestions: Option<suggestions::Suggestions>,
-    commands_closed: Option<SessionId>,
-    composing: Option<Field>,
+    composing: Option<Origin>,
+    composition_home: Option<Origin>,
+    stalled: VecDeque<Event>,
+    laid_out: bool,
+    approximate: bool,
     edit_menu: Option<edit_menu::EditMenu>,
     prepare_composer: bool,
     prepared_codex: Option<(Target, Instant)>,
@@ -819,8 +824,11 @@ impl App {
             utilities: utility::State::default(),
             sides: HashMap::new(),
             suggestions: None,
-            commands_closed: None,
             composing: None,
+            composition_home: None,
+            stalled: VecDeque::new(),
+            laid_out: false,
+            approximate: false,
             edit_menu: None,
             prepare_composer: false,
             prepared_codex: None,

@@ -177,6 +177,7 @@ struct State {
     placement: Placement,
     minimum: (f32, f32),
     ime: Option<syntra_gfx::render::Rect>,
+    composition: input::Composition,
     recovering: bool,
     appearance: [Option<bool>; 3],
     meta: bool,
@@ -254,6 +255,7 @@ impl State {
             placement,
             minimum: (opts.min_width, opts.min_height),
             ime: None,
+            composition: input::Composition::default(),
             recovering: false,
             appearance: [None; 3],
             meta: false,
@@ -412,6 +414,7 @@ impl WindowCx for Cx<'_> {
         self.state.requests.request(token, self.el, &self.state.clipboard);
     }
     fn cancel_composition(&mut self) {
+        self.state.composition.cancel(Instant::now());
         self.state.update_ime(None);
     }
     fn paste_primary(&mut self, token: u64) -> bool {
@@ -668,12 +671,18 @@ impl Cx<'_> {
             }
             WindowEvent::Ime(Ime::Preedit(text, cursor)) => {
                 let cursor = cursor.map(|(i, _)| i).filter(|&i| text.is_char_boundary(i));
+                if !text.is_empty() && self.state.ime.is_some() && self.state.composition.preedit() {
+                    self.emit(app, Event::CompositionStart);
+                }
                 self.emit(app, Event::Preedit(Preedit { text, cursor }));
             }
             WindowEvent::Ime(Ime::Disabled) => self.emit(app, Event::Preedit(Preedit::default())),
             WindowEvent::Ime(Ime::Commit(text)) => {
+                if self.state.composition.commit(Instant::now()) {
+                    self.emit(app, Event::CompositionStart);
+                }
                 self.emit(app, Event::Preedit(Preedit::default()));
-                self.emit(app, Event::Text(text));
+                self.emit(app, Event::Commit(text));
             }
             WindowEvent::PointerMoved { position, primary: true, .. } | WindowEvent::PointerEntered { position, .. } => {
                 let (x, y) = (position.x as f32, position.y as f32);

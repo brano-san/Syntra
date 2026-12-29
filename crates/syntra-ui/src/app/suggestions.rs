@@ -315,6 +315,11 @@ impl App {
         if self.field() != Some(Field::Composer(session)) {
             return;
         }
+        let Some(chat) = self.chats.get_mut(&session) else { return };
+        let draft = &chat.editor.draft;
+        if inserted >= draft.cursor || !draft.text.starts_with(['/', '$']) {
+            chat.commands_closed = false;
+        }
         let Some(chat) = self.chats.get(&session) else { return };
         let draft = &chat.editor.draft;
         let end = draft.cursor;
@@ -325,11 +330,8 @@ impl App {
         }
         let prefix = &draft.text[..end];
         let skill = prefix.starts_with('$') && chat.meta.provider == ProviderKind::Codex;
-        if self.commands_closed == Some(session) && (inserted >= end || !prefix.starts_with(['/', '$'])) {
-            self.commands_closed = None;
-        }
         if end == draft.text.len() && end <= 97 && (skill || prefix.starts_with('/')) && !prefix.contains(char::is_whitespace) {
-            if self.commands_closed == Some(session) {
+            if chat.commands_closed {
                 return;
             }
             let mut menu = Suggestions::new(session, chat, 0);
@@ -442,7 +444,9 @@ impl App {
         match key {
             Key::Escape => {
                 if !p.commands.is_empty() {
-                    self.commands_closed = Some(p.session);
+                    if let Some(chat) = self.chats.get_mut(&p.session) {
+                        chat.commands_closed = true;
+                    }
                 }
                 self.suggestions = None;
             }

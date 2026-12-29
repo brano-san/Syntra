@@ -5,6 +5,7 @@ pub(super) enum PendingLink {
     Preview(u64, ResolvedLink),
 }
 
+const STALLED_EVENTS: usize = 256;
 impl App {
     pub(super) fn follow_link<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>) {
         let Some((deadline, _)) = &self.pending_link else { return };
@@ -195,20 +196,68 @@ impl App {
             Field::Dialog(id) => self.popup.as_mut().filter(|p| p.field == id).map(|p| &mut p.editor),
         }
     }
-    fn settle_composition(&mut self, cx: &mut dyn WindowCx) {
-        let Some(field) = self.composing.filter(|f| self.field() != Some(*f)) else { return };
-        self.composing = None;
-        let editor = match field {
+    fn typing_origin(&self) -> Origin {
+        let field = self.field();
+        (field, self.current().filter(|_| field.is_none()))
+    }
+    fn composing_editor(&mut self, field: Field) -> Option<&mut Editor> {
+        fn within(popup: &mut Popup, field: u64) -> Option<&mut Editor> {
+            if popup.field == field {
+                return Some(&mut popup.editor);
+            }
+            popup.worker_list.parent.iter_mut().chain(popup.link_parent.iter_mut()).find_map(|parent| within(parent, field))
+        }
+        match field {
             Field::Composer(id) => self.chats.get_mut(&id).map(|c| &mut c.editor),
             Field::Side(id) => self.sides.get_mut(&id).map(|s| &mut s.editor),
-            Field::Queue(..) | Field::Dialog(_) => self.editor(field),
-        };
-        if let Some(editor) = editor {
+            Field::Queue(id, generation) => self.chats.get_mut(&id).and_then(|c| c.outbox.editor(generation)),
+            Field::Dialog(id) => self.popup.iter_mut().chain(self.preferences.suspended.as_deref_mut()).find_map(|popup| within(popup, id)),
+        }
+    }
+    fn settle_composition(&mut self, cx: &mut dyn WindowCx) {
+        let Some(origin) = self.composing.filter(|origin| self.typing_origin() != *origin) else { return };
+        self.composing = None;
+        if let Some(editor) = origin.0.and_then(|field| self.composing_editor(field)) {
             editor.preedit = Preedit::default();
         }
         cx.cancel_composition();
     }
+    fn composition_event(&mut self, e: Event) -> Option<Event> {
+        match e {
+            Event::CompositionStart => {
+                self.composing = Some(self.typing_origin());
+                self.composition_home = self.composing;
+                None
+            }
+            Event::Preedit(_) if self.composition_home.is_some_and(|home| home != self.typing_origin()) => None,
+            Event::Commit(text) => {
+                let Some((field, _)) = self.composition_home.filter(|home| *home != self.typing_origin()) else {
+                    self.composing = None;
+                    return Some(Event::Text(text));
+                };
+                if text.chars().all(char::is_control) {
+                    return None;
+                }
+                match field {
+                    Some(field @ (Field::Composer(_) | Field::Side(_))) => {
+                        if let Some(editor) = self.composing_editor(field) {
+                            editor.insert(&text, true);
+                            self.edited(field, text.len());
+                        }
+                    }
+                    Some(field) => self.insert(field, &text, true),
+                    None => {}
+                }
+                None
+            }
+            e => Some(e),
+        }
+    }
     pub(super) fn focus_field(&mut self, f: Field) {
+        let f = match f {
+            Field::Queue(id, generation) if self.chats.get(&id).is_some_and(|c| !c.outbox.active(generation)) => Field::Composer(id),
+            f => f,
+        };
         if let Field::Dialog(field) = f {
             if let Some(p) = self.popup.as_mut().filter(|p| p.field == field && matches!(p.kind, Panel::Workers(..))) {
                 p.worker_list.focus_search();
@@ -254,10 +303,6 @@ impl App {
             } else if matches!(f, Field::Queue(..)) && e.draft.text.len() - e.selection().len() + text.len() > syntra_core::records::MAX_QUEUE_TEXT {
                 self.error(if self.lang().0 { "Максимальный размер сообщения в очереди — 1 МиБ." } else { "A queued message can contain up to 1 MiB of text." });
                 return;
-        let f = match f {
-            Field::Queue(id, generation) if self.chats.get(&id).is_some_and(|c| !c.outbox.active(generation)) => Field::Composer(id),
-            f => f,
-        };
             } else {
                 e.insert(text, typing)
             }
@@ -369,6 +414,12 @@ impl App {
                 }
                 cx.request_clipboard(t)
             }
+            return;
+        }
+        let approximate = self.approximate;
+        if let Some(e) = self.editor(f).filter(|e| !approximate && e.needs_layout(k, m)) {
+            e.show_caret();
+            self.stalled.push_front(Event::Key { key: k, mods: m, pressed: true, repeat: false });
             return;
         }
         if let Some(e) = self.editor(f) {
@@ -1430,6 +1481,39 @@ impl App {
         cx.capture_pointer(false);
     }
     pub fn event(&mut self, e: Event, cx: &mut dyn WindowCx) {
+        if self.stalled.is_empty() {
+            self.dispatch(e, cx);
+            return;
+        }
+        let idle = matches!(e, Event::Wake | Event::Timer);
+        let mut immediate = None;
+        if idle || matches!(e, Event::Resized { .. } | Event::ScaleChanged(_) | Event::Focus(_) | Event::Visible(_) | Event::ThemeChanged { .. } | Event::Contrast(_) | Event::ReducedMotion(_) | Event::DeviceLost | Event::CloseRequested | Event::SessionEnding) {
+            immediate = Some(e);
+        } else {
+            self.stalled.push_back(e);
+        }
+        let overdue = immediate.is_some() && !idle || self.stalled.len() >= STALLED_EVENTS;
+        if overdue || self.laid_out {
+            self.resume_stalled(overdue, cx);
+        }
+        if let Some(e) = immediate {
+            self.dispatch(e, cx);
+        }
+    }
+    fn resume_stalled(&mut self, overdue: bool, cx: &mut dyn WindowCx) {
+        self.laid_out = false;
+        let mut waiting = std::mem::take(&mut self.stalled);
+        self.approximate = true;
+        while let Some(e) = waiting.pop_front() {
+            self.dispatch(e, cx);
+            self.approximate = overdue;
+            if !self.stalled.is_empty() {
+                self.stalled.append(&mut waiting);
+            }
+        }
+        self.approximate = false;
+    }
+    fn dispatch(&mut self, e: Event, cx: &mut dyn WindowCx) {
         if matches!(e, Event::Focus(false) | Event::Visible(false) | Event::CloseRequested | Event::SessionEnding) {
             self.remember_window(cx);
         }
@@ -1455,6 +1539,10 @@ impl App {
             }
         }
         self.settle_composition(cx);
+        let Some(e) = self.composition_event(e) else {
+            cx.request_frame();
+            return;
+        };
         self.attention.event(&e);
         self.flush_window(cx);
         if self.closing {
@@ -1656,7 +1744,8 @@ impl App {
                 }
             }
             Event::Preedit(p) => {
-                self.composing = self.field().filter(|_| !p.text.is_empty());
+                self.composing = (!p.text.is_empty()).then(|| self.typing_origin());
+                self.composition_home = self.composing.or(self.composition_home);
                 if let Some(f) = self.field() {
                     if let Field::Composer(id) = f {
                         if let Some(chat) = self.chats.get_mut(&id).filter(|_| !p.text.is_empty()) {

@@ -33,3 +33,21 @@ fn double_click_is_time_distance_and_button_sensitive() {
     assert_eq!(clicks.press(MouseButton::Right, later, 18., 5., 1.), 1);
     assert_eq!(clicks.press(MouseButton::Right, later + Duration::from_secs(2), 18., 5., 1.), 1);
 }
+
+#[test]
+fn late_commits_stay_with_the_cancelled_composition() {
+    let start = Instant::now();
+    let after = |ms| start + Duration::from_millis(ms);
+    let mut composition = Composition::default();
+    assert!(composition.preedit());
+    assert!(!composition.preedit());
+    assert!(!composition.commit(start));
+    assert!(composition.commit(start));
+    assert!(composition.preedit());
+    composition.cancel(start);
+    assert!(!composition.commit(after(30)));
+    assert!(composition.preedit());
+    assert!(!composition.commit(after(60)));
+    composition.cancel(after(100));
+    assert!(composition.commit(after(700)));
+}

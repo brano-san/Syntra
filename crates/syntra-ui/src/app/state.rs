@@ -37,6 +37,7 @@ impl Chat {
         s.draft.requires_fresh_context = clear_failed;
         Self {
             clearing: None,
+            commands_closed: false,
             clear_failed,
             persisted: true,
             inherited_access: false,

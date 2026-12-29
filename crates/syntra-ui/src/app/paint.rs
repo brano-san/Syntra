@@ -616,6 +616,10 @@ impl App {
         if !self.queue.is_empty() || self.reset_scroll_cursor {
             ui.wake_in(Duration::ZERO)
         }
+        self.laid_out = !self.stalled.is_empty();
+        if self.laid_out {
+            ui.wake_in(Duration::ZERO)
+        }
         self.refresh_docs = false;
         self.surface.node_names.clear();
         FrameOutcome { next: ui.next_frame, ime }

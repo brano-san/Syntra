@@ -383,7 +383,7 @@ impl Acceleration {
 }
 
 fn interactive(event: &Event) -> bool {
-    matches!(event, Event::MouseDown { .. } | Event::Wheel { .. } | Event::Key { pressed: true, .. } | Event::Text(_) | Event::Files { .. } | Event::A11yInvoke(_) | Event::A11ySetValue { .. })
+    matches!(event, Event::MouseDown { .. } | Event::Wheel { .. } | Event::Key { pressed: true, .. } | Event::Text(_) | Event::Commit(_) | Event::Files { .. } | Event::A11yInvoke(_) | Event::A11ySetValue { .. })
 }
 
 pub fn run<A: Application>(app: A, options: WindowOptions) -> Result<()> {

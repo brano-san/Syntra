@@ -97,6 +97,18 @@ impl App {
             return false;
         }
         let Some(c) = self.chats.get_mut(&id).filter(|c| c.meta.provider == ProviderKind::Codex && c.vim_normal) else { return false };
+        let motion = match text {
+            "j" => Some(Key::Down),
+            "k" => Some(Key::Up),
+            "0" | "I" => Some(Key::Home),
+            "$" | "A" | "o" => Some(Key::End),
+            _ => None,
+        };
+        if !self.approximate && motion.is_some_and(|key| c.editor.needs_layout(key, Mods::NONE)) {
+            c.editor.show_caret();
+            self.stalled.push_front(Event::Text(text.into()));
+            return true;
+        }
         let editor = &mut c.editor;
         let (key, mods) = match text {
             "h" => (Key::Left, Mods::NONE),

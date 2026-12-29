@@ -183,6 +183,31 @@ pub(crate) fn resize_edge(x: f32, y: f32, (w, h): (f32, f32), border: f32) -> Op
     Some(direction)
 }
 
+const LATE_COMMIT: Duration = Duration::from_millis(500);
+
+#[derive(Default)]
+pub(crate) struct Composition {
+    active: bool,
+    cancelled: Option<Instant>,
+}
+impl Composition {
+    pub(crate) fn cancel(&mut self, now: Instant) {
+        self.active = false;
+        self.cancelled = Some(now);
+    }
+    pub(crate) fn preedit(&mut self) -> bool {
+        self.cancelled = None;
+        !std::mem::replace(&mut self.active, true)
+    }
+    pub(crate) fn commit(&mut self, now: Instant) -> bool {
+        let late = self.cancelled.is_some_and(|at| now.duration_since(at) < LATE_COMMIT);
+        if !late {
+            self.cancelled = None;
+        }
+        !std::mem::take(&mut self.active) && !late
+    }
+}
+
 pub(crate) fn set_double_click_time(ms: i64) {
     if (100..=5000).contains(&ms) {
         DOUBLE_CLICK_MS.store(ms as u32, Ordering::Relaxed);
