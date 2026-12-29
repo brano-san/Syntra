@@ -71,6 +71,7 @@ pub(super) enum Select {
     InterfaceFont,
     CodeFont,
     Line,
+    TableZoom,
     Accent,
     Category,
     Provider(FieldKind),
@@ -98,6 +99,7 @@ impl Select {
             Self::Theme => vec![t(L::System), t(L::Dark), t(L::Light)],
             Self::Language => Language::OPTIONS.into_iter().map(|locale| l.language_name(locale)).collect(),
             Self::Font | Self::InterfaceFont | Self::CodeFont => Vec::new(),
+            Self::TableZoom => vec!["70%", "80%", "90%", "100%", "110%", "120%", "130%", "140%", "150%", "160%", "170%", "180%", "190%", "200%", "210%", "220%", "230%", "240%", "250%"],
             Self::Line => vec!["23", "24", "25", "26"],
             Self::Accent => {
                 if l.0 {
@@ -121,6 +123,7 @@ impl Select {
             Self::Theme => s.theme as usize,
             Self::Language => Language::OPTIONS.iter().position(|v| *v == s.language).unwrap_or_default(),
             Self::Font | Self::InterfaceFont | Self::CodeFont => 0,
+            Self::TableZoom => ((s.table_zoom.clamp(70, 250) - 70) / 10) as usize,
             Self::Line => s.appearance.line_height.min(3) as usize,
             Self::Accent => s.appearance.accent.min(3) as usize,
             Self::Category => page as usize,
@@ -225,6 +228,9 @@ pub(super) enum Setting {
     Inspect(ProviderKind),
     Return,
     CheckVersion(ProviderKind),
+    ConfirmInstall,
+    CancelInstall(ProviderKind, u64),
+    InspectHost(ProviderKind, usize),
     Transparent,
     Blur,
     ResetBlur,
@@ -272,6 +278,7 @@ pub(super) struct State {
     selected: Option<usize>,
     keys: shortcuts::Capture,
     font_names: Vec<String>,
+    font_search: Option<fonts::Search>,
     font_request: Option<u64>,
     pub(super) missing_fonts: [bool; 3],
     pub(super) transparent: bool,
@@ -368,6 +375,10 @@ impl App {
                 pop.selected = i;
             }
         }
+        if let Setting::Pick(role @ (Select::Font | Select::InterfaceFont | Select::CodeFont), n) = s {
+            return self.pick_font(role, n);
+        }
+        self.close_fonts();
         if let Setting::Menu(Select::Provider(field)) = s {
             self.open_provider_choices(field, None);
             if let Some(popup) = self.popup.as_mut() {
@@ -423,7 +434,8 @@ impl App {
                 let Some(&language) = Language::OPTIONS.get(n) else { return };
                 v.language = language;
             }
-            Pick(kind @ (Select::Font | Select::InterfaceFont | Select::CodeFont), n) => return self.pick_font(kind, n),
+            Pick(Select::Font | Select::InterfaceFont | Select::CodeFont, _) => return,
+            Pick(Select::TableZoom, n) => v.table_zoom = 70 + n.min(18) as i16 * 10,
             Pick(Select::Line, n) => v.appearance.line_height = n.min(3) as u8,
             Pick(Select::WorkLimit, n) => {
                 if let Some(&limit) = WorkingLimit::OPTIONS.get(n) {
@@ -479,8 +491,26 @@ impl App {
             Motion => v.reduce_motion = !v.reduce_motion,
             WindowAttention => v.window_attention = !v.window_attention,
             CheckVersion(provider) => return self.maintain_provider(provider, None),
+            ConfirmInstall => return self.confirm_install(),
+            CancelInstall(provider, request) => return self.cancel_install(provider, request),
+            InspectHost(provider, index) => {
+                if let Some(target) = self.targets.get(index) {
+                    state.environment = Some(target.clone());
+                    self.settings_route(self::Page::Providers, Route::Provider(provider));
+                }
+                return;
+            }
             Catalog => return self.settings_route(self::Page::Providers, Route::Catalog),
-            Inspect(provider) => return self.settings_route(self::Page::Providers, Route::Provider(provider)),
+            Inspect(provider) => {
+                if let Some(Panel::Setup(id)) = self.popup.as_ref().map(|p| &p.kind) {
+                    let Some(chat) = self.chats.get(id).filter(|c| c.meta.provider == provider) else { return };
+                    let target = chat.meta.root.target.clone();
+                    self.show(Panel::Settings, Rect::default());
+                    self.category(self::Page::Providers);
+                    self.preferences.environment = Some(target);
+                }
+                return self.settings_route(self::Page::Providers, Route::Provider(provider));
+            }
             Return => {
                 self.settings_back();
                 return;
@@ -566,6 +596,9 @@ impl App {
         if self.capture_binding(k, m, repeat) {
             return true;
         }
+        if self.preferences.font_search.is_some() {
+            return self.font_key(k, m, repeat);
+        }
         let lang = self.lang();
         if let Some((kind, selected)) = self.preferences.menu {
             let n = match kind {
@@ -582,21 +615,6 @@ impl App {
                 Key::Down | Key::Right | Key::Tab => self.preferences.menu = Some((kind, (selected + 1) % n)),
                 Key::Enter | Key::Space if !repeat => self.setting(Setting::Pick(kind, selected)),
                 _ => {}
-            }
-            return true;
-        }
-        if k == Key::Enter && self.preferences.query && matches!(self.preferences.route, Route::Fonts(_)) {
-            if !repeat {
-                self.refresh_choices();
-                let first = self.popup.as_ref().and_then(|p| {
-                    p.entries.iter().find_map(|i| match i.action {
-                        A::Setting(s @ Setting::Pick(_, _)) => Some(s),
-                        _ => None,
-                    })
-                });
-                if let Some(first) = first {
-                    self.setting(first);
-                }
             }
             return true;
         }
@@ -646,6 +664,10 @@ impl App {
         false
     }
     pub(super) fn settings_search(&mut self) {
+        if self.preferences.font_search.is_some() {
+            self.filter_fonts();
+            return;
+        }
         self.preferences.query = true;
         self.preferences.menu = None;
         self.preferences.keys = shortcuts::Capture::default()

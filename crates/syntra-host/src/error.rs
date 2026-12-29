@@ -58,6 +58,14 @@ impl fmt::Display for HostError {
             "non-Unicode path" | "non-Unicode executable path" => phrase!("The path is not valid Unicode. Rename the file or folder.", "Путь не представим в Юникоде. Переименуйте файл или папку."),
             "git not found on PATH" | "git.exe not found on PATH" => phrase!("Git was not found. Install Git in the selected environment and check PATH.", "Git не найден. Установите Git в выбранной среде и проверьте PATH."),
             "node not found on PATH" => phrase!("The launcher needs Node.js. Install it in the selected environment and check PATH.", "Для запуска нужен Node.js. Установите его в выбранной среде и проверьте PATH."),
+            "claude desktop only" => {
+                phrase!("Claude Desktop detected. Install Claude Code CLI with stream-json support in this environment, then check again.", "Обнаружен Claude Desktop. Установите Claude Code CLI с поддержкой stream-json в этой среде и повторите проверку.")
+            }
+            "codex desktop only" => phrase!("Desktop detected. Install Codex CLI with app-server support in this environment, then check again.", "Обнаружено настольное приложение. Установите Codex CLI с поддержкой app-server в этой среде и повторите проверку."),
+            "incompatible provider executable" => phrase!("The file is not a compatible CLI or did not respond. Check the installation and PATH, then try again.", "Файл не является совместимым CLI или не ответил. Проверьте установку и PATH, затем повторите проверку."),
+            "invalid provider override" => {
+                phrase!("The configured CLI path is invalid or incompatible. Set an absolute executable path in the selected environment.", "Заданный путь к CLI недействителен или программа несовместима. Укажите абсолютный путь к исполняемому файлу в выбранной среде.")
+            }
             "codex not found on PATH" => phrase!("Codex CLI was not found. Install it in the selected environment and check PATH.", "Codex CLI не найден. Установите его в выбранной среде и проверьте PATH."),
             "claude not found on PATH" => phrase!("Claude Code was not found. Install it in the selected environment and check PATH.", "Claude Code не найден. Установите его в выбранной среде и проверьте PATH."),
             "program not found on PATH" => phrase!("Cannot find the program. Check its installation and PATH in the selected environment.", "Программа не найдена. Проверьте установку и PATH в выбранной среде."),

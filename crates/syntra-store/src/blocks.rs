@@ -182,6 +182,7 @@ pub fn apply<'a>(db: &Connection, batches: impl Iterator<Item = &'a Batch>) -> R
         let mut turn_open = None;
         for change in batch.changes.iter() {
             match change {
+                Change::Question(_) => {}
                 Change::Turn(turn) => {
                     turns::insert(db, session, turn)?;
                     crate::statistics::index(db, session, turn, false)?;

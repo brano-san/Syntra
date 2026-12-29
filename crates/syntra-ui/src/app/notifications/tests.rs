@@ -402,3 +402,34 @@ fn old_profiles_keep_their_choice_and_title_and_detail_toggles_are_independent()
     assert!(!app.settings.notifications.show_titles());
     assert!(app.settings.notifications.previews);
 }
+
+#[test]
+fn final_choice_prompt_and_nonblocking_questions_are_notified_once() {
+    for structured in [false, true] {
+        let (mut app, id, mut s) = live();
+        app.settings.notifications.questions = true;
+        start(&mut s, id);
+        feed(&mut s, id, AgentEvent::TextDelta { key: "a".into(), text: "Which would you prefer?".into() });
+        publish(&mut app, &mut s);
+        assert!(app.next_notification().is_none());
+        let text = if structured { "Select an option" } else { "Which would you prefer?\n- First\n- Second" };
+        feed(&mut s, id, AgentEvent::TextFinished { key: "a".into(), text: text.into() });
+        if structured {
+            let item = Question { id: "item".into(), header: String::new(), text: text.into(), choices: vec![], multiple: false, free_text: true, secret: false };
+            feed(&mut s, id, AgentEvent::AsyncQuestions { key: "a".into(), turn: "abc".into(), questions: vec![item].into() });
+        } else {
+            publish(&mut app, &mut s);
+            assert!(app.next_notification().is_none());
+        }
+        feed(&mut s, id, AgentEvent::TurnEnded { turn: "abc".into(), outcome: TurnOutcome::Completed });
+        let batch = s.take_batch().unwrap();
+        app.update(Update::Session(batch.clone()));
+        app.update(Update::Session(batch));
+        app.drain_background();
+        let alert = take(&mut app);
+        assert_eq!(alert.body, "Требуется ответ");
+        let dest = alert.destination.unwrap();
+        assert_eq!((dest.session, dest.block), (id, Some(BlockId(0))));
+        assert_eq!(app.next_attention(), Some((id, Some(BlockId(0)))));
+    }
+}

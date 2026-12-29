@@ -317,6 +317,7 @@ fn launch_plans_and_init_gate() {
             "stream-json",
             "--verbose",
             "--include-partial-messages",
+            "--replay-user-messages",
             "--forward-subagent-text",
             "--permission-prompt-tool",
             "stdio",
@@ -349,7 +350,7 @@ fn launch_plans_and_init_gate() {
     assert_eq!(a.account.as_deref(), Some("org-1"));
     assert!(!format!("{response:?}").contains("private"));
     assert_eq!(response.lines[0].message, Some("m".into()));
-    assert!(matches!(&response.events[0].event,AgentEvent::Ready(r) if r.capabilities.quota_read && !r.capabilities.steer));
+    assert!(matches!(&response.events[0].event,AgentEvent::Ready(r) if r.capabilities.quota_read && r.capabilities.steer));
 }
 
 #[test]

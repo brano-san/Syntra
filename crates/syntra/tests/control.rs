@@ -2,7 +2,7 @@
 mod stage;
 
 use syntra_gfx::a11y::Role;
-use syntra_gfx::input::{MouseButton, Event};
+use syntra_gfx::input::{MouseButton, Event, Key, Mods, Preedit, ClipboardContent};
 use std::time::Duration;
 use stage::*;
 
@@ -70,5 +70,36 @@ fn approval_and_recovery() {
     }
     assert_eq!((count(&t, Role::Text, "approve"), count(&t, Role::Text, "approved")), (3, 2));
     assert_eq!(nodes(&t, Role::Text).iter().map(|n| n.name.matches("Steered: course correction").count()).sum::<usize>(), 1);
+    s.close();
+    claude_receives_live_input_without_stopping_or_replaying_the_turn();
+}
+
+fn claude_receives_live_input_without_stopping_or_replaying_the_turn() {
+    let shop = Workshop::new();
+    let mut s = shop.start(false, 1280, 720, 1.);
+    s.pair();
+    s.say(0, "question");
+    s.wait("Claude Other", |t| has(t, Role::Edit, "Your answer"));
+    s.click(Role::Edit, "Your answer");
+    s.text("initial");
+    s.ctrl('a');
+    s.paste(ClipboardContent { text: Some("тест".into()), ..Default::default() });
+    s.key(Key::Home, Mods::NONE);
+    s.event(Event::Preedit(Preedit { text: "私".into(), cursor: None }));
+    s.text("私");
+    s.shot("claude-other");
+    s.click(Role::Button, "Answer");
+    s.wait("custom response", |t| nodes(t, Role::Text).iter().any(|n| n.name.starts_with("Answered:") && shows(n, "私тест")) && !has(t, Role::Button, "Stop"));
+    s.say(0, "slow 20");
+    s.wait_text("streaming");
+    let field = s.in_pane(0, Role::Edit, "Write");
+    s.hit(field.bounds);
+    s.text("live input for Claude");
+    let steer = s.in_pane(0, Role::Button, "Steer");
+    s.hit(steer.bounds);
+    s.wait_text("Steered: live input for Claude");
+    assert_eq!(count(&s.tree(), Role::Text, "live input for Claude"), 1);
+    s.click(Role::Button, "Stop");
+    s.wait("Claude interrupt", |t| !has(t, Role::Button, "Stop"));
     s.close();
 }

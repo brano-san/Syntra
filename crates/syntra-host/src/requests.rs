@@ -13,6 +13,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 mod utility;
 mod maintenance;
+pub(crate) use maintenance::parse_version;
 
 const RESPONSE: usize = MAX_FRAME - 4096;
 const MAX_ENTRIES: usize = 8192;
@@ -29,6 +30,7 @@ struct Task {
     chunks: Receiver<(u64, Payload)>,
 }
 struct Pending {
+    installing: bool,
     stop: Arc<AtomicBool>,
     chunks: Option<Sender<(u64, Payload)>>,
 }
@@ -67,6 +69,10 @@ impl Pool {
     }
     pub fn submit(&mut self, id: RequestId, request: Request) -> Result<(), HostError> {
         let write = matches!(request, Request::Write { .. });
+        let installing = matches!(request, Request::Install { .. } | Request::Maintenance { install: Some(_), .. });
+        if installing && self.pending.values().any(|p| p.installing) {
+            return Err(HostError::new(HostErrorKind::TooLarge, "CLI installation still active"));
+        }
         if self.pending.contains_key(&id) || (write && self.pending.values().filter(|p| p.chunks.is_some()).count() >= 2) {
             return Err(HostError::new(HostErrorKind::TooLarge, "request already active or upload capacity exhausted"));
         }
@@ -74,7 +80,7 @@ impl Pool {
         let (tx, chunks) = bounded(if write { (64 << 20) / MAX_CHUNK } else { 0 });
         let queue = if write { &self.uploads } else { &self.tasks };
         queue.try_send(Task { id, request, stop: stop.clone(), chunks }).map_err(|_| HostError::new(HostErrorKind::TooLarge, "request queue full"))?;
-        self.pending.insert(id, Pending { stop, chunks: write.then_some(tx) });
+        self.pending.insert(id, Pending { installing, stop, chunks: write.then_some(tx) });
         Ok(())
     }
     pub fn upload(&mut self, id: RequestId, offset: u64, bytes: Payload) {
@@ -125,6 +131,7 @@ fn run(request: Request, stop: &AtomicBool, chunks: Receiver<(u64, Payload)>, fi
     let result = match request {
         Request::ProcessUsage => Reply::ProcessUsage(usage.snapshot(stop)),
         Request::Resolve { mut launch } => Reply::Resolved { executable: resolve::prepare(&mut launch)?, version: None },
+        Request::Install { provider, installer } => Reply::Maintenance(Box::new(maintenance::install(provider, installer, stop)?)),
         Request::Maintenance { launch, provider, install } => Reply::Maintenance(Box::new(maintenance::run(launch, provider, install.as_deref(), stop)?)),
         Request::ReadImage { root, path, live, at_ms, offset, expected } => image::read(&root, &path, live, at_ms, offset, expected)?,
         Request::Stat { path, base } => {

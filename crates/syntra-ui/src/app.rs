@@ -27,6 +27,7 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod questions;
 mod queue;
 mod resend;
 mod phone;
@@ -118,6 +119,7 @@ enum Region {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Field {
     Composer(SessionId),
+    Question(SessionId, BlockId, usize),
     Queue(SessionId, u64),
     Side(SessionId),
     Dialog(u64),
@@ -145,6 +147,8 @@ enum Choice {
 }
 #[derive(Clone, Debug, PartialEq)]
 enum Panel {
+    TableCopy(u64),
+    Stats(statistics::Menu),
     MoveChat(SessionId),
     Mute(notifications::ScopeId),
     PaneTools(PaneId),
@@ -306,6 +310,7 @@ enum Action {
     QueueFiles(SessionId, NativeId),
     QueueFold(SessionId),
     QueueUndo(SessionId, NativeId),
+    Question(SessionId, BlockId, questions::Op),
     QueueFinish(SessionId, bool),
     ScrollQueue(SessionId, bool),
     Field(Field),
@@ -421,6 +426,7 @@ struct Popup {
 impl Popup {
     fn editable(&self) -> bool {
         self.worker_list.editing()
+            || matches!(&self.kind, Panel::Stats(m) if m.editable())
             || self.viewer.as_ref().is_some_and(|v| v.find)
             || matches!(&self.kind,Panel::Turn(r) if r.editable())
             || matches!(&self.kind,Panel::Utility(d) if d.input)
@@ -538,6 +544,8 @@ struct Chat {
     last_duration: Option<u64>,
     limit_phase: Option<LimitPhase>,
     work_result: Option<syntra_core::records::WorkResult>,
+    completed_turn: Option<(NativeId, u32)>,
+    close_through: Option<u64>,
     turn_git: Option<std::sync::Weak<syntra_core::git::GitStats>>,
     notice: attention::Notice,
     alerts: notifications::Progress,
@@ -557,6 +565,7 @@ struct Chat {
     scope: Scope,
     next_child: Option<NativeId>,
     streams: HashMap<Scope, Stream>,
+    questions: questions::Panel,
     saved: ViewState,
     parent_view: Option<ViewState>,
     waiting: VecDeque<Batch>,
@@ -566,6 +575,7 @@ struct Chat {
     changing_mode: Option<(ConnectionId, u64, PermissionMode)>,
     fork_revision: Option<u64>,
     pending: Option<Submission>,
+    pending_reply: Option<NativeId>,
     outbox: queue::PanelState,
     attaching: usize,
     strip: composer::Strip,
@@ -589,12 +599,7 @@ impl Chat {
         Some((self.status.connection?, self.status.turn.as_ref()?.id.clone()))
     }
     fn can_steer(&self) -> bool {
-        self.meta.provider == ProviderKind::Codex
-            && self.status.link == Link::Ready
-            && self.status.ready.as_ref().is_some_and(|r| r.capabilities.steer)
-            && self.status.approvals.is_empty()
-            && self.interrupt.is_none()
-            && self.status.turn.as_ref().is_some_and(|t| !t.interrupting)
+        self.status.link == Link::Ready && self.status.ready.as_ref().is_some_and(|r| r.capabilities.steer) && self.status.approvals.is_empty() && self.interrupt.is_none() && self.status.turn.as_ref().is_some_and(|t| !t.interrupting)
     }
 }
 struct PendingFolder {
@@ -707,6 +712,7 @@ pub struct App {
     overlay: bool,
     crowded: bool,
     drawer: bool,
+    return_composer: Option<SessionId>,
     tabbed: bool,
     archive: bool,
     drop: Option<SessionId>,
@@ -827,6 +833,7 @@ impl App {
             overlay: false,
             crowded: false,
             drawer: false,
+            return_composer: None,
             tabbed: false,
             archive: false,
             drop: None,

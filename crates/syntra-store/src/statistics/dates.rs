@@ -16,7 +16,7 @@ fn invalid(_: jiff::Error) -> Error {
 pub(super) fn day(z: &Zoned) -> i64 {
     z.timestamp().as_millisecond()
 }
-fn midnight(d: Date, tz: &TimeZone) -> Result<i64> {
+pub(super) fn midnight(d: Date, tz: &TimeZone) -> Result<i64> {
     Ok(day(&d.to_zoned(tz.clone()).map_err(invalid)?))
 }
 pub(super) fn window(q: &Query, now: Zoned, earliest: i64) -> Result<Window> {
@@ -125,4 +125,10 @@ impl Window {
         }
         Ok(result)
     }
+}
+
+pub(super) fn year(now: &Zoned, shift: i32) -> Result<(Date, Date)> {
+    let edge = now.date().tomorrow().map_err(invalid)?;
+    let end = shift.clamp(-999, 0);
+    Ok((edge.checked_add((end - 1).years()).map_err(invalid)?, edge.checked_add(end.years()).map_err(invalid)?))
 }

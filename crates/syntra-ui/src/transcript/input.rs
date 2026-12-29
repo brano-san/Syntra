@@ -129,6 +129,10 @@ impl Interactions {
 }
 
 impl TranscriptView {
+    pub(crate) fn question_editor(&self) -> Option<(u64, Option<Rect>)> {
+        self.interact.hits.iter().find(|h| self.editing_node(h.id)).map(|h| (h.id, self.interact.questions.caret))
+    }
+
     pub(crate) fn editing_node(&self, id: u64) -> bool {
         self.interact.hits.iter().any(|h| h.id == id && matches!(h.action, Action::Edit(block, q) if self.interact.questions.is_editing(block, q)))
     }
@@ -240,6 +244,7 @@ impl TranscriptView {
                 }
                 return Some(drag);
             }
+            return Some(drag);
         }
         None
     }
@@ -405,15 +410,22 @@ impl TranscriptView {
             Action::ApprovalMode(id) => {
                 r.approval_mode = ctx.status.connection == Some(id.connection) && ctx.status.approvals.iter().any(|a| a.request.id == id && !a.answered && !matches!(a.request.subject, ApprovalSubject::Questions(_)));
             }
-            Action::DraftReply(id) => {
-                if self.state.stream.is_none() {
-                    r.draft_reply = doc.block(id).and_then(|b| self.interact.questions.draft(b, ctx.status));
-                }
+            Action::CopyPreview((id, leaf, start), len) => {
+                let from = pos(id, leaf, start as u64);
+                let to = pos(id, leaf, (start + len) as u64);
+                let result = self.copy_range(doc, from, to, None);
+                self.complete(result, r, out);
             }
-            Action::Reply(id, approval, i) => {
-                if let Some(e) = doc.block(id).and_then(|b| self.interact.questions.reply(b, approval, i, ctx.status, self.session)) {
+            Action::BackToOptions(..) => {
+                self.interact.questions.cancel_review();
+                self.interact.keyboard = None;
+            }
+            Action::Reply(id, approval, i) | Action::ConfirmRule(id, approval, i) => {
+                let confirm = matches!(a, Action::ConfirmRule(..));
+                if let Some(e) = doc.block(id).and_then(|b| self.interact.questions.reply(b, approval, i, ctx.status, self.session, confirm)) {
                     out.push(e)
                 }
+                self.interact.keyboard = None;
             }
         }
     }
@@ -441,6 +453,12 @@ impl TranscriptView {
         if matches!(self.interact.drag, Some(Drag::Bar(_))) && matches!(event, Event::Wheel { .. } | Event::Key { key: Key::PageDown | Key::PageUp | Key::Home | Key::End, .. }) {
             return Response { handled: true, ..r };
         }
+        if self.interact.questions.composing() && matches!(event, Event::Key { key: Key::Enter | Key::Tab, .. }) {
+            return Response { handled: true, ..r };
+        }
+        if self.interact.questions.handle(event, doc, ctx.status) {
+            return Response { handled: true, redraw: true, ..r };
+        }
         if let Event::Key { key, mods, pressed: true, repeat } = *event {
             if !repeat && !mods.ctrl && !mods.shift {
                 let active = self.interact.questions.editing().or(match self.interact.keyboard {
@@ -465,15 +483,38 @@ impl TranscriptView {
                     return Response { handled: true, redraw: true, ..r };
                 }
             }
+            if key == Key::Escape && self.interact.questions.cancel_review() {
+                self.interact.keyboard = None;
+                return Response { handled: true, redraw: true, ..r };
+            }
+            if let Some(Action::CopyPreview(region, _)) = self.interact.keyboard {
+                let horizontal = matches!(key, Key::Left | Key::Right);
+                if let Some(bar) = self.interact.bars.iter().find(|b| b.region == Some(region) && b.horizontal == horizontal).copied() {
+                    let line = f64::from(self.metrics[1] * 20.);
+                    let target = match key {
+                        Key::Up | Key::Left => Some(bar.position - line),
+                        Key::Down | Key::Right => Some(bar.position + line),
+                        Key::PageDown => Some(bar.position + 0.85 * f64::from(bar.area.h)),
+                        Key::PageUp => Some(bar.position - 0.85 * f64::from(bar.area.h)),
+                        Key::Home => Some(0.),
+                        Key::End => Some(bar.max),
+                        _ => None,
+                    };
+                    if let Some(y) = target.filter(|_| !mods.ctrl && !mods.alt) {
+                        self.pan(bar, y, Input::new("keyboard", "approval.preview", y - bar.position));
+                        return Response { handled: true, redraw: true, ..r };
+                    }
+                }
+            }
             let navigation = matches!(key, Key::Up | Key::Down | Key::Tab | Key::Left | Key::Right);
             if navigation && !mods.ctrl && !mods.alt {
-                let answering = self.interact.hits.iter().any(|h| matches!(h.action, Action::Choice(..) | Action::Edit(..) | Action::Reply(..) | Action::DraftReply(..)) && h.rect.h > 0.);
+                let answering = self.interact.hits.iter().any(|h| matches!(h.action, Action::Choice(..) | Action::Edit(..) | Action::Reply(..) | Action::ConfirmRule(..) | Action::BackToOptions(..)) && h.rect.h > 0.);
                 let targets = self.interact.hits.iter().filter(|h| {
                     h.rect.h > 0.
                         && if answering {
-                            matches!(h.action, Action::Choice(..) | Action::Edit(..) | Action::Reply(..) | Action::DraftReply(..) | Action::ApprovalMode(_))
+                            matches!(h.action, Action::Choice(..) | Action::Edit(..) | Action::Reply(..) | Action::ConfirmRule(..) | Action::BackToOptions(..) | Action::ApprovalMode(_) | Action::CopyPreview(..))
                         } else {
-                            matches!(h.action, Action::Link(..) | Action::CopyTable(..) | Action::Enlarge(..) | Action::Agent(_) | Action::CopyMessage(_) | Action::Metrics(_) | Action::Copy(..) | Action::Retry(_) | Action::CopyPath(_))
+                            matches!(h.action, Action::Link(..) | Action::CopyTable(..) | Action::Enlarge(..) | Action::Agent(_) | Action::CopyMessage(_) | Action::Metrics(_) | Action::Copy(..) | Action::CopyPreview(..) | Action::Retry(_) | Action::CopyPath(_))
                                 || matches!(h.action, Action::Expand(e) if doc.block(e.block).is_some_and(|b| matches!(b.body, Body::User { .. })))
                         }
                 });
@@ -493,7 +534,6 @@ impl TranscriptView {
             if matches!(key, Key::Enter | Key::Space) && !repeat && !mods.ctrl {
                 let action = match self.interact.questions.editing() {
                     Some(block) if key == Key::Enter => self.interact.hits.iter().find_map(|h| match h.action {
-                        Action::DraftReply(id) if id == block => Some(h.action.clone()),
                         Action::Reply(id, _, i) if id == block && doc.block(id).is_some_and(|b| matches!(&b.body,Body::Approval{request,..} if request.options.get(i).is_some_and(|o|o.kind==ApprovalChoice::Answer))) => Some(h.action.clone()),
                         _ => None,
                     }),
@@ -508,11 +548,6 @@ impl TranscriptView {
             if key == Key::Escape {
                 self.interact.keyboard = None
             }
-        }
-        if self.interact.questions.handle(event, doc, ctx.status) {
-            r.redraw = true;
-            r.handled = true;
-            return r;
         }
         match *event {
             Event::MouseDown { x, y, button: MouseButton::Right, .. } if area.contains(x, y) => {
@@ -544,6 +579,12 @@ impl TranscriptView {
                 self.interact.drag = None;
                 self.interact.pressed = None;
                 let action = self.interact.hit(x, y).map(|h| h.action.clone());
+                if let Some(Action::Edit(id, q)) = action {
+                    self.activate(Action::Edit(id, q), doc, ctx, out, &mut r);
+                    self.interact.keyboard = Some(Action::Edit(id, q));
+                    self.interact.questions.pointer(x, y, mods.shift, clicks);
+                    return Response { handled: true, capture: true, redraw: true, ..r };
+                }
                 if let Some(bar) = self.interact.bar(x, y).filter(|_| !matches!(action, Some(Action::Navigate(_)))) {
                     self.begin_bar(bar, x, y);
                 } else {
@@ -563,6 +604,10 @@ impl TranscriptView {
                 r.capture = self.interact.drag.is_some() || self.interact.pressed.is_some();
             }
             Event::MouseMove { x, y, .. } => {
+                if self.interact.questions.dragging {
+                    self.interact.questions.pointer(x, y, true, 1);
+                    return Response { handled: true, redraw: true, ..r };
+                }
                 r.cursor = self.interact.cursor(x, y);
                 if self.interact.pressed.as_ref().is_some_and(|(_, a, b)| (x - a).hypot(y - b) > 4. * self.metrics[1]) {
                     self.interact.pressed = None;
@@ -580,6 +625,7 @@ impl TranscriptView {
                 }
             }
             Event::MouseUp { x, y, button: MouseButton::Left, .. } => {
+                self.interact.questions.dragging = false;
                 if let Some(Drag::Bar(drag)) = self.interact.drag {
                     self.drag_bar(drag, x, y);
                     self.finish_bar("release")

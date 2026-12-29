@@ -36,7 +36,10 @@ impl App {
                 || c.outbox.state.busy
                 || c.outbox.adding.is_some()
                 || c.outbox.taking.is_some()
-                || matches!(self.setup.get(&(c.meta.provider, c.meta.root.target.clone(), c.meta.history.login)), Some(ProviderSetup::SignedOut { .. } | ProviderSetup::Missing { .. } | ProviderSetup::Foreign { .. })))
+                || matches!(
+                    self.setup.get(&(c.meta.provider, c.meta.root.target.clone(), c.meta.history.login)),
+                    Some(ProviderSetup::SignedOut { .. } | ProviderSetup::Missing { .. } | ProviderSetup::Desktop { .. } | ProviderSetup::Incompatible { .. } | ProviderSetup::Foreign { .. })
+                ))
         {
             return None;
         }

@@ -296,7 +296,7 @@ impl Hosts {
         let (handle, requests) = self.reach(target)?;
         let timeout = match &request {
             Request::Utility { operation: syntra_core::command::Utility::Cloud { .. }, .. } => Duration::from_secs(610),
-            Request::Maintenance { .. } => Duration::from_secs(240),
+            Request::Maintenance { .. } | Request::Install { .. } => Duration::from_secs(240),
             _ => REPLY_WAIT,
         };
         let id = handle.request(request);

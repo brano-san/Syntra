@@ -10,6 +10,8 @@ pub(super) struct Frame<'a> {
     kind: &'a str,
     subtype: &'a str,
     uuid: Option<&'a str>,
+    command_uuid: Option<&'a str>,
+    state: Value,
     session_id: Option<&'a str>,
     #[serde(borrow)]
     suggestion: Option<&'a serde_json::value::RawValue>,
@@ -233,6 +235,59 @@ impl ClaudeAdapter {
         out.prompt_suggestion = self.suggestion_turn.take().map(|turn| (self.session, turn, text.trim().to_owned()));
     }
 
+    fn acknowledge_input(&mut self, frame: &Frame<'_>, out: &mut Outbox) {
+        let Some((key, target)) = self.live_input.as_ref() else { return };
+        if frame.session_id != Some(self.external.as_str()) {
+            return;
+        }
+        let accepted = match frame.kind {
+            "user" => frame.uuid == Some(key.as_str()),
+            "command_lifecycle" if frame.command_uuid == Some(key.as_str()) => {
+                if matches!(frame.state.as_str(), Some("cancelled" | "canceled" | "dropped" | "failed")) {
+                    let message = key.clone();
+                    self.live_input = None;
+                    self.input_deadline = None;
+                    self.reject(out, Some(message), RejectReason::Refused, Some(phrase!("Claude Code did not process this follow-up.", "Claude Code не обработал уточнение.")));
+                    return;
+                }
+                if frame.state == "completed" {
+                    let key = key.clone();
+                    self.live_input = None;
+                    self.input_deadline = None;
+                    self.emit(out, AgentEvent::MessageAccepted { key });
+                    return;
+                }
+                frame.state == "started"
+            }
+            _ => false,
+        };
+        if !accepted {
+            return;
+        }
+        let key = key.clone();
+        let same_turn = self.turn(&Scope::Foreground) == Some(target);
+        self.live_input = None;
+        self.input_deadline = None;
+        if same_turn {
+            self.emit(out, AgentEvent::MessageAccepted { key });
+        } else {
+            if self.turn(&Scope::Foreground).is_none() {
+                self.sent = Some(key);
+                self.begin(&Scope::Foreground, out);
+            } else {
+                self.emit(out, AgentEvent::MessageAccepted { key });
+            }
+            self.emit(
+                out,
+                AgentEvent::Notice {
+                    severity: Severity::Info,
+                    text: phrase!("The previous turn ended before Claude processed your follow-up. Claude is handling it in a new turn.", "Предыдущий ход завершился до обработки уточнения. Claude обрабатывает его в новом ходе.").into(),
+                    detail: None,
+                },
+            );
+        }
+    }
+
     pub(super) fn receive(&mut self, now: i64, f: Frame<'_>, size: usize, out: &mut Outbox) {
         if f.kind == "prompt_suggestion" {
             self.prompt_suggestion(&f, size, out);
@@ -244,6 +299,12 @@ impl ClaudeAdapter {
         }
         if f.uuid.is_some_and(|uuid| !self.new_uuid(uuid)) {
             return;
+        }
+        if scope == Scope::Foreground {
+            self.acknowledge_input(&f, out);
+        }
+        if f.kind == "stream_event" && f.event.kind == "message_start" && f.event.message.id.or(f.api_message_id).is_some_and(|id| !id.is_empty()) {
+            self.worker_progress(&scope, f.run_id, now, out);
         }
         if self.streams.len() >= LIMIT && !self.streams.contains_key(&scope) {
             self.overflow(out);
@@ -294,6 +355,17 @@ impl ClaudeAdapter {
                     }
                 }
                 "init" | "status" => {
+                    if f.subtype == "status" && f.session_id.is_some_and(|s| !s.is_empty() && s != self.external.as_str()) && scope == Scope::Foreground {
+                        return;
+                    }
+                    if scope == Scope::Foreground && f.subtype == "status" {
+                        if f.status == "compacting" && self.interrupt.is_none() && !self.awaiting_input() {
+                            self.begin(&scope, out);
+                            self.emit(out, AgentEvent::Compacting(true));
+                        } else if f.status.is_null() || f.status == "requesting" {
+                            self.emit(out, AgentEvent::Compacting(false));
+                        }
+                    }
                     if let Some(mode) = f.mode.filter(|_| scope == Scope::Foreground) {
                         let reported = permission(mode);
                         self.mode_unconfirmed = reported.is_none();
@@ -366,7 +438,7 @@ impl ClaudeAdapter {
                 }
             }
             "result" => self.result(now, scope, &f, out),
-            "keep_alive" | "tool_progress" | "tool_use_summary" | "auth_status" => {}
+            "command_lifecycle" | "keep_alive" | "tool_progress" | "tool_use_summary" | "auth_status" => {}
             _ => self.unknown += 1,
         }
     }
@@ -422,6 +494,9 @@ impl ClaudeAdapter {
         let Some(stream) = self.streams.get_mut(scope) else { return };
         let Some(turn) = stream.turn.take() else { return };
         if *scope == Scope::Foreground {
+            if self.live_input.as_ref().is_some_and(|(_, target)| *target == turn) {
+                self.input_deadline = Some(std::time::Instant::now() + std::time::Duration::from_secs(30));
+            }
             self.user_turn_ended |= self.parent.user;
             self.parent = Parent::default();
         }

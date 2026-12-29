@@ -38,9 +38,15 @@ fn status(s: &str) -> WorkerStatus {
         "completed" => WorkerStatus::Completed,
         "errored" | "failed" | "systemError" => WorkerStatus::Failed,
         "notFound" => WorkerStatus::Lost,
-        "idle" => WorkerStatus::Idle,
+        "idle" | "queued" | "pending" => WorkerStatus::Idle,
+        "rateLimited" | "usageLimitExceeded" | "pausedByLimit" => WorkerStatus::Paused,
         _ => WorkerStatus::Running,
     }
+}
+
+fn limited(message: &str) -> bool {
+    use syntra_core::failure::FailureKind;
+    matches!(FailureKind::classify(message), FailureKind::Quota | FailureKind::RateLimit)
 }
 
 impl Stream {
@@ -57,7 +63,7 @@ impl Stream {
 
     pub(super) fn agent_started(&mut self, now: i64, out: &mut Outbox) {
         let Some(agent) = self.agent.as_mut() else { return };
-        if !self.closed.is_empty() || matches!(agent.status, WorkerStatus::Completed | WorkerStatus::Failed | WorkerStatus::Stopped) {
+        if agent.status != WorkerStatus::Running && (!self.closed.is_empty() || matches!(agent.status, WorkerStatus::Completed | WorkerStatus::Failed | WorkerStatus::Stopped | WorkerStatus::Paused)) {
             agent.run = agent.run.saturating_add(1);
             agent.summary = None;
             agent.started_ms = Some(now);
@@ -72,6 +78,7 @@ impl Stream {
             match outcome {
                 TurnOutcome::Completed => WorkerStatus::Completed,
                 TurnOutcome::Interrupted => WorkerStatus::Stopped,
+                TurnOutcome::Failed { message } if limited(message) => WorkerStatus::Paused,
                 TurnOutcome::Failed { .. } => WorkerStatus::Failed,
                 TurnOutcome::Unknown => WorkerStatus::Lost,
             },
@@ -143,7 +150,11 @@ impl CodexAdapter {
             }
             let key = NativeId::from(id);
             let mut child = Stream::new(self.connection, id, Route { session, scope: Scope::Worker(key.clone()) }, ProviderSettings::default());
-            child.agent = Some(worker(key.clone(), WorkerKind::Agent, id.into(), owner, now));
+            let mut agent = worker(key.clone(), WorkerKind::Agent, id.into(), owner, now);
+            if let Some(session) = self.sessions.get(&session) {
+                agent.run = session.prior.saturating_add(1);
+            }
+            child.agent = Some(agent);
             child.child_owner = self.owner_epoch;
             self.streams.insert(key.0, child);
         }
@@ -176,9 +187,13 @@ impl CodexAdapter {
         }
         ids.extend(string(v, "agentThreadId"));
         for id in ids {
+            let state = &v["agentsStates"][id];
+            let signal = string(state, "status").or_else(|| string(v, "kind"));
+            if matches!(v["tool"].as_str(), Some("sendInput" | "sendMessage" | "resumeAgent")) && matches!(signal, None | Some("queued" | "pending" | "pendingInit")) {
+                continue;
+            }
             let buffered_start = self.buffered.iter().any(|event| event.thread == id && event.method == "turn/started");
             let Some(child) = self.child(now, parent, id) else { continue };
-            let state = &v["agentsStates"][id];
             if v["tool"] == "spawnAgent" && child.assignment.is_none() {
                 if let Some(prompt) = string(v, "prompt").filter(|s| !s.trim().is_empty() && !crate::credential(s)) {
                     let text: Arc<str> = items::capped(prompt, 8192).into();
@@ -200,8 +215,17 @@ impl CodexAdapter {
                     }
                 }
             }
-            let next = string(state, "status").or_else(|| string(v, "kind")).unwrap_or("running");
-            let status = status(next);
+            let mut status = status(signal.unwrap_or("running"));
+            if status == WorkerStatus::Failed && string(state, "message").is_some_and(limited) {
+                status = WorkerStatus::Paused;
+            }
+            if matches!(signal, Some("started" | "running" | "resumed" | "active")) && child.active.is_none() && child.agent.as_ref().is_some_and(|worker| worker.status != WorkerStatus::Running) {
+                child.agent_started(now, out);
+                continue;
+            }
+            if child.active.is_some() && child.agent.as_ref().is_some_and(|w| w.run > 1) && status != WorkerStatus::Running {
+                continue;
+            }
             if buffered_start && status != WorkerStatus::Running {
                 child.agent_status(now, WorkerStatus::Running, out);
                 child.after_replay = Some((now, status));

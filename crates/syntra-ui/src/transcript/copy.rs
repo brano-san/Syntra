@@ -231,6 +231,12 @@ pub(super) fn approval_text(subject: &ApprovalSubject) -> String {
     }
 }
 
+pub(super) fn option_offset(request: &syntra_core::event::ApprovalRequest, index: usize, ru: bool) -> usize {
+    let subject = pick(&approval_text(&request.subject), ru).len();
+    let reason = request.reason.as_ref().map_or(0, |reason| 1 + pick(reason, ru).len());
+    subject + reason + 1 + request.options.iter().take(index).map(|opt| 1 + crate::strings::Lang(ru).option(opt).len()).sum::<usize>()
+}
+
 pub fn copy_text(blocks: &[Arc<Block>], from: TextPosition, to: TextPosition, out: &mut String, ru: bool, root: &str, activity: Option<&ActivityView>) {
     let range = (from.min(to), from.max(to));
     for block in blocks.iter().filter(|b| b.id >= range.0.block && b.id <= range.1.block) {

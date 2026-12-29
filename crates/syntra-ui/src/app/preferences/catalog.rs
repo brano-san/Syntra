@@ -2,13 +2,10 @@ use super::*;
 
 impl App {
     pub(in crate::app) fn settings_entries(&self, p: &Popup) -> Vec<Item> {
-        let query = p.editor.draft.text.trim().to_lowercase();
-        if let Route::Fonts(role) = self.preferences.route {
-            return self.font_rows(role, &query);
-        }
+        let query = self.preferences.font_search.as_ref().map_or(&p.editor, |s| &s.editor).draft.text.trim().to_lowercase();
         if !matches!(self.preferences.route, Route::Root) || self.preferences.page == Page::Accounts {
             let mut rows = self.options(self.preferences.page);
-            if !query.is_empty() && !matches!(self.preferences.route, Route::Confirm(_)) {
+            if !query.is_empty() && !matches!(self.preferences.route, Route::Confirm(_) | Route::Install(..)) {
                 rows.retain(|i| matches!(i.action, A::Setting(Setting::Return)) || format!("{} {} {}", i.name, i.detail, i.value.as_deref().unwrap_or_default()).to_lowercase().contains(&query));
                 if rows.iter().all(|i| matches!(i.action, A::Setting(Setting::Return))) {
                     rows.push(Item::new(self.lang().t(L::Empty), A::Disabled));
@@ -185,6 +182,7 @@ impl App {
                 self.font_button(Select::Font),
                 self.font_button(Select::CodeFont),
                 menu(say("Line height", "Высота строки"), say("At 100% text size", "При размере текста 100%"), Select::Line),
+                menu(say("Default table zoom", "Масштаб таблиц по умолчанию"), say("Applied each time the full-screen viewer opens", "При каждом открытии таблицы на весь экран"), Select::TableZoom),
                 menu(say("Activity detail", "Детализация активности"), say("Group commands, files and images in the conversation", "Группировка команд, файлов и изображений в переписке"), Select::Activity),
                 switch(say("Collapse long user messages", "Сворачивать длинные сообщения"), say("Show the beginning of prompts longer than 10 lines", "Показывать начало ваших сообщений длиннее 10 строк"), v.appearance.collapse_prompts, Setting::CollapsePrompts),
                 range(say("Conversation width", "Ширина переписки"), say("Maximum width in logical pixels, default 760", "Максимальная ширина в логических пикселях, по умолчанию 760"), RangeKind::Width),
@@ -310,6 +308,8 @@ impl App {
         match self.setup.get(&(provider, target.clone(), None)) {
             Some(ProviderSetup::Ready { version, executable, .. }) => (version.as_ref().map_or_else(|| t(L::Ready).into(), |v| format!("{} · {v}", t(L::Ready))), Some(executable.clone())),
             Some(ProviderSetup::SignedOut { executable, .. }) => (t(L::SignedOut).into(), Some(executable.clone())),
+            Some(ProviderSetup::Desktop { reason }) => (t(L::DesktopDetected).into(), Some(l.pick(reason).into_owned())),
+            Some(ProviderSetup::Incompatible { reason }) => (t(L::IncompatibleCli).into(), Some(l.pick(reason).into_owned())),
             Some(ProviderSetup::Missing { searched }) => (t(L::Missing).into(), Some(l.pick(searched).into_owned())),
             Some(ProviderSetup::Foreign { found }) => (t(L::Foreign).into(), Some(l.pick(found).into_owned())),
             Some(ProviderSetup::Failed { reason }) => (t(L::CheckFailed).into(), Some(l.pick(reason).into_owned())),
@@ -340,7 +340,7 @@ impl App {
                 let (summary, diag) = self.provider_summary(target, provider);
                 detail.push_str(&format!("   {} · {summary}", provider.label()));
                 if let Some(diag) = diag.filter(|_| open) {
-                    more.push(Item::new(provider.label(), A::Disabled).help(diag).value(&summary));
+                    more.push(Item::new(provider.label(), A::Setting(Setting::InspectHost(provider, i))).help(diag).value(&summary));
                 }
                 match self.setup.get(&(provider, target.clone(), None)) {
                     Some(ProviderSetup::SignedOut { executable, command }) => {
@@ -349,9 +349,11 @@ impl App {
                         }
                         check = L::CheckLogin;
                     }
-                    Some(ProviderSetup::Missing { .. } | ProviderSetup::Foreign { .. }) if open => {
+                    Some(ProviderSetup::Missing { .. } | ProviderSetup::Desktop { .. } | ProviderSetup::Foreign { .. }) if open => {
                         let cmd = provider.install_command();
-                        more.push(Item::new(cmd, A::CopyCommand(cmd.into())).value(t(L::Copy)).decor(Decor::Command));
+                        if !cmd.is_empty() {
+                            more.push(Item::new(cmd, A::CopyCommand(cmd.into())).value(t(L::Copy)).decor(Decor::Command));
+                        }
                     }
                     _ => {}
                 }

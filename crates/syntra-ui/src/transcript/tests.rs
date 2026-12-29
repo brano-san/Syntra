@@ -908,7 +908,13 @@ fn options_wrap_preserve_order_and_decisions_reopen() {
     let actions = t.view.interact.hits.iter().filter_map(|h| if let Action::Reply(_, _, i) = h.action { Some((i, h.rect)) } else { None }).collect::<Vec<_>>();
     assert_eq!(actions.iter().map(|(i, _)| *i).collect::<Vec<_>>(), [0, 1, 2, 3]);
     assert!(actions[0].1.w < 150. && actions[0].1.y == actions[1].1.y && actions[2].1.y > actions[0].1.y);
+    assert!(t.contains("Allow rule"));
+    assert!(!t.contains("Allow rule git --version"));
+    let review = t.action(|a| matches!(a, Action::Reply(.., 2)));
+    t.event(Event::A11yInvoke(review));
+    t.frame();
     assert!(t.contains("Allow rule git --version"));
+    assert!(t.out.is_empty());
     let mut t = Test::new(vec![block(0, Body::Approval { request: req, worker: None, resolution: Some(ApprovalResolution::Allowed) })]);
     t.frame();
     assert!(t.contains("Allowed on this PC · cargo fmt --all --check"));
@@ -1426,6 +1432,102 @@ fn code_controls_reflow_only_the_requested_block() {
     assert!(first.laid.layout.lines().len() > 2);
     assert!(t.contains("Line numbers") && t.contains("Wrap long lines"));
     assert_eq!(t.frame().layout_bytes, 0);
+}
+
+#[test]
+fn command_review_keeps_compact_rows_and_requires_explicit_confirmation() {
+    let mut req = pending();
+    let script = format!("Get-Content 'C:\\Dev\\Проект Орчард\\Source files\\test.txt'\n{}Write-Output 'end'", "Write-Output 'test'\n".repeat(90));
+    let rule = format!("PowerShell({script})");
+    req.subject = ApprovalSubject::Command { command: script.clone(), kind: CommandRequest::Run, cwd: Some("C:\\Dev\\Проект Орчард\\Source files".into()), extra: vec![] };
+    req.options.insert(1, ApprovalOption { id: "allow-local".into(), kind: ApprovalChoice::AllowRule { rule: rule.clone() }, detail: Some(format!("{rule} (localSettings)")) });
+    req.options.push(ApprovalOption { id: "interrupt".into(), kind: ApprovalChoice::DenyAndStop, detail: None });
+    let id = req.id;
+    for ru in [false, true] {
+        let mut t = interactive(req.clone());
+        t.ru = ru;
+        t.area = Rect::new(0., 0., 380., 900.);
+        t.frame();
+        let buttons = t.view.interact.hits.iter().filter(|h| matches!(h.action, Action::Reply(..))).collect::<Vec<_>>();
+        assert_eq!(buttons.len(), 4);
+        assert!(buttons.iter().all(|h| h.rect.h == buttons[0].rect.h && h.rect.h <= 56.));
+        assert!(t.view.interact.nodes.iter().filter(|n| n.role == Role::Button).all(|n| !n.name.contains("PowerShell(")));
+        let review = buttons[1].id;
+        let copy = t.action(|a| matches!(a, Action::CopyPreview((_, _, 0), _)));
+        assert_eq!(t.event(Event::A11yInvoke(copy)).clipboard.as_ref(), Some(&script));
+        t.event(Event::A11yFocus(copy));
+        t.view.set_tab_focus(Some(copy));
+        assert!(matches!(t.view.interact.keyboard, Some(Action::CopyPreview(..))));
+        t.view.set_tab_focus(Some(review));
+        assert!(t.view.interact.keyboard.is_none());
+        t.view.set_tab_focus(None);
+        for key in [Key::Tab, Key::Tab, Key::End] {
+            t.event(press(key));
+            t.frame();
+        }
+        let bar = t.view.interact.bars.iter().find(|b| b.region.is_some()).unwrap();
+        assert_eq!(bar.position, bar.max);
+        t.event(press(Key::Home));
+        t.frame();
+        let bar = t.view.interact.bars.iter().find(|b| b.region.is_some()).unwrap();
+        assert_eq!(bar.position, 0.);
+        for key in [Key::Tab, Key::Tab, Key::Enter, Key::Enter] {
+            t.event(press(key));
+            t.frame();
+        }
+        assert!(t.out.is_empty());
+        let confirm = t.action(|a| matches!(a, Action::ConfirmRule(..)));
+        let scope = t.action(|a| matches!(a,Action::CopyPreview((_,_,base),_) if *base>0));
+        assert_eq!(t.event(Event::A11yInvoke(scope)).clipboard, Some(crate::strings::Lang(ru).option(&req.options[1])));
+        t.event(press(Key::Escape));
+        t.frame();
+        t.event(Event::A11yInvoke(confirm));
+        assert!(t.out.is_empty());
+        t.event(Event::A11yInvoke(review));
+        t.frame();
+        t.event(Event::A11yInvoke(review));
+        assert!(t.out.is_empty());
+        t.event(Event::A11yInvoke(confirm));
+        t.event(Event::A11yInvoke(confirm));
+        assert!(matches!(t.out.as_slice(), [Effect::Agent(cmd)] if cmd.connection==id.connection && matches!(&cmd.command,syntra_core::command::AgentCommand::ResolveApproval{id:a,option,..} if *a==id && option=="allow-local")));
+    }
+}
+
+#[test]
+fn permission_release_cannot_answer_a_replacement_request() {
+    let req = pending();
+    let mut t = interactive(req.clone());
+    t.frame();
+    let old = t.action(|a| matches!(a, Action::Reply(.., 0)));
+    let rect = t.view.interact.hits.iter().find(|h| h.id == old).unwrap().rect;
+    let (x, y) = (rect.x + 10., rect.y + 10.);
+    t.event(Event::MouseDown { x, y, clicks: 1, button: MouseButton::Left, mods: Mods::NONE });
+    let mut next = req;
+    next.id.serial += 1;
+    t.status.approvals[0].request = next.clone();
+    let b = Arc::new(Block { id: BlockId(0), at_ms: 0, revision: 2, body: Body::Approval { request: next, worker: None, resolution: None } });
+    let change = t.doc.apply(syntra_core::transcript::Patch::Put { meta: BlockMeta::of(&b), block: b });
+    t.view.sync(change, &t.doc);
+    t.frame();
+    t.event(Event::MouseUp { x, y, button: MouseButton::Left, mods: Mods::NONE });
+    t.event(Event::A11yInvoke(old));
+    t.click(x, y, 2);
+    assert!(t.out.is_empty());
+    t.click(x, y, 1);
+    assert_eq!(t.out.len(), 1);
+}
+
+#[test]
+fn repeated_permission_labels_map_to_their_own_description() {
+    let mut req = pending();
+    req.options = vec![ApprovalOption { id: "read".into(), kind: ApprovalChoice::AllowOnce, detail: Some("Read only".into()) }, ApprovalOption { id: "check".into(), kind: ApprovalChoice::AllowOnce, detail: Some("Check package".into()) }];
+    let mut t = interactive(req);
+    t.area.h = 800.;
+    t.frame();
+    for label in ["Allow once 1", "Allow once 2"] {
+        assert!(t.view.interact.nodes.iter().any(|n| n.name == label));
+    }
+    assert!(t.contains("Allow once 1 · Read only") && t.contains("Allow once 2 · Check package"));
 }
 
 #[test]

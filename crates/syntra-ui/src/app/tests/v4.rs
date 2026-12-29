@@ -115,6 +115,7 @@ fn rail_drag_persists_last_width_and_cancel_is_lossless() {
 #[test]
 fn divider_double_click_equalizes_immediate_pair_only() {
     let mut a = scene(2);
+    a.settings.reduce_motion = true;
     let mut cx = Window::default();
     a.layout.set_weights(&[], &[0.35, 0.65]).unwrap();
     let focused = a.layout.focused();

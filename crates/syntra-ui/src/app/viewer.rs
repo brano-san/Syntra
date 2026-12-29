@@ -5,7 +5,7 @@ use syntra_core::document::BlockMeta;
 use syntra_core::transcript::Block;
 
 mod input;
-mod content;
+pub(super) mod content;
 mod paint;
 mod source;
 #[cfg(test)]

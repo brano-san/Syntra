@@ -58,6 +58,12 @@ fn old_settings_keep_preferences_and_new_controls_survive_reopening() {
     let mut s = run(store.snapshot()).settings;
     assert!(!s.claude && s.codex && !s.sidebar_open && !s.enter_sends && !s.window_attention && s.reduce_motion);
     assert_eq!(s.sidebar_width, 317.);
+    assert!(s.model_titles && s.claude_model_titles && !s.statistics_straight);
+    assert_eq!(s.table_zoom, 100);
+    s.model_titles = false;
+    s.claude_model_titles = false;
+    s.statistics_straight = true;
+    s.table_zoom = 150;
     assert_eq!(s.working_limit.maximum(), Some(6));
     s.working_limit = syntra_core::records::WorkingLimit::All;
     assert_eq!(s.theme, syntra_core::records::ThemeChoice::Light);

@@ -29,6 +29,17 @@ pub(crate) struct Rich {
     pub runs: Vec<Run>,
 }
 
+fn drive_uri(drive: &str) -> String {
+    let mut uri = String::from("file:///");
+    for (i, c) in drive.char_indices() {
+        uri.push(c);
+        if c == '%' && !drive.as_bytes().get(i + 1..i + 3).is_some_and(|pair| pair.iter().all(u8::is_ascii_hexdigit)) {
+            uri.push_str("25");
+        }
+    }
+    uri
+}
+
 pub(crate) fn decoded(link: &str) -> String {
     let mut bytes = vec![];
     let mut remaining = link.as_bytes();
@@ -141,7 +152,7 @@ impl Rich {
 }
 
 fn is_link(link: &str, code: bool) -> bool {
-    if ["https://", "http://", "file:///"].iter().any(|scheme| link.get(..scheme.len()).is_some_and(|prefix| prefix.eq_ignore_ascii_case(scheme))) {
+    if ["https://", "http://", "file:///", "file://wsl.localhost/", "file://wsl$/", "file://localhost/"].iter().any(|scheme| link.get(..scheme.len()).is_some_and(|prefix| prefix.eq_ignore_ascii_case(scheme))) {
         return true;
     }
     if let Some((prefix, suffix)) = link.split_once(':') {
@@ -596,7 +607,10 @@ impl Builder {
             End(TagEnd::Emphasis) => self.style.emphasis = false,
             Start(Tag::Strikethrough) => self.style.strike = true,
             End(TagEnd::Strikethrough) => self.style.strike = false,
-            Start(Tag::Link { dest_url, .. }) => self.style.link = Some(dest_url.as_ref().into()),
+            Start(Tag::Link { dest_url, .. }) => {
+                let drive = dest_url.strip_prefix('/').unwrap_or(&dest_url);
+                self.style.link = Some(if cfg!(windows) && drive.contains('%') && matches!(drive.as_bytes(),[letter,b':',b'/',..] if letter.is_ascii_alphabetic()) { drive_uri(drive).into() } else { dest_url.as_ref().into() });
+            }
             End(TagEnd::Link) => self.style.link = None,
             Start(Tag::Image { dest_url, .. }) if matches!(self.part.kind, Kind::Cell { .. }) => {
                 self.table_images.push((self.style.link.clone(), self.part.rich.text.len()));

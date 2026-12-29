@@ -44,7 +44,7 @@ fn project_icons_persist() {
     let side = s.node(Role::TreeItem, "Orchard").bounds;
     let tab = s.node(Role::Tab, "text one").bounds;
     let frame = s.pixels();
-    for (x, y) in [(54., side.y + 14.), (tab.x + 18., tab.y + 17.)] {
+    for (x, y) in [(side.x + 16., side.y + side.h * 0.5), (tab.x + 18., tab.y + 17.)] {
         assert_eq!(s.sample(&frame, x - 6., y), PINK);
         assert_ne!(s.sample(&frame, x, y - 6.), PINK);
         assert_ne!(s.sample(&frame, x, y + 6.), PINK);

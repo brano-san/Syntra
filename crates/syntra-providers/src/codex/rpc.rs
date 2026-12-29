@@ -7,12 +7,99 @@ use std::borrow::Cow;
 
 const SETTINGS_REJECTED: &str = phrase!("Codex did not confirm the requested settings. Check the model, reasoning effort and permissions before resending.", "Codex не подтвердил настройки. Перед повторной отправкой проверьте модель, уровень усилия и разрешения.");
 
+pub(super) fn cyber_warning(text: &str) -> Option<&'static str> {
+    let lower = text.to_ascii_lowercase();
+    let has = |words: &[&str]| words.iter().any(|word| lower.contains(word));
+    if !has(&["cybersecurity", "cyber security", "cyber_security", "cyber risk", "cyber_risk", "cyberrisk"]) || !has(&["flagged", "risk", "restricted", "safety", "blocked", "policy"]) {
+        return None;
+    }
+    Some(phrase!("Codex flagged this request for a possible cybersecurity risk.", "Codex отметил запрос из-за возможного риска для кибербезопасности."))
+}
+
+fn safe_word(word: &str) -> bool {
+    if matches!(word.trim_end_matches(['.', ',', ')']), "https://chatgpt.com/cyber" | "https://help.openai.com" | "https://help.openai.com/") {
+        return true;
+    }
+    let digits = word.bytes().filter(u8::is_ascii_digit).count();
+    word.len() <= 72 && (!word.is_ascii() || word.len() <= 32) && digits <= 6 && (digits == 0 || word.len() <= 12 || !word.bytes().any(|c| c.is_ascii_alphabetic())) && word.chars().all(|ch| ch.is_alphanumeric() || ".,?!()'’-:;".contains(ch))
+}
+
+pub(super) fn safe_message(text: &str) -> Option<String> {
+    let text = text.trim();
+    if !(6..=1024).contains(&text.len()) || crate::credential(text) || !text.contains(' ') || text.contains(|ch: char| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t')) {
+        return None;
+    }
+    let lower = text.to_lowercase();
+    let sensitive = [
+        "otp",
+        "passcode",
+        "verification code",
+        "security code",
+        "single use",
+        "one time",
+        "one-time",
+        "2fa",
+        "mfa",
+        "pin:",
+        "cookie",
+        "код подтвержден",
+        "код безопасност",
+        "код входа",
+        "одноразов",
+        "пароль",
+        "секрет",
+        "токен",
+        "ключ доступа",
+        "private",
+        "secret",
+        "token",
+        "bearer",
+        "key:",
+        "key ",
+        "password",
+        "basic ",
+        "eyj",
+        "sk-",
+        "ghp-",
+        "gho-",
+        "auth",
+        "api key",
+        "apikey",
+        "credential",
+        "passwd",
+        "passphrase",
+        "session id",
+        "signed",
+        "header",
+        "signature",
+        "pin code",
+        "access key",
+    ];
+    if sensitive.iter().any(|s| lower.contains(s)) || !text.split_whitespace().all(safe_word) {
+        return None;
+    }
+    Some(text.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
 pub(super) fn cause(error: &Value, redacted: bool) -> Option<Cow<'static, str>> {
     if redacted {
         return None;
     }
     let info = error.get("codexErrorInfo").unwrap_or(&error["data"]["codexErrorInfo"]);
     let tag = info.as_str().or_else(|| info.as_object()?.keys().next().map(String::as_str));
+    let messages = [error.as_str(), string(error, "message"), string(error, "additionalDetails"), string(&error["data"], "message"), string(error, "details"), string(error, "summary")];
+    if let Some(reason) = tag.into_iter().chain(messages.into_iter().flatten()).find_map(cyber_warning) {
+        if let Some(guidance) = messages.into_iter().flatten().filter_map(safe_message).find_map(|message| {
+            if cyber_warning(&message).is_none() {
+                return Some(message);
+            }
+            let (_, rest) = message.split_once(". ")?;
+            (cyber_warning(rest).is_none()).then(|| rest.to_string())
+        }) {
+            return Some(format!("{reason} {guidance}").into());
+        }
+        return Some(Cow::Borrowed(reason));
+    }
     let specific = [tag, string(error, "code"), string(error, "message"), string(error, "additionalDetails"), string(&error["data"], "code")]
         .into_iter()
         .flatten()
@@ -22,17 +109,18 @@ pub(super) fn cause(error: &Value, redacted: bool) -> Option<Cow<'static, str>> 
     if let Some((tag, value)) = info.as_object().and_then(|object| object.iter().next()) {
         if let Some(status @ 400..=599) = value["httpStatusCode"].as_u64() {
             let reason = specific
-                .or_else(|| diagnostic::http(status))
                 .or_else(message)
-                .or_else(|| diagnostic::cause(tag))
-                .unwrap_or(phrase!("The provider rejected the request. Check the CLI and account settings.", "Провайдер отклонил запрос. Проверьте настройки CLI и аккаунта."));
+                .map(Cow::Borrowed)
+                .or_else(|| messages.into_iter().flatten().find_map(safe_message).map(Cow::Owned))
+                .or_else(|| diagnostic::http(status).or_else(|| diagnostic::cause(tag)).map(Cow::Borrowed))
+                .unwrap_or(Cow::Borrowed(phrase!("The provider rejected the request. Check the CLI and account settings.", "Провайдер отклонил запрос. Проверьте настройки CLI и аккаунта.")));
             return Some(format!("HTTP {status}. {reason}").into());
         }
         if let Some(reason) = specific.or_else(|| diagnostic::cause(tag)) {
             return Some(reason.into());
         }
     }
-    specific.or_else(|| info.as_str().and_then(diagnostic::cause)).or_else(message).map(Cow::Borrowed)
+    specific.or_else(|| info.as_str().and_then(diagnostic::cause)).or_else(message).map(Cow::Borrowed).or_else(|| messages.into_iter().flatten().find_map(safe_message).map(Cow::Owned))
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, Hash, PartialEq, Eq)]

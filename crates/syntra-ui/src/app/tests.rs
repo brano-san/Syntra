@@ -332,6 +332,7 @@ fn new_drag_has_no_extra_click_and_cancels() {
 #[test]
 fn a_drop_in_the_middle_of_a_pane_joins_its_tabs() {
     let mut a = App::new(false);
+    a.settings.reduce_motion = true;
     let mut c = Window::default();
     frame(&mut a, 1280.);
     let left = a.layout.focused();
@@ -366,6 +367,9 @@ fn moving_live_tab_preserves_address_and_turn() {
     assert_eq!(a.current(), Some(id));
     assert_eq!(a.chats[&id].live(), Some(live.clone()));
     key(&mut a, &mut c, Key::Escape, Mods::NONE);
+    assert!(a.field().is_none());
+    assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Agent(CommandEnvelope { command: AgentCommand::Interrupt { .. }, .. }))));
+    a.run(Action::Stop(id, live.0, live.1.clone()), Rect::default(), &mut c);
     assert!(a.take_effects().iter().any(|e| matches!(e,Effect::Agent(CommandEnvelope{session,connection,command:AgentCommand::Interrupt{turn}})if *session==id&&*connection==live.0&&turn==&live.1)))
 }
 #[test]

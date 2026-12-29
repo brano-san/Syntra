@@ -178,6 +178,7 @@ pub(super) fn inspector<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Surfac
 fn status(l: Lang, state: WorkerStatus) -> &'static str {
     match state {
         WorkerStatus::Running => l.t(L::Running),
+        WorkerStatus::Paused => l.t(L::WorkerPaused),
         WorkerStatus::Idle => l.t(L::WorkerIdle),
         WorkerStatus::Failed => l.t(L::ChatFailed),
         WorkerStatus::Stopped => l.t(L::Stopped),

@@ -96,6 +96,7 @@ impl App {
         };
         let anchor = if anchor == Rect::default() { self.surface.hits.iter().find(|h| matches!(&self.surface.actions[h.action].1, A::Open(panel) if *panel == origin)).map_or(anchor, |h| h.area) } else { anchor };
         let text = match kind {
+            Panel::Stats(ref m) => self.stats_initial(m),
             Panel::Transfer(id) => self.selected_transfer(id),
             Panel::Rename(s) => self.chats.get(&s).map(|c| self.lang().pick(&c.meta.title).into_owned()),
             Panel::RenameLogin(ref scope) => Some(self.login_name(scope)),
@@ -223,6 +224,13 @@ impl App {
         let row = |k, a| Item::new(t(k), a);
         let mut rows = vec![];
         match p.kind.clone() {
+            Panel::TableCopy(key) => {
+                use viewer::content::Command;
+                for (command, en, ru) in [(Command::CopyPlain, "Copy as plain text", "Копировать как текст"), (Command::CopyTsv, "Copy for spreadsheets", "Копировать для таблиц")] {
+                    rows.push(Item::new(if l.0 { ru } else { en }, A::Viewer(key, viewer::Step::Content(command))));
+                }
+            }
+            Panel::Stats(m) => return self.stats_entries(m, &p.editor.draft.text),
             Panel::Utility(d) => return self.utility_rows(&d, p),
             Panel::Turn(r) => return self.turn_rows(&r, p),
             Panel::TurnUsage(id, block, report) => return self.turn_usage_rows(id, block, report),
@@ -566,6 +574,7 @@ impl App {
                 for (k, key) in [(L::Undo, 'z'), (L::Redo, 'y'), (L::Cut, 'x'), (L::Copy, 'c'), (L::Paste, 'v'), (L::All, 'a')] {
                     let enabled = match f {
                         Field::Composer(id) => self.chats.get(&id).is_some_and(|c| c.editor.can_edit(key)),
+                        Field::Question(id, block, i) => self.chats.get(&id).and_then(|c| c.questions.input(block, i)).is_some_and(|e| e.can_edit(key)),
                         Field::Queue(id, generation) => self.chats.get(&id).is_some_and(|c| c.outbox.can_edit(generation, key)),
                         _ => false,
                     };
@@ -716,8 +725,8 @@ impl App {
                     }
                     if !matches!(a.request.subject, ApprovalSubject::Questions(_) | ApprovalSubject::Edit { .. }) {
                         for option in &a.request.options {
-                            if option.kind != ApprovalChoice::Answer {
-                                rows.push(Item::new(l.option(option), A::Answer(id, approval, option.id.clone())))
+                            if matches!(option.kind, ApprovalChoice::AllowOnce | ApprovalChoice::Deny | ApprovalChoice::DenyAndStop) && option.detail.is_none() {
+                                rows.push(Item::new(l.approval_button(option), A::Answer(id, approval, option.id.clone())))
                             }
                         }
                     }
@@ -752,13 +761,40 @@ impl App {
         }
         let p = ui.palette;
         let k = ui.scale;
+        if let Panel::Rename(session) = pop.kind {
+            if let Some(tab) = self.layout.session_tab(session) {
+                let bounds = self.surface.hits.iter().find(|h| self.surface.actions[h.action].1 == A::Tab(tab)).map(|hit| hit.area);
+                if let Some(bounds) = bounds {
+                    let field = bounds.inset(2. * k, 2. * k);
+                    let sf = &mut self.surface;
+                    sf.hits.set_layer(3);
+                    sf.group(Role::Dialog, l.t(L::Rename), field, Region::Menu, pop.field);
+                    sf.put(self.size, A::Dismiss, Role::Pane, l.t(L::Close));
+                    ui.gfx.dl.round_rect(field, p.input, 6. * k);
+                    ui.gfx.dl.outline(field, p.focus, 6. * k, k);
+                    *ime = pop.editor.draw(ui, field.inset(7. * k, 3. * k), true, l.t(L::Rename));
+                    if let Some(n) = sf.put(field, A::Field(Field::Dialog(pop.field)), Role::Edit, l.t(L::Rename)) {
+                        pop.editor.describe(n, usize::MAX);
+                    }
+                    self.popup = Some(pop);
+                    return;
+                }
+            }
+        }
         if matches!(pop.kind, Panel::Compare(..)) {
             self.draw_comparison(ui, &mut pop);
             self.popup = Some(pop);
             return;
         }
         if let Some(parent) = pop.link_parent.as_mut() {
-            self.draw_preview(ui, parent, ime);
+            if !matches!(pop.kind, Panel::TableCopy(_)) {
+                self.draw_preview(ui, parent, ime);
+            }
+            if let Panel::TableCopy(key) = pop.kind {
+                if let Some(h) = self.surface.hits.iter().find(|h| self.surface.actions[h.action].1 == A::Viewer(key, viewer::Step::More)) {
+                    pop.anchor = h.area;
+                }
+            }
         }
         if pop.viewer.is_some() {
             let first = ui.gfx.dl.instances.len();
@@ -849,6 +885,8 @@ impl App {
         }
         let editable = pop.editable();
         let (title, width, center) = match pop.kind {
+            Panel::TableCopy(_) => (L::Copy, 258., false),
+            Panel::Stats(_) => (L::Statistics, 278., false),
             Panel::CodexExtra(_, kind) => (kind, 540., true),
             Panel::Utility(ref d) => (d.title, 560., true),
             Panel::Import => (L::Import, 680., true),
@@ -977,7 +1015,9 @@ impl App {
         let available = ((max - header - 6. * k) / line).floor().max(1.) * line;
         let body = if providers.is_some() { 360. * k } else { rows_h };
         let h = body.min(available).min(if center || metrics || pop.kind == Panel::Quota { rows_h } else { 360. * k }) + header + 6. * k;
-        let (x, y) = if matches!(pop.kind, Panel::Link(..)) && (anchor != Rect::default() || pop.link_text.is_some()) {
+        let (x, y) = if matches!(pop.kind, Panel::TableCopy(_)) {
+            (anchor.right() - width, anchor.bottom() + 4. * k)
+        } else if matches!(pop.kind, Panel::Link(..)) && (anchor != Rect::default() || pop.link_text.is_some()) {
             let gap = 8. * k;
             let x = if anchor == Rect::default() {
                 (self.size.w - width) / 2.
@@ -1081,7 +1121,11 @@ impl App {
             }
             ui.gfx.dl.round_rect(field, p.background, 6. * k);
             ui.gfx.dl.outline(field, p.focus, 6. * k, k);
-            let hint = if pop.kind == Panel::Import { ui.say("Search by title, project or date", "Поиск по названию, проекту или дате") } else { l.t(title) };
+            let hint = match &pop.kind {
+                Panel::Import => ui.say("Search by title, project or date", "Поиск по названию, проекту или дате"),
+                Panel::Stats(m) => m.hint(ui.russian),
+                _ => l.t(title),
+            };
             *ime = pop.editor.draw(ui, field.inset(10. * k, 7. * k), true, hint);
             if let Some(n) = sf.put(field, A::Field(Field::Dialog(pop.field)), Role::Edit, l.t(title)) {
                 pop.editor.describe(n, usize::MAX);

@@ -305,6 +305,7 @@ Choose:"Choose a project or a chat without a project","Выберите прое
 WrongTarget:"An attachment belongs to another environment. Attach the file from this environment.","Вложение из другой среды. Прикрепите файл из текущей среды.";
 Disabled:"Provider disabled in settings","Провайдер выключен в настройках";
 Unsupported:"Provider does not support this action","Провайдер не поддерживает это действие";
+WorkerPaused:"Limit reached","Лимит исчерпан";
 WorkerIdle:"Idle","Ожидает";
 Lost:"Connection lost","Связь прервана";
 Stopped:"Stopped","Остановлено";
@@ -382,6 +383,8 @@ StaleCatalogue:"Model list is out of date","Список моделей уста
 Accounts:"Accounts","Аккаунты";
 AccountChanged:"Account changed. Check models","Аккаунт сменился. Проверьте модели";
 CliMissing:"CLI not found","CLI не найден";
+DesktopDetected:"Desktop detected","Обнаружено приложение";
+IncompatibleCli:"Incompatible CLI","Несовместимый CLI";
 CliForeign:"Windows CLI found in WSL","В WSL найден CLI Windows";
 LoginRequired:"Sign-in required","Требуется вход";
 CheckFailed:"CLI check failed","Сбой проверки CLI";
@@ -547,11 +550,36 @@ impl Lang {
             PermissionMode::Plan => Plan,
         })
     }
+    pub fn approval_button(self, option: &ApprovalOption) -> String {
+        let label = match &option.kind {
+            ApprovalChoice::AllowOnce => phrase!("Allow once", "Разрешить один раз"),
+            ApprovalChoice::AllowSession | ApprovalChoice::Grant { whole_session: true, .. } => phrase!("Allow in this chat", "Разрешить в этом чате"),
+            ApprovalChoice::Grant { whole_session: false, .. } => phrase!("Allow for this turn", "Разрешить на этот ход"),
+            ApprovalChoice::AllowRule { rule } => match option.detail.as_deref().and_then(|d| d.strip_prefix(rule)) {
+                Some(" (localSettings)") => phrase!("Always allow in this project", "Всегда разрешать в проекте"),
+                Some(" (projectSettings)") => phrase!("Allow for the whole team", "Разрешить для всей команды"),
+                Some(" (userSettings)") => phrase!("Allow in all projects", "Разрешить во всех проектах"),
+                Some(" (session)") => phrase!("Allow in this chat", "Разрешить в этом чате"),
+                _ => phrase!("Allow rule", "Разрешить правило"),
+            },
+            ApprovalChoice::AllowMode { mode, .. } if mode == "allow" => phrase!("Allow host", "Разрешить доступ"),
+            ApprovalChoice::AllowMode { mode, .. } if mode == "deny" => phrase!("Block host", "Запретить доступ"),
+            ApprovalChoice::AllowMode { mode, .. } if mode == "acceptEdits" => phrase!("Allow edits", "Разрешить правки"),
+            ApprovalChoice::AllowMode { .. } => phrase!("Change mode", "Изменить режим"),
+            ApprovalChoice::Deny if option.id == "cancel" && option.detail.is_none() => phrase!("Cancel", "Отменить"),
+            ApprovalChoice::Deny => phrase!("Deny", "Отклонить"),
+            ApprovalChoice::DenyAndStop => phrase!("Deny and stop", "Отклонить и остановить"),
+            ApprovalChoice::Answer => phrase!("Answer", "Ответить"),
+        };
+        self.pick(label).into_owned()
+    }
+
     pub fn option(self, option: &ApprovalOption) -> String {
         let say = |text: &str| self.pick(text).into_owned();
         let detail = option.detail.as_deref();
         let scoped = detail.and_then(|d| d.strip_suffix(')')).and_then(|d| d.rsplit_once(" (")).and_then(|(what, place)| Some((what, lifetime(place)?)));
         let name = match (&option.kind, scoped) {
+            (ApprovalChoice::AllowMode { mode, destination }, _) if matches!(mode.as_str(), "allow" | "deny") => format!("{} · {destination}", self.approval_button(option)),
             (ApprovalChoice::AllowMode { mode, destination }, _) => {
                 let place = lifetime(destination).unwrap_or(destination);
                 return match mode.as_str() {

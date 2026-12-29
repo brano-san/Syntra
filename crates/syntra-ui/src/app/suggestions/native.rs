@@ -237,6 +237,7 @@ pub(super) fn entries(app: &App, c: &Chat, l: Lang, report: Report) -> Vec<Item>
                 let title = if w.title.is_empty() { w.role.as_deref().unwrap_or(w.id.as_str()) } else { &w.title };
                 let status = match w.status {
                     WorkerStatus::Running => L::Running,
+                    WorkerStatus::Paused => L::WorkerPaused,
                     WorkerStatus::Idle => L::WorkerIdle,
                     WorkerStatus::Failed => L::ChatFailed,
                     WorkerStatus::Stopped => L::Stopped,

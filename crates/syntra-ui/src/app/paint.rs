@@ -97,6 +97,7 @@ impl Surface {
                 s.hash(&mut hasher);
                 b.hash(&mut hasher)
             }
+            Action::Question(id, block, op) => (id, block, op).hash(&mut hasher),
             Action::Field(f) => f.hash(&mut hasher),
             Action::Pick(session, Choice::Fast(_)) => (session, "fast").hash(&mut hasher),
             Action::Pick(session, Choice::Effort(level)) => (session, "effort", level).hash(&mut hasher),
@@ -536,6 +537,12 @@ impl App {
             self.link_source = None
         }
         if let Some(field) = self.popup.as_ref().map(|p| p.field) {
+            if let Some(mut parent) = self.popup.as_mut().filter(|p| matches!(p.kind, Panel::TableCopy(_))).and_then(|p| p.link_parent.take()) {
+                self.draw_preview(&mut ui, &mut parent, &mut ime);
+                if let Some(p) = &mut self.popup {
+                    p.link_parent = Some(parent);
+                }
+            }
             let first = ui.gfx.dl.instances.len();
             ui.pointer = self.pointer;
             self.draw_popup(&mut ui, &mut ime);

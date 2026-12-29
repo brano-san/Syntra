@@ -66,11 +66,6 @@ fn steer_from_queue_is_targeted_and_committed_before_dispatch() {
         let steer = |e: &mut Engine| e.queue_action(A, "second".into(), QueueAction::Steer(connection, "turn".into()));
         steer(&mut e);
         assert!(log.lines().is_empty());
-        if kind == ProviderKind::Claude {
-            assert!(!view(&log, A).busy);
-            assert_eq!(view(&log, A).items.len(), 2);
-            continue;
-        }
         assert!(view(&log, A).busy);
         steer(&mut e);
         let ticket = log.ticket(|w| matches!(w, Write::Submit { .. }));
@@ -857,4 +852,70 @@ fn feedback25_clear_refuses_stale_or_queued_sessions_and_drops_old_remote_bindin
         assert_eq!(e.sessions[&A].published, if success { 10 } else { 9 });
         assert!(log.lines().is_empty());
     }
+}
+
+#[test]
+fn every_provider_releases_each_durable_item_once_and_in_order() {
+    use syntra_core::event::AcpAgent;
+    for provider in ProviderKind::ALL.into_iter().chain(AcpAgent::ALL.iter().copied().map(ProviderKind::Acp)) {
+        let (mut e, log) = engine();
+        if !e.settings.enabled(provider) {
+            e.settings.toggle_provider(provider);
+        }
+        let conn = start(&mut e, &log, A, provider);
+        if provider.is_acp() {
+            ack(&mut e, log.ticket(|w| matches!(w, Write::BindExternal { session: A, .. })));
+        }
+        begin(&mut e, A, "initial", "request");
+        committed(&mut e, &log, A, "one");
+        committed(&mut e, &log, A, "two");
+        assert!(log.lines().is_empty());
+        for (prior, next) in [("initial", "one"), ("one", "two")] {
+            finish(&mut e, A, prior, TurnOutcome::Completed);
+            let ticket = log.ticket(|w| matches!(w, Write::Submit { .. }));
+            ack(&mut e, ticket);
+            ack(&mut e, ticket);
+            e.written(conn, Some(next.into()));
+            begin(&mut e, A, next, next);
+        }
+        finish(&mut e, A, "two", TurnOutcome::Completed);
+        let keys: Vec<_> = log
+            .commands
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, cmd)| match cmd {
+                AgentCommand::Send { message, .. } => message.clone(),
+                _ => panic!(),
+            })
+            .collect();
+        assert_eq!(keys, [NativeId::from("one"), NativeId::from("two")], "{provider:?}");
+        assert!(view(&log, A).items.is_empty());
+    }
+}
+
+#[test]
+fn claude_queue_waits_for_live_input_that_the_cli_started_after_the_turn_boundary() {
+    let (mut e, log) = engine();
+    let conn = start(&mut e, &log, A, ProviderKind::Claude);
+    begin(&mut e, A, "base", "initial");
+    committed(&mut e, &log, A, "first");
+    committed(&mut e, &log, A, "second");
+    e.queue_action(A, "second".into(), QueueAction::Steer(conn, "base".into()));
+    ack(&mut e, log.ticket(|w| matches!(w, Write::Submit { .. })));
+    e.written(conn, Some("second".into()));
+    finish(&mut e, A, "base", TurnOutcome::Completed);
+    assert_eq!(view(&log, A).items.len(), 1);
+    assert!(!view(&log, A).busy);
+    begin(&mut e, A, "follow-up", "second");
+    assert_eq!(log.lines(), [(conn, b"steer".to_vec())]);
+    finish(&mut e, A, "follow-up", TurnOutcome::Completed);
+    let next = log.ticket(|w| matches!(w, Write::Submit { .. }));
+    ack(&mut e, next);
+    ack(&mut e, next);
+    let commands = log.commands.lock().unwrap();
+    assert!(matches!(&commands[..], [
+        (_, AgentCommand::Steer { message: second, .. }),
+        (_, AgentCommand::Send { message: first, .. }),
+    ] if second.as_str()=="second" && first.as_str()=="first"));
 }

@@ -194,6 +194,9 @@ impl Session {
                 self.message(msg)?;
             } else if Some(index) == command {
                 match op.recv(&commands) {
+                    Ok(Action::Frame(ToHost::Request { id, request: Request::Install { .. } })) if transport.version.load(Ordering::Acquire) < 9 => {
+                        self.message(FromHost::Reply { id, result: Err(HostError::new(HostErrorKind::Unsupported, "CLI installation requires host protocol 9")) })?;
+                    }
                     Ok(Action::Frame(ToHost::Request { id, request: Request::ProcessUsage })) if transport.version.load(Ordering::Acquire) < 8 => {
                         self.message(FromHost::Reply { id, result: Err(HostError::new(HostErrorKind::Unsupported, "Process usage requires host protocol 8")) })?;
                     }

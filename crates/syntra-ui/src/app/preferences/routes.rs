@@ -6,8 +6,8 @@ pub(super) enum Route {
     #[default]
     Root,
     Catalog,
-    Fonts(Select),
     Provider(ProviderKind),
+    Install(ProviderKind, Target, syntra_core::maintenance::Installer),
     Accounts(Option<SessionId>),
     Login(QuotaScope),
     Confirm(QuotaScope),
@@ -33,7 +33,7 @@ impl App {
         if state.route == route || state.parents.len() >= 5 {
             return;
         }
-        let query = matches!(route, Route::Catalog | Route::Fonts(_));
+        let query = matches!(route, Route::Catalog);
         state.parents.push(Parent {
             page: std::mem::replace(&mut state.page, page),
             route: std::mem::replace(&mut state.route, route),
@@ -64,6 +64,9 @@ impl App {
     }
 
     pub(in crate::app) fn settings_focus(&self) -> Option<Action> {
+        if self.preferences.font_search.as_ref().is_some_and(|s| s.matches.is_empty()) {
+            return None;
+        }
         self.preferences.menu.map(|(kind, index)| A::Setting(Setting::Pick(kind, index)))
     }
 

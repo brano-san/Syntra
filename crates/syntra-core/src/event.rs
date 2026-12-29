@@ -170,6 +170,7 @@ pub enum AgentEvent {
         message: NativeId,
     },
     UsageLimit(UsageLimit),
+    Compacting(bool),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -403,6 +404,12 @@ pub struct ApprovalRequest {
     pub options: Vec<ApprovalOption>,
 }
 
+impl ApprovalRequest {
+    pub fn pinned_question(&self) -> bool {
+        matches!(&self.subject, ApprovalSubject::Questions(items) if !items.is_empty() && items.iter().all(|q| !q.secret)) && self.options.iter().any(|o| o.kind == ApprovalChoice::Answer && o.id == "codex-input")
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalSubject {
@@ -500,6 +507,7 @@ pub enum WorkerStatus {
     Failed,
     Stopped,
     Lost,
+    Paused,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

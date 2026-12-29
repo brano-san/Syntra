@@ -5,6 +5,7 @@ use syntra_core::workers::Workers;
 #[derive(Default)]
 pub(super) struct Registry {
     rows: Workers,
+    pub prior: u32,
     operations: HashMap<Arc<str>, NativeId>,
     recent: VecDeque<(Arc<str>, NativeId)>,
     current: HashMap<NativeId, String>,
@@ -62,7 +63,7 @@ impl Registry {
 
     fn row(&mut self, now: i64, id: NativeId, run_id: Option<&str>, kind: Option<&str>) -> Option<Worker> {
         let known = self.rows.get(&id);
-        let mut run = known.map_or(1, |w| w.run);
+        let mut run = known.map_or(self.prior.saturating_add(1), |w| w.run);
         if let Some(token) = run_id {
             if let Some(current) = self.current.get(&id).filter(|s| *s != token) {
                 if self.previous.iter().any(|(i, t)| i == &id && t == token) {
@@ -124,17 +125,44 @@ fn status(s: &str) -> Option<WorkerStatus> {
         "completed" | "done" | "success" => Some(WorkerStatus::Completed),
         "failed" | "error" => Some(WorkerStatus::Failed),
         "killed" | "stopped" | "cancelled" => Some(WorkerStatus::Stopped),
-        "running" | "pending" | "in_progress" => Some(WorkerStatus::Running),
-        "idle" => Some(WorkerStatus::Idle),
+        "running" | "in_progress" => Some(WorkerStatus::Running),
+        "paused_by_limit" | "rate_limited" | "usage_limit_reached" => Some(WorkerStatus::Paused),
+        "pending" | "queued" | "idle" => Some(WorkerStatus::Idle),
         _ => None,
     }
 }
 
 fn terminal(s: WorkerStatus) -> bool {
-    matches!(s, WorkerStatus::Failed | WorkerStatus::Stopped | WorkerStatus::Completed)
+    matches!(s, WorkerStatus::Failed | WorkerStatus::Stopped | WorkerStatus::Completed | WorkerStatus::Paused)
+}
+
+fn limited(message: &str) -> bool {
+    use syntra_core::failure::FailureKind;
+    matches!(FailureKind::classify(message), FailureKind::Quota | FailureKind::RateLimit) || message.to_ascii_lowercase().contains("hit your limit")
+}
+
+fn reactivate(worker: &mut Worker, now: i64) {
+    if terminal(worker.status) {
+        worker.run = worker.run.saturating_add(1);
+        worker.started_ms = Some(now);
+        worker.summary = None;
+    }
+    worker.status = WorkerStatus::Running;
+    worker.ended_ms = None;
+    worker.can_stop = true;
 }
 
 impl ClaudeAdapter {
+    pub(super) fn worker_progress(&mut self, scope: &Scope, run: Option<&str>, now: i64, out: &mut Outbox) {
+        let Scope::Worker(id) = scope else { return };
+        if run.is_some() && self.workers.run_id(id) != run {
+            return;
+        }
+        let Some(mut worker) = self.workers.rows.get(id).filter(|w| w.kind == WorkerKind::Agent && matches!(w.status, WorkerStatus::Paused | WorkerStatus::Idle | WorkerStatus::Lost)).cloned() else { return };
+        reactivate(&mut worker, now);
+        self.upsert(worker, out);
+    }
+
     pub(super) fn settle_agents(&mut self, now: i64, scope: &Scope, interrupted: bool, out: &mut Outbox) {
         let mut owners = vec![scope.clone()];
         while let Some(owner) = owners.pop() {
@@ -181,7 +209,13 @@ impl ClaudeAdapter {
         let Some(id) = self.workers.foreground.iter().find(|id| self.workers.rows.get(id).is_some_and(|w| w.operation.as_ref() == Some(key))).cloned() else { return };
         self.workers.foreground.remove(&id);
         if let Some(mut w) = self.workers.rows.get(&id).cloned() {
-            w.status = if success { WorkerStatus::Completed } else { WorkerStatus::Failed };
+            w.status = if !success && output.is_some_and(limited) {
+                WorkerStatus::Paused
+            } else if success {
+                WorkerStatus::Completed
+            } else {
+                WorkerStatus::Failed
+            };
             w.summary = output.filter(|s| !s.trim().is_empty() && !crate::credential(s)).map(|s| capped(s, 4096));
             w.ended_ms = Some(now);
             self.upsert(w, out)
@@ -201,6 +235,7 @@ impl ClaudeAdapter {
                     match w.status {
                         WorkerStatus::Completed => TurnOutcome::Completed,
                         WorkerStatus::Stopped => TurnOutcome::Interrupted,
+                        WorkerStatus::Paused => TurnOutcome::Failed { message: syntra_core::failure::FailureKind::Quota.label().into() },
                         _ => TurnOutcome::Failed {
                             message: phrase!("The Claude agent did not finish its task. Review its last action before restarting.", "Агент Claude не завершил задачу. Проверьте его последнее действие перед повторным запуском.").into()
                         },
@@ -240,7 +275,13 @@ impl ClaudeAdapter {
             }
             self.workers.inline.remove(&id);
         }
-        let Some(mut w) = self.workers.row(now, id.clone(), f.run_id, f.task_type) else { return };
+        let run = f.run_id.or(f.patch["run_id"].as_str());
+        let Some(mut w) = self.workers.row(now, id.clone(), run, f.task_type) else { return };
+        let next = f.patch["status"].as_str().or(f.status.as_str()).and_then(status);
+        let active = next == Some(WorkerStatus::Running) || next.is_none() && matches!(subtype, "task_started" | "task_progress");
+        if w.kind == WorkerKind::Agent && active && matches!(w.status, WorkerStatus::Idle | WorkerStatus::Paused | WorkerStatus::Lost) {
+            reactivate(&mut w, now);
+        }
         if let Some(raw) = f.tool_use_id {
             let op = self.workers.operation(self.connection, raw);
             if w.kind == WorkerKind::Agent && w.operation.is_none() {
@@ -279,7 +320,8 @@ impl ClaudeAdapter {
         if let Some(path) = &f.output_file {
             w.output_path = Some(path.clone())
         }
-        if let Some(summary) = &f.summary {
+        let summary = f.summary.as_deref().or(f.patch["summary"].as_str());
+        if let Some(summary) = summary.filter(|s| !crate::credential(s)) {
             w.summary = Some(capped(summary, 4096))
         }
         if let Some(start) = f.start_time {
@@ -291,9 +333,13 @@ impl ClaudeAdapter {
         if f.is_backgrounded == Some(false) {
             self.workers.foreground.insert(id.clone());
         }
+        let exhausted = w.kind == WorkerKind::Agent && [summary, f.patch["error"].as_str()].into_iter().flatten().any(limited);
+        if w.status == WorkerStatus::Failed && exhausted {
+            w.status = WorkerStatus::Paused;
+        }
         if !terminal(w.status) {
-            if let Some(next) = f.patch["status"].as_str().or(f.status.as_str()).and_then(status) {
-                w.status = next;
+            if let Some(next) = next {
+                w.status = if next == WorkerStatus::Failed && exhausted { WorkerStatus::Paused } else { next };
             }
         }
         let foreground = self.workers.foreground.contains(&id);
@@ -341,11 +387,15 @@ impl ClaudeAdapter {
             self.workers.inline.remove(&id);
             self.workers.foreground.remove(&id);
             let Some(mut row) = self.workers.row(now, id, t["run_id"].as_str(), t["task_type"].as_str()) else { return };
-            if terminal(row.status) {
+            let next = t["status"].as_str().and_then(status);
+            if row.status == WorkerStatus::Paused && next == Some(WorkerStatus::Running) {
+                reactivate(&mut row, now);
+            } else if terminal(row.status) {
                 continue;
             }
-            row.status = WorkerStatus::Running;
-            row.ended_ms = None;
+            row.status = next.unwrap_or(WorkerStatus::Running);
+            row.ended_ms = terminal(row.status).then_some(now);
+            row.can_stop = row.status == WorkerStatus::Running;
             if let Some(d) = t["description"].as_str() {
                 row.title = capped(d, 512)
             }

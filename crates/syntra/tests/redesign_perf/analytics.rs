@@ -101,6 +101,7 @@ fn seed(store: &Store) {
             let changes = (0..60u32)
                 .map(|n| {
                     let day = (n as i64 + 2 * j as i64 + i as i64) % 60;
+                    let day = if day < 30 { day } else { 30 + ((day - 30) * 11 + (i as i64 * 5 + j as i64 * 2) % 7 + (j as i64 * day) % 3) % 334 };
                     let started_ms = now - 3600000 - day * 86400000;
                     let weight = (((n as u64 + 1) * 43 + id.0 * 719) % 177) + 15;
                     let usage = TurnUsage { input: Some(weight * 311), output: Some(weight * 19), cached_input: Some(weight * 280), ..Default::default() };
@@ -169,8 +170,9 @@ fn interactive_dashboard() {
     drop(store);
     std::fs::remove_file(path).unwrap();
     let report = Arc::new(report);
-    for (w, h, dpi, lang) in [(1440, 940, 1., Language::Russian), (1120, 830, 1.25, Language::English)] {
-        let (mut scene, updates) = fixture::workspace_at(Case::Four, lang, 5000);
+    for (w, h, dpi, lang) in [(1440, 940, 1., Language::Russian), (1120, 830, 1.25, Language::English), (900, 850, 1.5, Language::Russian)] {
+        let case = if w == 900 { Case::One } else { Case::Four };
+        let (mut scene, updates) = fixture::workspace_at(case, lang, 5000);
         let mut desk = stage::Desk::default();
         let mut screen = Offscreen::new(w, h, dpi, false).unwrap();
         frame(&mut scene, &mut screen);
@@ -201,11 +203,53 @@ fn interactive_dashboard() {
             frame(&mut scene, &mut screen);
             capture(&mut screen, &format!("dashboard-{w}-{i}"), w, h);
         }
+        if w == 900 {
+            scene.event(Event::Key { key: Key::End, mods: Mods::NONE, pressed: true, repeat: false }, &mut desk);
+            frame(&mut scene, &mut screen);
+            capture(&mut screen, "dashboard-narrow-history", w, h);
+            for _ in 0..10 {
+                if scene.accessibility().unwrap().nodes.iter().any(|n| n.name.contains("Объём")) {
+                    break;
+                }
+                scene.event(Event::Wheel { x: 600., y: 390., dx: 0., dy: 2., precise: false, mods: Mods::NONE }, &mut desk);
+                frame(&mut scene, &mut screen);
+            }
+            assert!(scene.accessibility().unwrap().nodes.iter().any(|n| n.name.contains("Объём")));
+            capture(&mut screen, "dashboard-narrow-year", w, h);
+        }
         if w == 1440 {
             use syntra_gfx::input::MouseButton;
+            scene.event(Event::Key { key: Key::Home, mods: Mods::NONE, pressed: true, repeat: false }, &mut desk);
+            frame(&mut scene, &mut screen);
+            let button = MouseButton::Left;
+            let x = w as f32 - 7.;
+            let mods = Mods::NONE;
+            scene.event(Event::MouseDown { x, y: 170., button, clicks: 1, mods }, &mut desk);
+            scene.event(Event::MouseMove { x: x + 260., y: h as f32 + 180., mods }, &mut desk);
+            scene.event(Event::MouseUp { x: x + 260., y: h as f32 + 180., button, mods }, &mut desk);
+            frame(&mut scene, &mut screen);
+            assert!(scene.accessibility().unwrap().nodes.iter().any(|n| n.name.contains("Объём")));
+            scene.event(Event::Wheel { x: 900., y: 390., dx: 0., dy: 50., precise: true, mods }, &mut desk);
+            frame(&mut scene, &mut screen);
+            let time = start + Duration::from_secs(2);
+            for i in 0..45 {
+                scene.1 = Some(time + Duration::from_millis(i * 33));
+                if matches!(i, 4 | 25) {
+                    let label = if i == 4 { "Объём" } else { "Сетка" };
+                    let id = scene.accessibility().unwrap().nodes.iter().find(|n| n.role == Role::Button && n.name.contains(label)).unwrap().id;
+                    scene.event(Event::A11yInvoke(id), &mut desk);
+                }
+                frame(&mut scene, &mut screen);
+                if env::var_os("SYNTRA_CALENDAR_CLIP").is_some() {
+                    capture(&mut screen, &format!("calendar-{i:03}"), w, h);
+                }
+                if i == 20 {
+                    capture(&mut screen, "dashboard-skyline", w, h);
+                }
+            }
             let mut action = |label: &str| {
                 let tree = scene.accessibility().unwrap();
-                let rect = tree.nodes.iter().rev().find(|n| n.role == Role::Button && n.bounds.x > 300. && n.name.contains(label)).unwrap_or_else(|| panic!("missing {label}")).bounds;
+                let rect = tree.nodes.iter().rev().find(|n| matches!(n.role, Role::Button | Role::MenuItem) && n.bounds.x > 300. && n.name.contains(label)).unwrap_or_else(|| panic!("missing {label}")).bounds;
                 let x = rect.x + rect.w * 0.5;
                 let y = rect.y + rect.h * 0.5;
                 scene.event(Event::MouseMove { x, y, mods: Mods::NONE }, &mut desk);
@@ -219,12 +263,10 @@ fn interactive_dashboard() {
             let chosen = scene.0.take_effects().into_iter().find_map(|e| if let Effect::Statistics { query, .. } = e { Some(query) } else { None }).unwrap();
             assert!(chosen.filters[&Dimension::Provider].contains("Codex"));
             capture(&mut screen, "dashboard-filters", w, h);
-            scene.event(Event::Key { key: Key::Escape, mods: Mods::NONE, pressed: true, repeat: false }, &mut desk);
-            frame(&mut scene, &mut screen);
         }
         scene.event(Event::Key { key: Key::Escape, mods: Mods::NONE, pressed: true, repeat: false }, &mut desk);
         frame(&mut scene, &mut screen);
-        assert_eq!(scene.accessibility().unwrap().nodes.iter().filter(|n| n.role == Role::Edit).count(), 4);
+        assert_eq!(scene.accessibility().unwrap().nodes.iter().filter(|n| n.role == Role::Edit).count(), case.running());
     }
 }
 

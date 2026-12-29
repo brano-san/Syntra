@@ -11,7 +11,7 @@ struct Check {
 }
 
 fn unavailable(setup: Option<&ProviderSetup>) -> bool {
-    matches!(setup, Some(ProviderSetup::SignedOut { .. } | ProviderSetup::Missing { .. } | ProviderSetup::Foreign { .. }))
+    matches!(setup, Some(ProviderSetup::SignedOut { .. } | ProviderSetup::Missing { .. } | ProviderSetup::Desktop { .. } | ProviderSetup::Incompatible { .. } | ProviderSetup::Foreign { .. }))
 }
 
 #[derive(Default)]

@@ -175,3 +175,111 @@ fn inline_child_does_not_create_an_automatic_turn_and_unknown_run_id_can_settle(
         assert!(a.is_idle());
     }
 }
+
+#[test]
+fn live_input_is_bound_to_the_turn_and_only_started_or_replayed_once() {
+    for late in [false, true] {
+        let (mut a, mut s) = live();
+        let key = NativeId::unique();
+        let turn = s.status().turn_id().unwrap().clone();
+        let follow = AgentCommand::Steer { turn: turn.clone(), message: key.clone(), text: "extra".into(), attachments: vec![] };
+        let line = cmd(&mut a, follow.clone()).lines.pop().unwrap();
+        assert_eq!(line.only_during, Some(turn.clone()));
+        assert_eq!(parsed(&line)["message"]["content"], "extra");
+        assert_eq!(parsed(&line)["uuid"], key.as_str());
+        rejected(&cmd(&mut a, follow.clone()), RejectReason::Busy);
+        let lifecycle = |state: &str| json!({"type":"command_lifecycle","command_uuid":key,"session_id":"0e1a1069-5a46-468b-a1fc-2499b14cc939","state":state});
+        assert!(input(&mut a, lifecycle("queued")).events.is_empty());
+        if late {
+            feed(&mut a, &mut s, 14, completed(1));
+            assert!(s.status().turn.is_none());
+            assert!(!a.is_idle());
+        }
+        let mut foreign = lifecycle("started");
+        foreign["session_id"] = json!("foreign");
+        assert!(input(&mut a, foreign).events.is_empty());
+        let started = input(&mut a, lifecycle("started"));
+        assert_eq!(started.events.iter().filter(|e| matches!(&e.event,AgentEvent::MessageAccepted { key:k } if *k==key)).count(), 1);
+        assert_eq!(started.events.iter().any(|e| matches!(&e.event, AgentEvent::TurnStarted { origin: TurnOrigin::User{message}, .. } if message==&key)), late);
+        assert_eq!(started.events.iter().any(|e| matches!(&e.event, AgentEvent::Notice { text, .. } if text.contains("new turn"))), late);
+        assert!(input(&mut a, lifecycle("started")).events.is_empty());
+        assert!(input(&mut a, json!({"type":"user","uuid":key,"session_id":"0e1a1069-5a46-468b-a1fc-2499b14cc939"})).events.is_empty());
+        if late {
+            rejected(&cmd(&mut a, follow), RejectReason::StaleTurn);
+        }
+    }
+}
+
+#[test]
+fn compacting_needs_explicit_foreground_status_and_clears_on_every_exit() {
+    for exit in ["status", "boundary", "result", "stop", "disconnect"] {
+        let (mut a, mut s) = live();
+        let status = json!({"type":"system","subtype":"status","status":"compacting"});
+        for other in [json!({"type":"keep_alive"}), json!({"type":"system","subtype":"status","status":"compacting","agent_id":"child"}), json!({"type":"system","subtype":"status","status":"compacting","session_id":"foreign"})] {
+            feed(&mut a, &mut s, 11, other);
+            assert!(!s.status().compacting);
+        }
+        feed(&mut a, &mut s, 12, status);
+        assert!(s.status().compacting);
+        match exit {
+            "status" => feed(&mut a, &mut s, 13, json!({"type":"system","subtype":"status","status":null})),
+            "boundary" => feed(&mut a, &mut s, 13, json!({"type":"system","subtype":"compact_boundary"})),
+            "result" => feed(&mut a, &mut s, 13, json!({"type":"result","subtype":"error","is_error":true})),
+            "stop" => assert!(s.interrupting(&"t1".into())),
+            _ => assert!(s.apply(SessionEvent { session: SESSION, connection: CONNECTION, at_ms: 13, scope: Scope::Foreground, event: AgentEvent::Disconnected { reason: DisconnectReason::Requested, detail: String::new(), resumable: true } })),
+        }
+        assert!(!s.status().compacting);
+    }
+}
+
+#[test]
+fn a_paused_agent_only_returns_after_progress_and_ignores_the_previous_run() {
+    let (mut a, mut s) = live();
+    a.set_worker_run_floor(SESSION, 3);
+    for index in 0..2 {
+        feed(&mut a, &mut s, 11, agent(index));
+        feed(&mut a, &mut s, 12, json!({"type":"system","subtype":"task_notification","task_id":format!("w{index}"),"run_id":format!("r{index}"),"status":"failed","summary":"Usage limit reached"}));
+    }
+    assert_eq!(s.workers().active().agents, 0);
+    feed(&mut a, &mut s, 13, assistant("send", json!([tool("msg", "SendMessage", json!({"to":"w0","message":"continue"}))])));
+    assert_eq!(s.workers().get(&"w0".into()).unwrap().status, WorkerStatus::Paused);
+    feed(&mut a, &mut s, 14, json!({"type":"system","subtype":"task_progress","task_id":"w0","run_id":"r0"}));
+    assert_eq!(s.workers().active().agents, 1);
+    feed(&mut a, &mut s, 15, json!({"type":"system","subtype":"task_started","task_id":"w1","run_id":"resumed","task_type":"local_agent"}));
+    feed(&mut a, &mut s, 16, done(1));
+    assert_eq!(s.workers().active().agents, 2);
+    assert!(s.workers().all().iter().all(|w| w.run == 5 && w.ended_ms.is_none()));
+    assert_eq!(s.workers().finished(WorkerKind::Agent).count(), 0);
+}
+
+#[test]
+fn missing_live_input_receipt_after_result_expires_once_without_resubmitting() {
+    let (mut a, mut s) = live();
+    let message = NativeId::unique();
+    let turn = s.status().turn_id().unwrap().clone();
+    assert_eq!(cmd(&mut a, AgentCommand::Steer { turn, message: message.clone(), text: "follow".into(), attachments: vec![] }).lines.len(), 1);
+    assert_eq!(a.response_deadline(), None);
+    feed(&mut a, &mut s, 14, completed(1));
+    let end = a.response_deadline().unwrap();
+    let mut out = Outbox::default();
+    a.expire_response(end, &mut out);
+    a.expire_response(end, &mut out);
+    rejected(&out, RejectReason::Unconfirmed);
+    assert_eq!(out.events.len(), 1);
+    assert!(out.lines.is_empty() && a.is_idle() && a.response_deadline().is_none());
+}
+
+#[test]
+fn completed_followup_without_started_confirms_once_after_result() {
+    let (mut a, mut s) = live();
+    let message = NativeId::unique();
+    let turn = s.status().turn_id().unwrap().clone();
+    assert_eq!(cmd(&mut a, AgentCommand::Steer { turn, message: message.clone(), text: "follow".into(), attachments: vec![] }).lines.len(), 1);
+    feed(&mut a, &mut s, 14, completed(1));
+    let event = json!({"type":"command_lifecycle","command_uuid":message,"session_id":"0e1a1069-5a46-468b-a1fc-2499b14cc939","state":"completed"});
+    let out = input(&mut a, event.clone());
+    assert_eq!(out.events.len(), 1);
+    assert!(matches!(&out.events[0].event, AgentEvent::MessageAccepted {key} if *key==message));
+    assert!(input(&mut a, event).events.is_empty());
+    assert!(a.response_deadline().is_none() && a.is_idle());
+}

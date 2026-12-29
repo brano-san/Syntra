@@ -51,6 +51,7 @@ struct Session {
     spec: SessionSpec,
     thread: Option<NativeId>,
     queued: Option<Box<AgentCommand>>,
+    prior: u32,
     skills: Option<skills::Catalog>,
 }
 
@@ -219,6 +220,12 @@ impl Adapter for CodexAdapter {
         self.call(Pending::Initialize, "initialize", params, out);
     }
 
+    fn set_worker_run_floor(&mut self, session: SessionId, prior: u32) {
+        if let Some(slot) = self.sessions.get_mut(&session) {
+            slot.prior = prior;
+        }
+    }
+
     fn attach(&mut self, session: SessionId, spec: SessionSpec, out: &mut Outbox) {
         if self.sessions.contains_key(&session) {
             reject(out, session, None, RejectReason::Busy, None);
@@ -229,7 +236,7 @@ impl Adapter for CodexAdapter {
             out.emit(session, Scope::Foreground, AgentEvent::Disconnected { reason, detail: String::new(), resumable: matches!(spec.open, Open::Resume(_)) });
             return;
         }
-        self.sessions.insert(session, Session { spec, thread: None, queued: None, skills: None });
+        self.sessions.insert(session, Session { spec, thread: None, queued: None, skills: None, prior: 0 });
         if self.phase == Phase::Ready {
             self.open(session, out);
         }

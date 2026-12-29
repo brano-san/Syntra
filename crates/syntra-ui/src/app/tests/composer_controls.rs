@@ -1,6 +1,49 @@
 use super::*;
 
 #[test]
+fn worker_indicators_center_the_ink_between_the_dot_and_chevron() {
+    use syntra_gfx::render::kind;
+    for (kind, count) in [(WorkerKind::Agent, 2), (WorkerKind::Task, 9), (WorkerKind::Agent, 12)] {
+        let mut a = scene(0);
+        let id = a.current().unwrap();
+        a.settings.sidebar_open = false;
+        for i in 0..count {
+            a.chats.get_mut(&id).unwrap().workers.upsert(worker(&format!("job-{i}"), "worker", kind, None));
+        }
+        let mut gfx = Gfx::new(TestText, 1024);
+        for language in [Language::Russian, Language::English] {
+            a.settings.language = language;
+            for scale in [1., 1.25, 1.5] {
+                for width in [1150., 370.] {
+                    a.frame(&mut gfx, FrameInfo { scale, ..info(width * scale, 720. * scale) });
+                    let r = button(&a, &Action::Open(Panel::Workers(id, None)));
+                    let parts = || gfx.dl.instances.iter().filter(|i| r.contains(i.rect[0] + i.rect[2] / 2., i.rect[1] + i.rect[3] / 2.));
+                    let dot = parts().find(|i| i.kind == kind::SOLID && i.rect[2] == 8. * scale).unwrap().rect;
+                    let bounds = |glyph: bool| {
+                        let mut edges = [r.right(), r.bottom(), r.x, r.y];
+                        for i in parts().filter(|i| if glyph { i.kind == kind::GLYPH } else { i.kind == kind::SOLID && i.rect[2] < 2. * scale }) {
+                            let [x, y, w, h] = i.rect;
+                            edges = [edges[0].min(x), edges[1].min(y), edges[2].max(x + w), edges[3].max(y + h)];
+                        }
+                        assert!(edges[0] < edges[2]);
+                        edges
+                    };
+                    let [left, top, right, bottom] = bounds(true);
+                    let [start, up, end, down] = bounds(false);
+                    let center = (r.y + r.h / 2.).round();
+                    assert_eq!(dot[1] + dot[3] / 2., center);
+                    assert!(((up + down) / 2. - center).abs() < 0.01);
+                    assert!(((top + bottom) / 2. - center).abs() <= 0.5);
+                    assert!(((dot[0] - r.x) - (r.right() - end)).abs() < 0.01);
+                    let gap = left - dot[0] - dot[2];
+                    assert!(gap > 0. && (gap - (start - right)).abs() <= 1.5);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn compact_footer_keeps_access_and_model_in_place_as_tasks_arrive() {
     for width in [320., 360., 418., 480.] {
         let mut a = scene(0);
@@ -614,4 +657,46 @@ fn expansion_is_continuous_across_reversals_resize_and_split_with_no_footer() {
         assert_eq!(a.current(), Some(id));
         assert_eq!(a.focus, Region::Composer);
     }
+}
+
+#[test]
+fn escape_releases_focus_tab_restores_selection_and_ctrl_space_opens_chat() {
+    let mut a = scene(0);
+    let mut cx = Window::default();
+    let id = a.current().unwrap();
+    a.focus_field(Field::Composer(id));
+    a.event(Event::Text("draft line\nsecond".into()), &mut cx);
+    key(&mut a, &mut cx, Key::Home, Mods::CTRL);
+    key(&mut a, &mut cx, Key::End, Mods::CTRL_SHIFT);
+    let original = a.chats[&id].editor.selection();
+    assert_eq!(original, 0.."draft line\nsecond".len());
+    key(&mut a, &mut cx, Key::Escape, Mods::NONE);
+    assert_eq!(a.field(), None);
+    key(&mut a, &mut cx, Key::Tab, Mods::NONE);
+    assert_eq!(a.field(), Some(Field::Composer(id)));
+    assert_eq!(a.chats[&id].editor.selection(), original);
+    key(&mut a, &mut cx, Key::Escape, Mods::NONE);
+    key(&mut a, &mut cx, Key::Space, Mods::CTRL);
+    assert_ne!(a.current(), Some(id));
+    assert_eq!(a.chats[&id].editor.selection(), original);
+}
+
+#[test]
+fn slash_suggestions_follow_deletion_and_caret_without_refocusing() {
+    let mut a = scene(1);
+    let mut cx = Window::default();
+    let id = a.current().unwrap();
+    a.focus_field(Field::Composer(id));
+    a.chats.get_mut(&id).unwrap().editor.select_all();
+    a.event(Event::Text("/clear".into()), &mut cx);
+    for suffix in ["x", " "] {
+        assert!(a.suggestions.is_some());
+        a.event(Event::Text(suffix.into()), &mut cx);
+        key(&mut a, &mut cx, Key::Backspace, Mods::NONE);
+        assert!(a.suggestions.is_some());
+    }
+    key(&mut a, &mut cx, Key::Home, Mods::CTRL);
+    assert!(a.suggestions.is_none());
+    key(&mut a, &mut cx, Key::End, Mods::CTRL);
+    assert!(a.suggestions.is_some());
 }

@@ -175,6 +175,27 @@ impl Chat {
     }
 
     pub(super) fn submission_result(&mut self, message: NativeId, stored: bool) {
+        let from_panel = self.questions.stored(&message, stored);
+        if self.pending_reply.as_ref() == Some(&message) {
+            self.pending_reply = None;
+            if !stored && !from_panel {
+                let text = self.outbox.adding.as_ref().filter(|item| item.message == message).map(|item| item.draft.text.as_str()).or_else(|| self.pending.as_ref().filter(|p| p.message == message).map(|p| p.text.as_ref()));
+                if let Some(text) = text {
+                    let draft = &self.editor.draft.text;
+                    let prefix = if draft.is_empty() || draft.ends_with('\n') { "" } else { "\n" };
+                    self.editor.select(draft.len(), false);
+                    self.editor.insert(&format!("{prefix}{text}"), false);
+                }
+            }
+        }
+        let queued = self.outbox.adding.as_ref().is_some_and(|item| item.message == message && item.draft.revision != 0);
+        let sent = self.pending.as_ref().is_some_and(|p| p.message == message && p.draft_revision != 0);
+        if stored && (queued || sent) && !self.outbox.awaiting_slash && self.editor.viewport.w > 0. {
+            if let Some(stream) = self.streams.get_mut(&Scope::Foreground) {
+                stream.view.animate_submission(message.clone(), Some(self.editor.viewport), queued);
+                stream.draw.clear();
+            }
+        }
         if !stored && self.outbox.taking.as_ref().is_some_and(|(item, _)| item.message == message) {
             self.outbox.taking = None;
         } else if self.outbox.adding.as_ref().is_some_and(|item| item.message == message) {
@@ -272,13 +293,10 @@ impl App {
             return None;
         }
         let target = &c.meta.root.target;
-        let ready = matches!(self.hosts.get(target),Some(HostStatus::Ready(facts)) if target.accepts(c.meta.facts.as_deref(),facts).is_ok())
-            && self.targets.contains(target)
-            && matches!(self.setup.get(&(c.meta.provider, target.clone(), c.meta.history.login)), Some(ProviderSetup::Ready { .. }));
+        let ready = matches!(self.hosts.get(target),Some(HostStatus::Ready(facts)) if target.accepts(c.meta.facts.as_deref(),facts).is_ok()) && self.targets.contains(target);
         let wanted = &c.meta.settings;
         let matches = c.status.applied.as_ref().is_some_and(|a| wanted.permissions == a.permissions && wanted.fast == a.fast && (wanted.model.is_none() || wanted.model == a.model) && (wanted.effort.is_none() || wanted.effort == a.effort));
-        if c.meta.provider != ProviderKind::Codex
-            || !self.settings.enabled(c.meta.provider)
+        if !self.settings.enabled(c.meta.provider)
             || c.status.link != Link::Ready
             || !matches
             || c.meta.archived

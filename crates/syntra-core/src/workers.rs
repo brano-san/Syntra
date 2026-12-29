@@ -139,8 +139,9 @@ impl Workers {
             *known = Worker { parent: worker.parent.or(before.parent), title: if worker.title.is_empty() { before.title } else { worker.title }, role: worker.role.or(before.role), ..worker };
             return true;
         }
-        let ended = matches!(known.status, WorkerStatus::Completed | WorkerStatus::Failed | WorkerStatus::Stopped);
-        let status = if ended { known.status } else { worker.status };
+        let ended = matches!(known.status, WorkerStatus::Completed | WorkerStatus::Failed | WorkerStatus::Stopped | WorkerStatus::Paused);
+        let clarified = known.status == WorkerStatus::Failed && worker.status == WorkerStatus::Paused;
+        let status = if ended && !clarified { known.status } else { worker.status };
         let running = status == WorkerStatus::Running;
         *known = Worker {
             status,

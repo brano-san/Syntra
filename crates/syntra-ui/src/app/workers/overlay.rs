@@ -240,7 +240,7 @@ impl App {
         let compact = area.h < 152. * k;
         let bottom = area.bottom() - if compact { 0. } else { 10. * k };
         let available = (bottom - if compact { area.y } else { (area.y + 12. * k).min(48. * k) }).max(0.);
-        let width = if compact { area.w } else { (552. * k).min((self.size.w - 24. * k).max(0.)) };
+        let width = if compact { area.w } else { (690. * k).min((self.size.w - 24. * k).max(0.)) };
         let line = if compact { 30. * k } else { 35. * k };
         let pad = if compact { 0. } else { 10. * k };
         let toolbar = list.toolbar() && !confirm;

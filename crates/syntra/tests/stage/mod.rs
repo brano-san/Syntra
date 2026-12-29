@@ -304,7 +304,12 @@ impl Workshop {
         // SAFETY: Each integration binary runs one test and configures its environment before starting the shell.
         unsafe {
             std::env::set_var("PATH", &bin);
+            std::env::set_var("SYNTRA_ISOLATED_DISCOVERY", "1");
             std::env::set_var("HOME", &shop.0);
+            #[cfg(windows)]
+            for variable in ["USERPROFILE", "APPDATA", "LOCALAPPDATA"] {
+                std::env::set_var(variable, &shop.0);
+            }
             std::env::set_var("SYNTRA_DATA", shop.0.join("data"));
             std::env::set_var("SYNTRA_HOST", env!("CARGO_BIN_EXE_syntra"));
         }
@@ -312,12 +317,21 @@ impl Workshop {
     }
 
     pub fn use_provider_defaults(&self) {
+        self.provider_defaults(false);
+    }
+
+    pub fn provider_defaults(&self, auto_titles: bool) {
         use syntra_core::event::ProviderKind;
         use syntra_core::records::{DefaultModel, ProviderDefaults};
         let data = self.0.join("data");
         std::fs::create_dir_all(&data).unwrap();
+        let initial = !data.join("syntra.db").exists();
         let store = syntra_store::Store::open(data.join("syntra.db")).unwrap();
         let mut settings = store.snapshot().unwrap().wait().unwrap().settings;
+        if initial && !auto_titles {
+            settings.model_titles = false;
+            settings.claude_model_titles = false;
+        }
         settings.provider_defaults = ProviderKind::ALL.map(|p| (p, ProviderDefaults { model: DefaultModel::Provider, effort: None })).into();
         store.save_settings(settings).unwrap().wait().unwrap();
     }

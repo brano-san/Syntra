@@ -98,7 +98,8 @@ impl App {
         }
         match self.setup.get(&(c.meta.provider, c.meta.root.target.clone(), c.meta.history.login)) {
             Some(ProviderSetup::SignedOut { .. }) => return Err(l.t(L::Login)),
-            Some(ProviderSetup::Missing { .. }) => return Err(l.t(L::Install)),
+            Some(ProviderSetup::Missing { .. } | ProviderSetup::Desktop { .. }) => return Err(l.t(L::Install)),
+            Some(ProviderSetup::Incompatible { .. }) => return Err(l.t(L::IncompatibleCli)),
             Some(ProviderSetup::Foreign { .. }) => return Err(l.t(L::Foreign)),
             _ => {}
         }

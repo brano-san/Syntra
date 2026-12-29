@@ -166,6 +166,12 @@ impl AcpAdapter {
             self.disconnect(DisconnectReason::ProtocolError, phrase!("This CLI does not support ACP version 1.", "Эта версия CLI не поддерживает ACP версии 1."), out);
             return;
         }
+        if let Some(name) = identifier(field(&result["agentInfo"], "name")) {
+            if AcpAgent::ALL.iter().any(|a| *a != self.agent && (name.eq_ignore_ascii_case(a.program()) || name.eq_ignore_ascii_case(a.label()))) {
+                self.disconnect(DisconnectReason::ProtocolError, phrase!("A different ACP agent answered. Check the selected CLI path.", "Ответил другой агент ACP. Проверьте путь к выбранному CLI."), out);
+                return;
+            }
+        }
         let caps = &result["agentCapabilities"];
         let session = &caps["sessionCapabilities"];
         let resume = session["resume"].is_object();

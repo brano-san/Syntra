@@ -451,7 +451,11 @@ impl Engine {
             }
         }
         let spec = slot.spec();
-        self.call(conn, |a, out| a.attach(id, spec, out));
+        let prior = slot.state.workers().all().iter().map(|worker| worker.run).max().unwrap_or_default();
+        self.call(conn, |a, out| {
+            a.attach(id, spec, out);
+            a.set_worker_run_floor(id, prior);
+        });
     }
 
     pub(super) fn account_check(&mut self, conn: ConnectionId, check: syntra_providers::AccountCheck) {
@@ -537,7 +541,8 @@ impl Engine {
     pub(super) fn stop(&mut self, conn: ConnectionId, reason: DisconnectReason, detail: String) {
         if !matches!(reason, DisconnectReason::Requested | DisconnectReason::SignedOut) && !detail.is_empty() {
             if let Some(p) = self.processes.get(&conn).filter(|p| p.catalog_owner && (p.probe_until.is_some() || p.account_until.is_some())) {
-                self.emit(Update::Setup { login: p.scope.login, provider: p.scope.provider, target: p.scope.target.clone(), setup: ProviderSetup::Failed { reason: detail.clone() } });
+                let setup = if reason == DisconnectReason::ProtocolError && p.scope.provider.is_acp() && !p.initialized { ProviderSetup::Incompatible { reason: detail.clone() } } else { ProviderSetup::Failed { reason: detail.clone() } };
+                self.emit(Update::Setup { login: p.scope.login, provider: p.scope.provider, target: p.scope.target.clone(), setup });
             }
         }
         if let Some(process) = self.processes.get(&conn).filter(|p| p.launched && self.closing.is_none()) {
@@ -672,6 +677,10 @@ impl Engine {
                 });
                 let Some(p) = self.processes.get(&connection) else { return };
                 let (reason, setup) = match error.kind {
+                    HostErrorKind::NotFound if matches!(error.message.as_str(), "claude desktop only" | "codex desktop only") => (DisconnectReason::ExecutableMissing, ProviderSetup::Desktop { reason: error.to_string() }),
+                    HostErrorKind::Unsupported if matches!(error.message.as_str(), "incompatible provider executable" | "invalid provider override" | "missing native program" | "expected ELF or interpreter directive") => {
+                        (DisconnectReason::ExecutableMissing, ProviderSetup::Incompatible { reason: error.to_string() })
+                    }
                     HostErrorKind::NotFound => (DisconnectReason::ExecutableMissing, ProviderSetup::Missing { searched: error.to_string() }),
                     HostErrorKind::ForeignExecutable => (DisconnectReason::ExecutableMissing, ProviderSetup::Foreign { found: error.to_string() }),
                     HostErrorKind::TargetMismatch => (DisconnectReason::TargetMismatch, ProviderSetup::Failed { reason: error.to_string() }),

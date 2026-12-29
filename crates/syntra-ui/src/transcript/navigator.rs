@@ -141,6 +141,9 @@ impl TranscriptView {
     pub(crate) fn prompt_button(&self, node: u64) -> bool {
         self.interact.hits.iter().any(|h| h.id == node && matches!(h.action, Action::Navigate(Command::Jump(_))))
     }
+    pub(crate) fn preview_button(&self, node: u64) -> bool {
+        self.interact.hits.iter().any(|h| h.id == node && matches!(h.action, Action::CopyPreview(..)))
+    }
     pub(crate) fn focused_prompt(&self) -> Option<u64> {
         let prompt = self.navigator.focus?;
         self.interact.hits.iter().find(|h| h.action == Action::Navigate(Command::Jump(prompt))).map(|h| h.id)

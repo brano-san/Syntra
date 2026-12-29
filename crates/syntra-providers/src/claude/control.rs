@@ -138,6 +138,7 @@ impl ClaudeAdapter {
                 provider_version: data["claude_code_version"].as_str().map(str::to_owned),
                 capabilities: Capabilities {
                     interrupt: true,
+                    steer: !self.asks_only,
                     resume: true,
                     fork: true,
                     approvals: true,

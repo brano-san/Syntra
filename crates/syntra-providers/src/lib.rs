@@ -66,6 +66,7 @@ pub struct Outbox {
     pub retrying: bool,
     pub version: Option<String>,
     pub title: Option<(SessionId, String)>,
+    pub confirmed_input: Vec<(SessionId, ApprovalId)>,
     pub events: Vec<Routed>,
     pub account: Vec<AgentEvent>,
     pub account_check: Option<AccountCheck>,
@@ -166,6 +167,7 @@ pub trait Adapter: Send {
         false
     }
     fn launch(&self) -> LaunchPlan;
+    fn set_worker_run_floor(&mut self, _session: SessionId, _prior: u32) {}
     fn set_probe_cwd(&mut self, _cwd: &str) {}
     fn started(&mut self, now_ms: i64, out: &mut Outbox);
     fn written(&mut self, _message: &NativeId, _out: &mut Outbox) {}

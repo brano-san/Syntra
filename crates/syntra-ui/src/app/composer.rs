@@ -64,7 +64,7 @@ impl App {
             let start = workers::inspector(ui, &mut self.surface, c, column, input, self.utc_offset_ms);
             toolbar.draw(ui, &mut self.surface, self.popup.as_ref(), input, self.focused.as_ref().filter(|_| self.tabbed));
             let document = Rect::new(r.x, start, r.w, (input.y - start).max(0.));
-            self.transcript_area(ui, id, document, input.y);
+            self.transcript_area(ui, id, document, input.y, focused, ime);
             return;
         }
         let suggesting = self.suggestions.as_ref().is_some_and(|s| s.session == id);
@@ -77,6 +77,7 @@ impl App {
         let steer = live.is_some() && c.can_steer() && filled;
         let padding = if spacious { 60. } else { 22. } * k;
         let attachments = c.meta.provider.supports_file_references();
+        let show_queue = live.is_some() && filled && w >= if steer { 212. } else { 162. } * k;
         let mut edit_width = (reading.w
             - if spacious {
                 28.
@@ -86,20 +87,21 @@ impl App {
                 126.
             } else {
                 86.
-            } * k)
-            .max(1.);
+            } * k
+            - if show_queue && !spacious { 34. * k } else { 0. })
+        .max(1.);
         let minimum = if spacious { 80. * k } else { (line + padding).max(46. * k) };
         let max_height = (r.h * 0.40).min(248. * k).min(r.h - footer - chip - 68. * k).max(minimum);
         let limit = max_height - padding;
         let (content, mut measured) = if expansion >= 1. { (line, None) } else { c.editor.measure(ui, edit_width, limit, &mut self.surface.composer_layout) };
         let toggle = expanded || expansion > 0. || (content >= limit && (!c.editor.draft.text.is_empty() || !c.editor.preedit.text.is_empty()) && measured.as_ref().is_none_or(|layout| layout.height() > limit));
+        let minimum = if toggle { minimum.max(76. * k).max(54. * k + line) } else { minimum };
         let collapsed = (content + padding).max(minimum) + chip;
-        let full = (r.h - footer - 14. * k - c.outbox.composer_clearance(k)).max(80. * k + chip);
+        let full = (r.h - footer - 14. * k - c.outbox.composer_clearance(k) - c.questions.clearance(k)).max((80. * k).max(minimum) + chip);
         let height = blend(collapsed, full);
         let mut left = if spacious || !attachments { 14. } else { 42. } * k;
-        if toggle && (spacious || !attachments || collapsed - chip < 72. * k) {
-            left += 28. * k;
-            edit_width = (edit_width - 28. * k).max(1.);
+        if toggle {
+            edit_width = (reading.w - left - 14. * k).max(1.);
             measured = None;
         }
         if expansion > 0. {
@@ -169,13 +171,14 @@ impl App {
             }
             self.surface.put(attach, if folder.is_some() { Action::Disabled } else { Action::Attach(id) }, Role::Button, l.t(L::Attach));
         }
-        if toggle {
-            let b = Rect::new(x + if left > 42. * k { 40. } else { 8. } * k, top + chip + 7. * k, 26. * k, 26. * k);
-            expansion_button(ui, &mut self.surface, id, b, expanded);
-        }
-        let inset = if spacious { 12. * k } else { (collapsed - chip - content) * 0.5 };
-        let edit = Rect::new(x + left, top + blend(inset, 12. * k) + chip, edit_width, height - blend(padding, 60. * k) - chip);
-        let hint = if let Some(text) = suggestion {
+        let corner = Rect::new(input.right() - 34. * k, top + chip + 7. * k, 27. * k, 27. * k);
+        c.editor.corner = toggle.then_some(corner.inset(-5. * k, -2. * k));
+        let inset = if spacious || toggle { 12. * k } else { (collapsed - chip - content) * 0.5 };
+        let edit = Rect::new(x + left, top + blend(inset, 12. * k) + chip, edit_width, height - if toggle { 54. * k } else { blend(padding, 60. * k) } - chip);
+        let lifting = ui.animate && c.streams.get(&Scope::Foreground).is_some_and(|s| s.view.flights.iter().any(|f| f.source.is_some() && f.progress(ui.now) < 0.6));
+        let hint = if lifting {
+            ""
+        } else if let Some(text) = suggestion {
             prompt::draw(ui, edit, text);
             ""
         } else if let Some(status) = folder {
@@ -193,9 +196,32 @@ impl App {
         if let Some(layout) = measured.filter(|layout| layout.heap_bytes() <= 32 * 1024) {
             self.surface.composer_layout = Some(layout);
         }
+        if toggle {
+            expansion_button(ui, &mut self.surface, id, corner, expanded);
+        }
         let send = Rect::new(input.right() - 38. * k, bottom, 30. * k, 30. * k);
         let interrupting = c.interrupt.is_some() || c.status.turn.as_ref().is_some_and(|t| t.interrupting);
         let generating = live.is_some();
+        if show_queue {
+            let b = Rect::new(send.x - if steer { 72. } else { 36. } * k, bottom, 30. * k, 30. * k);
+            if ui.hovered(b) {
+                ui.gfx.dl.circle(b, p.track);
+            }
+            for i in [9., 14., 19.] {
+                ui.gfx.dl.round_rect(Rect::new(b.x + 7. * k, b.y + i * k, if i == 19. { 9. } else { 16. } * k, 1.7 * k), p.text, k);
+            }
+            if let Some(node) = self.surface.put(b, Action::Submit(id, None), Role::Button, l.t(L::QueueAdd)) {
+                node.show_help = true;
+                node.help = Some(
+                    if c.status.ready.as_ref().is_some_and(|r| r.capabilities.steer) {
+                        ui.say("Queue after the current turn", "В очередь после текущего хода")
+                    } else {
+                        ui.say("This provider cannot accept live input. Queue for the next turn.", "Провайдер не принимает ввод во время работы. Добавить в очередь на следующий ход.")
+                    }
+                    .into(),
+                );
+            }
+        }
         let (a, hint) = if let Some((conn, turn)) = live {
             if steer && !interrupting {
                 let b = Rect::new(send.x - 36. * k, bottom, 30. * k, 30. * k);
@@ -207,7 +233,14 @@ impl App {
                 ui.gfx.dl.polyline(&[(11., 9.), (21., 9.), (21., 19.)].map(pt), 1.7 * k, p.text);
                 if let Some(node) = self.surface.put(b, Action::Submit(id, Some((conn, turn.clone()))), Role::Button, l.t(L::Steer)) {
                     node.show_help = true;
-                    node.help = Some(ui.say("Steer the active turn without stopping it", "Уточнить текущий ход без остановки").into());
+                    node.help = Some(
+                        if c.meta.provider == ProviderKind::Claude {
+                            ui.say("Send now. If the turn ends first, Claude starts a new turn.", "Отправить сразу. Если ход успеет завершиться, Claude начнёт новый.")
+                        } else {
+                            ui.say("Steer the active turn without stopping it", "Уточнить текущий ход без остановки")
+                        }
+                        .into(),
+                    );
                 }
             }
             if interrupting {
@@ -266,7 +299,7 @@ impl App {
                 node.help = Some(ui.say("Stopping…", "Остановка…").into());
             } else if generating && enabled {
                 node.show_help = true;
-                node.help = Some(ui.say("Stop the current conversation turn · Esc in the composer", "Остановить текущий ход чата · Esc в поле ввода").into());
+                node.help = Some(ui.say("Stop the current conversation turn", "Остановить текущий ход чата").into());
             }
         }
         toolbar.draw(ui, &mut self.surface, self.popup.as_ref(), input, self.focused.as_ref().filter(|_| self.tabbed));
@@ -300,8 +333,14 @@ impl App {
                 self.surface.put(row, Action::Open(Panel::CodexExtra(id, L::CodexStatusline)), Role::Status, &status);
             }
         }
+        if let Some(s) = c.streams.get_mut(&Scope::Foreground) {
+            s.view.flights.retain(|f| ui.animate && f.progress(ui.now) < 1.);
+            s.view.airborne.clear();
+        }
+        let room = Rect::new(x, r.y, w, top - r.y);
+        let edge = questions::draw(ui, &mut self.surface, c, room, self.focused.as_ref().filter(|_| focused && self.popup.is_none()), ime);
         let queue = queue::Context { enabled: self.settings.enabled(c.meta.provider), steer: queue_steer, focus: self.focused.as_ref().filter(|_| focused && self.popup.is_none()), capture: self.capture.as_ref(), ime };
-        let mut y = queue::draw(ui, &mut self.surface, c, queue, Rect::new(x, r.y, w, top - r.y));
+        let mut y = queue::draw(ui, &mut self.surface, c, queue, Rect::new(x, r.y, w, edge - r.y));
         if new || expansion >= 1. || y - r.y < 18. * k {
             if !new {
                 if let Some(stream) = c.current_mut() {
@@ -331,6 +370,7 @@ impl App {
                 }
                 Some(ProviderSetup::SignedOut { command, .. }) => format!("{} · {command}.", l.t(L::Login)),
                 Some(ProviderSetup::Foreign { .. }) => l.t(L::Foreign).to_owned(),
+                Some(ProviderSetup::Desktop { reason } | ProviderSetup::Incompatible { reason }) => l.pick(reason).into_owned(),
                 Some(ProviderSetup::Missing { .. }) => l.t(L::Install).to_owned(),
                 _ => l
                     .t(match lost {
@@ -395,10 +435,10 @@ impl App {
             self.surface.button(ui, button, Action::Open(Panel::Context(id)), label, text);
         }
         let y = self.limit_card(ui, id, Rect::new(x, r.y, w, (y - r.y).max(0.)));
-        self.transcript_area(ui, id, r, y)
+        self.transcript_area(ui, id, r, y, focused, ime)
     }
 
-    fn transcript_area<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, id: SessionId, r: Rect, mut y: f32) {
+    fn transcript_area<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, id: SessionId, r: Rect, mut y: f32, focused: bool, ime: &mut Option<Rect>) {
         let Some(c) = self.chats.get_mut(&id) else { return };
         let p = ui.palette;
         let k = ui.scale;
@@ -480,12 +520,23 @@ impl App {
                     s.draw.extend_from_slice(instances)
                 }
             }
+            if focused && self.focus == Region::Document && self.popup.is_none() {
+                if let Some((_, Some(mut caret))) = s.view.question_editor() {
+                    caret.x += shift;
+                    *ime = Some(caret);
+                }
+            }
             s.view.paint_progress(ui, doc, &s.document, &c.status);
             if shift != 0. {
                 ui.gfx.dl.shift(first, shift, 0.);
             }
             if doc != viewport {
                 ui.gfx.dl.confine(first, viewport);
+            }
+            if !s.view.airborne.is_empty() {
+                let first = ui.gfx.dl.instances.len();
+                ui.gfx.dl.instances.append(&mut s.view.airborne);
+                ui.gfx.dl.confine(first, r);
             }
             for mut thumb in s.view.scroll_thumbs() {
                 thumb.x += shift;
@@ -512,7 +563,8 @@ impl App {
                 self.surface.tree.nodes.push(node);
             }
         }
-        let pending = c.status.approvals.iter().find(|a| !a.answered && !c.answered.contains(&a.request.id) && (!doc::INLINE_APPROVALS || c.scope != Scope::Foreground || !s.visible.contains(&a.block.0) || s.document.block(a.block).is_none()));
+        let pending =
+            c.status.approvals.iter().find(|a| !a.request.pinned_question() && !a.answered && !c.answered.contains(&a.request.id) && (!doc::INLINE_APPROVALS || c.scope != Scope::Foreground || !s.visible.contains(&a.block.0) || s.document.block(a.block).is_none()));
         if let Some(a) = pending {
             let row = Rect::new(x, y - 30. * k, w, 28. * k);
             ui.gfx.dl.round_rect(row, p.input, 6. * k);
@@ -526,18 +578,18 @@ impl App {
                 ApprovalSubject::Command { command, kind: CommandRequest::Run, extra, cwd: None } if extra.is_empty() && !command.contains(['\n', '\r']) => Some(l.pick(command)),
                 _ => None,
             };
-            let option_width = choices.iter().map(|o| ui.measure(&l.option(o), Style::Control) + 24. * k).sum::<f32>();
+            let option_width = choices.iter().map(|o| ui.measure(&l.approval_button(o), Style::Control) + 24. * k).sum::<f32>();
             if let Some(command) = summary.filter(|command| {
                 a.worker.is_none()
                     && a.request.reason.is_none()
                     && !choices.is_empty()
-                    && choices.iter().all(|o| o.detail.is_none() && matches!(o.kind, ApprovalChoice::AllowOnce | ApprovalChoice::Deny | ApprovalChoice::DenyAndStop | ApprovalChoice::AllowSession))
+                    && choices.iter().all(|o| o.detail.is_none() && matches!(o.kind, ApprovalChoice::AllowOnce | ApprovalChoice::Deny | ApprovalChoice::DenyAndStop))
                     && ui.measure(command, Style::Code) + option_width + 16. * k < rest.w
             }) {
                 ui.label(Rect::new(rest.x, rest.y, rest.w - option_width, rest.h), &command, Style::Code, p.text);
                 let mut left = rest.right() - option_width;
                 for o in choices {
-                    let label = l.option(o);
+                    let label = l.approval_button(o);
                     let width = ui.measure(&label, Style::Control) + 24. * k;
                     self.surface.button(ui, Rect::new(left, row.y, width, row.h), Action::Answer(id, a.request.id, o.id.clone()), &format!("{label} · {command}"), &label);
                     left += width
@@ -607,9 +659,8 @@ fn expansion_button<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Surface, i
         node.expanded = Some(expanded);
     }
     let hover = ui.hovered(area);
-    if expanded || hover {
-        ui.gfx.dl.round_rect(area, if expanded { p.pressed } else { p.track }, 6. * k);
-    }
+    ui.gfx.dl.round_rect(area, if hover { p.track } else { p.pressed }, 6. * k);
+    ui.gfx.dl.outline(area, if hover { p.focus } else { p.outline }, 6. * k, k);
     let ink = if expanded || hover { p.text } else { p.secondary };
     let center = (area.x + area.w * 0.5, area.y + area.h * 0.5);
     for sign in [-1., 1.] {

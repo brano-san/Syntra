@@ -439,6 +439,10 @@ impl Engine {
     }
     pub(super) fn job(&mut self, effect: Effect) {
         let key = Key::of(&effect);
+        if let Effect::Maintain { request, target, provider, install: Some(syntra_core::maintenance::Operation::Cancel) } = &effect {
+            self.cancel_install(*request, target, *provider);
+            return;
+        }
         if let Effect::CheckImage { key, file } = &effect {
             if self.closing.is_none()
                 && self.window
@@ -1018,19 +1022,20 @@ fn resolve(port: &dyn WorkPort, target: &Target, base: String, link: String, can
     } else {
         path
     };
-    if !valid_path(target, path) || !valid_path(target, &base) {
+    let external = cfg!(windows) && target.is_local() && base.is_empty() && Path::new(path).is_absolute();
+    if !valid_path(target, path) || !external && !valid_path(target, &base) {
         return Ok(ResolvedLink::Blocked {
             reason: phrase!("This link contains an invalid path. Check the file name and the project folder.", "В ссылке указан недопустимый путь. Проверьте имя файла и папку проекта.").into()
         });
     }
-    match stat(port, target, path.into(), Some(base.clone()), cancel) {
+    match stat(port, target, path.into(), (!external).then(|| base.clone()), cancel) {
         Ok(info) => {
             if !valid_path(target, &info.path) {
                 return Ok(ResolvedLink::Blocked {
                     reason: phrase!("The link resolves to a path that Syntra cannot open. Select the file directly.", "Ссылка ведёт по пути, который Syntra не может открыть. Выберите файл напрямую.").into()
                 });
             }
-            let outside = !inside(port, target, &base, &info.path, cancel)?;
+            let outside = external || !inside(port, target, &base, &info.path, cancel)?;
             Ok(ResolvedLink::File { path: info.path, line, column, directory: info.directory, outside })
         }
         Err(Error::Host(e)) if e.kind == HostErrorKind::NotFound => Ok(ResolvedLink::Missing { path: path.into() }),

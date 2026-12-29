@@ -14,13 +14,16 @@ fn cli_versions_are_localized_and_retained_when_leaving_settings() {
         let (settings, providers, general, name) = if russian { ("Настройки", "Провайдеры", "Общие", "Codex · Версия CLI") } else { ("Settings", "Providers", "General", "Codex · CLI version") };
         s.click(Role::Button, settings);
         s.click(Role::Tab, providers);
+        let locale = if russian { "ru" } else { "en" };
+        let status = if russian { "Готово" } else { "Ready" };
+        s.wait("provider availability", |tree| tree.nodes.iter().any(|n| n.name == "Codex" && n.value.as_deref() == Some(status)));
+        s.shot(&format!("provider-states-{locale}"));
         s.click(Role::MenuItem, "Codex");
         s.click(Role::MenuItem, name);
         s.click(Role::Tab, general);
         s.click(Role::Tab, providers);
         s.click(Role::MenuItem, "Codex");
         s.wait("version and package management guidance", |tree| tree.nodes.iter().any(|n| n.name == name && n.help.as_ref().is_some_and(|text| text.contains("0.177.4") && text.contains(if russian { "установщик" } else { "installer" }))));
-        let locale = if russian { "ru" } else { "en" };
         s.shot(&format!("applications-{locale}"));
         s.event(Event::ThemeChanged { dark: false });
         for percent in [125, 150, 175, 200] {

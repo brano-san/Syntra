@@ -1,5 +1,5 @@
 use super::*;
-use syntra_core::maintenance::Ticket;
+use syntra_core::maintenance::Operation;
 use syntra_host::proto::{Launch, Program};
 use syntra_ui::effect::MaintenanceFailure;
 
@@ -21,12 +21,29 @@ impl Engine {
                 .any(|s| s.meta.provider == scope.provider && s.meta.root.target == scope.target && (s.pending.is_some() || s.waiting.is_some() || s.state.status().turn.is_some() || s.state.workers().has_running_agents() || !s.state.status().approvals.is_empty()))
     }
 
-    pub(super) fn maintain(&mut self, request: u64, scope: QuotaScope, install: Option<Box<Ticket>>) -> Result<()> {
+    pub(super) fn cancel_install(&mut self, request: u64, target: &Target, provider: ProviderKind) {
+        if let Some(i) = self.pool.deferred.iter().position(|(t, e, _)| t == target && matches!(e, Effect::Maintain { request: r, provider: p, install: Some(Operation::Install(_)), .. } if *r == request && *p == provider)) {
+            self.pool.deferred.remove(i);
+            self.emit(Update::Maintenance { request, result: Err(MaintenanceFailure::Cancelled) });
+            return;
+        }
+        for (id, (scope, running)) in &self.pool.maintenance {
+            if *running && &scope.target == target && scope.provider == provider {
+                if let Some((Key::Maintenance(r), cancel, _)) = self.pool.pending.get(id) {
+                    if request == *r {
+                        cancel.cancel();
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn maintain(&mut self, request: u64, scope: QuotaScope, install: Option<Operation>) -> Result<()> {
         if self.pool.maintenance.len() >= 2 || self.pool.maintenance.values().any(|(active, installing)| active.target == scope.target && (active.provider == scope.provider || *installing && install.is_some())) {
             return Err(Error::Busy);
         }
         let provider = scope.provider;
-        if !self.settings.enabled(provider) || install.as_ref().is_some_and(|ticket| ticket.provider != provider) {
+        if !self.settings.enabled(provider) || matches!(&install, Some(Operation::Update(ticket)) if ticket.provider != provider) {
             return Err(Error::Unsupported);
         }
         let installing = install.is_some();
@@ -37,8 +54,21 @@ impl Engine {
         let home = self.facts.get(&scope.target).ok_or(Error::Closed)?.home.clone();
         let adapter = self.ports.adapters.create(ConnectionId::fresh(), &scope, None)?;
         let plan = adapter.launch();
-        let launch = Launch { program: Program::Named(plan.program), args: Vec::new(), env: plan.env, cwd: home };
-        let operation = Request::Maintenance { launch, provider, install };
+        let operation = match install {
+            Some(Operation::Install(installer)) => {
+                let windows = cfg!(windows) && scope.target.is_local();
+                if installer.command(provider, windows).is_none() || !matches!((provider, plan.program.as_str()), (ProviderKind::Codex, "codex") | (ProviderKind::Claude, "claude")) || plan.env.iter().any(|(key, _)| key.eq_ignore_ascii_case("PATH")) {
+                    return Err(Error::Unsupported);
+                }
+                Request::Install { provider, installer }
+            }
+            Some(Operation::Cancel) => return Err(Error::Unsupported),
+            other => {
+                let launch = Launch { program: Program::Named(plan.program), args: Vec::new(), env: plan.env, cwd: home };
+                Request::Maintenance { launch, provider, install: if let Some(Operation::Update(ticket)) = other { Some(ticket) } else { None } }
+            }
+        };
+        let fresh = matches!(operation, Request::Install { .. });
         let target = scope.target.clone();
         let port = self.ports.work.clone();
         let sender = self.pool.sender.clone();
@@ -47,10 +77,12 @@ impl Engine {
         self.pool.next += 1;
         let id = self.pool.next;
         thread::Builder::new().name("provider-update".into()).spawn(move || {
-            let result = port.request(&target, operation, &guard).and_then(|reply| {
-                let Reply::Maintenance(report) = reply else { return Err(Error::InvalidData) };
-                Ok(Output::from(Update::Maintenance { request, result: Ok(report) }))
-            });
+            let result = match port.request(&target, operation, &guard) {
+                Ok(Reply::Maintenance(report)) => Ok(report),
+                Ok(_) => Err(MaintenanceFailure::Interrupted),
+                Err(error) => Err(Self::maintenance_failure(error, fresh)),
+            };
+            let result = Ok(Output::from(Update::Maintenance { request, result }));
             let _ = sender.send(Completed { id, result });
         })?;
         self.pool.maintenance.insert(id, (scope, installing));
@@ -59,27 +91,36 @@ impl Engine {
     }
 
     pub(super) fn maintenance_error(&mut self, request: u64, error: Error) {
+        self.emit(Update::Maintenance { request, result: Err(Self::maintenance_failure(error, false)) });
+    }
+
+    fn maintenance_failure(error: Error, fresh: bool) -> MaintenanceFailure {
         use MaintenanceFailure::*;
-        let failure = match error {
+        match error {
+            Error::Cancelled => Cancelled,
             Error::Busy => Busy,
             Error::Closed | Error::TargetMismatch => Environment,
             Error::Unsupported => Unsupported,
             Error::Host(error) => match error.kind {
+                HostErrorKind::NotFound if fresh => Installer,
+                HostErrorKind::AlreadyExists if fresh => AlreadyInstalled,
+                HostErrorKind::Io if fresh => Verification,
+                HostErrorKind::TooLarge if fresh => Busy,
                 HostErrorKind::NotFound => Missing,
+                HostErrorKind::Cancelled => Cancelled,
                 HostErrorKind::PermissionDenied => Permission,
                 HostErrorKind::ForeignExecutable | HostErrorKind::Unsupported => Unsupported,
                 HostErrorKind::TargetMismatch => Environment,
                 _ => Interrupted,
             },
             _ => Interrupted,
-        };
-        self.emit(Update::Maintenance { request, result: Err(failure) });
+        }
     }
 
     pub(super) fn finish_maintenance(&mut self, key: Key, scope: QuotaScope, install: bool, result: Result<Output>) {
         match result {
             Ok(Output { update: Some(update), .. }) => {
-                let refresh = install && matches!(&update, Update::Maintenance { result: Ok(report), .. } if report.issue.is_none());
+                let refresh = install && (matches!(&update, Update::Maintenance { result: Ok(report), .. } if report.issue.is_none()) || matches!(&update, Update::Maintenance { result: Err(MaintenanceFailure::AlreadyInstalled), .. }));
                 self.emit(update);
                 if refresh && self.settings.enabled(scope.provider) && self.closing.is_none() {
                     self.start(scope, None);

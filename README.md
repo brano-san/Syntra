@@ -31,7 +31,7 @@ Syntra stores chat history, drafts and window layout locally in SQLite. Sign in 
 3. Choose **Add project** and select a folder, or start a chat without a project. Pick the provider, model and permissions. The first message binds the chat to its environment.
 4. To work in WSL, open **Settings → Execution environments**. Select the distribution and user and choose **Check installation**. If prompted, copy the sign-in command to PowerShell. It runs the Linux CLI in that distribution. Check sign-in and send your message manually.
 
-Open **Settings → Providers** to review availability and defaults. **Add provider** lists experimental ACP integrations. Select a provider, review the CLI requirements, enable it and check installation. These integrations use the CLI’s settings and billing. See the [provider matrix](docs/providers/agent-matrix.md) for limitations.
+Open **Settings → Providers** to review availability and defaults. **Add provider** lists experimental ACP integrations. Select a provider, review the CLI requirements, enable it and check installation. These integrations use the CLI’s settings and billing. See [local provider discovery](docs/providers/local-discovery.md) for supported executables and the [provider matrix](docs/providers/agent-matrix.md) for limitations.
 
 ## Working with agents
 
@@ -86,7 +86,7 @@ The database lives at `%LOCALAPPDATA%\Syntra\syntra.db` on Windows or `~/.local/
 
 ## Contributing
 
-Report bugs in [GitHub Issues](https://github.com/brano-san/syntra/issues) with reproduction steps, OS and provider versions. Remove private data first. Read the [project guide](docs/PROJECT.md) and [contributor instructions](AGENTS.md). See the [status](docs/STATUS.md), [known issues](docs/KNOWN_ISSUES.md), [benchmarks](docs/PERFORMANCE.md), [release notes](docs/releases/0.4.0.md), [updates](docs/architecture/updates.md) and [installation guide](docs/architecture/installers.md).
+Report bugs in [GitHub Issues](https://github.com/brano-san/syntra/issues) with reproduction steps, OS and provider versions. Remove private data first. Read the [project guide](docs/PROJECT.md) and [contributor instructions](AGENTS.md). See the [status](docs/STATUS.md), [known issues](docs/KNOWN_ISSUES.md), [benchmarks](docs/PERFORMANCE.md), [release notes](docs/releases/0.5.0.md), [updates](docs/architecture/updates.md) and [installation guide](docs/architecture/installers.md).
 
 ## License
 

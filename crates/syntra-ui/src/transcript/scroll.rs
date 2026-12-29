@@ -431,7 +431,7 @@ impl TranscriptView {
         self.interact.bars.push(bar);
     }
 
-    fn pan(&mut self, bar: Bar, requested: f64, input: Input) -> bool {
+    pub(super) fn pan(&mut self, bar: Bar, requested: f64, input: Input) -> bool {
         let Some(key) = bar.region else { return false };
         let current = self.interact.pan_position(key);
         let pos = self.interact.pan.entry(key).or_insert(current);
@@ -473,6 +473,21 @@ impl TranscriptView {
         if step != delta {
             self.scroll.horizontal = Some((bar, to, Some(ui.now)));
             ui.animate();
+        }
+    }
+
+    pub(crate) fn zoom_at(&mut self, x: f32, y: f32, ratio: f32) {
+        self.scroll.motion = 0.;
+        self.scroll.horizontal = None;
+        for horizontal in [false, true] {
+            if let Some(bar) = self.interact.bars.iter().rev().find(|b| b.region.is_some() && b.horizontal == horizontal && b.area.contains(x, y)).copied() {
+                let local = if horizontal { x - bar.area.x } else { y - bar.area.y };
+                let delta = (bar.position + f64::from(local)) * f64::from(ratio - 1.);
+                self.pan(bar, bar.position + delta, Input::new("zoom", "nested.zoom", delta));
+            } else if !horizontal {
+                let delta = (self.scroll.top + f64::from((y - self.scroll.area.y) / self.scroll.scale.max(0.01))) * f64::from(ratio - 1.);
+                self.seek(self.scroll.top + delta, false, Input::new("zoom", "table.zoom", delta));
+            }
         }
     }
 

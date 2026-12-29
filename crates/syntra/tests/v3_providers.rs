@@ -74,15 +74,16 @@ fn providers_preferences_popover_and_scope_confirmations() {
     s.node(Role::Button, "Permissions · Ask");
     s.say(0, "text ready");
     s.answer("ready");
-    let pt = center(s.node(Role::TreeItem, "text ready").bounds);
+    s.wait("generated Codex title", |t| has(t, Role::TreeItem, "Orchard sample"));
+    let pt = center(s.node(Role::TreeItem, "Orchard sample").bounds);
     s.press(pt, MouseButton::Right);
     s.release(pt, MouseButton::Right);
     s.click(Role::MenuItem, "Delete");
     s.shot("v3-delete-chat");
     s.key(Key::Enter, Mods::NONE);
-    s.node(Role::TreeItem, "text ready");
+    s.node(Role::TreeItem, "Orchard sample");
     let mut s = s.restart(true, 1.);
-    s.wait("restore", |t| has(t, Role::TreeItem, "text ready"));
+    s.wait("restore", |t| has(t, Role::TreeItem, "Orchard sample"));
     s.ctrl('t');
     s.node(Role::Button, "Модель · Codex");
     s.resize(720, 780, 1.5);
@@ -93,7 +94,7 @@ fn providers_preferences_popover_and_scope_confirmations() {
     s.key(Key::Escape, Mods::NONE);
     s.resize(1280, 800, 1.);
     let mut s = s.restart(false, 1.);
-    s.wait("restore for provider toggles", |t| has(t, Role::TreeItem, "text ready"));
+    s.wait("restore for provider toggles", |t| has(t, Role::TreeItem, "Orchard sample"));
     s.event(Event::ReducedMotion(true));
     s.click(Role::Button, "Settings");
     s.click(Role::Tab, "Providers");
@@ -111,7 +112,7 @@ fn providers_preferences_popover_and_scope_confirmations() {
     s.shot("v3-providers-disabled");
     assert!(!has(&s.tree(), Role::MenuItem, "Import conversations"));
     let mut s = s.restart(false, 1.);
-    s.wait("restored history and provider switches", |t| has(t, Role::TreeItem, "text ready") && has(t, Role::Button, "Enable a provider"));
+    s.wait("restored history and provider switches", |t| has(t, Role::TreeItem, "Orchard sample") && has(t, Role::Button, "Enable a provider"));
     s.event(Event::ReducedMotion(true));
     s.click(Role::Button, "Enable a provider");
     s.click(Role::MenuItem, "Codex");

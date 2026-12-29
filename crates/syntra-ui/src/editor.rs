@@ -28,6 +28,7 @@ struct Edit {
 pub(crate) struct Editor {
     pub draft: Draft,
     pub expanded: bool,
+    pub corner: Option<Rect>,
     original_position: Option<(u64, usize, f32, Option<usize>)>,
     pub preedit: Preedit,
     pub due: Option<Instant>,
@@ -36,7 +37,7 @@ pub(crate) struct Editor {
     redo: Vec<Edit>,
     run: Run,
     stops: Vec<(usize, Rect)>,
-    viewport: Rect,
+    pub(crate) viewport: Rect,
     scroll: f32,
     maximum: f32,
     reveal: bool,
@@ -291,6 +292,9 @@ impl Editor {
         }
         true
     }
+    pub fn can_scroll(&self, by: f32) -> bool {
+        (self.scroll + by).clamp(0., self.maximum) != self.scroll
+    }
     pub fn scroll(&mut self, by: f32) {
         if self.draft.text.len() > 32768 && (self.scroll + by < 0. || self.scroll + by > self.maximum) {
             let edge = if by < 0. { self.stops.first() } else { self.stops.last() };
@@ -385,7 +389,30 @@ impl Editor {
         let p = if let Some(measured) = measured {
             measured
         } else {
-            layout = Self::layout(ui, &text, &spans, area.w, h, None);
+            layout = if let Some(corner) = self.corner {
+                let build = |ui: &mut Ui<'_, B>, scroll: f32| {
+                    let mut layout = TextLayout::new(area.w.max(1.), h, h * 2., true);
+                    layout.exclude_right(corner.y - area.y + scroll, corner.h, (area.right() - corner.x).max(0.));
+                    layout.step(ui.gfx, &text, &spans, usize::MAX);
+                    layout
+                };
+                let mut layout = build(ui, self.scroll);
+                let mut scroll = self.scroll;
+                for _ in 0..3 {
+                    let caret = layout.caret(cursor, false);
+                    let next = if self.viewport != area || self.reveal || composing { scroll.min(caret.y).max(caret.bottom() - area.h) } else { scroll };
+                    let next = next.clamp(0., (layout.height() - area.h).max(0.));
+                    if next == scroll {
+                        break;
+                    }
+                    scroll = next;
+                    layout = build(ui, scroll);
+                }
+                self.scroll = scroll;
+                layout
+            } else {
+                Self::layout(ui, &text, &spans, area.w, h, None)
+            };
             &layout
         };
         let caret = p.caret(cursor, false);

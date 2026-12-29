@@ -4,6 +4,7 @@ use super::*;
 pub(in crate::app) enum State {
     Running,
     Idle,
+    Paused,
     Question,
     Permission,
     Completed,
@@ -12,7 +13,7 @@ pub(in crate::app) enum State {
     Stopped,
 }
 
-pub(super) const STATES: [State; 8] = [State::Running, State::Idle, State::Question, State::Permission, State::Completed, State::Failed, State::Lost, State::Stopped];
+pub(super) const STATES: [State; 9] = [State::Running, State::Idle, State::Paused, State::Question, State::Permission, State::Completed, State::Failed, State::Lost, State::Stopped];
 
 impl State {
     fn of(w: &Worker, c: &Chat) -> Self {
@@ -30,6 +31,7 @@ impl State {
                     Self::Running
                 }
             }
+            WorkerStatus::Paused => Self::Paused,
             WorkerStatus::Completed => Self::Completed,
             WorkerStatus::Failed => Self::Failed,
             WorkerStatus::Lost => Self::Lost,
@@ -40,6 +42,7 @@ impl State {
     pub(super) fn label(self, l: Lang) -> &'static str {
         match self {
             Self::Running => l.t(L::Running),
+            Self::Paused => l.t(L::WorkerPaused),
             Self::Idle => {
                 if l.0 {
                     "Ожидание"
@@ -79,7 +82,7 @@ impl State {
             Self::Running => p.blue,
             Self::Completed => p.green,
             Self::Failed | Self::Lost => p.red,
-            Self::Permission | Self::Question | Self::Idle => p.amber,
+            Self::Permission | Self::Question | Self::Idle | Self::Paused => p.amber,
             Self::Stopped => p.secondary,
         }
     }

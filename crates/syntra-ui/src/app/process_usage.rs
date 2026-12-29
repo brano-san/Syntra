@@ -59,6 +59,7 @@ impl App {
         } else if let Some(color) = self.surface.feedback.hover(ui, r, ui.hovered(r)) {
             ui.gfx.dl.round_rect(r, color, 6. * k);
         }
+        ui.gfx.dl.outline(r, p.border, 6. * k, k);
         let ink = if ui.hovered(r) || open { p.text } else { p.secondary };
         if compact {
             let pt = |(x, y): (f32, f32)| (r.x + r.w / 2. + x * k, r.y + r.h / 2. + y * k);
@@ -83,36 +84,45 @@ impl App {
         let ru = self.lang().0;
         let usage = self.process_usage.as_ref();
         let entry = |name: &str, data: Resources| Item::new(name, Action::Disabled).decor(Decor::Process(data)).value(&description(data, ru));
-        let mut rows = vec![
-            Item::new(if ru { "Процесс" } else { "Process" }, Action::Disabled).decor(Decor::Process(Resources::default())),
-            entry(if ru { "Всего" } else { "Total" }, usage.map(|data| data.total).unwrap_or_default()),
-            entry("Syntra", usage.map(|data| data.syntra).unwrap_or_default()),
-        ];
+        let mut rows = vec![Item::new(if ru { "Процесс" } else { "Process" }, Action::Disabled).decor(Decor::Process(Resources::default())), entry("Syntra", usage.map(|data| data.syntra).unwrap_or_default())];
         if let Some(usage) = usage {
             for &(provider, data) in &usage.agents {
                 rows.push(entry(if provider == ProviderKind::Claude { "Claude Code" } else { provider.label() }, data));
             }
         }
+        rows.push(entry(if ru { "Всего" } else { "Total" }, usage.map(|data| data.total).unwrap_or_default()));
         if let Some(text) = status(usage, ru) {
             rows.push(Item::new(text, Action::Disabled).decor(Decor::Footnote));
         }
-        rows.push(Item::new(if ru { "— нет данных · память ≈ RSS" } else { "— unavailable · memory ≈ RSS" }, Action::Disabled).decor(Decor::Footnote));
+        for note in if ru { ["Прочерк означает, что данных нет.", "RAM — примерный объём памяти в ОЗУ."] } else { ["A dash means no data is available.", "RAM estimates resident memory."] } {
+            rows.push(Item::new(note, Action::Disabled).decor(Decor::Footnote));
+        }
         rows
     }
 }
 
 pub(super) fn row<B: TextBackend>(ui: &mut Ui<'_, B>, r: Rect, name: &str, resources: Resources, header: bool) {
     let (p, k) = (ui.palette, ui.scale);
+    let total = matches!(name, "Всего" | "Total");
+    if total {
+        ui.gfx.dl.round_rect(r, p.selected, 5. * k);
+    }
     let r = r.inset(10. * k, 0.);
     let color = if header { p.secondary } else { p.text };
-    let label_style = if header { Style::Caption } else { Style::Control };
+    let label_style = if header {
+        Style::Caption
+    } else if total {
+        Style::Strong
+    } else {
+        Style::Control
+    };
     let number_style = if header { Style::Caption } else { Style::Code };
     let mem_width = (ui.measure("9999 MB", Style::Code).ceil() + 6. * k).min(0.39 * r.w);
     let cpu_width = (ui.measure("100%", Style::Code).ceil() + 6. * k).min(0.24 * r.w);
     let label_width = (r.w - mem_width - cpu_width - 18. * k).max(0.);
     let label = rows::middle(ui, name, label_width, label_style);
     ui.label(Rect { w: label_width, ..r }, &label, label_style, color);
-    if header {
+    if !total {
         ui.gfx.dl.rect(Rect::new(r.x, r.bottom() - k, r.w, k), p.border);
     }
     let percent = if header { "CPU".into() } else { cpu(resources) };

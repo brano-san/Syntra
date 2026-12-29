@@ -90,7 +90,13 @@ pub(crate) fn query(db: &Connection, q: &Query, task: &Task, cancelled: impl Fn(
     let first: Option<i64> = db.query_row("SELECT stamp FROM statistics a JOIN sessions s ON a.session=s.id WHERE s.deleted_ms IS NULL ORDER BY stamp LIMIT 1", [], |row| row.get(0)).optional()?;
     let window = dates::window(q, now.clone(), first.unwrap_or(dates::day(&now)))?;
     let zone = &window.zone;
+    let (mut cursor, until) = dates::year(&now, q.calendar_shift)?;
+    let year_start = dates::midnight(cursor, zone)?;
+    let year_end = dates::midnight(until, zone)?;
+    let tomorrow = now.date().tomorrow().map_err(|_| Error::InvalidData)?;
     let mut r = Report {
+        today: now.date().to_string(),
+        midnight_ms: dates::midnight(tomorrow, zone)?.saturating_sub(dates::day(&now)).max(1) as u64,
         from: window.from.to_string(),
         to: window.to.to_string(),
         zone: zone.iana_name().unwrap_or("local").to_string(),
@@ -100,19 +106,25 @@ pub(crate) fn query(db: &Connection, q: &Query, task: &Task, cancelled: impl Fn(
         ..Report::default()
     };
     let buckets = window.buckets()?;
-    r.chart = buckets.iter().map(|(_, label)| Bucket { label: label.clone(), ..Bucket::default() }).collect();
+    for (i, (start, label)) in buckets.iter().enumerate() {
+        let end = buckets.get(i + 1).map_or(window.end, |v| v.0);
+        let tracked = first.is_some_and(|earliest| earliest < end && *start <= dates::day(&now));
+        let format = |ms| -> Result<String> { Ok(Timestamp::from_millisecond(ms).map_err(|_| Error::InvalidData)?.to_zoned(zone.clone()).strftime("%Y-%m-%d %H:%M:%S %:z").to_string()) };
+        r.chart.push(Bucket { label: label.clone(), timestamp: format!("{}\n{}", format(*start)?, format(end - 1)?), tracked, ..Bucket::default() });
+    }
     let mut agg = aggregate::Rollup::default();
     let mut out = export::Output::open(task, q, &r, &window)?;
     let mut stmt =
-        db.prepare("SELECT a.data,s.title,coalesce(p.name,''),coalesce(s.project,0) FROM statistics a INDEXED BY statistics_date JOIN sessions s ON s.id=a.session LEFT JOIN projects p ON p.id=s.project WHERE a.stamp>=? AND a.stamp<? AND s.deleted_ms IS NULL ORDER BY a.stamp DESC,a.session,a.block")?;
-    let mut rows = stmt.query((window.prior, window.end))?;
+        db.prepare("SELECT a.data,s.title,coalesce(p.name,''),coalesce(s.project,0) FROM statistics a INDEXED BY statistics_date JOIN sessions s ON s.id=a.session LEFT JOIN projects p ON p.id=s.project WHERE ((a.stamp>=? AND a.stamp<?) OR (a.stamp>=? AND a.stamp<?)) AND s.deleted_ms IS NULL ORDER BY a.stamp DESC,a.session,a.block DESC")?;
+    let mut rows = stmt.query((window.prior, window.end, year_start, year_end))?;
     let search = q.search.trim().to_lowercase();
     let mut n = 0usize;
     let mut series = BTreeSet::<String>::new();
-    let end = window.to.min(now.date());
-    let mut cursor = window.from.max(end.checked_sub(365.days()).map_err(|_| Error::InvalidData)?);
+    let mut chat_index = std::collections::HashMap::<u64, usize>::new();
+    let start = q.page.saturating_mul(q.limit());
+    let visible_range = start..start.saturating_add(q.limit());
     r.weekday = cursor.weekday().to_monday_zero_offset() as usize;
-    while cursor <= end {
+    while cursor < until {
         r.days.insert(cursor.to_string(), Totals::default());
         cursor = cursor.tomorrow().map_err(|_| Error::InvalidData)?;
     }
@@ -123,10 +135,8 @@ pub(crate) fn query(db: &Connection, q: &Query, task: &Task, cancelled: impl Fn(
         n += 1;
         let mut e: Entry = decode(row.get_ref(0)?.as_blob().map_err(|_| Error::InvalidData)?)?;
         e.project = row.get(3)?;
-        let current = e.at >= window.start;
-        if !current && e.at >= window.prior_end {
-            continue;
-        }
+        e.summary.model = e.summary.model.as_deref().map(str::trim).filter(|m| !matches!(*m, "" | "—" | "-")).map(str::to_owned);
+        let current = (window.start..window.end).contains(&e.at);
         if current {
             for d in Dimension::ALL {
                 let choices = r.choices.entry(d).or_default();
@@ -141,8 +151,16 @@ pub(crate) fn query(db: &Connection, q: &Query, task: &Task, cancelled: impl Fn(
         if !search.is_empty() && ![row.get::<_, String>(1)?, row.get(2)?, e.key(Dimension::Provider), e.key(Dimension::Model), e.key(Dimension::Effort)].iter().any(|v| v.to_lowercase().contains(&search)) {
             continue;
         }
+        let at = Timestamp::from_millisecond(e.at).map_err(|_| Error::InvalidData)?.to_zoned(zone.clone());
+        if (year_start..year_end).contains(&e.at) {
+            if let Some(day) = r.days.get_mut(&at.date().to_string()) {
+                aggregate::record(day, &e);
+            }
+        }
         if !current {
-            aggregate::record(&mut r.previous, &e);
+            if (window.prior..window.prior_end).contains(&e.at) {
+                aggregate::record(&mut r.previous, &e);
+            }
             continue;
         }
         let model = e.key(Dimension::Model);
@@ -173,13 +191,34 @@ pub(crate) fn query(db: &Connection, q: &Query, task: &Task, cancelled: impl Fn(
             }
             aggregate::record(b.series.entry(key).or_default(), &e);
         }
-        let at = Timestamp::from_millisecond(e.at).map_err(|_| Error::InvalidData)?.to_zoned(zone.clone());
-        let date = at.date();
-        if let Some(day) = r.days.get_mut(&date.to_string()) {
-            aggregate::record(day, &e);
+        let next = chat_index.len();
+        if next < 200_000 || chat_index.contains_key(&e.session) {
+            let idx = *chat_index.entry(e.session).or_insert(next);
+            if q.history_chat.is_none() && visible_range.contains(&idx) {
+                if idx == next {
+                    r.chats.push(ChatUsage { session: e.session, date: at.strftime("%Y-%m-%d %H:%M:%S %:z").to_string(), ..ChatUsage::default() });
+                }
+                let chat = &mut r.chats[idx - start];
+                chat.turns += 1;
+                if let Some(tokens) = e.summary.usage.filter(|u| !u.partial).and_then(|u| u.token_count()) {
+                    chat.tokens = Some(chat.tokens.unwrap_or_default().saturating_add(tokens));
+                    chat.measured += 1;
+                }
+            }
+        } else {
+            r.incomplete = true;
         }
-        let start = q.page.saturating_mul(PAGE);
-        let visible = (start..start.saturating_add(PAGE)).contains(&(r.total.turns as usize));
+        let visible = if let Some(id) = q.history_chat {
+            if id == e.session {
+                let show = visible_range.contains(&r.history_count);
+                r.history_count += 1;
+                show
+            } else {
+                false
+            }
+        } else {
+            visible_range.contains(&(r.total.turns as usize))
+        };
         aggregate::record(&mut r.total, &e);
         if visible || out.is_some() {
             e.date = at.strftime("%Y-%m-%d %H:%M:%S %:z").to_string();
@@ -190,6 +229,9 @@ pub(crate) fn query(db: &Connection, q: &Query, task: &Task, cancelled: impl Fn(
                 r.history.push(e);
             }
         }
+    }
+    if q.history_chat.is_none() {
+        r.history_count = chat_index.len();
     }
     agg.finish(&mut r);
     if let Some(out) = out {

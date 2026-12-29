@@ -779,3 +779,39 @@ fn file_review_requires_a_full_prior_snapshot_and_a_small_patch() {
         assert!(s.agent_edit(LINK, &"test".into(), "f").is_none());
     }
 }
+
+#[test]
+fn direct_choice_questions_exclude_lists_code_quotes_and_rhetorical_prompts() {
+    for yes in ["Какой вариант выбрать?\n\n- А\n- Б", "Summary\n**What should I do next?**\n* A\n* B"] {
+        assert!(asks_for_choice(yes));
+    }
+    for no in ["Things to do\n- A\n- B", "Who knows?\n- A\n- B", "> Which one?\n> - A\n> - B", "    Which one?\n    - A\n    - B", "~~~\nWhich one?\n- A\n- B", "Which one?\n- A", "Which one?\n- A\n- B\nDone."] {
+        assert!(!asks_for_choice(no));
+    }
+}
+
+#[test]
+fn input_receipt_requires_host_write_and_matching_server_resolution_in_either_order() {
+    let id = ApprovalId { connection: ConnectionId(12), serial: 42 };
+    for first_write in [true, false] {
+        let mut state = SessionState::new(SessionId(5), Resume::default());
+        state.unwritten_replies.insert(id);
+        state.input_receipts.insert(id, false);
+        state.confirm_input(ApprovalId { serial: 43, ..id });
+        if first_write {
+            state.approval_written(id)
+        } else {
+            state.confirm_input(id)
+        }
+        assert!(!state.has_changes());
+        if first_write {
+            state.confirm_input(id)
+        } else {
+            state.approval_written(id)
+        }
+        assert!(matches!(state.take_batch().unwrap().changes.as_slice(),[Change::Question(QuestionChange::Confirmed(key))] if *key==id));
+        state.confirm_input(id);
+        state.approval_written(id);
+        assert!(!state.has_changes());
+    }
+}

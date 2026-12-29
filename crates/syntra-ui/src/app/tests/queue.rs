@@ -349,3 +349,41 @@ fn codex_effort_menu_tracks_reported_model_and_persists_explicit_choices() {
         assert_eq!(restored.next_settings(&[]), desired);
     }
 }
+
+#[test]
+fn replies_are_separate_from_composer_and_restored_once_on_failure() {
+    use crate::transcript::ReplyMode;
+    for mode in [ReplyMode::Queue, ReplyMode::Send] {
+        let mut a = scene(1);
+        let id = a.current().unwrap();
+        let c = a.chats.get_mut(&id).unwrap();
+        c.status.turn = None;
+        c.editor.insert("draft", false);
+        a.send_answer(id, mode, "Italian".into()).unwrap();
+        let message = a.chats[&id].pending_reply.clone().unwrap();
+        assert_eq!(a.chats[&id].editor.draft.text, "draft");
+        assert!(a.send_answer(id, mode, "French".into()).is_err());
+        for _ in 0..2 {
+            a.update(Update::SubmissionResult { session: id, message: message.clone(), stored: false });
+            a.drain();
+        }
+        assert_eq!(a.chats[&id].editor.draft.text, "draft\nItalian");
+    }
+}
+
+#[test]
+fn live_queue_follows_the_bound_session_during_catalog_refresh() {
+    let mut a = scene(1);
+    let id = a.current().unwrap();
+    let c = a.chats.get_mut(&id).unwrap();
+    let provider = c.meta.provider;
+    c.outbox.state.items.push(Arc::new(QueueItem { message: "queued".into(), draft: Draft { text: "next".into(), ..Default::default() } }));
+    c.status.applied = Some(c.meta.settings.clone());
+    let live = c.live().unwrap();
+    let facts = syntra_core::target::TargetFacts { os: "linux".into(), registration: None, distro: None, user: "dev".into(), uid: Some(1000), home: "/home/dev".into(), helper_version: "1".into() };
+    a.hosts.insert(Target::Local, HostStatus::Ready(facts));
+    a.setup.insert((provider, Target::Local, None), ProviderSetup::Checking);
+    assert_eq!(a.queue_steer(&a.chats[&id]), Some(live));
+    a.hosts.remove(&Target::Local);
+    assert!(a.queue_steer(&a.chats[&id]).is_none());
+}

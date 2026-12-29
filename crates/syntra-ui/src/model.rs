@@ -31,6 +31,8 @@ pub enum ProviderSetup {
     Ready { executable: String, version: Option<String>, models: Vec<ModelInfo>, capabilities: Capabilities },
     SignedOut { executable: String, command: String },
     Missing { searched: String },
+    Desktop { reason: String },
+    Incompatible { reason: String },
     Foreign { found: String },
     Failed { reason: String },
 }

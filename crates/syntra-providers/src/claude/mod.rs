@@ -140,6 +140,8 @@ pub struct ClaudeAdapter {
     serial: u64,
     pending: Option<Pending>,
     sent: Option<NativeId>,
+    live_input: Option<(NativeId, NativeId)>,
+    input_deadline: Option<std::time::Instant>,
     commands: Vec<String>,
     slash_result: bool,
     slash_messages: VecDeque<NativeId>,
@@ -209,6 +211,8 @@ impl ClaudeAdapter {
             serial: 0,
             pending: None,
             sent: None,
+            live_input: None,
+            input_deadline: None,
             commands: Vec::new(),
             slash_result: false,
             slash_messages: VecDeque::new(),
@@ -251,7 +255,48 @@ impl ClaudeAdapter {
     }
 
     fn busy(&self) -> bool {
-        self.turn(&Scope::Foreground).is_some() || self.pending.is_some() || self.sent.is_some() || self.compacting || self.requests.values().any(|r| matches!(r, Control::Model(_) | Control::Effort(_) | Control::Mode(_) | Control::LiveMode(..)))
+        self.turn(&Scope::Foreground).is_some()
+            || self.pending.is_some()
+            || self.sent.is_some()
+            || self.live_input.is_some()
+            || self.compacting
+            || self.requests.values().any(|r| matches!(r, Control::Model(_) | Control::Effort(_) | Control::Mode(_) | Control::LiveMode(..)))
+    }
+
+    fn with_attachments(&self, message: &NativeId, text: Arc<str>, attachments: Vec<Attachment>, out: &mut Outbox) -> Option<Arc<str>> {
+        if claude_slash_name(&text).is_some() {
+            self.reject(out, Some(message.clone()), RejectReason::Refused, Some(phrase!("Confirm the command in the composer", "Подтвердите команду в поле ввода")))
+        } else if attachments.iter().any(|a| a.source.target != self.spec.cwd.target) {
+            self.reject(
+                out,
+                Some(message.clone()),
+                RejectReason::Unsupported,
+                Some(phrase!("Claude Code cannot read an attachment from another host. Choose files from the same host as the project.", "Claude Code не может прочитать вложение с другого компьютера. Выберите файлы там, где открыт проект.")),
+            )
+        } else if attachments.iter().any(|a| a.source.path.contains(['\n', '\r', '"'])) {
+            self.reject(
+                out,
+                Some(message.clone()),
+                RejectReason::Unsupported,
+                Some(phrase!(
+                    "Claude Code cannot read paths containing a double quote or line break. Rename the file or folder and attach it again.",
+                    "Claude Code не принимает пути с двойной кавычкой или переносом строки. Переименуйте файл или папку и прикрепите вложение заново."
+                )),
+            )
+        } else {
+            return Some(if attachments.is_empty() {
+                text
+            } else {
+                let mut content = text.to_string();
+                for a in attachments {
+                    content.push_str("\n@\"");
+                    content.push_str(&a.source.path);
+                    content.push('"')
+                }
+                content.into()
+            });
+        }
+        None
     }
 
     fn prepare(&mut self, pending: Pending, out: &mut Outbox) {
@@ -394,7 +439,21 @@ impl Adapter for ClaudeAdapter {
         self.prompt_suggestions
     }
     fn launch(&self) -> LaunchPlan {
-        let mut args = vec!["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--forward-subagent-text", "--permission-prompt-tool", "stdio", "--permission-mode", mode(self.spec.settings.permissions)];
+        let mut args = vec![
+            "-p",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--include-partial-messages",
+            "--replay-user-messages",
+            "--forward-subagent-text",
+            "--permission-prompt-tool",
+            "stdio",
+            "--permission-mode",
+            mode(self.spec.settings.permissions),
+        ];
         if let Some(model) = &self.spec.settings.model {
             args.extend(["--model", model]);
         }
@@ -447,6 +506,12 @@ impl Adapter for ClaudeAdapter {
         }
     }
 
+    fn set_worker_run_floor(&mut self, session: SessionId, prior: u32) {
+        if self.session == session {
+            self.workers.prior = prior;
+        }
+    }
+
     fn attach(&mut self, session: SessionId, spec: SessionSpec, out: &mut Outbox) {
         if session != self.session || spec != self.spec {
             out.emit(session, Scope::Foreground, AgentEvent::CommandRejected { message: None, reason: RejectReason::StaleConnection, detail: None })
@@ -460,6 +525,10 @@ impl Adapter for ClaudeAdapter {
     }
 
     fn discard(&mut self, line: &crate::Line) {
+        if self.live_input.as_ref().is_some_and(|(key, _)| Some(key) == line.message.as_ref()) {
+            self.live_input = None;
+            self.input_deadline = None;
+        }
         if line.message.is_some() && self.sent == line.message {
             self.sent = None;
             self.slash_result = false;
@@ -496,41 +565,25 @@ impl Adapter for ClaudeAdapter {
                 }
             }
             AgentCommand::Send { message, text, attachments, settings } => {
-                if claude_slash_name(&text).is_some() {
-                    self.reject(out, Some(message), RejectReason::Refused, Some(phrase!("Confirm the command in the composer", "Подтвердите команду в поле ввода")))
-                } else if attachments.iter().any(|a| a.source.target != self.spec.cwd.target) {
-                    self.reject(
-                        out,
-                        Some(message),
-                        RejectReason::Unsupported,
-                        Some(phrase!("Claude Code cannot read an attachment from another host. Choose files from the same host as the project.", "Claude Code не может прочитать вложение с другого компьютера. Выберите файлы там, где открыт проект.")),
-                    )
-                } else if attachments.iter().any(|a| a.source.path.contains(['\n', '\r', '"'])) {
-                    self.reject(
-                        out,
-                        Some(message),
-                        RejectReason::Unsupported,
-                        Some(phrase!(
-                            "Claude Code cannot read paths containing a double quote or line break. Rename the file or folder and attach it again.",
-                            "Claude Code не принимает пути с двойной кавычкой или переносом строки. Переименуйте файл или папку и прикрепите вложение заново."
-                        )),
-                    )
-                } else {
-                    let text = if attachments.is_empty() {
-                        text
-                    } else {
-                        let mut content = text.to_string();
-                        for a in attachments {
-                            content.push_str("\n@\"");
-                            content.push_str(&a.source.path);
-                            content.push('"')
-                        }
-                        content.into()
-                    };
+                if let Some(text) = self.with_attachments(&message, text, attachments, out) {
                     self.prepare(Pending { key: message, text, settings, slash: false }, out)
                 }
             }
-            AgentCommand::Steer { turn, message, .. } => self.reject(out, Some(message), if active == Some(&turn) { RejectReason::Unsupported } else { RejectReason::StaleTurn }, None),
+            AgentCommand::Steer { turn, message, text, attachments } => {
+                if active != Some(&turn) || self.interrupt.is_some() {
+                    self.reject(out, Some(message), RejectReason::StaleTurn, None);
+                    return;
+                }
+                if !self.initialized || self.signed_out || self.asks_only || self.mode_unconfirmed || self.live_input.is_some() || self.slash_result || !self.approvals.is_empty() {
+                    self.reject(out, Some(message), RejectReason::Busy, None);
+                    return;
+                }
+                if let Some(text) = self.with_attachments(&message, text, attachments, out) {
+                    let bytes = encode(json!({"type":"user","uuid":message,"session_id":self.external,"message":{"role":"user","content":text},"parent_tool_use_id":null}));
+                    self.live_input = Some((message.clone(), turn.clone()));
+                    out.write_message(session, message, Some(turn), bytes);
+                }
+            }
             AgentCommand::ChangePermission { turn, mode: target, request } => {
                 if active != Some(&turn) || self.interrupt.is_some() || !self.initialized || self.signed_out || self.asks_only || !self.provider().supports_permission(target) || self.requests.values().any(|r| matches!(r, Control::Mode(_) | Control::LiveMode(..))) {
                     self.emit(out, AgentEvent::CommandResult { request, rows: None });
@@ -606,6 +659,19 @@ impl Adapter for ClaudeAdapter {
     fn exited(&mut self, code: Option<i32>, stderr_tail: &str, out: &mut Outbox) {
         let detail = crate::diagnostic::exit("Claude Code", code, failure(stderr_tail, self.secret_sent));
         self.disconnect(out, stderr_tail, DisconnectReason::ProcessExited, detail)
+    }
+
+    fn response_deadline(&self) -> Option<std::time::Instant> {
+        self.input_deadline
+    }
+
+    fn expire_response(&mut self, now: std::time::Instant, out: &mut Outbox) {
+        if self.input_deadline.is_some_and(|end| now >= end) {
+            self.input_deadline = None;
+            if let Some((message, _)) = self.live_input.take() {
+                self.reject(out, Some(message), RejectReason::Unconfirmed, Some(phrase!("Claude Code did not confirm delivery. Check the conversation before resending.", "Claude Code не подтвердил доставку. Перед повторной отправкой проверьте переписку.")));
+            }
+        }
     }
 
     fn is_idle(&self) -> bool {

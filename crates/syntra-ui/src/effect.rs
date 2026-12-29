@@ -115,7 +115,7 @@ pub enum Effect {
     PrepareCodex { target: Target },
     ReleasePreparedCodex { target: Target },
     CheckProfile(syntra_core::quota::QuotaScope),
-    Maintain { request: u64, target: Target, provider: ProviderKind, install: Option<Box<syntra_core::maintenance::Ticket>> },
+    Maintain { request: u64, target: Target, provider: ProviderKind, install: Option<syntra_core::maintenance::Operation> },
     RefreshSetup { target: Target },
     LimitChoice { session: SessionId, generation: NativeId, choice: syntra_core::quota::LimitChoice },
     RefreshQuota { login: Option<u64>, provider: ProviderKind, target: Target, profile: syntra_core::quota::QuotaProfile, request: u64 },
@@ -212,6 +212,10 @@ pub enum MaintenanceFailure {
     Permission,
     Unsupported,
     Interrupted,
+    Cancelled,
+    Installer,
+    Verification,
+    AlreadyInstalled,
 }
 
 #[derive(Clone, Debug)]
@@ -239,6 +243,7 @@ pub enum Update {
     QueueEditStarted { session: SessionId, item: Arc<syntra_core::records::QueueItem> },
     QueueEditFinished { session: SessionId, message: NativeId, success: bool },
     QueueRemoved { session: SessionId, item: Arc<syntra_core::records::QueueItem>, index: usize },
+    ApprovalNotSent { session: SessionId, id: syntra_core::ids::ApprovalId },
     SubmissionResult { session: SessionId, message: NativeId, stored: bool },
     AttachmentsChecked { request: u64, available: bool },
     ClearResult { session: SessionId, revision: Option<u64>, released: bool },

@@ -351,7 +351,12 @@ impl Shell {
                         self.app.update(Update::DeleteResult { session: *session, deleted: false });
                         Some(*session)
                     }
-                    Effect::Agent(cmd) => Some(cmd.session),
+                    Effect::Agent(cmd) => {
+                        if let syntra_core::command::AgentCommand::ResolveApproval { id, .. } = &cmd.command {
+                            self.app.update(Update::ApprovalNotSent { session: cmd.session, id: *id });
+                        }
+                        Some(cmd.session)
+                    }
                     Effect::AttachFiles { session, .. } | Effect::StorePastedImage { session, .. } => {
                         self.app.update(Update::Attached { session: *session, attachments: Vec::new() });
                         None

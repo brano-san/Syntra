@@ -454,6 +454,70 @@ fn resolve_and_spawn_agree_without_shell_quoting() {
 }
 
 #[test]
+fn discovery_rechecks_installs_prioritizes_explicit_paths_and_skips_unusable_copies() {
+    let temp = Temp::new("discover");
+    let (host, rx) = start(true);
+    let project = temp.0.join("project");
+    let nested = project.join("node_modules/.bin");
+    let first = temp.0.join("old");
+    let second = temp.0.join("Папка с пробелами");
+    for path in [&nested, &first, &second] {
+        fs::create_dir_all(path).unwrap();
+    }
+    let file = format!("codex{}", std::env::consts::EXE_SUFFIX);
+    let mut plan = launch(&["arg", "opened"]);
+    plan.program = Program::Named("codex".into());
+    plan.cwd = project.to_string_lossy().into();
+    plan.env.push(("PATH".into(), Some(std::env::join_paths([&project, &nested, &first, &second]).unwrap().into_string().unwrap())));
+    let resolve = |launch| reply(&rx, host.request(Request::Resolve { launch }));
+    fs::copy(child_path(), project.join(&file)).unwrap();
+    fs::copy(child_path(), nested.join(&file)).unwrap();
+    assert_eq!(resolve(plan.clone()).unwrap_err().kind, HostErrorKind::NotFound);
+    fs::copy(env!("CARGO_BIN_EXE_syntra-hostd"), first.join(&file)).unwrap();
+    assert_eq!(resolve(plan.clone()).unwrap_err().kind, HostErrorKind::Unsupported);
+    let valid = second.join(&file);
+    fs::copy(child_path(), &valid).unwrap();
+    let Reply::Resolved { executable, .. } = resolve(plan.clone()).unwrap() else { panic!("no CLI") };
+    assert_eq!(PathBuf::from(executable), valid);
+    let alt = second.join(format!("selected{}", std::env::consts::EXE_SUFFIX));
+    fs::copy(child_path(), &alt).unwrap();
+    for invalid in [PathBuf::from(&file), project.join(&file), first.join(&file), first.join("absent")] {
+        let mut bad = plan.clone();
+        bad.env.push(("SYNTRA_CODEX_PATH".into(), Some(invalid.to_string_lossy().into())));
+        assert_eq!(resolve(bad).unwrap_err().message, "invalid provider override");
+    }
+    plan.env.push(("SYNTRA_CODEX_PATH".into(), Some(alt.to_string_lossy().into())));
+    let id = host.spawn(plan);
+    assert!(matches!(next(&rx),HostEvent::Spawned{process,executable,..} if process==id && std::path::Path::new(&executable)==alt));
+    assert!(matches!(next(&rx), HostEvent::Line{bytes,..} if bytes==b"opened"));
+    assert!(matches!(next(&rx), HostEvent::Exited { code: Some(0), .. }));
+    shutdown(&host, &rx);
+}
+
+#[test]
+fn every_acp_program_uses_the_same_absolute_search_and_rejects_project_copies() {
+    let temp = Temp::new("acp");
+    let (host, rx) = start(true);
+    let project = temp.0.join("project");
+    let bin = temp.0.join("programs");
+    fs::create_dir_all(&project).unwrap();
+    fs::create_dir_all(&bin).unwrap();
+    for agent in syntra_core::event::AcpAgent::ALL {
+        let mut plan = launch(agent.args());
+        plan.cwd = project.to_string_lossy().into();
+        plan.program = Program::Named(agent.program().into());
+        plan.env.push(("PATH".into(), Some(std::env::join_paths([&project, &bin]).unwrap().into_string().unwrap())));
+        let file = format!("{}{}", agent.program(), std::env::consts::EXE_SUFFIX);
+        fs::hard_link(child_path(), project.join(&file)).or_else(|_| fs::copy(child_path(), project.join(&file)).map(|_| ())).unwrap();
+        let candidate = bin.join(&file);
+        fs::hard_link(child_path(), &candidate).or_else(|_| fs::copy(child_path(), &candidate).map(|_| ())).unwrap();
+        let Reply::Resolved { executable, .. } = reply(&rx, host.request(Request::Resolve { launch: plan })).unwrap() else { panic!("no CLI") };
+        assert_eq!(PathBuf::from(executable), candidate);
+    }
+    shutdown(&host, &rx);
+}
+
+#[test]
 fn probe_and_version() {
     for arg in ["probe", "--version"] {
         let out = Command::new(env!("CARGO_BIN_EXE_syntra-hostd")).arg(arg).output().unwrap();
@@ -532,7 +596,8 @@ fn linux_npm_launch_and_diagnostics_take_precedence_over_windows_shims() {
     fs::write(windows.join("node.exe"), b"MZ").unwrap();
     assert_eq!(resolve().unwrap_err().kind, HostErrorKind::ForeignExecutable);
 
-    symlink("/bin/echo", bin.join("node")).unwrap();
+    fs::write(bin.join("node"), b"#!/bin/sh\nif [ \"$2\" = --version ]; then echo 'codex-cli 0.177.4'; else echo \"$1\"; fi\n").unwrap();
+    fs::set_permissions(bin.join("node"), fs::Permissions::from_mode(0o755)).unwrap();
     fs::set_permissions(&script, fs::Permissions::from_mode(0o644)).unwrap();
     assert_eq!(resolve().unwrap_err().kind, HostErrorKind::PermissionDenied);
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();

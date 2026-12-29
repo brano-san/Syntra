@@ -149,7 +149,12 @@ fn host_loss_takes_priority_over_stale_models_and_old_actions_cannot_reconnect()
 fn cli_diagnosis_is_scoped_to_the_active_new_chat_and_enabled_provider() {
     let provider = ProviderKind::Codex;
     let target = Target::wsl("guid", "Ubuntu", "dev");
-    for (setup, reason, detail) in [(ProviderSetup::Missing { searched: "/bin".into() }, L::CliMissing, L::Install), (ProviderSetup::Foreign { found: "codex.exe".into() }, L::CliForeign, L::Foreign)] {
+    for (setup, reason, detail) in [
+        (ProviderSetup::Desktop { reason: "Desktop".into() }, L::DesktopDetected, L::Install),
+        (ProviderSetup::Incompatible { reason: "invalid".into() }, L::IncompatibleCli, L::IncompatibleCli),
+        (ProviderSetup::Missing { searched: "/bin".into() }, L::CliMissing, L::Install),
+        (ProviderSetup::Foreign { found: "codex.exe".into() }, L::CliForeign, L::Foreign),
+    ] {
         let (mut a, id) = fresh(provider, &target);
         a.update(Update::Host { target: target.clone(), status: ready("guid") });
         a.update(Update::Setup { login: None, provider, target: Target::Local, setup: model_setup("Other") });
@@ -302,6 +307,7 @@ fn feedback06_claude_title_is_separate_opt_in_and_only_uses_the_first_safe_promp
     let mut app = scene(1);
     let id = app.current().unwrap();
     app.settings.model_titles = true;
+    app.settings.claude_model_titles = false;
     let c = app.chats.get_mut(&id).unwrap();
     c.meta.provider = ProviderKind::Claude;
     c.meta.titled_by_user = false;

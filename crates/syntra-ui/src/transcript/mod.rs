@@ -149,7 +149,6 @@ pub struct Response {
     pub(crate) quote: Option<Result<String, Label>>,
     pub pending: Option<u64>,
     pub retry: Option<BlockId>,
-    pub(crate) draft_reply: Option<String>,
     pub(crate) approval_mode: bool,
     pub(crate) metrics: Option<(BlockId, Arc<syntra_core::transcript::TurnSummary>)>,
     pub(crate) content: Option<Content>,
@@ -240,7 +239,30 @@ struct Interactions {
     loading: HashSet<(BlockId, Leaf, u64, u32)>,
 }
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum ReplyMode {
+    Send,
+    Queue,
+}
+
+pub(crate) struct Flight {
+    pub message: syntra_core::ids::NativeId,
+    pub source: Option<Rect>,
+    pub queued: bool,
+    pub start: std::time::Instant,
+}
+
+impl Flight {
+    pub fn progress(&self, now: std::time::Instant) -> f32 {
+        let duration = if self.source.is_some() { 0.335 } else { 0.16 };
+        let t = (now.saturating_duration_since(self.start).as_secs_f32() / duration).min(1.);
+        1. - (1. - t).powi(3)
+    }
+}
+
 pub struct TranscriptView {
+    pub(crate) flights: Vec<Flight>,
+    pub(crate) airborne: Vec<syntra_gfx::render::Instance>,
     session: SessionId,
     id: u64,
     state: ViewState,
@@ -264,6 +286,14 @@ pub struct TranscriptView {
 }
 
 impl TranscriptView {
+    pub(crate) fn animate_submission(&mut self, message: syntra_core::ids::NativeId, source: Option<Rect>, queued: bool) {
+        self.flights.retain(|f| f.message != message);
+        if self.flights.len() >= 8 {
+            self.flights.remove(0);
+        }
+        self.flights.push(Flight { message, source, queued, start: std::time::Instant::now() });
+    }
+
     pub fn set_provider(&mut self, provider: ProviderKind) -> bool {
         let codex = provider == ProviderKind::Codex;
         if self.interact.codex == codex {
@@ -277,6 +307,11 @@ impl TranscriptView {
     pub(crate) fn set_tab_focus(&mut self, focus: Option<u64>) -> bool {
         if self.tab_focus == focus {
             return false;
+        }
+        if let Some(action @ Action::CopyPreview(..)) = &self.interact.keyboard {
+            if !self.interact.hits.iter().any(|h| Some(h.id) == focus && &h.action == action) {
+                self.interact.keyboard = None;
+            }
         }
         self.tab_focus = focus;
         self.idle = None;
@@ -305,6 +340,8 @@ impl TranscriptView {
             tab_focus: None,
             idle: None,
             progress: None,
+            flights: vec![],
+            airborne: vec![],
             hidden: false,
             scroll: scroll::Controller::default(),
             navigator: navigator::Navigator::default(),

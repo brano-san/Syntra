@@ -26,6 +26,10 @@ fn appearance_font_search_live_alpha_and_restart() {
     s.click(Role::Tab, "Chat");
     s.click(Role::MenuItem, "Reading font");
     s.wait("font enumeration", |t| has(t, Role::Edit, "Search installed fonts") && !has(t, Role::Text, "Loading fonts"));
+    if std::env::var_os("SYNTRA_SHOTS").is_some() {
+        std::thread::sleep(Duration::from_millis(220));
+        s.settle();
+    }
     s.shot("font-options");
     s.text(&choice.to_lowercase());
     s.wait("filtered families", |t| has(t, Role::MenuItem, choice));

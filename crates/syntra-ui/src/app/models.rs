@@ -241,6 +241,8 @@ impl App {
         if models.is_empty() {
             let status = match self.setup.get(&(m.provider, m.root.target.clone(), m.history.login)) {
                 Some(ProviderSetup::SignedOut { .. }) => L::SignedOut,
+                Some(ProviderSetup::Desktop { .. }) => L::DesktopDetected,
+                Some(ProviderSetup::Incompatible { .. }) => L::IncompatibleCli,
                 Some(ProviderSetup::Missing { .. }) => L::Missing,
                 Some(ProviderSetup::Foreign { .. }) => L::Foreign,
                 Some(ProviderSetup::Failed { .. }) => L::CheckFailed,

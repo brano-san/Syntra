@@ -51,6 +51,18 @@ fn initialize(a: &mut AcpAdapter, caps: Value) -> Outbox {
     result(a, json!({"protocolVersion":1,"agentInfo":{"version":"1.0"},"agentCapabilities":caps}))
 }
 
+#[test]
+fn discovery_rejects_another_known_agent_before_opening_a_session() {
+    for name in ["Qwen Code", "qwen"] {
+        let mut a = AcpAdapter::probe(AcpAgent::OpenCode, LINK, SID, spec());
+        let mut start = Outbox::default();
+        a.started(0, &mut start);
+        let out = result(&mut a, json!({"protocolVersion":1,"agentInfo":{"name":name}, "agentCapabilities":{}}));
+        assert!(out.lines.is_empty());
+        assert!(matches!(out.account.as_slice(), [AgentEvent::Disconnected { reason: DisconnectReason::ProtocolError, .. }]));
+    }
+}
+
 fn ready(agent: AcpAgent, mut value: Value) -> (AcpAdapter, Outbox) {
     let mut a = AcpAdapter::new(agent, LINK, SID, spec());
     let open = initialize(&mut a, json!({"loadSession":true,"promptCapabilities":{"image":true},"sessionCapabilities":{"resume":{},"fork":{}}}));
@@ -687,4 +699,17 @@ fn feedback22_opencode_retry_is_scoped_to_the_parent_and_stops_on_cancel() {
     a.interrupt(turn, &mut Outbox::default());
     assert_eq!(recovered(update(&mut a, reply)), 0);
     assert_eq!(recovered(result(&mut a, json!({"stopReason":"cancelled"}))), 0);
+}
+
+#[test]
+fn no_acp_agent_treats_a_live_message_as_another_prompt() {
+    for &agent in AcpAgent::ALL {
+        let (mut adapter, _) = ready(agent, config("ollama/qwen:14b"));
+        let sent = command(&mut adapter, send(Some("ollama/qwen:14b")));
+        adapter.written(sent.lines[0].message.as_ref().unwrap(), &mut Outbox::default());
+        let turn = adapter.turn.as_ref().unwrap().id.clone();
+        let out = command(&mut adapter, AgentCommand::Steer { turn, message: "follow".into(), text: "follow".into(), attachments: vec![] });
+        assert!(out.lines.is_empty());
+        assert!(out.events.iter().any(|e| matches!(&e.event, AgentEvent::CommandRejected { reason: RejectReason::Unsupported, .. })));
+    }
 }

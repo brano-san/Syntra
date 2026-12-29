@@ -29,7 +29,17 @@ fn manage_history_and_remove_project() {
     s.wait("answer with pasted file", answered);
     s.key(Key::Char('k'), Mods::CTRL_SHIFT);
     s.click(Role::MenuItem, "Rename");
+    let field = s.node(Role::Edit, "Rename");
+    let tab = s.node(Role::Tab, "text citrus");
+    assert!(tab.bounds.contains(center(field.bounds).0, center(field.bounds).1));
+    s.text("Cancel this");
+    s.key(Key::Escape, Mods::NONE);
+    s.node(Role::Tab, "text citrus");
+    s.key(Key::Char('k'), Mods::CTRL_SHIFT);
+    s.click(Role::MenuItem, "Rename");
     s.text("Oranges");
+    assert_eq!(s.node(Role::Edit, "Rename").value.as_deref(), Some("Oranges"));
+    s.shot("inline-rename");
     s.key(Key::Enter, Mods::NONE);
     s.wait("title", |t| has(t, Role::TreeItem, "Oranges"));
     menu(&mut s, "Oranges", "Pin");

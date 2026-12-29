@@ -184,10 +184,11 @@ struct Item<'a> {
     hot: bool,
     steer: Option<&'a (ConnectionId, NativeId)>,
     text: &'a str,
+    flight: Option<&'a crate::transcript::Flight>,
 }
 
-fn row<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Surface, r: Rect, data: Item<'_>) {
-    let Item { id, item, index, busy, hot, steer, text } = data;
+fn row<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Surface, r: Rect, data: Item<'_>) -> Option<usize> {
+    let Item { id, item, index, busy, hot, steer, text, flight } = data;
     let (p, k, l) = (ui.palette, ui.scale, Lang(ui.russian));
     let key = item.message.clone();
     let name = format!("{} · {text}", index + 1);
@@ -255,6 +256,7 @@ fn row<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Surface, r: Rect, data:
         }
     }
     if label.w > 1. {
+        let first = ui.gfx.dl.instances.len();
         let ellipsis = ui.measure(text, Style::Control) > label.w;
         if ellipsis {
             let width = ui.measure("…", Style::Control);
@@ -267,7 +269,14 @@ fn row<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Surface, r: Rect, data:
         } else {
             ui.label(label, text, Style::Control, p.text);
         }
+        if let Some((f, source)) = flight.and_then(|f| Some((f, f.source?))) {
+            let t = f.progress(ui.now);
+            ui.animate();
+            ui.gfx.dl.shift(first, ((source.x - label.x) * (1. - t)).round(), ((source.y - label.y) * (1. - t)).round());
+            return Some(first);
+        }
     }
+    None
 }
 
 pub(in crate::app) fn draw<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Surface, c: &mut Chat, ctx: Context<'_>, r: Rect) -> f32 {
@@ -360,9 +369,13 @@ pub(in crate::app) fn draw<B: TextBackend>(ui: &mut Ui<'_, B>, surface: &mut Sur
             if dragging == Some(&item.message) {
                 ui.gfx.dl.round_rect(bounds.inset(k, k), p.drop, 6. * k)
             }
-            row(ui, surface, bounds, Item { id, item, index: q.offset + i, busy: q.state.busy, hot, steer: ctx.steer.as_ref(), text: &track.line });
-        } else if opacity > 0. {
-            ui.label(Rect::new(r.x + 26. * k, sy, r.w - 70. * k, h), &track.line, Style::Control, p.secondary);
+            let flight = c.streams.get(&Scope::Foreground).and_then(|s| s.view.flights.iter().find(|f| f.queued && f.message == item.message));
+            let flying = row(ui, surface, bounds, Item { flight, id, item, index: q.offset + i, busy: q.state.busy, hot, steer: ctx.steer.as_ref(), text: &track.line });
+            if let Some(first) = flying {
+                if let Some(s) = c.streams.get_mut(&Scope::Foreground) {
+                    s.view.airborne.extend(ui.gfx.dl.instances.drain(first..));
+                }
+            }
         }
         if opacity < 1. {
             ui.gfx.dl.shift(first, (1. - opacity) * 7. * k, 0.);

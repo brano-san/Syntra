@@ -19,6 +19,7 @@ enum Gate {
     Validating(ConnectionId),
     Ready(ConnectionId),
     Starting(ConnectionId, NativeId),
+    Followup(ConnectionId, NativeId),
     Confirming { connection: ConnectionId, message: NativeId, turn: NativeId, completed: bool },
 }
 
@@ -295,7 +296,6 @@ impl Engine {
                     || s.connection() != Some(connection)
                     || !s.during(&turn)
                     || status.turn.as_ref().is_none_or(|t| t.interrupting)
-                    || s.meta.provider != ProviderKind::Codex
                     || s.meta.archived
                     || s.meta.settings.awaiting_catalog
                     || !self.settings.enabled(s.meta.provider)
@@ -471,7 +471,7 @@ impl Engine {
                         return;
                     }
                 }
-                if matches!((&q.gate,origin),(Gate::Starting(c,key),TurnOrigin::User{message}) if *c==conn && key==message) {
+                if matches!((&q.gate,origin),(Gate::Starting(c,key)|Gate::Followup(c,key),TurnOrigin::User{message}) if *c==conn && key==message) {
                     q.gate = Gate::Turn(conn, turn.clone());
                     return;
                 }
@@ -492,7 +492,10 @@ impl Engine {
                     *completed = true;
                     return;
                 } else {
-                    q.gate = Gate::Ready(conn);
+                    q.gate = match &s.waiting {
+                        Some(message) if s.meta.provider == ProviderKind::Claude => Gate::Followup(conn, message.clone()),
+                        _ => Gate::Ready(conn),
+                    };
                     return;
                 }
             }
@@ -542,7 +545,7 @@ impl Engine {
         }
         let Some(q) = self.queues.get_mut(&id).filter(|q| !q.busy() && q.hold.is_none()) else { return };
         let (conn, validating) = match q.gate {
-            Gate::Ready(conn) => (conn, false),
+            Gate::Ready(conn) | Gate::Followup(conn, _) => (conn, false),
             Gate::Validating(conn) => (conn, true),
             _ => return,
         };

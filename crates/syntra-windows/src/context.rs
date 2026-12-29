@@ -15,6 +15,14 @@ use windows::Win32::{
 use windows::core::{w, PCWSTR, Result};
 use windows::Win32::UI::Accessibility::*;
 
+pub(crate) fn stop_attention(hwnd: HWND) {
+    let flash = FLASHWINFO { cbSize: size_of::<FLASHWINFO>() as u32, hwnd, dwFlags: FLASHW_STOP, ..Default::default() };
+    // SAFETY: The activating window and the descriptor remain valid throughout the call.
+    unsafe {
+        let _ = FlashWindowEx(&flash);
+    }
+}
+
 pub struct Context<'a>(pub &'a Shared);
 
 pub fn wide(s: &str) -> Vec<u16> {
@@ -171,7 +179,12 @@ impl WindowCx for Context<'_> {
         let flash = FLASHWINFO { cbSize: size_of::<FLASHWINFO>() as u32, hwnd: self.0.hwnd, dwFlags: FLASHW_TRAY | FLASHW_TIMERNOFG, uCount: u32::MAX, dwTimeout: 0 };
         // SAFETY: The owner thread holds the live window and the flash descriptor for this call.
         unsafe {
-            if GetForegroundWindow() != flash.hwnd {
+            let foreground = GetForegroundWindow();
+            let mut process = 0;
+            let _ = GetWindowThreadProcessId(foreground, Some(&mut process));
+            if process == std::process::id() || foreground == flash.hwnd {
+                stop_attention(flash.hwnd);
+            } else {
                 let _ = FlashWindowEx(&flash);
             }
         }

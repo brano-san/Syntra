@@ -275,6 +275,21 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
             (Leaf::Operation { index, .. }, Some(Body::Work(g))) => g.operations.get(index as usize).and_then(|op| op.operation.cwd.clone()),
             _ => None,
         };
+        let flight = self
+            .doc
+            .block(id)
+            .and_then(|block| {
+                let Body::User { key, delivery, .. } = &block.body else { return None };
+                if matches!(delivery, syntra_core::transcript::Delivery::Rejected | syntra_core::transcript::Delivery::Unconfirmed) {
+                    return None;
+                }
+                let f = view.flights.iter().find(|f| !f.queued && f.message == *key)?;
+                let target = b.scene.items.first()?.rect;
+                let t = f.progress(self.ui.now);
+                let offset = f.source.map(|source| (source.x - (x + target.x + self.ui.px(12.)), source.y - (y + target.y + self.ui.px(8.))));
+                Some((target.bottom(), t, offset))
+            })
+            .filter(|_| view.following());
         let activity_selection = b.scene.work_selection;
         for (i, item) in b.scene.items.into_iter().enumerate() {
             if item.clip.is_some_and(|clip| clip.h <= 0. || item.rect.y >= clip.bottom() || item.rect.bottom() <= clip.y) {
@@ -283,7 +298,12 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
             let rect = shift(item.rect, x, y);
             let clip = item.clip.map_or(self.column, |c| intersect(self.column, shift(c, x, y)));
             let visible = intersect(rect, clip);
-            let key = cache::hash((parent, i));
+            let key = match &item.action {
+                Some(Action::Reply(_, id, index)) => cache::hash((parent, id, index, "reply")),
+                Some(Action::ConfirmRule(_, id, index)) => cache::hash((parent, id, index, "confirm")),
+                Some(Action::BackToOptions(_, id)) => cache::hash((parent, id, "back")),
+                _ => cache::hash((parent, i)),
+            };
             let first = self.ui.gfx.dl.instances.len();
             let ui = &mut self.ui;
             let mut action = item.action;
@@ -388,8 +408,13 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
                     if action.is_some() {
                         role = Role::Button;
                         name = view.interact.node_name(key);
-                        name.push_str(icon.label(ui.russian));
-                        help = Some(name.clone());
+                        if let Some(Action::CopyPreview((_, _, base), _)) = action {
+                            name.push_str(if base == 0 { ui.say("Copy command", "Копировать команду") } else { ui.say("Copy scope", "Копировать область действия") });
+                            help = Some(ui.say("Scroll with arrows or Page Up and Page Down. Enter copies the full text.", "Стрелки и Page Up/Down прокручивают текст. Enter копирует его целиком.").into());
+                        } else {
+                            name.push_str(icon.label(ui.russian));
+                            help = Some(name.clone());
+                        }
                     }
                 }
                 Draw::Button(s, c) => {
@@ -436,12 +461,19 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
                     help = detail;
                     selected_choice = selected;
                     role = match action {
-                        Some(Action::Edit(..)) => Role::Edit,
+                        Some(Action::Edit(id, q)) => {
+                            let secret = self.doc.block(id).is_some_and(|block| matches!(&block.body, Body::Approval { request, .. } if matches!(&request.subject, ApprovalSubject::Questions(items) if items.get(q).is_some_and(|item| item.secret))));
+                            if on && !secret {
+                                view.interact.questions.draw(ui, id, q, rect, &name);
+                            }
+                            Role::Edit
+                        }
                         Some(Action::Choice(..)) => Role::ToggleButton,
                         _ => Role::Button,
                     };
                     if on && action.is_some() && ui.hovered(visible) {
-                        ui.gfx.dl.round_rect(rect, p.text.alpha(15), ui.px(6.))
+                        let pressed = view.interact.pressed.as_ref().is_some_and(|(a, ..)| Some(a) == action.as_ref());
+                        ui.gfx.dl.round_rect(rect, p.text.alpha(if pressed { 42 } else { 18 }), ui.px(6.))
                     }
                 }
                 Draw::Control(l) => {
@@ -539,13 +571,15 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
                         for run in rich.runs.iter().filter(|r| r.shown.start < bytes.end && r.shown.end > bytes.start) {
                             if let Some(url) = &run.style.link {
                                 let mut first_visible = true;
-                                for (k, cell) in l.layout.selection(run.shown.start.max(bytes.start)..run.shown.end.min(bytes.end)).into_iter().enumerate() {
+                                let segments = l.layout.selection(run.shown.start.max(bytes.start)..run.shown.end.min(bytes.end));
+                                let hovered = segments.iter().any(|cell| ui.hovered(intersect(shift(*cell, rect.x, rect.y), clip)));
+                                for (k, cell) in segments.into_iter().enumerate() {
                                     let cell = intersect(shift(cell, rect.x, rect.y), clip);
                                     if cell.w <= 0. || cell.h <= 0. {
                                         continue;
                                     }
                                     let link_id = cache::hash((key, run.shown.start, k));
-                                    if ui.hovered(cell) {
+                                    if hovered {
                                         ui.gfx.dl.rect(Rect::new(cell.x, cell.bottom() - ui.px(2.), cell.w, ui.px(1.)), p.blue);
                                     }
                                     view.interact.hits.push(Hit { rect: cell, action: Action::Link(url.to_string(), cwd(leaf)), id: link_id });
@@ -605,6 +639,25 @@ impl<B: TextBackend> Frame<'_, '_, '_, B> {
                     ui.gfx.dl.confine(first, clip);
                 }
                 view.interact.hits.push(Hit { rect: visible, action, id: key })
+            }
+            if let Some((bottom, t, offset)) = flight {
+                ui.animate();
+                let dl = &mut ui.gfx.dl;
+                if item.rect.y >= bottom {
+                    dl.fade(first, ((t - 0.65) / 0.35).clamp(0., 1.));
+                } else if let Some((dx, dy)) = offset {
+                    if view.airborne.len() + dl.instances.len() - first > 16384 {
+                        continue;
+                    }
+                    if i == 0 && shape {
+                        dl.fade(first, t);
+                    }
+                    dl.shift(first, (dx * (1. - t)).round(), (dy * (1. - t)).round());
+                    view.airborne.extend(dl.instances.drain(first..));
+                } else {
+                    dl.fade(first, t);
+                    dl.shift(first, 0., (8. * ui.scale * (1. - t)).round());
+                }
             }
         }
         for bar in b.scene.bars {
@@ -710,7 +763,6 @@ impl TranscriptView {
                 && !ui.gfx.atlas_reset
                 && context.find.is_empty()
                 && context.status.approvals.is_empty()
-                && context.status.async_questions.is_none()
             {
                 ui.gfx.dl.instances.extend_from_slice(&saved.instances);
                 let stats = FrameStats { visible: saved.visible.clone(), keep: saved.keep.clone(), cursor: ui.pointer.map_or(CursorIcon::Default, |(x, y)| self.interact.cursor(x, y)), ..FrameStats::default() };
@@ -831,7 +883,9 @@ impl TranscriptView {
                 let tip = hovered.and_then(|h| match &h.action {
                     Action::Timestamp(_) | Action::CopyMessage(_) | Action::Retry(_) | Action::Agent(_) => self.interact.nodes.iter().find(|n| n.id == h.id)?.help.as_deref(),
                     Action::Link(path, _) => Some(self.interact.nodes.iter().find(|n| n.id == h.id).and_then(|n| n.help.as_deref()).unwrap_or(path.as_str())),
-                    Action::FoldFile(..) | Action::CopyTable(..) | Action::Enlarge(..) | Action::CodeOption(..) | Action::Copy(..) | Action::CopyPath(_) | Action::RawInput(..) => self.interact.nodes.iter().find(|n| n.id == h.id)?.help.as_deref(),
+                    Action::FoldFile(..) | Action::CopyTable(..) | Action::Enlarge(..) | Action::CodeOption(..) | Action::Copy(..) | Action::CopyPreview(..) | Action::CopyPath(_) | Action::RawInput(..) => {
+                        self.interact.nodes.iter().find(|n| n.id == h.id)?.help.as_deref()
+                    }
                     _ => None,
                 });
                 if let (Some(hit), Some(_)) = (hovered, tip) {
@@ -881,7 +935,6 @@ impl TranscriptView {
                 && self.interact.loading.is_empty()
                 && self.interact.images.is_empty()
                 && context.status.approvals.is_empty()
-                && context.status.async_questions.is_none()
                 && context.find.is_empty()
                 && instances.len() <= 8192
                 && !instances.iter().any(|i| i.texture_id().is_some())

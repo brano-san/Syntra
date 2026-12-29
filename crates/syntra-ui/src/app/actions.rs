@@ -340,7 +340,9 @@ impl App {
             return;
         }
         let setup = self.setup.get(&(c.meta.provider, c.meta.root.target.clone(), c.meta.history.login));
-        if c.live().is_none() && (matches!(setup, Some(ProviderSetup::SignedOut { .. })) || !matches!(c.status.link, Link::Ready) && matches!(setup, Some(ProviderSetup::Missing { .. } | ProviderSetup::Foreign { .. }))) {
+        if c.live().is_none()
+            && (matches!(setup, Some(ProviderSetup::SignedOut { .. })) || !matches!(c.status.link, Link::Ready) && matches!(setup, Some(ProviderSetup::Missing { .. } | ProviderSetup::Desktop { .. } | ProviderSetup::Incompatible { .. } | ProviderSetup::Foreign { .. })))
+        {
             self.show(Panel::Setup(id), Rect::default());
             return;
         }
@@ -600,7 +602,21 @@ impl App {
         if self.worker_action(&a, r, cx) {
             return;
         }
+        if self.popup.as_ref().is_some_and(|p| matches!(p.kind, Panel::TableCopy(_))) && matches!(a, A::Viewer(..) | A::Dismiss) {
+            self.close_link();
+            if a == A::Dismiss {
+                return;
+            }
+        }
         if let A::Viewer(key, step) = a {
+            if step == viewer::Step::More && self.popup.as_ref().is_some_and(|p| matches!(p.kind, Panel::Expanded(_))) {
+                let parent = self.popup.take();
+                self.show(Panel::TableCopy(key), r);
+                if let Some(p) = &mut self.popup {
+                    p.link_parent = parent.map(Box::new);
+                }
+                return;
+            }
             self.viewer_step(key, step, cx);
             return;
         }
@@ -812,13 +828,20 @@ impl App {
                 }
             }
             A::Close(t) => {
+                let completion = self.closing_completion(t);
                 if let Some(id) = self.session(t) {
                     if self.chats.get(&id).is_some_and(|c| c.editor.due.is_some()) {
                         self.save_due(Instant::now(), true);
                     }
                 }
                 if self.layout.close_tab(t).is_ok() {
-                    self.changed_layout(old)
+                    if let Some((id, through)) = completion {
+                        self.acknowledge_close(id, through);
+                    }
+                    self.changed_layout(old);
+                    if self.active() != old {
+                        self.attention.inherited = self.inherited_completion();
+                    }
                 }
             }
             A::Tab(t) => {
@@ -1070,6 +1093,7 @@ impl App {
                     self.effects.push(Effect::Queue { session: id, message, action });
                 }
             }
+            A::Question(id, block, op) => self.question_action(id, block, op),
             A::QueueFinish(id, save) => self.finish_queue_edit(id, save),
             A::ScrollQueue(id, down) => {
                 if let Some(c) = self.chats.get_mut(&id) {

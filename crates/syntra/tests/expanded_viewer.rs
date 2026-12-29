@@ -17,11 +17,41 @@ const TABLE: &str = r#"| Приоритет | Задача | Почему | Ка
 #[test]
 fn expanded_viewer_interactions_in_isolated_workspaces() {
     table_viewer_fits_content_and_scales_in_split();
+    table_zoom_reopens_from_saved_preference();
     oversized_table_scrolls_inside_the_modal();
     expand_table_and_restore_document_without_losing_draft();
     nested_table_returns_to_open_file_and_preserves_links();
     expanded_command_and_file_changes_in_split();
     code_formula_diagram_and_patch_use_the_shared_viewer();
+}
+
+fn table_zoom_reopens_from_saved_preference() {
+    let shop = Workshop::new();
+    shop.use_provider_defaults();
+    {
+        let store = syntra_store::Store::open(shop.0.join("data/syntra.db")).unwrap();
+        let mut settings = store.snapshot().unwrap().wait().unwrap().settings;
+        assert_eq!(settings.table_zoom, 100);
+        settings.table_zoom = 150;
+        store.save_settings(settings).unwrap().wait().unwrap();
+    }
+    let mut s = shop.start(false, 1280, 820, 1.);
+    s.event(Event::ReducedMotion(true));
+    s.say(0, "text | First | Value |\n|---|---|\n| A | 1 |\n\n| Second | Value |\n|---|---|\n| B | 2 |");
+    for i in [0, 0, 1, 1] {
+        let tree = s.wait("two tables", |t| count(t, Role::Button, "Expand table") == 2 && !has(t, Role::Button, "Stop"));
+        let button = nodes(&tree, Role::Button).into_iter().filter(|n| n.name == "Expand table").nth(i).unwrap().bounds;
+        s.hit(button);
+        assert_eq!(s.node(Role::Button, "Reset zoom").value.as_deref(), Some("150%"));
+        s.click(Role::Button, "Zoom out");
+        assert_eq!(s.node(Role::Button, "Reset zoom").value.as_deref(), Some("140%"));
+        s.key(Key::Escape, Mods::NONE);
+        if i == 1 {
+            s = s.restart(false, 1.);
+            s.event(Event::ReducedMotion(true));
+        }
+    }
+    s.close();
 }
 
 fn expand_table_and_restore_document_without_losing_draft() {
@@ -36,6 +66,18 @@ fn expand_table_and_restore_document_without_losing_draft() {
     s.hit(origin);
     s.node(Role::Button, "Найти в таблице");
     s.shot("expanded-table");
+    let plus = s.node(Role::Button, "Увеличить").bounds;
+    for (dy, value) in [(-1., "90%"), (1., "100%"), (1., "110%")] {
+        s.event(Event::Wheel { x: 682., y: 380., dx: 0., dy, mods: Mods::CTRL, precise: false });
+        s.settle();
+        assert_eq!(s.node(Role::Button, "Сбросить масштаб").value.as_deref(), Some(value));
+        assert_eq!(s.node(Role::Button, "Увеличить").bounds, plus);
+    }
+    s.ctrl('0');
+    s.click(Role::Button, "Варианты копирования");
+    s.key(Key::Down, Mods::NONE);
+    s.key(Key::Escape, Mods::NONE);
+    assert_eq!(s.node(Role::Button, "Увеличить").bounds, plus);
     let click_viewer = |s: &mut Stage, label: &str| {
         let control = nodes(&s.tree(), Role::Button).into_iter().rev().find(|n| n.name == label && n.focusable).unwrap().bounds;
         s.hit(control);
@@ -43,7 +85,8 @@ fn expand_table_and_restore_document_without_losing_draft() {
     click_viewer(&mut s, "Копировать Markdown");
     assert_eq!(s.desk.clipboard.as_deref().unwrap().trim(), TABLE);
     s.click(Role::Button, "Варианты копирования");
-    click_viewer(&mut s, "Копировать для таблиц");
+    s.shot("table-menu");
+    s.click(Role::MenuItem, "Копировать для таблиц");
     assert!(s.desk.clipboard.as_ref().unwrap().contains("Приоритет\tЗадача\tПочему"));
     assert!(s.desk.clipboard.as_ref().unwrap().contains("через cargo test\t"));
     s.key(Key::Tab, Mods::NONE);
@@ -198,7 +241,7 @@ fn table_viewer_fits_content_and_scales_in_split() {
     s.resize(590, 790, 2.);
     s.click(Role::Button, "Copy options");
     let bounds = s.node(Role::Dialog, "Table").bounds;
-    for name in ["Zoom out", "Zoom in", "Find in table", "Copy options", "Copy as plain text", "Copy for spreadsheets"] {
+    for name in ["Zoom out", "Zoom in", "Find in table", "Copy options"] {
         let control = s.node(Role::Button, name).bounds;
         assert!(control.x >= bounds.x && control.right() <= bounds.right() && control.bottom() <= bounds.bottom(), "{name} {control:?} {bounds:?}");
     }
@@ -207,7 +250,7 @@ fn table_viewer_fits_content_and_scales_in_split() {
     let zoom = s.node(Role::Button, "Zoom in").bounds;
     let copy = s.node(Role::Button, "Copy options").bounds;
     assert!(zoom.y > copy.y && zoom.x > 0. && copy.right() < 450.);
-    s.click(Role::Button, "Copy as plain text");
+    s.click(Role::MenuItem, "Copy as plain text");
     assert!(s.desk.clipboard.as_deref().is_some_and(|s| s.contains("Drafts  |  Retained")));
     s.click_at(3., 80.);
     assert!(s.find(Role::Dialog, "Table").is_none());

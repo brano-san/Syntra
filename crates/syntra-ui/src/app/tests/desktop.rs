@@ -206,11 +206,15 @@ fn installed_font_roles_are_searchable_independent_and_resettable() {
     app.receive_fonts(req, vec!["Bespoke A".into(), "Bespoke B".into(), "Буквица".into(), "Font name ".repeat(20)]);
     for (role, query) in [(Select::Font, "Буквица"), (Select::CodeFont, "Bespoke B"), (Select::InterfaceFont, "Bespoke A")] {
         if role != Select::Font {
+            if role == Select::InterfaceFont {
+                app.category(Page::Appearance);
+            }
             app.setting(Setting::Menu(role));
         }
         app.event(Event::Text(query.to_lowercase()), &mut cx);
         app.frame(&mut gfx, view);
-        assert!(app.popup.as_ref().unwrap().entries.iter().any(|item| item.name == query));
+        assert!(app.popup.as_ref().unwrap().entries.iter().any(|item| item.action == Action::Setting(Setting::Menu(role))));
+        assert!(app.surface.tree.nodes.iter().any(|n| n.name == query && n.role == Role::MenuItem));
         key(&mut app, &mut cx, Key::Enter, Mods::NONE);
         app.frame(&mut gfx, view);
     }
@@ -227,4 +231,31 @@ fn installed_font_roles_are_searchable_independent_and_resettable() {
     assert_eq!(app.settings.appearance.code_family, "Bespoke B");
     app.setting(Setting::Pick(Select::Font, 1));
     assert_eq!(app.settings.appearance.reading_family, "");
+}
+
+#[test]
+fn font_dropdown_handles_no_matches_and_keeps_settings_query_and_keyboard_selection() {
+    let mut app = scene(0);
+    let mut cx = Window::default();
+    app.show(Panel::Settings, Rect::default());
+    app.category(Page::Chat);
+    app.event(Event::Text("Reading font".into()), &mut cx);
+    frame(&mut app, 546.);
+    app.setting(Setting::Menu(Select::Font));
+    let req = app.take_effects().into_iter().find_map(|e| if let Effect::ListFonts(id) = e { Some(id) } else { None }).unwrap();
+    app.receive_fonts(req, (1..=500).map(|i| format!("Fixture {i:03}")).collect());
+    app.event(Event::Text("absent".into()), &mut cx);
+    frame(&mut app, 546.);
+    assert!(app.surface.tree.nodes.iter().any(|n| n.name == "No matching fonts"));
+    key(&mut app, &mut cx, Key::Enter, Mods::NONE);
+    key(&mut app, &mut cx, Key::Escape, Mods::NONE);
+    assert_eq!(app.popup.as_ref().unwrap().editor.draft.text, "Reading font");
+    assert_eq!(app.settings.appearance.reading_family, "");
+    app.setting(Setting::Menu(Select::Font));
+    app.event(Event::Text("fixture 4".into()), &mut cx);
+    key(&mut app, &mut cx, Key::PageDown, Mods::NONE);
+    key(&mut app, &mut cx, Key::Down, Mods::NONE);
+    key(&mut app, &mut cx, Key::Enter, Mods::NONE);
+    assert_eq!(app.settings.appearance.reading_family, "Fixture 409");
+    assert_eq!(app.popup.as_ref().unwrap().editor.draft.text, "Reading font");
 }

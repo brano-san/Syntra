@@ -52,8 +52,10 @@ pub(super) struct Stream {
     pub active: Option<NativeId>,
     pub failed: Option<NativeId>,
     pub(super) reported: Option<String>,
+    warned: Option<AgentEvent>,
     pub(super) review_answer: Option<u64>,
     usage: usage::Meter,
+    routed_model: Option<String>,
     pub starting: Option<Starting>,
     pub unknown_turn: bool,
     pub compacting: bool,
@@ -91,8 +93,10 @@ impl Stream {
             active: None,
             failed: None,
             reported: None,
+            warned: None,
             review_answer: None,
             usage: Default::default(),
+            routed_model: None,
             starting: None,
             unknown_turn: false,
             closed: Default::default(),
@@ -439,8 +443,10 @@ impl CodexAdapter {
         stream.active = Some(turn.clone());
         stream.failed = None;
         stream.reported = None;
+        stream.warned = None;
         stream.review_answer = None;
         stream.usage = usage::Meter::default();
+        stream.routed_model = None;
         if stream.route.scope == Scope::Foreground {
             let session = stream.route.session;
             if let Some(command) = self.sessions.get_mut(&session).and_then(|s| s.queued.take()) {
@@ -465,7 +471,8 @@ impl CodexAdapter {
             Some("completed") => TurnOutcome::Completed,
             Some("interrupted") => TurnOutcome::Interrupted,
             Some("failed") => {
-                let message = rpc::cause(&value["error"], self.approvals.secret_sent).or_else(|| stream.reported.as_ref().filter(|_| stream.active.as_ref().is_some_and(|turn| turn.as_str() == id)).cloned().map(Into::into)).unwrap_or_else(|| TURN_FAILED.into());
+                let error = value.get("error").filter(|v| !v.is_null()).unwrap_or(value);
+                let message = rpc::cause(error, self.approvals.secret_sent).or_else(|| stream.reported.as_ref().filter(|_| stream.active.as_ref().is_some_and(|turn| turn.as_str() == id)).cloned().map(Into::into)).unwrap_or_else(|| TURN_FAILED.into());
                 TurnOutcome::Failed { message: message.into() }
             }
             _ => TurnOutcome::Unknown,
@@ -638,6 +645,8 @@ impl CodexAdapter {
             "model/rerouted" => {
                 if stream.active.as_ref().map(NativeId::as_str) == Some(turn) {
                     if let Some(model) = string(&params, "toModel").filter(|s| !s.is_empty() && s.len() <= 128 && s.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_/.".contains(&c)) && !crate::credential(s)) {
+                        stream.routed_model = Some(model.to_owned());
+                        route.emit(out, AgentEvent::EffectiveModel(model.to_owned()));
                         route.emit(out, notice(Severity::Info, format!("{} {model}", phrase!("Codex routed this turn to", "Codex направил этот ход в"))));
                     }
                 }
@@ -667,7 +676,7 @@ impl CodexAdapter {
             "thread/status/changed" => match string(&params["status"], "type") {
                 Some("active") if stream.active.is_none() => {
                     stream.unknown_turn = true;
-                    stream.agent_status(now, WorkerStatus::Running, out);
+                    stream.agent_started(now, out);
                 }
                 Some("idle" | "notLoaded") => {
                     stream.unknown_turn = false;
@@ -705,15 +714,15 @@ impl CodexAdapter {
                 }
                 let usage = &params["tokenUsage"];
                 stream.usage.observe(usage);
-                let model = stream.settings.model.as_deref().filter(|id| !id.is_empty() && *id != "default");
-                let reported = string(usage, "model").or_else(|| string(&params, "model"));
-                if let Some(id) = reported.filter(|id| !id.is_empty() && *id != "default" && id.len() <= 256 && !id.chars().any(char::is_control)) {
+                let model = stream.routed_model.as_deref().or(stream.settings.model.as_deref()).filter(|id| !id.is_empty() && *id != "default");
+                let reported = string(usage, "model").or_else(|| string(&params, "model")).filter(|m| !m.is_empty() && *m != "default");
+                if let Some(id) = reported.filter(|id| id.len() <= 256 && !id.chars().any(char::is_control)) {
                     if usage["last"]["inputTokens"].is_u64() && usage["last"]["outputTokens"].is_u64() {
                         route.emit(out, AgentEvent::EffectiveModel(id.to_owned()));
                     }
                 }
-                if let Some(used_tokens) = usage["last"]["totalTokens"].as_u64().filter(|_| reported.is_none() || reported == model) {
-                    let window_tokens = usage["modelContextWindow"].as_u64().filter(|n| *n > 0 && model.is_some());
+                if let Some(used_tokens) = usage["last"]["totalTokens"].as_u64().filter(|_| reported.is_none() || model.is_none() || reported == model) {
+                    let window_tokens = usage["modelContextWindow"].as_u64().filter(|n| *n > 0);
                     route.emit(out, AgentEvent::Context(ContextUsage { used_tokens, window_tokens }));
                 } else {
                     route.emit(out, AgentEvent::ContextUnavailable);
@@ -748,7 +757,8 @@ impl CodexAdapter {
                 stream.compacted(turn, out);
             }
             "error" if params["willRetry"] == false && !turn.is_empty() && stream.active.as_ref().map_or_else(|| stream.starting.is_some() || stream.missing_start(turn), |active| active.as_str() == turn) => {
-                let failed = json!({"id":turn,"status":"failed","error":params["error"]});
+                let error = params.get("error").filter(|v| !v.is_null()).unwrap_or(&params);
+                let failed = json!({"id":turn,"status":"failed","error":error});
                 self.end(now, thread, &failed, out);
             }
             "error" if !turn.is_empty() && stream.active.as_ref().is_none_or(|active| active.as_str() != turn) && (params["willRetry"] == true || stream.failed.as_ref().is_none_or(|failed| failed.as_str() != turn)) => {
@@ -769,6 +779,12 @@ impl CodexAdapter {
             "error" | "warning" | "guardianWarning" | "configWarning" | "deprecationNotice" => {
                 self.diagnostics.deprecated += u64::from(method == "deprecationNotice");
                 let event = warning(&params, method, self.approvals.secret_sent);
+                if matches!(event, AgentEvent::Notice { severity: Severity::Warning, .. }) {
+                    if stream.warned.as_ref() == Some(&event) {
+                        return;
+                    }
+                    stream.warned = Some(event.clone());
+                }
                 if let AgentEvent::Notice { severity: Severity::Error, text, .. } = &event {
                     if stream.reported.as_ref() == Some(text) {
                         return;
@@ -812,6 +828,14 @@ fn warning(v: &Value, method: &str, redacted: bool) -> AgentEvent {
         "error" => phrase!("Codex reported a request error. Check the last action before retrying.", "Codex сообщил об ошибке запроса. Проверьте последнее действие перед повторной попыткой."),
         _ => phrase!("Codex reported a warning. Check the current chat and CLI settings.", "Codex выдал предупреждение. Проверьте текущий чат и настройки CLI."),
     };
-    let cause = rpc::cause(&v["error"], false).or_else(|| ["message", "summary", "details"].into_iter().filter_map(|key| string(v, key)).find_map(crate::diagnostic::cause).map(Into::into));
-    notice(severity, cause.unwrap_or_else(|| text.into()))
+    let parts = [string(v, "message"), string(v, "summary"), string(v, "details"), string(&v["error"], "message"), string(&v["error"], "additionalDetails")];
+    let cyber = parts.into_iter().flatten().find_map(rpc::cyber_warning);
+    let summary = cyber
+        .map(String::from)
+        .or_else(|| rpc::cause(&v["error"], false).map(String::from))
+        .or_else(|| parts.into_iter().flatten().find_map(crate::diagnostic::cause).map(String::from))
+        .or_else(|| parts.into_iter().flatten().find_map(rpc::safe_message))
+        .unwrap_or_else(|| text.into());
+    let detail = [parts[2], parts[4], parts[0], parts[1], parts[3]].into_iter().flatten().filter_map(rpc::safe_message).find(|message| message != &summary);
+    AgentEvent::Notice { severity, text: summary, detail }
 }

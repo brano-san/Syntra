@@ -20,7 +20,11 @@ fn active_steer_and_durable_queue_edit_are_independent() {
     s.wait_text("streaming");
     s.say(0, "text Hold this for Claude");
     s.wait("Claude queue", |t| has(t, Role::Button, "Edit queued message · 1 · text Hold"));
-    assert!(!has(&s.tree(), Role::Button, "Send now"));
+    s.wait("Claude live input from queue", |t| has(t, Role::Button, "Send now"));
+    let send = s.in_pane(0, Role::Button, "Send now");
+    s.hit(send.bounds);
+    s.wait("Claude reads the follow-up in the active turn", |t| has(t, Role::Text, "Steered: text Hold this for Claude") && !has(t, Role::Button, "Edit queued message · 1 · text Hold"));
+    assert_eq!(count(&s.tree(), Role::Button, "Stop"), 1);
     s.say(1, "slow 60");
     s.wait("two active turns", |t| count(t, Role::Button, "Stop") == 2);
     s.ctrl('o');
@@ -30,7 +34,7 @@ fn active_steer_and_durable_queue_edit_are_independent() {
         s.say(1, text);
         s.wait("Codex queue", |t| has(t, Role::Button, &format!("· {}", text.lines().next().unwrap())));
     }
-    s.wait("Steer only Codex", |t| nodes(t, Role::Button).iter().filter(|n| n.name.starts_with("Send now")).count() == 2);
+    s.wait("Steer both Codex queued messages", |t| nodes(t, Role::Button).iter().filter(|n| n.name.starts_with("Send now")).count() == 2);
     settle(&mut s, 200);
     let files = s.in_pane(1, Role::Button, "Attachments · 1");
     s.move_to(center(files.bounds));
@@ -64,6 +68,9 @@ fn active_steer_and_durable_queue_edit_are_independent() {
     s.wait("editing", |t| has(t, Role::Edit, "Edit queued message"));
     s.ctrl('a');
     s.text("text Updated only this item");
+    let edits = s.tree();
+    assert!(nodes(&edits, Role::Edit).iter().any(|e| e.value.as_deref() == Some("text Updated only this item")));
+    assert!(nodes(&edits, Role::Edit).iter().any(|e| e.value.as_deref() == Some("keep this composer draft")));
     s.shot("queue-edit");
     s = s.restart(false, 1.);
     s.wait("both drafts restored", |t| {

@@ -75,6 +75,8 @@ impl App {
             (_, Some(HostStatus::Connecting)) => return None,
             (Some(t), Some(HostStatus::Ready(f))) if t.accepts(c.meta.facts.as_deref(), f).is_err() => L::HostMismatch,
             _ => match self.setup.get(&(provider, original.clone(), c.meta.history.login)) {
+                Some(ProviderSetup::Desktop { .. }) => L::DesktopDetected,
+                Some(ProviderSetup::Incompatible { .. }) => L::IncompatibleCli,
                 Some(ProviderSetup::Missing { .. }) => L::CliMissing,
                 Some(ProviderSetup::Foreign { .. }) => L::CliForeign,
                 Some(ProviderSetup::SignedOut { .. }) => L::LoginRequired,
@@ -200,7 +202,9 @@ impl App {
                 rows.push(login);
                 check = L::CheckLogin;
             }
-            Some(ProviderSetup::Missing { searched }) => rows.push(row(L::Install, Action::Disabled).help(l.pick(searched))),
+            Some(ProviderSetup::Desktop { reason }) => rows.push(row(L::Install, Action::Setting(Setting::Inspect(provider))).help(l.pick(reason))),
+            Some(ProviderSetup::Incompatible { reason }) => rows.push(row(L::IncompatibleCli, Action::Setting(Setting::Inspect(provider))).help(l.pick(reason))),
+            Some(ProviderSetup::Missing { searched }) => rows.push(row(L::Install, Action::Setting(Setting::Inspect(provider))).help(l.pick(searched))),
             Some(ProviderSetup::Foreign { found }) => rows.push(row(L::Foreign, Action::Disabled).help(l.pick(found))),
             Some(ProviderSetup::Ready { .. }) => {
                 if let Some(r) = &review {
@@ -209,7 +213,7 @@ impl App {
                         rows.push(row(L::ChooseModel, Action::Diagnose(r.clone(), Step::Model)));
                     }
                 } else {
-                    rows.push(row(L::Ready, Action::Dismiss));
+                    rows.push(row(L::Ready, Action::Setting(Setting::Inspect(provider))));
                 }
             }
             Some(ProviderSetup::Failed { reason }) => rows.push(Item::new(l.pick(reason), Action::Disabled).decor(Decor::Footnote)),

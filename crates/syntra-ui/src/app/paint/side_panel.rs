@@ -96,16 +96,19 @@ impl App {
                     let angle = &mut self.navigation.sections[section as usize];
                     let animate = angle.is_some();
                     let angle = angle.get_or_insert_with(Tween::default).step(ui, if expanded { 90. } else { 0. }, 125, animate);
-                    ui.gfx.dl.chevron((side.x + 20. * k, r.y + r.h / 2.), 8. * k, angle, 1.3 * k, p.secondary);
+                    if ui.hovered(r) || self.focused == Some(Action::FoldSection(section)) {
+                        let x = (side.x + 26. * k + ui.measure(name, Style::Caption)).min(r.right() - 8. * k);
+                        ui.gfx.dl.chevron((x, r.y + r.h / 2.), 8. * k, angle, 1.3 * k, p.secondary);
+                    }
                     if let Some(node) = self.surface.put(hit, Action::FoldSection(section), Role::Button, name) {
                         node.expanded = Some(expanded);
                     }
                 }
-                ui.label(Rect::new(side.x + 34. * k, r.y, r.w - 30. * k, r.h), name, Style::Caption, p.secondary);
+                ui.label(Rect::new(side.x + 16. * k, r.y, r.w - 30. * k, r.h), name, Style::Caption, p.secondary);
             } else if let Some(c) = session.and_then(|id| self.chats.get(&id)) {
                 let title = c.title(l);
                 let id = c.meta.id;
-                let indent = if matches!(row, Row::Chat(_)) { 84. } else { 42. };
+                let indent = if matches!(row, Row::Chat(_)) { 52. } else { 44. };
                 let mut label = Rect::new(side.x + indent * k, r.y, side.w - (indent + 18.) * k, h);
                 let state = chat_label(c);
                 let animate = ui.animate;
@@ -116,7 +119,7 @@ impl App {
                 }
                 ui.animate = animate;
                 let (action, role) = if let Row::Shortcut(section, _) = row {
-                    let art = Rect::new(side.x + 17. * k, r.y + h / 2. - 8. * k, 16. * k, 16. * k);
+                    let art = Rect::new(side.x + 16. * k, r.y + h / 2. - 8. * k, 16. * k, 16. * k);
                     if !self.settings.project_icons {
                         label.x -= 18. * k;
                         label.w += 18. * k;
@@ -154,10 +157,14 @@ impl App {
             } else if let Row::Unassigned = row {
                 let expanded = self.settings.sidebar.unassigned_open;
                 let mid = r.y + h * 0.5;
-                ui.gfx.dl.chevron((side.x + 34. * k, mid), 8. * k, if expanded { 90. } else { 0. }, 1.3 * k, p.secondary);
-                sidebar::chat_icon(ui, Rect::new(side.x + 46. * k, mid - 8. * k, 16. * k, 16. * k));
+                sidebar::chat_icon(ui, Rect::new(side.x + 16. * k, mid - 8. * k, 16. * k, 16. * k));
                 let label = l.t(L::NoProject);
-                ui.label(Rect::new(side.x + 70. * k, r.y, side.w - 88. * k, h), label, Style::Control, p.text);
+                let name = Rect::new(side.x + 44. * k, r.y, side.w - 78. * k, h);
+                ui.label(name, label, Style::Control, p.text);
+                if ui.hovered(r) || self.focused == Some(Action::Unassigned) {
+                    let x = name.x + ui.measure(label, Style::Control).min(name.w) + 10. * k;
+                    ui.gfx.dl.chevron((x, mid), 8. * k, if expanded { 90. } else { 0. }, 1.3 * k, p.secondary);
+                }
                 if let Some(node) = self.surface.put(hit, Action::Unassigned, Role::TreeItem, label) {
                     node.expanded = Some(expanded);
                 }
@@ -169,11 +176,10 @@ impl App {
                     ui.gfx.dl.outline(r.inset(k, k), p.accent, 6. * k, k);
                 }
                 let mid = r.y + h / 2.;
-                ui.gfx.dl.chevron((side.x + 34. * k, mid), 8. * k, angle, 1.3 * k, p.secondary);
-                self.icon(ui, project, Rect::new(side.x + 46. * k, mid - 8. * k, 16. * k, 16. * k));
+                self.icon(ui, project, Rect::new(side.x + 16. * k, mid - 8. * k, 16. * k, 16. * k));
                 let label = self.project_label(pr);
-                let mut name_rect = Rect::new(side.x + 70. * k, r.y, side.w - 88. * k, h);
-                let state = mark(ui, self.attention.projects.get(&project).map(|m| m.label()), r.right() - 12. * k, mid);
+                let mut name_rect = Rect::new(side.x + 44. * k, r.y, side.w - 62. * k, h);
+                let state = mark(ui, self.attention.projects.get(&project).filter(|_| pr.collapsed).map(|m| m.label()), name_rect.right() - 5. * k, mid);
                 if state.is_some() {
                     name_rect.w -= 16. * k;
                 }
@@ -185,6 +191,11 @@ impl App {
                     let width = ui.measure(extra, Style::Caption).min(name_rect.w * 0.42);
                     ui.label(Rect::new(name_rect.right() - width, r.y, width, h), extra, Style::Caption, p.secondary);
                     name_rect.w -= width + 6. * k
+                }
+                name_rect.w = (name_rect.w - 16. * k).max(0.);
+                if ui.hovered(r) || self.focused == Some(Action::Expand(project)) {
+                    let x = name_rect.x + ui.measure(&pr.name, Style::Control).min(name_rect.w) + 10. * k;
+                    ui.gfx.dl.chevron((x, mid), 8. * k, angle, 1.3 * k, p.secondary);
                 }
                 ui.label(name_rect, &pr.name, Style::Control, p.text);
                 if let Some(n) = self.surface.put(hit, Action::Expand(project), Role::TreeItem, &label) {
@@ -487,6 +498,8 @@ impl App {
             if let Some(workspace) = new {
                 add(Action::NewIn(pr.id, workspace.id), l.t(L::New), "+");
             }
+        } else {
+            right -= actions;
         }
         if let Some(n) = self.navigation.counts.get(&pr.id).filter(|n| **n > 1 && right - name.x > (100. * k).max(ui.measure(&pr.name, Style::Control) + 26. * k)) {
             right -= 22. * k;

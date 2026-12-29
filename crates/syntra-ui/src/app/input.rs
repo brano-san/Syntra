@@ -175,6 +175,9 @@ impl App {
             return None;
         }
         if self.focus == Region::Composer && self.focused.as_ref().is_none_or(|a| matches!(a, Action::Field(_))) {
+            if let Some(Action::Field(f @ Field::Question(id, block, i))) = self.focused {
+                return (self.current() == Some(id) && self.chats[&id].scope == Scope::Foreground && self.chats[&id].questions.input(block, i).is_some()).then_some(f);
+            }
             if let Some(Action::Field(f @ Field::Queue(id, generation))) = self.focused {
                 return (self.current() == Some(id) && self.chats[&id].outbox.active(generation)).then_some(f);
             }
@@ -189,6 +192,7 @@ impl App {
     }
     fn editor(&mut self, f: Field) -> Option<&mut Editor> {
         match f {
+            Field::Question(id, block, i) => self.chats.get_mut(&id).filter(|c| c.scope == Scope::Foreground).and_then(|c| c.questions.editor(block, i)),
             Field::Queue(id, generation) => self.chats.get_mut(&id).filter(|c| c.scope == Scope::Foreground).and_then(|c| c.outbox.editor(generation)),
             Field::Side(id) => self.sides.get_mut(&id).filter(|s| s.visible).map(|s| &mut s.editor),
             Field::Composer(id) => self.chats.get_mut(&id).filter(|c| c.scope == Scope::Foreground).map(|c| &mut c.editor),
@@ -201,7 +205,12 @@ impl App {
                 p.worker_list.focus_search();
             }
         }
-        if let Field::Side(id) | Field::Queue(id, _) = f {
+        if let Field::Question(id, block, i) = f {
+            if let Some(chat) = self.chats.get_mut(&id) {
+                chat.questions.focus_editor(block, i);
+            }
+        }
+        if let Field::Side(id) | Field::Queue(id, _) | Field::Question(id, ..) = f {
             self.focus_session(id);
             self.focus = Region::Composer;
             self.focused = Some(Action::Field(f));
@@ -238,6 +247,9 @@ impl App {
             } else if matches!(f, Field::Dialog(_)) {
                 let limit = 4096usize.saturating_sub(e.draft.text.len() - e.selection().len());
                 e.insert(&text[..text.floor_char_boundary(limit.min(text.len()))].replace(['\n', '\r'], " "), typing)
+            } else if matches!(f, Field::Question(..)) && e.draft.text.len() - e.selection().len() + text.len() > 16384 {
+                self.error(if self.lang().0 { "Сократите ответ до 16 КиБ." } else { "Shorten your answer to 16 KiB." });
+                return;
             } else if matches!(f, Field::Queue(..)) && e.draft.text.len() - e.selection().len() + text.len() > syntra_core::records::MAX_QUEUE_TEXT {
                 self.error(if self.lang().0 { "Максимальный размер сообщения в очереди — 1 МиБ." } else { "A queued message can contain up to 1 MiB of text." });
                 return;
@@ -298,6 +310,11 @@ impl App {
     }
 
     fn edited(&mut self, f: Field, inserted: usize) {
+        if let Field::Question(id, block, i) = f {
+            if let Some(c) = self.chats.get_mut(&id) {
+                c.questions.edited(block, i);
+            }
+        }
         if let Field::Composer(id) = f {
             if let Some(chat) = self.chats.get_mut(&id) {
                 chat.invalidate_pending_suggestion();
@@ -378,6 +395,11 @@ impl App {
             } else {
                 e.key(k, m);
                 if before == e.draft.revision {
+                    if let Field::Composer(id) = f {
+                        if matches!(k, Key::Left | Key::Right | Key::Home | Key::End | Key::Up | Key::Down) {
+                            self.suggest(id, 0);
+                        }
+                    }
                     return;
                 }
             }
@@ -424,6 +446,12 @@ impl App {
     }
     fn key(&mut self, k: Key, m: Mods, repeat: bool, cx: &mut dyn WindowCx) {
         use Key::*;
+        if let Some(id) = self.return_composer.take().filter(|id| self.current() == Some(*id) && self.popup.is_none() && self.focus == Region::Document) {
+            if k == Tab && m == Mods::NONE {
+                self.focus_field(Field::Composer(id));
+                return;
+            }
+        }
         if self.suggestion_key(k, m, repeat, cx) {
             return;
         }
@@ -431,6 +459,23 @@ impl App {
             Char(c) => Char(c.to_ascii_lowercase()),
             _ => k,
         };
+        if self.popup.is_none() && self.focus == Region::Document {
+            if let Some((id, scope, node)) = self.current().and_then(|id| {
+                let c = self.chats.get(&id)?;
+                Some((id, c.scope.clone(), c.current()?.view.question_editor()?.0))
+            }) {
+                if m.ctrl && k == Char('v') || m.shift && k == Insert {
+                    let request = token();
+                    self.primary_paste = Some((request, PrimaryTarget::Question(id, scope, node)));
+                    cx.request_clipboard(request);
+                    return;
+                }
+                if matches!(k, Tab | Up | Down | Left | Right | Home | End | Backspace | Delete | Escape | Enter | Space) || m.ctrl && matches!(k, Char('a' | 'z' | 'y')) {
+                    self.doc_event(id, &Event::Key { key: k, mods: m, pressed: true, repeat }, cx);
+                    return;
+                }
+            }
+        }
         if self.worker_key(k, m, repeat, cx) {
             return;
         }
@@ -486,6 +531,30 @@ impl App {
                 self.open_side(id, "");
             }
             return;
+        }
+        if let Some(Action::Question(id, block, questions::Op::Choose(i, j))) = self.focused {
+            if self.popup.is_none() && self.current() == Some(id) && k == Enter && !m.alt {
+                if !repeat {
+                    self.activate_choice(id, block, i, j);
+                }
+                return;
+            }
+        }
+        if let Some(f @ Field::Question(id, block, _)) = self.field() {
+            if matches!(k, Escape | Enter) && !m.alt {
+                if let Some(ed) = self.editor(f).filter(|ed| !ed.preedit.text.is_empty()) {
+                    if k == Escape {
+                        ed.preedit = Preedit::default();
+                    }
+                } else if k == Escape {
+                    self.focus_field(Field::Composer(id));
+                } else if m.shift {
+                    self.insert(f, "\n", false);
+                } else if !repeat {
+                    self.submit_question(id, block);
+                }
+                return;
+            }
         }
         if let Some(Field::Side(id)) = self.field() {
             if k == Escape {
@@ -561,9 +630,9 @@ impl App {
                         self.run(Action::ExpandComposer(id), Rect::default(), cx);
                         return;
                     }
-                    if let Some((conn, t)) = self.chats[&id].live() {
-                        self.run(Action::Stop(id, conn, t), Rect::default(), cx)
-                    }
+                    self.focus = Region::Document;
+                    self.focused = Some(Action::Doc(id));
+                    self.return_composer = Some(id);
                 }
             }
             return;
@@ -763,6 +832,7 @@ impl App {
                 return;
             }
             let action = match k {
+                Space if m == Mods::CTRL && self.field().is_none() => Some(Action::New(pane)),
                 Char('t') => Some(if m.shift { Action::Reopen } else { Action::New(pane) }),
                 Char('w') => old.map(Action::Close),
                 Char('b') => Some(Action::Sidebar),
@@ -799,8 +869,10 @@ impl App {
         if k == F(6) || k == Tab {
             self.cycle(m.shift, k == F(6));
             if let Some(Action::DocumentItem(id, node)) = self.focused {
-                if self.chats.get(&id).and_then(Chat::current).is_some_and(|s| s.view.prompt_button(node)) {
+                if self.chats.get(&id).and_then(Chat::current).is_some_and(|s| s.view.prompt_button(node) || s.view.preview_button(node)) {
                     self.focus_session(id);
+                    self.focus = Region::Document;
+                    self.focused = Some(Action::DocumentItem(id, node));
                     self.doc_event(id, &Event::A11yFocus(node), cx);
                 }
             }
@@ -944,20 +1016,6 @@ impl App {
         if response.approval_mode {
             self.run(Action::ApprovalMode(id), hit.map_or(Rect::default(), |(_, rect)| rect), cx);
         }
-        if let Some(mut text) = response.draft_reply.take() {
-            if let Some(chat) = self.chats.get_mut(&id).filter(|chat| chat.scope == Scope::Foreground) {
-                let end = chat.editor.draft.text.len();
-                if end > 0 && !chat.editor.draft.text.ends_with('\n') {
-                    text.insert(0, '\n');
-                }
-                chat.editor.select(end, false);
-                chat.prompt_suggestion = None;
-                chat.vim_normal = false;
-                let field = Field::Composer(id);
-                self.focus_field(field);
-                self.insert(field, &text, false);
-            }
-        }
         if response.quota {
             self.run(Action::Open(Panel::Quota), Rect::default(), cx);
         }
@@ -977,6 +1035,61 @@ impl App {
             }
         }
         redraw
+    }
+    pub(super) fn send_answer(&mut self, id: SessionId, mode: crate::transcript::ReplyMode, text: String) -> Result<(), String> {
+        let Some(c) = self.chats.get_mut(&id) else { return Err(text) };
+        let queue = mode == crate::transcript::ReplyMode::Queue;
+        if c.scope != Scope::Foreground
+            || !self.settings.enabled(c.meta.provider)
+            || c.status.turn.is_some() && (c.status.link != Link::Ready || c.status.connection.is_none())
+            || c.clear_failed
+            || !c.persisted
+            || c.meta.root.path.is_empty()
+            || c.pending.is_some()
+            || c.outbox.adding.is_some()
+            || c.outbox.taking.is_some()
+            || c.clearing.is_some()
+            || c.meta.archived
+            || c.meta.history.issue.is_some()
+            || !c.status.approvals.is_empty()
+            || !queue && if c.live().is_some() { !c.can_steer() } else { !c.outbox.state.items.is_empty() }
+        {
+            self.error(if self.lang().0 { "Сейчас отправить нельзя. Ответ сохранён." } else { "Cannot send now. Your answer has been kept." });
+            return Err(text);
+        }
+        if !c.opened {
+            let Some(external) = c.meta.external_id.clone() else { return Err(text) };
+            self.effects.push(Effect::OpenSession { meta: c.meta.clone(), open: Open::Resume(external) });
+            c.opened = true;
+        }
+        let message = NativeId::unique();
+        c.pending_reply = Some(message.clone());
+        if queue {
+            let item = Arc::new(QueueItem { message, draft: Draft { text, ..Default::default() } });
+            c.outbox.adding = Some(item.clone());
+            self.effects.push(Effect::Enqueue { session: id, item, during: c.live() });
+        } else {
+            let submission = Submission { session: id, message, draft_revision: 0, text: text.into(), attachments: vec![], settings: c.next_settings(models::catalogue(&self.setup, &c.meta)), steer: c.live() };
+            c.follow_on_submit();
+            c.pending = Some(submission.clone());
+            self.effects.push(Effect::Submit(submission));
+        }
+        Ok(())
+    }
+
+    pub(super) fn append_answer(&mut self, id: SessionId, mut text: String) {
+        if let Some(chat) = self.chats.get_mut(&id).filter(|chat| chat.scope == Scope::Foreground) {
+            let end = chat.editor.draft.text.len();
+            if end > 0 && !chat.editor.draft.text.ends_with('\n') {
+                text.insert(0, '\n');
+            }
+            chat.editor.select(end, false);
+            chat.prompt_suggestion = None;
+            chat.vim_normal = false;
+            let field = Field::Composer(id);
+            self.focus_field(field);
+            self.insert(field, &text, false);
+        }
     }
     pub(super) fn transcript_command(&mut self, id: SessionId, scope: Scope, command: TextCommand, anchor: Rect) {
         let active = self.current() == Some(id);
@@ -1077,7 +1190,7 @@ impl App {
             }
         }
         if clicks == 2 && button == MouseButton::Left && self.popup.is_none() {
-            if matches!(a, Action::Queue(..) | Action::QueueFinish(..) | Action::QueueUndo(..)) {
+            if matches!(a, Action::Question(..) | Action::Queue(..) | Action::QueueFinish(..) | Action::QueueUndo(..)) {
                 return;
             }
             if let Action::Tab(tab) = a {
@@ -1134,7 +1247,10 @@ impl App {
             }
             return;
         }
-        if !self.stats.open && self.popup.is_none() && !matches!(a, Action::Tab(_) | Action::New(_) | Action::Divider(..) | Action::Resize) {
+        if !matches!(a, Action::Close(_)) {
+            self.attention.inherited = None;
+        }
+        if !self.stats.open && self.popup.is_none() && !matches!(a, Action::Tab(_) | Action::Close(_) | Action::New(_) | Action::Divider(..) | Action::Resize) {
             if let Some(p) = self.pane_at(x, y).filter(|_| x >= self.space.x && !self.on_side(x, y)) {
                 if p != self.layout.focused() {
                     let old = self.active();
@@ -1398,6 +1514,9 @@ impl App {
             self.image_files.invalidate();
         }
         if matches!(e, Event::MouseDown { .. } | Event::Wheel { .. } | Event::Key { pressed: true, .. } | Event::Focus(false) | Event::Visible(false) | Event::A11yInvoke(_)) {
+            if !matches!(e, Event::Key { .. }) {
+                self.return_composer = None;
+            }
             if let Some((_, PendingLink::Preview(request, _))) = self.pending_link.take() {
                 if let Some(v) = self.popup.as_mut().and_then(|p| p.viewer.as_mut()).filter(|v| v.resolving == Some(request)) {
                     v.resolving = None;
@@ -1508,7 +1627,9 @@ impl App {
             Event::Wheel { x, y, dx, dy, precise, .. } => {
                 self.hover_since = Instant::now();
                 self.copied = None;
-                if matches!(self.capture, Some(Capture::Doc(_))) {
+                if let Some(Capture::Doc(id)) = self.capture {
+                    self.doc_event(id, &e, cx);
+                    cx.request_frame();
                     return;
                 }
                 let by = -(if dy != 0. { dy } else { dx }) * if precise { 1. } else { 34. * self.scale };
@@ -1553,7 +1674,9 @@ impl App {
                             self.scroll_tabs(p, by)
                         }
                     } else if let Some(id) = self.layout.pane(p).ok().and_then(|p| p.active).and_then(|t| self.session(t)) {
-                        if let Some((Action::Field(f @ Field::Queue(..)), ..)) = self.surface.at(x, y) {
+                        if self.chats.get_mut(&id).is_some_and(|c| c.scope == Scope::Foreground && c.questions.wheel(x, y, by)) {
+                            cx.request_frame();
+                        } else if let Some((Action::Field(f @ Field::Queue(..)), ..)) = self.surface.at(x, y) {
                             if let Some(editor) = self.editor(f) {
                                 editor.scroll(by);
                             }
@@ -1612,7 +1735,11 @@ impl App {
                 }
             }
             Event::Preedit(p) => {
-                if let Some(f) = self.field() {
+                if self.popup.is_none() && self.focus == Region::Document {
+                    if let Some(id) = self.current() {
+                        self.doc_event(id, &Event::Preedit(p), cx);
+                    }
+                } else if let Some(f) = self.field() {
                     if let Field::Composer(id) = f {
                         if let Some(chat) = self.chats.get_mut(&id).filter(|_| !p.text.is_empty()) {
                             chat.invalidate_pending_suggestion();

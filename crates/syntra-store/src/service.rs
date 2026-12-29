@@ -436,7 +436,8 @@ impl Store {
             }
             let mut meta = catalog::metadata(db, s)?;
             meta.clear_context();
-            if db.execute("UPDATE sessions SET external_id=NULL,meta=?,revision=revision+1,interrupted=0 WHERE id=? AND turn_open=0", (to_record(&meta)?, s.0))? != 1 {
+            catalog::title(db, &meta)?;
+            if db.execute("UPDATE sessions SET external_id=NULL,title='',meta=?,revision=revision+1,interrupted=0 WHERE id=? AND turn_open=0", (to_record(&meta)?, s.0))? != 1 {
                 return Err(Error::InvalidPatch);
             }
             for sql in [

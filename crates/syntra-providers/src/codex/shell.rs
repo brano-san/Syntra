@@ -4,20 +4,11 @@ use std::str::Chars;
 const SHELLS: [&str; 8] = ["powershell", "pwsh", "cmd", "sh", "bash", "zsh", "fish", "dash"];
 const FLAGS: [&str; 5] = ["-command", "-c", "-lc", "-cl", "/c"];
 
-pub(super) struct Script {
-    pub shell: String,
-    pub text: String,
-}
-
-pub(super) fn script(command: &str) -> Option<Script> {
-    from_words(words(command)?)
-}
-
-pub(super) fn from_words(words: Vec<String>) -> Option<Script> {
-    let [program, flag, text] = <[String; 3]>::try_from(words).ok()?;
+pub(super) fn invocation(command: &str) -> Option<String> {
+    let [program, flag, text] = <[String; 3]>::try_from(words(command)?).ok()?;
     let name = program.rsplit(['/', '\\']).next().unwrap_or(&program);
     let known = SHELLS.contains(&name.to_ascii_lowercase().trim_end_matches(".exe")) && FLAGS.contains(&flag.to_ascii_lowercase().as_str());
-    (known && !text.trim().is_empty()).then(|| Script { shell: format!("{program} {flag}"), text })
+    (known && !text.trim().is_empty()).then(|| format!("{program} {flag}"))
 }
 
 pub(super) fn joined(words: &[String]) -> String {

@@ -161,7 +161,7 @@ fn create_bound(db: &Connection, m: SessionMeta, inherited: bool) -> Result<()> 
     high(db, m.id.0)
 }
 
-fn title(db: &Connection, m: &SessionMeta) -> Result<()> {
+pub(super) fn title(db: &Connection, m: &SessionMeta) -> Result<()> {
     db.execute("DELETE FROM history WHERE rowid=-?", [m.id.0])?;
     db.execute("INSERT INTO history(rowid,text) VALUES(-?,?)", (m.id.0, &m.title))?;
     Ok(())

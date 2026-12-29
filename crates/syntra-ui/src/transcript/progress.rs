@@ -4,6 +4,7 @@ use syntra_core::session::Turn;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Stage {
     Working,
+    Compacting,
     Responding,
     Planning,
     Reasoning,
@@ -173,6 +174,9 @@ impl Stage {
         if let Some(pending) = status.approvals.iter().find(|p| !p.answered) {
             return if matches!(pending.request.subject, ApprovalSubject::Questions(_)) { Self::Question } else { Self::Permission };
         }
+        if status.compacting {
+            return Self::Compacting;
+        }
         let mut last = Self::Working;
         for i in (0..doc.len()).rev().take(12) {
             let Some(block) = doc.block(BlockId(i as u32)) else { break };
@@ -222,6 +226,7 @@ impl Stage {
         use OperationKind::*;
         let (en, ru) = match self {
             Self::Working => ("", ""),
+            Self::Compacting => ("Compacting context…", "Сжимаю контекст…"),
             Self::Responding => ("Writing a reply", "Пишу ответ"),
             Self::Planning => ("Updating the plan", "Обновляю план"),
             Self::Reasoning => ("Thinking", "Размышляю"),
@@ -266,7 +271,7 @@ impl Stage {
     }
 
     fn immediate(self) -> bool {
-        matches!(self, Self::Permission | Self::Question | Self::Stopping | Self::Sleep)
+        matches!(self, Self::Permission | Self::Question | Self::Stopping | Self::Sleep | Self::Compacting)
     }
 }
 

@@ -444,7 +444,7 @@ fn provider_install_requires_explicit_selection_and_blocks_ordinary_exit() {
     assert!(a.take_effects().is_empty());
     a.setting(Setting::Pick(field, 0));
     let effects = a.take_effects();
-    let [Effect::Maintain { request, install: Some(confirmed), .. }] = effects.as_slice() else { panic!("{effects:?}") };
+    let [Effect::Maintain { request, install: Some(syntra_core::maintenance::Operation::Update(confirmed)), .. }] = effects.as_slice() else { panic!("{effects:?}") };
     assert_eq!(**confirmed, ticket);
     a.update(Update::Maintenance { request: request + 1, result: Err(MaintenanceFailure::Interrupted) });
     a.drain();
@@ -490,4 +490,64 @@ fn disabling_acp_releases_pending_check_and_rebinds_blank_chat() {
     a.setting(Setting::Provider(p));
     a.setting(Setting::Provider(p));
     assert!(!a.setup.contains_key(&(p, Target::Local, None)));
+}
+
+#[test]
+fn fresh_install_is_bound_to_the_selected_target_and_requires_confirmation() {
+    use crate::effect::MaintenanceFailure;
+    use syntra_core::maintenance::{Installer, Operation};
+    let mut a = scene(0);
+    let provider = ProviderKind::Claude;
+    let target = Target::wsl("guid", "Ubuntu", "dev");
+    let field = Select::Provider(preferences::FieldKind::Installer(provider));
+    a.show(Panel::Settings, Rect::default());
+    a.category(Page::Providers);
+    a.setup.insert((provider, target.clone(), None), ProviderSetup::Foreign { found: "Windows".into() });
+    a.setting(Setting::InspectHost(provider, 1));
+    a.take_effects();
+    frame(&mut a, 1280.);
+    a.setting(Setting::Menu(field));
+    frame(&mut a, 1280.);
+    assert!(a.surface.tree.nodes.iter().any(|n| n.name == "npm"));
+    assert!(!a.surface.tree.nodes.iter().any(|n| n.name == "WinGet"));
+    a.setting(Setting::Pick(field, 0));
+    frame(&mut a, 1280.);
+    let p = a.popup.as_ref().unwrap();
+    assert!(p.entries.iter().any(|i| i.name.contains("Ubuntu")));
+    assert!(p.entries.iter().any(|i| i.detail.contains("claude.ai/install.sh")));
+    assert_eq!(p.entries[p.selected].action, Action::Setting(Setting::Return));
+    assert!(a.take_effects().iter().all(|e| !matches!(e, Effect::Maintain { .. })));
+    a.targets.retain(Target::is_local);
+    a.setting(Setting::ConfirmInstall);
+    assert!(!a.maintenance.installing());
+    a.targets.push(target.clone());
+    a.setting(Setting::ConfirmInstall);
+    a.setting(Setting::ConfirmInstall);
+    let effects = a.take_effects();
+    let [Effect::Maintain { request, target: actual, install: Some(Operation::Install(Installer::Official)), .. }] = effects.as_slice() else { panic!("{effects:?}") };
+    assert_eq!(*actual, target);
+    assert!(a.maintenance.installing());
+    a.setting(Setting::CancelInstall(provider, request + 1));
+    assert!(a.take_effects().is_empty());
+    a.setting(Setting::CancelInstall(provider, *request));
+    a.setting(Setting::CancelInstall(provider, *request));
+    assert!(matches!(a.take_effects().as_slice(), [Effect::Maintain { request: r, install: Some(Operation::Cancel), .. }] if r == request));
+    a.update(Update::Maintenance { request: *request, result: Err(MaintenanceFailure::Cancelled) });
+    a.drain();
+    frame(&mut a, 410.);
+    assert!(!a.maintenance.installing());
+    assert!(a.popup.as_ref().unwrap().entries.iter().any(|i| i.action == Action::Setting(Setting::Menu(field))));
+}
+
+#[test]
+fn ready_shortcut_opens_settings_for_the_chat_environment() {
+    let mut a = scene(2);
+    let id = a.chats.iter().find(|(_, chat)| !chat.meta.root.target.is_local()).map(|(id, _)| *id).unwrap();
+    let provider = a.chats[&id].meta.provider;
+    a.show(Panel::Setup(id), Rect::default());
+    a.setting(Setting::Inspect(provider));
+    frame(&mut a, 1280.);
+    let p = a.popup.unwrap();
+    assert_eq!(p.kind, Panel::Settings);
+    assert!(p.entries.iter().any(|i| i.action == Action::Setting(Setting::Provider(provider)) && i.detail.contains("Ubuntu")));
 }

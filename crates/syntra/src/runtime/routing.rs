@@ -20,6 +20,7 @@ fn rejection(reason: RejectReason) -> &'static str {
         RejectReason::StaleWorker => phrase!("This worker is no longer available for that action. Refresh the list of running tasks.", "Действие больше недоступно для этой задачи. Обновите список запущенных задач."),
         RejectReason::Busy => phrase!("The chat is busy. Wait for the current action to finish or answer the pending request.", "Чат занят. Дождитесь завершения текущего действия или ответьте на ожидающий запрос."),
         RejectReason::Unsupported => phrase!("The current provider session does not support this action. Check the CLI version and chat mode.", "Провайдер не поддерживает это действие в текущей сессии. Проверьте версию CLI и режим чата."),
+        RejectReason::Unconfirmed => phrase!("Delivery was not confirmed. Check the conversation before resending.", "Доставка не подтверждена. Перед повторной отправкой проверьте переписку."),
         RejectReason::Refused => phrase!("The command was rejected. Check the chat settings and permissions before retrying.", "Команда отклонена. Проверьте настройки чата и разрешения перед повторной попыткой."),
     }
 }
@@ -362,6 +363,11 @@ impl Engine {
         }
         if let Some(frame) = out.sample {
             self.sample_event(conn, frame);
+        }
+        for (session, request) in out.confirmed_input {
+            if let Some(slot) = self.sessions.get_mut(&session).filter(|s| s.connection() == Some(conn)) {
+                slot.state.confirm_input(request);
+            }
         }
         let replies: Vec<_> = out
             .events

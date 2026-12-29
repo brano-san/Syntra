@@ -48,6 +48,8 @@ pub struct SessionMeta {
 impl SessionMeta {
     pub fn clear_context(&mut self) {
         self.external_id = None;
+        self.title.clear();
+        self.titled_by_user = false;
         self.history = Arc::new(SessionHistory { login: self.history.login, account: self.history.account, ..Default::default() });
     }
 
@@ -137,14 +139,42 @@ pub enum WorkResult {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct QuestionStack {
+    pub current: usize,
+    pub groups: Vec<QuestionGroup>,
+    pub closed: Vec<NativeId>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct QuestionGroup {
+    pub key: NativeId,
+    pub block: BlockId,
+    pub structured: bool,
+    pub uncertain: bool,
+    pub items: Arc<[crate::event::Question]>,
+    pub replies: Vec<QuestionInput>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct QuestionInput {
+    pub choice: Option<usize>,
+    pub text: String,
+    pub cursor: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ViewState {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub questions: Option<Arc<QuestionStack>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub work_result: Option<WorkResult>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub work_duration: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unread_result: Option<UnreadResult>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub completed_turn: Option<(NativeId, u32)>,
     pub stream: Option<NativeId>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent: Option<Box<ViewState>>,
@@ -319,6 +349,8 @@ pub struct Settings {
     pub limit_policy: crate::quota::LimitPolicy,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub quota_pins: Vec<crate::quota::QuotaPin>,
+    pub table_zoom: i16,
+    pub statistics_straight: bool,
     pub statistics_range: crate::statistics::Range,
     pub sidebar: SidebarPreferences,
     pub activity_detail: ActivityDetail,
@@ -327,9 +359,7 @@ pub struct Settings {
     #[serde(deserialize_with = "Language::read_setting")]
     pub language: Language,
     pub enter_sends: bool,
-    #[serde(default)]
     pub model_titles: bool,
-    #[serde(default)]
     pub claude_model_titles: bool,
     pub prompt_suggestions: bool,
     pub sidebar_open: bool,
@@ -412,6 +442,8 @@ impl Default for Settings {
             hidden_logins: Vec::new(),
             limit_policy: Default::default(),
             quota_pins: Vec::new(),
+            table_zoom: 100,
+            statistics_straight: false,
             statistics_range: Default::default(),
             sidebar: SidebarPreferences::default(),
             activity_detail: ActivityDetail::Standard,
@@ -419,8 +451,8 @@ impl Default for Settings {
             theme: ThemeChoice::System,
             language: Language::English,
             enter_sends: true,
-            model_titles: false,
-            claude_model_titles: false,
+            model_titles: true,
+            claude_model_titles: true,
             prompt_suggestions: true,
             sidebar_open: true,
             sidebar_width: 276.0,

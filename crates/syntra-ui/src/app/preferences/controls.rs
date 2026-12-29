@@ -86,24 +86,26 @@ impl App {
         let title = if narrow { x } else { r.x + 22. * k };
         ui.label(Rect::new(title, r.y + 8. * k, w - 66. * k, 42. * k), l.t(L::Settings), Style::Heading(1), p.text);
         sf.button(ui, Rect::new(r.right() - 45. * k, r.y + 10. * k, 32. * k, 32. * k), A::Dismiss, l.t(L::Close), "×");
-        let fonts = matches!(self.preferences.route, Route::Fonts(_));
-        let search = if fonts { ui.say("Search installed fonts", "Найти установленный шрифт") } else { ui.say("Search settings", "Найти настройку") };
+        let fonts = self.preferences.font_search.is_some();
+        let search = ui.say("Search settings", "Найти настройку");
         let field = if narrow { Rect::new(x, r.y + 52. * k, width, 36. * k * large) } else { Rect::new(r.x + 14. * k, r.y + 56. * k, nav - 28. * k, 36. * k * large) };
         ui.gfx.dl.round_rect(field, p.input, 7. * k);
-        ui.gfx.dl.outline(field, if self.preferences.query { p.focus } else { p.outline }, 7. * k, k);
-        *ime = pop.editor.draw(ui, field.inset(10. * k, 6. * k), self.preferences.query, search);
-        if let Some(node) = sf.put(field, A::Field(Field::Dialog(pop.field)), Role::Edit, search) {
-            pop.editor.describe(node, usize::MAX);
+        ui.gfx.dl.outline(field, if self.preferences.query && !fonts { p.focus } else { p.outline }, 7. * k, k);
+        let editor = self.preferences.font_search.as_mut().map_or(&mut pop.editor, |s| &mut s.editor);
+        *ime = editor.draw(ui, field.inset(10. * k, 6. * k), self.preferences.query && !fonts, search);
+        if !fonts {
+            if let Some(node) = sf.put(field, A::Field(Field::Dialog(pop.field)), Role::Edit, search) {
+                editor.describe(node, usize::MAX);
+            }
         }
-        let filter = !pop.editor.draft.text.trim().is_empty();
-        let screen = if let Route::Fonts(role) = self.preferences.route {
-            role.font_title(l)
-        } else if filter {
+        let filter = !editor.draft.text.trim().is_empty();
+        let screen = if filter {
             ui.say("Search results", "Результаты поиска")
         } else {
             match self.preferences.route {
                 Route::Catalog => ui.say("Add provider", "Добавить провайдера"),
                 Route::Provider(provider) => provider.display_name(),
+                Route::Install(..) => ui.say("Install CLI", "Установка CLI"),
                 _ => page.label(l),
             }
         };
@@ -200,31 +202,53 @@ impl App {
         if let Some((kind, selected)) = self.preferences.menu {
             if let Some(a) = menu_anchor {
                 let first = ui.gfx.dl.instances.len();
-                self.draw_choices(ui, a, kind, selected);
+                self.draw_choices(ui, a, kind, selected, pop, ime);
                 self.surface.feedback.dropdown(ui, kind, first);
+            } else if let Some(search) = self.preferences.font_search.take() {
+                pop.field = search.field;
+                pop.editor = search.editor;
+                self.preferences.query = false;
+                self.preferences.menu = None;
             } else {
-                self.preferences.menu = None
+                self.preferences.menu = None;
             }
         }
     }
 
-    fn draw_choices<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, a: Rect, kind: Select, selected: usize) {
+    fn draw_choices<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, a: Rect, kind: Select, selected: usize, pop: &mut Popup, ime: &mut Option<Rect>) {
         let (k, p) = (ui.scale, ui.palette);
+        let fonts = self.preferences.font_search.as_ref();
         let (options, index) = match kind {
+            _ if fonts.is_some() => (Vec::new(), self.preferences.selected.unwrap_or(usize::MAX)),
             Select::Provider(_) => (self.preferences.choices.iter().map(|(label, _)| label.as_str()).collect(), self.preferences.selected.unwrap_or(usize::MAX)),
             _ => (kind.options(self.lang()), kind.index(&self.settings, self.preferences.page)),
         };
+        let length = fonts.map_or(options.len(), |search| search.matches.len());
+        let hint = fonts.is_some() && (length == 0 || self.preferences.font_names.is_empty());
+        let default = fonts::system(self.lang());
         let sf = &mut self.surface;
         sf.hits.set_layer(4);
         sf.put(self.size, A::Setting(Setting::Close), Role::Pane, ui.say("Close list", "Закрыть список"));
         let model = matches!(kind, Select::Provider(FieldKind::Model(_)));
-        let head = if model { 30. * k * ui.text_scale.max(1.) } else { 0. };
+        let head = if fonts.is_some() {
+            44. * k * ui.text_scale.max(1.)
+        } else if model {
+            30. * k * ui.text_scale.max(1.)
+        } else {
+            0.
+        };
         let step = 34. * k * ui.text_scale.max(1.);
-        let count = (((self.size.h - head - 26. * k) / step).max(1.) as usize).min(options.len()).min(14);
-        let start = selected.saturating_sub(count / 2).min(options.len().saturating_sub(count));
+        let above = a.y;
+        let below = self.size.h - a.bottom();
+        let space = if fonts.is_some() { above.max(below) } else { self.size.h };
+        let count = (((space - head - 16. * k) / step).max(1.) as usize).min(length + usize::from(hint)).min(14);
+        let start = selected.saturating_sub(count / 2).min(length.saturating_sub(count));
         let h = step * count as f32 + 8. * k + head;
-        let y = if a.bottom() + h + 8. * k <= self.size.h { a.bottom() + 4. * k } else { (a.y - h - 4. * k).max(4. * k) };
-        let desired = if model {
+        let upwards = if fonts.is_some() { above > below } else { below < h + 8. * k };
+        let y = if upwards { (a.y - h - 4. * k).max(4. * k) } else { a.bottom() + 4. * k };
+        let bottom_search = fonts.is_some() && upwards;
+        let rows_y = y + if bottom_search { 0. } else { head } + 4. * k;
+        let desired = if model || fonts.is_some() {
             308. * k
         } else if kind == Select::LimitPolicy {
             options.iter().map(|option| ui.measure(option, Style::Control) + 46. * k).fold(0., f32::max)
@@ -236,19 +260,43 @@ impl App {
         ui.gfx.dl.shadow(b, p.shadow, 8. * k, 10. * k);
         ui.gfx.dl.round_rect(b, p.raised, 8. * k);
         ui.gfx.dl.outline(b, p.outline, 8. * k, k);
-        if model {
+        if fonts.is_some() {
+            let title = ui.say("Search installed fonts", "Найти установленный шрифт");
+            let top = if bottom_search { b.bottom() - head + 2. * k } else { b.y + 6. * k };
+            let r = Rect::new(b.x + 6. * k, top, w - 12. * k, head - 8. * k);
+            ui.gfx.dl.round_rect(r, p.input, 6. * k);
+            ui.gfx.dl.outline(r, p.focus, 6. * k, k);
+            *ime = pop.editor.draw(ui, r.inset(9. * k, 5. * k), true, title);
+            if let Some(node) = sf.put(r, A::Field(Field::Dialog(pop.field)), Role::Edit, title) {
+                pop.editor.describe(node, usize::MAX);
+            }
+            if hint && length < count {
+                let message = if self.preferences.font_request.is_some() {
+                    ui.say("Loading fonts…", "Загрузка шрифтов…")
+                } else if self.preferences.font_names.is_empty() {
+                    ui.say("No fonts loaded. Reopen to retry.", "Шрифты не загружены. Откройте ещё раз.")
+                } else {
+                    ui.say("No matching fonts", "Шрифты не найдены")
+                };
+                let line = Rect::new(b.x + 12. * k, rows_y + step * length as f32, w - 24. * k, step);
+                ui.label(line, message, Style::Caption, p.secondary);
+                sf.put(line, A::Disabled, Role::Text, message);
+            }
+        } else if model {
             let title = ui.say("Model selection", "Выбор модели");
             let r = Rect::new(b.x + 12. * k, b.y + 3. * k, w - 24. * k, head);
             ui.label(r, title, Style::Strong, p.text);
             sf.put(r, A::Disabled, Role::Heading, title);
         }
-        if count < options.len() {
+        if count < length {
             let travel = h - head - 8. * k;
-            let unit = travel / options.len() as f32;
-            ui.gfx.dl.round_rect(Rect::new(b.right() - 6. * k, b.y + head + 4. * k + start as f32 * unit, 3. * k, (count as f32 * unit).max(4. * k)), p.outline, k);
+            let unit = travel / length as f32;
+            ui.gfx.dl.round_rect(Rect::new(b.right() - 6. * k, rows_y + start as f32 * unit, 3. * k, (count as f32 * unit).max(4. * k)), p.outline, k);
         }
-        for (i, value) in options.iter().enumerate().skip(start).take(count) {
-            let row = Rect::new(b.x + 4. * k, b.y + head + 4. * k + step * (i - start) as f32, b.w - 8. * k, step);
+        let option = |i: usize| if let Some(search) = fonts { search.matches[i].checked_sub(1).map_or(default, |n| self.preferences.font_names[n].as_str()) } else { options[i] };
+        for i in start..(start + count).min(length) {
+            let value = option(i);
+            let row = Rect::new(b.x + 4. * k, rows_y + step * (i - start) as f32, b.w - 8. * k, step);
             if i == selected {
                 ui.gfx.dl.round_rect(row, p.selected, 5. * k)
             } else if let Some(color) = sf.feedback.hover(ui, row, ui.hovered(row)) {
@@ -279,7 +327,7 @@ impl App {
                 n.selected = Some(i == index);
                 if ui.hovered(row) && ui.measure(value, Style::Control) > label.w {
                     n.show_help = true;
-                    n.help = Some((*value).to_owned());
+                    n.help = Some(value.to_owned());
                 }
                 if model && self.preferences.choices.get(i).is_some_and(|(_, v)| matches!(v, Value::Retry(_))) {
                     n.show_help = true;
@@ -374,7 +422,19 @@ fn draw_card<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface, row: Rect, ca
             if !item.detail.is_empty() {
                 n.help = Some(item.detail.clone());
             }
-            if hovered && item.checked.is_none() && !value.is_empty() && ui.measure(value, Style::Control) > button.w - if matches!(item.action, A::Setting(Setting::Menu(_))) { 37. } else { 12. } * k {
+            if hovered
+                && item.checked.is_none()
+                && !value.is_empty()
+                && ui.measure(value, Style::Control)
+                    > button.w
+                        - if matches!(item.action, A::Setting(Setting::Inspect(_) | Setting::InspectHost(_, _))) {
+                            56.
+                        } else if matches!(item.action, A::Setting(Setting::Menu(_))) {
+                            37.
+                        } else {
+                            12.
+                        } * k
+            {
                 n.help = Some(value.to_owned());
                 n.show_help = true;
             }
@@ -399,6 +459,35 @@ fn draw_card<B: TextBackend>(ui: &mut Ui<'_, B>, sf: &mut Surface, row: Rect, ca
             n.help = Some(format!("← {} · → {}", ui.say("decrease", "меньше"), ui.say("increase", "больше")));
             n.show_help = true;
         }
+    } else if let A::Setting(Setting::Inspect(provider) | Setting::InspectHost(provider, _)) = item.action {
+        let l = Lang(ui.russian);
+        let ready = value == l.t(L::Ready) || value.strip_prefix(l.t(L::Ready)).is_some_and(|s| s.starts_with(" · "));
+        let failed = [L::CheckFailed, L::Foreign, L::HostUnavailable].iter().any(|&key| value == l.t(key));
+        let waiting = [L::Checking, L::Connecting].iter().any(|&key| value == l.t(key));
+        let tone = if !v.enabled(provider) {
+            p.secondary
+        } else if ready {
+            p.green
+        } else if failed {
+            p.red
+        } else if waiting {
+            p.blue
+        } else {
+            p.amber
+        };
+        ui.gfx.dl.round_rect(button, if hovered { p.selected } else { p.input }, 6. * k);
+        ui.gfx.dl.outline(button, if active { p.focus } else { p.outline }, 6. * k, k);
+        let cy = button.y + 0.5 * button.h;
+        let icon = Rect::new(button.x + 10. * k, cy - 7. * k, 14. * k, 14. * k);
+        if ready {
+            ui.gfx.dl.check(icon, tone);
+        } else if !v.enabled(provider) || waiting {
+            center(ui, icon, if waiting { "…" } else { "+" }, Style::Control, tone);
+        } else {
+            center(ui, icon, "!", Style::Strong, tone);
+        }
+        ui.label(Rect::new(button.x + 32. * k, button.y, (button.w - 56. * k).max(k), button.h), value, Style::Control, p.text);
+        ui.gfx.dl.chevron((button.right() - 13. * k, cy), 7. * k, 0., 1.4 * k, p.secondary);
     } else if matches!(item.action, A::Setting(Setting::Menu(_))) {
         draw_combo(ui, button, value);
     } else if matches!(item.action, A::Check(_) | A::Connect(_)) || !enabled && value == Lang(ui.russian).t(L::Checking) {

@@ -126,19 +126,37 @@ fn tools(launch: &Launch) -> Option<(String, PathBuf)> {
 }
 
 pub(super) fn command(prefix: &Path, ticket: &Ticket, launch: &Launch) -> Option<(String, Launch)> {
-    let (node, cli) = tools(launch)?;
-    let (name, _, _) = package(ticket.provider)?;
-    let home = Path::new(&launch.cwd);
-    if !prefix.is_absolute() || prefix.parent().is_none() || prefix.metadata().ok()?.permissions().readonly() || home.join(".npmrc").try_exists().ok()? || std::env::var_os("NPM_CONFIG_REGISTRY").is_some() {
+    if prefix.metadata().ok()?.permissions().readonly() {
         return None;
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let owner = prefix.join("lib/node_modules").join(name).metadata().ok()?.uid();
+        let owner = prefix.join("lib/node_modules").join(package(ticket.provider)?.0).metadata().ok()?.uid();
         if owner == 0 || Some(owner) != resolve::facts().uid {
             return None;
         }
+    }
+    install_command(prefix, ticket.provider, &ticket.latest, launch)
+}
+
+pub(super) fn initial(provider: ProviderKind, launch: &Launch) -> Option<(String, Launch)> {
+    #[cfg(windows)]
+    let (prefix, modules) = (PathBuf::from(std::env::var_os("APPDATA")?).join("npm"), "node_modules");
+    #[cfg(unix)]
+    let (prefix, modules) = (Path::new(&launch.cwd).join(".local"), "lib/node_modules");
+    if prefix.join(modules).join(package(provider)?.0).try_exists().ok()? {
+        return None;
+    }
+    install_command(&prefix, provider, "latest", launch)
+}
+
+fn install_command(prefix: &Path, provider: ProviderKind, release: &str, launch: &Launch) -> Option<(String, Launch)> {
+    let (node, cli) = tools(launch)?;
+    let (name, _, _) = package(provider)?;
+    let home = Path::new(&launch.cwd);
+    if !prefix.is_absolute() || prefix.parent().is_none() || home.join(".npmrc").try_exists().ok()? || std::env::var_os("NPM_CONFIG_REGISTRY").is_some() {
+        return None;
     }
     let mut command = launch.clone();
     command.program = Program::Path(node.clone());
@@ -166,9 +184,9 @@ pub(super) fn command(prefix: &Path, ticket: &Ticket, launch: &Launch) -> Option
         }
         command.args.push(format!("--{option}={}", disabled.to_str()?));
     }
-    if ticket.provider == ProviderKind::Codex {
+    if provider == ProviderKind::Codex {
         command.args.push("--ignore-scripts".into());
     }
-    command.args.push(format!("{name}@{}", ticket.latest));
+    command.args.push(format!("{name}@{release}"));
     Some((node, command))
 }

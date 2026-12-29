@@ -12,7 +12,7 @@ fn question(thread: &str, rpc: Value) -> Value {
 }
 
 fn reply(id: ApprovalId, value: &str) -> AgentCommand {
-    answer(id, "answer", Answers(BTreeMap::from([("elevation?".into(), vec![value.into()]), ("note".into(), vec!["Keep".into()]), ("other".into(), vec!["Italian".into()])])))
+    answer(id, "codex-input", Answers(BTreeMap::from([("elevation?".into(), vec![value.into()]), ("note".into(), vec!["Keep".into()]), ("other".into(), vec!["Italian".into()])])))
 }
 
 #[test]
@@ -58,7 +58,7 @@ fn malformed_options_cannot_become_free_text_and_withdrawal_is_terminal() {
 }
 
 #[test]
-fn async_questions_belong_to_one_live_message_and_never_approve_tools() {
+fn transient_status_is_distinct_from_persistent_questions() {
     for reconnect in [true, false] {
         let (mut a, mut o) = ready();
         feed(&mut a, &mut o, turn("main", "t", "inProgress"));
@@ -91,4 +91,37 @@ fn plain_markdown_never_creates_question_or_permission_actions() {
     assert!(state.status().async_questions.is_none());
     assert!(state.status().approvals.is_empty());
     assert!(state.transcript().live().any(|b| matches!(&b.body,Body::Assistant{text:actual,..} if text==*actual)));
+}
+
+#[test]
+fn no_local_minute_deadline_and_completed_choices_survive_a_single_batch() {
+    use syntra_core::session::{Change, QuestionChange};
+    let (mut a, mut out) = ready();
+    feed(&mut a, &mut out, question("main", json!(105)));
+    let req = approval(&out);
+    assert!(req.pinned_question());
+    a.command(65_111, SID, reply(req.id, NO), &mut out);
+    assert_eq!(parse(&out.lines[0])["result"]["answers"]["elevation?"]["answers"][0], NO);
+    let text = "Which release policy?\n\n- Weekly\n- Monthly";
+    let msg = item("main", "t", true, json!({"type":"agentMessage","id":"policy","text":text}));
+    feed(&mut a, &mut out, msg.clone());
+    feed(&mut a, &mut out, msg);
+    feed(&mut a, &mut out, item("main", "t", true, json!({"type":"agentMessage","id":"later","text":"Done."})));
+    feed(&mut a, &mut out, turn("main", "t", "completed"));
+    let mut state = apply(out);
+    let batch = state.take_batch().unwrap();
+    assert_eq!(batch.changes.iter().filter(|ch| matches!(ch, Change::Question(QuestionChange::Asked { .. }))).count(), 2);
+    assert!(state.status().async_questions.is_none());
+}
+
+#[test]
+fn secret_and_mcp_forms_never_become_conversational_cards() {
+    let (mut a, mut out) = ready();
+    let mut private = question("main", json!(60));
+    private["params"]["questions"][1]["isSecret"] = json!(true);
+    feed(&mut a, &mut out, private);
+    assert!(!approval(&out).pinned_question());
+    out.events.clear();
+    feed(&mut a, &mut out, json!({"method":"mcpServer/elicitation/request","id":61,"params":{"threadId":"main","mode":"form","message":"Choose","requestedSchema":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}}}));
+    assert!(!approval(&out).pinned_question());
 }

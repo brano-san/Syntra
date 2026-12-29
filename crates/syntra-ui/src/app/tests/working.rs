@@ -349,6 +349,103 @@ fn foreground_completion_and_inactive_split_have_independent_acknowledgement() {
     assert!(a.chats.contains_key(&active) && a.chats.contains_key(&inactive));
 }
 
+fn completed(turn: &str, finished_turns: u32) -> Change {
+    Change::Status(Box::new(SessionStatus { last_finished_turn: Some(turn.into()), finished_turns, last_outcome: Some(TurnOutcome::Completed), ..Default::default() }))
+}
+
+#[test]
+fn closing_before_a_frame_acknowledges_only_the_closed_turn_and_never_its_successor() {
+    for pending in [false, true] {
+        let (mut a, [active, inactive, successor, ..]) = panes();
+        let mut cx = Window::default();
+        let tab = a.active().unwrap();
+        let project = a.chats[&inactive].meta.project;
+        a.projects.iter_mut().find(|p| p.id == project).unwrap().collapsed = true;
+        frame(&mut a, 1280.);
+        update(&mut a, inactive, vec![completed("elsewhere", 1)]);
+        a.update(Update::Session(Batch { session: successor, from: 0, through: 1, changes: Arc::new(vec![completed("unread", 1)]) }));
+        let from = a.chats[&active].revision;
+        let done = Batch { session: active, from, through: from + 1, changes: Arc::new(vec![completed("first", 1)]) };
+        a.update(Update::Session(done.clone()));
+        if !pending {
+            a.drain();
+        }
+        click(&mut a, &mut cx, Action::Close(tab));
+        a.update(Update::Session(done));
+        for _ in 0..3 {
+            frame(&mut a, 1280.);
+        }
+        assert_eq!(a.current(), Some(successor));
+        for id in [inactive, successor] {
+            assert!(a.navigation.working.contains(&id));
+            assert_eq!(a.chats[&id].notice.mark(), Some(attention::Mark::Finished));
+        }
+        assert_eq!(a.navigation.working.len(), 2);
+        assert!(a.navigation.counts.is_empty());
+        assert_eq!(a.attention.projects[&project], attention::Mark::Finished);
+        assert_eq!(a.chats[&active].notice.mark(), None);
+        let saved = &a.chats[&active].saved;
+        assert_eq!(saved.completed_turn, Some(("first".into(), 0)));
+        assert_eq!(saved.work_result, Some(syntra_core::records::WorkResult::Dismissed));
+        assert!(saved.unread_result.is_none());
+        let view = serde_json::from_slice(&serde_json::to_vec(saved).unwrap()).unwrap();
+        let stored = StoredSession { meta: a.chats[&active].meta.clone(), revision: from + 1, blocks: 0, workers: Default::default(), draft: Default::default(), view };
+        a.chats.insert(active, Chat::stored(stored));
+        update(&mut a, active, vec![completed("first", 1)]);
+        let other_tab = a.layout.session_tab(inactive).unwrap();
+        click(&mut a, &mut cx, Action::Close(other_tab));
+        frame(&mut a, 1280.);
+        assert!(!a.attention.projects.contains_key(&project));
+        assert_eq!(a.chats[&inactive].notice.mark(), None);
+        assert_eq!(a.chats[&active].notice.mark(), None);
+        assert!(!a.navigation.working.contains(&active));
+        assert_eq!(a.navigation.working, vec![successor]);
+        click(&mut a, &mut cx, Action::Working(successor));
+        frame(&mut a, 1280.);
+        assert!(a.navigation.working.is_empty());
+        update(&mut a, active, vec![completed("second", 2)]);
+        frame(&mut a, 1280.);
+        assert_eq!(a.chats[&active].notice.mark(), Some(attention::Mark::Finished));
+        assert!(a.navigation.working.contains(&active));
+    }
+}
+
+#[test]
+fn closing_a_running_tab_does_not_consume_a_later_result() {
+    let (mut a, [active, inactive, ..]) = panes();
+    frame(&mut a, 1280.);
+    let turn = syntra_core::session::Turn { id: "running".into(), origin: TurnOrigin::Unknown, started_ms: 10, interrupting: false };
+    update(&mut a, inactive, vec![Change::Status(Box::new(SessionStatus { turn: Some(turn), ..Default::default() }))]);
+    frame(&mut a, 1280.);
+    let tab = a.layout.session_tab(inactive).unwrap();
+    click(&mut a, &mut Window::default(), Action::Close(tab));
+    frame(&mut a, 1280.);
+    assert_eq!(a.current(), Some(active));
+    assert_eq!(a.navigation.working, vec![inactive]);
+    assert_eq!(a.navigation.counts.values().sum::<usize>(), 1);
+    update(&mut a, inactive, vec![completed("running", 1)]);
+    frame(&mut a, 1280.);
+    assert_eq!(a.chats[&inactive].notice.mark(), Some(attention::Mark::Finished));
+    assert_eq!(a.navigation.working, vec![inactive]);
+    assert!(a.navigation.counts.is_empty());
+}
+
+#[test]
+fn closing_a_rendered_result_does_not_acknowledge_a_newer_queued_turn() {
+    let (mut a, [_, inactive, ..]) = panes();
+    frame(&mut a, 1280.);
+    update(&mut a, inactive, vec![completed("visible", 1)]);
+    frame(&mut a, 1280.);
+    let tab = a.layout.session_tab(inactive).unwrap();
+    let from = a.chats[&inactive].revision;
+    a.update(Update::Session(Batch { session: inactive, from, through: from + 1, changes: Arc::new(vec![completed("not seen", 2)]) }));
+    click(&mut a, &mut Window::default(), Action::Close(tab));
+    frame(&mut a, 1280.);
+    assert_eq!(a.chats[&inactive].notice.mark(), Some(attention::Mark::Finished));
+    assert_eq!(a.navigation.working, vec![inactive]);
+    assert_eq!(a.chats[&inactive].saved.completed_turn, Some(("not seen".into(), 0)));
+}
+
 #[test]
 fn failure_without_terminal_result_is_visible_until_dismissed() {
     let (mut a, [active, ..]) = panes();
@@ -550,7 +647,7 @@ fn restored_projectless_chat_has_the_same_bubble_in_tabs_recent_and_working() {
                 }
             }
             let recent = button(&a, &Action::Shortcut(sidebar::Section::Recent, projectless));
-            assert!(has_stroke(recent.x + 13. * k, recent.y + recent.h * 0.5 + 6. * k));
+            assert!(has_stroke(recent.x + 12. * k, recent.y + recent.h * 0.5 + 6. * k));
             assert_eq!(a.work_project(&a.chats[&projectless]), a.lang().t(L::NoProject));
         }
     }

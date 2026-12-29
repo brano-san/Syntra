@@ -262,7 +262,11 @@ unsafe extern "system" fn procedure<A: Application>(hwnd: HWND, msg: u32, wp: WP
             SetCursor(Some(cursor(s.cursor.get())));
             return LRESULT(1);
         }
+        WM_ACTIVATEAPP if wp.0 != 0 => crate::context::stop_attention(hwnd),
         WM_SETFOCUS | WM_KILLFOCUS => {
+            if msg == WM_SETFOCUS {
+                crate::context::stop_attention(hwnd);
+            }
             syntra_gfx::diagnostics::event(if msg == WM_SETFOCUS { "window.focus" } else { "window.blur_focus" }, hwnd.0 as u64);
             s.surrogate.set(None);
             if msg == WM_KILLFOCUS {

@@ -119,3 +119,18 @@ fn copying_the_largest_preview_uses_only_the_open_document() {
     assert_eq!(copy.clipboard.as_deref(), Some(source.as_str()));
     assert!(copy.pending.is_none() && effects.is_empty());
 }
+
+#[test]
+fn fresh_tables_use_the_default_zoom_independently() {
+    use crate::transcript::{Content, ContentType};
+    let mut a = App::new(false);
+    assert_eq!(a.settings.table_zoom, 100);
+    a.settings.table_zoom = 150;
+    for table in ["|A|", "|A|", "|B|"] {
+        a.open_content(Content { kind: ContentType::Table, source: table.into(), files: vec![], position: 0, partial: false, pages: None }, path("/project"));
+        let expanded = a.popup.as_mut().unwrap().viewer.as_mut().unwrap().content.as_mut().unwrap();
+        assert_eq!((expanded.zoom, expanded.initial_zoom), (150, 150));
+        expanded.zoom = 90;
+        a.popup = None;
+    }
+}

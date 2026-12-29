@@ -160,7 +160,7 @@ fn terminal_error_without_turn_started_settles_only_the_observed_stream() {
         assert_eq!(state.workers().active(), Default::default());
         assert_eq!(state.status().activity_with(state.workers()), syntra_core::session::Activity::Quiet);
         let transcript = if thread == "child" {
-            assert_eq!(state.workers().get(&"child".into()).unwrap().status, WorkerStatus::Failed);
+            assert_eq!(state.workers().get(&"child".into()).unwrap().status, WorkerStatus::Paused);
             assert_eq!(state.status().finished_turns, 0);
             assert_eq!(state.status().failure, None);
             state.stream(&"child".into()).unwrap()
@@ -741,12 +741,11 @@ fn sparse_during_account_swap_cannot_resurrect_old_owner() {
 #[test]
 fn wrapped_commands_show_the_script_and_its_shell() {
     let wrapped = r#""C:\\Windows\\System32\\powershell.exe" -Command "Test-Path .\\notes.txt; echo \"a b\"""#;
-    let script = super::shell::script(wrapped).unwrap();
-    assert_eq!((script.shell.as_str(), script.text.as_str()), (r"C:\Windows\System32\powershell.exe -Command", r#"Test-Path .\notes.txt; echo "a b""#));
-    assert_eq!(super::items::clean(wrapped), script.text);
-    assert_eq!(super::shell::script("bash -lc 'ls -la'").unwrap().text, "ls -la");
+    assert_eq!(super::shell::invocation(wrapped).unwrap(), r"C:\Windows\System32\powershell.exe -Command");
+    assert_eq!(super::items::clean(wrapped), r#"Test-Path .\notes.txt; echo "a b""#);
+    assert_eq!(super::shell::invocation("bash -lc 'ls -la'").unwrap(), "bash -lc");
     for visible in ["powershell -NoProfile -Command ls", "bash -lc 'open", "git status now", "sudo bash -c"] {
-        assert!(super::shell::script(visible).is_none(), "{visible}");
+        assert!(super::shell::invocation(visible).is_none(), "{visible}");
     }
     assert_eq!(super::shell::joined(&["git".into(), "commit".into(), "a b".into()]), "git commit \"a b\"");
 }
@@ -1333,8 +1332,8 @@ fn review_approval_preserves_program_flags_and_argument_boundaries() {
     let command = r#"'/project/tools/bash' -lc 'echo hello'"#;
     let rule = json!(["/project/tools/bash", "-lc", "echo hello"]);
     feed(&mut a, &mut o, json!({"method":"item/commandExecution/requestApproval","id":13,"params":{"threadId":"main","turnId":"t","itemId":"i","command":command,"availableDecisions":[{"acceptWithExecpolicyAmendment":{"execpolicy_amendment":rule}}]}}));
-    assert!(matches!(&approval(&o).subject, ApprovalSubject::Command{command:shown,extra,..} if shown=="echo hello" && extra[0].contains("/project/tools/bash -lc")));
-    assert!(matches!(&approval(&o).options[0].kind, ApprovalChoice::AllowRule{rule:shown} if shown.contains("/project/tools/bash") && shown.contains("-lc")));
+    assert!(matches!(&approval(&o).subject, ApprovalSubject::Command{command:shown,extra,..} if shown==command && extra[0].contains("/project/tools/bash -lc")));
+    assert!(matches!(&approval(&o).options[0].kind, ApprovalChoice::AllowRule{rule:shown} if shown==r#"/project/tools/bash -lc "echo hello""#));
 }
 
 #[test]
@@ -2121,4 +2120,87 @@ fn feedback02_only_matching_structured_automation_results_expose_safe_fields() {
         assert!(result.output.is_none());
         assert_eq!(result.status == OperationStatus::Failed, matches!(case, 1 | 6));
     }
+}
+
+#[test]
+fn active_model_reroute_keeps_the_matching_context_measurement() {
+    let (mut a, mut o) = ready();
+    feed(&mut a, &mut o, turn("main", "t", "inProgress"));
+    feed(&mut a, &mut o, json!({"method":"model/rerouted","params":{"threadId":"main","turnId":"t","toModel":"new"}}));
+    feed(&mut a, &mut o, json!({"method":"thread/tokenUsage/updated","params":{"threadId":"main","turnId":"t","tokenUsage":{"model":"new","last":{"totalTokens":50,"inputTokens":40,"outputTokens":10},"modelContextWindow":200}}}));
+    let state = apply(o);
+    assert_eq!(state.status().effective_model.as_deref(), Some("new"));
+    assert_eq!(state.status().context, Some(ContextUsage { used_tokens: 50, window_tokens: Some(200) }));
+}
+
+#[test]
+fn specific_codex_diagnostics_keep_guidance_and_deduplicate_repeated_notifications() {
+    let (mut a, mut o) = ready();
+    feed(&mut a, &mut o, turn("main", "t", "inProgress"));
+    let warning = json!({"method":"warning","params":{"threadId":"main","turnId":"t","message":"This request was flagged for possible cybersecurity risk.","details":"Contact support if you believe this was a mistake."}});
+    feed(&mut a, &mut o, warning.clone());
+    feed(&mut a, &mut o, warning);
+    let mut failed = turn("main", "t", "failed");
+    failed["params"]["turn"]["error"] = json!({"codexErrorInfo":{"httpConnectionFailed":{"httpStatusCode":403}},"message":"Your request was flagged for possible cybersecurity risk. Authorization: Bearer synthetic-value"});
+    feed(&mut a, &mut o, failed.clone());
+    feed(&mut a, &mut o, failed);
+    assert!(!format!("{o:?}").contains("synthetic-value"));
+    let state = apply(o);
+    let notices: Vec<_> = state
+        .transcript()
+        .live()
+        .filter_map(|b| match &b.body {
+            Body::Notice { severity, text, detail } => Some((*severity, text, detail)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(notices.len(), 2);
+    assert!(matches!(notices[0],(Severity::Warning,text,Some(detail)) if text.contains("possible cybersecurity") && text.contains("возможного риска") && detail.contains("Contact support")));
+    assert!(matches!(notices[1],(Severity::Error,text,_) if text.contains("possible cybersecurity")));
+    assert_eq!(rpc::cause(&json!({"message":"An image exceeded the maximum allowed size."}), false).as_deref(), Some("An image exceeded the maximum allowed size."));
+    assert_eq!(rpc::cause(&json!({"message":"An image exceeded the maximum allowed size.", "codexErrorInfo":{"httpConnectionFailed":{"httpStatusCode":403}}}), false).as_deref(), Some("HTTP 403. An image exceeded the maximum allowed size."));
+    assert!(rpc::cause(&json!({"message":"This request was flagged for possible cybersecurity risk.", "additionalDetails":"Contact support at https://help.openai.com/"}), false).is_some_and(|text| text.contains("https://help.openai.com/")));
+    assert!(rpc::cause(&json!({"message":"This request was flagged for possible cybersecurity risk. Contact support at https://help.openai.com/"}), false).is_some_and(|text| text.contains("https://help.openai.com/")));
+    for raw in [
+        "OTP: 000000",
+        "Your verification code is 000000",
+        "Passcode: example",
+        "Код подтверждения 000000",
+        "Contact support at https://help.openai.com/?access=synthetic-value",
+        "secret: synthetic-value",
+        "token=synthetic-value",
+        "Authorization: Bearer synthetic-value",
+        "key: synthetic-value",
+        "see /home/private",
+        "open https://example.invalid/?access=synthetic-value",
+        "invalid\u{1e}one\u{1f}two",
+    ] {
+        assert!(rpc::safe_message(raw).is_none());
+    }
+}
+
+#[test]
+fn resumed_children_require_confirmed_work_and_reject_late_completions() {
+    let (mut a, mut o) = ready();
+    a.set_worker_run_floor(SID, 7);
+    feed(&mut a, &mut o, turn("main", "parent", "inProgress"));
+    feed(&mut a, &mut o, json!({"method":"thread/started","params":{"thread":{"id":"child","parentThreadId":"main","agentNickname":"Research"}}}));
+    for index in 0..2 {
+        let id = format!("turn-{index}");
+        feed(&mut a, &mut o, turn("child", &id, "inProgress"));
+        let mut failure = turn("child", &id, "failed");
+        failure["params"]["turn"]["error"] = json!({"codexErrorInfo":"usageLimitExceeded"});
+        feed(&mut a, &mut o, failure.clone());
+        feed(&mut a, &mut o, item("main", "parent", true, json!({"type":"collabAgentToolCall","id":format!("send-{index}"),"tool":"sendInput","receiverThreadIds":["child"]})));
+        assert_eq!(a.streams["child"].agent.as_ref().unwrap().status, WorkerStatus::Paused);
+        feed(&mut a, &mut o, json!({"method":"thread/status/changed","params":{"threadId":"child","status":{"type":"active"}}}));
+        feed(&mut a, &mut o, turn("child", &format!("turn-{}", index + 1), "inProgress"));
+        feed(&mut a, &mut o, failure);
+        let agent = a.streams["child"].agent.as_ref().unwrap();
+        assert_eq!((agent.status, agent.run), (WorkerStatus::Running, 9 + index));
+    }
+    let state = apply(o);
+    assert_eq!(state.workers().active().agents, 1);
+    assert_eq!(state.workers().all().len(), 1);
+    assert_eq!(state.workers().all()[0].title, "Research");
 }

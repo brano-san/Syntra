@@ -332,15 +332,26 @@ impl Claude {
             "user_temporary",
         )
     }
+    fn command_rule(command: &Value) -> Value {
+        json!([{"type":"addRules","rules":[{"toolName":"PowerShell","ruleContent":command}],"behavior":"allow","destination":"localSettings"}])
+    }
+    fn ask_command(&mut self) -> io::Result<()> {
+        let command = format!("$files = Get-ChildItem -LiteralPath 'C:\\Examples\\Shared documents\\Проект Орчард\\Source files'\n{}$files | Select-Object Name, Length", "$files = $files | Sort-Object Name\n".repeat(12));
+        let input = json!({"command":command,"cwd":"C:\\Examples\\Shared documents\\Проект Орчард\\Development branch"});
+        self.ask_tool("PowerShell", input, Self::command_rule(&json!(command)), "Inspect project files")
+    }
     fn ask(&mut self, question: bool) -> io::Result<()> {
         let (name, input, suggestions) = if question {
             ("AskUserQuestion", json!({"questions":[{"header":"Language","question":QUESTION,"multiSelect":false,"options":options()}]}), json!([]))
         } else {
             ("Edit", self.edit_input(), json!([{"type":"setMode","mode":"acceptEdits","destination":"session"}]))
         };
+        self.ask_tool(name, input, suggestions, if question { QUESTION } else { "sample.txt" })
+    }
+    fn ask_tool(&mut self, name: &'static str, input: Value, suggestions: Value, description: &str) -> io::Result<()> {
         let (tool, message) = self.tool(name, &input)?;
         let request = id();
-        send(json!({"type":"control_request","request_id":request,"request":{"subtype":"can_use_tool","tool_name":name,"display_name":name,"input":input,"description":if question{QUESTION}else{"sample.txt"},"permission_suggestions":suggestions,"tool_use_id":tool}}))?;
+        send(json!({"type":"control_request","request_id":request,"request":{"subtype":"can_use_tool","tool_name":name,"display_name":name,"input":input,"description":description,"permission_suggestions":suggestions,"tool_use_id":tool}}))?;
         self.ask = Some(Ask { request, tool, name, input, message });
         Ok(())
     }
@@ -351,6 +362,21 @@ impl Claude {
         let Some(ask) = self.ask.take() else { return Ok(()) };
         self.stop(&ask.message, Some("tool_use"))?;
         let answer = &v["response"];
+        if ask.name == "PowerShell" {
+            let verdict = if answer == &json!({"behavior":"allow","updatedInput":ask.input}) {
+                "accepted once"
+            } else if answer == &json!({"behavior":"allow","updatedInput":ask.input,"updatedPermissions":Self::command_rule(&ask.input["command"])}) {
+                "accepted localSettings"
+            } else if answer == &json!({"behavior":"deny","message":"The user declined."}) {
+                "rejected once"
+            } else if answer == &json!({"behavior":"deny","message":"The user declined.","interrupt":true}) {
+                "rejected with interrupt"
+            } else {
+                "unexpected permission response"
+            };
+            self.result(&ask.tool, json!(verdict), json!({}), "user_temporary")?;
+            return self.answer(verdict);
+        }
         if answer["behavior"] != "allow" {
             self.denials.push(json!({"tool_name":ask.name,"tool_use_id":ask.tool,"tool_input":ask.input}));
             let reason = answer["message"].as_str().unwrap_or("The user declined.");
@@ -586,6 +612,7 @@ impl Claude {
                     Ok(())
                 }
             }
+            "approve-powershell" => self.ask_command(),
             "approve" | "question" => self.ask(op == "question"),
             "approve-live" => {
                 self.check_next_tool = true;
