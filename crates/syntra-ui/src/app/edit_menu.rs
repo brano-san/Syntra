@@ -55,8 +55,16 @@ impl App {
                 self.edit_menu = Some(menu);
                 return true;
             }
-            Event::MouseDown { x, y, .. } => {
+            Event::MouseDown { button: MouseButton::Back | MouseButton::Forward | MouseButton::Middle, .. } => {
+                self.edit_menu = Some(menu);
+                return true;
+            }
+            Event::MouseDown { x, y, button, .. } => {
                 self.pointer = Some((x, y));
+                if button == MouseButton::Right && self.surface.at(x, y).is_some_and(|hit| hit.1 != self.size && items.iter().any(|item| item.action == hit.0)) {
+                    self.edit_menu = Some(menu);
+                    return true;
+                }
                 chosen = self.surface.at(x, y).map(|hit| hit.0).filter(|action| *action != Action::Disabled && items.iter().any(|item| item.action == *action));
             }
             Event::Key { key: Key::Escape, pressed: true, .. } => {}

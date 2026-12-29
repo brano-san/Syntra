@@ -873,7 +873,10 @@ impl App {
             Action::Tab(t) => self.session(*t).filter(|id| self.chats[id].persisted).map(Panel::Chat),
             Action::Reveal(id, _) | Action::Working(id) | Action::Shortcut(_, id) => Some(Panel::Chat(*id)),
             Action::Expand(p) => Some(Panel::Project(*p)),
-            Action::Field(f) => Some(Panel::Edit(*f)),
+            Action::Field(f) => {
+                self.focus_field(*f);
+                Some(Panel::Edit(*f))
+            }
             Action::Doc(id) => {
                 let Some(c) = self.chats.get(id) else { return };
                 let Some(s) = c.current().filter(|s| s.view.allows_text_menu()) else { return };
