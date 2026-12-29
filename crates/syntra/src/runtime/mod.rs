@@ -577,6 +577,7 @@ impl Engine {
             Effect::Phone(request) => self.phone(request),
             Effect::ExportChat { .. } => self.job(effect),
             Effect::CancelExport(request) => self.pool.cancel_export(request),
+            Effect::CancelUtility(request) => self.cancel_utility(request),
             Effect::SuggestPrompt { session, connection, turn } => self.suggest_prompt(session, connection, turn),
             Effect::SideAsk { session, parent, request, prompt, profile, codex } => self.ask_side(session, parent, request, &prompt, profile, codex),
             Effect::SideCancel { session, request } => self.cancel_side(session, request),

@@ -1465,6 +1465,23 @@ fn feedback25_clear_is_atomic_preserves_other_chats_and_advances_epoch_after_res
 }
 
 #[test]
+fn a_removed_folder_is_forgotten_only_without_chats_and_never_as_the_last_one() {
+    let temp = Temp::new();
+    let db = temp.setup();
+    let copy = Workspace { id: WorkspaceId(9), root: TargetPath { target: Target::Local, path: "copy".into() } };
+    run(db.add_workspace(ProjectId(1), copy.clone()));
+    let refused = |id| db.remove_workspace(ProjectId(1), id).unwrap().wait().is_err();
+    assert!(refused(WorkspaceId(2)));
+    run(db.create_session(SessionMeta { id: SessionId(4), workspace: copy.id, root: copy.root.clone(), ..meta() }));
+    assert!(refused(copy.id));
+    run(db.add_workspace(ProjectId(1), Workspace { id: WorkspaceId(10), ..copy }));
+    run(db.remove_workspace(ProjectId(1), WorkspaceId(10)));
+    assert!(refused(WorkspaceId(10)));
+    let known = run(db.snapshot()).projects[0].workspaces.iter().map(|w| w.id).collect::<Vec<_>>();
+    assert_eq!(known, [WorkspaceId(2), WorkspaceId(9)]);
+}
+
+#[test]
 fn placements_commit_together_preserve_identity_and_rollback_on_write_error() {
     use syntra_core::records::ChatPlacement;
     let temp = Temp::new();

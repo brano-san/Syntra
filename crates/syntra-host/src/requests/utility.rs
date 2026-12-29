@@ -60,20 +60,7 @@ fn worktree(cwd: &str, name: &str, stop: &AtomicBool) -> Result<String, HostErro
     if !safe_name(name) {
         return Err(invalid("invalid utility name"));
     }
-    let (root, cut) = git(cwd, vec!["rev-parse", "--show-toplevel"], 8192, stop)?;
-    let root = std::str::from_utf8(&root).map_err(|_| invalid("non-Unicode path"))?.trim_end_matches(['\n', '\r']);
-    if cut || !Path::new(root).is_absolute() || root.contains(['\n', '\r']) {
-        return Err(invalid("Git worktree unavailable"));
-    }
-    let base = Path::new(root);
-    let stem = base.file_name().and_then(|n| n.to_str()).ok_or_else(|| invalid("non-Unicode path"))?;
-    let path = base.with_file_name(format!("{stem}-{name}"));
-    if path.try_exists()? || path.symlink_metadata().is_ok() {
-        return Err(HostError::new(HostErrorKind::AlreadyExists, "destination exists"));
-    }
-    let directory = path.to_str().ok_or_else(|| invalid("non-Unicode path"))?;
-    git(root, vec!["worktree", "add", "--detach", "--", directory, "HEAD"], 65536, stop)?;
-    Ok(if cfg!(windows) { directory.replace('/', "\\") } else { directory.into() })
+    changes::create_copy(cwd, name, false, stop)
 }
 
 fn save(home: &Path, provider: ProviderKind, description: &str) -> Result<String, HostError> {
@@ -130,6 +117,12 @@ pub(super) fn execute(cwd: &str, operation: Utility, stop: &AtomicBool) -> Resul
     let text = match operation {
         Utility::Prompt(name) => prompt(Path::new(&home), &name)?,
         Utility::Worktree(name) => worktree(cwd, &name, stop)?,
+        Utility::WorktreeBranch(name) if syntra_core::git::valid_branch(&name) => changes::create_copy(cwd, &name, true, stop)?,
+        Utility::WorktreeBranch(_) => return Err(invalid("invalid branch name")),
+        Utility::RemoveWorktree(tree) => {
+            changes::remove_copy(cwd, &tree, stop)?;
+            String::new()
+        }
         Utility::Report { provider, description } => save(Path::new(&home), provider, &description)?,
         Utility::Logout(provider) => {
             match provider {

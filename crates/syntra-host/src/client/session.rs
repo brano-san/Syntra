@@ -1,6 +1,7 @@
 use super::*;
 use crossbeam_channel::{never, Select};
 use lines::Lines;
+use syntra_core::{command::Utility, git::GitQuery};
 
 const PERIOD: Duration = Duration::from_secs(5);
 
@@ -194,6 +195,11 @@ impl Session {
                 self.message(msg)?;
             } else if Some(index) == command {
                 match op.recv(&commands) {
+                    Ok(Action::Frame(ToHost::Request { id, request: Request::ReadGit { query: GitQuery::Worktrees | GitQuery::VerifyWorktree(_), .. } | Request::Utility { operation: Utility::WorktreeBranch(_) | Utility::RemoveWorktree(_), .. } }))
+                        if transport.version.load(Ordering::Acquire) < 9 =>
+                    {
+                        self.message(FromHost::Reply { id, result: Err(HostError::new(HostErrorKind::Unsupported, "Git worktrees require host protocol 9")) })?;
+                    }
                     Ok(Action::Frame(ToHost::Request { id, request: Request::ProcessUsage })) if transport.version.load(Ordering::Acquire) < 8 => {
                         self.message(FromHost::Reply { id, result: Err(HostError::new(HostErrorKind::Unsupported, "Process usage requires host protocol 8")) })?;
                     }

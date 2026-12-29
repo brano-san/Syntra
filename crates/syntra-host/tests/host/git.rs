@@ -4,6 +4,8 @@ use syntra_core::git::GitStats;
 use syntra_core::git::{GitData, GitQuery};
 #[path = "git/edits.rs"]
 mod edits;
+#[path = "git/copies.rs"]
+mod copies;
 
 fn git(root: &Path, args: &[&str]) {
     let output = Command::new("git").current_dir(root).args(["-c", "core.hooksPath=/dev/null", "-c", "user.name=Syntra", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false"]).args(args).output().unwrap();

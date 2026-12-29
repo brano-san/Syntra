@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 pub const MAGIC: [u8; 4] = *b"SYNT";
 pub const OLDEST_VERSION: u16 = 1;
-pub const NEWEST_VERSION: u16 = 8;
+pub const NEWEST_VERSION: u16 = 9;
 pub const MAX_FRAME: usize = 1 << 20;
 pub const MAX_CHUNK: usize = 64 << 10;
 pub const STDOUT_WINDOW: u32 = 960 << 10;

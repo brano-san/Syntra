@@ -27,7 +27,7 @@ impl Cancellation {
         }
     }
 
-    fn cancel(&self) {
+    pub(crate) fn cancel(&self) {
         self.0.store(true, Ordering::Release);
     }
 }
@@ -550,7 +550,8 @@ impl Engine {
             }
             return;
         }
-        if let Effect::Utility { root, provider, profile, operation, .. } = &effect {
+        let provided = Some(&effect).filter(|effect| !matches!(effect, Effect::Utility { operation: syntra_core::command::Utility::RemoveWorktree(_), .. }));
+        if let Some(Effect::Utility { root, provider, profile, operation, .. }) = provided {
             let scope = QuotaScope { login: None, provider: *provider, target: root.target.clone() };
             let logout = matches!(operation, syntra_core::command::Utility::Logout(_));
             let blocked = if self.updating(*provider, &root.target) {
@@ -658,6 +659,17 @@ impl Engine {
         }
     }
 
+    pub(super) fn cancel_utility(&mut self, request: u64) {
+        let key = Key::Utility(request);
+        let waiting = self.pool.deferred.len();
+        self.pool.deferred.retain(|(_, effect, _)| Key::of(effect) != key);
+        if self.pool.deferred.len() < waiting {
+            self.work_failed(key, Error::Service(syntra_core::git::COPY_CANCELLED.into()));
+        } else {
+            self.pool.cancel(key);
+        }
+    }
+
     pub(super) fn completed(&mut self, job: Completed) {
         let Some((key, cancel, _)) = self.pool.pending.remove(&job.id) else { return };
         self.pool.utilities.remove(&job.id);
@@ -677,7 +689,11 @@ impl Engine {
                 }
             }
         }
-        if cancel.check().is_err() && !matches!(key, Key::Export(_)) {
+        if cancel.check().is_err() && !matches!(key, Key::Export(_) | Key::Utility(_)) {
+            return;
+        }
+        if cancel.check().is_err() && matches!((&key, &job.result), (Key::Utility(_), Err(Error::Cancelled))) {
+            self.work_failed(key, Error::Service(syntra_core::git::COPY_CANCELLED.into()));
             return;
         }
         if key == Key::Git {
@@ -939,22 +955,6 @@ fn inside(port: &dyn WorkPort, target: &Target, base: &str, path: &str, cancel: 
     }
 }
 
-pub(super) fn within(target: &Target, root: &str, path: &str) -> bool {
-    if cfg!(windows) && target.is_local() {
-        return Path::new(root).is_absolute() && Path::new(path).starts_with(root);
-    }
-    let base = root.trim_end_matches('/');
-    root.starts_with('/') && (path == base || path.strip_prefix(base).is_some_and(|tail| tail.starts_with('/')))
-}
-
-pub(crate) fn valid_path(target: &Target, path: &str) -> bool {
-    if path.is_empty() || path.chars().any(char::is_control) || ["\\\\", "//", "/\\", "\\/"].iter().any(|p| path.starts_with(p)) {
-        return false;
-    }
-    if cfg!(windows) && target.is_local() {
-        let bytes = path.as_bytes();
-        let drive = bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && matches!(bytes[2], b'/' | b'\\');
-        let tail = if drive { &path[3..] } else { path };
 fn below<'a>(target: &Target, root: &str, path: &'a str) -> Option<&'a str> {
     let windows = cfg!(windows) && target.is_local();
     let slash = |c: char| c == '/' || windows && c == '\\';
@@ -972,6 +972,22 @@ fn below<'a>(target: &Target, root: &str, path: &'a str) -> Option<&'a str> {
     Some(rest.trim_start_matches(slash)).filter(|rest| !rest.is_empty())
 }
 
+pub(super) fn within(target: &Target, root: &str, path: &str) -> bool {
+    if cfg!(windows) && target.is_local() {
+        return Path::new(root).is_absolute() && Path::new(path).starts_with(root);
+    }
+    let base = root.trim_end_matches('/');
+    root.starts_with('/') && (path == base || path.strip_prefix(base).is_some_and(|tail| tail.starts_with('/')))
+}
+
+pub(crate) fn valid_path(target: &Target, path: &str) -> bool {
+    if path.is_empty() || path.chars().any(char::is_control) || ["\\\\", "//", "/\\", "\\/"].iter().any(|p| path.starts_with(p)) {
+        return false;
+    }
+    if cfg!(windows) && target.is_local() {
+        let bytes = path.as_bytes();
+        let drive = bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && matches!(bytes[2], b'/' | b'\\');
+        let tail = if drive { &path[3..] } else { path };
         !tail.contains([':', '"', '*', '?', '<', '>', '|']) && tail.split(['\\', '/']).all(|part| matches!(part, "." | "..") || !device(part) && !part.ends_with(['.', ' ']))
     } else {
         !path.contains([':', '\\'])

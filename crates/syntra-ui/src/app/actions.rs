@@ -1016,6 +1016,8 @@ impl App {
             A::Provider(id, provider) => self.switch_provider(id, provider),
             A::Phone(request) => self.phone_request(request),
             A::PickExport(id) => self.pick_export(id, cx),
+            A::NewCopy(id) => self.new_copy(id),
+            A::CancelCopy(request) => self.cancel_copy(request),
             A::CancelExport(key) => {
                 if self.exporting.is_some_and(|(_, active, _)| active == key) {
                     self.effects.push(Effect::CancelExport(key));

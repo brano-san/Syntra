@@ -69,6 +69,7 @@ fn the_folder_menu_lists_every_active_owner_and_cancel_keeps_the_draft() {
     for owner in [first, next] {
         assert!(popup.entries.iter().any(|i| i.action == Action::Reveal(owner, None)));
     }
+    assert!(popup.entries.iter().any(|i| i.action == Action::NewCopy(id)));
     assert!(popup.entries.iter().any(|i| i.action == Action::Open(Panel::Select(id, Selector::Project))));
     key(&mut a, &mut cx, Key::Escape, Mods::NONE);
     assert_eq!(a.chats[&id].editor.draft, draft);

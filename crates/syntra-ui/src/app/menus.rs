@@ -655,6 +655,9 @@ impl App {
                                 item.checked = Some(m.projectless());
                                 rows.push(item);
                             }
+                            if selector == Selector::Project && self.can_copy(c) {
+                                rows.push(row(L::NewCopy, A::NewCopy(id)).help(m.root.path.as_ref()));
+                            }
                             rows.push(row(L::AddFolder, A::Add((selector == Selector::Target && m.project.0 != 0 && !m.projectless()).then_some(m.project))))
                         }
                         Selector::Model | Selector::Effort => return self.model_choices(c, selector),
@@ -1219,7 +1222,7 @@ impl App {
                 p.secondary
             } else if matches!(item.action, A::Pick(_, Choice::Permission(PermissionMode::Full))) {
                 p.amber
-            } else if matches!(item.action, A::Open(Panel::Delete(_)) | A::Delete(_) | A::DeleteProject(_) | A::StopGroup(..) | A::Diff(_, diff::Step::ConfirmReject)) {
+            } else if matches!(item.action, A::Open(Panel::Delete(_)) | A::Delete(_) | A::DeleteProject(_) | A::StopGroup(..) | A::Diff(_, diff::Step::ConfirmReject) | A::Worktree(_, worktrees::Step::Remove | worktrees::Step::Delete)) {
                 p.red
             } else {
                 p.text

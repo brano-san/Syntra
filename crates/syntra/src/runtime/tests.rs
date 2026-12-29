@@ -1742,6 +1742,25 @@ fn hidden_text_batches_flush_on_visibility_or_control_events() {
 }
 
 #[test]
+fn cancelling_a_copy_always_reports_one_result() {
+    use syntra_core::command::Utility;
+    let (mut e, log) = engine();
+    let effect = |request, target| Effect::Utility { request, root: TargetPath { target, path: "/project".into() }, provider: ProviderKind::Claude, profile: Default::default(), operation: Utility::Worktree("copy".into()) };
+    let results = |log: &Log| log.ui.lock().unwrap().iter().filter_map(|u| if let Update::Utility { request, result: Err(reason), .. } = u { Some((*request, reason.clone())) } else { None }).collect::<Vec<_>>();
+    e.job(effect(1, Target::wsl("guid", "Ubuntu", "me")));
+    assert!(results(&log).is_empty());
+    e.cancel_utility(1);
+    e.cancel_utility(1);
+    assert_eq!(results(&log), [(1, syntra_core::git::COPY_CANCELLED.to_owned())]);
+    e.job(effect(2, Target::Local));
+    e.cancel_utility(2);
+    e.completed(e.pool.results.recv_timeout(GRACE).unwrap());
+    let results = results(&log);
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[1].0, 2);
+}
+
+#[test]
 fn duplicate_thumbnail_requests_share_the_running_decode_but_allow_a_later_retry() {
     let (mut e, log) = engine();
     let preview = || Effect::DecodeImage { key: 1, target: Target::Local, base: "project".into(), source: ImageSource::Encoded { media_type: "image/gif".into(), bytes: GIF.into() }, max_side: 640 };

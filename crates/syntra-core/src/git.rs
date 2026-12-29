@@ -1,3 +1,4 @@
+use crate::phrase;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -73,6 +74,31 @@ pub struct Worktree {
     pub path: String,
     pub head: String,
     pub branch: Option<String>,
+    pub incomplete: bool,
+    pub main: bool,
+}
+
+pub const COPY_CANCELLED: &str = phrase!("Creation cancelled. Nothing was left on disk.", "Создание отменено. На диске ничего не осталось.");
+pub const COPY_LEFT: &str = phrase!("Creation stopped, but Syntra could not safely clean up. Check Git worktrees in the project menu.", "Создание остановлено, но безопасно убрать созданное не удалось. Проверьте «Рабочие копии Git» в меню проекта.");
+pub const COPY_TIMED_OUT: &str = phrase!(
+    "Git did not finish the worktree in 30 minutes. The incomplete copy is still on disk. Remove it from Git worktrees in the project menu.",
+    "Git не закончил рабочую копию за 30 минут. Незавершённая копия осталась на диске. Удалите её в «Рабочих копиях Git» в меню проекта."
+);
+pub const BRANCH_EXISTS: &str = phrase!("A branch with this or a conflicting name already exists. Choose another name.", "Ветка с таким или конфликтующим именем уже есть. Выберите другое имя.");
+
+pub fn settled(message: &str) -> bool {
+    [COPY_CANCELLED, COPY_LEFT, COPY_TIMED_OUT, BRANCH_EXISTS].contains(&message)
+}
+
+pub fn valid_branch(name: &str) -> bool {
+    name.len() <= 128
+        && name != "HEAD"
+        && name.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '/'))
+        && name.split('/').all(|part| !part.is_empty() && !part.starts_with(['.', '-']) && !part.ends_with('.') && !part.ends_with(".lock") && !part.contains(".."))
+}
+
+pub fn copy_folder(repository: &str, name: &str) -> String {
+    format!("{repository}-{}", name.replace('/', "-"))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

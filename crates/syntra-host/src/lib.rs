@@ -21,7 +21,7 @@ impl HostError {
         Self { kind, message: message.into() }
     }
 
-    fn cancelled() -> Self {
+    pub fn cancelled() -> Self {
         Self::new(HostErrorKind::Cancelled, "cancelled")
     }
 }

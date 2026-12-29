@@ -17,6 +17,8 @@ use windows::Watch;
 
 mod scan;
 mod worktrees;
+mod copies;
+pub(super) use copies::{create as create_copy, remove as remove_copy};
 mod diff;
 mod edit;
 pub(super) use edit::review;
