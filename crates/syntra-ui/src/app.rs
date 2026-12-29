@@ -487,6 +487,7 @@ struct Surface {
     actions: Vec<(u64, Action, Region)>,
     tree: Tree,
     node_names: Vec<String>,
+    repeated_names: HashMap<u64, u32>,
     composer_layout: Option<syntra_gfx::paragraph::TextLayout>,
     parent: u64,
     region: Option<Region>,

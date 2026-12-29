@@ -6,6 +6,7 @@ mod attachments;
 pub(super) use attachments::{Preview, Strip};
 pub(super) use footer::{FooterMode, provider};
 pub(super) use prompt::PromptSuggestion;
+pub(super) const EXPOSED_DRAFT: usize = syntra_core::records::MAX_QUEUE_TEXT;
 impl App {
     pub(super) fn body<B: TextBackend>(&mut self, ui: &mut Ui<'_, B>, id: SessionId, r: Rect, focused: bool, ime: &mut Option<Rect>) {
         let folder = self.folder_status(id);
@@ -146,11 +147,15 @@ impl App {
         );
         let suggestion = c.prompt_suggestion.as_ref().filter(|_| show_prompt).and_then(|s| s.text.as_deref());
         if let Some(node) = self.surface.put(input, Action::Field(Field::Composer(id)), Role::Edit, l.t(L::Prompt)) {
-            c.editor.describe(node, 4096);
+            c.editor.describe(node, EXPOSED_DRAFT);
             if let Some(text) = suggestion {
                 node.help = Some(format!("{text} · {}", ui.say("Tab to insert · Esc to dismiss", "Tab — вставить · Esc — скрыть")));
             } else if live.is_some() {
                 node.help = Some(ui.say("Messages wait for the next turn", "Сообщения ждут следующего хода").into());
+            }
+            if c.editor.draft.text.len() > EXPOSED_DRAFT {
+                let cut = l.t(L::DraftTooLong);
+                node.help = Some(node.help.take().map_or_else(|| cut.into(), |help| format!("{help} · {cut}")));
             }
         }
         if chip > 0. || !c.editor.draft.attachments.is_empty() {

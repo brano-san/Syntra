@@ -45,6 +45,7 @@ impl Surface {
             n.name
         }));
         self.tree.focus = None;
+        self.repeated_names.clear();
     }
 
     pub(super) fn node_name(&mut self, name: &str) -> String {
@@ -123,12 +124,14 @@ impl Surface {
             Action::Disabled if self.region == Some(Region::Sidebar) && role == Role::Pane => name.hash(&mut hasher),
             _ => {
                 name.hash(&mut hasher);
-                self.actions.len().hash(&mut hasher)
+                let repeats = self.repeated_names.entry(hasher.clone().finish()).or_default();
+                repeats.hash(&mut hasher);
+                *repeats += 1;
             }
         }
         let id = hasher.finish() | 1 << 63;
         let cursor = match &a {
-            Action::Field(_) => CursorIcon::Text,
+            Action::Field(_) | Action::Stats(statistics::Op::Field) => CursorIcon::Text,
             Action::Divider(_, Axis::Vertical) => CursorIcon::ResizeVertical,
             Action::Resize | Action::Divider(..) => CursorIcon::ResizeHorizontal,
             Action::Disabled | Action::Focus(_) | Action::Doc(_) | Action::Dismiss => CursorIcon::Default,

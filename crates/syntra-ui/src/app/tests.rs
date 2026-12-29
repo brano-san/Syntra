@@ -42,6 +42,7 @@ mod icons;
 mod providers;
 mod accounts;
 mod desktop;
+mod accessibility;
 mod history;
 use syntra_core::session::{SessionState, Resume};
 use syntra_gfx::testing::TestText;

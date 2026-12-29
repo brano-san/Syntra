@@ -205,7 +205,7 @@ fn interactive_dashboard() {
             use syntra_gfx::input::MouseButton;
             let mut action = |label: &str| {
                 let tree = scene.accessibility().unwrap();
-                let rect = tree.nodes.iter().rev().find(|n| n.role == Role::Button && n.bounds.x > 300. && n.name.contains(label)).unwrap_or_else(|| panic!("missing {label}")).bounds;
+                let rect = tree.nodes.iter().rev().find(|n| matches!(n.role, Role::Button | Role::ToggleButton) && n.bounds.x > 300. && n.name.contains(label)).unwrap_or_else(|| panic!("missing {label}")).bounds;
                 let x = rect.x + rect.w * 0.5;
                 let y = rect.y + rect.h * 0.5;
                 scene.event(Event::MouseMove { x, y, mods: Mods::NONE }, &mut desk);

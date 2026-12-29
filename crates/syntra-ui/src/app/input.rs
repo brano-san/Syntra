@@ -1688,9 +1688,16 @@ impl App {
                         Event::A11ySetValue { value, .. } => {
                             if let Action::Field(f) = a {
                                 if let Some(ed) = self.editor(f) {
+                                    if matches!(f, Field::Composer(_)) && ed.draft.text.len() > composer::EXPOSED_DRAFT {
+                                        self.error(self.lang().t(L::DraftTooLong));
+                                        cx.request_frame();
+                                        return;
+                                    }
                                     ed.select_all()
                                 }
                                 self.insert(f, &value, false)
+                            } else if a == Action::Stats(statistics::Op::Field) {
+                                self.stats.replace_input(&value)
                             }
                         }
                         _ => {

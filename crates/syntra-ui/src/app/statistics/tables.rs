@@ -327,7 +327,11 @@ impl App {
                 }
                 self.stats.tooltip = Some(tip);
             }
-            self.surface.put(cell, Action::Stats(Op::Date(Period::Custom(date.clone(), date.clone()))), Role::Button, date);
+            if let Some(node) = self.surface.put(cell, Action::Stats(Op::Date(Period::Custom(date.clone(), date.clone()))), Role::Button, date) {
+                for part in [" · ", metric(m, ru), " ", &display(m, v, ru, true)] {
+                    node.name.push_str(part);
+                }
+            }
         }
         y += unit * 7. + 43. * k;
         self.stats_heading(ui, Rect::new(x, y, w - 144. * k, 30. * k), ui.say("Turn history", "История ходов"));

@@ -48,6 +48,7 @@ pub(super) enum Op {
     Save(Dataset, bool),
     Clear,
     Apply,
+    Field,
     More(bool),
 }
 #[derive(Default)]
@@ -80,6 +81,7 @@ pub(super) struct Dashboard {
     menu_ops: Vec<(String, Op)>,
     cap: usize,
     selected: bool,
+    space_used: bool,
     pending: bool,
     busy: bool,
     tooltip: Option<String>,
@@ -89,6 +91,26 @@ pub(super) struct Dashboard {
     exported: bool,
 }
 impl Dashboard {
+    fn type_text(&mut self, text: &str) -> bool {
+        let kept = if self.selected { 0 } else { self.input.len() };
+        if kept + text.len() >= 256 || text.contains(char::is_control) {
+            return false;
+        }
+        self.input.truncate(kept);
+        self.selected = false;
+        self.menu_ops.clear();
+        self.input.push_str(text);
+        self.offset = 0;
+        true
+    }
+
+    pub(super) fn replace_input(&mut self, text: &str) {
+        let selected = std::mem::replace(&mut self.selected, true);
+        if !self.type_text(text) {
+            self.selected = selected;
+        }
+    }
+
     pub(super) fn received(&mut self, request: u64, report: Option<Arc<Report>>) {
         if request != self.request {
             return;
@@ -186,6 +208,10 @@ impl App {
                 self.drawer = false;
             }
             Op::Dismiss => return,
+            Op::Field => {
+                d.menu = menu;
+                return;
+            }
             Op::Menu(m) => {
                 d.offset = 0;
                 d.input = match m {
@@ -337,13 +363,9 @@ impl App {
                 true
             }
             Event::Text(ref s) => {
-                if editing && (if d.selected { 0 } else { d.input.len() }) + s.len() < 256 && !s.contains(char::is_control) {
-                    if std::mem::take(&mut d.selected) {
-                        d.input.clear();
-                    }
-                    d.menu_ops.clear();
-                    d.input.push_str(s);
-                    d.offset = 0;
+                let command = s == " " && d.space_used;
+                if editing && !command && d.type_text(s) {
+                    self.focused = None;
                 }
                 true
             }
@@ -352,6 +374,7 @@ impl App {
                 if repeat && matches!(key, Key::Escape | Key::Enter | Key::Space) {
                     return true;
                 }
+                d.space_used = false;
                 let op = match key {
                     Key::Escape => {
                         if d.menu.is_some() {
@@ -379,7 +402,7 @@ impl App {
                     Key::Tab | Key::Enter | Key::Up | Key::Down | Key::Space if !editing || matches!(d.menu, Some((Menu::Values(_), _))) => {
                         let is_menu = d.menu.is_some();
                         let region = if is_menu { Region::Menu } else { Region::Document };
-                        let ops = self.surface.actions.iter().filter(|(_, a, r)| matches!(a, Action::Stats(_)) && *r == region).collect::<Vec<_>>();
+                        let ops = self.surface.actions.iter().filter(|(_, a, r)| matches!(a, Action::Stats(op) if *op != Op::Field) && *r == region).collect::<Vec<_>>();
                         if key != Key::Enter && key != Key::Space {
                             let back = mods.shift || key == Key::Up;
                             let (pos, len) =
@@ -398,6 +421,7 @@ impl App {
                         }
                         let Some((id, Action::Stats(op), _)) = ops.into_iter().find(|(_, a, _)| self.focused.as_ref() == Some(a)) else { return true };
                         let anchor = self.surface.tree.nodes.iter().find(|n| n.id == *id).map(|n| n.bounds).unwrap_or_default();
+                        d.space_used = key == Key::Space;
                         self.stats_action(op.clone(), anchor, cx);
                         return true;
                     }
