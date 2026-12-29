@@ -81,6 +81,7 @@ impl Desktop {
         for response in service.responses.try_iter() {
             match response {
                 Response::Access(access) => app.notification_access(access),
+                Response::Activate(_) if app.should_hide() => {}
                 Response::Activate(dest) => {
                     cx.activate();
                     if let Some(dest) = dest {

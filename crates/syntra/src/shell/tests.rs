@@ -6,9 +6,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 struct Counter {
     requests: usize,
     redraws: usize,
+    activations: usize,
 }
 
 impl WindowCx for Counter {
+    fn activate(&mut self) {
+        self.activations += 1;
+    }
     fn attention(&mut self) {
         self.requests += 1;
     }
@@ -74,4 +78,23 @@ fn review_minimized_no_self_wake_before_runtime_arrives() {
     }
     shell.event(Event::Wake, &mut cx);
     assert_eq!(waker.0.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn a_notification_click_does_not_restore_the_window_during_shutdown() {
+    use crate::notifications::Response;
+    let mut shell = Shell::new(false);
+    let mut cx = Counter::default();
+    let (requests, _pending) = bounded(4);
+    let (clicks, responses) = bounded(4);
+    shell.desktop = Some(Desktop::connected(requests, responses));
+    assert!(clicks.try_send(Response::Activate(None)).is_ok());
+    shell.settle(&mut cx);
+    assert_eq!(cx.activations, 1);
+    shell.app.event(Event::CloseRequested, &mut cx);
+    assert!(shell.app.should_hide());
+    assert!(clicks.try_send(Response::Activate(None)).is_ok());
+    shell.settle(&mut cx);
+    assert!(clicks.is_empty());
+    assert_eq!(cx.activations, 1);
 }
