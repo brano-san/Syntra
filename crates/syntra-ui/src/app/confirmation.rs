@@ -83,8 +83,10 @@ impl App {
             total += if matches!(pop.kind, Panel::Delete(_)) && i == 0 { 2. } else { 10. } * k;
         }
         let fixed = heading + footer + 54. * k;
-        let h = (fixed + total).min(self.size.h - 16. * k).max(fixed);
-        let r = Rect::new(((self.size.w - w) * 0.5).round(), ((self.size.h - h) * 0.5).round(), w, h);
+        let bar = 36. * k;
+        let h = (fixed + total).min(self.size.h - bar - 8. * k).max(fixed);
+        let top = ((self.size.h - h) * 0.5).round().max(bar.min((self.size.h - h).max(0.)));
+        let r = Rect::new(((self.size.w - w) * 0.5).round(), top, w, h);
         let sf = &mut self.surface;
         sf.hits.set_layer(3);
         sf.group(Role::Dialog, title, r, Region::Menu, pop.field);

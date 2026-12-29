@@ -962,11 +962,12 @@ impl App {
         if matches!(pop.kind, Panel::SharedFolder(_)) && anchor.y.max(self.size.h - anchor.bottom()) < rows_h + header + 16. * k {
             anchor = Rect::default();
         }
-        let above = anchor.y - 10. * k;
+        let top = if matches!(pop.kind, Panel::Link(..)) { 6. } else { 36. } * k;
+        let above = anchor.y - top - 4. * k;
         let below = self.size.h - anchor.bottom() - 10. * k;
         let prefer_up = if providers.is_some() || matches!(pop.kind, Panel::Select(_, Selector::Permission)) { above >= below } else { matches!(pop.kind, Panel::Select(..)) && (above >= header + line + 6. * k || above >= below) };
         let max = if center || metrics || anchor == Rect::default() {
-            self.size.h - 24. * k
+            self.size.h - top - 6. * k
         } else if prefer_up {
             above
         } else {
@@ -1012,7 +1013,7 @@ impl App {
             let y = if prefer_up || h > below && above > below { anchor.y - h - 4. * k } else { anchor.bottom() + 3. * k };
             (x, y)
         };
-        let r = Rect::new(x.clamp(6. * k, (self.size.w - width - 6. * k).max(6. * k)), y.clamp(6. * k, (self.size.h - h - 6. * k).max(6. * k)), width, h);
+        let r = Rect::new(x.clamp(6. * k, (self.size.w - width - 6. * k).max(6. * k)), y.min(self.size.h - h - 6. * k).max(top), width, h);
         let direct_model = providers.is_some_and(|c| self.direct_model(c));
         let sf = &mut self.surface;
         sf.hits.set_layer(3);
