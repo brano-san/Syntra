@@ -6,6 +6,7 @@ use syntra_core::target::TargetPath;
 
 mod questions;
 mod calls;
+mod retired;
 mod limits;
 
 const SID: SessionId = SessionId(1);
@@ -2122,4 +2123,58 @@ fn feedback02_only_matching_structured_automation_results_expose_safe_fields() {
         assert!(result.output.is_none());
         assert_eq!(result.status == OperationStatus::Failed, matches!(case, 1 | 6));
     }
+}
+
+#[test]
+fn repeated_counters_in_a_new_turn_are_not_charged_again() {
+    let usage = |id: &str, input: u64, output: u64, last: (u64, u64)| json!({"method":"thread/tokenUsage/updated","params":{"threadId":"main","turnId":id,"tokenUsage":{"total":{"inputTokens":input,"outputTokens":output},"last":{"inputTokens":last.0,"outputTokens":last.1,"totalTokens":last.0+last.1}}}});
+    let spent = |o: &Outbox| o.events.iter().filter_map(|e| if let AgentEvent::TurnUsage { turn, usage } = &e.event { Some((turn.as_str().to_owned(), usage.input, usage.output)) } else { None }).collect::<Vec<_>>();
+    for resumed in [false, true] {
+        for grows in [false, true] {
+            let (mut a, mut o) = ready();
+            if resumed {
+                feed(&mut a, &mut o, usage("t1", 201_000, 900, (101_000, 400)));
+            } else {
+                feed(&mut a, &mut o, turn("main", "t1", "inProgress"));
+                feed(&mut a, &mut o, usage("t1", 100_000, 500, (100_000, 500)));
+                feed(&mut a, &mut o, usage("t1", 201_000, 900, (101_000, 400)));
+                feed(&mut a, &mut o, turn("main", "t1", "completed"));
+                assert_eq!(spent(&o), [("t1".into(), Some(201_000), Some(900))]);
+            }
+            o.events.clear();
+            feed(&mut a, &mut o, turn("main", "t2", "inProgress"));
+            feed(&mut a, &mut o, usage("t2", 201_000, 900, (101_000, 400)));
+            assert!(o.events.iter().any(|e| matches!(&e.event, AgentEvent::Context(c) if c.used_tokens == 101_400)));
+            if grows {
+                feed(&mut a, &mut o, usage("t2", 303_000, 1_300, (102_000, 400)));
+            }
+            feed(&mut a, &mut o, turn("main", "t2", if grows { "completed" } else { "interrupted" }));
+            let expected = if grows { vec![("t2".into(), Some(102_000), Some(400))] } else { vec![] };
+            assert_eq!(spent(&o), expected, "resumed {resumed}");
+        }
+    }
+}
+
+#[test]
+fn requested_compaction_is_manual_even_inside_its_own_turn() {
+    let boundary = |o: &Outbox| o.events.iter().filter_map(|e| if let AgentEvent::HistoryBoundary { automatic, .. } = e.event { Some(automatic) } else { None }).collect::<Vec<_>>();
+    let compacted = |id: &str| item("main", id, true, json!({"type":"contextCompaction","id":"c"}));
+    let (mut a, mut o) = ready();
+    a.command(1, SID, AgentCommand::Compact, &mut o);
+    let id = parse(o.lines.last().unwrap())["id"].clone();
+    feed(&mut a, &mut o, json!({"id":id,"result":{}}));
+    feed(&mut a, &mut o, turn("main", "t", "inProgress"));
+    feed(&mut a, &mut o, compacted("t"));
+    feed(&mut a, &mut o, turn("main", "t", "completed"));
+    assert_eq!(boundary(&o), [false]);
+    feed(&mut a, &mut o, turn("main", "u", "inProgress"));
+    feed(&mut a, &mut o, compacted("u"));
+    feed(&mut a, &mut o, turn("main", "u", "completed"));
+    assert_eq!(boundary(&o), [false, true]);
+    a.command(1, SID, AgentCommand::Compact, &mut o);
+    let id = parse(o.lines.last().unwrap())["id"].clone();
+    feed(&mut a, &mut o, json!({"id":id,"error":{"code":-32000,"message":"no"}}));
+    feed(&mut a, &mut o, turn("main", "v", "inProgress"));
+    feed(&mut a, &mut o, compacted("v"));
+    assert_eq!(boundary(&o), [false, true, true]);
 }

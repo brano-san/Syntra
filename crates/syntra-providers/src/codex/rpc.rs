@@ -157,6 +157,17 @@ impl Pending {
     }
 }
 
+impl Pending {
+    pub(super) fn child(&self) -> Option<&Arc<str>> {
+        match self {
+            Self::Child(read) => Some(read.thread()),
+            Self::ChildStop(_, worker, _) => Some(&worker.id.0),
+            Self::List(_, thread) | Self::Stop(_, thread, ..) => Some(&thread.0),
+            _ => None,
+        }
+    }
+}
+
 pub(super) fn encode(v: &Value) -> Vec<u8> {
     let mut bytes = v.to_string().into_bytes();
     bytes.push(b'\n');
@@ -494,6 +505,7 @@ impl CodexAdapter {
             Pending::Compact(s) => {
                 if let Some(stream) = self.sessions.get(&s).and_then(|s| s.thread.as_ref()).and_then(|id| self.streams.get_mut(&id.0)) {
                     stream.compacting = false;
+                    stream.manual_compaction = false;
                 }
                 reject(out, s, None, RejectReason::Refused, Some(detail(phrase!("Codex could not compact the history. Wait for the turn to finish and retry.", "Codex не смог сжать историю. Дождитесь завершения хода и повторите попытку."))));
             }

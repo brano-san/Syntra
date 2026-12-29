@@ -13,6 +13,10 @@ impl Read {
         out.emit(self.session, Scope::Worker(self.worker.id.clone()), AgentEvent::WorkerHistory { run: self.worker.run, state });
     }
 
+    pub(super) fn thread(&self) -> &Arc<str> {
+        &self.worker.id.0
+    }
+
     fn valid(&self, adapter: &CodexAdapter) -> bool {
         !adapter.account.signed_out
             && !adapter.account.stale
@@ -25,6 +29,9 @@ impl CodexAdapter {
     pub(super) fn read_worker(&mut self, session: SessionId, worker: WorkerRun, out: &mut Outbox) {
         if self.pending.values().any(|p| matches!(p, Pending::Child(read) if read.session == session && read.worker == worker)) {
             return;
+        }
+        if self.retired.iter().any(|old| old.session == session && old.worker.id == worker.id) {
+            self.recall(worker.id.as_str(), worker.id.as_str());
         }
         let Some(root) = self.sessions.get(&session).and_then(|s| s.thread.clone()) else { return };
         let parent = self.streams.get(&worker.id.0).and_then(|s| s.agent.as_ref()).and_then(|w| w.parent.clone()).unwrap_or(root);

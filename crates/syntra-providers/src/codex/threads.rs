@@ -57,6 +57,7 @@ pub(super) struct Stream {
     pub starting: Option<Starting>,
     pub unknown_turn: bool,
     pub compacting: bool,
+    pub manual_compaction: bool,
     last_boundary: Option<NativeId>,
     retried: Option<NativeId>,
     pub preparing: Option<ProviderSettings>,
@@ -85,6 +86,7 @@ impl Stream {
             route,
             settings,
             compacting: false,
+            manual_compaction: false,
             last_boundary: None,
             retried: None,
             preparing: None,
@@ -111,8 +113,9 @@ impl Stream {
             return;
         }
         self.last_boundary = Some(turn.into());
-        let automatic = !self.compacting && self.active.is_some();
+        let automatic = !self.manual_compaction && self.active.is_some();
         self.compacting = false;
+        self.manual_compaction = false;
         self.route.emit(out, AgentEvent::HistoryBoundary { compacted: true, automatic });
     }
 
@@ -303,6 +306,7 @@ impl CodexAdapter {
         state.skills = string(result, "cwd").or_else(|| string(thread, "cwd")).and_then(|cwd| skills::Catalog::confirmed(&self.target, &state.spec.cwd.path, cwd));
         let queued = state.queued.take();
         self.detached.retain(|thread| thread != &external_id.0);
+        self.retired.retain(|old| old.worker.id != external_id);
         self.streams.insert(external_id.0.clone(), stream);
         if active {
             if let Some(turn) = array(thread, "turns").iter().find(|t| t["status"] == "inProgress").and_then(|v| string(v, "id")) {
@@ -380,6 +384,7 @@ impl CodexAdapter {
             AgentCommand::Compact => {
                 if let Some(stream) = self.streams.get_mut(&thread.0) {
                     stream.compacting = true;
+                    stream.manual_compaction = true;
                 }
                 self.call(Pending::Compact(session), "thread/compact/start", json!({"threadId":thread}), out)
             }
@@ -434,13 +439,13 @@ impl CodexAdapter {
         }
         let turn = NativeId::from(id);
         stream.unknown_turn = false;
-        stream.compacting = false;
+        stream.manual_compaction = std::mem::take(&mut stream.compacting);
         stream.preparing = None;
         stream.active = Some(turn.clone());
         stream.failed = None;
         stream.reported = None;
         stream.review_answer = None;
-        stream.usage = usage::Meter::default();
+        stream.usage.begin();
         if stream.route.scope == Scope::Foreground {
             let session = stream.route.session;
             if let Some(command) = self.sessions.get_mut(&session).and_then(|s| s.queued.take()) {
@@ -513,6 +518,7 @@ impl CodexAdapter {
         }
         stream.retried = None;
         let Some(turn) = stream.active.take() else { return };
+        stream.manual_compaction = false;
         let mut quota = false;
         if outcome == TurnOutcome::Completed {
             stream.background(now, &turn, out);
@@ -557,7 +563,7 @@ impl CodexAdapter {
     }
 
     pub(super) fn defer(&mut self, v: Deferred, out: &mut Outbox) {
-        if v.size > MAX_BUFFER || self.detached.iter().any(|id| id.as_ref() == v.thread) {
+        if v.size > MAX_BUFFER || self.retired.iter().any(|old| old.worker.id.as_str() == v.thread) || self.detached.iter().any(|id| id.as_ref() == v.thread) {
             self.diagnostics.dropped += 1;
             if let Some(id) = v.rpc {
                 self.approvals.reject(out, None, id, -32000);
@@ -624,6 +630,9 @@ impl CodexAdapter {
             self.diagnostics.unknown += 1;
             return;
         };
+        if method == "turn/started" && !self.streams.contains_key(thread) {
+            self.relaunched(thread, string(&params["turn"], "id").unwrap_or_default());
+        }
         let Some(stream) = self.streams.get_mut(thread) else {
             self.defer(Deferred { thread: thread.to_owned(), rpc: None, method: method.into(), params, now, size }, out);
             return;
@@ -700,6 +709,7 @@ impl CodexAdapter {
             }
             "thread/tokenUsage/updated" => {
                 if stream.active.as_ref().map(NativeId::as_str) != Some(turn) {
+                    stream.usage.remember(&params["tokenUsage"]);
                     self.diagnostics.dropped += 1;
                     return;
                 }

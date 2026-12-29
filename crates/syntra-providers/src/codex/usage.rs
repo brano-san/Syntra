@@ -12,17 +12,30 @@ pub(super) struct Meter {
 }
 
 impl Meter {
-    pub fn observe(&mut self, usage: &Value) {
+    pub fn begin(&mut self) {
+        *self = Self { recent: std::mem::take(&mut self.recent), ..Self::default() };
+    }
+
+    pub fn remember(&mut self, usage: &Value) -> bool {
         let totals = KEYS.map(|key| usage["total"][key].as_u64());
-        if totals[0].is_some() && totals[1].is_some() {
-            if self.recent.contains(&totals) {
-                return;
-            }
-            if self.recent.len() == 32 {
-                self.recent.pop_front();
-            }
-            self.recent.push_back(totals);
+        if totals[0].is_none() || totals[1].is_none() {
+            return true;
         }
+        if self.recent.contains(&totals) {
+            return false;
+        }
+        if self.recent.len() == 32 {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(totals);
+        true
+    }
+
+    pub fn observe(&mut self, usage: &Value) {
+        if !self.remember(usage) {
+            return;
+        }
+        let totals = KEYS.map(|key| usage["total"][key].as_u64());
         if !self.seen {
             self.counts = KEYS.map(|key| usage["last"][key].as_u64());
             self.seen = true;

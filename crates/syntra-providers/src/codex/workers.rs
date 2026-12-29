@@ -4,6 +4,13 @@ use std::collections::HashSet;
 
 const MAX_WORKERS: usize = 1024;
 
+pub(super) struct Retired {
+    pub session: SessionId,
+    pub worker: Worker,
+    owner: u64,
+    closed: VecDeque<NativeId>,
+}
+
 #[derive(Default)]
 pub(super) struct Terminals {
     tasks: HashMap<NativeId, Worker>,
@@ -133,19 +140,74 @@ impl Terminals {
 }
 
 impl CodexAdapter {
+    fn make_room(&mut self, parent: &str) -> bool {
+        if self.streams.len() < MAX_WORKERS + self.sessions.len() {
+            return true;
+        }
+        let requested: HashSet<&Arc<str>> = self.pending.values().filter_map(Pending::child).collect();
+        let finished = self.streams.iter().filter_map(|(thread, stream)| {
+            let agent = stream.agent.as_ref()?;
+            let settled = matches!(agent.status, WorkerStatus::Completed | WorkerStatus::Failed | WorkerStatus::Stopped | WorkerStatus::Lost);
+            let quiet = settled && stream.active.is_none() && !stream.unknown_turn && stream.after_replay.is_none() && stream.terminals.tasks.is_empty() && stream.terminals.pages.is_none();
+            (quiet && thread.as_ref() != parent && !requested.contains(thread) && !self.approvals.pending_for(thread)).then_some((agent.ended_ms, thread))
+        });
+        let Some(oldest) = finished.min().map(|(_, thread)| thread.clone()) else { return false };
+        let Some(Stream { route, agent: Some(worker), child_owner, mut closed, .. }) = self.streams.remove(&oldest) else { return false };
+        closed.drain(..closed.len().saturating_sub(8));
+        if self.retired.len() >= MAX_WORKERS {
+            if let Some(old) = self.retired.pop_front() {
+                self.forget(old.worker.id.0);
+            }
+        }
+        self.retired.push_back(Retired { session: route.session, worker, owner: child_owner, closed });
+        true
+    }
+
+    pub(super) fn recall(&mut self, thread: &str, parent: &str) -> bool {
+        let Some(old) = self.retired.iter().position(|old| old.worker.id.as_str() == thread).and_then(|index| self.retired.remove(index)) else { return false };
+        if !self.make_room(parent) {
+            self.retired.push_front(old);
+            return false;
+        }
+        let key = old.worker.id.clone();
+        let mut child = Stream::new(self.connection, key.as_str(), Route { session: old.session, scope: Scope::Worker(key.clone()) }, ProviderSettings::default());
+        child.agent = Some(old.worker);
+        child.child_owner = old.owner;
+        child.closed = old.closed;
+        self.streams.insert(key.0, child);
+        self.child_added = true;
+        true
+    }
+
+    pub(super) fn relaunched(&mut self, thread: &str, turn: &str) {
+        let fresh = |old: &Retired| old.worker.id.as_str() == thread && old.owner == self.owner_epoch && !turn.is_empty() && !old.closed.iter().any(|id| id.as_str() == turn);
+        if self.retired.iter().any(fresh) {
+            self.recall(thread, thread);
+        }
+    }
+
     fn child(&mut self, now: i64, parent: &str, id: &str) -> Option<&mut Stream> {
         let owner = &self.streams.get(parent).filter(|s| s.child_owner == self.owner_epoch)?.route;
         let session = owner.session;
         if !self.streams.contains_key(id) {
-            if self.streams.len() >= MAX_WORKERS + self.sessions.len() || id.is_empty() {
+            let foreign = self.retired.iter().any(|old| old.worker.id.as_str() == id && (old.session != session || old.owner != self.owner_epoch));
+            let agent = worker(id.into(), WorkerKind::Agent, id.into(), owner, now);
+            if id.is_empty() || foreign {
                 self.diagnostics.dropped += 1;
                 return None;
             }
-            let key = NativeId::from(id);
-            let mut child = Stream::new(self.connection, id, Route { session, scope: Scope::Worker(key.clone()) }, ProviderSettings::default());
-            child.agent = Some(worker(key.clone(), WorkerKind::Agent, id.into(), owner, now));
-            child.child_owner = self.owner_epoch;
-            self.streams.insert(key.0, child);
+            if !self.recall(id, parent) {
+                if !self.make_room(parent) {
+                    self.diagnostics.dropped += 1;
+                    return None;
+                }
+                let key = agent.id.clone();
+                let mut child = Stream::new(self.connection, id, Route { session, scope: Scope::Worker(key.clone()) }, ProviderSettings::default());
+                child.agent = Some(agent);
+                child.child_owner = self.owner_epoch;
+                self.streams.insert(key.0, child);
+                self.child_added = true;
+            }
         }
         let owner = self.streams.get(parent)?.route.scope.clone();
         let wanted = match owner {
