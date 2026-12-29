@@ -6,7 +6,7 @@ use std::time::Instant;
 struct Fixture(PathBuf);
 impl Fixture {
     fn new() -> Self {
-        let dir = std::env::temp_dir().join(format!("syntra-icons-{}", syntra_core::ids::ProjectId::fresh().0));
+        let dir = std::env::temp_dir().join(format!("syntra-icons-{}", syntra_core::ids::NativeId::unique().as_str()));
         fs::create_dir(&dir).unwrap();
         Self(dir)
     }

@@ -6,6 +6,7 @@ use syntra_core::ids::{ConnectionId, SessionId};
 use syntra_core::target::{Target, TargetPath};
 use syntra_providers::{Adapter, Outbox, claude::ClaudeAdapter, codex::CodexAdapter};
 use std::io::{BufRead, BufReader, Write};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::sync_channel;
 use std::time::Duration;
@@ -19,10 +20,17 @@ impl Drop for Process {
     }
 }
 
+fn lab() -> PathBuf {
+    std::env::var_os("SYNTRA_LAB").map(PathBuf::from).unwrap_or_else(|| {
+        let built = std::env::current_exe().unwrap().parent().unwrap().parent().unwrap().join(format!("syntra-lab{}", std::env::consts::EXE_SUFFIX));
+        assert!(built.is_file(), "build syntra-lab first: cargo build -p syntra-lab --bins");
+        built
+    })
+}
+
 #[test]
-#[ignore = "Set SYNTRA_LAB to a built syntra-lab executable"]
 fn fake_cli_dialogs() {
-    let exe = std::env::var_os("SYNTRA_LAB").unwrap();
+    let exe = lab();
     let session = SessionId(1);
     for claude in [true, false] {
         let spec = SessionSpec { open: Open::New { wanted: "23fe110d-19b0-4632-98e7-91adae1bf650".into() }, settings: Default::default(), cwd: TargetPath { target: Target::Local, path: std::env::current_dir().unwrap().to_string_lossy().into_owned().into() } };

@@ -20,15 +20,18 @@ const CODEX: &str = env!("CARGO_BIN_EXE_fake-codex");
 const LAB: &str = env!("CARGO_BIN_EXE_syntra-lab");
 
 type Signatures = HashMap<String, Vec<String>>;
-static RECORDED: LazyLock<Signatures> = LazyLock::new(|| {
+static RECORDED: LazyLock<Signatures> = LazyLock::new(|| signatures(include_str!("recorded.txt")));
+static SCHEMA_ONLY: LazyLock<Signatures> = LazyLock::new(|| signatures(include_str!("schema_only.txt")));
+
+fn signatures(list: &str) -> Signatures {
     let mut groups = Signatures::new();
-    for line in include_str!("recorded.txt").lines() {
+    for line in list.lines() {
         let mut words = line.split_ascii_whitespace();
         let name = words.by_ref().take(3).collect::<Vec<_>>().join(" ");
         groups.entry(name).or_default().push(words.collect::<Vec<_>>().join(" "));
     }
     groups
-});
+}
 
 struct Keys<'a> {
     kind: &'a str,
@@ -56,9 +59,8 @@ impl<'de> Visitor<'de> for Keys<'_> {
             keys.push(key);
         }
         let name = format!("{} {} {variant}", self.kind, self.path);
-        if let Some(known) = RECORDED.get(&name) {
-            assert!(known.contains(&keys.join(" ")), "{name}: {keys:?} expected {known:?}");
-        }
+        let known = RECORDED.get(&name).or_else(|| SCHEMA_ONLY.get(&name)).unwrap_or_else(|| panic!("{name}: {keys:?} is missing from recorded.txt and schema_only.txt"));
+        assert!(known.contains(&keys.join(" ")), "{name}: {keys:?} expected {known:?}");
         Ok(())
     }
 }
@@ -194,6 +196,17 @@ fn text(m: &Value) -> Option<&str> {
     } else {
         None
     }
+}
+
+#[test]
+fn forms_outside_the_recording_must_be_listed() {
+    assert!(std::panic::catch_unwind(|| check(r#"{"method":"test/unknown","params":{},"emittedAtMs":1}"#)).is_err());
+    let end = r#"{"method":"turn/completed","params":{},"emittedAtMs":1}"#;
+    assert!(!RECORDED.contains_key("turn/completed - -") && SCHEMA_ONLY.contains_key("turn/completed - -"));
+    assert!(std::panic::catch_unwind(|| check(end)).is_err());
+    check(&end.replace("{}", r#"{"threadId":"t","turn":{"id":"1","clientTurnId":null,"rootTurnId":null,"items":[],"itemsView":"full","status":"completed","error":null,"startedAt":1,"completedAt":2,"durationMs":1}}"#));
+    let both: Vec<_> = SCHEMA_ONLY.keys().filter(|name| RECORDED.contains_key(*name)).collect();
+    assert!(both.is_empty(), "recorded now, remove from schema_only.txt: {both:?}");
 }
 
 #[test]
