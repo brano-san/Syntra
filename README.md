@@ -9,7 +9,7 @@
 <p align="center">
   <a href=".github/workflows/ci.yml"><img src="https://img.shields.io/badge/CI-workflow-555?style=flat-square&logo=github" alt="CI workflow"></a>
   <a href="https://github.com/brano-san/syntra/releases/latest"><img src="https://img.shields.io/github/v/release/brano-san/syntra?style=flat-square" alt="Latest release"></a>
-  <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-stable-orange?style=flat-square&logo=rust" alt="Rust stable"></a>
+  <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-1.98.1-orange?style=flat-square&logo=rust" alt="Rust 1.98.1"></a>
   <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20Linux-blue?style=flat-square" alt="Windows and Linux">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="MIT license"></a>
 </p>
@@ -65,7 +65,7 @@ Open **Settings → Providers** to review availability and defaults. **Add provi
 
 ## Build from source
 
-Install [Rust](https://rustup.rs/) 1.98 or later. Syntra uses the [Flit](https://github.com/brano-san/Flit) renderer with Direct3D 11 and DirectWrite on Windows, and OpenGL ES on Wayland or X11.
+Install [rustup](https://rustup.rs/). The first build downloads the Rust version pinned in [rust-toolchain.toml](rust-toolchain.toml), currently 1.98.1. Syntra uses the [Flit](https://github.com/brano-san/Flit) renderer with Direct3D 11 and DirectWrite on Windows, and OpenGL ES on Wayland or X11.
 
 On Windows 10 or 11 x64, install Visual Studio C++ Build Tools and the Windows SDK. The first command installs the build target for the embedded WSL helper.
 

@@ -9,7 +9,7 @@
 <p align="center">
   <a href=".github/workflows/ci.yml"><img src="https://img.shields.io/badge/CI-workflow-555?style=flat-square&logo=github" alt="CI workflow"></a>
   <a href="https://github.com/brano-san/syntra/releases/latest"><img src="https://img.shields.io/github/v/release/brano-san/syntra?style=flat-square" alt="Latest release"></a>
-  <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-stable-orange?style=flat-square&logo=rust" alt="Rust stable"></a>
+  <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-1.98.1-orange?style=flat-square&logo=rust" alt="Rust 1.98.1"></a>
   <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20Linux-blue?style=flat-square" alt="Windows and Linux">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="MIT license"></a>
 </p>
@@ -55,7 +55,7 @@ Syntra хранит историю, черновики и раскладку л�
 
 ### Compiling from source
 
-Для сборки из корня репозитория понадобится [Rust](https://rustup.rs/) 1.98 или новее.
+Для сборки из корня репозитория понадобится [rustup](https://rustup.rs/). При первой сборке он загрузит версию Rust из [rust-toolchain.toml](rust-toolchain.toml), сейчас это 1.98.1.
 
 #### Windows (MSVC)
 
@@ -91,6 +91,7 @@ sh scripts/install-linux.sh
 | Новый чат, закрыть, вернуть закрытый | `Ctrl+T`, `Ctrl+W`, `Ctrl+Shift+T` |
 | Поиск чатов и команд, поиск в чате | `Ctrl+K`, `Ctrl+F` |
 | Разделить вправо, вниз | `Ctrl+D`, `Ctrl+Shift+D` (или с `\`) |
+| Увеличить панель, вернуть размер | `Ctrl+Shift+M` |
 | Перейти в соседнюю панель | `Ctrl+Alt+стрелка` |
 | Перенести вкладку в соседнюю панель | `Ctrl+Shift+стрелка` |
 | Следующая вкладка, вкладка по номеру, переставить | `Ctrl+Tab`, `Ctrl+1` … `Ctrl+9`, `Ctrl+Shift+PgUp` / `PgDn` |
