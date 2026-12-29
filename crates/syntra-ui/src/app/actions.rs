@@ -124,6 +124,7 @@ impl App {
         let mut binding = c.meta.clone();
         let models = models::catalogue(&self.setup, &binding);
         let mut inherited_model = c.inherited_model;
+        let model_choice = matches!(choice, Choice::Model(..) | Choice::Effort(_));
         let mut inherited_access = c.inherited_access;
         match choice {
             Choice::Projectless => {
@@ -245,6 +246,7 @@ impl App {
                 inherited_access = false;
             }
         }
+        let chosen_model = !inherited_model && (c.chosen_model || model_choice);
         if binding != c.meta {
             if c.attaching > 0 {
                 self.error(self.lang().t(L::WaitAttachments));
@@ -284,6 +286,7 @@ impl App {
                 next.persisted = false;
                 next.inherited_access = inherited_access;
                 next.inherited_model = inherited_model;
+                next.chosen_model = chosen_model;
                 next.editor = editor;
                 next.editor.due = Some(Instant::now());
                 self.chats.insert(new, next);
@@ -294,6 +297,7 @@ impl App {
                 c.meta = binding;
                 c.inherited_access = inherited_access;
                 c.inherited_model = inherited_model;
+                c.chosen_model = chosen_model;
                 if !c.editor.draft.text.is_empty() || !c.editor.draft.attachments.is_empty() {
                     c.editor.due = Some(Instant::now())
                 }
@@ -301,6 +305,7 @@ impl App {
         } else {
             c.inherited_access = inherited_access;
             c.inherited_model = inherited_model;
+            c.chosen_model = chosen_model;
             if c.meta.settings != settings {
                 self.edit_meta(id, SessionEdit::Settings(settings))
             }
@@ -1097,9 +1102,11 @@ impl App {
             A::Field(f) => self.focus_field(f),
             A::Edit(f, k) => self.edit_key(f, k, Mods::CTRL, cx),
             A::Attach(id) => {
-                if self.can_attach(id, false) && self.attachment_root(id) {
-                    if let Some(t) = self.request(Request::Files(id)) {
-                        cx.pick_files(t, l.t(L::Attach), false)
+                if self.can_attach(id, false) {
+                    if self.attachment_root(id) {
+                        self.choosing_files = Some(id);
+                    } else {
+                        self.hold_attachment(id, None);
                     }
                 }
             }

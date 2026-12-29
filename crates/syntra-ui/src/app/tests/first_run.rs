@@ -53,8 +53,24 @@ fn long_last_answer_reaches_the_side_question_shortened() {
     assert!(prompt.contains("последнее") && !prompt.contains("первое"));
     assert!(prompt.contains("[earlier text omitted]"));
     assert!(prompt.matches('ж').count() * 2 > 15 * 1024);
-    let excerpt = prompt.split_once("assistant: ").unwrap().1.split_once("\nSide question: ").unwrap().0;
-    assert!(excerpt.trim_end().len() <= 16384);
+    let start = prompt.find("assistant: ").unwrap();
+    let excerpt = prompt[start..].split_once("\nSide question: ").unwrap().0;
+    assert!(excerpt.len() <= 16384 && excerpt.len() > 16300);
+}
+
+#[test]
+fn an_oversized_side_answer_counts_as_missing_context() {
+    let (mut a, id) = claude_with(vec![]);
+    assert!(a.open_side(id, "Почему?"));
+    a.side_action(id, side::Op::Send);
+    let request = a.take_effects().into_iter().find_map(|e| if let Effect::SideAsk { request, .. } = e { Some(request) } else { None }).unwrap();
+    a.side_reply(id, request, "x".repeat(25_000), true, false);
+    assert!(a.open_side(id, "А теперь?"));
+    assert!(asked(&mut a).is_none());
+    frame(&mut a, 1280.);
+    assert!(a.surface.tree.nodes.iter().any(|n| n.role == Role::Status && n.name == a.lang().t(L::SideNoContext)));
+    a.side_action(id, side::Op::Send);
+    assert!(asked(&mut a).unwrap().contains("А теперь?"));
 }
 
 #[test]
@@ -110,15 +126,83 @@ fn missing_recommendation_falls_back_to_the_provider_default_in_every_new_chat()
 
 #[test]
 fn a_catalogue_without_a_default_still_waits_for_a_choice() {
-    let mut a = scene(0);
-    let id = new_chat(&mut a, ProviderKind::Codex);
+    for (provider, count) in [(ProviderKind::Codex, 14), (ProviderKind::Codex, 1), (ProviderKind::Claude, 1)] {
+        let mut a = scene(0);
+        let id = new_chat(&mut a, provider);
+        let mut setup = model_setup("Other");
+        if let ProviderSetup::Ready { models, .. } = &mut setup {
+            models.remove(0);
+            models.truncate(count);
+        }
+        a.update(Update::Setup { login: None, provider, target: Target::Local, setup });
+        settle(&mut a);
+        assert!(a.chats[&id].meta.settings.awaiting_catalog);
+        assert_eq!(a.chats[&id].meta.settings.model, None);
+    }
+}
+
+fn catalogue_with_default(id: &str) -> ProviderSetup {
     let mut setup = model_setup("Other");
     if let ProviderSetup::Ready { models, .. } = &mut setup {
         models.remove(0);
+        for model in models {
+            model.is_default = model.id == id;
+        }
     }
-    a.update(Update::Setup { login: None, provider: ProviderKind::Codex, target: Target::Local, setup });
-    settle(&mut a);
-    assert!(a.chats[&id].meta.settings.awaiting_catalog);
+    setup
+}
+
+fn note(a: &App, id: SessionId) -> Option<L> {
+    a.before_send(&a.chats[&id]).map(|review| review.reason)
+}
+
+#[test]
+fn the_model_note_matches_the_model_that_will_be_used() {
+    let provider = ProviderKind::Codex;
+    let mut a = scene(0);
+    let id = new_chat(&mut a, provider);
+    let load = |a: &mut App, setup| {
+        a.update(Update::Setup { login: None, provider, target: Target::Local, setup });
+        settle(a);
+    };
+    load(&mut a, catalogue_with_default("id1"));
+    assert_eq!(note(&a, id), Some(L::ModelSubstituted));
+    load(&mut a, catalogue_with_default("id2"));
+    assert_eq!(a.chats[&id].meta.settings.model.as_deref(), Some("id1"));
+    assert_eq!(note(&a, id), Some(L::ModelDiffers));
+    let mut listed = catalogue_with_default("id2");
+    if let ProviderSetup::Ready { models, .. } = &mut listed {
+        models[5].label = provider.suggested_model().into();
+    }
+    load(&mut a, listed);
+    assert_eq!(a.chats[&id].meta.settings.model.as_deref(), Some("id1"));
+    assert_eq!(note(&a, id), Some(L::ModelDiffers));
+    a.choose(id, Choice::Model(provider, Some("id1".into())));
+    assert_eq!(note(&a, id), None);
+}
+
+#[test]
+fn a_restored_draft_still_reports_the_substituted_model() {
+    let provider = ProviderKind::Codex;
+    for awaiting in [true, false] {
+        let mut a = scene(0);
+        let id = new_chat(&mut a, provider);
+        if !awaiting {
+            a.update(Update::Setup { login: None, provider, target: Target::Local, setup: catalogue_with_default("id1") });
+            settle(&mut a);
+        }
+        let mut meta = a.chats[&id].meta.clone();
+        assert_eq!(meta.settings.awaiting_catalog, awaiting);
+        meta.id = SessionId::fresh();
+        let restored = meta.id;
+        a.chats.insert(restored, Chat::stored(StoredSession { meta, revision: 0, blocks: 0, workers: Default::default(), draft: Draft { text: "saved".into(), ..Default::default() }, view: Default::default() }));
+        for (default, reason) in [("id1", L::ModelSubstituted), ("id2", L::ModelDiffers)] {
+            a.update(Update::Setup { login: None, provider, target: Target::Local, setup: catalogue_with_default(default) });
+            settle(&mut a);
+            assert_eq!(a.chats[&restored].meta.settings.model.as_deref(), Some("id1"));
+            assert_eq!(note(&a, restored), Some(reason));
+        }
+    }
 }
 
 #[test]
@@ -138,6 +222,42 @@ fn sending_before_the_catalogue_explains_the_wait_and_keeps_the_draft() {
         assert_eq!(a.toast.as_ref().unwrap().0, a.lang().t(L::ModelsLoading));
         assert_eq!(a.chats[&id].editor.draft.text, "early");
         assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Submit(_))));
+    }
+}
+
+#[test]
+fn removing_or_taking_the_waiting_message_makes_the_chat_ready_again() {
+    for taking in [false, true] {
+        let mut a = scene(1);
+        let id = a.current().unwrap();
+        let mut cx = Window::default();
+        a.chats.get_mut(&id).unwrap().status.turn = None;
+        a.take_effects();
+        a.event(Event::Text("alpha".into()), &mut cx);
+        key(&mut a, &mut cx, Key::Enter, Mods::NONE);
+        let effects = a.take_effects();
+        let Some(Effect::Submit(first)) = effects.iter().find(|e| matches!(e, Effect::Submit(_))) else { panic!() };
+        let item = Arc::new(QueueItem { message: first.message.clone(), draft: Draft { text: "alpha".into(), ..Default::default() } });
+        a.update(Update::Queue { session: id, state: QueueView { items: vec![item.clone()], ..Default::default() } });
+        a.update(Update::SubmissionResult { session: id, message: first.message.clone(), stored: true });
+        settle(&mut a);
+        assert!(a.chats[&id].must_queue());
+        if taking {
+            let revision = a.chats[&id].editor.draft.revision + 1;
+            a.queue_action(id, item.message.clone(), QueueAction::Take(revision));
+            a.update(Update::Taken { session: id, draft: Draft { revision, ..item.draft.clone() } });
+        } else {
+            a.update(Update::QueueRemoved { session: id, item, index: 0 });
+        }
+        a.update(Update::Queue { session: id, state: QueueView::default() });
+        settle(&mut a);
+        assert!(!a.chats[&id].must_queue());
+        a.take_effects();
+        a.event(Event::Text("beta".into()), &mut cx);
+        key(&mut a, &mut cx, Key::Enter, Mods::NONE);
+        let effects = a.take_effects();
+        assert!(effects.iter().any(|e| matches!(e, Effect::Submit(_))));
+        assert!(!effects.iter().any(|e| matches!(e, Effect::Enqueue { .. })));
     }
 }
 
@@ -215,19 +335,72 @@ fn unassigned() -> (App, SessionId) {
 fn attaching_without_a_project_asks_for_one() {
     let (mut a, id) = unassigned();
     let mut cx = Window::default();
-    a.run(Action::Attach(id), Rect::default(), &mut cx);
-    assert_eq!(a.popup.as_ref().unwrap().kind, Panel::Select(id, Selector::Project));
-    assert_eq!(cx.token, 0);
+    frame(&mut a, 1280.);
+    for cancel in [true, false] {
+        a.run(Action::Attach(id), Rect::default(), &mut cx);
+        a.flush_window(&mut cx);
+        assert_eq!(a.popup.as_ref().unwrap().kind, Panel::Select(id, Selector::Project));
+        if cancel {
+            key(&mut a, &mut cx, Key::Escape, Mods::NONE);
+            assert!(a.popup.is_none() && a.waiting_attachments.is_empty());
+        }
+        assert_eq!(cx.token, 0);
+    }
+    a.run(Action::Pick(id, Choice::Workspace(ProjectId(1), WorkspaceId(11))), Rect::default(), &mut cx);
+    a.flush_window(&mut cx);
+    let token = cx.token;
+    assert!(matches!(a.requests.get(&token), Some(Request::Files(session)) if *session == id));
+    a.flush_window(&mut cx);
+    assert_eq!(cx.token, token);
+}
+
+fn paste_file(a: &mut App, cx: &mut Window) {
+    key(a, cx, Key::Char('v'), Mods::CTRL);
+    let content = ClipboardContent { files: vec!["D:/notes.txt".into()], ..Default::default() };
+    a.event(Event::Clipboard { token: cx.token, content }, cx);
+}
+
+#[test]
+fn a_pasted_file_is_forgotten_when_the_project_choice_is_cancelled() {
+    for escape in [true, false] {
+        let (mut a, id) = unassigned();
+        let mut cx = Window::default();
+        paste_file(&mut a, &mut cx);
+        assert_eq!(a.waiting_attachments.len(), 1);
+        if escape {
+            key(&mut a, &mut cx, Key::Escape, Mods::NONE);
+        } else {
+            a.event(Event::Focus(false), &mut cx);
+        }
+        assert!(a.popup.is_none() && a.waiting_attachments.is_empty());
+        assert_eq!(a.toast.as_ref().unwrap().0, a.lang().t(L::AttachCancelled));
+        a.event(Event::Text("another request".into()), &mut cx);
+        a.run(Action::Pick(id, Choice::Workspace(ProjectId(1), WorkspaceId(11))), Rect::default(), &mut cx);
+        a.flush_window(&mut cx);
+        assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::AttachFiles { .. })));
+        assert_eq!(a.chats[&id].attaching, 0);
+    }
+}
+
+#[test]
+fn a_pasted_file_waits_while_a_new_folder_is_being_added() {
+    let (mut a, id) = unassigned();
+    let mut cx = Window::default();
+    paste_file(&mut a, &mut cx);
+    a.run(Action::Add(None), Rect::default(), &mut cx);
+    a.event(Event::Focus(false), &mut cx);
+    assert_eq!(a.waiting_attachments.len(), 1);
+    a.event(Event::Picked { token: cx.token, paths: vec![] }, &mut cx);
     assert!(a.waiting_attachments.is_empty());
+    a.run(Action::Pick(id, Choice::Workspace(ProjectId(1), WorkspaceId(11))), Rect::default(), &mut cx);
+    assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::AttachFiles { .. })));
 }
 
 #[test]
 fn a_pasted_file_is_attached_once_after_the_project_is_chosen() {
     let (mut a, id) = unassigned();
     let mut cx = Window::default();
-    key(&mut a, &mut cx, Key::Char('v'), Mods::CTRL);
-    let content = ClipboardContent { files: vec!["D:/notes.txt".into()], ..Default::default() };
-    a.event(Event::Clipboard { token: cx.token, content }, &mut cx);
+    paste_file(&mut a, &mut cx);
     assert_eq!(a.popup.as_ref().unwrap().kind, Panel::Select(id, Selector::Project));
     assert_eq!(a.toast.as_ref().unwrap().0, a.lang().t(L::AttachAfterProject));
     assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::AttachFiles { .. })));
@@ -250,8 +423,49 @@ fn an_instant_failure_does_not_show_the_previous_duration() {
     assert_eq!(a.chats[&id].last_duration, Some(72_000));
     change(&mut a, id, vec![failed(2)]);
     assert_eq!(a.chats[&id].last_duration, None);
-    change(&mut a, id, vec![reply(5_000), failed(3)]);
+    let completed = Change::Status(Box::new(SessionStatus { finished_turns: 3, last_outcome: Some(TurnOutcome::Completed), ..Default::default() }));
+    change(&mut a, id, vec![reply(5_000), completed]);
     assert_eq!(a.chats[&id].last_duration, Some(5_000));
+}
+
+#[test]
+fn a_failure_in_the_same_batch_does_not_keep_the_earlier_duration() {
+    use syntra_core::session::{Resume, SessionState};
+    let mut a = scene(1);
+    let id = a.current().unwrap();
+    let mut state = SessionState::new(id, Resume::default());
+    let connection = ConnectionId::fresh();
+    state.connecting(connection);
+    let mut feed = |at_ms, event| state.apply(SessionEvent { connection, session: id, scope: Scope::Foreground, event, at_ms });
+    feed(1_000, AgentEvent::TurnStarted { turn: "one".into(), origin: TurnOrigin::Unknown });
+    feed(2_000, AgentEvent::TextFinished { key: "text".into(), text: "done".into() });
+    feed(73_000, AgentEvent::TurnEnded { turn: "one".into(), outcome: TurnOutcome::Completed });
+    feed(73_000, AgentEvent::TurnStarted { turn: "two".into(), origin: TurnOrigin::Unknown });
+    feed(73_000, AgentEvent::TurnEnded { turn: "two".into(), outcome: TurnOutcome::Failed { message: "refused".into() } });
+    let batch = state.take_batch().unwrap();
+    assert!(batch.changes.iter().any(|c| matches!(c, Change::Block { patch: Patch::Put { block, .. }, .. } if matches!(block.body, Body::Assistant { duration_ms: Some(72_000), .. }))));
+    a.chats.get_mut(&id).unwrap().last_duration = None;
+    change(&mut a, id, batch.changes.to_vec());
+    assert_eq!(a.chats[&id].last_duration, None);
+    assert_eq!(a.chats[&id].status.finished_turns, 2);
+}
+
+#[test]
+fn equal_failures_of_two_chats_with_one_title_are_both_shown() {
+    let mut a = scene(1);
+    let current = a.current().unwrap();
+    let ids: Vec<_> = a.chats.keys().copied().filter(|id| *id != current).take(2).collect();
+    for &id in &ids {
+        a.chats.get_mut(&id).unwrap().meta.title = "Same".into();
+    }
+    for _ in 0..2 {
+        for &id in &ids {
+            a.update(Update::Failure { session: Some(id), message: "disk full".into() });
+        }
+    }
+    settle(&mut a);
+    frame(&mut a, 1280.);
+    assert_eq!(a.surface.tree.nodes.iter().filter(|n| n.role == Role::Alert && n.name == "Same: disk full").count(), 2);
 }
 
 #[test]
@@ -279,7 +493,7 @@ fn background_failures_are_named_and_stay_visible_together() {
         settle(&mut a);
         assert_eq!(a.failures.len(), 3);
         let expired = Instant::now() - Duration::from_millis(1);
-        a.failures.iter_mut().for_each(|(_, until)| *until = expired);
+        a.failures.iter_mut().for_each(|(.., until)| *until = expired);
         a.toast = None;
         frame(&mut a, 1280.);
         assert!(a.failures.is_empty() && !a.surface.tree.nodes.iter().any(|n| n.role == Role::Alert));

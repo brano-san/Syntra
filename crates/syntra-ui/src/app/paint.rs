@@ -560,8 +560,9 @@ impl App {
     fn finish_frame<B: TextBackend>(&mut self, mut ui: Ui<'_, B>, ime: Option<Rect>) -> FrameOutcome {
         let (p, k, l, w, h, now) = (ui.palette, ui.scale, self.lang(), self.size.w, self.size.h, ui.now);
         self.toast = self.toast.take().filter(|(_, until)| *until > now);
-        self.failures.retain(|(_, until)| *until > now);
-        let mut notices: Vec<_> = self.failures.iter().filter(|(text, _)| self.toast.as_ref().is_none_or(|(shown, _)| shown != text)).cloned().collect();
+        self.failures.retain(|(.., until)| *until > now);
+        let shown = self.toast.as_ref().and_then(|(text, _)| self.failures.iter().rposition(|(_, failure, _)| failure == text));
+        let mut notices: Vec<_> = self.failures.iter().enumerate().filter(|(index, _)| Some(*index) != shown).map(|(_, (_, text, until))| (text.clone(), *until)).collect();
         notices.extend(self.toast.clone());
         let mut above = None;
         for (index, (msg, until)) in notices.iter().rev().enumerate() {

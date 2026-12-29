@@ -295,6 +295,8 @@ ModelUnavailable:"Model or effort unavailable","Модель или усилие
 ChooseModel:"Choose an available model or effort","Выберите доступную модель или усилие";
 ModelSubstituted:"Recommended model not listed. Provider default selected","Рекомендуемой модели нет в списке. Выбрана модель провайдера по умолчанию";
 ModelsLoading:"The model list is still loading. Try again in a moment.","Список моделей ещё загружается. Повторите через несколько секунд.";
+ModelDiffers:"Recommended model not selected. Check the model before sending","Выбрана не рекомендуемая модель. Проверьте её перед отправкой";
+AttachCancelled:"No project selected. The file was not attached.","Проект не выбран. Файл не прикреплён.";
 AttachAfterProject:"Select a project. The file will then be attached to this draft.","Выберите проект. После этого файл прикрепится к черновику.";
 DefaultModel:"Default model","Модель по умолчанию";
 DefaultEffort:"Recommended","Рекомендуемое";

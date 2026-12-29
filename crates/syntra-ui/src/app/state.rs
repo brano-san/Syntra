@@ -41,6 +41,7 @@ impl Chat {
             persisted: true,
             inherited_access: false,
             inherited_model: false,
+            chosen_model: false,
             saving_settings: 0,
             save_failed: false,
             started: s.blocks > 0 || s.meta.external_id.is_some(),
@@ -170,7 +171,8 @@ impl Chat {
             return false;
         }
         let mut notify = false;
-        let mut timed = false;
+        let mut timed = None;
+        let mut ended = None;
         for change in b.changes.iter() {
             match change {
                 Change::Block { stream, patch } => {
@@ -179,13 +181,13 @@ impl Chat {
                         self.started = true;
                         if let Patch::FinishReply { duration, .. } = patch {
                             self.last_duration = Some(*duration);
-                            timed = true;
+                            timed = Some(patch.block().0);
                         }
                         if let Patch::Put { block, .. } = patch {
                             self.operation = crate::transcript::SidebarOperation::updated(self.operation.take(), block, &self.meta.root.path);
                             if let Body::Assistant { duration_ms: Some(ms), .. } = block.body {
                                 self.last_duration = Some(ms);
-                                timed = true;
+                                timed = Some(block.id.0);
                             }
                             self.meta.active_ms = self.meta.active_ms.max(block.at_ms);
                             if let Body::User { key, delivery, text, attachments, .. } = &block.body {
@@ -227,7 +229,7 @@ impl Chat {
                         s.view.sync(applied, &s.document);
                     }
                 }
-                Change::Turn(_) => {}
+                Change::Turn(turn) => ended = Some(turn.first..turn.end),
                 Change::Workers(w) => {
                     notify |= self.status.failure.is_none() && attention::worker_completed(&self.workers, w, prefs);
                     self.workers.clone_from(w);
@@ -255,7 +257,12 @@ impl Chat {
                     } else if self.status.turn.as_ref().map(|t| &t.id) != st.turn.as_ref().map(|t| &t.id) {
                         self.last_duration = None;
                     }
-                    if !timed && st.finished_turns > self.status.finished_turns + u32::from(self.status.turn.is_some()) {
+                    let finished = st.finished_turns.saturating_sub(self.status.finished_turns);
+                    let untimed = match timed {
+                        Some(block) => finished > 0 && (st.last_outcome != Some(TurnOutcome::Completed) || ended.as_ref().is_some_and(|turn| !turn.contains(&block))),
+                        None => finished > u32::from(self.status.turn.is_some()),
+                    };
+                    if untimed {
                         self.last_duration = None;
                     }
                     notify |= self.notice.session(&self.status, st, &self.workers, prefs);
@@ -430,6 +437,7 @@ impl App {
                         c.meta.settings = saved.settings;
                         c.inherited_access = saved.inherited_access;
                         c.inherited_model = saved.inherited_model;
+                        c.chosen_model = !saved.inherited_model;
                         c.editor = Editor::from_draft(saved.draft);
                     }
                 }
@@ -457,6 +465,7 @@ impl App {
             }
             Update::QueueRemoved { session, item, index } => {
                 if let Some(c) = self.chat_for_update(session) {
+                    c.left_queue(&item.message);
                     c.outbox.removed(item, index);
                 }
             }

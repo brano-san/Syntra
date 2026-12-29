@@ -125,14 +125,41 @@ impl App {
         }
         if self.attachment_root(id) {
             self.attach(id, effect);
-        } else if self.chats.get(&id).is_some_and(|c| c.meta.root.path.is_empty()) {
-            if self.waiting_attachments.len() >= 8 {
-                self.error(self.lang().t(L::TooMany));
-                return;
+        } else if self.hold_attachment(id, Some(effect)) && self.folder_status(id).is_none() {
+            self.error(self.lang().t(L::AttachAfterProject));
+        }
+    }
+    pub(super) fn hold_attachment(&mut self, id: SessionId, effect: Option<Effect>) -> bool {
+        if self.chats.get(&id).is_none_or(|c| !c.meta.root.path.is_empty()) {
+            return false;
+        }
+        if effect.is_none() {
+            self.waiting_attachments.retain(|(session, held)| *session != id || held.is_some());
+        }
+        if self.waiting_attachments.len() >= 8 {
+            self.error(self.lang().t(L::TooMany));
+            return false;
+        }
+        self.waiting_attachments.push((id, effect));
+        true
+    }
+    fn choosing_project(&self, id: SessionId) -> bool {
+        self.popup.as_ref().is_some_and(|p| p.kind == Panel::Select(id, Selector::Project)) || self.requests.values().any(|r| matches!(r, Request::Folder(_, Some(session)) if *session == id)) || self.folder_status(id).is_some()
+    }
+    pub(super) fn settle_attachments(&mut self, cx: &mut dyn WindowCx) {
+        if !self.waiting_attachments.is_empty() {
+            let (kept, dropped): (Vec<_>, Vec<_>) = std::mem::take(&mut self.waiting_attachments).into_iter().partition(|(id, _)| self.choosing_project(*id));
+            self.waiting_attachments = kept;
+            let l = self.lang();
+            if dropped.iter().any(|(_, held)| held.is_some()) && self.toast.as_ref().is_none_or(|(text, _)| text == l.t(L::AttachAfterProject)) {
+                self.error(l.t(L::AttachCancelled));
+                cx.request_frame();
             }
-            self.waiting_attachments.push((id, effect));
-            if self.folder_status(id).is_none() {
-                self.error(self.lang().t(L::AttachAfterProject));
+        }
+        let Some(id) = self.choosing_files.take().filter(|&id| !self.closing && self.visible_session_ids().any(|visible| visible == id)) else { return };
+        if self.can_attach(id, false) {
+            if let Some(token) = self.request(Request::Files(id)) {
+                cx.pick_files(token, self.lang().t(L::Attach), false);
             }
         }
     }
@@ -146,8 +173,11 @@ impl App {
         if ready.is_empty() || !self.persist(id) {
             return;
         }
-        for (_, effect) in ready {
-            self.attach(id, effect);
+        for (_, held) in ready {
+            match held {
+                Some(effect) => self.attach(id, effect),
+                None => self.choosing_files = Some(id),
+            }
         }
     }
     fn attach(&mut self, id: SessionId, effect: Effect) {

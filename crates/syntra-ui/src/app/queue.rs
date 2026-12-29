@@ -141,6 +141,12 @@ impl Chat {
         self.status.turn.is_some() || self.queued.is_some() || !self.outbox.state.items.is_empty()
     }
 
+    pub(super) fn left_queue(&mut self, message: &NativeId) {
+        if self.queued.as_ref().is_some_and(|(queued, _)| queued == message) {
+            self.queued = None;
+        }
+    }
+
     pub(super) fn follow_on_submit(&mut self) {
         if let Some(s) = self.streams.get_mut(&Scope::Foreground) {
             s.view.follow_on_submit();
@@ -202,7 +208,9 @@ impl Chat {
     }
 
     pub(super) fn take_draft(&mut self, mut draft: Draft) {
-        self.outbox.taking = None;
+        if let Some((item, _)) = self.outbox.taking.take() {
+            self.left_queue(&item.message);
+        }
         let current = &self.editor.draft;
         let changed = current.revision >= draft.revision;
         if changed {

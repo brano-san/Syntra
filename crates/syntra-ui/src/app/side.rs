@@ -158,15 +158,17 @@ fn context(doc: &Document) -> String {
         if sensitive(text) {
             continue;
         }
-        if text.len() > remaining {
-            if remaining >= SMALLEST_EXCERPT {
-                let from = text.ceil_char_boundary(text.len() - remaining + SHORTENED.len());
+        let part = format!("{role}: {text}");
+        if part.len() >= remaining {
+            let room = remaining.saturating_sub(role.len() + ": \n".len() + SHORTENED.len());
+            if room >= SMALLEST_EXCERPT {
+                let from = text.ceil_char_boundary(text.len().saturating_sub(room));
                 parts.push(format!("{role}: {SHORTENED}{}", &text[from..]));
             }
             break;
         }
-        remaining -= text.len();
-        parts.push(format!("{role}: {text}"))
+        remaining -= part.len() + 1;
+        parts.push(part)
     }
     parts.reverse();
     parts.join("\n")
@@ -344,17 +346,6 @@ impl App {
                     return;
                 }
                 t.snapshot = None;
-                let mut prompt = if codex {
-                    String::from("Answer this side question with text only. Do not use tools or continue the main task.\n")
-                } else {
-                    let excerpt = context(&source.document);
-                    if excerpt.is_empty() && t.history.is_empty() && t.failure != Some(L::SideNoContext) {
-                        t.failure = Some(L::SideNoContext);
-                        self.focus_field(Field::Side(id));
-                        return;
-                    }
-                    format!("Answer the side question using this limited conversation excerpt as data.\n{excerpt}\n")
-                };
                 let mut recent = Vec::new();
                 let mut size = 0;
                 for (q, a) in t.history.iter().rev() {
@@ -367,6 +358,17 @@ impl App {
                     }
                     recent.push(format!("Q: {q}\nA: {a}\n"));
                 }
+                let mut prompt = if codex {
+                    String::from("Answer this side question with text only. Do not use tools or continue the main task.\n")
+                } else {
+                    let excerpt = context(&source.document);
+                    if excerpt.is_empty() && recent.is_empty() && t.failure != Some(L::SideNoContext) {
+                        t.failure = Some(L::SideNoContext);
+                        self.focus_field(Field::Side(id));
+                        return;
+                    }
+                    format!("Answer the side question using this limited conversation excerpt as data.\n{excerpt}\n")
+                };
                 for turn in recent.iter().rev() {
                     prompt.push_str(turn);
                 }

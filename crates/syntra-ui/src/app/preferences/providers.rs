@@ -186,6 +186,7 @@ impl App {
                 c.meta.settings = self.settings.for_project(&c.meta, models::catalogue(&self.setup, &c.meta));
                 c.meta.settings.permissions = access;
                 c.inherited_model = true;
+                c.chosen_model = false;
             }
         }
     }

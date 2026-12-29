@@ -524,6 +524,7 @@ struct Chat {
     persisted: bool,
     inherited_access: bool,
     inherited_model: bool,
+    chosen_model: bool,
     saving_settings: usize,
     save_failed: bool,
     started: bool,
@@ -716,8 +717,9 @@ pub struct App {
     waiting_folders: Vec<(Option<ProjectId>, Option<SessionId>, String)>,
     folders: VecDeque<PendingFolder>,
     toast: Option<(String, Instant)>,
-    failures: VecDeque<(String, Instant)>,
-    waiting_attachments: Vec<(SessionId, Effect)>,
+    failures: VecDeque<(Option<SessionId>, String, Instant)>,
+    waiting_attachments: Vec<(SessionId, Option<Effect>)>,
+    choosing_files: Option<SessionId>,
     held: Option<String>,
     effects: Vec<Effect>,
     queue: VecDeque<Update>,
@@ -840,6 +842,7 @@ impl App {
             toast: None,
             failures: VecDeque::new(),
             waiting_attachments: Vec::new(),
+            choosing_files: None,
             held: None,
             effects: vec![],
             queue: VecDeque::new(),
@@ -884,12 +887,12 @@ impl App {
             None => message,
         };
         self.error(message);
-        if let Some(shown) = self.toast.clone() {
-            self.failures.retain(|(text, _)| *text != shown.0);
+        if let Some((message, until)) = self.toast.clone() {
+            self.failures.retain(|(id, text, _)| *id != session || *text != message);
             if self.failures.len() >= 3 {
                 self.failures.pop_front();
             }
-            self.failures.push_back(shown);
+            self.failures.push_back((session, message, until));
         }
     }
     pub fn hold(&mut self, message: Option<String>) {
@@ -936,6 +939,7 @@ impl App {
         if !self.closing {
             self.attention.flush(self.settings.window_attention, cx);
         }
+        self.settle_attachments(cx);
         if self.done && !self.quit {
             self.quit = true;
             cx.quit()

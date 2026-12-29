@@ -74,9 +74,13 @@ impl ModelInfo {
         result
     }
 
+    pub fn flagged_default(models: &[Self]) -> Option<&Self> {
+        models.iter().find(|m| m.is_default || m.id == "default")
+    }
+
     pub fn lookup<'a>(models: &'a [Self], id: Option<&str>) -> Option<&'a Self> {
         let Some(id) = id.filter(|s| *s != "default") else {
-            return models.iter().find(|m| m.is_default || m.id == "default").or_else(|| (models.len() == 1).then(|| &models[0]));
+            return Self::flagged_default(models).or_else(|| (models.len() == 1).then(|| &models[0]));
         };
         if let Some(exact) = models.iter().find(|m| m.id == id) {
             return Some(exact);
@@ -249,7 +253,7 @@ impl ProviderSettings {
         if self.model.is_some() || provider.is_acp() {
             return false;
         }
-        let Some(model) = ModelInfo::lookup(models, None).filter(|m| !m.unavailable) else { return false };
+        let Some(model) = ModelInfo::flagged_default(models).filter(|m| !m.unavailable) else { return false };
         self.model = (model.id != "default").then(|| model.id.clone());
         self.awaiting_catalog = false;
         if !self.available(models) {
