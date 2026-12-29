@@ -108,7 +108,7 @@ fn invalid_actions_rejected_and_retry_checks_again() {
             assert!(request(&mut a, r).is_empty());
         }
     }
-    for failure in [Failure::Signature, Failure::Verifier, Failure::Network, Failure::Invalid, Failure::Unsupported, Failure::Io, Failure::Busy, Failure::Restart, Failure::Processes] {
+    for failure in [Failure::Signature, Failure::Verifier, Failure::Network, Failure::Invalid, Failure::Unsupported, Failure::Io, Failure::Busy, Failure::Restart, Failure::Processes, Failure::Output] {
         a.updates.phase = Phase::Failed(failure);
         assert!(request(&mut a, UpdateRequest::Restart).is_empty());
         assert!(matches!(request(&mut a, UpdateRequest::Check).as_slice(), [Effect::Update(UpdateRequest::Check)]));
@@ -220,6 +220,10 @@ fn unsafe_folders_explain_the_problem_instead_of_naming_a_package_manager() {
         a.updates.obstacle = Some(Obstacle::Permissions("/home/me/it's/bin".into()));
         let shared = about_rows(&mut a);
         assert!(shared.contains(r"chmod go-w,ug-s '/home/me/it'\''s/bin'"), "{shared}");
+        a.updates.obstacle = Some(Obstacle::SpecialBits("/home/me/.local/bin".into()));
+        let special = about_rows(&mut a);
+        assert!(special.contains("setgid") && special.contains("chmod go-w,ug-s '/home/me/.local/bin'"));
+        assert!(!special.contains(if russian { "другие пользователи" } else { "Other users" }));
         a.updates.obstacle = Some(Obstacle::Owner("/home/me/.local/bin".into()));
         let owned = about_rows(&mut a);
         assert!(owned.contains("/home/me/.local/bin") && !owned.contains("chmod"));
@@ -275,5 +279,25 @@ fn a_long_startup_message_wraps_inside_the_window() {
         assert!(!text.is_empty());
         assert!(text.iter().all(|glyph| glyph.rect[0] >= 0. && glyph.rect[0] + glyph.rect[2] <= width));
         assert!(a.surface.tree.nodes.iter().any(|n| n.role == Role::Alert && n.name == message));
+    }
+}
+
+#[test]
+fn obstacle_paths_are_drawn_completely_in_a_narrow_window() {
+    let path = |tail: &str| format!("/home/somebody/{}/bin/syntra{tail}", "applications/portable".repeat(5));
+    for russian in [false, true] {
+        for obstacle in [Obstacle::Replaced as fn(String) -> Obstacle, Obstacle::Permissions, Obstacle::SpecialBits, Obstacle::Owner] {
+            let glyphs = |tail: &str| {
+                let mut a = App::new(russian);
+                a.settings.language = Language::System;
+                about(&mut a, Phase::Idle);
+                a.updates.release = None;
+                a.updates.obstacle = Some(obstacle(path(tail)));
+                let mut gfx = Gfx::new(TestText, 1024);
+                a.frame(&mut gfx, info(740., 1400.));
+                gfx.dl.instances.len()
+            };
+            assert_eq!(glyphs("abc"), glyphs("") + 3);
+        }
     }
 }

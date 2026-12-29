@@ -19,7 +19,7 @@ const CONFIRMED: &str = ".syntra-update.confirmed";
 const TOKEN: &str = "SYNTRA_UPDATE_TOKEN";
 const FAILED: &str = "SYNTRA_UPDATE_FAILED";
 const CANDIDATE: &str = if cfg!(windows) { ".exe" } else { ".new" };
-const REASONS: [(&str, Failure); 6] = [("restart", Failure::Restart), ("save", Failure::Save), ("processes", Failure::Processes), ("invalid", Failure::Invalid), ("io", Failure::Io), ("busy", Failure::Busy)];
+const REASONS: [(&str, Failure); 7] = [("restart", Failure::Restart), ("save", Failure::Save), ("processes", Failure::Processes), ("output", Failure::Output), ("invalid", Failure::Invalid), ("io", Failure::Io), ("busy", Failure::Busy)];
 const ACK_LIMIT: Duration = Duration::from_secs(60);
 
 type Hash = [u8; 32];
@@ -202,8 +202,7 @@ impl Installation {
 
     pub(crate) fn reopen(&self, reason: Failure) -> Result<(), Failure> {
         let local = self.0.as_ref().map_err(|_| Failure::Unsupported)?;
-        let _ = local.users.unlock();
-        (local.start)(&local.exe, Err(reason)).map(|_| ())
+        local.relaunch(reason, local.start)
     }
 }
 
@@ -343,12 +342,17 @@ impl Local {
     fn restart(&self, candidate: &Path, start: Start) -> Result<(), Failure> {
         let result = self.install(candidate, start);
         if let Err(reason) = result {
-            if regular(&self.exe).and_then(|f| identity(&f)) == Ok(self.original) {
-                let _ = self.users.unlock();
-                start(&self.exe, Err(reason))?;
-            }
+            self.relaunch(reason, start)?;
         }
         result
+    }
+
+    fn relaunch(&self, reason: Failure, start: Start) -> Result<(), Failure> {
+        if regular(&self.exe).and_then(|file| identity(&file)) == Ok(self.original) {
+            let _ = self.users.unlock();
+            start(&self.exe, Err(reason))?;
+        }
+        Ok(())
     }
 
     fn install(&self, candidate: &Path, start: Start) -> Result<(), Failure> {

@@ -239,8 +239,10 @@ impl Updater {
 }
 
 fn closed_cleanly(window_ok: bool, report: &ShutdownReport) -> Result<(), Failure> {
-    if !window_ok || !report.workspace_saved || !report.store_flushed || report.truncated {
+    if !window_ok || !report.workspace_saved || !report.store_flushed {
         Err(Failure::Save)
+    } else if report.truncated {
+        Err(Failure::Output)
     } else if report.left_running != Some(0) {
         Err(Failure::Processes)
     } else {

@@ -57,9 +57,15 @@ fn owned(meta: &fs::Metadata) -> bool {
 }
 
 #[cfg(unix)]
-fn private(meta: &fs::Metadata) -> bool {
+fn shared(meta: &fs::Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
-    meta.mode() & 0o6022 == 0
+    meta.mode() & 0o022 != 0
+}
+
+#[cfg(unix)]
+fn special(meta: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    meta.mode() & 0o6000 != 0
 }
 
 #[cfg(unix)]
@@ -86,8 +92,11 @@ pub(super) fn updatable(exe: &Path, home: Option<PathBuf>) -> Result<(), Option<
         if !owned(&meta) {
             return Err(Some(Obstacle::Owner(shown())));
         }
-        if !private(&meta) {
+        if shared(&meta) {
             return Err(Some(Obstacle::Permissions(shown())));
+        }
+        if special(&meta) {
+            return Err(Some(Obstacle::SpecialBits(shown())));
         }
     }
     Ok(())
@@ -146,7 +155,7 @@ fn verify(file: &File, single: bool) -> Result<(), Failure> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if !owned(&meta) || !private(&meta) || single && meta.nlink() != 1 {
+        if !owned(&meta) || shared(&meta) || special(&meta) || single && meta.nlink() != 1 {
             return Err(Failure::Invalid);
         }
     }

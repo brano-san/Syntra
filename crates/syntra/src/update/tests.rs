@@ -77,9 +77,10 @@ fn an_update_needs_saved_work_and_stopped_processes() {
     let report = |left_running, workspace_saved, store_flushed, truncated| ShutdownReport { left_running, workspace_saved, store_flushed, truncated };
     assert_eq!(closed_cleanly(true, &report(Some(0), true, true, false)), Ok(()));
     assert_eq!(closed_cleanly(false, &report(Some(0), true, true, false)), Err(Failure::Save));
-    for lost in [report(Some(0), false, true, false), report(Some(0), true, false, false), report(Some(0), true, true, true)] {
+    for lost in [report(Some(0), false, true, false), report(Some(0), true, false, false), report(Some(0), false, false, true)] {
         assert_eq!(closed_cleanly(true, &lost), Err(Failure::Save));
     }
+    assert_eq!(closed_cleanly(true, &report(None, true, true, true)), Err(Failure::Output));
     for left in [None, Some(2)] {
         assert_eq!(closed_cleanly(true, &report(left, true, true, false)), Err(Failure::Processes));
     }

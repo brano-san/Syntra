@@ -276,7 +276,7 @@ fn abandoned_downloads_are_removed_only_without_other_instances() {
 #[test]
 fn an_unclean_shutdown_reopens_the_current_version_with_the_reason() {
     use crate::update::{hand_over, Candidate};
-    for reason in [Failure::Save, Failure::Processes] {
+    for reason in [Failure::Save, Failure::Processes, Failure::Output] {
         let f = Fixture::new();
         let install = f.open();
         let path = staged(&install);
@@ -288,6 +288,28 @@ fn an_unclean_shutdown_reopens_the_current_version_with_the_reason() {
     }
 }
 
+#[test]
+fn an_unclean_shutdown_never_starts_a_build_placed_after_the_download() {
+    use crate::update::{hand_over, Candidate};
+    let f = Fixture::new();
+    let install = f.open();
+    let path = staged(&install);
+    fs::rename(&f.exe, f.dir.join("moved")).unwrap();
+    fs::write(&f.exe, OLD).unwrap();
+    private(&f.exe);
+    assert_eq!(hand_over(&install, Candidate(path.clone()), Err(Failure::Save)), Err(Failure::Save));
+    assert!(!f.exe.with_extension("relaunched").exists());
+    assert!(!path.exists());
+}
+
+#[test]
+fn every_reason_survives_the_restart_environment() {
+    for reason in [Failure::Restart, Failure::Save, Failure::Processes, Failure::Output, Failure::Invalid, Failure::Io, Failure::Busy] {
+        let names: Vec<_> = REASONS.iter().filter(|(_, failure)| *failure == reason).collect();
+        assert_eq!(names.len(), 1, "{reason:?}");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn unsafe_permissions_are_reported_separately_from_packages() {
@@ -295,12 +317,14 @@ fn unsafe_permissions_are_reported_separately_from_packages() {
     let f = Fixture::new();
     let mode = |path: &Path, mode| fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
     let shown = |path: &Path| Some(Obstacle::Permissions(path.to_string_lossy().into_owned()));
-    for (bits, safe) in [(0o755, true), (0o775, false), (0o2755, false), (0o757, false)] {
+    let special = Some(Obstacle::SpecialBits(f.root().to_string_lossy().into_owned()));
+    for (bits, obstacle) in [(0o755, None), (0o775, shown(f.root())), (0o757, shown(f.root())), (0o2775, shown(f.root())), (0o2755, special)] {
         mode(f.root(), bits);
-        assert_eq!(files::updatable(&f.exe, None), if safe { Ok(()) } else { Err(shown(f.root())) });
-        assert_eq!(f.open().obstacle(), if safe { None } else { shown(f.root()) });
-        assert_eq!(f.open().managed(), !safe);
+        assert_eq!(files::updatable(&f.exe, None), if obstacle.is_none() { Ok(()) } else { Err(obstacle.clone()) });
+        assert_eq!(f.open().managed(), obstacle.is_some());
+        assert_eq!(f.open().obstacle(), obstacle);
     }
+    mode(f.root(), 0o775);
     let marker = f.root().join(".syntra-managed");
     fs::write(&marker, []).unwrap();
     assert!(f.open().managed() && f.open().obstacle().is_none());

@@ -19,6 +19,7 @@ pub enum Failure {
     Restart,
     Save,
     Processes,
+    Output,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -47,6 +48,7 @@ pub enum Phase {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Obstacle {
     Permissions(String),
+    SpecialBits(String),
     Owner(String),
     Replaced(String),
 }
