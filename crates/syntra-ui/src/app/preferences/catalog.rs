@@ -233,7 +233,12 @@ impl App {
                 switch(say("Only in the background", "Только в фоновом режиме"), say("When the window is minimized or out of focus", "Когда окно свёрнуто или не в фокусе"), v.notifications.background_only, Setting::NotifyBackground),
                 switch(say("Other chats", "Другие чаты"), say("When Syntra is focused and the chat is hidden, unless background only", "Если Syntra в фокусе и чат скрыт, кроме режима «Только в фоне»"), v.notifications.other_chats, Setting::NotifyOthers),
                 switch(say("Sounds", "Звуки"), say("Use the system notification sound", "Системный звук уведомления"), v.notifications.sounds, Setting::NotifySounds),
-                switch(say("Chat titles", "Названия чатов"), say("Show the chat title in desktop notifications", "Показывать название чата в системных уведомлениях"), v.notifications.show_titles(), Setting::NotifyTitles),
+                switch(
+                    say("Chat titles", "Названия чатов"),
+                    say("System notifications show the title. Until renamed, it may repeat your first message.", "Название видно в уведомлениях ОС. До переименования оно может повторять первый запрос."),
+                    v.notifications.show_titles(),
+                    Setting::NotifyTitles,
+                ),
                 switch(say("Message previews", "Предпросмотр сообщений"), say("Show status and duration, never message or command text", "Статус и время работы без текста сообщений и команд"), v.notifications.previews, Setting::NotifyPreviews),
                 switch(say("Respect Do Not Disturb", "Учитывать режим «Не беспокоить»"), say("Skip delivery if detectable. System restrictions always apply.", "Пропускать при обнаружении. Ограничения ОС действуют всегда."), v.notifications.quiet, Setting::NotifyQuiet),
                 switch(say("Reply finished", "Ответ готов"), say("The main conversation has finished a turn", "Завершён ход в основном чате"), v.notifications.replies, Setting::NotifyReplies),
