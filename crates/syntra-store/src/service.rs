@@ -424,10 +424,10 @@ impl Store {
         })
     }
     pub fn save_quota(&self, v: QuotaCache) -> Result<Ticket<()>> {
-        self.action(move |db| {
-            db.execute("INSERT INTO quota_observations VALUES(1,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data", [to_record(&v)?])?;
-            Ok(())
-        })
+        self.action(move |db| write_quota(db, &v))
+    }
+    pub fn save_limits(&self, v: QuotaCache) -> Result<Ticket<()>> {
+        self.transaction(true, move |db| write_quota(db, &v))
     }
     pub fn clear_session(&self, s: SessionId, expected: u64) -> Result<Ticket<()>> {
         self.transaction(true, move |db| {
@@ -462,6 +462,11 @@ impl Store {
             Ok(())
         })
     }
+}
+
+fn write_quota(db: &Connection, cache: &QuotaCache) -> Result<()> {
+    db.execute("INSERT INTO quota_observations VALUES(1,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data", [to_record(cache)?])?;
+    Ok(())
 }
 
 fn imported_change(change: &syntra_core::session::Change, workers: Option<&syntra_core::workers::Workers>) -> bool {
@@ -787,3 +792,6 @@ fn read_loop(db: Connection, front: Receiver<Job>, back: Receiver<Job>, stop: Re
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

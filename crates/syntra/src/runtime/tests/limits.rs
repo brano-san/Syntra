@@ -150,9 +150,7 @@ fn inconclusive_quota_and_dropped_reservation_never_emit_a_send() {
             _ => advance(&mut e, 32000),
         }
         assert!(log.commands.lock().unwrap().is_empty());
-        if case != 0 {
-            assert_eq!(e.quota.continuations[0].phase, Phase::Review);
-        }
+        assert_eq!(e.quota.continuations[0].phase, if matches!(case, 0 | 3) { Phase::Automatic } else { Phase::Review });
     }
 }
 
@@ -355,4 +353,128 @@ fn reconnect_after_sleep_requires_fresh_availability_on_the_new_connection() {
     ack(&mut e, log.ticket(|w| matches!(w, Write::Reserve(A, ..))));
     assert_eq!(log.lines().len(), 1);
     assert_eq!(log.lines()[0].0, conn);
+}
+
+fn failed(e: &mut Engine, id: SessionId) {
+    event(e, id, AgentEvent::Quota(QuotaObservation { account: None, buckets: vec![], availability: QuotaAvailability::Failed { reason: "offline".into() }, plan: None, coverage: QuotaCoverage::Full { asked_ms: e.ms }, blocked: None }));
+}
+
+fn restored(from: &Engine, policy: Policy) -> (Engine, Arc<Log>) {
+    let (mut e, log) = engine();
+    e.settings.limit_policy = policy;
+    e.quota = serde_json::from_slice(&serde_json::to_vec(&from.quota).unwrap()).unwrap();
+    let next_block = e.quota.continuations[0].blocks;
+    e.saved.insert(A, (from.sessions[&A].meta.clone(), Resume { next_block, ..Default::default() }));
+    (e, log)
+}
+
+#[test]
+fn a_failed_or_unanswered_check_keeps_the_plan_and_continues_once_later() {
+    for silent in [false, true] {
+        for provider in ProviderKind::ALL {
+            let (mut e, log) = setup(provider, Policy::Automatic);
+            interrupt(&mut e, A, "one", 100_000);
+            failed(&mut e, A);
+            assert_eq!(e.quota.continuations[0].phase, Phase::Automatic);
+            advance(&mut e, 100_000);
+            let asked = log.refresh.load(Ordering::Acquire);
+            if silent {
+                advance(&mut e, 32_000);
+            } else {
+                failed(&mut e, A);
+            }
+            assert_eq!(e.quota.continuations[0].phase, Phase::Automatic);
+            advance(&mut e, 50_000);
+            assert_eq!(log.refresh.load(Ordering::Acquire), asked);
+            for _ in 0..200 {
+                advance(&mut e, 1000);
+                if log.refresh.load(Ordering::Acquire) > asked {
+                    break;
+                }
+            }
+            assert_eq!(log.refresh.load(Ordering::Acquire), asked + 1);
+            assert!(log.commands.lock().unwrap().is_empty());
+            observation(&mut e, A, None);
+            ack(&mut e, log.ticket(|w| matches!(w, Write::Reserve(..))));
+            advance(&mut e, 600_000);
+            assert_eq!(log.commands.lock().unwrap().len(), 1);
+        }
+    }
+}
+
+#[test]
+fn checks_that_never_succeed_stop_with_a_request_for_review() {
+    let (mut e, log) = setup(ProviderKind::Codex, Policy::Automatic);
+    interrupt(&mut e, A, "one", 1000);
+    let before = log.refresh.load(Ordering::Acquire);
+    for _ in 0..6 * 60 * 6 {
+        advance(&mut e, 10_000);
+        failed(&mut e, A);
+    }
+    assert_eq!(e.quota.continuations[0].phase, Phase::Review);
+    let checks = log.refresh.load(Ordering::Acquire) - before;
+    assert!((2..=40).contains(&checks), "{checks}");
+    assert!(log.commands.lock().unwrap().is_empty());
+}
+
+#[test]
+fn an_updated_cli_does_not_cancel_the_plan() {
+    let (mut e, log) = setup(ProviderKind::Claude, Policy::Automatic);
+    interrupt(&mut e, A, "one", 1000);
+    e.quota.continuations[0].version = Some("0.0.1-old".into());
+    advance(&mut e, 1000);
+    observation(&mut e, A, None);
+    ack(&mut e, log.ticket(|w| matches!(w, Write::Reserve(..))));
+    assert_eq!(log.commands.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn a_paused_review_can_be_continued_by_the_user() {
+    let (mut e, log) = setup(ProviderKind::Codex, Policy::Automatic);
+    interrupt(&mut e, A, "one", 1000);
+    e.quota.continuations[0].phase = Phase::Review;
+    advance(&mut e, 2000);
+    assert!(log.commands.lock().unwrap().is_empty());
+    choose(&mut e, A, Choice::Resume);
+    ack(&mut e, log.ticket(|w| matches!(w, Write::Reserve(..))));
+    assert_eq!(log.commands.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn a_reset_that_passed_while_closed_asks_before_sending() {
+    for (delay, wait, expected) in [(1000, 5000, Phase::Question), (0, 5000, Phase::Question), (100_000, 5000, Phase::Automatic)] {
+        let (mut e, _) = setup(ProviderKind::Codex, Policy::Automatic);
+        interrupt(&mut e, A, "one", delay);
+        assert_eq!(e.quota.continuations[0].phase, Phase::Automatic);
+        let (mut next, log) = restored(&e, Policy::Automatic);
+        next.ms = e.ms + wait;
+        next.restore_limits();
+        assert_eq!(next.quota.continuations[0].phase, expected);
+        if expected == Phase::Question {
+            advance(&mut next, 600_000);
+            assert!(log.commands.lock().unwrap().is_empty());
+            assert!(!next.sessions.contains_key(&A));
+            assert_eq!(next.quota.continuations[0].phase, Phase::Question);
+        }
+    }
+}
+
+#[test]
+fn the_sent_instruction_is_recorded_in_the_chat_and_choices_are_saved_durably() {
+    let (mut e, log) = setup(ProviderKind::Codex, Policy::Automatic);
+    interrupt(&mut e, A, "one", 1000);
+    advance(&mut e, 1000);
+    observation(&mut e, A, None);
+    ack(&mut e, log.ticket(|w| matches!(w, Write::Reserve(..))));
+    let (key, sent) = match log.commands.lock().unwrap().as_slice() {
+        [(A, AgentCommand::Send { message, text, .. })] => (message.clone(), text.to_string()),
+        other => panic!("{other:?}"),
+    };
+    event(&mut e, A, AgentEvent::TurnStarted { turn: "next".into(), origin: TurnOrigin::User { message: key } });
+    assert!(e.sessions[&A].state.transcript().live().any(|b| matches!(&b.body, Body::Notice { detail: Some(detail), .. } if *detail == sent)));
+    let (mut e, log) = setup(ProviderKind::Codex, Policy::Ask);
+    interrupt(&mut e, A, "one", 1000);
+    choose(&mut e, A, Choice::Cancel);
+    let ticket = log.ticket(|w| matches!(w, Write::Limits(cache) if cache.continuations[0].phase == Phase::Paused));
+    ack(&mut e, ticket);
 }

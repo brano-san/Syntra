@@ -81,12 +81,15 @@ fn same_conversation_is_continued_once_only_after_consent_and_real_refresh() {
     policy(&shop, LimitPolicy::Automatic);
     let mut s = Stage::open(false, 1600, 900, 1.);
     s.wait_text("Continue now");
-    s.say(0, &format!("limit {}", now() + 4));
-    s.wait_text("Scheduled for");
+    let reset = now() + 12;
+    s.say(0, &format!("limit {reset}"));
+    s.wait_text("Syntra will send");
     s.close();
     let before = snapshot();
     assert_eq!(before.quota.continuations[0].phase, LimitPhase::Automatic);
     let mut s = Stage::open(false, 1600, 900, 1.);
+    s.wait_text("Scheduled for");
+    std::thread::sleep(std::time::Duration::from_secs(reset.saturating_sub(now())));
     s.wait("restart and revalidate", |t| count(t, Role::Text, "task resumed") == 3);
     s.close();
     assert_eq!(resumed(&shop, "claude").len(), 2);
@@ -94,6 +97,24 @@ fn same_conversation_is_continued_once_only_after_consent_and_real_refresh() {
     for old in before.sessions {
         assert_eq!(after.sessions.iter().find(|s| s.meta.id == old.meta.id).unwrap().meta.external_id, old.meta.external_id);
     }
+    let mut s = Stage::open(false, 1600, 900, 1.);
+    s.wait_text("task resumed");
+    let reset = now() + 5;
+    s.say(0, &format!("limit {reset}"));
+    s.wait_text("Scheduled for");
+    s.close();
+    std::thread::sleep(std::time::Duration::from_secs(reset.saturating_sub(now()) + 1));
+    let mut s = Stage::open(false, 1600, 900, 1.);
+    s.wait_text("The reset time has passed. Continue this chat?");
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    s.settle();
+    s.shot("quota-passed-while-closed");
+    assert_eq!(resumed(&shop, "claude").len(), 2);
+    s.click(Role::Button, "Check and continue");
+    s.wait("continued after the answer", |_| resumed(&shop, "claude").len() == 3);
+    s.wait("continuation finished", |t| !has(t, Role::Button, "Stop") && !has(t, Role::Button, "Cancel"));
+    s.close();
+    assert_eq!(resumed(&shop, "claude").len(), 3);
     policy(&shop, LimitPolicy::Nothing);
     let mut s = Stage::open(false, 1600, 900, 1.);
     s.wait_text("task resumed");

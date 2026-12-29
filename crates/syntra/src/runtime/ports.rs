@@ -148,6 +148,7 @@ pub enum Write {
     Save(Effect),
     Icon { project: ProjectId, original: Option<Vec<u8>>, source: Option<Vec<u8>>, icon: syntra_ui::effect::IconState, info: Option<syntra_ui::effect::IconInfo> },
     Quota(QuotaCache),
+    Limits(QuotaCache),
     Reserve(SessionId, NativeId, QuotaCache),
     Checkpoint,
     Flush,

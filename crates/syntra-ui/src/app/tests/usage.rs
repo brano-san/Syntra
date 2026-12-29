@@ -282,3 +282,57 @@ fn unavailable_settings_cannot_mutate_saved_preferences() {
         assert_eq!(a.settings.notifications.tasks, window || desktop);
     }
 }
+
+#[test]
+fn the_limit_card_shows_the_message_and_asks_once_the_reset_has_passed() {
+    let mut a = scene(0);
+    a.settings.language = Language::English;
+    let id = a.current().unwrap();
+    let c = a.chats.get_mut(&id).unwrap();
+    c.started = true;
+    c.status = SessionStatus::default();
+    let meta = c.meta.clone();
+    let wait = |phase, resets_at_ms, resumable| Interruption {
+        session: id,
+        generation: "wait".into(),
+        limit: syntra_core::event::UsageLimit { turn: "one".into(), account: Some("fixture".into()), limit_id: "five_hour".into(), resets_at_ms, resumable, windows: vec![], blocking_ids: vec![] },
+        phase,
+        scope: meta.quota_scope(),
+        account: Some(1),
+        external: "thread".into(),
+        workspace: meta.workspace,
+        root: meta.root.clone(),
+        facts: meta.facts.clone(),
+        settings: meta.settings.clone(),
+        applied: meta.settings.clone(),
+        model: None,
+        version: None,
+        executable: None,
+        interrupted_ms: 1,
+        blocks: 0,
+    };
+    let mut show = |phase, reset, resumable| {
+        let mut next = a.quota.clone();
+        next.continuations = vec![wait(phase, reset, resumable)];
+        a.replace_quota(next);
+        frame(&mut a, 1280.);
+        frame(&mut a, 1280.);
+        let status = a.surface.tree.nodes.iter().find(|n| n.role == Role::Status && n.name.contains("5 hours")).map(|n| n.name.clone()).unwrap_or_default();
+        let choices: Vec<_> = a.surface.actions.iter().filter_map(|(_, action, _)| if let Action::LimitChoice(_, _, choice) = action { Some(*choice) } else { None }).collect();
+        (status, choices)
+    };
+    let sent = format!("Syntra will send: “{CONTINUE_INSTRUCTION}”");
+    let future = now_ms() + 3_600_000;
+    for (phase, reset) in [(LimitPhase::Question, future), (LimitPhase::Automatic, future), (LimitPhase::Question, 1000)] {
+        let (status, _) = show(phase, Some(reset), true);
+        assert!(status.contains(&sent), "{status}");
+    }
+    let (status, choices) = show(LimitPhase::Question, Some(1000), true);
+    assert!(status.starts_with("The reset time has passed. Continue this chat?") && status.contains("already continued this session elsewhere"), "{status}");
+    assert_eq!(choices, [LimitChoice::Schedule, LimitChoice::Cancel]);
+    let (_, choices) = show(LimitPhase::Review, Some(1000), true);
+    assert_eq!(choices, [LimitChoice::Refresh, LimitChoice::Resume]);
+    let (status, choices) = show(LimitPhase::Paused, Some(1000), false);
+    assert!(!status.contains("Syntra will send"));
+    assert_eq!(choices, [LimitChoice::Refresh]);
+}

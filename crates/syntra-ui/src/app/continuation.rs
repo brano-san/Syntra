@@ -79,8 +79,10 @@ impl App {
         let known = wait.limit.resets_at_ms.is_some();
         let mut actions = Vec::new();
         let ask = phase == LimitPhase::Question && (known || !wait.limit.windows.is_empty());
+        let passed = ask && wait.limit.resets_at_ms.is_some_and(|at| at <= ui.now_ms);
+        let instruction = (wait.limit.resumable && phase != LimitPhase::Dispatching).then(|| format!("{} “{CONTINUE_INSTRUCTION}”", ui.say("Syntra will send:", "Syntra отправит:")));
         if ask {
-            actions.push((LimitChoice::Schedule, ui.say("Continue after reset", "Продолжить после сброса")));
+            actions.push((LimitChoice::Schedule, if passed { ui.say("Check and continue", "Проверить и продолжить") } else { ui.say("Continue after reset", "Продолжить после сброса") }));
             actions.push((LimitChoice::Cancel, ui.say("Stay paused", "Оставить на паузе")));
         } else if phase.scheduled() {
             actions.push((LimitChoice::Cancel, ui.say("Cancel", "Отменить")));
@@ -88,7 +90,7 @@ impl App {
         }
         if phase != LimitPhase::Dispatching && (!known || !ask && !phase.scheduled()) {
             actions.push((LimitChoice::Refresh, ui.say("Refresh", "Обновить")));
-            if wait.limit.resumable && phase != LimitPhase::Review {
+            if wait.limit.resumable {
                 actions.push((LimitChoice::Resume, ui.say("Continue now", "Продолжить сейчас")));
             }
         }
@@ -102,7 +104,9 @@ impl App {
         };
         let windows = wait.limit.windows.iter().map(|m| quota::duration(l, *m)).collect::<Vec<_>>().join(" + ");
         let scope = if windows.is_empty() { scope.to_string() } else { format!("{scope} · {windows}") };
-        let heading = if ask {
+        let heading = if passed {
+            ui.say("The reset time has passed. Continue this chat?", "Время сброса прошло. Продолжить этот чат?").to_owned()
+        } else if ask {
             ui.say("Continue automatically when the limit resets?", "Продолжить автоматически после сброса лимита?").to_owned()
         } else if phase.scheduled() {
             reset.clone()
@@ -110,11 +114,13 @@ impl App {
             stage(phase, l).to_owned()
         };
         let detail = if phase.scheduled() && !known {
-            format!("{} · {}", scope, ui.say("Will continue only after availability is confirmed, including when reopened.", "Продолжим только после подтверждения доступности, в том числе при открытии."))
+            format!("{} · {}", scope, ui.say("Will continue only after availability is confirmed. After reopening, Syntra asks first.", "Продолжим только после подтверждения доступности. После перезапуска Syntra сначала спросит."))
         } else if phase.scheduled() {
-            format!("{} · {}", scope, ui.say("If Syntra is closed, it will check again when reopened.", "Если закрыть Syntra, проверка пройдёт при следующем запуске."))
+            format!("{} · {}", scope, ui.say("If Syntra is closed at reset time, it will ask before continuing.", "Если к сбросу Syntra будет закрыта, она спросит перед продолжением."))
         } else if phase == LimitPhase::Review {
             format!("{} · {}", reset, ui.say("Check the last action before continuing manually.", "Проверьте последнее действие и продолжите вручную."))
+        } else if passed {
+            format!("{} · {}", scope, ui.say("If you already continued this session elsewhere, stay paused.", "Если вы уже продолжили эту сессию в другом месте, оставьте паузу."))
         } else {
             format!("{scope} · {reset}")
         };
@@ -128,6 +134,8 @@ impl App {
         let count = paint::notice_lines(ui, &heading, width, Style::Strong, &mut lines);
         let mut details = [""; 2];
         let n = paint::notice_lines(ui, &detail, width, Style::Caption, &mut details);
+        let mut message = [""; 3];
+        let m = instruction.as_deref().map_or(0, |text| paint::notice_lines(ui, text, width, Style::Caption, &mut message));
         let widths: Vec<_> = actions.iter().map(|(_, text)| ui.measure(text, Style::Control).ceil() + 20. * k).collect();
         let mut rows = Vec::new();
         let mut offset = 0.;
@@ -141,12 +149,16 @@ impl App {
             offset += w + gap;
         }
         let buttons = if actions.is_empty() { 0. } else { (button_h + gap) * (row + 1) as f32 };
-        let height = (2. * pad + line_h * count as f32 + sub_h * n as f32 + buttons + 2. * k).min(area.h - gap);
+        let height = (2. * pad + line_h * count as f32 + sub_h * (n + m) as f32 + buttons + 2. * k).min(area.h - gap);
         let card = Rect::new(area.x, area.bottom() - gap - height, area.w, height);
         ui.gfx.dl.round_rect(card, p.input, 10. * k);
         ui.gfx.dl.outline(card, p.outline, 10. * k, k);
         let inner = card.inset(pad, 0.);
-        self.surface.put(card, Action::Disabled, Role::Status, &format!("{heading} · {detail}"));
+        let mut summary = format!("{heading} · {detail}");
+        if let Some(text) = &instruction {
+            summary.push_str(&format!("\n{text}"));
+        }
+        self.surface.put(card, Action::Disabled, Role::Status, &summary);
         let mut y = card.y + pad;
         let compact = height < buttons + line_h + 2. * pad;
         let start = card.bottom() - pad - if compact { button_h } else { buttons - gap };
@@ -158,7 +170,7 @@ impl App {
             }
         }
         y += 2. * k;
-        for line in &details[..n] {
+        for line in details[..n].iter().chain(&message[..m]) {
             if y + sub_h <= start {
                 ui.label(Rect::new(inner.x, y, width, sub_h), line, Style::Caption, p.secondary);
                 y += sub_h;

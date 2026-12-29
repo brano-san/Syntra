@@ -205,7 +205,8 @@ impl Writer {
             Write::Save(effect) => self.save(effect)?,
             Write::Icon { project, original, source, icon, info } => self.icon(project, original, source, icon, info)?,
             Write::Decision(decision) => (Some(self.store.decision(decision)?), After::Nothing),
-            Write::Quota(quota) | Write::Reserve(_, _, quota) => (Some(self.store.save_quota(quota)?), After::Nothing),
+            Write::Quota(quota) => (Some(self.store.save_quota(quota)?), After::Nothing),
+            Write::Limits(quota) | Write::Reserve(_, _, quota) => (Some(self.store.save_limits(quota)?), After::Nothing),
             Write::Checkpoint | Write::Flush => (Some(self.store.request_flush()?), After::Nothing),
         };
         if let Some(ticket) = written {

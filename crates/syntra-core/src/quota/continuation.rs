@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 pub const MAX_INTERRUPTED: usize = 1024;
+pub const CONTINUE_INSTRUCTION: &str = "Continue the interrupted task from the last confirmed step in this conversation. Preserve completed work. Do not repeat actions. If the outcome of an operation is uncertain, stop and ask for review.";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
