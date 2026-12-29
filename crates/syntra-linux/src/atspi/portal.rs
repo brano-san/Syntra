@@ -16,21 +16,47 @@ const GNOME_MOUSE: &str = "org.gnome.desktop.peripherals.mouse";
 fn session() -> Option<Conn<'static>> {
     Conn::open(dbus::load()?, &dbus::session_address()?)
 }
-fn open_request(parent: &str, method: &str, target: V) -> bool {
+fn open_request(parent: &str, method: &str, target: V) -> Result<(), Refusal> {
     thread_local! {static CONNECTION:std::cell::RefCell<Option<Conn<'static>>>=const{std::cell::RefCell::new(None)};}
     CONNECTION.with_borrow_mut(|connection| {
         if !connection.as_ref().is_some_and(|c| c.drain(|_| {})) {
             *connection = session();
         }
-        connection.as_ref().and_then(|c| c.call(PORTAL, PORTAL_PATH, "org.freedesktop.portal.OpenURI", method, &[V::S(parent.into()), target, V::Props(Vec::new())])).is_some()
+        let connection = connection.as_ref().ok_or(Refusal::Missing)?;
+        connection.request(PORTAL, PORTAL_PATH, "org.freedesktop.portal.OpenURI", method, &[V::S(parent.into()), target, V::Props(Vec::new())]).map(|_| ())
     })
 }
-fn setting(namespace: &str, key: &str, v: i64) -> Option<Event> {
+fn open_directly(target: &str) -> bool {
+    use std::process::{Command, Stdio};
+    let Ok(mut child) = Command::new("xdg-open").arg(target).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else { return false };
+    let _ = std::thread::Builder::new().name("syntra-open".into()).spawn(move || child.wait());
+    true
+}
+
+#[derive(Default)]
+pub(super) struct Motion {
+    animations_off: bool,
+    reduced: bool,
+}
+
+impl Motion {
+    fn event(&self) -> Event {
+        Event::ReducedMotion(self.animations_off || self.reduced)
+    }
+}
+
+fn setting(motion: &mut Motion, namespace: &str, key: &str, v: i64) -> Option<Event> {
     match (namespace, key) {
         (APPEARANCE, "color-scheme") => Some(Event::ThemeChanged { dark: v == 1 }),
         (APPEARANCE, "contrast") => Some(Event::Contrast(v == 1)),
-        (APPEARANCE, "reduced-motion") => Some(Event::ReducedMotion(v == 1)),
-        (GNOME_INTERFACE, "enable-animations") => Some(Event::ReducedMotion(v == 0)),
+        (APPEARANCE, "reduced-motion") => {
+            motion.reduced = v == 1;
+            Some(motion.event())
+        }
+        (GNOME_INTERFACE, "enable-animations") => {
+            motion.animations_off = v == 0;
+            Some(motion.event())
+        }
         (GNOME_MOUSE, "double-click") => {
             crate::input::set_double_click_time(v);
             None
@@ -38,17 +64,17 @@ fn setting(namespace: &str, key: &str, v: i64) -> Option<Event> {
         _ => None,
     }
 }
-pub(super) fn change(args: &[Arg]) -> Option<Event> {
+pub(super) fn change(motion: &mut Motion, args: &[Arg]) -> Option<Event> {
     let [Arg::S(ns), Arg::S(key), value] = args else {
         return None;
     };
-    setting(ns, key, int(Some(value)))
+    setting(motion, ns, key, int(Some(value)))
 }
-pub(super) fn settings(bus: &Conn, post: &dyn Fn(Event)) {
+pub(super) fn settings(bus: &Conn, motion: &mut Motion, post: &dyn Fn(Event)) {
     bus.add_match("type='signal',sender='org.freedesktop.portal.Desktop',interface='org.freedesktop.portal.Settings',member='SettingChanged'");
     for (ns, key) in [(APPEARANCE, "color-scheme"), (APPEARANCE, "contrast"), (GNOME_INTERFACE, "enable-animations"), (APPEARANCE, "reduced-motion"), (GNOME_MOUSE, "double-click")] {
         if let Some(reply) = bus.call(PORTAL, PORTAL_PATH, SETTINGS, "Read", &[V::S(ns.into()), V::S(key.into())]) {
-            if let Some(e) = setting(ns, key, int(reply.first())) {
+            if let Some(e) = setting(motion, ns, key, int(reply.first())) {
                 post(e);
             }
         }
@@ -56,7 +82,12 @@ pub(super) fn settings(bus: &Conn, post: &dyn Fn(Event)) {
 }
 
 pub fn open_url(parent: &str, url: &str) -> bool {
-    uri::web_url(url) && open_request(parent, "OpenURI", V::S(url.to_owned()))
+    uri::web_url(url)
+        && match open_request(parent, "OpenURI", V::S(url.to_owned())) {
+            Ok(()) => true,
+            Err(Refusal::Missing) => open_directly(url),
+            Err(Refusal::Failed) => false,
+        }
 }
 pub fn open_path(parent: &str, path: &Path) -> bool {
     use std::os::fd::AsRawFd;
@@ -67,14 +98,28 @@ pub fn open_path(parent: &str, path: &Path) -> bool {
     if !file.metadata().is_ok_and(|m| m.is_file() || m.is_dir()) {
         return false;
     }
-    open_request(parent, "OpenFile", V::Fd(file.as_raw_fd()))
+    match open_request(parent, "OpenFile", V::Fd(file.as_raw_fd())) {
+        Ok(()) => true,
+        Err(Refusal::Missing) => uri::file_uri(path).is_some_and(|uri| open_directly(&uri)),
+        Err(Refusal::Failed) => false,
+    }
 }
 pub fn reveal(path: &Path) -> bool {
     let Some(uri) = uri::file_uri(path) else {
         return false;
     };
     let name = "org.freedesktop.FileManager1";
-    session().and_then(|c| c.call(name, "/org/freedesktop/FileManager1", name, "ShowItems", &[V::Strs(vec![uri]), V::S(String::new())])).is_some()
+    match session().ok_or(Refusal::Missing).and_then(|c| c.request(name, "/org/freedesktop/FileManager1", name, "ShowItems", &[V::Strs(vec![uri]), V::S(String::new())])) {
+        Ok(_) => true,
+        Err(Refusal::Missing) => path.exists() && path.parent().and_then(uri::file_uri).is_some_and(|folder| open_directly(&folder)),
+        Err(Refusal::Failed) => false,
+    }
+}
+pub fn notify(title: &str, body: &str) -> bool {
+    let name = "org.freedesktop.Notifications";
+    let body = body.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    let values = [V::S("Syntra".into()), V::U(0), V::S("syntra".into()), V::S(title.into()), V::S(body), V::Strs(Vec::new()), V::Props(Vec::new()), V::I(-1)];
+    session().is_some_and(|c| c.request(name, "/org/freedesktop/Notifications", name, "Notify", &values).is_ok())
 }
 fn chosen(args: &[Arg]) -> Vec<PathBuf> {
     let [Arg::I(0), Arg::L(props)] = args else { return Vec::new() };
@@ -147,5 +192,5 @@ pub fn pick(parent: &str, title: &str, folders: bool, name: Option<&str>, extens
             unsafe { libc::poll(&mut fd, 1, until.saturating_duration_since(Instant::now()).as_millis() as i32) };
         }
     }
-    None
+    Some(Vec::new())
 }

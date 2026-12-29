@@ -51,6 +51,10 @@ pub fn open_url(url: &str) -> bool {
     atspi::portal::open_url("", url)
 }
 
+pub fn notify(title: &str, body: &str) -> bool {
+    atspi::portal::notify(title, body)
+}
+
 #[derive(Debug)]
 pub enum LinuxError {
     Window(String),
@@ -58,6 +62,18 @@ pub enum LinuxError {
     DeviceLost,
     NoFonts,
     InvalidSize,
+}
+
+impl LinuxError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Window(_) => "window.failed",
+            Self::Graphics(_) => "window.graphics_failed",
+            Self::DeviceLost => "window.device_lost",
+            Self::NoFonts => "window.fonts_missing",
+            Self::InvalidSize => "window.invalid_size",
+        }
+    }
 }
 
 impl std::fmt::Display for LinuxError {

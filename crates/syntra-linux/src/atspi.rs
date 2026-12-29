@@ -368,7 +368,8 @@ fn update(hub: &mut Hub, next: Option<Win>) {
             } else if was.value != n.value && n.help.is_none() {
                 enqueue(hub, Ev::object(at.clone(), "PropertyChange", "accessible-description", 0, V::S(n.value.clone().unwrap_or_default())));
             }
-            for (name, old, new) in [("selected", was.selected, n.selected), ("expanded", was.expanded, n.expanded), ("enabled", Some(was.enabled), Some(n.enabled))] {
+            let chosen = if n.role == Role::ToggleButton { "checked" } else { "selected" };
+            for (name, old, new) in [(chosen, was.selected, n.selected), ("expanded", was.expanded, n.expanded), ("enabled", Some(was.enabled), Some(n.enabled))] {
                 if old != new {
                     enqueue(hub, state_event(at.clone(), name, new == Some(true)));
                 }
@@ -805,6 +806,12 @@ pub(crate) unsafe fn args(api: &Api, msg: *mut c_void) -> Vec<Arg> {
     read(api, &mut it)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Refusal {
+    Missing,
+    Failed,
+}
+
 fn cstr(s: &str) -> CString {
     CString::new(s).unwrap_or_default()
 }
@@ -859,22 +866,27 @@ impl<'a> Conn<'a> {
     }
 
     fn call(&self, dest: &str, path: &str, iface: &str, member: &str, values: &[V]) -> Option<Vec<Arg>> {
+        self.request(dest, path, iface, member, values).ok()
+    }
+
+    fn request(&self, dest: &str, path: &str, iface: &str, member: &str, values: &[V]) -> Result<Vec<Arg>, Refusal> {
         let api = self.api;
         // SAFETY: The private connection and its D-Bus objects remain live for these calls.
         unsafe {
             let msg = (api.new_method_call)(cstr(dest).as_ptr(), cstr(path).as_ptr(), cstr(iface).as_ptr(), cstr(member).as_ptr());
-            let msg = dbus::Message::encode(api, msg, &self.me, values)?;
+            let msg = dbus::Message::encode(api, msg, &self.me, values).ok_or(Refusal::Failed)?;
             let mut err = dbus::Error::new();
             (api.error_init)(&mut err);
             let reply = (api.call)(self.raw, msg.as_ptr(), CALL_TIMEOUT_MS, &mut err);
             drop(msg);
             if reply.is_null() {
+                let refusal = if err.service_missing() { Refusal::Missing } else { Refusal::Failed };
                 (api.error_free)(&mut err);
-                return None;
+                return Err(refusal);
             }
             let out = args(api, reply);
             (api.unref)(reply);
-            Some(out)
+            Ok(out)
         }
     }
 
@@ -1022,7 +1034,8 @@ pub(crate) fn run(address: &str, refresh: &dyn Fn(), act: &dyn Fn(WindowId, Even
     let Some(session) = Conn::open(api, address) else { return };
     session.add_match(STATUS_MATCH);
 
-    portal::settings(&session, &|event| act(1, event));
+    let mut motion = portal::Motion::default();
+    portal::settings(&session, &mut motion, &|event| act(1, event));
     let mut wanted = status(&session).unwrap_or(false);
     let mut pipe = [-1; 2];
     // SAFETY: The event descriptor and buffer remain valid during this system call.
@@ -1053,7 +1066,7 @@ pub(crate) fn run(address: &str, refresh: &dyn Fn(), act: &dyn Fn(WindowId, Even
             match text((api.member)(msg)).as_str() {
                 "PropertiesChanged" => changed = true,
                 "SettingChanged" => {
-                    if let Some(event) = portal::change(&args(api, msg)) {
+                    if let Some(event) = portal::change(&mut motion, &args(api, msg)) {
                         act(1, event)
                     }
                 }

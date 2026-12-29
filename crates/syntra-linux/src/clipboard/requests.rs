@@ -65,7 +65,7 @@ impl Requests {
     pub fn pick(&mut self, token: u64, parent: &str, title: &str, folders: bool, name: Option<&str>, extensions: &'static [&'static str]) {
         let (parent, title, name) = (parent.to_owned(), title.to_owned(), name.map(str::to_owned));
         self.replies.task("syntra-chooser", &mut self.chooser, Event::Picked { token, paths: Vec::new() }, move || {
-            let mut paths = atspi::pick(&parent, &title, folders, name.as_deref(), extensions).unwrap_or_default();
+            let Some(mut paths) = atspi::pick(&parent, &title, folders, name.as_deref(), extensions) else { return Event::PickFailed { token } };
             if name.is_some() || !extensions.is_empty() {
                 paths.truncate(1);
             }

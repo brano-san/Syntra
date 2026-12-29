@@ -46,6 +46,22 @@ fn export_copies_only_dialogue_and_refuses_partial_history_or_clipboard_failure(
 }
 
 #[test]
+fn an_unavailable_file_dialog_is_reported_and_a_cancelled_one_is_not() {
+    let mut a = scene(1);
+    let mut cx = Window::default();
+    a.run(Action::Add(None), Rect::default(), &mut cx);
+    a.event(Event::Picked { token: cx.token, paths: Vec::new() }, &mut cx);
+    assert!(a.toast.is_none() && a.requests.is_empty());
+    a.run(Action::Add(None), Rect::default(), &mut cx);
+    let token = cx.token;
+    a.event(Event::PickFailed { token: token + 1 }, &mut cx);
+    assert!(a.toast.is_none() && !a.requests.is_empty());
+    a.event(Event::PickFailed { token }, &mut cx);
+    assert_eq!(a.toast.as_ref().unwrap().0, a.lang().t(L::NoSystemDialog));
+    assert!(a.requests.is_empty());
+}
+
+#[test]
 fn export_cancellation_targets_only_the_active_file_and_preserves_input() {
     let mut a = scene(1);
     let id = a.current().unwrap();
