@@ -125,7 +125,7 @@ fn tools(launch: &Launch) -> Option<(String, PathBuf)> {
     Some((exe, cli))
 }
 
-pub(super) fn command(prefix: &Path, ticket: &Ticket, launch: &Launch) -> Option<(String, Launch)> {
+pub(super) fn command(prefix: &Path, ticket: &Ticket, launch: &Launch) -> Option<(String, Launch, Option<Launch>)> {
     let (node, cli) = tools(launch)?;
     let (name, _, _) = package(ticket.provider)?;
     let home = Path::new(&launch.cwd);
@@ -147,7 +147,6 @@ pub(super) fn command(prefix: &Path, ticket: &Ticket, launch: &Launch) -> Option
     command.env = vec![("PATH".into(), Some(path.into_string().ok()?))];
     command.args = vec![
         cli.to_str()?.into(),
-        "install".into(),
         "--global".into(),
         format!("--prefix={}", prefix.to_str()?),
         "--registry=https://registry.npmjs.org/".into(),
@@ -155,9 +154,9 @@ pub(super) fn command(prefix: &Path, ticket: &Ticket, launch: &Launch) -> Option
         "--no-audit".into(),
         "--no-fund".into(),
         "--fetch-retries=0".into(),
+        format!("--fetch-timeout={}", NPM_STAGE_TIMEOUT.as_millis()),
         "--logs-max=0".into(),
         "--no-update-notifier".into(),
-        "--include=optional".into(),
     ];
     for option in ["userconfig", "globalconfig"] {
         let disabled = bin.join(format!(".syntra-disabled-{option}"));
@@ -166,9 +165,25 @@ pub(super) fn command(prefix: &Path, ticket: &Ticket, launch: &Launch) -> Option
         }
         command.args.push(format!("--{option}={}", disabled.to_str()?));
     }
+    let cache = cache_command(&command, ticket)?;
+    command.args.extend(["install", "--prefer-offline", "--include=optional"].map(str::to_owned));
     if ticket.provider == ProviderKind::Codex {
         command.args.push("--ignore-scripts".into());
     }
     command.args.push(format!("{name}@{}", ticket.latest));
-    Some((node, command))
+    Some((node, command, Some(cache)))
+}
+
+pub(super) fn cache_command(base: &Launch, ticket: &Ticket) -> Option<Launch> {
+    let (name, _, _) = package(ticket.provider)?;
+    let platform = platform(ticket.provider);
+    let version = &ticket.latest;
+    let native = match ticket.provider {
+        ProviderKind::Codex => format!("{name}@{version}-{platform}"),
+        ProviderKind::Claude => format!("{name}-{platform}@{version}"),
+        ProviderKind::Acp(_) => return None,
+    };
+    let mut cache = base.clone();
+    cache.args.extend(["cache".into(), "add".into(), format!("{name}@{version}"), native]);
+    Some(cache)
 }

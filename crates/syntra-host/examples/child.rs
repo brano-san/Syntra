@@ -2,8 +2,29 @@ use std::io::{self, Read, Write};
 use std::process::{Command, ExitCode, Stdio};
 
 fn main() -> io::Result<ExitCode> {
+    #[cfg(unix)]
+    if let Some(code) = syntra_host::program::run_if_asked() {
+        return Ok(code);
+    }
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
+        #[cfg(unix)]
+        Some("local-after-replacement") => {
+            std::io::stdin().read_exact(&mut [0])?;
+            let (send, receive) = crossbeam_channel::bounded(4);
+            let host = syntra_host::local::start(Box::new(move |event| {
+                let _ = send.send(event);
+            }))
+            .map_err(io::Error::other)?;
+            let wait = std::time::Duration::from_secs(5);
+            if !matches!(receive.recv_timeout(wait), Ok(syntra_host::HostEvent::Ready(_))) {
+                return Ok(ExitCode::FAILURE);
+            }
+            host.shutdown(wait);
+            if !matches!(receive.recv_timeout(wait), Ok(syntra_host::HostEvent::Drained { .. })) {
+                return Ok(ExitCode::FAILURE);
+            }
+        }
         Some("--version") if args.next().is_none() && std::env::var_os("SYNTRA_TEST_EXTRA").is_none() => println!("codex-cli 0.177.4"),
         Some("echo") => {
             io::copy(&mut io::stdin().lock(), &mut io::stdout().lock())?;

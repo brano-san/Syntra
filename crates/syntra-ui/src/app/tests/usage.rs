@@ -123,7 +123,7 @@ fn usage_refresh_all_skips_disconnected_signed_out_missing_and_disabled() {
     a.settings.codex = false;
     a.usage_tick(Instant::now());
     assert!(a.checks.is_empty());
-    a.setup.insert((ProviderKind::Claude, Target::Local, None), ProviderSetup::Missing { searched: "cli".into() });
+    a.setup.insert((ProviderKind::Claude, Target::Local, None), ProviderSetup::Missing { searched: "cli".into(), tools: None });
     a.refresh_group(None);
     assert!(calls(&mut a).is_empty());
     assert_eq!(a.usage_header().action, Action::Disabled);

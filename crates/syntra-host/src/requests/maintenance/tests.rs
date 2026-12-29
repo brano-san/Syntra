@@ -58,6 +58,44 @@ fn registry_must_publish_the_cli_for_this_platform() {
 }
 
 #[test]
+fn cache_add_targets_the_confirmed_cli_and_platform_before_installation() {
+    let base = Launch { program: Program::Path("node".into()), args: vec!["npm-cli.js".into(), "--strict-ssl=true".into()], cwd: "/tmp".into(), env: vec![] };
+    for provider in [Claude, Codex] {
+        let ticket = Ticket { provider, executable: "cli".into(), method: Method::Npm, installed: "1.0.0".into(), latest: "2.0.0".into(), channel: "latest".into() };
+        let cache = npm::cache_command(&base, &ticket).unwrap();
+        let os = if cfg!(windows) { "win32" } else { "linux" };
+        let arch = if cfg!(target_arch = "aarch64") { "arm64" } else { "x64" };
+        let suffix = if cfg!(target_env = "musl") { "-musl" } else { "" };
+        let (package, native) = if provider == Codex { ("@openai/codex@2.0.0", format!("@openai/codex@2.0.0-{os}-{arch}")) } else { ("@anthropic-ai/claude-code@2.0.0", format!("@anthropic-ai/claude-code-{os}-{arch}{suffix}@2.0.0")) };
+        assert_eq!(cache.args, ["npm-cli.js", "--strict-ssl=true", "cache", "add", package, &native]);
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn interrupted_npm_reports_the_original_prefix_after_retiring_the_launcher() {
+    const MARKER: &str = "SYNTRA_TEST_NPM_RETIRE";
+    if let Some(prefix) = std::env::var_os(MARKER) {
+        let prefix = PathBuf::from(prefix);
+        assert_eq!(prefix.parent(), Some(std::env::temp_dir().as_path()));
+        let launcher = prefix.join("fake-cli.cmd");
+        fs::File::create_new(&launcher).unwrap();
+        fs::rename(launcher, prefix.join("retired.cmd")).unwrap();
+        std::thread::sleep(Duration::from_secs(10));
+        return;
+    }
+    let base = std::env::temp_dir().join(format!("syntra-npm-timeout-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+    fs::create_dir(&base).unwrap();
+    let exe = std::env::current_exe().unwrap().to_str().unwrap().to_owned();
+    let prefix = base.to_str().unwrap().to_string();
+    let launch = Launch { program: Program::Path(exe.clone()), args: vec!["interrupted_npm_reports_the_original_prefix_after_retiring_the_launcher".into()], cwd: std::env::temp_dir().to_str().unwrap().into(), env: vec![(MARKER.into(), Some(prefix.clone()))] };
+    let result = install_command(&exe, &launch, &Installation::Npm(base.clone()), &AtomicBool::new(false), Duration::from_secs(2));
+    assert!(base.join("retired.cmd").is_file() && !base.join("fake-cli.cmd").exists());
+    assert_eq!(result, Err(Issue::NpmTimeout { prefix }));
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
 fn npm_requires_the_version_manifest_and_launcher_at_the_same_prefix() {
     let base = std::env::temp_dir().join(format!("syntra-cli-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
     let root = base.join(if cfg!(windows) { "node_modules" } else { "lib/node_modules" }).join("@anthropic-ai/claude-code");

@@ -18,8 +18,8 @@ fn setup_and_link_errors_never_show_launch_paths() {
         let reason = updates
             .iter()
             .find_map(|update| match update {
-                Update::Setup { login: None, setup: ProviderSetup::Foreign { found }, .. } if kind == HostErrorKind::ForeignExecutable => Some(found),
-                Update::Setup { login: None, setup: ProviderSetup::Missing { searched }, .. } if kind == HostErrorKind::NotFound => Some(searched),
+                Update::Setup { login: None, setup: ProviderSetup::Foreign { found, .. }, .. } if kind == HostErrorKind::ForeignExecutable => Some(found),
+                Update::Setup { login: None, setup: ProviderSetup::Missing { searched, .. }, .. } if kind == HostErrorKind::NotFound => Some(searched),
                 Update::Setup { login: None, setup: ProviderSetup::Failed { reason }, .. } if kind == HostErrorKind::PermissionDenied => Some(reason),
                 _ => None,
             })

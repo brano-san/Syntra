@@ -6,7 +6,10 @@ fn command_paths_and_input_are_bounded() {
         assert!(!safe_name(name))
     }
     assert!(safe_name("проект-v2.1"));
-    assert!(execute("", Utility::Daemon("update".into()), &AtomicBool::new(false)).is_err());
+    for action in ["update", "start", "restart"] {
+        let error = execute("", Utility::Daemon(action.into()), &AtomicBool::new(false)).unwrap_err();
+        assert_eq!(error.message, "invalid daemon command");
+    }
     assert!(execute("", Utility::Cloud { environment: "--help".into(), prompt: "a".into() }, &AtomicBool::new(false)).is_err());
 }
 #[test]

@@ -94,6 +94,39 @@ fn edit_review_is_refused_locally_on_protocol_four_without_breaking_git_inspecti
 }
 
 #[test]
+fn older_helpers_can_check_npm_but_never_offer_or_start_an_unprotected_install() {
+    use syntra_core::event::ProviderKind;
+    use syntra_core::maintenance::{Issue, Method, Report, Ticket};
+    let provider = ProviderKind::Codex;
+    let ticket = Ticket { executable: "cli".into(), provider, method: Method::Npm, installed: "1.0.0".into(), latest: "2.0.0".into(), channel: "latest".into() };
+    let launch = Launch { program: Program::Named("codex".into()), cwd: "/repo".into(), args: vec![], env: vec![] };
+    let (tx, commands) = bounded(4);
+    let (responses, rx) = bounded(4);
+    let (events, seen) = bounded(4);
+    let transport = Transport::channels(tx, rx);
+    transport.version.store(8, Ordering::Release);
+    let host = connect(
+        transport,
+        Box::new(move |e| {
+            let _ = events.send(e);
+        }),
+        |_| Ok(()),
+    )
+    .unwrap();
+    responses.send(FromHost::Welcome { facts: crate::server::facts() }).unwrap();
+    let wait = Duration::from_secs(2);
+    assert!(matches!(seen.recv_timeout(wait), Ok(HostEvent::Ready(_))));
+    let id = host.request(Request::Maintenance { launch: launch.clone(), provider, install: None });
+    assert!(matches!(commands.recv_timeout(wait), Ok(ToHost::Request { id: got, .. }) if got == id));
+    let report = Report { executable: "cli".into(), installed: Some("1.0.0".into()), latest: Some("2.0.0".into()), method: Method::Npm, channel: None, issue: None, ticket: Some(ticket.clone()) };
+    responses.send(FromHost::Reply { id, result: Ok(Reply::Maintenance(Box::new(report))) }).unwrap();
+    assert!(matches!(seen.recv_timeout(wait), Ok(HostEvent::Reply { result: Ok(Reply::Maintenance(r)), .. }) if r.issue == Some(Issue::Manual) && r.ticket.is_none()));
+    let id = host.request(Request::Maintenance { launch, provider, install: Some(Box::new(ticket)) });
+    assert!(matches!(seen.recv_timeout(wait), Ok(HostEvent::Reply { id: got, result: Err(HostError { kind: HostErrorKind::Unsupported, .. }) }) if got == id));
+    assert!(commands.is_empty());
+}
+
+#[test]
 fn pending_requests_are_uncertain_on_eof() {
     let (tx, commands) = bounded(4);
     let (responses, rx) = bounded(4);

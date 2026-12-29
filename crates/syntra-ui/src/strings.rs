@@ -112,7 +112,7 @@ CodexFeedback:"Feedback · save locally or --send text","Отзыв · сохр�
 UtilityReport:"Save feedback locally [description]","Сохранить отзыв локально [описание]";
 UtilityCloud:"Run a separate cloud task [prompt]","Запустить отдельную облачную задачу [запрос]";
 UtilityEnvironment:"Cloud environment [ID | default]","Облачная среда [ID | default]";
-UtilityDaemon:"Codex daemon [version | start | stop | restart]","Служба Codex [version | start | stop | restart]";
+UtilityDaemon:"Codex daemon [version | stop]","Служба Codex [version | stop]";
 UtilityTree:"Create a Git worktree [name]","Создать рабочее дерево Git [имя]";
 UtilityPrompt:"Expand a saved prompt","Развернуть сохранённый промпт";
 UtilityLogout:"Sign out on this host","Выйти из аккаунта в этой среде";

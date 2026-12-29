@@ -30,8 +30,8 @@ pub enum ProviderSetup {
     Checking,
     Ready { executable: String, version: Option<String>, models: Vec<ModelInfo>, capabilities: Capabilities },
     SignedOut { executable: String, command: String },
-    Missing { searched: String },
-    Foreign { found: String },
+    Missing { searched: String, tools: Option<syntra_core::maintenance::InstallTools> },
+    Foreign { found: String, tools: Option<syntra_core::maintenance::InstallTools> },
     Failed { reason: String },
 }
 

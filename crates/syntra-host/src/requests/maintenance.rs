@@ -1,6 +1,6 @@
 use super::*;
 use syntra_core::event::ProviderKind;
-use syntra_core::maintenance::{version, Issue, Method, Report, Ticket};
+use syntra_core::maintenance::{version, Issue, Method, Report, Ticket, NPM_STAGE_TIMEOUT};
 
 mod npm;
 mod source;
@@ -121,6 +121,17 @@ fn verify(mut report: Report, same: bool, ticket: &Ticket, succeeded: bool) -> R
     report
 }
 
+fn install_command(exe: &str, command: &Launch, installation: &Installation, stop: &AtomicBool, timeout: Duration) -> Result<(), Issue> {
+    process::isolated(exe, command, MAX_CHUNK, timeout, stop).map(|_| ()).map_err(|error| {
+        if let Installation::Npm(prefix) = installation {
+            if error == HostError::from(io::Error::from(io::ErrorKind::TimedOut)) {
+                return Issue::NpmTimeout { prefix: prefix.to_string_lossy().into_owned() };
+            }
+        }
+        Issue::Update
+    })
+}
+
 pub(super) fn run(launch: Launch, provider: ProviderKind, install: Option<&Ticket>, stop: &AtomicBool) -> Result<Report, HostError> {
     if provider.is_acp() {
         return Err(HostError::new(HostErrorKind::Unsupported, "unsupported installation"));
@@ -151,11 +162,11 @@ pub(super) fn run(launch: Launch, provider: ProviderKind, install: Option<&Ticke
         Installation::Native => {
             let mut command = prepared;
             command.args.push("update".into());
-            Some((ticket.executable.clone(), command))
+            Some((ticket.executable.clone(), command, None))
         }
         Installation::Other => None,
     };
-    let Some((exe, command)) = update else {
+    let Some((exe, command, cache)) = update else {
         report.issue = Some(Issue::Manual);
         return Ok(report);
     };
@@ -163,13 +174,27 @@ pub(super) fn run(launch: Launch, provider: ProviderKind, install: Option<&Ticke
         report.ticket = Some(ticket);
         return Ok(report);
     }
+    if let Some(cache) = cache {
+        if process::isolated(&exe, &cache, MAX_CHUNK, NPM_STAGE_TIMEOUT, stop).is_err() {
+            check(stop)?;
+            report.issue = Some(Issue::NpmDownload);
+            return Ok(report);
+        }
+    }
     let (mut current, target, _) = inspect(launch.clone(), provider, stop)?;
     if target != installation || current.executable != ticket.executable || current.installed.as_deref() != Some(&ticket.installed) || current.channel.as_deref() != Some(&ticket.channel) {
         current.issue = Some(Issue::Changed);
         return Ok(current);
     }
-    let succeeded = process::isolated(&exe, &command, MAX_CHUNK, Duration::from_secs(120), stop).is_ok();
+    let timeout = if ticket.method == Method::Npm { NPM_STAGE_TIMEOUT } else { Duration::from_secs(120) };
+    let result = install_command(&exe, &command, &installation, stop, timeout);
     check(stop)?;
+    if let Err(issue @ Issue::NpmTimeout { .. }) = result {
+        report.installed = None;
+        report.issue = Some(issue);
+        return Ok(report);
+    }
+    let succeeded = result.is_ok();
     match inspect(launch, provider, stop) {
         Ok((after, target, _)) => Ok(verify(after, target == installation, &ticket, succeeded)),
         Err(error) if error.kind == HostErrorKind::Cancelled => Err(error),

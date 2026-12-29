@@ -1,6 +1,14 @@
 use crate::event::ProviderKind;
 use serde::{Deserialize, Serialize};
 
+pub const NPM_STAGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct InstallTools {
+    pub npm: bool,
+    pub winget: bool,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum Method {
     Npm,
@@ -8,7 +16,7 @@ pub enum Method {
     Other,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum Issue {
     Version,
     Network,
@@ -17,6 +25,8 @@ pub enum Issue {
     Changed,
     Update,
     Verification,
+    NpmDownload,
+    NpmTimeout { prefix: String },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

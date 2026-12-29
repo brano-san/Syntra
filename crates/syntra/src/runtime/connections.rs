@@ -664,16 +664,20 @@ impl Engine {
             HostEvent::Spawned { connection, executable } => self.spawned(connection, executable),
             HostEvent::SpawnFailed { connection, error } => {
                 syntra_gfx::diagnostics::warn(match error.kind {
-                    HostErrorKind::NotFound => "provider.spawn.missing",
-                    HostErrorKind::ForeignExecutable => "provider.spawn.foreign",
+                    HostErrorKind::NotFound | HostErrorKind::CliMissing(_) => "provider.spawn.missing",
+                    HostErrorKind::ForeignExecutable | HostErrorKind::CliForeign(_) => "provider.spawn.foreign",
                     HostErrorKind::TargetMismatch => "provider.spawn.target",
                     HostErrorKind::PermissionDenied => "provider.spawn.permission",
                     _ => "provider.spawn.failed",
                 });
                 let Some(p) = self.processes.get(&connection) else { return };
+                let tools = match error.kind {
+                    HostErrorKind::CliMissing(tools) | HostErrorKind::CliForeign(tools) => Some(tools),
+                    _ => None,
+                };
                 let (reason, setup) = match error.kind {
-                    HostErrorKind::NotFound => (DisconnectReason::ExecutableMissing, ProviderSetup::Missing { searched: error.to_string() }),
-                    HostErrorKind::ForeignExecutable => (DisconnectReason::ExecutableMissing, ProviderSetup::Foreign { found: error.to_string() }),
+                    HostErrorKind::NotFound | HostErrorKind::CliMissing(_) => (DisconnectReason::ExecutableMissing, ProviderSetup::Missing { searched: error.to_string(), tools }),
+                    HostErrorKind::ForeignExecutable | HostErrorKind::CliForeign(_) => (DisconnectReason::ExecutableMissing, ProviderSetup::Foreign { found: error.to_string(), tools }),
                     HostErrorKind::TargetMismatch => (DisconnectReason::TargetMismatch, ProviderSetup::Failed { reason: error.to_string() }),
                     _ => (DisconnectReason::ProcessExited, ProviderSetup::Failed { reason: error.to_string() }),
                 };

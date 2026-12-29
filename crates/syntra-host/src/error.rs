@@ -102,7 +102,7 @@ impl fmt::Display for HostError {
             "invalid report text" => phrase!("Enter a report description of up to 8192 bytes.", "Введите описание проблемы объёмом до 8192 байт."),
             "invalid system time" => phrase!("The system clock is set before 1970. Correct the date to save the report.", "Системные часы показывают год до 1970. Для сохранения отчёта исправьте дату."),
             "utility output too large" => phrase!("The command returned more than 1 MiB. Check the output in the terminal.", "Команда вернула больше 1 МиБ. Проверьте результат в терминале."),
-            "invalid daemon command" => phrase!("Use version, start, stop or restart for the Codex daemon.", "Для службы Codex используйте version, start, stop или restart."),
+            "invalid daemon command" => phrase!("Use version or stop. Start or restart the Codex daemon in a terminal.", "Используйте version или stop. Запускайте и перезапускайте службу Codex в терминале."),
             "invalid cloud request" => phrase!("Check the cloud environment name and enter a prompt of up to 16 KiB.", "Проверьте имя облачного окружения и введите запрос до 16 КиБ."),
             "cloud response invalid" => phrase!("Codex Cloud returned no complete reply within 64 KiB. Check the task in Codex.", "Codex Cloud не вернул полный ответ в пределах 64 КиБ. Проверьте задачу в Codex."),
             "unsupported command or response" => phrase!("Unsupported command or unreadable CLI response. Check the arguments and CLI version.", "Команда не поддерживается или ответ CLI не читается. Проверьте аргументы и версию CLI."),
@@ -124,10 +124,10 @@ impl fmt::Display for HostError {
 
 fn fallback(kind: HostErrorKind) -> &'static str {
     match kind {
-        HostErrorKind::NotFound => phrase!("File or program not found. Check its location and PATH in the selected environment.", "Файл или программа не найдены. Проверьте расположение и PATH в выбранной среде."),
+        HostErrorKind::NotFound | HostErrorKind::CliMissing(_) => phrase!("File or program not found. Check its location and PATH in the selected environment.", "Файл или программа не найдены. Проверьте расположение и PATH в выбранной среде."),
         HostErrorKind::PermissionDenied => phrase!("Access denied. Check file and folder permissions in the selected environment.", "Нет доступа. Проверьте права на файл и папку в выбранной среде."),
         HostErrorKind::AlreadyExists => phrase!("The destination already exists. Choose a new name.", "Объект с таким именем уже существует. Выберите другое имя."),
-        HostErrorKind::ForeignExecutable => phrase!("The program belongs to another operating system. Install the CLI for the selected environment.", "Программа предназначена для другой ОС. Установите CLI для выбранной среды."),
+        HostErrorKind::ForeignExecutable | HostErrorKind::CliForeign(_) => phrase!("The program belongs to another operating system. Install the CLI for the selected environment.", "Программа предназначена для другой ОС. Установите CLI для выбранной среды."),
         HostErrorKind::TargetMismatch => phrase!("The WSL distribution or user changed. Reconnect using the original distribution and account.", "Изменился дистрибутив или пользователь WSL. Подключитесь с исходным дистрибутивом и учётной записью."),
         HostErrorKind::TooLarge => phrase!("The request exceeds the host limit. Reduce the selection or file size.", "Запрос превышает лимит исполнителя. Выберите меньше объектов или файл поменьше."),
         HostErrorKind::Cancelled => phrase!("Operation cancelled", "Операция отменена"),

@@ -434,6 +434,60 @@ fn atomic_files_cancellation_and_unicode() {
 }
 
 #[test]
+fn providers_ignore_project_paths_and_empty_search_entries() {
+    let temp = Temp::new("trusted");
+    let project = temp.0.join("repo");
+    let modules = project.join("node_modules/.bin");
+    let tools = temp.0.join("tools");
+    fs::create_dir_all(&modules).unwrap();
+    fs::create_dir(&tools).unwrap();
+    let path = std::env::join_paths([std::path::Path::new(""), std::path::Path::new("./node_modules/.bin"), &project, &modules, &tools]).unwrap().into_string().unwrap();
+    let (host, rx) = start(true);
+    for program in ["claude", "codex", "qwen"] {
+        let name = format!("{program}{}", std::env::consts::EXE_SUFFIX);
+        for dir in [&project, &modules, &tools] {
+            fs::copy(child_path(), dir.join(&name)).unwrap();
+        }
+        let mut plan = launch(&["arg", "safe"]);
+        plan.cwd = project.to_str().unwrap().into();
+        plan.program = Program::Named(program.into());
+        plan.env.push(("PATH".into(), Some(path.clone())));
+        let Reply::Resolved { executable, .. } = reply(&rx, host.request(Request::Resolve { launch: plan })).unwrap() else { panic!() };
+        assert_eq!(PathBuf::from(executable).canonicalize().unwrap(), tools.join(name).canonicalize().unwrap());
+    }
+    shutdown(&host, &rx);
+}
+
+#[cfg(unix)]
+#[test]
+fn local_host_starts_from_the_running_image_after_replacement() {
+    let temp = Temp::new("unlinked");
+    let image = temp.0.join("app");
+    fs::copy(child_path(), &image).unwrap();
+    let mut child = Command::new(&image).arg("local-after-replacement").env_remove("SYNTRA_HOST").stdin(Stdio::piped()).spawn().unwrap();
+    fs::remove_file(image).unwrap();
+    child.stdin.take().unwrap().write_all(b"x").unwrap();
+    assert!(child.wait().unwrap().success());
+}
+
+#[cfg(windows)]
+#[test]
+fn missing_cli_reports_only_tools_on_the_filtered_path_without_running_them() {
+    let temp = Temp::new("install-tools");
+    let mut plan = launch(&[]);
+    plan.program = Program::Named("claude".into());
+    plan.env.push(("Path".into(), Some(temp.0.to_str().unwrap().into())));
+    let (host, rx) = start(true);
+    for (name, npm, winget) in [("npm.cmd", false, false), ("node.exe", true, false), ("winget.exe", true, true)] {
+        fs::write(temp.0.join(name), []).unwrap();
+        host.spawn(plan.clone());
+        let HostEvent::SpawnFailed { error, .. } = rx.recv_timeout(WAIT).unwrap() else { panic!() };
+        assert_eq!(error.kind, HostErrorKind::CliMissing(syntra_core::maintenance::InstallTools { npm, winget }));
+    }
+    shutdown(&host, &rx);
+}
+
+#[test]
 fn resolve_and_spawn_agree_without_shell_quoting() {
     let temp = Temp::new("resolve");
     let executable = temp.0.join(format!("про грамма{}", std::env::consts::EXE_SUFFIX));

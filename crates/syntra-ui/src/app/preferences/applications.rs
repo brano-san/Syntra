@@ -52,6 +52,38 @@ impl Applications {
 }
 
 impl App {
+    pub(super) fn npm_recovery(&self, provider: ProviderKind, target: &Target) -> Option<Item> {
+        let entry = self.maintenance.0.get(&(provider, target.clone()))?;
+        if entry.pending.is_some() || entry.failure.is_some() {
+            return None;
+        }
+        let info = entry.report.as_deref()?;
+        let Issue::NpmTimeout { prefix } = info.issue.as_ref()? else { return None };
+        let version = info.latest.as_deref()?;
+        syntra_core::maintenance::version(version)?;
+        let install = provider.install_command()?.trim_end_matches("@latest");
+        let windows = target.is_local() && cfg!(windows);
+        let mut command = format!("{install}@{version}");
+        let ru = self.lang().0;
+        let help = if prefix.is_empty() || prefix.chars().any(char::is_control) {
+            return None;
+        } else if windows && prefix.contains(['%', '!', '&', '^', '"', '‘', '’', '‚', '‛']) {
+            let hint = if ru { "Восстановление только если npm prefix -g показывает" } else { "Restore only if npm prefix -g shows" };
+            format!("{hint} {prefix}")
+        } else {
+            let path = prefix.replace('\'', if windows { "''" } else { "'\\''" });
+            command.push_str(&format!(" --prefix '{path}'"));
+            match (windows, ru) {
+                (true, true) => "Для восстановления выполните в PowerShell",
+                (true, false) => "Run in PowerShell to restore the CLI",
+                (false, true) => "Для восстановления выполните в терминале этой среды",
+                (false, false) => "Run in this environment’s terminal to restore the CLI",
+            }
+            .into()
+        };
+        Some(Item::new(command.clone(), A::CopyCommand(command)).value(self.lang().t(L::Copy)).help(help).decor(Decor::Command))
+    }
+
     pub(super) fn maintain_provider(&mut self, provider: ProviderKind, install: Option<Box<Ticket>>) {
         let target = self.settings_target();
         if !self.settings.enabled(provider) || install.as_deref().is_some_and(|t| self.maintenance.ticket(provider, &target) != Some(t)) {
@@ -127,13 +159,15 @@ impl App {
                 Interrupted => say("Could not verify the version. Check again.", "Версия не подтверждена. Повторите проверку."),
             }
         } else if let Some(info) = report {
-            match info.issue {
+            match &info.issue {
                 Some(Issue::Version) => say("Unknown version. Check the CLI installation.", "Версия неизвестна. Проверьте установку CLI."),
                 Some(Issue::Network) => say("Cannot check releases. Check your connection.", "Выпуски недоступны. Проверьте соединение."),
                 Some(Issue::Channel) => say("Check your release channel in the CLI", "Проверьте канал обновлений в CLI"),
                 Some(Issue::Manual) => say("Update with the original package manager or installer", "Обновите через исходный менеджер пакетов или установщик"),
                 Some(Issue::Changed) => say("Installation or release changed. Check again.", "Установка или выпуск изменились. Проверьте ещё раз."),
                 Some(Issue::Update) => say("Update failed. Check access and package manager.", "Сбой обновления. Проверьте права и менеджер пакетов."),
+                Some(Issue::NpmDownload) => say("npm download failed. Installation did not start.", "Не удалось загрузить пакеты npm. Установка не началась."),
+                Some(Issue::NpmTimeout { .. }) => say("npm timed out. If the CLI is broken, use the recovery command below.", "Время установки npm истекло. Если CLI не запускается, используйте команду восстановления ниже."),
                 Some(Issue::Verification) => say("Update not verified. Check the CLI installation.", "Обновление не подтверждено. Проверьте установку CLI."),
                 None if entry.updated => say("Updated", "Обновлено"),
                 None if info.available() => say("Update available", "Доступно обновление"),

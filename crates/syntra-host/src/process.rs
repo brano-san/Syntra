@@ -88,7 +88,7 @@ fn capture_command(exe: &str, launch: &Launch, limit: usize, timeout: Duration, 
         let stop = cancel.load(Ordering::Acquire);
         if stop || Instant::now() >= deadline {
             tree.stop(true);
-            return Err(if stop { HostError::cancelled() } else { HostError::new(HostErrorKind::Io, "command timed out") });
+            return Err(if stop { HostError::cancelled() } else { io::Error::from(io::ErrorKind::TimedOut).into() });
         }
         if output.is_none() {
             match rx.recv_timeout(Duration::from_millis(10)) {

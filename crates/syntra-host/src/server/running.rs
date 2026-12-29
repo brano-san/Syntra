@@ -166,7 +166,16 @@ fn read_pipe(mut stream: impl Read, process: ProcessId, pipe: Pipe, window: &Win
 }
 
 fn supervise(process: ProcessId, mut launch: Launch, out: &Outbox, shared: Arc<Shared>, wake: Receiver<()>, kill: Receiver<()>) -> Result<Cleanup, HostError> {
-    let executable = resolve::prepare(&mut launch)?;
+    let executable = resolve::prepare(&mut launch).map_err(|mut error| {
+        if out.version >= 9 && matches!(&launch.program, Program::Named(name) if matches!(name.as_str(), "claude" | "codex" | "claude.exe" | "codex.exe")) {
+            error.kind = match error.kind {
+                HostErrorKind::NotFound if matches!(error.message.as_str(), "codex not found on PATH" | "claude not found on PATH") => HostErrorKind::CliMissing(resolve::install_tools(&launch)),
+                HostErrorKind::ForeignExecutable => HostErrorKind::CliForeign(resolve::install_tools(&launch)),
+                kind => kind,
+            };
+        }
+        error
+    })?;
     if matches!(&launch.program, Program::Named(name) if name == "claude") && launch.args.iter().any(|arg| arg == "--allow-dangerously-skip-permissions") {
         let restricted = std::env::var_os("CLAUDE_CODE_RESTRICTED").is_some();
         if restricted || cfg!(unix) && (std::env::var_os("SUDO_UID").is_some() || resolve::facts().uid == Some(0)) {

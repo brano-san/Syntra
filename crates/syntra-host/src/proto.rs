@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 pub const MAGIC: [u8; 4] = *b"SYNT";
 pub const OLDEST_VERSION: u16 = 1;
-pub const NEWEST_VERSION: u16 = 8;
+pub const NEWEST_VERSION: u16 = 9;
 pub const MAX_FRAME: usize = 1 << 20;
 pub const MAX_CHUNK: usize = 64 << 10;
 pub const STDOUT_WINDOW: u32 = 960 << 10;
@@ -69,6 +69,20 @@ pub enum FromHost {
     Drained { cleanup: Cleanup },
 }
 
+impl FromHost {
+    pub(crate) fn for_version(mut self, version: u16) -> Self {
+        use syntra_core::maintenance::{Issue, Method};
+        if version < 9 {
+            if let Self::Reply { result: Ok(Reply::Maintenance(report)), .. } = &mut self {
+                if report.method == Method::Npm && report.ticket.take().is_some() {
+                    report.issue = Some(Issue::Manual);
+                }
+            }
+        }
+        self
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Launch {
     pub program: Program,
@@ -101,6 +115,12 @@ pub enum Request {
     ReadImage { root: String, path: String, live: Option<(syntra_core::event::ProviderKind, Option<String>)>, at_ms: i64, offset: u64, expected: Option<ImageStamp> },
     Maintenance { launch: Launch, provider: syntra_core::event::ProviderKind, install: Option<Box<syntra_core::maintenance::Ticket>> },
     ProcessUsage,
+}
+
+impl Request {
+    pub(crate) fn requires_npm_protection(&self) -> bool {
+        matches!(self, Self::Maintenance { install: Some(ticket), .. } if ticket.method == syntra_core::maintenance::Method::Npm)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -179,4 +199,6 @@ pub enum HostErrorKind {
     OutcomeUnknown,
     Unsupported,
     Io,
+    CliMissing(syntra_core::maintenance::InstallTools),
+    CliForeign(syntra_core::maintenance::InstallTools),
 }

@@ -191,9 +191,12 @@ impl Session {
                 if let FromHost::Drained { cleanup } = msg {
                     return Ok(cleanup);
                 }
-                self.message(msg)?;
+                self.message(msg.for_version(transport.version.load(Ordering::Acquire)))?;
             } else if Some(index) == command {
                 match op.recv(&commands) {
+                    Ok(Action::Frame(ToHost::Request { id, ref request })) if transport.version.load(Ordering::Acquire) < 9 && request.requires_npm_protection() => {
+                        self.message(FromHost::Reply { id, result: Err(HostError::new(HostErrorKind::Unsupported, "incompatible host protocol")) })?;
+                    }
                     Ok(Action::Frame(ToHost::Request { id, request: Request::ProcessUsage })) if transport.version.load(Ordering::Acquire) < 8 => {
                         self.message(FromHost::Reply { id, result: Err(HostError::new(HostErrorKind::Unsupported, "Process usage requires host protocol 8")) })?;
                     }

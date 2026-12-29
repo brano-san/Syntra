@@ -34,7 +34,7 @@ pub(super) enum Page {
 }
 impl Page {
     const ALL: &'static [Self] = &[Self::General, Self::Appearance, Self::Chat, Self::Workspace, Self::Providers, Self::Accounts, Self::Permissions, Self::Hosts, Self::Usage, Self::Git, Self::Alerts, Self::Shortcuts, Self::Diagnostics, Self::About];
-    fn label(self, l: Lang) -> &'static str {
+    pub(super) fn label(self, l: Lang) -> &'static str {
         let (en, ru) = match self {
             Self::General => ("General", "Общие"),
             Self::Appearance => ("Appearance", "Внешний вид"),

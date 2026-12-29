@@ -92,7 +92,7 @@ fn stable_model_tabs_scroll_and_async_status() {
         let setup = match i % 3 {
             0 => ProviderSetup::Checking,
             1 => ProviderSetup::Failed { reason: "fixture".into() },
-            _ => ProviderSetup::Missing { searched: "test".into() },
+            _ => ProviderSetup::Missing { searched: "test".into(), tools: None },
         };
         a.setup.insert((ProviderKind::Codex, Target::Local, None), setup);
         key(&mut a, &mut cx, if i % 2 == 0 { Key::Right } else { Key::Left }, Mods::NONE);
@@ -456,6 +456,33 @@ fn provider_install_requires_explicit_selection_and_blocks_ordinary_exit() {
     assert!(!a.maintenance.installing());
     a.event(Event::CloseRequested, &mut cx);
     assert!(a.closing);
+}
+
+#[test]
+fn timed_out_npm_offers_a_copyable_repair_for_the_confirmed_version_only() {
+    use syntra_core::maintenance::{Issue, Method, Report};
+    for language in [Language::English, Language::Russian] {
+        let mut a = scene(0);
+        a.settings.language = language;
+        let provider = ProviderKind::Codex;
+        a.take_effects();
+        a.setting(Setting::CheckVersion(provider));
+        let effects = a.take_effects();
+        let [Effect::Maintain { request, .. }] = effects.as_slice() else { panic!() };
+        let report = Report { executable: "cli".into(), installed: None, latest: Some("2.0.0".into()), method: Method::Npm, channel: None, issue: Some(Issue::NpmTimeout { prefix: "tools folder".into() }), ticket: None };
+        a.update(Update::Maintenance { request: *request, result: Ok(Box::new(report)) });
+        a.drain();
+        a.show(Panel::Settings, Rect::default());
+        a.category(preferences::Page::Providers);
+        a.setting(Setting::Inspect(provider));
+        frame(&mut a, 1280.);
+        let rows = &a.popup.as_ref().unwrap().entries;
+        assert!(rows.iter().any(|r| r.detail.contains(if a.lang().0 { "Время установки npm истекло" } else { "npm timed out" })));
+        let command = "npm install -g @openai/codex@2.0.0 --prefix 'tools folder'";
+        assert!(rows.iter().any(|row| row.action == Action::CopyCommand(command.into())));
+        assert!(!a.maintenance.installing());
+        assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Maintain { .. })));
+    }
 }
 
 #[test]
