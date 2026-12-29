@@ -399,7 +399,7 @@ Foreign:"Install the Linux CLI inside WSL. Windows executable found","Устан
 Missing:"Not found","Не найдено";
 Clipboard:"Could not write to the clipboard. Try copying again.","Не удалось записать данные в буфер обмена. Повторите копирование.";
 ClipboardNull:"Cannot copy text containing a null character. Select a different passage.","В тексте есть нулевой символ. Выберите другой фрагмент для копирования.";
-NoSystemDialog:"The system file dialog is unavailable. Install xdg-desktop-portal with a file chooser for your desktop, such as xdg-desktop-portal-gtk, then try again.","Системный диалог выбора файлов недоступен. Установите xdg-desktop-portal и модуль выбора файлов для вашей среды, например xdg-desktop-portal-gtk, затем повторите попытку.";
+NoSystemDialog:"The system file dialog did not open or stopped responding. Check that xdg-desktop-portal and a file chooser for your desktop, such as xdg-desktop-portal-gtk, are installed, then try again.","Системный диалог выбора файлов не открылся или перестал отвечать. Проверьте, что установлены xdg-desktop-portal и модуль выбора файлов для вашей среды, например xdg-desktop-portal-gtk, затем повторите попытку.";
 FolderBusy:"64 folder requests pending. Wait for a folder to open.","Уже открываются 64 папки. Дождитесь открытия одной из них.";
 ChatLocked:"After the first message, start a new chat to change the project, environment or provider.","После первого сообщения сменить проект, среду или провайдера можно в новом чате.";
 WaitAttachments:"Wait for the attachments to finish loading.","Дождитесь подготовки вложений.";

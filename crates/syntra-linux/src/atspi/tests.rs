@@ -8,6 +8,19 @@ fn node(id: u64, parent: Option<u64>, role: Role) -> Node {
 }
 
 #[test]
+fn only_a_cancelled_portal_dialog_is_silent() {
+    let answer = |code, uris: &[&str]| {
+        let uris = Arg::L(uris.iter().map(|uri| Arg::S((*uri).into())).collect());
+        portal::chosen(&[Arg::I(code), Arg::L(vec![Arg::L(vec![Arg::S("uris".into()), Arg::L(vec![uris])])])])
+    };
+    assert_eq!(answer(0, &["file:///tmp/a%20b"]), Some(vec!["/tmp/a b".into()]));
+    assert_eq!(answer(1, &[]), Some(Vec::new()));
+    assert_eq!(answer(2, &[]), None);
+    assert_eq!(answer(0, &["sftp://host/file"]), None);
+    assert_eq!(portal::chosen(&[]), None);
+}
+
+#[test]
 fn rejects_cycles_and_duplicate_ids() {
     let root = node(4, None, Role::Window);
     for nodes in [vec![root.clone(), node(4, Some(4), Role::Pane)], vec![root, node(1, Some(2), Role::Pane), node(2, Some(1), Role::Pane)]] {

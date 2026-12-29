@@ -6,6 +6,7 @@ use crate::uri;
 const PORTAL: &str = "org.freedesktop.portal.Desktop";
 const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
 const CHOOSER_WAIT: Duration = Duration::from_secs(3600);
+const CANCELLED: i64 = 1;
 
 pub(crate) fn request_path(unique_name: &str, token: &str) -> String {
     format!("{PORTAL_PATH}/request/{}/{token}", unique_name.trim_start_matches(':').replace('.', "_"))
@@ -26,11 +27,12 @@ fn open_request(parent: &str, method: &str, target: V) -> Result<(), Refusal> {
         connection.request(PORTAL, PORTAL_PATH, "org.freedesktop.portal.OpenURI", method, &[V::S(parent.into()), target, V::Props(Vec::new())]).map(|_| ())
     })
 }
-fn open_directly(target: &str) -> bool {
+fn open_directly(target: &str, patience: Duration) -> bool {
     use std::process::{Command, Stdio};
     let Ok(mut child) = Command::new("xdg-open").arg(target).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else { return false };
-    let _ = std::thread::Builder::new().name("syntra-open".into()).spawn(move || child.wait());
-    true
+    let (sender, finished) = crossbeam_channel::bounded(1);
+    let _ = std::thread::Builder::new().name("syntra-open".into()).spawn(move || sender.send(child.wait().is_ok_and(|status| status.success())));
+    finished.recv_timeout(patience).unwrap_or(true)
 }
 
 #[derive(Default)]
@@ -81,15 +83,15 @@ pub(super) fn settings(bus: &Conn, motion: &mut Motion, post: &dyn Fn(Event)) {
     }
 }
 
-pub fn open_url(parent: &str, url: &str) -> bool {
+pub fn open_url(parent: &str, url: &str, patience: Duration) -> bool {
     uri::web_url(url)
         && match open_request(parent, "OpenURI", V::S(url.to_owned())) {
             Ok(()) => true,
-            Err(Refusal::Missing) => open_directly(url),
+            Err(Refusal::Missing) => open_directly(url, patience),
             Err(Refusal::Failed) => false,
         }
 }
-pub fn open_path(parent: &str, path: &Path) -> bool {
+pub fn open_path(parent: &str, path: &Path, patience: Duration) -> bool {
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::OpenOptionsExt;
     let Ok(file) = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY).open(path) else {
@@ -100,18 +102,18 @@ pub fn open_path(parent: &str, path: &Path) -> bool {
     }
     match open_request(parent, "OpenFile", V::Fd(file.as_raw_fd())) {
         Ok(()) => true,
-        Err(Refusal::Missing) => uri::file_uri(path).is_some_and(|uri| open_directly(&uri)),
+        Err(Refusal::Missing) => uri::file_uri(path).is_some_and(|uri| open_directly(&uri, patience)),
         Err(Refusal::Failed) => false,
     }
 }
-pub fn reveal(path: &Path) -> bool {
+pub fn reveal(path: &Path, patience: Duration) -> bool {
     let Some(uri) = uri::file_uri(path) else {
         return false;
     };
     let name = "org.freedesktop.FileManager1";
     match session().ok_or(Refusal::Missing).and_then(|c| c.request(name, "/org/freedesktop/FileManager1", name, "ShowItems", &[V::Strs(vec![uri]), V::S(String::new())])) {
         Ok(_) => true,
-        Err(Refusal::Missing) => path.exists() && path.parent().and_then(uri::file_uri).is_some_and(|folder| open_directly(&folder)),
+        Err(Refusal::Missing) => path.exists() && path.parent().and_then(uri::file_uri).is_some_and(|folder| open_directly(&folder, patience)),
         Err(Refusal::Failed) => false,
     }
 }
@@ -121,19 +123,24 @@ pub fn notify(title: &str, body: &str) -> bool {
     let values = [V::S("Syntra".into()), V::U(0), V::S("syntra".into()), V::S(title.into()), V::S(body), V::Strs(Vec::new()), V::Props(Vec::new()), V::I(-1)];
     session().is_some_and(|c| c.request(name, "/org/freedesktop/Notifications", name, "Notify", &values).is_ok())
 }
-fn chosen(args: &[Arg]) -> Vec<PathBuf> {
-    let [Arg::I(0), Arg::L(props)] = args else { return Vec::new() };
+pub(super) fn chosen(args: &[Arg]) -> Option<Vec<PathBuf>> {
+    let props = match args {
+        [Arg::I(0), Arg::L(props)] => props,
+        [Arg::I(CANCELLED), ..] => return Some(Vec::new()),
+        _ => return None,
+    };
     for pair in props {
         let Arg::L(pair) = pair else { continue };
         if let [Arg::S(key), Arg::L(value)] = pair.as_slice() {
             if key == "uris" {
                 if let [Arg::L(uris)] = value.as_slice() {
-                    return uris.iter().filter_map(|u| uri::local_path(word(Some(u)))).collect();
+                    let paths: Vec<_> = uris.iter().filter_map(|u| uri::local_path(word(Some(u)))).collect();
+                    return (!paths.is_empty()).then_some(paths);
                 }
             }
         }
     }
-    Vec::new()
+    None
 }
 pub fn pick(parent: &str, title: &str, folders: bool, name: Option<&str>, extensions: &[&str]) -> Option<Vec<PathBuf>> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -181,7 +188,7 @@ pub fn pick(parent: &str, title: &str, folders: bool, name: Option<&str>, extens
             }
         });
         if let Some(a) = answer {
-            return Some(a);
+            return a;
         }
         if !alive {
             return None;
@@ -192,5 +199,6 @@ pub fn pick(parent: &str, title: &str, folders: bool, name: Option<&str>, extens
             unsafe { libc::poll(&mut fd, 1, until.saturating_duration_since(Instant::now()).as_millis() as i32) };
         }
     }
-    Some(Vec::new())
+    conn.call(PORTAL, &handle, "org.freedesktop.portal.Request", "Close", &[]);
+    None
 }

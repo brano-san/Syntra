@@ -41,16 +41,18 @@ pub fn installed_families() -> Vec<String> {
 }
 pub use window::run;
 
+const OPENER_PATIENCE: std::time::Duration = std::time::Duration::from_secs(3);
+
 pub fn open_path(path: &std::path::Path) -> bool {
-    atspi::portal::open_path("", path)
+    atspi::portal::open_path("", path, OPENER_PATIENCE)
 }
 
 pub fn reveal_path(path: &std::path::Path) -> bool {
-    atspi::portal::reveal(path)
+    atspi::portal::reveal(path, OPENER_PATIENCE)
 }
 
 pub fn open_url(url: &str) -> bool {
-    atspi::portal::open_url("", url)
+    atspi::portal::open_url("", url, OPENER_PATIENCE)
 }
 
 pub fn notify(title: &str, body: &str) -> bool {

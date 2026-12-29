@@ -142,7 +142,7 @@ fn window_icon() -> Result<RgbaIcon, LinuxError> {
     RgbaIcon::new(rgba, frame.width, frame.height).map_err(window_error)
 }
 
-struct Proxy(EventLoopProxy, AtomicBool);
+struct Proxy(EventLoopProxy, AtomicBool, AtomicBool);
 impl Waker for Proxy {
     fn wake(&self) {
         if !self.1.swap(true, Ordering::AcqRel) {
@@ -159,6 +159,7 @@ struct Probe {
 
 struct State {
     activation: Option<Activation>,
+    wayland: bool,
     renderer: Option<Renderer>,
     alpha: bool,
     transparent: bool,
@@ -241,6 +242,7 @@ impl State {
         let placement = opts.placement.unwrap_or(Placement { x: 0, y: 0, width: size.width, height: size.height, maximized: false, monitor: [0; 2], dpi: (window.scale_factor() * 96.).round() as u32 });
         Ok(Self {
             activation: Activation::new(&*window),
+            wayland: el.is_wayland(),
             renderer: Some(renderer),
             transparent: alpha,
             effects,
@@ -285,9 +287,13 @@ impl State {
         !self.occluded && !self.minimized && size.width != 0 && size.height != 0
     }
 
-    fn redraw(&self) {
+    fn redraw(&mut self) {
         if self.drawable() {
             self.window.request_redraw();
+            if self.wayland && self.visible {
+                self.awaiting_frame = true;
+                self.probe.get_or_insert_with(|| Probe { due: Instant::now() + PROBE_STEP, left: 1, missed: 0 });
+            }
         }
     }
     fn watch_visibility(&mut self) {
@@ -307,12 +313,11 @@ impl State {
         if self.minimized || probe.left == 0 && probe.missed == 0 {
             return;
         }
-        if reported.is_none() && !self.awaiting_frame {
-            self.awaiting_frame = true;
-            self.redraw();
-        }
         probe.due = Instant::now() + PROBE_STEP;
         self.probe = Some(probe);
+        if self.wayland && !self.awaiting_frame {
+            self.redraw();
+        }
     }
     fn frame_placement(&mut self) {
         if self.minimized || !self.visible || self.window.is_minimized() == Some(true) {
@@ -484,13 +489,13 @@ impl WindowCx for Cx<'_> {
         self.state.clipboard.write(self.el, TypeHint::Image { extension_hint: Some("png") }, png)
     }
     fn open_url(&mut self, url: &str) -> bool {
-        atspi::open_url(&self.state.parent, url)
+        atspi::open_url(&self.state.parent, url, Duration::ZERO)
     }
     fn open_path(&mut self, path: &Path) -> bool {
-        atspi::open_path(&self.state.parent, path)
+        atspi::open_path(&self.state.parent, path, Duration::ZERO)
     }
     fn reveal_path(&mut self, path: &Path) -> bool {
-        atspi::reveal(path)
+        atspi::reveal(path, Duration::ZERO)
     }
     fn announce(&mut self, text: &str, urgent: bool) {
         atspi::announce(text, urgent);
@@ -855,7 +860,7 @@ impl<A: Application> ApplicationHandler for Runner<A> {
                     }
                 }
                 self.state = Some(state);
-                if !self.events.is_empty() || self.waker.1.load(Ordering::Acquire) {
+                if !self.events.is_empty() || self.waker.1.load(Ordering::Acquire) || self.waker.2.load(Ordering::Acquire) {
                     self.proxy_wake_up(el);
                 }
             }
@@ -879,6 +884,9 @@ impl<A: Application> ApplicationHandler for Runner<A> {
             } else {
                 cx.emit(&mut self.app, event);
             }
+        }
+        if self.waker.2.swap(false, Ordering::AcqRel) {
+            cx.emit(&mut self.app, Event::SessionEnding);
         }
         if self.waker.1.swap(false, Ordering::AcqRel) {
             cx.emit(&mut self.app, Event::Wake);
@@ -904,6 +912,9 @@ impl<A: Application> ApplicationHandler for Runner<A> {
             }
             return;
         }
+        if let Some(activation) = &mut state.activation {
+            activation.dispatch();
+        }
         state.check_visibility();
         Cx { state: &mut *state, el }.sync_visible(&mut self.app);
         let now = Instant::now();
@@ -923,9 +934,10 @@ impl<A: Application> ApplicationHandler for Runner<A> {
 
 fn event_loop() -> Result<EventLoop, LinuxError> {
     let set = |name| std::env::var_os(name).is_some_and(|value| !value.is_empty());
+    let replaceable = (set("WAYLAND_DISPLAY") || set("WAYLAND_SOCKET")) && set("DISPLAY");
     let mut builder = EventLoop::builder();
     builder.build().or_else(|error| {
-        if !(set("WAYLAND_DISPLAY") || set("WAYLAND_SOCKET")) || !set("DISPLAY") {
+        if !replaceable {
             return Err(window_error(error));
         }
         eprintln!("Syntra: Wayland is unavailable, using X11: {error}");
@@ -936,15 +948,14 @@ fn event_loop() -> Result<EventLoop, LinuxError> {
 
 pub fn run<A: Application>(app: A, options: WindowOptions) -> Result<(), LinuxError> {
     let mut event_loop = event_loop()?;
-    let waker = Arc::new(Proxy(event_loop.create_proxy(), AtomicBool::new(false)));
+    let waker = Arc::new(Proxy(event_loop.create_proxy(), AtomicBool::new(false), AtomicBool::new(false)));
     let (send, events) = crossbeam_channel::bounded(128);
     let sender = send.clone();
     let proxy = waker.clone();
-    let (ending, ended) = (send.clone(), waker.clone());
+    let ending = waker.clone();
     let watched = crate::signals::on_terminate(move || {
-        if ending.send_timeout(Event::SessionEnding, Duration::from_secs(1)).is_ok() {
-            ended.0.wake_up();
-        }
+        ending.2.store(true, Ordering::Release);
+        ending.0.wake_up();
     });
     if let Err(error) = watched {
         eprintln!("Syntra: cannot watch for the end of the session: {error}");

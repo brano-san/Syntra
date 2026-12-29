@@ -38,7 +38,7 @@ impl Clipboard {
     }
     pub fn hand_over(&self, el: &dyn ActiveEventLoop) -> Option<Handoff> {
         let data = self.owned.upgrade().filter(|_| !el.is_wayland())?;
-        Handoff::start(el.create_proxy(), if data.kind == PNG { &[c"image/png"] } else { &[c"UTF8_STRING", c"text/plain;charset=utf-8", c"text/plain"] })
+        Handoff::start(el.create_proxy(), data)
     }
     pub fn cancel(&mut self) {
         self.primary = None;

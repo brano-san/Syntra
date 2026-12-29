@@ -5,6 +5,7 @@ pub const ROOT_MANAGER: c_long = 1 << 19 | 1 << 20;
 pub const PROPERTY_CHANGES: c_long = 1 << 22;
 pub const MAP_REQUEST: c_int = 20;
 pub const CONFIGURE_REQUEST: c_int = 23;
+pub const PROPERTY_NOTIFY: c_int = 28;
 pub const SELECTION_REQUEST: c_int = 30;
 pub const SELECTION_NOTIFY: c_int = 31;
 pub const CLIENT_MESSAGE: c_int = 33;

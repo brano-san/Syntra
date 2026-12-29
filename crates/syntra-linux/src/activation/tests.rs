@@ -35,12 +35,15 @@ impl Compositor {
     }
 
     fn activation(mut self) -> std::io::Result<(String, u32, u32)> {
-        let mut registries = Vec::new();
+        let (mut registries, mut late) = (Vec::new(), None);
         let (mut compositor, mut manager, mut surface) = (0, 0, 0);
         loop {
             let (object, opcode, body) = self.receive()?;
             match (object, opcode) {
                 (1, 0) => {
+                    if let Some(registry) = late.take_if(|_| manager != 0) {
+                        self.global(registry, 3, "wl_output")?;
+                    }
                     self.send(word(&body, 0), 0, &0u32.to_ne_bytes())?;
                     self.send(1, 1, &body[..4])?;
                 }
@@ -48,6 +51,9 @@ impl Compositor {
                     registries.push(word(&body, 0));
                     self.global(word(&body, 0), 1, "wl_compositor")?;
                     self.global(word(&body, 0), 2, "xdg_activation_v1")?;
+                    if registries.len() == 2 {
+                        late = Some(word(&body, 0));
+                    }
                 }
                 (_, 0) if registries.contains(&object) => {
                     let created = word(&body, body.len() - 4);
@@ -77,7 +83,14 @@ fn a_token_activates_the_existing_surface() {
     let (globals, queue) = registry_queue_init::<Ignored>(&connection).unwrap();
     let surface = globals.bind::<WlCompositor, _, _>(&queue.handle(), 1..=1, ()).unwrap().create_surface(&queue.handle(), ());
     // SAFETY: The connection and the surface stay alive until the end of the test.
-    let activation = unsafe { Activation::attach(connection.backend().display_ptr().cast(), surface.id().as_ptr().cast()) }.unwrap();
+    let mut activation = unsafe { Activation::attach(connection.backend().display_ptr().cast(), surface.id().as_ptr().cast()) }.unwrap();
+    connection.roundtrip().unwrap();
+    let knows_late = |activation: &Activation| activation._globals.contents().with_list(|list| list.iter().any(|global| global.name == 3));
+    assert!(!knows_late(&activation));
+    activation.dispatch();
+    assert!(knows_late(&activation));
+    assert!(!activation.activate("token\0-6"));
+    assert!(!activation.activate(&"x".repeat(5000)));
     assert!(activation.activate("token-7"));
     let (token, target, created) = compositor.join().unwrap();
     assert_eq!(token, "token-7");

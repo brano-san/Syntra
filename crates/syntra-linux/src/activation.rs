@@ -7,6 +7,8 @@ use wayland_client::{delegate_noop, Connection, Dispatch, EventQueue, Proxy, Que
 use wayland_protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
 use winit::window::Window;
 
+const MAX_TOKEN: usize = 1024;
+
 struct Ignored;
 
 impl Dispatch<WlRegistry, GlobalListContents> for Ignored {
@@ -19,7 +21,7 @@ pub(crate) struct Activation {
     surface: WlSurface,
     connection: Connection,
     _globals: GlobalList,
-    _queue: EventQueue<Ignored>,
+    queue: EventQueue<Ignored>,
 }
 
 impl Activation {
@@ -37,10 +39,17 @@ impl Activation {
         let surface = WlSurface::from_id(&connection, id).ok()?;
         let (globals, queue) = registry_queue_init::<Ignored>(&connection).ok()?;
         let manager = globals.bind(&queue.handle(), 1..=1, ()).ok()?;
-        Some(Self { manager, surface, connection, _globals: globals, _queue: queue })
+        Some(Self { manager, surface, connection, _globals: globals, queue })
+    }
+
+    pub(crate) fn dispatch(&mut self) {
+        let _ = self.queue.dispatch_pending(&mut Ignored);
     }
 
     pub(crate) fn activate(&self, token: &str) -> bool {
+        if token.len() > MAX_TOKEN || token.contains('\0') {
+            return false;
+        }
         self.manager.activate(token.to_owned(), &self.surface);
         self.connection.flush().is_ok()
     }
