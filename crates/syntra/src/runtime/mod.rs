@@ -598,7 +598,7 @@ impl Engine {
             Effect::DeleteSession { session } | Effect::Queue { session, .. } | Effect::EditSession { session, .. } | Effect::SaveDraft { session, .. } | Effect::SavePendingDraft { session, .. } if self.storage.deleting(session) => {}
             Effect::OpenSession { meta, open } => self.open(meta, open),
             Effect::ForkSession(request) => self.fork_session(*request),
-            Effect::ReviewSession { parent, connection, request, source, profile } => self.separate_review(parent, connection, request, source, profile),
+            Effect::ReviewSession { parent, connection, request, source, profile, args } => self.separate_review((parent, connection, request), source, profile, args),
             Effect::SandboxClaude { session, connection, enforce } => self.restart_claude(session, connection, Some(enforce)),
             Effect::RestartClaude { session, connection } => self.restart_claude(session, connection, None),
             Effect::Reconnect { session } => self.reconnect(session),

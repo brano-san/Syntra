@@ -17,6 +17,7 @@ pub(super) struct Review {
     parent: SessionId,
     connection: ConnectionId,
     request: u64,
+    args: String,
     profile: QuotaProfile,
     meta: SessionMeta,
     phase: Phase,
@@ -43,7 +44,7 @@ impl Review {
 }
 
 impl Engine {
-    pub(super) fn separate_review(&mut self, parent: SessionId, connection: ConnectionId, request: u64, source: NativeId, profile: QuotaProfile) {
+    pub(super) fn separate_review(&mut self, (parent, connection, request): (SessionId, ConnectionId, u64), source: NativeId, profile: QuotaProfile, args: String) {
         if self.reviews.values().any(|r| r.parent == parent && r.connection == connection && r.request == request) {
             return;
         }
@@ -51,6 +52,8 @@ impl Engine {
             let status = s.state.status();
             s.connection() == Some(connection)
                 && s.meta.provider == ProviderKind::Codex
+                && args.len() <= 4096
+                && syntra_core::command::review_target(&args)
                 && status.link == Link::Ready
                 && status.ready.as_ref().is_some_and(|r| r.capabilities.separate_review && r.external_id == source)
                 && s.meta.external_id.as_ref() == Some(&source)
@@ -85,7 +88,7 @@ impl Engine {
         meta.settings.fast = false;
         meta.settings.effort = None;
         let spec = SessionSpec { cwd: meta.root.clone(), settings: meta.settings.clone(), open: Open::New { wanted: NativeId::unique() } };
-        let review = Review { parent, connection, request, profile, meta, phase: Phase::Opening, cancelled: false, deadline: Some(self.now + TIMEOUT) };
+        let review = Review { parent, connection, request, args, profile, meta, phase: Phase::Opening, cancelled: false, deadline: Some(self.now + TIMEOUT) };
         if !review.valid(self) {
             self.emit(Update::CommandResult { session: parent, connection, request, rows: None });
             return;
@@ -155,7 +158,7 @@ impl Engine {
         let valid = !r.cancelled && r.valid(self);
         let Some(r) = self.reviews.get_mut(&id) else { return };
         let Phase::Saving(ready) = std::mem::replace(&mut r.phase, Phase::Sent) else { return };
-        let (connection, parent, request) = (r.connection, r.parent, r.request);
+        let (connection, parent, request, args) = (r.connection, r.parent, r.request, std::mem::take(&mut r.args));
         r.deadline = Some(self.now + TIMEOUT);
         let meta = r.meta.clone();
         let mut slot = Session::new(meta.clone(), Open::Resume(ready.external_id.clone()), Resume::default(), self.now);
@@ -169,7 +172,7 @@ impl Engine {
             self.finish_review(id, false);
             return;
         }
-        self.command(CommandEnvelope { session: id, connection, command: AgentCommand::Codex { request, op: CodexOperation::Review, args: String::new() } });
+        self.command(CommandEnvelope { session: id, connection, command: AgentCommand::Codex { request, op: CodexOperation::Review, args } });
     }
 
     fn finish_review(&mut self, id: SessionId, success: bool) {

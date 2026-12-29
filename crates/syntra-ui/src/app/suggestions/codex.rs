@@ -58,7 +58,7 @@ fn separate(c: &Chat) -> bool {
         && !c.save_failed
         && c.saving_settings == 0
         && c.status.approvals.is_empty()
-        && slash::parse(&c.editor.draft.text).is_some_and(|(name, args)| name.eq_ignore_ascii_case("review") && args.trim().is_empty())
+        && slash::parse(&c.editor.draft.text).is_some_and(|(name, args)| name.eq_ignore_ascii_case("review") && syntra_core::command::review_target(args))
 }
 
 pub(super) fn entries(app: &App, c: &Chat, key: u64) -> Vec<Item> {
@@ -195,7 +195,7 @@ impl App {
                 self.error(self.lang().t(L::SlashExpired));
                 return;
             };
-            Effect::ReviewSession { parent: id, connection, request, source, profile: q.profile }
+            Effect::ReviewSession { parent: id, connection, request, source, profile: q.profile, args: args.trim().to_owned() }
         } else {
             let command = AgentCommand::Codex { request, op: q.op, args: args.trim().to_owned() };
             Effect::Agent(CommandEnvelope { session: id, connection, command })

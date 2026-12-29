@@ -251,8 +251,12 @@ fn separate_review_requires_the_current_protocol_connection_and_unchanged_draft(
         assert!(duplicate(&a).is_none());
         assert!(p.entries.iter().any(|r| r.name.contains(if russian { "только в этом чате" } else { "Only available in this chat" })));
         a.chats.get_mut(&id).unwrap().status.ready.as_mut().unwrap().capabilities.separate_review = true;
+        for custom in ["/review check the parser", "/review --commit main"] {
+            invoke(&mut a, custom);
+            assert!(duplicate(&a).is_none());
+        }
         invoke(&mut a, "/review --base main");
-        assert!(duplicate(&a).is_none());
+        assert!(duplicate(&a).is_some());
         invoke(&mut a, "/review");
         let action = duplicate(&a).unwrap();
         assert!(a.popup.as_ref().unwrap().confirmation());
@@ -275,5 +279,87 @@ fn separate_review_requires_the_current_protocol_connection_and_unchanged_draft(
         a.run(action.clone(), Rect::default(), &mut cx);
         a.run(action, Rect::default(), &mut cx);
         assert_eq!(a.take_effects().iter().filter(|e| matches!(e, Effect::ReviewSession { parent, .. } if *parent == id)).count(), 1);
+    }
+}
+
+fn review_scene() -> (App, SessionId) {
+    let mut a = scene(1);
+    a.settings.language = Language::English;
+    let id = a.current().unwrap();
+    let c = a.chats.get_mut(&id).unwrap();
+    c.meta.provider = ProviderKind::Codex;
+    c.status.turn = None;
+    c.status.approvals.clear();
+    c.meta.external_id = c.status.ready.as_ref().map(|r| r.external_id.clone());
+    c.status.ready.as_mut().unwrap().capabilities.separate_review = true;
+    c.editor.select_all();
+    c.editor.insert("", false);
+    a.popup = None;
+    a.focus_field(Field::Composer(id));
+    a.take_effects();
+    (a, id)
+}
+
+fn write(a: &mut App, text: &str) {
+    for c in text.chars() {
+        a.event(Event::Text(c.to_string()), &mut Window::default());
+    }
+}
+
+fn targets_request(a: &mut App) -> u64 {
+    let requests: Vec<_> = a.take_effects().into_iter().filter_map(|e| if let Effect::ReadGit { request, query: syntra_core::git::GitQuery::ReviewTargets, .. } = e { Some(request) } else { None }).collect();
+    assert_eq!(requests.len(), 1);
+    requests[0]
+}
+
+fn listed(request: u64) -> Update {
+    use syntra_core::git::{GitData, ReviewCommit, ReviewTargets};
+    let targets = ReviewTargets { branches: vec!["work".into(), "main".into()], commits: vec![ReviewCommit { sha: "a".repeat(40), title: "Fix the parser".into() }], partial: false };
+    Update::GitData { request, data: Ok(GitData::ReviewTargets(Box::new(targets))) }
+}
+
+#[test]
+fn review_target_is_chosen_from_the_list_and_confirmed_separately() {
+    let press = |a: &mut App, key| a.event(Event::Key { key, mods: Mods::NONE, pressed: true, repeat: false }, &mut Window::default());
+    for (filter, steps, args) in [("", 2, "--base main"), ("parser", 1, &*format!("--commit {}", "a".repeat(40)))] {
+        let (mut a, id) = review_scene();
+        write(&mut a, "/review ");
+        let request = targets_request(&mut a);
+        a.update(listed(request));
+        write(&mut a, filter);
+        frame(&mut a, 1280.);
+        assert!(a.surface.tree.nodes.iter().any(|n| n.role == Role::ListItem && n.name.contains("Fix the parser")));
+        assert_eq!(a.surface.tree.nodes.iter().any(|n| n.role == Role::ListItem && n.name.contains("Branch · main")), filter.is_empty());
+        for _ in 0..steps {
+            press(&mut a, Key::Down);
+        }
+        press(&mut a, Key::Enter);
+        assert_eq!(a.chats[&id].editor.draft.text, format!("/review {args}"));
+        assert!(a.popup.as_ref().unwrap().confirmation());
+        assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Agent(_) | Effect::Submit(_) | Effect::ReviewSession { .. })));
+        let action = a.popup.as_ref().unwrap().entries.iter().find(|r| matches!(r.action, Action::RunSeparateReview(..))).unwrap().action.clone();
+        a.run(action, Rect::default(), &mut Window::default());
+        let effects = a.take_effects();
+        assert!(effects.iter().any(|e| matches!(e, Effect::ReviewSession { parent, args: sent, .. } if *parent == id && sent == args)));
+        assert!(!effects.iter().any(|e| matches!(e, Effect::Agent(_) | Effect::Submit(_))));
+    }
+}
+
+#[test]
+fn review_without_a_choice_keeps_the_typed_text() {
+    let press = |a: &mut App, key| a.event(Event::Key { key, mods: Mods::NONE, pressed: true, repeat: false }, &mut Window::default());
+    for (text, separate) in [("/review ", true), ("/review main loop only", false)] {
+        for failed in [false, true] {
+            let (mut a, id) = review_scene();
+            write(&mut a, "/review ");
+            let request = targets_request(&mut a);
+            a.update(if failed { Update::GitData { request, data: Err("Git is missing".into()) } } else { listed(request) });
+            write(&mut a, &text["/review ".len()..]);
+            press(&mut a, Key::Enter);
+            assert_eq!(a.chats[&id].editor.draft.text, text);
+            let popup = a.popup.as_ref().unwrap();
+            assert!(popup.confirmation());
+            assert_eq!(popup.entries.iter().any(|r| matches!(r.action, Action::RunSeparateReview(..))), separate);
+        }
     }
 }

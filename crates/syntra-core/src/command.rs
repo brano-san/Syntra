@@ -67,6 +67,11 @@ pub enum CodexOperation {
     Review,
 }
 
+pub fn review_target(args: &str) -> bool {
+    let args = args.trim();
+    args.is_empty() || args.strip_prefix("--base ").is_some_and(|branch| !branch.trim().is_empty()) || args.strip_prefix("--commit ").is_some_and(|sha| (7..=64).contains(&sha.len()) && sha.bytes().all(|c| c.is_ascii_hexdigit()))
+}
+
 pub fn claude_slash_name(text: &str) -> Option<&str> {
     let word = text.strip_prefix('/')?.split(char::is_whitespace).next()?;
     valid_claude_name(word).then_some(word)
