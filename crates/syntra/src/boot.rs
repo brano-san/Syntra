@@ -23,6 +23,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const DATA_VARIABLE: &str = "SYNTRA_DATA";
+const RELEASES: &str = "https://github.com/brano-san/syntra/releases";
 const HANDOVER: Duration = Duration::from_secs(12);
 const HANDOVER_STEP: Duration = Duration::from_millis(25);
 
@@ -106,9 +107,32 @@ fn open_store(path: &Path) -> Result<(Store, Option<String>)> {
             #[cfg(windows)]
             Err(syntra_store::Error::Locked) if instance::activate(path) || path.canonicalize().is_ok_and(|resolved| instance::activate(&resolved)) => return Err(Error::Activated),
             Err(syntra_store::Error::Locked) if Instant::now() < deadline => thread::sleep(HANDOVER_STEP),
+            Err(syntra_store::Error::NewerSchema(version)) => return Err(newer_profile(path, version)),
             other => return Ok((other?, None)),
         }
     }
+}
+
+fn newer_profile(database: &Path, version: i64) -> Error {
+    let mut message = format!(
+        "{} {version}. {}\n{} {RELEASES}",
+        phrase!("A newer version of Syntra upgraded this chat history to format", "Более новая версия Syntra перевела историю чатов в формат"),
+        phrase!("Nothing was deleted.", "Данные не удалены."),
+        phrase!("To keep all messages, install the latest version:", "Чтобы сохранить все сообщения, установите последнюю версию:")
+    );
+    if let (Some(folder), Some(copy)) = (database.parent(), syntra_store::compatible_backup(database).as_deref().and_then(Path::file_name)) {
+        message.push_str(&format!(
+            "\n{} {}\n{} syntra.db, syntra.db-wal, syntra.db-shm\n{} {} {} syntra.db\n{}",
+            phrase!("To go back to the copy made before the upgrade, close Syntra and open the folder", "Чтобы вернуться к копии, созданной до перехода, закройте Syntra и откройте папку"),
+            folder.display(),
+            phrase!("Move these files to another folder, if present:", "Перенесите в другую папку файлы, если они есть:"),
+            phrase!("Then rename", "Затем переименуйте"),
+            copy.to_string_lossy(),
+            phrase!("to", "в"),
+            phrase!("Messages added after the upgrade remain only in the moved files.", "Сообщения, добавленные после перехода, останутся только в перенесённых файлах.")
+        ));
+    }
+    Error::Service(message)
 }
 
 fn mark_interrupted(store: &Store, stored: &mut syntra_store::Snapshot) -> Result<()> {
@@ -228,3 +252,6 @@ pub fn prepare() -> std::io::Result<Sender<Outlets>> {
     })?;
     Ok(sender)
 }
+
+#[cfg(test)]
+mod tests;

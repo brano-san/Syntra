@@ -104,6 +104,18 @@ pub fn writer(path: &Path) -> Result<(Connection, u64)> {
     }
 }
 
+pub fn compatible_backup(path: &Path) -> Option<PathBuf> {
+    let prefix = format!("{}.backup.", path.file_name()?.to_str()?);
+    let copies = fs::read_dir(path.parent()?).ok()?.flatten().filter(|entry| entry.file_name().to_str().and_then(|name| name.strip_prefix(&prefix)).is_some_and(|number| number.parse::<u16>().is_ok()));
+    let mut dated: Vec<_> = copies.filter_map(|entry| Some((entry.metadata().ok().filter(|meta| meta.is_file())?.modified().ok()?, entry.path()))).collect();
+    dated.sort_unstable();
+    dated.into_iter().rev().map(|(_, copy)| copy).find(|copy| stored_version(copy).is_ok_and(|version| (1..=SCHEMA_VERSION).contains(&version)))
+}
+
+fn stored_version(copy: &Path) -> Result<i64> {
+    Ok(reader(copy)?.query_row("SELECT version FROM schema_version", [], |row| row.get(0))?)
+}
+
 fn unique(path: &Path, tag: &str) -> Result<PathBuf> {
     for n in 0..1000 {
         let candidate = suffix(path, &format!(".{tag}.{n}"));
