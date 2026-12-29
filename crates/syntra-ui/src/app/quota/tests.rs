@@ -137,3 +137,23 @@ fn feedback31_ambiguous_names_do_not_bind_across_targets_or_reuse_pins() {
     assert!(signed_out.groups[0].gauges.is_empty());
     assert!(!signed_out.help.contains("example.test"));
 }
+
+#[test]
+fn a_blocked_account_shows_its_reset_and_waits_for_a_check_afterwards() {
+    let mut app = App::new(false);
+    let lang = Lang(false);
+    let mut cache = reading(3_600_000, 99.);
+    let scope = cache.entries()[0].scope.clone();
+    cache.observe(scope.clone(), 2000, QuotaObservation { account: None, plan: None, availability: QuotaAvailability::Reported, buckets: vec![], coverage: QuotaCoverage::Patch, blocked: Some(true) });
+    app.replace_quota(cache);
+    let before = Toolbar::new(&app, lang, 3000);
+    let gauge = |bar: &Toolbar| bar.groups.iter().find(|g| g.provider == ProviderKind::Codex).unwrap().gauges[0].reading;
+    assert_eq!(gauge(&before), Reading::Threshold(BucketStatus::Exhausted));
+    assert!(before.help.contains(lang.t(L::Blocked)));
+    assert!(before.help.contains(lang.t(L::ResetsIn)), "{}", before.help);
+    assert!(before.ticking);
+    let after = Toolbar::new(&app, lang, 7_200_000);
+    assert_eq!(gauge(&after), Reading::AwaitingReset);
+    assert!(!after.help.contains(lang.t(L::Blocked)));
+    assert!(!app.quota_rows(Some(&scope)).iter().any(|row| row.name == lang.t(L::Blocked)));
+}

@@ -84,7 +84,7 @@ impl App {
                         if let Some(plan) = q.plan.as_deref().filter(|s| quota::public_label(s)) {
                             detail.push(plan.to_string());
                         }
-                        if q.blocked == Some(true) {
+                        if quota::still_blocked(q, now_ms()) {
                             detail.push(l.t(L::Blocked).into())
                         } else {
                             for m in q.ordered().into_iter().take(2) {

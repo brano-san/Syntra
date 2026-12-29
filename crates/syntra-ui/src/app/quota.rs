@@ -141,6 +141,10 @@ fn updated(l: Lang, at: i64, now: i64) -> String {
     format!("{} {ago}", l.t(L::Updated))
 }
 
+pub(super) fn still_blocked(q: &QuotaEntry, now: i64) -> bool {
+    q.blocked == Some(true) && !q.block_lapsed(now)
+}
+
 fn effective_reading(reading: Reading, unavailable: bool) -> Reading {
     match reading {
         Reading::Percent { used, .. } if unavailable => Reading::Percent { used, stale: true },
@@ -258,7 +262,7 @@ impl Toolbar {
             let mut gauges = vec![];
             if !available {
                 help.push_str(if l.0 { "Аккаунт недоступен" } else { "Account unavailable" });
-            } else if q.is_some_and(|e| e.blocked == Some(true)) {
+            } else if let Some(q) = q.filter(|e| still_blocked(e, now)) {
                 help.push_str(&format!("{} · {}", provider.label(), l.t(L::Blocked)));
                 for m in q.ordered().into_iter().filter(|m| m.bucket.resets_at_ms.is_some_and(|at| at > now)).take(2) {
                     ticking = true;
@@ -801,7 +805,7 @@ impl App {
                     Action::Refresh(provider, target.clone())
                 };
                 rows.push(Item::new(l.t(L::Refresh), action.clone()).tip(format!("{label} · {title}")).decor(Decor::Usage(provider, title)));
-                if q.is_some_and(|e| e.blocked == Some(true)) {
+                if q.is_some_and(|e| still_blocked(e, now)) {
                     rows.push(Item::new(l.t(L::Blocked), Action::Disabled));
                 }
                 if let Some(e) = q.filter(|q| !q.buckets.is_empty()) {

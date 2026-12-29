@@ -283,6 +283,13 @@ impl QuotaEntry {
         true
     }
 
+    pub fn block_lapsed(&self, now_ms: i64) -> bool {
+        let exhausted = |m: &&Measured| m.bucket.status == BucketStatus::Exhausted || m.bucket.used_percent.is_some_and(|used| used >= 100.);
+        let known = self.buckets.iter().any(|m| exhausted(&m));
+        let latest = self.buckets.iter().filter(|m| !known || exhausted(m)).filter_map(|m| m.bucket.resets_at_ms).max();
+        self.blocked == Some(true) && latest.is_some_and(|reset| reset <= now_ms && self.blocked_at_ms.is_none_or(|at| reset > at))
+    }
+
     pub fn reading(&self, measured: &Measured, now_ms: i64) -> Reading {
         let bucket = &measured.bucket;
         if bucket.resets_at_ms.is_some_and(|reset| reset <= now_ms) {
