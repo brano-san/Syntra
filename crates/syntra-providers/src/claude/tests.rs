@@ -179,7 +179,7 @@ fn replay(fixture: &str, size: usize, repeat: usize) -> Replay {
         }
         state.take_batch();
     }
-    assert_eq!(a.unknown_count(), 0);
+    assert_eq!(a.unread().unknown, 0);
     assert!(state.status().turn.is_none());
     assert!(state.status().approvals.is_empty());
     Replay { state, events, account, active, origins }
@@ -734,7 +734,7 @@ fn diagnostics_errors_and_redaction() {
     input(&mut a, json!({"type":"future"}));
     let out = input(&mut a, json!({"type":"control_request","request_id":4,"request":{"subtype":"unknown"}}));
     assert_eq!(parsed(&out.lines[0])["response"]["subtype"], "error");
-    assert_eq!(a.unknown_count(), 2);
+    assert_eq!(a.unread(), crate::Unread { unknown: 2, malformed: 2 });
     let out = input(&mut a, json!({"type":"result","subtype":"error_during_execution","api_error_status":429}));
     assert!(out.account.is_empty());
     let out = input(&mut a, json!({"type":"result","subtype":"error_during_execution","api_error_status":429,"errors":["Usage limit reached"]}));

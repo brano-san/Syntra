@@ -181,6 +181,10 @@ impl CodexAdapter {
 }
 
 impl Adapter for CodexAdapter {
+    fn unread(&self) -> crate::Unread {
+        crate::Unread { unknown: self.diagnostics.unknown, malformed: self.diagnostics.malformed }
+    }
+
     fn history() -> crate::history::Capability {
         crate::history::Capability::Local { format: crate::history::Format::Codex, resume: crate::history::Resume::NewThread }
     }

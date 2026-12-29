@@ -230,6 +230,11 @@ pub fn event(code: &'static str, id: u64) {
         push(log, Work::Log(code, log.hash.hash_one(id), 0, 0, 0));
     }
 }
+pub fn count(code: &'static str, id: u64, amount: usize) {
+    if let Some(log) = LOG.get() {
+        push(log, Work::Log(code, log.hash.hash_one(id), 0, 0, amount));
+    }
+}
 pub fn warn(code: &'static str) {
     if let Some(log) = LOG.get() {
         log.emit(Kind::Warning { code })

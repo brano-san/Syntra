@@ -647,6 +647,12 @@ impl Claude {
                 self.limits()?;
                 self.answer("quota updated")
             }
+            "unknown" => {
+                for _ in 0..count(arg) {
+                    send(json!({"type":"lab_unknown"}))?;
+                }
+                self.answer("done")
+            }
             "fail" => self.finish("Simulated failure", Some("error")),
             "crash" => std::process::exit(42),
             "ignore-stdin" => {

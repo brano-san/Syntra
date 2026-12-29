@@ -155,7 +155,7 @@ pub struct ClaudeAdapter {
     late: VecDeque<NativeId>,
     recent: VecDeque<NativeId>,
     uuids: HashSet<NativeId>,
-    malformed: bool,
+    malformed: u64,
     unknown: u64,
 }
 
@@ -224,13 +224,9 @@ impl ClaudeAdapter {
             late: VecDeque::new(),
             recent: VecDeque::new(),
             uuids: HashSet::new(),
-            malformed: false,
+            malformed: 0,
             unknown: 0,
         }
-    }
-
-    pub fn unknown_count(&self) -> u64 {
-        self.unknown
     }
 
     fn emit(&self, out: &mut Outbox, event: AgentEvent) {
@@ -276,8 +272,8 @@ impl ClaudeAdapter {
     }
 
     fn invalid_response(&mut self, out: &mut Outbox) {
-        if !self.malformed {
-            self.malformed = true;
+        self.malformed += 1;
+        if self.malformed == 1 {
             self.emit(
                 out,
                 AgentEvent::Notice {
@@ -365,6 +361,10 @@ fn failure(error: &str, redacted: bool) -> Option<&'static str> {
 const ACCOUNT_ONLY: [&str; 4] = ["--no-session-persistence", "--strict-mcp-config", "--settings", r#"{"disableAllHooks":true}"#];
 
 impl Adapter for ClaudeAdapter {
+    fn unread(&self) -> crate::Unread {
+        crate::Unread { unknown: self.unknown, malformed: self.malformed }
+    }
+
     fn continuation_account(&self) -> Option<u64> {
         self.account_tag().filter(|_| self.renewable)
     }
