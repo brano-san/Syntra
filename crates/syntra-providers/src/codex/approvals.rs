@@ -203,7 +203,7 @@ impl Options {
                         let accept = json!({"action":"accept","content":{},"_meta":null});
                         self.add("accept", ApprovalChoice::AllowOnce, Reply::Static(accept, ApprovalResolution::Allowed));
                         let server = field(v, "serverName").filter(|name| !name.is_empty())?;
-                        let tool = field(&v["_meta"], "tool_name").or_else(|| field(&v["_meta"], "tool_title")).filter(|name| !name.is_empty() && !crate::credential(name));
+                        let tool = ["tool_name", "tool_title"].into_iter().filter_map(|key| field(&v["_meta"], key)).find(|name| !name.trim().is_empty() && !credential_marker(name));
                         ApprovalSubject::Tool { name: tool.map_or_else(|| server.clone(), |tool| format!("{server}/{tool}")), input: arguments(&v["_meta"]["tool_params"], redacted) }
                     }
                     "form" | "openai/form" | "openaiForm" => {
@@ -235,44 +235,23 @@ fn sensitive(key: &str) -> bool {
     crate::credential(&key) || ["token", "secret", "api_key", "apikey", "api-key", "passwd"].iter().any(|word| key.ends_with(word))
 }
 
-fn names_secret(value: &Value) -> bool {
-    let Some(text) = value.as_str() else { return false };
+fn names_secret(text: &str) -> bool {
     let name = text.split([':', '=']).next().unwrap_or_default().trim();
-    crate::acp::credentials(text) || !name.contains(char::is_whitespace) && sensitive(name)
-}
-
-fn mask(value: &mut Value) {
-    match value {
-        Value::String(_) | Value::Number(_) => *value = HIDDEN.into(),
-        Value::Array(values) => values.iter_mut().for_each(mask),
-        Value::Object(fields) => {
-            let plain = |key: &str| key.len() <= 64 && key.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-')) && !key.to_ascii_lowercase().contains("sk-");
-            *fields = std::mem::take(fields)
-                .into_iter()
-                .map(|(key, mut value)| {
-                    mask(&mut value);
-                    (if plain(&key) { key } else { HIDDEN.into() }, value)
-                })
-                .collect();
-        }
-        _ => {}
-    }
+    credential_marker(text) || !name.contains(char::is_whitespace) && sensitive(name)
 }
 
 fn redact(value: &mut Value) -> bool {
+    let secret = |value: &Value| value.as_str().is_some_and(names_secret);
+    let whole = match &*value {
+        Value::Array(values) => values.iter().any(secret),
+        Value::Object(fields) => fields.values().any(secret) || fields.keys().any(|key| credential_marker(key)),
+        value => secret(value),
+    };
+    if whole {
+        *value = HIDDEN.into();
+        return true;
+    }
     match value {
-        Value::String(_) if names_secret(value) => {
-            mask(value);
-            true
-        }
-        Value::Array(values) if values.iter().any(names_secret) => {
-            mask(value);
-            true
-        }
-        Value::Object(fields) if fields.values().any(names_secret) => {
-            mask(value);
-            true
-        }
         Value::Array(values) => values.iter_mut().fold(false, |hidden, value| redact(value) | hidden),
         Value::Object(fields) => fields.iter_mut().fold(false, |hidden, (key, value)| {
             if sensitive(key) && !value.is_null() {
@@ -292,13 +271,11 @@ fn arguments(params: &Value, redacted: bool) -> String {
     if params.is_null() {
         return phrase!("Codex did not send the arguments of this call.", "Codex не передал аргументы этого вызова.").into();
     }
+    if crate::credential(&params.to_string()) {
+        return phrase!("The arguments are hidden because they contain data that looks like credentials.", "Аргументы скрыты: в них есть данные, похожие на секретные.").into();
+    }
     let mut shown = params.clone();
-    let hidden = if crate::credential(&params.to_string()) {
-        mask(&mut shown);
-        true
-    } else {
-        redact(&mut shown)
-    };
+    let hidden = redact(&mut shown);
     let text = serde_json::to_string_pretty(&shown).unwrap_or_default();
     let mut input = text[..text.floor_char_boundary(MAX_ARGUMENTS.min(text.len()))].to_owned();
     if input.len() < text.len() {

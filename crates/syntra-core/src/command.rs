@@ -67,10 +67,20 @@ pub enum CodexOperation {
     Review,
 }
 
+pub fn credential_marker(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    let prefixed = ["bearer ", "bearer\t", "sk-", "ghp_", "github_pat_", "-----begin private key", "-----begin rsa private key", "-----begin openssh private key"];
+    if prefixed.iter().any(|&prefix| text.match_indices(prefix).any(|(i, _)| i == 0 || !text.as_bytes()[i - 1].is_ascii_alphanumeric())) {
+        return true;
+    }
+    let fields = ["authorization", "cookie", "password", "access_token", "refresh_token", "client_secret", "api_key", "api-key", "apikey"];
+    fields.iter().any(|&field| text.match_indices(field).any(|(at, name)| text[at + name.len()..].trim_start_matches(['"', '\'', ' ', '\t']).starts_with([':', '='])))
+}
+
 pub fn review_target(args: &str) -> bool {
     let args = args.trim();
     args.is_empty()
-        || args.strip_prefix("--base ").is_some_and(|branch| !branch.trim().is_empty() && branch.len() <= 255 && !branch.trim().starts_with('-') && !branch.trim().contains(|c: char| c.is_whitespace() || c.is_control()))
+        || args.strip_prefix("--base ").is_some_and(|branch| !branch.trim().is_empty() && branch.len() <= 255 && !branch.trim().starts_with('-') && !branch.trim().contains(|c: char| c.is_whitespace() || c.is_control()) && !credential_marker(branch))
         || args.strip_prefix("--commit ").is_some_and(|sha| (7..=64).contains(&sha.len()) && sha.bytes().all(|c| c.is_ascii_hexdigit()))
 }
 

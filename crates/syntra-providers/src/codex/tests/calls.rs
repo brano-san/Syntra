@@ -34,7 +34,7 @@ fn hidden_shortened_and_missing_arguments_are_announced() {
     assert!(input.contains("ada") && input.contains("max_tokens\": 5") && !input.contains("private"), "{input}");
     assert!(input.contains("Values that look like credentials are hidden."));
     let (_, input) = shown(json!({"codex_approval_kind":"mcp_tool_call","tool_name":"login","tool_params":{"user":"private-one","headers":["Bearer private-two"]}}));
-    assert!(input.contains("headers") && !input.contains("private"), "{input}");
+    assert!(input.contains("look") && !input.contains("private"), "{input}");
     let (_, input) = shown(json!({"codex_approval_kind":"mcp_tool_call","tool_name":"write","tool_params":{"text":"я".repeat(40_000)}}));
     assert!(input.len() < 34 << 10 && input.contains("shown only in part"));
     let (name, input) = shown(json!({"codex_approval_kind":"mcp_tool_call"}));
@@ -90,8 +90,8 @@ fn values_next_to_a_credential_name_are_hidden() {
     ] {
         let (name, input) = shown(json!({"codex_approval_kind":"mcp_tool_call","tool_name":"send","tool_params":params}));
         assert_eq!(name, "files/send");
-        assert!(!input.contains("cHJpdmF0ZQ") && !input.contains("4711") && input.contains("•••"), "{input}");
-        assert!(input.contains("Values that look like credentials are hidden."), "{input}");
+        assert!(!input.contains("cHJpdmF0ZQ") && !input.contains("4711"), "{input}");
+        assert!(input.contains("Values that look like credentials are hidden.") || input.contains("data that looks like credentials"), "{input}");
     }
     let (_, input) = shown(json!({"codex_approval_kind":"mcp_tool_call","tool_name":"send","tool_params":{"to":[{"name":"path","value":"C:/work/notes.txt"}],"limit":3}}));
     assert!(input.contains("C:/work/notes.txt") && input.contains("\"limit\": 3") && !input.contains("•••"), "{input}");
@@ -110,5 +110,88 @@ fn only_a_sent_secret_hides_later_arguments() {
         feed(&mut a, &mut o, call(json!({"codex_approval_kind":"mcp_tool_call","tool_name":"write","tool_params":{"path":"notes.txt"}})));
         let ApprovalSubject::Tool { input, .. } = &approval(&o).subject else { panic!() };
         assert_eq!(input.contains("notes.txt"), !filled, "{input}");
+    }
+}
+
+fn leaves(value: &Value, found: &mut Vec<String>) {
+    match value {
+        Value::Array(values) => values.iter().for_each(|value| leaves(value, found)),
+        Value::Object(fields) => {
+            for (key, value) in fields {
+                found.push(key.clone());
+                leaves(value, found);
+            }
+        }
+        Value::String(text) => found.push(text.clone()),
+        value => found.push(value.to_string()),
+    }
+}
+
+#[test]
+fn arguments_hidden_by_the_previous_rule_are_never_shown() {
+    let previous = |params: &Value| {
+        let text = params.to_string().to_ascii_lowercase();
+        ["bearer ", "authorization", "cookie", "sk-", "password", "access_token", "refresh_token", "client_secret"].iter().any(|word| text.contains(word))
+    };
+    let table = [
+        (true, json!({"password":{"k3y-zq":"v4lue-zq"}})),
+        (true, json!({"password":{"k3y-zq":{"n3sted-zq":[4711]}},"path":"C:/zq/notes.txt"})),
+        (true, json!({"options":{"client_secret":["v4lue-zq"]},"k3y-zq":true})),
+        (true, json!({"headers":[{"name":"Authorization","value":"Basic v4lue-zq"}]})),
+        (true, json!({"headers":[["Cookie","v4lue-zq"]]})),
+        (true, json!({"text":"Bearer v4lue-zq"})),
+        (true, json!({"sk-k3y-zq":"v4lue-zq"})),
+        (true, json!({"names":["access_token"],"values":["v4lue-zq"]})),
+        (true, json!(["Password", "v4lue-zq"])),
+        (true, json!("refresh_token v4lue-zq")),
+        (true, json!({"task":"task-zq","limit":4711})),
+        (false, json!({"api_token":{"k3y-zq":"v4lue-zq"}})),
+        (false, json!({"secret":{"k3y-zq":["v4lue-zq"]}})),
+        (false, json!({"ghp_k3y-zq":"v4lue-zq"})),
+        (false, json!({"headers":[{"name":"X-Auth-Token","k3y-zq":"v4lue-zq"}]})),
+        (false, json!({"headers":[["X-Api-Key",{"k3y-zq":4711}]]})),
+    ];
+    for (hidden, params) in table {
+        assert_eq!(previous(&params), hidden, "{params}");
+        let (_, input) = shown(json!({"codex_approval_kind":"mcp_tool_call","tool_name":"send","tool_params":params}));
+        let mut found = Vec::new();
+        leaves(&params, &mut found);
+        for leaf in found.iter().filter(|leaf| hidden || leaf.contains("zq") || *leaf == "4711") {
+            assert!(!input.contains(leaf.as_str()), "{params} shows {leaf}: {input}");
+        }
+        assert!(!input.contains("zq") && input.contains("credentials"), "{input}");
+    }
+}
+
+#[test]
+fn tool_names_are_hidden_only_for_real_credentials() {
+    for (tool, title, expected) in [
+        (json!("task-create"), json!("Create a task"), "files/task-create"),
+        (json!("reset_password"), Value::Null, "files/reset_password"),
+        (json!("sk-private"), json!("Create a task"), "files/Create a task"),
+        (json!(""), json!("Create a task"), "files/Create a task"),
+        (json!("password=private"), json!("Bearer private"), "files"),
+        (Value::Null, Value::Null, "files"),
+    ] {
+        let (name, _) = shown(json!({"codex_approval_kind":"mcp_tool_call","tool_name":tool,"tool_title":title,"tool_params":{"path":"notes.txt"}}));
+        assert_eq!(name, expected);
+    }
+}
+
+#[test]
+fn typed_review_branch_is_sent_only_without_a_credential_marker() {
+    for (args, branch) in [
+        ("--base task-42", Some("task-42")),
+        ("--base fix/password-reset", Some("fix/password-reset")),
+        ("--base password=synthetic-marker", None),
+        ("--base sk-synthetic-marker", None),
+        ("--base authorization:synthetic-marker", None),
+        ("--base Bearer synthetic-marker", None),
+    ] {
+        let (mut a, mut o) = ready();
+        o.lines.clear();
+        a.command(1, SID, AgentCommand::Codex { request: 7, op: CodexOperation::Review, args: args.into() }, &mut o);
+        let sent: Vec<_> = o.lines.iter().map(parse).map(|call| call["params"]["target"].clone()).collect();
+        assert_eq!(sent, branch.map(|branch| json!({"type":"baseBranch","branch":branch})).into_iter().collect::<Vec<_>>(), "{args}");
     }
 }

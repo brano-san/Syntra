@@ -242,7 +242,7 @@ fn chosen_target_reaches_only_the_separate_thread() {
 
 #[test]
 fn separate_review_refuses_custom_instructions_and_unknown_options() {
-    for args in ["check the parser", "--base ", "--base main task", "--base --all", "--commit main", "--unknown"] {
+    for args in ["check the parser", "--base ", "--base main task", "--base --all", "--commit main", "--unknown", "--base password=synthetic-marker", "--base sk-synthetic-marker"] {
         let (mut e, log, conn) = sessions("syntra/0.177.4 (test)");
         let mut call = review(&e, A, 1);
         if let Effect::ReviewSession { args: chosen, .. } = &mut call {

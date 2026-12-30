@@ -33,7 +33,7 @@ impl Review {
         if let Targets::Listed(targets) = &self.targets {
             let branch = if l.0 { "Ветка" } else { "Branch" };
             let commit = if l.0 { "Коммит" } else { "Commit" };
-            found.extend(targets.branches.iter().map(|name| (format!("--base {name}"), format!("{branch} · {name}"))));
+            found.extend(targets.branches.iter().map(|name| (format!("--base {name}"), format!("{branch} · {name}"))).filter(|(argument, _)| syntra_core::command::review_target(argument)));
             found.extend(targets.commits.iter().map(|c| (format!("--commit {}", c.sha), format!("{commit} · {} {}", c.sha.get(..8).unwrap_or(&c.sha), c.title))));
         }
         let query = query.trim_start().to_lowercase();

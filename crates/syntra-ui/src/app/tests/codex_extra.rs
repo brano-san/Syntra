@@ -314,7 +314,7 @@ fn targets_request(a: &mut App) -> u64 {
 
 fn listed(request: u64) -> Update {
     use syntra_core::git::{GitData, ReviewCommit, ReviewTargets};
-    let targets = ReviewTargets { branches: vec!["work".into(), "main".into()], commits: vec![ReviewCommit { sha: "a".repeat(40), title: "Fix the parser".into() }], partial: false };
+    let targets = ReviewTargets { branches: vec!["work".into(), "password=work".into(), "main".into()], commits: vec![ReviewCommit { sha: "a".repeat(40), title: "Fix the parser".into() }], partial: false };
     Update::GitData { request, data: Ok(GitData::ReviewTargets(Box::new(targets))) }
 }
 
