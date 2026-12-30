@@ -152,8 +152,7 @@ impl CodexAdapter {
             (quiet && thread.as_ref() != parent && !requested.contains(thread) && !self.approvals.pending_for(thread)).then_some((agent.ended_ms, thread))
         });
         let Some(oldest) = finished.min().map(|(_, thread)| thread.clone()) else { return false };
-        let Some(Stream { route, agent: Some(worker), child_owner, mut closed, .. }) = self.streams.remove(&oldest) else { return false };
-        closed.drain(..closed.len().saturating_sub(8));
+        let Some(Stream { route, agent: Some(worker), child_owner, closed, .. }) = self.streams.remove(&oldest) else { return false };
         if self.retired.len() >= MAX_WORKERS {
             if let Some(old) = self.retired.pop_front() {
                 self.forget(old.worker.id.0);

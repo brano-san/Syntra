@@ -71,3 +71,26 @@ fn busy_agents_are_never_evicted() {
     assert!(!a.streams.contains_key("extra"));
     assert_eq!(a.diagnostics.dropped, 1);
 }
+
+#[test]
+fn evicted_agent_remembers_every_closed_turn() {
+    let (mut a, mut o) = ready();
+    a.terminals_unavailable = true;
+    spawn(&mut a, &mut o, "worker");
+    feed(&mut a, &mut o, turn("worker", "worker-turn", "completed"));
+    for index in 0..30 {
+        for status in ["inProgress", "completed"] {
+            feed(&mut a, &mut o, turn("worker", &format!("turn-{index}"), status));
+        }
+    }
+    for index in 0..1024 {
+        spawn(&mut a, &mut o, &format!("busy-{index}"));
+    }
+    assert!(!a.streams.contains_key("worker"));
+    o.events.clear();
+    for id in ["worker-turn", "turn-0", "turn-29"] {
+        feed(&mut a, &mut o, turn("worker", id, "inProgress"));
+        feed(&mut a, &mut o, command("worker", id, 950));
+    }
+    assert!(o.events.is_empty() && !a.streams.contains_key("worker"));
+}
