@@ -136,6 +136,21 @@ fn quota(arg: &str) -> [u32; 2] {
     std::array::from_fn(|_| parts.next().and_then(|v| v.trim_end_matches('%').parse::<u32>().ok()).unwrap_or_default().min(100))
 }
 
+fn shared_usage(change: Option<[u32; 2]>) -> io::Result<Option<[u32; 2]>> {
+    let path = std::env::current_exe()?.with_file_name(".syntra-lab-claude-usage");
+    if !path.is_file() {
+        return Ok(None);
+    }
+    if let Some([session, week]) = change {
+        let next = path.with_file_name(format!(".syntra-lab-claude-usage-{}", std::process::id()));
+        std::fs::write(&next, format!("{session} {week}"))?;
+        std::fs::rename(next, path)?;
+        return Ok(change);
+    }
+    let known = std::fs::read_to_string(path)?;
+    Ok((!known.is_empty()).then(|| quota(&known)))
+}
+
 fn resumed(provider: &str) -> io::Result<&'static str> {
     use std::io::Write;
     let path = std::env::current_exe()?.with_file_name(format!(".syntra-lab-{provider}-resumed"));

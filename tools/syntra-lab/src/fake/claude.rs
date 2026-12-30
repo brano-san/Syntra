@@ -500,6 +500,9 @@ impl Claude {
                 return self.initialize(request);
             }
             "get_usage" => {
+                if let Some(usage) = shared_usage(None)? {
+                    self.limits = usage;
+                }
                 if let Some((usage, resets)) = test_limit("claude", None)? {
                     self.limits = usage;
                     self.resets = resets;
@@ -644,6 +647,7 @@ impl Claude {
             }
             "quota" => {
                 self.limits = quota(arg);
+                shared_usage(Some(self.limits))?;
                 self.limits()?;
                 self.answer("quota updated")
             }
