@@ -1,12 +1,12 @@
 use super::*;
 
 const SNAPSHOT_LIMIT: usize = 256 << 10;
+const PATH_PREVIEW: usize = 32;
 const TRUNCATED: &str = phrase!("Tool output truncated.", "Вывод инструмента сокращён.");
 
 #[derive(PartialEq)]
 pub(super) enum Source {
-    Update,
-    Redacted,
+    Update { redacted_input: bool, redacted_locations: bool },
     Permission,
 }
 
@@ -17,9 +17,14 @@ pub(super) struct Tool {
     pub denied: bool,
     pub invalid_diff: bool,
     pub incomplete_input: bool,
+    pub incomplete_locations: bool,
+    pub additional_paths: Vec<String>,
+    pub reviewed_title: bool,
+    pub reviewed_text: Vec<String>,
     requested_diff: Vec<Value>,
     snapshot: Option<Arc<str>>,
     output_reset: bool,
+    warned_diff: bool,
     changes: Vec<FileChange>,
     exit_code: Option<i32>,
     duration_ms: Option<u64>,
@@ -51,31 +56,42 @@ fn operation_kind(kind: &str) -> OperationKind {
 
 pub(super) const DIRECTORIES: [&str; 3] = ["cwd", "directory", "workdir"];
 
+fn location(path: &str) -> Option<&str> {
+    (!path.is_empty() && path.len() <= 8192 && !path.contains(char::is_control) && !credentials(path)).then_some(path)
+}
+
+fn locations(v: &Value) -> impl Iterator<Item = &str> {
+    items(&v["locations"]).iter().filter_map(|l| location(field(l, "path")))
+}
+
 fn directory(raw: &Value, root: &str, old: Option<&Operation>) -> Option<String> {
-    let mut paths = DIRECTORIES.iter().filter_map(|&key| raw.get(key)).filter(|v| !v.is_null());
-    let Some(value) = paths.next() else {
-        return old.map_or_else(|| Some(root.into()), |op| op.cwd.clone());
-    };
-    let path = value.as_str()?;
-    if paths.any(|other| other != value) || path.trim().is_empty() || path.contains(char::is_control) || crate::credential(path) || credentials(path) {
-        return None;
-    }
-    let path = if config::absolute(path) {
-        path.to_owned()
-    } else {
-        if path.starts_with('\\') || path.as_bytes().get(1) == Some(&b':') {
+    let mut directory = None;
+    for value in DIRECTORIES.iter().filter_map(|&key| raw.get(key)).filter(|v| !v.is_null() && *v != "") {
+        let path = location(value.as_str()?)?;
+        if path.trim().is_empty() || crate::credential(path) {
             return None;
         }
-        let separator = if root.ends_with(['/', '\\']) {
-            ""
-        } else if root.contains('\\') {
-            "\\"
+        let path = if config::absolute(path) || path.starts_with(['~', '$', '%']) {
+            path.to_owned()
         } else {
-            "/"
+            if path.starts_with('\\') || path.as_bytes().get(1) == Some(&b':') {
+                return None;
+            }
+            let separator = if root.ends_with(['/', '\\']) {
+                ""
+            } else if root.contains('\\') {
+                "\\"
+            } else {
+                "/"
+            };
+            format!("{root}{separator}{path}")
         };
-        format!("{root}{separator}{path}")
-    };
-    (path.len() <= 8192).then_some(path)
+        if path.len() > 8192 || directory.as_deref().is_some_and(|previous: &str| previous.trim_end_matches(['/', '\\']) != path.trim_end_matches(['/', '\\'])) {
+            return None;
+        }
+        directory.get_or_insert(path);
+    }
+    directory.or_else(|| old.and_then(|op| op.cwd.clone())).or_else(|| (old.is_none() || !raw.is_null()).then(|| root.to_owned()))
 }
 
 fn operation(agent: AcpAgent, v: &Value, cwd: &str, old: Option<&Operation>) -> Operation {
@@ -99,7 +115,7 @@ fn operation(agent: AcpAgent, v: &Value, cwd: &str, old: Option<&Operation>) -> 
         let s = v["rawInput"].to_string();
         (s.len() <= 64 << 10 && !crate::credential(&s) && !credentials(&s)).then(|| s.into())
     };
-    let paths = if v["locations"].is_array() { items(&v["locations"]).iter().filter_map(|l| identifier(field(l, "path")).map(str::to_string)).take(32).collect() } else { old.map(|op| op.paths.clone()).unwrap_or_default() };
+    let paths = if v["locations"].is_array() { locations(v).take(PATH_PREVIEW).map(str::to_owned).collect() } else { old.map(|op| op.paths.clone()).unwrap_or_default() };
     let cwd = directory(&v["rawInput"], cwd, old);
     let title = if crate::credential(title) || credentials(title) { phrase!("Hidden tool input", "Параметры инструмента скрыты") } else { title };
     let title = if agent == AcpAgent::Vibe && named == "skill" {
@@ -114,10 +130,7 @@ fn operation(agent: AcpAgent, v: &Value, cwd: &str, old: Option<&Operation>) -> 
 }
 
 fn change(diff: &Value, deleted: bool) -> Option<FileChange> {
-    let path = field(diff, "path");
-    if path.is_empty() || path.len() > 8192 || path.contains(char::is_control) || credentials(path) {
-        return None;
-    }
+    let path = location(field(diff, "path"))?;
     let old = &diff["oldText"];
     if !old.is_null() && !old.is_string() {
         return None;
@@ -162,6 +175,10 @@ pub(super) fn changes(v: &Value) -> Vec<FileChange> {
     items(&v["content"]).iter().filter(|part| part["type"] == "diff").filter_map(|part| change(part, v["kind"] == "delete")).take(128).collect()
 }
 
+pub(super) fn content_text(v: &Value) -> impl Iterator<Item = &str> {
+    items(&v["content"]).iter().filter(|p| p["type"] == "content" && p["content"]["type"] == "text").filter_map(|p| p["content"]["text"].as_str())
+}
+
 fn output(v: &Value) -> Option<Arc<str>> {
     let raw = &v["rawOutput"];
     if let Some(text) = raw.as_str() {
@@ -171,7 +188,7 @@ fn output(v: &Value) -> Option<Arc<str>> {
     if stdout.is_some() || stderr.is_some() {
         return Some(format!("{}{}", stdout.unwrap_or_default(), stderr.unwrap_or_default()).into());
     }
-    let mut parts = items(&v["content"]).iter().filter(|p| p["type"] == "content" && p["content"]["type"] == "text").filter_map(|p| p["content"]["text"].as_str());
+    let mut parts = content_text(v);
     let mut out = parts.next()?.to_string();
     for part in parts {
         out.push('\n');
@@ -183,7 +200,8 @@ fn output(v: &Value) -> Option<Arc<str>> {
 impl Tool {
     fn output_budget(&self) -> usize {
         let paths = self.changes.iter().map(|change| change.path.len()).sum::<usize>();
-        SNAPSHOT_LIMIT.saturating_sub(paths).max(TRUNCATED.len() + 1)
+        let diffs = self.changes.iter().filter_map(|change| change.diff.as_deref()).map(str::len).sum::<usize>();
+        SNAPSHOT_LIMIT.saturating_sub(paths + diffs.min(SNAPSHOT_LIMIT / 2)).max(TRUNCATED.len() + 1)
     }
 
     fn limit_changes(&mut self, out: &mut Outbox, session: SessionId) {
@@ -206,7 +224,8 @@ impl Tool {
                 available -= size;
             }
         }
-        if omitted {
+        if omitted && !self.warned_diff {
+            self.warned_diff = true;
             out.emit(
                 session,
                 self.scope.clone(),
@@ -247,7 +266,27 @@ impl AcpAdapter {
             emit(out, AgentEvent::OperationStarted { key: key.clone(), operation: operation.clone() });
             turn.tools.insert(
                 raw.into(),
-                Tool { key, operation, scope: scope.clone(), snapshot: None, output_reset: false, changes: vec![], denied: false, invalid_diff: false, incomplete_input: false, requested_diff: vec![], exit_code: None, duration_ms: None, streams: None, hidden: false },
+                Tool {
+                    key,
+                    operation,
+                    scope: scope.clone(),
+                    snapshot: None,
+                    output_reset: false,
+                    warned_diff: false,
+                    changes: vec![],
+                    denied: false,
+                    invalid_diff: false,
+                    incomplete_input: false,
+                    incomplete_locations: false,
+                    additional_paths: vec![],
+                    reviewed_title: false,
+                    reviewed_text: vec![],
+                    requested_diff: vec![],
+                    exit_code: None,
+                    duration_ms: None,
+                    streams: None,
+                    hidden: false,
+                },
             );
         }
         let tool = turn.tools.get_mut(raw)?;
@@ -256,8 +295,24 @@ impl AcpAdapter {
         }
         let key = tool.key.clone();
         let op = operation(self.agent, v, &self.spec.cwd.path, Some(&tool.operation));
-        tool.incomplete_input |= source == Source::Redacted || !v["locations"].is_null() && v["locations"].as_array().is_none_or(|locations| locations.len() != op.paths.len()) || !v["rawInput"].is_null() && op.input.is_none();
         let mut changed = op.input != tool.operation.input || op.cwd != tool.operation.cwd || op.kind != tool.operation.kind || op.paths != tool.operation.paths;
+        if !v["rawInput"].is_null() {
+            tool.incomplete_input = op.input.is_none() || matches!(source, Source::Update { redacted_input: true, .. });
+        }
+        if !v["locations"].is_null() {
+            if !tool.additional_paths.is_empty() || items(&v["locations"]).len() > PATH_PREVIEW {
+                let extra = || locations(v).skip(PATH_PREVIEW);
+                if tool.additional_paths.iter().map(String::as_str).ne(extra()) {
+                    changed = true;
+                    tool.additional_paths = if permission { extra().map(str::to_owned).collect() } else { Vec::new() };
+                }
+            }
+            tool.incomplete_locations = matches!(source, Source::Update { redacted_locations: true, .. }) || v["locations"].as_array().is_none_or(|locations| locations.len() != op.paths.len() + tool.additional_paths.len());
+        }
+        changed |= tool.reviewed_title && (op.title != tool.operation.title || v["title"] == "");
+        if permission || v.get("content").is_some() && (tool.reviewed_title || !tool.reviewed_text.is_empty()) {
+            changed |= tool.reviewed_text.iter().map(String::as_str).ne(content_text(v));
+        }
         if op != tool.operation {
             tool.operation = op.clone();
             emit(out, AgentEvent::OperationUpdated { key: key.clone(), operation: op });
@@ -278,7 +333,7 @@ impl AcpAdapter {
                 tool.changes = parsed;
             }
         }
-        let revoke = changed || tool.invalid_diff || tool.incomplete_input;
+        let revoke = changed || tool.invalid_diff || tool.incomplete_input || !v["locations"].is_null() && tool.incomplete_locations;
         if permission {
             let valid = !tool.invalid_diff && !tool.incomplete_input;
             if revoke {
@@ -311,7 +366,7 @@ impl AcpAdapter {
             tool.streams = None;
             if tool.hidden {
                 snapshot = phrase!("Tool output hidden because it may contain credentials.", "Вывод инструмента скрыт, так как может содержать данные входа.").into();
-            } else if snapshot.len() > tool.output_budget() {
+            } else if status.is_none() && snapshot.len() > tool.output_budget() {
                 let end = snapshot.floor_char_boundary(tool.output_budget() - TRUNCATED.len() - 1);
                 snapshot = format!("{}\n{TRUNCATED}", &snapshot[..end]).into();
             } else if let (Some(stdout), Some(_)) = (raw_output["stdout"].as_str(), raw_output["stderr"].as_str()) {
@@ -328,7 +383,9 @@ impl AcpAdapter {
             }
             tool.snapshot = Some(snapshot);
         }
-        tool.limit_changes(out, session);
+        if status.is_none() {
+            tool.limit_changes(out, session);
+        }
         self.delegated_tool(v, out);
         let turn = self.turn.as_mut()?;
         if let Some(status) = status {

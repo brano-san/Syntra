@@ -309,10 +309,10 @@ impl AcpAdapter {
             return;
         }
         let request = v.get("id").is_some() && v["method"].is_string();
-        let mut changed_input = false;
+        let mut source = tools::Source::Update { redacted_input: false, redacted_locations: false };
         if !request && crate::hidden_text(&v) {
             let update = &v["params"]["update"];
-            changed_input = crate::hidden_text(&update["rawInput"]) || crate::hidden_text(&update["locations"]);
+            source = tools::Source::Update { redacted_input: crate::hidden_text(&update["rawInput"]), redacted_locations: crate::hidden_text(&update["locations"]) };
             clean_text(&mut v);
         }
         if let Some(method) = v["method"].as_str() {
@@ -324,7 +324,7 @@ impl AcpAdapter {
                     self.disconnect(DisconnectReason::ProtocolError, PROTOCOL, out)
                 }
             } else if method == "session/update" && !self.probe && self.same_session(params) {
-                self.update(&params["update"], changed_input, out);
+                self.update(&params["update"], source, out);
             } else if method == "session/update" && !self.probe && matches!(self.request, Some(Request::Open)) {
                 self.opening_update(params);
             } else if method == "$/cancel_request" {

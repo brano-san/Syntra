@@ -704,19 +704,24 @@ impl App {
             Panel::Approval(id, approval) => {
                 if let Some(a) = self.chats.get(&id).and_then(|c| c.status.approvals.iter().find(|a| a.request.id == approval && !a.answered && !c.answered.contains(&approval))) {
                     let desc = match &a.request.subject {
-                        ApprovalSubject::Command { command, cwd, extra, .. } => format!("{} · {command} {}", cwd.as_deref().unwrap_or_default(), extra.join(" ")),
+                        ApprovalSubject::Command { command, .. } => command.clone(),
                         ApprovalSubject::Edit { changes } => changes.iter().map(|v| v.path.as_str()).collect::<Vec<_>>().join(", "),
-                        ApprovalSubject::Tool { name, input } => format!("{name} · {input}"),
+                        ApprovalSubject::Tool { name, input } => format!("{} · {}", l.pick(name), l.pick(input)),
                         ApprovalSubject::Questions(_) => t(L::Review).into(),
                     };
                     rows.push(Item::new(crate::transcript::visible_controls(desc), A::Reveal(id, Some(a.block))));
+                    if let ApprovalSubject::Command { cwd, extra, .. } = &a.request.subject {
+                        for line in cwd.iter().chain(extra) {
+                            rows.push(Item::new(crate::transcript::visible_controls(l.pick(line).into_owned()), A::Reveal(id, Some(a.block))));
+                        }
+                    }
                     if !matches!(a.request.subject, ApprovalSubject::Questions(_)) {
                         if let Some(chat) = self.chats.get(&id) {
                             rows.push(Item::new(t(L::Permissions), A::ApprovalMode(id)).value(l.provider_permission(chat.meta.provider.is_acp(), chat.applied().permissions)));
                         }
                     }
                     if let Some(reason) = &a.request.reason {
-                        rows.push(Item::new(crate::transcript::visible_controls(reason.clone()), A::Disabled))
+                        rows.push(Item::new(crate::transcript::visible_controls(l.pick(reason).into_owned()), A::Disabled))
                     }
                     if !matches!(a.request.subject, ApprovalSubject::Questions(_) | ApprovalSubject::Edit { .. }) {
                         for option in &a.request.options {

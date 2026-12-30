@@ -657,11 +657,10 @@ fn separators_are_visible_in_output_and_refused_in_requests() {
     assert!(matches!(&message.events[0].event, AgentEvent::TextDelta { text,.. } if &**text == "log␞a␟b"));
     let mut req = permission(json!(21));
     req["params"]["toolCall"]["rawInput"]["command"] = json!(text);
-    for request in [req, json!({"method":"elicitation/create","id":22,"params":{"mode":"form","sessionId":"chat","message":text}})] {
-        let out = frame(&mut a, request);
-        assert!(out.events.is_empty());
-        assert_eq!(wire(&out)["error"]["code"], -32602);
-    }
+    assert_eq!(wire(&frame(&mut a, req))["result"]["outcome"]["optionId"], "no");
+    let form = frame(&mut a, json!({"method":"elicitation/create","id":22,"params":{"mode":"form","sessionId":"chat","message":text}}));
+    assert_eq!(wire(&form)["result"]["action"], "cancel");
+    assert!(matches!(form.events[0].event, AgentEvent::Notice { severity: Severity::Warning, .. }));
     let mut indirect = permission(json!(23));
     indirect["params"]["toolCall"] = json!({"toolCallId":"log"});
     assert_eq!(wire(&frame(&mut a, indirect))["result"]["outcome"]["optionId"], "no");
@@ -729,6 +728,200 @@ fn command_approval_shows_directory_and_all_extra_arguments() {
     assert!(matches!(&question(&out).subject, ApprovalSubject::Command {cwd,..} if cwd.as_deref()==Some("C:/work tree/subdir")));
 }
 
+fn review_request(mut tool: Value) -> Value {
+    let mut req = permission(json!(1));
+    tool["toolCallId"] = json!("exec");
+    req["params"]["toolCall"] = tool;
+    req
+}
+
+#[test]
+fn review_acp_complete_requests_survive_location_limits() {
+    let paths = ["/home/u/task-manager/src/a.rs", "/home/u/app/src/password_reset.rs", "/home/u/app/cookies.ts"];
+    let many: Vec<_> = (0..33).map(|i| json!({"path":format!("f{i}")})).collect();
+    let diffs: Vec<_> = many.iter().map(|loc| json!({"type":"diff","path":loc["path"],"newText":"ok"})).collect();
+    let mut cases = vec![
+        json!({"kind":"execute","rawInput":{"command":"make"},"locations":[{"path":"/home/u/task-manager"}]}),
+        json!({"kind":"read","rawInput":{"path":"src/a.rs"},"locations":[{"path":paths[0]}]}),
+        json!({"kind":"edit","content":diffs,"locations":many}),
+        json!({"kind":"search","rawInput":{"pattern":"TODO"},"locations":many}),
+        json!({"kind":"delete","locations":[{"path":"x".repeat(513)}]}),
+    ];
+    cases.extend(paths.map(|path| json!({"kind":"edit","content":[{"type":"diff","path":path,"newText":"ok"}],"locations":[{"path":path}]})));
+    let mut refused = vec![];
+    for (i, tool) in cases.into_iter().enumerate() {
+        let out = frame(&mut active(), review_request(tool));
+        if !out.lines.is_empty() {
+            refused.push(i);
+            continue;
+        }
+        match &question(&out).subject {
+            ApprovalSubject::Edit { changes } => assert_eq!(changes.len(), if i == 2 { 33 } else { 1 }),
+            ApprovalSubject::Command { extra, .. } => assert!(extra.iter().any(|e| e == "/home/u/task-manager")),
+            ApprovalSubject::Tool { input, .. } if i == 1 => assert!(input.contains(paths[0])),
+            ApprovalSubject::Tool { input, .. } if i == 3 => assert!(input.contains("TODO") && input.contains("f32")),
+            ApprovalSubject::Tool { input, .. } => assert_eq!(input.len(), 513),
+            _ => panic!(),
+        }
+    }
+    assert!(refused.is_empty(), "refused cases {refused:?}");
+}
+
+#[test]
+fn review_acp_consent_tracks_targets_beyond_operation_preview() {
+    let paths: Vec<_> = (0..33).map(|i| json!({"path":format!("f{i}")})).collect();
+    for remove in [false, true] {
+        let mut a = active();
+        let req = review_request(json!({"kind":"search","rawInput":{"pattern":"TODO"},"locations":paths}));
+        let first = question(&frame(&mut a, req)).id;
+        command(&mut a, answer(first, "ok"));
+        let mut patch = json!({"sessionUpdate":"tool_call_update","toolCallId":"exec","locations":paths});
+        assert!(update(&mut a, patch.clone()).withdrawn.is_empty());
+        if remove {
+            patch["locations"].as_array_mut().unwrap().pop();
+        } else {
+            patch["locations"][32]["path"] = json!("other");
+        }
+        assert!(update(&mut a, patch).withdrawn.contains(&ReplyKey::Acp(json!(1))));
+    }
+}
+
+#[test]
+fn review_acp_corrected_fields_restore_approval() {
+    for mut start in [json!({"rawInput":{"command":"make","description":"run task-list check"}}), json!({"rawInput":{"command":"make\u{1e}"}}), json!({"locations":[{"path":"bad\u{1f}"}]})] {
+        let mut a = active();
+        start["toolCallId"] = json!("exec");
+        start["sessionUpdate"] = json!("tool_call");
+        start["kind"] = json!("execute");
+        update(&mut a, start);
+        let req = review_request(json!({"rawInput":{"command":"make"},"locations":[{"path":"src"}]}));
+        let out = frame(&mut a, req);
+        assert!(matches!(&question(&out).subject,ApprovalSubject::Command { command,.. } if command=="make"));
+    }
+}
+
+fn reviewed_directory(mut raw: Value) -> Option<String> {
+    raw["command"] = json!("make");
+    let out = frame(&mut active(), review_request(json!({"kind":"execute","rawInput":raw})));
+    let ApprovalSubject::Command { cwd, .. } = &question(&out).subject else { panic!() };
+    cwd.clone()
+}
+
+#[test]
+fn review_acp_empty_and_equivalent_directories() {
+    for (raw, expected) in [(json!({"directory":""}), "C:/work tree"), (json!({"cwd":"/a","directory":"/a/"}), "/a"), (json!({"cwd":"C:\\tmp","workdir":"C:\\tmp\\"}), "C:\\tmp"), (json!({"cwd":"","directory":"/a"}), "/a")] {
+        assert_eq!(reviewed_directory(raw).as_deref(), Some(expected));
+    }
+}
+
+#[test]
+fn review_acp_preserves_unexpanded_directories() {
+    for path in ["~/x", "$HOME/x", "%USERPROFILE%\\x"] {
+        assert_eq!(reviewed_directory(json!({"workdir":path})).as_deref(), Some(path));
+    }
+}
+
+#[test]
+fn review_acp_completed_output_and_diff_are_lossless() {
+    let mut a = active();
+    let stdout = "x".repeat(300 << 10);
+    let stderr = "error: final failure";
+    let diff = json!({"type":"diff","path":"new.txt","newText":"ok"});
+    let mut shot = json!({"sessionUpdate":"tool_call","toolCallId":"log","rawOutput":{"stdout":stdout,"stderr":stderr},"content":[diff],"status":"in_progress"});
+    let progress = update(&mut a, shot.clone());
+    assert!(progress.events.iter().any(|r| matches!(&r.event,AgentEvent::OperationOutput{chunk,..} if chunk.contains("truncated"))));
+    shot["status"] = json!("completed");
+    let done = update(&mut a, shot);
+    let AgentEvent::OperationFinished { result, .. } = &done.events.last().unwrap().event else { panic!() };
+    assert!(result.output.as_deref().is_some_and(|s| s.len() == stdout.len() + stderr.len() && s.ends_with(stderr)));
+    assert_eq!(result.streams.as_ref().unwrap().stderr_start, stdout.len() as u64);
+    assert!(result.changes[0].diff.as_deref().unwrap().contains("+ok"));
+    assert!(!progress.events.iter().any(|r| matches!(r.event, AgentEvent::Notice { .. })));
+    let done = update(&mut a, json!({"sessionUpdate":"tool_call","toolCallId":"edit","status":"completed","content":[{"type":"diff","path":"other.txt","newText":stdout}]}));
+    assert!(matches!(&done.events.last().unwrap().event,AgentEvent::OperationFinished{result,..} if result.changes[0].diff.as_ref().unwrap().len()>300<<10));
+}
+
+#[test]
+fn review_acp_large_diff_warns_once_per_tool() {
+    let mut a = active();
+    let shot = json!({"sessionUpdate":"tool_call","toolCallId":"edit","content":[{"type":"diff","path":"new.txt","newText":"a".repeat(300<<10)}],"status":"pending"});
+    let notices: usize = (0..50).map(|_| update(&mut a, shot.clone()).events.iter().filter(|r| matches!(r.event, AgentEvent::Notice { .. })).count()).sum();
+    assert_eq!(notices, 1);
+    let mut other = shot;
+    other["toolCallId"] = json!("other");
+    assert!(update(&mut a, other).events.iter().any(|r| matches!(r.event, AgentEvent::Notice { .. })));
+}
+
+#[test]
+fn review_acp_changed_subject_withdraws_active_and_queued_replies() {
+    let text = |s: &str| json!([{"type":"content","content":{"type":"text","text":s}}]);
+    for (tool, mut change) in [
+        (json!({"title":"make clean"}), json!({"title":"rm -rf /srv"})),
+        (json!({"title":"make clean"}), json!({"title":""})),
+        (json!({"title":"Shell","content":text("make clean")}), json!({"content":text("rm -rf /srv")})),
+        (json!({"title":"Shell","rawInput":{"command":"make"},"kind":"execute","content":text("Build")}), json!({"content":[]})),
+    ] {
+        let mut a = active();
+        let mut req = review_request(tool);
+        let first = question(&frame(&mut a, req.clone())).id;
+        req["id"] = json!(2);
+        let pending = question(&frame(&mut a, req)).id;
+        command(&mut a, answer(first, "ok"));
+        change["sessionUpdate"] = json!("tool_call_update");
+        change["toolCallId"] = json!("exec");
+        let out = update(&mut a, change);
+        assert!(out.withdrawn.contains(&ReplyKey::Acp(json!(1))));
+        assert!(out.events.iter().any(|r| matches!(r.event,AgentEvent::ApprovalResolved{id,resolution:ApprovalResolution::Withdrawn} if id==pending)));
+        assert!(command(&mut a, answer(pending, "ok")).lines.is_empty());
+    }
+}
+
+#[test]
+fn review_acp_tool_input_includes_all_targets() {
+    let req = review_request(json!({"kind":"delete","title":"Delete","rawInput":{"recursive":true},"locations":[{"path":"a.txt"},{"path":"b.txt"}]}));
+    let out = frame(&mut active(), req);
+    assert!(matches!(&question(&out).subject, ApprovalSubject::Tool {input,..} if input.contains("recursive") && input.contains("a.txt") && input.contains("b.txt")));
+    let req = review_request(json!({"kind":"read","rawInput":{"path":"a.txt"},"locations":[{"path":"password=synthetic"}]}));
+    let out = frame(&mut active(), req);
+    assert!(matches!(&question(&out).subject, ApprovalSubject::Tool {input,..} if input.contains("a.txt") && input.contains("hidden") && !input.contains("synthetic")));
+}
+
+#[test]
+fn review_acp_text_content_is_visible() {
+    for mut tool in [json!({"title":"Shell"}), json!({"kind":"execute","rawInput":{"command":"make"}}), json!({"kind":"edit"})] {
+        tool["content"] = json!([{"type":"content","content":{"type":"text","text":"rm -rf /w"}}]);
+        if tool["kind"] == "edit" {
+            tool["content"].as_array_mut().unwrap().push(json!({"type":"diff","path":"f","newText":"ok"}));
+        }
+        let out = frame(&mut active(), review_request(tool));
+        let request = question(&out);
+        let shown = match &request.subject {
+            ApprovalSubject::Tool { input, .. } => input.contains("rm -rf /w"),
+            ApprovalSubject::Command { extra, .. } => extra.iter().any(|s| s.contains("rm -rf /w")),
+            ApprovalSubject::Edit { .. } => request.reason.as_deref().is_some_and(|s| s.contains("rm -rf /w")),
+            _ => false,
+        };
+        assert!(shown);
+    }
+}
+
+#[test]
+fn review_acp_unsafe_request_selects_reject_once_and_warns() {
+    let mut req = permission(json!(1));
+    req["params"]["toolCall"]["title"] = json!("bad\u{1f}title");
+    let out = frame(&mut active(), req);
+    assert_eq!(wire(&out)["result"]["outcome"]["optionId"], "no");
+    assert!(out.events.iter().any(|r| matches!(r.event, AgentEvent::Notice { severity: Severity::Warning, .. })));
+}
+
+#[test]
+fn review_acp_unusable_persistent_denial_does_not_hide_safe_options() {
+    let mut req = permission(json!(1));
+    req["params"]["options"].as_array_mut().unwrap().push(json!({"optionId":"never","kind":"reject_always","name":"Never allow task-runner"}));
+    let out = frame(&mut active(), req);
+    assert_eq!(question(&out).options.iter().map(|o| o.id.as_str()).collect::<Vec<_>>(), ["ok", "no"]);
+}
+
 #[test]
 fn incomplete_locations_decline_and_revoke_earlier_consent() {
     let mut paths: Vec<_> = (0..32).map(|i| json!({"path":format!("f{i}")})).collect();
@@ -742,7 +935,7 @@ fn incomplete_locations_decline_and_revoke_earlier_consent() {
     paths.push(json!({"path":"f32"}));
     let revoke = update(&mut a, json!({"sessionUpdate":"tool_call_update","toolCallId":"delete","locations":paths}));
     assert!(revoke.withdrawn.contains(&ReplyKey::Acp(json!(1))));
-    for locations in [json!(paths), json!([{"path":"short"},{"path":"x".repeat(513)}]), json!([{"path":"short"},{"path":"password=synthetic"}])] {
+    for locations in [json!(paths), json!([{"path":"short"},{"path":"x".repeat(8193)}]), json!([{"path":"short"},{"path":"password=synthetic"}])] {
         req["params"]["toolCall"]["locations"] = locations;
         let out = frame(&mut active(), req.clone());
         assert_eq!(wire(&out)["result"]["outcome"]["optionId"], "no");

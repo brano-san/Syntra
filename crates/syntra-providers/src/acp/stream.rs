@@ -110,7 +110,7 @@ impl AcpAdapter {
         Some(Scope::Worker(id))
     }
 
-    pub(super) fn update(&mut self, v: &Value, changed_input: bool, out: &mut Outbox) {
+    pub(super) fn update(&mut self, v: &Value, source: tools::Source, out: &mut Outbox) {
         let kind = field(v, "sessionUpdate");
         let meta = &v["_meta"];
         if parent_update(v) {
@@ -190,7 +190,7 @@ impl AcpAdapter {
             }
             "tool_call" | "tool_call_update" => {
                 stream.close(self.session, &scope, out);
-                self.tool(scope, v, if changed_input { tools::Source::Redacted } else { tools::Source::Update }, out);
+                self.tool(scope, v, source, out);
             }
             "plan" if v["entries"].is_array() => {
                 stream.close(self.session, &scope, out);

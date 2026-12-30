@@ -45,7 +45,12 @@ fn options(params: &Value) -> Option<Vec<ApprovalOption>> {
             "reject_always" => ApprovalChoice::DenyAlways,
             _ => continue,
         };
-        let name = identifier(field(option, "name"))?;
+        let Some(name) = identifier(field(option, "name")) else {
+            if kind == ApprovalChoice::DenyAlways {
+                continue;
+            }
+            return None;
+        };
         choices.push(ApprovalOption { id: id.into(), kind, detail: Some(name.into()) });
     }
     (choices.len() <= 8 && choices.iter().any(|o| matches!(o.kind, ApprovalChoice::Deny | ApprovalChoice::DenyAlways))).then_some(choices)
@@ -53,33 +58,47 @@ fn options(params: &Value) -> Option<Vec<ApprovalOption>> {
 
 fn declined(rpc: &Value, params: &Value, form: bool) -> Vec<u8> {
     if !form {
-        if let Some(deny) = options(params).and_then(|choices| choices.into_iter().find(|o| o.kind == ApprovalChoice::Deny)) {
-            return encode(json!({"jsonrpc":"2.0","id":rpc,"result":{"outcome":{"outcome":"selected","optionId":deny.id}}}));
+        let options = items(&params["options"]);
+        if let Some(id) = options.iter().find(|o| o["kind"] == "reject_once").and_then(|o| identifier(field(o, "optionId"))).filter(|id| options.iter().filter(|o| field(o, "optionId") == *id).count() == 1) {
+            return encode(json!({"jsonrpc":"2.0","id":rpc,"result":{"outcome":{"outcome":"selected","optionId":id}}}));
         }
     }
     cancelled(rpc, form)
 }
 
-fn subject(tool: &Value, op: &Operation) -> Option<ApprovalSubject> {
-    if !tool["rawInput"].is_null() && op.input.is_none() {
-        return None;
-    }
+fn approval_paths(current: &tools::Tool) -> impl Iterator<Item = &str> {
+    let warning = current.incomplete_locations.then_some(phrase!("Some tool paths are hidden.", "Часть путей инструмента скрыта."));
+    current.operation.paths.iter().chain(&current.additional_paths).map(String::as_str).chain(warning)
+}
+
+fn subject(tool: &Value, current: &tools::Tool) -> Option<ApprovalSubject> {
+    let op = &current.operation;
     let changes = tools::changes(tool);
     if changes.len() != items(&tool["content"]).iter().filter(|item| item["type"] == "diff").count() {
         return None;
     }
     let input = op.input.as_deref().unwrap_or_default();
+    let text = tools::content_text(tool).collect::<Vec<_>>().join("\n");
+    if tools::credentials(&text) {
+        return None;
+    }
     if !changes.is_empty() {
         if op.kind == OperationKind::Command || serde_json::from_str::<Value>(input).is_ok_and(|raw| !raw["command"].is_null()) {
             return None;
         }
         return Some(ApprovalSubject::Edit { changes });
     }
+    if input.is_empty() && (current.incomplete_locations || !current.additional_paths.is_empty()) {
+        return None;
+    }
+    let mut extra: Vec<_> = approval_paths(current).map(str::to_owned).collect();
+    if !text.trim().is_empty() {
+        extra.push(text);
+    }
     if op.kind == OperationKind::Command {
         let raw: Value = serde_json::from_str(input).unwrap_or_default();
         let command = raw["command"].as_str().or_else(|| raw.as_str()).unwrap_or(input);
         if !command.trim().is_empty() {
-            let mut extra = op.paths.clone();
             if raw["command"].is_string() {
                 for (key, value) in raw.as_object()? {
                     if key != "command" && !tools::DIRECTORIES.contains(&key.as_str()) && !value.is_null() {
@@ -90,14 +109,13 @@ fn subject(tool: &Value, op: &Operation) -> Option<ApprovalSubject> {
             return Some(ApprovalSubject::Command { command: command.into(), cwd: Some(op.cwd.clone()?), kind: CommandRequest::Run, extra });
         }
     }
-    let input = if !input.is_empty() {
-        input.to_owned()
-    } else if !op.paths.is_empty() {
-        op.paths.join("\n")
-    } else {
-        identifier(field(tool, "title"))?.into()
-    };
-    Some(ApprovalSubject::Tool { name: op.title.clone(), input })
+    if !input.is_empty() {
+        extra.insert(0, input.to_owned());
+    }
+    if extra.is_empty() {
+        extra.push(identifier(field(tool, "title"))?.into());
+    }
+    Some(ApprovalSubject::Tool { name: op.title.clone(), input: extra.join("\n") })
 }
 
 fn sensitive(s: &str) -> bool {
@@ -236,6 +254,11 @@ fn form_result(params: &Value, answers: Answers) -> Option<Value> {
 }
 
 impl AcpAdapter {
+    fn decline_request(&self, rpc: &Value, params: &Value, form: bool, out: &mut Outbox) {
+        out.write_urgent(self.session, None, declined(rpc, params, form));
+        self.emit(out, AgentEvent::Notice { severity: Severity::Warning, text: phrase!("Unsupported ACP request declined.", "Неподдерживаемый запрос ACP отклонён.").into(), detail: None });
+    }
+
     fn remember_rpc(&mut self, rpc: &Value, out: &mut Outbox) {
         if let Some(oldest) = self.approvals.seen.insert(rpc.clone()) {
             if self.approvals.queued.remove(&oldest).is_some() {
@@ -267,19 +290,22 @@ impl AcpAdapter {
             out.write_urgent(self.session, None, cancelled(rpc, is_form));
             return;
         }
-        if crate::hidden_text(params) || params.to_string().len() > 256 << 10 || is_form && params["mode"] != "form" {
+        if crate::hidden_text(params) {
+            self.decline_request(rpc, params, is_form, out);
+            return;
+        }
+        if params.to_string().len() > 256 << 10 || is_form && params["mode"] != "form" {
             out.write_urgent(self.session, None, invalid(rpc, -32602));
             return;
         }
         self.begin(out);
         let tool = &params["toolCall"];
         let Some(scope) = self.scope(if is_form { params } else { tool }, out) else {
-            out.write_urgent(self.session, None, declined(rpc, params, is_form));
+            self.decline_request(rpc, params, is_form, out);
             return;
         };
         let Some((subject, options, operation)) = self.request_fields(params, &scope, is_form, out) else {
-            out.write_urgent(self.session, None, declined(rpc, params, is_form));
-            self.emit(out, AgentEvent::Notice { severity: Severity::Warning, text: phrase!("Unsupported ACP request declined.", "Неподдерживаемый запрос ACP отклонён.").into(), detail: None });
+            self.decline_request(rpc, params, is_form, out);
             return;
         };
         let Some(serial) = self.approvals.serial.checked_add(1) else {
@@ -288,7 +314,13 @@ impl AcpAdapter {
         };
         self.approvals.serial = serial;
         let id = ApprovalId { connection: self.connection, serial };
-        let reason = if is_form { params["message"].as_str().map(str::to_owned) } else { identifier(field(tool, "title")).map(str::to_owned) };
+        let mut reason = if is_form { params["message"].as_str().map(str::to_owned) } else { identifier(field(tool, "title")).map(str::to_owned) };
+        if let ApprovalSubject::Edit { changes } = &subject {
+            let current = self.turn.as_ref().and_then(|turn| turn.tools.get(field(tool, "toolCallId")));
+            let paths = current.into_iter().flat_map(approval_paths).filter(|path| !changes.iter().any(|change| change.path == *path));
+            let details = reason.iter().map(String::as_str).chain(paths).chain(tools::content_text(tool)).collect::<Vec<_>>().join("\n");
+            reason = (!details.is_empty()).then_some(details);
+        }
         let request = ApprovalRequest { id, subject, operation: operation.clone(), blocking: true, options: options.clone(), reason };
         self.approvals.active.insert(id, Pending { rpc: rpc.clone(), scope: scope.clone(), params: params.clone(), operation, form: is_form, options });
         out.emit(self.session, scope, AgentEvent::ApprovalRequested(request))
@@ -308,15 +340,20 @@ impl AcpAdapter {
         }
         if bare || tool.as_object().is_some_and(|obj| obj.len() == 1 && obj.contains_key("toolCallId")) {
             let id = tool_id(field(if bare { params } else { tool }, "toolCallId"))?;
-            let previous = self.turn.as_ref()?.tools.get(id)?;
+            let previous = self.turn.as_mut()?.tools.get_mut(id)?;
             if &previous.scope != scope || previous.operation.input.is_none() || previous.denied || previous.invalid_diff || previous.incomplete_input {
                 return None;
             }
-            return Some((subject(tool, &previous.operation)?, options, Some(previous.key.clone())));
+            let subject = subject(tool, previous)?;
+            previous.reviewed_title |= matches!(subject, ApprovalSubject::Tool { .. });
+            return Some((subject, options, Some(previous.key.clone())));
         }
         let key = self.tool(scope.clone(), tool, tools::Source::Permission, out)?;
-        let op = &self.turn.as_ref()?.tools.get(field(tool, "toolCallId"))?.operation;
-        Some((subject(tool, op)?, options, Some(key)))
+        let current = self.turn.as_mut()?.tools.get_mut(field(tool, "toolCallId"))?;
+        let subject = subject(tool, current)?;
+        current.reviewed_title = matches!(subject, ApprovalSubject::Tool { .. });
+        current.reviewed_text = tools::content_text(tool).map(str::to_owned).collect();
+        Some((subject, options, Some(key)))
     }
 
     pub(super) fn resolve(&mut self, id: ApprovalId, option: &str, answers: Answers, out: &mut Outbox) {

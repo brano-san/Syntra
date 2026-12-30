@@ -482,6 +482,35 @@ fn long_code_line() {
 }
 
 #[test]
+fn review_acp_diff_marks_direction_controls() {
+    let mut req = pending();
+    req.subject = ApprovalSubject::Edit { changes: vec![FileChange { path: "index.rs".into(), kind: ChangeKind::Add, moved_to: None, added: 1, removed: 0, diff: Some("@@ -0,0 +1 @@\n+echo \u{202e}olleh\u{202c}\n".into()) }] };
+    let mut t = interactive(req);
+    t.frame();
+    let line = &t.view.interact.texts.iter().find(|h| h.laid.rich.text.starts_with("+echo")).unwrap().laid.rich;
+    assert_eq!(line.text, "+echo ⟨U+202E⟩olleh⟨U+202C⟩");
+    assert_eq!(line.source(line.text.len(), true) - line.origin().unwrap(), "+echo \u{202e}olleh\u{202c}".len());
+}
+
+#[test]
+fn review_acp_expanded_command_marks_direction_controls() {
+    let mut g = group(1);
+    let r = Arc::make_mut(&mut g.operations[0]);
+    r.operation.input = Some("echo \u{202e}olleh\u{202c}".into());
+    r.operation.invocation = Some(Invocation::CommandLine);
+    let mut t = Test::new(vec![block(0, Body::Work(g))]);
+    t.view.set_provider(ProviderKind::Acp(AcpAgent::Qwen));
+    t.view.state.expanded = [None, Some(0)].map(|operation| Expanded::new(BlockId(0), operation)).to_vec();
+    t.frame();
+    assert!(t.contains("Ran echo ⟨U+202E⟩olleh⟨U+202C⟩"));
+    let line = &t.view.interact.texts.iter().find(|h| matches!(h.leaf, Leaf::Operation { field: OperationField::Input, .. })).unwrap().laid.rich;
+    assert_eq!(line.text, "echo ⟨U+202E⟩olleh⟨U+202C⟩");
+    assert_eq!(line.source(line.text.len(), true), "echo \u{202e}olleh\u{202c}".len());
+    let copy = t.view.interact.hits.iter().find(|h| matches!(h.action, Action::Copy(..))).unwrap().id;
+    assert_eq!(t.event(Event::A11yInvoke(copy)).clipboard.as_deref(), Some("echo \u{202e}olleh\u{202c}"));
+}
+
+#[test]
 fn acp_approval_exposes_direction_controls_and_copies_original_command() {
     let command = "echo \u{202e}olleh\u{202c} world \u{2066}a\u{2069}";
     for (width, ru) in [(320, true), (620, false)] {

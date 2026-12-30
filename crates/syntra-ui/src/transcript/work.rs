@@ -328,7 +328,7 @@ fn parts(g: &WorkGroup, summary: &Summary, ru: bool, root: &str) -> Vec<String> 
     if list.is_empty() && totals.failed > 0 {
         if let Some(record) = g.operations.last() {
             let title = title(&record.operation, root, ru);
-            let title = short(relative(&title, root), 128);
+            let title = visible_controls(short(relative(&title, root), 128));
             list.push(if ru { format!("Действие · {title}") } else { format!("Action · {title}") });
         }
     }

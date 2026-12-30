@@ -479,6 +479,24 @@ fn acp_opt_in_keeps_stored_effort_and_uses_conservative_access() {
 }
 
 #[test]
+fn review_acp_popup_separates_command_details() {
+    let mut a = scene(3);
+    let chat = a.chats.values_mut().find(|c| !c.status.approvals.is_empty()).unwrap();
+    chat.meta.provider = ProviderKind::Acp(syntra_core::event::AcpAgent::Qwen);
+    let id = chat.meta.id;
+    let request = &mut chat.status.approvals[0].request;
+    let approval = request.id;
+    request.subject = ApprovalSubject::Command { command: "make clean".into(), cwd: Some("/srv/other".into()), kind: CommandRequest::Run, extra: vec!["is_background: true".into(), "args: [\"clean\"]".into()] };
+    a.show(Panel::Approval(id, approval), Rect::default());
+    frame(&mut a, 850.);
+    let entries = &a.popup.as_ref().unwrap().entries;
+    for (i, s) in ["make clean", "/srv/other", "is_background: true", "args: [\"clean\"]"].into_iter().enumerate() {
+        assert_eq!(entries[i].name, s);
+        assert!(matches!(entries[i].action, Action::Reveal(..) | Action::Disabled));
+    }
+}
+
+#[test]
 fn acp_permissions_explain_cli_policy_before_and_during_turns() {
     let agent = syntra_core::event::AcpAgent::Qwen;
     for (language, label, warning) in [(Language::Russian, "По правилам CLI", "CLI может действовать без запроса"), (Language::English, "CLI policy", "The CLI may act without asking")] {
