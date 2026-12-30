@@ -312,6 +312,7 @@ fn controls_with_one_name_and_different_targets_have_different_ids() {
         [1, 2].map(|request| Action::Side(id, side::Op::Stop(request))).into(),
         [(1, true), (2, true), (1, false)].map(|(generation, save)| Action::QueueFinish(id, generation, save)).into(),
         [1, 2].map(|revision| Action::Side(id, side::Op::Insert(revision))).into(),
+        [1, 2].map(|listing| Action::Import(import::Choice::Select(listing, 0))).into(),
         [1, 2].map(Action::RunSlash).into(),
         [SessionId(1), SessionId(2)].map(Action::Delete).into(),
         [Setting::Inspect(ProviderKind::Claude), Setting::Provider(ProviderKind::Claude), Setting::CheckVersion(ProviderKind::Claude)].map(Action::Setting).into(),

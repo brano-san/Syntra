@@ -43,8 +43,8 @@ fn import_paging_selected_filter_cancel_and_late_results() {
     choose(&mut a, Pick::SelectAll);
     choose(&mut a, Pick::Page(1));
     let entries = &a.popup.as_ref().unwrap().entries;
-    assert_eq!(entries.iter().filter(|i| matches!(i.action, Action::Import(Pick::Select(_)))).count(), 1);
-    assert!(entries.iter().any(|i| i.action == Action::Import(Pick::Select(8)) && i.checked == Some(true)));
+    assert_eq!(entries.iter().filter(|i| matches!(i.action, Action::Import(Pick::Select(..)))).count(), 1);
+    assert!(entries.iter().any(|i| i.action == Action::Import(Pick::Select(request, 8)) && i.checked == Some(true)));
     assert!(entries.iter().any(|i| i.action == Action::Import(Pick::Import) && i.value.as_deref() == Some("9")));
     choose(&mut a, Pick::Import);
     let request = a.take_effects().into_iter().find_map(|e| if let Effect::ImportOne { request, .. } = e { Some(request) } else { None }).unwrap();
@@ -418,15 +418,16 @@ fn feedback35_source_scoped_listing_mapping_and_projectless_retry() {
         }
         app.update(Update::ImportListing { request, listing });
         frame(app, 1100.);
-        assert!(has(app, Pick::Select(0)));
-        assert!(!has(app, Pick::Select(1)));
-        choose(app, Pick::Select(0));
+        assert!(has(app, Pick::Select(request, 0)));
+        assert!(!has(app, Pick::Select(request, 1)));
+        choose(app, Pick::Select(request, 0));
+        request
     };
     choose(&mut a, Pick::Source(linux.clone()));
     assert!(!has(&a, Pick::Projectless));
     assert!(has(&a, Pick::Add));
     assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::BrowseImport { .. } | Effect::ConnectTarget { .. })));
-    browse(&mut a, &linux);
+    let earlier = browse(&mut a, &linux);
     assert!(!has(&a, Pick::Import));
     let p = project(7, "Пример");
     let w = p.workspaces[1].clone();
@@ -438,9 +439,11 @@ fn feedback35_source_scoped_listing_mapping_and_projectless_retry() {
     assert!(a.take_effects().into_iter().any(|e| matches!(e,Effect::ImportOne { workspace,entry,.. } if entry.file.target==linux && workspace.id==w.id)));
     choose(&mut a, Pick::Cancel);
     choose(&mut a, Pick::Source(Target::Local));
-    assert!(!has(&a, Pick::Select(0)));
+    assert!(!a.popup.as_ref().unwrap().entries.iter().any(|item| matches!(item.action, Action::Import(Pick::Select(..)))));
     a.projects.clear();
-    browse(&mut a, &Target::Local);
+    let current = browse(&mut a, &Target::Local);
+    choose(&mut a, Pick::Select(earlier, 0));
+    assert!(a.popup.as_ref().unwrap().entries.iter().any(|item| item.action == Action::Import(Pick::Select(current, 0)) && item.checked == Some(true)));
     assert!(has(&a, Pick::Projectless));
     let import = |app: &mut App| {
         choose(app, Pick::Import);

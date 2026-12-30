@@ -1227,7 +1227,7 @@ impl App {
             let mut text = Rect::new(rr.x + indent, rr.y, rr.w - indent - 8. * k, rr.h);
             if let Some(checked) = item.checked {
                 text.w -= 24. * k;
-                if matches!(item.action, A::Import(import::Choice::Select(_))) {
+                if matches!(item.action, A::Import(import::Choice::Select(..))) {
                     ui.gfx.dl.outline(Rect::new(rr.right() - 27. * k, rr.y + 6. * k, 18. * k, 18. * k), if checked { p.accent } else { p.decoration }, 4. * k, 1.4 * k);
                 }
                 if checked {
@@ -1267,7 +1267,7 @@ impl App {
             }
             if let Some(n) = sf.put(rr, item.action.clone(), if enabled { Role::MenuItem } else { Role::Text }, &item.name) {
                 n.selected = Some(i == pop.selected);
-                n.mark = item.checked.map(if matches!(item.action, A::Import(import::Choice::Select(_) | import::Choice::Recover(_))) { Mark::Toggle } else { Mark::Choice });
+                n.mark = item.checked.map(if matches!(item.action, A::Import(import::Choice::Select(..) | import::Choice::Recover(..))) { Mark::Toggle } else { Mark::Choice });
                 n.value.clone_from(&item.value);
                 if !item.detail.is_empty() && item.detail != item.name && !matches!(item.action, A::Import(import::Choice::Destinations)) {
                     n.help = Some(item.detail.clone());

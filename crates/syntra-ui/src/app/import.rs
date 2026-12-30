@@ -11,6 +11,7 @@ pub(super) struct State {
     destination: Option<(ProjectId, WorkspaceId)>,
     provider: Option<ProviderKind>,
     listing: Listing,
+    listed: u64,
     selected: HashSet<usize>,
     recovery: HashSet<usize>,
     existing: HashMap<usize, bool>,
@@ -35,8 +36,8 @@ pub(super) enum Choice {
     Add,
     Destination(ProjectId, WorkspaceId),
     Provider(ProviderKind),
-    Select(usize),
-    Recover(usize),
+    Select(u64, usize),
+    Recover(u64, usize),
     SelectAll,
     Clear,
     Page(usize),
@@ -150,14 +151,14 @@ impl App {
                 self.importing = State { source: Some(target.clone()), projectless: self.importing.projectless, destination: self.importing.destination, provider: Some(provider), request: Some(request), ..Default::default() };
                 self.effects.push(Effect::BrowseImport { request, provider, target });
             }
-            Choice::Select(i) => {
+            Choice::Select(_, i) => {
                 if !self.importing.selected.remove(&i) {
                     self.importing.selected.insert(i);
                 } else {
                     self.importing.recovery.remove(&i);
                 }
             }
-            Choice::Recover(i) => {
+            Choice::Recover(_, i) => {
                 if !self.importing.recovery.remove(&i) {
                     self.importing.recovery.insert(i);
                     self.importing.selected.insert(i);
@@ -255,6 +256,7 @@ impl App {
                 }
             }
             s.listing = listing;
+            s.listed = request;
             if let Some(popup) = &self.popup {
                 s.filter(popup);
             }
@@ -410,7 +412,7 @@ impl App {
                     } else if s.existing.contains_key(&i) {
                         label.push_str(say(" · Imported", " · Добавлено"));
                     }
-                    let mut item = Item::new(l.pick(&e.title).as_ref(), Action::Import(Choice::Select(i))).value(&label).tip(e.file.path.as_ref());
+                    let mut item = Item::new(l.pick(&e.title).as_ref(), Action::Import(Choice::Select(s.listed, i))).value(&label).tip(e.file.path.as_ref());
                     item.checked = Some(s.selected.contains(&i));
                     rows.push(item);
                     let key = e.source.session.as_str();
@@ -434,7 +436,7 @@ impl App {
                         rows.push(Item::new(source, Action::Disabled).decor(Decor::Footnote));
                     }
                     if s.existing.get(&i) == Some(&false) && (s.selected.contains(&i) || s.results.get(&i).is_some_and(|(id, _)| id.is_none())) {
-                        let mut recover = row(say("Recover a separate copy", "Восстановить отдельную копию"), Choice::Recover(i));
+                        let mut recover = row(say("Recover a separate copy", "Восстановить отдельную копию"), Choice::Recover(s.listed, i));
                         recover.checked = Some(s.recovery.contains(&i));
                         rows.push(recover);
                         rows.push(Item::new(say("Keeps local edits. Only content still in the CLI files can be recovered.", "Правки сохранятся. Восстановить можно только то, что осталось в файлах CLI."), Action::Disabled).decor(Decor::Footnote));
