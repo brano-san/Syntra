@@ -1771,7 +1771,9 @@ fn a_copy_is_removed_only_with_the_setting_and_without_chats_inside() {
         e.job(Effect::Utility { request, root: TargetPath { target: target.clone(), path: "/project".into() }, provider: ProviderKind::Claude, profile: Default::default(), operation: Utility::RemoveWorktree(tree) });
         log.ui.lock().unwrap().iter().find_map(|u| if let Update::Utility { request: id, result: Err(reason), .. } = u { (*id == request).then(|| reason.clone()) } else { None })
     };
-    e.sessions.get_mut(&A).unwrap().meta.root = TargetPath { target: Target::wsl("guid", "Ubuntu", "me"), path: "/copy/crates".into() };
+    let root = TargetPath { target: Target::wsl("guid", "Ubuntu", "me"), path: "/copy/crates".into() };
+    e.effect(Effect::OpenSession { meta: SessionMeta { root, ..meta(A, ProviderKind::Claude) }, open: Open::New { wanted: "wanted".into() } });
+    assert!(e.sessions.contains_key(&A) != e.saved.contains_key(&A));
     assert!(remove(&mut e, 1, "/copy").is_some_and(|reason| reason != Kept::Busy.phrase()));
     e.settings.chat_copies = true;
     assert_eq!(remove(&mut e, 2, "/copy").as_deref(), Some(Kept::Busy.phrase()));
