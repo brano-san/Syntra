@@ -439,3 +439,32 @@ fn split_during_streaming_keeps_resident_images_and_following() {
         }
     }
 }
+
+#[test]
+fn a_picture_finished_behind_an_expanded_pane_is_requested_again() {
+    let mut app = scene(2);
+    frame(&mut app, 1280.);
+    let hidden = app.visible_session_ids().find(|id| Some(*id) != app.current()).unwrap();
+    show_pictures(&mut app, hidden, 1);
+    let mut gfx = frame(&mut app, 1280.);
+    let keys = requested(&mut app);
+    assert_eq!(keys.len(), 1);
+    key(&mut app, &mut Window::default(), Key::Char('m'), Mods::CTRL_SHIFT);
+    app.frame(&mut gfx, info(1280., 720.));
+    assert!(!app.visible_session_ids().any(|id| id == hidden));
+    app.update(Update::Image { key: keys[0], image: Ok(original(8, 8)) });
+    app.frame(&mut gfx, info(1280., 720.));
+    gfx.textures.set_budget(0);
+    gfx.textures.begin_frame();
+    assert!(gfx.textures.get(keys[0]).is_none());
+    gfx.textures.set_budget(96 << 20);
+    app.take_effects();
+    key(&mut app, &mut Window::default(), Key::Char('m'), Mods::CTRL_SHIFT);
+    let mut again = vec![];
+    for _ in 0..3 {
+        app.frame(&mut gfx, info(1280., 720.));
+        again.extend(requested(&mut app));
+    }
+    assert!(app.visible_session_ids().any(|id| id == hidden));
+    assert_eq!(again, keys);
+}

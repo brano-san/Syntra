@@ -103,6 +103,16 @@ fn confirmed_project_images_keep_their_path_below_the_real_root() {
         assert!(root == resolved || root == real.to_str().unwrap(), "{root}");
         assert_eq!(name, "Art/one.png");
     }
+    let inner = real.join("Inner");
+    #[cfg(windows)]
+    assert!(std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).args([&inner, &real.join("Art")]).output().unwrap().status.success());
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(real.join("Art"), &inner).unwrap();
+    for (base, path) in [(&real, dir.join("./Work/Inner/one.png")), (&real, link.join("Inner/one.png")), (&link, dir.join("./Work/./Inner/one.png")), (&link, link.join("./Inner/one.png"))] {
+        assert_eq!(file(base, &path).unwrap().1, "Inner/one.png", "{path:?}");
+    }
+    #[cfg(windows)]
+    std::fs::remove_dir(&inner).unwrap();
     let attached = link.join("Art/one.png");
     let (root, name) = file(&attached, &attached).unwrap();
     assert_eq!(root.replace('\\', "/"), name);

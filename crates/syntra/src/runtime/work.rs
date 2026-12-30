@@ -905,11 +905,15 @@ fn image_file(port: &dyn WorkPort, target: &Target, base: &str, path: &str, limi
         return Err(Error::TooLarge);
     }
     let relative = if path == base {
-        root.as_str()
+        root.clone()
     } else {
         let absolute = path.starts_with('/') || Path::new(path).is_absolute();
         let textual = [base, root.as_str()].into_iter().find_map(|root| below(target, root, path));
-        textual.or_else(|| if absolute { below(target, &root, &info.path) } else { None }).unwrap_or(path)
+        match textual {
+            Some(textual) => textual,
+            None if absolute => aliased(port, target, &root, path, cancel)?.unwrap_or_else(|| path.to_owned()),
+            None => path.to_owned(),
+        }
     };
     let name = if relative.split(['/', '\\']).any(|s| s == "..") {
         let mut parts = Vec::new();
@@ -924,7 +928,7 @@ fn image_file(port: &dyn WorkPort, target: &Target, base: &str, path: &str, limi
         }
         parts.join("/")
     } else {
-        relative.to_owned()
+        relative
     };
     Ok((TargetPath { target: target.clone(), path: root.into() }, name, info.size))
 }
@@ -955,21 +959,34 @@ fn inside(port: &dyn WorkPort, target: &Target, base: &str, path: &str, cancel: 
     }
 }
 
-fn below<'a>(target: &Target, root: &str, path: &'a str) -> Option<&'a str> {
+fn slash(target: &Target) -> impl Fn(char) -> bool {
     let windows = cfg!(windows) && target.is_local();
-    let slash = |c: char| c == '/' || windows && c == '\\';
+    move |c| c == '/' || windows && c == '\\'
+}
+
+fn below(target: &Target, root: &str, path: &str) -> Option<String> {
+    let windows = cfg!(windows) && target.is_local();
     if path.starts_with('/') != root.starts_with('/') {
         return None;
     }
-    let mut rest = path;
-    for part in root.split(slash).filter(|part| !part.is_empty()) {
-        let (name, tail) = rest.trim_start_matches(slash).split_once(slash)?;
-        if name != part && !(windows && name.to_lowercase() == part.to_lowercase()) {
-            return None;
-        }
-        rest = tail;
+    let parts = |path: &str| path.split(slash(target)).filter(|part| !matches!(*part, "" | ".")).map(str::to_owned).collect::<Vec<_>>();
+    let (root, path) = (parts(root), parts(path));
+    let same = |(one, other): (&String, &String)| one == other || windows && one.to_lowercase() == other.to_lowercase();
+    if path.len() <= root.len() || !root.iter().zip(&path).all(same) {
+        return None;
     }
-    Some(rest.trim_start_matches(slash)).filter(|rest| !rest.is_empty())
+    Some(path[root.len()..].join("/"))
+}
+
+fn aliased(port: &dyn WorkPort, target: &Target, root: &str, path: &str, cancel: &Cancellation) -> Result<Option<String>> {
+    for (at, _) in path.match_indices(slash(target)).skip(1).take(64) {
+        match stat(port, target, path[..at].to_owned(), None, cancel) {
+            Ok(found) if found.directory && within(target, root, &found.path) => return Ok(if within(target, &found.path, root) { below(target, &path[..at], path) } else { None }),
+            Err(Error::Cancelled) => return Err(Error::Cancelled),
+            _ => {}
+        }
+    }
+    Ok(None)
 }
 
 pub(super) fn within(target: &Target, root: &str, path: &str) -> bool {

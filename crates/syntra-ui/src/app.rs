@@ -659,7 +659,7 @@ pub struct App {
     icon_info: HashMap<ProjectId, IconInfo>,
     icon_drop: Option<ProjectId>,
     released_textures: Vec<u64>,
-    icon_requests: HashSet<u64>,
+    icon_requests: HashSet<ProjectId>,
     icon_previews: Vec<u64>,
     layout_budget: doc::LayoutBudget,
     refresh_docs: bool,

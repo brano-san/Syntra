@@ -3,10 +3,8 @@ impl App {
     fn apply_image(&mut self, key: u64, image: Result<DecodedImage, String>) {
         self.image_files.forget(key);
         self.images.retain(|(pending, _)| *pending != key);
-        for id in self.visible_session_ids().collect::<Vec<_>>() {
-            for stream in self.chats.get_mut(&id).into_iter().flat_map(|chat| chat.streams.values_mut()) {
-                stream.view.image_changed(key);
-            }
+        for stream in self.chats.values_mut().flat_map(|chat| chat.streams.values_mut()) {
+            stream.view.image_changed(key);
         }
         self.image_info.retain(|i| i.key != key);
         if self.image_info.len() >= 1024 {

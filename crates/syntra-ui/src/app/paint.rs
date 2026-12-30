@@ -229,8 +229,13 @@ impl App {
         if !matches!(self.popup.as_ref().map(|p| &p.kind), Some(Panel::ProjectIcons(_))) {
             self.released_textures.append(&mut self.icon_previews);
         }
+        let released = std::mem::take(&mut self.released_textures);
+        for &key in &released {
+            gfx.textures.release(key);
+        }
+        let (mut stored, mut failed) = (Vec::new(), Vec::new());
         for (key, image) in std::mem::take(&mut self.images) {
-            if self.released_textures.contains(&key) {
+            if released.contains(&key) {
                 continue;
             }
             if let Err(error) = gfx.textures.insert_preview(key, image.width, image.height, image.rgba) {
@@ -249,13 +254,14 @@ impl App {
                         );
                     }
                 } else {
-                    self.icon_requests.insert(key);
-                    self.error(self.lang().t(L::IconError))
+                    failed.push(key);
                 }
+            } else {
+                stored.push(key);
             }
         }
-        for key in self.released_textures.drain(..) {
-            gfx.textures.release(key);
+        if !stored.is_empty() || !failed.is_empty() {
+            self.settle_icons(&gfx.textures, &stored, &failed);
         }
         let l = self.lang();
         let mut ui = Ui {

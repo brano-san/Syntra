@@ -59,7 +59,7 @@ fn an_evicted_icon_is_restored_once_when_it_is_drawn_again() {
     a.update(Update::ProjectIcon { project: id, icon: prepare_icon(image(64, 64)) });
     let mut g = frame(&mut a, 1280.);
     let key = a.icons[&id].key;
-    let drawn = |a: &App, g: &Gfx<TestText>| g.textures.visible_keys().any(|key| key == a.icons[&id].key || a.icons[&id].uses(key));
+    let drawn = |a: &App, g: &Gfx<TestText>| g.textures.visible_keys().any(|key| key == a.icons[&id].key || a.icons[&id].keys().skip(1).any(|own| own == key));
     assert!(drawn(&a, &g));
     a.settings.sidebar_open = false;
     a.frame(&mut g, info(1280., 720.));
@@ -110,4 +110,34 @@ fn sidebar_drop_accepts_one_supported_icon_and_never_attaches_it_to_a_chat() {
         assert!(!a.effects.iter().any(|e| matches!(e, Effect::AttachFiles { .. })));
         assert_eq!(a.effects.iter().any(|e| matches!(e,Effect::SetProjectIcon{project,source:Some(path)} if *project==id&&path==Path::new("capsule.XML"))), files == ["capsule.XML"]);
     }
+}
+
+#[test]
+fn an_icon_whose_small_variant_fits_is_restored_and_leaves_no_record_behind() {
+    let mut a = scene(1);
+    let id = ProjectId(2);
+    let mut g = Gfx::new(TestText, 1024);
+    g.textures.set_budget(6000);
+    a.settings.sidebar_open = true;
+    for _ in 0..20 {
+        a.update(Update::ProjectIcon { project: id, icon: prepare_icon(image(128, 128)) });
+        a.frame(&mut g, info(1280., 720.));
+    }
+    assert!(a.icon_requests.len() <= 1, "{}", a.icon_requests.len());
+    let icon = a.icons[&id];
+    assert!(g.textures.get(icon.key).is_none());
+    assert!(g.textures.visible_keys().any(|key| key != icon.key && icon.keys().any(|own| own == key)));
+    a.take_effects();
+    a.settings.sidebar_open = false;
+    a.frame(&mut g, info(1280., 720.));
+    g.textures.set_budget(0);
+    g.textures.begin_frame();
+    g.textures.set_budget(6000);
+    a.settings.sidebar_open = true;
+    let mut restored = vec![];
+    for _ in 0..3 {
+        a.frame(&mut g, info(1280., 720.));
+        restored.extend(a.take_effects().into_iter().filter_map(|e| if let Effect::RestoreIcons(icons) = e { Some(icons) } else { None }).flatten());
+    }
+    assert_eq!(restored, [(id, icon.key)]);
 }

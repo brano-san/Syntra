@@ -52,7 +52,7 @@ fn profiled(path: &Path) -> bool {
     let home = PathBuf::from(resolve::facts().home);
     let real = path.canonicalize().ok();
     let profiles = [("CODEX_HOME", ".codex"), ("CLAUDE_CONFIG_DIR", ".claude")].into_iter().flat_map(|(var, folder)| [std::env::var_os(var).map(PathBuf::from), Some(home.join(folder))]);
-    profiles.flatten().filter(|profile| profile.is_absolute()).any(|profile| inside(&profile, path).is_some() || profile.canonicalize().is_ok_and(|profile| real.as_ref().is_some_and(|path| inside(&profile, path).is_some())))
+    profiles.flatten().chain([home.join(".syntra/profiles")]).filter(|profile| profile.is_absolute()).any(|profile| inside(&profile, path).is_some() || profile.canonicalize().is_ok_and(|profile| real.as_ref().is_some_and(|path| inside(&profile, path).is_some())))
 }
 
 fn authorized(root: &str, path: &str, live: Option<(ProviderKind, Option<String>)>) -> Result<PathBuf, HostError> {

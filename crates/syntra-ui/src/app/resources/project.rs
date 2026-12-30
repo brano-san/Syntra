@@ -45,13 +45,11 @@ impl ProjectIcon {
     fn new(image: &DecodedImage) -> Self {
         Self { key: token(), width: image.width, height: image.height, variants: [0; SIDES.len()], contrast_on_dark: contrast(image) }
     }
-    #[cfg(test)]
-    pub(in crate::app) fn uses(&self, key: u64) -> bool {
-        self.variants.contains(&key)
+    pub(in crate::app) fn keys(&self) -> impl Iterator<Item = u64> + '_ {
+        [self.key].into_iter().chain(self.variants).filter(|key| *key != 0)
     }
     fn release(&self, queue: &mut Vec<u64>) {
-        queue.push(self.key);
-        queue.extend(self.variants.iter().copied().filter(|key| *key != 0));
+        queue.extend(self.keys());
     }
     pub(in crate::app) fn draw<B: TextBackend>(&self, ui: &mut Ui<'_, B>, r: Rect) -> bool {
         let side = r.w.min(r.h).round();
@@ -80,15 +78,33 @@ fn description(info: &IconInfo) -> String {
 
 impl App {
     pub(in crate::app) fn clear_icon(&mut self, project: ProjectId) {
+        self.icon_requests.remove(&project);
         if let Some(icon) = self.icons.remove(&project) {
-            self.icon_requests.remove(&icon.key);
             icon.release(&mut self.released_textures);
         }
     }
 
     pub(in crate::app) fn restore_missing_icons(&mut self, missing: &[u64]) {
-        let icons = self.icons.iter().map(|(&id, icon)| (id, icon.key)).filter(|(_, key)| missing.contains(key) && self.icon_requests.insert(*key)).collect::<Vec<_>>();
+        let icons = self.icons.iter().map(|(&id, icon)| (id, icon.key)).filter(|(id, key)| missing.contains(key) && self.icon_requests.insert(*id)).collect::<Vec<_>>();
         self.effects.extend(icons.chunks(8).map(|batch| Effect::RestoreIcons(batch.to_vec())));
+    }
+
+    pub(in crate::app) fn settle_icons(&mut self, textures: &syntra_gfx::texture::TexturePool, stored: &[u64], failed: &[u64]) {
+        let mut lost = failed.iter().any(|key| !self.icons.values().any(|icon| icon.keys().any(|own| own == *key)));
+        for (&project, icon) in &self.icons {
+            if !icon.keys().any(|key| stored.contains(&key) || failed.contains(&key)) {
+                continue;
+            }
+            if icon.keys().any(|key| textures.get(key).is_some()) {
+                self.icon_requests.remove(&project);
+            } else {
+                self.icon_requests.insert(project);
+                lost = true;
+            }
+        }
+        if lost {
+            self.error(self.lang().t(L::IconError))
+        }
     }
 
     pub(in crate::app) fn install_icon(&mut self, project: ProjectId, state: IconState) {
