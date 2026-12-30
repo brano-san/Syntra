@@ -151,10 +151,8 @@ impl ClaudeAdapter {
             None
         } else if input["stop"] == true {
             Some(Wakeup::Stop)
-        } else if matches!(input["delaySeconds"].as_i64(), Some(60..=3600)) {
-            Some(Wakeup::Schedule)
         } else {
-            None
+            Some(Wakeup::Schedule)
         };
         let mut call = Call { raw: raw.into(), scope: scope.clone(), name: name.into(), started: true, denied, ended: false, task: None, wakeup, path: path.clone(), assignment: None };
         self.workers.bind(call.raw.clone(), key.clone());

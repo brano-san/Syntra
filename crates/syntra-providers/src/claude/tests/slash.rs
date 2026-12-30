@@ -163,11 +163,13 @@ fn rejected_interrupt_is_tagged_and_retryable() {
 }
 
 #[test]
-fn wakeup_requires_matching_successful_tool_result_and_bounded_delay() {
-    for (seconds, failed, expected) in [(60, false, true), (3600, false, true), (59, false, false), (3601, false, false), (900, true, false)] {
+fn wakeup_uses_the_confirmed_deadline_when_the_cli_adjusts_the_delay() {
+    for (seconds, scheduled, failed, expected) in
+        [(json!(60), 60, false, true), (json!(3600), 3600, false, true), (json!(7200), 3600, false, true), (json!(90.5), 90, false, true), (json!(5), 60, false, true), (json!(7200), 7200, false, false), (json!(900), 900, true, false)]
+    {
         let mut a = initialized();
         input(&mut a, assistant("m", json!([tool("id", "ScheduleWakeup", json!({"delaySeconds":seconds}))])));
-        let due = seconds * 1000 + 1;
+        let due = scheduled * 1000 + 1;
         let mut result = result("id", json!("result"), json!({"scheduledFor":due}));
         result["message"]["content"][0]["is_error"] = json!(failed);
         let response = input(&mut a, result);
