@@ -273,7 +273,11 @@ impl App {
                     ),
                     Item::new(say("Mark incident", "Отметить сбой"), action(Command::Incident)).help(say("Save recent events and the next 3 seconds.", "Сохранить предыдущие события и следующие 3 секунды.")),
                     export,
-                    Item::new(say("Open log folder", "Открыть папку журналов"), action(Command::Folder)).help(format!("{} {}", say("Dropped events", "Пропущено событий"), diagnostics::dropped())).value(l.t(L::Open)),
+                    Item::new(say("Open log folder", "Открыть папку журналов"), action(Command::Folder)).help(format!("{} {}", say("Dropped events", "Пропущено событий"), diagnostics::dropped())).value(if diagnostics::folder_failed() {
+                        check_folder
+                    } else {
+                        l.t(L::Open)
+                    }),
                 ]
             }
             Page::About => {

@@ -216,11 +216,11 @@ impl Engine {
     }
 
     pub(super) fn connect(&mut self, target: Target) {
-        syntra_gfx::diagnostics::event(if target.is_local() { "host.connect" } else { "wsl.connect" }, 0);
         if self.hosts.contains_key(&target) {
             return;
         }
         let generation = ConnectionId::fresh();
+        syntra_gfx::diagnostics::event(if target.is_local() { "host.connect" } else { "wsl.connect" }, generation.0);
         self.hosts.insert(target.clone(), Host { generation, ready: false, connecting_until: self.now + CONNECT });
         self.emit(Update::Host { target: target.clone(), status: HostStatus::Connecting });
         if let Err(e) = self.ports.host.send(HostCommand::Connect { target, generation }) {
@@ -436,6 +436,7 @@ impl Engine {
                 launch.args.push("--no-session-persistence".into());
             }
         }
+        syntra_gfx::diagnostics::event_on_host("provider.launch", conn.0, generation.0);
         if let Err(e) = self.ports.host.send(HostCommand::Spawn { generation, connection: conn, provider: p.scope.provider, launch }) {
             self.stop(conn, DisconnectReason::ProcessExited, e.context(phrase!("Could not start the provider CLI.", "Не удалось запустить CLI провайдера.")).to_string());
         }

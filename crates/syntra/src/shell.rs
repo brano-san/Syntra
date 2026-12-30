@@ -445,9 +445,7 @@ impl Shell {
             cx.request_frame();
         }
         if let Some(folder) = syntra_gfx::diagnostics::take_folder() {
-            if !cx.open_path(folder) {
-                syntra_gfx::diagnostics::folder_failed()
-            }
+            syntra_gfx::diagnostics::folder_opened(cx.open_path(folder));
         }
         if self.app.drain_background() || !self.shown && self.runtime.is_some() && self.updates.as_ref().is_some_and(|rx| !rx.is_empty()) {
             if let Some(waker) = &self.waker {

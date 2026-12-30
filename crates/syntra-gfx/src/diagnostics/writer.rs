@@ -178,11 +178,8 @@ pub(super) fn run(folder: PathBuf, rx: Receiver<Work>) {
                     }
                 }
                 Command::Folder => match fs::create_dir_all(&folder) {
-                    Ok(()) => {
-                        OPEN.store(true, Ordering::Release);
-                        STATE.store(0, Ordering::Release)
-                    }
-                    Err(_) => STATE.store(3, Ordering::Release),
+                    Ok(()) => OPEN.store(true, Ordering::Release),
+                    Err(_) => folder_opened(false),
                 },
             },
         }

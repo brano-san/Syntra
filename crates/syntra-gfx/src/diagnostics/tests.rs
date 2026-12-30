@@ -33,12 +33,18 @@ fn capture_is_opt_in_redacted_and_preserves_a_mark_across_stop_and_rotation() {
     assert!(command(Command::Incident));
     drop(span("after"));
     assert!(command(Command::Stop));
+    assert!(command(Command::Folder));
     scroll(9, 8, || panic!("stopped"));
     recorder.finish();
     assert!(!journal_failed());
     FAILED.store(true, Ordering::Release);
     assert_eq!(status(), Status::Saved);
     assert!(journal_failed());
+    folder_opened(false);
+    assert!(folder_failed());
+    assert_eq!(status(), Status::Saved);
+    folder_opened(true);
+    assert!(!folder_failed());
     assert_eq!(folder.join("warnings.jsonl").metadata().unwrap().len(), 256 * 1024);
     let path = fs::read_dir(&folder).unwrap().filter_map(Result::ok).find(|f| f.path().extension().is_some_and(|e| e == "log")).unwrap();
     let data = fs::read_to_string(path.path()).unwrap();

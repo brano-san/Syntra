@@ -22,6 +22,7 @@ static FRAME: AtomicU64 = AtomicU64::new(0);
 static INPUT: AtomicU64 = AtomicU64::new(0);
 static STATE: AtomicU8 = AtomicU8::new(0);
 static OPEN: AtomicBool = AtomicBool::new(false);
+static FOLDER_FAILED: AtomicBool = AtomicBool::new(false);
 static WAKER: OnceLock<std::sync::Arc<dyn crate::shell::Waker>> = OnceLock::new();
 pub fn wake_with(waker: std::sync::Arc<dyn crate::shell::Waker>) {
     if LOG.get().is_some() {
@@ -181,8 +182,11 @@ pub fn status() -> Status {
 pub fn take_folder() -> Option<&'static std::path::Path> {
     OPEN.swap(false, Ordering::AcqRel).then(|| LOG.get().map(|log| log.folder.as_path())).flatten()
 }
-pub fn folder_failed() {
-    STATE.store(3, Ordering::Release)
+pub fn folder_opened(success: bool) {
+    FOLDER_FAILED.store(!success, Ordering::Release)
+}
+pub fn folder_failed() -> bool {
+    FOLDER_FAILED.load(Ordering::Acquire)
 }
 fn push(log: &Log, work: Work) -> bool {
     let writer = log.writer.get_or_init(|| match Writer::start(log.folder.clone()) {
@@ -213,11 +217,15 @@ pub fn command(cmd: Command) -> bool {
     if cmd == Command::Incident && !active() {
         return false;
     }
-    if matches!(cmd, Command::Export | Command::Incident | Command::Folder) {
+    if matches!(cmd, Command::Export | Command::Incident) {
         STATE.store(1, Ordering::Release)
     }
     if !push(log, Work::Control(cmd)) {
-        STATE.store(3, Ordering::Release);
+        if cmd == Command::Folder {
+            folder_opened(false);
+        } else {
+            STATE.store(3, Ordering::Release);
+        }
         return false;
     }
     if matches!(cmd, Command::Start | Command::Stop) {
@@ -228,12 +236,15 @@ pub fn command(cmd: Command) -> bool {
 pub fn slow(code: &'static str, id: u64, elapsed: std::time::Duration, threshold: u64, size: usize) {
     let elapsed = elapsed.as_millis() as u64;
     if let Some(log) = LOG.get().filter(|_| elapsed >= threshold) {
-        push(log, Work::Log(journal::Line { code, warning: threshold > 0, id: log.identifier(id), elapsed, threshold, size }));
+        push(log, Work::Log(journal::Line { code, warning: threshold > 0, id: log.identifier(id), elapsed, threshold, size, ..Default::default() }));
     }
 }
 pub fn event(code: &'static str, id: u64) {
+    event_on_host(code, id, 0)
+}
+pub fn event_on_host(code: &'static str, id: u64, host: u64) {
     if let Some(log) = LOG.get() {
-        push(log, Work::Log(journal::Line { code, id: log.identifier(id), ..Default::default() }));
+        push(log, Work::Log(journal::Line { code, id: log.identifier(id), host: log.identifier(host), ..Default::default() }));
     }
 }
 pub fn warn(code: &'static str) {

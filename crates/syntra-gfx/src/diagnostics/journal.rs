@@ -19,6 +19,7 @@ pub(super) struct Line {
     pub(super) code: &'static str,
     pub(super) warning: bool,
     pub(super) id: Option<u64>,
+    pub(super) host: Option<u64>,
     pub(super) elapsed: u64,
     pub(super) threshold: u64,
     pub(super) size: usize,
@@ -54,14 +55,13 @@ impl Recovering {
         if self.retry.is_some_and(|at| now < at) {
             return false;
         }
-        if self.journal.is_none() {
+        let mut result = self.journal.as_mut().and_then(|journal| journal.event(line, now).ok());
+        if result.is_none() && (self.retry.is_some() || self.journal.is_none()) {
+            self.journal = None;
             self.journal = Journal::open(&self.folder).ok();
+            result = self.journal.as_mut().and_then(|journal| journal.event(line, now).ok());
         }
-        let result = match &mut self.journal {
-            Some(journal) => journal.event(line, now),
-            None => Err(io::ErrorKind::NotFound.into()),
-        };
-        self.retry = result.is_err().then(|| now + RETRY);
+        self.retry = result.is_none().then(|| now + RETRY);
         result.unwrap_or(false)
     }
 }
@@ -171,7 +171,7 @@ impl Journal {
     }
 
     pub(super) fn event(&mut self, line: Line, at: Instant) -> io::Result<bool> {
-        let Line { code, warning, id, elapsed, threshold, size } = line;
+        let Line { code, warning, id, host, elapsed, threshold, size } = line;
         if at.saturating_duration_since(self.burst.0) >= Duration::from_secs(1) || code == "app.shutdown" {
             if self.suppressed > 0 {
                 self.append(&format!("{} WARN journal journal.suppressed suppressed={}\n", now(), self.suppressed))?;
@@ -188,7 +188,7 @@ impl Journal {
         let stage = if code.len() <= 64 && code.bytes().all(|b| b.is_ascii_lowercase() || b"._".contains(&b)) { code } else { "redacted" };
         let group = stage.split(['.', '_']).next().unwrap_or("app");
         let timestamp = now();
-        let correlation = id.map(|id| format!(" id={id:016x}")).unwrap_or_default();
+        let correlation: String = [("id", id), ("host", host)].into_iter().filter_map(|(name, value)| Some(format!(" {name}={:016x}", value?))).collect();
         let size = size.checked_next_power_of_two().unwrap_or(usize::MAX);
         self.append(&format!("{timestamp} {level} {group} {stage}{correlation} elapsed_ms={elapsed} threshold_ms={threshold} units_le={size}\n"))?;
         Ok(true)

@@ -4,7 +4,7 @@ use super::*;
 fn feedback_10_launches_rotation_concurrent_redaction_and_disk_failure() {
     let dir = std::env::temp_dir().join(format!("syntra-logs-{}-{}", std::process::id(), now()));
     let mut active = Journal::open(&dir).unwrap();
-    active.event(Line { code: "storage.read", warning: true, id: Some(1), elapsed: 345, threshold: 100, size: 11 }, Instant::now()).unwrap();
+    active.event(Line { code: "storage.read", warning: true, id: Some(1), elapsed: 345, threshold: 100, size: 11, ..Line::default() }, Instant::now()).unwrap();
     active.event(Line { code: "token=SECRET", warning: true, id: Some(2), ..Line::default() }, Instant::now()).unwrap();
     let trace = dir.join("trace-123.jsonl");
     fs::write(&trace, "keep").unwrap();
@@ -115,6 +115,45 @@ fn a_blocked_log_reopens_after_a_pause() {
     assert!(!log.failed());
     let path = files(&dir).unwrap().pop().unwrap();
     assert!(fs::read_to_string(path).unwrap().contains("app.start"));
+    drop(log);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_log_with_a_broken_handle_continues_in_a_new_file() {
+    let dir = folder("logs-broken");
+    let mut log = Recovering::open(dir.clone());
+    let line = Line { code: "app.start", ..Line::default() };
+    let journal = log.journal.as_mut().unwrap();
+    let old = journal.path.clone();
+    journal.file = File::open(&old).unwrap();
+    let start = Instant::now();
+    assert!(!log.record(line, start));
+    assert!(log.failed());
+    assert!(!log.record(line, start + RETRY / 2));
+    assert!(log.record(line, start + RETRY));
+    assert!(!log.failed());
+    let paths = files(&dir).unwrap();
+    assert_eq!(paths.len(), 2);
+    let new = paths.into_iter().find(|path| *path != old).unwrap();
+    assert!(fs::read_to_string(new).unwrap().contains("app.start"));
+    drop(log);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_passing_write_error_keeps_the_same_file() {
+    let dir = folder("logs-same");
+    let mut log = Recovering::open(dir.clone());
+    let line = Line { code: "app.start", ..Line::default() };
+    let path = log.journal.as_ref().unwrap().path.clone();
+    let broken = File::open(&path).unwrap();
+    let working = std::mem::replace(&mut log.journal.as_mut().unwrap().file, broken);
+    let start = Instant::now();
+    assert!(!log.record(line, start));
+    log.journal.as_mut().unwrap().file = working;
+    assert!(log.record(line, start + RETRY));
+    assert_eq!(files(&dir).unwrap(), [path]);
     drop(log);
     fs::remove_dir_all(dir).unwrap();
 }
