@@ -2204,3 +2204,35 @@ fn counters_reset_by_compaction_are_charged_even_when_they_repeat_old_values() {
         assert_eq!(spent(&o), [if inside { (Some(45_000), Some(450), false) } else { (Some(15_000), Some(150), false) }]);
     }
 }
+
+#[test]
+fn counters_returning_to_the_last_total_after_a_reset_are_charged() {
+    let usage = |id: &str, input: u64, last: u64| json!({"method":"thread/tokenUsage/updated","params":{"threadId":"main","turnId":id,"tokenUsage":{"total":{"inputTokens":input,"outputTokens":input / 100},"last":{"inputTokens":last,"outputTokens":last / 100}}}});
+    let spent = |o: &Outbox| o.events.iter().filter_map(|e| if let AgentEvent::TurnUsage { usage, .. } = &e.event { Some((usage.input, usage.output, usage.partial)) } else { None }).collect::<Vec<_>>();
+    for (split_before_reset, split_after_reset) in [(false, false), (true, false), (false, true)] {
+        let (mut a, mut o) = ready();
+        let mut current = "t1";
+        feed(&mut a, &mut o, turn("main", current, "inProgress"));
+        feed(&mut a, &mut o, usage(current, 10_000, 10_000));
+        feed(&mut a, &mut o, item("main", current, true, json!({"type":"contextCompaction","id":"c"})));
+        feed(&mut a, &mut o, usage(current, 10_000, 10_000));
+        let next = |a: &mut CodexAdapter, o: &mut Outbox| {
+            feed(a, o, turn("main", "t1", "completed"));
+            feed(a, o, turn("main", "t2", "inProgress"));
+            "t2"
+        };
+        if split_before_reset {
+            current = next(&mut a, &mut o);
+        }
+        feed(&mut a, &mut o, usage(current, 0, 0));
+        if split_after_reset {
+            current = next(&mut a, &mut o);
+        }
+        feed(&mut a, &mut o, usage(current, 10_000, 10_000));
+        feed(&mut a, &mut o, usage(current, 10_000, 10_000));
+        feed(&mut a, &mut o, turn("main", current, "completed"));
+        let whole = (Some(20_000), Some(200), false);
+        let half = (Some(10_000), Some(100), false);
+        assert_eq!(spent(&o), if split_before_reset || split_after_reset { vec![half, half] } else { vec![whole] });
+    }
+}

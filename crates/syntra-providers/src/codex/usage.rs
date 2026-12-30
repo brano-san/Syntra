@@ -9,12 +9,13 @@ pub(super) struct Meter {
     counts: [Option<u64>; 6],
     partial: bool,
     compacted: bool,
+    reset: bool,
     recent: std::collections::VecDeque<[Option<u64>; 6]>,
 }
 
 impl Meter {
     pub fn begin(&mut self) {
-        *self = Self { recent: std::mem::take(&mut self.recent), ..Self::default() };
+        *self = Self { recent: std::mem::take(&mut self.recent), compacted: self.compacted, ..Self::default() };
     }
 
     pub fn compacted(&mut self) {
@@ -32,6 +33,11 @@ impl Meter {
         if self.recent.contains(&totals) {
             return false;
         }
+        if self.compacted && self.recent.back().is_some_and(|last| last.iter().zip(totals).take(2).any(|(prior, current)| prior.zip(current).is_some_and(|(prior, current)| current < prior))) {
+            self.recent.clear();
+            self.compacted = false;
+            self.reset = true;
+        }
         if self.recent.len() == 32 {
             self.recent.pop_front();
         }
@@ -44,11 +50,11 @@ impl Meter {
             return;
         }
         let totals = KEYS.map(|key| usage["total"][key].as_u64());
+        let reset = std::mem::take(&mut self.reset);
         if !self.seen {
             self.counts = KEYS.map(|key| usage["last"][key].as_u64());
             self.seen = true;
-        } else if self.compacted && self.totals.iter().zip(totals).take(2).any(|(prior, current)| prior.zip(current).is_some_and(|(prior, current)| current < prior)) {
-            self.compacted = false;
+        } else if reset {
             for (index, key) in KEYS.iter().enumerate() {
                 self.counts[index] = self.counts[index].zip(usage["last"][key].as_u64()).and_then(|(count, last)| count.checked_add(last));
                 self.partial |= index < 2 && self.counts[index].is_none();
