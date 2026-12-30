@@ -75,7 +75,7 @@ fn default_branch(git: &Git<'_>) -> Result<Option<String>, HostError> {
 pub(super) fn base(git: &Git<'_>) -> Result<ReviewBase, HostError> {
     let unknown = || HostError::new(HostErrorKind::NotFound, "review base unavailable");
     let name = default_branch(git)?.ok_or_else(unknown)?;
-    let commit = line(git, &["merge-base", "HEAD", &name])?.filter(|sha| object(sha)).ok_or_else(unknown)?;
+    let commit = line(git, &["merge-base", "--all", "HEAD", &name])?.filter(|sha| object(sha)).ok_or_else(unknown)?;
     let against = name.strip_prefix("refs/remotes/").or_else(|| name.strip_prefix("refs/heads/")).unwrap_or(&name).to_owned();
     Ok(ReviewBase { commit, against })
 }

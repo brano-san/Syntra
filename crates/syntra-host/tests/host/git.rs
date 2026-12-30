@@ -400,7 +400,17 @@ fn review_base_is_the_fork_point_from_the_default_branch() {
     assert_eq!(fetch(), Err(HostErrorKind::NotFound));
     git(root, &["update-ref", "refs/remotes/origin/trunk", &first]);
     git(root, &["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/trunk"]);
-    assert_eq!(fetch(), Ok((first, "origin/trunk".into())));
+    assert_eq!(fetch(), Ok((first.clone(), "origin/trunk".into())));
+    git(root, &["checkout", "-b", "left", &first]);
+    git(root, &["commit", "--allow-empty", "-m", "left"]);
+    git(root, &["checkout", "-b", "right", &first]);
+    git(root, &["commit", "--allow-empty", "-m", "right"]);
+    git(root, &["merge", "--no-ff", "-m", "right with left", "left"]);
+    git(root, &["checkout", "left"]);
+    git(root, &["merge", "--no-ff", "-m", "left with right", "right~1"]);
+    git(root, &["update-ref", "refs/remotes/origin/trunk", "right"]);
+    assert_eq!(fetch(), Err(HostErrorKind::NotFound));
+    git(root, &["update-ref", "refs/remotes/origin/trunk", &first]);
     git(root, &["checkout", "--orphan", "other"]);
     git(root, &["commit", "--allow-empty", "-m", "unrelated"]);
     assert_eq!(fetch(), Err(HostErrorKind::NotFound));
