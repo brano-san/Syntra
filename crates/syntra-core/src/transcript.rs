@@ -409,6 +409,7 @@ impl Block {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Patch {
     Put { block: Arc<Block>, meta: BlockMeta },
+    ConfirmDelivery { block: BlockId, revision: u32, key: NativeId },
     FinishReply { block: BlockId, revision: u32, duration: u64, summary: Arc<TurnSummary> },
     AppendText { block: BlockId, revision: u32, at: u64, text: Arc<str>, lines: u32 },
     Output { block: BlockId, index: u32, operation: NativeId, generation: u32, at: u64, text: Arc<str> },
@@ -422,13 +423,14 @@ impl Patch {
     pub fn block(&self) -> BlockId {
         match self {
             Self::Put { block, .. } => block.id,
-            Self::FinishReply { block, .. } | Self::AppendText { block, .. } | Self::Output { block, .. } => *block,
+            Self::ConfirmDelivery { block, .. } | Self::FinishReply { block, .. } | Self::AppendText { block, .. } | Self::Output { block, .. } => *block,
         }
     }
 
     pub fn weight(&self) -> usize {
         match self {
             Self::Put { block, .. } => block.weight(),
+            Self::ConfirmDelivery { key, .. } => key.as_str().len(),
             Self::FinishReply { summary, .. } => summary.weight(),
             Self::AppendText { text, .. } | Self::Output { text, .. } => text.len(),
         }
@@ -596,6 +598,7 @@ pub struct Transcript {
     live: BTreeMap<u32, Arc<Block>>,
     index: HashMap<u64, BlockId>,
     settled_keys: VecDeque<u64>,
+    evicted_unconfirmed: VecDeque<(NativeId, BlockId, u32)>,
     pending_text: HashMap<u64, String>,
     early: HashMap<u64, OperationResult>,
     open_work: Option<BlockId>,
@@ -607,6 +610,7 @@ pub struct Transcript {
 
 const EARLY_LIMIT: usize = 64;
 const SETTLED_KEY_LIMIT: usize = 4096;
+pub const LATE_PROMPT_LIMIT: usize = 32;
 
 #[derive(Clone, Copy, Hash)]
 enum Domain {
@@ -674,6 +678,7 @@ impl Transcript {
 
     pub fn close(&mut self) {
         self.closed_through = self.next;
+        self.evicted_unconfirmed.clear();
         self.open_work = None;
         self.early.clear();
     }
@@ -694,6 +699,14 @@ impl Transcript {
         }
         for id in gone {
             let Some(block) = self.live.remove(&id) else { continue };
+            if let Body::User { key, delivery: Delivery::Unconfirmed, .. } = &block.body {
+                if id >= self.closed_through {
+                    if self.evicted_unconfirmed.len() == LATE_PROMPT_LIMIT {
+                        self.evicted_unconfirmed.pop_front();
+                    }
+                    self.evicted_unconfirmed.push_back((key.clone(), block.id, block.revision));
+                }
+            }
             if let Some(history) = self.activity.evicted_content.as_mut().filter(|_| id >= self.activity.start && matches!(block.body, Body::Assistant { .. } | Body::Image { .. })) {
                 history.insert(block.id, (block.at_ms, block.revision));
                 if history.len() > SETTLED_KEY_LIMIT {
@@ -786,9 +799,17 @@ impl Transcript {
     }
 
     pub fn delivered(&mut self, key: &NativeId, next: Delivery) {
+        if next == Delivery::Accepted {
+            if let Some(i) = self.evicted_unconfirmed.iter().position(|(k, ..)| k == key) {
+                if let Some((key, block, revision)) = self.evicted_unconfirmed.remove(i) {
+                    self.replies.push(Patch::ConfirmDelivery { block, revision: revision.wrapping_add(1), key });
+                    return;
+                }
+            }
+        }
         let Some(id) = self.known(Domain::Message, key) else { return };
         self.change(id, |body| match body {
-            Body::User { delivery, .. } if next.follows(*delivery) => {
+            Body::User { key: k, delivery, .. } if k == key && next.follows(*delivery) => {
                 *delivery = next;
                 true
             }

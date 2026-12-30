@@ -127,6 +127,7 @@ fn replay(fixture: &str, size: usize, repeat: usize) -> Replay {
                     assert_eq!(request.as_object_mut().unwrap().remove("uuid").unwrap().as_str().unwrap().len(), 36);
                     assert_eq!(request, v);
                     assert_eq!(out.lines[0].message, Some(message.clone()));
+                    a.written(&message, &mut out);
                     state.apply(SessionEvent { session: SESSION, connection: CONNECTION, at_ms: t, scope: Scope::Foreground, event: AgentEvent::MessageSent { key: message } });
                 }
                 "control_request" => {
@@ -200,8 +201,10 @@ fn rows(t: &Transcript) -> Vec<String> {
             }
             Body::Work(group) if group.operations.is_empty() && !group.agents.is_empty() => format!("{:?}", group.agents[0].status),
             Body::Work(group) => group.operations.iter().map(|o| format!("{:?}", o.operation.kind)).collect::<Vec<_>>().join("+"),
-            Body::User { delivery: Delivery::Accepted, .. } => "user".into(),
-            Body::User { delivery: Delivery::Unconfirmed, .. } => "unconfirmed".into(),
+            Body::User { delivery, .. } => {
+                assert_eq!(*delivery, Delivery::Accepted);
+                "user".into()
+            }
             Body::Approval { resolution, .. } => format!("{:?}", resolution.unwrap()),
             Body::Notice { severity: Severity::Info, text, .. } => syntra_core::phrase::pick(text, false).into_owned(),
             _ => panic!(),
@@ -228,7 +231,7 @@ fn full_fragmented_and_duplicated_recordings() {
 fn run1_transcript_worker_history_and_quota() {
     use syntra_core::transcript::WorkItem;
     let r = replay(FIXTURES[0], 1, 2);
-    assert_eq!(rows(r.state.transcript()), ["unconfirmed", "text", "Read", "text", "Command", "text", "unconfirmed", "SpawnAgent+Command", "text", "text", "text"]);
+    assert_eq!(rows(r.state.transcript()), ["user", "text", "Read", "text", "Command", "text", "user", "SpawnAgent+Command", "text", "text", "text"]);
     let state = &r.state;
     let Body::Work(group) = &state.transcript().live().nth(7).unwrap().body else { panic!() };
     assert!(group.operations.iter().all(|op| op.operation.background && op.result.status == OperationStatus::Succeeded));
@@ -247,7 +250,7 @@ fn run1_transcript_worker_history_and_quota() {
     assert!(matches!(&child.live().next().unwrap().body,Body::User{text,..} if text.as_ref()=="Reply with only the word: pong"));
     assert!(matches!(&child.live().nth(1).unwrap().body,Body::Assistant{text,..} if text=="pong"));
     assert_eq!(state.status().finished_turns, 3);
-    assert_eq!(r.origins, [TurnOrigin::Unknown, TurnOrigin::Unknown, TurnOrigin::Worker { id: workers[1].id.clone() }]);
+    assert_eq!(r.origins, [TurnOrigin::User { message: "m1".into() }, TurnOrigin::User { message: "m2".into() }, TurnOrigin::Worker { id: workers[1].id.clone() }]);
     let comments = state
         .transcript()
         .live()
@@ -279,17 +282,17 @@ fn run1_transcript_worker_history_and_quota() {
 #[test]
 fn permission_interrupt_and_stop_recordings() {
     let r = replay(FIXTURES[1], 5, 2);
-    assert_eq!(rows(r.state.transcript()), ["unconfirmed", "Search+Read+Edit", "Allowed", "text"]);
+    assert_eq!(rows(r.state.transcript()), ["user", "Search+Read+Edit", "Allowed", "text"]);
     let Body::Work(group) = &r.state.transcript().live().nth(1).unwrap().body else { panic!() };
     let diff = &group.operations[2].result.changes[0];
     assert_eq!((diff.added, diff.removed), (1, 1));
     assert!(diff.diff.as_ref().unwrap().contains("@@ -1,2 +1,2 @@\n alpha\n-beta\n+gamma"));
     let r = replay(FIXTURES[2], 5, 2);
-    assert_eq!(rows(r.state.transcript()), ["unconfirmed", "Create", "Denied", "text"]);
+    assert_eq!(rows(r.state.transcript()), ["user", "Create", "Denied", "text"]);
     let Body::Work(group) = &r.state.transcript().live().nth(1).unwrap().body else { panic!() };
     assert_eq!(group.operations[0].result.status, OperationStatus::Denied);
     let r = replay(FIXTURES[3], 5, 2);
-    assert_eq!(rows(r.state.transcript()), ["unconfirmed", "text", "Stopped"]);
+    assert_eq!(rows(r.state.transcript()), ["user", "text", "Stopped"]);
     assert_eq!(r.state.status().last_outcome, Some(TurnOutcome::Interrupted));
     assert!(matches!(&r.state.transcript().live().nth(1).unwrap().body,Body::Assistant{text,..} if text=="# Rivers: The Long Argument"));
     let r = replay(FIXTURES[4], 5, 2);
@@ -440,11 +443,12 @@ fn settings_are_confirmed_one_by_one_and_refusal_never_sends() {
     let out = reply(&mut a, &parsed(&out.lines[0])["request_id"], json!({}));
     assert_eq!(out.lines.len(), 1);
     assert_eq!(out.lines[0].message, Some("p".into()));
+    a.written(&"p".into(), &mut Outbox::default());
     let started = input(&mut a, json!({"type":"system","subtype":"init"}));
     assert!(matches!(&started.events[0].event, AgentEvent::TurnStarted { origin: TurnOrigin::Unknown, .. }));
     rejected(&cmd(&mut a, send("q", Default::default())), RejectReason::Busy);
     let reply = input(&mut a, json!({"type":"result","subtype":"success"}));
-    assert!(matches!(&reply.events[0].event,AgentEvent::MessageUnconfirmed{key} if key.as_str()=="p"));
+    assert!(matches!(&reply.events[0].event,AgentEvent::MessageAccepted{key} if key.as_str()=="p"));
 }
 
 #[test]

@@ -198,6 +198,7 @@ struct Updates<'a> {
     put: Option<(&'a Block, BlockMeta)>,
     text: Vec<&'a Patch>,
     reply: Option<&'a Patch>,
+    delivery: Option<&'a Patch>,
     output: Vec<&'a Patch>,
 }
 pub fn apply<'a>(db: &Connection, batches: impl Iterator<Item = &'a Batch>) -> Result<()> {
@@ -242,6 +243,7 @@ pub fn apply<'a>(db: &Connection, batches: impl Iterator<Item = &'a Batch>) -> R
                             }
                         }
                         Patch::FinishReply { .. } => updates.reply = Some(patch),
+                        Patch::ConfirmDelivery { .. } => updates.delivery = Some(patch),
                         Patch::AppendText { .. } => updates.text.push(patch),
                         Patch::Output { .. } => updates.output.push(patch),
                     }
@@ -287,6 +289,18 @@ pub fn apply<'a>(db: &Connection, batches: impl Iterator<Item = &'a Batch>) -> R
                 *duration_ms = Some(*duration);
                 *slot = Some(summary.clone());
                 db.prepare_cached("UPDATE blocks SET revision=?,body=? WHERE id=?")?.execute((*revision, encode(&(BODY_VERSION, reply))?, owner))?;
+            }
+        }
+        if let Some(Patch::ConfirmDelivery { revision, key, .. }) = updates.delivery {
+            let (old, bytes): (u32, Vec<u8>) = db.prepare_cached("SELECT revision,body FROM blocks WHERE id=? AND kind=0")?.query_row([owner], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            if *revision > old {
+                let mut prompt = body(&bytes)?;
+                let Body::User { key: k, delivery, .. } = &mut prompt else { return Err(Error::InvalidPatch) };
+                if k != key || *delivery != Delivery::Unconfirmed {
+                    return Err(Error::InvalidPatch);
+                }
+                *delivery = Delivery::Accepted;
+                db.prepare_cached("UPDATE blocks SET revision=?,body=? WHERE id=?")?.execute((*revision, encode(&(BODY_VERSION, prompt))?, owner))?;
             }
         }
         for patch in updates.output {

@@ -53,7 +53,7 @@ impl ClaudeAdapter {
             } else {
                 out.write_message(self.session, pending.key.clone(), None, line);
             }
-            self.sent = Some(Sent { key: pending.key, uuid });
+            self.sent = Some(Sent { key: pending.key, uuid, written: false });
             return;
         }
         self.pending = Some(pending);

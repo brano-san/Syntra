@@ -68,6 +68,108 @@ fn background(index: usize) -> Value {
     json!({"type":"result","subtype":"success","result_index":index,"origin":{"kind":"task-notification","runId":format!("run{index}")}})
 }
 
+fn written_prompt(a: &mut ClaudeAdapter, key: &str) -> Value {
+    let mut out = cmd(a, send(key, Default::default()));
+    assert_eq!(out.lines.len(), 1);
+    a.written(&key.into(), &mut out);
+    parsed(&out.lines[0])["uuid"].clone()
+}
+
+#[test]
+fn followup_late_hook_result_confirms_the_original_prompt_and_shows_its_reason_once() {
+    for late_start in [false, true] {
+        let mut a = initialized();
+        let prior = written_prompt(&mut a, "prior");
+        input(&mut a, json!({"type":"result","result_index":0,"subtype":"success","user_message_uuid":prior}));
+        input(&mut a, notification(1));
+        let uuid = written_prompt(&mut a, "blocked");
+        input(&mut a, background(1));
+        let mut expired = Outbox::default();
+        a.expire_response(a.response_deadline().unwrap(), &mut expired);
+        assert!(matches!(&expired.events[0].event, AgentEvent::MessageUnconfirmed { key } if key.as_str() == "blocked"));
+        assert!(a.is_idle());
+        if late_start {
+            input(&mut a, json!({"type":"system","subtype":"init"}));
+        }
+        let frame = json!({"type":"result","result_index":2,"subtype":"success","user_message_uuids":[uuid],"num_turns":0,"result":"Blocked by hook"});
+        let out = input(&mut a, frame.clone());
+        assert_eq!(accepted(&out), ["blocked"]);
+        assert_eq!(out.events.iter().filter(|r| matches!(&r.event, AgentEvent::Notice { text, .. } if text == "Blocked by hook")).count(), 1);
+        assert!(out.lines.is_empty() && a.is_idle());
+        assert!(input(&mut a, frame).events.is_empty());
+    }
+}
+
+#[test]
+fn followup_background_wait_allows_slow_start_and_activity_renews_both_deadlines() {
+    for after_background in [false, true] {
+        let mut a = initialized();
+        let uuid = written_prompt(&mut a, "slow");
+        if after_background {
+            input(&mut a, background(0));
+        }
+        let mut deadline = a.response_deadline().unwrap();
+        assert!(deadline > Instant::now() + Duration::from_secs(110));
+        for frame in [json!({"type":"system","subtype":"hook_progress","hook_event":"UserPromptSubmit"}), json!({"type":"system","subtype":"status","status":"compacting"})] {
+            std::thread::sleep(Duration::from_millis(2));
+            input(&mut a, frame);
+            assert!(a.response_deadline().unwrap() > deadline);
+            let mut out = Outbox::default();
+            a.expire_response(deadline, &mut out);
+            assert!(out.events.is_empty());
+            deadline = a.response_deadline().unwrap();
+        }
+        for frame in [json!({"type":"keep_alive"}), json!({"type":"system","subtype":"hook_progress","session_id":"other"}), json!({"type":"system","subtype":"init","session_id":"other"}), json!({"type":"system","subtype":"hook_progress","agent_id":"worker"})] {
+            input(&mut a, frame);
+            assert_eq!(a.response_deadline(), Some(deadline));
+        }
+        let start = if after_background { json!({"type":"stream_event","api_message_id":"slow","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hello"}}}) } else { json!({"type":"system","subtype":"init"}) };
+        input(&mut a, start);
+        assert!(a.response_deadline().is_none());
+        assert_eq!(accepted(&input(&mut a, json!({"type":"result","subtype":"success","user_message_uuid":uuid}))), ["slow"]);
+    }
+}
+
+#[test]
+fn followup_legacy_result_requires_a_write_before_the_unambiguous_turn() {
+    for (written, notified, expected) in [(true, false, true), (true, true, false), (false, false, false)] {
+        let mut a = initialized();
+        if notified {
+            input(&mut a, notification(1));
+        }
+        cmd(&mut a, send("question", Default::default()));
+        if written {
+            a.written(&"question".into(), &mut Outbox::default());
+        }
+        input(&mut a, json!({"type":"system","subtype":"init"}));
+        if !written {
+            a.written(&"question".into(), &mut Outbox::default());
+        }
+        input(&mut a, assistant("answer", json!([{"type":"text","text":"Reply"}])));
+        let result = input(&mut a, json!({"type":"result","subtype":"success","num_turns":1}));
+        assert_eq!(accepted(&result).len(), usize::from(expected));
+        let mut expired = Outbox::default();
+        if let Some(deadline) = a.response_deadline() {
+            a.expire_response(deadline, &mut expired);
+        }
+        assert!(a.is_idle() && result.lines.is_empty() && expired.lines.is_empty());
+        assert_eq!(result.events.iter().chain(&expired.events).filter(|r| matches!(r.event, AgentEvent::MessageUnconfirmed { .. })).count(), usize::from(!expected));
+    }
+}
+
+#[test]
+fn followup_node_error_objects_keep_their_network_diagnosis_without_leaking_fields() {
+    for (code, syscall, hint) in [("ECONNREFUSED", "connect", "network and proxy"), ("ENOTFOUND", "getaddrinfo", "network and proxy"), ("ECONNRESET", "read", "network and proxy"), ("ETIMEDOUT", "connect", "in time")] {
+        let tail = format!("Error: {syscall} {code} private.invalid\n    at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1637:16) {{\n  errno: -4078,\n  code: '{code}',\n  syscall: '{syscall}',\n  hostname: 'private.invalid',\n  address: '127.0.0.1',\n  port: 443\n}}\nNode.js v22.1.0");
+        let mut out = Outbox::default();
+        adapter().exited(Some(7), &tail, &mut out);
+        assert!(out.events.iter().any(|r| matches!(&r.event, AgentEvent::Disconnected { detail, .. } if detail.contains(hint) && !detail.contains("private") && !detail.contains("127.0.0.1"))), "{code}");
+    }
+    for tail in ["warning: connect ECONNREFUSED\nfatal: internal failure", "panic in src/ENOTFOUND.rs\n}", "fatal: internal failure\n  hostname: 'ECONNRESET'\n}", "code: 'ENOTFOUND'\n}\nfatal: internal failure"] {
+        assert_eq!(crate::diagnostic::stderr_cause(tail), None);
+    }
+}
+
 #[test]
 fn claude_review_matching_uuid_wins_over_background_origin_even_on_stop() {
     for interrupted in [false, true] {
@@ -163,7 +265,7 @@ fn claude_review_unanswered_write_expires_without_retargeting_a_late_echo() {
     let next = parsed(&cmd(&mut a, send("next", Default::default())).lines[0]);
     let mut late = background(0);
     late["user_message_uuid"] = first["uuid"].clone();
-    assert!(accepted(&input(&mut a, late)).is_empty());
+    assert_eq!(accepted(&input(&mut a, late)), ["question"]);
     let deadline = a.response_deadline().unwrap();
     input(&mut a, json!({"type":"system","subtype":"init"}));
     let mut expired = Outbox::default();
@@ -244,6 +346,7 @@ fn background_turn_cannot_take_a_written_prompt() {
         apply(&mut state, input(&mut a, json!({"type":"system","subtype":"task_notification","task_id":"task","run_id":"run","status":"completed"})));
         state.queue_message(1, "question".into(), "Question".into(), vec![], false);
         let line = cmd(&mut a, send("question", Default::default()));
+        a.written(&"question".into(), &mut Outbox::default());
         let uuid = parsed(&line.lines[0])["uuid"].clone();
         assert_eq!(uuid.as_str().unwrap().len(), 36);
         for frame in [json!({"type":"system","subtype":"init"}), assistant("one", json!([{"type":"text","text":"Background"}])), json!({"type":"result","subtype":"success","result_index":0,"origin":{"kind":"task-notification","runId":"run"}})] {
@@ -263,13 +366,7 @@ fn background_turn_cannot_take_a_written_prompt() {
             _ => {}
         }
         let out = input(&mut a, frame.clone());
-        let delivery = if field == "legacy" {
-            assert!(accepted(&out).is_empty());
-            Delivery::Unconfirmed
-        } else {
-            assert_eq!(accepted(&out), ["question"]);
-            Delivery::Accepted
-        };
+        assert_eq!(accepted(&out), ["question"]);
         assert!(out.lines.is_empty());
         apply(&mut state, out);
         assert!(input(&mut a, frame).events.is_empty());
@@ -277,13 +374,13 @@ fn background_turn_cannot_take_a_written_prompt() {
             .transcript()
             .live()
             .filter_map(|b| match &b.body {
-                Body::User { text, delivery: status, .. } if *status == delivery => Some(text.as_ref()),
+                Body::User { text, delivery: Delivery::Accepted, .. } => Some(text.as_ref()),
                 Body::Assistant { text, .. } => Some(text.as_str()),
                 _ => None,
             })
             .collect();
         assert_eq!(rows, ["Background", "Question", "Answer"]);
-        assert!(state.take_batch().unwrap().changes.iter().any(|c| matches!(c, Change::Turn(t) if t.user_prompt == (field != "legacy").then_some(true) && t.first == 2)));
+        assert!(state.take_batch().unwrap().changes.iter().any(|c| matches!(c, Change::Turn(t) if t.user_prompt == Some(true) && t.first == 2)));
         assert!(a.is_idle());
     }
 }

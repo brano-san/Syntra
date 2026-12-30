@@ -252,6 +252,40 @@ fn operation(field: OperationField) -> Leaf {
 }
 
 #[test]
+fn followup_late_delivery_updates_evicted_prompt_in_place_and_survives_restart() {
+    let tmp = Temp::new();
+    let db = tmp.setup();
+    let mut s = state();
+    let key = NativeId::from("question");
+    s.queue_message(0, key.clone(), "Original question".into(), vec![], false);
+    event(&mut s, MAIN, AgentEvent::MessageSent { key: key.clone() });
+    event(&mut s, MAIN, AgentEvent::MessageUnconfirmed { key: key.clone() });
+    commit(&db, &mut s);
+    let mut document = syntra_core::document::Document::new(run(db.index(S, MAIN)).metas);
+    document.supply(run(db.blocks(S, MAIN, 0..1)).blocks);
+    for i in 0..32 {
+        event(&mut s, MAIN, AgentEvent::TextFinished { key: format!("line{i}").into(), text: "progress".into() });
+    }
+    commit(&db, &mut s);
+    assert!(s.transcript().block(BlockId(0)).is_none());
+    event(&mut s, MAIN, AgentEvent::MessageAccepted { key });
+    let batch = s.take_batch().unwrap();
+    for change in batch.changes.iter() {
+        if let Change::Block { patch, .. } = change {
+            document.apply(patch.clone());
+        }
+    }
+    assert!(matches!(&document.block(BlockId(0)).unwrap().body, Body::User { delivery: Delivery::Accepted, .. }));
+    let ticket = db.commit(vec![batch], |_, _| {}).unwrap();
+    db.flush().unwrap();
+    ticket.wait().unwrap();
+    drop(db);
+    let db = tmp.open();
+    assert_eq!(run(db.index(S, MAIN)).metas.len(), 33);
+    assert!(matches!(&run(db.blocks(S, MAIN, 0..1)).blocks[0].body, Body::User { text, delivery: Delivery::Accepted, .. } if text.as_ref() == "Original question"));
+}
+
+#[test]
 fn evicted_answer_keeps_chunks_and_turn_metadata_after_restart() {
     let tmp = Temp::new();
     let db = tmp.setup();

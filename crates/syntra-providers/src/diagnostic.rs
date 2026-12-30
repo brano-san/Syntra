@@ -78,6 +78,16 @@ pub(crate) fn stderr_cause(stderr: &str) -> Option<&'static str> {
             return Some(AUTH);
         }
         if i < 16 && last.is_none() {
+            if matches!(line.as_str(), "{" | "}" | "},") || matches!(line.split_once(':'), Some(("errno" | "syscall" | "hostname" | "host" | "address" | "port", _))) {
+                continue;
+            }
+            if let Some(value) = line.strip_prefix("code:") {
+                let code = value.trim().trim_end_matches(',').trim_matches(['\'', '"']);
+                if matches!(code, "econnrefused" | "econnreset" | "enotfound" | "etimedout") {
+                    last = Some(code.to_owned());
+                }
+                continue;
+            }
             last = Some(line);
         }
     }

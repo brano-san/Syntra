@@ -18,8 +18,7 @@ mod quota;
 mod tests;
 
 const LIMIT: usize = 4096;
-const NEXT_TURN_WAIT: Duration = Duration::from_secs(2);
-const FIRST_RESPONSE_WAIT: Duration = Duration::from_secs(120);
+const DELIVERY_WAIT: Duration = Duration::from_secs(120);
 const SLASH_EXPIRED: &str = phrase!("Command unavailable in this Claude session", "Команда недоступна в этой сессии Claude");
 const UNEXPECTED_FULL: &str = phrase!("Claude Code enabled full access without approval", "Claude Code включил полный доступ без подтверждения");
 const FIELD_BYTES: usize = 256 << 10;
@@ -88,6 +87,13 @@ struct Pending {
 struct Sent {
     key: NativeId,
     uuid: NativeId,
+    written: bool,
+}
+
+struct LatePrompt {
+    key: NativeId,
+    uuid: NativeId,
+    replayed: bool,
 }
 
 enum DeliveryWait {
@@ -155,6 +161,7 @@ pub struct ClaudeAdapter {
     serial: u64,
     pending: Option<Pending>,
     sent: Option<Sent>,
+    late_prompts: VecDeque<LatePrompt>,
     delivery_wait: Option<DeliveryWait>,
     steering_probe: bool,
     can_steer: bool,
@@ -227,6 +234,7 @@ impl ClaudeAdapter {
             serial: 0,
             pending: None,
             sent: None,
+            late_prompts: VecDeque::new(),
             delivery_wait: None,
             steering_probe: false,
             can_steer: false,
@@ -286,9 +294,19 @@ impl ClaudeAdapter {
             || self.requests.values().any(|r| matches!(r, Control::Model(_) | Control::Effort(_) | Control::Mode(_) | Control::LiveMode(..)))
     }
 
+    fn remember_prompt(&mut self, sent: Sent, replayed: bool) {
+        if self.late_prompts.len() == syntra_core::transcript::LATE_PROMPT_LIMIT {
+            self.late_prompts.pop_front();
+        }
+        self.late_prompts.push_back(LatePrompt { key: sent.key, uuid: sent.uuid, replayed });
+    }
+
     fn unconfirmed(&mut self, out: &mut Outbox) {
         self.delivery_wait = None;
-        if let Some(sent) = self.sent.take().or_else(|| self.steering.take()) {
+        if let Some(sent) = self.sent.take() {
+            self.emit(out, AgentEvent::MessageUnconfirmed { key: sent.key.clone() });
+            self.remember_prompt(sent, false);
+        } else if let Some(sent) = self.steering.take() {
             self.emit(out, AgentEvent::MessageUnconfirmed { key: sent.key });
         }
     }
@@ -507,8 +525,11 @@ impl Adapter for ClaudeAdapter {
     }
 
     fn written(&mut self, message: &NativeId, _: &mut Outbox) {
-        if self.sent.as_ref().is_some_and(|s| s.key == *message) && self.turn(&Scope::Foreground).is_none() && self.delivery_wait.is_none() {
-            self.delivery_wait = Some(DeliveryWait::FirstResponse(Instant::now() + FIRST_RESPONSE_WAIT));
+        if let Some(sent) = self.sent.as_mut().filter(|s| s.key == *message) {
+            sent.written = true;
+            if self.turn(&Scope::Foreground).is_none() && self.delivery_wait.is_none() {
+                self.delivery_wait = Some(DeliveryWait::FirstResponse(Instant::now() + DELIVERY_WAIT));
+            }
         }
     }
 
@@ -596,7 +617,7 @@ impl Adapter for ClaudeAdapter {
                 } else {
                     let uuid = NativeId::unique();
                     out.write_message(session, message.clone(), Some(turn), user_line(&text, &uuid, true));
-                    self.steering = Some(Sent { key: message, uuid });
+                    self.steering = Some(Sent { key: message, uuid, written: false });
                 }
             }
             AgentCommand::ChangePermission { turn, mode: target, request } => {

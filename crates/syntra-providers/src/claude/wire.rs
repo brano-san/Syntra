@@ -66,12 +66,30 @@ pub(super) struct Frame<'a> {
     error: Value,
 }
 
+impl Frame<'_> {
+    fn prompt_ids(&self) -> impl Iterator<Item = &str> {
+        let (single, many) = if self.kind == "user" && self.replay { (self.uuid, &[][..]) } else { (self.user_message_uuid, items(&self.user_message_uuids)) };
+        single.into_iter().chain(many.iter().filter_map(Value::as_str)).filter(|id| !id.is_empty())
+    }
+
+    fn progress(&self) -> bool {
+        match (self.kind, self.subtype) {
+            ("system", "hook_started" | "hook_progress" | "hook_response" | "compact_boundary" | "thinking_tokens" | "init") => true,
+            ("system", "status") => self.status == "compacting" || self.status == "requesting",
+            ("stream_event", _) => !matches!(self.event.kind, "" | "ping"),
+            ("assistant", _) => true,
+            _ => false,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Parent {
     pub user: bool,
     pub slash: bool,
     saw_text: bool,
     identified: bool,
+    after_write: bool,
     notification: Option<NativeId>,
     paused: bool,
     resumed: bool,
@@ -268,7 +286,7 @@ impl ClaudeAdapter {
                         self.delivery_wait = None;
                         self.emit(out, AgentEvent::MessageAccepted { key: sent.key });
                     }
-                } else if self.sent.as_ref().is_some_and(|s| Some(s.uuid.as_str()) == f.uuid) {
+                } else if self.sent.as_ref().is_some_and(|s| Some(s.uuid.as_str()) == f.uuid) || self.has_late_prompt(&f) {
                     self.identify(&f, out);
                 }
             }
@@ -285,6 +303,11 @@ impl ClaudeAdapter {
             return;
         }
         if scope == Scope::Foreground {
+            if f.progress() && f.session_id.is_none_or(|id| id == self.external.as_str()) {
+                if let Some(DeliveryWait::FirstResponse(deadline) | DeliveryWait::NextTurn(deadline)) = &mut self.delivery_wait {
+                    *deadline = Instant::now() + DELIVERY_WAIT;
+                }
+            }
             if matches!((f.kind, f.subtype), ("assistant" | "stream_event", _) | ("system", "thinking_tokens" | "init")) && f.session_id.is_none_or(|id| id == self.external.as_str()) {
                 self.identify(&f, out);
             }
@@ -344,7 +367,7 @@ impl ClaudeAdapter {
                             self.emit(out, AgentEvent::SettingsApplied(self.applied.clone()));
                         }
                     }
-                    if (f.subtype == "init" || f.status == "requesting") && (scope != Scope::Foreground || !self.awaiting_input()) {
+                    if (f.subtype == "init" || f.status == "requesting") && (scope != Scope::Foreground || f.session_id.is_none_or(|id| id.is_empty() || id == self.external.as_str()) && !self.awaiting_input()) {
                         self.begin(&scope, out);
                     }
                     if scope == Scope::Foreground && !f.slash_commands.is_null() {
@@ -441,14 +464,36 @@ impl ClaudeAdapter {
         }
     }
 
+    fn has_late_prompt(&self, f: &Frame<'_>) -> bool {
+        self.late_prompts.iter().any(|sent| f.prompt_ids().any(|id| id == sent.uuid.as_str()))
+    }
+
     fn identify(&mut self, f: &Frame<'_>, out: &mut Outbox) {
-        let Some(sent) = &self.sent else { return };
-        let ids = f.user_message_uuid.into_iter().chain(items(&f.user_message_uuids).iter().filter_map(Value::as_str));
-        let mut matched = f.kind == "user" && f.replay && f.uuid == Some(sent.uuid.as_str());
-        for id in ids.filter(|id| !id.is_empty()) {
-            self.parent.identified = true;
-            matched |= sent.uuid.as_str() == id;
+        let mut late = None;
+        let replay_only = f.kind == "user" && self.turn(&Scope::Foreground).is_none();
+        self.late_prompts.retain_mut(|sent| {
+            if !f.prompt_ids().any(|id| id == sent.uuid.as_str()) {
+                return true;
+            }
+            if !sent.replayed {
+                out.emit(self.session, Scope::Foreground, AgentEvent::MessageAccepted { key: sent.key.clone() });
+                sent.replayed = true;
+            }
+            late = Some(sent.key.clone());
+            replay_only
+        });
+        if replay_only && late.is_some() {
+            return;
         }
+        let Some(sent) = &self.sent else {
+            if let Some(key) = late.filter(|_| !self.parent.user && self.steering.is_none()) {
+                self.begin(&Scope::Foreground, out);
+                self.confirm_turn(key, out);
+            }
+            return;
+        };
+        let matched = f.prompt_ids().any(|id| id == sent.uuid.as_str());
+        self.parent.identified |= f.kind != "user" && f.prompt_ids().next().is_some();
         if !matched && f.kind != "result" {
             return;
         }
@@ -456,29 +501,38 @@ impl ClaudeAdapter {
             self.delivery_wait = None;
             self.user_turn_ended = false;
             if let Some(sent) = self.sent.take() {
-                self.emit(out, AgentEvent::MessageAccepted { key: sent.key });
+                self.emit(out, AgentEvent::MessageAccepted { key: sent.key.clone() });
+                self.remember_prompt(sent, true);
             }
             return;
         }
         self.begin(&Scope::Foreground, out);
         let Some(turn) = self.turn(&Scope::Foreground).cloned() else { return };
-        if !matched && (f.origin["kind"] == "task-notification" || self.parent.identified) {
+        if !matched && (f.origin["kind"] == "task-notification" || self.parent.identified || self.parent.notification.is_some()) {
             let id = self.parent.notification.take().or_else(|| f.origin["runId"].as_str().map(NativeId::from));
             if let Some(sent) = &self.sent {
                 self.emit(out, AgentEvent::BackgroundTurn { turn, id, pending: sent.key.clone() });
             }
             return;
         }
-        let Some(Sent { key, .. }) = self.sent.take() else { return };
+        if matched || self.parent.after_write {
+            if let Some(sent) = self.sent.take() {
+                self.emit(out, AgentEvent::MessageAccepted { key: sent.key.clone() });
+                self.confirm_turn(sent.key, out);
+            }
+        } else {
+            self.parent.user = true;
+            self.parent.slash = self.sent.as_ref().is_some_and(|sent| self.slash_messages.contains(&sent.key));
+            self.unconfirmed(out);
+        }
+    }
+
+    fn confirm_turn(&mut self, key: NativeId, out: &mut Outbox) {
+        let Some(turn) = self.turn(&Scope::Foreground).cloned() else { return };
         self.parent.user = true;
         self.parent.slash = self.slash_messages.contains(&key);
         self.suggestion_turn = (self.prompt_suggestions && !self.parent.slash).then(|| turn.clone());
-        if matched {
-            self.emit(out, AgentEvent::MessageAccepted { key: key.clone() });
-            self.emit(out, AgentEvent::UserTurnConfirmed { turn, message: key });
-        } else {
-            self.emit(out, AgentEvent::MessageUnconfirmed { key });
-        }
+        self.emit(out, AgentEvent::UserTurnConfirmed { turn, message: key });
     }
 
     pub(super) fn begin(&mut self, scope: &Scope, out: &mut Outbox) {
@@ -497,7 +551,8 @@ impl ClaudeAdapter {
                 if let Some(pending) = self.pending.take() {
                     self.reject(out, Some(pending.key), RejectReason::Busy, None);
                 }
-                if self.sent.is_some() {
+                if let Some(sent) = &self.sent {
+                    self.parent.after_write = sent.written;
                     self.parent.notification = self.notification.take();
                     TurnOrigin::Unknown
                 } else if let Some(id) = self.notification.take() {
@@ -524,7 +579,7 @@ impl ClaudeAdapter {
             if self.steering.is_some() && (outcome == TurnOutcome::Interrupted || self.interrupt.is_some()) {
                 self.unconfirmed(out);
             } else if self.sent.is_some() || self.steering.is_some() {
-                self.delivery_wait = Some(DeliveryWait::NextTurn(Instant::now() + NEXT_TURN_WAIT));
+                self.delivery_wait = Some(DeliveryWait::NextTurn(Instant::now() + DELIVERY_WAIT));
             }
             self.user_turn_ended |= self.parent.user;
             self.parent = Parent::default();
@@ -715,7 +770,7 @@ impl ClaudeAdapter {
 
     fn result(&mut self, now: i64, scope: Scope, f: &Frame<'_>, out: &mut Outbox) {
         if scope == Scope::Foreground {
-            if self.awaiting_input() {
+            if self.awaiting_input() && !self.has_late_prompt(f) {
                 return;
             }
             if let Some(index) = f.result_index {
@@ -786,7 +841,7 @@ impl ClaudeAdapter {
         if scope == Scope::Foreground && (outcome != TurnOutcome::Completed || self.interrupt.is_some() || f.session_id.is_some_and(|id| id != self.external.as_str())) {
             self.suggestion_turn = None;
         }
-        if scope == Scope::Foreground && !self.parent.saw_text && outcome == TurnOutcome::Completed && f.origin["kind"] != "task-notification" {
+        if scope == Scope::Foreground && !self.parent.saw_text && outcome == TurnOutcome::Completed && (f.origin["kind"] != "task-notification" || self.parent.user && f.num_turns == Some(0)) {
             if let Some(text) = f.result.as_deref().filter(|s| !s.trim().is_empty()) {
                 if self.parent.slash && !self.parent.resumed {
                     self.emit(out, AgentEvent::TextFinished { key: self.turn_operation(&scope, "slash-result"), text: capped(text, FIELD_BYTES).into() });
