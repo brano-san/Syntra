@@ -30,9 +30,11 @@ fn tool_call_arguments_are_visible_before_one_exact_answer() {
 
 #[test]
 fn hidden_shortened_and_missing_arguments_are_announced() {
-    let (_, input) = shown(json!({"codex_approval_kind":"mcp_tool_call","tool_name":"login","tool_params":{"user":"ada","api_token":"private-one","headers":["Bearer private-two"],"max_tokens":5}}));
+    let (_, input) = shown(json!({"codex_approval_kind":"mcp_tool_call","tool_name":"login","tool_params":{"user":"ada","api_token":"private-one","max_tokens":5}}));
     assert!(input.contains("ada") && input.contains("max_tokens\": 5") && !input.contains("private"), "{input}");
     assert!(input.contains("Values that look like credentials are hidden."));
+    let (_, input) = shown(json!({"codex_approval_kind":"mcp_tool_call","tool_name":"login","tool_params":{"user":"private-one","headers":["Bearer private-two"]}}));
+    assert!(input.contains("headers") && !input.contains("private"), "{input}");
     let (_, input) = shown(json!({"codex_approval_kind":"mcp_tool_call","tool_name":"write","tool_params":{"text":"я".repeat(40_000)}}));
     assert!(input.len() < 34 << 10 && input.contains("shown only in part"));
     let (name, input) = shown(json!({"codex_approval_kind":"mcp_tool_call"}));
@@ -72,4 +74,41 @@ fn invalid_form_number_is_explained_and_can_be_corrected() {
     assert!(matches!(o.events[1].event, AgentEvent::ApprovalReplyFailed { retryable: true, .. }));
     a.command(1, SID, reply("3"), &mut o);
     assert_eq!(parse(&o.lines[0])["result"], json!({"action":"accept","content":{"copies":3},"_meta":null}));
+}
+
+#[test]
+fn values_next_to_a_credential_name_are_hidden() {
+    for params in [
+        json!({"url":"https://example.test","headers":[{"name":"Authorization","value":"Basic cHJpdmF0ZQ"}]}),
+        json!({"headers":[{"value":["cHJpdmF0ZQ"],"name":"X-Api-Key"}]}),
+        json!({"headers":[["X-Auth-Token","cHJpdmF0ZQ"]]}),
+        json!({"args":["--api-key","cHJpdmF0ZQ"]}),
+        json!({"names":["Cookie"],"values":["cHJpdmF0ZQ"]}),
+        json!({"Authorization":{"scheme":"Basic","parts":["cHJpdmF0ZQ", 4711]}}),
+        json!({"password for cHJpdmF0ZQ":true}),
+        json!({"text":"ghp_cHJpdmF0ZQ"}),
+    ] {
+        let (name, input) = shown(json!({"codex_approval_kind":"mcp_tool_call","tool_name":"send","tool_params":params}));
+        assert_eq!(name, "files/send");
+        assert!(!input.contains("cHJpdmF0ZQ") && !input.contains("4711") && input.contains("•••"), "{input}");
+        assert!(input.contains("Values that look like credentials are hidden."), "{input}");
+    }
+    let (_, input) = shown(json!({"codex_approval_kind":"mcp_tool_call","tool_name":"send","tool_params":{"to":[{"name":"path","value":"C:/work/notes.txt"}],"limit":3}}));
+    assert!(input.contains("C:/work/notes.txt") && input.contains("\"limit\": 3") && !input.contains("•••"), "{input}");
+}
+
+#[test]
+fn only_a_sent_secret_hides_later_arguments() {
+    for filled in [false, true] {
+        let (mut a, mut o) = ready();
+        feed(&mut a, &mut o, json!({"method":"mcpServer/elicitation/request","id":"e","params":{"threadId":"main","mode":"form","message":"m","requestedSchema":{"properties":{"code":{"type":"string","format":"password"}}}}}));
+        let id = approval(&o).id;
+        let answers = if filled { BTreeMap::from([("code".into(), vec!["2468".into()])]) } else { BTreeMap::new() };
+        a.command(1, SID, answer(id, "answer", Answers(answers)), &mut o);
+        assert_eq!(o.lines.len(), 1);
+        o.events.clear();
+        feed(&mut a, &mut o, call(json!({"codex_approval_kind":"mcp_tool_call","tool_name":"write","tool_params":{"path":"notes.txt"}})));
+        let ApprovalSubject::Tool { input, .. } = &approval(&o).subject else { panic!() };
+        assert_eq!(input.contains("notes.txt"), !filled, "{input}");
+    }
 }
