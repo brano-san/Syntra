@@ -276,7 +276,7 @@ impl Parser {
             if v["isSidechain"] == true || field(v, "teamName").is_some() {
                 return Ok(());
             }
-            self.chain.track(v, kind, self.records.len(), self.preview.count.unwrap_or_default())?;
+            self.chain.track(v, kind, self.records.len(), self.preview.count.unwrap_or_default(), &mut self.warnings)?;
         }
         if !codex || kind == "session_meta" {
             let source = &mut self.preview.source;
@@ -329,7 +329,9 @@ impl Parser {
             }
         }
         let at = field(&raw, "timestamp").or_else(|| field(v, "timestamp")).and_then(timestamp).unwrap_or_default();
-        if let Some(title) = field(v, "customTitle").or_else(|| field(v, "thread_name")).or_else(|| (!codex).then(|| field(v, "summary")).flatten()).and_then(|s| redaction::title(&visible(s, &mut self.warnings))) {
+        if let Some(title) =
+            field(v, "customTitle").or_else(|| field(v, "thread_name")).or_else(|| (!codex && v["isCompactSummary"] != true && v["subtype"] != "compact_boundary").then(|| field(v, "summary")).flatten()).and_then(|s| redaction::title(&visible(s, &mut self.warnings)))
+        {
             self.preview.title = title;
             self.explicit_title = true;
         }

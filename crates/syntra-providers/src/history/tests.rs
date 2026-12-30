@@ -4,6 +4,158 @@ use syntra_core::target::Target;
 
 const ID: &str = "12345678-1000-4000-8000-000000000001";
 
+fn claude_parser() -> Parser {
+    let mut parser = Format::Claude.preview(TargetPath { target: Target::Local, path: format!("history/{ID}.jsonl").into() }, 1, 0);
+    parser.line(serde_json::json!({"sessionId":ID,"type":"user","uuid":"a","message":{"content":"first"}}).to_string().as_bytes()).unwrap();
+    parser
+}
+
+#[test]
+fn parallel_tool_calls_and_results_keep_file_order() {
+    use serde_json::json;
+    let mut observed = Vec::new();
+    for (first, last) in [("t1", "t2"), ("t2", "t1")] {
+        let mut parser = claude_parser();
+        for (id, parent) in [("t1", "a"), ("t2", "t1")] {
+            let item = json!({"uuid":id,"parentUuid":parent,"type":"assistant","message":{"id":"m","content":[{"type":"tool_use","id":id,"name":"Read"}]}});
+            parser.line(item.to_string().as_bytes()).unwrap();
+        }
+        for id in [first, last] {
+            let item = json!({"uuid":format!("r-{id}"),"parentUuid":id,"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":id,"content":"ok"}]}});
+            parser.line(item.to_string().as_bytes()).unwrap();
+        }
+        let answer = json!({"uuid":"end","parentUuid":format!("r-{last}"),"type":"assistant","message":{"content":"done"}});
+        parser.line(answer.to_string().as_bytes()).unwrap();
+        let archive = parser.import().unwrap();
+        let keys = archive
+            .records
+            .iter()
+            .filter_map(|(_, r)| match r {
+                Record::Tool { key, .. } => Some(format!("call {}", key.as_str())),
+                Record::Result { key, .. } => Some(format!("result {}", key.as_str())),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        observed.push(keys);
+    }
+    assert_eq!(observed, [["call archive/tool/t1", "call archive/tool/t2", "result archive/tool/t1", "result archive/tool/t2"], ["call archive/tool/t1", "call archive/tool/t2", "result archive/tool/t2", "result archive/tool/t1"],]);
+}
+
+#[test]
+fn missing_damaged_and_skipped_parents_keep_prior_messages() {
+    let mut counts = Vec::new();
+    for middle in ["", "{", r#"{"type":"user","uuid":"c","parentUuid":"b","isSidechain":true,"message":{"content":"skip"}}"#, r#"{"type":"user","uuid":"c","parentUuid":"b","teamName":"x","message":{"content":"skip"}}"#] {
+        let mut parser = claude_parser();
+        parser.line(br#"{"type":"assistant","uuid":"b","parentUuid":"a","message":{"content":"second"}}"#).unwrap();
+        parser.line(middle.as_bytes()).unwrap();
+        parser.line(br#"{"type":"user","uuid":"d","parentUuid":"c","message":{"content":"later"}}"#).unwrap();
+        let data = parser.import().unwrap();
+        counts.push((data.records.len(), data.warnings > 0));
+    }
+    assert_eq!(counts, [(3, true); 4]);
+}
+
+#[test]
+fn compaction_follows_logical_parent_and_keeps_real_title() {
+    let mut parser = claude_parser();
+    for line in [
+        r#"{"type":"assistant","uuid":"b","parentUuid":"a","message":{"content":"reply"}}"#,
+        r#"{"type":"user","uuid":"gone","parentUuid":"b","message":{"content":"abandoned"}}"#,
+        r#"{"type":"system","subtype":"compact_boundary","uuid":"c","parentUuid":null,"logicalParentUuid":"b"}"#,
+        r#"{"type":"user","uuid":"d","parentUuid":"c","isCompactSummary":true,"message":{"content":"summary"}}"#,
+        r#"{"type":"user","uuid":"e","parentUuid":"d","message":{"content":"later"}}"#,
+    ] {
+        parser.line(line.as_bytes()).unwrap();
+    }
+    let archive = parser.import().unwrap();
+    assert_eq!(archive.preview.title, "first");
+    assert_eq!(archive.preview.count, Some(4));
+    assert_eq!(archive.warnings, 0);
+    assert!(!archive.records.iter().any(|(_, r)| matches!(r, Record::User {text,..} if text.as_ref() == "abandoned")));
+}
+
+#[test]
+fn progress_does_not_consume_message_budget() {
+    let mut parser = claude_parser();
+    for i in 0..33000 {
+        let line = format!(r#"{{"type":"progress","uuid":"p{i}"}}"#);
+        parser.line(line.as_bytes()).unwrap();
+    }
+    parser.line(br#"{"type":"assistant","uuid":"end","parentUuid":"p32999","message":{"content":"last"}}"#).unwrap();
+    assert_eq!(parser.import().unwrap().preview.count, Some(2));
+}
+
+const BASE_MASKS: &[(&str, &str)] = &[
+    ("Password={abc}}def}; TAIL", "def"),
+    ("password={abc}def TAIL", "def"),
+    ("password=[abc]def TAIL", "def"),
+    ("password={\n // don't share\n value: 'sample'\n} TAIL", "sample"),
+    ("password=[abc\nsample", "sample"),
+    ("password=\"abc\nsample", "sample"),
+    ("password='abc\nsample", "sample"),
+    ("password=\x60abc\nsample", "sample"),
+    ("sk-tiny", "sk-tiny"),
+    ("sk-container-id-1", "sk-container-id-1"),
+    ("sk-learn-extra", "sk-learn-extra"),
+    ("password=sample", "sample"),
+    ("Authorization: Bearer sample", "sample"),
+    ("cookie: sample", "sample"),
+    ("https://user:sample@example.test/", "sample"),
+    ("mysql -psample", "sample"),
+    ("<token>sample</token>", "sample"),
+    ("clientSecret: |\n  sample\nTAIL", "sample"),
+];
+
+fn base_inputs() -> Vec<Value> {
+    use serde_json::json;
+    let mut cases: Vec<_> =
+        ["db.password", "spring.datasource.password", "headers.Authorization", "github.token", "user password", "$password", "next_token", "max_token", "password", "accessToken", "db.password "].into_iter().map(|field| json!({field:"sample"})).collect();
+    cases.push(json!({"lines":[concat!("-----BEGIN ", "PRIVATE KEY-----"),"sample",concat!("-----END ", "PRIVATE KEY-----"),"TAIL"]}));
+    cases
+}
+
+#[test]
+fn text_keeps_f290fe6_secret_coverage() {
+    let exposed: Vec<_> = BASE_MASKS
+        .iter()
+        .enumerate()
+        .filter_map(|(i, (text, hidden))| {
+            let mut warnings = 0;
+            let masked = visible(text, &mut warnings);
+            (masked.contains(hidden) || warnings == 0).then_some(i)
+        })
+        .collect();
+    assert!(exposed.is_empty(), "{exposed:?}");
+}
+
+#[test]
+fn split_keys_stay_masked_when_the_header_is_itself_a_hidden_field() {
+    use serde_json::json;
+    let begin = concat!("-----BEGIN ", "TEST PRIVATE KEY-----");
+    let end = concat!("-----END ", "TEST PRIVATE KEY-----");
+    for data in [json!({"password":begin,"parts":["mock-sensitive",end,"TAIL"]}), json!(["--password", begin, "mock-sensitive", end, "TAIL"]), json!({"cookies":["mock-sensitive"],"other":"TAIL"})] {
+        let masked = redaction::input(data, &mut 0);
+        assert!(!masked.contains("mock-sensitive"));
+        assert!(masked.contains("TAIL"));
+    }
+}
+
+#[test]
+fn tool_inputs_keep_f290fe6_secret_coverage() {
+    let mut exposed = Vec::new();
+    for (i, case) in base_inputs().into_iter().enumerate() {
+        let mut warnings = 0;
+        let input = redaction::input(case.clone(), &mut warnings);
+        if input.contains("sample") || warnings == 0 || redaction::arguments(&case.to_string(), &mut 0).contains("sample") {
+            exposed.push(i);
+        }
+        if case.get("lines").is_some() {
+            assert!(input.contains("TAIL"));
+        }
+    }
+    assert!(exposed.is_empty(), "{exposed:?}");
+}
+
 fn codex_parser() -> Parser {
     let path = format!("sessions/2026/01/01/rollout-2026-01-01T10-00-00-{ID}.jsonl");
     Format::Codex.preview(TargetPath { target: Target::Local, path: path.into() }, 1, 0)
@@ -44,7 +196,7 @@ fn codex_import_filters_only_secrets() {
         ("before https://user:fixture-only@localhost/x after", "fixture-only"),
         (concat!("before -----BEGIN ", "TEST PRIVATE KEY-----\nfixture-only\n-----END TEST PRIVATE KEY----- after"), "fixture-only"),
         (concat!("before password=-----BEGIN ", "TEST PRIVATE KEY-----\nfixture-only\n-----END TEST PRIVATE KEY----- after"), "fixture-only"),
-        (concat!("before password=\"-----BEGIN ", "TEST PRIVATE KEY-----\nfixture-only\n-----END TEST PRIVATE KEY-----\nafter"), "fixture-only"),
+        (concat!("before password=\"-----BEGIN ", "TEST PRIVATE KEY-----\nfixture-only\n-----END TEST PRIVATE KEY-----\"\nafter"), "fixture-only"),
         ("before password=\"first\nfixture-only\" after", "fixture-only"),
         ("before token={\"value\":\n\"fixture-only\"} after", "fixture-only"),
         (r#"before {"client_secret":"fixture only"} after"#, "fixture only"),
@@ -67,7 +219,7 @@ fn import_masks_individual_values_and_counts_every_warning() {
     let mut parser = codex_parser();
     parser.line(serde_json::json!({"type":"session_meta","payload":{"id":ID}}).to_string().as_bytes()).unwrap();
     let normal = "Rename the task-list widget. Check disk-usage of the build folder. Add a password field. Explain how a cookie banner works.";
-    let mut lines = vec![normal, "token: { type: String, data: '}' } TAIL", "let token = [first, second]; TAIL", "password={value} TAIL", "password=\"synthetic\nTAIL", "before sk-synthetic-value TAIL", "password: \"synthetic\" TAIL"];
+    let mut lines = vec![normal, "token: { type: String, data: '}' } TAIL", "let token = [first, second]; TAIL", "password={value} TAIL", "password=\"synthetic\"\nTAIL", "before sk-synthetic-value TAIL", "password: \"synthetic\" TAIL"];
     for text in &lines {
         parser.line(serde_json::json!({"type":"event_msg","payload":{"type":"user_message","message":text}}).to_string().as_bytes()).unwrap();
     }

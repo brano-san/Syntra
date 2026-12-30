@@ -22,6 +22,7 @@ fn focus_discovery_is_opt_in_and_discards_late_results_after_opt_out() {
     app.projects[1].archived = true;
     app.hosts.clear();
     let (request, workspaces) = focus(&mut app, &mut window).unwrap();
+    assert_eq!(focus(&mut app, &mut window).unwrap().0, request);
     assert_eq!(workspaces.len(), 2);
     assert!(workspaces.iter().all(|w| w.root.target.is_local()));
     app.setting(preferences::Setting::DiscoverHistory);

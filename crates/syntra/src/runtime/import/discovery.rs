@@ -1,5 +1,77 @@
 use super::*;
 use syntra_ui::effect::CliHistory;
+#[cfg(test)]
+mod tests;
+
+struct Cached {
+    profile: u64,
+    format: Format,
+    size: u64,
+    modified_ms: i64,
+    row: Result<Arc<Preview>>,
+    bytes: usize,
+    seen: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct PreviewCache {
+    entries: HashMap<TargetPath, Cached>,
+    bytes: usize,
+}
+
+pub(super) fn weight(row: &Preview) -> usize {
+    row.title.len() + row.file.path.len() + row.source.directory.len() + 512
+}
+
+impl PreviewCache {
+    fn retain_seen(&mut self) {
+        self.entries.retain(|_, entry| {
+            if entry.seen {
+                entry.seen = false;
+                true
+            } else {
+                self.bytes -= entry.bytes;
+                false
+            }
+        });
+    }
+
+    fn insert(&mut self, file: TargetPath, item: Cached) {
+        if let Some(old) = self.entries.remove(&file) {
+            self.bytes -= old.bytes;
+        }
+        if self.entries.len() < MAX_FILES && self.bytes + item.bytes <= MAX_LIST_BYTES {
+            self.bytes += item.bytes;
+            self.entries.insert(file, item);
+        }
+    }
+}
+
+impl Roots {
+    pub(super) fn preview(&self, port: &dyn WorkPort, cancel: &Cancellation, relative: &str, mut cache: Option<&mut PreviewCache>) -> Result<Arc<Preview>> {
+        let stat = self.verify(port, cancel, relative, false)?;
+        let file = self.file(relative);
+        let size = stat.size;
+        let modified_ms = stat.modified_ms;
+        if let Some(entry) = cache.as_deref_mut().and_then(|c| c.entries.get_mut(&file)) {
+            if entry.profile == self.profile && entry.format == self.format && entry.size == size && entry.modified_ms == modified_ms {
+                entry.seen = true;
+                return entry.row.clone();
+            }
+        }
+        let row = self.parse_file(port, cancel, relative, stat, true, None).and_then(|parsed| {
+            let mut row = parsed.parser.finish_preview(parsed.complete).map_err(parse_error)?;
+            row.lineage.legacy_profiles = self.legacy.clone();
+            Ok(Arc::new(row))
+        });
+        if let Some(cache) = cache.filter(|_| matches!(row, Ok(_) | Err(Error::InvalidData | Error::TooLarge))) {
+            let bytes = row.as_ref().map_or(file.path.len() + 512, |r| weight(r));
+            let key = row.as_ref().map_or(file, |r| r.file.clone());
+            cache.insert(key, Cached { profile: self.profile, format: self.format, size, modified_ms, row: row.clone(), bytes, seen: true });
+        }
+        row
+    }
+}
 
 pub(crate) struct Discovery {
     homes: Vec<TargetPath>,
@@ -38,8 +110,8 @@ impl Engine {
 }
 
 impl Discovery {
-    pub(crate) fn scan(&self, port: &dyn WorkPort, cancel: &Cancellation, workspaces: &[Workspace]) -> Result<Vec<CliHistory>> {
-        let mut budget = ScanBudget::default();
+    pub(crate) fn scan(&self, port: &dyn WorkPort, cancel: &Cancellation, workspaces: &[Workspace], cache: &mut PreviewCache) -> Result<Vec<CliHistory>> {
+        let mut budget = ScanBudget { cache: Some(cache), ..Default::default() };
         let mut groups = Vec::new();
         let mut seen = HashSet::new();
         let mut failure = None;
@@ -90,6 +162,7 @@ impl Discovery {
             group.listing.unreadable += u32::from(failure.is_some());
             group.listing.truncated |= budget.exhausted();
         }
+        cache.retain_seen();
         groups.sort_by_key(|g| (std::cmp::Reverse(g.listing.rows.first().map(|row| row.at_ms)), g.workspace.id, g.provider));
         Ok(groups)
     }

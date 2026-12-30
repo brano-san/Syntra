@@ -54,19 +54,32 @@ fn focus_shows_only_new_chats_and_opens_the_ready_import_list() {
     s.click(Role::Button, "1 new CLI chat");
     s.node(Role::MenuItem, "Another conversation");
     assert!(!has(&s.tree(), Role::MenuItem, "Terminal chat"));
+    let stress = std::env::var_os("SYNTRA_HISTORY_STRESS").is_some();
+    if stress {
+        let payload = "fixture ".repeat(19200);
+        let answer = serde_json::json!({"type":"assistant","uuid":"second","parentUuid":"first","message":{"content":payload}}).to_string();
+        for i in 1..=2000 {
+            let other = format!("12345678-1000-4000-8001-{i:012}");
+            let first = data.replace(id, &other).replace("Orchard", "Unrelated").replace("Terminal chat", &payload);
+            fs::write(folder.join(format!("{other}.jsonl")), format!("{first}\n{answer}\n")).unwrap();
+        }
+    }
     s = s.restart(true, 1.25);
     s.wait("restored project", |t| has(t, Role::TreeItem, "Orchard"));
     s.event(Event::Focus(false));
-    if std::env::var_os("SYNTRA_HISTORY_STRESS").is_some() {
-        for i in 1..=2000 {
-            let other = format!("12345678-1000-4000-8001-{i:012}");
-            fs::write(folder.join(format!("{other}.jsonl")), data.replace(id, &other).replace("Orchard", "Unrelated")).unwrap();
-        }
-    }
     let start = std::time::Instant::now();
     s.event(Event::Focus(true));
     s.settle();
     let frame = start.elapsed();
+    if stress {
+        for _ in 0..3 {
+            s.event(Event::Focus(false));
+            s.event(Event::Focus(true));
+        }
+        while !has(&s.tree(), Role::Button, "1 новый чат в CLI") && start.elapsed().as_secs() < 180 {
+            s.step(std::time::Duration::from_millis(50));
+        }
+    }
     s.wait("saved preference", |t| has(t, Role::Button, "1 новый чат в CLI"));
     eprintln!("Focus and first frame {frame:?}, discovery {:?}", start.elapsed());
     s.shot("discovery-count-ru");
@@ -74,6 +87,16 @@ fn focus_shows_only_new_chats_and_opens_the_ready_import_list() {
     s.resize(820, 730, 1.25);
     s.wait_text("Another conversation");
     s.shot("discovery-list-ru");
+    if stress {
+        s.key(Key::Escape, Mods::NONE);
+        s.event(Event::Focus(false));
+        let latest = "12345678-1000-4000-8000-000000000003";
+        fs::write(folder.join(format!("{latest}.jsonl")), data.replace(id, latest)).unwrap();
+        let start = std::time::Instant::now();
+        s.event(Event::Focus(true));
+        s.wait("one additional conversation", |t| has(t, Role::Button, "2 новых чата в CLI"));
+        eprintln!("Cached discovery with one addition {:?}", start.elapsed());
+    }
     s.close();
     assert_eq!(fs::read_to_string(path).unwrap(), data);
 }

@@ -112,7 +112,7 @@ impl App {
             self.discovered = Default::default();
             return;
         }
-        let request = token();
+        let request = self.discovered.request.unwrap_or_else(token);
         self.discovered.request = Some(request);
         self.effects.retain(|e| !matches!(e, Effect::DiscoverHistory { .. }));
         self.effects.push(Effect::DiscoverHistory { request, workspaces });

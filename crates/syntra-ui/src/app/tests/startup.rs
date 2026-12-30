@@ -272,7 +272,7 @@ fn local_titles_keep_ordinary_words_and_omit_private_locations() {
         assert_eq!(titles::local(&format!("Check the file {path}")).as_deref(), Some("Check the file"));
         assert!(titles::claude_excerpt(&format!("Check the file {path}")).is_none());
     }
-    for value in ["password=synthetic", "Cookie: synthetic", "sk-synthetic", "Authorization: Bearer synthetic", "password = 'synthetic'"] {
+    for value in ["password=synthetic", "Cookie: synthetic", "sk-synthetic", "Authorization: Bearer synthetic", "password = 'synthetic'", "tool -password synthetic", r#"{"name":"password","value":"synthetic"}"#, "cookies: synthetic"] {
         assert!(titles::local(value).is_none());
     }
 }

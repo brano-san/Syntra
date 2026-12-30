@@ -7,6 +7,42 @@ use syntra_core::transcript::Body;
 const SID: SessionId = SessionId(1);
 const LINK: ConnectionId = ConnectionId(42);
 
+#[test]
+fn permissions_reject_f290fe6_sensitive_inputs() {
+    let inputs = [
+        json!({"passwords":["mock-sensitive"]}),
+        json!({"cookies":{"sid":"mock-sensitive"}}),
+        json!({"cookies":"sid=mock-sensitive"}),
+        json!({"refresh_tokens":["mock-sensitive"]}),
+        json!({"name":"password","value":"mock-sensitive"}),
+        json!({"command":"tool -password mock-sensitive"}),
+        json!({"command":"tool -password","args":["mock-sensitive"]}),
+        json!({"credentials":[{"value":"mock-sensitive","name":"client_secret"}]}),
+        json!({"args":["-password","mock-sensitive"]}),
+    ];
+    let mut leaked = Vec::new();
+    for (i, input) in inputs.into_iter().enumerate() {
+        let mut req = permission(json!(1));
+        req["params"]["toolCall"]["rawInput"] = input;
+        let out = frame(&mut active(), req);
+        if out.lines.is_empty() || wire(&out)["result"]["outcome"]["outcome"] != "cancelled" || format!("{out:?}").contains("mock-sensitive") {
+            leaked.push(i);
+        }
+    }
+    assert!(leaked.is_empty(), "{leaked:?}");
+}
+
+#[test]
+fn acp_session_titles_allow_task_words_and_reject_secrets() {
+    for name in ["Fix the task-list", "Check disk-usage", "Add a password field", "Explain the cookie banner"] {
+        let out = update(&mut active(), json!({"sessionUpdate":"session_info_update","title":name}));
+        assert_eq!(out.title, Some((SID, name.into())));
+    }
+    for name in ["sk-synthetic", "password=sample", "tool -password sample", "cookie: sample", "Authorization: Bearer sample"] {
+        assert!(update(&mut active(), json!({"sessionUpdate":"session_info_update","title":name})).title.is_none());
+    }
+}
+
 fn spec() -> SessionSpec {
     SessionSpec { cwd: TargetPath { target: Target::Local, path: "C:/work tree".into() }, settings: ProviderSettings::default(), open: Open::New { wanted: "local".into() } }
 }

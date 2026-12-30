@@ -22,12 +22,16 @@ pub(super) fn credentials(text: &str) -> bool {
     if prefixed.iter().any(|&prefix| text.match_indices(prefix).any(|(i, _)| i == 0 || !text.as_bytes()[i - 1].is_ascii_alphanumeric())) {
         return true;
     }
-    let fields = ["authorization", "cookie", "password", "access_token", "refresh_token", "client_secret", "api_key", "api-key", "apikey"];
+    let fields = ["authorization", "cookie", "password", "access_token", "refresh_token", "client_secret", "api_key", "api-key", "apikey", "accesstoken", "refreshtoken", "clientsecret", "token"];
     fields.iter().any(|&field| {
         text.match_indices(field).any(|(at, name)| {
             let rest = &text[at + name.len()..];
+            let rest = rest.strip_prefix('s').unwrap_or(rest);
             let tail = rest.trim_start_matches(['\\', '"', '\'', ' ', '\t']);
-            tail.starts_with([':', '=', '>']) || text[..at].ends_with("--") && (rest.starts_with(char::is_whitespace) || tail.starts_with(','))
+            tail.starts_with([':', '=', '>'])
+                || text[..at].ends_with('-') && (rest.is_empty() || rest.starts_with(char::is_whitespace) || rest.starts_with(['"', '\'']) || tail.starts_with(','))
+                || text[..at].ends_with('"') && rest.starts_with('"')
+                || rest.starts_with(" is ")
         })
     })
 }

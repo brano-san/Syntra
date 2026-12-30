@@ -663,7 +663,7 @@ impl Engine {
                 let disabled = self.settings.enabled_providers().any(|p| !settings.enabled(p));
                 self.settings = settings.as_ref().clone();
                 if disabled || !settings.discover_cli_history {
-                    self.pool.cancel_discovery();
+                    self.pool.forget_discovery();
                 }
                 self.reconcile_limits();
                 if disabled {

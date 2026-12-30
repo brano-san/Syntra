@@ -22,7 +22,11 @@ fn private_task(text: &str) -> bool {
     keys.iter().any(|&key| {
         lower.match_indices(key).any(|(at, k)| {
             let rest = &lower[at + k.len()..];
-            rest.trim_start_matches(['\\', '"', '\'', ' ', '\t']).starts_with([':', '=', '>']) || lower[..at].ends_with("--") && rest.starts_with(char::is_whitespace) || rest.starts_with(" is ")
+            let rest = rest.strip_prefix('s').unwrap_or(rest);
+            rest.trim_start_matches(['\\', '"', '\'', ' ', '\t']).starts_with([':', '=', '>'])
+                || lower[..at].ends_with('-') && (rest.starts_with(char::is_whitespace) || rest.starts_with(['"', '\'']))
+                || lower[..at].ends_with('"') && rest.starts_with('"')
+                || rest.starts_with(" is ")
         })
     }) || lower.match_indices("sk-").any(|(i, _)| (i == 0 || !lower.as_bytes()[i - 1].is_ascii_alphanumeric()) && lower[i + 3..].starts_with(|c: char| c.is_ascii_alphanumeric()))
         || ["bearer ", "private key", "ghp_", "github_pat_", "ssh-"].iter().any(|k| lower.contains(k))

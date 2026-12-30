@@ -2,7 +2,7 @@ use super::*;
 use sha2::{Digest, Sha256};
 mod comparison;
 mod discovery;
-pub(super) use discovery::Discovery;
+pub(super) use discovery::{Discovery, PreviewCache};
 mod lineage;
 #[cfg(test)]
 mod tests;
@@ -17,19 +17,21 @@ use syntra_providers::history::{capability, Capability, Format, Issue, Parser, L
 use syntra_ui::effect::StoredSession;
 
 const MAX_FILES: usize = 8192;
+const MAX_LIST_BYTES: usize = 8 << 20;
 const PREVIEW_BYTES: usize = 256 << 10;
 const CHUNK: u32 = 256 << 10;
 
 #[derive(Default)]
-struct ScanBudget {
+struct ScanBudget<'a> {
     total: usize,
     visited: usize,
     directories: usize,
+    cache: Option<&'a mut PreviewCache>,
 }
 
-impl ScanBudget {
+impl ScanBudget<'_> {
     fn exhausted(&self) -> bool {
-        self.visited >= MAX_FILES || self.total >= 8 << 20 || self.directories >= MAX_FILES
+        self.visited >= MAX_FILES || self.total >= MAX_LIST_BYTES || self.directories >= MAX_FILES
     }
 }
 
@@ -225,7 +227,7 @@ impl Roots {
         self.scan_matching(port, cancel, None, &mut ScanBudget::default())
     }
 
-    fn scan_matching(&self, port: &dyn WorkPort, cancel: &Cancellation, suffix: Option<&str>, budget: &mut ScanBudget) -> Result<Listing> {
+    fn scan_matching(&self, port: &dyn WorkPort, cancel: &Cancellation, suffix: Option<&str>, budget: &mut ScanBudget<'_>) -> Result<Listing> {
         let mut paths: Vec<String> = self.format.location().2.iter().map(|s| s.to_string()).collect();
         let mut listing = Listing::default();
         'scan: while let Some(path) = paths.pop() {
@@ -275,18 +277,17 @@ impl Roots {
                         continue;
                     }
                     budget.visited += 1;
-                    if budget.visited > MAX_FILES || budget.total >= 8 << 20 {
+                    if budget.visited > MAX_FILES || budget.total >= MAX_LIST_BYTES {
                         listing.truncated = true;
                         break 'scan;
                     }
                     if suffix.is_some_and(|s| !relative.ends_with(s)) {
                         continue;
                     }
-                    match self.parse(port, cancel, &relative, true, None).and_then(|file| file.parser.finish_preview(file.complete).map_err(parse_error)) {
-                        Ok(mut row) => {
-                            row.lineage.legacy_profiles = self.legacy.clone();
-                            budget.total += row.title.len() + row.file.path.len() + row.source.directory.len() + 512;
-                            listing.rows.push(Arc::new(row));
+                    match self.preview(port, cancel, &relative, budget.cache.as_deref_mut()) {
+                        Ok(row) => {
+                            budget.total += discovery::weight(&row);
+                            listing.rows.push(row);
                         }
                         Err(error) if interrupted(&error) => return Err(error),
                         Err(error) if suffix.is_some() => return Err(error),
@@ -310,6 +311,10 @@ impl Roots {
             return Err(Error::InvalidData);
         }
         let stat = self.verify(port, cancel, relative, false)?;
+        self.parse_file(port, cancel, relative, stat, preview, prefix)
+    }
+
+    fn parse_file(&self, port: &dyn WorkPort, cancel: &Cancellation, relative: &str, stat: FileStat, preview: bool, prefix: Option<u64>) -> Result<Parsed> {
         let size = stat.size;
         let mut digest = Sha256::new();
         let file = self.file(relative);

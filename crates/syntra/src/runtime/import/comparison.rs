@@ -119,7 +119,8 @@ fn legacy_messages(port: &dyn WorkPort, cancel: &Cancellation, session: SessionI
                 Body::Notice { .. } if matched => return (Difference::MessagesOnly, messages.next().map_or(archive.records.len(), |m| m.0)),
                 _ => return unknown,
             };
-            if messages.next().map(|(_, user, key, text)| (user, key, text)) != Some(local) {
+            let Some((_, user, key, text)) = messages.next() else { return (Difference::Diverged, 0) };
+            if user != local.0 || key != local.1 || text != local.2 && ![false, true].iter().any(|&ru| syntra_core::phrase::pick(text, ru) == local.2) {
                 return (Difference::Diverged, 0);
             }
             matched = true;
@@ -178,9 +179,9 @@ impl Roots {
         let (difference, first) = match stamp {
             None => legacy_messages(port, cancel, session, &archive),
             Some(s) if s.size > size || s.digest != digest => (Difference::Diverged, 0),
+            Some(s) if s.size == size => (Difference::Identical, archive.records.len()),
             Some(s) if s.record_digest.is_none() && matches!(self.format, Format::Claude | Format::Codex) => legacy_messages(port, cancel, session, &archive),
             Some(s) if s.records > archive.records.len() || s.record_digest.is_some_and(|expected| lineage::record_digest(&archive.records[..s.records]) != expected) => (Difference::Diverged, 0),
-            Some(s) if s.size == size => (Difference::Identical, archive.records.len()),
             Some(s) => (Difference::Appended, s.records),
         };
         let mut messages = Vec::new();
