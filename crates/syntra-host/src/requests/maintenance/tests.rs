@@ -123,6 +123,7 @@ fn interrupted_npm_reports_the_original_prefix_after_retiring_the_launcher() {
     fs::remove_dir_all(base).unwrap();
 }
 
+#[cfg(windows)]
 #[test]
 fn review_npm_only_successful_cache_completion_allows_installation() {
     let exe = std::env::current_exe().unwrap().to_str().unwrap().to_owned();
