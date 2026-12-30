@@ -18,6 +18,10 @@ pub(crate) fn prepare(launch: &mut Launch) -> Result<String, HostError> {
         return Err(HostError::new(HostErrorKind::NotFound, "working folder unavailable"));
     }
     launch.cwd = cwd.to_string_lossy().into_owned();
+    let provider = matches!(&launch.program, Program::Named(name) if matches!(name.as_str(), "codex" | "codex.exe" | "claude" | "claude.exe") || syntra_core::event::AcpAgent::ALL.iter().any(|a| a.program() == name));
+    if provider && env::var_os("SYNTRA_PATH_ONLY").is_some() && !launch.env.iter().any(|(k, _)| if cfg!(windows) { k.eq_ignore_ascii_case("PATH") } else { k == "PATH" }) {
+        launch.env.push(("PATH".into(), env::var("PATH").ok()));
+    }
     if launch.env.iter().any(|(k, _)| k.is_empty() || k.contains(['=', '\0'])) {
         return Err(HostError::new(HostErrorKind::Io, "invalid environment key"));
     }

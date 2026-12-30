@@ -11,13 +11,7 @@ const DRAFT: &str = "Explain the build";
 fn first_launch_without_programs_or_a_folder_keeps_the_draft_and_offers_setup() {
     let shop = Workshop::new();
     std::fs::remove_dir_all(shop.0.join(".local")).unwrap();
-    #[cfg(windows)]
-    // SAFETY: Each integration binary runs one test and configures its environment before starting the shell.
-    unsafe {
-        std::env::set_var("LOCALAPPDATA", &shop.0)
-    };
-    #[cfg(unix)]
-    std::fs::write(shop.0.join(".profile"), "PATH=\"$HOME/.local/bin\"\n").unwrap();
+    assert!(std::env::var_os("SYNTRA_PATH_ONLY").is_some(), "installed programs must stay invisible");
     assert!(!shop.0.join("data").exists());
     let mut s = Stage::open(false, 1280, 720, 1.);
     s.wait("editor", |t| has(t, Role::Edit, "Write"));
