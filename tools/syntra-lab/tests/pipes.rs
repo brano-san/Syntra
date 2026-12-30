@@ -53,14 +53,18 @@ impl<'de> Visitor<'de> for Keys<'_> {
                 variant = serde_json::from_str(value.get()).unwrap();
             }
             let path = if self.path == "-" { key.clone() } else { format!("{}/{}", self.path, key) };
-            if value.get().starts_with('{') && matches!(path.as_str(), "params" | "params/item" | "params/turn" | "params/thread" | "event" | "message" | "request" | "response" | "result" | "result/thread" | "result/turn" | "rate_limit_info" | "params/rateLimits") {
+            assert!(self.kind != "rpc" || path != "error" || value.get().starts_with('{'), "an error reply without details: {value}");
+            if value.get().starts_with('{')
+                && matches!(path.as_str(), "error" | "params" | "params/item" | "params/turn" | "params/thread" | "event" | "message" | "request" | "response" | "result" | "result/thread" | "result/turn" | "rate_limit_info" | "params/rateLimits")
+            {
                 serde_json::Deserializer::from_str(value.get()).deserialize_map(Keys { kind: self.kind, path }).unwrap();
             }
             keys.push(key);
         }
         let name = format!("{} {} {variant}", self.kind, self.path);
-        let known = RECORDED.get(&name).or_else(|| SCHEMA_ONLY.get(&name)).unwrap_or_else(|| panic!("{name}: {keys:?} is missing from recorded.txt and schema_only.txt"));
-        assert!(known.contains(&keys.join(" ")), "{name}: {keys:?} expected {known:?}");
+        let form = keys.join(" ");
+        let known = || [&RECORDED, &SCHEMA_ONLY].into_iter().filter_map(|list| list.get(&name)).flatten();
+        assert!(known().any(|listed| *listed == form), "{name}: {form:?} is missing from recorded.txt and schema_only.txt, which list {:?}", known().collect::<Vec<_>>());
         Ok(())
     }
 }
@@ -72,9 +76,7 @@ fn check(line: &str) -> Value {
         kind.push('/');
         kind.push_str(subtype);
     }
-    if v.get("error").is_none() && v.get("isReplay").is_none() && v["result"].get("turnsBackwardsCursor").is_none() && v["result"].get("thread").is_none_or(|_| v["result"].get("model").is_some()) {
-        serde_json::Deserializer::from_str(line).deserialize_map(Keys { kind: &kind, path: "-".into() }).unwrap();
-    }
+    serde_json::Deserializer::from_str(line).deserialize_map(Keys { kind: &kind, path: "-".into() }).unwrap();
     v
 }
 
@@ -205,8 +207,25 @@ fn forms_outside_the_recording_must_be_listed() {
     assert!(!RECORDED.contains_key("turn/completed - -") && SCHEMA_ONLY.contains_key("turn/completed - -"));
     assert!(std::panic::catch_unwind(|| check(end)).is_err());
     check(&end.replace("{}", r#"{"threadId":"t","turn":{"id":"1","clientTurnId":null,"rootTurnId":null,"items":[],"itemsView":"full","status":"completed","error":null,"startedAt":1,"completedAt":2,"durationMs":1}}"#));
-    let both: Vec<_> = SCHEMA_ONLY.keys().filter(|name| RECORDED.contains_key(*name)).collect();
+    let both: Vec<_> = SCHEMA_ONLY.iter().flat_map(|(name, forms)| forms.iter().map(move |form| (name, form))).filter(|(name, form)| RECORDED.get(*name).is_some_and(|recorded| recorded.contains(form))).collect();
     assert!(both.is_empty(), "recorded now, remove from schema_only.txt: {both:?}");
+}
+
+#[test]
+fn malformed_replies_do_not_pass_as_errors_replays_or_resumed_threads() {
+    check(r#"{"id":1,"error":{"code":-32600,"message":"wrong turn"}}"#);
+    for line in [
+        r#"{"id":1,"error":null}"#,
+        r#"{"id":1,"error":{}}"#,
+        r#"{"id":1,"result":{},"error":{"code":1,"message":"both"}}"#,
+        r#"{"method":"test/unknown","error":null}"#,
+        r#"{"type":"user","isReplay":true}"#,
+        r#"{"type":"test_unknown","isReplay":true}"#,
+        r#"{"id":4,"result":{"thread":{},"turnsBackwardsCursor":null}}"#,
+        r#"{"id":4,"result":{"thread":{}}}"#,
+    ] {
+        assert!(std::panic::catch_unwind(|| check(line)).is_err(), "{line}");
+    }
 }
 
 #[test]
