@@ -684,7 +684,7 @@ fn approval_menu_hides_answers_when_its_rows_do_not_fit() {
         let approval = request.id;
         request.subject = ApprovalSubject::Command { command: "cargo test".into(), cwd: None, kind: CommandRequest::Run, extra: vec![] };
         request.reason = Some("why".into());
-        request.options = (0..6).map(|i| ApprovalOption { id: format!("rule-{i}").into(), kind: ApprovalChoice::AllowRule { rule: format!("rule {i}") }, detail: None }).collect();
+        request.options = (0..6).map(|i| ApprovalOption { id: format!("rule-{i}"), kind: ApprovalChoice::AllowRule { rule: format!("rule {i}") }, detail: None }).collect();
         sized(&mut a, 1280., h);
         a.show(Panel::Approval(id, approval), Rect::new(300., h * 0.55, 100., 28.));
         sized(&mut a, 1280., h);
